@@ -294,6 +294,58 @@
 #     `failed to execute evaluator $t (status=$rc); mapping the launch failure
 #     to exit 2` wording and otherwise propagates the evaluator rc (Probe Z2).
 #
+# R16 closes the five High R16 P2 findings in this controller:
+#   - P2-1/P2-2: the R15 single-hop `helperless_interpreter_preflight` is
+#     generalized to `exec_interpreter_preflight "$bin"` and invoked BEFORE
+#     BOTH the pinned Perl supervisor launch and the helperless foreground
+#     exec tail (the Python raw-os.execv branch is unchanged: os.execv never
+#     retries through /bin/sh and maps every exec failure to exit 2). The
+#     walker follows up to BINPRM_MAX_DEPTH=4 `#!` hops with trusted
+#     `od -v -An -tx1` reads; an unreadable component (0111 execute-only) is
+#     admitted to the real exec, a non-shebang magic component ends the walk,
+#     depth >= 4 logs `interpreter chain too deep`, and every hop validates the
+#     raw first line via `_shebang_raw_line_ok` and the interpreter magic via
+#     `has_exec_magic`. The first interpreter token is extracted with
+#     parameter expansion only (`${_rest%%' '*}` / `${_interp%%"$tab"*}`): no
+#     `set --` word splitting and no globbing, so a literal `#!/tmp/interp*`
+#     path is never expanded against `/tmp/interp!`. A plain non-#! executable
+#     text interpreter (`#!/tmp/plain-interpreter` body `exit 0`) fails the
+#     magic check and maps to exit 2 under both the Perl-only and helperless
+#     selections; a chain ending at a missing interpreter maps to exit 2 (never
+#     126/127), with `_eip_fs_reason` appending the honest ENOENT/EACCES line.
+#     `has_exec_magic` now reads 20 bytes and validates ELF `e_type`
+#     (bytes 16..17): EI_DATA=1 accepts `02 00` (ET_EXEC) / `03 00` (ET_DYN),
+#     EI_DATA=2 accepts the byte-swapped `00 02` / `00 03`, rejecting a
+#     forged complete e_ident followed by `\nexit 0\n` (`0a 65`). The
+#     helperless tail adds `shopt -s execfail` (bash; no-op under dash) and a
+#     guarded `set +e; exec ...; rc=$?; set -e` stable diagnostic -> exit 2.
+#   - P2-3: the pinned Perl supervisor blocks SIGINT/SIGTERM with
+#     `POSIX::SigSet` + `POSIX::sigprocmask(SIG_BLOCK, ...)` BEFORE fork();
+#     fork failure restores the mask and exits 2; the child resets both
+#     handlers to DEFAULT and restores the inherited mask before
+#     `exec { $t }`; the parent installs the INT/TERM forwarding closures and
+#     only then restores the mask, closing the fork/handler-install signal
+#     window that could kill the supervisor and orphan the evaluator.
+#   - P2-4: `_eh_probe_ok` uses the strict sentinel capture
+#     (`... & _eh_p=$!; wait "$_eh_p" || exit 1; printf 'expected:%sx'
+#     "$_eh_p"`): the trailing `x` must be present and is stripped exactly
+#     once; the capture must contain exactly one LF (a leading blank line from
+#     a `printf '\n'; exec ...` shim is rejected); the two lines must have
+#     exactly the `exec-probe-ok:` / `expected:` prefixes with decimal-only
+#     pids; and the reported pid must equal the tracked `$!` and differ from
+#     `$$`. A shim that prints both sentinel lines and exits 1 is rejected by
+#     the failed wait; genuine /usr/bin/python3 and /usr/bin/perl pass.
+#   - P2-5: every `od` call uses `-v` (no duplicate-row `*` collapse) and the
+#     shared `_shebang_raw_line_ok` inspects the first 128 raw hex tokens up
+#     to the first LF: any NUL byte rejects, more than 125 bytes before the LF
+#     (or >=126 non-LF bytes with no LF in the cap) rejects the over-long
+#     shebang (Linux BINPRM_BUF_SIZE=128); unreadable files and environments
+#     without a trusted od are admitted to the launch backstop. This rejects
+#     `#!/bin/sh` + 128 NULs, `#!/` + 125 `a` (which `-v` counting makes
+#     visible), and `#!/` + 100 U+20AC (300 bytes) under LC_ALL=C.UTF-8 in
+#     both outer shells, while short ELF/Mach-O/execute-only/real-ELF fixtures
+#     still pass.
+#
 # The script NEVER changes the working directory of the caller. It evaluates
 # the tree under test whose checkout is the caller's current working
 # directory; every path is resolved from the physical working directory
@@ -524,6 +576,64 @@ if ! capture_physical_dir .; then
 fi
 pwd_real=$CAPTURED_DIR
 
+# R16 P2-5: raw-byte inspection of the FIRST shebang line through the trusted
+# `od` reader invoked with `-v` (never let od collapse identical 16-byte rows
+# to a `*` marker, which would hide a long run of identical bytes and
+# under-count the line). It walks every hex byte token up to the first LF
+# (`0a`): a NUL (`00`) on line 1 is rejected (a NUL defeats `IFS= read` /
+# Bash variables and the kernel shebang buffer in shell-dependent ways), and
+# the raw line must be at most 125 bytes (Linux BINPRM_BUF_SIZE is 128 on
+# common kernels; `#!/` plus 125 bytes puts the LF at byte 129). The read is
+# capped at `-N128`; if no LF appears in the first 128 bytes, more than 125
+# non-LF bytes is already an over-long line. Returns 0 when line 1 is
+# NUL-free and <=125 raw bytes, 1 otherwise. An unreadable file (mode 0111
+# execute-only) is admitted here and validated by the real exec, matching
+# `has_exec_magic`'s unreadable arm.
+_shebang_raw_line_ok() {
+    _srlo_file=$1
+    [ -n "$_srlo_file" ] || return 1
+    if [ ! -r "$_srlo_file" ]; then
+        return 0
+    fi
+    _srlo_od=""
+    for _srlo_cand in /usr/bin/od /bin/od; do
+        if [ -x "$_srlo_cand" ]; then
+            _srlo_od=$_srlo_cand
+            break
+        fi
+    done
+    if [ -z "$_srlo_od" ]; then
+        _srlo_res=$(command -v od 2>/dev/null || true)
+        case "$_srlo_res" in
+            /*) [ -x "$_srlo_res" ] && _srlo_od=$_srlo_res ;;
+        esac
+    fi
+    # No trusted reader: admit and let the launch backstop map the failure.
+    [ -n "$_srlo_od" ] || return 0
+    _srlo_hex=$("$_srlo_od" -v -An -tx1 -N128 -- "$_srlo_file" 2>/dev/null) || return 1
+    # Word splitting of the fixed hex token stream is intentional; every token
+    # is two lowercase hex digits and `-v` rules out the `*` collapse marker.
+    # shellcheck disable=SC2086
+    set -- $_srlo_hex
+    _srlo_count=0
+    _srlo_tok=""
+    for _srlo_tok in "$@"; do
+        case "$_srlo_tok" in
+            0a)
+                break
+                ;;
+            00)
+                return 1
+                ;;
+        esac
+        _srlo_count=$((_srlo_count + 1))
+    done
+    if [ "$_srlo_count" -gt 125 ]; then
+        return 1
+    fi
+    return 0
+}
+
 # R13 P2-3: true only when `$1` is a non-empty file whose leading bytes are a
 # known executable magic: an ELF/Mach-O/Universal binary, or a `#!` shebang
 # whose interpreter is a CONCRETE ABSOLUTE path (`#!` followed by optional
@@ -576,11 +686,14 @@ has_exec_magic() {
     fi
     [ -n "$_hem_od" ] || return 1
 
-    # R15 P2-2: read the full 16-byte ELF identification header, not just the
-    # four-byte magic. Word splitting is intentional: `od -tx1` prints the byte
-    # tokens separated by whitespace; `set --` addresses them positionally and
-    # `${n:-}` keeps `set -u` safe for files shorter than 16 bytes.
-    _hem_bytes=$("$_hem_od" -An -tx1 -N16 -- "$_hem_file" 2>/dev/null) || return 1
+    # R15 P2-2 / R16 P2-2: read the full 20-byte ELF header, not just the
+    # four-byte magic or the 16-byte e_ident. Bytes 16..17 are ELF `e_type`
+    # (od tokens $17/$18) and are validated below to reject a forged complete
+    # e_ident followed by text. `-v` keeps every repeated row visible. Word
+    # splitting is intentional: `od -tx1` prints the byte tokens separated by
+    # whitespace; `set --` addresses them positionally and `${n:-}` keeps
+    # `set -u` safe for files shorter than 20 bytes.
+    _hem_bytes=$("$_hem_od" -v -An -tx1 -N20 -- "$_hem_file" 2>/dev/null) || return 1
     # shellcheck disable=SC2086
     set -- $_hem_bytes
     _hem_ntok=$#
@@ -637,6 +750,35 @@ has_exec_magic() {
             if [ "$_hem_ntok" -ge 16 ]; then
                 case "${16:-}" in 00) ;; *) return 1 ;; esac
             fi
+            # R16 P2-2: validate ELF `e_type` (bytes 16..17 -> od tokens
+            # $17/$18) when BOTH bytes are present (ntok >= 18). A forged
+            # header that supplies a complete valid 16-byte e_ident but is
+            # followed by text such as `\nexit 0\n` carries e_type bytes
+            # `0a 65` and is rejected HERE instead of reaching an exec ENOEXEC
+            # -> shell retry that could run the text body and exit 0. With
+            # EI_DATA=01 (little-endian, token $6) the legal executable types
+            # are ET_EXEC=2 (`02 00` -> concatenated tokens `0200`) and
+            # ET_DYN=3 (`03 00` -> `0300`); with EI_DATA=02 (big-endian) the
+            # order is reversed (`0002` / `0003`). Files shorter than 18
+            # tokens (including the <=4-byte magic-only prefix) skip this and
+            # reach the real launch backstop, preserving the short-prefix
+            # allowance.
+            if [ "$_hem_ntok" -ge 18 ]; then
+                case "${6:-}" in
+                    02)
+                        case "${17:-}${18:-}" in
+                            0002 | 0003) ;;
+                            *) return 1 ;;
+                        esac
+                        ;;
+                    *)
+                        case "${17:-}${18:-}" in
+                            0200 | 0300) ;;
+                            *) return 1 ;;
+                        esac
+                        ;;
+                esac
+            fi
             return 0 ;;
         # Mach-O / Universal / Fat headers in both byte orders as raw bytes:
         # little-endian `cf fa ed fe` (MH_MAGIC_64), `ce fa ed fe`
@@ -656,61 +798,18 @@ has_exec_magic() {
             return 1 ;;
     esac
 
-    # Only reached when the first two bytes are `#!`; reading the first line is
-    # safe here because the magic check already proved a text shebang prefix
-    # (never a binary header that happens to start with 0x23 0x21).
-    _hem_line=""
-    IFS= read -r _hem_line < "$_hem_file" 2>/dev/null || true
-    # R14 P2-2 Layer B / R15 P2-2: reject an over-long `#!` first line BEFORE
-    # any exec, measured in RAW BYTES and locale-independent. Linux copies the
-    # shebang header into the kernel binfmt buffer (BINPRM_BUF_SIZE is 128 on
-    # some kernels and 256 on others); an interpreter line that does not fit is
-    # rejected with ENOEXEC, after which a POSIX shell falls back to running
-    # the file as a shell script and the `#!` line is a comment -> false exit 0
-    # (the truncated-shebang hole). The limit stays 125 bytes because `read`
-    # strips the terminating newline: a <=125-byte line puts the newline within
-    # the first 126 bytes and the whole header inside a 128-byte buffer; every
-    # real interpreter path (`/bin/sh`, `/usr/bin/python3`, ...) is far shorter.
-    # R15: under LC_ALL=C.UTF-8 Bash's `${#_hem_line}` counts CHARACTERS, so
-    # `#!/` + 100 three-byte UTF-8 characters is 103 chars (passes the old
-    # test) but 303 bytes; dash counts bytes and the two shells disagreed.
-    # `printf '%s'` emits the variable's exact bytes in both shells and
-    # `LC_ALL=C wc -c` counts bytes (never characters). Resolve a trusted wc
-    # with the same fixed-path-then-absolute-PATH rule as od; if no wc exists,
-    # count the bytes via the already-resolved trusted od token stream.
-    _hem_wc=""
-    for _hem_cand in /usr/bin/wc /bin/wc; do
-        if [ -x "$_hem_cand" ]; then
-            _hem_wc=$_hem_cand
-            break
-        fi
-    done
-    if [ -z "$_hem_wc" ]; then
-        _hem_wc_res=$(command -v wc 2>/dev/null || true)
-        case "$_hem_wc_res" in
-            /*) [ -x "$_hem_wc_res" ] && _hem_wc=$_hem_wc_res ;;
-        esac
-    fi
-    _hem_line_bytes=""
-    if [ -n "$_hem_wc" ]; then
-        _hem_wc_out=$(printf '%s' "$_hem_line" | LC_ALL=C "$_hem_wc" -c 2>/dev/null || true)
-        # `wc -c` prints just the count (possibly padded with spaces); word
-        # splitting lets `set --` take the first token under `set -u`.
-        # shellcheck disable=SC2086
-        set -- $_hem_wc_out
-        _hem_line_bytes=${1:-}
-        case "$_hem_line_bytes" in '' | *[!0-9]*) _hem_line_bytes="" ;; esac
-    fi
-    if [ -z "$_hem_line_bytes" ]; then
-        # No trusted wc: count the raw first-line bytes with the trusted od.
-        _hem_line_hex=$(printf '%s' "$_hem_line" | "$_hem_od" -An -tx1 2>/dev/null || true)
-        # shellcheck disable=SC2086
-        set -- $_hem_line_hex
-        _hem_line_bytes=$#
-    fi
-    if [ "$_hem_line_bytes" -gt 125 ]; then
+    # Only reached when the first two bytes are `#!`. R16 P2-5: validate the
+    # raw first line with the shared NUL-proof, duplicate-row-proof helper
+    # BEFORE any shell `read` (a Bash variable cannot hold NUL and `read` /
+    # `${#line}` disagree across dash and bash under UTF-8 locales). The
+    # helper guarantees zero NUL bytes and <=125 raw bytes in line 1, so the
+    # `read` below is safe and locale-independent; the old wc/character-count
+    # path is removed.
+    if ! _shebang_raw_line_ok "$_hem_file"; then
         return 1
     fi
+    _hem_line=""
+    IFS= read -r _hem_line < "$_hem_file" 2>/dev/null || true
     _hem_interp=${_hem_line#\#!}
     # Strip leading spaces and tabs (the kernel and common shebang forms allow
     # optional whitespace after `#!`).
@@ -743,82 +842,134 @@ is_exec_file() {
     [ -f "$1" ] && [ -x "$1" ] && has_exec_magic "$1"
 }
 
-# R15 P2-1: preflight for the HELPERLESS pinned/prebuilt tail (reached only
-# when `resolve_exec_helper` found no verified python3/perl, e.g. both absolute
-# interpreters are masked in a hostile/minimal environment). The old helperless
-# path backgrounded the evaluator and mapped a waited 126/127 to exit 2; the
-# new path launches the evaluator with a foreground `exec` at the controller PID
-# (no async `&`, hence no SIGINT/SIGQUIT=SIG_IGN), so the common launch failure
-# — a `#!` interpreter that is missing or not executable — must be detected
-# BEFORE the exec and mapped to exit 2 with the stable diagnostic. For a
-# readable `#!` file this reads the first two bytes through the trusted `od`
-# (must be `23 21`), takes the first whitespace-delimited token of line 1 after
-# `#!` and leading spaces/tabs as the interpreter, and requires it to be a
-# regular executable file. Non-`#!` candidates (ELF/Mach-O) and unreadable
-# execute-only files return 0 and are validated by the real exec (the kernel
-# loads them itself; the magic gate's unreadable arm already admitted them).
-# Returns 1 after logging the exact mapping diagnostic when the interpreter is
-# unusable; the caller then exits 2.
-helperless_interpreter_preflight() {
-    _hip_bin=$1
-    [ -n "$_hip_bin" ] || return 1
-    # An unreadable candidate (mode 0111 real binary) is left to execve.
-    [ -r "$_hip_bin" ] || return 0
+# R16 P2-1/P2-2: recursive, NON-GLOBBING `#!` preflight invoked BEFORE BOTH
+# the pinned Perl supervisor launch and the helperless foreground `exec` tail.
+# The Python raw-os.execv branch is intentionally NOT preflighted: os.execv
+# never retries through /bin/sh and its inline launcher maps every target exec
+# failure to exit 2 with the stable diagnostic. Starting from `$1` (the
+# evaluator `$bin`), walk up to BINPRM_MAX_DEPTH=4 `#!` hops as the kernel
+# binfmt chain can:
+#   - an unreadable component (mode 0111 execute-only) is admitted and left to
+#     the real exec (execve needs only the execute bit; the kernel loads it);
+#   - the first two trusted-od bytes must be `23 21`; a non-shebang component
+#     (ELF/Mach-O) ends the walk (the entry passed has_exec_magic at pin
+#     validation and every intermediate interpreter is magic-checked below);
+#   - depth >= 4 when another shebang is reached is the stable chain-too-deep
+#     failure;
+#   - `_shebang_raw_line_ok` rejects NUL-bearing or >125-raw-byte first lines;
+#   - the first interpreter token is extracted with parameter expansion ONLY
+#     (`${_rest%%' '*}` then `${_interp_bin%%"$tab"*}`), never `set --` /
+#     word splitting, so literal `*`, `?`, `[` in an interpreter path are
+#     never pathname-expanded (`#!/tmp/interp*` names the literal file
+#     `/tmp/interp*`, not a glob match such as `/tmp/interp!`);
+#   - the token must be an absolute, regular, executable file whose readable
+#     magic passes `has_exec_magic` (so `/tmp/plain-interpreter`, a plain
+#     executable text file with no `#!`/ELF magic, is rejected).
+# Every rejection logs the prescribed stable
+# `failed to execute evaluator $_orig (...); mapping the launch failure to
+# exit 2` line and returns 1; the caller exits 2. `_eip_fs_reason` appends the
+# honest ENOENT/EACCES filesystem reason so the diagnostic keeps the kernel
+# exec error detail after the failure point moved ahead of launch.
+exec_interpreter_preflight() {
+    _eip_orig=$1
+    [ -n "$_eip_orig" ] || return 1
 
-    _hip_od=""
-    for _hip_cand in /usr/bin/od /bin/od; do
-        if [ -x "$_hip_cand" ]; then
-            _hip_od=$_hip_cand
+    _eip_od=""
+    for _eip_cand in /usr/bin/od /bin/od; do
+        if [ -x "$_eip_cand" ]; then
+            _eip_od=$_eip_cand
             break
         fi
     done
-    if [ -z "$_hip_od" ]; then
-        _hip_res=$(command -v od 2>/dev/null || true)
-        case "$_hip_res" in
-            /*) [ -x "$_hip_res" ] && _hip_od=$_hip_res ;;
+    if [ -z "$_eip_od" ]; then
+        _eip_res=$(command -v od 2>/dev/null || true)
+        case "$_eip_res" in
+            /*) [ -x "$_eip_res" ] && _eip_od=$_eip_res ;;
         esac
     fi
-    [ -n "$_hip_od" ] || return 0
+    # No trusted reader: do not block the launch; the raw exec plus the
+    # launch-status mapping remains the backstop (the pin magic gate already
+    # fails closed when IT cannot resolve od).
+    [ -n "$_eip_od" ] || return 0
 
-    _hip_hdr=$("$_hip_od" -An -tx1 -N2 -- "$_hip_bin" 2>/dev/null) || return 0
-    # shellcheck disable=SC2086
-    set -- $_hip_hdr
-    # Only a genuine `#!` shebang is inspected; everything else goes to exec.
-    [ "${1:-}" = 23 ] && [ "${2:-}" = 21 ] || return 0
-
-    _hip_line=""
-    IFS= read -r _hip_line < "$_hip_bin" 2>/dev/null || true
-    _hip_rest=${_hip_line#\#!}
-    # Strip leading spaces and tabs (same rule as has_exec_magic).
-    while [ -n "$_hip_rest" ]; do
-        case "$_hip_rest" in
-            ' '* | "$tab"*)
-                _hip_rest=${_hip_rest#?}
-                ;;
-            *)
-                break
-                ;;
-        esac
-    done
-    # The interpreter is the first whitespace-delimited token of the remainder;
-    # any trailing arguments (e.g. `#!/usr/bin/env python3`) are left for the
-    # kernel/binfmt and the real exec. Word splitting is intentional.
-    # shellcheck disable=SC2086
-    set -- $_hip_rest
-    _hip_interp_bin=${1:-}
-
-    case "$_hip_interp_bin" in
-        /*) ;;
-        *)
-            log_err "check-observer-eval: failed to execute evaluator $_hip_bin (missing or non-executable interpreter $_hip_interp_bin); mapping the launch failure to exit 2"
+    _eip_depth=0
+    _eip_cur=$_eip_orig
+    while :; do
+        if [ ! -r "$_eip_cur" ]; then
+            return 0
+        fi
+        _eip_hdr=$("$_eip_od" -v -An -tx1 -N2 -- "$_eip_cur" 2>/dev/null) || return 0
+        # shellcheck disable=SC2086
+        set -- $_eip_hdr
+        if [ "${1:-}" != 23 ] || [ "${2:-}" != 21 ]; then
+            # Not a shebang: the entry already passed has_exec_magic and each
+            # advanced interpreter was magic-checked before the hop.
+            return 0
+        fi
+        if [ "$_eip_depth" -ge 4 ]; then
+            log_err "check-observer-eval: failed to execute evaluator $_eip_orig (interpreter chain too deep at $_eip_cur); mapping the launch failure to exit 2"
             return 1
-            ;;
-    esac
-    if [ ! -f "$_hip_interp_bin" ] || [ ! -x "$_hip_interp_bin" ]; then
-        log_err "check-observer-eval: failed to execute evaluator $_hip_bin (missing or non-executable interpreter $_hip_interp_bin); mapping the launch failure to exit 2"
-        return 1
+        fi
+        if ! _shebang_raw_line_ok "$_eip_cur"; then
+            log_err "check-observer-eval: failed to execute evaluator $_eip_orig (invalid or overlong shebang in $_eip_cur); mapping the launch failure to exit 2"
+            return 1
+        fi
+        _eip_line=""
+        IFS= read -r _eip_line < "$_eip_cur" 2>/dev/null || true
+        _eip_rest=${_eip_line#\#!}
+        # Strip leading spaces and tabs (same rule as has_exec_magic).
+        while [ -n "$_eip_rest" ]; do
+            case "$_eip_rest" in
+                ' '* | "$tab"*)
+                    _eip_rest=${_eip_rest#?}
+                    ;;
+                *)
+                    break
+                    ;;
+            esac
+        done
+        # The interpreter is the first whitespace-delimited token, extracted by
+        # parameter expansion only: no word splitting and no pathname expansion,
+        # so glob metacharacters in the path stay literal.
+        _eip_interp=${_eip_rest%%' '*}
+        _eip_interp=${_eip_interp%%"$tab"*}
+
+        case "$_eip_interp" in
+            /*) ;;
+            *)
+                log_err "check-observer-eval: failed to execute evaluator $_eip_orig (missing or non-executable interpreter $_eip_interp); mapping the launch failure to exit 2"
+                return 1
+                ;;
+        esac
+        if [ ! -f "$_eip_interp" ] || [ ! -x "$_eip_interp" ]; then
+            log_err "check-observer-eval: failed to execute evaluator $_eip_orig (missing or non-executable interpreter $_eip_interp); mapping the launch failure to exit 2"
+            _eip_fs_reason "$_eip_interp"
+            return 1
+        fi
+        if [ -r "$_eip_interp" ] && ! has_exec_magic "$_eip_interp"; then
+            log_err "check-observer-eval: failed to execute evaluator $_eip_orig (missing or non-executable interpreter $_eip_interp); mapping the launch failure to exit 2"
+            return 1
+        fi
+        _eip_cur=$_eip_interp
+        _eip_depth=$((_eip_depth + 1))
+    done
+}
+
+# Emit the honest filesystem errno-class reason for an interpreter path that
+# failed the regular/executable check. Pure filesystem tests only; nothing is
+# executed. This preserves the ENOENT/EACCES detail the kernel exec path used
+# to report after the recursive preflight moved the failure point earlier.
+_eip_fs_reason() {
+    _efr_p=$1
+    if [ -L "$_efr_p" ] && [ ! -e "$_efr_p" ]; then
+        log_err "check-observer-eval: interpreter $_efr_p: No such file or directory (dangling symlink)"
+    elif [ ! -e "$_efr_p" ]; then
+        log_err "check-observer-eval: interpreter $_efr_p: No such file or directory"
+    elif [ -d "$_efr_p" ]; then
+        log_err "check-observer-eval: interpreter $_efr_p: Is a directory"
+    elif [ ! -x "$_efr_p" ]; then
+        log_err "check-observer-eval: interpreter $_efr_p: Permission denied"
     fi
-    return 0
 }
 
 # R14 P2-1/P2-2: select a STRICTLY VERIFIED raw-exec helper used by the
@@ -858,7 +1009,15 @@ _eh_probe_ok() {
     case "$_eh_bin" in
         /*) [ -x "$_eh_bin" ] || return 1 ;;
     esac
-    _eh_out=$(
+    # R16 P2-4: strict sentinel protocol. The probe output and the shell-tracked
+    # background PID are captured in ONE command substitution whose final printf
+    # appends a literal `x` after the expected PID. The `x` is a completion
+    # sentinel: command substitution strips trailing newlines, so without it the
+    # final `expected:<pid>` token could not be distinguished from a truncated
+    # capture, and a candidate that emitted a leading/trailing blank line would
+    # be silently tolerated by a line-skipping parser. A non-zero probe wait
+    # makes the substitution fail (`wait ... || exit 1`), failing the probe.
+    if ! _eh_out=$(
         case "$_eh_kind" in
             python3)
                 "$_eh_bin" -I -c 'import os; print("exec-probe-ok:%d" % os.getpid())' 2>/dev/null &
@@ -871,47 +1030,37 @@ _eh_probe_ok() {
                 ;;
         esac
         _eh_p=$!
-        _eh_rc=0
-        wait "$_eh_p" || _eh_rc=$?
-        if [ "$_eh_rc" -eq 0 ]; then
-            printf 'expected:%s\n' "$_eh_p"
-        fi
-    ) || true
-    # Strict line parse of the capture. The probe's own line carries the
-    # interpreter-reported pid; the `expected:` line carries the shell's
-    # tracked background PID. Duplicate/unknown lines are rejected.
-    _eh_tok=""
-    _eh_exp=""
-    _eh_bad=0
-    _eh_rest=$_eh_out
-    while [ -n "$_eh_rest" ]; do
-        case "$_eh_rest" in
-            *"$nl"*)
-                _eh_line=${_eh_rest%%"$nl"*}
-                _eh_rest=${_eh_rest#*"$nl"}
-                ;;
-            *)
-                _eh_line=$_eh_rest
-                _eh_rest=""
-                ;;
-        esac
-        case "$_eh_line" in
-            exec-probe-ok:*)
-                [ -z "$_eh_tok" ] || _eh_bad=1
-                _eh_tok=${_eh_line#exec-probe-ok:}
-                ;;
-            expected:*)
-                [ -z "$_eh_exp" ] || _eh_bad=1
-                _eh_exp=${_eh_line#expected:}
-                ;;
-            "")
-                ;;
-            *)
-                _eh_bad=1
-                ;;
-        esac
-    done
-    [ "$_eh_bad" = 0 ] || return 1
+        wait "$_eh_p" || exit 1
+        printf 'expected:%sx' "$_eh_p"
+    ); then
+        return 1
+    fi
+    # The capture must end with our sentinel `x`; strip exactly one trailing x.
+    case "$_eh_out" in
+        *x) _eh_out=${_eh_out%x} ;;
+        *) return 1 ;;
+    esac
+    # Exactly one LF may separate the probe line from the expected line. Two LFs
+    # mean the candidate emitted a blank line or extra output — e.g. a shim that
+    # does `printf '\n'; exec /usr/bin/python3 "$@"` — which the old tolerant
+    # parser skipped and wrongly accepted.
+    case "$_eh_out" in
+        *"$nl"*"$nl"*) return 1 ;;
+    esac
+    case "$_eh_out" in
+        *"$nl"*) ;;
+        *) return 1 ;;
+    esac
+    _eh_line1=${_eh_out%%"$nl"*}
+    _eh_line2=${_eh_out#*"$nl"}
+    case "$_eh_line1" in
+        exec-probe-ok:*) _eh_tok=${_eh_line1#exec-probe-ok:} ;;
+        *) return 1 ;;
+    esac
+    case "$_eh_line2" in
+        expected:*) _eh_exp=${_eh_line2#expected:} ;;
+        *) return 1 ;;
+    esac
     case "$_eh_tok" in '' | *[!0-9]*) return 1 ;; esac
     case "$_eh_exp" in '' | *[!0-9]*) return 1 ;; esac
     # PID-preservation identity: the probe's reported pid must be the very
@@ -1765,7 +1914,7 @@ if [ -z "$bin" ]; then
         #    example two containers with identical PID namespaces) choose
         #    distinct roots. A failure to read 32 hex chars is a harness fault
         #    (exit 2) rather than a predictable/empty name.
-        _nonce=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -cd '0-9a-fA-F') || _nonce=""
+        _nonce=$(od -v -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -cd '0-9a-fA-F') || _nonce=""
         if [ "${#_nonce}" -lt 32 ]; then
             log_err "check-observer-eval: cannot read 128 bits of randomness from /dev/urandom for private fallback target"
             exit 2
@@ -2172,6 +2321,14 @@ except OSError as exc:
 ' "$bin" --dataset "$golden" --min-accuracy 1.0
     exit 2
 elif [ "$exec_helper_kind" = perl ]; then
+    # R16 P2-1/P2-2: run the recursive non-globbing shebang preflight BEFORE
+    # the Perl supervisor is exec'd. A plain non-#! text interpreter, a broken
+    # interpreter chain, an overlong/NUL shebang, or a literal glob-metachar
+    # interpreter path is rejected here with the stable diagnostic and exit 2,
+    # never entering the fork/supervisor path and never surfacing 126/127.
+    if ! exec_interpreter_preflight "$bin"; then
+        exit 2
+    fi
     # R15 P2-3: the Perl helper runs an embedded fork+waitpid SUPERVISOR at the
     # controller PID (this `exec` collapses the controller shell into perl, so
     # the supervisor PID is the gate-facing controller PID). The supervisor
@@ -2195,16 +2352,25 @@ my $t = shift @a;
 # block is inside a shell single quote, so these comments and the Perl
 # strings must never contain an apostrophe character.
 my @targs = ($t, @a);
-$SIG{"INT"} = "DEFAULT";
-$SIG{"TERM"} = "DEFAULT";
+# R16 P2-3: block INT and TERM in the supervisor BEFORE fork(). A signal
+# arriving in the fork-to-handler-install window is then pending (blocked)
+# instead of being delivered to a DEFAULT/IGNORE disposition that could kill
+# the supervisor and orphan the evaluator child. The child resets both
+# dispositions to DEFAULT and restores the inherited mask before exec; the
+# parent installs the forwarding handlers and only then unblocks.
+my $sig_mask = POSIX::SigSet->new(POSIX::SIGINT(), POSIX::SIGTERM());
+my $old_sig_mask = POSIX::SigSet->new();
+POSIX::sigprocmask(POSIX::SIG_BLOCK(), $sig_mask, $old_sig_mask);
 my $pid = fork();
 if (!defined $pid) {
+    POSIX::sigprocmask(POSIX::SIG_SETMASK(), $old_sig_mask);
     print STDERR "check-observer-eval: failed to fork evaluator supervisor for $t ($!); mapping the launch failure to exit 2\n";
     exit 2;
 }
 if ($pid == 0) {
     $SIG{"INT"} = "DEFAULT";
     $SIG{"TERM"} = "DEFAULT";
+    POSIX::sigprocmask(POSIX::SIG_SETMASK(), $old_sig_mask);
     exec { $t } @targs or do {
         print STDERR "check-observer-eval: failed to execute evaluator $t ($!); mapping the launch failure to exit 2\n";
         POSIX::_exit(2);
@@ -2213,6 +2379,7 @@ if ($pid == 0) {
 my $child = $pid;
 $SIG{"INT"} = sub { kill "INT", $child; };
 $SIG{"TERM"} = sub { kill "TERM", $child; };
+POSIX::sigprocmask(POSIX::SIG_SETMASK(), $old_sig_mask);
 my $st = -1;
 while (1) {
     my $wp = waitpid($child, 0);
@@ -2247,7 +2414,7 @@ exit 2;
     exit 2
 fi
 
-# R15 P2-1: HELPERLESS pinned/prebuilt path (`exec_helper_kind=""` — no
+# R16 P2-1/P2-2: HELPERLESS pinned/prebuilt path (`exec_helper_kind=""` — no
 # verified python3/perl candidate, e.g. a hostile/minimal environment where
 # both absolute interpreters are masked or broken). The R12/R13
 # tracked-background `"$bin" ... &` + `pinned_cancel` machinery is DELETED:
@@ -2255,19 +2422,34 @@ fi
 # SIGINT/SIGQUIT to SIG_IGN in the background child at fork(), and that ignore
 # survives execve, so a direct `exec sleep` evaluator kept INT ignored until
 # the bounded KILL escalation. The new path mirrors the helper branches: first
-# run `helperless_interpreter_preflight`, which maps a missing/non-executable
-# `#!` interpreter to the exact stable diagnostic and exit 2 BEFORE launch;
-# then reset INT/TERM traps to DEFAULT and run the evaluator with a FOREGROUND
-# `exec`. The controller shell is replaced by the evaluator at the SAME PID with
-# the normal foreground SIG_DFL dispositions, so a PID-directed INT/TERM reaches
+# run the RECURSIVE `exec_interpreter_preflight` (the R15 single-hop
+# `helperless_interpreter_preflight` is generalized and shared with the Perl
+# branch), which walks up to four `#!` hops with glob-free token extraction and
+# maps a plain-text interpreter, a broken/missing chain, an overlong/NUL
+# shebang, or a literal glob-metachar path to the exact stable diagnostic and
+# exit 2 BEFORE launch; then reset INT/TERM traps to DEFAULT and run the
+# evaluator with a FOREGROUND `exec`. `shopt -s execfail` asks bash not to
+# exit the non-interactive shell when the exec builtin fails (dash has no
+# `execfail` and the `2>/dev/null || true` makes the line a no-op there); the
+# guarded `set +e`/`exec`/capture/`set -e` shape is the portable backstop that
+# emits the stable launch diagnostic and maps ANY residual exec failure to
+# exit 2 (under dash a failed special builtin `exec` still terminates the
+# shell with 127 before the guard runs, but every prescribed chain/text/glob
+# rejection is already caught by the preflight -> exit 2 above). On success
+# the controller shell is replaced by the evaluator at the SAME PID with the
+# normal foreground SIG_DFL dispositions, so a PID-directed INT/TERM reaches
 # the evaluator directly and the gate sees the exact 130/143 (Python Popen
 # `-2`/`-15`) status with zero orphaned processes. ELF/Mach-O and unreadable
 # execute-only candidates pass the preflight and are validated by the kernel
-# exec itself; the `exit 2` after `exec` is the unreachable safety net (the
-# preflight is the prescribed 126/127-class mapping point for this path).
-if ! helperless_interpreter_preflight "$bin"; then
+# exec itself.
+if ! exec_interpreter_preflight "$bin"; then
     exit 2
 fi
 trap - INT TERM
+shopt -s execfail 2>/dev/null || true
+set +e
 exec "$bin" --dataset "$golden" --min-accuracy 1.0
+_eip_exec_rc=$?
+set -e
+log_err "check-observer-eval: failed to execute evaluator $bin (final exec returned status $_eip_exec_rc); mapping the launch failure to exit 2"
 exit 2
