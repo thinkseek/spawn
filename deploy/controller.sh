@@ -3,9 +3,9 @@
 # the gate, its scenarios, the objective backlog and the maintenance script.
 # Never the owner's checkout: an owner edit is live only after its deploy.
 #
-#   deploy/controller.sh build  <name> <git-dir> <commit> [<web-node-modules>]
+#   deploy/controller.sh build  <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]
 #   deploy/controller.sh switch <name> <commit>
-#   deploy/controller.sh update <name> <git-dir> <commit> [<web-node-modules>]
+#   deploy/controller.sh update <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]
 #   deploy/controller.sh deps   <name> <git-dir> <commit>
 #   deploy/controller.sh deps-prune <name>
 #   deploy/controller.sh path   <name>
@@ -79,6 +79,17 @@
 # (.pnpm/lock.yaml) is not the commit's web/pnpm-lock.yaml is refused: the
 # gate would judge with other dependencies than the commit names.
 #
+# [<gate-bin>], the optional fifth argument of build/update: the release
+# `spawn-gate` binary this controller revision runs. When non-empty it must
+# be a regular executable file (`[ -f ] && [ -x ]`, validated before any
+# temporary directory is made); it is installed as `bin/spawn-gate` with
+# mode 0755 before the tree is made read-only, so `set_mode a-w` leaves it
+# 0555: read-only like every controller file, still executable. The gate
+# resolves `$gate_root/bin/spawn-gate` first, so a deployed controller and
+# an unpacked remote controller tarball both run the gate built from the
+# same revision instead of a PATH lookup. A fourth argument of `""` keeps
+# the no-web-node-modules form while passing the gate as the fifth.
+#
 # One build or switch per name at a time (flock on controllers/.<name>.lock).
 set -euo pipefail
 
@@ -95,7 +106,7 @@ tree=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 dir=$live/controllers
 deps=$live/deps
 
-usage() { die "usage: deploy/controller.sh build|update <name> <git-dir> <commit> [<web-node-modules>] | switch <name> <commit> | deps <name> <git-dir> <commit> | deps-prune <name> | path <name>"; }
+usage() { die "usage: deploy/controller.sh build|update <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>] | switch <name> <commit> | deps <name> <git-dir> <commit> | deps-prune <name> | path <name>"; }
 
 valid_name() {
   [[ $1 =~ ^[a-z][a-z0-9-]*$ ]] || die "a controller name is lowercase letters, digits and dashes, not $1"
@@ -325,9 +336,17 @@ deps_prune() {
   done
 }
 
-# build <name> <git-dir> <commit> [<web-node-modules>]: prints the directory.
+# build <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]: prints the directory.
 build() {
-  local name=$1 git_dir=$2 commit=$3 modules=${4-}
+  local name=$1 git_dir=$2 commit=$3 modules=${4-} gate_bin=${5-}
+  # Validate the optional gate binary before the lock, a temp directory or
+  # any archive work: a non-empty path must name a regular executable file.
+  # A directory, a missing path or a non-executable file is refused here so
+  # no half controller is ever assembled without its gate.
+  if [ -n "$gate_bin" ]; then
+    [ -f "$gate_bin" ] && [ -x "$gate_bin" ] ||
+      die "gate binary $gate_bin is not a regular executable file (build it with cargo build --release -p spawn-gate and pass its path as the fifth argument)"
+  fi
   valid_name "$name"
   commit=$(git --git-dir="$git_dir" rev-parse --verify --quiet "$commit^{commit}") ||
     die "no commit $3 in $git_dir"
@@ -360,6 +379,14 @@ build() {
     [ -d "$tmp/web" ] || die "$commit has no web/ for $modules"
     [ ! -e "$tmp/web/node_modules" ] || die "$commit tracks web/node_modules"
     copy_modules "$modules" "$tmp/web/node_modules"
+  fi
+  if [ -n "$gate_bin" ]; then
+    # The controller's gate, from the release build of this revision.
+    # install sets 0755 explicitly; the set_mode a-w pass below then makes
+    # it 0555 (read-only, executable) like every script in the tree.
+    mkdir -p "$tmp/bin"
+    install -m 0755 -- "$gate_bin" "$tmp/bin/spawn-gate"
+    say "installed bin/spawn-gate from $gate_bin"
   fi
   printf '%s\n' "$commit" >"$tmp/.controller"
   if [ -n "$sha" ]; then printf '%s\n' "$sha" >"$tmp/.deps"; fi
@@ -434,7 +461,7 @@ verb=$1
 shift
 case $verb in
 build)
-  [ $# -eq 3 ] || [ $# -eq 4 ] || usage
+  if [ $# -lt 3 ] || [ $# -gt 5 ]; then usage; fi
   build "$@"
   ;;
 switch)
@@ -442,7 +469,7 @@ switch)
   switch "$@"
   ;;
 update)
-  [ $# -eq 3 ] || [ $# -eq 4 ] || usage
+  if [ $# -lt 3 ] || [ $# -gt 5 ]; then usage; fi
   # A commit with a root pnpm-lock.yaml needs its deps tree first: install it
   # when this is the first update to that lockfile (the owner's procedure is
   # allowed the network), and refuse rather than switch to a controller the

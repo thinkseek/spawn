@@ -28,7 +28,7 @@ if [ -n "$base" ] && [ -d "$base" ]; then
     same=1
     for path in scripts/rsi scripts/disk.sh scripts/stage.sh scripts/pg-url.sh rsi/scenarios/protected \
         rsi/scenarios/check-schema-upgrade.sh scripts/blackbox/scenario-db.sh \
-        crates/spawn-gate crates/spawn-check; do
+        crates/spawn-gate crates/spawn-check crates/spawn-sandbox; do
         if [ -e "$path" ] || [ -e "$base/$path" ]; then
             diff -rq -- "$base/$path" "$path" >/dev/null 2>&1 || {
                 same=""
@@ -53,21 +53,23 @@ cargo build --offline --locked --quiet -p spawn-gate
 # The nested suite runs the binary just built. Cargo writes it under
 # CARGO_TARGET_DIR when the slot overrides the target directory, so resolve
 # the absolute source instead of hardcoding target/debug/spawn-gate. The
-# bwrap body below is single-quoted, so the path is injected by quote
-# concatenation.
+# binary path is passed to the inner shell as a positional argument (`$1`)
+# and copied with `cp --`, so no target path is interpolated into the
+# single-quoted bwrap body.
 gate_bin=${CARGO_TARGET_DIR:-$PWD/target}/debug/spawn-gate
 if [ ! -x "$gate_bin" ]; then
     echo "check-test-gate: spawn-gate build output is not executable: $gate_bin" >&2
     exit 3
 fi
 mkdir -p /tmp/test-gate "$HOME/test-gate"
-exec bwrap --dev-bind / / --bind /tmp/test-gate "$HOME/test-gate" --chdir "$PWD" sh -c '
+exec bwrap --dev-bind / / --bind /tmp/test-gate "$HOME/test-gate" --chdir "$PWD" \
+    sh -c '
     set -eu
     root=$HOME/test-gate
     mkdir -p "$root/tree/rsi" "$root/tmp" "$root/bin"
     cp -a scripts "$root/tree/"
     cp -a rsi/scenarios "$root/tree/rsi/"
-    cp "'"$gate_bin"'" "$root/bin/spawn-gate"
+    cp -- "$1" "$root/bin/spawn-gate"
     chmod 0755 "$root/bin/spawn-gate"
     SPAWN_GATE_BIN="$root/bin/spawn-gate" TMPDIR="$root/tmp" exec sh "$root/tree/scripts/rsi/test-gate.sh"
-'
+    ' sh "$gate_bin"

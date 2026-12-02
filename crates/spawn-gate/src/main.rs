@@ -3,14 +3,16 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use spawn_check::{Severity, audit_crate_lint_attrs, audit_rust_tests, audit_rust_tests_in_ranges};
+use spawn_check::{Severity, audit_crate_lint_attrs, audit_rust_tests};
 use spawn_gate::{
-    BaseCacheKey, ProtectedRules, StaticCheckInput, StaticCheckStage, check_protected_and_build,
+    BaseCacheKey, BaseCacheKeyInputs, ProtectedRules, StaticCheckInput, StaticCheckStage,
+    audit_touched_entries, check_protected_and_build, parse_touched_diff, parse_touched_tsv,
     run_static_checks,
 };
 use spawn_sandbox::{BwrapBackend, SandboxBackend, SandboxProfile};
@@ -31,7 +33,7 @@ fn main() -> ExitCode {
         }
         _ => {
             println!(
-                "Usage:\n  spawn-gate static-check [--stage all|paths|build-keys|lints-and-tests] [--changed-nul <file>] [--protected <file>] [--base-dir <dir>] [--candidate-dir <dir>] [--touched-rust <tsv>] [--reason-file <path>]\n  spawn-gate check-protected <protected-file> <changed-path>...\n  spawn-gate check-protected-stdin <protected-file>\n  spawn-gate audit-rust <file.rs>...\n  spawn-gate audit-touched <touched-tsv-file> <candidate-dir>\n  spawn-gate cache-key <base> <scenario-name> <scenario-file> [build-hook]\n  spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir> <host-home> [approved-toolchain-path...]"
+                "Usage:\n  spawn-gate static-check [--stage all|paths|build-keys|lints-and-tests] [--changed-nul <file>] [--protected <file>] [--base-dir <dir>] [--candidate-dir <dir>] [--touched-rust <tsv>] [--touched-diff <raw-git-diff-U0-file>] [--reason-file <path>]\n  spawn-gate check-protected <protected-file> <changed-path>...\n  spawn-gate check-protected-stdin <protected-file>\n  spawn-gate audit-rust [--crate-root <dir>] <file.rs>...\n  spawn-gate audit-touched <touched-diff-or-tsv-file> <candidate-dir>\n  spawn-gate cache-key --base <sha> --scenario-name <name> --scenario-file <path> [--gate-key <s>] [--toolchain-key <s>] [--scenarios-key <s>] [--binds-key <s>] [--runs-alone] [--depends-on <name>:<path>]...\n  spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir> <host-home> [approved-toolchain-path...]"
             );
             ExitCode::SUCCESS
         }
@@ -45,6 +47,7 @@ struct StaticCheckCliOpts {
     base_dir: Option<PathBuf>,
     candidate_dir: Option<PathBuf>,
     touched_rust: Option<PathBuf>,
+    touched_diff: Option<PathBuf>,
     reason_file: Option<PathBuf>,
 }
 
@@ -55,6 +58,7 @@ fn parse_static_check_args(args: &[String]) -> Result<StaticCheckCliOpts, String
     let mut base_dir = None;
     let mut candidate_dir = None;
     let mut touched_rust = None;
+    let mut touched_diff = None;
     let mut reason_file = None;
     let mut idx = 0usize;
     while idx < args.len() {
@@ -69,6 +73,7 @@ fn parse_static_check_args(args: &[String]) -> Result<StaticCheckCliOpts, String
             "--base-dir" => base_dir = Some(PathBuf::from(val)),
             "--candidate-dir" => candidate_dir = Some(PathBuf::from(val)),
             "--touched-rust" => touched_rust = Some(PathBuf::from(val)),
+            "--touched-diff" => touched_diff = Some(PathBuf::from(val)),
             "--reason-file" => reason_file = Some(PathBuf::from(val)),
             other => return Err(format!("unknown static-check flag `{other}`")),
         }
@@ -81,6 +86,7 @@ fn parse_static_check_args(args: &[String]) -> Result<StaticCheckCliOpts, String
         base_dir,
         candidate_dir,
         touched_rust,
+        touched_diff,
         reason_file,
     })
 }
@@ -99,6 +105,7 @@ fn cmd_static_check(args: &[String]) -> ExitCode {
         base_dir: opts.base_dir.as_deref(),
         candidate_dir: opts.candidate_dir.as_deref(),
         touched_rust_path: opts.touched_rust.as_deref(),
+        touched_diff_path: opts.touched_diff.as_deref(),
     };
     match run_static_checks(opts.stage, &input) {
         Ok(None) => ExitCode::SUCCESS,
@@ -147,13 +154,71 @@ fn cmd_check_protected(args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_audit_rust(args: &[String]) -> ExitCode {
-    if args.is_empty() {
-        eprintln!("missing <file.rs>...");
-        return ExitCode::from(2);
+/// Parse `audit-rust` arguments: optional `--crate-root <dir>` discovery
+/// mode plus any number of explicit `.rs` file paths.
+struct AuditRustOpts {
+    crate_root: Option<PathBuf>,
+    files: Vec<String>,
+}
+
+fn parse_audit_rust_args(args: &[String]) -> Result<AuditRustOpts, String> {
+    let mut crate_root = None;
+    let mut files = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--crate-root" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "--crate-root requires a directory".to_string())?;
+                crate_root = Some(PathBuf::from(val));
+                idx += 2;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown audit-rust flag `{other}`"));
+            }
+            file => {
+                files.push(file.to_string());
+                idx += 1;
+            }
+        }
     }
-    let mut any_error = false;
-    for path in args {
+    Ok(AuditRustOpts { crate_root, files })
+}
+
+fn cmd_audit_rust(args: &[String]) -> ExitCode {
+    let opts = match parse_audit_rust_args(args) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("audit-rust: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // `(display path, source, is_crate_root)` audit targets.
+    let mut targets: Vec<(String, String, bool)> = Vec::new();
+
+    if let Some(root) = &opts.crate_root {
+        if !root.is_dir() {
+            eprintln!(
+                "audit-rust: --crate-root is not a directory: {}",
+                root.display()
+            );
+            return ExitCode::from(2);
+        }
+        for root_file in discover_crate_roots(root) {
+            let path = root_file.display().to_string();
+            match fs::read_to_string(&root_file) {
+                Ok(src) => targets.push((path, src, true)),
+                Err(err) => {
+                    eprintln!("cannot read {}: {err}", root_file.display());
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    }
+
+    for path in &opts.files {
         let Ok(src) = fs::read_to_string(path) else {
             eprintln!("cannot read {path}");
             return ExitCode::from(2);
@@ -168,9 +233,21 @@ fn cmd_audit_rust(args: &[String]) -> ExitCode {
             && root_path
                 .parent()
                 .is_some_and(|parent| parent.file_name().is_some_and(|dir| dir == "src"));
-        for diag in audit_rust_tests(path, &src)
+        targets.push((path.clone(), src, is_root));
+    }
+
+    if targets.is_empty() {
+        eprintln!(
+            "usage: spawn-gate audit-rust [--crate-root <dir>] <file.rs>... (no Rust targets)"
+        );
+        return ExitCode::from(2);
+    }
+
+    let mut any_error = false;
+    for (path, src, is_root) in &targets {
+        for diag in audit_rust_tests(path, src)
             .into_iter()
-            .chain(audit_crate_lint_attrs(path, &src, is_root))
+            .chain(audit_crate_lint_attrs(path, src, *is_root))
         {
             eprintln!(
                 "{path}:{}:{}: {:?}: {}",
@@ -188,31 +265,194 @@ fn cmd_audit_rust(args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_cache_key(args: &[String]) -> ExitCode {
-    if args.len() < 3 {
-        eprintln!(
-            "usage: spawn-gate cache-key <base> <scenario-name> <scenario-file> [build-hook]"
-        );
-        return ExitCode::from(2);
+/// Discover every Rust crate root under a single crate directory:
+///
+/// - `src/lib.rs` and `src/main.rs` when present;
+/// - every `src/bin/*.rs` binary target;
+/// - explicit `[lib] path = "..."` and `[[bin]] path = "..."` entries in
+///   the nearest `Cargo.toml` (paths relative to the manifest directory).
+///
+/// Results are deduplicated and sorted so audit output is deterministic.
+pub fn discover_crate_roots(root: &Path) -> Vec<PathBuf> {
+    let mut found: BTreeSet<PathBuf> = BTreeSet::new();
+
+    let push_if_file = |candidate: PathBuf, found: &mut BTreeSet<PathBuf>| {
+        if candidate.is_file() {
+            found.insert(candidate);
+        }
+    };
+
+    push_if_file(root.join("src/lib.rs"), &mut found);
+    push_if_file(root.join("src/main.rs"), &mut found);
+
+    let bin_dir = root.join("src/bin");
+    if let Ok(entries) = fs::read_dir(&bin_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                found.insert(path);
+            }
+        }
     }
-    let scenario_bytes = match fs::read(&args[2]) {
-        Ok(bytes) => bytes,
+
+    let manifest = root.join("Cargo.toml");
+    if let Ok(text) = fs::read_to_string(&manifest)
+        && let Ok(value) = toml::from_str::<toml::Value>(&text)
+    {
+        let manifest_dir = manifest.parent().unwrap_or(root);
+        if let Some(lib_path) = value
+            .get("lib")
+            .and_then(|lib| lib.get("path"))
+            .and_then(toml::Value::as_str)
+        {
+            push_if_file(manifest_dir.join(lib_path), &mut found);
+        }
+        if let Some(bins) = value.get("bin").and_then(toml::Value::as_array) {
+            for bin in bins {
+                if let Some(path) = bin.get("path").and_then(toml::Value::as_str) {
+                    push_if_file(manifest_dir.join(path), &mut found);
+                }
+            }
+        }
+    }
+
+    found.into_iter().collect()
+}
+
+/// Parsed `cache-key` flag bundle.
+struct CacheKeyCliOpts {
+    base_commit: String,
+    scenario_name: String,
+    scenario_file: PathBuf,
+    gate_key: String,
+    toolchain_key: String,
+    scenarios_key: String,
+    binds_key: String,
+    runs_alone: bool,
+    depends_on: Vec<(String, PathBuf)>,
+}
+
+fn parse_cache_key_args(args: &[String]) -> Result<CacheKeyCliOpts, String> {
+    let mut base_commit = None;
+    let mut scenario_name = None;
+    let mut scenario_file = None;
+    let mut gate_key = String::new();
+    let mut toolchain_key = String::new();
+    let mut scenarios_key = String::new();
+    let mut binds_key = String::new();
+    let mut runs_alone = false;
+    let mut depends_on = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        match flag {
+            "--runs-alone" => {
+                runs_alone = true;
+                idx += 1;
+            }
+            "--depends-on" => {
+                let spec = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "--depends-on requires `<name>:<path>`".to_string())?;
+                let (name, path) = spec.split_once(':').ok_or_else(|| {
+                    format!("--depends-on value must be `<name>:<path>`, got `{spec}`")
+                })?;
+                if name.is_empty() || path.is_empty() {
+                    return Err(format!(
+                        "--depends-on value must be `<name>:<path>` with both parts non-empty, got `{spec}`"
+                    ));
+                }
+                depends_on.push((name.to_string(), PathBuf::from(path)));
+                idx += 2;
+            }
+            other => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| format!("{other} requires a value"))?;
+                match other {
+                    "--base" => base_commit = Some(value.clone()),
+                    "--scenario-name" => scenario_name = Some(value.clone()),
+                    "--scenario-file" => scenario_file = Some(PathBuf::from(value)),
+                    "--gate-key" => gate_key.clone_from(value),
+                    "--toolchain-key" => toolchain_key.clone_from(value),
+                    "--scenarios-key" => scenarios_key.clone_from(value),
+                    "--binds-key" => binds_key.clone_from(value),
+                    _ => return Err(format!("unknown cache-key flag `{other}`")),
+                }
+                idx += 2;
+            }
+        }
+    }
+
+    Ok(CacheKeyCliOpts {
+        base_commit: base_commit.ok_or("cache-key requires --base <sha>")?,
+        scenario_name: scenario_name.ok_or("cache-key requires --scenario-name <name>")?,
+        scenario_file: scenario_file.ok_or("cache-key requires --scenario-file <path>")?,
+        gate_key,
+        toolchain_key,
+        scenarios_key,
+        binds_key,
+        runs_alone,
+        depends_on,
+    })
+}
+
+fn cmd_cache_key(args: &[String]) -> ExitCode {
+    let opts = match parse_cache_key_args(args) {
+        Ok(opts) => opts,
         Err(err) => {
-            eprintln!("read {}: {err}", args[2]);
+            eprintln!("cache-key: {err}");
+            eprintln!(
+                "usage: spawn-gate cache-key --base <sha> --scenario-name <name> --scenario-file <path> [--gate-key <s>] [--toolchain-key <s>] [--scenarios-key <s>] [--binds-key <s>] [--runs-alone] [--depends-on <name>:<path>]..."
+            );
             return ExitCode::from(2);
         }
     };
-    let hook_bytes = match args.get(3) {
-        Some(path) => fs::read(path).unwrap_or_default(),
-        None => Vec::new(),
+
+    let scenario_bytes = match fs::read(&opts.scenario_file) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!(
+                "cache-key: read scenario file {}: {err}",
+                opts.scenario_file.display()
+            );
+            return ExitCode::from(2);
+        }
     };
-    let key = BaseCacheKey::compute(
-        &args[0],
-        &args[1],
-        &scenario_bytes,
-        &hook_bytes,
-        env!("CARGO_PKG_VERSION"),
-    );
+
+    // Read every declared dependency before hashing; an unreadable explicit
+    // dependency is a usage/environment error (exit 2), never a silent key.
+    let mut dep_bytes: Vec<(String, Vec<u8>)> = Vec::with_capacity(opts.depends_on.len());
+    for (name, path) in &opts.depends_on {
+        match fs::read(path) {
+            Ok(bytes) => dep_bytes.push((name.clone(), bytes)),
+            Err(err) => {
+                eprintln!(
+                    "cache-key: cannot read --depends-on `{name}` at {}: {err}",
+                    path.display()
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let dep_refs: Vec<(&str, &[u8])> = dep_bytes
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+
+    let inputs = BaseCacheKeyInputs {
+        base_commit: &opts.base_commit,
+        scenario_name: &opts.scenario_name,
+        scenario_bytes: &scenario_bytes,
+        gate_key: &opts.gate_key,
+        toolchain_key: &opts.toolchain_key,
+        scenarios_key: &opts.scenarios_key,
+        binds_key: &opts.binds_key,
+        runs_alone: opts.runs_alone,
+        depends_on: &dep_refs,
+    };
+    let key = BaseCacheKey::compute_v2(&inputs);
     println!("{}", key.as_str());
     ExitCode::SUCCESS
 }
@@ -304,43 +544,66 @@ fn cmd_check_protected_stdin(args: &[String]) -> ExitCode {
     }
 }
 
+/// `audit-touched` accepts either a raw `git diff -U0` file (detected by
+/// the `diff --git ` marker) or the legacy TSV protocol file
+/// (`<rel-path>\t<start>-<end> ...`). Both go through the same confined
+/// entry audit so escape/missing/non-regular/malformed inputs fail closed
+/// with exit 2.
 fn cmd_audit_touched(args: &[String]) -> ExitCode {
     if args.len() < 2 {
-        eprintln!("usage: spawn-gate audit-touched <touched-tsv-file> <candidate-dir>");
+        eprintln!("usage: spawn-gate audit-touched <touched-diff-or-tsv-file> <candidate-dir>");
         return ExitCode::from(2);
     }
-    let Ok(tsv) = fs::read_to_string(&args[0]) else {
-        eprintln!("cannot read touched-rust TSV: {}", args[0]);
-        return ExitCode::from(2);
-    };
+    let touched_path = Path::new(&args[0]);
     let candidate_root = Path::new(&args[1]);
-    let mut any_error = false;
-    for raw_line in tsv.lines().filter(|l| !l.trim().is_empty()) {
-        let Some((rel_path, ranges_str)) = raw_line.split_once('\t') else {
-            continue;
-        };
-        let full_path = candidate_root.join(rel_path);
-        let Ok(source) = fs::read_to_string(&full_path) else {
-            continue;
-        };
-        let mut ranges = Vec::new();
-        for tok in ranges_str.split_whitespace() {
-            if let Some((s, e)) = tok.split_once('-')
-                && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
-            {
-                ranges.push((start, end));
+    let bytes = match fs::read(touched_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("cannot read touched file {}: {err}", touched_path.display());
+            return ExitCode::from(2);
+        }
+    };
+
+    let entries = if bytes
+        .windows(b"diff --git ".len())
+        .any(|window| window == b"diff --git ")
+    {
+        match parse_touched_diff(&bytes) {
+            Ok(entries) => entries,
+            Err(err) => {
+                eprintln!("audit-touched: malformed diff: {err}");
+                return ExitCode::from(2);
             }
         }
-        for diag in audit_rust_tests_in_ranges(rel_path, &source, &ranges) {
-            eprintln!("{}:{}: {}", diag.path, diag.line, diag.message);
-            if diag.severity == Severity::Error {
-                any_error = true;
-            }
-        }
-    }
-    if any_error {
-        ExitCode::from(1)
     } else {
-        ExitCode::SUCCESS
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("audit-touched: TSV is not valid UTF-8: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        match parse_touched_tsv(text) {
+            Ok(entries) => entries,
+            Err(err) => {
+                eprintln!("audit-touched: malformed TSV: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+
+    match audit_touched_entries(candidate_root, &entries) {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(rej)) => {
+            for line in &rej.stdout_lines {
+                println!("{line}");
+            }
+            eprintln!("{}", rej.reason);
+            ExitCode::from(1)
+        }
+        Err(err) => {
+            eprintln!("audit-touched: {err}");
+            ExitCode::from(2)
+        }
     }
 }

@@ -88,10 +88,7 @@
 #      password reaches pg_dump through PGPASSWORD, never argv);
 #   5. HEAD is exported (`git archive`, so nothing untracked or ignored in
 #      the checkout is built) to $TMPDIR/spawn-deploy-export-<uid>, with the
-#      checkout's web/node_modules linked in; the controller for HEAD is
-#      built beside the current one ($live/controllers/spawn-<head>, its
-#      web/node_modules a reflink copy of the checkout's, which must be
-#      installed from HEAD's lockfile); a release build without the
+#      checkout's web/node_modules linked in; a release build without the
 #      compiler cache into the persistent SPAWN_DEPLOY_TARGET (default
 #      ~/.cache/spawn/deploy-target) and the UI build (only
 #      web/vite.config.ts, named with --config; postcss configured inline)
@@ -100,8 +97,15 @@
 #      directory): proc-macros and the UI's build tools run the candidate's
 #      code, not the owner's. The binaries and UI are staged in $live
 #      (spawn.staged, spawn-hc.staged, spawn-node-gateway.staged, web.staged),
-#      not installed; the export and anything still staged are removed on
-#      every exit;
+#      not installed. Only after the release build has produced
+#      $target/release/spawn-gate (checked to be a regular executable) is
+#      the controller for HEAD built beside the current one
+#      ($live/controllers/spawn-<head>, its web/node_modules a reflink copy
+#      of the checkout's, which must be installed from HEAD's lockfile),
+#      passing that gate binary as controller.sh's optional fifth argument
+#      so the revision switched to in step 6 carries bin/spawn-gate and
+#      gate.sh resolves it first; the export and anything still staged are
+#      removed on every exit;
 #   6. the integrator is stopped, its gates left running in their units
 #      (below, "Gates outlive the integrator"), or drained and stopped
 #      (below, "Draining") when its binary runs them as children, main is
@@ -2114,10 +2118,11 @@ node_modules=$(readlink -f "$repo/web/node_modules") ||
   die "no web/node_modules in $repo: install the UI's dependencies"
 [ -d "$node_modules" ] || die "no web/node_modules in $repo: install the UI's dependencies"
 ln -s "$node_modules" "$export_dir/web/node_modules"
-# The controller for HEAD (deploy/controller.sh): built now, beside the
-# current one, and made current with the install below. It refuses a
+# The controller for HEAD (deploy/controller.sh) is built only after the
+# release build below has produced spawn-gate: its build takes the gate
+# binary as the optional fifth argument and installs bin/spawn-gate. It is
+# made current with the switch after install. The build refuses a
 # node_modules installed from another lockfile than HEAD's.
-bash "$repo/deploy/controller.sh" build spawn "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" >/dev/null
 sandbox_rw "$export_dir" "$target"
 sandbox_ro "$node_modules"
 sandbox_env CARGO_TARGET_DIR "$target"
@@ -2158,6 +2163,15 @@ sandbox_run "$export_dir/web" sh -c 'node --test test/liveTopics.test.ts &&
 cp "$target/release/spawn" "$live/bin/spawn.staged"
 cp "$target/release/spawn-hc" "$live/bin/spawn-hc.staged"
 cp "$target/release/spawn-node-gateway" "$live/bin/spawn-node-gateway.staged"
+# The workspace release build also produces spawn-gate (a default workspace
+# binary). Verify it before assembling the controller revision: the
+# controller's bin/spawn-gate is what gate.sh resolves first on this host
+# and what the remote controller tarball packs.
+gate_bin="$target/release/spawn-gate"
+[ -f "$gate_bin" ] && [ -x "$gate_bin" ] ||
+  die "the release build did not produce an executable spawn-gate at $gate_bin"
+bash "$repo/deploy/controller.sh" build spawn \
+  "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" "$gate_bin" >/dev/null
 rm -rf "$live/web.staged"
 cp -r "$export_dir/web-dist" "$live/web.staged"
 

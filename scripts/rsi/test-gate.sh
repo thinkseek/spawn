@@ -40,22 +40,57 @@ case "$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" in
 esac
 
 gate=$(cd "$(dirname "$0")" && pwd)/gate.sh
-if [ -z "${SPAWN_GATE_BIN:-}" ] || [ ! -x "${SPAWN_GATE_BIN}" ]; then
-    test_gate_root=$(cd "$(dirname "$0")/../.." && pwd)
-    for cand in "$test_gate_root/target/release/spawn-gate" "$test_gate_root/target/debug/spawn-gate"; do
+test_gate_root=$(cd "$(dirname "$0")/../.." && pwd)
+# The suite drives gate.sh, whose gate_rust_bin() enforces the same strict
+# trust chain. Validate an injected SPAWN_GATE_BIN here too so a bad
+# injection fails the suite at once with exit 2 instead of every case
+# aborting inside the gate. There is deliberately NO `command -v
+# spawn-gate` fallback: the suite must exercise this checkout's crate (the
+# Seed Verifier F2 gap: an ambient PATH binary could shadow the built one).
+if [ -n "${SPAWN_GATE_BIN:-}" ]; then
+    case "$SPAWN_GATE_BIN" in
+    /*) ;;
+    *)
+        echo "test-gate: SPAWN_GATE_BIN must be an absolute path, got: $SPAWN_GATE_BIN" >&2
+        exit 2
+        ;;
+    esac
+    if [ ! -f "$SPAWN_GATE_BIN" ] || [ ! -x "$SPAWN_GATE_BIN" ]; then
+        echo "test-gate: SPAWN_GATE_BIN must be a regular executable file: $SPAWN_GATE_BIN" >&2
+        exit 2
+    fi
+else
+    suite_trusted_target=$test_gate_root/target
+    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+        case "$CARGO_TARGET_DIR" in
+        /*) suite_trusted_target=$CARGO_TARGET_DIR ;;
+        *)
+            echo "test-gate: CARGO_TARGET_DIR must be an absolute path, got: $CARGO_TARGET_DIR" >&2
+            exit 2
+            ;;
+        esac
+    fi
+    for cand in "$test_gate_root/bin/spawn-gate" \
+        "$suite_trusted_target/release/spawn-gate" \
+        "$suite_trusted_target/debug/spawn-gate" \
+        "$test_gate_root/target/release/spawn-gate" \
+        "$test_gate_root/target/debug/spawn-gate"; do
         if [ -x "$cand" ]; then
             SPAWN_GATE_BIN=$cand
+            export SPAWN_GATE_BIN
             break
         fi
     done
-    if [ -z "${SPAWN_GATE_BIN:-}" ] && resolved=$(command -v spawn-gate 2>/dev/null) && [ -x "$resolved" ]; then
-        SPAWN_GATE_BIN=$resolved
-    fi
     if [ -z "${SPAWN_GATE_BIN:-}" ] && [ -f "$test_gate_root/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
-        cargo build --offline --quiet --manifest-path "$test_gate_root/Cargo.toml" -p spawn-gate >&2
-        SPAWN_GATE_BIN="$test_gate_root/target/debug/spawn-gate"
+        ( cd "$test_gate_root" && CARGO_TARGET_DIR="$suite_trusted_target" \
+            cargo build --offline --locked --quiet --manifest-path "$test_gate_root/Cargo.toml" -p spawn-gate ) >&2
+        SPAWN_GATE_BIN="$suite_trusted_target/debug/spawn-gate"
+        if [ ! -x "$SPAWN_GATE_BIN" ]; then
+            echo "test-gate: spawn-gate build output is not executable: $SPAWN_GATE_BIN" >&2
+            exit 2
+        fi
+        export SPAWN_GATE_BIN
     fi
-    [ -n "${SPAWN_GATE_BIN:-}" ] && export SPAWN_GATE_BIN
 fi
 work=$(mktemp -d)
 # The cases do not depend on this host's free disk; one case below raises
@@ -358,6 +393,30 @@ for path in rust-toolchain rust-toolchain.toml .cargo/config.toml; do
     expect "the protected list covers $path" \
         "$(judge "$toolchain" "$listed/007.sh" "$listed")" 'candidate touches protected paths'
 done
+
+# The gate's Rust binary trust chain (Codex R1 P1 #2 / Seed F2): a
+# relative SPAWN_GATE_BIN is never accepted as a PATH word or resolved
+# against cwd; the first static stage aborts with exit 3 and the exact
+# absolute-path phrase. The suite itself rejects the same injection at
+# startup with exit 2 (see the header block). The arguments mirror the
+# judge() helper: $4 is the scenarios directory and $5 the scenario file.
+relbin_out=$work/relbin.out
+relbin_status=0
+SPAWN_GATE_BIN=relative/spawn-gate sh "$gate" "$repo" "$base" "$good" "$scenarios" "$scenarios/007.sh" \
+    >"$relbin_out" 2>&1 || relbin_status=$?
+expect "a relative SPAWN_GATE_BIN aborts the gate with exit 3" "exit=$relbin_status" 'exit=3'
+expect "and the stderr names the absolute-path rule" \
+    "$(grep -F 'SPAWN_GATE_BIN must be an absolute path' "$relbin_out" || true)" \
+    'SPAWN_GATE_BIN must be an absolute path'
+relbin_missing_out=$work/relbin-missing.out
+relbin_missing_status=0
+SPAWN_GATE_BIN="$work/does-not-exist/spawn-gate" sh "$gate" "$repo" "$base" "$good" "$scenarios" "$scenarios/007.sh" \
+    >"$relbin_missing_out" 2>&1 || relbin_missing_status=$?
+expect "an absolute SPAWN_GATE_BIN that is not an executable file aborts with exit 3" \
+    "exit=$relbin_missing_status" 'exit=3'
+expect "and the stderr names the regular-executable rule" \
+    "$(grep -F 'SPAWN_GATE_BIN must be a regular executable file' "$relbin_missing_out" || true)" \
+    'SPAWN_GATE_BIN must be a regular executable file'
 
 branch buildtime
 printf 'two\n' >"$seed/value"

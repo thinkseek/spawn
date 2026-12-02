@@ -583,21 +583,51 @@ gate_root=$(cd "$(dirname "$0")/../.." && pwd) || {
     echo "gate: cannot resolve the directory of $0" >&2
     exit 3
 }
-# Resolve the spawn-gate binary that runs the static stages. There is
-# deliberately NO `command -v spawn-gate` fallback: the parity strings and
-# stage contract live in this checkout's crate, and an ambient binary from
-# another checkout could reject or accept differently. Only an explicit
-# SPAWN_GATE_BIN, a build output under CARGO_TARGET_DIR (or the tree's own
-# target/), or an offline locked build of this manifest is accepted.
+# Resolve the spawn-gate binary that runs the static stages. The trust chain
+# is strict on purpose: SPAWN_GATE_BIN is the one environment path by which a
+# caller could point the gate at another binary, so an explicit value must be
+# an absolute, regular, executable file — never a relative word or a PATH
+# lookup. There is deliberately NO `command -v spawn-gate` fallback: the
+# parity strings and stage contract live in this checkout's crate, and an
+# ambient binary from another checkout could reject or accept differently.
+# Accepted in order: a valid explicit SPAWN_GATE_BIN; the controller-installed
+# $gate_root/bin/spawn-gate (deployed controllers and unpacked remote
+# controller tarballs); an absolute CARGO_TARGET_DIR's release/debug outputs;
+# the tree's own target/{release,debug}; or an offline locked build of this
+# manifest inside the trusted target directory.
 gate_rust_bin() {
-    if [ -n "${SPAWN_GATE_BIN:-}" ] && [ -x "${SPAWN_GATE_BIN}" ]; then
-        printf '%s\n' "${SPAWN_GATE_BIN}"
+    if [ -n "${SPAWN_GATE_BIN:-}" ]; then
+        case "$SPAWN_GATE_BIN" in
+        /*) ;;
+        *)
+            echo "gate: SPAWN_GATE_BIN must be an absolute path, got: $SPAWN_GATE_BIN" >&2
+            return 1
+            ;;
+        esac
+        if [ ! -f "$SPAWN_GATE_BIN" ] || [ ! -x "$SPAWN_GATE_BIN" ]; then
+            echo "gate: SPAWN_GATE_BIN must be a regular executable file: $SPAWN_GATE_BIN" >&2
+            return 1
+        fi
+        printf '%s\n' "$SPAWN_GATE_BIN"
         return 0
     fi
-    target_dir=${CARGO_TARGET_DIR:-$gate_root/target}
+    if [ -x "$gate_root/bin/spawn-gate" ]; then
+        printf '%s\n' "$gate_root/bin/spawn-gate"
+        return 0
+    fi
+    trusted_target=$gate_root/target
+    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+        case "$CARGO_TARGET_DIR" in
+        /*) trusted_target=$CARGO_TARGET_DIR ;;
+        *)
+            echo "gate: CARGO_TARGET_DIR must be an absolute path, got: $CARGO_TARGET_DIR" >&2
+            return 1
+            ;;
+        esac
+    fi
     for candidate_bin in \
-        "$target_dir/release/spawn-gate" \
-        "$target_dir/debug/spawn-gate" \
+        "$trusted_target/release/spawn-gate" \
+        "$trusted_target/debug/spawn-gate" \
         "$gate_root/target/release/spawn-gate" \
         "$gate_root/target/debug/spawn-gate"; do
         if [ -x "$candidate_bin" ]; then
@@ -606,9 +636,9 @@ gate_rust_bin() {
         fi
     done
     if [ -f "$gate_root/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
-        if cargo build --offline --locked --quiet --manifest-path "$gate_root/Cargo.toml" \
-            -p spawn-gate >&2; then
-            built_bin="$target_dir/debug/spawn-gate"
+        if ( cd "$gate_root" && CARGO_TARGET_DIR="$trusted_target" \
+            cargo build --offline --locked --quiet --manifest-path "$gate_root/Cargo.toml" -p spawn-gate ) >&2; then
+            built_bin="$trusted_target/debug/spawn-gate"
             if [ -x "$built_bin" ]; then
                 printf '%s\n' "$built_bin"
                 return 0
@@ -2976,19 +3006,15 @@ if [ -f "$work/candidate/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
 fi
 
 # The candidate's lint config, crate-level lint attributes, and touched Rust
-# tests (empty-body + spawn-check AST audit) run through `spawn-gate`.
+# tests (empty-body + spawn-check AST audit) run through `spawn-gate`. The
+# touched-range parsing is done in Rust from the raw `-U0` diff: Git
+# C-quotes headers for paths containing tabs, backslashes or double quotes
+# even with core.quotePath=false, and an AWK line parser would truncate or
+# skip those paths. The Rust diff parser decodes the C-escapes, confines
+# paths to the tree, and fails closed on malformed hunks.
 git -c core.quotePath=false --git-dir="$repo" diff -U0 --no-renames --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ \
-    "$base_commit" "$candidate_commit" -- '*.rs' | awk '
-    /^\+\+\+ / { file = ($0 == "+++ /dev/null") ? "" : substr($0, 7); next }
-    /^@@ / && file != "" {
-        split($3, added, ",")
-        first = substr(added[1], 2) + 0
-        size = (2 in added) ? added[2] + 0 : 1
-        last = size == 0 ? first + 1 : first + size - 1
-        touched[file] = touched[file] " " first "-" last
-    }
-    END { for (file in touched) print file "\t" substr(touched[file], 2) }' >"$work/touched-rust"
-run_static_check --stage lints-and-tests --base-dir "$work/baseline" --candidate-dir "$work/candidate" --touched-rust "$work/touched-rust"
+    "$base_commit" "$candidate_commit" -- '*.rs' >"$work/touched-rust.diff"
+run_static_check --stage lints-and-tests --base-dir "$work/baseline" --candidate-dir "$work/candidate" --touched-diff "$work/touched-rust.diff"
 
 # The base's result for each objective scenario and for the task scenario,
 # decided before any candidate code runs: the base shares the test server

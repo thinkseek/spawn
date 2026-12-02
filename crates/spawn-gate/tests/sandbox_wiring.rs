@@ -20,8 +20,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use spawn_gate::{ProcessExecutor, RunTree, ScenarioExecutor};
-use spawn_sandbox::{BwrapBackend, SandboxBackend, SandboxError, SandboxProfile};
+use spawn_gate::{
+    ProcessExecutor, RunTree, SCENARIO_START_MARKER, ScenarioExecutor, build_scenario_profile,
+    stderr_has_start_marker, validate_scenario_basename,
+};
+use spawn_sandbox::{BwrapBackend, MountSpec, SandboxBackend, SandboxError, SandboxProfile};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -172,18 +175,34 @@ fn gate_scenario_plan_carries_chdir_and_command_tail() {
 
 #[test]
 #[ignore = "runs a real nested bwrap; run with -- --ignored"]
-fn process_executor_runs_probe_through_bwrap() {
+fn process_executor_runs_controller_scenario_through_bwrap() {
     let tmp = TempDir::new("live");
     let tree = tmp.path().join("tree");
     let home = tmp.path().join("home");
+    let scenarios = tmp.path().join("scenarios");
     fs::create_dir_all(&tree).expect("tree dir");
     fs::create_dir_all(&home).expect("home dir");
+    fs::create_dir_all(&scenarios).expect("scenarios dir");
+
+    // The controller-owned scenario lives in the read-only scenarios dir and
+    // prints its own stdout marker plus exits 0.
+    write_file(
+        &scenarios,
+        "probe.sh",
+        b"#!/bin/sh\n\
+          echo spawn-gate-scenario-stdout-marker-7f3a9c\n\
+          exit 0\n",
+    );
+    // A spoof scenario inside the candidate tree must never be executed: the
+    // launcher invokes the absolute controller path. If the wrapper regressed
+    // to a relative `sh probe.sh` with --chdir=tree, this spoof runs and the
+    // assertion below sees exit 99 / SPOOF.
     write_file(
         &tree,
         "probe.sh",
         b"#!/bin/sh\n\
-          echo spawn-gate-sandbox-marker-7f3a9c\n\
-          exit 0\n",
+          echo SPOOF-CANDIDATE-TREE-SCENARIO\n\
+          exit 99\n",
     );
 
     let backend = BwrapBackend {
@@ -193,6 +212,7 @@ fn process_executor_runs_probe_through_bwrap() {
     let mut executor = ProcessExecutor {
         base_dir: tree.clone(),
         candidate_dir: tree.clone(),
+        scenarios_dir: scenarios.clone(),
         pg_socket: None,
         host_home: home,
         approved_toolchain_paths: Vec::new(),
@@ -204,16 +224,165 @@ fn process_executor_runs_probe_through_bwrap() {
         .expect("scenario execution infrastructure works");
     assert_eq!(
         outcome.exit_code, 0,
-        "probe must exit 0; stderr: {}",
+        "controller probe must exit 0 (tree spoof must not run); stderr: {}",
         outcome.stderr
     );
     assert!(
-        outcome.stdout.contains("spawn-gate-sandbox-marker-7f3a9c"),
-        "marker missing from stdout: {}",
+        outcome
+            .stdout
+            .contains("spawn-gate-scenario-stdout-marker-7f3a9c"),
+        "controller scenario stdout marker missing: {}",
         outcome.stdout
     );
+    assert!(
+        !outcome.stdout.contains("SPOOF-CANDIDATE-TREE-SCENARIO"),
+        "candidate-tree spoof scenario was executed: {}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stderr.contains(SCENARIO_START_MARKER),
+        "wrapper start marker must be on stderr: {}",
+        outcome.stderr
+    );
     eprintln!(
-        "SANDBOX_WIRING_LIVE_OK exit={} stdout_marker=present duration_ms={}",
+        "SANDBOX_WIRING_LIVE_OK exit={} stdout_marker=present start_marker=present duration_ms={}",
         outcome.exit_code, outcome.duration_ms
     );
+}
+
+#[test]
+fn scenario_basename_validator_accepts_plain_names() {
+    for name in ["001.sh", "check-tests.sh", "probe", "a-b_c.1.sh"] {
+        validate_scenario_basename(name)
+            .unwrap_or_else(|err| panic!("`{name}` must be accepted: {err}"));
+    }
+}
+
+#[test]
+fn scenario_basename_validator_rejects_unsafe_names() {
+    for name in [
+        "",
+        "/etc/passwd",
+        "../escape.sh",
+        "a/b.sh",
+        ".",
+        "..",
+        "a\0b.sh",
+        "subdir/../probe.sh",
+        "./probe.sh",
+    ] {
+        assert!(
+            validate_scenario_basename(name).is_err(),
+            "unsafe scenario name must be rejected: {name:?}"
+        );
+    }
+}
+
+#[test]
+fn start_marker_detection_is_substring() {
+    assert!(stderr_has_start_marker(&format!(
+        "noise\n{SCENARIO_START_MARKER}\n"
+    )));
+    assert!(!stderr_has_start_marker("bwrap: Can't mount proc"));
+    assert!(!stderr_has_start_marker(""));
+}
+
+#[test]
+fn build_scenario_profile_stacks_ro_scenarios_and_marker_wrapper() {
+    let tmp = TempDir::new("profile");
+    let tree = tmp.path().join("tree");
+    let home = tmp.path().join("home");
+    let scenarios = tmp.path().join("scenarios");
+    fs::create_dir_all(&tree).expect("tree dir");
+    fs::create_dir_all(&home).expect("home dir");
+    fs::create_dir_all(&scenarios).expect("scenarios dir");
+    write_file(&scenarios, "probe.sh", b"#!/bin/sh\nexit 0\n");
+
+    let profile = build_scenario_profile(&tree, &scenarios, &home, &[], None, "probe.sh")
+        .expect("profile builds for a safe basename");
+
+    // The scenarios RoBind is the LAST mount and binds src==dst at the
+    // controller scenarios absolute path (stacked over the profile's tmpfs
+    // layout when scenarios live under /tmp).
+    match profile.mounts.last() {
+        Some(MountSpec::RoBind { src, dst }) => {
+            assert_eq!(src, &scenarios);
+            assert_eq!(dst, &scenarios);
+        }
+        other => panic!("last mount must be RoBind(scenarios, scenarios), got {other:?}"),
+    }
+
+    // The command tail is the marker wrapper with the scenario path as $1.
+    assert_eq!(profile.command[0], "sh");
+    assert_eq!(profile.command[1], "-c");
+    let wrapper = &profile.command[2];
+    assert!(
+        wrapper.contains(SCENARIO_START_MARKER),
+        "wrapper must print the start marker: {wrapper}"
+    );
+    assert!(
+        wrapper.contains("exec sh \"$1\""),
+        "wrapper must exec the $1 scenario path: {wrapper}"
+    );
+    assert_eq!(profile.command[3], "spawn-gate-start");
+    assert_eq!(
+        profile.command[4],
+        scenarios.join("probe.sh").to_string_lossy(),
+        "scenario must be passed as an absolute path argv element"
+    );
+    assert_eq!(profile.command.len(), 5);
+    assert_eq!(profile.workdir.as_deref(), Some(tree.as_path()));
+
+    // Unsafe names fail at profile construction before any mount planning.
+    assert!(build_scenario_profile(&tree, &scenarios, &home, &[], None, "../x.sh").is_err());
+    assert!(build_scenario_profile(&tree, &scenarios, &home, &[], None, "a/b.sh").is_err());
+}
+
+#[test]
+fn scenario_profile_plan_argv_carries_wrapper_tail() {
+    let tmp = TempDir::new("argv");
+    let tree = tmp.path().join("tree");
+    let home = tmp.path().join("home");
+    let scenarios = tmp.path().join("scenarios");
+    fs::create_dir_all(&tree).expect("tree dir");
+    fs::create_dir_all(&home).expect("home dir");
+    fs::create_dir_all(&scenarios).expect("scenarios dir");
+    write_file(&scenarios, "001.sh", b"exit 1\n");
+
+    let profile = build_scenario_profile(&tree, &scenarios, &home, &[], None, "001.sh")
+        .expect("profile builds");
+    let backend = BwrapBackend::default();
+    let plan = match backend.plan(&profile) {
+        Ok(plan) => plan,
+        Err(SandboxError::BackendValidation(detail)) if is_unreadable_fhs_audit_block(&detail) => {
+            eprintln!("SANDBOX_WIRING_PLAN_SKIP: host FHS socket audit blocked: {detail}");
+            return;
+        }
+        Err(err) => panic!("bwrap plan: {err}"),
+    };
+
+    let dash_pos = plan
+        .argv
+        .iter()
+        .rposition(|arg| arg == std::ffi::OsStr::new("--"))
+        .expect("argv carries the `--` separator");
+    let tail: Vec<String> = plan.argv[dash_pos + 1..]
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        tail.len(),
+        5,
+        "wrapper command is exactly sh -c <w> <name> <path>"
+    );
+    assert_eq!(tail[0], "sh");
+    assert_eq!(tail[1], "-c");
+    assert!(tail[2].contains(SCENARIO_START_MARKER));
+    assert_eq!(tail[3], "spawn-gate-start");
+    assert_eq!(tail[4], scenarios.join("001.sh").to_string_lossy());
+    assert_eq!(plan.workdir.as_deref(), Some(tree.as_path()));
+
+    let prepared = plan.prepare_launch().expect("prepare_launch");
+    drop(prepared);
+    eprintln!("SANDBOX_WIRING_PROFILE_ARGV_OK tail_len=5");
 }
