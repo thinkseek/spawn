@@ -12,25 +12,36 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 
 use spawn_sandbox::{
-    BwrapBackend, MicroVmBackend, MicroVmConfig, MountSpec, NetworkPolicy, ResourceLimits,
-    RootfsMode, SandboxBackend, SandboxError, SandboxProfile, UserNamespacePolicy, VmHypervisor,
-    is_generic_token_env, is_mandatory_secret_env, normalize_abs_path,
-    validate_approved_toolchain_path, validate_host_home, validate_pg_socket_path,
-    validate_workspace_path,
+    BwrapBackend, EnvPolicy, IsolationPolicy, LandlockPolicy, MicroVmBackend, MicroVmConfig,
+    MountSpec, NetworkPolicy, PinnedMountKind, ResourceLimits, RootfsMode, SandboxBackend,
+    SandboxError, SandboxKind, SandboxProfile, SeccompProfile, SocketMaskPolicy,
+    UserNamespacePolicy, VmHypervisor, is_generic_token_env, is_mandatory_secret_env,
+    normalize_abs_path, validate_approved_toolchain_path, validate_host_home,
+    validate_pg_socket_path, validate_workspace_path,
 };
 
 /// Monotonic counter for unique R2 regression scratch directories.
 static R2_SCRATCH_NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Create and return a unique short-lived scratch directory under `/tmp` for
-/// R2 filesystem regression fixtures.
+/// R2/R3 filesystem regression fixtures.
+///
+/// The temp root is canonicalized first (so a `TMPDIR` spelling with a symlink
+/// cannot make the returned path differ from the path the planner
+/// canonicalizes) and the fixture directory is created with mode `0o700` so
+/// pinned-mount trusted-chain checks see a sound immediate parent.
 fn r2_scratch(label: &str) -> PathBuf {
     let ordinal = R2_SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let temp_root =
+        std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let dir = temp_root.join(format!(
         "n252-p2-r2-{label}-{}-{ordinal}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("create R2 scratch dir");
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700))
+        .expect("chmod 0700 R2 scratch dir");
     dir
 }
 
@@ -72,9 +83,12 @@ impl TempMaskFile {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let ordinal = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("n252-p2-mask-{}-{ordinal}", std::process::id()));
+        let temp_root =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let dir = temp_root.join(format!("n252-p2-mask-{}-{ordinal}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create mask scratch dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 mask scratch dir");
         let path = dir.join("empty-0444");
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -121,6 +135,32 @@ fn gate_build_and_scenario_compile_deterministic_bwrap_plans() {
     assert!(argv_has(&plan.argv, "--unshare-net"));
     assert!(argv_has(&plan.argv, "--unshare-user"));
     assert!(argv_has(&plan.argv, "--clearenv"));
+    // P1-7 (Codex R3): gate presets request `--new-session` (TIOCSTI hardening).
+    assert!(
+        argv_has(&plan.argv, "--new-session"),
+        "gate build argv must carry --new-session: {:?}",
+        plan.argv
+    );
+    // P1-2 (Codex R3): the wholesale `RoBind { /, / }` is replaced by the
+    // eight immutable FHS roots as `--ro-bind-try` mounts.
+    for root in [
+        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc",
+    ] {
+        assert!(
+            triple_index(&plan.argv, "--ro-bind-try", root, root).is_some(),
+            "FHS root {root} must be emitted as --ro-bind-try {root} {root}"
+        );
+    }
+    assert!(
+        !plan
+            .argv
+            .windows(3)
+            .any(|w| window_eq(w, &["--ro-bind", "/", "/"])),
+        "gate build must not carry a wholesale `--ro-bind / /`: {:?}",
+        plan.argv
+    );
+    // The synthetic fixture carries no MaskFile/UnixSocket pins.
+    assert!(plan.pinned_mounts.is_empty());
     let tree_bind = triple_index(
         &plan.argv,
         "--bind",
@@ -183,26 +223,43 @@ fn gate_build_and_scenario_compile_deterministic_bwrap_plans() {
 }
 
 #[test]
-fn gate_scenario_stacks_runtime_shields_before_pg_socket_and_systemd() {
+fn gate_scenario_stacks_runtime_shields_before_limited_systemd_scope() {
     let backend = BwrapBackend::default();
-    // Scenario with PG unix socket + cgroups v2 delegation (objective 029).
-    let scenario = SandboxProfile::gate_scenario(
+    // P2-2 (Codex R3): the named cgroup-delegation path is rejected
+    // everywhere; the scenario happy path carries mutated memory/CPU/PID
+    // limits instead and the planner renders exact systemd properties with
+    // no `Delegate=yes`.
+    let mut scenario = SandboxProfile::gate_scenario(
         Path::new("/tmp/gate/candidate"),
         Path::new("/home/owner"),
         &[],
-        Some(Path::new("/run/pg-gate/.s.PGSQL.55432")),
-        Some("spawn-029".to_string()),
+        None,
+        None,
         vec!["sh".into(), "rsi/scenarios/029.sh".into()],
     )
     .expect("gate scenario profile");
+    scenario.limits = ResourceLimits {
+        memory_max_bytes: Some(512 * 1024 * 1024),
+        cpu_quota_us: Some((12_340, 100_000)),
+        pids_max: Some(256),
+        ..ResourceLimits::default()
+    };
     let s_plan = backend.plan(&scenario).expect("scenario plan");
     assert_eq!(s_plan.program, Path::new("systemd-run"));
-    // P1-6: the long `--property=K=V` form is always used (never `-p=K=V`).
-    assert!(
-        argv_has(&s_plan.argv, "--property=Delegate=yes"),
-        "expected --property=Delegate=yes in {:?}",
-        s_plan.argv
-    );
+    // P1-6: the long `--property=K=V` form is always used (never `-p=K=V`),
+    // with the exact basis-point CPU rendering and byte-exact memory.
+    for expected in [
+        "--property=MemoryMax=536870912",
+        "--property=CPUQuota=12.34%",
+        "--property=CPUQuotaPeriodSec=100000us",
+        "--property=TasksMax=256",
+    ] {
+        assert!(
+            argv_has(&s_plan.argv, expected),
+            "missing {expected} in {:?}",
+            s_plan.argv
+        );
+    }
     assert!(
         !s_plan
             .argv
@@ -211,40 +268,43 @@ fn gate_scenario_stacks_runtime_shields_before_pg_socket_and_systemd() {
         "short -p= properties must not be emitted: {:?}",
         s_plan.argv
     );
-    let pg_window = s_plan
-        .argv
-        .windows(3)
-        .position(|w| {
-            window_eq(
-                w,
-                &[
-                    "--ro-bind",
-                    "/run/pg-gate/.s.PGSQL.55432",
-                    "/run/pg-gate/.s.PGSQL.55432",
-                ],
-            )
-        })
-        .expect("PG socket ro-bind window");
-    assert_eq!(
-        triple_index(
-            &s_plan.argv,
-            "--ro-bind",
-            "/run/pg-gate/.s.PGSQL.55432",
-            "/run/pg-gate/.s.PGSQL.55432"
-        ),
-        Some(pg_window)
+    assert!(
+        !s_plan
+            .argv
+            .iter()
+            .any(|a| a.to_string_lossy().contains("Delegate")),
+        "named cgroup delegation must not emit any Delegate property: {:?}",
+        s_plan.argv
     );
-    // The PG socket bind is stacked after every runtime shield and the home
-    // shield (the `/run` tmpfs hides all host sockets; this one file is
-    // re-exposed afterwards).
-    let s_run_shield = pair_index(&s_plan.argv, "--tmpfs", "/run").unwrap();
-    let s_var_run_shield = pair_index(&s_plan.argv, "--tmpfs", "/var/run").unwrap();
-    let s_shield = pair_index(&s_plan.argv, "--tmpfs", "/home/owner").unwrap();
+    // P1-7: gate scenarios run detached with TIOCSTI-hardening session flags.
+    assert!(argv_has(&s_plan.argv, "--new-session"));
+    // Shield order: /tmp, /var/tmp, /run, /var/run, then the host home
+    // shield; the workspace bind stacks after the /tmp shield.
+    let s_tmp_shield = pair_index(&s_plan.argv, "--tmpfs", "/tmp").expect("/tmp shield");
+    let s_var_tmp_shield =
+        pair_index(&s_plan.argv, "--tmpfs", "/var/tmp").expect("/var/tmp shield");
+    let s_run_shield = pair_index(&s_plan.argv, "--tmpfs", "/run").expect("/run shield");
+    let s_var_run_shield =
+        pair_index(&s_plan.argv, "--tmpfs", "/var/run").expect("/var/run shield");
+    let s_shield = pair_index(&s_plan.argv, "--tmpfs", "/home/owner").expect("home shield");
+    assert!(s_tmp_shield < s_var_tmp_shield);
+    assert!(s_var_tmp_shield < s_run_shield);
     assert!(s_run_shield < s_var_run_shield);
     assert!(s_var_run_shield < s_shield);
-    assert!(s_shield < pg_window);
+    let ws_bind = triple_index(
+        &s_plan.argv,
+        "--bind",
+        "/tmp/gate/candidate",
+        "/tmp/gate/candidate",
+    )
+    .expect("workspace rw bind emitted");
+    assert!(
+        s_tmp_shield < ws_bind,
+        "workspace bind stacks after /tmp shield"
+    );
     // No notes-only enforcement claims survive the fail-closed contract.
     assert!(s_plan.notes.is_empty());
+    assert!(s_plan.pinned_mounts.is_empty());
 }
 
 #[test]
@@ -448,7 +508,7 @@ fn emit_mount_args_serializes_mirror_mount_variants() {
             dst: PathBuf::from("/usr"),
         },
         MountSpec::Symlink {
-            target: "usr/bin".to_string(),
+            target: PathBuf::from("usr/bin"),
             link: PathBuf::from("/bin"),
         },
         MountSpec::RemountRo {
@@ -868,6 +928,20 @@ fn p1_4_mandatory_secret_keys_cannot_be_allowlisted() {
         "AWS_SECRET_ACCESS_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "SPAWN_SERVE_TOKEN",
+        // R3 P1-6: the six named CI/registry provider tokens and the
+        // `*_SESSION_TOKEN` family representative.
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITLAB_TOKEN",
+        "NPM_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "AWS_SESSION_TOKEN",
+        "MY_APP_ACCESS_TOKEN",
+        "MY_APP_REFRESH_TOKEN",
+        "MY_APP_BEARER_TOKEN",
+        "MY_APP_API_TOKEN",
+        "MY_APP_PRIVATE_KEY",
     ];
     for key in mandatory {
         assert!(is_mandatory_secret_env(key), "{key} must be mandatory");
@@ -896,42 +970,64 @@ fn p1_4_mandatory_secret_keys_cannot_be_allowlisted() {
     assert!(is_mandatory_secret_env("SPAWN_SERVE_TOKEN"));
     // A neutral trace label with the TOKEN substring is NOT mandatory.
     assert!(!is_mandatory_secret_env("BUILD_TRACE_TOKEN"));
+    // R3 P1-6: the six named provider/registry tokens and the session-token
+    // family are mandatory classifiers (case-insensitive).
+    for key in [
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITLAB_TOKEN",
+        "NPM_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "AWS_SESSION_TOKEN",
+        "github_token",
+    ] {
+        assert!(is_mandatory_secret_env(key), "{key} must be mandatory");
+    }
 }
 
 #[test]
 fn p1_4_generic_token_is_denied_by_default_but_allowlistable() {
+    // R3 P1-6: every real provider/CI/registry credential name is now in the
+    // mandatory tier and therefore NOT a generic-allowlist candidate.
     assert!(is_generic_token_env("GITHUB_TOKEN"));
-    assert!(!is_mandatory_secret_env("GITHUB_TOKEN"));
-    assert!(is_generic_token_env("SPAWN_SERVE_TOKEN"));
-    // R2 P1-4: SPAWN_SERVE_TOKEN is now a MANDATORY credential name, so the
-    // generic allowlist tier can no longer override it (covered exhaustively
-    // in `p1_4_mandatory_secret_keys_cannot_be_allowlisted`).
+    assert!(is_mandatory_secret_env("GITHUB_TOKEN"));
     assert!(is_mandatory_secret_env("SPAWN_SERVE_TOKEN"));
 
-    let mut denied = gate_build_fixture();
-    denied
-        .env
-        .vars
-        .insert("GITHUB_TOKEN".into(), "not-a-secret-label".into());
-    assert!(matches!(
-        BwrapBackend::default().plan(&denied),
-        Err(SandboxError::SecretEnvLeak { key }) if key == "GITHUB_TOKEN"
-    ));
+    // The named credential keys are blocked even when inserted into BOTH
+    // `vars` and `explicit_safe_keys` (the mandatory tier runs first and is
+    // un-bypassable at plan level).
+    for key in [
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITLAB_TOKEN",
+        "NPM_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "AWS_SESSION_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "SPAWN_SERVE_TOKEN",
+    ] {
+        let mut smuggled = gate_build_fixture();
+        smuggled
+            .env
+            .vars
+            .insert(key.to_string(), "credential-value".into());
+        smuggled.env.explicit_safe_keys.insert(key.to_string());
+        let err = BwrapBackend::default().plan(&smuggled).expect_err(&format!(
+            "mandatory key {key} must be blocked even with an explicit safe key"
+        ));
+        match err {
+            SandboxError::SecretEnvLeak { key: leaked } => assert_eq!(leaked, key),
+            other => panic!("{key} must be SecretEnvLeak, got {other:?}"),
+        }
+    }
 
-    let mut allowed = gate_build_fixture();
-    allowed
-        .env
-        .vars
-        .insert("GITHUB_TOKEN".into(), "public-ci-label".into());
-    allowed.env.explicit_safe_keys.insert("GITHUB_TOKEN".into());
-    let plan = BwrapBackend::default()
-        .plan(&allowed)
-        .expect("explicitly allow-listed generic token is permitted");
-    assert!(argv_has(&plan.argv, "public-ci-label"));
-
-    // R2 P1-4: a neutral build-label token (`BUILD_TRACE_TOKEN`) is generic
+    // A neutral build-label token (`BUILD_TRACE_TOKEN`) is generic
     // (`*TOKEN*`) but NOT mandatory: default-deny, then an explicit safe-key
-    // entry permits it and the value reaches the argv `--setenv` stream.
+    // entry permits it and the value reaches the argv `--setenv` stream. It
+    // is the ONLY allowlistable token fixture in the contract.
     assert!(is_generic_token_env("BUILD_TRACE_TOKEN"));
     assert!(!is_mandatory_secret_env("BUILD_TRACE_TOKEN"));
     let mut trace = gate_build_fixture();
@@ -952,28 +1048,6 @@ fn p1_4_generic_token_is_denied_by_default_but_allowlistable() {
         .expect("allow-listed neutral BUILD_TRACE_TOKEN is permitted");
     assert!(argv_has(&trace_plan.argv, "BUILD_TRACE_TOKEN"));
     assert!(argv_has(&trace_plan.argv, "build-trace-20261202"));
-
-    // The three R2 named mandatory keys stay blocked even with an explicit
-    // safe-key entry on the SAME profile (defense-in-depth at plan level).
-    for key in [
-        "AWS_SECRET_ACCESS_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "SPAWN_SERVE_TOKEN",
-    ] {
-        let mut smuggled = gate_build_fixture();
-        smuggled
-            .env
-            .vars
-            .insert(key.to_string(), "credential-value".into());
-        smuggled.env.explicit_safe_keys.insert(key.to_string());
-        let err = BwrapBackend::default()
-            .plan(&smuggled)
-            .expect_err("mandatory key must ignore explicit_safe_keys");
-        match err {
-            SandboxError::SecretEnvLeak { key: leaked } => assert_eq!(leaked, key),
-            other => panic!("{key} must be SecretEnvLeak, got {other:?}"),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1382,9 +1456,14 @@ fn r2_p1_2_pg_socket_rejects_runtime_roots_and_non_socket_files() {
         assert!(matches!(err, SandboxError::InvalidPath { .. }), "{err:?}");
     }
 
-    // A synthetic not-yet-created socket path is accepted at plan time.
-    validate_pg_socket_path(Path::new("/run/pg-gate/.s.PGSQL.55432"))
-        .expect("missing synthetic PG socket path is allowed at plan time");
+    // R3 P1-3: a synthetic not-yet-created socket path now fails closed (the
+    // gate provisions PostgreSQL before planning the scenario; a missing
+    // source must not become a deferred bwrap launch failure).
+    let missing_root_socket = Path::new("/run/pg-gate/.s.PGSQL.55432");
+    assert!(matches!(
+        validate_pg_socket_path(missing_root_socket),
+        Err(SandboxError::InvalidPath { .. })
+    ));
 
     let scratch = r2_scratch("pg-socket");
 
@@ -1417,9 +1496,11 @@ fn r2_p1_2_pg_socket_rejects_runtime_roots_and_non_socket_files() {
     assert_eq!(normalized, socket_path);
     drop(listener);
 
-    // A missing leaf under the scratch root is accepted (plan-time path).
-    validate_pg_socket_path(&scratch.join("not-yet.sock"))
-        .expect("nonexistent socket leaf is allowed");
+    // R3 P1-3: a missing leaf under the scratch root is rejected too.
+    assert!(matches!(
+        validate_pg_socket_path(&scratch.join("not-yet.sock")),
+        Err(SandboxError::InvalidPath { .. })
+    ));
 
     let _ = std::fs::remove_dir_all(&scratch);
 }
@@ -1666,5 +1747,465 @@ fn r2_p2_3_firecracker_bundle_rejects_non_utf8_paths_with_clean_error() {
     assert_eq!(
         bundle.config["vsock"]["uds_path"],
         "/tmp/n252-p2-fc/vsock.sock"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R3 Codex High findings: recursive secret scan + `.cargo` state machine,
+// shield-covering validators, socket-in-tree audit/coverage, identity pins,
+// trusted ancestor chains, delegate fail-closed, and `--new-session` gating.
+// ---------------------------------------------------------------------------
+
+/// A real bound Unix domain socket living in a canonical `0o700` scratch
+/// directory. The listener stays alive until [`TempUnixSocket::close`] or
+/// drop; drop removes the socket path and the directory.
+struct TempUnixSocket {
+    path: PathBuf,
+    dir: PathBuf,
+    listener: Option<UnixListener>,
+}
+
+impl TempUnixSocket {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let ordinal = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp_root =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let dir = temp_root.join(format!(
+            "n252-pr410-r3-{label}-{}-{ordinal}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create socket scratch dir");
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700))
+            .expect("chmod 0700 socket scratch dir");
+        let path = dir.join("pg.sock");
+        let listener = UnixListener::bind(&path).expect("bind temp Unix socket");
+        Self {
+            path,
+            dir,
+            listener: Some(listener),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Close the listening socket while leaving the pathname in place so a
+    /// test can replace it with another inode.
+    fn close(&mut self) {
+        self.listener = None;
+    }
+}
+
+impl Drop for TempUnixSocket {
+    fn drop(&mut self) {
+        self.listener = None;
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+#[test]
+fn r3_p1_1_recursive_secret_scan_catches_nested_entries_and_cargo_state() {
+    let root = r2_scratch("r3-recursive-secrets");
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    // A credential store nested two levels below the mapped root is caught by
+    // the explicit-stack recursive walk.
+    let tree_ssh = root.join("tree-ssh");
+    std::fs::create_dir_all(tree_ssh.join("toolchain/.ssh")).unwrap();
+    std::fs::write(tree_ssh.join("toolchain/.ssh/id_rsa"), b"fake-key").unwrap();
+    assert!(matches!(
+        validate_workspace_path(&tree_ssh, &home),
+        Err(SandboxError::InvalidPath { .. })
+    ));
+
+    // A credential file nested under a generic directory is caught too.
+    let tree_pgpass = root.join("tree-pgpass");
+    std::fs::create_dir_all(tree_pgpass.join("nested/deep")).unwrap();
+    std::fs::write(tree_pgpass.join("nested/deep/.pgpass"), b"localhost:5432:x").unwrap();
+    assert!(validate_workspace_path(&tree_pgpass, &home).is_err());
+
+    // `.cargo/credentials.toml` and `.cargo/bin` are denied by the explicit
+    // `.cargo` state machine (the `.cargo` entry itself is already denied).
+    let cargo_creds = root.join("cargo-creds");
+    std::fs::create_dir_all(cargo_creds.join(".cargo")).unwrap();
+    std::fs::write(cargo_creds.join(".cargo/credentials.toml"), b"token").unwrap();
+    assert!(validate_workspace_path(&cargo_creds, &home).is_err());
+
+    let cargo_bin = root.join("cargo-bin");
+    std::fs::create_dir_all(cargo_bin.join(".cargo/bin")).unwrap();
+    assert!(validate_workspace_path(&cargo_bin, &home).is_err());
+
+    let cargo_root = root.join("cargo-root");
+    std::fs::create_dir_all(cargo_root.join(".cargo")).unwrap();
+    assert!(validate_workspace_path(&cargo_root.join(".cargo"), &home).is_err());
+
+    // The `.cargo/registry` cache root is the explicit exception: validating
+    // the registry root itself (as gate_build does for cargo_registry_ro)
+    // walks the registry tree and accepts the index layout.
+    let cargo_registry = root.join("cargo-home/.cargo/registry");
+    std::fs::create_dir_all(cargo_registry.join("index/crates.io")).unwrap();
+    std::fs::write(cargo_registry.join("index/crates.io/idx"), b"{}").unwrap();
+    validate_approved_toolchain_path(&cargo_registry, &home)
+        .expect(".cargo/registry tree is the allowed cargo exception");
+    validate_workspace_path(&cargo_registry, &home)
+        .expect("registry root also validates as a workspace path");
+
+    // A clean nested source tree is accepted.
+    let clean = root.join("clean");
+    std::fs::create_dir_all(clean.join("src/bin")).unwrap();
+    std::fs::write(clean.join("Cargo.toml"), b"[package]\nname='x'\n").unwrap();
+    std::fs::write(clean.join("src/bin/main.rs"), b"fn main() {}").unwrap();
+    validate_workspace_path(&clean, &home).expect("clean nested tree accepted");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn r3_p1_1_rejects_unsafe_symlink_inside_mounted_tree() {
+    let root = r2_scratch("r3-symlink-escape");
+    let home = root.join("home");
+    let ssh_store = home.join(".ssh");
+    std::fs::create_dir_all(&ssh_store).unwrap();
+    std::fs::write(ssh_store.join("id_rsa"), b"fake-key").unwrap();
+
+    let tree = root.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    // A symlink inside the mounted tree points at the protected home root.
+    std::os::unix::fs::symlink(&home, tree.join("home-link")).unwrap();
+
+    let err = validate_workspace_path(&tree, &home)
+        .expect_err("symlink escaping into the protected home must fail closed");
+    assert!(matches!(err, SandboxError::InvalidPath { .. }), "{err:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn r3_p1_2_shield_covering_validators_reject_var_and_root() {
+    let home = Path::new("/home/owner");
+    for forbidden in ["/", "/var", "/var/run", "/run", "/tmp", "/var/tmp"] {
+        let path = Path::new(forbidden);
+        assert!(
+            validate_workspace_path(path, home).is_err(),
+            "workspace {forbidden} covers a runtime shield and must be rejected"
+        );
+        assert!(
+            validate_approved_toolchain_path(path, home).is_err(),
+            "approved path {forbidden} covers a runtime shield and must be rejected"
+        );
+    }
+    // Descendants of a shield are the legitimate stacked sub-path shape.
+    validate_workspace_path(Path::new("/tmp/gate/candidate"), home)
+        .expect("descendant /tmp/gate/candidate is an allowed stacked workspace");
+    validate_approved_toolchain_path(Path::new("/run/pg-gate"), home)
+        .expect("descendant /run/pg-gate is an allowed approved sub-path");
+}
+
+#[test]
+fn r3_p1_2_socket_in_mounted_tree_rejected_but_later_tmpfs_covers() {
+    let root = r2_scratch("r3-socket-audit");
+    let sock_dir = root.join("sockets");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    let socket_path = sock_dir.join("pg.sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind socket inside audited tree");
+
+    let isolation = IsolationPolicy {
+        unshare_pid: true,
+        die_with_parent: true,
+        userns: UserNamespacePolicy::Disabled,
+        network: NetworkPolicy::Inherited,
+        landlock: LandlockPolicy::default(),
+        seccomp: SeccompProfile::Disabled,
+        socket_mask: SocketMaskPolicy {
+            mask_host_sockets: true,
+            allow_sockets: vec![],
+        },
+        undumpable: false,
+        new_session: false,
+    };
+    let base_profile = || SandboxProfile {
+        kind: SandboxKind::GateScenario,
+        name: "r3-socket-audit".to_string(),
+        workdir: Some(root.clone()),
+        mounts: vec![MountSpec::RwBind {
+            src: root.clone(),
+            dst: root.clone(),
+        }],
+        env: EnvPolicy::default(),
+        isolation: isolation.clone(),
+        limits: ResourceLimits::default(),
+        command: vec!["/bin/true".to_string()],
+    };
+
+    let err = BwrapBackend::default()
+        .plan(&base_profile())
+        .expect_err("unallowlisted socket in a mounted tree must fail the plan");
+    assert!(matches!(err, SandboxError::BackendValidation(_)), "{err:?}");
+    assert!(
+        err.to_string().contains("pg.sock"),
+        "error must name the offending socket: {err}"
+    );
+
+    // A later Tmpfs over the socket's parent directory hides the socket node.
+    let mut covered = base_profile();
+    covered.mounts.push(MountSpec::Tmpfs {
+        dst: sock_dir.clone(),
+        size_bytes: None,
+    });
+    let plan = BwrapBackend::default()
+        .plan(&covered)
+        .expect("a later Tmpfs over the socket parent covers the socket");
+    assert!(plan.pinned_mounts.is_empty());
+
+    // A later MaskFile at the exact socket destination shadows the socket.
+    let mask_file = TempMaskFile::new();
+    let mut masked = base_profile();
+    masked.mounts.push(MountSpec::MaskFile {
+        empty_file: mask_file.path().to_path_buf(),
+        dst: socket_path.clone(),
+    });
+    let plan = BwrapBackend::default()
+        .plan(&masked)
+        .expect("a later MaskFile at the socket path covers the socket");
+    assert_eq!(plan.pinned_mounts.len(), 1);
+    assert_eq!(plan.pinned_mounts[0].kind, PinnedMountKind::MaskFile);
+
+    drop(listener);
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn r3_p1_3_real_pg_socket_pin_verifies_and_build_command() {
+    let sock = TempUnixSocket::new("r3-pg-pin");
+    let scenario = SandboxProfile::gate_scenario(
+        Path::new("/tmp/gate/candidate"),
+        Path::new("/home/owner"),
+        &[],
+        Some(sock.path()),
+        None,
+        vec!["sh".into(), "-c".into(), "true".into()],
+    )
+    .expect("gate scenario with a real PostgreSQL-style socket");
+    let plan = BwrapBackend::default()
+        .plan(&scenario)
+        .expect("scenario plan with identity-pinned socket");
+    assert_eq!(plan.program, Path::new("bwrap"));
+
+    let socket_bytes = sock.path().as_os_str().as_encoded_bytes();
+    assert!(
+        plan.argv.windows(3).any(|w| {
+            w[0] == OsStr::new("--ro-bind")
+                && w[1].as_encoded_bytes() == socket_bytes
+                && w[2].as_encoded_bytes() == socket_bytes
+        }),
+        "socket must be emitted as a strict --ro-bind src dst: {:?}",
+        plan.argv
+    );
+    assert_eq!(plan.pinned_mounts.len(), 1);
+    let pin = &plan.pinned_mounts[0];
+    assert_eq!(pin.kind, PinnedMountKind::UnixSocket);
+    assert_eq!(pin.src, sock.path());
+    assert_eq!(pin.dst, sock.path());
+
+    plan.verify_pinned_mounts()
+        .expect("the live socket pin must verify against the current inode");
+    let command = plan
+        .build_command()
+        .expect("build_command runs verification and constructs the Command");
+    let command_args: Vec<&OsStr> = command.get_args().collect();
+    assert!(
+        command_args
+            .iter()
+            .any(|arg| arg.as_encoded_bytes() == socket_bytes),
+        "Command argv must carry the socket path"
+    );
+}
+
+#[test]
+fn r3_p1_4_untrusted_grandparent_chain_rejected() {
+    let root = r2_scratch("r3-chain-grand");
+
+    // A world-writable grandparent without the root-owned sticky bit fails the
+    // higher-ancestor rule even though the immediate parent is sound.
+    let evil_grand = root.join("evil-grand");
+    std::fs::create_dir_all(evil_grand.join("parent")).unwrap();
+    std::fs::set_permissions(&evil_grand, PermissionsExt::from_mode(0o777)).unwrap();
+    let bad_mask = evil_grand.join("parent/empty-0444");
+    let file = std::fs::File::create(&bad_mask).unwrap();
+    drop(file);
+    std::fs::set_permissions(&bad_mask, PermissionsExt::from_mode(0o444)).unwrap();
+    let err = spawn_sandbox::bwrap::validate_empty_mask_file(&bad_mask)
+        .expect_err("world-writable non-sticky grandparent must be rejected");
+    assert!(matches!(err, SandboxError::InvalidPath { .. }), "{err:?}");
+    assert!(
+        err.to_string().contains("sticky"),
+        "error should cite the sticky rule: {err}"
+    );
+
+    // A symlinked grandparent component fails the canonical-equality rule.
+    let real_grand = root.join("real-grand");
+    std::fs::create_dir_all(real_grand.join("parent")).unwrap();
+    let good_mask = real_grand.join("parent/empty-0444");
+    std::fs::File::create(&good_mask).unwrap();
+    std::fs::set_permissions(&good_mask, PermissionsExt::from_mode(0o444)).unwrap();
+    let link_grand = root.join("link-grand");
+    std::os::unix::fs::symlink(&real_grand, &link_grand).unwrap();
+    let aliased_mask = link_grand.join("parent/empty-0444");
+    assert!(
+        spawn_sandbox::bwrap::validate_empty_mask_file(&aliased_mask).is_err(),
+        "symlinked grandparent must be rejected"
+    );
+
+    // The same perfect mask under a sound 0700 grandparent passes.
+    let sound_grand = root.join("sound-grand");
+    std::fs::create_dir_all(sound_grand.join("parent")).unwrap();
+    let sound_mask = sound_grand.join("parent/empty-0444");
+    std::fs::File::create(&sound_mask).unwrap();
+    std::fs::set_permissions(&sound_mask, PermissionsExt::from_mode(0o444)).unwrap();
+    spawn_sandbox::bwrap::validate_empty_mask_file(&sound_mask)
+        .expect("mask under a fully sound chain passes");
+
+    let _ = std::fs::set_permissions(&evil_grand, PermissionsExt::from_mode(0o755));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn r3_p1_4_mask_inode_swap_fails_verify_and_build_command() {
+    let mask = TempMaskFile::new();
+    let profile = SandboxProfile::engine_view(
+        "codex",
+        Path::new("/tmp/ws/worker"),
+        &[],
+        &[(
+            mask.path().to_path_buf(),
+            PathBuf::from("/home/owner/.secret"),
+        )],
+        vec!["codex".into()],
+    );
+    let plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("engine plan with a MaskFile identity pin");
+    assert_eq!(plan.pinned_mounts.len(), 1);
+    assert_eq!(plan.pinned_mounts[0].kind, PinnedMountKind::MaskFile);
+    plan.verify_pinned_mounts()
+        .expect("mask pin verifies before the swap");
+
+    // Swap the pinned inode: a fresh empty 0444 file renamed over the path.
+    let replacement = mask.path().parent().unwrap().join("empty-0444-replacement");
+    let replacement_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&replacement)
+        .unwrap();
+    drop(replacement_file);
+    std::fs::set_permissions(&replacement, PermissionsExt::from_mode(0o444)).unwrap();
+    std::fs::rename(&replacement, mask.path()).expect("rename replacement over pinned mask");
+
+    let verify_err = plan
+        .verify_pinned_mounts()
+        .expect_err("inode swap must fail pinned-mount verification");
+    assert!(
+        matches!(verify_err, SandboxError::BackendValidation(_)),
+        "{verify_err:?}"
+    );
+    let build_err = plan
+        .build_command()
+        .expect_err("build_command must re-verify and refuse the swapped pin");
+    assert!(
+        matches!(build_err, SandboxError::BackendValidation(_)),
+        "{build_err:?}"
+    );
+}
+
+#[test]
+fn r3_p1_4_socket_inode_swap_fails_verify() {
+    let mut sock = TempUnixSocket::new("r3-sock-swap");
+    let scenario = SandboxProfile::gate_scenario(
+        Path::new("/tmp/gate/candidate"),
+        Path::new("/home/owner"),
+        &[],
+        Some(sock.path()),
+        None,
+        vec!["sh".into()],
+    )
+    .expect("scenario with a pinned socket");
+    let plan = BwrapBackend::default()
+        .plan(&scenario)
+        .expect("socket plan with pin");
+    assert_eq!(plan.pinned_mounts.len(), 1);
+    plan.verify_pinned_mounts()
+        .expect("socket pin verifies before the swap");
+
+    // Replace the listening socket inode with a regular file at the same path.
+    let path = sock.path().to_path_buf();
+    sock.close();
+    std::fs::remove_file(&path).expect("remove the socket path");
+    std::fs::write(&path, b"not a socket").expect("place a regular file at the socket path");
+
+    assert!(
+        plan.verify_pinned_mounts().is_err(),
+        "socket inode/type swap must fail verification"
+    );
+    assert!(
+        plan.build_command().is_err(),
+        "build_command must refuse the swapped socket"
+    );
+}
+
+#[test]
+fn r3_p2_2_explicit_delegate_subtree_fails_plan() {
+    let mut profile = gate_build_fixture();
+    profile.limits.delegate_cgroup_subtree = Some("spawn-r3-delegate".to_string());
+    let err = BwrapBackend::default()
+        .plan(&profile)
+        .expect_err("named cgroup delegation must fail closed at plan time");
+    assert!(matches!(err, SandboxError::UnsupportedOnHost(_)), "{err:?}");
+
+    // The cgroup compiler enforces the same contract independently.
+    let limits = ResourceLimits {
+        delegate_cgroup_subtree: Some("spawn-r3-delegate".to_string()),
+        ..ResourceLimits::default()
+    };
+    assert!(matches!(
+        limits.compile_cgroup_plan("spawn-gate-build"),
+        Err(SandboxError::UnsupportedOnHost(_))
+    ));
+}
+
+#[test]
+fn r3_p1_7_gate_argv_carries_new_session_but_engine_and_probe_do_not() {
+    let gate_plan = BwrapBackend::default()
+        .plan(&gate_build_fixture())
+        .expect("gate build plan");
+    assert!(
+        argv_has(&gate_plan.argv, "--new-session"),
+        "gate presets must emit --new-session"
+    );
+
+    let probe = SandboxProfile::probe_profile(Path::new("/tmp/n252-r3-probe"));
+    let probe_plan = BwrapBackend::default().plan(&probe).expect("probe plan");
+    assert!(
+        !argv_has(&probe_plan.argv, "--new-session"),
+        "the host probe mirrors the interactive engine view and must not set a new session"
+    );
+
+    let engine = SandboxProfile::engine_view(
+        "codex",
+        Path::new("/tmp/ws/worker"),
+        &[],
+        &[],
+        vec!["codex".into()],
+    );
+    let engine_plan = BwrapBackend::default()
+        .plan(&engine)
+        .expect("engine view plan");
+    assert!(
+        !argv_has(&engine_plan.argv, "--new-session"),
+        "the interactive engine view must keep the pane foreground process group"
     );
 }

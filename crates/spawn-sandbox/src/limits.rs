@@ -17,8 +17,12 @@ pub struct ResourceLimits {
     pub nofile_limit: Option<u64>,
     /// Wall-clock timeout in seconds enforced by the runner (`RuntimeMaxSec`).
     pub wall_timeout_secs: Option<u64>,
-    /// Optional cgroup v2 subtree name delegated into the sandbox (`Delegate=yes`),
-    /// enabling systemd/cgroup-aware tests (such as objective 029) to run safely.
+    /// Optional cgroup v2 subtree name that would be delegated into the
+    /// sandbox (`Delegate=yes`). Named subtree provisioning is not implemented
+    /// by the bwrap/systemd planner yet, so any `Some(..)` value makes
+    /// [`ResourceLimits::compile_cgroup_plan`] and `BwrapBackend::plan` fail
+    /// closed with [`SandboxError::UnsupportedOnHost`] rather than emitting a
+    /// `Delegate=yes` property for a subtree that is never created.
     pub delegate_cgroup_subtree: Option<String>,
     /// Optional systemd slice unit to place the scope in (`--slice=<name>`),
     /// e.g. `spawn-gate.slice`.
@@ -59,6 +63,19 @@ impl ResourceLimits {
         &self,
         scope_name: &str,
     ) -> Result<Option<CgroupV2Plan>, SandboxError> {
+        // P2-2 (Codex R3): named cgroup subtree delegation requires the
+        // planner to create/provision the subtree and hand it to the scope;
+        // emitting `Delegate=yes` alone would claim a delegation that does
+        // not exist. Fail closed in BOTH the cgroup compiler and the bwrap
+        // backend (which checks this before wrapping).
+        if let Some(subtree) = &self.delegate_cgroup_subtree {
+            return Err(SandboxError::UnsupportedOnHost(format!(
+                "named cgroup subtree delegation (`delegate_cgroup_subtree = \
+                 Some({subtree:?})`) is not implemented: the planner cannot \
+                 provision the delegated subtree; remove the delegate request \
+                 or use a backend that creates and delegates the cgroup"
+            )));
+        }
         if let Some(mem) = self.memory_max_bytes
             && mem == 0
         {
@@ -93,16 +110,6 @@ impl ResourceLimits {
             return Err(SandboxError::InvalidLimits(
                 "wall_timeout_secs must be > 0".to_string(),
             ));
-        }
-        if let Some(subtree) = &self.delegate_cgroup_subtree
-            && (subtree.is_empty()
-                || subtree.contains('\0')
-                || subtree.contains("..")
-                || subtree.starts_with('/'))
-        {
-            return Err(SandboxError::InvalidLimits(format!(
-                "invalid delegate_cgroup_subtree `{subtree}`"
-            )));
         }
         if let Some(slice) = &self.cgroup_slice
             && (slice.is_empty()
@@ -143,11 +150,8 @@ impl ResourceLimits {
         if let Some(timeout) = self.wall_timeout_secs {
             properties.push(("RuntimeMaxSec".to_string(), timeout.to_string()));
         }
-        let delegated = self.delegate_cgroup_subtree.is_some();
-        if delegated {
-            properties.push(("Delegate".to_string(), "yes".to_string()));
-        }
-
+        // Delegation is rejected at the top of this function; every plan that
+        // reaches construction therefore carries `delegated == false`.
         if properties.is_empty() && self.cgroup_slice.is_none() {
             return Ok(None);
         }
@@ -155,7 +159,7 @@ impl ResourceLimits {
         Ok(Some(CgroupV2Plan {
             scope_name: scope_name.to_string(),
             properties,
-            delegated,
+            delegated: false,
             slice: self.cgroup_slice.clone(),
         }))
     }
@@ -168,13 +172,27 @@ pub const CPU_PERIOD_MIN_US: u64 = 1_000;
 pub const CPU_PERIOD_MAX_US: u64 = 1_000_000;
 /// Minimum CPU quota accepted by the planner (1 ms of CPU time per period).
 pub const CPU_QUOTA_MIN_US: u64 = 1_000;
+/// Maximum CPU quota accepted by the planner, in microseconds per period.
+///
+/// This is the fail-closed ceiling for `cpu.max` quota values: quotas above
+/// it are rejected by [`validate_cpu_bandwidth`] so a malformed or hostile
+/// limit cannot drive the exact percentage arithmetic into an unbounded
+/// multi-core budget. The value is the Codex R3-mandated bound
+/// (`17_592_186_044` µs).
+pub const CPU_QUOTA_MAX_US: u64 = 17_592_186_044;
+/// Maximum exact basis-point count rendered by
+/// [`format_cpu_quota_percent_exact`] (`i32::MAX`, about 21.47 million
+/// percent at `0.01%` precision). A ratio whose exact basis-point count
+/// exceeds this fixed-width ceiling is rejected instead of being truncated.
+pub const CPU_QUOTA_MAX_BASIS_POINTS: u32 = i32::MAX as u32;
 
 /// Validate the Linux `cpu.max` bandwidth pair against the enforceable range.
 ///
 /// `period_us` must lie in `1_000..=1_000_000` (1 ms .. 1 s) and
-/// `quota_us` must be at least `1_000` (1 ms). Zero or out-of-range values
-/// fail closed with [`SandboxError::InvalidLimits`] instead of being passed
-/// to `systemd-run` or the kernel.
+/// `quota_us` must be at least `1_000` (1 ms) and at most
+/// [`CPU_QUOTA_MAX_US`]. Zero or out-of-range values fail closed with
+/// [`SandboxError::InvalidLimits`] instead of being passed to `systemd-run`
+/// or the kernel.
 pub fn validate_cpu_bandwidth(quota_us: u64, period_us: u64) -> Result<(), SandboxError> {
     if !(CPU_PERIOD_MIN_US..=CPU_PERIOD_MAX_US).contains(&period_us) {
         return Err(SandboxError::InvalidLimits(format!(
@@ -186,6 +204,12 @@ pub fn validate_cpu_bandwidth(quota_us: u64, period_us: u64) -> Result<(), Sandb
         return Err(SandboxError::InvalidLimits(format!(
             "cpu_quota_us must be >= {CPU_QUOTA_MIN_US} (at least 1 ms of CPU \
              time per period), got {quota_us}"
+        )));
+    }
+    if quota_us > CPU_QUOTA_MAX_US {
+        return Err(SandboxError::InvalidLimits(format!(
+            "cpu_quota_us must be <= {CPU_QUOTA_MAX_US} (the planner's exact \
+             basis-point ceiling), got {quota_us}"
         )));
     }
     Ok(())
@@ -209,7 +233,7 @@ pub fn format_cpu_quota_percent_exact(
     // basis points of a percent: percent * 100 = quota/period * 10_000.
     let scaled = u128::from(quota_us).saturating_mul(10_000);
     let period = u128::from(period_us);
-    if scaled % period != 0 {
+    if !scaled.is_multiple_of(period) {
         return Err(SandboxError::InvalidLimits(format!(
             "cpu quota {quota_us}/{period_us} is not exact to 0.01% precision: \
              quota*10000={scaled} is not divisible by period {period_us}; choose \
@@ -217,6 +241,13 @@ pub fn format_cpu_quota_percent_exact(
         )));
     }
     let basis_points = scaled / period;
+    if basis_points > u128::from(CPU_QUOTA_MAX_BASIS_POINTS) {
+        return Err(SandboxError::InvalidLimits(format!(
+            "cpu quota {quota_us}/{period_us} renders {basis_points} basis points, \
+             above the fixed ceiling {CPU_QUOTA_MAX_BASIS_POINTS}; refuse the \
+             unbounded multi-core budget"
+        )));
+    }
     // Format in u128: a large-but-valid quota must not truncate through a
     // `as u64` cast, and `Display` renders the whole part exactly.
     Ok(format!("{}.{:02}%", basis_points / 100, basis_points % 100))
@@ -224,7 +255,10 @@ pub fn format_cpu_quota_percent_exact(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_cpu_quota_percent_exact, validate_cpu_bandwidth};
+    use super::{
+        CPU_QUOTA_MAX_BASIS_POINTS, CPU_QUOTA_MAX_US, format_cpu_quota_percent_exact,
+        validate_cpu_bandwidth,
+    };
     use crate::backend::SandboxError;
 
     #[test]
@@ -290,5 +324,53 @@ mod tests {
         assert!(validate_cpu_bandwidth(1_000, 1_000).is_ok());
         assert!(validate_cpu_bandwidth(1_000, 1_000_000).is_ok());
         assert!(validate_cpu_bandwidth(1_000_000, 1_000_000).is_ok());
+    }
+
+    #[test]
+    fn cpu_quota_ceiling_rejects_u64_max_and_one_over() {
+        // `u64::MAX` is far above the mandated quota ceiling.
+        assert!(matches!(
+            validate_cpu_bandwidth(u64::MAX, 100_000),
+            Err(SandboxError::InvalidLimits(_))
+        ));
+        assert!(matches!(
+            format_cpu_quota_percent_exact(u64::MAX, 100_000),
+            Err(SandboxError::InvalidLimits(_))
+        ));
+        // Exactly one microsecond over the ceiling is rejected.
+        assert!(matches!(
+            validate_cpu_bandwidth(CPU_QUOTA_MAX_US + 1, 100_000),
+            Err(SandboxError::InvalidLimits(_))
+        ));
+        assert!(matches!(
+            format_cpu_quota_percent_exact(CPU_QUOTA_MAX_US + 1, 100_000),
+            Err(SandboxError::InvalidLimits(_))
+        ));
+        // The ceiling value itself passes bandwidth validation.
+        assert!(validate_cpu_bandwidth(CPU_QUOTA_MAX_US, 1_000_000).is_ok());
+    }
+
+    #[test]
+    fn cpu_quota_basis_points_above_i32_max_are_rejected() {
+        // (CPU_QUOTA_MAX_US, 1_000) is exactly divisible and yields
+        // 175_921_860_440 basis points, far above the i32::MAX ceiling.
+        let basis = u128::from(CPU_QUOTA_MAX_US) * 10_000 / 1_000;
+        assert_eq!(basis, 175_921_860_440);
+        assert!(basis > u128::from(CPU_QUOTA_MAX_BASIS_POINTS));
+        let err = format_cpu_quota_percent_exact(CPU_QUOTA_MAX_US, 1_000)
+            .expect_err("basis points above i32::MAX must fail closed");
+        assert!(matches!(err, SandboxError::InvalidLimits(_)), "{err:?}");
+    }
+
+    #[test]
+    fn delegate_cgroup_subtree_compilation_fails_closed() {
+        let limits = super::ResourceLimits {
+            delegate_cgroup_subtree: Some("spawn-029".to_string()),
+            ..super::ResourceLimits::default()
+        };
+        let err = limits
+            .compile_cgroup_plan("spawn-gate-scenario")
+            .expect_err("named delegation is unimplemented and must be rejected");
+        assert!(matches!(err, SandboxError::UnsupportedOnHost(_)), "{err:?}");
     }
 }

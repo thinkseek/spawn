@@ -1,6 +1,7 @@
 //! The `bwrap` view: its plan's types, its construction and functional
 //! check, and its private directory and empty file.
 
+use std::ffi::OsString;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -33,6 +34,24 @@ pub struct Plan {
     pub tmpdir: PathBuf,
     /// Each target not masked, and why (missing, not a directory nor a
     /// regular file, unreadable).
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+/// The OsString-native form of a [`Plan`]: every argv word (including the
+/// program path and mirrored symlink targets) is stored as native bytes so
+/// non-UTF-8 paths survive planning unchanged. [`BwrapView::plan`] is the
+/// strict UTF-8 projection used by the legacy `Vec<String>` launch path;
+/// [`BwrapView::plan_native`] is the core that feeds the unified
+/// `spawn-sandbox` profile parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativePlan {
+    /// `bwrap` and its arguments as native OsStrings, up to and including `--`.
+    pub argv: Vec<OsString>,
+    /// The masks, in order.
+    pub masks: Vec<Mask>,
+    /// The `TMPDIR` the engine gets.
+    pub tmpdir: PathBuf,
+    /// Each target not masked, and why.
     pub skipped: Vec<(PathBuf, String)>,
 }
 

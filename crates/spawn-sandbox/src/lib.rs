@@ -14,8 +14,8 @@ pub mod limits;
 pub mod microvm;
 pub mod profile;
 
-pub use backend::{ExecutionPlan, SandboxBackend, SandboxError};
-pub use bwrap::{BwrapBackend, emit_mount_args};
+pub use backend::{ExecutionPlan, PinnedMount, PinnedMountKind, SandboxBackend, SandboxError};
+pub use bwrap::{BwrapBackend, emit_mount_args, emit_mount_args_os};
 pub use isolation::{
     IsolationPolicy, LandlockPolicy, LandlockRule, NetworkPolicy, SeccompProfile, SocketMaskPolicy,
     UserNamespacePolicy,

@@ -1,10 +1,14 @@
-//! One launch's plan ([`BwrapView::plan`]) and the `EngineView` port.
+//! One launch's plan ([`BwrapView::plan`] / [`BwrapView::plan_native`]) and
+//! the `EngineView` port.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use spawn_core::port::{EngineView, ViewedLaunch};
+use spawn_sandbox::MountSpec;
 
-use super::bwrap::{BwrapView, Plan};
+use super::bwrap::{BwrapView, Mask, NativePlan, Plan};
 use super::contexts::{BindContext, EngineDataPlan, PlannedBinds};
 use super::engines::ViewEngine;
 use super::files::{engine_tmpdir, ensure_dir_0700, make_engine_home};
@@ -58,11 +62,12 @@ impl BwrapView {
         ensure_dir_0700(&tmpdir.join("run"), "worker runtime dir")
     }
 
-    /// The view of one launch: every target resolved now, the masks first
-    /// and the writable binds last. Refused (an error) when the workspace
-    /// or the engine's home cannot be bound without uncovering a mask, or
-    /// cannot be made.
-    pub fn plan(&self, launch: &ViewedLaunch<'_>) -> Result<Plan, String> {
+    /// The OsString-native view of one launch: every target resolved now, the
+    /// masks first and the writable binds last. The program word and every
+    /// path argument are native [`OsString`]s, so non-UTF-8 path bytes survive
+    /// planning. Refused (an error) when the workspace or the engine's home
+    /// cannot be bound without uncovering a mask, or cannot be made.
+    pub fn plan_native(&self, launch: &ViewedLaunch<'_>) -> Result<NativePlan, String> {
         self.validate_config()?;
         let engine = ViewEngine::parse(launch.engine);
         let workspace = canonical_directory(Path::new(launch.workspace), "the workspace")?;
@@ -121,12 +126,12 @@ impl BwrapView {
             })
             .collect();
 
-        let mut words = vec![self.program.display().to_string()];
-        self.append_root_prefix(&mut words)?;
-        let masks = self.emit_mask_words(&directories, &files, &mut words)?;
+        let mut argv = vec![self.program.as_os_str().to_owned()];
+        self.append_root_prefix(&mut argv)?;
+        let masks = self.emit_mask_words(&directories, &files, &mut argv)?;
 
         self.append_binds_and_env(
-            &mut words,
+            &mut argv,
             engine,
             launch,
             &PlannedBinds {
@@ -143,27 +148,53 @@ impl BwrapView {
                 host_inherit_binds: &host_inherit_binds,
             },
         )?;
-        Ok(Plan {
-            words,
+        Ok(NativePlan {
+            argv,
             masks,
             tmpdir,
             skipped,
         })
     }
 
-    /// Convert a planned [`BwrapView`] launch into a unified [`spawn_sandbox::SandboxProfile`]
-    /// so cgroups v2 limits, Landlock policies, seccomp profiles, and alternative backends
-    /// (such as [`spawn_sandbox::MicroVmBackend`]) operate over the exact engine view.
-    pub fn to_sandbox_profile(
+    /// The strict UTF-8 projection of [`BwrapView::plan_native`]: the legacy
+    /// launch path speaks `Vec<String>`, and any non-UTF-8 argv word fails
+    /// with a clear error instead of being lossily rounded.
+    pub fn plan(&self, launch: &ViewedLaunch<'_>) -> Result<Plan, String> {
+        let native = self.plan_native(launch)?;
+        let words = native
+            .argv
+            .into_iter()
+            .map(|arg| {
+                arg.into_string()
+                    .map_err(|raw| format!("non-UTF-8 bwrap argument: {}", raw.to_string_lossy()))
+            })
+            .collect::<Result<Vec<String>, String>>()?;
+        Ok(Plan {
+            words,
+            masks: native.masks,
+            tmpdir: native.tmpdir,
+            skipped: native.skipped,
+        })
+    }
+
+    /// Convert a planned [`BwrapView`] launch into a unified
+    /// [`spawn_sandbox::SandboxProfile`] so cgroups v2 limits, Landlock
+    /// policies, seccomp profiles, and alternative backends (such as
+    /// [`spawn_sandbox::MicroVmBackend`]) operate over the exact engine view.
+    ///
+    /// The native OsString argv is parsed directly (no lossy String round
+    /// trip); only environment keys/values, which the unified profile stores
+    /// as `String`, require strict UTF-8.
+    pub fn sandbox_profile(
         &self,
         launch: &ViewedLaunch<'_>,
         command: Vec<String>,
         isolation: spawn_sandbox::IsolationPolicy,
         limits: spawn_sandbox::ResourceLimits,
     ) -> Result<spawn_sandbox::SandboxProfile, String> {
-        let plan = self.plan(launch)?;
+        let native = self.plan_native(launch)?;
         let (mounts, vars, unset_vars, workdir) =
-            parse_bwrap_words(&plan.words, &plan.masks, Path::new(launch.workspace));
+            parse_bwrap_os_args(&native.argv, &native.masks, Path::new(launch.workspace))?;
         Ok(spawn_sandbox::SandboxProfile {
             kind: spawn_sandbox::SandboxKind::Engine {
                 engine_id: launch.engine.to_string(),
@@ -184,42 +215,58 @@ impl BwrapView {
     }
 }
 
-/// Walk native `BwrapView` words (program skipped, `--` stops the walk) and
-/// recover the unified profile pieces. Every mount flag is parsed as its own
-/// [`spawn_sandbox::MountSpec`] variant so best-effort `--ro-bind-try`,
-/// `--dir`, and `--remount-ro` are not collapsed into strict binds.
-fn parse_bwrap_words(
-    words: &[String],
-    masks: &[super::bwrap::Mask],
-    fallback_workdir: &Path,
-) -> (
-    Vec<spawn_sandbox::MountSpec>,
-    std::collections::BTreeMap<String, String>,
+/// Walk native `BwrapView` OsString words (program skipped, `--` stops the
+/// walk) and recover the unified profile pieces. Every mount flag is parsed as
+/// its own [`MountSpec`] variant so best-effort `--ro-bind-try`, `--dir`,
+/// and `--remount-ro` are not collapsed into strict binds.
+///
+/// Path arguments stay [`PathBuf`] (raw OsString bytes); only `--setenv`
+/// keys/values and `--unsetenv` keys are strict UTF-8 because
+/// [`spawn_sandbox::EnvPolicy`] stores strings.
+type ParsedBwrapArgs = (
+    Vec<MountSpec>,
+    BTreeMap<String, String>,
     Vec<String>,
     Option<PathBuf>,
-) {
+);
+
+fn parse_bwrap_os_args(
+    words: &[OsString],
+    masks: &[Mask],
+    fallback_workdir: &Path,
+) -> Result<ParsedBwrapArgs, String> {
     let mut mounts = Vec::new();
-    let mut vars = std::collections::BTreeMap::new();
+    let mut vars = BTreeMap::new();
     let mut unset_vars = Vec::new();
     // The native words normally carry `--chdir <workspace_dest>`; the
     // fallback keeps the launch workspace when no `--chdir` is present
     // (e.g. a probe-shaped word stream). `Option` lets a chdir-less probe
     // round-trip as `None` and emit no `--chdir` on re-plan.
     let mut workdir: Option<PathBuf> = Some(fallback_workdir.to_path_buf());
+    let strict_utf8 = |raw: OsString| -> Result<String, String> {
+        raw.into_string()
+            .map_err(|bytes| format!("non-UTF-8 bwrap argument: {}", bytes.to_string_lossy()))
+    };
     let mut idx = 1usize; // skip program binary
     while idx < words.len() {
-        match words[idx].as_str() {
+        // Every bwrap flag is ASCII; only the argument words may carry raw
+        // non-UTF-8 bytes, and those are handled as OsString/PathBuf below.
+        let Some(flag) = words[idx].to_str() else {
+            idx += 1;
+            continue;
+        };
+        match flag {
             "--" => break,
             "--ro-bind" if idx + 2 < words.len() => {
-                let src = PathBuf::from(&words[idx + 1]);
-                let dst = PathBuf::from(&words[idx + 2]);
-                if masks.contains(&super::bwrap::Mask::File(dst.clone())) {
-                    mounts.push(spawn_sandbox::MountSpec::MaskFile {
+                let src = PathBuf::from(words[idx + 1].clone());
+                let dst = PathBuf::from(words[idx + 2].clone());
+                if masks.contains(&Mask::File(dst.clone())) {
+                    mounts.push(MountSpec::MaskFile {
                         empty_file: src,
                         dst,
                     });
                 } else {
-                    mounts.push(spawn_sandbox::MountSpec::RoBind { src, dst });
+                    mounts.push(MountSpec::RoBind { src, dst });
                 }
                 idx += 3;
             }
@@ -227,69 +274,71 @@ fn parse_bwrap_words(
             // `RoBind` would make the re-planned argv demand a source that
             // the native plan treated as best-effort.
             "--ro-bind-try" if idx + 2 < words.len() => {
-                mounts.push(spawn_sandbox::MountSpec::RoBindTry {
-                    src: PathBuf::from(&words[idx + 1]),
-                    dst: PathBuf::from(&words[idx + 2]),
+                mounts.push(MountSpec::RoBindTry {
+                    src: PathBuf::from(words[idx + 1].clone()),
+                    dst: PathBuf::from(words[idx + 2].clone()),
                 });
                 idx += 3;
             }
             "--bind" if idx + 2 < words.len() => {
-                mounts.push(spawn_sandbox::MountSpec::RwBind {
-                    src: PathBuf::from(&words[idx + 1]),
-                    dst: PathBuf::from(&words[idx + 2]),
+                mounts.push(MountSpec::RwBind {
+                    src: PathBuf::from(words[idx + 1].clone()),
+                    dst: PathBuf::from(words[idx + 2].clone()),
                 });
                 idx += 3;
             }
             "--tmpfs" if idx + 1 < words.len() => {
-                mounts.push(spawn_sandbox::MountSpec::Tmpfs {
-                    dst: PathBuf::from(&words[idx + 1]),
+                mounts.push(MountSpec::Tmpfs {
+                    dst: PathBuf::from(words[idx + 1].clone()),
                     size_bytes: None,
                 });
                 idx += 2;
             }
             "--dev" if idx + 1 < words.len() => {
-                mounts.push(spawn_sandbox::MountSpec::Dev);
+                mounts.push(MountSpec::Dev);
                 idx += 2;
             }
             "--proc" if idx + 1 < words.len() => {
-                mounts.push(spawn_sandbox::MountSpec::Proc);
+                mounts.push(MountSpec::Proc);
                 idx += 2;
             }
             "--symlink" if idx + 2 < words.len() => {
-                mounts.push(spawn_sandbox::MountSpec::Symlink {
-                    target: words[idx + 1].clone(),
-                    link: PathBuf::from(&words[idx + 2]),
+                mounts.push(MountSpec::Symlink {
+                    target: PathBuf::from(words[idx + 1].clone()),
+                    link: PathBuf::from(words[idx + 2].clone()),
                 });
                 idx += 3;
             }
             "--dir" if idx + 1 < words.len() => {
-                mounts.push(spawn_sandbox::MountSpec::Dir {
-                    dst: PathBuf::from(&words[idx + 1]),
+                mounts.push(MountSpec::Dir {
+                    dst: PathBuf::from(words[idx + 1].clone()),
                 });
                 idx += 2;
             }
             "--remount-ro" if idx + 1 < words.len() => {
-                mounts.push(spawn_sandbox::MountSpec::RemountRo {
-                    dst: PathBuf::from(&words[idx + 1]),
+                mounts.push(MountSpec::RemountRo {
+                    dst: PathBuf::from(words[idx + 1].clone()),
                 });
                 idx += 2;
             }
             "--setenv" if idx + 2 < words.len() => {
-                vars.insert(words[idx + 1].clone(), words[idx + 2].clone());
+                let key = strict_utf8(words[idx + 1].clone())?;
+                let value = strict_utf8(words[idx + 2].clone())?;
+                vars.insert(key, value);
                 idx += 3;
             }
             "--unsetenv" if idx + 1 < words.len() => {
-                unset_vars.push(words[idx + 1].clone());
+                unset_vars.push(strict_utf8(words[idx + 1].clone())?);
                 idx += 2;
             }
             "--chdir" if idx + 1 < words.len() => {
-                workdir = Some(PathBuf::from(&words[idx + 1]));
+                workdir = Some(PathBuf::from(words[idx + 1].clone()));
                 idx += 2;
             }
             _ => idx += 1,
         }
     }
-    (mounts, vars, unset_vars, workdir)
+    Ok((mounts, vars, unset_vars, workdir))
 }
 
 impl EngineView for BwrapView {
