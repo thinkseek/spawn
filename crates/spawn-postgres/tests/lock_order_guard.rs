@@ -46,6 +46,11 @@ const LOCK_D6_REFS: &str = "1399957360";
 /// for it, one at a time (AR-5C). Taken after L0 and after the control
 /// lock, before L3.
 const LOCK_NODE_NAME: &str = "1399957403";
+/// A session's admission (`(1399957404, hashtext(<schema>/<session>))`):
+/// a delivery to a node from the session, a local delivery's command into
+/// it, and any other command into it, one at a time (AR-5C). Taken after
+/// L0 and after the control lock, before the node-name lock and L3.
+const LOCK_SESSION_ADMISSION: &str = "1399957404";
 
 /// Explicitly audited write functions exempt from calling
 /// `spawn_lock_migrate_shared()`. Must remain empty unless an exemption has a
@@ -60,6 +65,7 @@ enum AdvisoryLockTier {
     L2Control,
     L2CostFold,
     L2D6Ref,
+    L2SessionAdmission,
     L2NodeName,
     L3Session,
 }
@@ -69,7 +75,11 @@ impl AdvisoryLockTier {
         match self {
             Self::L1LandingHold => 1,
             Self::L0SchemaMigrate => 2,
-            Self::L2Control | Self::L2CostFold | Self::L2D6Ref | Self::L2NodeName => 3,
+            Self::L2Control
+            | Self::L2CostFold
+            | Self::L2D6Ref
+            | Self::L2SessionAdmission
+            | Self::L2NodeName => 3,
             Self::L3Session => 4,
         }
     }
@@ -77,7 +87,12 @@ impl AdvisoryLockTier {
     const fn is_inner_under_l0(self) -> bool {
         matches!(
             self,
-            Self::L2Control | Self::L2CostFold | Self::L2D6Ref | Self::L2NodeName | Self::L3Session
+            Self::L2Control
+                | Self::L2CostFold
+                | Self::L2D6Ref
+                | Self::L2SessionAdmission
+                | Self::L2NodeName
+                | Self::L3Session
         )
     }
 
@@ -88,6 +103,7 @@ impl AdvisoryLockTier {
             LOCK_L2_CONTROL => Some(Self::L2Control),
             LOCK_COST_FOLD => Some(Self::L2CostFold),
             LOCK_D6_REFS => Some(Self::L2D6Ref),
+            LOCK_SESSION_ADMISSION => Some(Self::L2SessionAdmission),
             LOCK_NODE_NAME => Some(Self::L2NodeName),
             LOCK_L3_SESSION => Some(Self::L3Session),
             _ => None,
@@ -100,7 +116,14 @@ impl AdvisoryLockTier {
         }
         match self {
             Self::L1LandingHold | Self::L0SchemaMigrate => true,
-            Self::L2Control => matches!(next, Self::L2Control | Self::L2NodeName | Self::L3Session),
+            Self::L2Control => matches!(
+                next,
+                Self::L2Control | Self::L2SessionAdmission | Self::L2NodeName | Self::L3Session
+            ),
+            Self::L2SessionAdmission => matches!(
+                next,
+                Self::L2SessionAdmission | Self::L2NodeName | Self::L3Session
+            ),
             Self::L2CostFold => next == Self::L2CostFold,
             Self::L2D6Ref => next == Self::L2D6Ref,
             Self::L2NodeName => matches!(next, Self::L2NodeName | Self::L3Session),
@@ -117,6 +140,7 @@ impl fmt::Display for AdvisoryLockTier {
             Self::L2Control => write!(f, "L2({LOCK_L2_CONTROL})"),
             Self::L2CostFold => write!(f, "CostLeaf({LOCK_COST_FOLD})"),
             Self::L2D6Ref => write!(f, "D6RefLeaf({LOCK_D6_REFS})"),
+            Self::L2SessionAdmission => write!(f, "SessionAdmission({LOCK_SESSION_ADMISSION})"),
             Self::L2NodeName => write!(f, "NodeName({LOCK_NODE_NAME})"),
             Self::L3Session => write!(f, "L3({LOCK_L3_SESSION})"),
         }
@@ -2380,6 +2404,128 @@ fn mutation_orders_the_node_name_lock_after_control_and_before_l3() {
             "spawn_node_admin",
             "spawn_node_enroll_token",
             "spawn_remote_job_enqueue"
+        ]
+    );
+}
+
+/// The session admission lock (AR-5C) sits in L2: after L0 and the control
+/// lock, before the node-name lock and L3; taken before the control lock,
+/// after the name lock or L3, or with no L0 before it, is refused.
+#[test]
+fn mutation_orders_the_session_admission_lock_after_control_and_before_l3() {
+    let ordered = wrap_with_valid_bootstrap(
+        "create or replace function spawn_admission_ordered() returns void language plpgsql as $$\n\
+         begin\n\
+             perform spawn_lock_migrate_shared();\n\
+             perform pg_advisory_xact_lock(1399957402, 0);\n\
+             perform pg_advisory_xact_lock(1399957404, hashtext('s'));\n\
+             perform pg_advisory_xact_lock(1399957403, hashtext('mac24'));\n\
+             perform pg_advisory_xact_lock(1399957401, hashtext('s'));\n\
+         end $$;",
+        true,
+    );
+    assert!(
+        audit_schema_sql(&ordered).is_ok(),
+        "L0 -> L2 -> admission -> name -> L3: {:?}",
+        audit_schema_sql(&ordered).err()
+    );
+
+    let before_control = wrap_with_valid_bootstrap(
+        "create or replace function spawn_admission_before_control() returns void language plpgsql as $$\n\
+         begin\n\
+             perform spawn_lock_migrate_shared();\n\
+             perform pg_advisory_xact_lock(1399957404, hashtext('s'));\n\
+             perform pg_advisory_xact_lock(1399957402, 0);\n\
+         end $$;",
+        true,
+    );
+    let errs = audit_schema_sql(&before_control).expect_err("admission -> L2 control must fail");
+    assert!(
+        errs.iter().any(|err| matches!(
+            err,
+            Violation::InvalidLockOrder {
+                scope,
+                prev: AdvisoryLockTier::L2SessionAdmission,
+                next: AdvisoryLockTier::L2Control,
+                ..
+            } if scope == "spawn_admission_before_control"
+        )),
+        "expected admission -> L2 InvalidLockOrder, got {errs:?}"
+    );
+
+    let after_l3 = wrap_with_valid_bootstrap(
+        "create or replace function spawn_admission_after_l3() returns void language plpgsql as $$\n\
+         begin\n\
+             perform spawn_lock_migrate_shared();\n\
+             perform pg_advisory_xact_lock(1399957401, hashtext('s'));\n\
+             perform pg_advisory_xact_lock(1399957404, hashtext('s'));\n\
+         end $$;",
+        true,
+    );
+    let errs = audit_schema_sql(&after_l3).expect_err("L3 -> admission must fail");
+    assert!(
+        errs.iter().any(|err| matches!(
+            err,
+            Violation::InvalidLockOrder {
+                scope,
+                prev: AdvisoryLockTier::L3Session,
+                next: AdvisoryLockTier::L2SessionAdmission,
+                ..
+            } if scope == "spawn_admission_after_l3"
+        )),
+        "expected L3 -> admission InvalidLockOrder, got {errs:?}"
+    );
+
+    let after_name = wrap_with_valid_bootstrap(
+        "create or replace function spawn_admission_after_name() returns void language plpgsql as $$\n\
+         begin\n\
+             perform spawn_lock_migrate_shared();\n\
+             perform pg_advisory_xact_lock(1399957403, hashtext('mac24'));\n\
+             perform pg_advisory_xact_lock(1399957404, hashtext('s'));\n\
+         end $$;",
+        true,
+    );
+    assert!(
+        audit_schema_sql(&after_name).is_err(),
+        "the name lock -> admission must fail"
+    );
+
+    let without_l0 = wrap_with_valid_bootstrap(
+        "create or replace function spawn_admission_without_l0() returns void language plpgsql as $$\n\
+         begin\n\
+             perform pg_advisory_xact_lock(1399957404, hashtext('s'));\n\
+         end $$;",
+        true,
+    );
+    assert!(
+        audit_schema_sql(&without_l0).is_err(),
+        "the admission lock with no L0 before it must fail"
+    );
+}
+
+/// In `schema.sql` exactly the three functions that admit work into a
+/// session take its admission lock (AR-5C): a delivery to a node, a local
+/// delivery's command, and any other command into it.
+#[test]
+fn only_what_admits_work_into_a_session_takes_its_admission_lock() {
+    let mut takers: Vec<&str> = SCHEMA_SQL
+        .split("create or replace function ")
+        .skip(1)
+        .filter(|function| {
+            function
+                .split("$$;")
+                .next()
+                .is_some_and(|body| body.contains("pg_advisory_xact_lock(1399957404,"))
+        })
+        .filter_map(|function| function.split('(').next())
+        .collect();
+    takers.sort_unstable();
+    assert_eq!(
+        takers,
+        [
+            "spawn_session_local_submit",
+            "spawn_task_delivered_remote",
+            "spawn_task_delivery_submit"
         ]
     );
 }

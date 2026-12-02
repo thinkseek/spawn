@@ -2569,8 +2569,9 @@ fn a_remotely_delivered_task_is_never_restarted_locally() {
 /// A session whose task went to a node runs none of it here:
 /// `spawn_session_local_submit` (the dispatcher's and the recovery's
 /// commands that deliver no task) sends it no stale Resume, Input or Start
-/// planned before the delivery, and submits nothing for it; a Stop still
-/// goes. Before the delivery the same session takes commands.
+/// planned before the delivery, nor a pause's Stop (a pause holds no work
+/// of a node's), and submits nothing for it; any other Stop and a discard
+/// still go. Before the delivery the same session takes commands.
 #[test]
 fn a_session_whose_task_went_to_a_node_gets_no_stale_command() {
     use spawn_core::command::{CommandAction, Submission};
@@ -2615,9 +2616,18 @@ fn a_session_whose_task_went_to_a_node_gets_no_stale_command() {
     ] {
         assert_eq!(submit(key, action), None, "{key}");
     }
+    assert_eq!(
+        submit("pause-1-2-exec_3", json!({"type": "stop"})),
+        None,
+        "a pause's Stop"
+    );
     assert!(
         submit("stop-1", json!({"type": "stop"})).is_some(),
         "a Stop"
+    );
+    assert!(
+        submit("discard-1", json!({"type": "discard"})).is_some(),
+        "a discard"
     );
     let keys: Vec<String> = client
         .query(
@@ -2628,7 +2638,187 @@ fn a_session_whose_task_went_to_a_node_gets_no_stale_command() {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert_eq!(keys, ["before-1", "stop-1"]);
+    assert_eq!(keys, ["before-1", "stop-1", "discard-1"]);
+}
+
+/// The dispatcher's command `action`, under `key`, into the session of
+/// `worker` (as [`worker_of`] reads it).
+fn command_to(
+    worker: &(i32, String, String),
+    key: &str,
+    action: Value,
+) -> spawn_core::command::Submission {
+    spawn_core::command::Submission {
+        agent_id: spawn_core::id::AgentId::new(worker.1.as_str()).expect("an agent"),
+        session_id: spawn_core::id::SessionId::new(worker.2.as_str()).expect("a session"),
+        idempotency_key: spawn_core::id::IdempotencyKey::new(key).expect("a key"),
+        action: serde_json::from_value(action).expect("an action"),
+    }
+}
+
+/// The dispatcher's principal.
+fn dispatcher() -> spawn_core::id::Principal {
+    spawn_core::id::Principal::new("spawn-dispatch").expect("a principal")
+}
+
+/// A resident's local delivery of one task, planned before a sibling task
+/// of the same session went to a node, is never sent
+/// (`spawn_task_delivery_submit`, under the session's admission lock): the
+/// session holds a task delivered to a node. Before that, it is sent.
+#[test]
+fn a_residents_sibling_delivery_waits_while_its_task_is_on_a_node() {
+    let (store, _schema) = store("rj_resident_sibling");
+    let mission = store
+        .mission_add("Remote agents", &json!(["/tmp/source.git"]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let remote = store
+        .task_assign(mission, "resident", "core", "fix it remotely", "default")
+        .expect("a task");
+    let sibling = store
+        .task_assign(mission, "resident", "core", "then this", "default")
+        .expect("a task");
+    let worker = worker_of(&store, sibling);
+    let principal = dispatcher();
+    let deliver = |key: &str| {
+        let action = json!({"type": "input", "text": "then this"});
+        store
+            .task_delivery_submit(sibling, &principal, &command_to(&worker, key, action))
+            .expect("submitted or refused")
+    };
+    assert!(deliver(&format!("deliver-{sibling}-0")).is_some(), "before");
+    let mut agent = agent_job("agent-task-sibling1", None);
+    agent.task_id = Some(remote);
+    agent.mission_id = Some(mission);
+    assert!(
+        store
+            .task_delivered_remote(remote, &worker_fence(&worker_of(&store, remote)), &agent)
+            .expect("delivered")
+    );
+    assert_eq!(
+        deliver(&format!("deliver-{sibling}-0-retry-1")),
+        None,
+        "while its sibling is on a node"
+    );
+}
+
+/// A task sent back from a node's work is never delivered to its session
+/// here (`spawn_task_delivery_submit`): its revision goes to a node too,
+/// by `spawn task remote`.
+#[test]
+fn a_task_sent_back_from_a_node_is_never_delivered_here() {
+    let (store, _schema) = store("rj_revise_remote");
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
+        .expect("a task");
+    let mut agent = agent_job("agent-task-revise01", None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker_of(&store, task)), &agent)
+            .expect("delivered")
+    );
+    assert!(
+        store
+            .task_reported_remote(task, &agent.job_id, "done", &"c".repeat(40))
+            .expect("reported")
+    );
+    store
+        .task_review(task, false, "tests fail", None)
+        .expect("sent back");
+    let worker = worker_of(&store, task);
+    assert_eq!(worker.0, 1, "its revision");
+    let action = json!({"type": "input", "text": "fix it"});
+    let sent = store
+        .task_delivery_submit(
+            task,
+            &dispatcher(),
+            &command_to(&worker, &format!("deliver-{task}-1"), action),
+        )
+        .expect("submitted or refused");
+    assert_eq!(sent, None);
+}
+
+/// A completed remote return being published (reserved,
+/// `spawn_task_remote_return_reserve`) holds off a cancel and a reassign of
+/// its task (55000, nothing recorded); once released, both go. A
+/// reservation is its publication's alone: the same again is true, another
+/// head at its epoch or another job false, and a later epoch of the job
+/// takes it over. A task no longer delivered as the job reserves nothing.
+#[test]
+fn a_publication_under_way_holds_off_a_cancel_and_a_reassign() {
+    let (store, schema) = store("rj_return_reserve");
+    let mut client = admin(&schema);
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
+        .expect("a task");
+    let mut agent = agent_job("agent-task-reserve1", None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker_of(&store, task)), &agent)
+            .expect("delivered")
+    );
+    let job = agent.job_id.as_str();
+    let (head, other) = ("d".repeat(40), "e".repeat(40));
+    let reserve = |job: &str, epoch: i64, head: &str| {
+        store
+            .remote_return_reserve(task, job, epoch, head)
+            .expect("reserved or refused")
+    };
+    assert!(reserve(job, 1, &head), "reserved");
+    assert!(reserve(job, 1, &head), "the same publication again");
+    assert!(!reserve(job, 1, &other), "another head at its epoch");
+    assert!(!reserve("agent-task-another1", 1, &head), "another job");
+    let refused = |what: &str| {
+        let sql = if what == "cancel" {
+            "select spawn_task_cancel($1)"
+        } else {
+            "select spawn_task_reassign($1, 'to a fresh worker')"
+        };
+        admin(&schema)
+            .query_one(sql, &[&task])
+            .expect_err(what)
+            .code()
+            .map(postgres::error::SqlState::code)
+            .map(str::to_string)
+    };
+    for what in ["cancel", "reassign"] {
+        assert_eq!(refused(what).as_deref(), Some("55000"), "{what}");
+    }
+    assert!(reserve(job, 2, &other), "a later epoch takes it over");
+    store
+        .remote_return_release(task, job, 1)
+        .expect("an earlier epoch's release");
+    assert_eq!(refused("cancel").as_deref(), Some("55000"), "still held");
+    store.remote_return_release(task, job, 2).expect("released");
+    let cancelled: i64 = client
+        .query_one(
+            "select count(*) from spawn_events
+              where kind #>> '{detail,record,type}' = 'task.cancelled'",
+            &[],
+        )
+        .expect("the records")
+        .get(0);
+    assert_eq!(cancelled, 0, "nothing recorded while held");
+    store
+        .task_reassign(task, Some("to a fresh worker"))
+        .expect("reassigned once released");
+    assert!(!reserve(job, 3, &head), "no longer delivered as the job");
+    let reservations: i64 = client
+        .query_one("select count(*) from spawn_remote_return_locks", &[])
+        .expect("the reservations")
+        .get(0);
+    assert_eq!(reservations, 0);
 }
 
 /// A dead-lettered agent job its delivered task still waits on outlives
