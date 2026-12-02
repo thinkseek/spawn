@@ -4,6 +4,7 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   CircleDashed,
+  FileCode,
   Link2,
   Maximize2,
   Minimize2,
@@ -17,13 +18,15 @@ import {
 import type { ReactNode } from "react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { FeatureLocale, FeatureMission, RelationKind } from "../../features";
+import type { FeatureLocale, FeatureMission, FeatureState, RelationKind } from "../../features";
 import {
   RELATION_KINDS,
   STATE_INFO,
   STATES,
   featureKindLabel,
+  featureSummary,
   missionText,
+  objectiveName,
   relationLabel,
   stateLabel,
 } from "../../features";
@@ -48,20 +51,23 @@ import {
   allBranchIds,
   ancestorsOf,
   defaultExpandedIds,
+  focusedRelationEdges,
   gestureEnd,
   gesturePointerDown,
   gesturePointerMove,
   gesturePointerUp,
+  isHierarchyRedundantRelation,
   layoutMindMap,
   mindMapGraphIdentity,
   mindMapNodeTitle,
   moveViewport,
   reconcileExpandedIds,
-  focusedRelationEdges,
   revealViewport,
+  selectVisibleRelationLabels,
   shouldAutoFitOnInspectorToggle,
-  visibleCanvasRect,
   shouldAutoFitOnRefresh,
+  summarizeFeatureLinks,
+  visibleCanvasRect,
   wheelZoomFactor,
 } from "../../featuresGraph";
 import { FOCUS_RING, chip, cx, tr, useLocale } from "../ui";
@@ -255,10 +261,13 @@ export function FeatureMindMap({
 
   // Run auto-fit ONLY when `fitRequest` is explicitly incremented (initial
   // mount, real graph identity change, Expand all / Collapse to branches, or
-  // inspector toggle before manual pan/zoom).
+  // inspector toggle before manual pan/zoom). Skip if an explicit node focus
+  // jump already claimed the viewport.
   useEffect(() => {
     if (fitRequest === 0) return;
-    const raf = window.requestAnimationFrame(() => fitToView());
+    const raf = window.requestAnimationFrame(() => {
+      if (!userTransformedRef.current) fitToView();
+    });
     return () => window.cancelAnimationFrame(raf);
   }, [fitRequest, fitToView]);
 
@@ -280,12 +289,13 @@ export function FeatureMindMap({
   }, []);
 
   // Center on focused node when triggered explicitly (e.g. clicking a link in
-  // Inspector), in the part of the canvas the inspector leaves in view.
+  // Inspector or Architecture view), in the part of the canvas the inspector leaves in view.
   useEffect(() => {
     if (focusTrigger === 0 || !selectedNodeId) return;
     const pos = layout.nodeMap[selectedNodeId];
     const visible = visibleRect();
     if (!pos || !visible) return;
+    userTransformedRef.current = true;
     setViewport(revealViewport(transformRef.current, pos, visible, "center"));
   }, [focusTrigger, selectedNodeId, layout.nodeMap, setViewport, visibleRect]);
 
@@ -518,10 +528,36 @@ export function FeatureMindMap({
     });
   }, []);
 
+  const hasNonRedundantContains = useMemo(() => {
+    if (relationIndex.countsByKind.contains === 0) return false;
+    for (const [sourceId, rels] of Object.entries(relationIndex.outgoing)) {
+      for (const rel of rels) {
+        if (rel.kind === "contains" && !isHierarchyRedundantRelation(tree, sourceId, rel)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }, [relationIndex, tree]);
+
   const presentRelationKinds = useMemo(
-    () => RELATION_KINDS.filter((kind) => relationIndex.countsByKind[kind] > 0),
-    [relationIndex],
+    () =>
+      RELATION_KINDS.filter(
+        (kind) =>
+          relationIndex.countsByKind[kind] > 0 &&
+          (kind !== "contains" || hasNonRedundantContains),
+      ),
+    [relationIndex, hasNonRedundantContains],
   );
+  const focusSummary = useMemo(() => {
+    if (!activeFocusId) return null;
+    const focused = tree.nodes[activeFocusId];
+    if (!focused?.feature) return null;
+    const links = summarizeFeatureLinks(focused.feature.id, tree, relationIndex);
+    if (links.total === 0) return null;
+    const title = mindMapNodeTitle(focused, locale, missionText(mission, locale));
+    return { title, ...links };
+  }, [activeFocusId, tree, relationIndex, locale, mission]);
   const activeLinkKinds = presentRelationKinds.filter((kind) => activeRelations.has(kind)).length;
   const [linksOpen, setLinksOpen] = useState(false);
   const linksRef = useRef<HTMLDivElement | null>(null);
@@ -788,6 +824,7 @@ export function FeatureMindMap({
         >
           <MindMapScene
             layout={layout}
+            tree={tree}
             selectedNodeId={selectedNodeId}
             activeFocusId={activeFocusId}
             connectedNodeIds={connectedNodeIds}
@@ -801,12 +838,31 @@ export function FeatureMindMap({
           />
         </div>
 
-        {narrowed && (
-          <div className="tnum pointer-events-none absolute bottom-3 left-3 rounded-chip border border-surface-border bg-surface/95 px-2 py-0.5 text-micro text-muted-foreground shadow-card">
-            {tr(
-              locale,
-              `显示 ${layout.totalVisibleFeatures}/${mission.features.length}`,
-              `${layout.totalVisibleFeatures}/${mission.features.length} shown`,
+        {(narrowed || focusSummary) && (
+          <div className="pointer-events-none absolute bottom-3 left-3 flex flex-col items-start gap-1.5">
+            {focusSummary && (
+              <div
+                data-mindmap-focus-summary="true"
+                className="tnum rounded-chip border border-surface-border bg-surface/95 px-2.5 py-1 text-micro text-foreground shadow-card"
+              >
+                <span className="font-medium">{focusSummary.title}</span>
+                <span className="text-muted-foreground">
+                  {tr(
+                    locale,
+                    ` · 依赖 ${focusSummary.outgoing} 项 · 被 ${focusSummary.incoming} 项依赖`,
+                    ` · ${focusSummary.outgoing} out · ${focusSummary.incoming} in`,
+                  )}
+                </span>
+              </div>
+            )}
+            {narrowed && (
+              <div className="tnum rounded-chip border border-surface-border bg-surface/95 px-2 py-0.5 text-micro text-muted-foreground shadow-card">
+                {tr(
+                  locale,
+                  `显示 ${layout.totalVisibleFeatures}/${mission.features.length}`,
+                  `${layout.totalVisibleFeatures}/${mission.features.length} shown`,
+                )}
+              </div>
             )}
           </div>
         )}
@@ -873,6 +929,7 @@ export function FeatureMindMap({
  * renders none of this again. */
 const MindMapScene = memo(function MindMapScene({
   layout,
+  tree,
   selectedNodeId,
   activeFocusId,
   connectedNodeIds,
@@ -885,6 +942,7 @@ const MindMapScene = memo(function MindMapScene({
   onHoverNode,
 }: {
   layout: MindMapLayout;
+  tree: FeatureMindMapTree;
   selectedNodeId: string | null;
   activeFocusId: string | null;
   connectedNodeIds: ReadonlySet<string>;
@@ -897,6 +955,10 @@ const MindMapScene = memo(function MindMapScene({
   onHoverNode: (nodeId: string | null) => void;
 }) {
   const relationEdges = focusedRelationEdges(layout.relationEdges, activeFocusId, showAllRelations);
+  const visibleLabelIds = useMemo(
+    () => selectVisibleRelationLabels(relationEdges, activeFocusId),
+    [relationEdges, activeFocusId],
+  );
   return (
     <>
       {/* SVG Layer: Hierarchy curves + Typed relation arcs */}
@@ -923,7 +985,7 @@ const MindMapScene = memo(function MindMapScene({
           ))}
         </defs>
 
-        {/* Hierarchy Bezier edges */}
+        {/* Orthogonal trunk hierarchy edges */}
         <g>
           {layout.hierarchyEdges.map((edge) => {
             const highlighted =
@@ -950,6 +1012,7 @@ const MindMapScene = memo(function MindMapScene({
               key={edge.id}
               edge={edge}
               activeFocusId={activeFocusId}
+              showLabel={visibleLabelIds.has(edge.id)}
               locale={locale}
             />
           ))}
@@ -961,6 +1024,7 @@ const MindMapScene = memo(function MindMapScene({
         <MindMapNodeCard
           key={positioned.id}
           positioned={positioned}
+          tree={tree}
           selected={selectedNodeId === positioned.id}
           connected={activeFocusId !== null && connectedNodeIds.has(positioned.id)}
           hasFocus={activeFocusId !== null}
@@ -979,31 +1043,38 @@ const MindMapScene = memo(function MindMapScene({
 function RelationArc({
   edge,
   activeFocusId,
+  showLabel,
   locale,
 }: {
   edge: MindMapRelationEdge;
   activeFocusId: string | null;
+  showLabel: boolean;
   locale: FeatureLocale;
 }) {
   const meta = RELATION_META[edge.kind];
-  const kindLabel = relationLabel(edge.kind, locale);
-  const connected =
-    activeFocusId !== null &&
-    (edge.sourceId === activeFocusId || edge.targetId === activeFocusId);
+  const isOutgoing = activeFocusId !== null && edge.sourceId === activeFocusId;
+  const isIncoming = activeFocusId !== null && edge.targetId === activeFocusId;
+  const connected = isOutgoing || isIncoming;
+  const kindLabel = relationLabel(
+    edge.kind,
+    locale,
+    isIncoming && !isOutgoing,
+  );
   const dimmed = activeFocusId !== null && !connected;
   const labelText = edge.label ? `${kindLabel}: ${edge.label}` : kindLabel;
+  const dashArray = isIncoming && !isOutgoing ? (meta.dashArray ?? "4 3") : meta.dashArray;
 
   return (
-    <g opacity={dimmed ? 0.16 : connected ? 1 : 0.72}>
+    <g opacity={dimmed ? 0.08 : connected ? (isOutgoing ? 0.96 : 0.78) : 0.22}>
       <path
         d={edge.path}
         fill="none"
         stroke={meta.strokeVar}
-        strokeWidth={connected ? 2.25 : 1.5}
-        strokeDasharray={meta.dashArray}
+        strokeWidth={connected ? (isOutgoing ? 2.1 : 1.65) : 1.15}
+        strokeDasharray={dashArray}
         markerEnd={`url(#arrow-${edge.kind})`}
       />
-      {connected && (
+      {connected && showLabel && (
         <g transform={`translate(${edge.labelX}, ${edge.labelY})`}>
           <rect
             x={-Math.min(110, labelText.length * 3.4 + 10)}
@@ -1030,8 +1101,31 @@ function RelationArc({
   );
 }
 
+function StateMiniBar({
+  counts,
+  total,
+}: {
+  counts: Record<FeatureState, number>;
+  total: number;
+}) {
+  if (total <= 0) return null;
+  const pct = (n: number) => `${Math.round((n / total) * 1000) / 10}%`;
+  return (
+    <span
+      aria-hidden="true"
+      className="flex h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-inset"
+    >
+      {counts.live > 0 && <span style={{ width: pct(counts.live) }} className="bg-ok-mark" />}
+      {counts.verified > 0 && <span style={{ width: pct(counts.verified) }} className="bg-success/65" />}
+      {counts.implemented > 0 && <span style={{ width: pct(counts.implemented) }} className="bg-info" />}
+      {counts.planned > 0 && <span style={{ width: pct(counts.planned) }} className="bg-line-strong" />}
+    </span>
+  );
+}
+
 function MindMapNodeCard({
   positioned,
+  tree,
   selected,
   connected,
   hasFocus,
@@ -1043,6 +1137,7 @@ function MindMapNodeCard({
   onHoverChange,
 }: {
   positioned: PositionedMindMapNode;
+  tree: FeatureMindMapTree;
   selected: boolean;
   connected: boolean;
   hasFocus: boolean;
@@ -1056,10 +1151,26 @@ function MindMapNodeCard({
   const { node } = positioned;
   const feature = node.feature;
 
-  const relationCount = feature
-    ? (relationIndex.outgoing[feature.id]?.length ?? 0) +
-      (relationIndex.incoming[feature.id]?.length ?? 0)
-    : 0;
+  const linkSummary = feature
+    ? summarizeFeatureLinks(feature.id, tree, relationIndex)
+    : { outgoing: 0, incoming: 0, total: 0 };
+  const summaryText = feature ? featureSummary(feature, locale) : null;
+  const fallbackSubtitle =
+    feature && !summaryText
+      ? positioned.hasChildren
+        ? tr(
+            locale,
+            `包含 ${node.descendantCount} 项子能力`,
+            `Owns ${node.descendantCount} sub-capabilities`,
+          )
+        : feature.objectives.length > 0
+          ? tr(
+              locale,
+              `关联目标 ${feature.objectives.slice(0, 3).map((obj) => objectiveName(0, obj).replace(/^0\//, "#")).join(", ")}`,
+              `Goals ${feature.objectives.slice(0, 3).join(", ")}`,
+            )
+          : null
+      : null;
 
   const dimmed = positioned.isDimmed || (hasFocus && !connected && !selected);
   const displayTitle = mindMapNodeTitle(node, locale, missionHeading);
@@ -1150,30 +1261,80 @@ function MindMapNodeCard({
               </span>
             </div>
 
-            <div
-              className="truncate text-label font-semibold text-foreground"
-              title={hoverTitle}
-            >
-              {displayTitle}
+            <div className="min-w-0">
+              <div
+                className="truncate text-label font-semibold text-foreground"
+                title={hoverTitle}
+              >
+                {displayTitle}
+              </div>
+              {(summaryText || fallbackSubtitle) && (
+                <div
+                  className="mt-0.5 line-clamp-2 text-micro leading-[1.35] text-muted-foreground"
+                  title={summaryText ?? fallbackSubtitle ?? undefined}
+                >
+                  {summaryText ?? fallbackSubtitle}
+                </div>
+              )}
             </div>
 
             <div className="flex min-w-0 items-center gap-2 text-micro text-faint-foreground">
-              <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                {feature.objectives.length > 0 && (
-                  <span className="tnum">
-                    {tr(locale, `目标 ${feature.objectives.length}`, `${feature.objectives.length} goal${feature.objectives.length === 1 ? "" : "s"}`)}
+              {positioned.hasChildren ? (
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <StateMiniBar counts={node.stateCounts} total={node.totalFeatures} />
+                  <span className="tnum truncate text-muted-foreground">
+                    {tr(locale, `${node.descendantCount} 项`, `${node.descendantCount}`)}
                   </span>
-                )}
-                {relationCount > 0 && (
-                  <span
-                    className="tnum inline-flex items-center gap-0.5 text-info"
-                    title={tr(locale, `${relationCount} 条关联`, `${relationCount} typed link(s)`)}
-                  >
-                    <Link2 size={10} />
-                    {relationCount}
-                  </span>
-                )}
-              </span>
+                  {node.totalFiles > 0 && (
+                    <span className="tnum inline-flex items-center gap-0.5">
+                      <FileCode size={10} aria-hidden="true" />
+                      {node.totalFiles}
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <span className="flex min-w-0 items-center gap-2">
+                  {feature.files.length > 0 && (
+                    <span
+                      className="tnum inline-flex items-center gap-0.5"
+                      title={tr(
+                        locale,
+                        `关联 ${feature.files.length} 个代码文件`,
+                        `${feature.files.length} repo file${feature.files.length === 1 ? "" : "s"}`,
+                      )}
+                    >
+                      <FileCode size={10} aria-hidden="true" />
+                      {tr(locale, `${feature.files.length} 文件`, `${feature.files.length}f`)}
+                    </span>
+                  )}
+                  {feature.objectives.length > 0 && (
+                    <span className="tnum">
+                      {tr(locale, `目标 ${feature.objectives.length}`, `${feature.objectives.length} goal${feature.objectives.length === 1 ? "" : "s"}`)}
+                    </span>
+                  )}
+                </span>
+              )}
+
+              {linkSummary.total > 0 && (
+                <span
+                  className="tnum ml-auto flex shrink-0 items-center gap-1 text-info"
+                  title={tr(
+                    locale,
+                    `依赖 ${linkSummary.outgoing} 项 · 被 ${linkSummary.incoming} 项依赖`,
+                    `${linkSummary.outgoing} outgoing · ${linkSummary.incoming} incoming link(s)`,
+                  )}
+                >
+                  <Link2 size={10} aria-hidden="true" />
+                  {linkSummary.outgoing > 0 && (
+                    <span>{tr(locale, `依${linkSummary.outgoing}`, `→${linkSummary.outgoing}`)}</span>
+                  )}
+                  {linkSummary.incoming > 0 && (
+                    <span className="text-muted-foreground">
+                      {tr(locale, `被${linkSummary.incoming}`, `←${linkSummary.incoming}`)}
+                    </span>
+                  )}
+                </span>
+              )}
             </div>
           </>
         ) : (
@@ -1189,10 +1350,17 @@ function MindMapNodeCard({
               </span>
             </div>
             <div className="flex items-center gap-2 text-micro text-muted-foreground">
+              <StateMiniBar counts={node.stateCounts} total={node.totalFeatures} />
               <span className="tnum font-medium">
-                {tr(locale, `${node.totalFeatures} 项能力`, `${node.totalFeatures} capabilit${node.totalFeatures === 1 ? "y" : "ies"}`)}
+                {tr(locale, `${node.totalFeatures} 项`, `${node.totalFeatures}`)}
               </span>
-              <span className="flex items-center gap-1.5">
+              {node.totalFiles > 0 && (
+                <span className="tnum inline-flex items-center gap-0.5 text-faint-foreground">
+                  <FileCode size={10} aria-hidden="true" />
+                  {node.totalFiles}
+                </span>
+              )}
+              <span className="ml-auto flex items-center gap-1.5">
                 {STATES.map((state) =>
                   node.stateCounts[state] > 0 ? (
                     <span
