@@ -770,3 +770,202 @@ fn read_with_remove_identity_guard_keeps_racing_repair_replacement() {
         "guard must not unlink the replacement inode"
     );
 }
+
+/// PR#399 R6 P1-1: `Store::commit`'s staged-verify + atomic rename install
+/// must take the same `.repair.lock` that serializes damage removal and
+/// `put_or_repair_bytes`'s repair install. Deterministic race: the test
+/// thread holds the exclusive repair lock; a `commit` thread verifies its
+/// staged bytes and then parks in the repair flock (rendezvous observed via
+/// the `/proc/locks` waiter line); releasing the test lock lets the commit
+/// rename the staged object into place and read it back verified.
+#[test]
+fn commit_serializes_behind_repair_lock() {
+    let scratch = Scratch::new("r6-1-commit-repair-lock");
+    let store = Arc::new(Store::open(scratch.join("cas")).expect("open cas"));
+    let payload = b"r6-1-commit-lock-race-payload".to_vec();
+    let digest = sha256_of(&payload);
+
+    let (mut staged_file, staged_path) = store
+        .temp_file("r6-1-commit-stage")
+        .expect("stage staged payload");
+    staged_file
+        .write_all(&payload)
+        .and_then(|()| staged_file.flush())
+        .expect("write staged payload");
+    drop(staged_file);
+
+    // Hold the exclusive repair lock from the test thread, exactly as a
+    // repair critical section would.
+    let lock_path = store.object_repair_lock_path();
+    let test_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .expect("open test repair lock");
+    test_lock.lock().expect("test holds exclusive repair lock");
+    let lock_meta = fs::metadata(&lock_path).expect("lock meta");
+    let lock_dev = lock_meta.dev();
+    let lock_ino = lock_meta.ino();
+
+    let commit_store = Arc::clone(&store);
+    let commit_path = staged_path.clone();
+    let commit_digest = digest.clone();
+    let committer =
+        std::thread::spawn(move || commit_store.commit(NS_DATA, &commit_path, &commit_digest));
+
+    wait_for_repair_lock_waiter(lock_dev, lock_ino, Duration::from_secs(15));
+
+    // The committer verified the staged bytes and is parked before the
+    // rename; the staged file is still present in `tmp/`.
+    assert!(
+        staged_path.exists(),
+        "staged file must remain in place while the commit waits for the repair lock"
+    );
+
+    drop(test_lock);
+    let commit_outcome = committer.join().expect("committer thread joined");
+    let target = commit_outcome.expect("commit installs after the repair lock is released");
+    assert_eq!(target, store.object_path(&digest));
+    assert!(
+        !staged_path.exists(),
+        "staged path is renamed into the object store"
+    );
+    let got = store.read(&digest).expect("committed object reads back");
+    assert_eq!(got, payload);
+    store.verify(&digest).expect("committed object verifies");
+}
+
+/// PR#399 R6 P1-2: the bounded reader must keep its opened `File` alive
+/// through the repair-lock acquire and the inode identity guard. The old
+/// `file.take(max_len + 1).read_to_end(..)` moved the `File` into the
+/// `Take` wrapper and closed the fd at the end of the read statement, so
+/// while the reader was parked on the repair flock no fd pinned the old
+/// inode. This test (a) proves via the process-wide `/proc/self/fd` table
+/// that the parked bounded reader still holds an fd on the exact old object
+/// inode, and (b) runs the same rename-replacement race as the unbounded R5
+/// test: the identity guard must spare the replacement and the original
+/// Mismatch must surface.
+#[test]
+fn read_with_bounded_fd_liveness_and_rename_race() {
+    let scratch = Scratch::new("r6-2-bounded-fd-race");
+    let store = Arc::new(Store::open(scratch.join("cas")).expect("open cas"));
+    let original = b"r6-2-bounded-fd-race-original-corrupt-payload".to_vec();
+    let digest = sha256_of(&original);
+
+    // Install the object once, then corrupt its bytes in place (same length,
+    // one flipped byte) so the bounded reader reaches the hash-mismatch
+    // Remove arm.
+    let (_, stored) = store
+        .put_or_repair_bytes(NS_DATA, &original)
+        .expect("initial install");
+    assert!(stored);
+    let object_path = store.object_path(&digest);
+    let mut perms = fs::metadata(&object_path).expect("meta").permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&object_path, perms).expect("chmod corrupt target writable");
+    let mut corrupt = fs::read(&object_path).expect("read object to corrupt");
+    assert_eq!(corrupt.len(), original.len());
+    corrupt[0] ^= 0xFF;
+    fs::write(&object_path, &corrupt).expect("write corrupt bytes");
+    let old_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("old inode meta");
+        (meta.dev(), meta.ino())
+    };
+    // Bound comfortably above the (corrupt) file length so the size gates
+    // pass and the capped read consumes the whole file.
+    let max_len = u64::try_from(original.len()).unwrap_or(u64::MAX) + 1;
+
+    // Hold the exclusive repair lock so the reader parks in
+    // `lock_object_repair()` after opening/reading/hashing the old inode.
+    let lock_path = store.object_repair_lock_path();
+    let test_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .expect("open test repair lock");
+    test_lock.lock().expect("test holds exclusive repair lock");
+    let lock_meta = fs::metadata(&lock_path).expect("lock meta");
+    let lock_dev = lock_meta.dev();
+    let lock_ino = lock_meta.ino();
+
+    let reader_store = Arc::clone(&store);
+    let reader_digest = digest.clone();
+    let reader = std::thread::spawn(move || {
+        reader_store.read_with_bounded(&reader_digest, OnDamage::Remove, max_len)
+    });
+
+    wait_for_repair_lock_waiter(lock_dev, lock_ino, Duration::from_secs(15));
+
+    // FD-liveness assertion: the parked reader must still have an open fd
+    // whose underlying inode is the corrupt old object inode. `/proc/self/fd`
+    // is the process-wide fd table shared by every thread; `metadata` on the
+    // magic symlink stats the file description's underlying inode.
+    let mut pinned_old_inode = false;
+    let fd_entries = fs::read_dir("/proc/self/fd").expect("read /proc/self/fd");
+    for entry in fd_entries.flatten() {
+        if let Ok(meta) = fs::metadata(entry.path())
+            && (meta.dev(), meta.ino()) == old_identity
+        {
+            pinned_old_inode = true;
+            break;
+        }
+    }
+    assert!(
+        pinned_old_inode,
+        "bounded reader must keep the old object fd open while parked on the repair lock"
+    );
+
+    // Perform the repair-winner atomic install over the corrupt path.
+    let replacement = original.clone();
+    let (mut staged_file, staged_path) = store
+        .temp_file("r6-2-race-repair")
+        .expect("stage racing replacement");
+    staged_file
+        .write_all(&replacement)
+        .and_then(|()| staged_file.flush())
+        .and_then(|()| staged_file.sync_all())
+        .and_then(|()| staged_file.set_permissions(fs::Permissions::from_mode(0o444)))
+        .expect("write staged replacement");
+    drop(staged_file);
+    fs::rename(&staged_path, &object_path).expect("racing repair rename");
+    if let Some(parent) = object_path.parent() {
+        let dir = fs::File::open(parent).expect("open object dir");
+        dir.sync_all().expect("fsync object dir");
+    }
+    let new_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("new inode meta");
+        (meta.dev(), meta.ino())
+    };
+    assert_ne!(
+        old_identity, new_identity,
+        "the rename must install a distinct replacement inode"
+    );
+
+    // Release the test lock: the parked bounded reader acquires it and runs
+    // the identity guard against the NEW inode, so it must not unlink the
+    // replacement and must return the original Mismatch.
+    drop(test_lock);
+    let reader_result = reader.join().expect("reader thread joined");
+    assert!(
+        matches!(reader_result, Err(CasError::Mismatch { .. })),
+        "bounded stale reader must report the original hash mismatch, got {reader_result:?}"
+    );
+
+    let after = store.read(&digest).expect("replacement survives and reads");
+    assert_eq!(after, replacement);
+    store.verify(&digest).expect("replacement verifies");
+    let final_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("final meta");
+        (meta.dev(), meta.ino())
+    };
+    assert_eq!(
+        final_identity, new_identity,
+        "guard must not unlink the replacement inode"
+    );
+}

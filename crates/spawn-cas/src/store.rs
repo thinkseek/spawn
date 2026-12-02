@@ -369,12 +369,15 @@ impl Store {
         let path = self.object_path(digest);
         // Bind the opened `File` and capture its inode identity BEFORE
         // reading bytes: a concurrent repair may rename a replacement over
-        // `path` while we hash (PR#399 R5 P1-2).
+        // `path` while we hash (PR#399 R5 P1-2). The `File` must stay open
+        // through the repair-lock acquire and the identity-guarded unlink
+        // below so the pinned old inode cannot be reused/replaced behind
+        // our back (PR#399 R6 P1-2).
         let mut file = self.open_object(digest)?;
         let opened = opened_identity(&file)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        match verify_reader(&mut bytes.as_slice(), digest) {
+        let result = match verify_reader(&mut bytes.as_slice(), digest) {
             Ok(_) => Ok(bytes),
             Err(error) => {
                 if error.is_mismatch() && on_damage == OnDamage::Remove {
@@ -385,7 +388,10 @@ impl Store {
                 }
                 Err(error)
             }
-        }
+        };
+        // Explicitly close the reader fd only after the damage arm has run.
+        drop(file);
+        result
     }
 
     /// Like [`Store::read_with`], but bounds the materialized read to
@@ -409,7 +415,7 @@ impl Store {
             size: usize::try_from(actual).unwrap_or(usize::MAX),
             max: usize::try_from(max_len).unwrap_or(usize::MAX),
         };
-        let file = open_nofollow(&path).map_err(|error| {
+        let mut file = open_nofollow(&path).map_err(|error| {
             if error.raw_os_error() == Some(libc::ELOOP) {
                 CasError::NotPlain(path.clone())
             } else {
@@ -427,20 +433,30 @@ impl Store {
             return Err(too_large(meta.len()));
         }
         let mut bytes = Vec::new();
-        file.take(max_len + 1).read_to_end(&mut bytes)?;
+        // `by_ref()` keeps the owned `File` alive: a bare `file.take(..)`
+        // would move the `File` into the `Take` wrapper and close the fd at
+        // the end of the statement, before the mismatch arm can hold the
+        // repair lock and run the inode identity guard (PR#399 R6 P1-2).
+        io::Read::by_ref(&mut file)
+            .take(max_len + 1)
+            .read_to_end(&mut bytes)?;
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_len {
             return Err(too_large(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
         }
-        match verify_reader(&mut bytes.as_slice(), digest) {
+        let result = match verify_reader(&mut bytes.as_slice(), digest) {
             Ok(_) => Ok(bytes),
             Err(error) => {
                 if error.is_mismatch() && on_damage == OnDamage::Remove {
+                    // The reader fd is still open on the exact old inode;
+                    // hold it across the lock + identity-guarded unlink.
                     let _repair_lock = self.lock_object_repair()?;
                     remove_damaged_if_same_inode(&path, opened)?;
                 }
                 Err(error)
             }
-        }
+        };
+        drop(file);
+        result
     }
 
     /// Record a use of `digest` in `namespace`, by the store's clock (not
@@ -522,6 +538,12 @@ impl Store {
             remove_missing_ok(staged)?;
             return Err(error);
         }
+        // Serialize the staged-verify + atomic rename install against the
+        // damage-removal path's repair lock (PR#399 R6 P1-1). Lock order is
+        // gc_shared (taken by `commit`/`put` for persistent namespaces) ->
+        // repair_lock, matching `put_or_repair_bytes`. The staged bytes were
+        // already verified above without re-entering this lock.
+        let _repair_lock = self.lock_object_repair()?;
         let target = self.object_path(want);
         self.object_dir(want)?;
         fs::rename(staged, &target)?;

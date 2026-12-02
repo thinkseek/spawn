@@ -11208,6 +11208,20 @@ declare
     v_old_snapshot text;
     v_ref_seq bigint;
     v_git_oid text;
+    -- PR#399 R6 P1-3: optional exact parent-digest list of the projected
+    -- Git commit and the canonical snapshot id the ref ledger must name.
+    v_snapshot_parents jsonb;
+    v_parents text[];
+    v_ref_snapshot text;
+    v_inserted_snapshot text;
+    -- Scalar projections of an existing spawn_snapshots row. Do NOT declare
+    -- `spawn_snapshots%rowtype` here: this function is created before the
+    -- spawn_snapshots table DDL later in schema.sql, and %rowtype resolves
+    -- the relation at CREATE FUNCTION time (body DML is late-bound).
+    v_existing_id text;
+    v_existing_git_oid text;
+    v_existing_tree text;
+    v_existing_parents text[];
 begin
     perform spawn_lock_migrate_shared();
     select * into v_n from spawn_node_state where node_id = p_node_id for share;
@@ -11249,25 +11263,49 @@ begin
     v_idem := p_checkpoint ->> 'idempotency_key';
     v_reason := coalesce(p_checkpoint ->> 'reason', 'turn_end');
     v_summary := p_checkpoint ->> 'summary';
-    -- PR#399 R5 P1-3: the gateway projects the canonical Git OID 1:1 with
-    -- CasMerkleStore and carries it here. A malformed value is a client
-    -- bad_request; when absent we keep the historical sha256-hex prefix
-    -- default so older nodes keep working.
+    -- PR#399 R5 P1-3 / R6 P1-4: the gateway projects the canonical Git OID
+    -- 1:1 with CasMerkleStore and carries it on every checkpoint. R6 makes
+    -- it mandatory and strictly 40-hex: the old `substr(snapshot, 8, 40)`
+    -- fallback projected a sha256 prefix that is not a Git OID and could
+    -- collide with a real one in `spawn_snapshots.git_oid` canonicalization.
     v_git_oid := nullif(btrim(p_checkpoint ->> 'git_oid'), '');
+    -- R6 P1-3: optional JSON array of the checkpoint commit's exact parent
+    -- snapshot digests (the gateway ClosureGraph parents). Absent/null falls
+    -- back to the single `parent_snapshot_digest` column below.
+    v_snapshot_parents := p_checkpoint -> 'snapshot_parents';
     if v_turn_seq < 1
        or coalesce(v_snapshot, '') !~ '^sha256:[0-9a-f]{64}$'
        or coalesce(v_tree, '') !~ '^sha256:[0-9a-f]{64}$'
        or (v_parent is not null and v_parent !~ '^sha256:[0-9a-f]{64}$')
        or (v_bundle is not null and v_bundle !~ '^sha256:[0-9a-f]{64}$')
        or (v_tail is not null and v_tail !~ '^sha256:[0-9a-f]{64}$')
-       or (v_git_oid is not null and v_git_oid !~ '^[0-9a-f]{40}$')
+       or coalesce(v_git_oid, '') !~ '^[0-9a-f]{40}$'
        or coalesce(v_src_ev, '') = '' or octet_length(v_src_ev) > 256
        or coalesce(v_idem, '') = '' or octet_length(v_idem) > 256
        or v_reason not in ('periodic', 'pre_drain', 'preempt', 'turn_end', 'final', 'manual') then
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
                                   'server_time_ms', v_now);
     end if;
-    v_git_oid := coalesce(v_git_oid, substr(v_snapshot, 8, 40));
+    -- Validate the optional parents array shape element-by-element before
+    -- any ledger write: a non-array, a non-string element or a malformed
+    -- digest is a client bad_request.
+    if v_snapshot_parents is not null then
+        if jsonb_typeof(v_snapshot_parents) <> 'array'
+           or exists (
+               select 1
+                 from jsonb_array_elements(v_snapshot_parents) as e
+                where jsonb_typeof(e) <> 'string'
+                   or (e #>> '{}') !~ '^sha256:[0-9a-f]{64}$'
+           ) then
+            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                      'server_time_ms', v_now);
+        end if;
+        select coalesce(array_agg(value #>> '{}' order by ordinality), '{}'::text[])
+          into v_parents
+          from jsonb_array_elements(v_snapshot_parents) with ordinality as e(value, ordinality);
+    else
+        v_parents := case when v_parent is null then '{}'::text[] else array[v_parent] end;
+    end if;
     if p_checkpoint ? 'delta_bytes' and (p_checkpoint -> 'delta_bytes') <> 'null'::jsonb then
         if coalesce(p_checkpoint ->> 'delta_bytes', '') !~ '^[0-9]{1,16}$' then
             return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
@@ -11355,24 +11393,63 @@ begin
         nullif(btrim(v_j.spec -> 'workspace' ->> 'repo'), ''),
         '_remote_checkpoints'
     );
+    -- PR#399 R6 P1-3: canonicalize the checkpoint snapshot row with the
+    -- same three-step rule as `spawn_snapshot_record`. The wire
+    -- `v_snapshot` is the gateway's V1 commit-projection digest; the same
+    -- Git commit content may already be recorded under a different digest
+    -- (a host-landed V2 commit object has different SHA-256 framing but the
+    -- same git_oid/tree/parents). The ref row and journal must name the
+    -- canonical id (`v_ref_snapshot`); the checkpoint row keeps the
+    -- gateway's own `v_snapshot`. A content collision raises 23505, which
+    -- the gateway maps to a store backend error.
     insert into spawn_snapshots (id, git_oid, tree, parents, project, state, created_at_ms)
     values (
         v_snapshot,
         v_git_oid,
         v_tree,
-        case when v_parent is null then '{}'::text[] else array[v_parent] end,
+        v_parents,
         v_project,
         'live',
         v_now
     )
-    on conflict do nothing;
+    on conflict do nothing
+    returning id into v_inserted_snapshot;
 
-    -- An existing ledger row (host-landed main or an earlier checkpoint with
-    -- the same snapshot id) is authoritative: re-read its git_oid so the
-    -- gateway's journal entry records exactly what the ledger replays.
-    select s.git_oid into v_git_oid
-      from spawn_snapshots s
-     where s.id = v_snapshot;
+    if v_inserted_snapshot is not null then
+        v_ref_snapshot := v_inserted_snapshot;
+    else
+        select id, git_oid, tree, parents
+          into v_existing_id, v_existing_git_oid, v_existing_tree, v_existing_parents
+          from spawn_snapshots
+         where id = v_snapshot;
+        if found then
+            if v_existing_git_oid = v_git_oid
+               and v_existing_tree = v_tree
+               and v_existing_parents is not distinct from v_parents then
+                v_ref_snapshot := v_existing_id;
+            else
+                raise exception 'checkpoint snapshot % is recorded already with different content',
+                    v_snapshot using errcode = '23505';
+            end if;
+        else
+            select id, tree, parents
+              into v_existing_id, v_existing_tree, v_existing_parents
+              from spawn_snapshots
+             where git_oid = v_git_oid;
+            if found then
+                if v_existing_tree = v_tree
+                   and v_existing_parents is not distinct from v_parents then
+                    v_ref_snapshot := v_existing_id;
+                else
+                    raise exception 'git_oid % is recorded already as snapshot % with different content',
+                        v_git_oid, v_existing_id using errcode = '23505';
+                end if;
+            else
+                raise exception 'checkpoint snapshot % conflicts with a row that is not visible',
+                    v_snapshot using errcode = '23505';
+            end if;
+        end if;
+    end if;
 
     select s.snapshot into v_old_snapshot
       from spawn_refs s
@@ -11380,7 +11457,7 @@ begin
        and s.name = 'remote-ckpt/' || p_job_id;
 
     insert into spawn_refs (project, name, kind, snapshot, updated_at_ms)
-    values (v_project, 'remote-ckpt/' || p_job_id, 'wip', v_snapshot, v_now)
+    values (v_project, 'remote-ckpt/' || p_job_id, 'wip', v_ref_snapshot, v_now)
     on conflict (project, name) do update
        set snapshot = excluded.snapshot,
            kind = excluded.kind,
@@ -11389,7 +11466,7 @@ begin
     insert into spawn_ref_log (project, name, kind, old_snapshot, new_snapshot, reason, at_ms)
     values (
         v_project, 'remote-ckpt/' || p_job_id, 'wip',
-        v_old_snapshot, v_snapshot, 'remote_checkpoint', v_now
+        v_old_snapshot, v_ref_snapshot, 'remote_checkpoint', v_now
     )
     returning seq into v_ref_seq;
 
@@ -11415,6 +11492,10 @@ begin
         'ref_project', v_project,
         'ref_name', 'remote-ckpt/' || p_job_id,
         'old_snapshot', v_old_snapshot,
+        -- R6 P1-3: the canonical spawn_snapshots id the ref row and log
+        -- actually name (may differ from the wire snapshot_digest when the
+        -- same Git content was first recorded under another digest).
+        'ref_snapshot', v_ref_snapshot,
         'git_oid', v_git_oid
     );
 end $$;
