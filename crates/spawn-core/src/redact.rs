@@ -18,7 +18,15 @@
 //!   `Proxy-Authorization:` whatever the scheme (`Basic …`, `token …`, a
 //!   raw value; the scheme word stays), `Cookie:`, and any header whose name
 //!   ends in `-token`, `-key`, `-secret` or `-password` (`x-api-key`,
-//!   `PRIVATE-TOKEN`, `X-Auth-Token`);
+//!   `PRIVATE-TOKEN`, `X-Auth-Token`). Only the two authorization headers
+//!   keep a leading all-letter word as a scheme; every other credential
+//!   header masks from its first value token, and when that token is an
+//!   all-letter word followed by horizontal space(s) and a second token
+//!   that is not itself a header marker, CLI flag or scheme word
+//!   (`PRIVATE-TOKEN: Basic dXNlcjpwYXNz`, `X-Api-Key: lettersonly more`)
+//!   both tokens collapse into one marker so the second token cannot
+//!   survive raw. A following marker such as `Authorization:`, `Bearer`
+//!   or `--password` stops the extension and is redacted by its own pass;
 //! - the password of a URL's userinfo, `scheme://user:pass@` (the user
 //!   stays); a password may hold `@` or `/`: the userinfo ends at the last
 //!   `@` before the query;
@@ -643,7 +651,11 @@ fn elided_tail_byte(byte: u8) -> bool {
     byte.is_ascii_graphic() && !b"'\"`,;)]}>".contains(&byte)
 }
 
-/// `Bearer <token>`: the word stays, the token goes.
+/// `Bearer <token>`: the word stays, the token goes. A `--long-flag` in the
+/// token position (`Bearer --password sample`) is a CLI flag, not a bearer
+/// token: swallowing it would hide the flag from the [`flags`] pass and leave
+/// its value raw. A single leading `-` (a base64url token such as
+/// `-abcdefgh1234`) is still a token and is redacted.
 fn bearer(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -660,7 +672,15 @@ fn bearer(text: &str) -> String {
                 .iter()
                 .take_while(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=_".contains(byte))
                 .count();
-            if spaces > 0 && token >= 8 {
+            // The single exact flag boundary shared with
+            // [`scheme_credential_is_boundary`]: only a token that is a
+            // credential flag a later pass actually redacts (`--password`,
+            // `-u`, or a credential-name `--flag=…` assignment) is left for
+            // that pass. Every other long token — including a `--…`-shaped
+            // bearer secret such as `--abcdefgh1234` — is the bearer
+            // credential itself and is masked here.
+            let credential_flag = is_credential_flag(&bytes[start..start + token]);
+            if spaces > 0 && token >= 8 && !credential_flag {
                 out.extend_from_slice(&bytes[at..start]);
                 out.extend_from_slice(REDACTED.as_bytes());
                 at = start + token;
@@ -682,63 +702,622 @@ fn value_end(bytes: &[u8], start: usize, stops: &[u8]) -> usize {
             .count()
 }
 
-/// Is `name` (a header's, any case) one whose value is a credential?
-fn credential_header(name: &[u8]) -> bool {
-    let name = name.to_ascii_lowercase();
-    matches!(
-        name.as_slice(),
-        b"authorization" | b"proxy-authorization" | b"cookie"
-    ) || [&b"-token"[..], b"-key", b"-secret", b"-password"]
+/// The end of a credential-header value token: [`value_end`] at the usual
+/// stops (`"`, `'`, `,`, `;`, `}`), then a trailing `)` / `]` is peeled
+/// while that closing bracket is in excess of its opening counterpart in
+/// the span. A header wrapped in parentheses or brackets
+/// (`(X-Api-Key: Token demo123)`, `[X-Api-Key: Token demo123]`) keeps the
+/// wrapper outside the collapsed span; balanced inner pairs (`foo(bar)`)
+/// and an already-redacted `[redacted]` (one `[` and one `]`) stay whole.
+/// Peeling iterates so interleaved wrappers (`demo)]`) come off together.
+///
+/// The four bracket counts are gathered in ONE forward pass over the
+/// initial span and the closing counts are decremented in O(1) per peel,
+/// so a value followed by a long run of unmatched closing brackets
+/// (`sample` + 200_000 `]`) stays linear; rescanning the shrinking span on
+/// every peel was O(N^2) CPU.
+fn header_value_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = value_end(bytes, start, b"\"',;}");
+    let mut open_parens = 0usize;
+    let mut close_parens = 0usize;
+    let mut open_brackets = 0usize;
+    let mut close_brackets = 0usize;
+    for &byte in &bytes[start..end] {
+        match byte {
+            b'(' => open_parens += 1,
+            b')' => close_parens += 1,
+            b'[' => open_brackets += 1,
+            b']' => close_brackets += 1,
+            _ => {}
+        }
+    }
+    while end > start {
+        let last = bytes[end - 1];
+        let peel = (last == b')' && close_parens > open_parens)
+            || (last == b']' && close_brackets > open_brackets);
+        if !peel {
+            break;
+        }
+        end -= 1;
+        // The peeled trailing byte is the closing bracket just counted.
+        if last == b')' {
+            close_parens -= 1;
+        } else if last == b']' {
+            close_brackets -= 1;
+        }
+    }
+    end
+}
+
+/// The ONE acceptance predicate for the bytes immediately after a GLUED
+/// credential-header colon (`Name:value` with no space/quote). Both the
+/// main [`headers`] scan (via [`glued_credential_colon_ok`]) and
+/// [`next_header_marker`] call this, so the two sites can never disagree
+/// about the same boundary. `rest` is the slice starting at the byte after
+/// the colon. A real glued value starts with a non-empty, non-whitespace
+/// byte that is not another colon (`Name::item`), not a quote/separator/
+/// closing bracket (those are the spaced gate's shapes), and not a doubled
+/// slash (an authority URL `Name://host/path`, owned by the URL passes).
+/// A single leading slash (`Name:/path`) is accepted as a glued path-like
+/// value.
+fn accepts_glued_colon_after(rest: &[u8]) -> bool {
+    let Some(&first) = rest.first() else {
+        return false;
+    };
+    !first.is_ascii_whitespace()
+        && first != b':'
+        && !b"\"',;})]".contains(&first)
+        && !rest.starts_with(b"//")
+}
+
+/// Whether a glued `Name:value` colon (no space or quote immediately after
+/// it) may be read as a credential header. The caller has already classified
+/// `name` (at `name_at`, ending at `colon_at`) as a credential header. The
+/// shared after-colon boundary is [`accepts_glued_colon_after`]; the
+/// caller-side guards keep the URL shapes the [`userinfo`] pass owns:
+///
+/// - a name directly after `scheme://` is URL userinfo
+///   (`https://x-access-token:abc@github.com/o/r.git`);
+/// - a classified name immediately after `@` whose glued value is a port
+///   (`https://u:demo@x-token:8443?mode=1`) is an authority `host:port`,
+///   but only when the single forward URL scan in [`headers`] recorded
+///   `authority_host_start == Some(name_at)` for a REAL
+///   `scheme://userinfo@` authority (the exact [`userinfo`] predicate, which
+///   rejects an `@` sitting after a path such as
+///   `https://example.test:8080/path/@X-Db-Password:123456`). A scheme-less
+///   `@X-Db-Password:123456?mode=1` has no recorded authority and is a
+///   glued header value and is masked. The tracked offset makes this check
+///   O(1) per glued colon; the old backward scan was O(N^2) on long
+///   `@name:1,` repeats.
+fn glued_credential_colon_ok(
+    bytes: &[u8],
+    name_at: usize,
+    colon_at: usize,
+    authority_host_start: Option<usize>,
+) -> bool {
+    if name_at >= 3 && &bytes[name_at - 3..name_at] == b"://" {
+        return false;
+    }
+    if !accepts_glued_colon_after(&bytes[colon_at + 1..]) {
+        return false;
+    }
+    if name_at > 0
+        && bytes[name_at - 1] == b'@'
+        && authority_host_start == Some(name_at)
+        && is_port(&bytes[colon_at + 1..value_end(bytes, colon_at + 1, b"\"',;})]")])
+    {
+        return false;
+    }
+    true
+}
+
+/// Forward-scan authority tracker for the glued-colon gate. When `at` is the
+/// `:` of a `scheme://` separator, return the absolute offset of the first
+/// host byte after the LAST `@` in the scheme URL part — but only when that
+/// `@` is genuine userinfo under the exact [`userinfo`] predicate: no `/` in
+/// the pre-`@` span, or a `user:password` colon whose password is not a
+/// [`is_port`] shape (a `host:port` colon sitting after a path is rejected).
+/// Returns `None` when `at` is not a `://` separator or the authority is not
+/// real, so the caller keeps the most recent real authority. The bounded
+/// forward scan stops at the first URL delimiter or the next `://`, so the
+/// `[at + 3, url_end)` spans of repeated URLs are pairwise disjoint and the
+/// total work over a whole input is O(N); the old unbounded `value_end`
+/// scanned to EOF from every `://` and was O(N^2) on repeats such as
+/// `"https://u:p@h.test/,".repeat(5_000)`. A comma is deliberately NOT a
+/// stop: it is legal inside userinfo (`https://u:p,word@x-token:8443/path`),
+/// and the next-`://` break still keeps repeated-URL spans disjoint. Balanced
+/// bracket pairs inside the span are consumed rather than treated as stops:
+/// an already-redacted userinfo password is the `[redacted]` marker, whose
+/// closing `]` must not truncate the scan before the `@` (otherwise
+/// re-redacting a redacted authority URL loses the host offset and the
+/// glued-colon port exemption). An unmatched closing bracket still terminates
+/// the span.
+fn authority_host_start_at(bytes: &[u8], at: usize) -> Option<usize> {
+    if !bytes[at..].starts_with(b"://") {
+        return None;
+    }
+    let mut url_end = at + 3;
+    let mut bracket_depth = 0usize;
+    while url_end < bytes.len() {
+        let byte = bytes[url_end];
+        if matches!(byte, b'[' | b'(' | b'{') {
+            bracket_depth += 1;
+            url_end += 1;
+            continue;
+        }
+        if matches!(byte, b']' | b')' | b'}') && bracket_depth > 0 {
+            // Closing a bracket pair opened inside the span (e.g. the
+            // `[redacted]` marker): consume it and keep scanning.
+            bracket_depth -= 1;
+            url_end += 1;
+            continue;
+        }
+        if byte.is_ascii_whitespace()
+            || matches!(
+                byte,
+                b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b';' | b'}' | b')' | b']'
+            )
+            || bytes[url_end..].starts_with(b"://")
+        {
+            break;
+        }
+        url_end += 1;
+    }
+    let url_part = &bytes[at + 3..url_end];
+    let last_at = url_part.iter().rposition(|&b| b == b'@')?;
+    let userinfo_is_real = !url_part[..last_at].contains(&b'/')
+        || url_part[..last_at]
+            .iter()
+            .position(|&b| b == b':')
+            .is_some_and(|colon| {
+                !url_part[..colon].contains(&b'/')
+                    && colon + 1 < last_at
+                    && !is_port(&url_part[colon + 1..last_at])
+            });
+    userinfo_is_real.then_some(at + 3 + last_at + 1)
+}
+
+/// The LHS name of an adjacent assignment embedded in `second_tok`, if the
+/// token is an assignment the downstream [`assignments`] pass owns:
+///
+/// - unquoted `lhs=rhs` with a non-empty alphanumeric/`_`/`-` name and a
+///   non-empty rhs that is not only padding `=` (`stage=prod`,
+///   `API_KEY=sample`; padded Base64 `YWRtaW46cGFzcw==` has a rhs of one
+///   `=` after its first `=` and is not an assignment);
+/// - quoted `lhs="val"` / `lhs='val'`: the token ends in a single `=`
+///   (the byte at `second_end` is the quote opening the assigned value),
+///   the header value did not itself open with that same quote
+///   (`opening_quote`), and the quote is followed by a real value byte.
+///
+/// Returns the `lhs` byte slice (a sub-slice of `second_tok`).
+fn adjacent_assignment_lhs<'a>(
+    second_tok: &'a [u8],
+    bytes: &[u8],
+    second_end: usize,
+    opening_quote: Option<u8>,
+) -> Option<&'a [u8]> {
+    if let Some(eq) = second_tok.iter().position(|&byte| byte == b'=')
+        && eq > 0
+        && second_tok[..eq]
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        let rhs = &second_tok[eq + 1..];
+        if !rhs.is_empty() && !rhs.iter().all(|&byte| byte == b'=') {
+            return Some(&second_tok[..eq]);
+        }
+    }
+    if second_tok.len() > 1 && second_tok[second_tok.len() - 1] == b'=' {
+        let eq = second_tok.len() - 1;
+        if eq > 0
+            && !second_tok[..eq].ends_with(b"=")
+            && second_tok[..eq]
+                .iter()
+                .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+            && let Some(&quote) = bytes.get(second_end)
+            && (quote == b'"' || quote == b'\'')
+            && opening_quote != Some(quote)
+            && let Some(&next) = bytes.get(second_end + 1)
+            && !next.is_ascii_whitespace()
+            && !b",;})]".contains(&next)
+            && next != quote
+        {
+            return Some(&second_tok[..eq]);
+        }
+    }
+    None
+}
+
+/// Whether `second_tok` is an adjacent assignment the BareValue collapse
+/// must stop before, leaving it to the [`assignments`] pass to mask its own
+/// secret value. BareValue keeps this broad behavior for ANY lhs
+/// (`X-Api-Key: demo stage=prod` stops before `stage=prod`).
+fn adjacent_assignment(
+    bytes: &[u8],
+    second_end: usize,
+    second_tok: &[u8],
+    opening_quote: Option<u8>,
+) -> bool {
+    adjacent_assignment_lhs(second_tok, bytes, second_end, opening_quote).is_some()
+}
+
+/// The trailing contiguous `[A-Za-z0-9_]+` identifier bytes of `lhs`. This
+/// is the EXACT slice [`assignments`] extracts as a name immediately before
+/// `=`: its `rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))`
+/// stops at the last `-`/other separator, so `bypass-mode` yields `mode`
+/// (not `bypass`), `API_KEY` yields `API_KEY`, and `X-Api-Key` yields `Key`.
+/// Testing only this suffix keeps a hyphenated non-credential compound such
+/// as `bypass-mode` (whose `bypass` contains the substring `PASS`) from being
+/// mistaken for a secret name.
+fn assignment_ident_suffix(lhs: &[u8]) -> &[u8] {
+    let start = lhs
         .iter()
-        .any(|suffix| name.ends_with(suffix))
+        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(0, |bad| bad + 1);
+    &lhs[start..]
+}
+
+/// Whether `second_tok` is an adjacent assignment whose LHS is itself a
+/// credential name (`API_KEY="sample"`, `X-Api-Key=secret`,
+/// `--password=…` via the header classifier). Only credential-LHS
+/// assignments are a boundary for a SchemeCarrying credential: an arbitrary
+/// `lhs=rhs` such as `Custom proof=sample` or `Custom bypass-mode=sample`
+/// (the trailing ident suffix is `mode`, not a secret name) is part of the
+/// scheme credential and is collapsed with the rest of the token, while a
+/// credential-named assignment is left for the
+/// [`assignments`]/[`headers`] pass that masks its value.
+fn credential_name_assignment(
+    bytes: &[u8],
+    second_end: usize,
+    second_tok: &[u8],
+    opening_quote: Option<u8>,
+) -> bool {
+    adjacent_assignment_lhs(second_tok, bytes, second_end, opening_quote).is_some_and(|lhs| {
+        classify_credential_header(lhs).is_some()
+            || (!assignment_ident_suffix(lhs).is_empty()
+                && secret_name(assignment_ident_suffix(lhs)))
+    })
+}
+
+/// Whether `second_tok` introduces another header marker, a URL or an
+/// already-redacted span rather than being a plain value token, so a
+/// BareValue collapse stops before it and the marker's own pass redacts its
+/// credential. A bare credential-header name is a marker only when it
+/// actually introduces a separator: `Authorization:` (colon glued to the
+/// name's end), `Authorization:Basic` (a glued colon inside the token),
+/// or `X-Api-Key :` / `X-Api-Key =` (the name followed, after horizontal
+/// whitespace/quotes, by its separator). The old unconditional
+/// `classify_credential_header(second_tok)` branch misread a `-key` value
+/// token such as `demo-key` as a header name and leaked the token after it.
+fn next_header_marker(bytes: &[u8], second_end: usize, second_tok: &[u8]) -> bool {
+    if second_tok.ends_with(b":")
+        && classify_credential_header(&second_tok[..second_tok.len() - 1]).is_some()
+    {
+        return true;
+    }
+    if let Some(colon) = second_tok.iter().position(|&byte| byte == b':')
+        && colon > 0
+        && classify_credential_header(&second_tok[..colon]).is_some()
+        && accepts_glued_colon_after(&second_tok[colon + 1..])
+    {
+        return true;
+    }
+    if classify_credential_header(second_tok).is_some() {
+        let mut after = second_end;
+        while bytes
+            .get(after)
+            .is_some_and(|byte| b" \t\"'".contains(byte))
+        {
+            after += 1;
+        }
+        if matches!(bytes.get(after), Some(b':' | b'=')) {
+            return true;
+        }
+    }
+    second_tok
+        .windows(3)
+        .any(|window| window == b"://".as_slice())
+        || second_tok == REDACTED.as_bytes()
+}
+
+/// The ONE exact predicate for a whitespace-delimited token that is a
+/// credential CLI flag a later pass (`flags` or `headers`) actually owns,
+/// shared by the [`bearer`] scan and [`scheme_credential_is_boundary`] so
+/// the two sites cannot drift into blunt `starts_with(b"--")` /
+/// `first == b'-'` heuristics:
+///
+/// - the exact credential flags `-u` / `--user` / `--password` /
+///   `--passwd` (the `flags` pass redacts their value, including the
+///   `admin:password` half after `-u`'s colon), both as bare tokens and as
+///   the `name` half of a `--user=admin:…` / `-u=…` assignment;
+/// - a dash-prefixed `--name=value` assignment whose `name` (with or
+///   without its leading dashes) is itself a credential name under
+///   [`classify_credential_header`] or whose trailing identifier suffix (the
+///   exact slice [`assignments`] inspects via
+///   [`assignment_ident_suffix`]) is a [`secret_name`]
+///   (`--api-key=secret`, `--password=…`). A quoted value stops at the
+///   quote in `header_value_end`, leaving `--password=` here, which still
+///   matches via the exact `--password` name or `secret_name("password")`.
+///   Testing the suffix rather than the whole hyphenated name keeps
+///   `--bypass-mode=sample` (suffix `mode`; `bypass` merely contains
+///   `PASS`) a bearer credential the [`bearer`] pass masks whole.
+///
+/// Every other dash-shaped token — including a `--abcdefgh1234` bearer
+/// secret or a bare `-abc` scheme credential — is NOT a flag and is masked
+/// by the owning header/bearer pass.
+fn is_credential_flag(tok: &[u8]) -> bool {
+    if matches!(tok, b"-u" | b"--user" | b"--password" | b"--passwd") {
+        return true;
+    }
+    if tok.starts_with(b"-")
+        && let Some(eq) = tok.iter().position(|&byte| byte == b'=')
+        && eq > 0
+    {
+        let name = &tok[..eq];
+        // `&[u8]` has no `trim_start_matches(u8)` in this toolchain; skip
+        // the leading dashes with a manual index.
+        let mut bare_start = 0;
+        while bare_start < name.len() && name[bare_start] == b'-' {
+            bare_start += 1;
+        }
+        let bare = &name[bare_start..];
+        if !bare.is_empty()
+            && (matches!(name, b"-u" | b"--user" | b"--password" | b"--passwd")
+                || classify_credential_header(name).is_some()
+                || classify_credential_header(bare).is_some()
+                || (!assignment_ident_suffix(bare).is_empty()
+                    && secret_name(assignment_ident_suffix(bare))))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the token immediately after a [`CredentialHeader::SchemeCarrying`]
+/// scheme word's horizontal gap is a following boundary rather than the
+/// scheme's credential: an exact credential CLI flag / credential-name
+/// `--flag=…` assignment (via the shared [`is_credential_flag`]), another
+/// credential header marker / URL (via [`next_header_marker`]), or an
+/// adjacent assignment whose LHS is itself a credential name (via
+/// [`credential_name_assignment`]). In those shapes the alphabetic
+/// scheme-shaped word is the actual lone credential and the caller masks
+/// only it, leaving the boundary token for the pass that owns it (`flags`,
+/// `headers` or `assignments`). An arbitrary `lhs=rhs` such as
+/// `proof=sample` is NOT a boundary: it is part of the scheme credential
+/// and is collapsed with the token. A token that is already the
+/// [`REDACTED`] marker is deliberately NOT a boundary, so an idempotent
+/// `Authorization: Basic [redacted]` keeps its scheme word and stays a fixed
+/// point.
+fn scheme_credential_is_boundary(
+    bytes: &[u8],
+    cred_end: usize,
+    cred_tok: &[u8],
+    opening_quote: Option<u8>,
+) -> bool {
+    if cred_tok == REDACTED.as_bytes() {
+        return false;
+    }
+    is_credential_flag(cred_tok)
+        || next_header_marker(bytes, cred_end, cred_tok)
+        || credential_name_assignment(bytes, cred_end, cred_tok, opening_quote)
+}
+
+/// The shape of a credential header's value, which decides how much of the
+/// value the header pass collapses into one [`REDACTED`] marker. This is
+/// the single closed classification every header site matches on.
+enum CredentialHeader {
+    /// `Authorization` / `Proxy-Authorization` (RFC 7235):
+    /// `scheme credentials`. The leading ASCII-letter scheme word
+    /// (`Basic`, `Bearer`, `Digest`, a custom scheme such as `token`) is
+    /// preserved and only the credential token is masked. A lone
+    /// all-letter value with no following token is the credential itself.
+    SchemeCarrying,
+    /// Every other credential header (`Cookie`, `PRIVATE-TOKEN`,
+    /// `X-Api-Key`, `X-Client-Secret`, `X-Db-Password`, ...): the value is
+    /// secret from its first value token. When that first token is an
+    /// ASCII all-letter word followed by horizontal space(s) and a second
+    /// value token that is not itself a header marker, a CLI flag or a
+    /// scheme word (e.g. `Basic dXNlcjpwYXNz` on `PRIVATE-TOKEN`,
+    /// `Token 0123…` on `X-Api-Key`), the word is the first secret token
+    /// rather than a scheme, so both tokens collapse into one marker and
+    /// the second token cannot survive raw. A following marker such as
+    /// `Authorization:`, `Bearer` or `--password` is not swallowed: the
+    /// span stops before it so the marker's own pass can redact its
+    /// credential.
+    BareValue,
+}
+
+/// Classify a header name (matched case-insensitively on ASCII bytes) as a
+/// credential header and report its value shape. Returns `None` for
+/// ordinary headers. The name is lowercased once and matched as bytes;
+/// both `&str` names (frozen predicate tests) and `&[u8]` slices (the
+/// header scan and the two-token guard) are accepted.
+fn classify_credential_header(name: impl AsRef<[u8]>) -> Option<CredentialHeader> {
+    let name = name.as_ref().to_ascii_lowercase();
+    match name.as_slice() {
+        b"authorization" | b"proxy-authorization" => Some(CredentialHeader::SchemeCarrying),
+        b"cookie" => Some(CredentialHeader::BareValue),
+        rest if [&b"-token"[..], b"-key", b"-secret", b"-password"]
+            .iter()
+            .any(|suffix| rest.ends_with(suffix)) =>
+        {
+            Some(CredentialHeader::BareValue)
+        }
+        _ => None,
+    }
+}
+
+/// The end of the value span a [`CredentialHeader::BareValue`] header
+/// collapses into one [`REDACTED`] marker, starting at the first value
+/// byte `start`. `opening_quote` is the quote that opened this header
+/// value (consumed by the caller's leading skip), if any. The first value
+/// token is always secret. When that token is an ASCII all-letter word
+/// followed by horizontal space(s) (`' '`/`'\t'`, never `\n`) and a
+/// second token, the scheme-shaped first word is itself a secret token
+/// (`PRIVATE-TOKEN: Basic dXNlc…`), so the span extends through the
+/// second token and both collapse together. The extension is guarded: a
+/// second token that introduces another header separator
+/// ([`next_header_marker`]), an adjacent `lhs=rhs` assignment
+/// ([`adjacent_assignment`]), a CLI flag (`-…`) or a separator/closing
+/// bracket is not swallowed; the span stops at the first token so the
+/// following marker stays for its own pass. A second token that is the
+/// word `Bearer` gets the dedicated lookahead below: the [`bearer`] pass
+/// already masked a long token after it, and a short uncaught token is
+/// collapsed through `Bearer` and a plain third token.
+fn bare_value_end(bytes: &[u8], start: usize, opening_quote: Option<u8>) -> usize {
+    let first_end = header_value_end(bytes, start);
+    let all_letters =
+        first_end > start && bytes[start..first_end].iter().all(u8::is_ascii_alphabetic);
+    let mut second_start = first_end;
+    while second_start < bytes.len() && b" \t".contains(&bytes[second_start]) {
+        second_start += 1;
+    }
+    let extend_second = all_letters
+        && second_start > first_end
+        && bytes.get(second_start).is_some_and(|byte| {
+            !byte.is_ascii_whitespace() && !b"\"',;})]".contains(byte) && *byte != b'-'
+        });
+    if !extend_second {
+        return first_end;
+    }
+    // A closing wrapper bracket directly at the second token is not part
+    // of the collapsed value span.
+    if matches!(bytes.get(second_start), Some(b')' | b']')) {
+        return first_end;
+    }
+    let second_end = header_value_end(bytes, second_start);
+    let second_tok = &bytes[second_start..second_end];
+    if adjacent_assignment(bytes, second_end, second_tok, opening_quote) {
+        return first_end;
+    }
+    if second_tok.eq_ignore_ascii_case(b"bearer") {
+        let mut after_bearer = second_end;
+        while bytes
+            .get(after_bearer)
+            .is_some_and(|byte| b" \t".contains(byte))
+        {
+            after_bearer += 1;
+        }
+        // `Bearer [redacted]`: the bearer pass already consumed a long
+        // token; keep that marker as its own span and stop at the first
+        // value token so `X-Api-Key: [redacted] Bearer [redacted]` stands.
+        if bytes
+            .get(after_bearer..)
+            .is_some_and(|rest| rest.starts_with(REDACTED.as_bytes()))
+        {
+            return first_end;
+        }
+        // A short token the bearer pass missed (`demo Bearer abc123`):
+        // collapse through `Bearer`, and through a plain third token that
+        // is not a flag, stop byte or next marker/assignment/URL/redaction.
+        let mut span_end = second_end;
+        if bytes.get(after_bearer).is_some_and(|byte| {
+            !byte.is_ascii_whitespace() && !b"\"',;})]".contains(byte) && *byte != b'-'
+        }) {
+            let third_end = header_value_end(bytes, after_bearer);
+            let third_tok = &bytes[after_bearer..third_end];
+            if !adjacent_assignment(bytes, third_end, third_tok, opening_quote)
+                && !next_header_marker(bytes, third_end, third_tok)
+            {
+                span_end = third_end;
+            }
+        }
+        return span_end;
+    }
+    if next_header_marker(bytes, second_end, second_tok) {
+        first_end
+    } else {
+        second_end
+    }
 }
 
 /// A credential header, `Name: value` (or `=`), quoted or not: the name
-/// stays, and so does an authorization's scheme word (`Basic`, `token`);
-/// the value goes. A `Bearer` token is already gone ([`bearer`]).
+/// stays. A [`CredentialHeader::SchemeCarrying`] header keeps its scheme
+/// word (`Basic`, `token`); a [`CredentialHeader::BareValue`] header masks
+/// from the first value token and, for an all-letter first word followed
+/// by horizontal space(s) and a non-marker second token, collapses both
+/// tokens into one marker. When the second token introduces another
+/// header or a CLI flag (`Authorization:`, `Bearer`, `--password`), the
+/// span stops at the first token so the following marker is handled by
+/// its own pass. A long `Bearer` token is already gone ([`bearer`]).
 fn headers(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
+    // Host start of the most recent REAL `scheme://userinfo@` authority
+    // found by this single forward pass. The predicate is the exact
+    // [`userinfo`] userinfo test (a `/` in the pre-`@` span means the `@`
+    // is inside a path, not userinfo), so a later glued `Name:port` at this
+    // offset is an authority `host:port` the [`userinfo`] pass owns.
+    // Host start of the most recent REAL `scheme://userinfo@` authority seen
+    // by this forward pass; the glued colon gate reads the recorded offset
+    // in O(1) via [`glued_credential_colon_ok`].
+    let mut authority_host_start: Option<usize> = None;
     while at < bytes.len() {
+        if let Some(host_start) = authority_host_start_at(bytes, at) {
+            authority_host_start = Some(host_start);
+        }
         let boundary = at == 0 || !word_byte(bytes[at - 1]);
         let name_len = bytes[at..]
             .iter()
             .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'-')
             .count();
-        if boundary && name_len > 0 && credential_header(&bytes[at..at + name_len]) {
+        let kind = if boundary && name_len > 0 {
+            classify_credential_header(&bytes[at..at + name_len])
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
             let mut start = at + name_len;
-            let skip = |start: &mut usize, set: &[u8]| {
-                while bytes.get(*start).is_some_and(|byte| set.contains(byte)) {
-                    *start += 1;
-                }
-            };
-            skip(&mut start, b" \t\"'");
+            // Skip horizontal space and quotes between the name and its
+            // separator (a JSON key's closing quote, or `Name :`).
+            while bytes
+                .get(start)
+                .is_some_and(|byte| b" \t\"'".contains(byte))
+            {
+                start += 1;
+            }
             // A header's colon is followed by a space or a quote; a colon
-            // glued to its value is a URL's userinfo (`token:pass@`), which
-            // [`userinfo`] reads.
+            // glued to its value (`Authorization:Basic …`) is accepted for
+            // a credential name when the URL/port guards pass; a colon
+            // glued to a URL's userinfo (`token:pass@`) is left to
+            // [`userinfo`] by [`glued_credential_colon_ok`].
             let separator = bytes.get(start).copied();
             let spaced = bytes
                 .get(start + 1)
                 .is_some_and(|byte| b" \t\"'".contains(byte));
-            if separator == Some(b'=') || (separator == Some(b':') && spaced) {
+            let glued = separator == Some(b':')
+                && !spaced
+                && glued_credential_colon_ok(bytes, at, start, authority_host_start);
+            if separator == Some(b'=') || (separator == Some(b':') && (spaced || glued)) {
                 start += 1;
-                skip(&mut start, b" \t\"'");
-                // `Basic <credentials>`: the scheme stays. A scheme is a
-                // word of letters followed by a space and more value.
-                let word = bytes[start..]
-                    .iter()
-                    .take_while(|byte| byte.is_ascii_alphabetic())
-                    .count();
-                if word > 0
-                    && bytes.get(start + word) == Some(&b' ')
-                    && bytes
-                        .get(start + word + 1)
-                        .is_some_and(|byte| !byte.is_ascii_whitespace() && !b"\"'".contains(byte))
-                {
-                    start += word + 1;
+                // Skip the whitespace/quote opening the value, remembering a
+                // quote that opens the header value itself: a quoted
+                // assignment later in the value must not be mistaken for the
+                // header's own closing quote.
+                let mut opening_quote = None;
+                while let Some(&byte) = bytes.get(start) {
+                    if !matches!(byte, b' ' | b'\t' | b'"' | b'\'') {
+                        break;
+                    }
+                    if byte == b'"' || byte == b'\'' {
+                        opening_quote = Some(byte);
+                    }
+                    start += 1;
                 }
-                let end = value_end(bytes, start, b"\"',;}");
+                // `start` is now `v_start`, the first value byte. The
+                // SchemeCarrying arm may advance `start` past the scheme word
+                // to the credential token; the helper returns that adjusted
+                // start together with the collapse end.
+                let (start, end) = match kind {
+                    CredentialHeader::SchemeCarrying => {
+                        scheme_carrying_span(bytes, start, opening_quote)
+                    }
+                    CredentialHeader::BareValue => {
+                        (start, bare_value_end(bytes, start, opening_quote))
+                    }
+                };
                 if end > start && &bytes[start..end] != REDACTED.as_bytes() {
                     out.extend_from_slice(&bytes[at..start]);
                     out.extend_from_slice(REDACTED.as_bytes());
@@ -753,6 +1332,235 @@ fn headers(text: &str) -> String {
         at += step;
     }
     text_of(out)
+}
+
+/// Scan the end of one auth parameter (`name=value`) inside a
+/// [`CredentialHeader::SchemeCarrying`] value, starting at the parameter
+/// name `pos`.
+///
+/// The ordinary end is [`header_value_end`], which stops at the quote that
+/// opens a quoted value. Two quote shapes need the span extended:
+///
+/// - **Escaped quote** (literal `name=\"value\"` bytes inside JSON or a
+///   double-quoted shell argument): the stop quote is preceded by `=\`, so
+///   scan past it. Backslash runs before a quote are classified by parity:
+///   an even run (`k = 2, 4, …`) is the unescaped outer JSON/shell closing
+///   quote and the scan stops BEFORE it; `k % 4 == 1` (`1, 5, …`) is the
+///   parameter's own closing `\"` and the run plus quote are consumed;
+///   `k % 4 == 3` (`3, 7, …`, e.g. `\\\"`) is an embedded escaped quote
+///   inside the value and the scan skips past it. A bare `"` or newline
+///   stops BEFORE that byte so the outer wrapper quote is always preserved;
+///   EOF ends the span.
+/// - **Unescaped quote** (`name="a b"` or an empty `name=""` / `name=''`):
+///   the bounded scan to the matching quote (backslash escapes skipped),
+///   stopping at newline/EOF. The header's own wrapper quote
+///   (`opening_quote`) and a quote followed by whitespace or a separator are
+///   not treated as the parameter's opening quote.
+///
+/// Otherwise the ordinary [`header_value_end`] is returned unchanged.
+fn scan_auth_param_end(bytes: &[u8], pos: usize, opening_quote: Option<u8>) -> usize {
+    let end = header_value_end(bytes, pos);
+    // Escaped quote branch: the token stopped at the `"` of a literal `=\"`.
+    if end >= pos + 2
+        && bytes[end - 2] == b'='
+        && bytes[end - 1] == b'\\'
+        && bytes.get(end) == Some(&b'"')
+    {
+        // The stop quote is the opening quote of a literal `=\"...`
+        // parameter. Walk the value classifying runs of consecutive
+        // backslashes `k` immediately before a quote, so nested JSON/shell
+        // escaping is handled by parity on the raw bytes:
+        // - `k % 2 == 0` (`2, 4, ...`): the quote is the unescaped outer
+        //   JSON/shell closing quote -> stop BEFORE it (`scan + k`);
+        // - `k % 4 == 1` (`1, 5, ...`): the parameter's own closing
+        //   `\"` -> consume the whole run and the quote (`scan + k + 1`);
+        // - `k % 4 == 3` (`3, 7, ...`): an embedded escaped quote inside
+        //   the value (`\\\"`) -> skip past it and keep scanning.
+        let mut scan = end + 1;
+        while scan < bytes.len() {
+            let byte = bytes[scan];
+            if byte == b'\n' || byte == b'"' {
+                // A bare quote/newline ends the parameter; stop BEFORE the
+                // byte so the outer wrapper quote is preserved.
+                return scan;
+            }
+            if byte != b'\\' {
+                scan += 1;
+                continue;
+            }
+            let mut k = 1usize;
+            while scan + k < bytes.len() && bytes[scan + k] == b'\\' {
+                k += 1;
+            }
+            if bytes.get(scan + k) != Some(&b'"') {
+                // The backslash run is not followed by a quote: skip it.
+                scan += k;
+                continue;
+            }
+            match k % 4 {
+                1 => return scan + k + 1,
+                3 => scan += k + 1,
+                _ => return scan + k,
+            }
+        }
+        return scan;
+    }
+    // Unescaped quote branch (R7 behavior preserved; empty quoted values
+    // `name=""` / `name=''` enter here because the byte right after the
+    // opening quote is the matching closing quote). The header's own wrapper
+    // quote is still excluded by `opening_quote != Some(quote)`.
+    if end > pos
+        && bytes[end - 1] == b'='
+        && let Some(&quote) = bytes.get(end)
+        && (quote == b'"' || quote == b'\'')
+        && opening_quote != Some(quote)
+        && let Some(&next) = bytes.get(end + 1)
+        && !next.is_ascii_whitespace()
+        && !b",;})]".contains(&next)
+    {
+        let mut scan = end + 1;
+        let mut closing = None;
+        while scan < bytes.len() {
+            let byte = bytes[scan];
+            if byte == b'\n' {
+                break;
+            }
+            if byte == b'\\' {
+                // Skip the escape and the escaped byte.
+                scan = (scan + 2).min(bytes.len());
+                continue;
+            }
+            if byte == quote {
+                closing = Some(scan);
+                break;
+            }
+            scan += 1;
+        }
+        return match closing {
+            Some(close) => close + 1,
+            None => scan,
+        };
+    }
+    end
+}
+
+/// If `pos` starts an auth-parameter name under the mandated simplified
+/// RFC 7235 prefix grammar `[A-Za-z0-9][A-Za-z0-9_-]*=`, return the offset
+/// of the `=`. A colon after the name (`X-Api-Key:`) or a leading quote
+/// (`"user":`) fails the prefix.
+fn auth_param_eq_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    if !bytes.get(pos).is_some_and(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    let mut i = pos + 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b'=')).then_some(i)
+}
+
+/// Extend a SchemeCarrying collapse span across RFC 7235 comma-separated
+/// auth parameters (`Digest username="Mufasa", realm="test",
+/// response="6629fae4"`). A comma separator may be preceded by horizontal
+/// whitespace (`username="u" , response=...`): the loop peeks past ` ` /
+/// `\t` before testing for the comma, but the whitespace + comma are folded
+/// into the span ONLY when the following segment has a real `name=` prefix
+/// with a non-empty value byte right after `=` (not EOF, whitespace, a
+/// structural separator, or the header's own wrapper quote); otherwise the
+/// loop breaks with `end` still on the previous parameter's end, so trailing
+/// horizontal whitespace is never swallowed. A plain single token/base64
+/// credential, a JSON key (`"user":`), or a following header
+/// (`X-Api-Key: secret`) breaks the loop and leaves that segment to its own
+/// pass. Each parameter end is scanned by [`scan_auth_param_end`].
+fn auth_param_list_end(bytes: &[u8], mut end: usize, opening_quote: Option<u8>) -> usize {
+    loop {
+        let mut comma_pos = end;
+        while bytes
+            .get(comma_pos)
+            .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
+        {
+            comma_pos += 1;
+        }
+        if bytes.get(comma_pos) != Some(&b',') {
+            break;
+        }
+        let mut next_pos = comma_pos + 1;
+        while bytes
+            .get(next_pos)
+            .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
+        {
+            next_pos += 1;
+        }
+        let Some(eq_at) = auth_param_eq_at(bytes, next_pos) else {
+            break;
+        };
+        let value_pos = eq_at + 1;
+        let value_is_real = bytes.get(value_pos).is_some_and(|byte| {
+            !byte.is_ascii_whitespace()
+                && !matches!(*byte, b',' | b';' | b'}' | b')' | b']')
+                && Some(*byte) != opening_quote
+        });
+        if !value_is_real {
+            break;
+        }
+        end = scan_auth_param_end(bytes, next_pos, opening_quote);
+    }
+    end
+}
+
+/// Collapse span for a [`CredentialHeader::SchemeCarrying`] header value
+/// (`Basic <credentials>` / `Bearer <token>` / a custom `scheme …`).
+///
+/// The alphabetic word at `start` is the scheme when it is followed by one
+/// or more horizontal spaces and a non-marker second token; in that case the
+/// returned start advances to the credential token and `has_scheme` is set.
+/// If the token after the gap is itself a CLI flag, another header/URL or an
+/// adjacent assignment, the alphabetic word is the lone credential and
+/// `start` stays on it so the boundary pass owns the following marker.
+///
+/// The collapse end is [`scan_auth_param_end`] (the ordinary header-value end
+/// plus escaped/unescaped quoted-param extension); when the scheme word was
+/// actually advanced past, [`auth_param_list_end`] additionally walks RFC
+/// 7235 comma-separated parameters so every `name=value` pair of a `Digest`
+/// challenge collapses into the single marker.
+fn scheme_carrying_span(
+    bytes: &[u8],
+    mut start: usize,
+    opening_quote: Option<u8>,
+) -> (usize, usize) {
+    let mut has_scheme = false;
+    let word = bytes[start..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphabetic())
+        .count();
+    if word > 0 {
+        let scheme_end = start + word;
+        let gaps = bytes[scheme_end..]
+            .iter()
+            .take_while(|byte| **byte == b' ' || **byte == b'\t')
+            .count();
+        if gaps > 0 {
+            let cred_start = scheme_end + gaps;
+            if bytes
+                .get(cred_start)
+                .is_some_and(|byte| !byte.is_ascii_whitespace() && !b"\"',;})]".contains(byte))
+            {
+                let cred_end = header_value_end(bytes, cred_start);
+                let cred_tok = &bytes[cred_start..cred_end];
+                if !scheme_credential_is_boundary(bytes, cred_end, cred_tok, opening_quote) {
+                    start = cred_start;
+                    has_scheme = true;
+                }
+            }
+        }
+    }
+    let end = scan_auth_param_end(bytes, start, opening_quote);
+    let end = if has_scheme {
+        auth_param_list_end(bytes, end, opening_quote)
+    } else {
+        end
+    };
+    (start, end)
 }
 
 /// `scheme://user:password@host`: the password goes, the user stays. A
@@ -792,13 +1600,21 @@ fn userinfo(text: &str) -> String {
     text_of(out)
 }
 
-/// `8080/…`: digits up to the first `/` (or the end) read as a port.
+/// `8080/…`, `8443?…` or `8443#…`: digits up to the first URL terminator
+/// (`/`, `?`, `#`) or the end read as a port. Accepting `?`/`#` lets the
+/// glued-header port guard recognize `@x-token:8443?mode=1` and
+/// `@x-token:8443#frag` as an authority `host:port` the [`userinfo`] pass
+/// owns, rather than swallowing the port and query/fragment as a header
+/// value.
 fn is_port(after_colon: &[u8]) -> bool {
     let digits = after_colon
         .iter()
         .take_while(|byte| byte.is_ascii_digit())
         .count();
-    digits > 0 && after_colon.get(digits).is_none_or(|byte| *byte == b'/')
+    digits > 0
+        && after_colon
+            .get(digits)
+            .is_none_or(|byte| matches!(*byte, b'/' | b'?' | b'#'))
 }
 
 /// Does an assignment's or a key's `name` say its value is a credential?
@@ -894,6 +1710,13 @@ fn flags(text: &str) -> String {
             let flag = &bytes[at..at + flag_len];
             let line = &lower[line_start..at];
             let next = |from: usize| -> Option<(usize, usize)> {
+                // The value gap is spaces or an `=` separator only, matching
+                // `main`. A TAB is a field separator in TSV / `sort` output
+                // (`sort -u\tlogs:today`): accepting it here made the exact
+                // `-u` flag arm treat the next tab-separated field's
+                // `colon:value` as `-u`'s user:password and over-redact it.
+                // Tab-separated credential flags are not a supported shape;
+                // the bearer/header passes keep their own horizontal gaps.
                 let gap = bytes[from..]
                     .iter()
                     .take_while(|byte| **byte == b' ' || **byte == b'=')
@@ -2180,5 +3003,1910 @@ mod tests {
         assert!(!preview.contains("s3cret_pw"), "{preview}");
         assert!(!preview.contains("sk-0123456789abcdefghij"), "{preview}");
         assert!(preview.contains(REDACTED), "{preview}");
+    }
+
+    // --- Independent contract acceptance suite for PR #443 / issue #437 ---
+    //
+    // QA-authored against the #437 contract, independently of the fix: the
+    // leading all-letter-word scheme skip in `headers()` is restricted to
+    // the two RFC 7235 authorization headers (`Authorization`,
+    // `Proxy-Authorization`). On every other credential header
+    // (`X-Api-Key`, `PRIVATE-TOKEN`, `X-Auth-Token`, `X-Client-Secret`,
+    // `X-Db-Password`, `Cookie`) the first value token is the secret itself
+    // and must be masked whole — never kept as a fake scheme word.
+
+    /// Assert none of the raw secret tokens survives as a *standalone* value
+    /// token in a redacted rendering. Matching is boundary-aware: a token that
+    /// only occurs inside a larger preserved word (e.g. the placeholder
+    /// `word` inside the header name `Password`) is not the leaked credential;
+    /// the exact-rendering pins in each test carry the primary contract.
+    fn qa_443_assert_absent(rendered: &str, tokens: &[&str], label: &str) {
+        let bytes = rendered.as_bytes();
+        let is_word_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+        for &token in tokens {
+            let needle = token.as_bytes();
+            let mut search_from = 0;
+            while let Some(rel) = bytes[search_from..]
+                .windows(needle.len())
+                .position(|window| window == needle)
+            {
+                let at = search_from + rel;
+                let before_ok = at.checked_sub(1).is_none_or(|i| !is_word_byte(bytes[i]));
+                let after_ok = bytes
+                    .get(at + needle.len())
+                    .is_none_or(|&c| !is_word_byte(c));
+                assert!(
+                    !(before_ok && after_ok),
+                    "{label}: raw credential token {token:?} survived as a standalone value: {rendered:?}"
+                );
+                search_from = at + 1;
+            }
+        }
+    }
+
+    /// R2 classification contract: the header decision site matches one
+    /// closed ADT, [`super::CredentialHeader`], returned by
+    /// [`super::classify_credential_header`]. The two RFC 7235
+    /// authorization headers, in any case, are `SchemeCarrying` (their
+    /// leading all-letter word is a preserved scheme); `Cookie` and every
+    /// `*-token`/`*-key`/`*-secret`/`*-password` name, in any case, are
+    /// `BareValue` (the value is secret from its first token); ordinary
+    /// headers classify as `None`. This rewrites the frozen R1 byte-predicate
+    /// pin (`qa_443_authorization_header_predicate_matches_only_the_two_headers`)
+    /// against the ADT the R2 `headers()` site actually matches on.
+    #[test]
+    fn qa_443_r2_classify_credential_header_reports_closed_shapes() {
+        for name in [
+            "Authorization",
+            "authorization",
+            "AUTHORIZATION",
+            "Proxy-Authorization",
+            "proxy-authorization",
+            "PROXY-AUTHORIZATION",
+        ] {
+            assert!(
+                matches!(
+                    super::classify_credential_header(name),
+                    Some(super::CredentialHeader::SchemeCarrying)
+                ),
+                "{name:?} must classify SchemeCarrying"
+            );
+        }
+        for name in [
+            "Cookie",
+            "cookie",
+            "COOKIE",
+            "X-Api-Key",
+            "x-api-key",
+            "X-API-KEY",
+            // The suffix matcher is byte-suffix based, so shorter names that
+            // still end in `-key`/`-token` etc. are credential headers too.
+            "Api-Key",
+            "X-Key",
+            "PRIVATE-TOKEN",
+            "private-token",
+            "X-Auth-Token",
+            "X-Foo-Token",
+            "X-Client-Secret",
+            "x-client-secret",
+            "X-Db-Password",
+            "X-Qux-Password",
+        ] {
+            assert!(
+                matches!(
+                    super::classify_credential_header(name),
+                    Some(super::CredentialHeader::BareValue)
+                ),
+                "{name:?} must classify BareValue"
+            );
+        }
+        for name in [
+            "Content-Type",
+            "content-length",
+            "X-Custom-Header",
+            // Not the exact `authorization` name and no credential suffix.
+            "Authorizationish",
+            "Not-Authorization",
+            // Bare words without the required `-` suffix are ordinary names.
+            "Token",
+            "Key",
+            "Secret",
+            "Password",
+        ] {
+            assert!(
+                super::classify_credential_header(name).is_none(),
+                "{name:?} must classify as an ordinary header (None)"
+            );
+        }
+    }
+
+    /// #437 + #443 R2 core contract for `CredentialHeader::BareValue`
+    /// headers (everything except `Authorization`/`Proxy-Authorization`):
+    /// the value is secret from its first token. Under the R2 fail-closed
+    /// contract (`acd95438`), when the first value token is ASCII
+    /// all-letter and is followed by a horizontal space and a second value
+    /// token, BOTH tokens collapse into a single `[redacted]` marker so
+    /// the scheme-shaped first word cannot be mistaken for a preserved
+    /// auth scheme and leave the real second token raw (the Mac Fable R1
+    /// P1 leak). Exact renderings are the regression guard; every case is
+    /// also strict idempotent.
+    #[test]
+    fn qa_443_non_authorization_headers_mask_the_all_letter_first_token() {
+        let r = REDACTED;
+        // (input, exact expected rendering after the whole redactor pipeline,
+        //  raw tokens that must never survive as standalone words)
+        let cases: &[(&str, String, &[&str])] = &[
+            (
+                "X-Api-Key: lettersonly more",
+                format!("X-Api-Key: {r}"),
+                &["lettersonly", "more"],
+            ),
+            (
+                "PRIVATE-TOKEN: alpha beta",
+                format!("PRIVATE-TOKEN: {r}"),
+                &["alpha", "beta"],
+            ),
+            (
+                "X-Auth-Token: word rest",
+                format!("X-Auth-Token: {r}"),
+                &["word", "rest"],
+            ),
+            (
+                "X-Client-Secret: word rest",
+                format!("X-Client-Secret: {r}"),
+                &["word", "rest"],
+            ),
+            (
+                "X-Db-Password: word rest",
+                format!("X-Db-Password: {r}"),
+                &["word", "rest"],
+            ),
+            // A real cookie is `name=value`; the header pass masks the whole
+            // `session=lettersonly` value span (the `=` is not a stop and the
+            // first token is not all-letters because of the `=`).
+            (
+                "Cookie: session=lettersonly",
+                format!("Cookie: {r}"),
+                &["lettersonly"],
+            ),
+            // A multi-pair cookie: the session credential goes; the unrelated
+            // tracking pair is ordinary text and stays.
+            (
+                "Cookie: session=lettersonly; tracking=zzz",
+                format!("Cookie: {r}; tracking=zzz"),
+                &["lettersonly"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, expected, "R2 exact rendering for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_443 r2 bare-value header");
+            assert!(
+                once.contains(REDACTED),
+                "a marker is expected for {input:?}"
+            );
+            assert_eq!(redact(&once), once, "strict idempotency for {input:?}");
+        }
+
+        // The literal issue #437 report string, inside a curl `-H` wrapper as
+        // the review encountered it. R2 collapses `lettersonly more` into one
+        // marker; the wrapping quotes and the URL survive.
+        let curl = "curl -H 'X-Api-Key: lettersonly more' https://api.example/v1";
+        let got = redact(curl);
+        assert_eq!(
+            got,
+            format!("curl -H 'X-Api-Key: {r}' https://api.example/v1")
+        );
+        qa_443_assert_absent(&got, &["lettersonly", "more"], "qa_443 issue-437 curl R2");
+        assert_eq!(redact(&got), got, "idempotent curl wrapper");
+
+        // Quote boundaries: the opening quote is stepped over into the
+        // preserved prefix and the closing quote is a value stop, so a
+        // quoted two-token value collapses to one marker BETWEEN the
+        // preserved quotes (double and single quoting).
+        let quoted_double = r#"X-Api-Key: "lettersonly more""#;
+        let got = redact(quoted_double);
+        assert_eq!(got, format!("X-Api-Key: \"{r}\""), "double-quoted value");
+        qa_443_assert_absent(&got, &["lettersonly", "more"], "qa_443 quoted header");
+        assert_eq!(redact(&got), got, "idempotent double-quoted header");
+
+        let quoted_single = "X-Api-Key: 'lettersonly more'";
+        let got = redact(quoted_single);
+        assert_eq!(got, format!("X-Api-Key: '{r}'"), "single-quoted value");
+        qa_443_assert_absent(&got, &["lettersonly", "more"], "qa_443 single-quoted");
+        assert_eq!(redact(&got), got, "idempotent single-quoted header");
+
+        // A quoted lone all-letter token is the whole secret and masks whole
+        // between its quotes; the unquoted single-token shape does the same.
+        let quoted_lone = r#"X-Api-Key: "lettersonly""#;
+        let got = redact(quoted_lone);
+        assert_eq!(got, format!("X-Api-Key: \"{r}\""), "quoted lone token");
+        assert!(got.contains(REDACTED), "quoted lone masks: {got:?}");
+        assert_eq!(redact(&got), got, "idempotent quoted lone token");
+
+        let lone = "X-Api-Key: lettersonly";
+        let once = redact(lone);
+        assert_eq!(once, format!("X-Api-Key: {r}"), "lone unquoted token");
+        assert_eq!(redact(&once), once, "lone token idempotent");
+        assert_eq!(redact(&redact(lone)), once, "lone token fixed point");
+    }
+
+    /// #437 counterpart contract: the two standard authorization headers keep
+    /// their leading scheme word (`Bearer`, `Basic`, a custom `token`, a raw
+    /// single token) and mask only the credential. Header names and scheme
+    /// words are matched case-insensitively and their original casing is
+    /// preserved. A lone all-letter value with no following token is the
+    /// credential even on `Authorization` (the scheme skip needs a space and
+    /// a further value). Every case is strict idempotent.
+    #[test]
+    fn qa_443_authorization_headers_preserve_scheme_and_mask_credential() {
+        let r = REDACTED;
+        let cases: &[(&str, String, &[&str])] = &[
+            (
+                "Authorization: Bearer 0123456789abcdef0123",
+                format!("Authorization: Bearer {r}"),
+                &["0123456789abcdef0123"],
+            ),
+            (
+                "Authorization: Basic YWxpY2U6aHVudGVyMg==",
+                format!("Authorization: Basic {r}"),
+                &["YWxpY2U6aHVudGVyMg==", "aHVudGVy"],
+            ),
+            (
+                "Authorization: token 0123456789abcdef0123",
+                format!("Authorization: token {r}"),
+                &["0123456789abcdef0123"],
+            ),
+            (
+                "Proxy-Authorization: Basic dTpw",
+                format!("Proxy-Authorization: Basic {r}"),
+                &["dTpw"],
+            ),
+            // Lowercase header names still resolve to the auth headers.
+            (
+                "authorization: Basic dTpw",
+                format!("authorization: Basic {r}"),
+                &["dTpw"],
+            ),
+            (
+                "proxy-authorization: Basic dTpw",
+                format!("proxy-authorization: Basic {r}"),
+                &["dTpw"],
+            ),
+            // A lowercase scheme word is skipped and preserved as written.
+            (
+                "authorization: basic dTpw",
+                format!("authorization: basic {r}"),
+                &["dTpw"],
+            ),
+            // A single all-letter token with no second value token is a raw
+            // credential, not a scheme.
+            (
+                "Authorization: lettersonly",
+                format!("Authorization: {r}"),
+                &["lettersonly"],
+            ),
+            // A raw mixed-case token with no scheme word.
+            (
+                "Authorization: s3cr3tR4wT0k3n",
+                format!("Authorization: {r}"),
+                &["s3cr3tR4wT0k3n"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, expected, "exact rendering for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_443 authorization header");
+            assert_eq!(redact(&once), once, "strict idempotency for {input:?}");
+        }
+
+        // Real curl wrappers keep quoting and the URL; the scheme word stays.
+        assert_eq!(
+            redact("curl -H 'Authorization: token 0123456789abcdef0123' https://x"),
+            format!("curl -H 'Authorization: token {r}' https://x")
+        );
+        assert_eq!(
+            redact("curl -H 'Proxy-Authorization: Basic dTpw' https://x"),
+            format!("curl -H 'Proxy-Authorization: Basic {r}' https://x")
+        );
+        // The Bearer shape is also covered by the dedicated bearer pass; the
+        // scheme survives and the token body is gone.
+        let bearer = redact("Authorization: Bearer ghp_0123456789abcdefABCDEF0123");
+        assert_eq!(bearer, format!("Authorization: Bearer {r}"));
+        qa_443_assert_absent(
+            &bearer,
+            &["ghp_", "0123456789abcdefABCDEF0123"],
+            "qa_443 bearer+ghp",
+        );
+        assert_eq!(redact(&bearer), bearer);
+    }
+
+    /// A mixed document combining the #437 non-auth headers with the #436
+    /// transcript shapes (a `--password=` flag and a prefixed key) redacts
+    /// every span in one pass and is stable under a second pass.
+    #[test]
+    fn qa_443_mixed_header_and_flag_document_is_fully_redacted_and_idempotent() {
+        let doc = "header probe\n\
+                   X-Api-Key: lettersonly more\n\
+                   Authorization: Bearer 0123456789abcdef0123\n\
+                   deploy --password=qaSecretPass123 now\n\
+                   token ghp_0123456789abcdefABCDEF0123 seen\n";
+        let once = redact(doc);
+        qa_443_assert_absent(
+            &once,
+            &[
+                "lettersonly",
+                "0123456789abcdef0123",
+                "qaSecretPass123",
+                "ghp_0123456789abcdefABCDEF0123",
+                "0123456789abcdefABCDEF0123",
+            ],
+            "qa_443 mixed document",
+        );
+        assert!(once.contains(
+            "X-Api-Key: [redacted]\n\
+             Authorization: Bearer [redacted]"
+        ));
+        // R2 collapses `lettersonly more` into the single header marker; the
+        // old R1 one-token rendering with a surviving ` more` is gone.
+        assert!(!once.contains("lettersonly"));
+        assert!(!once.contains("X-Api-Key: [redacted] more"));
+        assert!(once.contains("Authorization: Bearer [redacted]"));
+        assert!(once.contains("--password=[redacted]"));
+        assert!(once.contains("token [redacted] seen"));
+        // Ordinary prose and line structure survive.
+        assert!(once.contains("header probe\n"));
+        assert!(once.contains("deploy "));
+        assert!(once.contains(" now\n"));
+        assert_eq!(redact(&once), once, "the whole document is idempotent");
+    }
+
+    // --- Independent QA R2 acceptance: Mac Fable Round-1 P1 regressions ---
+    //
+    // The R2 production fix (`acd95438`) unified the header decision onto
+    // `CredentialHeader::{SchemeCarrying, BareValue}` and made a BareValue
+    // header collapse an all-letter first token TOGETHER with the following
+    // token into one marker. The tests below pin the three exact P1 leak
+    // reports the Mac Fable CR found, the boundary edges the R2 contract
+    // names (mixed first token, LF vs TAB, quotes, lone token, three-token
+    // span), and the SchemeCarrying contrast. Every case is pinned to its
+    // exact whole-pipeline rendering and to strict
+    // `redact(redact(s)) == redact(s)` idempotency.
+
+    /// The three Mac Fable R1 P1 cases: a scheme-shaped all-letter first
+    /// token on a NON-authorization credential header must not leave the
+    /// real second token raw — both tokens collapse into one marker.
+    #[test]
+    fn qa_443_r2_mac_fable_p1_three_bare_header_leaks_collapse() {
+        let r = REDACTED;
+        // (input, exact expected rendering, raw fragments that must vanish)
+        let cases: &[(&str, String, &[&str])] = &[
+            (
+                "PRIVATE-TOKEN: Basic dXNlcjpwYXNz",
+                format!("PRIVATE-TOKEN: {r}"),
+                &["Basic", "dXNlcjpwYXNz"],
+            ),
+            (
+                "X-Api-Key: Token 0123456789abcdef0123",
+                format!("X-Api-Key: {r}"),
+                &["Token", "0123456789abcdef0123"],
+            ),
+            (
+                "X-Auth-Token: Bearer abc123",
+                format!("X-Auth-Token: {r}"),
+                &["Bearer", "abc123"],
+            ),
+        ];
+        for case in cases {
+            let input = case.0;
+            let expected = &case.1;
+            let secrets = case.2;
+            let once = redact(input);
+            assert_eq!(&once, expected, "P1 exact rendering for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_443 r2 Mac Fable P1");
+            assert_eq!(redact(&once), once, "P1 idempotency for {input:?}");
+            assert_eq!(
+                redact(&redact(input)),
+                once,
+                "P1 strict fixed point for {input:?}"
+            );
+        }
+
+        // The same three shapes inside real curl `-H` wrappers: the quoting
+        // and the URL survive; the whole two-token value collapses.
+        let curls: &[(&str, String, &[&str])] = &[
+            (
+                "curl -H 'PRIVATE-TOKEN: Basic dXNlcjpwYXNz' https://api.example/v1",
+                format!("curl -H 'PRIVATE-TOKEN: {r}' https://api.example/v1"),
+                &["Basic", "dXNlcjpwYXNz"],
+            ),
+            (
+                "curl -H \"X-Api-Key: Token 0123456789abcdef0123\" https://api.example/v1",
+                format!("curl -H \"X-Api-Key: {r}\" https://api.example/v1"),
+                &["Token", "0123456789abcdef0123"],
+            ),
+            (
+                "curl -H 'X-Auth-Token: Bearer abc123' https://api.example/v1",
+                format!("curl -H 'X-Auth-Token: {r}' https://api.example/v1"),
+                &["Bearer", "abc123"],
+            ),
+        ];
+        for case in curls {
+            let input = case.0;
+            let expected = &case.1;
+            let secrets = case.2;
+            let once = redact(input);
+            assert_eq!(&once, expected, "P1 curl exact rendering for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_443 r2 P1 curl wrapper");
+            assert_eq!(redact(&once), once, "P1 curl idempotency for {input:?}");
+        }
+    }
+
+    /// R2 boundary edges: a MIXED alphanumeric first token fails the
+    /// all-letter gate, so only that first token is masked and the following
+    /// word survives (the R1 one-token span); an LF byte is not a horizontal
+    /// space and stops the extension; TAB is a horizontal space and extends
+    /// it; quote bytes are stops that stay around the marker; a lone token
+    /// masks whole; a three-token value collapses exactly the first two;
+    /// and an already-redacted rendering is a fixed point.
+    #[test]
+    fn qa_443_r2_bare_value_boundaries_quotes_and_fixed_point() {
+        let r = REDACTED;
+
+        // Mixed alphanumeric first token (`abc123xyz`): not all letters, so
+        // the R1 first-token-only span is kept and `more` survives.
+        let mixed = "X-Api-Key: abc123xyz more";
+        let got = redact(mixed);
+        assert_eq!(got, format!("X-Api-Key: {r} more"));
+        qa_443_assert_absent(&got, &["abc123xyz"], "r2 mixed first token");
+        assert!(got.contains(" more"), "second prose token stays: {got:?}");
+        assert_eq!(redact(&got), got, "mixed-case idempotency");
+
+        // Newline boundary: LF is never the horizontal space that extends
+        // the collapse, so only `lettersonly` goes and the next paragraph
+        // (including its newline) survives byte-for-byte.
+        let newline_case = "X-Api-Key: lettersonly\nNext paragraph";
+        let got = redact(newline_case);
+        assert_eq!(got, format!("X-Api-Key: {r}\nNext paragraph"));
+        qa_443_assert_absent(&got, &["lettersonly"], "r2 LF boundary");
+        assert!(
+            got.contains("\nNext paragraph"),
+            "LF paragraph survives: {got:?}"
+        );
+        assert_eq!(redact(&got), got, "LF-boundary idempotency");
+
+        // TAB is a horizontal space (`' '`/`'\t'`): the collapse extends
+        // through the second token even with a tab separator.
+        let tab_case = "X-Api-Key: Token\t0123456789abcdef0123";
+        let got = redact(tab_case);
+        assert_eq!(got, format!("X-Api-Key: {r}"));
+        qa_443_assert_absent(&got, &["Token", "0123456789abcdef0123"], "r2 TAB boundary");
+        assert_eq!(redact(&got), got, "TAB-boundary idempotency");
+
+        // Quote boundaries: quotes are value stops and are preserved around
+        // the single marker; both tokens inside the quotes collapse.
+        let quoted_cases: &[(&str, String)] = &[
+            (
+                r#"X-Api-Key: "lettersonly more""#,
+                format!("X-Api-Key: \"{r}\""),
+            ),
+            ("X-Api-Key: 'lettersonly more'", format!("X-Api-Key: '{r}'")),
+            (r#"X-Api-Key: "lettersonly""#, format!("X-Api-Key: \"{r}\"")),
+            ("X-Api-Key: 'lettersonly'", format!("X-Api-Key: '{r}'")),
+        ];
+        for (input, expected) in quoted_cases {
+            let got = redact(input);
+            assert_eq!(&got, expected, "quote boundary rendering for {input:?}");
+            qa_443_assert_absent(&got, &["lettersonly", "more"], "r2 quote boundary");
+            assert_eq!(redact(&got), got, "quote idempotency for {input:?}");
+        }
+
+        // Lone unquoted all-letter token with no second token masks whole.
+        let lone = "X-Api-Key: lettersonly";
+        let once = redact(lone);
+        assert_eq!(once, format!("X-Api-Key: {r}"));
+        assert_eq!(redact(&once), once, "lone-token idempotency");
+        assert_eq!(redact(&redact(lone)), once, "lone-token fixed point");
+
+        // Three tokens: the R2 extension reaches exactly the SECOND token's
+        // end; a third token remains ordinary value prose (no over-collapse).
+        let three = "X-Api-Key: lettersonly more rest";
+        let got = redact(three);
+        assert_eq!(got, format!("X-Api-Key: {r} rest"));
+        qa_443_assert_absent(&got, &["lettersonly", "more"], "r2 three-token span");
+        assert!(got.contains(" rest"), "third token survives: {got:?}");
+        assert_eq!(redact(&got), got, "three-token idempotency");
+
+        // An already-redacted BareValue rendering with a trailing word is
+        // untouched by another pass (the marker span equals REDACTED).
+        let already = format!("X-Api-Key: {r} rest");
+        assert_eq!(redact(&already), already, "already-redacted stable");
+    }
+
+    /// The ADT split is load-bearing: the SAME `Basic <cred>` /
+    /// `Bearer <token>` shape on `Authorization` / `Proxy-Authorization`
+    /// keeps the scheme word (`SchemeCarrying`), while on a BareValue header
+    /// the scheme-shaped word is the first secret token and collapses with
+    /// the credential. This contrast is exactly why the three P1 strings
+    /// leak on non-auth headers but not on the two standard auth headers.
+    #[test]
+    fn qa_443_r2_scheme_carrying_headers_preserve_scheme_word_contrast() {
+        let r = REDACTED;
+        let scheme_cases: &[(&str, String, &[&str])] = &[
+            (
+                "Authorization: Basic dXNlcjpwYXNz",
+                format!("Authorization: Basic {r}"),
+                &["dXNlcjpwYXNz"],
+            ),
+            (
+                "Proxy-Authorization: Basic dXNlcjpwYXNz",
+                format!("Proxy-Authorization: Basic {r}"),
+                &["dXNlcjpwYXNz"],
+            ),
+            // A long Bearer token is also consumed by the dedicated bearer
+            // pass first; the scheme word still survives either way.
+            (
+                "Authorization: Bearer abc12345",
+                format!("Authorization: Bearer {r}"),
+                &["abc12345"],
+            ),
+            // A short Bearer token (below the bearer pass's 8-char floor) is
+            // masked by the header pass's SchemeCarrying scheme skip.
+            (
+                "Proxy-Authorization: Bearer abc123",
+                format!("Proxy-Authorization: Bearer {r}"),
+                &["abc123"],
+            ),
+            // Case-insensitive header/scheme matching preserves original case.
+            (
+                "authorization: basic dXNlcjpwYXNz",
+                format!("authorization: basic {r}"),
+                &["dXNlcjpwYXNz"],
+            ),
+        ];
+        for case in scheme_cases {
+            let input = case.0;
+            let expected = &case.1;
+            let secrets = case.2;
+            let once = redact(input);
+            assert_eq!(&once, expected, "SchemeCarrying exact for {input:?}");
+            let scheme_word = input
+                .split_once(':')
+                .map(|(_, value)| value.trim_start())
+                .and_then(|value| value.split_whitespace().next())
+                .unwrap_or("");
+            assert!(
+                !scheme_word.is_empty() && once.contains(scheme_word),
+                "scheme word {scheme_word:?} must be preserved in {once:?}"
+            );
+            qa_443_assert_absent(&once, secrets, "qa_443 r2 SchemeCarrying");
+            assert_eq!(redact(&once), once, "SchemeCarrying idempotency");
+        }
+
+        // The identical value shapes on BareValue headers collapse the
+        // scheme-shaped word TOO — the contrast half of the ADT.
+        let bare_contrast: &[(&str, &str)] = &[
+            (
+                "PRIVATE-TOKEN: Basic dXNlcjpwYXNz",
+                "PRIVATE-TOKEN: [redacted]",
+            ),
+            ("X-Auth-Token: Bearer abc123", "X-Auth-Token: [redacted]"),
+        ];
+        for (input, expected) in bare_contrast {
+            let once = redact(input);
+            assert_eq!(once, *expected, "BareValue contrast exact for {input:?}");
+            assert!(
+                !once.contains("Basic") && !once.contains("Bearer"),
+                "the scheme-shaped first token must collapse on a BareValue header: {once:?}"
+            );
+            qa_443_assert_absent(
+                &once,
+                if input.contains("Basic") {
+                    &["Basic", "dXNlcjpwYXNz"]
+                } else {
+                    &["Bearer", "abc123"]
+                },
+                "qa_443 r2 BareValue contrast",
+            );
+            assert_eq!(redact(&once), once, "BareValue contrast idempotency");
+        }
+    }
+
+    // ===================================================================
+    // Independent QA Round-3 acceptance for PR #443, pinned production
+    // head dd3c49f2. Written from the R3 QA work-order contract by the
+    // independent tester (author/tester separation); these are additive
+    // `#[cfg(test)]` tests only. The exact table pins every R2-P1 / R3
+    // closure case to its whole-pipeline rendering and to the strict
+    // fixed point `redact(redact(s)) == redact(s)`; the classifier test
+    // verifies the single closed classifier across `&str` / `&[u8]` /
+    // owned bytes; the glued `Authorization:Basic <cred>` family is the
+    // R3 adversarial contract that must never leave the Basic token raw.
+    // ===================================================================
+
+    /// The eleven R3 contract cases whose work-order arrow pins an exact
+    /// whole-pipeline rendering. Each case is checked for the exact output,
+    /// boundary-aware absence of its raw secret tokens, presence of a
+    /// marker, and strict double-redaction idempotency.
+    #[test]
+    fn qa_r3_contract_exact_renderings_and_fixed_point() {
+        // (input, exact expected rendering after the full redactor pipeline,
+        //  raw tokens that must never survive as standalone values)
+        let cases: &[(&str, &str, &[&str])] = &[
+            // R2 P1 CLI combination: the header-shaped `--api-key=word`
+            // assignment is masked by the header scan; the R3 `-` guard
+            // stops the BareValue span before `--password`, which the flags
+            // pass then masks (the `hunter2` P1 leak is closed).
+            (
+                "mycli --api-key=word --password hunter2",
+                "mycli --api-key=[redacted] --password [redacted]",
+                &["word", "hunter2"],
+            ),
+            // `curl --api-key=demo -u admin:hunter2 https://x`: the
+            // `--api-key` value collapses at the `-u` flag guard; the
+            // `-u user:pass` flag keeps `admin` and masks `hunter2`.
+            (
+                "curl --api-key=demo -u admin:hunter2 https://x",
+                "curl --api-key=[redacted] -u admin:[redacted] https://x",
+                &["demo", "hunter2"],
+            ),
+            // The R3 headline leak: the R2 over-collapse swallowed the
+            // following `Authorization:` marker and stranded the Basic
+            // credential. The spaced Authorization header is
+            // SchemeCarrying: its `Basic` scheme word survives and only the
+            // base64 token is masked.
+            (
+                "X-Api-Key: demo Authorization: Basic dXNlcjpwYXNz",
+                "X-Api-Key: [redacted] Authorization: Basic [redacted]",
+                &["demo", "dXNlcjpwYXNz"],
+            ),
+            // A following `Bearer` marker whose token is at/above the
+            // bearer pass floor is consumed by that pass first; the
+            // preceding X-Api-Key value collapses to one marker and the
+            // `Bearer` scheme word is preserved.
+            (
+                "X-Api-Key: demo Bearer abc12345",
+                "X-Api-Key: [redacted] Bearer [redacted]",
+                &["demo", "abc12345"],
+            ),
+            // P2-1: TWO horizontal spaces after the all-letter first token
+            // are all skipped, so the BareValue collapse still reaches the
+            // second token (`Bearer` + short `abc123` collapse together).
+            (
+                "X-Api-Key: Bearer  abc123",
+                "X-Api-Key: [redacted]",
+                &["Bearer", "abc123"],
+            ),
+            // P2-1: a TAB is a horizontal space and extends the collapse.
+            (
+                "X-Api-Key: Token\t0123456789abcdef0123",
+                "X-Api-Key: [redacted]",
+                &["Token", "0123456789abcdef0123"],
+            ),
+            // P2-2: a stop byte (`;`) after a separating space is not part
+            // of the collapsed span; the separating space and `;x` survive
+            // byte-for-byte (`X-Api-Key: [redacted] ;x`).
+            ("X-Api-Key: word ;x", "X-Api-Key: [redacted] ;x", &["word"]),
+            // Trailing base64 padding `==` on the second token must still
+            // collapse: the trailing-`=` `name=` marker guard must not
+            // classify padded base64 as a credential header name.
+            (
+                "PRIVATE-TOKEN: Basic YWRtaW46cGFzcw==",
+                "PRIVATE-TOKEN: [redacted]",
+                &["Basic", "YWRtaW46cGFzcw==", "YWRtaW46cGFzcw"],
+            ),
+            // Existing R1 P1 shapes re-pinned independently at R3 head.
+            (
+                "PRIVATE-TOKEN: Basic dXNlcjpwYXNz",
+                "PRIVATE-TOKEN: [redacted]",
+                &["Basic", "dXNlcjpwYXNz"],
+            ),
+            (
+                "X-Api-Key: Token 0123456789abcdef0123",
+                "X-Api-Key: [redacted]",
+                &["Token", "0123456789abcdef0123"],
+            ),
+            (
+                "X-Auth-Token: Bearer abc123",
+                "X-Auth-Token: [redacted]",
+                &["Bearer", "abc123"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r3 exact rendering for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r3 contract");
+            assert!(
+                once.contains(REDACTED),
+                "qa_r3 expected a marker for {input:?}"
+            );
+            let twice = redact(&once);
+            assert_eq!(twice, once, "qa_r3 strict idempotency for {input:?}");
+            assert_eq!(
+                redact(&redact(input)),
+                once,
+                "qa_r3 strict fixed point for {input:?}"
+            );
+        }
+
+        // The `-u` user half (`admin`) is intentionally preserved while the
+        // password is the marker.
+        let curl_u = redact("curl --api-key=demo -u admin:hunter2 https://x");
+        assert!(
+            curl_u.contains("-u admin:[redacted]"),
+            "the `-u` user must stay and the password go: {curl_u:?}"
+        );
+        // The P2-2 stop-byte tail keeps exactly one separating space.
+        assert_eq!(
+            redact("X-Api-Key: word ;x"),
+            "X-Api-Key: [redacted] ;x",
+            "the space before `;` is preserved"
+        );
+    }
+
+    /// Discriminant for [`super::CredentialHeader`] so the R3 classifier
+    /// parity test can compare the `&str` and `&[u8]` call shapes without
+    /// deriving `PartialEq` on the production ADT: `1` = SchemeCarrying,
+    /// `2` = BareValue, `0` = `None`.
+    fn qa_r3_header_shape(name: impl AsRef<[u8]>) -> u8 {
+        match super::classify_credential_header(name) {
+            Some(super::CredentialHeader::SchemeCarrying) => 1,
+            Some(super::CredentialHeader::BareValue) => 2,
+            None => 0,
+        }
+    }
+
+    /// P2-4 single-classifier contract: `classify_credential_header` is the
+    /// one closed classification every header site matches on and must agree
+    /// across `&str` literals (the frozen predicate tests) and `&[u8]`
+    /// slices (the R3 byte-slice call sites in `headers()` and
+    /// `bare_value_end()`). The exact byte slices the guard feeds it are
+    /// pinned, and base64 second tokens (with padding) must classify as
+    /// ordinary bytes (`None`).
+    #[test]
+    fn qa_r3_classify_credential_header_str_bytes_parity() {
+        let scheme: &[&str] = &[
+            "Authorization",
+            "authorization",
+            "AUTHORIZATION",
+            "Proxy-Authorization",
+            "proxy-authorization",
+            "PROXY-AUTHORIZATION",
+        ];
+        let bare: &[&str] = &[
+            "Cookie",
+            "cookie",
+            "COOKIE",
+            "X-Api-Key",
+            "x-api-key",
+            "X-API-KEY",
+            "Api-Key",
+            "X-Key",
+            "PRIVATE-TOKEN",
+            "private-token",
+            "X-Auth-Token",
+            "X-Foo-Token",
+            "X-Client-Secret",
+            "x-client-secret",
+            "X-Db-Password",
+            "X-Qux-Password",
+        ];
+        let ordinary: &[&str] = &[
+            "Content-Type",
+            "content-length",
+            "X-Custom-Header",
+            "Authorizationish",
+            "Not-Authorization",
+            "Token",
+            "Key",
+            "Secret",
+            "Password",
+            "Bearer",
+            "Basic",
+            "",
+        ];
+
+        for name in scheme {
+            assert_eq!(qa_r3_header_shape(*name), 1, "{name:?} &str");
+            assert_eq!(qa_r3_header_shape(name.as_bytes()), 1, "{name:?} &[u8]");
+        }
+        for name in bare {
+            assert_eq!(qa_r3_header_shape(*name), 2, "{name:?} &str");
+            assert_eq!(qa_r3_header_shape(name.as_bytes()), 2, "{name:?} &[u8]");
+        }
+        for name in ordinary {
+            assert_eq!(qa_r3_header_shape(*name), 0, "{name:?} &str");
+            assert_eq!(qa_r3_header_shape(name.as_bytes()), 0, "{name:?} &[u8]");
+        }
+
+        // Exact byte slices the R3 `bare_value_end` marker guard passes to
+        // the classifier (a colon-stripped header prefix).
+        assert_eq!(qa_r3_header_shape(b"Authorization"), 1);
+        assert_eq!(qa_r3_header_shape(b"proxy-authorization"), 1);
+        assert_eq!(qa_r3_header_shape(b"X-Api-Key"), 2);
+        assert_eq!(qa_r3_header_shape(b"PRIVATE-TOKEN"), 2);
+        // Base64 credential tokens — padded or not — are not header names.
+        assert_eq!(qa_r3_header_shape(b"dXNlcjpwYXNz"), 0);
+        assert_eq!(qa_r3_header_shape(b"YWRtaW46cGFzcw=="), 0);
+        assert_eq!(qa_r3_header_shape(b"YWRtaW46cGFzcw="), 0);
+    }
+
+    /// R3 adversarial contract — work-order case 4: the GLUED authorization
+    /// shape where the colon is directly attached to the scheme word
+    /// (`Authorization:Basic <cred>`, no colon-space) must still have the
+    /// Basic credential masked. The mandated combined line
+    /// `X-Api-Key: demo Authorization:Basic dXNlcjpwYXNz` must mask both
+    /// credentials and must not leave `dXNlcjpwYXNz` (the base64 of
+    /// `user:pass`) raw. The spaced counterpart is pinned exactly in
+    /// [`qa_r3_contract_exact_renderings_and_fixed_point`]; this test
+    /// covers the glued family the header scan's spaced-colon gate does not
+    /// enter. Every rendering must also be a strict fixed point.
+    #[test]
+    fn qa_r3_glued_authorization_colon_credential_is_redacted() {
+        // (input, raw credential substring that must be gone)
+        let cases: &[(&str, &str)] = &[
+            // The exact R3 work-order case 4.
+            (
+                "X-Api-Key: demo Authorization:Basic dXNlcjpwYXNz",
+                "dXNlcjpwYXNz",
+            ),
+            // Standalone glued Authorization with no preceding header.
+            ("Authorization:Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            // Glued shape carrying trailing base64 padding, combined.
+            (
+                "X-Api-Key: demo Authorization:Basic YWRtaW46cGFzcw==",
+                "YWRtaW46cGFzcw==",
+            ),
+            // Glued shape with padding, standalone.
+            ("Authorization:Basic YWRtaW46cGFzcw==", "YWRtaW46cGFzcw=="),
+        ];
+        let mut failures = Vec::new();
+        for (input, secret) in cases {
+            let once = redact(input);
+            if once.contains(secret) {
+                failures.push(format!(
+                    "glued auth credential {secret:?} survived raw for input {input:?}; rendered {once:?}"
+                ));
+            }
+            if !once.contains(REDACTED) {
+                failures.push(format!(
+                    "glued auth case produced no {REDACTED:?} marker for input {input:?}; rendered {once:?}"
+                ));
+            }
+            let twice = redact(&once);
+            if twice != once {
+                failures.push(format!(
+                    "glued auth rendering not idempotent for input {input:?}: {once:?} -> {twice:?}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "qa_r3 glued-authorization contract violated ({} case(s)):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// R4 acceptance group A: the glued-colon family from the R3 finding is
+    /// fixed with exact renderings, and the URL userinfo / port /
+    /// double-colon guards keep the authority shapes the `userinfo` pass
+    /// owns untouched. Every arrow is an exact whole-pipeline pin plus the
+    /// strict fixed point `redact(redact(s)) == redact(s)`.
+    #[test]
+    fn qa_r4_glued_colon_arrows_and_url_guards() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "Authorization:Basic dXNlcjpwYXNz",
+                "Authorization:Basic [redacted]",
+                &["dXNlcjpwYXNz"],
+            ),
+            (
+                "Authorization:Basic YWRtaW46cGFzcw==",
+                "Authorization:Basic [redacted]",
+                &["YWRtaW46cGFzcw=="],
+            ),
+            (
+                "X-Api-Key: demo Authorization:Basic dXNlcjpwYXNz",
+                "X-Api-Key: [redacted] Authorization:Basic [redacted]",
+                &["dXNlcjpwYXNz"],
+            ),
+            (
+                "X-Api-Key: demo X-Db-Password:sample",
+                "X-Api-Key: [redacted] X-Db-Password:[redacted]",
+                &["sample"],
+            ),
+            // URL userinfo is owned by `userinfo`; the glued header arm must
+            // not fire on the `scheme://name:` suffix.
+            (
+                "https://x-access-token:abc@github.com/o/r.git",
+                "https://x-access-token:[redacted]@github.com/o/r.git",
+                &[],
+            ),
+            // A double colon after a classified name is not a glued header.
+            ("x-key::foo", "x-key::foo", &[]),
+            // `my-api-key:8080` after `@` is an authority host:port, not a
+            // glued credential header; only the URL password `p` goes.
+            (
+                "https://u:p@my-api-key:8080/x",
+                "https://u:[redacted]@my-api-key:8080/x",
+                &[],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r4 glued arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r4 glued");
+            assert_eq!(redact(&once), once, "qa_r4 glued idempotency for {input:?}");
+        }
+        // The port guard must preserve the authority literally.
+        let port = redact("https://u:p@my-api-key:8080/x");
+        assert!(
+            port.contains("@my-api-key:8080/x"),
+            "port authority preserved: {port:?}"
+        );
+    }
+
+    /// R4 acceptance group B (passing arrows): the broad second-token
+    /// classifier no longer swallows a `-key` value token (`demo-key`), the
+    /// short `Bearer abc123` third token collapses with the scheme word, the
+    /// long bearer token is already a marker with `Bearer` preserved, and a
+    /// spaced `Name :` marker is redacted by its own arm.
+    #[test]
+    fn qa_r4_next_marker_bearer_guard_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "X-Api-Key: Token demo-key",
+                "X-Api-Key: [redacted]",
+                &["demo-key", "Token"],
+            ),
+            (
+                "X-Api-Key: demo Bearer abc123",
+                "X-Api-Key: [redacted]",
+                &["abc123", "Bearer", "demo"],
+            ),
+            (
+                "X-Api-Key: demo Bearer abc12345",
+                "X-Api-Key: [redacted] Bearer [redacted]",
+                &["abc12345", "demo"],
+            ),
+            (
+                "X-Api-Key: demo X-Api-Key : val",
+                "X-Api-Key: [redacted] X-Api-Key : [redacted]",
+                &["val"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r4 marker/bearer arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r4 marker/bearer");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r4 marker/bearer idempotency for {input:?}"
+            );
+        }
+    }
+
+    /// R4 acceptance group B security edge: when the Bearer-shaped second
+    /// token is followed by a CLI flag (`--password <value>`), the flag's
+    /// own password value must still be masked in the whole-pipeline output.
+    /// The header guard is meant to leave the flag intact for the `flags`
+    /// pass; this pins that end-to-end contract (and the minimal isolation
+    /// shapes).
+    #[test]
+    fn qa_r4_bearer_then_password_flag_keeps_password_redacted() {
+        // (input, canonical password token that must never survive)
+        let cases: &[(&str, &str)] = &[
+            // The exact R4 work-order case.
+            ("X-Api-Key: demo Bearer --password hunter2", "hunter2"),
+            // Minimal isolation: the bearer pass runs before headers/flags and
+            // must not consume the flag name as a bearer token and orphan the
+            // password value.
+            ("Bearer --password hunter2", "hunter2"),
+            // Control: the flags pass alone masks the value.
+            ("--password hunter2", "hunter2"),
+        ];
+        let mut failures = Vec::new();
+        for (input, secret) in cases {
+            let once = redact(input);
+            if once.contains(secret) {
+                failures.push(format!(
+                    "password token {secret:?} survived raw for input {input:?}; rendered {once:?}"
+                ));
+            }
+            if redact(&once) != once {
+                failures.push(format!("rendering not idempotent for {input:?}: {once:?}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "qa_r4 bearer/flag contract violated ({} case(s)):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// R4 acceptance group C: an adjacent `lhs=rhs` assignment (quoted or
+    /// unquoted) stops the BareValue collapse and is masked by the
+    /// assignments pass when it is a credential key; ordinary `stage=prod`
+    /// is preserved; padded Base64 (`==` / `=`) is not mistaken for an
+    /// assignment and still collapses with its scheme word; curl/JSON
+    /// quoting is handled.
+    #[test]
+    fn qa_r4_adjacent_assignment_vs_base64_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                r#"X-Api-Key: demo  API_KEY="sample""#,
+                r#"X-Api-Key: [redacted]  API_KEY="[redacted]""#,
+                &["sample"],
+            ),
+            // Ordinary non-credential assignment: the R4 guard stops the
+            // header collapse before it and the assignments pass leaves the
+            // stage value alone (no over-redaction).
+            (
+                "X-Api-Key: demo stage=prod",
+                "X-Api-Key: [redacted] stage=prod",
+                &[],
+            ),
+            (
+                "X-Api-Key: demo API_KEY=sample",
+                "X-Api-Key: [redacted] API_KEY=[redacted]",
+                &["sample"],
+            ),
+            (
+                "PRIVATE-TOKEN: Basic YWRtaW46cGFzcw==",
+                "PRIVATE-TOKEN: [redacted]",
+                &["YWRtaW46cGFzcw=="],
+            ),
+            (
+                r#"curl -H "PRIVATE-TOKEN: Basic YWRtaW46cGFz=" https://x"#,
+                r#"curl -H "PRIVATE-TOKEN: [redacted]" https://x"#,
+                &["YWRtaW46cGFz="],
+            ),
+            (
+                r#"{"X-Api-Key": "Basic YWRtaW46cGFz=", "user": "u"}"#,
+                r#"{"X-Api-Key": "[redacted]", "user": "u"}"#,
+                &["YWRtaW46cGFz="],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(
+                &once, *expected,
+                "qa_r4 assignment/base64 arrow for {input:?}"
+            );
+            qa_443_assert_absent(&once, secrets, "qa_r4 assignment/base64");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r4 assignment/base64 idempotency for {input:?}"
+            );
+        }
+        // The ordinary stage assignment stays byte-for-byte.
+        assert_eq!(
+            redact("X-Api-Key: demo stage=prod"),
+            "X-Api-Key: [redacted] stage=prod"
+        );
+    }
+
+    /// R4 acceptance group D: a SchemeCarrying scheme word is followed by
+    /// one or more horizontal spaces/tabs; all gaps are skipped and the
+    /// credential token after them is masked while the scheme and the exact
+    /// gap bytes survive.
+    #[test]
+    fn qa_r4_scheme_carrying_multi_space_and_tab() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "Authorization: token  sample",
+                "Authorization: token  [redacted]",
+            ),
+            (
+                "Proxy-Authorization: token\tsample",
+                "Proxy-Authorization: token\t[redacted]",
+            ),
+        ];
+        for (input, expected) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r4 scheme gap arrow for {input:?}");
+            assert!(
+                !once.contains("sample"),
+                "qa_r4 scheme gap leaked sample: {once:?}"
+            );
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r4 scheme gap idempotency for {input:?}"
+            );
+        }
+    }
+
+    /// R4 acceptance group E: trailing unmatched `)` / `]` wrappers are
+    /// peeled count-aware so the wrapper stays outside the collapsed marker;
+    /// nested wrappers peel together; balanced inner parens (`foo(bar)`)
+    /// are part of the value span; an already-redacted wrapped span is a
+    /// fixed point.
+    #[test]
+    fn qa_r4_balanced_wrapper_peel_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "(X-Api-Key: Token demo123)",
+                "(X-Api-Key: [redacted])",
+                &["demo123"],
+            ),
+            (
+                "[X-Api-Key: Token demo123]",
+                "[X-Api-Key: [redacted]]",
+                &["demo123"],
+            ),
+            (
+                "([X-Api-Key: Token demo123])",
+                "([X-Api-Key: [redacted]])",
+                &["demo123"],
+            ),
+            (
+                "X-Api-Key: foo(bar)",
+                "X-Api-Key: [redacted]",
+                &["foo", "bar"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r4 wrapper peel arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r4 wrapper peel");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r4 wrapper peel idempotency for {input:?}"
+            );
+        }
+        // Already-redacted wrapped spans must survive another pass whole.
+        for already in ["[X-Api-Key: [redacted]]", "(X-Api-Key: [redacted])"] {
+            assert_eq!(
+                redact(already),
+                already,
+                "qa_r4 redacted wrapper fixed point: {already:?}"
+            );
+        }
+    }
+
+    /// R5 acceptance (Round-5 Independent QA @ pinned head 700eca1c): the
+    /// five Codex-CR fix groups — the bearer `--long-flag` guard while a
+    /// single-dash base64url token is still redacted; the SchemeCarrying
+    /// boundary predicate for flag gaps / a next header / an adjacent
+    /// assignment; linear count-aware bracket peeling; the glued
+    /// single-slash value with `::` / `//` non-regressions; and URL port
+    /// terminators `?` / `#`. Every row pins the coordinator's exact
+    /// rendering plus strict fixed-point idempotency. The R4 B4
+    /// pass-order leak (`Bearer --password <value>` swallowing the flag so
+    /// the flag value survived raw at 1842efb9) is the first rows.
+    #[test]
+    fn qa_r5_bearer_long_flag_and_dash_token_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "X-Api-Key: demo Bearer --password sample",
+                "X-Api-Key: [redacted] --password [redacted]",
+                &["sample", "Bearer"],
+            ),
+            (
+                "Bearer -abcdefgh1234",
+                "Bearer [redacted]",
+                &["-abcdefgh1234"],
+            ),
+            // R4 B4 minimal reproducer with the original value: the long
+            // flag is left for the flags pass and its value is masked.
+            (
+                "Bearer --password hunter2",
+                "Bearer --password [redacted]",
+                &["hunter2"],
+            ),
+            ("--password hunter2", "--password [redacted]", &["hunter2"]),
+            // Equals-form long flag keeps the `=` and masks the value.
+            (
+                "Bearer --password=sample",
+                "Bearer --password=[redacted]",
+                &["sample"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r5 bearer/flag arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r5 bearer/flag");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r5 bearer/flag idempotency for {input:?}"
+            );
+        }
+    }
+
+    /// R5 groups 2/3: a SchemeCarrying scheme word followed by a tab or
+    /// two spaces and a `--long-flag` boundary masks only the alphabetic
+    /// word before the gap; the exact gap bytes and the flag rendering
+    /// survive.
+    #[test]
+    fn qa_r5_scheme_carrying_flag_gap_arrows() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "Authorization: demo\t--password sample",
+                "Authorization: [redacted]\t--password [redacted]",
+            ),
+            (
+                "Authorization: demo  --password sample",
+                "Authorization: [redacted]  --password [redacted]",
+            ),
+        ];
+        for (input, expected) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r5 flag-gap arrow for {input:?}");
+            assert!(
+                !once.contains("sample"),
+                "qa_r5 flag-gap leaked sample: {once:?}"
+            );
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r5 flag-gap idempotency for {input:?}"
+            );
+        }
+    }
+
+    /// R5 groups 4/5: a SchemeCarrying value whose post-gap token is
+    /// another credential header (`Authorization: Basic …`) or a quoted
+    /// adjacent assignment (`API_KEY="sample"`) stops the scheme span at
+    /// the first alphabetic word; the marker / assignment passes own their
+    /// secrets.
+    #[test]
+    fn qa_r5_scheme_carrying_next_header_and_assignment_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "Authorization: demo Authorization: Basic dXNlcjpwYXNz",
+                "Authorization: [redacted] Authorization: Basic [redacted]",
+                &["dXNlcjpwYXNz"],
+            ),
+            (
+                r#"Authorization: demo API_KEY="sample""#,
+                r#"Authorization: [redacted] API_KEY="[redacted]""#,
+                &["sample"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(
+                &once, *expected,
+                "qa_r5 next-header/assignment arrow for {input:?}"
+            );
+            qa_443_assert_absent(&once, secrets, "qa_r5 next-header/assignment");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r5 next-header/assignment idempotency for {input:?}"
+            );
+        }
+    }
+
+    /// R5 group 5b: the ordinary SchemeCarrying multi-space/tab credential
+    /// gaps keep the scheme and the exact gap; an already-redacted scheme
+    /// credential is a strict fixed point (the boundary predicate excludes
+    /// the REDACTED marker).
+    #[test]
+    fn qa_r5_scheme_gap_and_redacted_fixed_point() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "Authorization: token  sample",
+                "Authorization: token  [redacted]",
+            ),
+            (
+                "Proxy-Authorization: token\tsample",
+                "Proxy-Authorization: token\t[redacted]",
+            ),
+            (
+                "Authorization: Basic [redacted]",
+                "Authorization: Basic [redacted]",
+            ),
+        ];
+        for (input, expected) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r5 scheme-gap arrow for {input:?}");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r5 scheme-gap fixed point for {input:?}"
+            );
+        }
+    }
+
+    /// R5 group 6: a value followed by 50,000 unmatched trailing `]`
+    /// brackets redacts only the value and preserves every bracket, with
+    /// the exact rendering and a fixed point. The count-aware one-pass
+    /// `header_value_end` keeps this linear (the pre-R5 rescan was O(N^2)).
+    #[test]
+    fn qa_r5_trailing_bracket_run_exact_and_idempotent() {
+        let input = format!("X-Api-Key: sample{}", "]".repeat(50_000));
+        let expected = format!("X-Api-Key: [redacted]{}", "]".repeat(50_000));
+        let once = redact(&input);
+        assert_eq!(once, expected, "qa_r5 50k-bracket exact rendering");
+        assert!(
+            !once.contains("sample"),
+            "qa_r5 bracket run leaked the value"
+        );
+        assert_eq!(redact(&once), once, "qa_r5 50k-bracket idempotency");
+    }
+
+    /// R5 groups 7/8: a glued colon with a single leading slash is a
+    /// credential value (`X-Api-Key:/demo`); `::` and `//` stay with the
+    /// URL/header guards untouched; URL userinfo redacts only the password
+    /// when the authority port is terminated by `?` or `#`.
+    #[test]
+    fn qa_r5_glued_slash_and_url_port_terminator_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("X-Api-Key:/demo", "X-Api-Key:[redacted]", &["demo"]),
+            ("x-key::item", "x-key::item", &[]),
+            ("x-key://host/path", "x-key://host/path", &[]),
+            (
+                "https://u:demo@x-token:8443?mode=1",
+                "https://u:[redacted]@x-token:8443?mode=1",
+                &["demo"],
+            ),
+            (
+                "https://u:demo@x-token:8443#frag",
+                "https://u:[redacted]@x-token:8443#frag",
+                &["demo"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r5 glued/URL arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r5 glued/URL");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r5 glued/URL idempotency for {input:?}"
+            );
+        }
+    }
+
+    // ===================================================================
+    // Independent QA Round-6 acceptance for PR #443, pinned production
+    // head 0d5f39da ("R6 single-truth boundary alignment"). Additive
+    // `#[cfg(test)]` tests only; the R3/R4/R5 suites above stay pinned and
+    // every R6 arrow below carries an exact whole-pipeline rendering,
+    // boundary-aware secret absence and a strict double-redaction fixed
+    // point. The R6 production diff is redact.rs-only (+174/-50); these
+    // tests consolidate the R5 adversarial tab carry-forward and the five
+    // R6 alignment refinements from the Round-6 work order.
+    // ===================================================================
+
+    /// R7 re-pin of the R6 tab carry-forward after the mandated P2#4
+    /// contract reversal (author commit aac3f232, Codex R6 item): the
+    /// `flags()` value gap accepts only space/`=`, matching `main`. A TAB
+    /// is a TSV/`sort` field separator (`sort -u\tlogs:today`), so a
+    /// tab-separated credential flag is NOT a supported flag-value shape
+    /// and its fields survive byte-for-byte. In the old seven-case matrix
+    /// the combined `X-Api-Key: demo Bearer …` line still changes: the
+    /// headers BareValue collapse masks `demo Bearer` (the all-letter
+    /// first value plus the `Bearer` second token collapse into one span),
+    /// while the tab-separated `--password\thunter2` tail survives. Every
+    /// pin is an exact whole-pipeline rendering plus a strict fixed point.
+    #[test]
+    fn qa_r7_tab_is_tsv_sort_separator_not_flag_gap() {
+        // (input, exact R7 rendering). Tab-separated flag shapes are
+        // intentionally NOT consumed by `flags()` under the reverted main
+        // contract; the raw tab fields are the pinned behavior.
+        let cases: &[(&str, &str)] = &[
+            ("--password\thunter2", "--password\thunter2"),
+            ("--password \thunter2", "--password \thunter2"),
+            ("--password\t hunter2", "--password\t hunter2"),
+            ("Bearer\t--password\thunter2", "Bearer\t--password\thunter2"),
+            (
+                "X-Api-Key: demo Bearer --password\thunter2",
+                "X-Api-Key: [redacted] --password\thunter2",
+            ),
+            ("--passwd\tpw2secret", "--passwd\tpw2secret"),
+            ("-u\tadmin:hunter2", "-u\tadmin:hunter2"),
+            ("sort -u\tlogs:today", "sort -u\tlogs:today"),
+        ];
+        for (input, expected) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r7 tab/TSV arrow for {input:?}");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r7 tab/TSV idempotency for {input:?}: {once:?}"
+            );
+        }
+        // Contract guards: the TSV sort line keeps its tab and its
+        // `logs:today` field; the unsupported tab flag keeps its secret
+        // field verbatim (the accepted R7 contract reversal). The revert is
+        // tab-specific: the space/`=` flag arms still redact exactly.
+        let sort_line = redact("sort -u\tlogs:today");
+        assert!(
+            sort_line.contains('\t'),
+            "TSV tab must survive: {sort_line:?}"
+        );
+        assert!(sort_line.contains("logs:today"));
+        assert_eq!(redact("--password\thunter2"), "--password\thunter2");
+        assert_eq!(redact("--password hunter2"), "--password [redacted]");
+        assert_eq!(redact("-u admin:hunter2"), "-u admin:[redacted]");
+    }
+
+    /// R6 Fix 1: the bearer and SchemeCarrying boundary sites now share the
+    /// single `is_credential_flag` predicate instead of the R5 blunt
+    /// `starts_with("--")` / first-byte `-` guards. A `--…`-shaped token
+    /// that is NOT an exact credential flag and NOT a credential-name
+    /// `--name=…` assignment is the bearer/scheme credential itself and
+    /// must be masked; only the owned flag shapes are left for the
+    /// flags/assignments passes.
+    #[test]
+    fn qa_r6_shared_credential_flag_predicate_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            // A long `--`-prefixed bearer secret is still a bearer token;
+            // the R5 blunt long-flag guard leaked this exact shape at
+            // 700eca1c (no later pass owns a bare `--abcdefgh1234`).
+            (
+                "Bearer --abcdefgh1234",
+                "Bearer [redacted]",
+                &["--abcdefgh1234"],
+            ),
+            (
+                "Bearer -abcdefgh1234",
+                "Bearer [redacted]",
+                &["-abcdefgh1234"],
+            ),
+            // Short dash tokens inside an Authorization scheme value are
+            // masked by the SchemeCarrying header span regardless of the
+            // bearer pass's token-length threshold.
+            (
+                "Authorization: Bearer -abc",
+                "Authorization: Bearer [redacted]",
+                &["-abc"],
+            ),
+            (
+                "Authorization: Bearer --abc",
+                "Authorization: Bearer [redacted]",
+                &["--abc"],
+            ),
+            // A credential-name equals flag is a boundary for the scheme
+            // word `demo`; the `--api-key=secret` token is then masked by
+            // the header `=` value path (the name classifies via `-key`).
+            (
+                "Authorization: demo --api-key=secret",
+                "Authorization: [redacted] --api-key=[redacted]",
+                &["secret", "demo"],
+            ),
+            // Quoted credential flag: the quote bytes are preserved and the
+            // value masked; the quote truncates the header token to
+            // `--password=`, which still matches via secret_name("password").
+            (
+                r#"Authorization: demo --password="sample""#,
+                r#"Authorization: [redacted] --password="[redacted]""#,
+                &["sample", "demo"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r6 flag-predicate arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r6 flag-predicate");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r6 flag-predicate idempotency for {input:?}: {once:?}"
+            );
+        }
+    }
+
+    /// R6 Fix 2: a SchemeCarrying scheme word stops before an adjacent
+    /// assignment only when the assignment LHS is itself a credential name
+    /// (`credential_name_assignment` over the new `adjacent_assignment_lhs`).
+    /// An arbitrary `lhs=rhs` is part of the scheme credential and collapses
+    /// with the token (`Custom proof=sample` -> `Custom [redacted]`). The
+    /// BareValue path keeps its broad ANY-LHS stop, so
+    /// `X-Api-Key: demo stage=prod` collapses only `demo` and leaves the
+    /// non-secret assignment for `assignments()` (which does not classify
+    /// `stage`).
+    #[test]
+    fn qa_r6_scheme_carrying_credential_lhs_boundary_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "Authorization: Custom proof=sample",
+                "Authorization: Custom [redacted]",
+                &["sample"],
+            ),
+            (
+                r#"Authorization: demo API_KEY="sample""#,
+                r#"Authorization: [redacted] API_KEY="[redacted]""#,
+                &["sample"],
+            ),
+            (
+                "Authorization: demo API_KEY=sample",
+                "Authorization: [redacted] API_KEY=[redacted]",
+                &["sample"],
+            ),
+            (
+                "X-Api-Key: demo stage=prod",
+                "X-Api-Key: [redacted] stage=prod",
+                &["demo"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r6 lhs-boundary arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r6 lhs-boundary");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r6 lhs-boundary idempotency for {input:?}: {once:?}"
+            );
+        }
+        // The non-credential BareValue assignment is intentionally preserved
+        // verbatim: the broad stop leaves `stage=prod` to assignments(),
+        // whose secret-name predicate does not match `stage`.
+        let preserved = redact("X-Api-Key: demo stage=prod");
+        assert!(
+            preserved.contains("stage=prod"),
+            "qa_r6 non-secret assignment must survive: {preserved:?}"
+        );
+    }
+
+    /// R6 Fixes 3/4: `accepts_glued_colon_after` is the ONE after-colon
+    /// predicate shared by `glued_credential_colon_ok` and
+    /// `next_header_marker` (a single leading `/` accepted at both sites;
+    /// `::` and `//` rejected). The `@host:port` exemption now requires a
+    /// real `scheme://…@` authority proven by `in_url_authority` (backward
+    /// token scan, `://` in span, no `?`/`#` between separator and `@`).
+    /// Scheme-less `@Name:value` shapes are therefore glued credential
+    /// headers and are masked whole (query/fragment included in the glued
+    /// span), while scheme-backed URL authorities keep the header gate
+    /// closed and `userinfo` masks only the password, preserving port,
+    /// query, fragment and path.
+    #[test]
+    fn qa_r6_glued_predicate_and_schemeless_at_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            // A second glued credential marker inside a SchemeCarrying value
+            // is recognized through the shared predicate; the Authorization
+            // scheme word `demo` and the nested `X-Api-Key:/sample` value
+            // are each masked by their owning header spans.
+            (
+                "Authorization: demo X-Api-Key:/sample",
+                "Authorization: [redacted] X-Api-Key:[redacted]",
+                &["demo", "sample"],
+            ),
+            // Scheme-less @-prefixed glued headers are no longer exempt: the
+            // backward authority scan finds no `scheme://` span.
+            ("@X-Token:8080", "@X-Token:[redacted]", &["8080"]),
+            (
+                "see @X-Token:8080 here",
+                "see @X-Token:[redacted] here",
+                &["8080"],
+            ),
+            (
+                "@X-Db-Password:123456?mode=1",
+                "@X-Db-Password:[redacted]",
+                &["123456"],
+            ),
+            (
+                "@X-Db-Password:123456#frag",
+                "@X-Db-Password:[redacted]",
+                &["123456"],
+            ),
+            // Scheme-backed authorities stay exempt from the glued-header
+            // gate; userinfo masks only the password and preserves the
+            // port/query/fragment/path.
+            (
+                "https://u:demo@x-token:8443?mode=1",
+                "https://u:[redacted]@x-token:8443?mode=1",
+                &["demo"],
+            ),
+            (
+                "https://u:demo@x-token:8443#frag",
+                "https://u:[redacted]@x-token:8443#frag",
+                &["demo"],
+            ),
+            (
+                "https://u:p@my-api-key:8080/x",
+                "https://u:[redacted]@my-api-key:8080/x",
+                &["p"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(
+                &once, *expected,
+                "qa_r6 glued/authority arrow for {input:?}"
+            );
+            qa_443_assert_absent(&once, secrets, "qa_r6 glued/authority");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r6 glued/authority idempotency for {input:?}: {once:?}"
+            );
+        }
+    }
+
+    // ===================================================================
+    // Independent QA Round-7 acceptance for PR #443, pinned production
+    // head aac3f232 ("R7 close Codex R6 flag-suffix, quoted-param and
+    // authority items"). Test-only additions: the two R6 tab pins are
+    // re-pinned to the reverted TSV contract as
+    // qa_r7_tab_is_tsv_sort_separator_not_flag_gap and the attention
+    // projection test qa_r7_question_tab_tsv_contract_projection; the
+    // compact R7 fix arrows and the linearity sanity bound follow. The
+    // R3/R4/R5/R6 suites above stay pinned and green.
+    // ===================================================================
+
+    /// R7 Codex R6 fix arrows (author commit aac3f232): the flag-name
+    /// suffix predicate must not mistake `bypass-mode` (whose whole name
+    /// contains `PASS`) for a credential flag; quoted SchemeCarrying auth
+    /// parameters must be collapsed through their closing quote; and an
+    /// `@name:secret` sitting in a URL PATH must be treated as a glued
+    /// credential header rather than a real authority. Every case pins the
+    /// exact whole-pipeline rendering, boundary-aware secret absence and
+    /// strict idempotency.
+    #[test]
+    fn qa_r7_codex_r6_final_contract_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            // P1#1: `--user=admin:sample` keeps the `admin:` user half and
+            // masks only the password after the colon via the `--user` arm's
+            // user:password split with the `=` value gap.
+            (
+                "Bearer --user=admin:sample",
+                "Bearer --user=admin:[redacted]",
+                &["sample"],
+            ),
+            // Shared predicate: a long `--`-shaped bearer secret that is
+            // not a credential flag is masked whole by the bearer pass.
+            (
+                "Bearer --abcdefgh1234",
+                "Bearer [redacted]",
+                &["--abcdefgh1234"],
+            ),
+            // P1#1 root cause: `--bypass-mode=sample` classifies through the
+            // trailing ident suffix `mode` (not the PASS-containing whole
+            // name), so it is not a credential flag and bearer collapses
+            // the entire token.
+            (
+                "Bearer --bypass-mode=sample",
+                "Bearer [redacted]",
+                &["sample", "bypass-mode"],
+            ),
+            // P1#2: a quoted auth parameter inside a SchemeCarrying span is
+            // collapsed through the matching closing quote.
+            (
+                "Authorization: Custom proof=\"sample\"",
+                "Authorization: Custom [redacted]",
+                &["sample"],
+            ),
+            // P2#1: an arbitrary hyphenated LHS whose trailing suffix is not
+            // a secret name is part of the scheme credential and collapses.
+            (
+                "Authorization: Custom bypass-mode=sample",
+                "Authorization: Custom [redacted]",
+                &["sample", "bypass-mode"],
+            ),
+            // P2#2/#3: the `@x-api-key:secret` sits after a path segment, so
+            // the forward authority tracker records no real authority and
+            // the glued header marker is masked; the URL prefix stays intact.
+            (
+                "http://example.test:8080/path/@x-api-key:secret",
+                "http://example.test:8080/path/@x-api-key:[redacted]",
+                &["secret"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r7 contract arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r7 contract");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r7 contract idempotency for {input:?}: {once:?}"
+            );
+        }
+    }
+
+    /// P2#2/#3 linearity sanity: the old per-glued-colon backward authority
+    /// scan was quadratic on repeated `@x-key:1,` markers. The R7 single
+    /// forward pass must stay linear and mask every marker. The bound is
+    /// deliberately generous for a contended debug test build; a quadratic
+    /// regression at N=20_000 would blow past it.
+    #[test]
+    fn qa_r7_repeated_glued_at_is_linear_time() {
+        let n = 20_000usize;
+        let input = "@x-key:1,".repeat(n);
+        let started = std::time::Instant::now();
+        let once = redact(&input);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "qa_r7 linearity bound exceeded: {elapsed:?} for {n} repeated markers"
+        );
+        let marker = "@x-key:[redacted],";
+        assert_eq!(
+            once.matches(marker).count(),
+            n,
+            "every repeated glued marker must render as one redacted marker"
+        );
+        assert!(!once.contains('1'), "glued value `1` survived: {once:?}");
+        assert_eq!(redact(&once), once, "qa_r7 linearity idempotency");
+    }
+
+    /// R8 Codex R7 P1 arrows (author commit 0f900300): escaped auth
+    /// parameters whose runtime bytes contain literal backslash+quote
+    /// (`name=\"value\"` inside JSON or a double-quoted shell argument),
+    /// the RFC 7235 comma-separated `Digest` parameter list collapsing to
+    /// one marker while a sibling JSON key is preserved, the unterminated
+    /// escaped-param trace where the outer wrapper quote/brace survive, and
+    /// the frozen `https://u:p@x-token:8443/path` authority fixed point
+    /// protected by the strictly O(N) authority scan's bracket balance.
+    /// Every row pins the exact whole-pipeline rendering, boundary-aware
+    /// secret absence and strict idempotence (`redact(redact(x)) == redact(x)`).
+    #[test]
+    fn qa_r8_codex_r7_p1_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            // R8 P1#1 trace 5: JSON-embedded Authorization with literal
+            // backslash-escaped quotes around the Custom proof parameter.
+            (
+                r#"{"Authorization":"Custom proof=\"sample\""}"#,
+                r#"{"Authorization":"Custom [redacted]"}"#,
+                &["sample", "proof"],
+            ),
+            // R8 P1#1 trace 6: the same escaped shape inside a double-quoted
+            // shell `-H` argument; the outer shell wrapper quote survives.
+            (
+                r#"curl -H "Authorization: Custom proof=\"sample\"""#,
+                r#"curl -H "Authorization: Custom [redacted]""#,
+                &["sample", "proof"],
+            ),
+            // R8 P1#1 trace 7: RFC 7235 comma list with three params; the
+            // whole Digest challenge collapses to scheme + one marker and
+            // every parameter name/value disappears.
+            (
+                "Authorization: Digest username=\"Mufasa\", realm=\"test\", response=\"6629fae4\"",
+                "Authorization: Digest [redacted]",
+                &[
+                    "Mufasa", "test", "6629fae4", "username", "realm", "response",
+                ],
+            ),
+            // R8 P1#1 trace 8: the comma list with escaped quotes inside a
+            // JSON string; the sibling `"user": "u"` key/value is preserved.
+            (
+                r#"{"Authorization": "Digest username=\"Mufasa\", realm=\"test\", response=\"6629fae4\"", "user": "u"}"#,
+                r#"{"Authorization": "Digest [redacted]", "user": "u"}"#,
+                &[
+                    "Mufasa", "test", "6629fae4", "username", "realm", "response",
+                ],
+            ),
+            // R8 P1#1 unterminated escaped parameter: the scan stops before
+            // the outer JSON wrapper quote, so the wrapper quote and brace
+            // survive while the param name/value collapse.
+            (
+                r#"{"Authorization":"Custom proof=\"unterminated"}"#,
+                r#"{"Authorization":"Custom [redacted]"}"#,
+                &["unterminated", "proof"],
+            ),
+            // R8 P1#2 frozen scheme-authority arrow: the userinfo password
+            // is masked while the `x-token:8443` host:port stays intact.
+            (
+                "https://u:p@x-token:8443/path",
+                "https://u:[redacted]@x-token:8443/path",
+                &["p"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r8 R7-P1 arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r8 R7-P1");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r8 strict idempotency for {input:?}: {once:?}"
+            );
+        }
+        // The literal fixed-point spelling from the R8 mandate must be a
+        // no-op under a second full pipeline pass (bracket-balance path).
+        let fixed = "https://u:[redacted]@x-token:8443/path";
+        assert_eq!(redact(fixed), fixed, "qa_r8 authority fixed point");
+    }
+
+    /// R8/R9 P1#2 linearity sanity for the repeated URL shape that drove the
+    /// quadratic old authority scan: `"https://u:p@h.test/,".repeat(5000)`
+    /// is ~100 KB and the old unbounded `value_end` scan visited O(N^2)
+    /// bytes from every `://`. The R8 bounded scan (R9 keeps the next-`://`
+    /// disjoint-span break and allows commas inside an authority) must finish
+    /// well inside the generous debug-contention bound. This is a TIMING
+    /// sanity only: the pre-existing `userinfo()` pass's greedy scan over a
+    /// comma-joined LIST of authorities is the separate Issue #459 follow-up
+    /// explicitly split out of PR #443, so the exact per-repeat expansion is
+    /// intentionally not pinned here. The output must still be a strict
+    /// redaction fixed point and must not contain the raw `u:p` userinfo
+    /// secret (assertions that stay valid both before and after the #459 fix).
+    #[test]
+    fn qa_r9_repeated_authority_url_is_linear_time() {
+        let n = 5_000usize;
+        let input = "https://u:p@h.test/,".repeat(n);
+        let started = std::time::Instant::now();
+        let once = redact(&input);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "qa_r9 URL linearity bound exceeded: {elapsed:?} for {n} repeated authorities"
+        );
+        assert!(
+            once.starts_with("https://u:[redacted]@h.test/,"),
+            "qa_r9 repeat probe must redact the leading authority: {once:?}"
+        );
+        assert!(!once.contains("u:p"), "raw userinfo password survived");
+        assert_eq!(redact(&once), once, "qa_r9 URL repeat idempotency");
+    }
+
+    /// R9 Codex R8 micro-patch arrows (author commit 8ae6c14f): (1) a
+    /// horizontal space before the comma in an RFC 7235 parameter list is
+    /// peeked so `username="u" , response=…` still collapses whole;
+    /// (2) empty quoted auth params (`realm=""`, including JSON-escaped
+    /// `realm=\"\"`) are real parameters and do not break the list;
+    /// (3) the escaped-quote scan counts the consecutive-backslash run with
+    /// k%4 parity — k=3 (`\\\"` embedded escaped quote) is skipped in-value
+    /// and k=5 (terminal `\\\\\"`) consumes the parameter close; (4) a comma
+    /// inside the URL userinfo password is legal in the authority scan so the
+    /// `x-token:8443` host:port exemption still fires. Every row pins the
+    /// exact whole-pipeline rendering, boundary-aware secret absence and
+    /// strict idempotence.
+    #[test]
+    fn qa_r9_codex_r8_items_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            // R9 #1a: horizontal whitespace before the comma between params.
+            (
+                "Authorization: Digest username=\"u\" , response=\"6629fae4\"",
+                "Authorization: Digest [redacted]",
+                &["6629fae4", "username", "response"],
+            ),
+            // R9 #1b: an empty quoted realm parameter in a plain header list.
+            (
+                "Authorization: Digest username=\"u\", realm=\"\", response=\"6629fae4\"",
+                "Authorization: Digest [redacted]",
+                &["6629fae4", "username", "realm", "response"],
+            ),
+            // R9 #1b + escaped list: an empty escaped realm inside a JSON
+            // string; the sibling `"user": "u"` key/value must survive.
+            (
+                r#"{"Authorization":"Custom realm=\"\", response=\"6629fae4\"","user":"u"}"#,
+                r#"{"Authorization":"Custom [redacted]","user":"u"}"#,
+                &["6629fae4", "realm", "response"],
+            ),
+            // R9 #2 k=3: three backslashes before an embedded quote
+            // (`left\\\"suffixSecrets`): that quote is an in-value escaped
+            // sequence, so scanning continues and the suffix collapses.
+            (
+                r#"{"Authorization":"Custom proof=\"left\\\"suffixSecrets\"","user":"u"}"#,
+                r#"{"Authorization":"Custom [redacted]","user":"u"}"#,
+                &["suffixSecrets", "left", "proof"],
+            ),
+            // R9 #2 k=5: five backslashes before the terminal parameter quote
+            // (`a\\\\\"`): k ≡ 1 (mod 4) consumes the run + quote as close.
+            (
+                r#"{"Authorization":"Custom proof=\"a\\\\\"","user":"u"}"#,
+                r#"{"Authorization":"Custom [redacted]","user":"u"}"#,
+                &[],
+            ),
+            // R9 #4: a comma inside the userinfo password; host:port intact.
+            (
+                "https://u:p,word@x-token:8443/path",
+                "https://u:[redacted]@x-token:8443/path",
+                &["word"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r9 R8-item arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r9 R8-items");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r9 strict idempotency for {input:?}: {once:?}"
+            );
+        }
+        // The mandated marker URL is itself the strict fixed point.
+        let fixed = "https://u:[redacted]@x-token:8443/path";
+        assert_eq!(redact(fixed), fixed, "qa_r9 comma-password fixed point");
     }
 }
