@@ -1461,14 +1461,25 @@ impl MissionWorkspaces {
         if d6.try_resolve_snapshot(&published)?.is_none() {
             Self::import_source(routed, repo, source)?;
         }
-        let moved = if head.is_some() {
-            d6.fast_forward_branch(agent, &published, workspace, ready)?
+        // The import may have made the branch here, from the mirror's own
+        // (older) copy of it: it is read again, and a branch there is
+        // brought up to the source's like any (none moves if it is level).
+        let fast_forward = || d6.fast_forward_branch(agent, &published, workspace, ready);
+        let there = d6
+            .branch_snapshot(agent)
+            .map_err(|error| unavailable(format!("read {agent} in D6: {error}")))?;
+        let moved = if there.is_some() {
+            fast_forward()?
         } else {
             let branch = BranchName::new(agent).map_err(|error| unavailable(error.to_string()))?;
-            routed
+            match routed
                 .store
-                .ensure_branch(&branch, Some(published.as_str()))?;
-            true
+                .ensure_branch(&branch, Some(published.as_str()))?
+            {
+                Branch::Created(_) => true,
+                // Made meanwhile, wherever: taken up like any branch here.
+                Branch::Existing => fast_forward()?,
+            }
         };
         if moved {
             Self::export_branch(routed, repo, source, agent)?;
@@ -1629,12 +1640,20 @@ fn publish_mirror(root: &Path, mirror: &Path, staging: &Path) -> Result<(), Work
             .map_err(|error| unavailable(format!("move aside {}: {error}", mirror.display())))?;
     }
     if let Err(error) = std::fs::rename(staging, mirror) {
-        if there {
-            let _ = std::fs::rename(&broken, mirror);
-        }
+        let restored = if there {
+            std::fs::rename(&broken, mirror).map_err(|restore| {
+                format!(
+                    "; and putting back what was there ({}) failed: {restore}",
+                    broken.display()
+                )
+            })
+        } else {
+            Ok(())
+        };
         return Err(unavailable(format!(
-            "publish the mirror {}: {error}",
-            mirror.display()
+            "publish the mirror {}: {error}{}",
+            mirror.display(),
+            restored.err().unwrap_or_default()
         )));
     }
     drop(lock);
@@ -1651,10 +1670,16 @@ fn publish_mirror(root: &Path, mirror: &Path, staging: &Path) -> Result<(), Work
 }
 
 /// Whether `mirror` is a repository holding `refs/heads/main`, as a mirror
-/// published by [`mission_mirror_within`] is: a directory of its own and a
-/// `HEAD` file in it, neither a link (a link to a repository elsewhere is
-/// no mirror of this root's), and the branch.
+/// published by [`mission_mirror_within`] is: laid out as one
+/// ([`mirror_layout_safe`]), and the branch.
 fn mirror_ready(mirror: &Path) -> bool {
+    mirror_layout_safe(mirror) && ref_commit(mirror, "refs/heads/main").is_some()
+}
+
+/// Whether `mirror` is a directory of its own holding a `HEAD` file of its
+/// own, neither a link: git run on it writes into it, never into a
+/// repository elsewhere a link leads to (no mirror of this root's).
+fn mirror_layout_safe(mirror: &Path) -> bool {
     let unlinked = |path: &Path| {
         std::fs::symlink_metadata(path)
             .ok()
@@ -1662,7 +1687,6 @@ fn mirror_ready(mirror: &Path) -> bool {
     };
     unlinked(mirror).is_some_and(|meta| meta.is_dir())
         && unlinked(&mirror.join("HEAD")).is_some_and(|meta| meta.is_file())
-        && ref_commit(mirror, "refs/heads/main").is_some()
 }
 
 /// A staging directory of this call's own beside `mirror`
@@ -1825,12 +1849,20 @@ pub(crate) fn push_recorded(
 /// copy, not the source's main. A workspace may start from it; the
 /// integrator may not judge or halt by it. A source that answered without
 /// `refs/heads/main` is [`MainUnread::NoMain`], told apart here, once: a
-/// second probe could find the source gone and lose it (P2-4).
+/// second probe could find the source gone and lose it (P2-4). Something
+/// at `mirror` that is not laid out as a mirror of its own (a link, or a
+/// `HEAD` that is one: [`mirror_layout_safe`]) is refused before git runs,
+/// so nothing is fetched into a repository a link leads to.
 pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), MainUnread> {
     let path = mirror.to_string_lossy();
     MissionSource::parse(source).map_err(|error| {
         MainUnread::Failed(unavailable(format!("not refreshing {path}: {error}")))
     })?;
+    if std::fs::symlink_metadata(mirror).is_ok() && !mirror_layout_safe(mirror) {
+        return Err(MainUnread::Failed(unavailable(format!(
+            "not refreshing {path}: not a mirror of its own (a link, or no HEAD file of its own)"
+        ))));
+    }
     if let Err(error) = git(&[
         "--git-dir",
         &path,
@@ -5481,6 +5513,185 @@ mod tests {
                 .iter()
                 .all(|name| !name.contains(".clone.") && !name.contains(".broken.")),
             "{names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A commit of a new file `name` on the `main` of the seed
+    /// [`seeded_source`] made under `base`: its id.
+    fn seed_commit(base: &Path, name: &str) -> String {
+        let git = |arguments: &[&str]| super::test_git(arguments).expect("git");
+        let seed = base.join("seed").to_string_lossy().to_string();
+        std::fs::write(base.join("seed").join(name), format!("{name}\n")).expect("write");
+        git(&["-C", &seed, "add", "-A"]);
+        git(&[
+            "-C",
+            &seed,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            name,
+        ]);
+        git(&["-C", &seed, "rev-parse", "HEAD"])
+    }
+
+    /// A mission on a [`seeded_source`] under `base`, and the agent whose
+    /// first task binds its workspace to it, under a D6 root claimed there.
+    struct OnSource {
+        workspaces: super::MissionWorkspaces,
+        root: std::path::PathBuf,
+        source: String,
+        agent: String,
+        /// Dropped last, after the store the workspaces hold.
+        _schema: spawn_postgres::testing::TestSchema,
+    }
+
+    /// [`OnSource`] for the test `label` names.
+    fn mission_on_source(base: &Path, label: &str) -> OnSource {
+        use crate::config::{Probes, WorkspaceBackend, WorkspaceSettings};
+
+        let schema = spawn_postgres::testing::TestSchema::new(label);
+        let store = std::sync::Arc::new(schema.store());
+        let (source, _) = seeded_source(base);
+        let root = base.join("d6-root");
+        let settings = WorkspaceSettings::resolve(
+            WorkspaceBackend::D6,
+            &root,
+            &Probes::host(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        )
+        .expect("resolve");
+        settings.claim(&root).expect("claim d6");
+        let mission = store
+            .mission_add(label, &serde_json::json!([source]), "human")
+            .expect("mission_add");
+        let task = store
+            .task_assign(mission, "ephemeral", "agent_on_source", "work", "default")
+            .expect("task_assign");
+        let facts = store
+            .task_remote_facts(task)
+            .expect("read")
+            .expect("the task");
+        let agent = facts["agent_id"].as_str().expect("an agent").to_string();
+        let factory = settings.factory(&root);
+        let workspaces = super::MissionWorkspaces::new(
+            &factory(&base.join("default.git")),
+            &root,
+            store,
+            factory,
+        );
+        OnSource {
+            workspaces,
+            root,
+            source,
+            agent,
+            _schema: schema,
+        }
+    }
+
+    /// A branch missing here while the mirror holds an older copy of it
+    /// (`refs/heads/<agent>` at C1) and the source's `spawn/<agent>` is
+    /// past it (C2): taking the published work imports the mirror, which
+    /// makes the branch at C1, and still brings it to C2 (never left at
+    /// the older copy); the mirror follows.
+    #[test]
+    fn a_branch_an_import_makes_at_an_older_copy_still_takes_the_published_work() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-import-older-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let mission = mission_on_source(&base, "mw_import_older");
+        let agent = mission.agent.as_str();
+        let seed = base.join("seed").to_string_lossy().to_string();
+        let push = |commit: &str, reference: &str| {
+            super::test_git(&[
+                "-C",
+                &seed,
+                "push",
+                "-q",
+                &mission.source,
+                &format!("{commit}:{reference}"),
+            ])
+            .expect("push");
+        };
+        let c1 = seed_commit(&base, "c1.txt");
+        push(&c1, &format!("refs/heads/{agent}"));
+        let c2 = seed_commit(&base, "c2.txt");
+        push(&c2, &format!("refs/heads/spawn/{agent}"));
+
+        assert!(
+            mission
+                .workspaces
+                .reconcile_published(agent, None, &|| Ok(()), None)
+                .expect("taken"),
+            "moved"
+        );
+        let branch = BranchName::new(agent).expect("branch");
+        let head = mission
+            .workspaces
+            .branch_head(&branch)
+            .expect("read")
+            .expect("a head");
+        assert_eq!(head.as_str(), c2, "the published work, not the older copy");
+        let mirror = super::mirror_path(&mission.root, Some(&mission.source)).expect("mirror");
+        assert_eq!(
+            super::ref_commit(&mirror, &format!("refs/heads/{agent}")),
+            Some(c2),
+            "the mirror follows"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A link where the mirror goes, to a repository elsewhere, is never
+    /// fetched through though the source's main moved on: a refresh is
+    /// refused before git runs, and a merge of main (which refreshes first)
+    /// leaves that repository's main as it was.
+    #[test]
+    fn a_linked_mirror_is_never_refreshed_through() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-linked-refresh-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let mission = mission_on_source(&base, "mw_linked_refresh");
+        let elsewhere = base.join("elsewhere.git");
+        let path = elsewhere.to_string_lossy().to_string();
+        super::test_git(&["clone", "-q", "--bare", &mission.source, &path]).expect("clone");
+        let before = super::ref_commit(&elsewhere, "refs/heads/main");
+        assert!(before.is_some(), "a repository with a main");
+        let seed = base.join("seed").to_string_lossy().to_string();
+        let moved = seed_commit(&base, "later.txt");
+        super::test_git(&["-C", &seed, "push", "-q", &mission.source, "main"]).expect("push");
+        assert_eq!(
+            super::ref_commit(Path::new(&mission.source), "refs/heads/main"),
+            Some(moved)
+        );
+        let mirror = super::mirror_path(&mission.root, Some(&mission.source)).expect("mirror");
+        std::fs::create_dir_all(mirror.parent().expect("the mirror's parent")).expect(".sources");
+        std::os::unix::fs::symlink(&elsewhere, &mirror).expect("a linked mirror");
+
+        let refused = super::refresh(&mirror, &mission.source);
+        assert!(
+            matches!(&refused, Err(super::MainUnread::Failed(error))
+                if error.to_string().contains("not a mirror of its own")),
+            "{refused:?}"
+        );
+        assert_eq!(super::ref_commit(&elsewhere, "refs/heads/main"), before);
+        let branch = BranchName::new(&mission.agent).expect("branch");
+        let _ = mission.workspaces.merge_main_clean(&branch);
+        assert_eq!(
+            super::ref_commit(&elsewhere, "refs/heads/main"),
+            before,
+            "nothing fetched through the link"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
