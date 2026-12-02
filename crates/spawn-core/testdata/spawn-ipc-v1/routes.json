@@ -6,9 +6,9 @@
   "rust_idle_timeout_s": 60,
   "write_timeout_s": 10,
   "pools": {
-    "reads": 16,
-    "writes": 4,
-    "node": 16,
+    "reads": 6,
+    "writes": 2,
+    "node": 6,
     "events": 2
   },
   "routes": [
