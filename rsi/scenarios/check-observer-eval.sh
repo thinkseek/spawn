@@ -2160,7 +2160,7 @@ if [ -z "$bin" ]; then
                     _cleanup_ok=1
                 fi
                 if [ "$_cleanup_ok" != 1 ]; then
-                    chmod -R u+rwx -- "$_cleanup_dir" 2>/dev/null || true
+                    chmod -R -- u+rwx "$_cleanup_dir" 2>/dev/null || true
                     if rm -rf -- "$_cleanup_dir" 2>/dev/null \
                         && [ -d "$_cleanup_parent" ] && [ -x "$_cleanup_parent" ] \
                         && [ ! -e "$_cleanup_dir" ] && [ ! -L "$_cleanup_dir" ]; then
@@ -2350,7 +2350,7 @@ if [ -z "$bin" ]; then
             log_err "check-observer-eval: cannot create a private fallback target under $target_dir"
             exit 2
         fi
-        if ! chmod 0700 -- "$fallback_target"; then
+        if ! chmod -- 0700 "$fallback_target"; then
             log_err "check-observer-eval: cannot set 0700 permissions on private fallback target $fallback_target"
             exit 2
         fi
