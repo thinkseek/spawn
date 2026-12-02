@@ -1418,17 +1418,13 @@ _eh_probe_ok() {
             _eh_meta=$(
                 {
                     {
-                        case "$_eh_kind" in
-                            python3)
-                                "$_eh_bin" -I -c 'import os; print("exec-probe-ok:%d" % os.getpid())' 2>/dev/null 3>&- 4>&- &
-                                ;;
-                            perl)
-                                "$_eh_bin" -e 'print "exec-probe-ok:$$\n"' 2>/dev/null 3>&- 4>&- &
-                                ;;
-                            *)
-                                exit 3
-                                ;;
-                        esac
+                        if [ "$_eh_kind" = python3 ]; then
+                            "$_eh_bin" -I -c 'import os; print("exec-probe-ok:%d" % os.getpid())' 2>/dev/null 3>&- 4>&- &
+                        elif [ "$_eh_kind" = perl ]; then
+                            "$_eh_bin" -e 'print "exec-probe-ok:$$\n"' 2>/dev/null 3>&- 4>&- &
+                        else
+                            exit 3
+                        fi
                         _eh_p=$!
                         _eh_rc=0
                         wait "$_eh_p" || _eh_rc=$?
