@@ -6737,6 +6737,11 @@ begin
         raise exception 'task % is %, not delivered: only a delivered task''s worker is restarted',
             p_task, v_task.state using errcode = '55000';
     end if;
+    -- A remote agent works it (AR-5C): no local session runs it to restart.
+    if spawn_task_remote_job(p_task) is not null then
+        raise exception 'task % is delivered to a remote node: its remote job cannot be restarted locally',
+            p_task using errcode = '55000';
+    end if;
     select s.execution_id into v_execution
       from agent_status s where s.session_id = v_task.session_id and s.live;
     select count(*) + 1 into v_n

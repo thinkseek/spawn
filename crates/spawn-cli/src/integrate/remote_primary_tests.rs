@@ -3520,13 +3520,14 @@ fn the_spool_lock_and_page_are_the_gateways() {
 }
 
 /// A listing page whose next name is no result's name, or does not move
-/// past the page it follows, is the gateway's fault (permanent): never
-/// followed, so a sweep never loops or asks for a forged target.
+/// past the page it follows, or is not the page's last name (an empty
+/// page naming one included), is the gateway's fault (permanent): never
+/// followed, so a sweep never loops, skips or asks for a forged target.
 #[test]
 fn a_listing_page_naming_no_result_or_no_progress_is_never_followed() {
     let dir = Scratch::new("admin-forged");
     let fake = FakeBridge::start(dir.0.join("gateway-results"));
-    for name in ["agent-a.1", "agent-b.1"] {
+    for name in ["agent-a.1", "agent-b.1", "agent-c.1"] {
         std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
     }
     let bridge = fake.bridge(&dir.0);
@@ -3538,6 +3539,8 @@ fn a_listing_page_naming_no_result_or_no_progress_is_never_followed() {
         (None, "agent a.1"),
         (Some("agent-b.1"), "agent-a.1"),
         (Some("agent-b.1"), "agent-b.1"),
+        (None, "agent-b.1"),
+        (Some("agent-c.1"), "agent-d.1"),
     ] {
         fake.state.lock().unwrap().forged_next = Some(forged.to_string());
         let page = bridge.list_results_page(after, deadline(), &|| false);
@@ -3551,6 +3554,141 @@ fn a_listing_page_naming_no_result_or_no_progress_is_never_followed() {
         .list_results_page(Some("agent-b.1"), deadline(), &|| false)
         .expect("a page");
     assert_eq!(page.next_after.as_deref(), Some("agent-c.1"));
+}
+
+/// A sweep that stops at its page cap resumes on the next pass where it
+/// stopped (its cursor kept under the integrator's root), so settled
+/// results behind ones that cannot be removed yet are reached; once a pass
+/// reaches the end of the listing the cursor is removed and the next pass
+/// starts from the first name again.
+#[test]
+fn a_sweep_capped_by_its_pages_resumes_where_it_stopped() {
+    let ledger = Ledger::new("agent_sweep_cursor");
+    let dir = Scratch::new("agent-sweep-cursor");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let token = token_file(&dir.0, ADMIN_TOKEN)
+        .to_string_lossy()
+        .to_string();
+    let url = fake.url.clone();
+    let lookup = move |name: &str| match name {
+        remote::ADMIN_URL_ENV => Some(url.clone()),
+        remote::ADMIN_TOKEN_FILE_ENV => Some(token.clone()),
+        _ => None,
+    };
+    let root = dir.0.join("host");
+    let results = super::AgentResults::configured(&root, &lookup)
+        .expect("the settings")
+        .expect("a spool");
+    // First in the listing, a job still at its epoch: never removed.
+    let running = "agent-0123456789ab-aaaaaaaa";
+    let settled = "agent-0123456789ab-zzzzzzzz";
+    for (job, epoch) in [(running, 1_i64), (settled, 5)] {
+        ledger
+            .store
+            .remote_job_enqueue(&attended_agent_job(job))
+            .expect("queued");
+        ledger
+            .admin()
+            .execute(
+                "update spawn_remote_jobs set lease_epoch = $2 where job_id = $1",
+                &[&job, &epoch],
+            )
+            .expect("its epoch");
+    }
+    let names: Vec<String> = std::iter::once(format!("{running}.1"))
+        .chain((1..=3).map(|epoch| format!("{settled}.{epoch}")))
+        .collect();
+    for name in &names {
+        std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
+    }
+    fake.state.lock().unwrap().page_limit = Some(1);
+    let cursor = root.join(".remote-agent").join("sweep.cursor");
+    let read_cursor = || {
+        std::fs::read_to_string(&cursor)
+            .ok()
+            .map(|text| text.trim().to_string())
+    };
+    // One page a pass: the running job's result, then one settled each.
+    crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 1);
+    assert_eq!(read_cursor().as_deref(), Some(names[0].as_str()));
+    for (pass, name) in names[1..].iter().enumerate() {
+        crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 1);
+        assert!(
+            !fake.results.join(name).exists(),
+            "pass {pass}: {name} swept"
+        );
+    }
+    assert!(
+        fake.results.join(&names[0]).exists(),
+        "the running job's kept"
+    );
+    assert_eq!(read_cursor(), None, "the end reached: the cursor removed");
+    // From the first name again.
+    fake.take_calls();
+    crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 1);
+    assert_eq!(fake.take_calls(), ["GET /internal/v1/results"]);
+}
+
+/// A listing page is believed only whole: result names, strictly
+/// ascending, past the cursor, and a next name that is exactly its last
+/// (none on an empty page, none past a name it did not list).
+#[test]
+fn a_listing_page_is_believed_only_ascending_past_its_cursor_to_its_last_name() {
+    let names = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let ok = [
+        (None, names(&[]), None),
+        (None, names(&["agent-a.1", "agent-b.1"]), Some("agent-b.1")),
+        (Some("agent-a.1"), names(&["agent-b.1", "gate-1.2"]), None),
+    ];
+    for (after, page, next) in ok {
+        assert_eq!(
+            remote::page_problem(after, &page, next),
+            None,
+            "{after:?} {page:?} {next:?}"
+        );
+    }
+    let refused = [
+        (
+            None,
+            names(&[]),
+            Some("agent-a.1"),
+            "an empty page naming a next",
+        ),
+        (
+            None,
+            names(&["agent-a.1", "agent-b.1"]),
+            Some("agent-c.1"),
+            "a next past its last name",
+        ),
+        (
+            None,
+            names(&["agent-a.1", "agent-b.1"]),
+            Some("agent-a.1"),
+            "a next before its last name",
+        ),
+        (None, names(&["agent-b.1", "agent-a.1"]), None, "unsorted"),
+        (None, names(&["agent-a.1", "agent-a.1"]), None, "repeated"),
+        (
+            Some("agent-b.1"),
+            names(&["agent-a.1"]),
+            None,
+            "behind its cursor",
+        ),
+        (
+            Some("agent-b.1"),
+            names(&["agent-b.1"]),
+            None,
+            "at its cursor",
+        ),
+        (None, names(&["agent-a"]), None, "no result's name"),
+        (None, names(&["../agent-a.1"]), None, "no result's name"),
+    ];
+    for (after, page, next, case) in refused {
+        assert!(
+            remote::page_problem(after, &page, next).is_some(),
+            "{case}: {after:?} {page:?} {next:?}"
+        );
+    }
 }
 
 /// The sweep removes each page's settled results before it asks for the

@@ -383,10 +383,11 @@ pub(super) fn reassign_held(task: &TaskRow, facts: &BTreeMap<&str, &Facts>) -> b
 /// recorded that end, the same native session is resumed
 /// ([`restart_key`], once) with a prompt naming the restart and its reason.
 /// A worker that no longer ran when the restart was asked for is resumed at
-/// once.
+/// once. A task a remote agent works (AR-5C) gets neither, whatever restart
+/// it records: no session here runs it.
 fn restart_order(task: &TaskRow, restart: &Restart, facts: &Facts) -> Option<Order> {
     let resume = restart_key(task.id, restart.n);
-    if facts.sent(&resume).is_some() || facts.open_command {
+    if task.remote_job.is_some() || facts.sent(&resume).is_some() || facts.open_command {
         return None;
     }
     if facts.live {

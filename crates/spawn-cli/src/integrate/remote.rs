@@ -531,11 +531,39 @@ impl ResultsPage {
 /// Whether `name` is a stored result's name as the gateway checks it
 /// (`spawn_node_gateway::admin`'s `result_name`): a job id
 /// ([`spawn_core::node_proto::is_job_id`]), `.`, a canonical decimal epoch.
-pub(super) fn is_result_name(name: &str) -> bool {
+pub(crate) fn is_result_name(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(job, epoch)| {
         spawn_core::node_proto::is_job_id(job)
             && spawn_core::node_proto::codec::parse_decimal(epoch).is_ok()
     })
+}
+
+/// What is wrong with a listing page of `names` and `next` read after
+/// `after` (`None`: nothing): every name a result's ([`is_result_name`]),
+/// strictly ascending and past `after`; `next` the page's last name, so it
+/// is never named on an empty page and never skips a name.
+pub(super) fn page_problem(
+    after: Option<&str>,
+    names: &[String],
+    next: Option<&str>,
+) -> Option<String> {
+    if let Some(name) = names.iter().find(|name| !is_result_name(name)) {
+        return Some(format!("{name:?} is no result's name"));
+    }
+    if !names.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Some("its names are not strictly ascending".to_string());
+    }
+    if let (Some(after), Some(first)) = (after, names.first())
+        && first.as_str() <= after
+    {
+        return Some(format!("its first name {first:?} is not past {after:?}"));
+    }
+    match next {
+        Some(next) if names.last().map(String::as_str) != Some(next) => Some(format!(
+            "the next page cannot start after {next:?}, not its last name"
+        )),
+        _ => None,
+    }
 }
 
 /// How long connecting to the admin bridge may take.
@@ -1515,9 +1543,10 @@ impl AdminBridge {
     /// One page of the names of the results the gateway's spool holds
     /// (`GET /internal/v1/results[?after=<after>]`, `<job>.<epoch>` each,
     /// at most the gateway's page): what a sweep removes once the ledger
-    /// settled it, whatever the ledger kept of it. A next name that is no
-    /// result's name ([`is_result_name`]) or that does not move past
-    /// `after` is the gateway's fault, never followed.
+    /// settled it, whatever the ledger kept of it. A page that is not one
+    /// ([`page_problem`]: a name that is no result's, names not ascending
+    /// past `after`, a next name other than the page's last) is the
+    /// gateway's fault, never followed: a cursor never skips a result.
     pub(super) fn list_results_page(
         &self,
         after: Option<&str>,
@@ -1541,12 +1570,8 @@ impl AdminBridge {
         }
         let listed = serde_json::from_slice::<Listed>(&answer.body)
             .map_err(|error| BridgeFault::Permanent(format!("{what}: {error}")))?;
-        if let Some(next) = &listed.next_after
-            && (!is_result_name(next) || after.is_some_and(|after| next.as_str() <= after))
-        {
-            return Err(BridgeFault::Permanent(format!(
-                "{what}: the next page cannot start after {next:?}"
-            )));
+        if let Some(problem) = page_problem(after, &listed.results, listed.next_after.as_deref()) {
+            return Err(BridgeFault::Permanent(format!("{what}: {problem}")));
         }
         Ok(ResultsPage {
             names: listed.results,
