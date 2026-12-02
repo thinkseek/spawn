@@ -1129,27 +1129,9 @@ impl MissionWorkspaces {
             refreshed.insert(mirror.to_path_buf(), now);
         }
         // A workspace still starts from the last copy of main.
-        if let Err(error) = self.refresh_locked(mirror, source) {
+        if let Err(error) = refresh(mirror, source) {
             eprintln!("sources: {error}");
         }
-    }
-
-    /// [`refresh`] under a shared hold of `<root>/.sources-mirror.lock`
-    /// (opened never through a link, [`spawn_host::open_lock_nofollow`]),
-    /// the lock [`publish_mirror`] swaps a mirror in under exclusively: the
-    /// mirror checked and fetched into is the one there throughout. A lock
-    /// that cannot be taken fails it before git runs.
-    fn refresh_locked(&self, mirror: &Path, source: &str) -> Result<(), MainUnread> {
-        let lock_path = self.root.join(".sources-mirror.lock");
-        let _held = spawn_host::open_lock_nofollow(&lock_path)
-            .and_then(|lock| lock.lock_shared().map(|()| lock))
-            .map_err(|error| {
-                MainUnread::Failed(unavailable(format!(
-                    "lock {}: {error}",
-                    lock_path.display()
-                )))
-            })?;
-        refresh(mirror, source)
     }
 
     /// The store for one agent's workspace.
@@ -1205,6 +1187,14 @@ impl MissionWorkspaces {
         repo: &Path,
         source: &str,
     ) -> Result<Option<String>, WorkspaceError> {
+        // Read only while it is a mirror of its own, held so no
+        // publication swaps it meanwhile ([`MirrorHold::safe`]).
+        let Some(_hold) = MirrorHold::safe(repo) else {
+            return Err(unavailable(format!(
+                "the mission mirror {} is not a mirror of its own: not imported",
+                repo.display()
+            )));
+        };
         let d6 = routed.store.d6_workspace();
         spawn_host::GitBorderAdapter::new()
             .import_bare_repo(
@@ -1272,13 +1262,13 @@ impl MissionWorkspaces {
         source: &str,
         agent: &str,
     ) -> Result<(), WorkspaceError> {
-        if !repo.join("HEAD").is_file() {
+        let Some(_hold) = MirrorHold::safe(repo) else {
             return Err(unavailable(format!(
-                "the mission mirror {} is not a repository yet (source {source}): the export \
-                 waits for the clone",
+                "the mission mirror {} is not a repository of its own yet (source {source}): \
+                 the export waits for the clone",
                 repo.display()
             )));
-        }
+        };
         let d6 = routed.store.d6_workspace();
         let Some(snap) = d6.branch_snapshot(agent).map_err(|error| {
             unavailable(format!("read {agent} of mission {source} in D6: {error}"))
@@ -1421,9 +1411,11 @@ impl MissionWorkspaces {
                 .map_err(|error| unavailable(format!("read {agent} in D6: {error}")))?
                 .map(|head| head.git_oid.to_hex());
             let holds = d6.branch_reaches(agent, commit)?
-                || here
-                    .as_deref()
-                    .is_some_and(|here| here == commit || mirror_is_ancestor(&repo, commit, here));
+                || here.as_deref().is_some_and(|here| {
+                    here == commit
+                        || MirrorHold::safe(&repo)
+                            .is_some_and(|_hold| mirror_is_ancestor(&repo, commit, here))
+                });
             if !holds {
                 return Err(unavailable(format!(
                     "{agent}'s branch here lacks its work returned from a node ({commit}): not \
@@ -1454,6 +1446,14 @@ impl MissionWorkspaces {
         let (repo, source) = (repo.as_path(), source.as_str());
         let timeout = crate::push::REMOTE_RETURN_PROBE_TIMEOUT;
         Self::ensure_border_within(&self.root, repo, source, timeout)?;
+        // Read, and taken from, only while it is a mirror of its own, held
+        // so no publication swaps it meanwhile.
+        let Some(_hold) = MirrorHold::safe(repo) else {
+            return Err(unavailable(format!(
+                "the mission mirror {} is not a mirror of its own: not read",
+                repo.display()
+            )));
+        };
         let Some(published) = fetch_published(repo, source, agent)? else {
             return Ok(false);
         };
@@ -1607,7 +1607,18 @@ fn mission_mirror_within(
         Err(error)
     };
     let target = staging.to_string_lossy().to_string();
-    let clone = ["clone", "--quiet", "--bare", "--", source, target.as_str()];
+    // A clone of its own (`--no-local`): a source on this host is read as
+    // any other, so the mirror never borrows its objects (no
+    // `objects/info/alternates` copied, no hard links into it).
+    let clone = [
+        "clone",
+        "--quiet",
+        "--bare",
+        "--no-local",
+        "--",
+        source,
+        target.as_str(),
+    ];
     let cloned = if let Some(timeout) = timeout {
         crate::push::git_bounded(&clone, timeout)
             .map(|_| ())
@@ -1627,6 +1638,14 @@ fn mission_mirror_within(
     if ref_commit(&staging, "refs/heads/main").is_none() {
         return failed(MainUnread::NoMain(source.to_string()));
     }
+    // Nothing is published that is not laid out as a mirror of its own: a
+    // mirror never ready would be cloned over, again and again.
+    if !mirror_layout_safe(&staging) {
+        return failed(MainUnread::Failed(unavailable(format!(
+            "the clone of {source} is not a repository of its own (a link in it, or borrowed \
+             objects): not published"
+        ))));
+    }
     match publish_mirror(root, &mirror, &staging) {
         Ok(()) => Ok(mirror),
         Err(error) => failed(MainUnread::Failed(error)),
@@ -1634,15 +1653,17 @@ fn mission_mirror_within(
 }
 
 /// Publish the checked clone in `staging` as `mirror`, under an exclusive
-/// lock on `<root>/.sources-mirror.lock` (opened never through a link,
-/// [`spawn_host::open_lock_nofollow`]), so no two callers publish, or swap
-/// out, a mirror at once; the clone itself ran before, unlocked. A mirror
+/// hold of `mirror`'s own lock ([`mirror_lock_path`], opened never through
+/// a link, [`spawn_host::open_lock_nofollow`]), so no two callers publish,
+/// or swap out, that mirror at once, and none does while a reader holds it
+/// ([`MirrorHold`]); another source's mirror is never waited on. The clone
+/// itself ran before, unlocked. A mirror
 /// there by the time the lock is held is kept, and `staging` removed.
 /// Anything else there (no `refs/heads/main`: a directory a crash or an
 /// earlier version left, or a link) is moved aside first ([`mirror_beside`],
 /// never followed) and removed once the clone is in place.
 fn publish_mirror(root: &Path, mirror: &Path, staging: &Path) -> Result<(), WorkspaceError> {
-    let lock_path = root.join(".sources-mirror.lock");
+    let lock_path = mirror_lock_path(root, mirror);
     let lock = spawn_host::open_lock_nofollow(&lock_path)
         .and_then(|lock| lock.lock().map(|()| lock))
         .map_err(|error| unavailable(format!("lock {}: {error}", lock_path.display())))?;
@@ -1740,6 +1761,54 @@ fn mirror_staging(mirror: &Path) -> PathBuf {
     mirror_beside(mirror, "clone")
 }
 
+/// The lock of the mirror `mirror` under `root`'s `.sources`:
+/// `<root>/.sources-<mirror's name>.lock`, one per mirror, beside the
+/// directory (never in it, so a clone over the mirror keeps it).
+fn mirror_lock_path(root: &Path, mirror: &Path) -> PathBuf {
+    let name = mirror.file_name().unwrap_or_default().to_string_lossy();
+    root.join(format!(".sources-{name}.lock"))
+}
+
+/// [`mirror_lock_path`] of `mirror` when it is in a root's `.sources`;
+/// `None` for a repository anywhere else (no mirror this root publishes).
+fn mirror_lock_for(mirror: &Path) -> Option<PathBuf> {
+    let directory = mirror.parent()?;
+    if directory.file_name()? != ".sources" {
+        return None;
+    }
+    Some(mirror_lock_path(directory.parent()?, mirror))
+}
+
+/// A shared hold of a mirror's lock ([`mirror_lock_for`]): while it is
+/// held, no publication swaps the mirror out ([`publish_mirror`]), so what
+/// is checked of it is what git then reads and writes.
+struct MirrorHold {
+    /// The lock file, held shared; none for a repository outside a root's
+    /// `.sources`.
+    _lock: Option<std::fs::File>,
+}
+
+impl MirrorHold {
+    /// Hold `mirror`'s lock shared.
+    fn shared(mirror: &Path) -> std::io::Result<Self> {
+        let lock = mirror_lock_for(mirror)
+            .map(|path| {
+                spawn_host::open_lock_nofollow(&path)
+                    .and_then(|lock| lock.lock_shared().map(|()| lock))
+            })
+            .transpose()?;
+        Ok(Self { _lock: lock })
+    }
+
+    /// [`Self::shared`], once `mirror` is laid out as a mirror of its own
+    /// under the hold ([`mirror_layout_safe`]): `None` when it is not, or
+    /// the lock cannot be taken, and nothing is read from or run on it.
+    fn safe(mirror: &Path) -> Option<Self> {
+        let hold = Self::shared(mirror).ok()?;
+        mirror_layout_safe(mirror).then_some(hold)
+    }
+}
+
 /// A fresh path of this call's own beside `mirror`, for `what`
 /// (`.<mirror>.<what>.<pid>.<n>`).
 fn mirror_beside(mirror: &Path, what: &str) -> PathBuf {
@@ -1835,7 +1904,7 @@ fn republish(
             continue;
         };
         let mirror = root.join(".sources").join(mirror_name(source));
-        if mirror.is_dir() && has_branch(&mirror, agent) {
+        if MirrorHold::safe(&mirror).is_some_and(|_hold| has_branch(&mirror, agent)) {
             pusher_of(source).mark(&mirror, source, agent);
             queued += 1;
         }
@@ -1878,7 +1947,8 @@ pub(crate) fn push_recorded(
     agent: &str,
     recorded: &str,
 ) -> Option<Pushed> {
-    let head = ref_commit(mirror, &format!("refs/heads/{agent}"))?;
+    let head = MirrorHold::safe(mirror)
+        .and_then(|_hold| ref_commit(mirror, &format!("refs/heads/{agent}")))?;
     if head != recorded {
         return None;
     }
@@ -1897,12 +1967,18 @@ pub(crate) fn push_recorded(
 /// at `mirror` that is not laid out as a mirror of its own (a link, or one
 /// inside it, or borrowed objects: [`mirror_layout_safe`]) is refused
 /// before git runs, so nothing is fetched into a repository a link leads
-/// to. A caller that may race a publication of the mirror holds its lock
-/// shared ([`MissionWorkspaces::refresh_locked`]).
+/// to. The check and the fetch run under a shared hold of the mirror's
+/// lock ([`MirrorHold`]), so no publication swaps it between them; a lock
+/// that cannot be taken fails the refresh before git runs.
 pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), MainUnread> {
     let path = mirror.to_string_lossy();
     MissionSource::parse(source).map_err(|error| {
         MainUnread::Failed(unavailable(format!("not refreshing {path}: {error}")))
+    })?;
+    let _hold = MirrorHold::shared(mirror).map_err(|error| {
+        MainUnread::Failed(unavailable(format!(
+            "not refreshing {path}: its lock: {error}"
+        )))
     })?;
     if std::fs::symlink_metadata(mirror).is_ok() && !mirror_layout_safe(mirror) {
         return Err(MainUnread::Failed(unavailable(format!(
@@ -2123,6 +2199,14 @@ pub(crate) fn restore_published(
     let source = source.as_str();
     let remote = pushed_ref(agent);
     let path = mirror.to_string_lossy().to_string();
+    // Taken back into only while it is a mirror of its own, held so no
+    // publication swaps it meanwhile ([`MirrorHold::safe`]).
+    let Some(_hold) = MirrorHold::safe(mirror) else {
+        return Err(unavailable(format!(
+            "the mirror {} is not a mirror of its own: not taken back into",
+            mirror.display()
+        )));
+    };
     // A fixed first line for each step, git's own lines after it: git's
     // processes write their errors in no set order, and a failing commit is
     // logged by its first line (`spawn_core::bridge::failure_key`).
@@ -2289,6 +2373,14 @@ pub(crate) fn fetch_pushed_into(
     let source = source.as_str();
     let remote = pushed_ref(agent);
     let path = mirror.to_string_lossy().to_string();
+    // Fetched into only while it is a mirror of its own, held so no
+    // publication swaps it meanwhile ([`MirrorHold::safe`]).
+    let Some(_hold) = MirrorHold::safe(mirror) else {
+        return Err(unavailable(format!(
+            "the mirror {} is not a mirror of its own: not fetched into",
+            mirror.display()
+        )));
+    };
     let listed = git(&[
         "--git-dir",
         &path,
@@ -2347,7 +2439,12 @@ impl WorkspaceStore for MissionWorkspaces {
         // re-queued at a restart: `republish`). Only a branch born now needs
         // the source's history imported, so the all-ref import no longer
         // runs on every mount and start of every existing worker.
-        let existing = has_branch(&repo, branch.as_str());
+        // Read only while the mirror is one of its own, held so no
+        // publication swaps it meanwhile ([`MirrorHold::safe`]): a link, or
+        // a broken mirror, is no word on the branch, and the fork below
+        // clones it over ([`mission_mirror`]). The hold ends before that.
+        let existing =
+            MirrorHold::safe(&repo).is_some_and(|_hold| has_branch(&repo, branch.as_str()));
         // D6 knows a source's history only once it is imported: the mirror
         // is the border, and a new branch starts from the main the source
         // has now, even when D6's gate-owned `main` is behind it. The
@@ -2366,7 +2463,7 @@ impl WorkspaceStore for MissionWorkspaces {
             // an unreachable source never fails a fork D6 can serve.
             match mission_mirror(&self.root, &source) {
                 Ok(repo) => {
-                    match self.refresh_locked(&repo, &source) {
+                    match refresh(&repo, &source) {
                         Ok(()) => {}
                         Err(unread @ MainUnread::NoMain(_)) => return Err(unread.into()),
                         Err(unread) => eprintln!("sources: {unread}"),
@@ -2461,22 +2558,46 @@ impl WorkspaceStore for MissionWorkspaces {
         if let Some((repo, source)) = &routed.mirror
             && receives_branches(source)
         {
-            let worker_ref = spawn_host::workspace_rules::worker_head_ref(workspace.sandbox());
-            if ref_commit(repo, &worker_ref).is_some() {
-                match crate::push::push_ref(repo, source, &worker_ref, &worker_ref) {
-                    Pushed::Done => {}
-                    Pushed::Rejected(why) | Pushed::RemoteRejected(why) | Pushed::Failed(why) => {
-                        eprintln!("sources: push {worker_ref}: {why}");
+            // The mirror is read and pushed from only while it is one of
+            // its own, held so no publication swaps it meanwhile
+            // ([`MirrorHold::safe`]); a link or a broken mirror is never
+            // pushed from, and the export retry clones it over.
+            let held = MirrorHold::safe(repo).map(|_hold| {
+                let worker_ref = spawn_host::workspace_rules::worker_head_ref(workspace.sandbox());
+                if ref_commit(repo, &worker_ref).is_some() {
+                    match crate::push::push_ref(repo, source, &worker_ref, &worker_ref) {
+                        Pushed::Done => {}
+                        Pushed::Rejected(why)
+                        | Pushed::RemoteRejected(why)
+                        | Pushed::Failed(why) => {
+                            eprintln!("sources: push {worker_ref}: {why}");
+                        }
                     }
                 }
-            }
+                has_branch(repo, workspace.sandbox())
+            });
             // The unmount stands whatever the publication does: the D6
             // head is durable, and an export that cannot land (a locked
-            // mirror ref, an unreachable source) is said and retried from
-            // that head rather than failing the unmount.
-            if has_branch(repo, workspace.sandbox())
-                && let Err(error) = self.publish_branch(&routed, repo, source, workspace.sandbox())
-            {
+            // mirror ref, an unreachable source, a mirror to clone over)
+            // is said and retried from that head rather than failing the
+            // unmount.
+            let published = match held {
+                Some(true) => self.publish_branch(&routed, repo, source, workspace.sandbox()),
+                Some(false) => Ok(()),
+                // A mirror never cloned has nothing to publish from, as
+                // before; anything else there is cloned over by the retry.
+                None => {
+                    if std::fs::symlink_metadata(repo).is_ok() {
+                        Err(unavailable(format!(
+                            "the mission mirror {} is not a mirror of its own: not read",
+                            repo.display()
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            if let Err(error) = published {
                 eprintln!("sources: {error}");
                 Self::retry_export_in_background(
                     &self.root,
@@ -5495,7 +5616,7 @@ mod tests {
         std::fs::remove_dir_all(root.join(".sources")).expect("remove .sources");
         let kept = base.join("kept.txt");
         std::fs::write(&kept, "keep\n").expect("kept");
-        let lock = root.join(".sources-mirror.lock");
+        let lock = super::mirror_lock_path(&root, &mirror);
         std::fs::remove_file(&lock).expect("the lock file");
         std::os::unix::fs::symlink(&kept, &lock).expect("a linked lock");
         let refused = super::ensure_mirror_within(&root, Some(&source), timeout);
@@ -5646,6 +5767,162 @@ mod tests {
             );
             untouched();
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Each mirror has a lock of its own ([`super::mirror_lock_path`]):
+    /// one held, even exclusively (its publication under way), never holds
+    /// up another source's mirror, cloned and published meanwhile.
+    #[test]
+    fn a_mirror_held_never_holds_up_another_sources_mirror() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-per-mirror-lock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        for side in ["a", "b"] {
+            std::fs::create_dir_all(base.join(side)).expect("base");
+        }
+        let (first, _) = seeded_source(&base.join("a"));
+        let (second, _) = seeded_source(&base.join("b"));
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).expect("root");
+        let held = super::mirror_path(&root, Some(&first)).expect("the first mirror's path");
+        let other = super::mirror_path(&root, Some(&second)).expect("the second mirror's path");
+        let lock_path = super::mirror_lock_path(&root, &held);
+        assert_ne!(lock_path, super::mirror_lock_path(&root, &other));
+        let lock = spawn_host::open_lock_nofollow(&lock_path).expect("the first mirror's lock");
+        lock.lock().expect("held");
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let (at, from) = (root.clone(), second.clone());
+        std::thread::spawn(move || {
+            let cloned =
+                super::ensure_mirror_within(&at, Some(&from), std::time::Duration::from_secs(30));
+            let _ = sent.send(cloned);
+        });
+        let cloned = received
+            .recv_timeout(std::time::Duration::from_secs(90))
+            .expect("never held up by the first mirror's lock");
+        assert_eq!(cloned.expect("published"), other);
+        assert!(super::mirror_ready(&other));
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A source on this host that borrows its objects from another
+    /// repository (`objects/info/alternates`) is cloned into a mirror of
+    /// its own (`--no-local`): nothing borrowed, ready, and refreshed.
+    #[test]
+    fn a_source_borrowing_objects_makes_a_mirror_of_its_own() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-borrowing-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let (lender, head) = seeded_source(&base);
+        let source = base.join("borrowing.git").to_string_lossy().to_string();
+        super::test_git(&["clone", "-q", "--bare", "--shared", &lender, &source])
+            .expect("a borrowing clone");
+        assert!(Path::new(&source).join("objects/info/alternates").is_file());
+
+        let root = base.join("root");
+        let mirror =
+            super::ensure_mirror_within(&root, Some(&source), std::time::Duration::from_secs(30))
+                .expect("cloned");
+        assert!(
+            std::fs::symlink_metadata(mirror.join("objects/info/alternates")).is_err(),
+            "nothing borrowed"
+        );
+        assert!(super::mirror_ready(&mirror));
+        super::refresh(&mirror, &source).expect("refreshed");
+        assert_eq!(super::ref_commit(&mirror, "refs/heads/main"), Some(head));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A mirror that is a link to another repository holding the agent's
+    /// branch, worker ref and main at a commit of its own is never taken at
+    /// its word: a fork does not
+    /// read the branch there as existing (the mirror is cloned over, and
+    /// the branch starts from the source's main), and an unmount pushes
+    /// nothing from it to the source.
+    #[test]
+    fn a_linked_mirror_is_never_read_at_a_fork_or_pushed_from_at_an_unmount() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-linked-mirror-reads-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let mission = mission_on_source(&base, "mw_linked_mirror_reads");
+        let agent = mission.agent.as_str();
+        let main = super::ref_commit(Path::new(&mission.source), "refs/heads/main")
+            .expect("the source's main");
+        let worker_ref = spawn_host::workspace_rules::worker_head_ref(agent);
+        let elsewhere = base.join("elsewhere.git");
+        let path = elsewhere.to_string_lossy().to_string();
+        super::test_git(&["clone", "-q", "--bare", &mission.source, &path]).expect("clone");
+        let theirs = super::test_git(&[
+            "--git-dir",
+            &path,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit-tree",
+            &format!("{main}^{{tree}}"),
+            "-p",
+            &main,
+            "-m",
+            "elsewhere",
+        ])
+        .expect("a commit elsewhere");
+        for reference in [
+            "refs/heads/main".to_string(),
+            format!("refs/heads/{agent}"),
+            worker_ref.clone(),
+        ] {
+            super::test_git(&["--git-dir", &path, "update-ref", &reference, &theirs])
+                .expect("a ref elsewhere");
+        }
+        let mirror = super::mirror_path(&mission.root, Some(&mission.source)).expect("mirror");
+        let link = || {
+            std::fs::create_dir_all(mirror.parent().expect("the mirror's parent"))
+                .expect(".sources");
+            std::os::unix::fs::symlink(&elsewhere, &mirror).expect("a linked mirror");
+        };
+
+        link();
+        let branch = BranchName::new(agent).expect("branch");
+        mission
+            .workspaces
+            .ensure_branch(&branch, None)
+            .expect("forked");
+        assert!(super::mirror_ready(&mirror), "cloned over the link");
+        let head = mission
+            .workspaces
+            .branch_head(&branch)
+            .expect("read")
+            .expect("a head");
+        assert_eq!(head.as_str(), main, "from the source's main");
+
+        let ws = mission
+            .workspaces
+            .mount_when(&branch, &|| Ok(()))
+            .expect("mount");
+        std::fs::remove_dir_all(&mirror).expect("the mirror goes");
+        link();
+        mission.workspaces.unmount(&ws).expect("unmounted");
+        assert_eq!(
+            super::ref_commit(Path::new(&mission.source), &worker_ref),
+            None,
+            "nothing pushed from the linked repository"
+        );
+        assert_eq!(super::ref_commit(&elsewhere, &worker_ref), Some(theirs));
         let _ = std::fs::remove_dir_all(&base);
     }
 
