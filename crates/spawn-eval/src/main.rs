@@ -136,11 +136,12 @@ fn main() -> ExitCode {
     } else {
         eprintln!(
             "spawn-eval: thresholds not met (accuracy={:.4}, precision={:.4}, recall={:.4}, \
-             f1={:.4}, contract_failures={})",
+             f1={:.4}, structural_failures={}, contract_failures={})",
             report.accuracy,
             report.needs_you.precision(),
             report.needs_you.recall(),
             report.needs_you.f1(),
+            report.structural_failures,
             report.contract.failures.len(),
         );
         ExitCode::from(1)
