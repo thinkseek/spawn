@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use spawn_cas::{
-    ChunkIndex, CommitV2, Digest, GitOid, JournalEntry, NS_BLOB, NS_TREE, OnDamage, Snapshot,
-    Store, Tree, TreeEntryKind, sha256_of,
+    ChunkIndex, CommitObject, CommitV2, Digest, GitOid, GitOidCache, JournalEntry, NS_BLOB,
+    NS_TREE, OnDamage, Snapshot, Store, Tree, TreeEntryKind, project_snapshot_oid, sha256_of,
 };
 use spawn_node_proto::cas_sync::{
     CAS_GLOBAL_MAX_STAGED_BYTES, CAS_JOB_MAX_STAGED_BYTES, CAS_MAX_OBJECT_BYTES,
@@ -378,6 +378,13 @@ impl StagingBudget {
         if remove_entry {
             state.jobs.remove(job_id);
         }
+    }
+
+    /// Current total charged bytes (pending + committed-staged) for one job
+    /// entry, or 0 when the job has no live budget entry. Observability hook
+    /// for the PR#399 R5 full-lineage retire integration assertion.
+    pub fn charged_bytes_for_job(&self, job_id: &str) -> u64 {
+        self.lock().jobs.get(job_id).map_or(0, |entry| entry.bytes)
     }
 
     /// Clears only the exact `(job_id, node_id, lease_epoch)` entry. Used when
@@ -759,6 +766,19 @@ fn expand_root_closure(cas: &Store, root: &Digest) -> Result<HashSet<Digest>, sp
         // Standalone blob or chunked logical file (context bundle /
         // transcript tail / raw chunk): expand itself plus its chunk index
         // and every chunk digest.
+        //
+        // PR#399 R5 P1-5: a ledger-listed root whose object (or chunk index)
+        // has not arrived yet must FAIL here rather than cache the singleton
+        // `{root}` closure. `closure_arc` only caches `Ok` expansions, so the
+        // later out-of-band/observed publish re-expands the full graph; the
+        // poisoned singleton would otherwise authorize the root GET while
+        // denying every chunk GET for the whole cache lifetime.
+        if !cas.has_blob(root) {
+            return Err(spawn_cas::CasError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("CAS root {root} has neither object nor chunk index"),
+            )));
+        }
         collect_authorized_blob(cas, root, &mut out)?;
         return Ok(out);
     }
@@ -820,10 +840,19 @@ pub(crate) const MAX_CACHED_ROOTS: usize = 2_048;
 /// A closure larger than this many digests is expanded for the current view
 /// but never cached.
 pub(crate) const MAX_CACHED_CLOSURE_DIGESTS: usize = 262_144;
-/// Per-job cap on process-observed upload digests; on overflow the set is
-/// reset to the newest digest (prior turns stay covered by ledger roots and
-/// their cached closures).
-pub(crate) const MAX_UPLOADED_DIGESTS_PER_JOB: usize = 65_536;
+/// Per-job cap on process-observed upload digests retained in the grant's
+/// `uploaded` set (PR#399 R5 P1-6: raised from 65_536 to 262_144 to match the
+/// 3-hop/9-object-per-turn and large lineage sync shapes the R5 DR tests
+/// exercise). The set is NEVER wiped on overflow: every recorded digest stays
+/// authorized for the life of the grant, because a wipe would silently revoke
+/// read authorization for earlier turns' objects inside the same gateway
+/// process even though the ledger roots persistently cover the checkpoint
+/// graph. Instead [`JobGrants::can_record_upload`] gates the FIRST observation
+/// of a NEW digest before any PUT mutation: once the set holds `CAP` distinct
+/// digests, further new digests are refused with HTTP 413 (the node must
+/// checkpoint so the ledger roots/closures take over), while re-uploads of
+/// already-tracked digests always succeed.
+pub(crate) const MAX_UPLOADED_DIGESTS_PER_JOB: usize = 262_144;
 
 /// One job's process-local CAS read grant, derived from the ledger's
 /// `authorized_roots` answer plus the digests this gateway has observed the
@@ -974,7 +1003,11 @@ impl JobGrants {
     }
 
     /// Records a digest the job has just uploaded (or dedup-confirmed)
-    /// through this gateway. Idempotent, with a per-job observation cap.
+    /// through this gateway. Idempotent and PRESERVING (PR#399 R5 P1-6):
+    /// the set grows to [`MAX_UPLOADED_DIGESTS_PER_JOB`] and is never wiped.
+    /// The pre-write gate [`JobGrants::can_record_upload`] refuses the first
+    /// observation of a new digest past the cap; this insert is therefore
+    /// only reached for an already-tracked digest or while below the cap.
     pub(crate) fn note_uploaded(
         &self,
         job_id: &str,
@@ -988,13 +1021,7 @@ impl JobGrants {
         match jobs.entry(key) {
             Entry::Occupied(mut occupied) => {
                 let grant = occupied.get_mut();
-                grant.uploaded.insert(digest.clone());
-                if grant.uploaded.len() > MAX_UPLOADED_DIGESTS_PER_JOB {
-                    // Cap overflow: retain only the newest observation. Earlier
-                    // turns are authorized by the ledger roots and closures.
-                    grant.uploaded.clear();
-                    grant.uploaded.insert(digest);
-                }
+                grant.uploaded.insert(digest);
                 grant.last_touch_ms = now_ms;
             }
             Entry::Vacant(vacant) => {
@@ -1010,6 +1037,71 @@ impl JobGrants {
                 });
             }
         }
+    }
+
+    /// Pre-write cap gate for a PUT's digest (PR#399 R5 P1-6). Returns
+    /// `true` when the digest is already tracked (a re-upload/dedup, always
+    /// allowed even at the cap), when the grant is missing (defensive:
+    /// [`JobGrants::note_uploaded`] creates it), or when recording this NEW
+    /// digest would keep the set at or below
+    /// [`MAX_UPLOADED_DIGESTS_PER_JOB`]. Returns `false` only for a new
+    /// digest when the set already holds the cap number of distinct digests;
+    /// the handler maps that to HTTP 413 with no mutation.
+    pub(crate) fn can_record_upload(
+        &self,
+        job_id: &str,
+        lease_epoch: u64,
+        digest: &Digest,
+        now_ms: u64,
+    ) -> bool {
+        let mut jobs = self.lock_jobs();
+        Self::evict_jobs(&mut jobs, now_ms);
+        let Some(grant) = jobs.get(&(job_id.to_owned(), lease_epoch)) else {
+            return true;
+        };
+        grant.uploaded.contains(digest) || grant.uploaded.len() < MAX_UPLOADED_DIGESTS_PER_JOB
+    }
+
+    /// Removes the digests a committed checkpoint has just retired from the
+    /// grant's process-local `uploaded` set (PR#399 R5 P1-4). The checkpoint
+    /// SQL now persistently exposes the whole pinned graph as
+    /// `authorized_roots`, so read authorization no longer depends on these
+    /// observations; dropping them keeps the set bounded to live,
+    /// not-yet-checkpointed uploads.
+    pub(crate) fn retire_uploaded(
+        &self,
+        job_id: &str,
+        lease_epoch: u64,
+        digests: &HashSet<Digest>,
+    ) {
+        let mut jobs = self.lock_jobs();
+        let Some(grant) = jobs.get_mut(&(job_id.to_owned(), lease_epoch)) else {
+            return;
+        };
+        for digest in digests {
+            grant.uploaded.remove(digest);
+        }
+    }
+
+    /// Drops cached root closures that may predate a newly stored object
+    /// (PR#399 R5 P1-5).
+    ///
+    /// With `structural == false` (a chunk index or plain blob PUT), evict
+    /// only cache entries keyed by `digest` itself or whose expanded set
+    /// contains `digest` (the new object may complete another root's graph).
+    /// With `structural == true` (a Tree/Snapshot/Commit PUT or a committed
+    /// checkpoint that pins a fresh lineage), clear the whole closure cache:
+    /// structural envelopes change how roots are interpreted and the
+    /// checkpoint's new ledger roots must re-expand from disk. Arc-shared
+    /// sets already held by in-flight views stay alive until those views
+    /// drop.
+    pub(crate) fn invalidate_closure(&self, digest: &Digest, structural: bool) {
+        let mut closures = self.lock_closures();
+        if structural {
+            closures.clear();
+            return;
+        }
+        closures.retain(|root, set| root != digest && !set.contains(digest));
     }
 
     /// Drops one exact `(job_id, lease_epoch)` grant. Used by the terminal
@@ -1093,6 +1185,14 @@ impl Gateway {
             .ok_or(Answer::Refuse(Refusal::Unavailable))
     }
 
+    /// Observability hook for integration tests: the bytes currently charged
+    /// to one job's staging budget (pending + committed-staged), or 0 when
+    /// no live entry exists. After a checkpoint retires the FULL pinned
+    /// lineage the entry empties and is removed, so this returns 0.
+    pub fn staging_charged_bytes(&self, job_id: &str) -> u64 {
+        self.cas_staging.charged_bytes_for_job(job_id)
+    }
+
     /// Maps a ledger CAS/checkpoint answer through the shared refusal logic
     /// and, for a *verified* refusal that means the calling lease or node
     /// identity is dead (`lease_fenced`, `unknown_node`, `revoked`), drops
@@ -1140,6 +1240,12 @@ impl Gateway {
     /// This is the FIRST side-effecting step of every CAS handler (and of
     /// checkpoint, before any CAS walk): an unauthorized caller never
     /// reaches the CAS store or the checkpoint ledger.
+    ///
+    /// Returns the ledger's authoritative `known_snapshot_oids` map
+    /// (snapshot digest -> canonical Git OID for existing
+    /// `spawn_snapshots` rows among the authorized roots); the checkpoint
+    /// resolver consults it before recursive projection so a host-landed
+    /// or prior-checkpoint OID is never re-derived differently.
     fn authorize_cas_lease(
         &self,
         store: &mut Option<PostgresStore>,
@@ -1148,7 +1254,7 @@ impl Gateway {
         lease_epoch: u64,
         write: bool,
         now: u64,
-    ) -> Result<(), Answer> {
+    ) -> Result<HashMap<Digest, GitOid>, Answer> {
         self.verify_cached(checked)?;
         let epoch_i64 = i64::try_from(lease_epoch).map_err(|_| BAD)?;
         let envelope = &checked.envelope;
@@ -1194,9 +1300,24 @@ impl Gateway {
                     .collect::<HashSet<_>>()
             })
             .unwrap_or_default();
+        // PR#399 R5 P1-3: authoritative snapshot-id -> Git-OID rows. The SQL
+        // only emits canonical 40-hex OIDs keyed by canonical snapshot ids;
+        // drop anything unexpected defensively.
+        let known_oids = called.answer["known_snapshot_oids"]
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(raw_id, value)| {
+                        let digest = Digest::parse(raw_id).ok()?;
+                        let oid = GitOid::parse_hex(value.as_str()?).ok()?;
+                        Some((digest, oid))
+                    })
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
         self.cas_grants
             .note_auth(&envelope.node_id, job_id, lease_epoch, roots, now);
-        Ok(())
+        Ok(known_oids)
     }
 
     pub(crate) fn handle_cas_have(
@@ -1208,7 +1329,8 @@ impl Gateway {
     ) -> Flow {
         let req = CasHaveRequest::parse(checked.signed_body)
             .map_err(|error| Answer::Refuse(error.refusal()))?;
-        self.authorize_cas_lease(store, checked, &req.job_id, req.lease_epoch, false, now)?;
+        let _known_oids =
+            self.authorize_cas_lease(store, checked, &req.job_id, req.lease_epoch, false, now)?;
         let cas = self.cas_store()?;
         // ONE Arc-shared view for the whole batch: the grant's roots and
         // uploaded sets plus cached closures are resolved once.
@@ -1246,7 +1368,8 @@ impl Gateway {
         query: &CasObjectQuery,
         now: u64,
     ) -> Flow {
-        self.authorize_cas_lease(store, checked, &query.job_id, query.lease_epoch, false, now)?;
+        let _known_oids =
+            self.authorize_cas_lease(store, checked, &query.job_id, query.lease_epoch, false, now)?;
         let cas = self.cas_store()?;
         // Job-scoped authorization via one view BEFORE any disk read: a
         // digest outside this job's grant (uploaded set, ledger roots or
@@ -1285,7 +1408,8 @@ impl Gateway {
         rid: &Rid,
     ) -> Flow {
         let kind = query.kind.ok_or(BAD)?;
-        self.authorize_cas_lease(store, checked, &query.job_id, query.lease_epoch, true, now)?;
+        let _known_oids =
+            self.authorize_cas_lease(store, checked, &query.job_id, query.lease_epoch, true, now)?;
         let cas = self.cas_store()?;
         let body = checked.signed_body;
         // Hard single-object ceiling, identical to the Go client's
@@ -1297,6 +1421,17 @@ impl Gateway {
         let len_u64 = u64::try_from(body.len()).map_err(|_| Answer::Refuse(Refusal::TooLarge))?;
         // Structural validation (size/self-hash/wire-decode/file_id) first.
         let maybe_chunk_idx = decode_cas_put_payload(kind, digest, body)?;
+
+        // PR#399 R5 P1-6: enforce the per-job observed-upload cap BEFORE any
+        // ChunkIndex branch, reservation or CAS write. A re-upload of an
+        // already-tracked digest passes at the cap; a brand-new digest past
+        // MAX_UPLOADED_DIGESTS_PER_JOB is a signed 413 with no mutation.
+        if !self
+            .cas_grants
+            .can_record_upload(&query.job_id, query.lease_epoch, digest, now)
+        {
+            return Err(Refusal::TooLarge.into());
+        }
 
         if kind == CasObjectKind::ChunkIndex {
             // F1b: reserve the index slice BEFORE the full candidate
@@ -1350,6 +1485,10 @@ impl Gateway {
                 .commit_reservation(&reservation, digest.clone());
             self.cas_grants
                 .note_uploaded(&query.job_id, query.lease_epoch, digest.clone(), now);
+            // R5 P1-5: the chunk index now exists at the logical root; any
+            // cached closure for this root (or containing this digest) must
+            // re-expand to include every chunk.
+            self.cas_grants.invalidate_closure(digest, false);
             let resp = CasObjectPutResponse {
                 v: VERSION,
                 digest: digest.to_string(),
@@ -1429,6 +1568,18 @@ impl Gateway {
             written_digest.clone(),
             now,
         );
+        if stored {
+            // R5 P1-5: a newly installed structural envelope (tree /
+            // snapshot / commit) changes closure interpretation for every
+            // root that references it, so clear the whole closure cache; a
+            // plain blob/chunk only evicts entries keyed by or containing
+            // its digest.
+            let structural = matches!(
+                kind,
+                CasObjectKind::Tree | CasObjectKind::Snapshot | CasObjectKind::Commit
+            );
+            self.cas_grants.invalidate_closure(digest, structural);
+        }
         let resp = CasObjectPutResponse {
             v: VERSION,
             digest: digest.to_string(),
@@ -1454,7 +1605,10 @@ impl Gateway {
         // walking the closure or calling the checkpoint ledger. A stranger
         // or fenced caller gets its 401/409 even when the named snapshot does
         // not exist, and no closure walk can be used as an oracle or DoS.
-        self.authorize_cas_lease(store, checked, job_id, req.lease_epoch, true, now)?;
+        // R5 P1-3: the answer also carries the ledger's authoritative
+        // snapshot->git_oid rows for the canonical projection below.
+        let known_oids =
+            self.authorize_cas_lease(store, checked, job_id, req.lease_epoch, true, now)?;
         let cas = self.cas_store()?;
         // F2b: hold the unified refs-journal outer lock across the closure
         // walk, blob verification, store sync, the PostgreSQL checkpoint
@@ -1551,6 +1705,26 @@ impl Gateway {
         cas.sync_store()
             .map_err(|_| Answer::Refuse(Refusal::Unavailable))?;
 
+        // PR#399 R5 P1-3: resolve the canonical Git OID for this checkpoint
+        // snapshot with the exact same projection as
+        // `CasMerkleStore::project_commit_object_oid` /
+        // `ensure_snapshot_recorded_in_ledger`: authoritative ledger rows from
+        // the auth answer win, otherwise recurse the parent lineage in order
+        // (bounded by MAX_LINEAGE_SNAPSHOTS) and project V1 snapshots verbatim
+        // or V2 commits through the host's compat-body synthesis. The value
+        // goes into the SQL checkpoint payload; the SQL stores/returns it and
+        // `checkpoint_journal_entry` mirrors it into refs.journal, so PG and
+        // the journal replay agree exactly (no OidMismatch in DR reconcile).
+        let canonical_git_oid = resolve_checkpoint_git_oid(
+            cas,
+            &snapshot_digest,
+            &known_oids,
+            &mut GitOidCache::new(),
+            &mut HashMap::new(),
+            &mut 0usize,
+        )
+        .map_err(|_| BAD)?;
+
         let epoch_i64 = i64::try_from(req.lease_epoch).map_err(|_| BAD)?;
         let payload = serde_json::json!({
             "turn_seq": req.turn_seq,
@@ -1565,6 +1739,7 @@ impl Gateway {
             "reason": req.reason.unwrap_or(CheckpointReason::TurnEnd).as_str(),
             "summary": req.summary,
             "delta_bytes": req.delta_bytes,
+            "git_oid": canonical_git_oid.to_hex(),
         });
         let envelope = &checked.envelope;
         // Capture the budget incarnation immediately before the durable
@@ -1630,6 +1805,26 @@ impl Gateway {
                     );
                 }
             }
+            // PR#399 R5 P1-4: retire the UNION of the verified graph and the
+            // full provenance expansion. `graph.digests` records multi-hop
+            // lineage ancestors only as bare grandparent digests (the
+            // `verify_snapshot_closure` walk does not insert the oldest
+            // hop's tree/file blobs), whereas `provenance_digests` is the
+            // exact recursive closure the checkpoint gate authorized.
+            // Retiring only `graph.digests` left the oldest hop's tree and
+            // blobs charged after a same-lease 3-hop chain C->B->A; the
+            // union frees every pinned object (all 9 in the R5 chain test).
+            let retire_set: HashSet<Digest> =
+                graph.digests.union(&provenance_digests).cloned().collect();
+            // Drop the retired digests from the process-local upload set:
+            // the committed checkpoint columns expose the whole pinned graph
+            // as ledger `authorized_roots` on every later auth.
+            self.cas_grants
+                .retire_uploaded(job_id, req.lease_epoch, &retire_set);
+            // A committed checkpoint pins a fresh structural lineage: clear
+            // the closure cache so subsequent views re-expand the new ledger
+            // roots (including this snapshot's persisted row) from disk.
+            self.cas_grants.invalidate_closure(&snapshot_digest, true);
             // F3: retire exactly the closure digests this checkpoint pins;
             // only the bytes recorded as committed-staged are freed.
             self.cas_staging.retire_digests(
@@ -1637,7 +1832,7 @@ impl Gateway {
                 &envelope.node_id,
                 req.lease_epoch,
                 pre_commit_generation,
-                &graph.digests,
+                &retire_set,
             );
         }
 
@@ -1703,6 +1898,75 @@ fn checkpoint_journal_entry(
         git_oid,
         at_ms,
     })
+}
+
+/// Resolves the canonical Git OID of a checkpoint snapshot root with the
+/// same precedence and projection as the host ledger's
+/// `ensure_snapshot_recorded_in_ledger` /
+/// `CasMerkleStore::project_commit_object_oid` (PR#399 R5 P1-3):
+///
+/// 1. An authoritative `spawn_snapshots.git_oid` row supplied by the
+///    `spawn_node_gw_cas_auth` answer (`known`) wins — the ledger is the
+///    durable truth and a host-landed commit must not be re-projected
+///    differently.
+/// 2. A memoized projection already computed in this checkpoint call wins.
+/// 3. Otherwise load the commit/snapshot envelope, recursively resolve its
+///    parents in envelope order (first-parent order for ordinary commits),
+///    bounded by [`MAX_LINEAGE_SNAPSHOTS`], and project:
+///    - [`CommitObject::V1`] uses the snapshot's `commit_body` verbatim;
+///    - [`CommitObject::V2`] is projected to a synthesized
+///      [`Snapshot`] whose body is `spawn_host::cas_merkle::project_commit_git_body`
+///      (the stored compat body or the deterministic ident synthesis).
+///
+/// The fresh `GitOidCache` is domain-separated for trees/blobs and shared
+/// across the whole lineage so subtree OIDs are memoized exactly as in the
+/// host projection.
+fn resolve_checkpoint_git_oid(
+    cas: &Store,
+    root: &Digest,
+    known: &HashMap<Digest, GitOid>,
+    oid_cache: &mut GitOidCache,
+    memo: &mut HashMap<Digest, GitOid>,
+    lineage_visited: &mut usize,
+) -> Result<GitOid, spawn_cas::CasError> {
+    if let Some(oid) = known.get(root) {
+        memo.insert(root.clone(), *oid);
+        return Ok(*oid);
+    }
+    if let Some(oid) = memo.get(root) {
+        return Ok(*oid);
+    }
+    *lineage_visited = lineage_visited.saturating_add(1);
+    if *lineage_visited > MAX_LINEAGE_SNAPSHOTS {
+        return Err(spawn_cas::CasError::BadFormat(
+            "snapshot ancestor lineage exceeds the 1024-object OID cap",
+        ));
+    }
+    let commit = cas.get_commit_object(root)?;
+    let mut parent_oids = Vec::with_capacity(commit.parents().len());
+    for parent in commit.parents() {
+        parent_oids.push(resolve_checkpoint_git_oid(
+            cas,
+            parent,
+            known,
+            oid_cache,
+            memo,
+            lineage_visited,
+        )?);
+    }
+    let oid = match &commit {
+        CommitObject::V1(snapshot) => project_snapshot_oid(cas, snapshot, &parent_oids, oid_cache)?,
+        CommitObject::V2(v2) => {
+            let projected = Snapshot {
+                tree: v2.tree.clone(),
+                parents: v2.parents.clone(),
+                commit_body: spawn_host::cas_merkle::project_commit_git_body(&commit),
+            };
+            project_snapshot_oid(cas, &projected, &parent_oids, oid_cache)?
+        }
+    };
+    memo.insert(root.clone(), oid);
+    Ok(oid)
 }
 
 #[cfg(test)]
@@ -2316,23 +2580,103 @@ mod staging_budget_tests {
     }
 
     #[test]
-    fn job_grants_uploaded_set_caps_to_newest_digest() {
-        let dir = unit_temp_dir("grants-cap");
+    fn job_grants_uploaded_set_preserves_all_and_cap_gate_rejects_new() {
+        let dir = unit_temp_dir("grants-cap-r5");
         let cas = Store::open(dir.clone()).expect("open cas");
         let grants = JobGrants::new();
         grants.note_auth(NODE_A, "j-cap", 1, HashSet::new(), 0);
-        let mut digests = Vec::new();
-        for i in 0..=MAX_UPLOADED_DIGESTS_PER_JOB {
-            let d = sha256_of(format!("upload-{i}").as_bytes());
+        // R5 P1-6: the cap is 262_144 and observations are PRESERVED (no
+        // wipe arm). Fill the set to exactly CAP distinct digests.
+        assert_eq!(MAX_UPLOADED_DIGESTS_PER_JOB, 262_144);
+        let mut digests = Vec::with_capacity(MAX_UPLOADED_DIGESTS_PER_JOB);
+        for i in 0..MAX_UPLOADED_DIGESTS_PER_JOB {
+            let d = sha256_of(format!("upload-r5-{i}").as_bytes());
             digests.push(d.clone());
             grants.note_uploaded("j-cap", 1, d, i as u64);
         }
-        let view = grants.view(&cas, "j-cap", 1, MAX_UPLOADED_DIGESTS_PER_JOB as u64 + 1);
-        // The overflow reset on the final insert leaves only the newest
-        // observation; the earlier 65 536 are discarded.
-        assert!(view.allows(digests.last().unwrap()));
-        assert!(!view.allows(&digests[0]));
-        assert!(!view.allows(&digests[10]));
+        let now = MAX_UPLOADED_DIGESTS_PER_JOB as u64 + 1;
+        // Every tracked digest is still authorized through a fresh view...
+        let view = grants.view(&cas, "j-cap", 1, now);
+        for d in &digests {
+            assert!(view.allows(d), "preserved upload digest must stay allowed");
+        }
+        // ...and the cap helper admits every already-tracked digest.
+        for d in &digests {
+            assert!(
+                grants.can_record_upload("j-cap", 1, d, now),
+                "re-upload of a tracked digest must pass at the cap"
+            );
+        }
+        // A brand-new (CAP+1-th distinct) digest is refused by the pre-write
+        // gate: the handler maps this to HTTP 413 with no mutation.
+        let overflow = sha256_of(b"upload-r5-overflow-new-digest");
+        assert!(!grants.can_record_upload("j-cap", 1, &overflow, now));
+        // The refused digest was not recorded; a duplicate of the newest
+        // tracked digest still passes (idempotent re-PUT at cap).
+        assert!(grants.can_record_upload("j-cap", 1, digests.last().unwrap(), now));
+        assert!(!view.allows(&overflow));
+        // A missing grant is defensively allowed (note_uploaded creates it).
+        let unknown = sha256_of(b"defensive-missing-grant");
+        assert!(grants.can_record_upload("j-never-seen", 7, &unknown, now));
+        drop(cas);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_grants_retire_uploaded_and_invalidate_closure() {
+        let dir = unit_temp_dir("grants-retire-r5");
+        let cas = Store::open(dir.clone()).expect("open cas");
+        let blob = cas.put_bytes(NS_BLOB, b"r5-retire-secret").expect("blob");
+        let tree = Tree::from_entries(vec![TreeEntry::file(
+            b"f.txt".to_vec(),
+            &blob,
+            b"r5-retire-secret".len() as u64,
+        )])
+        .expect("tree");
+        let tree_digest = cas.put_tree(&tree).expect("put tree");
+        // A second, independent standalone blob root whose singleton closure
+        // is cached and must survive invalidation aimed at the tree's blob.
+        let other_root = cas
+            .put_bytes(NS_BLOB, b"other-root-payload")
+            .expect("other blob");
+        let grants = JobGrants::new();
+        grants.note_auth(
+            NODE_A,
+            "j-ret",
+            1,
+            HashSet::from([tree_digest.clone(), other_root.clone()]),
+            100,
+        );
+        // Populate the closure cache for both roots.
+        let view = grants.view(&cas, "j-ret", 1, 100);
+        assert!(view.allows(&blob));
+        assert!(grants.closure_arc(&cas, &tree_digest).is_some());
+        let other_arc = grants
+            .closure_arc(&cas, &other_root)
+            .expect("standalone blob closure cached");
+        assert_eq!(other_arc.len(), 1);
+        assert!(other_arc.contains(&other_root));
+        // retire_uploaded removes exactly the named observations.
+        let uploaded_a = sha256_of(b"uploaded-a");
+        let uploaded_b = sha256_of(b"uploaded-b");
+        grants.note_uploaded("j-ret", 1, uploaded_a.clone(), 101);
+        grants.note_uploaded("j-ret", 1, uploaded_b.clone(), 102);
+        grants.retire_uploaded("j-ret", 1, &HashSet::from([uploaded_a.clone()]));
+        let view2 = grants.view(&cas, "j-ret", 1, 103);
+        assert!(!view2.allows(&uploaded_a));
+        assert!(view2.allows(&uploaded_b));
+        // Non-structural invalidation by a digest contained in the tree
+        // closure (the blob) evicts the tree-root cache entry; the unrelated
+        // root entry is untouched.
+        grants.invalidate_closure(&blob, false);
+        {
+            let closures = grants.lock_closures();
+            assert!(!closures.contains_key(&tree_digest));
+            assert!(closures.contains_key(&other_root));
+        }
+        // Structural invalidation clears the whole cache.
+        grants.invalidate_closure(&tree_digest, true);
+        assert!(grants.lock_closures().is_empty());
         drop(cas);
         let _ = std::fs::remove_dir_all(&dir);
     }

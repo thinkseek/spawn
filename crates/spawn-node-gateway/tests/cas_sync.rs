@@ -10,11 +10,13 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use postgres::{Client, NoTls};
 use serde_json::{Value, json};
 use spawn_cas::{
-    CHUNK_MAX, ChunkIndex, Digest, NS_BLOB, Snapshot, Store, Tree, TreeEntry, sha256_of,
+    CHUNK_MAX, ChunkIndex, Digest, GitOidCache, NS_BLOB, Snapshot, Store, Tree, TreeEntry,
+    project_snapshot_oid, sha256_of,
 };
 use spawn_node_gateway::StagingLimits;
 use spawn_node_proto::agent::{
@@ -34,9 +36,23 @@ use common::{Harness, Reply, boot_id, node_id, now_ms, primary_key, signer, v};
 
 struct Scratch(PathBuf);
 
+/// Process-wide sequence making every scratch directory unique per call.
+///
+/// libtest runs this file's tests in parallel threads of one process, and
+/// several tests route through `verify_chunked_download`, which opens the
+/// shared name `"client2"`. The old pid-only path
+/// (`gw-cas-<name>-<pid>`) was therefore the SAME directory for concurrent
+/// callers: each `open_store` did `remove_dir_all` + `create_dir_all` and
+/// every `Scratch` Drop removed the path, so one caller could wipe another's
+/// store mid-helper (observed as `store idx: Io(NotFound)` from
+/// `put_chunk_index` while the chunk loop had just succeeded). A per-call
+/// suffix gives each helper its own tree that only its own Drop removes.
+static SCRATCH_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
 impl Scratch {
     fn open_store(name: &str) -> (Self, Store) {
-        let dir = std::env::temp_dir().join(format!("gw-cas-{name}-{}", std::process::id()));
+        let seq = SCRATCH_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("gw-cas-{name}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp cas dir");
         let store = Store::open(dir.clone()).expect("open temp cas store");
@@ -3594,4 +3610,284 @@ fn pr399_r4_bundle_digest_masquerading_as_snapshot_denied() {
 
     assert_r4_b_denied(&schema, &mut client_b, job_b, &victim);
     r4_b_clean_checkpoint_ok(&mut client_b, &local_b, "bundle", job_b, &schema);
+}
+
+// --- PR#399 R5 author regression suite: full-lineage retire and the
+// absent-root closure cache poison (P1-4 / P1-5), plus the upload cap gate
+// unit coverage lives in the gateway crate's `cas_sync` unit module. ---
+
+/// R5 P1-4: one job/lease publishes a clean self-contained 3-hop chain
+/// C -> B -> A where every hop owns its own blob/tree/snapshot (9 objects).
+/// Committing C must retire the UNION of the verified graph and the full
+/// recursive provenance closure from the staging budget: the old
+/// `graph.digests`-only retire recorded the oldest hop A only as a bare
+/// grandparent digest, leaving A's tree and blob charged, so
+/// `staging_charged_bytes` stayed positive. After the commit the ledger's
+/// checkpoint roots take over authorization: the oldest A blob still GETs
+/// its exact bytes through the re-expanded ledger closure.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r5_same_job_three_hop_chain_full_lineage_retire_zero_charge() {
+    let (_schema, owner, h) = setup("pr399_r5_chain_retire");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r5-chain");
+    let job_id = "agent-r5-chain-retire-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    // Build A (no parents), then B (parents=[A]), then C (parents=[B]);
+    // each hop has a distinct payload/blob, tree and snapshot: 9 objects.
+    let (_chain_scratch, local) = Scratch::open_store("r5-chain-nine");
+    let mut plan: Vec<PublishObject> = Vec::new();
+    // The exact V1 envelopes built below, retained for the test-side
+    // canonical Git-OID projection parity assertion after the checkpoint.
+    let mut chain_snaps: Vec<Snapshot> = Vec::new();
+    let mut parent: Option<Digest> = None;
+    let mut root_c: Option<Digest> = None;
+    for (tag, hop) in [("a", 0u8), ("b", 1), ("c", 2)] {
+        let payload = format!("r5-chain-{tag}-payload-{hop}");
+        let payload_bytes = payload.into_bytes();
+        let blob_d = sha256_of(&payload_bytes);
+        let tree = Tree::from_entries(vec![TreeEntry::file(
+            format!("hop-{tag}.txt").into_bytes(),
+            &blob_d,
+            payload_bytes.len() as u64,
+        )])
+        .expect("hop tree");
+        let tree_bytes = tree.encode().expect("encode hop tree");
+        let tree_d = local.put_tree(&tree).expect("put hop tree");
+        let parents = parent.iter().cloned().collect::<Vec<Digest>>();
+        let snap = Snapshot {
+            tree: tree_d.clone(),
+            parents,
+            commit_body: format!("r5 chain hop {tag}\n").into_bytes(),
+        };
+        chain_snaps.push(snap.clone());
+        let snap_bytes = snap.encode().expect("encode hop snapshot");
+        let snap_d = local.put_merkle_snapshot(&snap).expect("put hop snapshot");
+        plan.push((blob_d, CasObjectKind::Blob, payload_bytes));
+        plan.push((tree_d, CasObjectKind::Tree, tree_bytes));
+        plan.push((snap_d.clone(), CasObjectKind::Snapshot, snap_bytes));
+        parent = Some(snap_d);
+        if tag == "c" {
+            root_c = parent.clone();
+        }
+    }
+    let root_c = root_c.expect("chain root C built");
+    assert_eq!(plan.len(), 9, "three hops x three objects");
+
+    publish_golden_plan(&mut client, &plan);
+
+    // Every one of the nine fresh objects moved its reservation into
+    // committed-staged: the job entry must carry positive charge before the
+    // checkpoint retirement.
+    let charged_after_puts = h.gateway.staging_charged_bytes(job_id);
+    assert!(
+        charged_after_puts > 0,
+        "nine committed PUTs must charge staging, got {charged_after_puts}"
+    );
+
+    // Commit C under the same lease. The R5 union retire frees all nine
+    // digests (including A's tree at plan[1] and A's blob at plan[0]).
+    let (ck_seq, reply) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": root_c.to_string(),
+        "source_event_id": "evt-r5-chain-c",
+        "idempotency_key": "idem-r5-chain-c",
+    }));
+    assert_eq!(reply.status, 200, "chain C checkpoint: {}", reply.json());
+    reply.verify(&node_id(), &boot_id(), ck_seq);
+    let ck: CheckpointResponse =
+        serde_json::from_slice(&reply.body).expect("parse checkpoint response");
+    assert!(!ck.dedup, "the first C commit must not be a dedup replay");
+    assert_eq!(ck.snapshot, root_c.to_string());
+    assert_eq!(
+        ck.tree_digest,
+        plan[7].0.to_string(),
+        "C's root tree is plan index 7"
+    );
+
+    assert_eq!(
+        h.gateway.staging_charged_bytes(job_id),
+        0,
+        "full-lineage retire must empty (and remove) the job staging entry; \
+         the old graph-only retire left A's tree+blob charged"
+    );
+
+    // The committed checkpoint's ledger roots now expose the whole chain.
+    // The oldest hop A's blob (plan[0]) was retired from the process-local
+    // upload set, so this GET proves the ledger closure takeover works and
+    // the exact bytes survive.
+    let (a_blob, _a_kind, a_bytes) = &plan[0];
+    let get_a = client.get_object(a_blob);
+    assert_eq!(
+        get_a.status,
+        200,
+        "oldest hop A blob must be reachable via the ledger closure: {}",
+        String::from_utf8_lossy(&get_a.body)
+    );
+    assert_eq!(&get_a.body, a_bytes);
+
+    // And C itself (the checkpoint root) round-trips its snapshot envelope.
+    let (c_snap, _c_kind, c_bytes) = &plan[8];
+    let get_c = client.get_object(c_snap);
+    assert_eq!(
+        get_c.status,
+        200,
+        "checkpoint root C GET: {}",
+        String::from_utf8_lossy(&get_c.body)
+    );
+    assert_eq!(&get_c.body, c_bytes);
+
+    // P1-3 end-to-end canonical Git-OID parity for a MULTI-HOP lineage:
+    // before this checkpoint no snapshot rows existed in PG, so the handler
+    // took the recursive projection branch (C -> B -> A) reading the
+    // published envelopes from the gateway CAS. The SQL checkpoint path must
+    // persist exactly the OID the shared projection functions compute
+    // test-side from the same three V1 envelopes with parent OIDs in
+    // first-parent order -- and not the historical
+    // `substr(snapshot, 8, 40)` sha256-prefix default. This is the value the
+    // refs.journal carries and DR reconcile matches against (see the host
+    // d6_workspace R5 DR test for the replay half).
+    // Project against the GATEWAY's CAS directory: all nine chain objects
+    // (including the three blob payloads, published through the authenticated
+    // PUT path into `h.cas_dir` rather than the builder-only `local` scratch
+    // store) are landed there exactly as the handler's resolver read them.
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("open gateway CAS for OID parity");
+    let mut oid_cache = GitOidCache::new();
+    let oid_a = project_snapshot_oid(&gw_cas, &chain_snaps[0], &[], &mut oid_cache)
+        .expect("project hop A canonical git oid");
+    let oid_b = project_snapshot_oid(&gw_cas, &chain_snaps[1], &[oid_a], &mut oid_cache)
+        .expect("project hop B canonical git oid");
+    let oid_c = project_snapshot_oid(&gw_cas, &chain_snaps[2], &[oid_b], &mut oid_cache)
+        .expect("project hop C canonical git oid");
+    let c_row = owner
+        .get_snapshot(&root_c.to_string())
+        .expect("query persisted C snapshot row")
+        .expect("checkpoint SQL must persist the C snapshot row");
+    assert_eq!(
+        c_row.git_oid,
+        oid_c.to_hex(),
+        "HTTP handler -> payload git_oid -> SQL persist must equal the \
+         canonical multi-hop projection"
+    );
+    assert_ne!(
+        c_row.git_oid,
+        root_c.to_string()[7..47],
+        "persisted git_oid must not be the sha256-hex-prefix fallback"
+    );
+}
+
+/// R5 P1-5: a job spec embeds a chunked bundle root under
+/// `checkpoint.context_bundle_digest`. The root is queried BEFORE any object
+/// exists: the GET is a signed 404 and the failed standalone expansion must
+/// not be cached as a poisoned singleton `{root}` closure (the pre-R5
+/// `expand_root_closure` else branch returned `Ok({root})` for an absent
+/// root and `closure_arc` cached it). The bundle is then published
+/// OUT-OF-BAND directly into the gateway CAS directory (a host/other-process
+/// land invisible to `JobGrants` and without any PUT-triggered cache
+/// invalidation). A fresh expansion must find the auto-chunked index and
+/// every chunk: the root GET serves the exact index bytes and every chunk
+/// GET is 200 with the exact chunk hash. Under the old poisoned cache the
+/// chunk GETs stayed signed 404 for the grant's lifetime.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r5_spec_root_absent_then_out_of_band_chunked_bundle_reexpands() {
+    let (_schema, owner, h) = setup("pr399_r5_poison_closure");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+
+    // The same deterministic 4,718,592-byte payload the chunked round-trip
+    // helper uses: `put_blob` auto-FastCDC-chunks it (> 4 MiB whole ceiling).
+    let payload = deterministic_large_blob(4_718_592);
+    let root = sha256_of(&payload);
+
+    let node = r2_node_signer(&[0x81; 32]);
+    let spec_sha = enroll_r2_node(&owner, &h, &node, "node-r5-poison", [0x82; 32]);
+    let mut seq = 2u64;
+    let job_id = "agent-r5-poison-closure-01";
+    let extra = json!({
+        "checkpoint": {
+            "context_bundle_digest": root.to_string()
+        }
+    });
+    let epoch =
+        grant_r2_job_with_spec_extra(&owner, &h, &node, &spec_sha, &mut seq, job_id, &extra);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    // (1) The spec-declared bundle root has no object or chunk index yet:
+    // the kind-less GET is a signed `404 not_found` verifying the r2 request.
+    let pre_seq = client.seq;
+    let pre = client.get_object(&root);
+    assert_eq!(
+        pre.status,
+        404,
+        "absent spec root must be 404: {}",
+        pre.json()
+    );
+    assert_eq!(pre.json()["error"], "not_found");
+    pre.verify(&node.node_id, &node.boot_id, pre_seq);
+
+    // (2) Land the chunked bundle OUT-OF-BAND in the gateway's own CAS
+    // directory, exactly as a host-side bundle publish would. This bypasses
+    // the authenticated PUT handler, so neither the upload set nor any
+    // closure invalidation is touched.
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("open gateway CAS out-of-band");
+    let landed = gw_cas
+        .put_blob(NS_BLOB, &mut payload.as_slice())
+        .expect("out-of-band chunked put");
+    assert_eq!(
+        landed.digest, root,
+        "out-of-band land must address the spec root"
+    );
+    assert!(
+        landed.chunked,
+        "the 4,718,592-byte payload must be auto-chunked"
+    );
+    let raw_index = gw_cas
+        .read_chunk_index_bytes(&root)
+        .expect("chunk index bytes after out-of-band land");
+    let index = ChunkIndex::decode(&raw_index).expect("decode the landed chunk index");
+    assert!(
+        index.chunks.len() >= 2,
+        "FastCDC must split the large payload into several chunks"
+    );
+
+    // (3) Root GET serves the raw spawn-chunks-v1 index (200, exact bytes);
+    // every chunk GET is authorized by the freshly re-expanded closure and
+    // round-trips; the helper also reassembles the exact original payload.
+    verify_chunked_download(&mut client, &root, &raw_index, &payload);
+
+    // (4) The complete closure is now cached: a direct repeat GET of the
+    // first chunk returns its exact bytes and content hash.
+    let first_chunk = &index.chunks[0];
+    let chunk_reply = client.get_object(&first_chunk.id);
+    assert_eq!(
+        chunk_reply.status,
+        200,
+        "cached full-closure chunk GET must be 200: {}",
+        String::from_utf8_lossy(&chunk_reply.body)
+    );
+    assert_eq!(chunk_reply.body.len(), first_chunk.len as usize);
+    assert_eq!(sha256_of(&chunk_reply.body), first_chunk.id);
 }
