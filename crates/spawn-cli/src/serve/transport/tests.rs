@@ -611,6 +611,7 @@ fn relay_of(open: Open) -> Relay {
         door: Arc::new(Door {
             wake,
             asks: Mutex::new(Vec::new()),
+            upgrade_replies: Mutex::new(HashMap::new()),
             halt: OnceLock::new(),
             until: OnceLock::new(),
         }),

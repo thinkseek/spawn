@@ -3511,6 +3511,7 @@
         "crates/spawn-cli/src/serve/agent_status.rs",
         "crates/spawn-cli/src/serve/answers.rs",
         "crates/spawn-cli/src/serve/approvals.rs",
+        "crates/spawn-cli/src/serve/attach.rs",
         "crates/spawn-cli/src/serve/attention.rs",
         "crates/spawn-cli/src/serve/auth_token.rs",
         "crates/spawn-cli/src/serve/capabilities.rs",
