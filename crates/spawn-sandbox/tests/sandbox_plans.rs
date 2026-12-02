@@ -8,18 +8,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 
 use spawn_sandbox::{
     AuditedDir, AuditedSourceKind, BwrapBackend, EnvPolicy, IsolationPolicy, LandlockPolicy,
     MicroVmBackend, MicroVmConfig, MountSpec, NetworkPolicy, PinnedMount, PinnedMountKind,
-    ResourceLimits, RootfsMode, SandboxBackend, SandboxError, SandboxKind, SandboxProfile,
-    SeccompProfile, SocketMaskPolicy, UserNamespacePolicy, VmHypervisor, is_generic_token_env,
-    is_mandatory_secret_env, normalize_abs_path, validate_approved_toolchain_path,
-    validate_host_home, validate_pg_socket_path, validate_workspace_path,
-    verify_pinned_mounts_list,
+    PreparedLaunch, ResourceLimits, RootfsMode, SandboxBackend, SandboxError, SandboxKind,
+    SandboxProfile, SeccompProfile, SocketMaskPolicy, UserNamespacePolicy, VmHypervisor,
+    is_generic_token_env, is_mandatory_secret_env, normalize_abs_path,
+    validate_approved_toolchain_path, validate_host_home, validate_pg_socket_path,
+    validate_workspace_path, verify_pinned_mounts_list,
 };
 
 /// Monotonic counter for unique R2 regression scratch directories.
@@ -55,40 +55,122 @@ fn r2_scratch(label: &str) -> PathBuf {
     dir
 }
 
+/// Codex R11 F5: a short scratch directory for Unix-domain socket fixtures.
+///
+/// A `sockaddr_un` sun_path is only 108 bytes with a 104-byte usable path on
+/// Linux; the legacy `n252-p2-r2-<label>-<pid>-<ordinal>` names plus deep
+/// tree-audit prefixes (`/tmp/r6-p1-3-dual/tree/real/...`) overflow that
+/// limit and make `UnixListener::bind` fail with ENAMETOOLONG. The socket
+/// scratch root therefore uses the compact `sp-s-<pid>-<ordinal>` form with
+/// NO label component; callers that need the socket to live inside an audited
+/// tree pass that tree root as `base` (see `r2_bind_short_socket` call sites).
+fn r2_socket_scratch(base: Option<&Path>) -> PathBuf {
+    let ordinal = R2_SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
+    let root = match base {
+        Some(base) => base.to_path_buf(),
+        None => {
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir())
+        }
+    };
+    let dir = root.join(format!("sp-s-{}-{ordinal}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create short socket scratch dir");
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700))
+        .expect("chmod 0700 short socket scratch dir");
+    dir
+}
+
+/// Bind a Unix listener at `path` after asserting the path fits the Linux
+/// sun_path budget (`< 100` bytes, leaving margin for the NUL terminator and
+/// platform headers). The length assertion turns a future long-path regression
+/// into a clear test panic instead of an opaque bind error.
+#[cfg(unix)]
+fn r2_bind_short_socket(path: &Path) -> UnixListener {
+    let len = path.as_os_str().as_encoded_bytes().len();
+    assert!(
+        len < 100,
+        "unix socket path {} is {len} bytes, must stay under 100 for sun_path",
+        path.display()
+    );
+    UnixListener::bind(path).unwrap_or_else(|error| {
+        panic!(
+            "bind short unix socket at {} (len={len}): {error}",
+            path.display()
+        )
+    })
+}
+
+/// Create a short socket path inside a fresh `r2_socket_scratch` directory
+/// and bind it via [`r2_bind_short_socket`].
+#[cfg(unix)]
+fn r2_short_socket(label_file: &str) -> (PathBuf, UnixListener, PathBuf) {
+    let dir = r2_socket_scratch(None);
+    let path = dir.join(label_file);
+    let listener = r2_bind_short_socket(&path);
+    (path, listener, dir)
+}
+
 /// Assert an argv slice contains the exact native argument `expected`.
 fn argv_has(argv: &[OsString], expected: &str) -> bool {
     argv.iter().any(|arg| arg == OsStr::new(expected))
 }
 
-/// Codex R7 P2-3 (F5): dynamically decide whether the given `systemd-run`
-/// binary is new enough (major >= 254) to accept `--expand-environment=no`.
+/// Codex R7 P2-3 / R11 F8: dynamically decide whether the given
+/// `systemd-run` binary, probed with the EXACT validated plan environment
+/// (`.env_clear().envs(env)`), is new enough (major >= 254) to accept
+/// `--expand-environment=no`.
 ///
 /// The R6 tests hardcoded the host's systemd 241 answer (`flag absent`); the
 /// R7 gate matrix also runs on newer hosts and inside the faithful runner, so
-/// assertions about the flag must derive the expectation from the actual
-/// launcher's `--version` output using the same parse rule as the production
-/// probe (`probe_systemd_expand_environment`). A missing/unexecutable binary
-/// or unparseable version yields `false` (the planner also omits the flag when
-/// its probe fails).
-fn r7_expected_expand_flag(systemd_run: &Path) -> bool {
-    let Ok(output) = std::process::Command::new(systemd_run)
-        .arg("--version")
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
+/// assertions about the flag must derive the expectation from the launcher's
+/// `--version` output using the same parse rule as the production probe
+/// (`probe_systemd_major_version`). The bounded ETXTBSY(26)/EAGAIN(11)
+/// spawn retry mirrors the production uncached probe so a freshly written
+/// version stub hit by the n252 write+exec burst race does not produce a false
+/// expectation. A missing/unexecutable binary, nonzero exit, or unparseable
+/// version yields `false` (the planner also omits the flag when its probe
+/// fails).
+fn r7_expected_expand_flag(program: &Path, env: &BTreeMap<String, OsString>) -> bool {
+    const MAX_ATTEMPTS: u32 = 8;
+    let mut attempt = 0u32;
+    loop {
+        match std::process::Command::new(program)
+            .arg("--version")
+            .env_clear()
+            .envs(env.iter())
+            .output()
+        {
+            Ok(output) => {
+                if !output.status.success() {
+                    return false;
+                }
+                let text = String::from_utf8_lossy(&output.stdout);
+                let first_line = text.lines().next().unwrap_or("");
+                let mut tokens = first_line.split_whitespace();
+                let _program_name = tokens.next();
+                let Some(version_token) = tokens.next() else {
+                    return false;
+                };
+                let major_str: String = version_token
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                return matches!(major_str.parse::<u32>(), Ok(major) if major >= 254);
+            }
+            Err(error) => {
+                let retryable = matches!(
+                    error.raw_os_error(),
+                    Some(26 /* ETXTBSY */ | 11 /* EAGAIN */)
+                );
+                attempt += 1;
+                if retryable && attempt < MAX_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt)));
+                    continue;
+                }
+                return false;
+            }
+        }
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let first_line = text.lines().next().unwrap_or("");
-    let mut tokens = first_line.split_whitespace();
-    let _program_name = tokens.next();
-    let Some(version_token) = tokens.next() else {
-        return false;
-    };
-    let major_str = version_token.split('.').next().unwrap_or("");
-    matches!(major_str.parse::<u32>(), Ok(major) if major >= 254)
 }
 
 /// Codex R8 P1-2: test-side mirror of the production omitted-`PATH` defpath
@@ -125,6 +207,11 @@ fn r8_defpath_systemd_run() -> Option<PathBuf> {
 
 /// Assert that a default-backend cgroup plan's outer program follows the R8
 /// defpath resolution contract for the bare `systemd-run` configured word.
+///
+/// Codex R11 F7: only canonical identity and absoluteness are asserted here.
+/// The resolved target may carry a distinct basename (an alias-tolerant
+/// external launcher reached through a defpath symlink), so a
+/// `file_name() == "systemd-run"` equality would be a false failure.
 fn assert_r8_default_systemd_program(program: &Path) {
     match r8_defpath_systemd_run() {
         Some(resolved) => {
@@ -137,12 +224,6 @@ fn assert_r8_default_systemd_program(program: &Path) {
                 "resolved launcher must be absolute: {}",
                 program.display()
             );
-            assert_eq!(
-                program.file_name(),
-                Some(OsStr::new("systemd-run")),
-                "resolved launcher keeps the systemd-run file name: {}",
-                program.display()
-            );
         }
         None => assert_eq!(
             program,
@@ -150,6 +231,233 @@ fn assert_r8_default_systemd_program(program: &Path) {
             "without a defpath launcher the raw configured bare word is retained"
         ),
     }
+}
+
+/// Codex R11 F7: test-side mirror of the production bare-word resolver when
+/// the validated plan env carries an EXPLICIT `PATH` (even empty): the PATH
+/// value is the exclusive search list, empty components are skipped, and the
+/// first executable regular `systemd-run` is returned canonicalized.
+fn r11_resolve_bare_systemd_run_in_env(env: &BTreeMap<String, OsString>) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path_value = env.get("PATH")?;
+        for dir in path_value.to_string_lossy().split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let candidate = PathBuf::from(dir).join("systemd-run");
+            if std::fs::metadata(&candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            {
+                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = env;
+        None
+    }
+}
+
+/// Codex R11 F3: test-side mirror of the NO-`PATH` defpath arm of
+/// `resolve_program_in_env_path` (`BARE_PROGRAM_DEFPATH_DIRS = ["/bin",
+/// "/usr/bin"]`): a bare word with an empty plan env is searched left-to-right
+/// in those two directories only (never `/usr/local/bin` or the ambient
+/// `PATH`), first executable regular file wins and is canonicalized.
+#[cfg(unix)]
+fn r11_resolve_defpath_word(word: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    for dir in [Path::new("/bin"), Path::new("/usr/bin")] {
+        let candidate = dir.join(word);
+        if std::fs::metadata(&candidate)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        {
+            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+    }
+    None
+}
+
+/// Codex R11 F6/F7: build a backend whose outer `systemd-run` is an absolute
+/// executable stub reporting `systemd 255.4-1`, so the version-gated scope
+/// properties (`CPUQuotaPeriodSec` >= 242, `RuntimeMaxSec` >= 244) and the
+/// `--expand-environment=no` flag (>= 254) are accepted deterministically
+/// regardless of the host's real systemd version (the n252 verification host
+/// ships systemd 241, which correctly rejects the gated properties). Returns
+/// the backend and the scratch root the caller removes at test end. The stub
+/// word is absolute, so the planner's multi-component resolver canonicalizes
+/// it and the production probe runs the stub with the validated plan env; the
+/// probe's bounded ETXTBSY/EAGAIN retry covers the fresh-write exec race.
+#[cfg(unix)]
+fn r11_v255_backend(label: &str) -> (BwrapBackend, PathBuf) {
+    let ordinal = R2_SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!(
+            "n252-pr410-r11-plan-{label}-{}-{ordinal}",
+            std::process::id()
+        ));
+    std::fs::create_dir_all(&root).expect("create r11 v255 backend scratch");
+    std::fs::set_permissions(&root, PermissionsExt::from_mode(0o700))
+        .expect("chmod 0700 r11 v255 scratch");
+    let stub_dir = root.join("bin");
+    std::fs::create_dir_all(&stub_dir).expect("create r11 stub dir");
+    let stub = stub_dir.join("systemd-run");
+    let script = "#!/bin/sh\nprintf '%s\\n' 'systemd 255.4-1'\n";
+    std::fs::write(&stub, script).expect("write r11 v255 systemd-run stub");
+    std::fs::set_permissions(&stub, PermissionsExt::from_mode(0o755))
+        .expect("chmod 0755 r11 v255 stub");
+    let backend = BwrapBackend {
+        systemd_run_program: stub.clone(),
+        ..BwrapBackend::default()
+    };
+    (backend, root)
+}
+
+/// Codex R11 F1: normalize the mask-trampoline `Command` shape of a prepared
+/// launch and return `(interpreter_basename, script, esc_prefix, k, target_program)`.
+///
+/// The two production layouts are:
+///   Perl:   `<abs-perl>   -e <script> <esc_prefix> <k> <prog> <target_args...>`
+///   Python: `<abs-python> -I -S -c <script> <esc_prefix> <k> <prog> <target_args...>`
+///
+/// The interpreter is always an absolute trusted path (never PATH-resolved by
+/// the parent), and the returned `k` is the decimal mask count.
+#[cfg(unix)]
+fn r11_trampoline_parts(prepared: &PreparedLaunch) -> (String, String, String, String, PathBuf) {
+    let command = prepared.command();
+    let interpreter = Path::new(command.get_program());
+    let name = interpreter
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("mask trampoline interpreter has a file name")
+        .to_owned();
+    assert!(
+        interpreter.is_absolute(),
+        "mask trampoline interpreter must be an absolute trusted path: {}",
+        interpreter.display()
+    );
+    let args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
+    let (script_idx, esc_idx, k_idx, prog_idx) = match name.as_str() {
+        "perl" => {
+            assert_eq!(
+                args[0].to_string_lossy(),
+                "-e",
+                "Perl trampoline uses `-e <script>`: {args:?}"
+            );
+            (1usize, 2usize, 3usize, 4usize)
+        }
+        "python3" => {
+            assert_eq!(
+                args[0].to_string_lossy(),
+                "-I",
+                "Python trampoline `-I`: {args:?}"
+            );
+            assert_eq!(
+                args[1].to_string_lossy(),
+                "-S",
+                "Python trampoline `-S`: {args:?}"
+            );
+            assert_eq!(
+                args[2].to_string_lossy(),
+                "-c",
+                "Python trampoline `-c`: {args:?}"
+            );
+            (3usize, 4usize, 5usize, 6usize)
+        }
+        other => panic!("unexpected mask trampoline interpreter basename: {other}"),
+    };
+    let script = args[script_idx].to_string_lossy().into_owned();
+    let esc_prefix = args[esc_idx].to_string_lossy().into_owned();
+    let k = args[k_idx].to_string_lossy().into_owned();
+    let target_program = PathBuf::from(&args[prog_idx]);
+    assert!(
+        esc_prefix.starts_with("__SPAWN_SANDBOX_ENV_ESC_"),
+        "escape prefix uses the prescribed pigeonhole form: {esc_prefix}"
+    );
+    (name, script, esc_prefix, k, target_program)
+}
+
+/// Assert the extracted R11 trampoline script contains the prescribed
+/// per-fd `/dev/null` synthesis, CLOEXEC clearing, env restoration and exec
+/// contract for the selected interpreter, and that the R10 shared-shell
+/// `exec 3</dev/null` shape is gone.
+#[cfg(unix)]
+fn r11_assert_trampoline_script(name: &str, script: &str) {
+    match name {
+        "perl" => {
+            assert!(
+                script.contains("for my $fd (3 .. 3 + $k - 1)"),
+                "Perl trampoline must synthesize fds 3..3+k-1: {script}"
+            );
+            assert!(
+                script.contains("POSIX::open(\"/dev/null\", O_RDONLY)"),
+                "Perl trampoline opens /dev/null per fd: {script}"
+            );
+            assert!(
+                script.contains("S_ISCHR($st[2])"),
+                "Perl trampoline verifies the synthesized fd is a character device: {script}"
+            );
+            assert!(
+                script.contains("POSIX::dup2($o, $fd)"),
+                "Perl trampoline aligns each opened fd to its deterministic target: {script}"
+            );
+            assert!(
+                script.contains("fcntl($fh, F_SETFD, 0)"),
+                "Perl trampoline clears FD_CLOEXEC so the fd survives exec: {script}"
+            );
+            assert!(
+                script.contains("index($_, $esc_prefix) == 0"),
+                "Perl trampoline restores escaped environment keys: {script}"
+            );
+            assert!(
+                script.contains("length($prog) or POSIX::_exit(127)"),
+                "Perl trampoline exits 127 for an empty target program: {script}"
+            );
+            assert!(
+                script.contains("exec { $prog } $prog, @ARGV"),
+                "Perl trampoline execs the resolved target with the spliced argv: {script}"
+            );
+        }
+        "python3" => {
+            assert!(
+                script.contains("for fd in range(3, 3 + k):"),
+                "Python trampoline must synthesize fds 3..3+k-1: {script}"
+            );
+            assert!(
+                script.contains("os.fstat(o)") && script.contains("stat.S_ISCHR(st.st_mode)"),
+                "Python trampoline verifies the synthesized fd is a character device: {script}"
+            );
+            assert!(
+                script.contains("os.dup2(o, fd)"),
+                "Python trampoline aligns each opened fd to its deterministic target: {script}"
+            );
+            assert!(
+                script.contains("os.set_inheritable(fd, True)"),
+                "Python trampoline marks each fd inheritable across exec: {script}"
+            );
+            assert!(
+                script.contains("key.startswith(prefix_b)"),
+                "Python trampoline restores escaped environment bytes: {script}"
+            );
+            assert!(
+                script.contains("if not prog:") && script.contains("os._exit(127)"),
+                "Python trampoline exits 127 for an empty target program: {script}"
+            );
+            assert!(
+                script.contains("os.execve(prog, [prog] + args, dict(os.environb))"),
+                "Python trampoline execs the resolved target with restored env: {script}"
+            );
+        }
+        _ => panic!("trampoline kind was matched by r11_trampoline_parts"),
+    }
+    assert!(
+        !script.contains("exec 3</dev/null"),
+        "the R10 shared `/bin/sh` redirection shape must be gone: {script}"
+    );
 }
 
 /// Index of the first `argv` window equal to `[flag, value]`.
@@ -326,7 +634,10 @@ fn gate_build_and_scenario_compile_deterministic_bwrap_plans() {
 
 #[test]
 fn gate_scenario_stacks_runtime_shields_before_limited_systemd_scope() {
-    let backend = BwrapBackend::default();
+    // Codex R11 F6: this scenario emits CPUQuotaPeriodSec (requires systemd
+    // >= 242); the n252 host's real systemd is 241 and must fail the gate, so
+    // the test pins an absolute v255 stub launcher to exercise the happy path.
+    let (backend, scratch) = r11_v255_backend("gate-scenario");
     // P2-2 (Codex R3): the named cgroup-delegation path is rejected
     // everywhere; the scenario happy path carries mutated memory/CPU/PID
     // limits instead and the planner renders exact systemd properties with
@@ -347,10 +658,10 @@ fn gate_scenario_stacks_runtime_shields_before_limited_systemd_scope() {
         ..ResourceLimits::default()
     };
     let s_plan = backend.plan(&scenario).expect("scenario plan");
-    // Codex R8 P1-2: the default backend's empty outer env has no PATH key,
-    // so the bare `systemd-run` is resolved through the hardcoded defpath to
-    // a canonical absolute executable instead of staying ambient-PATH-bound.
-    assert_r8_default_systemd_program(&s_plan.program);
+    // Codex R11 F7: canonical identity against the pinned v255 stub (the
+    // planner canonicalizes the absolute configured word).
+    let stub = backend.systemd_run_program.clone();
+    assert_eq!(s_plan.program, std::fs::canonicalize(&stub).unwrap_or(stub));
     // P1-6: the long `--property=K=V` form is always used (never `-p=K=V`),
     // with the exact basis-point CPU rendering and byte-exact memory.
     for expected in [
@@ -410,6 +721,7 @@ fn gate_scenario_stacks_runtime_shields_before_limited_systemd_scope() {
     // No notes-only enforcement claims survive the fail-closed contract.
     assert!(s_plan.notes.is_empty());
     assert!(s_plan.pinned_mounts.is_empty());
+    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 #[test]
@@ -1210,13 +1522,17 @@ fn limits_profile() -> SandboxProfile {
 
 #[test]
 fn p2_1_systemd_wrap_emits_exact_cpu_and_all_properties_and_slice() {
+    // Codex R11 F6: limits_profile carries both CPUQuotaPeriodSec (>=242) and
+    // RuntimeMaxSec (>=244); pin a v255 stub so the gates pass on the n252
+    // host whose real systemd is 241.
+    let (backend, scratch) = r11_v255_backend("p2-1-all-props");
     let profile = limits_profile();
-    let plan = BwrapBackend::default()
+    let plan = backend
         .plan(&profile)
         .expect("limited profile plans through systemd scope");
-    // Codex R8 P1-2: same defpath resolution contract as the gate-scenario
-    // test above (empty default outer env => hardcoded /bin:/usr/bin).
-    assert_r8_default_systemd_program(&plan.program);
+    // Codex R11 F7: canonical identity against the pinned v255 stub.
+    let stub = backend.systemd_run_program.clone();
+    assert_eq!(plan.program, std::fs::canonicalize(&stub).unwrap_or(stub));
     for expected in [
         "--slice=spawn-gate.slice",
         "--property=MemoryMax=2000000000",
@@ -1250,6 +1566,13 @@ fn p2_1_systemd_wrap_emits_exact_cpu_and_all_properties_and_slice() {
     );
     let cgroup = plan.cgroup.expect("cgroup plan");
     assert_eq!(cgroup.slice.as_deref(), Some("spawn-gate.slice"));
+    // v255 also earns the expand-environment flag.
+    assert!(
+        argv_has(&plan.argv, "--expand-environment=no"),
+        "systemd 255 stub must emit --expand-environment=no: {:?}",
+        plan.argv
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 #[test]
@@ -1282,13 +1605,14 @@ fn p2_1_nofile_limit_fails_closed_even_with_systemd_scope() {
 
 #[test]
 fn p2_2_cpu_quota_renders_exact_basis_point_percentages() {
+    // Codex R11 F6: CPUQuotaPeriodSec is a gated property (>= 242); use the
+    // pinned v255 stub backend so the rendering assertions are host-independent.
+    let (backend, scratch) = r11_v255_backend("cpu-basis");
     // The tightest valid sub-percent ratio in the enforced range:
     // quota=1_000us (1 ms) over period=1_000_000us (1 s) = 0.10%.
     let mut profile = gate_build_fixture();
     profile.limits.cpu_quota_us = Some((1_000, 1_000_000));
-    let plan = BwrapBackend::default()
-        .plan(&profile)
-        .expect("exact 0.10% cpu profile");
+    let plan = backend.plan(&profile).expect("exact 0.10% cpu profile");
     assert!(
         argv_has(&plan.argv, "--property=CPUQuota=0.10%"),
         "exact two-decimal 0.10% expected: {:?}",
@@ -1304,10 +1628,9 @@ fn p2_2_cpu_quota_renders_exact_basis_point_percentages() {
     // A 12.34% ratio renders with exactly two decimals.
     let mut profile = gate_build_fixture();
     profile.limits.cpu_quota_us = Some((12_340, 100_000));
-    let plan = BwrapBackend::default()
-        .plan(&profile)
-        .expect("12.34% cpu profile");
+    let plan = backend.plan(&profile).expect("12.34% cpu profile");
     assert!(argv_has(&plan.argv, "--property=CPUQuota=12.34%"));
+    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 #[test]
@@ -1337,7 +1660,11 @@ fn p2_2_cpu_bandwidth_rejects_inexact_and_out_of_range_ratios_at_plan() {
         );
     }
 
-    // Boundary values are accepted and render exact percentages.
+    // Boundary values are accepted and render exact percentages. The valid
+    // ratios compile CPUQuotaPeriodSec, so the R11 version gate needs the
+    // pinned v255 stub (the invalid cases above fail InvalidLimits before
+    // the systemd wrap and stay on the default backend).
+    let (backend, scratch) = r11_v255_backend("cpu-boundary");
     for (quota, period, expected) in [
         (1_000, 1_000, "100.00%"),
         (1_000_000, 1_000_000, "100.00%"),
@@ -1346,7 +1673,7 @@ fn p2_2_cpu_bandwidth_rejects_inexact_and_out_of_range_ratios_at_plan() {
     ] {
         let mut profile = gate_build_fixture();
         profile.limits.cpu_quota_us = Some((quota, period));
-        let plan = BwrapBackend::default()
+        let plan = backend
             .plan(&profile)
             .unwrap_or_else(|error| panic!("boundary cpu ({quota},{period}) must plan: {error}"));
         assert!(
@@ -1355,6 +1682,7 @@ fn p2_2_cpu_bandwidth_rejects_inexact_and_out_of_range_ratios_at_plan() {
             plan.argv
         );
     }
+    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 #[test]
@@ -1648,7 +1976,7 @@ fn r2_p1_2_pg_socket_rejects_runtime_roots_and_non_socket_files() {
 
     // A real Unix domain socket passes the type check.
     let socket_path = scratch.join("real.sock");
-    let listener = UnixListener::bind(&socket_path).expect("bind real Unix socket");
+    let listener = r2_bind_short_socket(&socket_path);
     let normalized =
         validate_pg_socket_path(&socket_path).expect("real Unix socket must be accepted");
     assert_eq!(normalized, socket_path);
@@ -1925,19 +2253,14 @@ struct TempUnixSocket {
 
 impl TempUnixSocket {
     fn new(label: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let ordinal = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temp_root =
-            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-        let dir = temp_root.join(format!(
-            "n252-pr410-r3-{label}-{}-{ordinal}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create socket scratch dir");
-        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700))
-            .expect("chmod 0700 socket scratch dir");
-        let path = dir.join("pg.sock");
-        let listener = UnixListener::bind(&path).expect("bind temp Unix socket");
+        // Codex R11 F5: the legacy `n252-pr410-r3-<label>-<pid>-<ord>/pg.sock`
+        // form can approach the 104-byte `sockaddr_un.sun_path` budget on a
+        // deep TMPDIR; the compact `sp-s-<pid>-<ord>` directory plus a short
+        // labeled socket name stays well under it, and `r2_bind_short_socket`
+        // turns any future overflow into a clear panic before `bind`.
+        let dir = r2_socket_scratch(None);
+        let path = dir.join(format!("{label}.sock"));
+        let listener = r2_bind_short_socket(&path);
         Self {
             path,
             dir,
@@ -2074,10 +2397,12 @@ fn r3_p1_2_shield_covering_validators_reject_var_and_root() {
 #[test]
 fn r3_p1_2_socket_in_mounted_tree_rejected_but_later_tmpfs_covers() {
     let root = r2_scratch("r3-socket-audit");
-    let sock_dir = root.join("sockets");
-    std::fs::create_dir_all(&sock_dir).unwrap();
+    // Codex R11 F5: the socket stays INSIDE the audited mounted tree (the
+    // recursive walk must discover it) but lives in the compact sun_path-safe
+    // `sp-s-<pid>-<ord>` directory instead of a deep label path.
+    let sock_dir = r2_socket_scratch(Some(&root));
     let socket_path = sock_dir.join("pg.sock");
-    let listener = UnixListener::bind(&socket_path).expect("bind socket inside audited tree");
+    let listener = r2_bind_short_socket(&socket_path);
 
     let isolation = IsolationPolicy {
         unshare_pid: true,
@@ -2762,7 +3087,7 @@ fn r4_p1_3_allowlisted_socket_inside_generic_tree_is_still_rejected() {
     let sock_dir = root.join("sockets");
     std::fs::create_dir_all(&sock_dir).expect("socket dir");
     let socket_path = sock_dir.join("pg.sock");
-    let listener = UnixListener::bind(&socket_path).expect("bind socket in generic tree");
+    let listener = r2_bind_short_socket(&socket_path);
 
     let mut isolation = r4_isolation(true, NetworkPolicy::LoopbackOnly);
     isolation.socket_mask.allow_sockets = vec![socket_path.clone()];
@@ -2812,7 +3137,7 @@ fn r4_p1_3_new_socket_after_plan_caught_by_prepare_launch() {
     assert_eq!(plan.audited_dirs.len(), 1);
 
     let new_socket = root.join("new.sock");
-    let listener = UnixListener::bind(&new_socket).expect("plant post-plan socket");
+    let listener = r2_bind_short_socket(&new_socket);
     let err = plan
         .prepare_launch()
         .expect_err("a newly appeared socket must abort launch");
@@ -2832,14 +3157,17 @@ fn r4_p1_3_new_socket_after_plan_caught_by_prepare_launch() {
 fn r4_p1_4_prepare_launch_opens_mask_fds_and_preserves_identity() {
     use std::os::unix::fs::MetadataExt;
 
-    // The R4 P1-4 contract (updated by Codex R10 F1): the host engine-view
+    // The R4 P1-4 contract (updated by Codex R11 F1/F3): the host engine-view
     // path and the unified backend share verify_pinned_mounts_list +
     // PreparedLaunch. prepare_launch re-opens every MaskFile source
     // read-only with O_NOFOLLOW|O_CLOEXEC, fstat's the open descriptor
     // against the planned identity and the empty-0444 contract, then DROPS
     // the verification File — the parent retains zero mask FDs. The slot is
-    // spliced to the child-side descriptor form referencing the shared
-    // trampoline fd 3, and the spawned command is the `/bin/sh` trampoline.
+    // spliced to the child-side descriptor form referencing the ordinal-0
+    // trampoline fd 3, and the spawned command is the trusted absolute
+    // Perl/Python interpreter running the prescribed fd-synthesis script;
+    // the bare default `bwrap` word is resolved through the defpath (or maps
+    // to an empty 127-program when no system bwrap exists).
     let mask = TempMaskFile::new();
     let secret_dst = PathBuf::from("/home/owner/.secret-r4");
     let profile = SandboxProfile::engine_view(
@@ -2870,26 +3198,32 @@ fn r4_p1_4_prepare_launch_opens_mask_fds_and_preserves_identity() {
         .prepare_launch()
         .expect("prepare_launch verifies pins and splices the mask slot");
     assert_eq!(prepared.pinned_mask_count(), 1);
-    // R10 F1: the parent-facing program stays the planned native bwrap word;
-    // the spawn command itself is the POSIX trampoline.
+    // Codex R11 F3: the parent-facing PreparedLaunch.program() stays the
+    // planned native word (`bwrap`, as configured on the default backend);
+    // the TRAMPOLINE's target-program argument is the resolved absolute word
+    // through the validated (empty) plan env's defpath, or an EMPTY path when
+    // no `/bin/bwrap`/`/usr/bin/bwrap` exists (the prescribed script then
+    // exits 127 instead of probing the ambient PATH).
     assert_eq!(prepared.program(), Path::new("bwrap"));
     let command = prepared.command();
-    assert_eq!(command.get_program(), OsStr::new("/bin/sh"));
-    let command_args: Vec<String> = command
-        .get_args()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(command_args[0], "-c");
-    assert!(
-        command_args[1].contains("exec 3</dev/null"),
-        "trampoline script must open the shared fd 3: {:?}",
-        command_args[1]
+    let (tramp_kind, script, _esc_prefix, k_arg, tramp_prog) = r11_trampoline_parts(&prepared);
+    assert_eq!(k_arg, "1");
+    r11_assert_trampoline_script(&tramp_kind, &script);
+    let expected_tramp_prog = r11_resolve_defpath_word("bwrap").unwrap_or_default();
+    assert_eq!(
+        tramp_prog, expected_tramp_prog,
+        "bare `bwrap` with an empty plan env must map through the /bin:/usr/bin \
+         defpath (or to the empty 127-program when absent); got {tramp_prog:?}"
     );
-    assert_eq!(command_args[2], "_");
-    assert_eq!(command_args[3], "bwrap");
+    if expected_tramp_prog.as_os_str().is_empty() {
+        eprintln!(
+            "R4_P1_4_F3_EMPTY_PROG: no defpath bwrap on this host; the trampoline \
+             receives an empty program and would exit 127 (prepare_launch still Ok)"
+        );
+    }
 
     // The native target argv (plan coordinates) carries the rewritten
-    // descriptor-passing five-token slot with the shared fd token "3".
+    // descriptor-passing five-token slot with the ordinal-0 fd token "3".
     let target_args = os_strings(prepared.target_args());
     assert!(
         target_args.windows(5).any(|w| {
@@ -2899,7 +3233,7 @@ fn r4_p1_4_prepare_launch_opens_mask_fds_and_preserves_identity() {
                 && w[3] == "3"
                 && w[4] == secret_dst.to_string_lossy().as_ref()
         }),
-        "target argv must carry the ro-bind-data shared-fd slot: {target_args:?}"
+        "target argv must carry the ro-bind-data ordinal-fd slot: {target_args:?}"
     );
     // The old path triple must no longer be present for this mask slot.
     assert!(
@@ -3008,14 +3342,15 @@ fn r4_p2_2_systemd_user_env_reaches_outer_only_and_inner_bus_unset() {
         .plan(&r4_systemd_profile(&root, EnvPolicy::default(), true))
         .expect("a pids limit compiles the systemd-run scope wrapper");
 
-    // Codex R6 P2-1: the wrapper resolves the bare `systemd-run` word through
-    // the plan env PATH to an absolute executable when possible so the
-    // capability probe and the spawned Command share one inode; assert the
-    // program name rather than the exact resolved directory.
-    assert_eq!(
-        plan.program.file_name(),
-        Some(std::ffi::OsStr::new("systemd-run"))
-    );
+    // Codex R6 P2-1 / R11 F7: the wrapper resolves the bare `systemd-run`
+    // word through the plan env's EXPLICIT PATH to the canonical executable
+    // so the capability probe and the spawned Command share one inode.
+    // Assert canonical identity against a test-side PATH walk of `plan.env`
+    // (alias-tolerant: no basename equality).
+    let expected_program = r11_resolve_bare_systemd_run_in_env(&plan.env)
+        .expect("the user env PATH must name an executable systemd-run on this host");
+    assert_eq!(plan.program, expected_program);
+    assert!(plan.program.is_absolute());
     assert_eq!(
         plan.env, user_env,
         "the bus env reaches only the outer launcher"
@@ -3332,15 +3667,15 @@ fn r5_nonce(label: &str) -> String {
 #[test]
 #[allow(clippy::too_many_lines)] // end-to-end FD-pin proof: plan, tamper, real bwrap exec, assertions
 fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
-    // Codex R5 P1-1 flagship (updated Codex R10 F1): through the REAL bwrap
+    // Codex R5 P1-1 flagship (updated Codex R11 F1): through the REAL bwrap
     // binary, a mask pin compiled by `ExecutionPlan::prepare_launch` is
-    // mounted via `--perms 0444 --ro-bind-data 3 <dst>` from the trampoline's
-    // shared fd 3 opened to `/dev/null` (the MaskFile contract is an empty
-    // 0444 regular file, so the materialized mask is byte-identical). The
-    // parent holds no mask FD. AFTER prepare_launch returns we unlink the
-    // host mask path and replace it with a non-empty secret marker; the
-    // sandbox must still see the empty 0444 mask, and the post-replace
-    // `verify_pinned_mounts` must detect the swap.
+    // mounted via `--perms 0444 --ro-bind-data 3 <dst>` from the R11 trusted
+    // Perl/Python trampoline's ordinal-0 fd 3 synthesized to `/dev/null` (the
+    // MaskFile contract is an empty 0444 regular file, so the materialized
+    // mask is byte-identical). The parent holds no mask FD. AFTER
+    // prepare_launch returns we unlink the host mask path and replace it with
+    // a non-empty secret marker; the sandbox must still see the empty 0444
+    // mask, and the post-replace `verify_pinned_mounts` must detect the swap.
     let Some(bwrap) = r5_resolve_bwrap() else {
         eprintln!("R5_P1_1_SKIP: no executable bwrap found");
         return;
@@ -3419,16 +3754,23 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
     assert_eq!(pin.kind, PinnedMountKind::MaskFile);
     assert_eq!(pin.dst, PathBuf::from("/mask"));
 
-    // Codex R10 F1: prepare_launch verifies the pin and opens its own
+    // Codex R11 F1: prepare_launch verifies the pin and opens its own
     // O_RDONLY|O_NOFOLLOW|O_CLOEXEC verification FD (fstat/identity/0444/
     // empty contract) then drops it; the parent retains no mask FD. The slot
     // is rewritten to `--perms 0444 --ro-bind-data 3 <dst>` and the spawned
-    // command is the `/bin/sh` trampoline that opens shared fd 3 -> /dev/null.
+    // command is the trusted absolute Perl/Python trampoline whose script
+    // synthesizes ordinal fd 3 -> /dev/null.
     let prepared = plan
         .prepare_launch()
         .expect("prepare_launch verifies and splices the mask slot");
     assert_eq!(prepared.pinned_mask_count(), 1);
-    let args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
+    let (tramp_kind, tramp_script, _esc, k_arg, tramp_prog) = r11_trampoline_parts(&prepared);
+    assert_eq!(k_arg, "1");
+    assert_eq!(tramp_prog.as_os_str(), bwrap.as_os_str());
+    r11_assert_trampoline_script(&tramp_kind, &tramp_script);
+    // Coordinates live in target_args (the spliced native argv); the same
+    // window is appended after the trampoline prefix in command args.
+    let args: Vec<OsString> = prepared.target_args().to_vec();
     let fd_window = args
         .windows(5)
         .find(|w| {
@@ -3439,14 +3781,18 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
         })
         .expect("rewritten --perms 0444 --ro-bind-data <fd> /mask slot");
     let pinned_fd_token = fd_window[3].clone();
-    assert_eq!(pinned_fd_token, OsStr::new("3"), "shared trampoline fd 3");
+    assert_eq!(
+        pinned_fd_token,
+        OsStr::new("3"),
+        "ordinal-0 trampoline fd 3"
+    );
     eprintln!(
-        "R5_P1_1_RO_BIND_DATA_FD={}",
+        "R5_P1_1_RO_BIND_DATA_FD={} trampoline={tramp_kind}",
         pinned_fd_token.to_string_lossy()
     );
 
     // Tamper the HOST path only after prepare_launch has completed. The
-    // child mask is synthesized from /dev/null via the shared fd, so the
+    // child mask is synthesized from /dev/null via the ordinal fd, so the
     // replacement cannot reach the sandbox; the post-replace verification
     // must still detect the swapped host identity.
     std::fs::remove_file(mask.path()).expect("unlink the pinned host mask path");
@@ -3463,7 +3809,8 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
     );
 
     // `output()` attaches stdin=/dev/null and pipes stdout/stderr, then runs
-    // the trampoline chain: `/bin/sh -c <script> _ <bwrap> <spliced args>`.
+    // the R11 trampoline chain: `<abs-perl> -e <script> <esc> 1 <bwrap> <spliced args>`
+    // (or the Python `-I -S -c` mirror).
     let output = prepared
         .output()
         .expect("spawn the FD-pinned real bwrap workload");
@@ -3664,17 +4011,35 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
         "the outer systemd-run program must be resolved absolute: {}",
         plan.program.display()
     );
-    assert_eq!(plan.program.file_name(), Some(OsStr::new("systemd-run")));
+    // Codex R11 F7: canonical identity only — the configured stub/real binary
+    // is canonicalized by the planner's multi-component resolver.
+    assert_eq!(
+        plan.program,
+        std::fs::canonicalize(&systemd_run).unwrap_or_else(|_| systemd_run.clone()),
+        "plan outer program must be the canonical configured systemd-run"
+    );
 
     // prepare_launch verifies the pin (opening its own O_RDONLY|O_NOFOLLOW|
     // O_CLOEXEC verification FD and dropping it), remints the scope unit,
-    // and rewrites the slot to --ro-bind-data referencing the shared
-    // trampoline fd 3 (Codex R10 F1: the parent retains no mask FD).
+    // and rewrites the slot to --ro-bind-data referencing the per-ordinal
+    // trampoline fd (Codex R11 F1: K=1 -> fd 3 synthesized by the trusted
+    // Perl interpreter; the parent retains no mask FD).
     let prepared = plan
         .prepare_launch()
         .expect("prepare_launch verifies and splices the mask slot");
     assert_eq!(prepared.pinned_mask_count(), 1);
-    let args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
+    // Codex R11 F1: the production command is the trusted absolute Perl/Python
+    // trampoline with k=1 and the canonical systemd-run as its target program.
+    let (tramp_kind, tramp_script, _esc, k_arg, tramp_prog) = r11_trampoline_parts(&prepared);
+    assert_eq!(k_arg, "1");
+    assert_eq!(
+        tramp_prog.as_os_str(),
+        plan.program.as_os_str(),
+        "the trampoline target is the resolved plan systemd-run"
+    );
+    r11_assert_trampoline_script(&tramp_kind, &tramp_script);
+    // Coordinates (reminted unit + spliced FD window) live in target_args.
+    let args: Vec<OsString> = prepared.target_args().to_vec();
     // The per-launch reminted scope unit is the one the spawned systemd-run
     // actually creates; capture it for best-effort cleanup.
     let launch_unit = r6_unit_value(&args);
@@ -3691,10 +4056,10 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
     assert_eq!(
         pinned_fd_token,
         OsStr::new("3"),
-        "the single mask slot must reference the shared trampoline fd 3"
+        "the single mask slot must reference the ordinal-0 trampoline fd 3"
     );
     eprintln!(
-        "R5_P1_1_SD_RO_BIND_DATA_FD={} LAUNCH_UNIT={launch_unit}",
+        "R5_P1_1_SD_RO_BIND_DATA_FD={} LAUNCH_UNIT={launch_unit} trampoline={tramp_kind}",
         pinned_fd_token.to_string_lossy()
     );
 
@@ -3711,13 +4076,14 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
         "post-replace identity re-verification must fail closed"
     );
 
-    // Codex R10 F1: spawn the PRODUCTION prepared command — the `/bin/sh`
-    // mask trampoline execs the planner's own
+    // Codex R11 F1: spawn the PRODUCTION prepared command — the trusted
+    // Perl mask trampoline (`/usr/bin/perl -e <script> <esc> 1 <systemd-run>
+    // <wrapped argv…>`) synthesizes fd 3 -> /dev/null (the empty-mask
+    // contract) with CLOEXEC cleared and execs the planner's own
     // `systemd-run --user --scope ... -- <absolute bwrap> <rewritten args>`
-    // chain. The trampoline opens the shared fd 3 -> /dev/null (the empty
-    // mask contract) and the spliced `--ro-bind-data 3` windows reach the
-    // nested bwrap through the systemd scope chain. `output()` configures
-    // stdin=/dev/null and pipes stdout/stderr.
+    // chain; the spliced `--ro-bind-data 3` window reaches the nested bwrap
+    // through the systemd scope fork/exec. `output()` configures stdin=/dev/null
+    // and pipes stdout/stderr.
     // `--expand-environment=no` presence is decided by the planner's >=254
     // probe (omitted on this host's systemd 241).
     let output = prepared
@@ -3869,7 +4235,7 @@ fn r5_p1_3_shared_tree_two_binds_each_keeps_full_sockets_and_coverage() {
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree).expect("shared tree dir");
     let socket_path = tree.join("sock");
-    let listener = UnixListener::bind(&socket_path).expect("bind shared-tree Unix socket");
+    let listener = r2_bind_short_socket(&socket_path);
 
     let profile = r4_engine_profile(
         "r5-p1-3-shared-two-views",
@@ -3925,7 +4291,7 @@ fn r5_p1_3_second_view_uncovered_socket_still_rejected_with_its_dst() {
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree).expect("shared tree dir");
     let socket_path = tree.join("sock");
-    let listener = UnixListener::bind(&socket_path).expect("bind shared-tree Unix socket");
+    let listener = r2_bind_short_socket(&socket_path);
 
     let profile = r4_engine_profile(
         "r5-p1-3-one-view-uncovered",
@@ -4472,33 +4838,19 @@ fn r5_p1_6_plan_emits_expand_environment_flag_immediately_after_scope_per_probe(
     let plan = BwrapBackend::default()
         .plan(&r4_systemd_profile(&root, EnvPolicy::default(), true))
         .expect("a pids limit compiles the systemd-run scope wrapper");
-    // Codex R6 P2-1 / R8 P1-2: the wrapper resolves the bare `systemd-run`
-    // word through the plan env PATH or the hardcoded `/bin:/usr/bin`
-    // defpath to an absolute executable when possible so the capability probe
-    // and the spawned Command share one inode; assert the program name rather
-    // than the exact resolved directory.
-    assert_eq!(
-        plan.program.file_name(),
-        Some(std::ffi::OsStr::new("systemd-run"))
-    );
-    let version_output = std::process::Command::new(&plan.program)
-        .arg("--version")
-        .env_clear()
-        .envs(&plan.env)
-        .output();
-    let host_major = version_output.as_ref().ok().and_then(|output| {
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let token = text.lines().next()?.split_whitespace().nth(1)?;
-        token.split('.').next()?.parse::<u32>().ok()
-    });
+    // Codex R6 P2-1 / R8 P1-2 / R11 F7: the default backend's empty outer
+    // env has no PATH key, so the bare `systemd-run` resolves through the
+    // hardcoded `/bin:/usr/bin` defpath to the canonical absolute binary.
+    assert_r8_default_systemd_program(&plan.program);
+    // Codex R11 F8: derive the expected expand verdict by probing the SAME
+    // resolved `plan.program` with the SAME validated `plan.env` the
+    // planner's own probe used (cleared env + the plan map), with the same
+    // bounded ETXTBSY/EAGAIN retry as production.
+    let expand_supported = r7_expected_expand_flag(&plan.program, &plan.env);
     eprintln!(
-        "R5_P1_6_PLAN_PROGRAM={} R5_P1_6_HOST_SYSTEMD_RUN_MAJOR={host_major:?}",
+        "R5_P1_6_PLAN_PROGRAM={} R5_P1_6_EXPECTED_EXPAND={expand_supported}",
         plan.program.display()
     );
-    let expand_supported = host_major.is_some_and(|major| major >= 254);
 
     let scope_pos = plan
         .argv
@@ -4521,7 +4873,7 @@ fn r5_p1_6_plan_emits_expand_environment_flag_immediately_after_scope_per_probe(
         assert_eq!(
             after_scope.first().map(OsString::as_os_str),
             Some(OsStr::new("--unit")),
-            "systemd {host_major:?} (<254) must omit --expand-environment=no: {:?}",
+            "systemd older than 254 must omit --expand-environment=no: {:?}",
             plan.argv
         );
         assert!(
@@ -5227,7 +5579,7 @@ fn r6_p1_1_indexed_slot_splice_rewrites_only_second_colliding_pair() {
     );
 
     // The indexed second slot is now the FD-pinned five-token window referencing
-    // the shared trampoline fd 3 (Codex R10 F1).
+    // the ordinal-0 deterministic trampoline fd 3 (Codex R11 F1; K=1).
     let fd_token = "3".to_string();
     assert!(
         window_eq(
@@ -5300,7 +5652,13 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
         "outer program is resolved absolute: {}",
         plan.program.display()
     );
-    assert_eq!(plan.program.file_name(), Some(OsStr::new("systemd-run")));
+    // Codex R11 F7: canonical identity (the pinned absolute word is a real
+    // regular file on n252 and canonicalizes to itself).
+    assert_eq!(
+        plan.program,
+        Path::new("/usr/bin/systemd-run"),
+        "the pinned absolute systemd-run is its own canonical form"
+    );
     let cg = plan
         .cgroup
         .as_ref()
@@ -5317,12 +5675,13 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
         "the TasksMax property is a single `--property=K=V` word: {:?}",
         plan.argv
     );
-    // Codex R7 P2-3 (F5): the `--expand-environment=no` flag is emitted iff
-    // the pinned `/usr/bin/systemd-run` reports major >= 254. Derive the
-    // expectation from the real binary's `--version` instead of hardcoding the
+    // Codex R7 P2-3 / R11 F8: the `--expand-environment=no` flag is emitted
+    // iff the pinned `/usr/bin/systemd-run`, probed with the EXACT validated
+    // plan env (same cleared-env + envs map as production), reports major
+    // >= 254. Derive the expectation from that probe instead of hardcoding the
     // n252 host's systemd 241 answer (the gate matrix also runs on newer
     // systemd and inside the faithful runner).
-    let expected_expand = r7_expected_expand_flag(Path::new("/usr/bin/systemd-run"));
+    let expected_expand = r7_expected_expand_flag(Path::new("/usr/bin/systemd-run"), &plan.env);
     assert_eq!(
         argv_has(&plan.argv, "--expand-environment=no"),
         expected_expand,
@@ -5374,9 +5733,10 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
     let prepared = plan
         .prepare_launch()
         .expect("prepare rewrites the wrapped slot and remints the unit");
-    // R10 F1: the parent process holds NO mask fd — prepare only verifies the
-    // pin and drops the verification File. The single mask destination is
-    // spliced to the shared child fd token `"3"` via the `/bin/sh` trampoline.
+    // Codex R11 F1: the parent process holds NO mask fd — prepare only
+    // verifies the pin and drops the verification File. The single mask
+    // destination is spliced to the per-ordinal child fd token `"3"` and the
+    // launch goes through the trusted Perl/Python interpreter trampoline.
     assert_eq!(
         prepared.pinned_mask_count(),
         1,
@@ -5388,30 +5748,54 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
         "the native target program stays the resolved systemd-run"
     );
     let command = prepared.command();
-    assert_eq!(
-        command.get_program(),
-        OsStr::new("/bin/sh"),
-        "a mask-bearing launch is spawned through the POSIX trampoline"
+    let trampoline_program = Path::new(command.get_program());
+    let trampoline_name = trampoline_program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("trampoline interpreter has a file name");
+    assert!(
+        trampoline_program.is_absolute(),
+        "trampoline interpreter must be an absolute trusted path: {trampoline_program:?}"
     );
     let command_args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
+    // Codex R11 F1 argument layouts:
+    //   Perl:   <perl>   -e <script> <esc_prefix> <k> <prog> <target_args...>
+    //   Python: <python> -I -S -c <script> <esc_prefix> <k> <prog> <target_args...>
+    let (script_idx, esc_idx, k_idx, prog_idx) = match trampoline_name {
+        "perl" => {
+            assert_eq!(
+                command_args[0].to_string_lossy(),
+                "-e",
+                "Perl trampoline uses `-e <script>`: {command_args:?}"
+            );
+            (1usize, 2usize, 3usize, 4usize)
+        }
+        "python3" => {
+            assert_eq!(command_args[0].to_string_lossy(), "-I");
+            assert_eq!(command_args[1].to_string_lossy(), "-S");
+            assert_eq!(command_args[2].to_string_lossy(), "-c");
+            (3usize, 4usize, 5usize, 6usize)
+        }
+        other => panic!("unexpected mask trampoline interpreter basename: {other}"),
+    };
     assert_eq!(
-        command_args.first().map(OsString::as_os_str),
-        Some(OsStr::new("-c")),
-        "trampoline argv begins with `-c <script> _ <program> ...`"
+        command_args[k_idx].to_string_lossy(),
+        "1",
+        "K=1 mask pin passes k=1 to the trampoline"
     );
     assert_eq!(
-        command_args.get(2).map(OsString::as_os_str),
-        Some(OsStr::new("_")),
-        "the trampoline uses the `_` argv0 separator"
+        command_args[prog_idx].as_os_str(),
+        prepared.program().as_os_str(),
+        "the trampoline target program is the native plan program"
     );
-    assert_eq!(
-        command_args.get(3).map(OsString::as_os_str),
-        Some(OsStr::new("/usr/bin/systemd-run")),
-        "the native program word follows the trampoline separator"
+    let script = command_args[script_idx].to_string_lossy().into_owned();
+    let esc_prefix = command_args[esc_idx].to_string_lossy().into_owned();
+    assert!(
+        esc_prefix.starts_with("__SPAWN_SANDBOX_ENV_ESC_"),
+        "escape prefix uses the prescribed pigeonhole form: {esc_prefix}"
     );
     // The spliced native argv lives in plan-argv coordinates on target_args;
-    // the trampoline command args add the 4-word `-c <script> _ <program>`
-    // prefix before it.
+    // the trampoline command args add the interpreter-prefix words before it.
     let args: Vec<OsString> = prepared.target_args().to_vec();
 
     // Codex R6 P2-3: the prepared `--unit` is a fresh per-launch remint of
@@ -5432,8 +5816,8 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
     );
 
     // The shifted indexed slot is spliced in the wrapped coordinate. Under
-    // R10 every mask window references the shared deterministic child fd 3
-    // (dash cannot parse multi-digit fd prefixes; bwrap repeats the fd).
+    // R11 each MaskFile ordinal gets its OWN deterministic child fd
+    // (`3 + ordinal`); with K=1 the single window references token `"3"`.
     let fd_token = "3".to_string();
     assert!(
         window_eq(
@@ -5448,14 +5832,39 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
         ),
         "the wrapped indexed slot must become the FD window: {args:?}"
     );
-    let script = command_args[1].to_string_lossy().into_owned();
+    // The trusted interpreter script synthesizes the per-ordinal fd window
+    // from /dev/null (the empty-mask contract) with CLOEXEC cleared and
+    // restores escaped env keys before exec.
+    match trampoline_name {
+        "perl" => {
+            assert!(
+                script.contains("for my $fd (3 .. 3 + $k - 1)"),
+                "Perl trampoline must synthesize fds 3..3+k-1: {script}"
+            );
+            assert!(
+                script.contains("POSIX::open(\"/dev/null\", O_RDONLY)"),
+                "Perl trampoline opens /dev/null per fd: {script}"
+            );
+            assert!(
+                script.contains("exec { $prog } $prog, @ARGV"),
+                "Perl trampoline execs the resolved target: {script}"
+            );
+        }
+        "python3" => {
+            assert!(
+                script.contains("for fd in range(3, 3 + k):"),
+                "Python trampoline must synthesize fds 3..3+k-1: {script}"
+            );
+            assert!(
+                script.contains("os.execve(prog, [prog] + args, dict(os.environb))"),
+                "Python trampoline execs the resolved target: {script}"
+            );
+        }
+        _ => unreachable!("trampoline kind was matched above"),
+    }
     assert!(
-        script.contains("exec 3</dev/null"),
-        "the trampoline script must open the shared fd 3 once: {script}"
-    );
-    assert!(
-        !script.contains("10</dev/null"),
-        "the script must not emit a multi-digit fd prefix dash cannot parse"
+        !script.contains("exec 3</dev/null"),
+        "the R10 shared-shell trampoline shape must be gone: {script}"
     );
 
     // The outer trampoline Command carries exactly the three allowlisted env
@@ -5677,7 +6086,7 @@ fn r6_p1_3_dual_exposure_same_inode_walked_under_both_non_ancestor_paths() {
     let sock_name = format!("sock-{nonce}");
     let real_sock = real.join(&sock_name);
     let second_sock = second.join(&sock_name);
-    let listener = UnixListener::bind(&real_sock).expect("bind the dual-exposure Unix socket");
+    let listener = r2_bind_short_socket(&real_sock);
 
     // Fixture proof: both path spellings name the same socket inode.
     let real_lstat = std::fs::symlink_metadata(&real_sock).expect("lstat real socket");
@@ -6601,8 +7010,9 @@ fn r6_p2_3_one_plan_two_prepares_distinct_units() {
     // Codex R6 P2-3: one compiled ExecutionPlan prepared twice (or built via
     // build_command twice) must yield two DISTINCT per-launch systemd scope
     // units derived from the compiled name, while plan.argv keeps the
-    // compiled unit unchanged. Each prepared argv splices its mask window to
-    // the shared child fd token 3 (R10 F1: the parent holds no mask FD).
+    // compiled unit unchanged. Each prepared argv splices its single mask
+    // window to the ordinal-0 child fd token 3 synthesized by the R11
+    // trusted-interpreter trampoline (the parent holds no mask FD).
 
     let (_mask, profile) = r6_collision_fixture("p23", Some(64), vec!["/bin/true".to_string()]);
     let backend = BwrapBackend {
@@ -6626,25 +7036,22 @@ fn r6_p2_3_one_plan_two_prepares_distinct_units() {
     let prepared_one = plan.prepare_launch().expect("first prepare");
     assert_eq!(prepared_one.pinned_mask_count(), 1);
     let args_one: Vec<OsString> = prepared_one.target_args().to_vec();
-    let script_one = prepared_one
-        .command()
-        .get_args()
-        .nth(1)
-        .expect("trampoline script argument")
-        .to_string_lossy()
-        .into_owned();
+    let (kind_one, script_one, esc_one, k_one, prog_one) = r11_trampoline_parts(&prepared_one);
+    assert_eq!(k_one, "1", "K=1 pin passes k=1");
+    assert_eq!(
+        prog_one.as_os_str(),
+        prepared_one.program().as_os_str(),
+        "the trampoline target is the native plan program"
+    );
+    assert!(!esc_one.is_empty(), "the escape prefix is always supplied");
     let unit_one = r6_unit_value(&args_one);
 
     let prepared_two = plan.prepare_launch().expect("second prepare");
     assert_eq!(prepared_two.pinned_mask_count(), 1);
     let args_two: Vec<OsString> = prepared_two.target_args().to_vec();
-    let script_two = prepared_two
-        .command()
-        .get_args()
-        .nth(1)
-        .expect("trampoline script argument")
-        .to_string_lossy()
-        .into_owned();
+    let (kind_two, script_two, _esc_two, k_two, prog_two) = r11_trampoline_parts(&prepared_two);
+    assert_eq!(k_two, "1");
+    assert_eq!(prog_two.as_os_str(), prepared_two.program().as_os_str());
     let unit_two = r6_unit_value(&args_two);
 
     assert_ne!(unit_one, compiled_unit, "first prepare remints the unit");
@@ -6669,17 +7076,12 @@ fn r6_p2_3_one_plan_two_prepares_distinct_units() {
         "plan.argv must retain the compiled --unit value and coordinate"
     );
 
-    // R10 F1: neither prepare retains a parent mask FD; both spliced windows
-    // reference the SAME deterministic child fd token 3, and each trampoline
-    // script opens it exactly once to /dev/null.
-    assert!(
-        script_one.contains("exec 3</dev/null"),
-        "first trampoline opens shared fd 3: {script_one}"
-    );
-    assert!(
-        script_two.contains("exec 3</dev/null"),
-        "second trampoline opens shared fd 3: {script_two}"
-    );
+    // Codex R11 F1: each prepare runs the trusted Perl/Python trampoline whose
+    // script synthesizes the ordinal fd window (K=1 -> fd 3) from /dev/null;
+    // the R10 shared `/bin/sh` `exec 3</dev/null` shape is gone. The spliced
+    // window token stays `"3"` because the single pin is ordinal 0.
+    r11_assert_trampoline_script(&kind_one, &script_one);
+    r11_assert_trampoline_script(&kind_two, &script_two);
     for (args, label) in [(&args_one, "first"), (&args_two, "second")] {
         assert!(
             window_eq(
@@ -6692,7 +7094,7 @@ fn r6_p2_3_one_plan_two_prepares_distinct_units() {
                     pin.dst.to_str().expect("utf8 pin dst"),
                 ]
             ),
-            "{label} prepared slot must use the shared fd token 3: {args:?}"
+            "{label} prepared slot must use the ordinal-0 fd token 3: {args:?}"
         );
     }
 
@@ -6827,14 +7229,18 @@ fn r6_p2_5_approved_toolchain_colon_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// Chunk 5 — Codex R6 P2-1 flagship (updated Codex R10 F1): the REAL
+// Chunk 5 — Codex R6 P2-1 flagship (updated Codex R11 F1): the REAL
 // production `BwrapBackend::plan` with real `ResourceLimits` compiles the
 // systemd-run wrapper itself; `prepare_launch` verifies the MaskFile pin
 // (opening a verification fd that is dropped immediately), remints the scope
-// unit, and splices the indexed MaskFile slot to the shared child fd token
-// `"3"` consumed by the `/bin/sh` trampoline (`exec 3</dev/null`). After an
-// unlink+replace tamper the spawned production command
-// (`/bin/sh -c <trampoline> _ <abs-systemd-run> --user --scope ... -- <abs-bwrap> ...`)
+// unit, and splices the indexed MaskFile slot to the ordinal-0 deterministic
+// child fd token `"3"`. The mask fds are synthesized inside a trusted
+// absolute Perl/Python trampoline (the prescribed `3 .. 3+k-1` /
+// `range(3, 3+k)` `/dev/null` loop with CLOEXEC cleared and sensitive env
+// keys escaped/restored) rather than the R10 shared `/bin/sh` fd-3 script
+// (dash 0.5.10 cannot parse multi-digit prefixes). After an unlink+replace
+// tamper the spawned production command
+// (`<abs-perl> -e <script> <esc> 1 <abs-systemd-run> --user --scope ... -- <abs-bwrap> ...`)
 // materializes an empty 0444 regular file at the colliding destination from
 // fd 3 -> /dev/null — byte-identical to the contracted empty mask inode —
 // shadowing the replacement marker that the earlier generic RoBind sees. The
@@ -7029,15 +7435,16 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         argv_has(&plan_args, "--property=TasksMax=64"),
         "pids_max must compile to TasksMax=64: {plan_args:?}"
     );
-    // R7 P2-3: the expand flag is gated on the RESOLVED binary's real
-    // version (>=254), probed with the plan env — not hard-coded to the
-    // n252 host's systemd 241 assumption.
-    let expected_expand = r7_expected_expand_flag(&systemd_run);
+    // R7 P2-3 / R11 F8: the expand flag is gated on the RESOLVED plan
+    // program's real version (>=254), probed with the SAME validated plan env
+    // the production probe used (the extended PATH map), via the env-aware
+    // retrying helper — not a stale one-arg ambient probe or a hard-coded 241.
+    let expected_expand = r7_expected_expand_flag(&plan.program, &plan.env);
     assert_eq!(
         argv_has(&plan_args, "--expand-environment=no"),
         expected_expand,
         "expand-flag presence must match the resolved systemd-run version at {} (expected={expected_expand}): {plan_args:?}",
-        systemd_run.display()
+        plan.program.display()
     );
     assert!(
         plan_args.iter().any(|a| a == OsStr::new(bwrap.as_os_str())),
@@ -7073,7 +7480,7 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
     );
 
     // ---- prepare_launch: verify pins (verification fd dropped), remint
-    // unit, splice the MaskFile slot to the shared child fd token 3 ----
+    // unit, splice the MaskFile slot to the ordinal-0 child fd token 3 ----
     let prepared = plan
         .prepare_launch()
         .expect("prepare_launch verifies the mask pin and splices the slot");
@@ -7083,25 +7490,26 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         expected_sd_program.as_path(),
         "the native target program is the resolved systemd-run"
     );
+    // Codex R11 F1: a mask-bearing launch runs through the trusted absolute
+    // Perl/Python interpreter trampoline (never `/bin/sh`), with the
+    // prescribed per-ordinal fd synthesis script. K=1 -> k argument "1" and
+    // the single spliced window token "3".
+    let (tramp_kind, trampoline_script, esc_prefix, k_arg, tramp_prog) =
+        r11_trampoline_parts(&prepared);
+    assert_eq!(k_arg, "1", "the flagship has exactly one mask pin");
     assert_eq!(
-        prepared.command().get_program(),
-        OsStr::new("/bin/sh"),
-        "a mask-bearing launch runs through the POSIX trampoline"
+        tramp_prog.as_os_str(),
+        expected_sd_program.as_os_str(),
+        "the trampoline target program is the resolved systemd-run"
     );
-    let trampoline_script = prepared
-        .command()
-        .get_args()
-        .nth(1)
-        .expect("trampoline `-c <script>` argument")
-        .to_string_lossy()
-        .into_owned();
     assert!(
-        trampoline_script.contains("exec 3</dev/null"),
-        "the trampoline opens the shared fd 3 once: {trampoline_script}"
+        esc_prefix.starts_with("__SPAWN_SANDBOX_ENV_ESC_"),
+        "the trampoline receives the escape prefix: {esc_prefix}"
     );
+    r11_assert_trampoline_script(&tramp_kind, &trampoline_script);
     // Coordinate inspection uses target_args (plan-argv coordinates after
-    // remint + splice); command args carry the extra `-c script _ program`
-    // prefix and must not be indexed with plan coordinates.
+    // remint + splice); the trampoline Command adds the interpreter prefix
+    // words before that argv and must not be indexed with plan coordinates.
     let prepared_args: Vec<OsString> = prepared.target_args().to_vec();
     let launch_unit = r6_unit_value(&prepared_args);
     assert_ne!(
@@ -7125,10 +7533,10 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
     assert_eq!(
         fd_token,
         OsStr::new("3"),
-        "R10 F1: every mask window references the shared deterministic fd 3"
+        "R11 F1: the single (ordinal-0) mask window references deterministic fd 3"
     );
     eprintln!(
-        "R6_P2_1_RO_BIND_DATA_FD={} (shared trampoline fd)",
+        "R6_P2_1_RO_BIND_DATA_FD={} trampoline={tramp_kind} (per-ordinal fd)",
         fd_token.to_string_lossy()
     );
 
@@ -7151,12 +7559,12 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         "the five-token FD window must sit exactly at the recorded pin index"
     );
 
-    // ---- Tamper the host path after prepare verified the pin. Under R10
-    // the parent retains no mask descriptor: the child synthesizes the mask
-    // from the trampoline's shared fd 3 -> /dev/null, and the MaskFile
-    // contract is an empty 0444 regular file, so the replacement marker can
-    // never reach the sandbox. The post-replace identity gate still fails
-    // closed for any later prepare/verify. ----
+    // ---- Tamper the host path after prepare verified the pin. Under R11
+    // the parent retains no mask descriptor: the trusted trampoline
+    // synthesizes the mask from its ordinal fd 3 -> /dev/null, and the
+    // MaskFile contract is an empty 0444 regular file, so the replacement
+    // marker can never reach the sandbox. The post-replace identity gate
+    // still fails closed for any later prepare/verify. ----
     std::fs::remove_file(mask.path()).expect("unlink the pinned host mask path");
     std::fs::write(mask.path(), &marker).expect("replace the host path with a secret marker");
     assert_eq!(
@@ -7169,11 +7577,12 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         "post-replace identity re-verification must fail closed"
     );
 
-    // ---- Spawn the PRODUCTION systemd command through the trampoline +
-    // spliced shared-fd window (R10 F1: zero parent-held mask FDs). ----
+    // ---- Spawn the PRODUCTION systemd command through the R11 trusted
+    // interpreter trampoline + spliced ordinal-fd window (zero parent-held
+    // mask FDs). ----
     let output = prepared
         .output()
-        .expect("spawn the production systemd-run -> bwrap shared-fd mask chain");
+        .expect("spawn the production systemd-run -> bwrap per-fd mask chain");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     eprintln!("R6_P2_1_STDOUT_BEGIN\n{stdout}R6_P2_1_STDOUT_END");
@@ -7228,45 +7637,50 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
 }
 
 // ---------------------------------------------------------------------------
-// Codex R10 F1 (mandated integration): TWELVE MaskFile pins in a single plan
-// all spliced to the SAME shared child fd token `"3"`. This is the Rust
-// realization of the validated `/tmp/pr410-r10-dbg/shared12.sh` probe:
-//   * the planner records 12 indexed MaskFile slots and prepare_launch
-//     splices 12 five-token windows with no per-slot fd arithmetic;
-//   * the trampoline script emits only the single-digit `3</dev/null`
-//     redirection (dash 0.5.10.2 cannot parse multi-digit fd prefixes such
-//     as `10</dev/null` — rc 127);
-//   * the real Codex bwrap accepts the same fd repeated 12 times and
-//     materializes twelve independent `mode=444 size=0 type=regular empty
-//     file` nodes; writes are denied at every destination;
+// Codex R11 F1 (mandated integration): TWELVE MaskFile pins in a single plan
+// each spliced to its OWN deterministic child fd `3 + ordinal` — tokens
+// `"3"` .. `"14"` — synthesized by the trusted absolute Perl/Python
+// trampoline's `for my $fd (3 .. 3 + $k - 1)` / `for fd in range(3, 3 + k)`
+// loop. This supersedes the R10 design that shared one fd token `"3"` across
+// all twelve windows (a dash-0.5.10 multi-digit-prefix workaround that is no
+// longer needed because the trampoline is Perl/Python and bwrap consumes each
+// `--ro-bind-data` descriptor per window):
+//   * the planner records 12 indexed MaskFile slots in emission order and
+//     prepare_launch assigns ordinal m -> fd 3+m, splicing 12 five-token
+//     windows with the matching distinct token;
+//   * the real Codex bwrap accepts twelve distinct fds and materializes
+//     twelve independent `mode=444 size=0 type=regular empty file` nodes;
+//     writes are denied at every destination;
 //   * after prepare we unlink+replace every host mask with a distinct
 //     non-empty marker; the sandbox still sees twelve empty masks and no
-//     marker bytes (the child synthesizes each mask from fd 3 -> /dev/null,
-//     which is byte-identical to the contracted empty 0444 MaskFile).
+//     marker bytes (the child synthesizes each mask from its ordinal fd ->
+//     /dev/null, byte-identical to the contracted empty 0444 MaskFile).
 // Skips cleanly when no executable bwrap is available.
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)] // twelve-mask real-bwrap contract with per-destination proof
-fn r10_f1_twelve_mask_pins_share_fd3_under_real_bwrap() {
+fn r11_f1_twelve_mask_pins_use_distinct_fds_3_to_14_under_real_bwrap() {
     use std::fmt::Write as _;
     const K: usize = 12;
+    /// Test-side mirror of `backend::MASK_TRAMPOLINE_FD_BASE`.
+    const FD_BASE: usize = 3;
 
     let Some(bwrap) = r5_resolve_bwrap() else {
-        eprintln!("R10_F1_12MASK_SKIP: no executable bwrap found");
+        eprintln!("R11_F1_12MASK_SKIP: no executable bwrap found");
         return;
     };
-    eprintln!("R10_F1_12MASK_REAL_BWRAP={}", bwrap.display());
+    eprintln!("R11_F1_12MASK_REAL_BWRAP={}", bwrap.display());
 
-    let scratch = r2_scratch("r10-multi-mask");
+    let scratch = r2_scratch("r11-multi-mask");
     let mask_dir = scratch.join("masks");
     std::fs::create_dir_all(&mask_dir).expect("create the twelve-mask scratch directory");
     std::fs::set_permissions(&mask_dir, PermissionsExt::from_mode(0o700))
         .expect("chmod 0700 mask directory");
 
     let nonce = r5_nonce("m12");
-    let view_root = PathBuf::from("/r10-multi");
+    let view_root = PathBuf::from("/r11-multi");
     let mut mask_paths = Vec::with_capacity(K);
     let mut mounts = Vec::with_capacity(K + 9);
     // Real FHS trees so the workload's absolute helpers run through bwrap.
@@ -7307,31 +7721,31 @@ fn r10_f1_twelve_mask_pins_share_fd3_under_real_bwrap() {
 
     // One explicit proof block per destination (tagged lines make the
     // per-mask verdicts parseable from the captured transcript).
-    let mut workload = format!("echo R10_M12_NONCE={nonce}; ");
+    let mut workload = format!("echo R11_M12_NONCE={nonce}; ");
     for i in 0..K {
-        let dst = format!("/r10-multi/mask-{i:02}");
+        let dst = format!("/r11-multi/mask-{i:02}");
         let _ = write!(
             workload,
-            "echo R10_M12_{i:02}_BEGIN; \
+            "echo R11_M12_{i:02}_BEGIN; \
              /usr/bin/stat -c 'mode=%a size=%s type=%F' {dst}; \
-             echo R10_M12_{i:02}_BYTES; \
+             echo R11_M12_{i:02}_BYTES; \
              /bin/cat {dst} | /usr/bin/wc -c; \
              if /bin/sh -c 'echo write-probe > {dst}' 2>/dev/null; \
-             then echo R10_M12_{i:02}_WRITE=OK_BAD; \
-             else echo R10_M12_{i:02}_WRITE=DENIED; fi; \
-             if /bin/grep -q 'R10-M12-MARKER' {dst} 2>/dev/null; \
-             then echo R10_M12_{i:02}_MARKER=LEAK_BAD; \
-             else echo R10_M12_{i:02}_MARKER=ABSENT; fi; \
-             echo R10_M12_{i:02}_END; "
+             then echo R11_M12_{i:02}_WRITE=OK_BAD; \
+             else echo R11_M12_{i:02}_WRITE=DENIED; fi; \
+             if /bin/grep -q 'R11-M12-MARKER' {dst} 2>/dev/null; \
+             then echo R11_M12_{i:02}_MARKER=LEAK_BAD; \
+             else echo R11_M12_{i:02}_MARKER=ABSENT; fi; \
+             echo R11_M12_{i:02}_END; "
         );
     }
-    workload.push_str("echo R10_M12_ALL_DONE");
+    workload.push_str("echo R11_M12_ALL_DONE");
 
     let profile = SandboxProfile {
         kind: SandboxKind::Engine {
             engine_id: "codex".to_string(),
         },
-        name: format!("r10-f1-twelve-mask-{nonce}"),
+        name: format!("r11-f1-twelve-mask-{nonce}"),
         workdir: None,
         mounts,
         env: EnvPolicy::default(),
@@ -7363,61 +7777,70 @@ fn r10_f1_twelve_mask_pins_share_fd3_under_real_bwrap() {
         .prepare_launch()
         .expect("prepare_launch verifies all twelve pins and splices windows");
     assert_eq!(prepared.pinned_mask_count(), K);
+    // Codex R11 F1: the launch runs through the trusted absolute
+    // Perl/Python trampoline with k=12 and the resolved absolute bwrap as its
+    // target; the script synthesizes the whole `3..3+12-1` window.
+    let (tramp_kind, script, _esc_prefix, k_arg, tramp_prog) = r11_trampoline_parts(&prepared);
+    assert_eq!(k_arg, K.to_string(), "the trampoline receives k={K}");
     assert_eq!(
-        prepared.command().get_program(),
-        OsStr::new("/bin/sh"),
-        "a mask-bearing launch runs through the POSIX trampoline"
+        tramp_prog.as_os_str(),
+        bwrap.as_os_str(),
+        "the unscoped mask target is the resolved absolute bwrap"
     );
-    let script = prepared
-        .command()
-        .get_args()
-        .nth(1)
-        .expect("trampoline `-c <script>` argument")
-        .to_string_lossy()
-        .into_owned();
+    r11_assert_trampoline_script(&tramp_kind, &script);
+    // The script is generic over k; the twelve distinct deterministic fds are
+    // the production contract (no R10 shared-token shell shape).
     assert!(
-        script.contains("exec 3</dev/null"),
-        "the trampoline must open the shared fd 3: {script}"
-    );
-    assert!(
-        !script.contains("10</dev/null")
-            && !script.contains("11</dev/null")
-            && !script.contains("12</dev/null"),
-        "the script must not emit multi-digit fd prefixes dash cannot parse: {script}"
+        !script.contains("3</dev/null") && !script.contains("14</dev/null"),
+        "the interpreter script must use the fd loop, not literal redirections: {script}"
     );
 
-    // Exactly K spliced windows in target_args, every one referencing token
-    // "3" and the expected destination.
+    // Exactly K spliced windows in target_args. In argv emission order the
+    // windows correspond to mask-00..mask-11 and carry the DISTINCT ordinal
+    // tokens "3".."14" (ordinal m -> fd 3+m).
     let args: Vec<OsString> = prepared.target_args().to_vec();
     let mut windows = 0usize;
+    let mut seen_tokens: Vec<String> = Vec::with_capacity(K);
     for window in args.windows(5) {
         if window[0] == OsStr::new("--perms")
             && window[1] == OsStr::new("0444")
             && window[2] == OsStr::new("--ro-bind-data")
         {
             windows += 1;
+            let token = window[3].to_string_lossy().into_owned();
+            let dst = window[4].to_string_lossy().into_owned();
+            let base = dst
+                .strip_prefix("/r11-multi/mask-")
+                .expect("window destination is one of the twelve masks");
+            let ordinal: usize = base
+                .parse()
+                .unwrap_or_else(|_| panic!("mask suffix is an ordinal: {base}"));
+            assert!(ordinal < K, "mask ordinal in range: {ordinal}");
             assert_eq!(
-                window[3],
-                OsStr::new("3"),
-                "every repeated mask window shares fd token 3: {args:?}"
+                token,
+                (FD_BASE + ordinal).to_string(),
+                "mask-{ordinal:02} must use its own deterministic fd token 3+{ordinal}: {args:?}"
             );
-            let dst = window[4].to_string_lossy();
-            assert!(
-                dst.starts_with("/r10-multi/mask-"),
-                "window destination is one of the twelve masks: {dst}"
-            );
+            seen_tokens.push(token);
         }
     }
+    assert_eq!(windows, K, "exactly twelve FD windows: {args:?}");
     assert_eq!(
-        windows, K,
-        "exactly twelve `--perms 0444 --ro-bind-data 3 <dst>` windows: {args:?}"
+        seen_tokens,
+        (0..K)
+            .map(|m| (FD_BASE + m).to_string())
+            .collect::<Vec<_>>(),
+        "the twelve windows must carry the ordered distinct tokens 3..=14"
     );
+    let distinct: std::collections::BTreeSet<&str> =
+        seen_tokens.iter().map(String::as_str).collect();
+    assert_eq!(distinct.len(), K, "all twelve fd tokens must be distinct");
 
     // Tamper every host mask AFTER prepare completed: unlink the 0444 empty
     // inode and replace it with a distinct non-empty marker.
     for (i, host) in mask_paths.iter().enumerate() {
         std::fs::remove_file(host).expect("unlink the 0444 mask inode");
-        let marker = format!("R10-M12-MARKER-{i:02}-{nonce}\n");
+        let marker = format!("R11-M12-MARKER-{i:02}-{nonce}\n");
         std::fs::write(host, marker).expect("replace the mask path with a marker");
     }
     assert!(
@@ -7427,11 +7850,11 @@ fn r10_f1_twelve_mask_pins_share_fd3_under_real_bwrap() {
 
     let output = prepared
         .output()
-        .expect("spawn the twelve-mask shared-fd real bwrap workload");
+        .expect("spawn the twelve-mask distinct-fd real bwrap workload");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    eprintln!("R10_F1_12MASK_STDOUT_BEGIN\n{stdout}R10_F1_12MASK_STDOUT_END");
-    eprintln!("R10_F1_12MASK_STDERR_BEGIN\n{stderr}R10_F1_12MASK_STDERR_END");
+    eprintln!("R11_F1_12MASK_STDOUT_BEGIN\n{stdout}R11_F1_12MASK_STDOUT_END");
+    eprintln!("R11_F1_12MASK_STDERR_BEGIN\n{stderr}R11_F1_12MASK_STDERR_END");
 
     let cleanup = std::fs::remove_dir_all(&scratch);
     assert!(cleanup.is_ok(), "twelve-mask scratch cleanup: {cleanup:?}");
@@ -7442,11 +7865,11 @@ fn r10_f1_twelve_mask_pins_share_fd3_under_real_bwrap() {
         output.status
     );
     assert!(
-        stdout.contains(&format!("R10_M12_NONCE={nonce}")),
+        stdout.contains(&format!("R11_M12_NONCE={nonce}")),
         "the workload ran inside the nested bwrap: {stdout}"
     );
     assert!(
-        stdout.contains("R10_M12_ALL_DONE"),
+        stdout.contains("R11_M12_ALL_DONE"),
         "all twelve proof blocks must complete: {stdout}"
     );
     assert_eq!(
@@ -7458,15 +7881,15 @@ fn r10_f1_twelve_mask_pins_share_fd3_under_real_bwrap() {
     );
     for i in 0..K {
         assert!(
-            stdout.contains(&format!("R10_M12_{i:02}_BYTES\n0")),
+            stdout.contains(&format!("R11_M12_{i:02}_BYTES\n0")),
             "mask {i:02} must report zero bytes: {stdout}"
         );
         assert!(
-            stdout.contains(&format!("R10_M12_{i:02}_WRITE=DENIED")),
+            stdout.contains(&format!("R11_M12_{i:02}_WRITE=DENIED")),
             "mask {i:02} writes must be denied: {stdout}"
         );
         assert!(
-            stdout.contains(&format!("R10_M12_{i:02}_MARKER=ABSENT")),
+            stdout.contains(&format!("R11_M12_{i:02}_MARKER=ABSENT")),
             "mask {i:02} must not contain the replacement marker: {stdout}"
         );
     }
@@ -7476,13 +7899,15 @@ fn r10_f1_twelve_mask_pins_share_fd3_under_real_bwrap() {
     );
     assert!(
         !stdout.contains("MARKER=LEAK_BAD"),
-        "no replacement marker may cross the shared-fd synthesis: {stdout}"
+        "no replacement marker may cross the per-fd synthesis: {stdout}"
     );
     assert!(
-        !stdout.contains("R10-M12-MARKER"),
+        !stdout.contains("R11-M12-MARKER"),
         "the distinct tamper markers must never appear in sandbox output: {stdout}"
     );
-    eprintln!("R10_F1_12MASK_PROOF_OK nonce={nonce} windows={K} fd=3");
+    eprintln!(
+        "R11_F1_12MASK_PROOF_OK nonce={nonce} windows={K} fd_tokens=3..=14 trampoline={tramp_kind}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -7579,7 +8004,7 @@ fn r7_p1_2_mount_id_triple_walks_ancestor_bind_exposure() {
     let sock_name = format!("sock-{nonce}.sock");
     let root_sock = anc_root.join(&sock_name);
     let anchor_sock = anc_anchor.join(&sock_name);
-    let listener = UnixListener::bind(&root_sock).expect("bind the R7 ancestor-topology socket");
+    let listener = r2_bind_short_socket(&root_sock);
 
     // Fixture proof: both path spellings name the same socket inode.
     let root_sock_lstat = std::fs::symlink_metadata(&root_sock).expect("lstat root socket");
@@ -7738,8 +8163,7 @@ fn r7_p1_2_mount_id_triple_walks_ancestor_bind_exposure() {
     let late_name = "r7-late.sock";
     let late_root = anc_root.join(late_name);
     let late_anchor = anc_anchor.join(late_name);
-    let late_listener =
-        UnixListener::bind(&late_root).expect("bind the post-plan late socket in the root tree");
+    let late_listener = r2_bind_short_socket(&late_root);
     let err_c = plan_c.verify_pinned_mounts().expect_err(
         "a socket appearing after planning under the anchor source must fail re-verification",
     );
@@ -7947,4 +8371,328 @@ fn run_f7_dangling_integration_in(scratch_root: &Path) {
         scratch_root.display(),
         scratch.display()
     );
+}
+
+// ===========================================================================
+// Codex High R11 integration regressions (PR #410 / issue #388).
+//
+//   F4: a REAL planner-produced plan whose MaskFile pin coordinate is
+//       tampered to a decoy `--ro-bind` triple embedded in the workload
+//       after the true bwrap `--` is rejected by prepare_launch for both
+//       unscoped and systemd-cgroup-wrapped argv, with the exact index
+//       message and no argv rewrite;
+//   F5: socket fixture paths stay inside the Linux sun_path budget via the
+//       compact `sp-s-<pid>-<ordinal>` scratch helper, and the length guard
+//       panics on an over-budget path;
+//   F8: the systemd version probe resolves and runs the bare launcher through
+//       the VALIDATED plan env PATH (a marker-bearing stub reports 255 and
+//       the planner emits `--expand-environment=no`), while an
+//       ambient-inheriting or env-cleared probe of the same stub misses the
+//       marker and reports the host-shape 241 answer.
+// ===========================================================================
+
+#[cfg(unix)]
+#[test]
+fn r11_f5_short_socket_helper_binds_under_sun_path_budget() {
+    // The compact helper must hand back a working listener whose path is
+    // strictly under the 100-byte test budget (Linux sun_path is 108 bytes).
+    let (path, listener, dir) = r2_short_socket("r11-f5-budget.sock");
+    let len = path.as_os_str().as_encoded_bytes().len();
+    assert!(len < 100, "short socket path {path:?} is {len} bytes");
+    assert!(
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("sp-s-")),
+        "socket scratch dir must use the compact sp-s-<pid>-<ord> form: {dir:?}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .expect("socket node exists")
+            .file_type()
+            .is_socket(),
+        "the helper must bind a real Unix socket at {path:?}"
+    );
+    eprintln!("R11_F5_SHORT_SOCKET_OK path={} len={len}", path.display());
+    drop(listener);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "must stay under 100")]
+fn r11_f5_over_budget_socket_path_guard_panics() {
+    // A path at/over the budget must trip the explicit guard BEFORE
+    // UnixListener::bind can fail with an opaque ENAMETOOLONG.
+    let long_name = "r11-f5-over-budget-".to_string() + &"x".repeat(120);
+    let long_path = std::env::temp_dir().join(long_name);
+    let _listener = r2_bind_short_socket(&long_path);
+}
+
+/// Build the R11 F4 decoy-coordinate scenario against a REAL planner plan.
+///
+/// The profile mirrors the R6 collision fixture (a generic RoBind and the
+/// identity-pinned MaskFile share one `(src, dst)` pair plus a writable
+/// Tmpfs), but the workload command carries a decoy
+/// `--ro-bind <mask> <decoy-dst>` triple AFTER the true bwrap `--`. The
+/// planner records the accurate MaskFile coordinate; the test then tampers
+/// the pin's `argv_index` to the decoy coordinate (the struct/JSON
+/// deserialization attack class) and asserts the F4 guard fails closed with
+/// the exact message and leaves the plan argv unrewritten. `scoped` adds a
+/// pids limit so the argv is the systemd-wrapped stream with shifted
+/// coordinates.
+#[cfg(unix)]
+fn r11_f4_decoy_index_rejected_for_real_plan(scoped: bool) {
+    let label = if scoped {
+        "f4decoy-sd"
+    } else {
+        "f4decoy-plain"
+    };
+    let mask = TempMaskFile::new();
+    let mask_src = std::fs::canonicalize(mask.path()).expect("canonicalize F4 mask source");
+    let dst = PathBuf::from(format!("/r11-f4-{label}-mask"));
+    let decoy_dst = format!("/r11-f4-{label}-decoy-dst");
+    let profile = r11_f4_decoy_profile(scoped, label, &mask_src, &dst, &decoy_dst);
+    let backend = r11_f4_decoy_backend(scoped);
+
+    let mut plan = backend
+        .plan(&profile)
+        .expect("the real collision+decoy profile must plan successfully");
+    assert_eq!(plan.pinned_mounts.len(), 1, "exactly one MaskFile pin");
+    let real_index = plan.pinned_mounts[0]
+        .argv_index
+        .expect("the planner records the accurate MaskFile argv index");
+    assert_eq!(
+        plan.argv[real_index],
+        OsStr::new("--ro-bind"),
+        "the accurate coordinate points at the MaskFile --ro-bind token"
+    );
+    assert_eq!(plan.argv[real_index + 2], dst.as_os_str());
+
+    // The LAST `--` is the true bwrap workload separator (in the scoped
+    // stream an earlier `--` is the systemd-run prefix separator).
+    let last_dashdash = plan
+        .argv
+        .iter()
+        .rposition(|word| word == OsStr::new("--"))
+        .expect("the bwrap workload separator is present");
+    let decoy_index = plan
+        .argv
+        .windows(3)
+        .enumerate()
+        .find_map(|(index, window)| {
+            (window[0] == OsStr::new("--ro-bind") && window[2] == OsStr::new(decoy_dst.as_str()))
+                .then_some(index)
+        })
+        .expect("the workload decoy --ro-bind triple is present in plan.argv");
+    assert!(
+        decoy_index > last_dashdash,
+        "the decoy must sit after the true bwrap `--`: decoy={decoy_index} dash={last_dashdash}"
+    );
+
+    // Tamper the recorded coordinate to the post-separator decoy.
+    plan.pinned_mounts[0].argv_index = Some(decoy_index);
+    let argv_before = plan.argv.clone();
+    let error = plan
+        .prepare_launch()
+        .expect_err("a decoy argv index must be rejected by the R11 F4 guard");
+    assert!(
+        matches!(error, SandboxError::BackendValidation(_)),
+        "expected BackendValidation, got {error:?}"
+    );
+    let message = error.to_string();
+    let expected = format!(
+        "pinned mask recorded argv index {decoy_index} does not point to a recognized bwrap \
+         option position before the workload separator"
+    );
+    assert!(
+        message.contains(&expected),
+        "the exact F4 index message must be reported:\nexpected substring: {expected}\nactual: {message}"
+    );
+
+    // The failed guard runs before any splice and the plan argv is untouched.
+    assert_eq!(
+        plan.argv, argv_before,
+        "prepare_launch must not rewrite plan.argv on failure"
+    );
+    assert!(
+        !plan.argv.windows(5).any(|window| {
+            window[0] == OsStr::new("--perms") && window[2] == OsStr::new("--ro-bind-data")
+        }),
+        "no FD splice window may exist after the F4 rejection"
+    );
+    assert_eq!(
+        plan.argv[real_index],
+        OsStr::new("--ro-bind"),
+        "the accurate real MaskFile slot must remain a plain path triple"
+    );
+    eprintln!(
+        "R11_F4_DECOY_REJECT_OK scoped={scoped} real_index={real_index} decoy_index={decoy_index} \
+         last_dashdash={last_dashdash}"
+    );
+}
+
+/// Build the collision+decoy [`SandboxProfile`] for the R11 F4 real-plan
+/// coordinate attack (see `r11_f4_decoy_index_rejected_for_real_plan`).
+#[cfg(unix)]
+fn r11_f4_decoy_profile(
+    scoped: bool,
+    label: &str,
+    mask_src: &Path,
+    dst: &Path,
+    decoy_dst: &str,
+) -> SandboxProfile {
+    let decoy_command = vec![
+        "/bin/true".to_string(),
+        "--ro-bind".to_string(),
+        mask_src.display().to_string(),
+        decoy_dst.to_string(),
+    ];
+    SandboxProfile {
+        kind: SandboxKind::Engine {
+            engine_id: "codex".to_string(),
+        },
+        name: format!("r11-f4-{label}"),
+        workdir: None,
+        mounts: vec![
+            MountSpec::RoBind {
+                src: mask_src.to_path_buf(),
+                dst: dst.to_path_buf(),
+            },
+            MountSpec::MaskFile {
+                empty_file: mask_src.to_path_buf(),
+                dst: dst.to_path_buf(),
+            },
+            MountSpec::Tmpfs {
+                dst: PathBuf::from(format!("/r11-f4-{label}-write")),
+                size_bytes: None,
+            },
+        ],
+        env: EnvPolicy::default(),
+        isolation: r4_isolation(false, NetworkPolicy::LoopbackOnly),
+        limits: ResourceLimits {
+            pids_max: if scoped { Some(64) } else { None },
+            ..ResourceLimits::default()
+        },
+        command: decoy_command,
+    }
+}
+
+/// Build the planner backend for the R11 F4 scenario: the scoped variant uses
+/// the absolute `/usr/bin/systemd-run` with the R4 user systemd env.
+#[cfg(unix)]
+fn r11_f4_decoy_backend(scoped: bool) -> BwrapBackend {
+    if scoped {
+        let user_env = r4_systemd_user_env();
+        BwrapBackend {
+            systemd_run_program: PathBuf::from("/usr/bin/systemd-run"),
+            ..BwrapBackend::default().with_systemd_user_env(user_env)
+        }
+    } else {
+        BwrapBackend::default()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn r11_f4_decoy_index_after_workload_separator_rejected_unscoped() {
+    r11_f4_decoy_index_rejected_for_real_plan(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn r11_f4_decoy_index_after_workload_separator_rejected_scoped() {
+    r11_f4_decoy_index_rejected_for_real_plan(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn r11_f8_systemd_probe_uses_validated_plan_env_path_marker() {
+    // A bare `systemd-run` is resolved and version-probed with the validated
+    // plan env's EXCLUSIVE PATH. The stub's first line is 255 only when its
+    // `$PATH` contains the unique marker embedded in its scratch bin dir;
+    // any ambient/cleared PATH without the marker yields the 241 answer.
+    let ordinal = R2_SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
+    let marker = format!("r11f8m{}-{ordinal}", std::process::id());
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("n252-pr410-r11-f8-{marker}"));
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create F8 marker bin dir");
+    std::fs::set_permissions(&root, PermissionsExt::from_mode(0o700))
+        .expect("chmod 0700 F8 scratch root");
+    let stub = bin_dir.join("systemd-run");
+    let script = format!(
+        "#!/bin/sh\n\
+         case \"$PATH\" in\n\
+         \t*{marker}*) printf '%s\\n' 'systemd 255.4-1' ;;\n\
+         \t*) printf '%s\\n' 'systemd 241.3-1' ;;\n\
+         esac\n"
+    );
+    std::fs::write(&stub, script).expect("write F8 PATH-marker systemd-run stub");
+    std::fs::set_permissions(&stub, PermissionsExt::from_mode(0o755))
+        .expect("chmod 0755 F8 marker stub");
+
+    // Start from the host-correct session env and override ONLY PATH with the
+    // marker bin dir (the allowlist permits exactly these three keys).
+    let mut plan_env = r4_systemd_user_env();
+    plan_env.insert("PATH".to_string(), OsString::from(bin_dir.as_os_str()));
+
+    let backend = BwrapBackend::default().with_systemd_user_env(plan_env.clone());
+    let plan = backend
+        .plan(&r4_systemd_profile(&root, EnvPolicy::default(), true))
+        .expect("the marker-PATH v255 stub must plan the scoped wrapper");
+
+    let expected_program = r11_resolve_bare_systemd_run_in_env(&plan_env)
+        .expect("the explicit marker PATH resolves the bare systemd-run stub");
+    assert_eq!(
+        plan.program, expected_program,
+        "the planner must resolve the bare word through the plan PATH: {:?}",
+        plan.program
+    );
+    assert_eq!(
+        plan.program,
+        std::fs::canonicalize(&stub).expect("canonicalize the F8 stub"),
+        "the probed program is the canonical marker stub inode"
+    );
+    assert!(
+        argv_has(&plan.argv, "--expand-environment=no"),
+        "the env-marked probe reports 255 -> the expand flag must be emitted: {:?}",
+        plan.argv
+    );
+    assert_eq!(
+        plan.env, plan_env,
+        "the exact validated env reaches the plan"
+    );
+    assert!(
+        r7_expected_expand_flag(&plan.program, &plan.env),
+        "the test-side mirror probing with the same plan env must agree (>=254)"
+    );
+
+    // Contrast 1: a naive AMBIENT-inheriting probe of the same absolute stub
+    // runs with the test process PATH, which never contains the runtime-created
+    // marker dir, so the stub answers 241.
+    let ambient = std::process::Command::new(&stub)
+        .arg("--version")
+        .output()
+        .expect("ambient-inheriting F8 stub probe");
+    let ambient_text = String::from_utf8_lossy(&ambient.stdout);
+    assert!(
+        ambient.status.success() && ambient_text.contains("systemd 241"),
+        "an ambient PATH without the marker must yield the 241 branch: {ambient_text:?}"
+    );
+
+    // Contrast 2: an env-cleared probe with NO PATH (the helper's empty-env
+    // arm) likewise cannot match the marker and must report pre-254.
+    assert!(
+        !r7_expected_expand_flag(&stub, &BTreeMap::new()),
+        "a cleared env without the marker PATH must yield expand=false"
+    );
+
+    eprintln!(
+        "R11_F8_ENV_PATH_MARKER_OK marker={marker} plan_program={} ambient={}",
+        plan.program.display(),
+        ambient_text.lines().next().unwrap_or("").trim()
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
