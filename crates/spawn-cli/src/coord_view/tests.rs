@@ -2,12 +2,15 @@
 //! cap, byte-identical across two folds, across the JSON the store hands a
 //! restarted loop and across input order; the caps and left-out counts are
 //! explicit; drifted and blocked tasks come first, and a rebase already
-//! merged is neither shown nor urgent.
+//! merged is neither shown nor urgent. Issue #423 adds the `Already told
+//! the owner` section: the supervisor's last owner lines newest-first and
+//! deduplicated, counted and bounded by the same 12 KiB cap under
+//! adversarial oversized input.
 
 use serde_json::{Value, json};
 use spawn_core::coord::{Sha256, WAKE_CAP};
 
-use super::{CoordinatorView, DECISIONS, MISSIONS, ViewInputs};
+use super::{CoordinatorView, DECISIONS, MISSIONS, OWNER_NOTES, ViewInputs};
 
 fn digest(label: &str) -> String {
     Sha256::of(label.as_bytes()).to_string()
@@ -200,4 +203,166 @@ fn a_merged_rebase_is_no_longer_a_drift_to_answer() {
         lines[2..],
         ["#1 m1 delivered r0 session_worker_1 | brief only", *merged]
     );
+}
+
+/// The body lines of the `Already told the owner` section, between its
+/// heading and the footer.
+fn owner_section_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|line| !line.starts_with("Already told the owner"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("Left out:"))
+        .collect()
+}
+
+/// The footer (the view's last line).
+fn footer(text: &str) -> &str {
+    text.lines().last().expect("a footer")
+}
+
+/// #423: the owner notes render as their own section in the order they
+/// arrive (the attention extraction's newest-first), with duplicates
+/// collapsed at their first position — never an alphabetical sort.
+#[test]
+fn owner_notes_render_newest_first_and_deduplicated() {
+    let value = json!({
+        "owner_notes": [
+            "deploy ffc9fe7",
+            "review task 5 and task 6",
+            "deploy ffc9fe7",
+            "resume residents flake and rsi",
+            "review task 5 and task 6",
+        ],
+    });
+    let view = CoordinatorView::of(&inputs(&value));
+    assert!(
+        view.text.contains("Already told the owner (3 of 3):"),
+        "the deduped three are the section's lines: {}",
+        view.text
+    );
+    assert_eq!(
+        owner_section_lines(&view.text),
+        [
+            "deploy ffc9fe7",
+            "review task 5 and task 6",
+            "resume residents flake and rsi",
+        ]
+    );
+    assert!(
+        footer(&view.text).contains("0 owner note(s)"),
+        "{}",
+        footer(&view.text)
+    );
+    // Identical inputs fold to identical bytes and digest.
+    assert_eq!(CoordinatorView::of(&inputs(&value)), view);
+}
+
+/// #423: more than N distinct notes, each far over the per-line bound,
+/// combined with the full 200-task / 40-decision / 20-mission fixture,
+/// still render inside the hard `WAKE_CAP` ceiling with every physical
+/// line within `LINE` bytes, and fold byte-identically.
+#[test]
+fn adversarial_owner_notes_keep_the_wake_cap_and_line_bound() {
+    let mut value = store_json(200);
+    value["owner_notes"] = json!(
+        (0..OWNER_NOTES * 2 + 4)
+            .map(|i| format!("owner note {i:02}: {}", "z".repeat(1100)))
+            .collect::<Vec<_>>()
+    );
+    let view = CoordinatorView::of(&inputs(&value));
+    assert!(
+        view.text.len() <= WAKE_CAP,
+        "{} bytes over the {WAKE_CAP}-byte cap",
+        view.text.len()
+    );
+    for line in view.text.lines() {
+        assert!(line.len() <= 320, "a {}-byte line: {line}", line.len());
+    }
+    assert!(view.text.contains("Already told the owner"));
+    // Every owner line is cut to exactly 320 bytes; the 800-byte section
+    // (heading reservation 64) shows two such lines and stops.
+    let owner_lines = owner_section_lines(&view.text);
+    assert_eq!(owner_lines.len(), 2, "{owner_lines:?}");
+    assert_eq!(owner_lines[0].len(), 320);
+    assert!(owner_lines[0].ends_with('…'));
+    // Determinism across folds and a JSON round trip.
+    let restarted: Value =
+        serde_json::from_str(&serde_json::to_string(&value).expect("writes")).expect("reads");
+    assert_eq!(CoordinatorView::of(&inputs(&restarted)), view);
+}
+
+/// #423: the footer's `owner note(s)` count is the notes past the N item
+/// cap plus the capped notes the byte budget could not show; the shown
+/// lines are always the newest first.
+#[test]
+fn owner_notes_left_out_count_is_accurate() {
+    // 14 short distinct notes in newest-first order: the N=10 item cap
+    // leaves 4, and the 800-byte budget shows all ten capped lines.
+    let value = json!({
+        "owner_notes": (0..14)
+            .map(|i| json!(format!("short note {i}")))
+            .collect::<Vec<_>>(),
+    });
+    let view = CoordinatorView::of(&inputs(&value));
+    assert!(
+        view.text.contains(&format!(
+            "Already told the owner ({OWNER_NOTES} of {OWNER_NOTES}):"
+        )),
+        "{}",
+        view.text
+    );
+    assert!(
+        footer(&view.text).contains("4 owner note(s)"),
+        "{}",
+        footer(&view.text)
+    );
+    let lines = owner_section_lines(&view.text);
+    assert_eq!(lines.len(), OWNER_NOTES);
+    assert_eq!(lines[0], "short note 0", "newest first");
+    assert_eq!(
+        lines[OWNER_NOTES - 1],
+        "short note 9",
+        "the cap keeps the newest ten"
+    );
+
+    // 12 distinct 194-byte notes: the budget (heading reservation 64 plus
+    // 195 per line) shows the three newest (64 + 3*195 = 649; a fourth
+    // would be 844 > 800). Seven of the capped ten are section-left and
+    // two more are past the N cap: 9 left in total.
+    let bulky: Vec<Value> = (0..12)
+        .map(|i| json!(format!("bulky note {i:02} {}", "a".repeat(180))))
+        .collect();
+    let view = CoordinatorView::of(&inputs(&json!({"owner_notes": bulky})));
+    let lines = owner_section_lines(&view.text);
+    assert_eq!(
+        lines.len(),
+        3,
+        "the budget shows the three newest: {lines:?}"
+    );
+    assert!(lines[0].starts_with("bulky note 00"), "{lines:?}");
+    assert!(lines[2].starts_with("bulky note 02"), "{lines:?}");
+    assert!(
+        footer(&view.text).contains("9 owner note(s)"),
+        "{}",
+        footer(&view.text)
+    );
+}
+
+/// #423: the store's `coordinator_view_inputs` JSON predates the owner
+/// notes field (the postgres statement reads tables, not transcripts);
+/// `#[serde(default)]` must keep that JSON deserializing, while JSON that
+/// carries the field reads it.
+#[test]
+fn view_inputs_json_without_owner_notes_still_deserializes() {
+    let legacy = json!({"tasks": [], "decisions": [], "missions": [], "escalations": []});
+    let legacy_inputs = inputs(&legacy);
+    assert!(legacy_inputs.owner_notes.is_empty());
+    // The full store-shaped fixture (no owner_notes key) reads too.
+    assert!(inputs(&store_json(1)).owner_notes.is_empty());
+    let with_notes = json!({"owner_notes": ["told once", "told twice"]});
+    assert_eq!(inputs(&with_notes).owner_notes, ["told once", "told twice"]);
+    // A default view renders the empty owner section and the zero count.
+    let empty = CoordinatorView::of(&ViewInputs::default());
+    assert!(empty.text.contains("Already told the owner (0 of 0):"));
+    assert!(footer(&empty.text).contains("0 owner note(s)"));
 }
