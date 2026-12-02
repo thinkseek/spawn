@@ -1,9 +1,10 @@
-import { ArrowUpRight, FileSearch, GitBranch, LayoutGrid, Network, OctagonAlert, UserRoundX } from "lucide-react";
+import { ArrowUpRight, FileSearch, GitBranch, Layers, LayoutGrid, Network, OctagonAlert, UserRoundX } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 
 import { usePoll } from "../../api";
+import { buildArchitectureModel } from "../../architectureModel";
 import { relativeTime } from "../../format";
 import { freshAt } from "../../validated";
 import type { Feature, FeatureMission } from "../../features";
@@ -40,6 +41,7 @@ import {
 } from "../../featuresGraph";
 import { Card, FOCUS_RING, LiveStatus, PageHeader, chip, cx, tr, useLocale } from "../ui";
 import { ActiveSpineView } from "./ActiveSpineView";
+import { ArchitectureView } from "./ArchitectureView";
 import { FeatureInspector } from "./FeatureInspector";
 import { FeatureMindMap } from "./FeatureMindMap";
 
@@ -48,7 +50,7 @@ const CoveragePage = retryableLazy(() =>
   import("./CoveragePage").then((module) => ({ default: module.CoveragePage })),
 );
 
-export type ViewMode = "spine" | "mindmap" | "columns";
+export type ViewMode = "spine" | "architecture" | "mindmap" | "columns";
 
 /** Read the map ahead of a click (routePrefetch.ts); the truth enrichment
  * waits for the view, which knows its mission. */
@@ -180,6 +182,19 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
     () => (mission ? buildActiveSpineModel(mission, relationIndex, focusFeatureId) : null),
     [mission, relationIndex, focusFeatureId],
   );
+  const architectureModel = useMemo(
+    () => (mission ? buildArchitectureModel(mission, relationIndex) : null),
+    [mission, relationIndex],
+  );
+  const handleJumpToMindMap = useCallback(
+    (featureId: string) => {
+      onCoverageChange(false);
+      setViewMode("mindmap");
+      setSelectedNodeId(featureId);
+      setFocusTrigger((n) => n + 1);
+    },
+    [onCoverageChange],
+  );
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
@@ -191,7 +206,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
           </h1>
         }
       >
-        {/* View mode toggle: Active Spine (default) vs Mind Map vs State Columns */}
+        {/* View mode toggle: Active Spine (default) vs Architecture vs Mind Map vs State Columns */}
         <div
           className="flex flex-wrap items-center gap-1"
           role="group"
@@ -205,6 +220,15 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
           >
             <GitBranch size={13} />
             {tr(locale, "依赖", "Dependencies")}
+          </button>
+          <button
+            type="button"
+            onClick={() => showMap("architecture")}
+            aria-pressed={!coverage && viewMode === "architecture"}
+            className={cx(chip(!coverage && viewMode === "architecture"), FOCUS_RING)}
+          >
+            <Layers size={13} />
+            {tr(locale, "架构", "Architecture")}
           </button>
           <button
             type="button"
@@ -318,6 +342,36 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
             )}
           </div>
           <UnmappedNotice mission={mission} />
+        </div>
+      ) : viewMode === "architecture" && architectureModel ? (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto flex max-w-[1600px] flex-col gap-3 px-4 py-4 sm:px-5">
+            <MissionHeaderStack mission={mission} graphIssues={graphIssues} onOpenCoverage={onOpenCoverage} />
+            <div className="flex min-w-0 flex-col gap-3 lg:flex-row lg:items-start">
+              <ArchitectureView
+                model={architectureModel}
+                selectedNodeId={selectedNodeId}
+                onSelectFeature={handleJumpToNode}
+                onJumpToMindMap={handleJumpToMindMap}
+              />
+              {selectedNode && (
+                <div className="lg:sticky lg:top-0">
+                  <InspectorDrawer
+                    mission={mission}
+                    node={selectedNode}
+                    tree={tree}
+                    fileIndex={fileIndex}
+                    relationIndex={relationIndex}
+                    truth={truthData}
+                    onSelectNode={handleJumpToNode}
+                    onOpenSession={onOpenSession}
+                    onClose={() => setSelectedNodeId(null)}
+                  />
+                </div>
+              )}
+            </div>
+            <UnmappedNotice mission={mission} />
+          </div>
         </div>
       ) : viewMode === "mindmap" ? (
         <div
