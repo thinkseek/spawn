@@ -218,7 +218,11 @@ fn push_refspec(mirror: &Path, source: &str, refspec: &str) -> Pushed {
 /// Pushed from only while `mirror` is a mirror of its own, held so no
 /// publication swaps it meanwhile ([`crate::sources::hold_safe_mirror`]):
 /// a link, one inside it, or a lock that cannot be taken fails the push
-/// before git runs.
+/// before git runs. A bounded push waits for that lock within its bound
+/// ([`crate::sources::hold_safe_mirror_within`]), and git has what is
+/// left of it: a lock held past the bound, or one that took all of it, is
+/// [`Pushed::Failed`] (git never ran, so nothing can have landed; the push
+/// is tried again), never a wait past the bound.
 fn push_refspec_within(
     mirror: &Path,
     source: &str,
@@ -230,11 +234,22 @@ fn push_refspec_within(
     if let Err(error) = crate::sources::MissionSource::parse(source) {
         return Ok(Pushed::Rejected(error));
     }
-    let hold = match crate::sources::hold_safe_mirror(mirror) {
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let taken = match deadline {
+        Some(deadline) => crate::sources::hold_safe_mirror_within(mirror, deadline),
+        None => crate::sources::hold_safe_mirror(mirror),
+    };
+    let hold = match taken {
         Ok(hold) => hold,
         Err(error) => return Ok(Pushed::Failed(error.to_string())),
     };
-    push_refspec_held(&hold, mirror, source, refspec, timeout)
+    let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+    if left == Some(Duration::ZERO) {
+        return Ok(Pushed::Failed(
+            "the wait for the mirror's lock took the push's whole bound: not pushed".to_string(),
+        ));
+    }
+    push_refspec_held(&hold, mirror, source, refspec, left)
 }
 
 /// [`push_refspec_within`] from a mirror its caller holds (`_hold`).

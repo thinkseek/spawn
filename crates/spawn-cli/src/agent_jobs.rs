@@ -40,7 +40,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -990,7 +990,14 @@ fn settle_unlanded(
         return Ok(false);
     }
     let path = mirror.to_string_lossy().to_string();
-    if !mirror_holds(&path, head)? {
+    // Read under a hold of the mirror of its own ([`probe_deadline`]),
+    // which ends before the push takes its own.
+    let held = {
+        let _hold = crate::sources::hold_safe_mirror_within(mirror, probe_deadline())
+            .map_err(|error| error.to_string())?;
+        mirror_holds(&path, head)?
+    };
+    if !held {
         return Err(format!(
             "an uncertain push of {head} to {source} is not settled, and {path} does not hold \
              it to push it again: a person settles it"
@@ -1166,7 +1173,7 @@ fn deliver_work(
     };
     if let Err(stop) = check_head(&path, &returned.base, &returned.head) {
         if let Some(scratch) = &scratch {
-            let _ = git(&["--git-dir", &path, "update-ref", "-d", scratch]);
+            delete_scratch_ref(&mirror, scratch);
         }
         return Err(stop);
     }
@@ -1182,9 +1189,33 @@ fn deliver_work(
     if published.is_some()
         && let Some(scratch) = &scratch
     {
-        let _ = git(&["--git-dir", &path, "update-ref", "-d", scratch]);
+        delete_scratch_ref(&mirror, scratch);
     }
     Ok(published)
+}
+
+/// When a collector's hold of a mirror's lock, and the git run under it,
+/// must end ([`crate::sources::hold_safe_mirror_within`]): within
+/// [`crate::push::REMOTE_RETURN_PROBE_TIMEOUT`] of now, so a publication
+/// holding the lock never stalls a collection past its reservation.
+fn probe_deadline() -> Instant {
+    Instant::now() + crate::push::REMOTE_RETURN_PROBE_TIMEOUT
+}
+
+/// Remove the job's scratch ref `scratch` ([`fetch_bundle`]) from
+/// `mirror`, under a hold of the mirror while it is one of its own
+/// ([`probe_deadline`]): a mirror that is not, a lock not taken in time, or
+/// a removal that fails leaves the ref, as any cleanup that fails does.
+fn delete_scratch_ref(mirror: &Path, scratch: &str) {
+    if let Ok(_hold) = crate::sources::hold_safe_mirror_within(mirror, probe_deadline()) {
+        let _ = git(&[
+            "--git-dir",
+            &mirror.to_string_lossy(),
+            "update-ref",
+            "-d",
+            scratch,
+        ]);
+    }
 }
 
 /// `returned.head` published for the task (`facts`) in three steps, no git
@@ -1390,8 +1421,12 @@ fn record(
 /// tree or blob) that `base` is an ancestor of. Anything else is the
 /// node's fault, and nothing is pushed; a type or an ancestry git could
 /// not read (the mirror's trouble: a corrupt object, a lock, git not run)
-/// is tried again on a later pass, the result kept.
+/// is tried again on a later pass, the result kept. Read under a hold of
+/// the mirror while it is one of its own ([`probe_deadline`]): a mirror
+/// that is not, or a lock not taken in time, is a later pass too.
 fn check_head(mirror: &str, base: &str, head: &str) -> Result<(), Stop> {
+    let _hold = crate::sources::hold_safe_mirror_within(Path::new(mirror), probe_deadline())
+        .map_err(|error| Stop::Later(error.to_string()))?;
     let kind = git(&["--git-dir", mirror, "cat-file", "-t", head])
         .map_err(|error| Stop::Later(format!("read the type of {head} in {mirror}: {error}")))?;
     if kind.trim() != "commit" {
@@ -1560,8 +1595,21 @@ fn branch_holds_within(
     head: &str,
     timeout: Duration,
 ) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
     let path = mirror.to_string_lossy().to_string();
     let source = crate::sources::MissionSource::parse(source)?;
+    // Everything (the fetch, the `ls-remote`, the ancestry read, the tip's
+    // removal) runs under one hold of the mirror while it is one of its
+    // own; the wait for its lock counts in `timeout`, and each git run has
+    // what is left of it.
+    let _hold = crate::sources::hold_safe_mirror_within(mirror, deadline)
+        .map_err(|error| error.to_string())?;
+    let left = || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        (!left.is_zero())
+            .then_some(left)
+            .ok_or_else(|| "timed out: the read's bound went to the mirror's lock".to_string())
+    };
     let branch = format!("refs/heads/spawn/{agent}");
     let tip = format!("{RETURNS_REF}/{job}.tip");
     let wanted = format!("+{branch}:{tip}");
@@ -1576,7 +1624,7 @@ fn branch_holds_within(
             source.as_str(),
             &wanted,
         ],
-        timeout,
+        left()?,
     );
     if let Err(error) = fetched {
         let unread = || format!("read spawn/{agent} of {}: {error}", source.as_str());
@@ -1596,7 +1644,7 @@ fn branch_holds_within(
                 source.as_str(),
                 &branch,
             ],
-            timeout,
+            left().map_err(|why| format!("{}; {why}", unread()))?,
         )
         .map_err(|listing| format!("{}; {listing}", unread()))?;
         return if lists_ref(&listed, &branch) {
@@ -1658,8 +1706,16 @@ fn holds(mirror: &str, commit: &str) -> bool {
 }
 
 /// Whether `mirror` holds `base`, the bundle's prerequisite, after fetching
-/// the source's main and the agent's branch when it did not.
+/// the source's main and the agent's branch when it did not. All of it
+/// runs under one hold of the mirror while it is one of its own, within
+/// one bound ([`probe_deadline`]) that the lock's wait and both fetches
+/// share: a mirror that is not one of its own, or a lock not taken in
+/// time, holds nothing.
 fn ensure_base(mirror: &str, source: &str, agent: &str, base: &str) -> bool {
+    let deadline = probe_deadline();
+    let Ok(_hold) = crate::sources::hold_safe_mirror_within(Path::new(mirror), deadline) else {
+        return false;
+    };
     if holds(mirror, base) {
         return true;
     }
@@ -1670,6 +1726,10 @@ fn ensure_base(mirror: &str, source: &str, agent: &str, base: &str) -> bool {
         "refs/heads/main".to_string(),
         format!("refs/heads/spawn/{agent}"),
     ] {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
         let fetched = crate::push::git_bounded(
             &[
                 "--git-dir",
@@ -1681,7 +1741,7 @@ fn ensure_base(mirror: &str, source: &str, agent: &str, base: &str) -> bool {
                 source.as_str(),
                 &wanted,
             ],
-            crate::push::REMOTE_RETURN_PROBE_TIMEOUT,
+            left,
         );
         if let Err(error) = fetched {
             eprintln!("integrate: fetch {wanted} of {}: {error}", source.as_str());
@@ -1720,11 +1780,13 @@ struct Fetch<'a> {
 /// host's trouble: a later pass. All of it (the verify, the fetch, the
 /// reads and the probe's check of the base) runs under one hold of the
 /// mirror while it is a mirror of its own
-/// ([`crate::sources::hold_safe_mirror`]): a mirror that is not, or a lock
-/// that cannot be taken, is a later pass, before git runs.
+/// ([`crate::sources::hold_safe_mirror_within`]), its lock waited for
+/// within [`crate::push::REMOTE_RETURN_PROBE_TIMEOUT`]: a mirror that is
+/// not one of its own, or a lock not taken in that time, is a later pass,
+/// before git runs.
 fn fetch_bundle(fetch: &Fetch<'_>, probes: &Path) -> Result<String, Stop> {
     let (mirror, head) = (fetch.mirror, fetch.head);
-    let _hold = crate::sources::hold_safe_mirror(Path::new(mirror))
+    let _hold = crate::sources::hold_safe_mirror_within(Path::new(mirror), probe_deadline())
         .map_err(|error| Stop::Later(format!("fetch a bundle into {mirror}: {error}")))?;
     let file = fetch.bundle.to_string_lossy().to_string();
     let node = |evidence: &str, why: String| Stop::Fault(Failure::node(evidence, why));

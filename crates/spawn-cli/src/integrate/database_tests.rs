@@ -12039,3 +12039,85 @@ fn integrator_own_landing_is_not_external_main_advance_but_external_push_after_i
     assert_eq!(adv_rows().len(), 1);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A mirror substituted by a link to a whole repository that holds the
+/// candidate (R21) is never landed in, imported from, read for main or
+/// bundled: the landing's merge ([`super::landing_candidate`]), the
+/// candidate's placement ([`super::materialize_candidate`]), D6's import of
+/// a landed commit ([`super::landing::ensure_landed_snapshot`]), the read
+/// of the source's main ([`super::read_main`], which reads nothing and
+/// halts nothing) and the baseline bundle each refuse it before git runs,
+/// so the repository behind the link gains no object and D6 no row.
+#[test]
+fn a_linked_mirror_is_never_landed_in_imported_from_or_bundled() {
+    let tag = "linked-mirror-land";
+    let (base, source, scenarios, integrator) = world(tag, "exit 1\n");
+    let db = Db::new(&tag.replace('-', "_"));
+    let mirror = mirror_of(&integrator, &source);
+    let root = integrator.judge.root.clone();
+    let mission = db.gated_mission(&source, &scenarios);
+    let main = source_main(&source);
+    let repo = crate::sources::open_workspace_store_readonly(Path::new(&mirror), &root, &db.store)
+        .expect("open the mission's D6 store");
+    let d6 = repo.d6_workspace();
+    // A commit the source has, and so the repository behind the link, but
+    // neither the mirror nor D6.
+    let moved = main_moves(&base, &source, "moved.txt");
+    let oid = spawn_cas::GitOid::parse_hex(&moved).expect("an oid");
+    let elsewhere = base.join("elsewhere.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", "--no-local", &source, &elsewhere]).expect("clone");
+    let objects = || git(&["--git-dir", &elsewhere, "count-objects", "-v"]).expect("count");
+    let before = objects();
+    std::fs::remove_dir_all(&mirror).expect("the mirror goes");
+    std::os::unix::fs::symlink(&elsewhere, &mirror).expect("a linked mirror");
+    let refused = |what: &str, why: Result<(), String>| {
+        assert!(
+            matches!(&why, Err(why) if why.contains("not a mirror of its own")),
+            "{what}: {why:?}"
+        );
+    };
+
+    refused(
+        "landing_candidate",
+        super::landing_candidate(&mirror, &main, &moved, "Land the work (task 0)\n").map(|_| ()),
+    );
+    refused(
+        "materialize_candidate",
+        super::materialize_candidate(&db.store, &root, Path::new(&mirror), &moved),
+    );
+    refused(
+        "ensure_landed_snapshot",
+        super::landing::ensure_landed_snapshot(
+            d6,
+            Path::new(&mirror),
+            &oid,
+            "landing candidate",
+            "the landed candidate",
+        )
+        .map(|_| ()),
+    );
+    refused(
+        "baseline_bundle",
+        super::remote::Artifacts::new(base.join("artifacts"))
+            .baseline_bundle(Path::new(&mirror), &main, &|| false)
+            .map(|_| ()),
+    );
+    let read = super::read_main(
+        &db.store,
+        &snapshot(&db, mission),
+        &source,
+        Path::new(&mirror),
+        &std::collections::HashMap::new(),
+    );
+    assert!(matches!(read, Ok(super::Reading::Nothing)), "no reading");
+
+    assert_eq!(objects(), before, "no object written behind the link");
+    assert!(
+        d6.ledger()
+            .get_snapshot_by_oid(&oid)
+            .expect("read")
+            .is_none(),
+        "nothing imported into D6"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

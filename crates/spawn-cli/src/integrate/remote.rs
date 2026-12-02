@@ -1913,10 +1913,14 @@ impl Artifacts {
         args: &[&str],
         stopped: Stopped<'_>,
     ) -> Result<Published, String> {
+        // `repo`'s objects are read (through the refs repository borrowing
+        // them) only while it is a repository of its own, held so no
+        // publication swaps it meanwhile ([`crate::sources::hold_safe_mirror`]);
+        // the hold ends with the bundle, before its upload.
+        let hold = crate::sources::hold_safe_mirror(repo).map_err(|error| error.to_string())?;
         let dir = self.refs_repo(repo, refs)?;
-        let out = self.scratch("bundle");
-        let result = out.and_then(|out| {
-            ran(
+        let made = self.scratch("bundle").and_then(|out| {
+            let created = ran(
                 crate::sources::controller_git()
                     .arg("--git-dir")
                     .arg(&dir)
@@ -1925,11 +1929,18 @@ impl Artifacts {
                     .args(args)
                     .stdout(Stdio::null()),
                 "git bundle create",
-            )?;
-            self.put_file(&out, stopped)
+            );
+            match created {
+                Ok(_) => Ok(out),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&out);
+                    Err(error)
+                }
+            }
         });
         let _ = std::fs::remove_dir_all(&dir);
-        result
+        drop(hold);
+        self.put_file(&made?, stopped)
     }
 
     /// The `delta_bundle`: the candidate (`refs/gate/candidate`) with the
