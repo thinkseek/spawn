@@ -258,6 +258,53 @@ case("a use inside a moved fn's body dropped", 1,
 case("the module stub left out", 1,
      {SOURCE: moved_tests(BASE).replace(MOD_STUB, ""), "src/big/tests.rs": TESTS_FILE})
 
+# ---------------------------------------------------------------------------
+# Codex High R5 regression cases (R6 commit): P1-5 cfg route-subset gates,
+# P1-7 one file compiled under two distinct mod routes, and P1-9
+# source-relative include macros hidden inside opaque macro arguments.
+# These drive the real move-check.py launcher + compiled spawn-check binary
+# through scratch git repositories, mirroring the r5_* integration tests in
+# crates/spawn-check/tests/static_checks.rs with the harness's src/big.rs
+# layout (a pathless `mod r5cfg;` in src/big.rs resolves to src/big/r5cfg.rs,
+# while `#[path = "..."]` joins against src/).
+# ---------------------------------------------------------------------------
+
+R5_CFG_ITEM_UNIX = '#[cfg(unix)]\nfn r5_cfg_item() -> u32 { 1 }\n'
+R5_DUAL_ITEM = 'fn r5_dual_item() -> u32 { 9 }\n'
+R5_INC_ITEM = 'fn r5_nested_inc() { wrapper!(include_bytes!("policy.bin")); }\n'
+R5_INC_SAME_ITEM = 'fn r5_inc_same() { wrapper!(include_bytes!("policy.bin")); }\n'
+
+case("r5_p1_7: one added file under two explicit #[path] routes fails", 1,
+     {SOURCE: '#[path = "r5dual.rs"]\nmod r5dual_a;\n\n'
+               '#[path = "r5dual.rs"]\nmod r5dual_b;\n',
+      "src/r5dual.rs": R5_DUAL_ITEM},
+     "distinct mod declaration routes", R5_DUAL_ITEM)
+
+case("r5_p1_7: a single explicit route to the moved file passes", 0,
+     {SOURCE: '#[path = "r5dual.rs"]\nmod r5dual_a;\n',
+      "src/r5dual.rs": R5_DUAL_ITEM},
+     "", R5_DUAL_ITEM)
+
+case("r5_p1_5: #[cfg(unix)] item under a #[cfg(windows)] edge has no live route", 1,
+     {SOURCE: '#[cfg(windows)]\nmod r5cfg;\n',
+      "src/big/r5cfg.rs": R5_CFG_ITEM_UNIX},
+     "no live module route", R5_CFG_ITEM_UNIX)
+
+case("r5_p1_5: #[cfg(unix)] item under a matching #[cfg(unix)] edge passes", 0,
+     {SOURCE: '#[cfg(unix)]\nmod r5cfg;\n',
+      "src/big/r5cfg.rs": R5_CFG_ITEM_UNIX},
+     "", R5_CFG_ITEM_UNIX)
+
+case("r5_p1_9: opaque macro arg with include_bytes! across parent dirs fails", 1,
+     {SOURCE: '#[path = "r5inc/load.rs"]\nmod r5inc_load;\n',
+      "src/r5inc/load.rs": R5_INC_ITEM},
+     "source-relative `include_bytes!`", R5_INC_ITEM)
+
+case("r5_p1_9: nested include whose parent directory does not shift passes", 0,
+     {SOURCE: '#[path = "r5inc_load.rs"]\nmod r5inc_load;\n',
+      "src/r5inc_load.rs": R5_INC_SAME_ITEM},
+     "", R5_INC_SAME_ITEM)
+
 
 def run(argv: list[str], cwd: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False)

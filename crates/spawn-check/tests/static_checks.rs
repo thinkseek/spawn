@@ -1894,7 +1894,11 @@ fn answer_works() {
     );
 
     // Redirecting the extracted `mod foo` to `src/other/qux.rs` via an exact
-    // `#[path]` changes where its child `mod bar;` resolves.
+    // `#[path]` changes where its child `mod bar;` resolves. R5 P1-4: the
+    // target file `other/qux.rs` was itself loaded through an explicit
+    // `#[path]` spelling a non-`mod.rs` file, so its pathless child resolves
+    // against the explicit file's PARENT directory (`other/bar.rs`), verified
+    // against rustc 1.95 — not the old stem directory `other/qux/bar.rs`.
     let base_foo = r"mod foo {
     mod bar;
 
@@ -1930,10 +1934,14 @@ pub fn inside() -> u32 {
         "base child candidates must be shown: {drift_msg:?}"
     );
     assert!(
-        drift_msg
+        drift_msg.message.contains("crates/demo/src/other/bar.rs"),
+        "target child candidates must use the R5 P1-4 parent-dir rule: {drift_msg:?}"
+    );
+    assert!(
+        !drift_msg
             .message
             .contains("crates/demo/src/other/qux/bar.rs"),
-        "target child candidates must be shown: {drift_msg:?}"
+        "the stale stem-directory candidate must no longer be reported: {drift_msg:?}"
     );
 }
 
@@ -2663,10 +2671,16 @@ fn r4_p1_3_extract_cargo_target_roots_workspace_and_custom_bins() {
 
     // Without manifest roots the legacy stem spelling applies to custom paths.
     assert_eq!(module_directory("tools/cli.rs"), "tools/cli");
-    // The standard Cargo fallback is always applied even with an empty root set.
+    // R5 P1-3: with an explicit (even empty) root set the standard Cargo
+    // spelling fallback is NOT applied; a non-root path uses the stem rule.
     let empty = BTreeSet::new();
     assert_eq!(
         module_directory_with_roots("src/bin/tool/main.rs", Some(&empty)),
+        "src/bin/tool/main"
+    );
+    // With `None` the standard Cargo fallback still applies.
+    assert_eq!(
+        module_directory_with_roots("src/bin/tool/main.rs", None),
         "src/bin/tool"
     );
 }
@@ -2816,10 +2830,12 @@ fn r4_p1_4_nested_inline_tree_recursion_drift_and_positive() {
             .contains("crates/demo/src/big/foo/inner/leaf.rs"),
         "base nested candidate: {drift:?}"
     );
+    // R5 P1-4 (rustc 1.95 verified): `foo_extracted.rs` was loaded via an
+    // explicit `#[path = "big/foo_extracted.rs"]`, so its inline `mod inner`
+    // resolves `leaf` relative to the explicit file's PARENT directory
+    // (`big/inner/leaf.rs`), not the stem directory `big/foo_extracted/`.
     assert!(
-        drift
-            .message
-            .contains("crates/demo/src/big/foo_extracted/inner/leaf.rs"),
+        drift.message.contains("crates/demo/src/big/inner/leaf.rs"),
         "target nested candidate: {drift:?}"
     );
 }
@@ -3644,4 +3660,1199 @@ fn r4_p2_5_core_purity_baseline_pins_existing_spawn_core_boundary_sites() {
     assert_eq!(suppressed, 0);
     assert_eq!(live.len(), 1);
     assert!(live[0].message.contains("`std::process`"));
+}
+
+// ===========================================================================
+// Codex High R5 regression tests (PR #409 / issue #385): close all 17 R5
+// findings with positive AND negative coverage.
+//
+// P1-1/P1-2 (trusted git resolution / controller binary validation) and
+// P2-2/P2-3/P2-4 (cfg(test) subtree exclusion, strict symlink-fail-closed
+// walker) are covered by the `r5_main_tests` unit module in src/main.rs and
+// by scripts/move-check-test.py / move-check-wrapper-test.py plus the
+// check-static-ast.sh probes. The block below pins the analyzer semantics:
+// P1-3 target roots/autodiscovery, P1-4 explicit-loaded parent resolution,
+// P1-5 cumulative cfg subsetting, P1-7 dual routes, P1-8 retained-rank
+// containment, P1-9 nested include scanning, P2-1 capped baseline ratchet
+// and CLI exit codes, P2-5 reachability-scoped ambiguity, P2-6 block-scope
+// alias shadowing, P2-7 closure/async dataflow, and P2-8 nested-paren
+// tautology stripping.
+// ===========================================================================
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static R5_INT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Minimal std-only temporary tree for on-disk R5 ratchet/CLI tests. Every
+/// instance removes its directory on drop; no `tempfile` dependency is used.
+struct R5TempDir {
+    path: std::path::PathBuf,
+}
+
+impl R5TempDir {
+    fn new(label: &str) -> Self {
+        let seq = R5_INT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("pr409-r6-int-{label}-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create r5 temp dir");
+        Self { path }
+    }
+
+    fn write(&self, rel: &str, content: &str) -> std::path::PathBuf {
+        let target = self.path.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).expect("create r5 fixture parent");
+        }
+        std::fs::write(&target, content).expect("write r5 fixture file");
+        target
+    }
+}
+
+impl Drop for R5TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Run the context-aware pure-move verifier with a `&[&str]` head-tree list
+/// and no explicit target roots (standard-layout fallback).
+fn r5_ctx(
+    source: &str,
+    base: &str,
+    head: &str,
+    added: &[(&str, &str)],
+    tree: &[&str],
+) -> spawn_check::MoveCheckReport {
+    let tree_paths: Vec<String> = tree.iter().map(std::string::ToString::to_string).collect();
+    verify_pure_move_with_context(source, base, head, added, Some(&tree_paths), None)
+}
+
+/// Wrap a body fragment in a minimal `#[test] fn r5_case` and run the
+/// test-quality audit over it.
+fn r5_test_diags(body: &str) -> Vec<spawn_check::Diagnostic> {
+    let source = format!("#[test]\nfn r5_case() {{\n    {body}\n}}\n");
+    audit_rust_tests("crates/spawn-check/tests/r5_dataflow.rs", &source)
+}
+
+/// Filter audit diagnostics down to `NoAssertions` findings.
+fn r5_no_assertions(diags: &[spawn_check::Diagnostic]) -> Vec<&spawn_check::Diagnostic> {
+    diags
+        .iter()
+        .filter(|d| d.kind == CheckKind::NoAssertions)
+        .collect()
+}
+
+#[test]
+fn r5_p1_3_standard_root_matcher_covers_member_kind_layouts() {
+    use spawn_check::move_check::is_standard_cargo_target_root as is_root;
+
+    let roots = [
+        "lib.rs",
+        "main.rs",
+        "src/lib.rs",
+        "src/main.rs",
+        "src/bin/tool.rs",
+        "src/bin/tool/main.rs",
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/main.rs",
+        "crates/demo/src/bin/tool.rs",
+        "crates/demo/src/bin/tool/main.rs",
+        "crates/demo/tests/it.rs",
+        "crates/demo/tests/it/main.rs",
+        "crates/demo/examples/e.rs",
+        "crates/demo/benches/b.rs",
+        "tests/it.rs",
+        "tests/it/main.rs",
+        "examples/e.rs",
+        "benches/b.rs",
+    ];
+    for path in roots {
+        assert!(is_root(path), "expected standard cargo target root: {path}");
+    }
+
+    let non_roots = [
+        "crates/demo/src/sub/main.rs",
+        "crates/demo/tests/it/helper.rs",
+        "crates/demo/src/foo.rs",
+        "tests/foo/bar.rs",
+        "crates/demo/other.rs",
+        "crates/demo/src/bin/tool/helper.rs",
+        "src/extra/main.rs",
+        "tests",
+    ];
+    for path in non_roots {
+        assert!(
+            !is_root(path),
+            "expected ordinary module path, not a cargo target root: {path}"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r5_p1_3_autodiscovery_switches_and_explicit_targets() {
+    let root_manifest = r#"[package]
+name = "root"
+autobins = false
+autotests = false
+autoexamples = false
+autobenches = false
+
+[[bin]]
+name = "cli"
+path = "tools/cli.rs"
+
+[[test]]
+name = "it_custom"
+path = "tests/it_custom.rs"
+"#;
+    let demo_manifest = "[package]\nname = \"demo\"\n";
+    let tree: Vec<String> = [
+        "Cargo.toml",
+        "src/lib.rs",
+        "src/main.rs",
+        "src/bin/auto.rs",
+        "src/bin/auto/main.rs",
+        "tests/auto.rs",
+        "tests/it_custom.rs",
+        "examples/auto.rs",
+        "benches/auto.rs",
+        "tools/cli.rs",
+        "tools/helper.rs",
+        "crates/demo/Cargo.toml",
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/main.rs",
+        "crates/demo/src/bin/tool/main.rs",
+        "crates/demo/tests/t.rs",
+        "crates/demo/examples/e.rs",
+        "crates/demo/benches/b.rs",
+        "crates/demo/src/sub/main.rs",
+    ]
+    .iter()
+    .map(std::string::ToString::to_string)
+    .collect();
+
+    let roots = extract_cargo_target_roots(
+        &[
+            ("Cargo.toml", root_manifest),
+            ("crates/demo/Cargo.toml", demo_manifest),
+        ],
+        &tree,
+    );
+
+    for expected in [
+        "src/lib.rs",
+        "tools/cli.rs",
+        "tests/it_custom.rs",
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/main.rs",
+        "crates/demo/src/bin/tool/main.rs",
+        "crates/demo/tests/t.rs",
+        "crates/demo/examples/e.rs",
+        "crates/demo/benches/b.rs",
+    ] {
+        assert!(
+            roots.contains(expected),
+            "root missing {expected}: {roots:?}"
+        );
+    }
+    for excluded in [
+        "src/main.rs",
+        "src/bin/auto.rs",
+        "src/bin/auto/main.rs",
+        "tests/auto.rs",
+        "examples/auto.rs",
+        "benches/auto.rs",
+        "tools/helper.rs",
+        "crates/demo/src/sub/main.rs",
+    ] {
+        assert!(
+            !roots.contains(excluded),
+            "suppressed/non-root path must not be a target root: {excluded}: {roots:?}"
+        );
+    }
+
+    // A disabled default `src/main.rs` is not a roots member, so pathless
+    // children use the stem directory (`src/main/helper.rs`); the None-roots
+    // standard fallback still treats `src/main.rs` as a crate root.
+    let rooted = resolve_mod_candidates_with_roots("src/main.rs", "helper", None, Some(&roots))
+        .expect("rooted candidates");
+    assert_eq!(
+        rooted,
+        vec![
+            "src/main/helper.rs".to_string(),
+            "src/main/helper/mod.rs".to_string(),
+        ]
+    );
+    assert_eq!(module_directory_with_roots("src/main.rs", None), "src");
+    let standard = resolve_mod_candidates_with_roots("src/main.rs", "helper", None, None)
+        .expect("standard candidates");
+    assert_eq!(
+        standard,
+        vec!["src/helper.rs".to_string(), "src/helper/mod.rs".to_string()]
+    );
+
+    // An explicit `[[bin]] path` stays a roots member even with
+    // `autobins = false`, so its pathless children resolve against the bin's
+    // parent directory.
+    let cli = resolve_mod_candidates_with_roots("tools/cli.rs", "helper", None, Some(&roots))
+        .expect("cli candidates");
+    assert_eq!(
+        cli,
+        vec![
+            "tools/helper.rs".to_string(),
+            "tools/helper/mod.rs".to_string()
+        ]
+    );
+}
+
+#[test]
+fn r5_p1_4_explicit_loaded_child_uses_parent_dir() {
+    use spawn_check::move_check::resolve_mod_candidates_explicit_loaded as explicit_loaded;
+
+    let declaring = "crates/demo/src/r5/custom.rs";
+
+    // R5 P1-4: a pathless child of an explicitly-loaded non-`mod.rs` file
+    // resolves against that file's PARENT (rustc-verified semantics).
+    let forced = explicit_loaded(declaring, "child", None, None).expect("forced candidates");
+    assert_eq!(
+        forced,
+        vec![
+            "crates/demo/src/r5/child.rs".to_string(),
+            "crates/demo/src/r5/child/mod.rs".to_string(),
+        ]
+    );
+
+    // Ordinary (non-explicit-loaded) resolution keeps the stem directory.
+    let stem =
+        resolve_mod_candidates_with_roots(declaring, "child", None, None).expect("stem candidates");
+    assert_eq!(
+        stem,
+        vec![
+            "crates/demo/src/r5/custom/child.rs".to_string(),
+            "crates/demo/src/r5/custom/child/mod.rs".to_string(),
+        ]
+    );
+
+    // An explicit child `#[path]` joins against the declaring file's parent
+    // under both resolution modes.
+    let explicit_child = resolve_mod_candidates_with_roots(declaring, "child", Some("p.rs"), None)
+        .expect("explicit child candidates");
+    assert_eq!(explicit_child, vec!["crates/demo/src/r5/p.rs".to_string()]);
+    let explicit_child_forced =
+        explicit_loaded(declaring, "child", Some("p.rs"), None).expect("forced explicit");
+    assert_eq!(
+        explicit_child_forced,
+        vec!["crates/demo/src/r5/p.rs".to_string()]
+    );
+
+    // A `mod.rs` declaring file already sits in its module directory.
+    let mod_rs = explicit_loaded("crates/demo/src/r5/mod.rs", "child", None, None).expect("mod.rs");
+    assert_eq!(
+        mod_rs,
+        vec![
+            "crates/demo/src/r5/child.rs".to_string(),
+            "crates/demo/src/r5/child/mod.rs".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn r5_p1_5_cfg_subset_route_matrix() {
+    // (item cfg attr on the moved fn, head edge cfg attr, expected report ok)
+    let cases: &[(&str, &str, bool)] = &[
+        ("", "", true),
+        ("#[cfg(unix)]", "", true),
+        ("#[cfg(unix)]", "#[cfg(unix)]", true),
+        ("#[cfg(unix)]", "#[cfg(windows)]", false),
+        ("#[cfg(unix)]", "#[cfg(all(unix, feature = \"x\"))]", false),
+        (
+            "#[cfg(all(unix, feature = \"x\"))]",
+            "#[cfg(all(unix, feature = \"x\"))]",
+            true,
+        ),
+    ];
+
+    for (item_attr, edge_attr, expected_ok) in cases {
+        let item_src = format!("{item_attr}\nfn r5_cfg_item() -> u32 {{ 1 }}\n");
+        let head = format!("{edge_attr}\nmod r5cfg;\n");
+        let added = [("crates/demo/src/r5cfg.rs", item_src.as_str())];
+        let tree = ["crates/demo/src/lib.rs", "crates/demo/src/r5cfg.rs"];
+        let report = r5_ctx("crates/demo/src/lib.rs", &item_src, &head, &added, &tree);
+        assert_eq!(
+            report.ok, *expected_ok,
+            "item_attr={item_attr:?} edge_attr={edge_attr:?} report={report:?}"
+        );
+        if *expected_ok {
+            assert_eq!(
+                report.moved_items, 1,
+                "cfg-matched move must count one item: {report:?}"
+            );
+        } else {
+            assert!(
+                r4_has_message(&report, "no live module route"),
+                "expected cfg subset violation for {item_attr:?} / {edge_attr:?}: {report:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn r5_p1_5_nested_inline_cfg_stack_accumulates() {
+    // The nested inline wrapper is a VERBATIM-KEPT head item (the same token
+    // vector appears in base and head), exactly as in a pure move that
+    // relocates the leaf item into the file named by the stack's child
+    // `mod r5cfg;`. The route to `crates/demo/src/r5outer/r5cfg.rs`
+    // accumulates the outer block atom `unix` and the inner edge atom
+    // `feature = "x"` -> cumulative set {unix, feature = "x"}.
+    let wrapper = "#[cfg(unix)]\nmod r5outer {\n    #[cfg(feature = \"x\")]\n    mod r5cfg;\n}\n";
+    let tree = ["crates/demo/src/lib.rs", "crates/demo/src/r5outer/r5cfg.rs"];
+
+    // Positive: the moved item itself requires the full accumulated set
+    // (`all(unix, feature = "x")` splits to the same atoms), so the route is
+    // a subset of the item cfg set and the move is accepted.
+    let item_src = "#[cfg(all(unix, feature = \"x\"))]\nfn r5_cfg_nested() -> u32 { 1 }\n";
+    let base = format!("{item_src}\n{wrapper}");
+    let added = [("crates/demo/src/r5outer/r5cfg.rs", item_src)];
+    let ok_report = r5_ctx("crates/demo/src/lib.rs", &base, wrapper, &added, &tree);
+    assert!(
+        ok_report.ok,
+        "cumulative route atoms must be a subset of the item set: {ok_report:?}"
+    );
+    assert_eq!(ok_report.moved_items, 1);
+
+    // Negative: same accumulated route, but the moved item only requires
+    // `unix`; the route's extra `feature = "x"` atom is not a subset of the
+    // item set -> R5 P1-5 cfg compatibility violation.
+    let weak_item = "#[cfg(unix)]\nfn r5_cfg_nested() -> u32 { 1 }\n";
+    let weak_base = format!("{weak_item}\n{wrapper}");
+    let bad_added = [("crates/demo/src/r5outer/r5cfg.rs", weak_item)];
+    let bad = r5_ctx(
+        "crates/demo/src/lib.rs",
+        &weak_base,
+        wrapper,
+        &bad_added,
+        &tree,
+    );
+    assert!(
+        !bad.ok,
+        "over-constrained cumulative route must fail: {bad:?}"
+    );
+    assert!(
+        r4_has_message(&bad, "no live module route"),
+        "expected cumulative cfg subset violation: {bad:?}"
+    );
+    assert!(
+        bad.violations
+            .iter()
+            .any(|v| v.message.contains("observed route cfg sets")
+                && v.message.contains("feature = ")),
+        "the observed cumulative route set must name the extra feature atom: {bad:?}"
+    );
+}
+
+#[test]
+fn r5_p1_7_dual_distinct_routes_same_added_file_fails() {
+    let item = "fn r5_dual_item() -> u32 { 9 }\n";
+    let dual_head = "mod r5dual;\n\n#[path = \"r5dual.rs\"]\nmod r5dual_alias;\n";
+    let tree = ["crates/demo/src/lib.rs", "crates/demo/src/r5dual.rs"];
+    let added = [("crates/demo/src/r5dual.rs", item)];
+
+    let report = r5_ctx("crates/demo/src/lib.rs", item, dual_head, &added, &tree);
+    assert!(
+        !report.ok,
+        "two routes to one added file must fail: {report:?}"
+    );
+    let dual = report
+        .violations
+        .iter()
+        .find(|v| v.message.contains("distinct mod declaration routes"))
+        .expect("P1-7 dual-route violation");
+    assert!(dual.message.contains("2 distinct mod declaration routes"));
+    assert!(dual.message.contains("`mod r5dual`"), "{}", dual.message);
+    assert!(
+        dual.message
+            .contains("`mod r5dual_alias #[path = \"r5dual.rs\"]`"),
+        "{}",
+        dual.message
+    );
+    assert!(
+        dual.message
+            .contains("declared in `crates/demo/src/lib.rs`"),
+        "{}",
+        dual.message
+    );
+
+    // Control: a single pathless route is the legitimate pure-move wiring.
+    let single_head = "mod r5dual;\n";
+    let control = r5_ctx("crates/demo/src/lib.rs", item, single_head, &added, &tree);
+    assert!(control.ok, "single route must pass: {control:?}");
+    assert_eq!(control.moved_items, 1);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r5_p1_8_co_moved_group_retained_rank_containment() {
+    let base = r"macro_rules! keep_rule {
+    () => { 0 };
+}
+
+macro_rules! moved_rule {
+    () => { 1 };
+}
+
+fn first() -> u32 {
+    1
+}
+
+macro_rules! moved_rule2 {
+    () => { 2 };
+}
+
+fn second() -> u32 {
+    2
+}
+";
+    let ordered_target = r"macro_rules! moved_rule {
+    () => { 1 };
+}
+
+fn first() -> u32 {
+    1
+}
+
+macro_rules! moved_rule2 {
+    () => { 2 };
+}
+
+fn second() -> u32 {
+    2
+}
+";
+    let tree: Vec<String> = vec![
+        "crates/demo/src/lib.rs".to_string(),
+        "crates/demo/src/moved.rs".to_string(),
+    ];
+    let added = [("crates/demo/src/moved.rs", ordered_target)];
+
+    // Crossed head: `mod moved;` precedes the retained `keep_rule`, so the
+    // head root rank is 0 while every moved pair counts one retained macro
+    // before it (retained rank 1).
+    let crossed_head = "mod moved;\n\nmacro_rules! keep_rule {\n    () => { 0 };\n}\n";
+    let crossed = verify_pure_move_with_context(
+        "crates/demo/src/lib.rs",
+        base,
+        crossed_head,
+        &added,
+        Some(&tree),
+        None,
+    );
+    assert!(
+        !crossed.ok,
+        "crossed retained-rank placement must fail: {crossed:?}"
+    );
+    let rank_violations: Vec<_> = crossed
+        .violations
+        .iter()
+        .filter(|v| v.message.contains("co-moved group containing"))
+        .collect();
+    assert_eq!(
+        rank_violations.len(),
+        4,
+        "one retained-rank containment violation per moved pair: {crossed:?}"
+    );
+    let joined = rank_violations
+        .iter()
+        .map(|v| v.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("root rank(s) [0]"), "{joined}");
+    assert!(joined.contains("retained rank 1"), "{joined}");
+    for label in [
+        "`macro moved_rule`",
+        "`macro moved_rule2`",
+        "`fn first`",
+        "`fn second`",
+    ] {
+        assert!(
+            joined.contains(label),
+            "missing moved label {label}: {joined}"
+        );
+    }
+    assert!(
+        !crossed
+            .violations
+            .iter()
+            .any(|v| v.message.contains("co-moved group preserves delta")),
+        "the ordered target keeps a constant delta -1, so the delta gate stays quiet: {crossed:?}"
+    );
+
+    // Ordered head: the retained keep_rule precedes `mod moved;` -> root rank 1
+    // contains every pair's retained rank 1 and the R5 containment gate passes.
+    let ordered_head = r"macro_rules! keep_rule {
+    () => { 0 };
+}
+
+mod moved;
+";
+    let ordered = verify_pure_move_with_context(
+        "crates/demo/src/lib.rs",
+        base,
+        ordered_head,
+        &added,
+        Some(&tree),
+        None,
+    );
+    assert!(
+        ordered.ok,
+        "ordered retained-rank placement must pass: {ordered:?}"
+    );
+    assert_eq!(ordered.moved_items, 4);
+    assert!(
+        !ordered
+            .violations
+            .iter()
+            .any(|v| v.message.contains("co-moved group containing")),
+        "no containment violations when head rank contains retained rank: {ordered:?}"
+    );
+}
+
+#[test]
+fn r5_p1_9_nested_include_scanner_catches_opaque_macro_args() {
+    let cases: &[(&str, &str)] = &[
+        ("wrapper!(include_bytes!(\"policy.bin\"));", "include_bytes"),
+        (
+            "cfg_if! { if #[cfg(unix)] { include_str!(\"a.txt\"); } }",
+            "include_str",
+        ),
+        ("outer!(inner!(include!(\"p.inc\")));", "include"),
+        (
+            "wrapper!(crate::include_bytes!(\"p.bin\"));",
+            "include_bytes",
+        ),
+    ];
+
+    for (body, family) in cases {
+        let item_src = format!("fn r5_inc_case() {{ {body} }}\n");
+        let head = "#[path = \"r5inc/load.rs\"]\nmod r5inc_load;\n";
+        let added = [("crates/demo/src/r5inc/load.rs", item_src.as_str())];
+        let tree = ["crates/demo/src/lib.rs", "crates/demo/src/r5inc/load.rs"];
+        let report = r5_ctx("crates/demo/src/lib.rs", &item_src, head, &added, &tree);
+        assert!(
+            !report.ok,
+            "nested include move must fail for {body}: {report:?}"
+        );
+        let inc = report
+            .violations
+            .iter()
+            .find(|v| v.message.contains("source-relative"))
+            .unwrap_or_else(|| panic!("expected include-shift violation for {body}: {report:?}"));
+        assert!(
+            inc.message.contains(&format!("`{family}!`")),
+            "{}",
+            inc.message
+        );
+        assert!(
+            inc.message
+                .contains("`crates/demo/src` -> `crates/demo/src/r5inc`"),
+            "{}",
+            inc.message
+        );
+    }
+
+    // Same-parent control: the target stays in `crates/demo/src`, so the
+    // source-relative include parent directory does not shift.
+    let same_item = "fn r5_inc_same() { wrapper!(include_bytes!(\"policy.bin\")); }\n";
+    let same_head = "#[path = \"r5inc_load.rs\"]\nmod r5inc_load;\n";
+    let same_added = [("crates/demo/src/r5inc_load.rs", same_item)];
+    let same_tree = ["crates/demo/src/lib.rs", "crates/demo/src/r5inc_load.rs"];
+    let same = r5_ctx(
+        "crates/demo/src/lib.rs",
+        same_item,
+        same_head,
+        &same_added,
+        &same_tree,
+    );
+    assert!(same.ok, "same-parent include move must pass: {same:?}");
+    assert!(
+        !same
+            .violations
+            .iter()
+            .any(|v| v.message.contains("source-relative")),
+        "no include shift when parent directories match: {same:?}"
+    );
+
+    // False-positive control: a `macro_rules! include { ... }` DEFINITION has
+    // the family name as a rule identifier followed by a body group with no
+    // `!`; the scanner must not treat it as an include invocation.
+    let rule_src = "macro_rules! include {\n    () => { 1 };\n}\n";
+    let rule_head = "#[path = \"r5inc/rule.rs\"]\nmod r5inc_rule;\n";
+    let rule_added = [("crates/demo/src/r5inc/rule.rs", rule_src)];
+    let rule_tree = ["crates/demo/src/lib.rs", "crates/demo/src/r5inc/rule.rs"];
+    let rule_report = r5_ctx(
+        "crates/demo/src/lib.rs",
+        rule_src,
+        rule_head,
+        &rule_added,
+        &rule_tree,
+    );
+    assert!(
+        rule_report.ok,
+        "macro_rules! include definition must not be scanned as an include call: {rule_report:?}"
+    );
+}
+
+#[test]
+fn r5_p2_1_baseline_caps_and_verified_workspace_on_disk() {
+    let ws = R5TempDir::new("caps");
+    ws.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/spawn-core\", \"crates/spawn-check\"]\n",
+    );
+    ws.write(
+        "crates/spawn-core/Cargo.toml",
+        "[package]\nname = \"spawn-core\"\nversion = \"0.1.0\"\n",
+    );
+    let net = spawn_check::CoreBoundaryToken::StdNet.as_str();
+
+    // time.rs pins one SystemTime site (cap 1); the second site stays live.
+    let time_path = ws.write(
+        "crates/spawn-core/src/time.rs",
+        "fn t_a() { let _ = std::time::SystemTime::now(); }\n\
+         fn t_b() { let _ = std::time::SystemTime::now(); }\n",
+    );
+    let time_src = std::fs::read_to_string(&time_path).expect("read time fixture");
+    let (live, suppressed) =
+        audit_core_purity_ratcheted(&time_path.to_string_lossy().replace('\\', "/"), &time_src);
+    assert_eq!(suppressed, 1, "one SystemTime site suppressed: {live:?}");
+    assert_eq!(
+        live.len(),
+        1,
+        "the excess SystemTime site stays live: {live:?}"
+    );
+    assert!(
+        live[0].message.contains("SystemTime::now"),
+        "{:?}",
+        live[0].message
+    );
+
+    // bridge/config.rs pins two exact `std::net` sites; three sites -> one live.
+    let config_src = format!(
+        "fn c0() {{ let _ = {net}::TcpListener::bind(\"127.0.0.1:0\"); }}\n\
+         fn c1() {{ let _ = {net}::TcpListener::bind(\"127.0.0.1:0\"); }}\n\
+         fn c2() {{ let _ = {net}::TcpListener::bind(\"127.0.0.1:0\"); }}\n"
+    );
+    let config_path = ws.write("crates/spawn-core/src/bridge/config.rs", &config_src);
+    let config_on_disk = std::fs::read_to_string(&config_path).expect("read config fixture");
+    let (live, suppressed) = audit_core_purity_ratcheted(
+        &config_path.to_string_lossy().replace('\\', "/"),
+        &config_on_disk,
+    );
+    assert_eq!(suppressed, 2, "two net sites suppressed: {live:?}");
+    assert_eq!(live.len(), 1, "the excess net site stays live: {live:?}");
+    let needle = format!("`{net}`");
+    assert!(live[0].message.contains(&needle), "{:?}", live[0].message);
+
+    // observe/observer.rs pins one Instant site exactly -> all suppressed.
+    let obs_path = ws.write(
+        "crates/spawn-core/src/observe/observer.rs",
+        "fn o() { let _ = std::time::Instant::now(); }\n",
+    );
+    let obs_src = std::fs::read_to_string(&obs_path).expect("read observer fixture");
+    let (live, suppressed) =
+        audit_core_purity_ratcheted(&obs_path.to_string_lossy().replace('\\', "/"), &obs_src);
+    assert_eq!(suppressed, 1);
+    assert!(
+        live.is_empty(),
+        "the single pinned observer site is suppressed: {live:?}"
+    );
+}
+
+#[test]
+fn r5_p2_1_unverified_and_suffix_collision_trees_never_ratchet() {
+    // A workspace-like tree whose members omit spawn-check is not the attested
+    // Spawn workspace -> the baseline never applies.
+    let fake = R5TempDir::new("fakews");
+    fake.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/spawn-core\"]\n",
+    );
+    fake.write(
+        "crates/spawn-core/Cargo.toml",
+        "[package]\nname = \"spawn-core\"\n",
+    );
+    let time = fake.write(
+        "crates/spawn-core/src/time.rs",
+        "fn t() { let _ = std::time::SystemTime::now(); }\n",
+    );
+    let src = std::fs::read_to_string(&time).expect("read fake time");
+    let (live, suppressed) =
+        audit_core_purity_ratcheted(&time.to_string_lossy().replace('\\', "/"), &src);
+    assert_eq!(suppressed, 0);
+    assert_eq!(live.len(), 1);
+
+    // A bare source tree with no manifests fails closed.
+    let bare = R5TempDir::new("bare");
+    let bare_time = bare.write(
+        "crates/spawn-core/src/time.rs",
+        "fn t() { let _ = std::time::SystemTime::now(); }\n",
+    );
+    let bare_src = std::fs::read_to_string(&bare_time).expect("read bare time");
+    let (live, suppressed) =
+        audit_core_purity_ratcheted(&bare_time.to_string_lossy().replace('\\', "/"), &bare_src);
+    assert_eq!(suppressed, 0);
+    assert_eq!(live.len(), 1);
+
+    // A verified workspace, but the file shares the `time.rs` suffix under
+    // crates/spawn-check rather than the pinned crates/spawn-core path ->
+    // exact path matching refuses the baseline.
+    let collide = R5TempDir::new("collide");
+    collide.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/spawn-core\", \"crates/spawn-check\"]\n",
+    );
+    collide.write(
+        "crates/spawn-core/Cargo.toml",
+        "[package]\nname = \"spawn-core\"\n",
+    );
+    collide.write(
+        "crates/spawn-check/Cargo.toml",
+        "[package]\nname = \"spawn-check\"\n",
+    );
+    let wrong = collide.write(
+        "crates/spawn-check/src/time.rs",
+        "fn t() { let _ = std::time::SystemTime::now(); }\n",
+    );
+    let wrong_src = std::fs::read_to_string(&wrong).expect("read collision time");
+    let (live, suppressed) =
+        audit_core_purity_ratcheted(&wrong.to_string_lossy().replace('\\', "/"), &wrong_src);
+    assert_eq!(suppressed, 0);
+    assert_eq!(live.len(), 1);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r5_p2_1_audit_core_cli_exit_codes() {
+    let bin = env!("CARGO_BIN_EXE_spawn-check");
+    let ws = R5TempDir::new("cli-cap");
+    ws.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/spawn-core\", \"crates/spawn-check\"]\n",
+    );
+    ws.write(
+        "crates/spawn-core/Cargo.toml",
+        "[package]\nname = \"spawn-core\"\n",
+    );
+    let net = spawn_check::CoreBoundaryToken::StdNet.as_str();
+
+    // Exactly the pinned cap counts across all five files (8 sites total).
+    ws.write(
+        "crates/spawn-core/src/bridge/config.rs",
+        &format!(
+            "fn c0() {{ let _ = {net}::TcpListener::bind(\"127.0.0.1:0\"); }}\n\
+             fn c1() {{ let _ = {net}::TcpListener::bind(\"127.0.0.1:0\"); }}\n"
+        ),
+    );
+    ws.write(
+        "crates/spawn-core/src/bridge/killing.rs",
+        "fn k0() { let _ = std::time::Instant::now(); }\n\
+         fn k1() { let _ = std::time::Instant::now(); }\n",
+    );
+    ws.write(
+        "crates/spawn-core/src/bridge/state.rs",
+        "fn s0() { let _ = std::time::Instant::now(); }\n\
+         fn s1() { let _ = std::time::Instant::now(); }\n",
+    );
+    ws.write(
+        "crates/spawn-core/src/observe/observer.rs",
+        "fn o() { let _ = std::time::Instant::now(); }\n",
+    );
+    let time_file = ws.write(
+        "crates/spawn-core/src/time.rs",
+        "fn t() { let _ = std::time::SystemTime::now(); }\n",
+    );
+    let src_dir = ws.path.join("crates/spawn-core/src");
+
+    let ok = std::process::Command::new(bin)
+        .arg("audit-core")
+        .arg(&src_dir)
+        .output()
+        .expect("run spawn-check audit-core cap-exact");
+    assert!(
+        ok.status.success(),
+        "cap-exact baseline tree must exit 0: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&ok.stderr);
+    assert!(
+        stderr.contains("8 pre-existing accepted core-boundary"),
+        "baseline summary expected on stderr: {stderr}"
+    );
+
+    // One extra SystemTime site beyond the cap -> a live diagnostic -> rc1.
+    std::fs::write(
+        &time_file,
+        "fn t0() { let _ = std::time::SystemTime::now(); }\n\
+         fn t1() { let _ = std::time::SystemTime::now(); }\n",
+    )
+    .expect("rewrite time fixture over cap");
+    let over = std::process::Command::new(bin)
+        .arg("audit-core")
+        .arg(&src_dir)
+        .output()
+        .expect("run spawn-check audit-core over cap");
+    assert_eq!(
+        over.status.code(),
+        Some(1),
+        "over-cap tree must exit 1: {}",
+        String::from_utf8_lossy(&over.stderr)
+    );
+
+    // An unrelated tree with a bare impurity never attests the baseline -> rc1.
+    let unrelated = R5TempDir::new("cli-unrelated");
+    let u_time = unrelated.write(
+        "crates/spawn-core/src/time.rs",
+        "fn t() { let _ = std::time::SystemTime::now(); }\n",
+    );
+    let u_dir = u_time.parent().expect("time parent").to_path_buf();
+    let raw = std::process::Command::new(bin)
+        .arg("audit-core")
+        .arg(&u_dir)
+        .output()
+        .expect("run audit-core on unrelated tree");
+    assert_eq!(
+        raw.status.code(),
+        Some(1),
+        "unverified tree must exit 1: {}",
+        String::from_utf8_lossy(&raw.stderr)
+    );
+
+    // A symlinked ancestor of the audit root is rejected fail-closed -> rc2.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link_root = R5TempDir::new("cli-symlink");
+        let real = link_root.path.join("real");
+        std::fs::create_dir_all(real.join("src")).expect("create real src");
+        std::fs::write(real.join("src/time.rs"), "fn t() {}\n").expect("write real time");
+        let link = link_root.path.join("link");
+        symlink(&real, &link).expect("create symlink ancestor");
+        let linked_src = link.join("src");
+        let sym = std::process::Command::new(bin)
+            .arg("audit-core")
+            .arg(&linked_src)
+            .output()
+            .expect("run audit-core through symlink ancestor");
+        assert_eq!(
+            sym.status.code(),
+            Some(2),
+            "symlinked ancestor must exit 2: {}",
+            String::from_utf8_lossy(&sym.stderr)
+        );
+    }
+}
+
+#[test]
+fn r5_p2_5_ambiguity_scoped_to_reachable_files() {
+    // An ADDED but unreachable file (`orphan.rs`) declares a pathless
+    // `mod dup;` whose two candidate layouts both exist in the tree (and are
+    // themselves added, so the activation gate exempts them). The orphan
+    // subtree is not reachable from the head source, so the R5 ambiguity
+    // scan must ignore it and the whole report stays clean.
+    let moved = "fn r5_amb_live() -> u32 { 5 }\n";
+    let head = "mod r5amb;\n";
+    let added = [
+        ("crates/demo/src/r5amb.rs", moved),
+        ("crates/demo/src/orphan.rs", "mod dup;\n"),
+        ("crates/demo/src/orphan/dup.rs", "\n"),
+        ("crates/demo/src/orphan/dup/mod.rs", "\n"),
+    ];
+    let tree = [
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/r5amb.rs",
+        "crates/demo/src/orphan.rs",
+        "crates/demo/src/orphan/dup.rs",
+        "crates/demo/src/orphan/dup/mod.rs",
+    ];
+    let report = r5_ctx("crates/demo/src/lib.rs", moved, head, &added, &tree);
+    assert!(
+        report.ok,
+        "unreachable ambiguous orphan must be out of ambiguity scope: {report:?}"
+    );
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.message.contains("ambiguous module layout")),
+        "no ambiguity diagnostic for an unreachable subtree: {report:?}"
+    );
+}
+
+#[test]
+fn r5_p2_5_reachable_added_and_nested_inline_ambiguity() {
+    // (a) A reachable added file loaded through an explicit #[path] is itself
+    //     the declaring file for a pathless child; the R5 P1-4 parent rule
+    //     makes the child's two layouts ambiguous.
+    let parent_item = "fn r5_amb_parent() -> u32 { 3 }\n\nmod dup;\n";
+    let head_a = "#[path = \"r5/r5custom.rs\"]\nmod r5custom;\n";
+    let added_a = [
+        ("crates/demo/src/r5/r5custom.rs", parent_item),
+        ("crates/demo/src/r5/dup.rs", "\n"),
+        ("crates/demo/src/r5/dup/mod.rs", "\n"),
+    ];
+    let tree_a = [
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/r5/r5custom.rs",
+        "crates/demo/src/r5/dup.rs",
+        "crates/demo/src/r5/dup/mod.rs",
+    ];
+    let report_a = r5_ctx(
+        "crates/demo/src/lib.rs",
+        "fn r5_amb_parent() -> u32 { 3 }\n",
+        head_a,
+        &added_a,
+        &tree_a,
+    );
+    assert!(
+        !report_a.ok,
+        "explicit-loaded parent ambiguity must fail: {report_a:?}"
+    );
+    let amb_a = report_a
+        .violations
+        .iter()
+        .find(|v| v.message.contains("ambiguous module layout"))
+        .expect("ambiguity violation for explicit-loaded child");
+    assert!(
+        amb_a
+            .message
+            .contains("`mod dup;` declared in `crates/demo/src/r5/r5custom.rs`"),
+        "{}",
+        amb_a.message
+    );
+    assert!(
+        amb_a.message.contains("`crates/demo/src/r5/dup.rs`"),
+        "{}",
+        amb_a.message
+    );
+    assert!(
+        amb_a.message.contains("`crates/demo/src/r5/dup/mod.rs`"),
+        "{}",
+        amb_a.message
+    );
+
+    // (b) A nested inline `mod inner { mod dup; }` in the head source uses the
+    //     virtual declaring path `crates/demo/src/inner/mod.rs` for the child.
+    let nested_item = "fn r5_nested_amb() -> u32 { 3 }\n";
+    let head_b = "mod r5amb;\n\nmod inner {\n    mod dup;\n}\n";
+    let added_b = [("crates/demo/src/r5amb.rs", nested_item)];
+    let tree_b = [
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/r5amb.rs",
+        "crates/demo/src/inner/dup.rs",
+        "crates/demo/src/inner/dup/mod.rs",
+    ];
+    let report_b = r5_ctx(
+        "crates/demo/src/lib.rs",
+        nested_item,
+        head_b,
+        &added_b,
+        &tree_b,
+    );
+    assert!(
+        !report_b.ok,
+        "nested inline ambiguity must fail: {report_b:?}"
+    );
+    let amb_b = report_b
+        .violations
+        .iter()
+        .find(|v| v.message.contains("ambiguous module layout"))
+        .expect("ambiguity violation for nested inline child");
+    assert!(
+        amb_b
+            .message
+            .contains("`mod dup;` declared in `crates/demo/src/inner/mod.rs`"),
+        "{}",
+        amb_b.message
+    );
+    assert!(
+        amb_b.message.contains("`crates/demo/src/inner/dup.rs`"),
+        "{}",
+        amb_b.message
+    );
+    assert!(
+        amb_b.message.contains("`crates/demo/src/inner/dup/mod.rs`"),
+        "{}",
+        amb_b.message
+    );
+}
+
+#[test]
+fn r5_p2_6_block_local_alias_shadow_removes_stale_std_binding() {
+    // (A) A block-local `mod fs` shadows the file-level `use std::fs;` alias
+    //     for the whole function body. The only remaining diagnostic is the
+    //     unavoidable import-site finding; the call must not be attributed to
+    //     the host `std::fs` path.
+    let shadow_mod = "use std::fs;\n\nfn r5_shadow_mod() {\n    mod fs {\n        pub fn read_to_string(_path: &str) -> std::io::Result<String> {\n            Ok(String::new())\n        }\n    }\n    let _ = fs::read_to_string(\"x\");\n}\n";
+    let diags_a = audit_core_purity("crates/spawn-core/src/r5_shadow.rs", shadow_mod);
+    let import_a: Vec<_> = diags_a
+        .iter()
+        .filter(|d| d.message.contains("disallowed host IO/clock import"))
+        .collect();
+    let path_a: Vec<_> = diags_a
+        .iter()
+        .filter(|d| d.message.contains("disallowed host IO/clock path"))
+        .collect();
+    assert_eq!(
+        import_a.len(),
+        1,
+        "the file-level use is still reported: {diags_a:?}"
+    );
+    assert!(
+        path_a.is_empty(),
+        "block-local `mod fs` must shadow the stale std alias: {path_a:?}"
+    );
+
+    // (B) A nested block's `use crate::storage::fs;` removes the inherited
+    //     std alias for that block only; after the block closes the outer
+    //     `fs` resolves to `std::fs` again and is flagged at the outer line.
+    let shadow_use = "use std::fs;\n\nfn r5_shadow_use() {\n    {\n        use crate::storage::fs;\n        let _ = fs::read_to_string(\"inner\");\n    }\n    let _ = fs::read_to_string(\"outer\");\n}\n";
+    let diags_b = audit_core_purity("crates/spawn-core/src/r5_shadow_use.rs", shadow_use);
+    let path_b: Vec<_> = diags_b
+        .iter()
+        .filter(|d| d.message.contains("disallowed host IO/clock path"))
+        .collect();
+    assert_eq!(
+        path_b.len(),
+        1,
+        "only the restored outer call flags: {diags_b:?}"
+    );
+    let outer_line = shadow_use
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("read_to_string(\"outer\")"))
+        .map(|(idx, _)| idx + 1)
+        .expect("outer call line");
+    assert_eq!(path_b[0].line, outer_line, "{}", path_b[0].message);
+    let inner_line = shadow_use
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("read_to_string(\"inner\")"))
+        .map(|(idx, _)| idx + 1)
+        .expect("inner call line");
+    assert_ne!(path_b[0].line, inner_line);
+
+    // (C) Control: without a shadow, the `use std::fs` import and the call
+    //     path are both diagnosed and the call renders the canonical std path.
+    let plain = "use std::fs;\n\nfn r5_plain_fs() {\n    let _ = fs::read_to_string(\"x\");\n}\n";
+    let diags_c = audit_core_purity("crates/spawn-core/src/r5_plain.rs", plain);
+    let path_c: Vec<_> = diags_c
+        .iter()
+        .filter(|d| d.message.contains("disallowed host IO/clock path"))
+        .collect();
+    let import_c: Vec<_> = diags_c
+        .iter()
+        .filter(|d| d.message.contains("disallowed host IO/clock import"))
+        .collect();
+    assert_eq!(import_c.len(), 1);
+    assert_eq!(
+        path_c.len(),
+        1,
+        "the unshadowed call must flag: {diags_c:?}"
+    );
+    assert!(
+        path_c[0].message.contains("`std::fs`"),
+        "alias rewrite must render the canonical std path: {}",
+        path_c[0].message
+    );
+}
+
+#[test]
+fn r5_p2_7_async_closure_dataflow_credits_live_bodies() {
+    // Positive shapes: the assertion inside a live async/closure body is
+    // credited through the R5 dataflow traversal. The call operand
+    // `r5_marker()` keeps every assert non-tautological.
+    let positives = [
+        "let fut = async { assert_eq!(r5_marker(), 1); };\n    fut.await;",
+        "let f = || { assert_eq!(r5_marker(), 1); };\n    f();",
+        "let f = || async { assert_eq!(r5_marker(), 1); };\n    f().await;",
+        "(async || { assert_eq!(r5_marker(), 1); })().await;",
+        "{ let f = || { assert_eq!(r5_marker(), 1); }; f(); }",
+    ];
+    for body in positives {
+        let diags = r5_test_diags(body);
+        let no_assert = r5_no_assertions(&diags);
+        assert!(
+            no_assert.is_empty(),
+            "a live closure/async body must credit its assertion for {body:?}: {diags:?}"
+        );
+    }
+
+    // Negative shapes: a stale closure binding removed by a later rebind, and
+    // a closure that is merely aliased but never called, must not credit the
+    // deferred body -> exactly one NoAssertions naming the wrapped test.
+    let negatives = [
+        "let f = || { assert_eq!(r5_marker(), 1); };\n    let f = 42;\n    f();",
+        "let f = || { assert_eq!(r5_marker(), 1); };\n    let g = f;",
+    ];
+    for body in negatives {
+        let diags = r5_test_diags(body);
+        let no_assert = r5_no_assertions(&diags);
+        assert_eq!(
+            no_assert.len(),
+            1,
+            "uncalled/rebound closure must yield one NoAssertions for {body:?}: {diags:?}"
+        );
+        assert!(
+            no_assert[0].message.contains("r5_case"),
+            "diagnostic must name the wrapped test: {:?}",
+            no_assert[0].message
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.kind == CheckKind::TautologicalAssertion),
+            "call-operand asserts are never tautological: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn r5_p2_8_nested_paren_composites_are_tautological() {
+    // R5 StripParens bottom-up unwrapping makes parenthesis-wrapped composite
+    // literals compare structurally equal to their unwrapped spellings.
+    let positives = [
+        "assert_eq!((2, (3)), (2, 3));",
+        "assert_eq!([(1), (2)], [1, 2]);",
+        "assert_eq!([(1)], [1]);",
+        "assert_eq!(((1)), (1));",
+    ];
+    for fragment in positives {
+        let msgs = r3_taut_messages(fragment);
+        assert!(
+            !msgs.is_empty(),
+            "nested-paren composite must be flagged tautological: {fragment}"
+        );
+    }
+
+    // Unequal composites, arithmetic, variables and length mismatches stay
+    // non-tautological and the assertion still counts as a real check.
+    let negatives = [
+        "assert_eq!([(1)], [2]);",
+        "assert_eq!((1 + 1), 2);",
+        "let x = 1; assert_eq!([(x)], [x]);",
+        "assert_eq!([(1)], [1, 2]);",
+    ];
+    for fragment in negatives {
+        let msgs = r3_taut_messages(fragment);
+        assert!(
+            msgs.is_empty(),
+            "non-equal nested composites are not tautologies: {fragment}: {msgs:?}"
+        );
+        let diags = r5_test_diags(fragment);
+        assert!(
+            r5_no_assertions(&diags).is_empty(),
+            "a non-tautological assert still counts: {fragment}: {diags:?}"
+        );
+    }
 }

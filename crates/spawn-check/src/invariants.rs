@@ -6,6 +6,8 @@
 //!   commit-map resolution is expected (issues #173 / #177 / #178 / #385).
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path as StdPath, PathBuf};
 
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -83,20 +85,34 @@ impl CoreBoundaryToken {
 /// `production_std_net_ratchet_matches_phase2d_allowlist`, which pins the
 /// standard-library networking path to `bridge/config.rs`).
 ///
-/// This baseline is an EXACT ratchet in the same spirit: a diagnostic is
-/// suppressed only when its path ends with [`Self::path_suffix`] AND its message
-/// renders [`Self::forbidden_token`]. A new impurity in a baselined file under
-/// a different forbidden kind, or any finding in any other file, is still
-/// reported and fails the command. Removing a pinned site must shrink this
-/// table together with the pinning `r4_p2_5_*` test in
+/// This baseline is an EXACT, runtime-capped ratchet (Codex High R5 P2-1):
+/// a diagnostic is suppressed only when ALL of the following hold:
+/// 1. the audited file lives inside a verified Spawn workspace — an ancestor
+///    `Cargo.toml` declares `[workspace].members` containing both
+///    `crates/spawn-core` and `crates/spawn-check`, and
+///    `<ws>/crates/spawn-core/Cargo.toml` declares `[package] name =
+///    "spawn-core"`;
+/// 2. the file's path relative to that verified workspace root, slash
+///    normalized, equals [`Self::path_suffix`] exactly (never a loose suffix
+///    match on arbitrary `/tmp/...` trees);
+/// 3. the diagnostic message renders [`Self::forbidden_token`];
+/// 4. fewer than [`Self::max_count`] matching sites have already been
+///    suppressed for that `(rel path, token)` group in line order — every
+///    site beyond the cap stays a live diagnostic and fails the command.
+///
+/// Removing a pinned site must shrink this table together with the pinning
+/// `r4_p2_5_*` / `r5_p2_1_*` tests in
 /// `crates/spawn-check/tests/static_checks.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CorePurityBaselineEntry {
-    /// Trailing path match (forward slashes) against the diagnostic path,
+    /// Exact forward-slash path relative to the verified Spawn workspace root,
     /// e.g. `crates/spawn-core/src/bridge/config.rs`.
     pub path_suffix: &'static str,
     /// Canonical forbidden token rendered in the diagnostic message.
     pub forbidden_token: CoreBoundaryToken,
+    /// Maximum number of matching sites in this file that may be suppressed at
+    /// runtime. The exact counts match the eight pinned R4 sites.
+    pub max_count: usize,
 }
 
 /// Exact ratchet of the eight pre-existing accepted `audit-core` findings in
@@ -108,61 +124,160 @@ pub const CORE_PURITY_BASELINE: &[CorePurityBaselineEntry] = &[
     CorePurityBaselineEntry {
         path_suffix: "crates/spawn-core/src/bridge/config.rs",
         forbidden_token: CoreBoundaryToken::StdNet,
+        max_count: 2,
     },
     CorePurityBaselineEntry {
         path_suffix: "crates/spawn-core/src/bridge/killing.rs",
         forbidden_token: CoreBoundaryToken::InstantNow,
+        max_count: 2,
     },
     CorePurityBaselineEntry {
         path_suffix: "crates/spawn-core/src/bridge/state.rs",
         forbidden_token: CoreBoundaryToken::InstantNow,
+        max_count: 2,
     },
     CorePurityBaselineEntry {
         path_suffix: "crates/spawn-core/src/observe/observer.rs",
         forbidden_token: CoreBoundaryToken::InstantNow,
+        max_count: 1,
     },
     CorePurityBaselineEntry {
         path_suffix: "crates/spawn-core/src/time.rs",
         forbidden_token: CoreBoundaryToken::SystemTimeNow,
+        max_count: 1,
     },
 ];
 
-/// Test a diagnostic path against a baseline suffix with slash normalization.
-fn path_ends_with_baseline_suffix(path: &str, suffix: &str) -> bool {
-    let normalized = path.replace('\\', "/");
-    normalized == suffix || normalized.ends_with(&format!("/{suffix}"))
+/// Make an audited path absolute against the process CWD when it is relative.
+fn absolutize_audit_path(path: &str) -> PathBuf {
+    let candidate = StdPath::new(path);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(candidate)
+    }
 }
 
-/// Return `true` when `diag` is one of the exact pinned baseline findings.
+/// Verify that `dir` is the genuine Spawn workspace root: its `Cargo.toml`
+/// declares a `[workspace].members` list containing both `crates/spawn-core`
+/// and `crates/spawn-check`, and the spawn-core member manifest declares
+/// `[package] name = "spawn-core"`. Any parse/IO failure fails closed to
+/// `false` (no baseline applies to an unverified tree).
+fn verified_spawn_workspace(dir: &StdPath) -> bool {
+    let root_manifest = dir.join("Cargo.toml");
+    let Ok(root_text) = fs::read_to_string(&root_manifest) else {
+        return false;
+    };
+    let Ok(root_value) = toml::from_str::<toml::Value>(&root_text) else {
+        return false;
+    };
+    let Some(members) = root_value
+        .get("workspace")
+        .and_then(|workspace| workspace.get("members"))
+        .and_then(|members| members.as_array())
+    else {
+        return false;
+    };
+    let has_member = |wanted: &str| members.iter().any(|member| member.as_str() == Some(wanted));
+    if !has_member("crates/spawn-core") || !has_member("crates/spawn-check") {
+        return false;
+    }
+    let core_manifest = dir.join("crates/spawn-core/Cargo.toml");
+    let Ok(core_text) = fs::read_to_string(&core_manifest) else {
+        return false;
+    };
+    let Ok(core_value) = toml::from_str::<toml::Value>(&core_text) else {
+        return false;
+    };
+    core_value
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(|name| name.as_str())
+        == Some("spawn-core")
+}
+
+/// Resolve the exact baseline entry for an audited file path by walking its
+/// ancestor directories to a verified Spawn workspace and matching the
+/// slash-normalized workspace-relative path against
+/// [`CORE_PURITY_BASELINE`] exactly. Returns `None` for paths outside a
+/// genuine Spawn workspace or for relative paths that do not equal a pinned
+/// entry.
+fn baseline_entry_for_path(path: &str) -> Option<&'static CorePurityBaselineEntry> {
+    let lexical = absolutize_audit_path(path);
+    // Canonicalize when the file exists so symlinked/`..` spellings resolve to
+    // the real tree; fall back to the lexical absolute path for in-memory
+    // fixtures whose path does not exist on disk.
+    let file_path = fs::canonicalize(&lexical).unwrap_or(lexical);
+    let mut dir = if file_path.is_dir() {
+        file_path.clone()
+    } else {
+        file_path.parent()?.to_path_buf()
+    };
+    loop {
+        if verified_spawn_workspace(&dir) {
+            let rel = file_path.strip_prefix(&dir).ok()?;
+            let rel_slash = rel.to_string_lossy().replace('\\', "/");
+            return CORE_PURITY_BASELINE
+                .iter()
+                .find(|entry| entry.path_suffix == rel_slash);
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// Return `true` when `diag` corresponds to a pinned baseline entry for the
+/// genuine Spawn workspace containing `path` and renders that entry's token.
+///
+/// This is the stateless per-diagnostic predicate; the runtime count cap is
+/// enforced by [`audit_core_purity_ratcheted`] (Codex High R5 P2-1).
 #[must_use]
 pub fn is_accepted_core_boundary_diagnostic(path: &str, diag: &Diagnostic) -> bool {
     if diag.kind != CheckKind::ImpureCoreIo {
         return false;
     }
-    CORE_PURITY_BASELINE.iter().any(|entry| {
-        path_ends_with_baseline_suffix(path, entry.path_suffix)
-            && diag
-                .message
-                .contains(&format!("`{}`", entry.forbidden_token.as_str()))
-    })
+    let Some(entry) = baseline_entry_for_path(path) else {
+        return false;
+    };
+    diag.message
+        .contains(&format!("`{}`", entry.forbidden_token.as_str()))
 }
 
-/// Run [`audit_core_purity`] and partition out the exact
-/// [`CORE_PURITY_BASELINE`] ratchet entries.
+/// Run [`audit_core_purity`] and apply the runtime-capped
+/// [`CORE_PURITY_BASELINE`] ratchet.
 ///
-/// Returns the live diagnostics (which still make the CLI fail with exit `1`)
-/// and the number of suppressed baseline findings.
+/// For a file that resolves to a verified pinned entry, matching diagnostics
+/// for the entry's token are sorted by `(line, column)` and the first
+/// `max_count` are suppressed; every excess site, every diagnostic of another
+/// token, and every diagnostic in a tree that is not a verified Spawn
+/// workspace is returned live (so the CLI fails with exit `1`).
+///
+/// Returns the live diagnostics and the number of suppressed baseline
+/// findings.
 pub fn audit_core_purity_ratcheted(path: &str, source: &str) -> (Vec<Diagnostic>, usize) {
     let raw = audit_core_purity(path, source);
+    let Some(entry) = baseline_entry_for_path(path) else {
+        return (raw, 0);
+    };
+    let needle = format!("`{}`", entry.forbidden_token.as_str());
+    let mut matched = Vec::new();
     let mut live = Vec::new();
-    let mut suppressed = 0usize;
     for diag in raw {
-        if is_accepted_core_boundary_diagnostic(path, &diag) {
-            suppressed += 1;
+        if diag.kind == CheckKind::ImpureCoreIo && diag.message.contains(&needle) {
+            matched.push(diag);
         } else {
             live.push(diag);
         }
     }
+    matched.sort_by_key(|diag| (diag.line, diag.column));
+    let cap = entry.max_count;
+    let suppressed = matched.len().min(cap);
+    live.extend(matched.into_iter().skip(cap));
+    live.sort_by_key(|diag| (diag.line, diag.column));
     (live, suppressed)
 }
 
@@ -195,6 +310,8 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             })
             .collect();
         self.prescan_scope_uses(&uses);
+        // R5 P2-6: direct item declarations shadow same-named outer aliases.
+        self.prescan_item_shadows(node.items.iter());
         visit::visit_file(self, node);
     }
 
@@ -218,6 +335,8 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             // R4 P2-4: fixed-point prescan makes intra-module chained aliases
             // order-independent as well.
             self.prescan_scope_uses(&uses);
+            // R5 P2-6: module-local item names shadow imported aliases.
+            self.prescan_item_shadows(items.iter());
         }
         visit::visit_item_mod(self, node);
         self.aliases = parent_aliases;
@@ -246,6 +365,18 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             })
             .collect();
         self.prescan_scope_uses(&uses);
+        // R5 P2-6: direct local item declarations (`mod`, `fn`, `struct`,
+        // `enum`, `type`, ...) shadow any same-named std alias cloned from
+        // the enclosing scope.
+        let direct_items: Vec<&syn::Item> = node
+            .stmts
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::Item(item) => Some(item),
+                _ => None,
+            })
+            .collect();
+        self.prescan_item_shadows(direct_items.iter().copied());
         visit::visit_block(self, node);
         self.aliases = parent_aliases;
     }
@@ -291,6 +422,22 @@ impl<'ast> PurityVisitor<'_> {
             }
             if self.aliases == snapshot {
                 break;
+            }
+        }
+    }
+
+    /// Remove alias bindings for every name declared by the given direct
+    /// scope items. A local item with the same name as an outer `std` alias
+    /// shadows it for the whole scope (items are visible throughout their
+    /// enclosing block/module), so path resolution must not keep resolving
+    /// that name to the host standard library (Codex High R5 P2-6).
+    fn prescan_item_shadows<'b, I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = &'b syn::Item>,
+    {
+        for item in items {
+            if let Some(name) = item_bound_ident(item) {
+                self.aliases.remove(&name);
             }
         }
     }
@@ -430,6 +577,13 @@ impl<'ast> PurityVisitor<'_> {
                 self.push_import_diag(leaf, &canonical_name);
             }
             self.aliases.insert(local_name, canonical);
+        } else {
+            // Codex High R5 P2-6: a local import that does NOT resolve to a
+            // `std` path (e.g. `use crate::time::Instant;`) binds the same
+            // local name to a pure crate item and must remove any stale
+            // `std` alias inherited from an outer scope, otherwise later
+            // `Instant::now()` calls are falsely attributed to the host clock.
+            self.aliases.remove(&local_name);
         }
     }
 
@@ -470,6 +624,26 @@ fn has_cfg_test(attrs: &[Attribute]) -> bool {
         }
         false
     })
+}
+
+/// Return the name bound in the type/value namespace by a direct item
+/// declaration, for alias-shadow removal (Codex High R5 P2-6). `use` items
+/// are handled separately by the use-tree prescan; `impl` blocks and
+/// `macro_rules!` do not bind a type/value path name.
+fn item_bound_ident(item: &syn::Item) -> Option<String> {
+    let ident = match item {
+        syn::Item::Mod(node) => &node.ident,
+        syn::Item::Fn(node) => &node.sig.ident,
+        syn::Item::Struct(node) => &node.ident,
+        syn::Item::Enum(node) => &node.ident,
+        syn::Item::Type(node) => &node.ident,
+        syn::Item::Union(node) => &node.ident,
+        syn::Item::Trait(node) => &node.ident,
+        syn::Item::Const(node) => &node.ident,
+        syn::Item::Static(node) => &node.ident,
+        _ => return None,
+    };
+    Some(ident.to_string())
 }
 
 fn forbidden_std_sub(ident: &str) -> Option<String> {
