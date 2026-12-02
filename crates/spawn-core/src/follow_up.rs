@@ -10,9 +10,10 @@
 //!
 //! Pure domain only: zero IO, zero clocks, zero `async` and no dependencies
 //! beyond `std`, `serde`, `thiserror`, the shared primitives
-//! [`crate::id::{CommandId, SessionId}`] and [`crate::time::Timestamp`], and
-//! [`crate::redact::redact`]. The caller supplies every instant and the
-//! current open count, so every rule here is deterministic and testable.
+//! [`crate::id::CommandId`], [`crate::id::SessionId`] and
+//! [`crate::time::Timestamp`], and [`crate::redact::redact`]. The caller
+//! supplies every instant and the current open count, so every rule here is
+//! deterministic and testable.
 
 use std::fmt;
 use std::str::FromStr;
@@ -71,7 +72,7 @@ pub enum When {
 impl When {
     /// Resolve the variant to an absolute due instant.
     ///
-    /// `In(delay)` accepts `delay` within [`MIN_DELAY_MS`..=`MAX_DELAY_MS`]
+    /// `In(delay)` accepts `delay` within [`MIN_DELAY_MS`]..=[`MAX_DELAY_MS`]
     /// and adds it to `now` with saturating arithmetic, so a near-`i64::MAX`
     /// instant never wraps. `At(due)` derives the lead as
     /// `due.0.saturating_sub(now.0)` and applies the same bounds; the
@@ -198,8 +199,9 @@ pub struct FollowUpKey(String);
 impl FollowUpKey {
     /// Validate and wrap a raw key.
     ///
-    /// Checks run in contract order: blank (including whitespace-only)
-    /// first, then the byte cap, then control characters.
+    /// Checks run in the #416 contract order shared with
+    /// [`FollowUpNote::new`]: blank (including whitespace-only) first, then
+    /// Unicode control characters, then the UTF-8 byte cap.
     ///
     /// # Errors
     ///
@@ -209,11 +211,11 @@ impl FollowUpKey {
         if raw.trim().is_empty() {
             return Err(KeyError::Empty);
         }
-        if raw.len() > MAX_KEY_BYTES {
-            return Err(KeyError::TooLong);
-        }
         if raw.chars().any(char::is_control) {
             return Err(KeyError::ControlChar);
+        }
+        if raw.len() > MAX_KEY_BYTES {
+            return Err(KeyError::TooLong);
         }
         Ok(Self(raw))
     }
@@ -277,14 +279,21 @@ impl FollowUpNote {
     /// Validate, redact and wrap a raw note.
     ///
     /// The raw checks run in order: blank, line breaks, control characters,
-    /// then the raw byte cap. After redaction the byte cap and blankness are
-    /// re-checked against the text that would actually be stored.
+    /// then the raw byte cap. Redaction is then driven to a fixed point: the
+    /// redactor's staged patterns can re-interpret marker-adjacent text (for
+    /// example `--password=,&` redacts to `--password=[redacted]&` on the
+    /// first pass and to `--password=[redacted]` on the second), so iterating
+    /// guarantees the stored form is stable under another `redact` and thus
+    /// survives byte-for-byte JSON replay in the #417 control log. Finally
+    /// the fixed-point property and the stored byte cap are checked
+    /// fail-closed.
     ///
     /// # Errors
     ///
     /// Returns the first violated [`NoteError`], including
     /// [`NoteError::TooLong`] when redaction expands the note past
-    /// [`MAX_NOTE_BYTES`].
+    /// [`MAX_NOTE_BYTES`] or the bounded fixed-point iteration does not
+    /// converge.
     pub fn new(raw: impl Into<String>) -> Result<Self, NoteError> {
         let raw = raw.into();
         if raw.trim().is_empty() {
@@ -299,12 +308,16 @@ impl FollowUpNote {
         if raw.len() > MAX_NOTE_BYTES {
             return Err(NoteError::TooLong);
         }
-        let redacted = redact(&raw);
-        if redacted.len() > MAX_NOTE_BYTES {
-            return Err(NoteError::TooLong);
+        let mut redacted = redact(&raw);
+        for _ in 0..8 {
+            let next = redact(&redacted);
+            if next == redacted {
+                break;
+            }
+            redacted = next;
         }
-        if redacted.trim().is_empty() {
-            return Err(NoteError::Empty);
+        if redact(&redacted) != redacted || redacted.len() > MAX_NOTE_BYTES {
+            return Err(NoteError::TooLong);
         }
         Ok(Self(redacted))
     }
@@ -351,14 +364,17 @@ pub enum Refusal {
     /// The note failed validation or the redaction fail-closed check.
     #[error(transparent)]
     Note(#[from] NoteError),
-    /// The lead time failed the bounds or saturation rules.
+    /// The lead time falls outside [`MIN_DELAY_MS`]..=[`MAX_DELAY_MS`].
     #[error(transparent)]
     Time(#[from] TimeError),
 }
 
 /// The wire request to create one follow-up. Unknown fields are rejected so
 /// the contract stays closed as later slices add fields deliberately.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` is implemented manually (see the [`fmt::Debug`] impl below) so
+/// that `format!("{request:?}")` never echoes a raw credential in `note`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     /// When the follow-up becomes due: `{"in": <delay-ms>}` or
@@ -368,6 +384,22 @@ pub struct Request {
     pub note: String,
     /// The caller-chosen idempotency key, unique within the session.
     pub key: String,
+}
+
+// The derived `Debug` would print `note` verbatim, leaking any credential
+// the caller put in the request into logs and panic messages. Render the
+// note through the same redactor the constructor uses; `when` and `key`
+// carry no secret material by contract.
+impl fmt::Debug for Request {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_note = redact(&self.note);
+        formatter
+            .debug_struct("Request")
+            .field("when", &self.when)
+            .field("note", &redacted_note)
+            .field("key", &self.key)
+            .finish()
+    }
 }
 
 /// A [`Request`] that passed every structural bound and the redaction
@@ -856,6 +888,110 @@ mod tests {
             .validate(NOW, 0),
             Err(Refusal::Note(NoteError::TooLong))
         );
+
+        // --- R3 mutation-killing cases -----------------------------------
+
+        // Key cap is UTF-8 BYTES, not `char` count: 238 ASCII `k` plus one
+        // `é` (2 bytes) is 240 bytes / 239 chars and is accepted; 239 `k`
+        // plus `é` is 241 bytes / 240 chars and is TooLong. A char-count
+        // cap (or an off-by-one byte bound) flips one of these.
+        let key_prefix_238 = "k".repeat(MAX_KEY_BYTES - 2);
+        let key_240_bytes = format!("{key_prefix_238}é");
+        assert_eq!(key_240_bytes.len(), MAX_KEY_BYTES);
+        assert_eq!(key_240_bytes.chars().count(), MAX_KEY_BYTES - 1);
+        assert!(FollowUpKey::new(key_240_bytes).is_ok());
+        let key_prefix_239 = "k".repeat(MAX_KEY_BYTES - 1);
+        let key_241_bytes = format!("{key_prefix_239}é");
+        assert_eq!(key_241_bytes.len(), MAX_KEY_BYTES + 1);
+        assert_eq!(key_241_bytes.chars().count(), MAX_KEY_BYTES);
+        assert_eq!(FollowUpKey::new(key_241_bytes), Err(KeyError::TooLong));
+
+        // The RAW note byte cap fires before redaction even when redaction
+        // would shrink the text: `"Bearer "` (7 bytes) plus 1510 `a` is
+        // 1517 raw bytes, while the bearer stage reduces it to 17 bytes
+        // (`"Bearer [redacted]"`). Moving the raw cap after redaction (or
+        // dropping it) would wrongly accept this.
+        let raw_over_cap_shrinks = format!("Bearer {}", "a".repeat(1_510));
+        assert_eq!(raw_over_cap_shrinks.len(), 1_517);
+        assert_eq!(redact(&raw_over_cap_shrinks).len(), 17);
+        assert_eq!(
+            FollowUpNote::new(raw_over_cap_shrinks),
+            Err(NoteError::TooLong)
+        );
+
+        // The POST-redaction cap is also bytes, not chars: 428 `é`
+        // (856 bytes) plus ten `" Bearer 12345678"` units (160 bytes) is
+        // 1016 raw bytes (under the raw cap; 588 chars). Redaction replaces
+        // each 8-digit token with the 10-byte marker, growing the stored
+        // form to 1036 bytes while it holds only 608 chars (≤ 1024). A
+        // char-count post-check would accept this overflow.
+        let redaction_grows_past_byte_cap =
+            format!("{}{}", "é".repeat(428), " Bearer 12345678".repeat(10));
+        assert_eq!(redaction_grows_past_byte_cap.len(), 1_016);
+        assert!(redaction_grows_past_byte_cap.len() <= MAX_NOTE_BYTES);
+        let grown_past_cap = redact(&redaction_grows_past_byte_cap);
+        assert_eq!(grown_past_cap.len(), 1_036);
+        assert_eq!(grown_past_cap.chars().count(), 608);
+        assert!(grown_past_cap.chars().count() <= MAX_NOTE_BYTES);
+        assert_eq!(
+            FollowUpNote::new(redaction_grows_past_byte_cap),
+            Err(NoteError::TooLong)
+        );
+
+        // A lone CR is a line break and must hit Multiline (checked before
+        // the generic control-character arm).
+        assert_eq!(
+            FollowUpNote::new("line one\rline two"),
+            Err(NoteError::Multiline)
+        );
+
+        // The open cap uses `>=`: exactly MAX_OPEN_PER_SESSION + 1 and the
+        // saturating extreme both refuse with TooManyOpen.
+        assert_eq!(
+            valid.validate(NOW, MAX_OPEN_PER_SESSION + 1),
+            Err(Refusal::TooManyOpen)
+        );
+        assert_eq!(valid.validate(NOW, usize::MAX), Err(Refusal::TooManyOpen));
+
+        // Cross-rule validate() precedence, pinned case by case.
+        // Key + note both invalid -> the key error wins (key is checked
+        // before note).
+        assert_eq!(
+            request("", "", When::In(MIN_DELAY_MS)).validate(NOW, 0),
+            Err(Refusal::Key(KeyError::Empty))
+        );
+        // Note + time both invalid -> the note error wins (time is last).
+        assert_eq!(
+            request("", "key", When::In(1)).validate(NOW, 0),
+            Err(Refusal::Note(NoteError::Empty))
+        );
+        // The cap precedes every content/time rule: at 32 open (and at
+        // usize::MAX) a request with invalid key, note and time still
+        // reports TooManyOpen.
+        assert_eq!(
+            request("", "", When::In(1)).validate(NOW, MAX_OPEN_PER_SESSION),
+            Err(Refusal::TooManyOpen)
+        );
+        assert_eq!(
+            request("", "", When::In(1)).validate(NOW, usize::MAX),
+            Err(Refusal::TooManyOpen)
+        );
+        // Key control char + oversized (>240 bytes with a tab): the
+        // contract order reports ControlChar before TooLong.
+        let key_control_and_long = format!("{}\t{}", "k".repeat(200), "k".repeat(41));
+        assert_eq!(key_control_and_long.len(), 242);
+        assert_eq!(
+            FollowUpKey::new(key_control_and_long),
+            Err(KeyError::ControlChar)
+        );
+        // Note control char + oversized (>1024 bytes with a tab): likewise
+        // ControlChar precedes the raw byte cap.
+        let note_control_and_long = format!("{}\t{}", "n".repeat(1_100), "n");
+        assert_eq!(note_control_and_long.len(), 1_102);
+        assert_eq!(
+            FollowUpNote::new(note_control_and_long),
+            Err(NoteError::ControlChar)
+        );
     }
 
     #[test]
@@ -898,18 +1034,25 @@ mod tests {
     #[test]
     fn due_and_next_due_partition_open_follow_ups() {
         let now = Timestamp(1_000_000);
+        // R3 mutation-killing ordering fixture: rows are deliberately
+        // inserted in the *wrong* order for every sort/min rule. The tied
+        // 950_000 pair lists the higher id (8) before id 3, and the later
+        // future instant (2_000_000, id 5) precedes the earliest future
+        // instant (1_000_001, ids 4/6). A stable sort keyed only by
+        // due_at, or a first-match future scan, would fail the assertions.
         let open = vec![
-            row(4, 1_000_001, "future one"),
-            row(1, 900_000, "past"),
-            row(6, 1_000_001, "future two"),
-            row(2, 1_000_000, "at the boundary"),
-            row(3, 950_000, "past two"),
             row(8, 950_000, "same due, higher id"),
+            row(3, 950_000, "past two"),
+            row(1, 900_000, "past"),
+            row(2, 1_000_000, "at the boundary"),
             row(5, 2_000_000, "later"),
+            row(4, 1_000_001, "future one"),
+            row(6, 1_000_001, "future two"),
         ];
 
         // Past items and the `due_at == now` boundary are due; order is
-        // (due_at, id), so the tied 950_000 rows order id 3 before id 8.
+        // (due_at, id), so despite the insertion order the tied 950_000
+        // rows order id 3 before id 8.
         let due_items = due(&open, now);
         let ids: Vec<i64> = due_items.iter().map(|item| item.id().as_i64()).collect();
         assert_eq!(ids, vec![1, 3, 8, 2]);
@@ -917,8 +1060,9 @@ mod tests {
         assert_eq!(due_items[0].note().as_str(), "past");
         assert_eq!(due_items[0].session_id().as_str(), "session_1");
 
-        // Strictly future items stay out of `due`; `next_due` is the earliest
-        // strictly future due instant (the shared 1_000_001 of ids 4 and 6).
+        // Strictly future items stay out of `due`; `next_due` is the
+        // earliest strictly future due instant (the shared 1_000_001 of ids
+        // 4 and 6), not the first future row in insertion order (2_000_000).
         assert_eq!(next_due(&open, now), Some(Timestamp(1_000_001)));
 
         // Empty and fully-due indexes have no next due.
@@ -1211,5 +1355,82 @@ mod tests {
         assert_eq!(constructed.session_id().as_str(), "session_z");
         assert_eq!(constructed.due_at(), Timestamp(5));
         assert_eq!(constructed.note().as_str(), "n");
+    }
+
+    #[test]
+    fn note_redaction_fixed_point_round_trips_byte_for_byte() {
+        // R3 P1-1 (review of 6a878a11): a single `redact` pass is not a
+        // fixed point for marker-adjacent punctuation. The canonical craft
+        // `--password=,&` yields `--password=[redacted]&` after one pass
+        // and `--password=[redacted]` after the second; the constructor must
+        // iterate to the fixed point so the stored note is stable under
+        // re-redaction and survives byte-for-byte JSON replay in the #417
+        // control log.
+        let raw = "--password=,&";
+        assert_eq!(redact(raw), "--password=[redacted]&");
+        assert_eq!(redact(&redact(raw)), "--password=[redacted]");
+
+        let note = FollowUpNote::new(raw).expect("fixed-point redacted note constructs");
+        assert_eq!(note.as_str(), "--password=[redacted]");
+        assert_eq!(
+            redact(note.as_str()),
+            note.as_str(),
+            "stored note is a redaction fixed point"
+        );
+
+        // The exact review-mandated byte-for-byte serialize -> deserialize
+        // equality through the validated newtype.
+        let round_tripped: FollowUpNote =
+            serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
+        assert_eq!(round_tripped, note);
+        assert_eq!(
+            serde_json::from_str::<FollowUpNote>(&serde_json::to_string(&note).unwrap()).unwrap(),
+            note
+        );
+    }
+
+    #[test]
+    fn request_debug_redacts_note() {
+        // R3 P2: the manual `Request` Debug impl must never print a raw
+        // credential in `note`, while keeping the structured fields readable.
+        let secret = "sk-ant-api03-AbCdEf0123456789xyz";
+        let debug_request = Request {
+            when: When::In(MIN_DELAY_MS),
+            note: format!("rotate {secret} now"),
+            key: "session_1:debug".to_string(),
+        };
+        let debug = format!("{debug_request:?}");
+        assert!(
+            !debug.contains("sk-ant-"),
+            "Debug output leaked the key prefix: {debug}"
+        );
+        assert!(
+            !debug.contains("AbCdEf0123456789"),
+            "Debug output leaked the key body: {debug}"
+        );
+        assert!(
+            debug.contains(REDACTED),
+            "Debug output shows the redaction marker: {debug}"
+        );
+        assert!(debug.contains("Request"), "Debug names the struct: {debug}");
+        assert!(debug.contains("when"), "Debug keeps field names: {debug}");
+        assert!(
+            debug.contains("session_1:debug"),
+            "Debug keeps the non-secret key: {debug}"
+        );
+
+        // The marker-adjacent craft is masked on the Debug path too: the raw
+        // `password=,` assignment tail must not survive single-pass redaction.
+        let tricky = Request {
+            when: When::At(Timestamp(1_700_000_000_000)),
+            note: "--password=,&".to_string(),
+            key: "debug-key".to_string(),
+        };
+        let tricky_debug = format!("{tricky:?}");
+        assert!(
+            !tricky_debug.contains("password=,"),
+            "Debug output leaked the raw assignment craft: {tricky_debug}"
+        );
+        assert!(tricky_debug.contains(REDACTED));
     }
 }
