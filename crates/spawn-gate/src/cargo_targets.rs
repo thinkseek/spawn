@@ -62,10 +62,22 @@ impl CrateTarget {
 /// - Every `src/bin/*.rs` file is an implicit binary named after its stem.
 /// - Every `src/bin/<dir>/main.rs` is an implicit binary named `<dir>`.
 /// - Every `[[bin]]` entry contributes its explicit `path`. A path-less
-///   entry uses Cargo's inference precedence: `src/main.rs` first when
-///   `bin.name == package.name` and that file exists; otherwise exactly one
-///   of `src/bin/<name>.rs` / `src/bin/<name>/main.rs` must exist. Zero
-///   candidates or both candidates are hard resolution errors.
+///   entry runs Cargo 1.95's exact inference (`resolve_pathless_bin`): the
+///   matching inferred candidates are collected first in order
+///   `src/main.rs` (only when `bin.name == package.name`),
+///   `src/bin/<name>.rs`, `src/bin/<name>/main.rs`; exactly one match wins
+///   on every edition. With zero or multiple matches, edition 2015 (and the
+///   omitted-edition default) applies the `legacy_bin_path` chain
+///   `src/<name>.rs` (only without a library target) -> `src/main.rs` ->
+///   `src/bin/main.rs`; editions 2018+ instead raise the not-found (zero)
+///   or ambiguity (>=2, naming the first two candidates) error.
+/// - The effective edition comes from a literal `package.edition`, an
+///   explicit `[package] workspace = "<path>"` pointer (resolved first), or
+///   `edition.workspace = true` inherited from the same manifest's
+///   `[workspace.package]` or the nearest ancestor workspace `Cargo.toml`;
+///   an unresolvable `workspace = true`/pointer edition is a hard error.
+///   A relative crate root (e.g. `.`) is lexical-absoluteized before the
+///   ancestor walk so invocation from a member directory reaches the ws root.
 ///
 /// A present but unparseable `Cargo.toml`, an unreadable `src/bin`
 /// directory, a non-directory `root`, or an unresolvable explicit target is
@@ -83,6 +95,12 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
     if !root.is_dir() {
         return Err(format!("crate root is not a directory: {}", root.display()));
     }
+    // Resolve a relative root (the CLI passes `--crate-root .`) to an
+    // absolute, lexically normalized path BEFORE the manifest/edition parent
+    // walk: `Path::parent()` on `.` yields an empty component, so the
+    // ancestor scan would re-read the member manifest and never reach the
+    // workspace root, silently falling back to edition 2015 (Codex R5 P1 #5).
+    let root = absolutize_root(root)?;
 
     let mut targets: BTreeMap<PathBuf, CrateTarget> = BTreeMap::new();
     let add = |targets: &mut BTreeMap<PathBuf, CrateTarget>,
@@ -135,7 +153,7 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
                 manifest_path.display()
             ));
         };
-        edition = resolve_manifest_edition(root, table);
+        edition = resolve_manifest_edition(&root, table)?;
 
         if let Some(package) = table.get("package").and_then(toml::Value::as_table) {
             if let Some(name) = package.get("name").and_then(toml::Value::as_str) {
@@ -193,7 +211,7 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
 
     // Library targets: explicit [lib] wins over the implicit autolib root.
     if let Some(lib_path) = lib_path {
-        let path = resolve_manifest_relative(root, &lib_path);
+        let path = resolve_manifest_relative(&root, &lib_path);
         let name = lib_name.unwrap_or_else(|| {
             if package_name.is_empty() {
                 "lib".to_string()
@@ -293,7 +311,7 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
         if let Some(rel) = path {
             add(
                 &mut targets,
-                resolve_manifest_relative(root, &rel),
+                resolve_manifest_relative(&root, &rel),
                 CrateTargetKind::Bin,
                 name,
             );
@@ -302,7 +320,7 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
             // precedence (Codex R3 P1 #7, R4 P1 #6). The resolved path is an
             // existing file or the helper returns a hard resolution error.
             let resolved =
-                resolve_pathless_bin(root, &name, &package_name, edition, lib_target_present)?;
+                resolve_pathless_bin(&root, &name, &package_name, edition, lib_target_present)?;
             add(&mut targets, resolved, CrateTargetKind::Bin, name);
         }
     }
@@ -340,7 +358,7 @@ impl BinEdition {
     }
 }
 
-/// Read `[workspace.package].edition` from a parsed manifest table.
+/// Read `[workspace.package].edition` from a parsed workspace manifest.
 fn workspace_package_edition(table: &toml::Table) -> Option<&str> {
     table
         .get("workspace")
@@ -351,26 +369,123 @@ fn workspace_package_edition(table: &toml::Table) -> Option<&str> {
         .and_then(toml::Value::as_str)
 }
 
+/// Read and parse a workspace manifest at `manifest_path`, returning its
+/// `[workspace.package].edition` when present. A missing/unreadable/unparseable
+/// manifest is a hard error so callers fail closed.
+fn read_workspace_package_edition(manifest_path: &Path) -> Result<Option<String>, String> {
+    let text = fs::read_to_string(manifest_path).map_err(|err| {
+        format!(
+            "cannot read workspace manifest {}: {err}",
+            manifest_path.display()
+        )
+    })?;
+    let value = toml::from_str::<toml::Value>(&text).map_err(|err| {
+        format!(
+            "failed to parse workspace manifest {}: {err}",
+            manifest_path.display()
+        )
+    })?;
+    Ok(value
+        .as_table()
+        .and_then(workspace_package_edition)
+        .map(str::to_string))
+}
+
+/// Resolve a `[package] workspace = "<path>"` pointer (Cargo 1.95 honors
+/// this as the workspace-root location) to its `Cargo.toml` path. A pointer
+/// naming a directory gets `Cargo.toml` appended; a pointer naming a file
+/// is used verbatim. Relative pointers resolve against the package's
+/// absolute directory.
+fn package_workspace_manifest(root: &Path, workspace_rel: &str) -> PathBuf {
+    let candidate = PathBuf::from(workspace_rel);
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        root.join(candidate)
+    };
+    if joined.is_dir() {
+        joined.join("Cargo.toml")
+    } else {
+        joined
+    }
+}
+
+/// Lexically turn a possibly-relative crate root into an absolute path
+/// without resolving symlinks (so `/home` -> `/data00/home` style aliases do
+/// not change the paths the caller reports). `.` components are dropped and
+/// `..` components fold over the accumulated path.
+fn absolutize_root(root: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let absolute = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| format!("cannot determine the current directory: {err}"))?
+            .join(root)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
 /// Resolve the effective edition of the package manifest at `root`.
 ///
 /// `package.edition` is either a literal string or `{ workspace = true }`.
-/// The inherited form is resolved first from the same manifest's
-/// `[workspace.package].edition` (a root manifest that is both a package and
-/// a workspace, as in the workspace-root-package layout), then from the
-/// nearest ancestor `Cargo.toml` that declares a `[workspace]` table with
-/// `[workspace.package].edition` (a member crate under `crates/<name>`).
-/// Omitted or unresolvable editions fall back to Cargo's 2015 default.
-fn resolve_manifest_edition(root: &Path, table: &toml::Table) -> BinEdition {
+/// Resolution order (matching Cargo 1.95, Codex R5 P1 #5):
+///   1. an explicit `[package] workspace = "<rel-or-abs>"` pointer names the
+///      workspace manifest whose `[workspace.package].edition` is inherited;
+///   2. a literal `package.edition = "20xx"` classifies directly;
+///   3. `edition.workspace = true` inherits from the same manifest's
+///      `[workspace.package].edition` (a root package that is also a
+///      workspace), then from the nearest ancestor `Cargo.toml` declaring a
+///      `[workspace]` table with `[workspace.package].edition` (a member
+///      crate under `crates/<name>`).
+///
+/// A virtual workspace manifest with no `[package]`, or a package with no
+/// edition key, defaults to Cargo's 2015. An explicit
+/// `edition.workspace = true` (or `package.workspace` pointer) that cannot
+/// yield a readable edition is a hard error: silently falling back to 2015
+/// would apply the legacy path precedence and wrongly accept a modern
+/// ambiguity.
+fn resolve_manifest_edition(root: &Path, table: &toml::Table) -> Result<BinEdition, String> {
     let Some(package) = table.get("package").and_then(toml::Value::as_table) else {
-        return BinEdition::Legacy2015;
+        // A virtual workspace manifest has no package edition.
+        return Ok(BinEdition::Legacy2015);
     };
+
+    // (1) Explicit workspace-root pointer wins.
+    if let Some(workspace_rel) = package.get("workspace").and_then(toml::Value::as_str) {
+        let manifest_path = package_workspace_manifest(root, workspace_rel);
+        let edition = read_workspace_package_edition(&manifest_path)?.ok_or_else(|| {
+            format!(
+                "cannot resolve edition for package at {}: [package] workspace = {workspace_rel:?} \
+                 points to {} but no readable [workspace.package].edition was found there",
+                root.display(),
+                manifest_path.display()
+            )
+        })?;
+        return Ok(BinEdition::from_edition_str(&edition));
+    }
+
     match package.get("edition") {
-        Some(toml::Value::String(edition)) => BinEdition::from_edition_str(edition),
+        // (2) Literal edition.
+        Some(toml::Value::String(edition)) => Ok(BinEdition::from_edition_str(edition)),
+        // (3) Inherited edition.
         Some(toml::Value::Table(edition_table))
             if edition_table.get("workspace") == Some(&toml::Value::Boolean(true)) =>
         {
             if let Some(edition) = workspace_package_edition(table) {
-                return BinEdition::from_edition_str(edition);
+                return Ok(BinEdition::from_edition_str(edition));
             }
             let mut ancestor = root.parent();
             while let Some(dir) = ancestor {
@@ -381,13 +496,19 @@ fn resolve_manifest_edition(root: &Path, table: &toml::Table) -> BinEdition {
                     && ancestor_table.contains_key("workspace")
                     && let Some(edition) = workspace_package_edition(ancestor_table)
                 {
-                    return BinEdition::from_edition_str(edition);
+                    return Ok(BinEdition::from_edition_str(edition));
                 }
                 ancestor = dir.parent();
             }
-            BinEdition::Legacy2015
+            Err(format!(
+                "cannot resolve edition for package at {}: edition.workspace = true but no \
+                 readable [workspace.package].edition was found in the same manifest or an \
+                 ancestor Cargo.toml",
+                root.display()
+            ))
         }
-        _ => BinEdition::Legacy2015,
+        // No edition key (or an unrecognized form): Cargo's 2015 default.
+        _ => Ok(BinEdition::Legacy2015),
     }
 }
 
@@ -401,27 +522,27 @@ fn pathless_bin_ambiguity_error(root: &Path, name: &str, first: &str, second: &s
 }
 
 /// Resolve the default root of a path-less explicit `[[bin]]` entry using
-/// Cargo 1.95's edition-aware target-inference precedence.
+/// Cargo 1.95's exact `target_path` + `inferred_bins` + `legacy_bin_path`
+/// algorithm (`src/cargo/util/toml/targets.rs` at the `rust-1.95.0` tag).
 ///
-/// The decision table below was pinned against `cargo metadata --no-deps`
-/// and `cargo check` on a 40+ case scratch matrix (Codex R3 P1 #7,
-/// R4 P1 #6):
+/// The inferred candidate set for the requested bin `name` is computed FIRST,
+/// in Cargo's matching order:
+///   1. `src/main.rs` — `inferred_bins` names that entry after the PACKAGE,
+///      so it matches only when `name == package_name` and the file exists;
+///   2. `src/bin/<name>.rs` (the flat file stem);
+///   3. `src/bin/<name>/main.rs` (the directory target name).
 ///
-/// - **Modern editions (2018/2021/2024, including
-///   `edition.workspace = true` resolving to one):** the ordered candidate
-///   set is `src/main.rs` (only when `name == package_name`),
-///   `src/bin/<name>.rs` (flat), `src/bin/<name>/main.rs` (directory).
-///   Zero existing candidates is the not-found error naming the two
-///   `src/bin/...` spellings; exactly one resolves; two or three present is
-///   the ambiguity error naming the first two candidates in that order
-///   (Cargo reports `src/main.rs` + flat for the all-three case).
-/// - **Legacy edition 2015 (or omitted):** when `name == package_name` and
-///   `src/main.rs` exists it wins unconditionally (verified with main plus
-///   flat, nested, top-level and all layouts). Otherwise the legacy
-///   top-level `src/<name>.rs` layout is a candidate only when no library
-///   target exists (`[lib]` table/path or the implicit `autolib`
-///   `src/lib.rs`); then the flat/nested pair follows the same
-///   exactly-one/ambiguity/not-found rule.
+/// Exactly one matching candidate is returned for EVERY edition, including
+/// 2015: this is why a 2015 crate that has BOTH `src/<name>.rs` and
+/// `src/bin/<name>.rs` resolves the flat `src/bin/<name>.rs` — the top-level
+/// legacy file is not an inferred candidate and the legacy chain is only
+/// consulted when the inferred match count is zero or at least two (Codex
+/// R5 P1 #4). With zero or multiple matches, edition 2015 runs
+/// [`legacy_bin_path`] in order (`src/<name>.rs` only when no library
+/// target, then `src/main.rs`, then `src/bin/main.rs`) and returns the first
+/// hit; otherwise Cargo's not-found (zero) or ambiguity (≥2, naming the
+/// first two candidates in order) error is returned. Editions 2018+ never
+/// apply the legacy chain.
 ///
 /// The returned path is guaranteed to be an existing regular file.
 fn resolve_pathless_bin(
@@ -434,24 +555,8 @@ fn resolve_pathless_bin(
     let main_rs = root.join("src/main.rs");
     let flat = root.join("src/bin").join(format!("{name}.rs"));
     let nested = root.join("src/bin").join(name).join("main.rs");
-    let top_level = root.join("src").join(format!("{name}.rs"));
 
-    if edition == BinEdition::Legacy2015 {
-        // Legacy package-named main wins over every other layout.
-        if name == package_name && main_rs.is_file() {
-            return Ok(main_rs);
-        }
-        // Legacy top-level `src/<name>.rs` is suppressed by a library
-        // target (Cargo treats the crate as a lib+bin package and the
-        // top-level path as the lib-adjacent legacy root).
-        if !lib_target_present && top_level.is_file() {
-            return Ok(top_level);
-        }
-    }
-
-    // Modern ordered candidate set (the legacy branch reaches this tail
-    // only after its main/top fallbacks missed). Each entry carries the
-    // Cargo-relative display path used in ambiguity errors.
+    // Ordered inferred candidates whose inferred target name equals `name`.
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     if name == package_name && main_rs.is_file() {
         candidates.push(("src/main.rs".to_string(), main_rs));
@@ -463,19 +568,56 @@ fn resolve_pathless_bin(
         candidates.push((format!("src/bin/{name}/main.rs"), nested));
     }
 
-    match candidates.len() {
-        0 => Err(format!(
+    // Exactly one inferred match wins on every edition.
+    if candidates.len() == 1 {
+        return Ok(candidates.pop().expect("one candidate").1);
+    }
+
+    // Zero or multiple inferred matches: the edition-2015 legacy chain may
+    // rescue the resolution (Cargo emits an "erroneously implicitly
+    // accepted" warning there, but the path is what metadata reports).
+    if edition == BinEdition::Legacy2015
+        && let Some(legacy) = legacy_bin_path(root, name, lib_target_present)
+    {
+        return Ok(legacy);
+    }
+
+    if candidates.is_empty() {
+        Err(format!(
             "can't find `{name}` bin in {} at `src/bin/{name}.rs` or `src/bin/{name}/main.rs`; specify [[bin]] path if the target lives elsewhere",
             root.display()
-        )),
-        1 => Ok(candidates.pop().expect("one candidate").1),
-        _ => Err(pathless_bin_ambiguity_error(
+        ))
+    } else {
+        Err(pathless_bin_ambiguity_error(
             root,
             name,
             &candidates[0].0,
             &candidates[1].0,
-        )),
+        ))
     }
+}
+
+/// Cargo 1.95 `legacy_bin_path`: the edition-2015 fallback chain consulted
+/// only when a path-less `[[bin]]` has zero or multiple inferred matches.
+/// The top-level `src/<name>.rs` is suppressed when a library target exists
+/// (Cargo passes `has_lib`); then `src/main.rs` and `src/bin/main.rs` are
+/// tried in that order.
+fn legacy_bin_path(root: &Path, name: &str, has_lib: bool) -> Option<PathBuf> {
+    if !has_lib {
+        let top_level = root.join("src").join(format!("{name}.rs"));
+        if top_level.is_file() {
+            return Some(top_level);
+        }
+    }
+    let main_rs = root.join("src/main.rs");
+    if main_rs.is_file() {
+        return Some(main_rs);
+    }
+    let bin_main = root.join("src/bin/main.rs");
+    if bin_main.is_file() {
+        return Some(bin_main);
+    }
+    None
 }
 
 /// Convenience wrapper returning only the deduplicated root paths.
@@ -894,12 +1036,20 @@ mod tests {
     }
 
     #[test]
-    fn pathless_legacy_edition_main_wins_over_all_layouts() {
-        // Edition 2015 keeps the legacy unconditional package-named main
-        // precedence even when every competing layout exists (Cargo 1.95
-        // matrix4: main+flat+nested -> src/main.rs).
+    fn pathless_legacy_all_layouts_resolve_top_level_via_legacy_chain() {
+        // Codex R5 P1 #4 CORRECTION of the former
+        // `pathless_legacy_edition_main_wins_over_all_layouts` expectation,
+        // which pinned the old legacy-first bug. With M+T+F+N all present
+        // under edition 2015 there are THREE inferred candidates
+        // (`src/main.rs`, `src/bin/demo.rs`, `src/bin/demo/main.rs`); the
+        // exactly-one rule does not fire, so the edition-2015
+        // `legacy_bin_path` chain runs and its first hit is the top-level
+        // `src/demo.rs` (no library target). Pinned against real Cargo
+        // 1.95 `cargo metadata` (matrix case H_MTFN_2015 -> src/demo.rs;
+        // Cargo additionally emits an "erroneously implicitly accepted"
+        // warning). Only that one bin target exists because autobins=false.
         let toml = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n";
-        let tmp = TempDir::new("p7-legacy-main-all");
+        let tmp = TempDir::new("r5-legacy-all-four");
         let crate_dir = tmp.path().join("demo");
         write(&crate_dir, "Cargo.toml", toml.as_bytes());
         write(&crate_dir, "src/main.rs", b"fn main() {}\n");
@@ -907,7 +1057,7 @@ mod tests {
         write(&crate_dir, "src/bin/demo.rs", b"fn main() {}\n");
         write(&crate_dir, "src/bin/demo/main.rs", b"fn main() {}\n");
 
-        let targets = discover_crate_targets(&crate_dir).expect("legacy main wins");
+        let targets = discover_crate_targets(&crate_dir).expect("legacy chain resolves");
         let bins: Vec<&CrateTarget> = targets
             .iter()
             .filter(|t| t.kind == CrateTargetKind::Bin)
@@ -915,16 +1065,307 @@ mod tests {
         assert_eq!(
             bins.len(),
             1,
-            "only the resolved main bin target: {targets:?}"
+            "only the legacy-chain-resolved bin target: {targets:?}"
         );
         assert!(
-            bins[0].path.ends_with("src/main.rs"),
-            "legacy edition must resolve src/main.rs: {}",
+            bins[0].path.ends_with("src/demo.rs"),
+            "M+T+F+N 2015 must resolve the top-level src/demo.rs via the legacy chain: {}",
             bins[0].path.display()
         );
         assert!(
-            explicit_file_is_crate_root(&crate_dir.join("src/main.rs")).expect("file mode"),
-            "legacy main is a root in file mode"
+            explicit_file_is_crate_root(&crate_dir.join("src/demo.rs")).expect("file mode"),
+            "src/demo.rs is the resolved crate root in explicit-file mode"
+        );
+        assert!(
+            !explicit_file_is_crate_root(&crate_dir.join("src/main.rs")).expect("file mode"),
+            "src/main.rs is NOT the resolved root when the legacy chain picks src/demo.rs"
+        );
+        assert!(
+            !explicit_file_is_crate_root(&crate_dir.join("src/bin/demo.rs")).expect("file mode"),
+            "src/bin/demo.rs is NOT the resolved root in the multi-match legacy case"
+        );
+        assert!(
+            !explicit_file_is_crate_root(&crate_dir.join("src/bin/demo/main.rs"))
+                .expect("file mode"),
+            "src/bin/demo/main.rs is NOT the resolved root in the multi-match legacy case"
+        );
+    }
+
+    /// Build a path-less package-named `[[bin]]` crate with the given
+    /// edition line (`""` for the omitted-edition 2015 default) and the
+    /// listed relative Rust files. Returns the temp dir (kept alive by the
+    /// caller) and the crate directory.
+    fn r5_build_bin_case(prefix: &str, edition_line: &str, files: &[&str]) -> (TempDir, PathBuf) {
+        let tmp = TempDir::new(prefix);
+        let crate_dir = tmp.path().join("demo");
+        let toml = format!(
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n{edition_line}\
+             autobins = false\n\n[[bin]]\nname = \"demo\"\n"
+        );
+        write(&crate_dir, "Cargo.toml", toml.as_bytes());
+        for rel in files {
+            write(&crate_dir, rel, b"fn main() {}\n");
+        }
+        (tmp, crate_dir)
+    }
+
+    #[test]
+    fn r5_pathless_tf_both_infers_flat_bin_in_both_modes() {
+        // Codex R5 P1 #4 headline case: BOTH the legacy top-level
+        // `src/demo.rs` (T) and the inferred flat `src/bin/demo.rs` (F)
+        // exist under edition 2015 with no lib. The inferred candidate set
+        // has exactly ONE match (F; T is not an inferred candidate), so the
+        // exactly-one rule returns F for EVERY edition. Real Cargo 1.95
+        // matrix: a_A_TF_2015, m_A_TF_omit and p_A_TF_2024 all report
+        // src/bin/demo.rs. The old legacy-first code wrongly returned T.
+        for (label, edition_line) in [
+            ("2015", "edition = \"2015\"\n"),
+            ("omit", ""),
+            ("2024", "edition = \"2024\"\n"),
+        ] {
+            let (_tmp, crate_dir) = r5_build_bin_case(
+                &format!("r5-tf-both-{label}"),
+                edition_line,
+                &["src/demo.rs", "src/bin/demo.rs"],
+            );
+
+            assert_eq!(
+                paths(&crate_dir),
+                vec!["src/bin/demo.rs".to_string()],
+                "TF-both edition {label}: directory mode must select the flat inferred bin"
+            );
+            assert!(
+                explicit_file_is_crate_root(&crate_dir.join("src/bin/demo.rs"))
+                    .unwrap_or_else(|e| panic!("TF-both {label} file mode F: {e}")),
+                "TF-both edition {label}: src/bin/demo.rs must be a crate root"
+            );
+            assert!(
+                !explicit_file_is_crate_root(&crate_dir.join("src/demo.rs"))
+                    .unwrap_or_else(|e| panic!("TF-both {label} file mode T: {e}")),
+                "TF-both edition {label}: the legacy top-level file must NOT be the root"
+            );
+        }
+    }
+
+    #[test]
+    fn r5_pathless_t_only_uses_legacy_top_or_modern_not_found() {
+        // T-only (`src/demo.rs`, no inferred bin candidates): edition 2015
+        // / omitted default runs the legacy chain and returns T in both
+        // modes (Cargo matrix b_T_only_2015 / o_T_only_omit); edition 2024
+        // never applies the legacy chain and errors not-found
+        // (r_T_only_2024).
+        for (label, edition_line) in [("2015", "edition = \"2015\"\n"), ("omit", "")] {
+            let (_tmp, crate_dir) = r5_build_bin_case(
+                &format!("r5-t-only-{label}"),
+                edition_line,
+                &["src/demo.rs"],
+            );
+            assert_eq!(
+                paths(&crate_dir),
+                vec!["src/demo.rs".to_string()],
+                "T-only edition {label}: directory mode must resolve src/demo.rs"
+            );
+            assert!(
+                explicit_file_is_crate_root(&crate_dir.join("src/demo.rs"))
+                    .unwrap_or_else(|e| panic!("T-only {label} file mode: {e}")),
+                "T-only edition {label}: src/demo.rs must be a crate root"
+            );
+        }
+
+        let (_tmp, modern_dir) =
+            r5_build_bin_case("r5-t-only-2024", "edition = \"2024\"\n", &["src/demo.rs"]);
+        let err = discover_crate_targets(&modern_dir)
+            .expect_err("edition 2024 with only the legacy top layout must be not-found");
+        assert!(err.contains("can't find `demo` bin"), "{err}");
+        assert!(err.contains("src/bin/demo.rs"), "{err}");
+    }
+
+    #[test]
+    fn r5_pathless_multi_match_legacy_chain_table() {
+        // Codex R5 P1 #4 mandated parametrization of the zero/multi-match
+        // edition-2015 legacy chain, each row pinned to real Cargo 1.95
+        // metadata:
+        //   MF          (main + flat)            -> src/main.rs
+        //   MFT no-lib  (main + top + flat)      -> src/demo.rs
+        //   MFL + lib   (main + top + flat+lib)  -> src/main.rs (top suppressed)
+        //   B-only      (src/bin/main.rs)        -> src/bin/main.rs
+        //   FN          (flat + nested)          -> ambiguity naming F then N
+        type Row = (
+            &'static str,
+            &'static [&'static str],
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let rows: &[Row] = &[
+            (
+                "MF",
+                &["src/main.rs", "src/bin/demo.rs"],
+                Some("src/main.rs"),
+                None,
+            ),
+            (
+                "MFT-no-lib",
+                &["src/main.rs", "src/demo.rs", "src/bin/demo.rs"],
+                Some("src/demo.rs"),
+                None,
+            ),
+            (
+                "MFL-with-lib",
+                &[
+                    "src/main.rs",
+                    "src/demo.rs",
+                    "src/lib.rs",
+                    "src/bin/demo.rs",
+                ],
+                Some("src/main.rs"),
+                None,
+            ),
+            (
+                "B-only-bin-main",
+                &["src/bin/main.rs"],
+                Some("src/bin/main.rs"),
+                None,
+            ),
+            (
+                "FN-ambiguity",
+                &["src/bin/demo.rs", "src/bin/demo/main.rs"],
+                None,
+                Some("`src/bin/demo.rs` and `src/bin/demo/main.rs`"),
+            ),
+        ];
+
+        for (tag, files, want_path, want_err) in rows {
+            let (_tmp, crate_dir) =
+                r5_build_bin_case(&format!("r5-chain-{tag}"), "edition = \"2015\"\n", files);
+            match (want_path, want_err) {
+                (Some(suffix), None) => {
+                    let targets = discover_crate_targets(&crate_dir)
+                        .unwrap_or_else(|e| panic!("{tag}: expected resolution, got {e}"));
+                    let bins: Vec<&CrateTarget> = targets
+                        .iter()
+                        .filter(|t| t.kind == CrateTargetKind::Bin)
+                        .collect();
+                    assert_eq!(bins.len(), 1, "{tag}: exactly one bin target: {targets:?}");
+                    assert!(
+                        bins[0].path.ends_with(suffix),
+                        "{tag}: expected {suffix}, got {}",
+                        bins[0].path.display()
+                    );
+                    assert!(
+                        explicit_file_is_crate_root(&crate_dir.join(suffix))
+                            .unwrap_or_else(|e| panic!("{tag} explicit-file mode: {e}")),
+                        "{tag}: {suffix} must classify as a crate root"
+                    );
+                }
+                (None, Some(fragment)) => {
+                    let err = discover_crate_targets(&crate_dir)
+                        .expect_err(&format!("{tag}: expected ambiguity error"));
+                    assert!(
+                        err.contains(fragment),
+                        "{tag}: error {err:?} does not contain {fragment:?}"
+                    );
+                }
+                _ => panic!("{tag}: malformed table row"),
+            }
+        }
+    }
+
+    #[test]
+    fn r5_absolutize_root_lexically_normalizes_without_symlinks() {
+        // Codex R5 P1 #5: `--crate-root .` must become an absolute path so
+        // the ancestor workspace walk works; normalization is lexical only.
+        let cwd = std::env::current_dir().expect("current dir");
+        assert_eq!(absolutize_root(Path::new(".")).expect("dot root"), cwd);
+        assert_eq!(
+            absolutize_root(Path::new("./a/../b")).expect("fold"),
+            cwd.join("b")
+        );
+        assert_eq!(
+            absolutize_root(Path::new("a/../../b")).expect("parent fold"),
+            cwd.parent().expect("cwd has parent").join("b")
+        );
+        // Absolute paths pass through with lexical normalization.
+        let absolute = cwd.join("x/../y");
+        assert_eq!(absolutize_root(&absolute).expect("absolute"), cwd.join("y"));
+    }
+
+    #[test]
+    fn r5_edition_workspace_pointer_and_orphan_fail_closed() {
+        // Codex R5 P1 #5 unit coverage for the edition resolution layer.
+
+        // (a) Explicit [package] workspace = "../custom-ws" is honored
+        // FIRST: the pointed manifest declares edition 2024, so an MF
+        // layout is the modern ambiguity. Ignoring the pointer would leave
+        // the manifest with no literal edition -> Legacy2015 -> src/main.rs.
+        let pointer_modern = TempDir::new("r5-pkg-ws-pointer-2024");
+        let p_root = pointer_modern.path();
+        write(
+            p_root,
+            "custom-ws/Cargo.toml",
+            b"[workspace]\nmembers = []\n\n[workspace.package]\nedition = \"2024\"\n",
+        );
+        let member = p_root.join("pkg");
+        write(
+            &member,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nworkspace = \"../custom-ws\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        write(&member, "src/main.rs", b"fn main() {}\n");
+        write(&member, "src/bin/demo.rs", b"fn main() {}\n");
+        let err = discover_crate_targets(&member)
+            .expect_err("package.workspace pointer to edition 2024 must yield modern ambiguity");
+        assert!(err.contains("`src/main.rs` and `src/bin/demo.rs`"), "{err}");
+
+        // (b) The pointer target is readable but has no
+        // [workspace.package].edition: explicit hard error, never silent 2015.
+        let pointer_no_ed = TempDir::new("r5-pkg-ws-pointer-no-edition");
+        let n_root = pointer_no_ed.path();
+        write(
+            n_root,
+            "custom-ws/Cargo.toml",
+            b"[workspace]\nmembers = []\n",
+        );
+        let member_no_ed = n_root.join("pkg");
+        write(
+            &member_no_ed,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nworkspace = \"../custom-ws\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        write(&member_no_ed, "src/main.rs", b"fn main() {}\n");
+        let err = discover_crate_targets(&member_no_ed)
+            .expect_err("pointer without workspace edition must fail closed");
+        assert!(
+            err.contains("no readable [workspace.package].edition"),
+            "{err}"
+        );
+
+        // (c) The pointer target does not exist: the read error propagates.
+        let pointer_missing = TempDir::new("r5-pkg-ws-pointer-missing");
+        let member_missing = pointer_missing.path().join("pkg");
+        write(
+            &member_missing,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nworkspace = \"../does-not-exist-ws\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        let err = discover_crate_targets(&member_missing)
+            .expect_err("missing package.workspace target must error");
+        assert!(err.contains("cannot read workspace manifest"), "{err}");
+
+        // (d) Orphan crate with edition.workspace = true and no workspace
+        // manifest in the same file or any ancestor: explicit hard error.
+        let orphan = TempDir::new("r5-orphan-edition-workspace");
+        let orphan_dir = orphan.path().join("orphan");
+        write(
+            &orphan_dir,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        write(&orphan_dir, "src/main.rs", b"fn main() {}\n");
+        let err = discover_crate_targets(&orphan_dir)
+            .expect_err("orphan edition.workspace=true must fail closed");
+        assert!(
+            err.contains("edition.workspace = true but no readable [workspace.package].edition"),
+            "{err}"
         );
     }
 

@@ -51,9 +51,13 @@
 #                                  generation even when it is neither current
 #                                  nor previous (the window between a
 #                                  pre-stop build and the cutover activate).
-#                                  `activate` removes the target's markers
-#                                  only after the atomic swap; gc prunes
-#                                  markers whose owner PID is dead. The
+#                                  `activate` removes only this invocation's
+#                                  own <generation>.<pin_pid> marker after
+#                                  the atomic swap -- never a "$base".*
+#                                  wildcard that would also match a
+#                                  <base>.g<N>.<other-pid> generation marker
+#                                  or another owner's <base>.<pid> marker;
+#                                  gc prunes markers whose owner PID is dead. The
 #                                  restore drill treats `.pins/` as internal
 #                                  metadata, never a controller.
 #
@@ -417,34 +421,55 @@ installed_gate_matches() {
   [ -n "$want" ] && [ "$want" = "$have" ]
 }
 
+# path_occupied <path>: a generation name is already taken by any directory,
+# file or symlink. The allocator must never stage a rename over an occupied
+# path: `mv -T` onto a non-empty directory fails ("Directory not empty") and
+# onto an existing file/symlink would clobber it (Codex R5 P1 #3).
+path_occupied() {
+  [ -e "$1" ] || [ -L "$1" ]
+}
+
+# candidate_reusable <dir> <commit> <gate-bin>: the ONLY occupant a target
+# may resolve to is a COMPLETE read-only generation naming <commit> whose
+# installed gate exactly matches the request (generation_complete +
+# generation_gate_ok). A writable nonempty tree that merely carries matching
+# gate bytes and a .controller (a synthetic plant, a tampered/half-repaired
+# tree) is occupied but NOT reusable, so the allocator advances to .g<N>.
+candidate_reusable() {
+  local cand=$1 commit=$2 gate_bin=$3
+  generation_complete "$cand" "$commit" && generation_gate_ok "$cand" "$gate_bin"
+}
+
 # generation_target <name> <commit> <gate-bin>: the absolute directory a
 # same-commit gate rebuild publishes. The name is content-addressed by the
 # supplied gate's SHA-256 prefix (<name>-<commit>-<gate8>), so re-calling
 # build with the same commit and gate lands on the same generation and the
-# caller's strict match reuses it. When that name is already occupied by a
-# generation whose installed gate does not match (a hash-prefix collision or
-# a tampered/partial tree), allocate a free <gate8>.g<N> name instead; a
-# matching occupant is returned for idempotent reuse.
+# caller's strict match reuses it. When that name is occupied by anything
+# that is not a complete read-only matching generation (a hash-prefix
+# collision, a tampered/partial tree, or a WRITABLE plant with matching gate
+# bytes that the survivor scan already rejected), allocate a free
+# <gate8>.g<N> name instead; a matching read-only occupant is returned for
+# idempotent reuse (Codex R5 P1 #3).
 generation_target() {
   local name=$1 commit=$2 gate_bin=$3 gate8 base cand n
   gate8=$(gate_sha "$gate_bin") || die "cannot hash gate binary $gate_bin"
   gate8=${gate8:0:8}
   base=$dir/$name-$commit-$gate8
-  if [ ! -e "$base" ]; then
+  if candidate_reusable "$base" "$commit" "$gate_bin"; then
     printf '%s\n' "$base"
     return
   fi
-  if [ -f "$base/.controller" ] && installed_gate_matches "$base" "$gate_bin"; then
+  if ! path_occupied "$base"; then
     printf '%s\n' "$base"
     return
   fi
   for n in 2 3 4 5 6 7 8 9 10 11 12; do
     cand=$base.g$n
-    if [ ! -e "$cand" ]; then
+    if candidate_reusable "$cand" "$commit" "$gate_bin"; then
       printf '%s\n' "$cand"
       return
     fi
-    if [ -f "$cand/.controller" ] && installed_gate_matches "$cand" "$gate_bin"; then
+    if ! path_occupied "$cand"; then
       printf '%s\n' "$cand"
       return
     fi
@@ -501,14 +526,21 @@ write_pin() {
   printf 'pin-pid=%s\ngeneration=%s\n' "$pin_pid" "$base" >"$marker"
 }
 
-# clear_pins <generation-basename>: remove every pin marker for a generation
-# (any owner PID). Called by activate only AFTER the atomic symlink swap.
+# clear_pins <generation-basename>: remove ONLY this controller invocation's
+# own build->activate marker, <base>.<pin_pid>. Called by activate only AFTER
+# the atomic symlink swap. It must never glob "$base".*: that pattern also
+# matches a DIFFERENT generation's marker `<base>.g<N>.<other-pid>` (the
+# `.g<N>` is part of that generation's basename) and another live owner's
+# `<base>.<other-pid>` marker on the exact target (Codex R5 P1 #1). Those
+# owners' markers stay and keep their generations protected through cleanup.
 clear_pins() {
-  local base=$1 marker
-  for marker in "$dir/.pins/$base".*; do
-    [ -e "$marker" ] || [ -L "$marker" ] || continue
+  local base=$1
+  # Declare marker on its own statement: a `local base=$1 marker=...$base...`
+  # line expands $base before either assignment lands and trips set -u.
+  local marker=$dir/.pins/$base.$pin_pid
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
     rm -f -- "$marker"
-  done
+  fi
 }
 
 # prune_pins: delete pin markers whose owner PID is dead. Marker names are
@@ -549,13 +581,32 @@ pin_live_for() {
   return 1
 }
 
+# mtime_ns <path>: print the modification time as a single integer count of
+# nanoseconds since the epoch. `stat -c %Y` is whole-second precision and would
+# tie two generations stamped within the same second even when their publish
+# order differs (Codex R5 P1 #2); `%.9Y` emits `<seconds>.<9-digit-nanos>` on
+# GNU coreutils, which we concatenate into one integer. The value stays well
+# inside int64 range through the year ~2286. Fall back to whole seconds when
+# fractional formatting is unavailable.
+mtime_ns() {
+  local path=$1 stamp sec frac
+  if stamp=$(stat -c '%.9Y' -- "$path" 2>/dev/null) && [[ $stamp == *.* ]]; then
+    sec=${stamp%%.*}
+    frac=${stamp##*.}
+    printf '%s%s\n' "$sec" "${frac:0:9}"
+  else
+    stat -c '%Y' -- "$path" 2>/dev/null || printf '0\n'
+  fi
+}
+
 # find_surviving_generation <name> <commit> <gate-bin>: print the basename of
 # the best surviving complete read-only generation of <commit> that satisfies
 # the gate request, or nothing when none exists. Preference (Codex R4 P1 #2a):
 #   1. the current <name> link target;
 #   2. the <name>.prev link target;
 #   3. the newest matching <name>-<commit> / <name>-<commit>-<gate8>[.g<N>]
-#      survivor (root mtime orders publish time).
+#      survivor (root mtime orders publish time at NANOSECOND precision,
+#      Codex R5 P1 #2; ties keep the first encountered).
 # This is what lets a same-commit rebuild reuse a content-addressed gate
 # generation after the plain primary was pruned, instead of recreating the
 # primary.
@@ -584,7 +635,7 @@ find_surviving_generation() {
     fi
     generation_complete "$entry" "$commit" || continue
     generation_gate_ok "$entry" "$gate_bin" || continue
-    mt=$(stat -c %Y -- "$entry" 2>/dev/null || printf '0')
+    mt=$(mtime_ns "$entry")
     if [ "$mt" -ge "$best_mtime" ]; then
       best_mtime=$mt
       best=$base
@@ -766,10 +817,12 @@ activate() {
     mv -T "$dir/.$name.new" "$dir/$name"
     say "$name -> $target${current:+ (was $current)}"
   fi
-  # The pointer now names the target: only after the atomic swap may its
-  # build->activate pin markers be cleared (Codex R4 P1 #1). Markers of every
-  # owner PID for this generation are removed; pins for OTHER generations
-  # stay and keep them protected through cleanup below.
+  # The pointer now names the target: only after the atomic swap may THIS
+  # deploying process's build->activate marker (<target>.<pin_pid>) be
+  # cleared (Codex R4 P1 #1; Codex R5 P1 #1 narrows it to the exact owner
+  # marker). Markers of other live owners on the same target, and markers of
+  # other generations such as <target>.g<N>.<pid>, are left in place and
+  # keep those generations protected through cleanup below.
   clear_pins "$target"
   cleanup "$name"
   local sha=''
