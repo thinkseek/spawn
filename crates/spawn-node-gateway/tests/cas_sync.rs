@@ -4440,3 +4440,329 @@ fn pr399_r6_dedup_owner_direct_checkpoint_still_retires_uploads_and_staging() {
         "dedup replay must drop the retired digests from the upload set (R6 P1-5)"
     );
 }
+
+// --- PR#399 R7 author regression suite -------------------------------------
+// R7-1 (collected-snapshot 55000 on both canonicalization branches) lives
+// in spawn-postgres/tests/remote_jobs.rs. The three tests below cover R7-2
+// (owner-scoped JobGrants::forget_job across a cross-node fence probe and
+// the owner's own stale-epoch refusal) and R7-3 (same-digest repair refunds
+// the superseded StagingBudget charge).
+
+/// R7 P1-2 E2E: an ENROLLED node B's verified `lease_fenced` probe naming
+/// A's exact `(job, epoch)` runs the terminal-clear arm with B's node id.
+/// The grants map is keyed by `(job_id, lease_epoch)` alone while each grant
+/// carries its owner node id; the R7-2 owner-scoped `forget_job` therefore
+/// cannot remove A's grant. A's three published digests stay tracked and
+/// A's checkpoint on the same epoch still authorizes and commits 200.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r7_node_b_fence_probe_preserves_a_grant_and_checkpoint() {
+    let (schema, owner, h) = setup("pr399_r7_b_fence_preserve");
+    let node_a = signer();
+    let (spec_a, mut seq_a) =
+        enroll_and_beat_agent(&owner, &h, &node_a, &v("node_pubkey_b64u"), "node-r7-a");
+    let job_a = "agent-r7-b-fence-a-01";
+    let epoch_a = grant_agent_job(&owner, &h, &node_a, &spec_a, &mut seq_a, job_a);
+    let mut client_a = NodeClient {
+        h: &h,
+        signer: &node_a,
+        job_id: job_a,
+        epoch: epoch_a,
+        seq: seq_a,
+    };
+
+    // A publishes a complete minimal closure: marker blob + tree + snapshot.
+    let marker = b"r7 cross-node fence preservation marker";
+    let marker_digest = sha256_of(marker);
+    let (_local_scratch, local) = Scratch::open_store("r7-b-fence-client");
+    let built = build_snapshot(
+        &local,
+        vec![TreeEntry::file(
+            b"note.txt".to_vec(),
+            &marker_digest,
+            marker.len() as u64,
+        )],
+        "r7 b fence preserve",
+    );
+    let plan: Vec<PublishObject> = vec![
+        (marker_digest.clone(), CasObjectKind::Blob, marker.to_vec()),
+        (
+            built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            built.tree_bytes.clone(),
+        ),
+        (
+            built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built.snap_bytes.clone(),
+        ),
+    ];
+    publish_golden_plan(&mut client_a, &plan);
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_a, epoch_a),
+        3,
+        "A's full closure is tracked in its grant upload set"
+    );
+
+    // B is fully enrolled with a current boot beat but owns no job. B's
+    // first post-enroll request is seq 2 (enroll consumed 0, boot beat 1).
+    let node_b = r2_node_signer(&[0x22; 32]);
+    enroll_r2_node(&owner, &h, &node_b, "node-r7-b", [0x66; 32]);
+    let b_seq = 2u64;
+    let fenced = h.post(
+        &node_b,
+        "/node/v1/cas/have",
+        b_seq,
+        &wire_json::to_vec(&json!({
+            "job_id": job_a,
+            "lease_epoch": epoch_a,
+            "digests": [marker_digest.to_string()]
+        })),
+    );
+    assert_r2_refusal(&fenced, &node_b, b_seq, Refusal::LeaseFenced);
+
+    // R7-2: B's owner-scoped forget (and the node-exact staging clear) must
+    // leave A's grant and its uploaded set intact.
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_a, epoch_a),
+        3,
+        "B's fence refusal must not drop A's grant upload set (R7-2)"
+    );
+
+    // A's checkpoint on the original epoch still authorizes and commits.
+    let (ckpt_seq, ckpt) = client_a.post_checkpoint(&json!({
+        "lease_epoch": epoch_a,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": "evt-r7-b-fence-1",
+        "idempotency_key": "idem-r7-b-fence-1",
+        "reason": "turn_end"
+    }));
+    assert_eq!(
+        ckpt.status,
+        200,
+        "A checkpoint after B's fence probe: {}",
+        ckpt.json()
+    );
+    ckpt.verify(&node_id(), &boot_id(), ckpt_seq);
+    let resp: CheckpointResponse = serde_json::from_slice(&ckpt.body).expect("ckpt ack");
+    assert!(!resp.dedup);
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_a],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1, "A's checkpoint commits exactly one row");
+}
+
+/// R7 P1-2 E2E (owner arm): the two sweep beats fence A's epoch
+/// (1 -> 2 in the ledger). A's own stale-epoch PUT is a signature-verified
+/// `lease_fenced`; the terminal arm calls `forget_job` with the envelope's
+/// node id, which matches the grant's owner, so A's epoch-1 grant (with its
+/// one uploaded digest) and staging charge are removed immediately.
+#[test]
+fn pr399_r7_owner_stale_fence_forgets_own_grant() {
+    let (schema, owner, h) = setup("pr399_r7_owner_forget");
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r7-owner");
+    let job_id = "agent-r7-owner-forget-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let body = b"r7-owner-stale-fence-one-blob";
+    let digest = sha256_of(body);
+    let first_seq = client.seq;
+    let first = client.put_object(&digest, CasObjectKind::Blob, body);
+    assert_eq!(first.status, 200, "first A PUT: {}", first.json());
+    first.verify(&node_id(), &boot_id(), first_seq);
+    assert_eq!(h.gateway.cas_uploaded_len(job_id, epoch), 1);
+    assert_eq!(h.gateway.staging_charged_bytes(job_id), body.len() as u64);
+
+    // Fence twice: epoch 1 -> 2 and the job is requeued.
+    fence_job_twice(&schema, &owner, job_id);
+
+    // The client still signs with epoch 1; the ledger now authorizes epoch 2.
+    let stale_body = vec![0x5a_u8; 32];
+    let stale_digest = sha256_of(&stale_body);
+    let stale_seq = client.seq;
+    let fenced = client.put_object(&stale_digest, CasObjectKind::Blob, &stale_body);
+    fenced.assert_refused(Refusal::LeaseFenced, stale_seq);
+
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_id, epoch),
+        0,
+        "A's own verified fence refusal must remove A's epoch-1 grant (R7-2)"
+    );
+    assert_eq!(
+        h.gateway.staging_charged_bytes(job_id),
+        0,
+        "the node-exact staging clear must drop A's epoch-1 charge"
+    );
+}
+
+/// R7 P1-3 E2E: a same-digest repair after on-disk corruption reserves a
+/// fresh slice and commits it under the SAME digest key. The R7-3
+/// `commit_reservation` refunds the superseded previous charge from both the
+/// per-job and global totals, so the job is charged exactly one object size
+/// after the repair (pre-fix the cached job total stayed at 2x and one
+/// charge leaked after checkpoint retirement). The checkpoint then retires
+/// the whole closure and the charge returns to zero.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r7_same_digest_repair_refunds_charge_and_checkpoint_zero() {
+    let (schema, owner, h) = setup("pr399_r7_repair_refund");
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r7-repair");
+    let job_id = "agent-r7-repair-refund-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let body = b"r7-r73-same-digest-repair-charge-object";
+    let size = body.len() as u64;
+    let digest = sha256_of(body);
+
+    // First clean PUT: exactly one object charged.
+    let first_seq = client.seq;
+    let first = client.put_object(&digest, CasObjectKind::Blob, body);
+    assert_eq!(first.status, 200, "initial PUT: {}", first.json());
+    first.verify(&node_id(), &boot_id(), first_seq);
+    let first_ack = CasObjectPutResponse::parse(&first.body).expect("put ack");
+    assert!(first_ack.stored);
+    assert_eq!(h.gateway.staging_charged_bytes(job_id), size);
+
+    // Corrupt the gateway's on-disk object and restore the read-only mode so
+    // the repair must rename over a 0444 inode (same idiom as the R3 suite).
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("gateway CAS handle");
+    let path = gw_cas.object_path(&digest);
+    assert!(path.is_file(), "blob object at {path:?}");
+    {
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&path, perms).unwrap();
+        let mut bad = std::fs::read(&path).unwrap();
+        assert_eq!(bad.len() as u64, size);
+        bad[0] ^= 0xFF;
+        std::fs::write(&path, &bad).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o444);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    assert!(
+        gw_cas.verify(&digest).is_err(),
+        "corrupt blob must fail the verifying read"
+    );
+
+    // Repair PUT with identical bytes: the verification-aware probe fails, a
+    // fresh slice is reserved and the object is atomically repaired.
+    let repair_seq = client.seq;
+    let repair = client.put_object(&digest, CasObjectKind::Blob, body);
+    assert_eq!(repair.status, 200, "repair PUT: {}", repair.json());
+    repair.verify(&node_id(), &boot_id(), repair_seq);
+    let repair_ack = CasObjectPutResponse::parse(&repair.body).expect("repair ack");
+    assert!(
+        repair_ack.stored,
+        "corrupt 0444 blob must be repaired (stored=true)"
+    );
+    gw_cas.verify(&digest).expect("repaired blob verifies");
+
+    // R7-3 core assertion: the repeated committed key supersedes the old charge
+    // and refunds it; exactly one object size stays charged (pre-fix: 2x).
+    assert_eq!(
+        h.gateway.staging_charged_bytes(job_id),
+        size,
+        "same-digest repair must refund the superseded charge (R7-3)"
+    );
+
+    // A clean re-PUT is now a verification-aware dedup (stored:false) and
+    // adds no charge.
+    let dedup_seq = client.seq;
+    let dedup = client.put_object(&digest, CasObjectKind::Blob, body);
+    assert_eq!(dedup.status, 200, "dedup re-PUT: {}", dedup.json());
+    dedup.verify(&node_id(), &boot_id(), dedup_seq);
+    let dedup_ack = CasObjectPutResponse::parse(&dedup.body).expect("dedup ack");
+    assert!(
+        !dedup_ack.stored,
+        "verified identical object is a dedup hit"
+    );
+    assert_eq!(h.gateway.staging_charged_bytes(job_id), size);
+
+    // Build the checkpoint closure in a private local store referencing the
+    // repaired blob, then publish tree + snapshot (new committed charges).
+    let (_local_scratch, local) = Scratch::open_store("r7-r73-checkpoint-client");
+    let local_digest = local.put_bytes(NS_BLOB, body).expect("local blob");
+    assert_eq!(
+        local_digest, digest,
+        "local content-addressed digest matches"
+    );
+    let built = build_snapshot(
+        &local,
+        vec![TreeEntry::file(b"r73.txt".to_vec(), &digest, size)],
+        "r7 r73 repair refund checkpoint",
+    );
+    let structural_plan: Vec<PublishObject> = vec![
+        (
+            built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            built.tree_bytes.clone(),
+        ),
+        (
+            built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built.snap_bytes.clone(),
+        ),
+    ];
+    publish_golden_plan(&mut client, &structural_plan);
+
+    let (ckpt_seq, ckpt) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": "evt-r7-r73-repair-1",
+        "idempotency_key": "idem-r7-r73-repair-1",
+        "reason": "turn_end"
+    }));
+    assert_eq!(ckpt.status, 200, "repair checkpoint: {}", ckpt.json());
+    ckpt.verify(&node_id(), &boot_id(), ckpt_seq);
+    let resp: CheckpointResponse = serde_json::from_slice(&ckpt.body).expect("ckpt ack");
+    assert!(!resp.dedup);
+
+    // Checkpoint retirement frees the whole closure; the R7-3 refund means
+    // no superseded `prev` charge leaks (pre-fix one object size remained).
+    assert_eq!(
+        h.gateway.staging_charged_bytes(job_id),
+        0,
+        "checkpoint retirement must clear the repaired job's charge to zero (R7-3)"
+    );
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1, "the repaired graph commits exactly one checkpoint");
+
+    let journal = gw_cas.read_ref_journal().expect("read refs.journal");
+    let last = journal.last().expect("non-empty refs journal");
+    assert_eq!(last.new_snapshot, built.snap_digest);
+}

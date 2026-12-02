@@ -6687,3 +6687,241 @@ fn gateway_checkpoint_r6_git_oid_is_mandatory_40_hex() {
         "only the valid git_oid submission may persist a row"
     );
 }
+
+/// PR#399 R7 P1-1 (conflict branch 1): the checkpoint's wire snapshot id
+/// already exists as a `collected` row with the same git_oid/tree/parents
+/// (the shape `spawn_snapshot_mark_collected` leaves behind). The canonical
+/// select `where id = v_snapshot` must raise SQLSTATE 55000
+/// `snapshot % is %, not live`; the exception rolls the whole checkpoint
+/// transaction back — zero `spawn_remote_checkpoints` rows and no
+/// `remote-ckpt/<job>` ref or journal entry.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn gateway_checkpoint_r7_collected_direct_id_raises_55000() {
+    let (owner, schema) = store("rj_r7_collected_id");
+    let node_a = enroll(&owner, "n_r7_coll_id", 47, &json!({}));
+    beat_and_ensure_spec(&owner, &node_a, 1);
+    let job_id = "job-r7-coll-id-01";
+    owner
+        .remote_job_enqueue(&mttr_job(job_id))
+        .expect("enqueue");
+    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch = grants(&granted)[0].1;
+
+    let wire_snapshot = format!("sha256:{}", "a7".repeat(32));
+    let tree = format!("sha256:{}", "b8".repeat(32));
+    let git_oid = "01".repeat(20);
+
+    // Seed the canonical row directly in the collected state. The snapshot
+    // guard trigger only constrains UPDATE/DELETE, so an owner INSERT with
+    // state='collected' is accepted.
+    let mut admin = admin(&schema);
+    admin
+        .execute(
+            "insert into spawn_snapshots \
+                 (id, git_oid, tree, parents, project, state, created_at_ms) \
+             values ($1, $2, $3, '{}'::text[], '_remote_checkpoints', \
+                     'collected', 1_700_000_000_000)",
+            &[&wire_snapshot, &git_oid, &tree],
+        )
+        .expect("seed collected snapshot under the wire id");
+
+    let payload = json!({
+        "turn_seq": 1,
+        "snapshot_digest": wire_snapshot,
+        "tree_digest": tree,
+        "git_oid": git_oid,
+        "snapshot_parents": [],
+        "source_event_id": "evt-r7-coll-id-1",
+        "idempotency_key": "idem-r7-coll-id-1",
+        "reason": "turn_end",
+    });
+
+    // Direct SQL call: the exact custom SQLSTATE and message contract.
+    let direct = admin
+        .query_one(
+            "select spawn_node_gw_checkpoint($1, $2, $3, $4, $5::jsonb)",
+            &[&node_a, &boot(1), &job_id, &epoch, &payload],
+        )
+        .expect_err("collected direct-id canonicalization must raise 55000");
+    let db_err = direct
+        .as_db_error()
+        .expect("checkpoint canonicalization failure must be a server DB error");
+    assert_eq!(db_err.code().code(), "55000", "{direct}");
+    assert!(
+        db_err.message().contains("not live"),
+        "unexpected SQL message: {}",
+        db_err.message()
+    );
+
+    // The typed store path maps the same SQLSTATE into StoreError::Backend
+    // with the `(55000)` marker. The repeated call uses the same idempotency
+    // key; the first attempt rolled its checkpoint insert back, so this one
+    // reaches the same canonicalization and fails identically.
+    let err = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &payload, |v| {
+            v["ok"] == true
+        })
+        .expect_err("owner checkpoint must surface the 55000 backend error");
+    assert!(
+        matches!(&err, StoreError::Backend(m) if m.contains("(55000)") && m.contains("not live")),
+        "{err:?}"
+    );
+
+    let ckpt_count: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .expect("count checkpoints")
+        .get(0);
+    assert_eq!(
+        ckpt_count, 0,
+        "the 55000 exception must roll the checkpoint insert back"
+    );
+
+    let ref_name = format!("remote-ckpt/{job_id}");
+    let ref_count: i64 = admin
+        .query_one(
+            "select count(*) from spawn_refs where project = $1 and name = $2",
+            &[&"_remote_checkpoints", &ref_name],
+        )
+        .expect("count refs")
+        .get(0);
+    assert_eq!(ref_count, 0, "no remote-ckpt ref may survive the rollback");
+
+    let log_count: i64 = admin
+        .query_one(
+            "select count(*) from spawn_ref_log where project = $1 and name = $2",
+            &[&"_remote_checkpoints", &ref_name],
+        )
+        .expect("count ref log")
+        .get(0);
+    assert_eq!(
+        log_count, 0,
+        "no ref journal entry may survive the rollback"
+    );
+}
+
+/// PR#399 R7 P1-1 (conflict branch 2): the wire snapshot id is fresh but
+/// its `git_oid` already belongs to a DIFFERENT (`collected`) canonical
+/// alias row with the same tree/parents (a host-landed snapshot recorded
+/// under another SHA-256 framing that has since been collected). The
+/// `where git_oid = v_git_oid` select must raise 55000, and the whole
+/// checkpoint transaction rolls back exactly as in branch 1.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn gateway_checkpoint_r7_collected_git_oid_alias_raises_55000() {
+    let (owner, schema) = store("rj_r7_collected_oid");
+    let node_a = enroll(&owner, "n_r7_coll_oid", 48, &json!({}));
+    beat_and_ensure_spec(&owner, &node_a, 1);
+    let job_id = "job-r7-coll-oid-01";
+    owner
+        .remote_job_enqueue(&mttr_job(job_id))
+        .expect("enqueue");
+    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch = grants(&granted)[0].1;
+
+    let wire_snapshot = format!("sha256:{}", "d1".repeat(32));
+    let alias_id = format!("sha256:{}", "e2".repeat(32));
+    let tree = format!("sha256:{}", "f3".repeat(32));
+    let git_oid = "a1".repeat(20);
+
+    // The collected canonical row lives under the alias id; the checkpoint's
+    // wire id is a not-yet-recorded digest of the same Git content.
+    let mut admin = admin(&schema);
+    admin
+        .execute(
+            "insert into spawn_snapshots \
+                 (id, git_oid, tree, parents, project, state, created_at_ms) \
+             values ($1, $2, $3, '{}'::text[], '_remote_checkpoints', \
+                     'collected', 1_700_000_000_000)",
+            &[&alias_id, &git_oid, &tree],
+        )
+        .expect("seed collected alias snapshot");
+
+    let payload = json!({
+        "turn_seq": 1,
+        "snapshot_digest": wire_snapshot,
+        "tree_digest": tree,
+        "git_oid": git_oid,
+        "snapshot_parents": [],
+        "source_event_id": "evt-r7-coll-oid-1",
+        "idempotency_key": "idem-r7-coll-oid-1",
+        "reason": "turn_end",
+    });
+
+    let direct = admin
+        .query_one(
+            "select spawn_node_gw_checkpoint($1, $2, $3, $4, $5::jsonb)",
+            &[&node_a, &boot(1), &job_id, &epoch, &payload],
+        )
+        .expect_err("collected git_oid alias canonicalization must raise 55000");
+    let db_err = direct
+        .as_db_error()
+        .expect("checkpoint canonicalization failure must be a server DB error");
+    assert_eq!(db_err.code().code(), "55000", "{direct}");
+    assert!(
+        db_err.message().contains("not live"),
+        "unexpected SQL message: {}",
+        db_err.message()
+    );
+
+    let err = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &payload, |v| {
+            v["ok"] == true
+        })
+        .expect_err("owner checkpoint must surface the 55000 backend error");
+    assert!(
+        matches!(&err, StoreError::Backend(m) if m.contains("(55000)") && m.contains("not live")),
+        "{err:?}"
+    );
+
+    let ckpt_count: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .expect("count checkpoints")
+        .get(0);
+    assert_eq!(
+        ckpt_count, 0,
+        "the 55000 exception must roll the checkpoint insert back"
+    );
+
+    let ref_name = format!("remote-ckpt/{job_id}");
+    let ref_count: i64 = admin
+        .query_one(
+            "select count(*) from spawn_refs where project = $1 and name = $2",
+            &[&"_remote_checkpoints", &ref_name],
+        )
+        .expect("count refs")
+        .get(0);
+    assert_eq!(ref_count, 0, "no remote-ckpt ref may survive the rollback");
+
+    let log_count: i64 = admin
+        .query_one(
+            "select count(*) from spawn_ref_log where project = $1 and name = $2",
+            &[&"_remote_checkpoints", &ref_name],
+        )
+        .expect("count ref log")
+        .get(0);
+    assert_eq!(
+        log_count, 0,
+        "no ref journal entry may survive the rollback"
+    );
+
+    // The seeded collected alias row itself is untouched (no state flip, no
+    // duplicate row): exactly one snapshot with that git_oid.
+    let snap_count: i64 = admin
+        .query_one(
+            "select count(*) from spawn_snapshots where git_oid = $1",
+            &[&git_oid],
+        )
+        .expect("count snapshots by oid")
+        .get(0);
+    assert_eq!(
+        snap_count, 1,
+        "the failed checkpoint must not insert the wire id"
+    );
+}

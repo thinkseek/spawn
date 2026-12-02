@@ -316,19 +316,32 @@ impl StagingBudget {
     /// [`StagingBudget::release`].
     pub fn commit_reservation(&self, reservation: &StagingReservation, digest: Digest) {
         let mut state = self.lock();
-        let Some(entry) = state.jobs.get_mut(&reservation.job_id) else {
-            return;
+        // PR#399 R7 P1-3: a repair PUT of a corrupted on-disk object reserves a
+        // fresh slice for the same bytes and commits it under the SAME digest
+        // key. The insert supersedes the previous committed charge; that `prev`
+        // must be refunded from the per-job total here and from the global
+        // total after the entry borrow ends, otherwise the job is charged twice
+        // and a later retirement leaves the stale `prev` leaking in
+        // `state.total` (the entry's bytes never return to zero).
+        let superseded: Option<u64> = {
+            let Some(entry) = state.jobs.get_mut(&reservation.job_id) else {
+                return;
+            };
+            if entry.generation != reservation.generation {
+                return;
+            }
+            let Some(pending_bytes) = entry.pending.remove(&reservation.seq) else {
+                return;
+            };
+            let superseded = entry.committed_staged.insert(digest, pending_bytes);
+            if let Some(prev) = superseded {
+                entry.bytes = entry.bytes.saturating_sub(prev);
+            }
+            superseded
         };
-        if entry.generation != reservation.generation {
-            return;
+        if let Some(prev) = superseded {
+            state.total = state.total.saturating_sub(prev);
         }
-        let Some(pending_bytes) = entry.pending.remove(&reservation.seq) else {
-            return;
-        };
-        // In the gateway flow each committed digest has exactly one
-        // reservation (a retry hits the verification-aware dedup branch and
-        // never reserves); a repeated key simply re-records the same charge.
-        entry.committed_staged.insert(digest, pending_bytes);
     }
 
     /// Frees the staging bytes charged to the digests of a checkpoint's fully
@@ -1256,12 +1269,26 @@ impl JobGrants {
         closures.retain(|root, set| root != digest && !set.contains(digest));
     }
 
-    /// Drops one exact `(job_id, lease_epoch)` grant. Used by the terminal
-    /// refusal path (`lease_fenced`, `unknown_node`, `revoked`) alongside
-    /// the exact-epoch staging clear.
-    pub(crate) fn forget_job(&self, job_id: &str, lease_epoch: u64) {
+    /// Drops the exact `(job_id, lease_epoch)` grant, but only when the grant
+    /// is owned by `node_id`. Used by the terminal refusal path
+    /// (`lease_fenced`, `unknown_node`, `revoked`) alongside the exact-epoch
+    /// staging clear.
+    ///
+    /// PR#399 R7 P1-2: the grants map is keyed by `(job_id, lease_epoch)`
+    /// alone while each [`JobGrant`] carries its owning `node_id`. A verified
+    /// refusal from a DIFFERENT node that names the same `(job, epoch)` (the
+    /// cross-node fence probe) must not remove the lease owner's grant; the
+    /// adjacent staging clear (`clear_job_owner_epoch`) is already
+    /// node-exact, and this removal now matches it. Grants created by the
+    /// defensive slot/recorder paths without an authenticated `note_auth`
+    /// carry an empty owner and are only removed by an empty-node caller
+    /// (the in-crate unit call sites).
+    pub(crate) fn forget_job(&self, node_id: &str, job_id: &str, lease_epoch: u64) {
         let mut jobs = self.lock_jobs();
-        jobs.remove(&(job_id.to_owned(), lease_epoch));
+        let key = (job_id.to_owned(), lease_epoch);
+        if jobs.get(&key).is_some_and(|grant| grant.node_id == node_id) {
+            jobs.remove(&key);
+        }
     }
 
     /// Returns the Arc-shared cached closure expansion of `root`, expanding
@@ -1430,7 +1457,7 @@ impl Gateway {
                 {
                     self.cas_staging
                         .clear_job_owner_epoch(job_id, node_id, lease_epoch);
-                    self.cas_grants.forget_job(job_id, lease_epoch);
+                    self.cas_grants.forget_job(node_id, job_id, lease_epoch);
                 }
                 Err(Answer::Refuse(refusal))
             }
@@ -2432,6 +2459,74 @@ mod staging_budget_tests {
     }
 
     #[test]
+    fn commit_repair_same_digest_supersedes_previous_charge_r7() {
+        // PR#399 R7 P1-3: a repair PUT of a corrupted on-disk object reserves
+        // a fresh slice for the same byte count and commits it under the same
+        // digest key. The superseded committed charge must be refunded from
+        // the per-job and global totals; the later checkpoint retirement then
+        // empties the entry instead of leaking the stale previous charge.
+        let b = StagingBudget::with_limits(1_000, 1 << 30, 10_000);
+        let body = b"r7-repair-same-digest-object";
+        let size = body.len() as u64;
+        let digest = sha256_of(body);
+
+        let first = b
+            .reserve("j-r7-repair", NODE_A, 1, size, 0)
+            .expect("first reserve");
+        b.commit_reservation(&first, digest.clone());
+        assert_eq!(b.job_bytes("j-r7-repair").unwrap().2, size);
+        assert_eq!(b.total_bytes(), size);
+
+        // Corrupt the object on disk and repair it with identical bytes: the
+        // repair path reserves a second slice for the same size (2x charged
+        // at reserve time, as the cap arithmetic records).
+        let repair = b
+            .reserve("j-r7-repair", NODE_A, 1, size, 1)
+            .expect("repair reserve");
+        assert_eq!(b.job_bytes("j-r7-repair").unwrap().2, size * 2);
+        assert_eq!(b.total_bytes(), size * 2);
+
+        b.commit_reservation(&repair, digest.clone());
+        // The repeated committed key supersedes the old charge: exactly one
+        // object size stays charged in both the job entry and the global total
+        // (pre-R7 the entry and total stayed at 2x).
+        assert_eq!(b.job_bytes("j-r7-repair").unwrap().2, size);
+        assert_eq!(b.total_bytes(), size);
+
+        // Checkpoint retirement frees the single charge and removes the entry;
+        // the superseded `prev` must not leak into the global total.
+        b.retire_digests("j-r7-repair", NODE_A, 1, 1, &HashSet::from([digest]));
+        assert!(b.job_bytes("j-r7-repair").is_none());
+        assert_eq!(b.total_bytes(), 0);
+    }
+
+    #[test]
+    fn commit_repair_same_digest_refund_is_global_across_jobs_r7() {
+        // The R7-3 refund must hit the GLOBAL total even when another job's
+        // charge sits alongside the repaired job's: the superseded prev is
+        // subtracted after the entry borrow ends.
+        let b = StagingBudget::with_limits(1_000, 1 << 30, 10_000);
+        let body = b"r7-repair-global-object";
+        let size = body.len() as u64;
+        let digest = sha256_of(body);
+        let other = b.reserve("j-other", NODE_B, 1, 7, 0).expect("other job");
+        b.commit_reservation(&other, sha256_of(b"r7-other-object"));
+
+        let first = b.reserve("j-r7", NODE_A, 1, size, 0).expect("first");
+        b.commit_reservation(&first, digest.clone());
+        assert_eq!(b.total_bytes(), 7 + size);
+
+        let repair = b.reserve("j-r7", NODE_A, 1, size, 1).expect("repair");
+        b.commit_reservation(&repair, digest);
+        assert_eq!(b.job_bytes("j-r7").unwrap().2, size);
+        assert_eq!(
+            b.total_bytes(),
+            7 + size,
+            "only the superseded duplicate is refunded"
+        );
+    }
+
+    #[test]
     fn retire_digests_respects_generation_owner_and_epoch() {
         // Phase 1: a capture taken before any incarnation (generation 0)
         // must not retire the live G1; the captured current generation does.
@@ -2772,12 +2867,12 @@ mod staging_budget_tests {
         let touched = grants.view(&cas, "j-ttl", 1, JOB_GRANT_TTL_MS + 100);
         assert!(touched.allows(&d0));
         // Terminal refusal path forgets the exact (job, epoch) grant.
-        grants.forget_job("j-ttl", 1);
+        grants.forget_job("", "j-ttl", 1);
         let forgotten = grants.view(&cas, "j-ttl", 1, JOB_GRANT_TTL_MS + 101);
         assert!(!forgotten.allows(&d0));
         // A different epoch key is untouched by the exact forget.
         grants.note_uploaded("j-ttl", 2, d0.clone(), 0);
-        grants.forget_job("j-ttl", 1);
+        grants.forget_job("", "j-ttl", 1);
         let epoch2 = grants.view(&cas, "j-ttl", 2, 0);
         assert!(epoch2.allows(&d0));
         drop(cas);
@@ -3253,13 +3348,69 @@ mod staging_budget_tests {
         let fence_slot = fence
             .reserve_upload_slot("j-r6b-fence", 1, &fence_digest, 0)
             .expect("fence slot reservation");
-        fence.forget_job("j-r6b-fence", 1);
+        fence.forget_job("", "j-r6b-fence", 1);
         assert!(fence.lock_jobs().is_empty(), "forget_job removes the grant");
         // The outstanding slot's commit resolves a missing grant as a no-op
         // and must not resurrect it.
         fence_slot.commit(1);
         assert!(
             fence.lock_jobs().is_empty(),
+            "a late slot commit must not recreate a forgotten grant"
+        );
+    }
+
+    /// PR#399 R7 P1-2: `forget_job` is owner-scoped. A verified fence
+    /// refusal from node B naming node A's exact `(job, epoch)` key must not
+    /// remove A's grant (its uploaded set and in-flight pending slot survive);
+    /// only A's own terminal refusal removes the grant, and an outstanding
+    /// slot's late commit must not resurrect it.
+    #[test]
+    fn forget_job_only_removes_grant_owned_by_caller_r7() {
+        let grants = JobGrants::new();
+        let job = "j-r7-forget";
+        let epoch = 1u64;
+        let uploaded = sha256_of(b"r7-forget-owner-upload");
+        let pending_digest = sha256_of(b"r7-forget-pending-upload");
+        grants.note_auth(NODE_A, job, epoch, HashSet::new(), 0);
+        grants.note_uploaded(job, epoch, uploaded.clone(), 1);
+        let slot = grants
+            .reserve_upload_slot(job, epoch, &pending_digest, 2)
+            .expect("A's in-flight slot");
+        assert_eq!(grants.uploaded_len(job, epoch), 1);
+
+        // Node B's verified refusal for the same (job, epoch) is a no-op.
+        grants.forget_job(NODE_B, job, epoch);
+        assert_eq!(
+            grants.uploaded_len(job, epoch),
+            1,
+            "A's uploaded set survives a cross-node forget"
+        );
+        {
+            let jobs = grants.lock_jobs();
+            let grant = jobs
+                .get(&(job.to_owned(), epoch))
+                .expect("A's grant must be preserved");
+            assert_eq!(grant.node_id, NODE_A);
+            assert!(
+                grant.pending_uploads.contains_key(&pending_digest),
+                "A's in-flight pending slot reference survives B's forget"
+            );
+            assert!(grant.uploaded.contains(&uploaded));
+        }
+
+        // A's own terminal refusal removes the grant immediately.
+        grants.forget_job(NODE_A, job, epoch);
+        assert!(
+            grants.lock_jobs().is_empty(),
+            "the owner-scoped forget removes A's grant"
+        );
+        assert_eq!(grants.uploaded_len(job, epoch), 0);
+
+        // The outstanding slot's late commit resolves a missing grant as a
+        // no-op and must not resurrect it.
+        slot.commit(3);
+        assert!(
+            grants.lock_jobs().is_empty(),
             "a late slot commit must not recreate a forgotten grant"
         );
     }
