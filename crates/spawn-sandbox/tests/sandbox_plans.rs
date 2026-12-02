@@ -25,6 +25,14 @@ use spawn_sandbox::{
 /// Monotonic counter for unique R2 regression scratch directories.
 static R2_SCRATCH_NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// Stringify an [`OsString`] argv slice for substring/window assertions
+/// (test-only; lossy is fine because all fixtures use UTF-8 paths).
+fn os_strings(args: &[OsString]) -> Vec<String> {
+    args.iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// Create and return a unique short-lived scratch directory under `/tmp` for
 /// R2/R3 filesystem regression fixtures.
 ///
@@ -2822,13 +2830,16 @@ fn r4_p1_3_new_socket_after_plan_caught_by_prepare_launch() {
 #[cfg(unix)]
 #[test]
 fn r4_p1_4_prepare_launch_opens_mask_fds_and_preserves_identity() {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
 
-    // The R4 P1-4 contract: the host engine-view path and the unified backend
-    // share verify_pinned_mounts_list + PreparedLaunch, which opens every
-    // MaskFile source read-only, fstat's the open FD against the planned
-    // identity and the empty-0444 contract, and carries the FDs alive.
+    // The R4 P1-4 contract (updated by Codex R10 F1): the host engine-view
+    // path and the unified backend share verify_pinned_mounts_list +
+    // PreparedLaunch. prepare_launch re-opens every MaskFile source
+    // read-only with O_NOFOLLOW|O_CLOEXEC, fstat's the open descriptor
+    // against the planned identity and the empty-0444 contract, then DROPS
+    // the verification File — the parent retains zero mask FDs. The slot is
+    // spliced to the child-side descriptor form referencing the shared
+    // trampoline fd 3, and the spawned command is the `/bin/sh` trampoline.
     let mask = TempMaskFile::new();
     let secret_dst = PathBuf::from("/home/owner/.secret-r4");
     let profile = SandboxProfile::engine_view(
@@ -2857,47 +2868,47 @@ fn r4_p1_4_prepare_launch_opens_mask_fds_and_preserves_identity() {
 
     let prepared = plan
         .prepare_launch()
-        .expect("prepare_launch verifies pins and opens the mask FD");
-    // R9 F6: PreparedLaunch encapsulates the Command and the pinned Files;
-    // borrow both for inspection while the launch stays alive (CLOEXEC is set
-    // at rest and only cleared inside PreparedLaunch::spawn's guarded window).
+        .expect("prepare_launch verifies pins and splices the mask slot");
+    assert_eq!(prepared.pinned_mask_count(), 1);
+    // R10 F1: the parent-facing program stays the planned native bwrap word;
+    // the spawn command itself is the POSIX trampoline.
+    assert_eq!(prepared.program(), Path::new("bwrap"));
     let command = prepared.command();
-    let pinned_files = prepared.pinned_files();
-    assert_eq!(pinned_files.len(), 1, "the mask File FD is carried");
-    let fd_meta = pinned_files[0]
-        .metadata()
-        .expect("fstat the open pinned mask FD");
-    assert_eq!(fd_meta.dev(), pin.dev);
-    assert_eq!(fd_meta.ino(), pin.ino);
-    assert_eq!(fd_meta.uid(), pin.uid);
-    assert_eq!(fd_meta.mode() & 0o7777, 0o444);
-    assert_eq!(fd_meta.len(), 0);
-
-    assert_eq!(command.get_program(), OsStr::new("bwrap"));
-    let command_args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
-    // R5 P1-1: prepare_launch rewrites the mask path triple into the
-    // descriptor-passing five-token slot `--perms 0444 --ro-bind-data <fd>
-    // <dst>`, and the embedded FD number is exactly the carried File's raw FD.
-    let pinned_fd = pinned_files[0].as_raw_fd();
-    let fd_token = OsString::from(pinned_fd.to_string());
+    assert_eq!(command.get_program(), OsStr::new("/bin/sh"));
+    let command_args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(command_args[0], "-c");
     assert!(
-        command_args.windows(5).any(|w| {
-            w[0] == OsStr::new("--perms")
-                && w[1] == OsStr::new("0444")
-                && w[2] == OsStr::new("--ro-bind-data")
-                && w[3] == fd_token
-                && w[4] == secret_dst.as_os_str()
+        command_args[1].contains("exec 3</dev/null"),
+        "trampoline script must open the shared fd 3: {:?}",
+        command_args[1]
+    );
+    assert_eq!(command_args[2], "_");
+    assert_eq!(command_args[3], "bwrap");
+
+    // The native target argv (plan coordinates) carries the rewritten
+    // descriptor-passing five-token slot with the shared fd token "3".
+    let target_args = os_strings(prepared.target_args());
+    assert!(
+        target_args.windows(5).any(|w| {
+            w[0] == "--perms"
+                && w[1] == "0444"
+                && w[2] == "--ro-bind-data"
+                && w[3] == "3"
+                && w[4] == secret_dst.to_string_lossy().as_ref()
         }),
-        "Command argv must carry the ro-bind-data FD slot for fd={pinned_fd}: {command_args:?}"
+        "target argv must carry the ro-bind-data shared-fd slot: {target_args:?}"
     );
     // The old path triple must no longer be present for this mask slot.
     assert!(
-        !command_args.windows(3).any(|w| {
-            w[0] == OsStr::new("--ro-bind")
-                && w[1] == mask.path().as_os_str()
-                && w[2] == secret_dst.as_os_str()
+        !target_args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == mask.path().to_string_lossy().as_ref()
+                && w[2] == secret_dst.to_string_lossy().as_ref()
         }),
-        "the mask path triple must be rewritten to ro-bind-data: {command_args:?}"
+        "the mask path triple must be rewritten to ro-bind-data: {target_args:?}"
     );
     // prepare_launch applies env_clear plus the plan env; this plan has no
     // cgroup wrapper so the plan env map is empty and the Command carries
@@ -2940,20 +2951,51 @@ fn r4_systemd_profile(root: &Path, env: EnvPolicy, pids_limit: bool) -> SandboxP
     }
 }
 
+/// Build the allowlisted environment handed to the outer `systemd-run --user`
+/// launcher, its capability probe, and the best-effort unit stop helper
+/// (Codex R10 F5).
+///
+/// The session bus coordinates are derived from the CURRENT user/session
+/// instead of a hardcoded `/run/user/1000`:
+/// * `XDG_RUNTIME_DIR` is the process env value when non-empty, else
+///   `/run/user/<uid>` with the real uid from rustix (already a Unix
+///   dependency of `spawn-sandbox`);
+/// * `DBUS_SESSION_BUS_ADDRESS` is the process env value when non-empty,
+///   else `unix:path=<xdg-runtime-dir>/bus`;
+/// * `PATH` is the process env value when non-empty, else the deterministic
+///   `/usr/local/bin:/usr/bin:/bin`.
+///
+/// Every caller threads the returned map into BOTH the capability probe
+/// `Command` and `r5_best_effort_stop_user_unit` (and into
+/// `BwrapBackend::with_systemd_user_env`) so probe, plan, launch, and cleanup
+/// all see identical bus env.
+#[allow(clippy::disallowed_methods)] // test-only session fixture; the guard bans env reads in production code
 fn r4_systemd_user_env() -> BTreeMap<String, OsString> {
+    #[cfg(unix)]
+    let uid = rustix::process::getuid().as_raw();
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsString::from(format!("/run/user/{uid}")));
+    let dbus_session_bus_address = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            let mut address = OsString::from("unix:path=");
+            address.push(&xdg_runtime_dir);
+            address.push("/bus");
+            address
+        });
+    let path = std::env::var_os("PATH")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"));
     BTreeMap::from([
-        (
-            "XDG_RUNTIME_DIR".to_string(),
-            OsString::from("/run/user/1000"),
-        ),
+        ("XDG_RUNTIME_DIR".to_string(), xdg_runtime_dir),
         (
             "DBUS_SESSION_BUS_ADDRESS".to_string(),
-            OsString::from("unix:path=/run/user/1000/bus"),
+            dbus_session_bus_address,
         ),
-        (
-            "PATH".to_string(),
-            OsString::from("/usr/local/bin:/usr/bin:/bin"),
-        ),
+        ("PATH".to_string(), path),
     ])
 }
 
@@ -3246,8 +3288,17 @@ fn r5_resolve_systemd_run() -> Option<PathBuf> {
 }
 
 /// Best-effort `systemctl --user stop <unit>` for R5 systemd probe units.
+///
+/// Codex R10 F5: the stop command runs with the SAME cleared allowlisted
+/// session env as the capability probe and the launched scope (the
+/// `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` map), so cleanup reaches the
+/// same user bus even when the test process ambient env differs.
 #[cfg(unix)]
-fn r5_best_effort_stop_user_unit(systemd_run: &Path, unit: &str) {
+fn r5_best_effort_stop_user_unit(
+    systemd_run: &Path,
+    unit: &str,
+    user_env: &BTreeMap<String, OsString>,
+) {
     let systemctl = systemd_run
         .parent()
         .map(|dir| dir.join("systemctl"))
@@ -3255,6 +3306,8 @@ fn r5_best_effort_stop_user_unit(systemd_run: &Path, unit: &str) {
         .unwrap_or_else(|| PathBuf::from("systemctl"));
     let _ = std::process::Command::new(systemctl)
         .args(["--user", "stop", unit])
+        .env_clear()
+        .envs(user_env.iter())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
@@ -3279,12 +3332,14 @@ fn r5_nonce(label: &str) -> String {
 #[test]
 #[allow(clippy::too_many_lines)] // end-to-end FD-pin proof: plan, tamper, real bwrap exec, assertions
 fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
-    // Codex R5 P1-1 flagship: through the REAL bwrap binary, a mask pin
-    // compiled by `ExecutionPlan::prepare_launch` is mounted via
-    // `--perms 0444 --ro-bind-data <fd> <dst>` from an open descriptor whose
-    // CLOEXEC was cleared. AFTER prepare_launch returns we unlink the host
-    // mask path and replace it with a non-empty secret marker; the sandbox
-    // must still see the original empty 0444 inode, and the post-replace
+    // Codex R5 P1-1 flagship (updated Codex R10 F1): through the REAL bwrap
+    // binary, a mask pin compiled by `ExecutionPlan::prepare_launch` is
+    // mounted via `--perms 0444 --ro-bind-data 3 <dst>` from the trampoline's
+    // shared fd 3 opened to `/dev/null` (the MaskFile contract is an empty
+    // 0444 regular file, so the materialized mask is byte-identical). The
+    // parent holds no mask FD. AFTER prepare_launch returns we unlink the
+    // host mask path and replace it with a non-empty secret marker; the
+    // sandbox must still see the empty 0444 mask, and the post-replace
     // `verify_pinned_mounts` must detect the swap.
     let Some(bwrap) = r5_resolve_bwrap() else {
         eprintln!("R5_P1_1_SKIP: no executable bwrap found");
@@ -3364,13 +3419,15 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
     assert_eq!(pin.kind, PinnedMountKind::MaskFile);
     assert_eq!(pin.dst, PathBuf::from("/mask"));
 
-    // prepare_launch verifies the pin, opens its own O_RDONLY|O_NOFOLLOW|
-    // O_CLOEXEC FD, and rewrites the slot to --ro-bind-data. R9 F6: CLOEXEC
-    // stays set at rest; PreparedLaunch::output clears it only inside the
-    // serialized spawn window and restores it afterwards.
+    // Codex R10 F1: prepare_launch verifies the pin and opens its own
+    // O_RDONLY|O_NOFOLLOW|O_CLOEXEC verification FD (fstat/identity/0444/
+    // empty contract) then drops it; the parent retains no mask FD. The slot
+    // is rewritten to `--perms 0444 --ro-bind-data 3 <dst>` and the spawned
+    // command is the `/bin/sh` trampoline that opens shared fd 3 -> /dev/null.
     let prepared = plan
         .prepare_launch()
-        .expect("prepare_launch opens and pins the mask FD");
+        .expect("prepare_launch verifies and splices the mask slot");
+    assert_eq!(prepared.pinned_mask_count(), 1);
     let args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
     let fd_window = args
         .windows(5)
@@ -3382,12 +3439,16 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
         })
         .expect("rewritten --perms 0444 --ro-bind-data <fd> /mask slot");
     let pinned_fd_token = fd_window[3].clone();
+    assert_eq!(pinned_fd_token, OsStr::new("3"), "shared trampoline fd 3");
     eprintln!(
         "R5_P1_1_RO_BIND_DATA_FD={}",
         pinned_fd_token.to_string_lossy()
     );
 
-    // Tamper the HOST path only after the descriptor pin exists.
+    // Tamper the HOST path only after prepare_launch has completed. The
+    // child mask is synthesized from /dev/null via the shared fd, so the
+    // replacement cannot reach the sandbox; the post-replace verification
+    // must still detect the swapped host identity.
     std::fs::remove_file(mask.path()).expect("unlink the pinned host mask path");
     std::fs::write(mask.path(), &marker).expect("replace the host path with a secret marker");
     assert_eq!(
@@ -3402,8 +3463,7 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
     );
 
     // `output()` attaches stdin=/dev/null and pipes stdout/stderr, then runs
-    // the command through PreparedLaunch's CLOEXEC serialization window so the
-    // pinned mask descriptor reaches the real bwrap via --ro-bind-data.
+    // the trampoline chain: `/bin/sh -c <script> _ <bwrap> <spliced args>`.
     let output = prepared
         .output()
         .expect("spawn the FD-pinned real bwrap workload");
@@ -3466,7 +3526,6 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
     // `prepared.output()` chain directly. The bounded shell probe
     // (`/tmp/pr410-r5-emp/r5-sd-fd-probe.sh` case A2) proved the chain on
     // n252 and this test locks the behavior into the committed suite.
-    use std::os::fd::AsRawFd;
 
     let Some(bwrap) = r5_resolve_bwrap() else {
         eprintln!("R5_P1_1_SD_SKIP: no executable bwrap found");
@@ -3482,6 +3541,10 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
         bwrap.display()
     );
 
+    // Codex R10 F5: one dynamic allowlisted session-env map is shared by the
+    // capability probe, the plan/launch backend, and the cleanup stop helper.
+    let user_env = r4_systemd_user_env();
+
     // Capability gate: a reachable user systemd bus is required. On hosts
     // without a user manager the chain is meaningless; skip cleanly.
     let probe_unit = format!("pr410r5p11sdcap-{}", r5_nonce("cap"));
@@ -3494,6 +3557,8 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
             &probe_unit,
             "/bin/true",
         ])
+        .env_clear()
+        .envs(&user_env)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .output();
@@ -3505,7 +3570,7 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
                 out.status,
                 String::from_utf8_lossy(&out.stderr)
             );
-            r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"));
+            r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"), &user_env);
             return;
         }
         Err(e) => {
@@ -3513,7 +3578,7 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
             return;
         }
     }
-    r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"));
+    r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"), &user_env);
 
     let mask = TempMaskFile::new();
     let nonce = r5_nonce("p11sd");
@@ -3576,15 +3641,15 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
         },
         command: vec!["/bin/sh".to_string(), "-c".to_string(), workload],
     };
-    let user_env = r4_systemd_user_env();
     let backend = BwrapBackend {
         // Pin BOTH outer programs to the resolved absolute host binaries so
-        // the R9 F3 bare-scoped-launcher guard passes and the FD hand-off is
-        // deterministic; the allowlisted user env gives the env-cleared outer
-        // systemd-run its XDG_RUNTIME_DIR / DBUS user-bus address and PATH.
+        // the R9 F3 / R10 F3 bare-scoped-launcher guard passes and the FD
+        // hand-off is deterministic; the shared dynamic user env gives the
+        // env-cleared outer systemd-run its XDG_RUNTIME_DIR / DBUS user-bus
+        // address and PATH (the original map stays available for cleanup).
         bwrap_program: bwrap.clone(),
         systemd_run_program: systemd_run.clone(),
-        ..BwrapBackend::default().with_systemd_user_env(user_env)
+        ..BwrapBackend::default().with_systemd_user_env(user_env.clone())
     };
     let plan = backend
         .plan(&profile)
@@ -3601,12 +3666,14 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
     );
     assert_eq!(plan.program.file_name(), Some(OsStr::new("systemd-run")));
 
-    // prepare_launch verifies the pin, opens its own O_RDONLY|O_NOFOLLOW|
-    // O_CLOEXEC FD, remints the scope unit, and rewrites the slot to
-    // --ro-bind-data. CLOEXEC stays set at rest (R9 F6).
+    // prepare_launch verifies the pin (opening its own O_RDONLY|O_NOFOLLOW|
+    // O_CLOEXEC verification FD and dropping it), remints the scope unit,
+    // and rewrites the slot to --ro-bind-data referencing the shared
+    // trampoline fd 3 (Codex R10 F1: the parent retains no mask FD).
     let prepared = plan
         .prepare_launch()
-        .expect("prepare_launch opens and pins the mask FD");
+        .expect("prepare_launch verifies and splices the mask slot");
+    assert_eq!(prepared.pinned_mask_count(), 1);
     let args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
     // The per-launch reminted scope unit is the one the spawned systemd-run
     // actually creates; capture it for best-effort cleanup.
@@ -3622,9 +3689,9 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
         .expect("rewritten --perms 0444 --ro-bind-data <fd> /mask slot");
     let pinned_fd_token = fd_window[3].clone();
     assert_eq!(
-        pinned_fd_token.to_string_lossy().as_ref(),
-        prepared.pinned_files()[0].as_raw_fd().to_string(),
-        "argv FD token must name the retained pin File descriptor"
+        pinned_fd_token,
+        OsStr::new("3"),
+        "the single mask slot must reference the shared trampoline fd 3"
     );
     eprintln!(
         "R5_P1_1_SD_RO_BIND_DATA_FD={} LAUNCH_UNIT={launch_unit}",
@@ -3644,12 +3711,13 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
         "post-replace identity re-verification must fail closed"
     );
 
-    // R9 F6: spawn the PRODUCTION prepared command — the planner's own
+    // Codex R10 F1: spawn the PRODUCTION prepared command — the `/bin/sh`
+    // mask trampoline execs the planner's own
     // `systemd-run --user --scope ... -- <absolute bwrap> <rewritten args>`
-    // chain — through `PreparedLaunch::output`. It configures stdin=/dev/null
-    // and piped stdio and spawns inside the CLOEXEC clear/restore window, so
-    // the pin FD (the number in the `--ro-bind-data` token) is inherited by
-    // systemd-run and then bwrap exactly as in the old manually wrapped chain.
+    // chain. The trampoline opens the shared fd 3 -> /dev/null (the empty
+    // mask contract) and the spliced `--ro-bind-data 3` windows reach the
+    // nested bwrap through the systemd scope chain. `output()` configures
+    // stdin=/dev/null and pipes stdout/stderr.
     // `--expand-environment=no` presence is decided by the planner's >=254
     // probe (omitted on this host's systemd 241).
     let output = prepared
@@ -3659,7 +3727,7 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     eprintln!("R5_P1_1_SD_STDOUT_BEGIN\n{stdout}R5_P1_1_SD_STDOUT_END");
     eprintln!("R5_P1_1_SD_STDERR_BEGIN\n{stderr}R5_P1_1_SD_STDERR_END");
-    r5_best_effort_stop_user_unit(&systemd_run, &format!("{launch_unit}.scope"));
+    r5_best_effort_stop_user_unit(&systemd_run, &format!("{launch_unit}.scope"), &user_env);
 
     assert!(
         output.status.success(),
@@ -5106,8 +5174,6 @@ fn r6_p1_1_indexed_slot_splice_rewrites_only_second_colliding_pair() {
     // window into the five-token `--perms 0444 --ro-bind-data <fd> <dst>`
     // form; the earlier generic triple stays a plain path bind. Descending
     // index splicing (single pin here) cannot shift the lower window.
-    use std::os::fd::AsRawFd;
-
     let (_mask, profile) = r6_collision_fixture("plain", None, vec!["/bin/true".to_string()]);
     let plan = BwrapBackend::default()
         .plan(&profile)
@@ -5139,11 +5205,13 @@ fn r6_p1_1_indexed_slot_splice_rewrites_only_second_colliding_pair() {
 
     let prepared = plan
         .prepare_launch()
-        .expect("prepare_launch opens the pin FD and splices the indexed slot");
+        .expect("prepare_launch verifies the pin and splices the indexed slot");
+    assert_eq!(prepared.pinned_mask_count(), 1);
+    // Coordinate assertions use the native target argv (plan coordinates);
+    // `prepared.command().get_args()` additionally carries the `/bin/sh -c
+    // <script> _ <program>` trampoline prefix.
     let command = prepared.command();
-    let files = prepared.pinned_files();
-    assert_eq!(files.len(), 1, "one retained File per MaskFile pin");
-    let args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
+    let args: Vec<OsString> = prepared.target_args().to_vec();
 
     // The earlier generic RoBind triple is byte-for-byte intact at its index.
     assert!(
@@ -5158,9 +5226,9 @@ fn r6_p1_1_indexed_slot_splice_rewrites_only_second_colliding_pair() {
         "the first colliding triple must not be rewritten: {args:?}"
     );
 
-    // The indexed second slot is now the FD-pinned five-token window and its
-    // FD token names the retained pin File descriptor.
-    let fd_token = files[0].as_raw_fd().to_string();
+    // The indexed second slot is now the FD-pinned five-token window referencing
+    // the shared trampoline fd 3 (Codex R10 F1).
+    let fd_token = "3".to_string();
     assert!(
         window_eq(
             &args[second..second + 5],
@@ -5214,7 +5282,6 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
     // in the wrapped argv, remints the `--unit`, and hands the three allowlisted
     // outer env vars to the systemd-run Command. This test does not spawn;
     // the real spawn chain is the R6 flagship below.
-    use std::os::fd::AsRawFd;
 
     let (_mask, profile) = r6_collision_fixture("sdshift", Some(64), vec!["/bin/true".to_string()]);
     let user_env = r4_systemd_user_env();
@@ -5307,16 +5374,45 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
     let prepared = plan
         .prepare_launch()
         .expect("prepare rewrites the wrapped slot and remints the unit");
-    // R9 F6: PreparedLaunch encapsulates the Command and the pinned mask FDs;
-    // borrow accessors keep the pin files alive for the whole inspection.
+    // R10 F1: the parent process holds NO mask fd — prepare only verifies the
+    // pin and drops the verification File. The single mask destination is
+    // spliced to the shared child fd token `"3"` via the `/bin/sh` trampoline.
+    assert_eq!(
+        prepared.pinned_mask_count(),
+        1,
+        "the one MaskFile pin becomes one spliced mask window"
+    );
+    assert_eq!(
+        prepared.program(),
+        Path::new("/usr/bin/systemd-run"),
+        "the native target program stays the resolved systemd-run"
+    );
     let command = prepared.command();
-    let files = prepared.pinned_files();
     assert_eq!(
         command.get_program(),
-        Path::new("/usr/bin/systemd-run"),
-        "the PreparedLaunch Command is the resolved systemd-run"
+        OsStr::new("/bin/sh"),
+        "a mask-bearing launch is spawned through the POSIX trampoline"
     );
-    let args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
+    let command_args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
+    assert_eq!(
+        command_args.first().map(OsString::as_os_str),
+        Some(OsStr::new("-c")),
+        "trampoline argv begins with `-c <script> _ <program> ...`"
+    );
+    assert_eq!(
+        command_args.get(2).map(OsString::as_os_str),
+        Some(OsStr::new("_")),
+        "the trampoline uses the `_` argv0 separator"
+    );
+    assert_eq!(
+        command_args.get(3).map(OsString::as_os_str),
+        Some(OsStr::new("/usr/bin/systemd-run")),
+        "the native program word follows the trampoline separator"
+    );
+    // The spliced native argv lives in plan-argv coordinates on target_args;
+    // the trampoline command args add the 4-word `-c <script> _ <program>`
+    // prefix before it.
+    let args: Vec<OsString> = prepared.target_args().to_vec();
 
     // Codex R6 P2-3: the prepared `--unit` is a fresh per-launch remint of
     // the compiled scope name; the plan's own argv keeps the compiled name.
@@ -5335,8 +5431,10 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
         cg.scope_name
     );
 
-    // The shifted indexed slot is spliced in the wrapped coordinate.
-    let fd_token = files[0].as_raw_fd().to_string();
+    // The shifted indexed slot is spliced in the wrapped coordinate. Under
+    // R10 every mask window references the shared deterministic child fd 3
+    // (dash cannot parse multi-digit fd prefixes; bwrap repeats the fd).
+    let fd_token = "3".to_string();
     assert!(
         window_eq(
             &args[second..second + 5],
@@ -5350,8 +5448,19 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
         ),
         "the wrapped indexed slot must become the FD window: {args:?}"
     );
+    let script = command_args[1].to_string_lossy().into_owned();
+    assert!(
+        script.contains("exec 3</dev/null"),
+        "the trampoline script must open the shared fd 3 once: {script}"
+    );
+    assert!(
+        !script.contains("10</dev/null"),
+        "the script must not emit a multi-digit fd prefix dash cannot parse"
+    );
 
-    // The outer Command carries exactly the three allowlisted env vars.
+    // The outer trampoline Command carries exactly the three allowlisted env
+    // vars, compared against the SAME dynamic map threaded into the backend
+    // and the capability probes (R10 F5: no hardcoded /run/user/1000).
     let envs: BTreeMap<String, String> = command
         .get_envs()
         .map(|(k, v)| {
@@ -5367,12 +5476,15 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
         3,
         "only the allowlisted outer env survives env_clear: {envs:?}"
     );
-    assert_eq!(envs["XDG_RUNTIME_DIR"], "/run/user/1000");
+    assert_eq!(
+        envs["XDG_RUNTIME_DIR"],
+        user_env["XDG_RUNTIME_DIR"].to_string_lossy()
+    );
     assert_eq!(
         envs["DBUS_SESSION_BUS_ADDRESS"],
-        "unix:path=/run/user/1000/bus"
+        user_env["DBUS_SESSION_BUS_ADDRESS"].to_string_lossy()
     );
-    assert_eq!(envs["PATH"], "/usr/local/bin:/usr/bin:/bin");
+    assert_eq!(envs["PATH"], user_env["PATH"].to_string_lossy());
 }
 
 #[cfg(unix)]
@@ -6489,8 +6601,8 @@ fn r6_p2_3_one_plan_two_prepares_distinct_units() {
     // Codex R6 P2-3: one compiled ExecutionPlan prepared twice (or built via
     // build_command twice) must yield two DISTINCT per-launch systemd scope
     // units derived from the compiled name, while plan.argv keeps the
-    // compiled unit unchanged. Each prepared argv splices its own mask FD.
-    use std::os::fd::AsRawFd;
+    // compiled unit unchanged. Each prepared argv splices its mask window to
+    // the shared child fd token 3 (R10 F1: the parent holds no mask FD).
 
     let (_mask, profile) = r6_collision_fixture("p23", Some(64), vec!["/bin/true".to_string()]);
     let backend = BwrapBackend {
@@ -6512,15 +6624,27 @@ fn r6_p2_3_one_plan_two_prepares_distinct_units() {
         .expect("the MaskFile pin's colliding slot");
 
     let prepared_one = plan.prepare_launch().expect("first prepare");
-    let command_one = prepared_one.command();
-    let files_one = prepared_one.pinned_files();
-    let args_one: Vec<OsString> = command_one.get_args().map(OsStr::to_owned).collect();
+    assert_eq!(prepared_one.pinned_mask_count(), 1);
+    let args_one: Vec<OsString> = prepared_one.target_args().to_vec();
+    let script_one = prepared_one
+        .command()
+        .get_args()
+        .nth(1)
+        .expect("trampoline script argument")
+        .to_string_lossy()
+        .into_owned();
     let unit_one = r6_unit_value(&args_one);
 
     let prepared_two = plan.prepare_launch().expect("second prepare");
-    let command_two = prepared_two.command();
-    let files_two = prepared_two.pinned_files();
-    let args_two: Vec<OsString> = command_two.get_args().map(OsStr::to_owned).collect();
+    assert_eq!(prepared_two.pinned_mask_count(), 1);
+    let args_two: Vec<OsString> = prepared_two.target_args().to_vec();
+    let script_two = prepared_two
+        .command()
+        .get_args()
+        .nth(1)
+        .expect("trampoline script argument")
+        .to_string_lossy()
+        .into_owned();
     let unit_two = r6_unit_value(&args_two);
 
     assert_ne!(unit_one, compiled_unit, "first prepare remints the unit");
@@ -6545,36 +6669,32 @@ fn r6_p2_3_one_plan_two_prepares_distinct_units() {
         "plan.argv must retain the compiled --unit value and coordinate"
     );
 
-    // Each prepared stream carries its OWN opened mask FD in the spliced slot.
-    let fd_one = files_one[0].as_raw_fd().to_string();
-    let fd_two = files_two[0].as_raw_fd().to_string();
-    assert_ne!(fd_one, fd_two, "each prepare opens a fresh mask descriptor");
+    // R10 F1: neither prepare retains a parent mask FD; both spliced windows
+    // reference the SAME deterministic child fd token 3, and each trampoline
+    // script opens it exactly once to /dev/null.
     assert!(
-        window_eq(
-            &args_one[slot..slot + 5],
-            &[
-                "--perms",
-                "0444",
-                "--ro-bind-data",
-                &fd_one,
-                pin.dst.to_str().expect("utf8 pin dst"),
-            ]
-        ),
-        "first prepared slot uses its own FD: {args_one:?}"
+        script_one.contains("exec 3</dev/null"),
+        "first trampoline opens shared fd 3: {script_one}"
     );
     assert!(
-        window_eq(
-            &args_two[slot..slot + 5],
-            &[
-                "--perms",
-                "0444",
-                "--ro-bind-data",
-                &fd_two,
-                pin.dst.to_str().expect("utf8 pin dst"),
-            ]
-        ),
-        "second prepared slot uses its own FD: {args_two:?}"
+        script_two.contains("exec 3</dev/null"),
+        "second trampoline opens shared fd 3: {script_two}"
     );
+    for (args, label) in [(&args_one, "first"), (&args_two, "second")] {
+        assert!(
+            window_eq(
+                &args[slot..slot + 5],
+                &[
+                    "--perms",
+                    "0444",
+                    "--ro-bind-data",
+                    "3",
+                    pin.dst.to_str().expect("utf8 pin dst"),
+                ]
+            ),
+            "{label} prepared slot must use the shared fd token 3: {args:?}"
+        );
+    }
 
     // build_command performs the same per-build remint without opening FDs.
     let built = plan
@@ -6707,23 +6827,24 @@ fn r6_p2_5_approved_toolchain_colon_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// Chunk 5 — Codex R6 P2-1 flagship: the REAL production
-// `BwrapBackend::plan` with real `ResourceLimits` compiles the systemd-run
-// wrapper itself; `prepare_launch` verifies, opens the mask FD, remints the
-// scope unit, and splices the indexed MaskFile slot. After an unlink+replace
-// tamper the spawned production command
-// (`systemd-run --user --scope --property=TasksMax=64 -- <abs-bwrap> ...`)
-// carries the cleared-CLOEXEC pin FD through systemd into the nested bwrap
-// and mounts the ORIGINAL empty 0444 inode at the colliding destination,
-// shadowing the replacement marker that the earlier generic RoBind sees.
+// Chunk 5 — Codex R6 P2-1 flagship (updated Codex R10 F1): the REAL
+// production `BwrapBackend::plan` with real `ResourceLimits` compiles the
+// systemd-run wrapper itself; `prepare_launch` verifies the MaskFile pin
+// (opening a verification fd that is dropped immediately), remints the scope
+// unit, and splices the indexed MaskFile slot to the shared child fd token
+// `"3"` consumed by the `/bin/sh` trampoline (`exec 3</dev/null`). After an
+// unlink+replace tamper the spawned production command
+// (`/bin/sh -c <trampoline> _ <abs-systemd-run> --user --scope ... -- <abs-bwrap> ...`)
+// materializes an empty 0444 regular file at the colliding destination from
+// fd 3 -> /dev/null — byte-identical to the contracted empty mask inode —
+// shadowing the replacement marker that the earlier generic RoBind sees. The
+// parent process never retains a mask descriptor.
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)] // full production plan -> prepare -> tamper -> real systemd+bwrap exec proof
 fn r6_p2_1_production_systemd_fd_pin_real_exec() {
-    use std::os::fd::AsRawFd;
-
     let Some(bwrap) = r5_resolve_bwrap() else {
         eprintln!("R6_P2_1_SKIP: no executable bwrap found");
         return;
@@ -6740,7 +6861,10 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
 
     // Capability gate: the production wrapper drives the user systemd bus.
     // On hosts without a reachable user manager the chain is meaningless;
-    // skip cleanly rather than fail the suite.
+    // skip cleanly rather than fail the suite. The SAME dynamic session env
+    // map is threaded into this probe, the production backend, and the
+    // cleanup stop (R10 F5).
+    let user_env = r4_systemd_user_env();
     let probe_unit = format!("pr410r6p21cap-{}", r5_nonce("cap"));
     let cap = std::process::Command::new(&systemd_run)
         .args([
@@ -6751,6 +6875,8 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
             &probe_unit,
             "/bin/true",
         ])
+        .env_clear()
+        .envs(user_env.iter())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .output();
@@ -6762,7 +6888,7 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
                 out.status,
                 String::from_utf8_lossy(&out.stderr)
             );
-            r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"));
+            r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"), &user_env);
             return;
         }
         Err(e) => {
@@ -6770,7 +6896,7 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
             return;
         }
     }
-    r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"));
+    r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"), &user_env);
 
     // Real 0444 empty mask inode. The profile places a generic RoBind of the
     // SAME (source, destination) pair FIRST and the identity-pinned MaskFile
@@ -6860,7 +6986,11 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
     // planner must resolve the bare word through the validated plan env
     // (never the process PATH), probe expand support with that same env,
     // and return the canonicalized absolute program as plan.program.
-    let mut user_env = r4_systemd_user_env();
+    //
+    // R10 F5: reuse the SAME dynamic map the capability probe used (moved
+    // here after the probe/cleanup borrows); only the PATH entry is extended
+    // with the resolved launcher directory.
+    let mut user_env = user_env;
     let systemd_dir = systemd_run
         .parent()
         .map_or_else(|| PathBuf::from("/usr/bin"), Path::to_path_buf);
@@ -6942,11 +7072,37 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         "the pin index must name the SECOND (MaskFile) slot"
     );
 
-    // ---- prepare_launch: verify, open+pin FD, remint unit, splice slot ----
+    // ---- prepare_launch: verify pins (verification fd dropped), remint
+    // unit, splice the MaskFile slot to the shared child fd token 3 ----
     let prepared = plan
         .prepare_launch()
-        .expect("prepare_launch verifies and pins the mask FD");
-    let prepared_args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
+        .expect("prepare_launch verifies the mask pin and splices the slot");
+    assert_eq!(prepared.pinned_mask_count(), 1);
+    assert_eq!(
+        prepared.program(),
+        expected_sd_program.as_path(),
+        "the native target program is the resolved systemd-run"
+    );
+    assert_eq!(
+        prepared.command().get_program(),
+        OsStr::new("/bin/sh"),
+        "a mask-bearing launch runs through the POSIX trampoline"
+    );
+    let trampoline_script = prepared
+        .command()
+        .get_args()
+        .nth(1)
+        .expect("trampoline `-c <script>` argument")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        trampoline_script.contains("exec 3</dev/null"),
+        "the trampoline opens the shared fd 3 once: {trampoline_script}"
+    );
+    // Coordinate inspection uses target_args (plan-argv coordinates after
+    // remint + splice); command args carry the extra `-c script _ program`
+    // prefix and must not be indexed with plan coordinates.
+    let prepared_args: Vec<OsString> = prepared.target_args().to_vec();
     let launch_unit = r6_unit_value(&prepared_args);
     assert_ne!(
         launch_unit, compiled_unit,
@@ -6966,7 +7122,15 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         })
         .expect("the spliced --perms 0444 --ro-bind-data <fd> <dst> window");
     let fd_token = fd_window[3].clone();
-    eprintln!("R6_P2_1_RO_BIND_DATA_FD={}", fd_token.to_string_lossy());
+    assert_eq!(
+        fd_token,
+        OsStr::new("3"),
+        "R10 F1: every mask window references the shared deterministic fd 3"
+    );
+    eprintln!(
+        "R6_P2_1_RO_BIND_DATA_FD={} (shared trampoline fd)",
+        fd_token.to_string_lossy()
+    );
 
     // The earlier generic RoBind triple is byte-for-byte intact after the
     // descending-index splice of the later MaskFile slot.
@@ -6987,7 +7151,12 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         "the five-token FD window must sit exactly at the recorded pin index"
     );
 
-    // ---- Tamper the host path only after the descriptor pin exists ----
+    // ---- Tamper the host path after prepare verified the pin. Under R10
+    // the parent retains no mask descriptor: the child synthesizes the mask
+    // from the trampoline's shared fd 3 -> /dev/null, and the MaskFile
+    // contract is an empty 0444 regular file, so the replacement marker can
+    // never reach the sandbox. The post-replace identity gate still fails
+    // closed for any later prepare/verify. ----
     std::fs::remove_file(mask.path()).expect("unlink the pinned host mask path");
     std::fs::write(mask.path(), &marker).expect("replace the host path with a secret marker");
     assert_eq!(
@@ -7000,24 +7169,16 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         "post-replace identity re-verification must fail closed"
     );
 
-    // ---- Spawn the PRODUCTION systemd command through the guarded
-    // PreparedLaunch window; the pin FDs stay owned by `prepared` and are
-    // cleared of CLOEXEC only for the serialized spawn window (R9 F6). ----
-    let pin_files = prepared.pinned_files();
-    assert_eq!(pin_files.len(), 1, "one retained File per MaskFile pin");
-    assert_eq!(
-        fd_token.to_string_lossy().as_ref(),
-        pin_files[0].as_raw_fd().to_string(),
-        "the argv FD token must name the retained pin File descriptor"
-    );
+    // ---- Spawn the PRODUCTION systemd command through the trampoline +
+    // spliced shared-fd window (R10 F1: zero parent-held mask FDs). ----
     let output = prepared
         .output()
-        .expect("spawn the production systemd-run -> bwrap FD-pin chain");
+        .expect("spawn the production systemd-run -> bwrap shared-fd mask chain");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     eprintln!("R6_P2_1_STDOUT_BEGIN\n{stdout}R6_P2_1_STDOUT_END");
     eprintln!("R6_P2_1_STDERR_BEGIN\n{stderr}R6_P2_1_STDERR_END");
-    r5_best_effort_stop_user_unit(&systemd_run, &format!("{launch_unit}.scope"));
+    r5_best_effort_stop_user_unit(&systemd_run, &format!("{launch_unit}.scope"), &user_env);
 
     assert!(
         output.status.success(),
@@ -7064,6 +7225,264 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         "R6_P2_1_PRODUCTION_SYSTEMD_FD_PIN_PROOF_OK nonce={nonce} fd={} unit={launch_unit}",
         fd_token.to_string_lossy()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Codex R10 F1 (mandated integration): TWELVE MaskFile pins in a single plan
+// all spliced to the SAME shared child fd token `"3"`. This is the Rust
+// realization of the validated `/tmp/pr410-r10-dbg/shared12.sh` probe:
+//   * the planner records 12 indexed MaskFile slots and prepare_launch
+//     splices 12 five-token windows with no per-slot fd arithmetic;
+//   * the trampoline script emits only the single-digit `3</dev/null`
+//     redirection (dash 0.5.10.2 cannot parse multi-digit fd prefixes such
+//     as `10</dev/null` — rc 127);
+//   * the real Codex bwrap accepts the same fd repeated 12 times and
+//     materializes twelve independent `mode=444 size=0 type=regular empty
+//     file` nodes; writes are denied at every destination;
+//   * after prepare we unlink+replace every host mask with a distinct
+//     non-empty marker; the sandbox still sees twelve empty masks and no
+//     marker bytes (the child synthesizes each mask from fd 3 -> /dev/null,
+//     which is byte-identical to the contracted empty 0444 MaskFile).
+// Skips cleanly when no executable bwrap is available.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)] // twelve-mask real-bwrap contract with per-destination proof
+fn r10_f1_twelve_mask_pins_share_fd3_under_real_bwrap() {
+    use std::fmt::Write as _;
+    const K: usize = 12;
+
+    let Some(bwrap) = r5_resolve_bwrap() else {
+        eprintln!("R10_F1_12MASK_SKIP: no executable bwrap found");
+        return;
+    };
+    eprintln!("R10_F1_12MASK_REAL_BWRAP={}", bwrap.display());
+
+    let scratch = r2_scratch("r10-multi-mask");
+    let mask_dir = scratch.join("masks");
+    std::fs::create_dir_all(&mask_dir).expect("create the twelve-mask scratch directory");
+    std::fs::set_permissions(&mask_dir, PermissionsExt::from_mode(0o700))
+        .expect("chmod 0700 mask directory");
+
+    let nonce = r5_nonce("m12");
+    let view_root = PathBuf::from("/r10-multi");
+    let mut mask_paths = Vec::with_capacity(K);
+    let mut mounts = Vec::with_capacity(K + 9);
+    // Real FHS trees so the workload's absolute helpers run through bwrap.
+    for tree in ["/usr", "/lib", "/lib64", "/bin", "/etc"] {
+        mounts.push(MountSpec::RoBind {
+            src: PathBuf::from(tree),
+            dst: PathBuf::from(tree),
+        });
+    }
+    mounts.push(MountSpec::Dev);
+    mounts.push(MountSpec::Proc);
+    mounts.push(MountSpec::Tmpfs {
+        dst: PathBuf::from("/tmp"),
+        size_bytes: None,
+    });
+    // Parent directory for the twelve mask destinations.
+    mounts.push(MountSpec::Dir {
+        dst: view_root.clone(),
+    });
+    for i in 0..K {
+        let name = format!("mask-{i:02}");
+        let host = mask_dir.join(&name);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&host)
+            .expect("create empty mask file");
+        drop(file);
+        std::fs::set_permissions(&host, PermissionsExt::from_mode(0o444))
+            .expect("chmod 0444 mask file");
+        let dst = view_root.join(&name);
+        mounts.push(MountSpec::MaskFile {
+            empty_file: host.clone(),
+            dst: dst.clone(),
+        });
+        mask_paths.push(host);
+    }
+
+    // One explicit proof block per destination (tagged lines make the
+    // per-mask verdicts parseable from the captured transcript).
+    let mut workload = format!("echo R10_M12_NONCE={nonce}; ");
+    for i in 0..K {
+        let dst = format!("/r10-multi/mask-{i:02}");
+        let _ = write!(
+            workload,
+            "echo R10_M12_{i:02}_BEGIN; \
+             /usr/bin/stat -c 'mode=%a size=%s type=%F' {dst}; \
+             echo R10_M12_{i:02}_BYTES; \
+             /bin/cat {dst} | /usr/bin/wc -c; \
+             if /bin/sh -c 'echo write-probe > {dst}' 2>/dev/null; \
+             then echo R10_M12_{i:02}_WRITE=OK_BAD; \
+             else echo R10_M12_{i:02}_WRITE=DENIED; fi; \
+             if /bin/grep -q 'R10-M12-MARKER' {dst} 2>/dev/null; \
+             then echo R10_M12_{i:02}_MARKER=LEAK_BAD; \
+             else echo R10_M12_{i:02}_MARKER=ABSENT; fi; \
+             echo R10_M12_{i:02}_END; "
+        );
+    }
+    workload.push_str("echo R10_M12_ALL_DONE");
+
+    let profile = SandboxProfile {
+        kind: SandboxKind::Engine {
+            engine_id: "codex".to_string(),
+        },
+        name: format!("r10-f1-twelve-mask-{nonce}"),
+        workdir: None,
+        mounts,
+        env: EnvPolicy::default(),
+        isolation: r4_isolation(false, NetworkPolicy::Inherited),
+        limits: ResourceLimits::default(),
+        command: vec!["/bin/sh".to_string(), "-c".to_string(), workload],
+    };
+    let backend = BwrapBackend {
+        bwrap_program: bwrap.clone(),
+        ..BwrapBackend::default()
+    };
+    let plan = backend
+        .plan(&profile)
+        .expect("twelve-mask profile compiles");
+    assert_eq!(plan.program, bwrap);
+    assert_eq!(
+        plan.pinned_mounts.len(),
+        K,
+        "one identity pin per MaskFile spec"
+    );
+    assert!(
+        plan.pinned_mounts
+            .iter()
+            .all(|pin| pin.kind == PinnedMountKind::MaskFile),
+        "all twelve pins are MaskFile pins"
+    );
+
+    let prepared = plan
+        .prepare_launch()
+        .expect("prepare_launch verifies all twelve pins and splices windows");
+    assert_eq!(prepared.pinned_mask_count(), K);
+    assert_eq!(
+        prepared.command().get_program(),
+        OsStr::new("/bin/sh"),
+        "a mask-bearing launch runs through the POSIX trampoline"
+    );
+    let script = prepared
+        .command()
+        .get_args()
+        .nth(1)
+        .expect("trampoline `-c <script>` argument")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        script.contains("exec 3</dev/null"),
+        "the trampoline must open the shared fd 3: {script}"
+    );
+    assert!(
+        !script.contains("10</dev/null")
+            && !script.contains("11</dev/null")
+            && !script.contains("12</dev/null"),
+        "the script must not emit multi-digit fd prefixes dash cannot parse: {script}"
+    );
+
+    // Exactly K spliced windows in target_args, every one referencing token
+    // "3" and the expected destination.
+    let args: Vec<OsString> = prepared.target_args().to_vec();
+    let mut windows = 0usize;
+    for window in args.windows(5) {
+        if window[0] == OsStr::new("--perms")
+            && window[1] == OsStr::new("0444")
+            && window[2] == OsStr::new("--ro-bind-data")
+        {
+            windows += 1;
+            assert_eq!(
+                window[3],
+                OsStr::new("3"),
+                "every repeated mask window shares fd token 3: {args:?}"
+            );
+            let dst = window[4].to_string_lossy();
+            assert!(
+                dst.starts_with("/r10-multi/mask-"),
+                "window destination is one of the twelve masks: {dst}"
+            );
+        }
+    }
+    assert_eq!(
+        windows, K,
+        "exactly twelve `--perms 0444 --ro-bind-data 3 <dst>` windows: {args:?}"
+    );
+
+    // Tamper every host mask AFTER prepare completed: unlink the 0444 empty
+    // inode and replace it with a distinct non-empty marker.
+    for (i, host) in mask_paths.iter().enumerate() {
+        std::fs::remove_file(host).expect("unlink the 0444 mask inode");
+        let marker = format!("R10-M12-MARKER-{i:02}-{nonce}\n");
+        std::fs::write(host, marker).expect("replace the mask path with a marker");
+    }
+    assert!(
+        plan.verify_pinned_mounts().is_err(),
+        "the swapped twelve-mask set must fail closed identity verification"
+    );
+
+    let output = prepared
+        .output()
+        .expect("spawn the twelve-mask shared-fd real bwrap workload");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    eprintln!("R10_F1_12MASK_STDOUT_BEGIN\n{stdout}R10_F1_12MASK_STDOUT_END");
+    eprintln!("R10_F1_12MASK_STDERR_BEGIN\n{stderr}R10_F1_12MASK_STDERR_END");
+
+    let cleanup = std::fs::remove_dir_all(&scratch);
+    assert!(cleanup.is_ok(), "twelve-mask scratch cleanup: {cleanup:?}");
+
+    assert!(
+        output.status.success(),
+        "twelve-mask workload must succeed; status={} stderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains(&format!("R10_M12_NONCE={nonce}")),
+        "the workload ran inside the nested bwrap: {stdout}"
+    );
+    assert!(
+        stdout.contains("R10_M12_ALL_DONE"),
+        "all twelve proof blocks must complete: {stdout}"
+    );
+    assert_eq!(
+        stdout
+            .matches("mode=444 size=0 type=regular empty file")
+            .count(),
+        K,
+        "every one of the twelve masks must be a 0444 zero-byte regular file: {stdout}"
+    );
+    for i in 0..K {
+        assert!(
+            stdout.contains(&format!("R10_M12_{i:02}_BYTES\n0")),
+            "mask {i:02} must report zero bytes: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("R10_M12_{i:02}_WRITE=DENIED")),
+            "mask {i:02} writes must be denied: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("R10_M12_{i:02}_MARKER=ABSENT")),
+            "mask {i:02} must not contain the replacement marker: {stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("WRITE=OK_BAD"),
+        "no mask may be writable: {stdout}"
+    );
+    assert!(
+        !stdout.contains("MARKER=LEAK_BAD"),
+        "no replacement marker may cross the shared-fd synthesis: {stdout}"
+    );
+    assert!(
+        !stdout.contains("R10-M12-MARKER"),
+        "the distinct tamper markers must never appear in sandbox output: {stdout}"
+    );
+    eprintln!("R10_F1_12MASK_PROOF_OK nonce={nonce} windows={K} fd=3");
 }
 
 // ---------------------------------------------------------------------------

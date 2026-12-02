@@ -3006,8 +3006,13 @@ pub(crate) fn resolve_program_in_env_path(
 /// top-level launcher via [`ExecutionPlan::env`].
 ///
 /// - A program word containing a path component separator is used as-is and
-///   canonicalized when it exists (canonicalization failure keeps the raw
-///   word).
+///   canonicalized when it exists. If canonicalization fails, an ABSOLUTE
+///   word keeps its raw path (the spawn attempt then fails with ENOENT); a
+///   RELATIVE multi-component spelling (`./systemd-run`, `bin/systemd-run`,
+///   `../systemd-run`) resolves to `None` (Codex R10 F3): relative launchers
+///   must never be handed to the cleared-env trampoline/`Command` under
+///   ambient cwd semantics, and the backend launch guard rejects them even
+///   when a plan `PATH` is present.
 /// - A bare name with an explicit `PATH` entry in `plan_env` (including an
 ///   empty string) is looked up LEFT-TO-RIGHT in that value ALONE: the
 ///   validated env is authoritative and `PATH=""` / `PATH="/empty"` must not
@@ -3028,7 +3033,17 @@ pub(crate) fn resolve_program_in_env_path_with_defpath(
     defpath_dirs: &[&[u8]],
 ) -> Option<PathBuf> {
     if program.components().count() > 1 {
-        return Some(std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf()));
+        // Codex R10 F3: a missing relative multi-component launcher
+        // (`./systemd-run`, `bin/systemd-run`, `../systemd-run`) is
+        // unresolved (`None`), not echoed as a relative path that a
+        // cleared-env spawn would interpret against the ambient cwd. A
+        // missing ABSOLUTE word is still returned verbatim so the spawn
+        // failure surfaces as ENOENT at launch.
+        return match std::fs::canonicalize(program) {
+            Ok(canonical) => Some(canonical),
+            Err(_) if program.is_absolute() => Some(program.to_path_buf()),
+            Err(_) => None,
+        };
     }
     match plan_env.get("PATH") {
         Some(path_value) => resolve_bare_name_in_byte_dirs(
@@ -3050,7 +3065,13 @@ pub(crate) fn resolve_program_in_env_path_with_defpath(
     _defpath_dirs: &[&[u8]],
 ) -> Option<PathBuf> {
     if program.components().count() > 1 {
-        return Some(std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf()));
+        // Codex R10 F3: same absolute-vs-relative fail-closed distinction as
+        // the Unix resolver.
+        return match std::fs::canonicalize(program) {
+            Ok(canonical) => Some(canonical),
+            Err(_) if program.is_absolute() => Some(program.to_path_buf()),
+            Err(_) => None,
+        };
     }
     let path_value = plan_env.get("PATH")?;
     for dir in path_value.to_string_lossy().split(':') {
@@ -3738,14 +3759,56 @@ mod r6_p2_1_resolution_tests {
 
         let missing = root.join("gone").join("systemd-run");
         let resolved_missing = resolve_program_in_env_path(&missing, &env);
+        // Codex R10 F3: a missing ABSOLUTE word is still echoed verbatim so
+        // the spawn path reports ENOENT.
         assert_eq!(resolved_missing, Some(missing.clone()));
 
-        // A relative multi-component word (`.//systemd-run` style) is also
-        // treated as a literal word rather than a bare PATH lookup.
+        // Codex R10 F3: a missing RELATIVE multi-component word
+        // (`./systemd-run` style) is unresolved (`None`), never echoed as a
+        // relative path that a cleared-env spawn would resolve against the
+        // ambient cwd. PATH is present but must not be consulted for a
+        // separator-bearing word.
         let relative = Path::new("./r6-p2-1-relative-systemd-run");
         let resolved_relative = resolve_program_in_env_path(relative, &env);
-        assert_eq!(resolved_relative, Some(relative.to_path_buf()));
+        assert_eq!(resolved_relative, None);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r10_f3_relative_scoped_launcher_spellings_resolve_to_none() {
+        // Codex R10 F3: every relative multi-component spelling of a
+        // systemd-run launcher must be unresolved by the planner resolver,
+        // for both an explicit PATH and no PATH key. The backend launch guard
+        // independently rejects the same spellings in both builders.
+        let root = r6_resolve_scratch("r10-f3-rel");
+        let env_with_path = r6_path_env(&[&root]);
+        let empty_env = BTreeMap::new();
+        for spelling in [
+            "./systemd-run",
+            "bin/systemd-run",
+            "./bin/systemd-run",
+            "../systemd-run",
+            "subdir/../systemd-run",
+        ] {
+            let word = Path::new(spelling);
+            assert_eq!(
+                resolve_program_in_env_path(word, &env_with_path),
+                None,
+                "relative spelling {spelling:?} with PATH must be None"
+            );
+            assert_eq!(
+                resolve_program_in_env_path(word, &empty_env),
+                None,
+                "relative spelling {spelling:?} without PATH must be None"
+            );
+        }
+        // An absolute missing launcher keeps its raw path (ENOENT at spawn).
+        let absolute_missing = root.join("absent-systemd-run");
+        assert_eq!(
+            resolve_program_in_env_path(&absolute_missing, &env_with_path),
+            Some(absolute_missing.clone())
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3985,10 +4048,10 @@ mod r6_p2_1_resolution_tests {
             resolved, expected,
             "resolver must return the canonicalized first existing defpath candidate"
         );
-        assert!(
-            resolved.ends_with("systemd-run"),
-            "resolved program must be the systemd-run launcher: {resolved:?}"
-        );
+        // Codex R10 F7: no `ends_with("systemd-run")` assertion here — the
+        // canonicalize equality above already proves identity, and a
+        // distinct-basename external target (see r9_f4) must not be forced to
+        // end with the lookup name.
 
         let output = std::process::Command::new(&resolved)
             .arg("--version")
@@ -4042,11 +4105,15 @@ mod r6_p2_1_resolution_tests {
 
         // The winner is a v255 stub in an EXTERNAL directory that is not one
         // of the defpath entries; defpath_b contains only a symlink to it.
-        let external_stub = external.join("systemd-run");
+        // Codex R10 F7: the real target has a DISTINCT basename
+        // (`custom-systemd-launcher-v255`) so the test proves the resolver
+        // returns the canonical target inode rather than anything derived
+        // from the lookup name `systemd-run`.
+        let external_stub = external.join("custom-systemd-launcher-v255");
         r6_write_stub(&external_stub, "systemd 255.0", 0o755);
         let link_b = defpath_b.join("systemd-run");
         std::os::unix::fs::symlink(&external_stub, &link_b)
-            .expect("symlink defpath_b/systemd-run -> external stub");
+            .expect("symlink defpath_b/systemd-run -> external custom-systemd-launcher-v255");
 
         let defpaths: [&[u8]; 2] = [
             defpath_a.as_os_str().as_bytes(),

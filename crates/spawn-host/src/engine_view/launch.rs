@@ -281,31 +281,40 @@ impl BwrapView {
     }
 
     /// Plan one engine launch and return a [`PreparedLaunch`] whose MaskFile
-    /// pins are backed by live open descriptors (Codex R5 P1-1).
+    /// slots are spliced to the child-side shared mask descriptor (Codex R5
+    /// P1-1, redesigned Codex R10 F1).
     ///
-    /// For every mask pin the unified planner opens the shared `0444` empty
-    /// mask source with `O_RDONLY|O_NOFOLLOW|O_CLOEXEC`, re-verifies its
-    /// identity and empty-file contract, and rewrites the matching argv slot
-    /// from `--ro-bind <src> <dst>` to `--perms 0444 --ro-bind-data <fd>
-    /// <dst>`. Each pin keeps its own [`std::fs::File`] inside the returned
-    /// [`PreparedLaunch`]; the descriptors stay CLOEXEC at rest. Because the
-    /// workspace forbids `unsafe` code (and therefore `pre_exec`),
-    /// [`PreparedLaunch::spawn`]/[`PreparedLaunch::output`] serialize a short
-    /// window with a process-wide mutex: each pin's `FD_CLOEXEC` is cleared
-    /// only for the `Command::spawn` call and restored by an RAII guard before
-    /// the lock is released, so unrelated child processes can never inherit
-    /// the pin descriptors while the FD-pinned bwrap chain does. After this
-    /// call returns, unlinking or replacing the host mask path cannot change
-    /// the empty `0444` file bwrap mounts.
+    /// For every mask pin the unified planner re-opens the shared `0444`
+    /// empty mask source with `O_RDONLY|O_NOFOLLOW|O_CLOEXEC`, re-verifies
+    /// its identity and empty-file contract, and DROPS that verification
+    /// descriptor before returning: the parent process holds zero mask FDs.
+    /// Each matching argv slot is rewritten from `--ro-bind <src> <dst>` to
+    /// `--perms 0444 --ro-bind-data 3 <dst>`. All slots reference the SAME
+    /// deterministic child fd `3`: the returned command is a `/bin/sh`
+    /// trampoline (`-c <script> _ <bwrap> ...`) whose script opens
+    /// `3</dev/null` once and execs the projected bwrap argv. Sharing one
+    /// single-digit fd is dash-portable (the verification host's dash 0.5.10
+    /// cannot parse multi-digit fd prefixes) and is valid because every
+    /// MaskFile pin is contractually an empty `0o444` regular file, so the
+    /// `--ro-bind-data` materialization is byte-identical at every
+    /// destination; Codex bwrap accepts the same fd repeated across windows
+    /// (proven with 12 windows). Tampering the host mask path after
+    /// `prepare_launch` returns therefore cannot change the empty `0444`
+    /// file bwrap mounts, and `verify_pinned_mounts` still fails closed on
+    /// any later re-check.
     ///
-    /// The native argv already ends with `--`; append the workload
-    /// (`/bin/sh -c ...` or the engine runner) with the
-    /// [`PreparedLaunch::arg`] builder on a `mut` binding and then call
-    /// [`PreparedLaunch::output`] (or `spawn`/`status`). The legacy string
-    /// Bridge/pty launch path continues to use
+    /// Inspect spliced coordinates through
+    /// [`PreparedLaunch::target_args`] (plan-argv space);
+    /// [`PreparedLaunch::command`] is the trampoline `/bin/sh` command whose
+    /// args add the `-c <script> _ <program>` prefix. The native argv already
+    /// ends with `--`; append the workload (`/bin/sh -c ...` or the engine
+    /// runner) with the [`PreparedLaunch::arg`] builder on a `mut` binding
+    /// (it appends to both the target argv and the trampoline command) and
+    /// then call [`PreparedLaunch::output`] (or `spawn`/`status`). The
+    /// legacy string Bridge/pty launch path continues to use
     /// [`EngineView::wrap`](spawn_core::port::EngineView::wrap), which
-    /// validates the pins but cannot carry live descriptors through the
-    /// string-based [`spawn_core::port::Launch`] descriptor.
+    /// validates the pins but cannot carry the spliced descriptor windows
+    /// through the string-based [`spawn_core::port::Launch`] descriptor.
     pub fn prepare_launch(&self, launch: &ViewedLaunch<'_>) -> Result<PreparedLaunch, String> {
         if !is_executable(&self.program) {
             return Err(format!("{} is gone", self.program.display()));
