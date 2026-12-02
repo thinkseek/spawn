@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use spawn_eval::{EvalThresholds, evaluate_dataset_path};
+use spawn_eval::{EvalError, EvalThresholds, evaluate_dataset_path};
 
 fn default_dataset_path() -> PathBuf {
     let local = PathBuf::from("evals/observer/golden_cases.json");
@@ -40,6 +40,22 @@ fn usage() -> &'static str {
     "Usage: spawn-eval [--dataset <path>] [--json] \
      [--min-accuracy <0.0..1.0>] [--min-precision <0.0..1.0>] \
      [--min-recall <0.0..1.0>] [--min-f1 <0.0..1.0>]"
+}
+
+/// Map a dataset-loading/validation error to the process exit code.
+///
+/// Malformed candidate fixtures — invalid JSON (`EvalError::Json`) or an
+/// invalid dataset shape (`EvalError::InvalidDataset`, for example a Tier-2
+/// case missing `jev_reply`) — are candidate failures and exit `1`, so the
+/// gate's `solo_run` records a verdict instead of classifying the run as a
+/// harness fault. An I/O failure (`EvalError::Io`, such as a nonexistent
+/// dataset path) is a launch/harness fault and exits `2`, matching usage
+/// errors.
+fn exit_code_for_eval_error(err: &EvalError) -> ExitCode {
+    match err {
+        EvalError::Json(_) | EvalError::InvalidDataset(_) => ExitCode::from(1),
+        EvalError::Io(_) => ExitCode::from(2),
+    }
 }
 
 fn main() -> ExitCode {
@@ -115,7 +131,7 @@ fn main() -> ExitCode {
         Ok(report) => report,
         Err(err) => {
             eprintln!("spawn-eval: {err}");
-            return ExitCode::from(2);
+            return exit_code_for_eval_error(&err);
         }
     };
 
@@ -150,7 +166,12 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_threshold;
+    use std::io::{Error, ErrorKind};
+    use std::process::ExitCode;
+
+    use spawn_eval::EvalError;
+
+    use super::{exit_code_for_eval_error, parse_threshold};
 
     fn assert_threshold(raw: &str, flag: &str, expected: f64) {
         let value = parse_threshold(raw, flag).expect("threshold parses");
@@ -176,5 +197,28 @@ mod tests {
         assert_eq!(parse_threshold("-inf", "--min-accuracy"), None);
         assert_eq!(parse_threshold("not-a-float", "--min-precision"), None);
         assert_eq!(parse_threshold("", "--min-recall"), None);
+    }
+
+    /// R4 P2-4: malformed candidate fixtures (invalid JSON and an invalid
+    /// dataset shape such as a Tier-2 case missing `jev_reply`) map to exit
+    /// `1` (candidate failure), while an I/O error maps to exit `2` (harness
+    /// fault). The gate's `solo_run` classifies these differently.
+    #[test]
+    fn eval_error_exit_codes_separate_candidate_and_harness_faults() {
+        let json_error = EvalError::Json(
+            serde_json::from_str::<serde_json::Value>("{not valid json").expect_err("json fails"),
+        );
+        assert_eq!(exit_code_for_eval_error(&json_error), ExitCode::from(1));
+
+        let invalid_dataset = EvalError::InvalidDataset(
+            "tier-2 case 'synthetic_missing_reply' is missing jev_reply".to_string(),
+        );
+        assert_eq!(
+            exit_code_for_eval_error(&invalid_dataset),
+            ExitCode::from(1)
+        );
+
+        let io_error = EvalError::Io(Error::new(ErrorKind::NotFound, "no such dataset file"));
+        assert_eq!(exit_code_for_eval_error(&io_error), ExitCode::from(2));
     }
 }

@@ -40,6 +40,17 @@ pub struct CaseOutcome {
     pub contract_ok: bool,
     /// Contract or expectation mismatch messages for this case.
     pub errors: Vec<String>,
+    /// Wire-contract and Tier-2 shape failure messages for this case.
+    ///
+    /// This is the budgeted subset of [`CaseOutcome::errors`]: request/reply
+    /// wire-contract violations and the Tier-2 verdict-shape mismatch
+    /// (`(CaseTier::Jev, RulesVerdict::Certain)`). Expectation mismatches
+    /// (state, ambiguity, wait reason, `needs_you`, attention reason) are
+    /// recorded only in [`CaseOutcome::errors`] and never consume
+    /// [`EvalThresholds::max_contract_failures`]. `#[serde(default)]` keeps
+    /// older JSON reports deserializable.
+    #[serde(default)]
+    pub contract_errors: Vec<String>,
     /// Count of non-state structural mismatches observed on this case:
     /// ambiguity, wait reason, the `needs_you` attention flag, attention
     /// reason, and deterministic/tier verdict-shape mismatches.

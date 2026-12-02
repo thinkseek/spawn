@@ -301,8 +301,8 @@ impl ArtifactUrl {
 }
 
 /// A grant's JSON. Fields after `expires_ms` are absent from a minimal
-/// grant and are not written when `None`. Read through [`GrantWire`], so
-/// its `inputs` are read by its `kind`.
+/// grant and are not written when `None`. Read through the private
+/// `GrantWire` representation, so its `inputs` are read by its `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "GrantWire")]
 pub struct Grant {
