@@ -70,17 +70,21 @@ impl BwrapView {
 
     /// Run `/bin/true` in a view of the same kind, binding `probe` (the
     /// view's private directory, which exists by now) writable.
+    ///
+    /// This probe intentionally uses the native OsString argv directly (the
+    /// pre-unification shape): `probe` is passed as a `&Path` so non-UTF8
+    /// paths survive, and no `--chdir` is emitted (the probe profile carries
+    /// no workdir). Routing the health check through the lossy String plan
+    /// and an added `--chdir /` regressed hosts with unusual path encodings.
     fn check(&self, probe: &Path) -> Result<(), String> {
-        let profile = spawn_sandbox::SandboxProfile::probe_profile(probe);
-        let backend = spawn_sandbox::BwrapBackend {
-            bwrap_program: self.program.clone(),
-            ..spawn_sandbox::BwrapBackend::default()
-        };
-        let plan = spawn_sandbox::SandboxBackend::plan(&backend, &profile)
-            .map_err(|error| format!("{}: {error}", self.program.display()))?;
-        let mut command = Command::new(&plan.program);
+        let mut command = Command::new(&self.program);
         command
-            .args(&plan.argv)
+            .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
+            .args(["--die-with-parent", "--unshare-pid", "--tmpfs", "/tmp"])
+            .arg("--bind")
+            .arg(probe)
+            .arg(probe)
+            .args(["--", "/bin/true"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

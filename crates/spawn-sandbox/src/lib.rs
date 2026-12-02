@@ -20,6 +20,12 @@ pub use isolation::{
     IsolationPolicy, LandlockPolicy, LandlockRule, NetworkPolicy, SeccompProfile, SocketMaskPolicy,
     UserNamespacePolicy,
 };
-pub use limits::{CgroupV2Plan, ResourceLimits};
-pub use microvm::{MicroVmBackend, MicroVmConfig, RootfsMode, VmHypervisor};
-pub use profile::{EnvPolicy, MountSpec, SandboxKind, SandboxProfile};
+pub use limits::{CgroupV2Plan, ResourceLimits, format_cpu_quota_percent};
+pub use microvm::{
+    FirecrackerConfigBundle, MicroVmBackend, MicroVmConfig, RootfsMode, VmHypervisor,
+};
+pub use profile::{
+    EnvPolicy, MountSpec, SandboxKind, SandboxProfile, is_generic_token_env,
+    is_mandatory_secret_env, normalize_abs_path, validate_approved_toolchain_path,
+    validate_host_home,
+};

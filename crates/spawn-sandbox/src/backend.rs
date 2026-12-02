@@ -49,8 +49,8 @@ pub struct ExecutionPlan {
     pub argv: Vec<String>,
     /// Cleaned environment handed to the top-level launcher.
     pub env: BTreeMap<String, String>,
-    /// Working directory inside the sandbox.
-    pub workdir: PathBuf,
+    /// Working directory inside the sandbox (`None` => backend default, no `--chdir`).
+    pub workdir: Option<PathBuf>,
     /// Optional cgroup v2 enforcement / delegation metadata.
     pub cgroup: Option<CgroupV2Plan>,
     /// Non-fatal planning notes (e.g., seccomp / Landlock rules attached).
