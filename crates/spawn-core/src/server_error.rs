@@ -412,13 +412,17 @@ fn is_credential_header_name(name: &[u8]) -> bool {
         .any(|suffix| lower.ends_with(suffix))
 }
 
-/// Replace the value of every credential header in `text` with
-/// [`REDACTED`], including the glued-colon form (`Authorization:Basic …`)
-/// and the full semicolon-separated `Cookie:` value. The header name and an
-/// authorization scheme word (`Basic`, `Bearer`, …) are preserved.
+/// Replace the credential value of every credential header in `text` with
+/// [`REDACTED`], including the glued-colon form (`Authorization:Basic …`),
+/// tab/whitespace indentation before the header name, a JSON object quoting
+/// the header name (`{"Authorization": …}`), quoted and backslash-escaped
+/// credential spans (`Basic "token"`, `Basic \"token\"`), and the full
+/// semicolon-separated `Cookie:` value. The header name and an authorization
+/// scheme word (`Basic`, `Bearer`, …) are preserved; an outer JSON string
+/// wrapper quote around the whole value is preserved as well.
 ///
-/// A header value runs to a line ending or a wrapping closing delimiter
-/// (quote, bracket, angle bracket); semicolons do *not* end a cookie value.
+/// Scanning is byte-oriented over ASCII markers and never splits a UTF-8
+/// boundary; the walk is linear in the input length.
 fn scrub_credential_headers(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -429,56 +433,234 @@ fn scrub_credential_headers(text: &str) -> String {
             .iter()
             .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'-')
             .count();
-        if boundary && name_len > 0 && is_credential_header_name(&bytes[at..at + name_len]) {
-            let mut p = at + name_len;
-            while matches!(bytes.get(p), Some(&b' ' | &b'\t')) {
-                p += 1;
-            }
-            if matches!(bytes.get(p), Some(&b':' | &b'=')) {
-                p += 1;
-                while matches!(bytes.get(p), Some(&b' ' | &b'\t' | &b'"' | &b'\'')) {
-                    p += 1;
-                }
-                // Preserve a scheme word followed by whitespace
-                // (`Authorization:Basic <cred>` and the spaced variant).
-                let mut kept_prefix_end = p;
-                let word_len = bytes[p..]
-                    .iter()
-                    .take_while(|byte| byte.is_ascii_alphabetic())
-                    .count();
-                if word_len > 0 {
-                    let after_word = p + word_len;
-                    if matches!(bytes.get(after_word), Some(&b' ' | &b'\t')) {
-                        let mut q = after_word;
-                        while matches!(bytes.get(q), Some(&b' ' | &b'\t')) {
-                            q += 1;
-                        }
-                        kept_prefix_end = q;
-                    }
-                }
-                let mut end = kept_prefix_end;
-                while end < bytes.len() {
-                    let byte = bytes[end];
-                    if byte == b'\n'
-                        || byte == b'\r'
-                        || matches!(byte, b'"' | b'\'' | b')' | b']' | b'}' | b'>')
-                    {
-                        break;
-                    }
-                    end += 1;
-                }
-                if end > kept_prefix_end {
-                    out.extend_from_slice(&bytes[at..kept_prefix_end]);
-                    out.extend_from_slice(REDACTED.as_bytes());
-                    at = end;
-                    continue;
-                }
-            }
+        if boundary
+            && name_len > 0
+            && is_credential_header_name(&bytes[at..at + name_len])
+            && let Some(rewrite) = plan_header_rewrite(bytes, at, at + name_len)
+        {
+            out.extend_from_slice(&bytes[at..rewrite.secret_start]);
+            out.extend_from_slice(REDACTED.as_bytes());
+            at = rewrite.secret_end;
+            continue;
         }
         out.push(bytes[at]);
         at += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One masked span inside a matched credential header: the verbatim prefix
+/// `bytes[name_at..secret_start]` is copied, `bytes[secret_start..secret_end]`
+/// is replaced by [`REDACTED`], and the outer byte walk resumes at
+/// `secret_end`.
+struct HeaderRewrite {
+    secret_start: usize,
+    secret_end: usize,
+}
+
+/// Locate the secret span for a credential header whose name occupies
+/// `[name_at, name_end)`. Returns `None` when the name is not followed by a
+/// header separator or the value is already fully redacted.
+fn plan_header_rewrite(bytes: &[u8], name_at: usize, name_end: usize) -> Option<HeaderRewrite> {
+    let mut p = skip_ascii_hspace(bytes, name_end);
+    // A JSON/structured object quotes the header name
+    // (`{"Authorization": …}`); consume that closing quote before the colon.
+    if matches!(bytes.get(p), Some(&b'"' | &b'\'')) {
+        p += 1;
+        p = skip_ascii_hspace(bytes, p);
+    }
+    let separator = *bytes.get(p)?;
+    if separator != b':' && separator != b'=' {
+        return None;
+    }
+    p = skip_ascii_hspace(bytes, p + 1);
+    if bytes[name_at..name_end].eq_ignore_ascii_case(b"cookie") {
+        plan_cookie_rewrite(bytes, p)
+    } else {
+        plan_authorization_rewrite(bytes, p)
+    }
+}
+
+/// Skip ASCII horizontal whitespace (spaces and tabs).
+fn skip_ascii_hspace(bytes: &[u8], mut p: usize) -> usize {
+    while matches!(bytes.get(p), Some(&b' ' | &b'\t')) {
+        p += 1;
+    }
+    p
+}
+
+/// Mask the whole `Cookie:` value with quote-aware scanning: quoted pair
+/// values and backslash escapes inside them do not terminate the scan, while
+/// CR/LF and a wrapping closing delimiter do. Semicolons are ordinary pair
+/// separators and stay inside the masked span, preserving the historical
+/// whole-cookie masking contract.
+fn plan_cookie_rewrite(bytes: &[u8], value_start: usize) -> Option<HeaderRewrite> {
+    // A re-scan of an already masked cookie is a fixed point. The prefix
+    // check matters because the value scan treats the placeholder's own
+    // closing `]` as a wrapping delimiter.
+    if bytes
+        .get(value_start..)
+        .is_some_and(|rest| rest.starts_with(REDACTED.as_bytes()))
+    {
+        return None;
+    }
+    let mut end = value_start;
+    let mut quoted: Option<u8> = None;
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if let Some(quote) = quoted {
+            if byte == b'\\' {
+                end += 1;
+                if end < bytes.len() {
+                    end += 1;
+                }
+                continue;
+            }
+            if byte == quote {
+                quoted = None;
+            } else if byte == b'\n' || byte == b'\r' {
+                break;
+            }
+        } else if byte == b'\n' || byte == b'\r' {
+            break;
+        } else if matches!(byte, b'"' | b'\'') {
+            quoted = Some(byte);
+        } else if matches!(byte, b')' | b']' | b'}' | b'>') {
+            break;
+        }
+        end += 1;
+    }
+    if end <= value_start || span_contains_redacted(bytes, value_start, end) {
+        return None;
+    }
+    Some(HeaderRewrite {
+        secret_start: value_start,
+        secret_end: end,
+    })
+}
+
+/// Plan an `Authorization`/`Proxy-Authorization` (or `-token`/`-key`/…)
+/// value: preserve an optional scheme word (`Basic`, `Bearer`, …) and mask
+/// the credential token that follows. A JSON outer wrapper quote around the
+/// whole value is preserved when the actual credential is an escape-quoted
+/// span inside it (`"Basic \"token\""`).
+fn plan_authorization_rewrite(bytes: &[u8], value_start: usize) -> Option<HeaderRewrite> {
+    // JSON/structured wrapper: the first value byte is the outer string
+    // quote. If the content carries a scheme followed by an ESCAPED quoted
+    // credential, mask only that inner span and leave the outer quotes to
+    // the outer byte walk.
+    if matches!(bytes.get(value_start), Some(&b'"' | &b'\''))
+        && let Some(inner) = plan_scheme_then_token(bytes, value_start + 1)
+        && matches!(bytes.get(inner.secret_start), Some(&b'\\'))
+    {
+        return Some(inner);
+    }
+    plan_scheme_then_token(bytes, value_start)
+}
+
+/// Parse an optional alphabetic scheme word followed by horizontal
+/// whitespace, then locate the credential token span: a plain/escaped
+/// quoted value or the legacy unquoted run to the line/wrapper end.
+fn plan_scheme_then_token(bytes: &[u8], start: usize) -> Option<HeaderRewrite> {
+    let mut token = start;
+    let word_len = bytes[start..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphabetic())
+        .count();
+    if word_len > 0 {
+        let after_word = start + word_len;
+        if matches!(bytes.get(after_word), Some(&b' ' | &b'\t')) {
+            token = skip_ascii_hspace(bytes, after_word + 1);
+        }
+    }
+    if token >= bytes.len() {
+        return None;
+    }
+    // The token is already the redaction placeholder (the placeholder's
+    // closing `]` is also a wrapper delimiter for the unquoted scan, so a
+    // re-scan must not split and re-mask it).
+    if bytes[token..].starts_with(REDACTED.as_bytes()) {
+        return None;
+    }
+    if let Some(end) = quoted_token_span_end(bytes, token)
+        && end > token
+        && !span_contains_redacted(bytes, token, end)
+    {
+        return Some(HeaderRewrite {
+            secret_start: token,
+            secret_end: end,
+        });
+    }
+    let end = unquoted_token_end(bytes, token);
+    if end > token && !span_contains_redacted(bytes, token, end) {
+        Some(HeaderRewrite {
+            secret_start: token,
+            secret_end: end,
+        })
+    } else {
+        None
+    }
+}
+
+/// Exclusive end of a quoted credential token starting at `start`.
+///
+/// Accepts a plain opening quote (`"…"`, `'…'`) or a backslash-escaped
+/// opening quote (`\"…\"`, `\'…\'`). Backslash escapes are skipped; for an
+/// escaped opening the matching close is the escaped quote sequence. An
+/// unterminated token ends at CR/LF or EOF so the fail-closed caller still
+/// masks the partial secret.
+fn quoted_token_span_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let (quote, mut i, escaped_open) = match bytes.get(start) {
+        Some(&b'"' | &b'\'') => (bytes[start], start + 1, false),
+        Some(&b'\\') => match bytes.get(start + 1) {
+            Some(&b'"' | &b'\'') => (bytes[start + 1], start + 2, true),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'\n' || byte == b'\r' {
+            return Some(i);
+        }
+        if byte == b'\\' {
+            if escaped_open && bytes.get(i + 1) == Some(&quote) {
+                return Some(i + 2);
+            }
+            i += 1;
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if !escaped_open && byte == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+/// End of an unquoted credential run: CR/LF or a wrapping closing
+/// delimiter (quote, bracket, angle). Spaces and semicolons do not end an
+/// authorization value, matching the historical whole-value masking.
+fn unquoted_token_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() {
+        match bytes[end] {
+            b'\n' | b'\r' | b'"' | b'\'' | b')' | b']' | b'}' | b'>' => break,
+            _ => end += 1,
+        }
+    }
+    end
+}
+
+/// Whether `bytes[start..end]` already contains the redaction placeholder,
+/// so a re-scan of redacted text leaves it stable.
+fn span_contains_redacted(bytes: &[u8], start: usize, end: usize) -> bool {
+    let span = bytes.get(start..end).unwrap_or(&[]);
+    span.windows(REDACTED.len())
+        .any(|window| window == REDACTED.as_bytes())
 }
 
 /// Bytes that end a URL/path token when scanning backwards for its start.
@@ -2095,6 +2277,171 @@ mod tests {
         assert!(
             !redacted.contains(REDACTED),
             "no masking expected: {redacted}"
+        );
+    }
+
+    /// R5 Seed QA regression: every quoted / escaped-quoted credential shape
+    /// from the QA matrix must lose its canary through the focused header
+    /// scrubber, the full [`redact_summary`] pipeline, and a built
+    /// [`build_record`] JSONL line. Redaction must be idempotent, and the
+    /// JSON-wrapped shape must keep its outer JSON string quotes and parse
+    /// as valid JSON.
+    #[test]
+    #[allow(clippy::too_many_lines)] // ten-fixture QA matrix with six assertions each
+    fn r5_quoted_credential_headers_mask_all_seed_qa_canary_shapes() {
+        // (label, raw summary, canary that must never survive) — the full
+        // Seed QA R4 shape matrix (10 inputs / 9 distinct canaries).
+        let shapes: &[(&str, &str, &str)] = &[
+            (
+                "double-quoted Basic",
+                "Authorization: Basic \"R4CANARY1\"",
+                "R4CANARY1",
+            ),
+            (
+                "single-quoted Basic",
+                "Authorization: Basic 'R4CANARY2'",
+                "R4CANARY2",
+            ),
+            (
+                "single-quoted Bearer",
+                "Authorization: Bearer 'R4CANARY3'",
+                "R4CANARY3",
+            ),
+            (
+                "double-quoted Bearer",
+                "Authorization: Bearer \"R4CANARY4\"",
+                "R4CANARY4",
+            ),
+            (
+                "literal backslash-escaped Basic quotes",
+                "Authorization: Basic \\\"R4CANARY5\\\"",
+                "R4CANARY5",
+            ),
+            (
+                "glued colon with double-quoted Basic",
+                "Authorization:Basic \"R4CANARY6\"",
+                "R4CANARY6",
+            ),
+            (
+                "quoted Cookie pair followed by another pair",
+                "Cookie: session=\"R4CANARY7\"; token=abc",
+                "R4CANARY7",
+            ),
+            (
+                "quoted Basic user:pass",
+                "Authorization: Basic \"user:R4CANARY8\"",
+                "R4CANARY8",
+            ),
+            (
+                "tab-indented double-quoted Basic",
+                "\tAuthorization: Basic \"R4CANARY9\"",
+                "R4CANARY9",
+            ),
+            (
+                "JSON wrapper with escaped inner Basic quotes",
+                "{\"Authorization\":\"Basic \\\"R4CANARY5\\\"\"}",
+                "R4CANARY5",
+            ),
+        ];
+
+        for (label, raw, canary) in shapes {
+            // The focused pre-redaction scrubber removes the whole quoted
+            // secret span and always leaves the placeholder.
+            let scrubbed = scrub_credential_headers(raw);
+            assert!(
+                !scrubbed.contains(canary),
+                "scrubber leak [{label}]: {scrubbed}"
+            );
+            assert!(
+                scrubbed.contains(REDACTED),
+                "scrubber must mask [{label}]: {scrubbed}"
+            );
+
+            // Full summary pipeline (DSN/header/URL scrubbers + shared redactor
+            // + length caps).
+            let summary = redact_summary(raw);
+            assert!(
+                !summary.contains(canary),
+                "redact_summary leak [{label}]: {summary}"
+            );
+            assert!(
+                summary.contains(REDACTED),
+                "summary must carry the placeholder [{label}]: {summary}"
+            );
+
+            // Idempotence: a second full pass is a fixed point and stays clean.
+            let again = redact_summary(&summary);
+            assert_eq!(
+                again, summary,
+                "non-idempotent redaction [{label}]: {summary:?} -> {again:?}"
+            );
+            assert!(
+                !again.contains(canary),
+                "second pass leaked [{label}]: {again}"
+            );
+
+            // The same guarantee holds through a built record and its JSONL
+            // serialization plus parse-back.
+            let record = build_record(
+                Service::SpawnServe,
+                "/api/r5-headers",
+                500,
+                raw,
+                1_760_000_000_000,
+                Some("r5test".to_owned()),
+            );
+            assert!(
+                !record.summary.contains(canary),
+                "record summary leak [{label}]: {}",
+                record.summary
+            );
+            let json_line = serde_json::to_string(&record).expect("record serializes to JSONL");
+            assert!(
+                !json_line.contains(canary),
+                "JSONL line leak [{label}]: {json_line}"
+            );
+            let parsed = parse_record_line(&json_line).expect("JSONL line parses back");
+            assert!(
+                !parsed.summary.contains(canary),
+                "parsed JSONL leak [{label}]: {}",
+                parsed.summary
+            );
+        }
+
+        // The JSON-wrapped shape is the outer-quote contract: at the scrubber
+        // layer only the inner escaped span is replaced and the outer JSON
+        // string quotes survive verbatim.
+        let json_raw = "{\"Authorization\":\"Basic \\\"R4CANARY5\\\"\"}";
+        let expected_json_scrubbed = format!("{{\"Authorization\":\"Basic {REDACTED}\"}}");
+        assert_eq!(
+            scrub_credential_headers(json_raw),
+            expected_json_scrubbed,
+            "outer JSON wrapper quotes must survive the header scrub"
+        );
+
+        // Through the full pipeline the JSON document still parses and the
+        // Authorization string value is redacted (the shared json_keys pass
+        // may collapse the preserved `Basic ` prefix into the placeholder).
+        let summary_json = redact_summary(json_raw);
+        let value: serde_json::Value =
+            serde_json::from_str(&summary_json).unwrap_or_else(|error| {
+                panic!("redacted JSON wrapper must stay valid JSON ({error}): {summary_json}")
+            });
+        let auth = value
+            .get("Authorization")
+            .and_then(serde_json::Value::as_str)
+            .expect("Authorization string value survives");
+        assert!(
+            !auth.contains("R4CANARY5"),
+            "JSON auth value leaked: {auth}"
+        );
+        assert!(
+            auth.contains(REDACTED),
+            "JSON auth value must be redacted: {auth}"
+        );
+        assert!(
+            !summary_json.contains("R4CANARY5"),
+            "JSON summary leaked canary: {summary_json}"
         );
     }
 }
