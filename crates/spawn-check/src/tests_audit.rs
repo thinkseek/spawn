@@ -11,8 +11,10 @@ use std::collections::BTreeMap;
 
 use proc_macro2::TokenStream;
 use quote_free::normalized_tokens;
+use syn::__private::quote::ToTokens;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
+use syn::visit_mut::{self as visit_mut, VisitMut};
 use syn::{
     Attribute, Expr, ExprAsync, ExprAwait, ExprClosure, ExprLit, ExprMethodCall, ItemFn, ItemMod,
     Lit, Macro, Meta, Pat, Stmt, UnOp,
@@ -192,6 +194,8 @@ impl TestFileVisitor<'_> {
             diagnostics: Vec::new(),
             closure_bindings: BTreeMap::new(),
             closure_depth: 0,
+            async_bindings: BTreeMap::new(),
+            async_depth: 0,
         };
         inspector.visit_block(&func.block);
         self.diagnostics.extend(inspector.diagnostics);
@@ -315,12 +319,26 @@ struct BodyInspector<'a, 'ast> {
     /// Recursion guard for walking a bound closure whose body calls the same
     /// binding (or a cycle of bindings).
     closure_depth: u32,
+    /// Local bindings whose initializer produces a future that may be
+    /// awaited later: `let fut = async { ... };`, `let fut = f();` where `f`
+    /// is a tracked async closure, or an immediately-invoked async closure.
+    async_bindings: BTreeMap<String, AsyncBinding<'ast>>,
+    /// Recursion guard for walking a stored async block that awaits the same
+    /// binding (syntactically possible even when the code would not compile).
+    async_depth: u32,
 }
 
 /// A tracked local closure binding.
 #[derive(Clone, Copy)]
 struct ClosureBinding<'ast> {
     closure: &'ast ExprClosure,
+}
+
+/// A tracked local future binding: the async block whose statements run when
+/// the binding is `.await`ed (Codex High R5 P2-7).
+#[derive(Clone, Copy)]
+struct AsyncBinding<'ast> {
+    block: &'ast syn::Block,
 }
 
 impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
@@ -336,27 +354,33 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
-        // R4 P2-6: closure bindings are block-scoped. Snapshot the map so
+        // R4 P2-6: closure bindings are block-scoped. Snapshot the maps so
         // bindings introduced in this block (including a shadowing `let f`)
         // are discarded when the block exits and an outer `f` is restored.
-        let saved = self.closure_bindings.clone();
+        // R5 P2-7: async future bindings share the same scope discipline.
+        let saved_closures = self.closure_bindings.clone();
+        let saved_async = self.async_bindings.clone();
         visit::visit_block(self, node);
-        self.closure_bindings = saved;
+        self.closure_bindings = saved_closures;
+        self.async_bindings = saved_async;
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
-        // R4 P2-6: register named closure initializers so later `f()` and
-        // `f().await` calls can walk the bound body. The closure expression
-        // itself is not walked here (`visit_expr_closure` is a no-op) because
-        // a merely-bound closure does not execute until invoked.
-        if let Some(init) = &node.init
-            && let Expr::Closure(closure) = peel_outer_wrappers(&init.expr)
-        {
-            let mut names = Vec::new();
-            pat_bound_idents(&node.pat, &mut names);
-            for name in names {
-                self.closure_bindings
-                    .insert(name, ClosureBinding { closure });
+        // R4 P2-6 / R5 P2-7: register named initializer bindings so later
+        // `f()`, `f().await` and `fut.await` calls can walk the bound bodies.
+        // The initializer expression itself is not walked here for a bare
+        // closure/async block (`visit_expr_closure` / `visit_expr_async` are
+        // no-ops) because a merely-bound deferred body does not execute until
+        // invoked/awaited. Shadowing by any other initializer removes the
+        // stale binding so a later call cannot credit the old body.
+        let mut names = Vec::new();
+        pat_bound_idents(&node.pat, &mut names);
+        if let Some(init) = &node.init {
+            self.register_init_bindings(&names, &init.expr);
+        } else {
+            for name in &names {
+                self.closure_bindings.remove(name);
+                self.async_bindings.remove(name);
             }
         }
 
@@ -472,9 +496,25 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
     fn visit_expr_await(&mut self, node: &'ast ExprAwait) {
         // R4 P2-6: `.await` polls the base future, so an inline async block
         // or a closure call that produces a future executes its body here.
+        // R5 P2-7: a plain path naming a tracked `let fut = async { ... }`
+        // (or `let fut = tracked_async_closure();`) is walked from its
+        // stored block as well.
         match peel_outer_wrappers(node.base.as_ref()) {
             Expr::Async(async_block) => {
                 self.visit_block(&async_block.block);
+            }
+            Expr::Path(path) if path.path.segments.len() == 1 => {
+                let name = path
+                    .path
+                    .segments
+                    .first()
+                    .map(|segment| segment.ident.to_string())
+                    .unwrap_or_default();
+                if let Some(binding) = self.async_bindings.get(&name).copied() {
+                    self.walk_async_block(binding.block);
+                } else {
+                    visit::visit_expr_await(self, node);
+                }
             }
             Expr::Call(call) => {
                 if !self.walk_closure_call(call, true) {
@@ -585,6 +625,95 @@ impl<'ast> BodyInspector<'_, 'ast> {
             }
         }
         self.closure_depth -= 1;
+    }
+
+    /// Update the closure/future binding maps for one `let pat = init;`
+    /// initializer (Codex High R5 P2-7). Every bound identifier is either
+    /// registered with the body its initializer defers, or any stale binding
+    /// from an earlier same-name declaration is removed so shadowing cannot
+    /// credit an old closure/future.
+    fn register_init_bindings(&mut self, names: &[String], init: &'ast Expr) {
+        match peel_outer_wrappers(init) {
+            Expr::Closure(closure) => {
+                for name in names {
+                    self.closure_bindings
+                        .insert(name.clone(), ClosureBinding { closure });
+                    // A closure value is not itself a polled future binding;
+                    // `f().await` resolves through the closure map instead.
+                    self.async_bindings.remove(name);
+                }
+            }
+            Expr::Async(async_block) => {
+                for name in names {
+                    self.async_bindings.insert(
+                        name.clone(),
+                        AsyncBinding {
+                            block: &async_block.block,
+                        },
+                    );
+                    self.closure_bindings.remove(name);
+                }
+            }
+            Expr::Call(call) => {
+                // `let fut = f();` / `let fut = (|| async { ... })();` where
+                // the callee is an inline or tracked async-producing closure.
+                if let Some(block) = self.async_block_produced_by_call(call) {
+                    for name in names {
+                        self.async_bindings
+                            .insert(name.clone(), AsyncBinding { block });
+                        self.closure_bindings.remove(name);
+                    }
+                } else {
+                    for name in names {
+                        self.closure_bindings.remove(name);
+                        self.async_bindings.remove(name);
+                    }
+                }
+            }
+            _ => {
+                for name in names {
+                    self.closure_bindings.remove(name);
+                    self.async_bindings.remove(name);
+                }
+            }
+        }
+    }
+
+    /// If a call produces a future from an inline closure or a tracked local
+    /// closure binding whose body is an `async { ... }` block, return that
+    /// block. Mirrors the callee resolution in [`Self::walk_closure_call`].
+    fn async_block_produced_by_call(&self, call: &'ast syn::ExprCall) -> Option<&'ast syn::Block> {
+        let callee = peel_outer_wrappers(call.func.as_ref());
+        let closure: &'ast ExprClosure = match callee {
+            Expr::Closure(closure) => closure,
+            Expr::Path(path) if path.path.segments.len() == 1 => {
+                let name = path
+                    .path
+                    .segments
+                    .first()
+                    .map(|segment| segment.ident.to_string())
+                    .unwrap_or_default();
+                self.closure_bindings
+                    .get(&name)
+                    .map(|binding| binding.closure)?
+            }
+            _ => return None,
+        };
+        match peel_outer_wrappers(closure.body.as_ref()) {
+            Expr::Async(async_block) => Some(&async_block.block),
+            _ => None,
+        }
+    }
+
+    /// Walk a stored async block with a recursion-depth guard so a
+    /// self-referential await cycle cannot loop the visitor forever.
+    fn walk_async_block(&mut self, block: &'ast syn::Block) {
+        if self.async_depth >= 32 {
+            return;
+        }
+        self.async_depth += 1;
+        self.visit_block(block);
+        self.async_depth -= 1;
     }
 }
 
@@ -762,7 +891,38 @@ fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String>
     if !lhs_peeled.is_empty() && lhs_peeled == rhs_peeled {
         return Some(format!("{lhs_peeled} {op} {rhs_peeled}"));
     }
+    // R5 P2-8: transparent parentheses/groups nested INSIDE composite
+    // operands (`assert_eq!([(1)], [1])`, `assert_eq!((2, (3)), (2, 3))`)
+    // are stripped bottom-up from the parsed expressions before comparing
+    // their rendered token streams.
+    let mut lhs_stripped = lhs_expr.clone();
+    let mut rhs_stripped = rhs_expr.clone();
+    StripParens.visit_expr_mut(&mut lhs_stripped);
+    StripParens.visit_expr_mut(&mut rhs_stripped);
+    let lhs_stripped_norm = normalized_tokens(&lhs_stripped.to_token_stream());
+    let rhs_stripped_norm = normalized_tokens(&rhs_stripped.to_token_stream());
+    if !lhs_stripped_norm.is_empty() && lhs_stripped_norm == rhs_stripped_norm {
+        return Some(format!("{lhs_stripped_norm} {op} {rhs_stripped_norm}"));
+    }
     None
+}
+
+/// Bottom-up visitor that removes every transparent `Expr::Paren` and
+/// `Expr::Group` wrapper from an expression tree (Codex High R5 P2-8).
+/// Children are stripped first, then the current node is unwrapped, so
+/// parentheses nested inside arrays, tuples, calls, unary/binary operands
+/// and field/index expressions all disappear.
+struct StripParens;
+
+impl VisitMut for StripParens {
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        visit_mut::visit_expr_mut(self, expr);
+        match expr {
+            Expr::Paren(paren) => *expr = (*paren.expr).clone(),
+            Expr::Group(group) => *expr = (*group.expr).clone(),
+            _ => {}
+        }
+    }
 }
 
 /// Match a wildcard binding `_` through type ascriptions and parentheses /

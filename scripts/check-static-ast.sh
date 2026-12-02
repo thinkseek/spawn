@@ -53,7 +53,14 @@
 # the analyzer's exit 1.
 set -eu
 
-script_dir=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P)
+# Codex High R5 P1-1: derive this script's directory with pure POSIX shell
+# parameter expansion instead of invoking `dirname` through the inherited raw
+# PATH (a candidate-controlled PATH entry could plant a decoy `dirname`).
+_self_dir=${0%/*}
+if [ "$_self_dir" = "$0" ]; then
+    _self_dir=.
+fi
+script_dir=$(CDPATH= cd -P -- "$_self_dir" && pwd -P)
 # This launcher lives at <controller-root>/scripts/check-static-ast.sh after
 # the R3 P1-1 git-mv from rsi/scenarios/ (which was two levels below the
 # checkout root and therefore needed `../..`). The controller checkout is the
@@ -69,13 +76,72 @@ if [ ! -f "$manifest" ]; then
     exit 2
 fi
 
-# Print the physical canonical path of an existing filesystem entry.
+# Resolve a small system utility (readlink) from the fixed system locations
+# first and then from ABSOLUTE-only PATH entries. Never execute a bare tool
+# name through the unvalidated inherited PATH (R5 P1-1). The lookup uses only
+# `[ -f ]`/`[ -x ]` (which follow symlinks) and no external helper.
+resolve_trusted_utility() {
+    _rtu_name=$1
+    for _rtu_fixed in "/usr/bin/$_rtu_name" "/bin/$_rtu_name"; do
+        if [ -f "$_rtu_fixed" ] && [ -x "$_rtu_fixed" ]; then
+            printf '%s\n' "$_rtu_fixed"
+            return 0
+        fi
+    done
+    _rtu_saved_ifs=$IFS
+    IFS=:
+    for _rtu_entry in $PATH; do
+        case "$_rtu_entry" in
+            /*) ;;
+            *) continue ;;
+        esac
+        _rtu_bin="$_rtu_entry/$_rtu_name"
+        if [ -f "$_rtu_bin" ] && [ -x "$_rtu_bin" ]; then
+            IFS=$_rtu_saved_ifs
+            printf '%s\n' "$_rtu_bin"
+            return 0
+        fi
+    done
+    IFS=$_rtu_saved_ifs
+    return 1
+}
+
+READLINK_BIN=""
+if _rl_resolved=$(resolve_trusted_utility readlink); then
+    READLINK_BIN=$_rl_resolved
+fi
+
+# Print the physical canonical path of an existing filesystem entry. The
+# trusted readlink (absolute path) is used when available; otherwise a
+# directory is canonicalized with `cd -P` and other entries are printed
+# lexically (R5 P1-1: no bare `readlink` from raw PATH).
 canonical_path() {
-    if command -v readlink >/dev/null 2>&1; then
-        readlink -f -- "$1" 2>/dev/null && return 0
+    if [ -n "$READLINK_BIN" ]; then
+        if _cp_out=$("$READLINK_BIN" -f -- "$1" 2>/dev/null); then
+            printf '%s\n' "$_cp_out"
+            return 0
+        fi
+    fi
+    if [ -d "$1" ]; then
+        (CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P) && return 0
     fi
     printf '%s\n' "$1"
 }
+
+# Codex High R5 P1-2: reject a symlinked controller target tree BEFORE any
+# controller binary scan and BEFORE the frozen `cargo build --target-dir`
+# fallback (which would otherwise write through the symlink). The release/
+# debug subdirectories are checked too when present; `target` itself is
+# checked first so a symlinked parent is caught regardless of children.
+for _cts_dir in \
+    "$controller_root/target" \
+    "$controller_root/target/release" \
+    "$controller_root/target/debug"; do
+    if [ -L "$_cts_dir" ]; then
+        echo "check-static-ast: controller target path $_cts_dir is a symlink; refusing to scan binaries or build through it" >&2
+        exit 2
+    fi
+done
 
 # path_is_inside CHILD PARENT: true when canonical CHILD is PARENT itself or
 # lives below PARENT (both arguments must be canonical absolute paths).
@@ -217,10 +283,19 @@ resolve_bin() {
         "$controller_root/target/release/spawn-check" \
         "$controller_root/target/debug/spawn-check"; do
         if [ -e "$_ctrl_bin" ] || [ -L "$_ctrl_bin" ]; then
+            # Codex High R5 P1-2: an existing controller binary that fails
+            # validation is a hard failure in the MAIN shell.
+            # `validate_controller_bin` may `exit 2` internally, but when it
+            # runs inside the `$(...)` command substitution that exit only
+            # terminates the subshell and the failure would be swallowed by
+            # the `if`; re-raise exit 2 here instead of falling through to
+            # PATH lookup or a rebuild.
             if _validated=$(validate_controller_bin "$_ctrl_bin"); then
                 printf '%s\n' "$_validated"
                 return 0
             fi
+            echo "check-static-ast: controller binary $_ctrl_bin exists but failed validation; refusing PATH fallback or rebuild" >&2
+            exit 2
         fi
     done
 

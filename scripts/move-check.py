@@ -204,6 +204,29 @@ def trusted_path_lookup(
     return None
 
 
+def reject_controller_target_symlinks(root: Path) -> None:
+    """Fail closed when a controller ``target`` layout path is a symlink.
+
+    Codex High R5 P1-2: a symlinked ``<controller>/target`` (or
+    ``target/release`` / ``target/debug``) would let the controller binary
+    scan and a pinned ``cargo build --target-dir`` write through an
+    attacker-controlled location. This runs BEFORE any controller binary is
+    scanned and BEFORE cargo is resolved or invoked. A missing path is fine
+    (that layout simply does not exist yet).
+    """
+    for rel in (
+        "target",
+        os.path.join("target", "release"),
+        os.path.join("target", "debug"),
+    ):
+        target_path = root / rel
+        if target_path.is_symlink():
+            raise RunnerStartupError(
+                f"controller target path {target_path!r} is a symlink; "
+                "refusing to scan controller binaries or build through it"
+            )
+
+
 def validated_controller_binary(
     bin_path: Path,
     root: Path,
@@ -237,9 +260,14 @@ def validated_controller_binary(
         )
 
     if not is_executable_file(bin_path):
-        # An existing but non-executable entry cannot be launched; treat it as
-        # absent so resolution can continue to the debug binary / PATH / build.
-        return None
+        # Codex High R5 P1-2: an existing controller-derived entry that is
+        # not an executable regular file is a structural failure (partial
+        # build, planted non-executable, broken mode). Fail closed with exit 2
+        # instead of silently skipping to the next resolution source.
+        raise RunnerStartupError(
+            f"controller binary {bin_path!r} exists but is not an executable "
+            "regular file; refusing to skip it and fall back to PATH/build"
+        )
 
     bin_real = os.path.realpath(bin_path)
     ctrl_target_real = os.path.realpath(target_dir)
@@ -294,6 +322,7 @@ def build_analyzer(
             f"cannot build spawn-check: Cargo manifest not found at {manifest}"
         )
     target_dir = root / "target"
+    reject_controller_target_symlinks(root)
     cargo = trusted_path_lookup(candidate_repo, name="cargo")
     if cargo is None:
         raise RunnerStartupError(
@@ -346,13 +375,16 @@ def resolve_runner(
 ) -> list[str]:
     """Resolve the trusted analyzer argv prefix.
 
-    Resolution order (Codex R1 P1-1, R2 P1-2, R3 P1-2/P2-1, R4 P1-1):
+    Resolution order (Codex R1 P1-1, R2 P1-2, R3 P1-2/P2-1, R4 P1-1,
+    R5 P1-2):
 
-    1. ``SPAWN_MOVE_CHECK_BIN`` explicit executable override (path or PATH name;
+    0. ``SPAWN_MOVE_CHECK_BIN`` explicit executable override (path or PATH name;
        candidate-contained overrides are rejected);
+    1. the controller ``target`` / ``target/release`` / ``target/debug``
+       layout is checked for symlinks and rejected with exit 2;
     2. ``<script_repo_root>/target/{release,debug}/spawn-check``, each validated
        by :func:`validated_controller_binary` (symlink-escape / candidate-entry
-       fails closed with exit 2);
+       / existing-but-non-executable fails closed with exit 2);
     3. the manual trust-boundary ``PATH`` scan (:func:`trusted_path_lookup`)
        with relative-entry skipping and candidate-containment rejection,
        anchored at ``candidate_repo`` (the ``-C`` repository);
@@ -367,6 +399,9 @@ def resolve_runner(
         return override
 
     root = script_repo_root()
+    # Codex High R5 P1-2: reject a symlinked controller target layout before
+    # scanning any controller binary (and before the build fallback).
+    reject_controller_target_symlinks(root)
     for candidate in trusted_candidate_paths():
         validated = validated_controller_binary(candidate, root, candidate_repo)
         if validated is not None:

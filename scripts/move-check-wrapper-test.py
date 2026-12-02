@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Unit tests for the trusted launcher resolution in ``scripts/move-check.py``.
 
-This is a separate probe (Codex High R1 P1-1/P2-6) so the 25-case
-``move-check-test.py`` end-to-end harness stays byte-for-byte unchanged.
+This is a separate probe (Codex High R1 P1-1/P2-6) covering the launcher's
+resolution order; the end-to-end ``move-check-test.py`` harness carries the
+verdict-level cases (including the Codex High R5 ``r5_*`` cases).
 
-Run:  python3 scripts/move-check-wrapper-test.py
+Run:  python3 -I scripts/move-check-wrapper-test.py
 """
 
 from __future__ import annotations
@@ -536,6 +537,128 @@ class ResolveRunnerTests(unittest.TestCase):
         )
         with self.assertRaises(wrapper.RunnerStartupError):
             wrapper.build_analyzer(candidate)
+
+    # ------------------------------------------------------------------
+    # Codex High R5 P1-2 / P1-1: the controller target-symlink gate and
+    # the trust-boundary PATH scan, pinned at the Python launcher level.
+    # ------------------------------------------------------------------
+
+    def test_r5_reject_symlinked_controller_target_dir(self) -> None:
+        # R5 P1-2: `<controller>/target` itself being a symlink must fail
+        # closed before any controller binary scan or cargo invocation.
+        real_target = self.tmp / "real-target"
+        real_target.mkdir()
+        (self.tmp / "target").symlink_to(real_target)
+        with self.assertRaises(wrapper.RunnerStartupError) as ctx:
+            wrapper.reject_controller_target_symlinks(self.tmp)
+        message = str(ctx.exception)
+        self.assertIn("symlink", message)
+        self.assertIn("target", message)
+
+    def test_r5_reject_symlinked_release_and_debug_layouts(self) -> None:
+        # R5 P1-2: `target/release` and `target/debug` symlinks are rejected
+        # even when the top-level `target/` is a real directory.
+        for layout in ("release", "debug"):
+            root = self.tmp / f"layout-{layout}"
+            target = root / "target"
+            target.mkdir(parents=True, exist_ok=True)
+            (target / layout).symlink_to(self.tmp / f"outside-{layout}")
+            with self.subTest(layout=layout):
+                with self.assertRaises(wrapper.RunnerStartupError) as ctx:
+                    wrapper.reject_controller_target_symlinks(root)
+                self.assertIn("symlink", str(ctx.exception))
+
+    def test_r5_reject_accepts_missing_and_real_target_layouts(self) -> None:
+        # A missing target layout is the normal "not built yet" state and
+        # must not raise; real directories (including both profile dirs) pass.
+        fresh = self.tmp / "fresh-controller"
+        fresh.mkdir()
+        wrapper.reject_controller_target_symlinks(fresh)
+        target = fresh / "target"
+        (target / "release").mkdir(parents=True)
+        (target / "debug").mkdir(parents=True)
+        wrapper.reject_controller_target_symlinks(fresh)
+
+    def test_r5_main_symlinked_controller_target_returns_startup_rc2(self) -> None:
+        # End-to-end through main(): the R5 gate failure maps to exit 2 and
+        # names the symlink on stderr (never a misleading verdict code 1).
+        (self.tmp / "real-target").mkdir()
+        (self.tmp / "target").symlink_to(self.tmp / "real-target")
+        candidate = self.tmp / "candidate"
+        candidate.mkdir()
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            rc = wrapper.main(["-C", str(candidate), "base", "head", "src/lib.rs"])
+        self.assertEqual(rc, wrapper.EXIT_STARTUP_ERROR)
+        self.assertEqual(rc, 2)
+        self.assertIn("symlink", buf.getvalue())
+
+    def test_r5_existing_non_executable_controller_binary_fails_closed(self) -> None:
+        # R5 P1-2: an existing controller-derived entry that lacks the execute
+        # bit (partial build / planted 0644 file) is a structural failure:
+        # resolve_runner must raise with the exact fail-closed wording rather
+        # than silently skipping to the next resolution source or PATH/build.
+        release_bin = self.tmp / "target" / "release" / "spawn-check"
+        release_bin.parent.mkdir(parents=True, exist_ok=True)
+        release_bin.write_text("#!/bin/sh\necho planted\n")
+        release_bin.chmod(0o644)
+        self.assertFalse(wrapper.is_executable_file(release_bin))
+        candidate = self.tmp / "candidate-nonexec"
+        candidate.mkdir()
+        with self.assertRaises(wrapper.RunnerStartupError) as ctx:
+            wrapper.resolve_runner(candidate)
+        self.assertIn(
+            "exists but is not an executable regular file", str(ctx.exception)
+        )
+
+    def test_r5_build_analyzer_symlink_gate_precedes_path_lookup(self) -> None:
+        # R5 P1-2 ordering: build_analyzer runs the controller symlink gate
+        # BEFORE trusted_path_lookup (hence before cargo resolution and any
+        # subprocess). A PATH-lookup mock that explodes proves the gate
+        # short-circuits first.
+        (self.tmp / "Cargo.toml").write_text(
+            '[package]\nname = "spawn-check"\nversion = "0.1.0"\n'
+        )
+        (self.tmp / "real-target").mkdir()
+        (self.tmp / "target").symlink_to(self.tmp / "real-target")
+        candidate = self.tmp / "candidate-gate-order"
+        candidate.mkdir()
+        path_lookup = mock.Mock(
+            side_effect=AssertionError("PATH lookup must not run before the symlink gate")
+        )
+        with mock.patch.object(wrapper, "trusted_path_lookup", path_lookup):
+            with self.assertRaises(wrapper.RunnerStartupError) as ctx:
+                wrapper.build_analyzer(candidate)
+        self.assertIn("symlink", str(ctx.exception))
+        path_lookup.assert_not_called()
+
+    def test_r5_path_scan_skips_relative_and_candidate_decoys_then_trusted_wins(
+        self,
+    ) -> None:
+        # R5 P1-1 raw-PATH scan contract for the launcher:
+        #  * empty/relative entries are skipped even when a matching decoy
+        #    exists relative to the invoking cwd (here cwd is the temp root);
+        #  * an absolute entry inside the candidate repo is rejected and the
+        #    scan continues to later entries;
+        #  * the later trusted absolute entry wins.
+        candidate = self.tmp / "candidate-path"
+        candidate_bin_dir = candidate / "fakebin"
+        make_executable(candidate_bin_dir / "spawn-check", body="#!/bin/sh\nexit 77\n")
+        rel_dir = self.tmp / "relbin"
+        make_executable(rel_dir / "spawn-check", body="#!/bin/sh\nexit 77\n")
+        trusted = make_executable(self.path_dir / "spawn-check")
+        old_cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, old_cwd)
+        os.environ["PATH"] = (
+            str(candidate_bin_dir)
+            + os.pathsep
+            + "relbin"
+            + os.pathsep
+            + str(self.path_dir)
+        )
+        found = wrapper.trusted_path_lookup(candidate, name="spawn-check")
+        self.assertEqual(found, str(trusted))
 
 
 class MainContractTests(unittest.TestCase):
