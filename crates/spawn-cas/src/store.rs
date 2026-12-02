@@ -334,6 +334,57 @@ impl Store {
         }
     }
 
+    /// Like [`Store::read_with`], but bounds the materialized read to
+    /// `max_len` bytes (PR#399 R4 Fix 2: the plain-PUT dedup probe caps the
+    /// check at the incoming request length, itself bounded by the 4 MiB
+    /// single-object ceiling). An oversized/corrupt file named by a digest
+    /// cannot drive an unbounded `read_to_end` allocation: the `fstat`
+    /// length must be `<= max_len` and the read is capped at `max_len + 1`
+    /// so a file that grows between metadata and read is still rejected.
+    /// The returned bytes are SHA-256 verified against `digest`; a hash
+    /// mismatch is handled per `on_damage` exactly as in [`Store::read_with`].
+    pub fn read_with_bounded(
+        &self,
+        digest: &Digest,
+        on_damage: OnDamage,
+        max_len: u64,
+    ) -> Result<Vec<u8>, CasError> {
+        let path = self.object_path(digest);
+        let too_large = |actual: u64| CasError::TooLarge {
+            kind: "CAS object",
+            size: usize::try_from(actual).unwrap_or(usize::MAX),
+            max: usize::try_from(max_len).unwrap_or(usize::MAX),
+        };
+        let file = open_nofollow(&path).map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                CasError::NotPlain(path.clone())
+            } else {
+                error.into()
+            }
+        })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(CasError::NotPlain(path.clone()));
+        }
+        if meta.len() > max_len {
+            return Err(too_large(meta.len()));
+        }
+        let mut bytes = Vec::new();
+        file.take(max_len + 1).read_to_end(&mut bytes)?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_len {
+            return Err(too_large(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
+        }
+        match verify_reader(&mut bytes.as_slice(), digest) {
+            Ok(_) => Ok(bytes),
+            Err(error) => {
+                if error.is_mismatch() && on_damage == OnDamage::Remove {
+                    remove_missing_ok(&path)?;
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Record a use of `digest` in `namespace`, by the store's clock (not
     /// `atime`).
     pub fn touch(&self, namespace: &str, digest: &Digest) -> Result<(), CasError> {
