@@ -19,11 +19,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use invariants::{audit_commit_map_usage, audit_core_purity};
-pub use lints::{audit_cargo_manifest, audit_crate_lint_attrs, audit_crate_lint_attrs_allowing};
+pub use lints::{
+    LintAuditMode, audit_cargo_manifest, audit_crate_lint_attrs, audit_crate_lint_attrs_allowing,
+    audit_rust_lints,
+};
 pub use move_check::{MoveCheckReport, MoveFlag, MoveViolation};
 pub use move_check::{
-    RawDiffRecord, file_inner_attr_signature, is_regular_diff_mode, module_directory,
-    parse_raw_diff_z, resolve_mod_candidates, verify_pure_move,
+    RawDiffRecord, TreeModeEntry, file_inner_attr_signature, is_regular_diff_mode,
+    module_directory, parse_ls_tree_modes, parse_raw_diff_z, resolve_mod_candidates,
+    verify_pure_move,
 };
 pub use tests_audit::{audit_rust_tests, audit_rust_tests_in_ranges};
 

@@ -90,10 +90,98 @@ class ResolveRunnerTests(unittest.TestCase):
         debug = make_executable(self.tmp / "target" / "debug" / "spawn-check")
         self.assertEqual(wrapper.resolve_runner(), [str(debug)])
 
-    def test_cargo_target_dir_debug_used(self) -> None:
+    def test_cargo_target_dir_env_is_ignored(self) -> None:
+        # Codex High R2 P1-2: CARGO_TARGET_DIR must never redirect runner
+        # resolution. A binary planted there is not selected; with no trusted
+        # root binary and no PATH binary the pinned fallback build is reached.
         ctd_bin = make_executable(self.tmp / "ctd" / "debug" / "spawn-check")
         os.environ["CARGO_TARGET_DIR"] = str(self.tmp / "ctd")
-        self.assertEqual(wrapper.resolve_runner(), [str(ctd_bin)])
+        with mock.patch.object(
+            wrapper, "build_analyzer", return_value=["BUILT-FROM-FALLBACK"]
+        ) as build_mock:
+            self.assertEqual(wrapper.resolve_runner(), ["BUILT-FROM-FALLBACK"])
+            build_mock.assert_called_once_with()
+        self.assertTrue(ctd_bin.exists())
+
+    def test_relative_env_override_normalized_to_absolute(self) -> None:
+        # `Path("./spawn-check")` stringifies to `"spawn-check"`; the R2 fix
+        # routes path-bearing overrides through os.path.abspath so the exact
+        # named file is launched (Codex High R2 P1-2).
+        fake = make_executable(self.tmp / "spawn-check")
+        old_cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, old_cwd)
+        os.environ["SPAWN_MOVE_CHECK_BIN"] = "./spawn-check"
+        runner = wrapper.resolve_runner()
+        self.assertEqual(runner, [os.path.abspath("./spawn-check")])
+        self.assertTrue(Path(runner[0]).is_absolute())
+        self.assertEqual(Path(runner[0]), fake)
+
+    def test_bare_name_env_override_uses_path_lookup(self) -> None:
+        on_path_bin = make_executable(self.tmp / "bin" / "spawn-check")
+        os.environ["SPAWN_MOVE_CHECK_BIN"] = "spawn-check"
+        with mock.patch.object(
+            wrapper.shutil, "which", return_value=str(on_path_bin)
+        ):
+            self.assertEqual(wrapper.resolve_runner(), [str(on_path_bin)])
+
+    def test_fallback_build_pins_cwd_target_dir_and_clean_env(self) -> None:
+        # Hostile isolation probe (Codex High R2 P1-2): the wrapper is launched
+        # from a `-C` candidate tree carrying a malicious `.cargo/config.toml`
+        # that redirects target-dir to a hostile directory, and the caller
+        # environment exports CARGO_TARGET_DIR there too. The fallback build
+        # must run with cwd = the trusted script repo, an explicit
+        # `--target-dir <script_repo>/target`, and a child env without
+        # CARGO_TARGET_DIR; the returned runner is the trusted built binary.
+        root = self.tmp
+        (root / "Cargo.toml").write_text(
+            '[package]\nname = "spawn-check"\nversion = "0.1.0"\n'
+        )
+        hostile_target = self.tmp / "hostile-target"
+        hostile_bin = make_executable(
+            hostile_target / "debug" / "spawn-check",
+            body="#!/bin/sh\necho HOSTILE-BINARY-RAN >&2\nexit 77\n",
+        )
+        candidate_repo = self.tmp / "candidate-repo"
+        cargo_cfg_dir = candidate_repo / ".cargo"
+        cargo_cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cargo_cfg_dir / "config.toml").write_text(
+            f'[build]\ntarget-dir = "{hostile_target}"\n'
+        )
+        os.environ["CARGO_TARGET_DIR"] = str(hostile_target)
+        old_cwd = os.getcwd()
+        os.chdir(candidate_repo)
+        self.addCleanup(os.chdir, old_cwd)
+
+        trusted_built = make_executable(root / "target" / "debug" / "spawn-check")
+        captured: dict[str, object] = {}
+
+        class _Completed:
+            returncode = 0
+
+        def fake_run(cmd, check=False, cwd=None, env=None):  # noqa: ANN001
+            captured["cmd"] = cmd
+            captured["cwd"] = cwd
+            captured["env"] = env
+            return _Completed()
+
+        with mock.patch.object(wrapper.subprocess, "run", side_effect=fake_run):
+            result = wrapper.build_analyzer()
+
+        self.assertEqual(result, [str(trusted_built)])
+        self.assertNotEqual(result, [str(hostile_bin)])
+        cmd = captured["cmd"]
+        assert isinstance(cmd, list)
+        self.assertIn("--target-dir", cmd)
+        target_idx = cmd.index("--target-dir") + 1
+        self.assertEqual(Path(cmd[target_idx]), root / "target")
+        self.assertEqual(captured["cwd"], str(root))
+        child_env = captured["env"]
+        assert isinstance(child_env, dict)
+        self.assertNotIn("CARGO_TARGET_DIR", child_env)
+        self.assertNotIn("CARGO_BUILD_TARGET_DIR", child_env)
+        # The rest of the environment (e.g. PATH, CARGO_HOME) is preserved.
+        self.assertEqual(child_env.get("PATH"), os.environ.get("PATH"))
 
     def test_path_lookup_used_when_no_local_binary(self) -> None:
         with mock.patch.object(
@@ -201,9 +289,12 @@ class MainContractTests(unittest.TestCase):
         )
 
     def test_launch_oserror_maps_to_exit_2(self) -> None:
+        # A real 0755 file that resolves as an executable override but whose
+        # shebang names a missing interpreter makes subprocess.run raise
+        # OSError (ENOENT) at launch; main must map that to exit 2.
         fake_bin = self.tmp / "spawn-check"
-        fake_bin.write_text("not a real executable payload")
-        fake_bin.chmod(0o644)  # not executable -> override rejected at resolve
+        fake_bin.write_text("#!/nonexistent-spawn-check-interp-r2\n")
+        fake_bin.chmod(0o755)
         os.environ["SPAWN_MOVE_CHECK_BIN"] = str(fake_bin)
         rc = wrapper.main(["base", "head", "src/lib.rs"])
         self.assertEqual(rc, 2)

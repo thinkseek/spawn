@@ -1,10 +1,10 @@
 #![allow(missing_docs)]
 
 use spawn_check::{
-    CheckKind, Severity, audit_cargo_manifest, audit_commit_map_usage, audit_core_purity,
-    audit_crate_lint_attrs, audit_crate_lint_attrs_allowing, audit_rust_tests,
-    file_inner_attr_signature, is_regular_diff_mode, module_directory, parse_raw_diff_z,
-    resolve_mod_candidates, verify_pure_move,
+    CheckKind, LintAuditMode, Severity, audit_cargo_manifest, audit_commit_map_usage,
+    audit_core_purity, audit_crate_lint_attrs, audit_crate_lint_attrs_allowing, audit_rust_lints,
+    audit_rust_tests, file_inner_attr_signature, is_regular_diff_mode, module_directory,
+    parse_ls_tree_modes, parse_raw_diff_z, resolve_mod_candidates, verify_pure_move,
 };
 
 #[test]
@@ -166,7 +166,7 @@ fn pure_move_verifier_accepts_visibility_promotion_and_rejects_edits() {
         use std::fmt::Write;
 
         fn helper(x: i32) -> i32 {
-            let v = vec![x, x + 1,];
+            let v = pair(x, x + 1,);
             v[0] + v[1]
         }
 
@@ -184,7 +184,7 @@ fn pure_move_verifier_accepts_visibility_promotion_and_rejects_edits() {
     ";
     let added = r"
         pub(super) fn helper(x: i32) -> i32 {
-            let v = vec![x, x + 1];
+            let v = pair(x, x + 1);
             v[0] + v[1]
         }
     ";
@@ -817,5 +817,664 @@ fn typed_wild_swallowed_and_side_effecting_assert_ne() {
             .count(),
         1,
         "{diags:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Codex High R2 regression suite (P1-1..P1-7 / P2-1..P2-6).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r2_root_forbid_only_unconditional_and_submodule_mode() {
+    // P2-2: the unconditional root marker is enforced only in Root mode and
+    // only as a direct, exact `#![forbid(unsafe_code)]` on the file root.
+    let exact_root = "#![forbid(unsafe_code)]\npub fn f() {}\n";
+    assert!(audit_rust_lints("crates/demo/src/lib.rs", exact_root, LintAuditMode::Root).is_empty());
+
+    let missing = "pub fn f() {}\n";
+    let diags = audit_rust_lints("crates/demo/src/lib.rs", missing, LintAuditMode::Root);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].kind, CheckKind::MissingForbidUnsafe);
+    assert!(
+        diags[0]
+            .message
+            .contains("crate root must declare an unconditional top-level"),
+        "{diags:?}"
+    );
+
+    // A cfg_attr-wrapped forbid is conditional and does not satisfy the marker.
+    let cfg_wrapped = "#![cfg_attr(unix, forbid(unsafe_code))]\npub fn f() {}\n";
+    let diags = audit_rust_lints("crates/demo/src/lib.rs", cfg_wrapped, LintAuditMode::Root);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.kind == CheckKind::MissingForbidUnsafe),
+        "conditional root forbid must not count: {diags:?}"
+    );
+
+    // A forbid nested inside an inline module is not a crate-root marker.
+    let nested = "pub mod inner {\n    #![forbid(unsafe_code)]\n    pub fn g() {}\n}\n";
+    let diags = audit_rust_lints("crates/demo/src/lib.rs", nested, LintAuditMode::Root);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.kind == CheckKind::MissingForbidUnsafe),
+        "nested forbid must not satisfy the root marker: {diags:?}"
+    );
+
+    // Submodule mode never demands the root marker ...
+    let sub_clean = "pub fn f() {}\n";
+    assert!(
+        audit_rust_lints(
+            "crates/demo/src/sub.rs",
+            sub_clean,
+            LintAuditMode::Submodule
+        )
+        .is_empty()
+    );
+    // ... but still enforces the disallowed-allow relaxation policy.
+    let sub_allow = "#![allow(dead_code)]\npub fn f() {}\n";
+    let diags = audit_rust_lints(
+        "crates/demo/src/sub.rs",
+        sub_allow,
+        LintAuditMode::Submodule,
+    );
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].kind, CheckKind::DisallowedCrateAllow);
+
+    // A root carrying both the exact marker and a disallowed allow reports
+    // only the relaxation (the marker itself is satisfied).
+    let root_allow = "#![forbid(unsafe_code)]\n#![allow(dead_code)]\npub fn f() {}\n";
+    let diags = audit_rust_lints("crates/demo/src/lib.rs", root_allow, LintAuditMode::Root);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].kind, CheckKind::DisallowedCrateAllow);
+}
+
+#[test]
+fn r2_underscore_proc_macro_manifest_flagged() {
+    // P2-3: the legacy underscore spelling `lib.proc_macro = true` is the
+    // same build-time target switch as the canonical hyphenated key.
+    let underscore = "[package]\nname = \"pm\"\n\n[lib]\nproc_macro = true\n";
+    let diags = audit_cargo_manifest("crates/pm/Cargo.toml", underscore, true);
+    assert!(
+        diags.iter().any(|d| d.kind == CheckKind::BuildTimeConfig
+            && d.message.contains("`[lib] proc_macro = true`")),
+        "underscore proc_macro key must be flagged: {diags:?}"
+    );
+
+    // Both spellings set simultaneously produce two distinct findings.
+    let both = "[package]\nname = \"pm\"\n\n[lib]\nproc-macro = true\nproc_macro = true\n";
+    let diags = audit_cargo_manifest("crates/pm/Cargo.toml", both, true);
+    let build_diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.kind == CheckKind::BuildTimeConfig)
+        .collect();
+    assert_eq!(build_diags.len(), 2, "{diags:?}");
+    assert!(
+        build_diags
+            .iter()
+            .any(|d| d.message.contains("`[lib] proc-macro = true`")),
+        "{build_diags:?}"
+    );
+    assert!(
+        build_diags
+            .iter()
+            .any(|d| d.message.contains("`[lib] proc_macro = true`")),
+        "{build_diags:?}"
+    );
+
+    // An explicit `= false` is not a proc-macro target switch.
+    let disabled =
+        "[package]\nname = \"pm\"\n\n[lib]\nproc_macro = false\n\n[lints]\nworkspace = true\n";
+    let diags = audit_cargo_manifest("crates/pm/Cargo.toml", disabled, true);
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.kind == CheckKind::BuildTimeConfig && d.message.contains("proc_macro")),
+        "proc_macro = false must not be flagged: {diags:?}"
+    );
+}
+
+#[test]
+fn r2_raw_diff_rejects_non_utf8_paths() {
+    // P1-3: a non-UTF-8 path in the NUL wire stream is a fail-closed error;
+    // lossy replacement could alias a different repository path.
+    let bad_path = b":100644 100644 abcdef0 1234567 A\0crates/demo/src/\xff.rs\0";
+    assert!(parse_raw_diff_z(bad_path).is_err());
+
+    // Invalid UTF-8 inside the header bytes is rejected as well.
+    let bad_header = b":100644 \xff 100644 a b A\0x.rs\0";
+    assert!(parse_raw_diff_z(bad_header).is_err());
+
+    // Well-formed records still parse with the strict decoder.
+    let ok = b":100644 100644 a b A\0crates/demo/src/ok.rs\0";
+    let records = parse_raw_diff_z(ok).expect("ascii record parses");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].path, "crates/demo/src/ok.rs");
+}
+
+#[test]
+fn r2_ls_tree_mode_parser_gates_symlinks_and_gitlinks() {
+    // P1-3: `git ls-tree -z` records use `<mode> <type> <oid>\t<path>\0`.
+    let wire = b"100644 blob aaa\tcrates/demo/src/lib.rs\0\
+                 120000 blob bbb\tcrates/demo/src/link.rs\0\
+                 160000 commit ccc\tcrates/demo/submodule\0\
+                 100755 blob ddd\tcrates/demo/bin/tool.rs\0";
+    let entries = parse_ls_tree_modes(wire).expect("ls-tree records parse");
+    assert_eq!(entries.len(), 4, "{entries:?}");
+    assert_eq!(entries[0].mode, "100644");
+    assert_eq!(entries[0].path, "crates/demo/src/lib.rs");
+    assert_eq!(entries[1].mode, "120000");
+    assert_eq!(entries[2].mode, "160000");
+    assert_eq!(entries[3].mode, "100755");
+    // The CLI mode gate accepts only regular/absent modes.
+    assert!(is_regular_diff_mode(&entries[0].mode));
+    assert!(is_regular_diff_mode(&entries[3].mode));
+    assert!(!is_regular_diff_mode(&entries[1].mode));
+    assert!(!is_regular_diff_mode(&entries[2].mode));
+
+    // A record without the TAB separator is malformed.
+    assert!(parse_ls_tree_modes(b"100644 blob aaa crates/demo/src/lib.rs\0").is_err());
+    // Non-UTF-8 output is a hard parse error.
+    assert!(parse_ls_tree_modes(b"100644 blob aaa\tcrates/\xff.rs\0").is_err());
+}
+
+#[test]
+fn r2_module_directory_covers_every_cargo_target_root() {
+    // P1-4: rustc module roots for lib/main/bin/test/example/bench targets.
+    assert_eq!(module_directory("src/lib.rs"), "src");
+    assert_eq!(module_directory("src/main.rs"), "src");
+    assert_eq!(module_directory("src/bin/tool.rs"), "src/bin");
+    assert_eq!(module_directory("src/bin/tool/main.rs"), "src/bin/tool");
+    assert_eq!(module_directory("tests/common.rs"), "tests");
+    assert_eq!(module_directory("examples/demo.rs"), "examples");
+    assert_eq!(module_directory("benches/bench.rs"), "benches");
+    assert_eq!(module_directory("src/foo/mod.rs"), "src/foo");
+    assert_eq!(module_directory("src/big.rs"), "src/big");
+
+    // A binary target file resolves child modules inside `src/bin`.
+    assert_eq!(
+        resolve_mod_candidates("src/bin/tool.rs", "helper", None).unwrap(),
+        vec![
+            "src/bin/helper.rs".to_string(),
+            "src/bin/helper/mod.rs".to_string()
+        ]
+    );
+    // Integration-test roots resolve sibling test-support modules.
+    assert_eq!(
+        resolve_mod_candidates("tests/alpha.rs", "common", None).unwrap(),
+        vec![
+            "tests/common.rs".to_string(),
+            "tests/common/mod.rs".to_string()
+        ]
+    );
+}
+
+#[test]
+fn r2_path_attr_rejects_unsafe_values_and_cfg_attr_redirect() {
+    // P1-4: explicit `#[path]` values must be safe relative paths.
+    assert!(resolve_mod_candidates("src/lib.rs", "foo", Some("/etc/passwd")).is_err());
+    assert!(resolve_mod_candidates("src/lib.rs", "foo", Some("C:\\Windows\\x.rs")).is_err());
+    assert!(resolve_mod_candidates("src/lib.rs", "foo", Some("")).is_err());
+    assert!(resolve_mod_candidates("src/lib.rs", "foo", Some("a//b.rs")).is_err());
+    assert!(resolve_mod_candidates("src/lib.rs", "foo", Some("../x.rs")).is_err());
+    // Backslashes are normalized as separators and safe relative paths join
+    // to the declaring file's parent directory.
+    assert_eq!(
+        resolve_mod_candidates("crates/demo/src/big.rs", "foo", Some("custom\\foo.rs")).unwrap(),
+        vec!["crates/demo/src/custom/foo.rs".to_string()]
+    );
+
+    // A conditional `#[cfg_attr(..., path = ...)]` module redirect is rejected
+    // on the head endpoint even when the eventual file exists.
+    let base = "mod foo {\n    pub fn hello() -> u32 { 1 }\n}\n";
+    let head_cfg = "#[cfg_attr(unix, path = \"custom/foo.rs\")]\nmod foo;\n";
+    let body = "pub fn hello() -> u32 { 1 }\n";
+    let report = verify_pure_move(
+        "crates/demo/src/big.rs",
+        base,
+        head_cfg,
+        &[("crates/demo/src/custom/foo.rs", body)],
+    );
+    assert!(!report.ok, "{report:?}");
+    assert!(
+        report.violations.iter().any(|v| v
+            .message
+            .contains("conditional module-path hijacks are rejected")),
+        "cfg_attr path redirect must be a violation: {report:?}"
+    );
+}
+
+#[test]
+fn r2_macro_token_trailing_comma_and_spacing_preserved() {
+    // P1-5: opaque macro TokenStreams get an injective raw encoding so token
+    // edits inside macro arguments cannot be normalized away.
+    let head = "mod moved;\n";
+
+    // (a) A trailing comma inside macro args is significant: `m!(x,)` != `m!(x)`.
+    let base_comma = r"fn moved() {
+    let _ = m!(x,);
+}
+";
+    let added_no_comma = r"pub(super) fn moved() {
+    let _ = m!(x);
+}
+";
+    let bad_comma = verify_pure_move(
+        "crates/demo/src/big.rs",
+        base_comma,
+        head,
+        &[("crates/demo/src/big/moved.rs", added_no_comma)],
+    );
+    assert!(
+        !bad_comma.ok,
+        "macro trailing comma must be preserved: {bad_comma:?}"
+    );
+    assert!(
+        bad_comma
+            .violations
+            .iter()
+            .any(|v| v.message.contains("not found verbatim")),
+        "{bad_comma:?}"
+    );
+
+    // Identical macro text (trailing comma included) is a valid visibility
+    // promotion move.
+    let added_comma = r"pub(super) fn moved() {
+    let _ = m!(x,);
+}
+";
+    let ok_comma = verify_pure_move(
+        "crates/demo/src/big.rs",
+        base_comma,
+        head,
+        &[("crates/demo/src/big/moved.rs", added_comma)],
+    );
+    assert!(
+        ok_comma.ok,
+        "identical macro tokens must match: {ok_comma:?}"
+    );
+
+    // (b) Punct spacing is significant: `m!(+ +)` (two Alone puncts) differs
+    // from `m!(++)` (a Joint/Alone pair).
+    let base_spaced = r"fn moved() {
+    let _ = m!(+ +);
+}
+";
+    let added_joint = r"pub(super) fn moved() {
+    let _ = m!(++);
+}
+";
+    let bad_spacing = verify_pure_move(
+        "crates/demo/src/big.rs",
+        base_spaced,
+        head,
+        &[("crates/demo/src/big/moved.rs", added_joint)],
+    );
+    assert!(
+        !bad_spacing.ok,
+        "punct spacing must be preserved: {bad_spacing:?}"
+    );
+    assert!(
+        bad_spacing
+            .violations
+            .iter()
+            .any(|v| v.message.contains("not found verbatim")),
+        "{bad_spacing:?}"
+    );
+
+    // The same spaced spelling on both sides is accepted.
+    let added_spaced = r"pub(super) fn moved() {
+    let _ = m!(+ +);
+}
+";
+    let ok_spacing = verify_pure_move(
+        "crates/demo/src/big.rs",
+        base_spaced,
+        head,
+        &[("crates/demo/src/big/moved.rs", added_spaced)],
+    );
+    assert!(
+        ok_spacing.ok,
+        "identical spacing must match: {ok_spacing:?}"
+    );
+}
+
+#[test]
+fn r2_inner_attr_literal_spaces_preserved() {
+    // P1-6: inter-token whitespace is normalized but whitespace INSIDE string
+    // literals is preserved, so `"a b"` and `"a  b"` are distinct signatures.
+    let one =
+        file_inner_attr_signature("#![cfg(foo = \"a b\")]\npub fn x() {}\n").expect("valid source");
+    let two = file_inner_attr_signature("#![cfg(foo = \"a  b\")]\npub fn x() {}\n")
+        .expect("valid source");
+    assert_eq!(one.len(), 1, "{one:?}");
+    assert_eq!(two.len(), 1, "{two:?}");
+    assert_ne!(one, two, "literal internal spaces must not be collapsed");
+    assert!(two[0].contains("a  b"), "literal text preserved: {two:?}");
+}
+
+const R2_INLINE_BASE: &str = r"
+#[cfg(test)]
+mod tests {
+    #![allow(dead_code)]
+
+    mod child;
+
+    pub fn answer() -> u32 {
+        child::value()
+    }
+}
+";
+
+const R2_INLINE_HEAD: &str = "#[cfg(test)]\nmod tests;\n";
+
+const R2_INLINE_TARGET: &str = r"
+#![allow(dead_code)]
+
+mod child;
+
+pub fn answer() -> u32 {
+    child::value()
+}
+";
+
+#[test]
+fn r2_externalized_inline_mod_matches_header_inner_and_children() {
+    // P1-6 positive: an inline module carrying an outer `#[cfg(test)]`, a
+    // non-doc inner attribute, and an out-of-line child declaration is
+    // externalized to the exact rustc-resolved file with all three preserved.
+    let report = verify_pure_move(
+        "crates/demo/src/big.rs",
+        R2_INLINE_BASE,
+        R2_INLINE_HEAD,
+        &[("crates/demo/src/big/tests.rs", R2_INLINE_TARGET)],
+    );
+    assert!(
+        report.ok,
+        "full inline-module externalization must pass: {report:?}"
+    );
+    assert_eq!(report.moved_items, 1);
+    assert!(
+        report.flags.is_empty(),
+        "unexpected advisory flags: {report:?}"
+    );
+}
+
+#[test]
+fn r2_externalized_inline_mod_rejects_header_inner_child_drift() {
+    // P1-6 negatives: each preserved layer is independently enforced.
+    // (a) Outer header drift: an extra outer attribute on the head decl.
+    let head_header_drift = "#[cfg(feature = \"x\")]\n#[cfg(test)]\nmod tests;\n";
+    let report = verify_pure_move(
+        "crates/demo/src/big.rs",
+        R2_INLINE_BASE,
+        head_header_drift,
+        &[("crates/demo/src/big/tests.rs", R2_INLINE_TARGET)],
+    );
+    assert!(!report.ok);
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.message.contains("outer header changed")),
+        "outer header drift must be reported: {report:?}"
+    );
+
+    // (b) Inner attribute drift: the target file relaxes a different lint.
+    let target_inner_drift = r"
+#![allow(unused)]
+
+mod child;
+
+pub fn answer() -> u32 {
+    child::value()
+}
+";
+    let report = verify_pure_move(
+        "crates/demo/src/big.rs",
+        R2_INLINE_BASE,
+        R2_INLINE_HEAD,
+        &[("crates/demo/src/big/tests.rs", target_inner_drift)],
+    );
+    assert!(!report.ok);
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.message.contains("inner attributes of externalized")),
+        "inner attr drift must be reported: {report:?}"
+    );
+
+    // (c) Child declaration drift: the out-of-line `mod child;` is dropped.
+    let target_child_drift = r"
+#![allow(dead_code)]
+
+pub fn answer() -> u32 {
+    child::value()
+}
+";
+    let report = verify_pure_move(
+        "crates/demo/src/big.rs",
+        R2_INLINE_BASE,
+        R2_INLINE_HEAD,
+        &[("crates/demo/src/big/tests.rs", target_child_drift)],
+    );
+    assert!(!report.ok);
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.message.contains("out-of-line child module declaration")),
+        "child mod drift must be reported: {report:?}"
+    );
+}
+
+#[test]
+fn r2_duplicate_cfg_mod_decls_multiset_survive_split() {
+    // P2-1: same-named `mod platform;` declarations under mutually exclusive
+    // cfg predicates are an ordered multiset, not a name-keyed map.
+    let base = r"
+#[cfg(unix)]
+mod platform;
+#[cfg(not(unix))]
+mod platform;
+
+fn moved() -> u32 {
+    1
+}
+";
+    let head_ok = r"
+#[cfg(unix)]
+mod platform;
+#[cfg(not(unix))]
+mod platform;
+mod moved;
+";
+    let added = "fn moved() -> u32 {\n    1\n}\n";
+    let report = verify_pure_move(
+        "crates/demo/src/lib.rs",
+        base,
+        head_ok,
+        &[("crates/demo/src/moved.rs", added)],
+    );
+    assert!(
+        report.ok,
+        "duplicate cfg mod decls must survive: {report:?}"
+    );
+    assert_eq!(report.moved_items, 1);
+
+    // Dropping one cfg-gated duplicate is a disappeared-declaration violation.
+    let head_dropped = r"
+#[cfg(unix)]
+mod platform;
+mod moved;
+";
+    let bad = verify_pure_move(
+        "crates/demo/src/lib.rs",
+        base,
+        head_dropped,
+        &[("crates/demo/src/moved.rs", added)],
+    );
+    assert!(!bad.ok);
+    assert!(
+        bad.violations.iter().any(|v| v
+            .message
+            .contains("existing `mod platform;` declaration disappeared")),
+        "{bad:?}"
+    );
+}
+
+#[test]
+fn r2_macro_rules_boundary_order_enforced() {
+    // P1-7: a kept item moved across a `macro_rules!` definition changes its
+    // textual-scoping rank and must be rejected.
+    let base = r"
+macro_rules! first {
+    () => { 1 };
+}
+
+fn kept() -> u32 {
+    first!()
+}
+
+macro_rules! second {
+    () => { 2 };
+}
+";
+    let head_reordered = r"
+macro_rules! first {
+    () => { 1 };
+}
+
+macro_rules! second {
+    () => { 2 };
+}
+
+fn kept() -> u32 {
+    first!()
+}
+";
+    let bad = verify_pure_move("crates/demo/src/lib.rs", base, head_reordered, &[]);
+    assert!(!bad.ok);
+    assert!(
+        bad.violations
+            .iter()
+            .any(|v| v.message.contains("crossed a `macro_rules!` boundary")),
+        "rank crossing must be flagged: {bad:?}"
+    );
+
+    // Preserving the original order keeps every rank equal and is clean.
+    let ok = verify_pure_move("crates/demo/src/lib.rs", base, base, &[]);
+    assert!(
+        !ok.violations
+            .iter()
+            .any(|v| v.message.contains("macro_rules! boundary")),
+        "unchanged order must not trip the boundary rule: {ok:?}"
+    );
+}
+
+#[test]
+fn r2_glob_io_imports_flagged_and_alias_scoped_per_module() {
+    // P2-4: glob imports under forbidden IO submodules are themselves
+    // violations, for all four canonical std submodules.
+    let globs = r"
+use std::fs::*;
+use std::net::*;
+use std::process::*;
+use std::env::*;
+";
+    let diags = audit_core_purity("crates/spawn-core/src/glob_demo.rs", globs);
+    assert_eq!(diags.len(), 4, "{diags:?}");
+    assert!(diags.iter().all(|d| d.kind == CheckKind::ImpureCoreIo));
+    for canonical in ["std::fs", "std::net", "std::process", "std::env"] {
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("glob import") && d.message.contains(canonical)),
+            "glob import {canonical} must be flagged: {diags:?}"
+        );
+    }
+
+    // Alias bindings are scoped to the module that declares the `use`: the
+    // `fs` alias inside `mod a` must not resolve the bare `fs::write` in
+    // sibling `mod b`. Exactly the import and the in-scope call are flagged.
+    let scoped = r#"
+mod a {
+    use std::fs;
+    pub fn write_a() {
+        let _ = fs::write("a", b"x");
+    }
+}
+mod b {
+    pub fn write_b() {
+        let _ = fs::write("b", b"x");
+    }
+}
+"#;
+    let diags = audit_core_purity("crates/spawn-core/src/scope_demo.rs", scoped);
+    assert_eq!(diags.len(), 2, "per-module alias scoping: {diags:?}");
+    assert!(
+        diags.iter().any(|d| d.message.contains("import `std::fs`")),
+        "{diags:?}"
+    );
+    let path_diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.message.contains("path `std::fs`"))
+        .collect();
+    assert_eq!(path_diags.len(), 1, "only mod a's call resolves: {diags:?}");
+    // The flagged call is on the `write_a` line (line 5 of the raw string).
+    assert_eq!(path_diags[0].line, 5, "{path_diags:?}");
+}
+
+#[test]
+fn r2_assertion_macro_in_typed_wild_visited_and_index_not_pure() {
+    // P2-5: an assertion macro inside a type-ascribed wildcard initializer is
+    // a real checked assertion (not a swallowed result), and indexing is not
+    // a pure operand, so `assert_ne!(a[0], a[0])` is meaningful and clean.
+    let typed_index = r"
+        #[test]
+        fn typed_wild_assert_ne_index() {
+            let _: () = assert_ne!(a[0], a[0]);
+        }
+    ";
+    let diags = audit_rust_tests("crates/spawn-check/tests/regression.rs", typed_index);
+    assert!(
+        diags.is_empty(),
+        "assert_ne on indexes must be clean: {diags:?}"
+    );
+
+    // An untyped wildcard wrapping a plain `assert!` is likewise visited.
+    let wild_assert = r"
+        #[test]
+        fn wild_assert_call() {
+            let _ = assert!(check_value());
+        }
+    ";
+    let diags = audit_rust_tests("crates/spawn-check/tests/regression.rs", wild_assert);
+    assert!(
+        diags.is_empty(),
+        "wildcard-wrapped assert must count: {diags:?}"
+    );
+
+    // The same indexed operands outside an assertion remain impure for the
+    // tautology gate: identical indexing is never a provable tautology.
+    let taut_index = r"
+        #[test]
+        fn same_index_ne() {
+            let mut a = vec![1, 2];
+            assert_ne!(a[0], a[0]);
+        }
+    ";
+    let diags = audit_rust_tests("crates/spawn-check/tests/regression.rs", taut_index);
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.kind == CheckKind::TautologicalAssertion),
+        "indexing must not be treated as a pure tautology: {diags:?}"
+    );
+    assert!(
+        diags.iter().all(|d| d.kind != CheckKind::NoAssertions),
+        "the assert_ne still counts as a check: {diags:?}"
     );
 }

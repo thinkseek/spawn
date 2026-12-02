@@ -260,6 +260,16 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
         if pat_is_wild(&node.pat)
             && let Some(init) = &node.init
         {
+            // Codex High R2 P2-5: a wildcard binding whose initializer
+            // contains an assertion macro (`let _ = assert!(... )`,
+            // `let _: () = assert_eq!(..)`) still performs a real check.
+            // Visit the initializer so the macro is counted and
+            // tautology-audited instead of being reported as a swallowed
+            // result.
+            if expr_contains_assert_macro(&init.expr) {
+                visit::visit_local(self, node);
+                return;
+            }
             if let Some(desc) = suspicious_swallowed_expr(&init.expr) {
                 let start = node.pat.span().start();
                 self.swallowed_calls
@@ -490,7 +500,9 @@ fn pat_is_wild(pat: &Pat) -> bool {
 
 /// Heuristic purity for assertion operands: only leaf paths, literals and
 /// compositions of pure expressions are considered deterministic. Calls,
-/// method calls, macros, blocks, assignments and struct literals are impure.
+/// method calls, macros, blocks, assignments, struct literals and indexing
+/// are impure: `a[index]` desugars to an `Index::index` method call whose
+/// implementation (or panic) may have side effects (Codex High R2 P2-5).
 fn expr_is_pure(expr: &Expr) -> bool {
     match expr {
         Expr::Path(_) | Expr::Lit(_) => true,
@@ -501,7 +513,45 @@ fn expr_is_pure(expr: &Expr) -> bool {
         Expr::Reference(reference) => expr_is_pure(&reference.expr),
         Expr::Array(array) => array.elems.iter().all(expr_is_pure),
         Expr::Tuple(tuple) => tuple.elems.iter().all(expr_is_pure),
-        Expr::Index(index) => expr_is_pure(&index.expr) && expr_is_pure(&index.index),
         _ => false,
     }
+}
+
+/// Visitor that detects any assertion-family macro anywhere inside an
+/// expression (including nested in blocks, calls, or other macros' arguments
+/// parsed as expressions).
+struct AssertMacroFinder {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for AssertMacroFinder {
+    fn visit_macro(&mut self, mac: &'ast Macro) {
+        let name = mac
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string())
+            .unwrap_or_default();
+        if is_assert_macro_name(&name) {
+            self.found = true;
+            return;
+        }
+        visit::visit_macro(self, mac);
+    }
+}
+
+/// True for the standard assertion macro families (`assert!`, `assert_eq!`,
+/// `assert_ne!`, `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`) and
+/// custom `assert_*` / `debug_assert_*` macros.
+fn is_assert_macro_name(name: &str) -> bool {
+    matches!(name, "assert" | "debug_assert")
+        || name.starts_with("assert_")
+        || name.starts_with("debug_assert_")
+}
+
+/// Whether `expr` contains an assertion-family macro invocation.
+fn expr_contains_assert_macro(expr: &Expr) -> bool {
+    let mut finder = AssertMacroFinder { found: false };
+    finder.visit_expr(expr);
+    finder.found
 }
