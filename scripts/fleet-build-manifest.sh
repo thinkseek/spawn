@@ -237,11 +237,20 @@ validate_feature_registry_json() {
   jq -e '
     def is_str: type == "string";
     def is_nonempty_str: is_str and (gsub("^[[:space:]]+|[[:space:]]+$"; "") | length > 0);
-    def is_rel_path:
-      is_nonempty_str
+    # Registry declarations may carry leading "./" (the shape the Rust
+    # producer canonicalizes before the docs rule and git-history matching).
+    # Strip every leading "./" FIRST, then enforce the exact string-segment
+    # rules shared 1:1 with feature_landings.rs::is_canonical_relative_path
+    # and the landings validator below.
+    def canon_rel: sub("^(\\./)+"; "");
+    def is_clean_rel_path:
+      type == "string" and length > 0
       and (startswith("/") | not)
       and (contains("\\") | not)
-      and (test("^[A-Za-z]:") | not);
+      and (test("^[A-Za-z]:") | not)
+      and (split("/") | all(. != "" and . != "." and . != ".."));
+    def is_rel_path:
+      is_nonempty_str and (canon_rel | is_clean_rel_path);
     type == "object"
     and .schema_version == 1
     and (.initiative_id | is_nonempty_str)
@@ -275,11 +284,17 @@ validate_feature_coverage_json() {
     def is_nonneg_int: is_int and . >= 0;
     def is_commit: type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$");
     def is_sha256: type == "string" and test("^[0-9a-f]{64}$");
-    def is_rel_path:
-      is_nonempty_str
+    # Coverage report paths are scanner-canonical Git paths, so they must
+    # already satisfy the same strict segment rule the Rust reader and the
+    # landings validator enforce (no empty/leading/trailing "/" segment, no
+    # "."/".." segment, no Windows drive prefix or backslash).
+    def is_clean_rel_path:
+      type == "string" and length > 0
       and (startswith("/") | not)
       and (contains("\\") | not)
-      and (test("^[A-Za-z]:") | not);
+      and (test("^[A-Za-z]:") | not)
+      and (split("/") | all(. != "" and . != "." and . != ".."));
+    def is_rel_path: is_nonempty_str and is_clean_rel_path;
     def is_valid_kind:
       . == "domain" or . == "capability" or . == "initiative" or . == "slice" or . == "research-initiative" or . == "subsystem";
     def is_valid_boundary:
@@ -443,7 +458,28 @@ validate_feature_artifacts_consistent() {
     return 1
   fi
   local expected_deliverables actual_deliverables
+  # The canonical calculation below must apply the SAME strict segment rules
+  # as feature_landings.rs and the schema validators: after stripping every
+  # leading "./" prefix, each declared registry path must be a clean relative
+  # repository path. The registry schema gate rejects these upstream, but the
+  # consistency check stays fail-closed on its own and pins the rule exactly
+  # where the canonical set is computed (R3 P1#2 parity).
+  if ! jq -e '
+    def canon: sub("^(\\./)+"; "");
+    def is_clean_rel_path:
+      type == "string" and length > 0
+      and (startswith("/") | not)
+      and (contains("\\") | not)
+      and (test("^[A-Za-z]:") | not)
+      and (split("/") | all(. != "" and . != "." and . != ".."));
+    [.features[].files[]? | canon] | all(is_clean_rel_path)
+  ' "$reg_file" >/dev/null 2>&1; then
+    warn "feature binding: registry.json declares a path whose canonical form is not a clean relative repository path (reject empty, leading/trailing '/', repeated '//', '.'/'..' segments, Windows drive prefix and backslash)"
+    return 1
+  fi
   expected_deliverables=$(jq -c '
+    # Normalize FIRST (repeated leading "./" stripped), then classify docs:
+    # ./docs/config.json is a docs/ path exactly like docs/config.json.
     def is_doc: startswith("docs/") or test("\\.(md|txt)$");
     def canon: sub("^(\\./)+"; "");
     .features

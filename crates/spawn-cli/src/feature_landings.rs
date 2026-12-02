@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -90,17 +90,24 @@ pub(crate) fn is_documentation_path(path: &str) -> bool {
 /// its code, configuration and scripts. Its documentation counts only when
 /// documentation is all it lists: a documentation card delivers its
 /// documents, while a doc beside code ships none of the code.
+///
+/// Every declared path is canonicalized first — leading `./` prefixes are
+/// stripped repeatedly — so `./docs/config.json` is classified exactly like
+/// `docs/config.json` and the returned strings are the repository paths Git
+/// prints for the tracked files (a `./src/lib.rs` declaration matches
+/// Git's `src/lib.rs` history).
 pub(crate) fn deliverable_files(files: &[String]) -> Vec<&str> {
-    let code: Vec<&str> = files
+    let canonical: Vec<&str> = files
         .iter()
         .map(String::as_str)
+        .map(strip_leading_dot_slash)
+        .collect();
+    let code: Vec<&str> = canonical
+        .iter()
+        .copied()
         .filter(|path| !is_documentation_path(path))
         .collect();
-    if code.is_empty() {
-        files.iter().map(String::as_str).collect()
-    } else {
-        code
-    }
+    if code.is_empty() { canonical } else { code }
 }
 
 /// Strip every leading `./` prefix from a declared path (`./crates/x.rs` →
@@ -115,16 +122,18 @@ fn strip_leading_dot_slash(path: &str) -> &str {
 
 /// The canonical deliverable set of a card's declared files: the same
 /// [`deliverable_files`] rule (code wins; docs only when no code exists),
-/// each path with leading `./` stripped, then sorted and deduplicated.
+/// applied AFTER leading `./` prefixes are stripped, then sorted and
+/// deduplicated.
 ///
-/// This is the exact set the runtime compares a local mission card's active
-/// files against before the card may inherit the release's main history.
-/// An empty input (or a card with no files) yields an empty list; an empty
-/// list is a valid binding for a file-less card.
+/// This is the exact set the release stores in `landings.deliverables`, the
+/// exact set it matches `git log` paths against while scanning history, and
+/// the exact set the runtime compares a local mission card's active files
+/// against before the card may inherit the release's main history. An empty
+/// input (or a card with no files) yields an empty list; an empty list is a
+/// valid binding for a file-less card.
 pub(crate) fn normalized_deliverables(files: &[String]) -> Vec<String> {
     let canonical: BTreeSet<String> = deliverable_files(files)
         .into_iter()
-        .map(strip_leading_dot_slash)
         .filter(|path| !path.is_empty())
         .map(str::to_string)
         .collect();
@@ -156,20 +165,32 @@ pub(crate) fn is_sha256_hex(text: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// A deliverable path stored in a landings file must be a clean relative
-/// repository path: non-empty, not absolute, with no `..` or `.` path
-/// segments and no backslash (a Windows separator that is a legal but
-/// non-portable filename on the release builders).
+/// A canonical deliverable path stored in a landings file must be a clean
+/// relative repository path. This is the exact string-segment rule the
+/// packager's `jq` predicates enforce in `scripts/fleet-build-manifest.sh`
+/// (`is_clean_rel_path` / `is_rel_path`), kept 1:1 with it:
+///
+/// * non-empty;
+/// * no leading `/` (an absolute path);
+/// * no trailing `/` and no repeated `//` (an empty `/`-segment);
+/// * no Windows drive prefix `^[A-Za-z]:`;
+/// * no backslash (a Windows separator that is a legal but non-portable
+///   filename on the release builders);
+/// * no `/`-split segment equal to `.` or `..`.
+///
+/// The path is expected already canonicalized (leading `./` stripped by
+/// [`normalized_deliverables`]); a stored `./foo` is itself refused because
+/// its first segment is `.`.
 fn is_canonical_relative_path(path: &str) -> bool {
     if path.is_empty() || path.contains('\\') {
         return false;
     }
-    let mut components = Path::new(path).components();
-    match components.next() {
-        Some(Component::Normal(_)) => {}
-        _ => return false,
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return false;
     }
-    components.all(|component| matches!(component, Component::Normal(_)))
+    path.split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 /// The GitHub pull request a first-parent commit merged: the `(#N)` a
@@ -266,8 +287,12 @@ pub(crate) fn landings_of(
     let mut cards = BTreeMap::new();
     let mut deliverables = BTreeMap::new();
     for card in &registry.features {
+        // One canonical set serves both the stored binding and the history
+        // match: declarations carrying `./` (or otherwise canonicalizable
+        // prefixes) must match the exact paths Git prints, or the card would
+        // silently lose its whole main history.
         let canonical = normalized_deliverables(&card.files);
-        let files: BTreeSet<&str> = deliverable_files(&card.files).into_iter().collect();
+        let files: BTreeSet<&str> = canonical.iter().map(String::as_str).collect();
         let commits = log
             .iter()
             .filter(|logged| {
@@ -290,6 +315,30 @@ pub(crate) fn landings_of(
     }
 }
 
+/// Validate every registry card's declared files against the same strict
+/// segment rules the reader ([`is_canonical_relative_path`]) and the
+/// packager's `jq` enforce. Leading `./` declarations are accepted and
+/// canonicalized (the producer strips them); a path whose canonical form is
+/// still not a clean relative repository path fails the build rather than
+/// shipping a landings file the reader or packager must reject.
+fn validate_registry_deliverable_paths(registry: &FeatureRegistry) -> Result<(), String> {
+    for feature in &registry.features {
+        for declared in &feature.files {
+            let canonical = strip_leading_dot_slash(declared);
+            if !is_canonical_relative_path(canonical) {
+                return Err(format!(
+                    "registry feature {} declares deliverable {declared:?}; its canonical path \
+                     {canonical:?} is not a clean relative repository path (reject empty, leading \
+                     or trailing '/', repeated '//', '.'/'..' segments, Windows drive prefix and \
+                     backslash)",
+                    feature.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The landings of `registry`'s cards in the first-parent history of
 /// `root`'s HEAD (the release commit). `registry_path` is the exact registry
 /// file whose bytes are digested into the binding. A shallow clone is
@@ -300,6 +349,7 @@ pub(crate) fn build(
     registry_path: &Path,
     registry: &FeatureRegistry,
 ) -> Result<Landings, String> {
+    validate_registry_deliverable_paths(registry)?;
     if git(root, &["rev-parse", "--is-shallow-repository"])?.trim() != "false" {
         return Err(format!(
             "{} is a shallow clone: its first-parent history of main is cut short; \
@@ -442,8 +492,9 @@ mod tests {
 
     use super::{
         LANDINGS_SCHEMA_VERSION, Landings, MainCommit, build, deliverable_files,
-        is_documentation_path, is_sha256_hex, landings_of, normalized_deliverables, parse_log,
-        pull_request_of, read, sha256_hex,
+        is_canonical_relative_path, is_documentation_path, is_sha256_hex, landings_of,
+        normalized_deliverables, parse_log, pull_request_of, read, sha256_hex,
+        validate_registry_deliverable_paths,
     };
 
     fn card(id: &str, kind: FeatureKind, files: &[&str]) -> FeatureNode {
@@ -543,7 +594,9 @@ mod tests {
     }
 
     /// A card's deliverable files are its code; its documentation only when
-    /// documentation is all it lists.
+    /// documentation is all it lists. Leading `./` is stripped BEFORE the
+    /// documentation rule, so `./docs/config.json` classifies exactly like
+    /// `docs/config.json` (a `docs/`-tree file, whatever its extension).
     #[test]
     fn documentation_is_deliverable_only_for_a_card_of_documentation() {
         assert!(is_documentation_path("docs/api.md"));
@@ -556,6 +609,79 @@ mod tests {
         let docs = vec!["README.md".to_string(), "docs/api.md".to_string()];
         assert_eq!(deliverable_files(&docs), vec!["README.md", "docs/api.md"]);
         assert!(deliverable_files(&[]).is_empty());
+
+        // R3 P1#2: normalization precedes classification. The `./`-prefixed
+        // docs-tree config is documentation, so beside real code it is dropped
+        // from the deliverable set — the same answer the packager's jq gives.
+        let dot_docs_mixed = vec!["./docs/config.json".to_string(), "src/lib.rs".to_string()];
+        assert_eq!(
+            deliverable_files(&dot_docs_mixed),
+            vec!["src/lib.rs"],
+            "`./docs/config.json` normalizes to a docs/ path and loses to code"
+        );
+        assert_eq!(
+            normalized_deliverables(&dot_docs_mixed),
+            vec!["src/lib.rs".to_string()]
+        );
+        let dot_docs_only = vec!["./docs/config.json".to_string()];
+        assert_eq!(
+            deliverable_files(&dot_docs_only),
+            vec!["docs/config.json"],
+            "a docs-only card keeps the normalized document"
+        );
+        let dot_code_only = vec!["./src/lib.rs".to_string()];
+        assert_eq!(deliverable_files(&dot_code_only), vec!["src/lib.rs"]);
+    }
+
+    /// The strict segment validator is the Rust half of the 1:1 parity with
+    /// `scripts/fleet-build-manifest.sh`'s jq `is_clean_rel_path`: the same
+    /// paths accepted and rejected. The producer accepts a leading `./`
+    /// declaration only after canonicalizing it.
+    #[test]
+    fn canonical_path_validation_matches_the_packager_segment_rules() {
+        for ok in [
+            "src/lib.rs",
+            "crates/spawn-cli/src/feature_landings.rs",
+            "docs/config.json",
+            "a",
+            "a/b/c",
+            "file.with.dots.rs",
+            "a..b/c",
+            "web/src/trace.ts",
+        ] {
+            assert!(is_canonical_relative_path(ok), "accepted: {ok:?}");
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            "src/lib.rs/",
+            "src//lib.rs",
+            "../escape.rs",
+            "crates/../x.rs",
+            "a/./b.rs",
+            ".",
+            "..",
+            "./foo.rs",
+            "a\\b.rs",
+            "C:/foo.rs",
+            "c:foo",
+            "C:",
+        ] {
+            assert!(!is_canonical_relative_path(bad), "rejected: {bad:?}");
+        }
+        let bad_registry = registry(vec![
+            card("cap-ok", FeatureKind::Capability, &["./src/lib.rs"]),
+            card("cap-trail", FeatureKind::Capability, &["src/lib.rs/"]),
+            card("cap-double", FeatureKind::Capability, &["src//lib.rs"]),
+        ]);
+        assert!(validate_registry_deliverable_paths(&bad_registry).is_err());
+        let good_registry = registry(vec![card(
+            "cap-dot",
+            FeatureKind::Capability,
+            &["./docs/config.json", "./src/lib.rs"],
+        )]);
+        validate_registry_deliverable_paths(&good_registry)
+            .expect("leading ./ canonicalizes to clean paths");
     }
 
     /// The canonical deliverable set applies the doc rule, strips leading
@@ -766,11 +892,74 @@ mod tests {
         assert!(error.contains("shallow"), "{error}");
     }
 
+    /// R3 P1#2: a card declaring its file with a leading `./` — the shape a
+    /// hand-edited or externally produced registry may carry — must
+    /// canonicalize to Git's path while scanning history, so the card keeps
+    /// the commits that touched `src/lib.rs` instead of silently losing all
+    /// its main history. The same canonical set is what the landings file
+    /// stores and what the packager's jq computes.
+    #[test]
+    fn a_dot_slash_declaration_matches_gits_canonical_paths_in_history() {
+        let dir = TempDir::new("dot-slash-history");
+        let repo = &dir.0;
+        git(repo, 1_000, &["init", "-q", "-b", "main"]);
+        write(repo, "src/lib.rs", "a\n");
+        git(repo, 1_000, &["add", "-A"]);
+        git(repo, 1_000, &["commit", "-q", "-m", "init"]);
+        let init = git(repo, 1_000, &["rev-parse", "HEAD"]);
+        write(repo, "src/lib.rs", "b\n");
+        git(repo, 2_000, &["add", "-A"]);
+        git(
+            repo,
+            2_000,
+            &["commit", "-q", "-m", "feat: dot path (#402)"],
+        );
+        let second = git(repo, 2_000, &["rev-parse", "HEAD"]);
+
+        let reg = registry(vec![card(
+            "cap-dot",
+            FeatureKind::Capability,
+            &["./src/lib.rs"],
+        )]);
+        let reg_path = repo.join("registry.json");
+        write(
+            repo,
+            "registry.json",
+            &serde_json::to_string(&reg).expect("registry json"),
+        );
+        let landings = build(repo, &reg_path, &reg).expect("builds with a ./ declaration");
+        assert_eq!(
+            landings.deliverables.get("cap-dot"),
+            Some(&vec!["src/lib.rs".to_string()]),
+            "the stored binding is the canonical Git path, never ./src/lib.rs"
+        );
+        let shas: Vec<String> = landings.cards["cap-dot"]
+            .iter()
+            .map(|commit| commit.sha.clone())
+            .collect();
+        assert_eq!(
+            shas,
+            vec![second.clone(), init.clone()],
+            "./src/lib.rs must match Git's src/lib.rs and preserve both commits"
+        );
+        assert_eq!(landings.cards["cap-dot"][0].pr, Some(402));
+
+        // A trailing-slash or repeated-slash declaration is refused by the
+        // producer before any git scan, with the same rule the reader and jq
+        // enforce.
+        for bad_files in [vec!["./src/lib.rs/"], vec!["src//lib.rs"]] {
+            let bad_reg = registry(vec![card("cap-bad", FeatureKind::Capability, &bad_files)]);
+            let error = build(repo, &reg_path, &bad_reg).expect_err("bad declared path refused");
+            assert!(error.contains("clean relative repository path"), "{error}");
+        }
+    }
+
     /// The file is read back as written; another schema, a bad commit id,
     /// a bad registry digest, a key-set mismatch, a non-canonical
     /// deliverable list, an unknown field or a file that is not there is
     /// refused.
     #[test]
+    #[allow(clippy::too_many_lines)] // the refused-path table carries the R3 segment-parity cases
     fn the_file_is_read_back_and_checked() {
         let dir = TempDir::new("read");
         let head = "e".repeat(40);
@@ -863,6 +1052,14 @@ mod tests {
             "crates/../x.rs",
             "a\\b.rs",
             "",
+            // R3 P1#2: the strict segment rules the packager jq enforces.
+            "src/lib.rs/",
+            "src//lib.rs",
+            "C:/foo.rs",
+            "c:foo",
+            ".",
+            "a/./b.rs",
+            "./foo.rs",
         ] {
             let mut bad_path_list: Landings = landings.clone();
             bad_path_list

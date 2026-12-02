@@ -599,12 +599,14 @@ fn a_reused_card_id_with_zero_files_gets_no_main_history() {
     assert_eq!(feature["evidence"]["landings"], json!([]), "{feature}");
 }
 
-/// A landings file whose head/sha bindings still parse but whose
-/// deliverables were tampered keeps the artifact `read` (the commit
-/// binding is consistent) yet withholds main history from the local card
-/// whose active files no longer equal the bound set.
+/// R3 P1#1 (Codex High CR R2): a landings file whose head/sha bindings
+/// still parse but whose `deliverables` were tampered while its commits were
+/// kept must NOT stay `read`. The reader recomputes each card's canonical
+/// set from the sibling `registry.json` and requires exact equality, so the
+/// tampered triple is `Unreadable`, binds no mission and supplies zero main
+/// evidence through `derive`.
 #[test]
-fn a_read_triple_with_tampered_deliverables_withholds_main_history() {
+fn a_triple_with_tampered_deliverables_is_unreadable_with_zero_main_evidence() {
     let dir = temp_release_dir("tampered-deliv");
     write_consistent_triple(&dir);
     patch_json(&dir, "feature-landings.json", |value| {
@@ -614,10 +616,24 @@ fn a_read_triple_with_tampered_deliverables_withholds_main_history() {
         snapshot_path: dir.join("feature-coverage.json"),
     };
     let main = MainLandings::of(&source);
-    assert_eq!(main.json()["state"], "read", "{}", main.json());
+    let error = match &main {
+        MainLandings::Unreadable { error, .. } => error.clone(),
+        other => panic!(
+            "tampered deliverables must be Unreadable, got state {}",
+            other.json()["state"]
+        ),
+    };
+    assert!(
+        error.contains("do not equal the canonical normalized set"),
+        "{error}"
+    );
 
     let missions = spawn_missions();
     let facts = MainFacts::of(&missions, &main, Some(Path::new(CANONICAL_SPAWN_REPO)));
+    assert!(
+        facts.by_mission.is_empty(),
+        "no mission may bind an unreadable triple"
+    );
     let deploys = [anchor()];
     let derived = Facts {
         main_landings: &facts.by_mission,
@@ -631,6 +647,101 @@ fn a_read_triple_with_tampered_deliverables_withholds_main_history() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// R3 P1#1: the sibling `registry.json` is a REQUIRED member of the release
+/// triple. A consistent triple whose registry is deleted is `Unreadable`
+/// (the old `NotFound` arm silently accepted the missing binding), binds no
+/// mission and yields zero main-commit evidence.
+#[test]
+fn a_triple_without_sibling_registry_is_unreadable_with_zero_main_evidence() {
+    let dir = temp_release_dir("missing-registry");
+    let triple = write_consistent_triple(&dir);
+    std::fs::remove_file(dir.join("registry.json")).expect("remove the sibling registry");
+    let main = MainLandings::of(&triple.source);
+    let error = match &main {
+        MainLandings::Unreadable { error, .. } => error.clone(),
+        other => panic!(
+            "missing sibling registry must be Unreadable, got state {}",
+            other.json()["state"]
+        ),
+    };
+    assert!(error.contains("registry.json"), "{error}");
+    assert!(error.contains("required as a regular file"), "{error}");
+
+    let missions = spawn_missions();
+    let facts = MainFacts::of(&missions, &main, Some(Path::new(CANONICAL_SPAWN_REPO)));
+    assert!(
+        facts.by_mission.is_empty(),
+        "no mission may bind a triple without registry"
+    );
+    let deploys = [anchor()];
+    let derived = Facts {
+        main_landings: &facts.by_mission,
+        ..facts_of(&[], &[], &deploys, &[])
+    };
+    let card = files_only("cap-files", "capability", &["crates/x/src/lib.rs"]);
+    let feature = derive(&card, &mission(), &derived);
+    assert_eq!(feature["state"], "planned", "{feature}");
+    assert_eq!(feature["evidence"]["landings"], json!([]), "{feature}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A dangling symlink at the sibling `registry.json` path is a broken
+/// release triple: the lstat sees a symlink (and the read would fail with
+/// NotFound), so the gate fails closed into `Unreadable` instead of treating
+/// the absent target as "no registry binding".
+#[cfg(unix)]
+#[test]
+fn a_dangling_symlink_sibling_registry_is_unreadable() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_release_dir("dangling-registry");
+    let triple = write_consistent_triple(&dir);
+    std::fs::remove_file(dir.join("registry.json")).expect("remove the real registry");
+    symlink(
+        dir.join("does-not-exist-registry.json"),
+        dir.join("registry.json"),
+    )
+    .expect("create a dangling registry symlink");
+    let main = MainLandings::of(&triple.source);
+    assert_eq!(main.json()["state"], "unreadable", "{}", main.json());
+    let error = match &main {
+        MainLandings::Unreadable { error, .. } => error.clone(),
+        other => panic!(
+            "dangling symlink registry must be Unreadable, got state {}",
+            other.json()["state"]
+        ),
+    };
+    assert!(error.contains("registry.json"), "{error}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Even a symlink to an existing regular registry file is refused: the
+/// release contract stages `registry.json` as a regular 0644 file and the
+/// gate lstats the final component, so a swapped symlink cannot redirect
+/// the bound bytes.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_sibling_registry_is_unreadable_even_when_target_exists() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_release_dir("symlink-registry");
+    let triple = write_consistent_triple(&dir);
+    std::fs::rename(dir.join("registry.json"), dir.join("registry-real.json"))
+        .expect("move the registry aside");
+    symlink(dir.join("registry-real.json"), dir.join("registry.json"))
+        .expect("create a registry symlink");
+    let main = MainLandings::of(&triple.source);
+    assert_eq!(main.json()["state"], "unreadable", "{}", main.json());
+    let error = match &main {
+        MainLandings::Unreadable { error, .. } => error.clone(),
+        other => panic!(
+            "symlinked registry must be Unreadable, got state {}",
+            other.json()["state"]
+        ),
+    };
+    assert!(error.contains("not a regular file"), "{error}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The binding-mismatch mutations applied to an otherwise consistent
 /// triple.
 #[derive(Clone, Copy)]
@@ -638,6 +749,7 @@ enum BindingMutation {
     CoverageHead,
     CoverageSha,
     CoverageBadHead,
+    CoverageFeatureIds,
     LandingsHead,
     LandingsSha,
     RegistryBytes,
@@ -653,6 +765,11 @@ fn apply_binding_mutation(dir: &Path, mutation: BindingMutation) {
         }),
         BindingMutation::CoverageBadHead => patch_json(dir, "feature-coverage.json", |value| {
             value["snapshot_head"] = json!("not-a-commit");
+        }),
+        BindingMutation::CoverageFeatureIds => patch_json(dir, "feature-coverage.json", |value| {
+            // R3 P1#1: the coverage feature id set must equal the registry's;
+            // rename one coverage id without touching the registry or digests.
+            value["features"][1]["id"] = json!("cap-renamed");
         }),
         BindingMutation::LandingsHead => patch_json(dir, "feature-landings.json", |value| {
             value["head"] = json!("f".repeat(40));
@@ -689,6 +806,11 @@ fn any_binding_mismatch_is_unreadable_with_zero_main_evidence() {
             BindingMutation::CoverageBadHead,
             "coverage head malformed",
             "invalid snapshot_head",
+        ),
+        (
+            BindingMutation::CoverageFeatureIds,
+            "coverage feature ids differ from registry",
+            "feature id sets differ",
         ),
         (
             BindingMutation::LandingsHead,

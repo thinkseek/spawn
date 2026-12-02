@@ -410,6 +410,130 @@ bind_neg "absolute deliverable path refused by schema" "$root/pre-cov.json" "$ro
 jq -c '.deliverables["cap-a"] = ["../escape.rs"]' "$root/pre-landings.json" > "$root/bind-land-dotdot.json"
 bind_neg "parent-segment deliverable path refused by schema" "$root/pre-cov.json" "$root/bind-land-dotdot.json" "feature-landings.json failed schema validation"
 
+# 10. R3 P1#2 canonical path parity (Codex High CR R2): the Rust producer
+# (feature_landings.rs), the packager jq in fleet-build-manifest.sh and the
+# reader enforce one rule — strip every leading "./" BEFORE the docs/code
+# classification, then require clean "/" segments. The exact CR arrows:
+#   ["./docs/config.json", "src/lib.rs"] -> ["src/lib.rs"]
+#   ["./src/lib.rs"]                      -> ["src/lib.rs"] (matches Git)
+# and the rejected shapes "src/lib.rs/" and "src//lib.rs" must die in BOTH
+# the Rust reader (unit tests in feature_landings.rs) and this script.
+parity_dir="$root/parity-r3"
+mkdir -p "$parity_dir"
+parity_head=$(printf 'a%.0s' {1..40})
+parity_commit_b=$(printf 'b%.0s' {1..40})
+parity_commit_c=$(printf 'c%.0s' {1..40})
+cat > "$parity_dir/registry.json" <<'EOF'
+{"schema_version":1,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":["tracked-source","docs"],"exclusions":[]},"features":[
+{"id":"cap-mixed","title":"Mixed dot-docs and code","kind":"capability","parent":null,"summary":"","files":["./docs/config.json","src/lib.rs"],"relations":[],"provenance":{}},
+{"id":"cap-dot","title":"Dot-prefixed code","kind":"capability","parent":null,"summary":"","files":["./src/lib.rs"],"relations":[],"provenance":{}},
+{"id":"cap-docs","title":"Dot-prefixed docs only","kind":"capability","parent":null,"summary":"","files":["./docs/notes.txt"],"relations":[],"provenance":{}}
+]}
+EOF
+parity_reg_sha=$(sum "$parity_dir/registry.json")
+cat > "$parity_dir/coverage.json" <<EOF
+{"root":".","registry_path":"docs/feature-map/registry.json","registry_writable":false,"read_only_reason":"precomputed","report":{"schema_version":1,"scanned_at_ms":1700000000000,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":[],"exclusions":[]},"counts":{"total_seen":3,"in_scope":3,"covered":3,"unassociated_wild":0,"stale_references":0,"explicit_exclusions":0,"multi_feature_files":0,"orphan_features":0,"invalid_relations":0},"unassociated_files":[],"stale_references":[],"excluded_files":[],"bidirectional_index":{"feature_to_files":{"cap-mixed":["src/lib.rs"],"cap-dot":["src/lib.rs"],"cap-docs":["docs/notes.txt"]},"file_to_features":{"src/lib.rs":["cap-mixed","cap-dot"],"docs/notes.txt":["cap-docs"]}},"consistency":{"orphan_features":[],"dangling_relations":[],"self_links":[],"cycle_errors":[],"duplicate_feature_ids":[],"invalid_paths":[]}},"features":[{"id":"cap-mixed","title":"Mixed","kind":"capability","parent":null,"summary":"","status_note":null,"file_count":2,"relations":[],"provenance":{}},{"id":"cap-dot","title":"Dot","kind":"capability","parent":null,"summary":"","status_note":null,"file_count":1,"relations":[],"provenance":{}},{"id":"cap-docs","title":"Docs","kind":"capability","parent":null,"summary":"","status_note":null,"file_count":1,"relations":[],"provenance":{}}],"snapshot_head":"$parity_head","registry_sha256":"$parity_reg_sha"}
+EOF
+cat > "$parity_dir/landings.json" <<EOF
+{"schema_version":1,"head":"$parity_head","registry_sha256":"$parity_reg_sha","deliverables":{"cap-mixed":["src/lib.rs"],"cap-dot":["src/lib.rs"],"cap-docs":["docs/notes.txt"]},"cards":{"cap-mixed":[{"sha":"$parity_commit_b","at_ms":1700000000000,"pr":402}],"cap-dot":[{"sha":"$parity_commit_c","at_ms":1690000000000,"pr":null}],"cap-docs":[]}}
+EOF
+
+# The exact canonical arrows the Rust producer's normalized_deliverables
+# asserts, computed by the same jq expression the consistency gate embeds.
+parity_arrow_mixed=$(printf '%s' '{"files":["./docs/config.json","src/lib.rs"]}' | jq -c '
+  def is_doc: startswith("docs/") or test("\\.(md|txt)$");
+  def canon: sub("^(\\./)+"; "");
+  ([.files[]? | canon] | map(select(length > 0))) as $all
+  | ([$all[] | select(is_doc | not)]) as $code
+  | (if ($code | length) > 0 then $code else $all end)
+  | unique | sort')
+check "R3 jq parity: [./docs/config.json, src/lib.rs] -> [src/lib.rs]" \
+  '[ "$parity_arrow_mixed" = "[\"src/lib.rs\"]" ]'
+parity_arrow_dot=$(printf '%s' '{"files":["./src/lib.rs"]}' | jq -c '
+  def canon: sub("^(\\./)+"; "");
+  ([.files[]? | canon] | map(select(length > 0))) as $all
+  | $all | unique | sort')
+check "R3 jq parity: [./src/lib.rs] -> [src/lib.rs] (the Git path)" \
+  '[ "$parity_arrow_dot" = "[\"src/lib.rs\"]" ]'
+parity_arrow_docs=$(printf '%s' '{"files":["./docs/notes.txt"]}' | jq -c '
+  def is_doc: startswith("docs/") or test("\\.(md|txt)$");
+  def canon: sub("^(\\./)+"; "");
+  ([.files[]? | canon] | map(select(length > 0))) as $all
+  | ([$all[] | select(is_doc | not)]) as $code
+  | (if ($code | length) > 0 then $code else $all end)
+  | unique | sort')
+check "R3 jq parity: a docs-only ./ declaration keeps the normalized document" \
+  '[ "$parity_arrow_docs" = "[\"docs/notes.txt\"]" ]'
+
+# The full prebuilt packaging path accepts the ./ -declaring registry and the
+# matching canonical landings: this is the shell half of finding (ii) (the
+# Rust half is the real-git test that ./src/lib.rs keeps both commits).
+out_parity="$root/out-parity-r3"
+run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
+  --feature-coverage "$parity_dir/coverage.json" --feature-registry "$parity_dir/registry.json" \
+  --feature-landings "$parity_dir/landings.json" --out-dir "$out_parity"
+check "R3 parity packaging: ./ declarations build the triple (rc=0)" '[ "$rc" = 0 ]'
+check "R3 parity packaging: staged registry.json is the ./ -declaring bytes" \
+  'cmp -s "$out_parity/registry.json" "$parity_dir/registry.json"'
+if jq -e '.deliverables == {"cap-mixed":["src/lib.rs"],"cap-dot":["src/lib.rs"],"cap-docs":["docs/notes.txt"]}' \
+     "$out_parity/feature-landings.json" >/dev/null 2>&1; then
+  parity_deliv_ok=1
+else
+  parity_deliv_ok=0
+fi
+check "R3 parity packaging: staged deliverables equal the canonical jq/Rust set" \
+  '[ "$parity_deliv_ok" = 1 ]'
+check "R3 parity packaging: SHA256SUMS verifies cleanly" \
+  '(cd "$out_parity" && sha256sum -c SHA256SUMS >/dev/null 2>&1)'
+
+# pbind_neg is bind_neg with a caller-chosen registry (the parity triple has
+# its own card ids); every case must die rc=1 before any final JSON/SHA256SUMS
+# is published and name the gate that refused it.
+pbind_neg() { # <label> <coverage.json> <landings.json> <registry.json> <needle>
+  local label=$1 cov=$2 land=$3 reg=$4 needle=$5
+  local dir="$root/parity-neg-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '_')-$pass-$fail"
+  run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
+    --feature-coverage "$cov" --feature-registry "$reg" \
+    --feature-landings "$land" --out-dir "$dir"
+  check "R3 binding negative: $label (rc=1, nothing published, reason named)" \
+    '[ "$rc" = 1 ] && [ ! -e "'"$dir"'/SHA256SUMS" ] && [ ! -e "'"$dir"'/feature-coverage.json" ] && [ ! -e "'"$dir"'/feature-landings.json" ] && grep -qF "'"$needle"'" <<<"$out"'
+}
+
+# A stale landings list that kept the normalized docs path beside the code
+# passes the shape schema but fails the cross-artifact canonical equality:
+# the packager's code-wins rule must drop docs/config.json exactly as Rust does.
+jq -c '.deliverables["cap-mixed"] = ["docs/config.json","src/lib.rs"]' \
+  "$parity_dir/landings.json" > "$parity_dir/landings-stale.json"
+pbind_neg "stale docs+code deliverables apply code-wins canonicalization" \
+  "$parity_dir/coverage.json" "$parity_dir/landings-stale.json" "$parity_dir/registry.json" \
+  "deliverables do not match"
+
+# Finding (iii), registry declaration side: the two exact rejected shapes
+# die in the registry schema gate (canonicalization does not repair them).
+jq -c '.features[0].files = ["src/lib.rs/"]' \
+  "$parity_dir/registry.json" > "$parity_dir/registry-trail.json"
+pbind_neg "registry trailing-slash path rejected by the strict segment rule" \
+  "$parity_dir/coverage.json" "$parity_dir/landings.json" "$parity_dir/registry-trail.json" \
+  "staged registry.json failed schema validation"
+jq -c '.features[0].files = ["src//lib.rs"]' \
+  "$parity_dir/registry.json" > "$parity_dir/registry-double.json"
+pbind_neg "registry repeated-slash path rejected by the strict segment rule" \
+  "$parity_dir/coverage.json" "$parity_dir/landings.json" "$parity_dir/registry-double.json" \
+  "staged registry.json failed schema validation"
+
+# Finding (iii), stored landings side: the same shapes die in the landings
+# schema gate, the jq twin of Rust feature_landings::read's validator.
+jq -c '.deliverables["cap-mixed"] = ["src/lib.rs/"]' \
+  "$parity_dir/landings.json" > "$parity_dir/landings-trail.json"
+pbind_neg "landings trailing-slash path rejected by the strict segment rule" \
+  "$parity_dir/coverage.json" "$parity_dir/landings-trail.json" "$parity_dir/registry.json" \
+  "feature-landings.json failed schema validation"
+jq -c '.deliverables["cap-mixed"] = ["src//lib.rs"]' \
+  "$parity_dir/landings.json" > "$parity_dir/landings-double.json"
+pbind_neg "landings repeated-slash path rejected by the strict segment rule" \
+  "$parity_dir/coverage.json" "$parity_dir/landings-double.json" "$parity_dir/registry.json" \
+  "feature-landings.json failed schema validation"
+
 # Native deploy/self-upgrade.sh compatibility check (SHA256SUMS + current/{feature-coverage,registry}.json + unit drop-ins).
 upgrade_sh="$here/../deploy/self-upgrade.sh"
 if [ -x "$upgrade_sh" ]; then
