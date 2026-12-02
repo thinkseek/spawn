@@ -121,6 +121,17 @@ const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// Maximum bytes drained from a ticket POST body (the route takes no body).
 const TICKET_BODY_LIMIT: usize = 4096;
 
+/// Bound the ticket reader is held to while draining a body whose declared
+/// length is within [`TICKET_BODY_LIMIT`]: a slow or trickling body must not
+/// pin a bounded worker indefinitely. The real read cap is the 4097-byte
+/// `take` in [`read_ticket_body_from`]; this deadline is bound on the
+/// connection's transport abort as the work order prescribes.
+const TICKET_BODY_READ_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Short deadline bound before refusing a ticket whose declared body length
+/// already exceeds [`TICKET_BODY_LIMIT`].
+const TICKET_BODY_REFUSE_DEADLINE: Duration = Duration::from_millis(500);
+
 /// Hard cap on the inbound decoder buffer. Reads are paused at the cap and a
 /// push that would exceed it is a 1009 close: a peer that trickles an
 /// unbounded frame must not grow the session memory without bound.
@@ -130,6 +141,12 @@ const MAX_CLIENT_BUF: usize = 128 * 1024;
 /// EVERY enqueue (data chunks, pong, close). An enqueue past it cleanly closes
 /// the session (1009) instead of stalling forever behind a dead client.
 const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+
+/// Compact [`WsOut`] once at least this many bytes have been flushed from the
+/// front of the queue (or the queue is at its hard cap): drop the sent prefix
+/// and shift the frame-end offsets so a long-lived session does not retain the
+/// byte history of every frame it ever sent.
+const WS_COMPACT_AFTER_SENT: usize = 64 * 1024;
 
 /// No valid ack while credit is outstanding, or zero flush write progress
 /// while outbound bytes are queued, for this long → 1011 policy close.
@@ -164,6 +181,8 @@ const CLOSE_POLICY: u16 = 1008;
 const CLOSE_TOO_BIG: u16 = 1009;
 const CLOSE_INTERNAL: u16 = 1011;
 const CLOSE_DRAIN: u16 = 1012;
+const CLOSE_TRY_AGAIN: u16 = 1013;
+const CLOSE_BAD_GATEWAY: u16 = 1014;
 
 // WebSocket opcodes.
 const OP_CONTINUATION: u8 = 0;
@@ -345,6 +364,21 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Everything one `serve-attach` session owns for its lifetime, bundled so
+/// the drop order is explicit and identical on normal return, every early
+/// `return`, and panic unwind. Rust drops struct fields in declaration
+/// order: the herdr attach stream is torn down FIRST (its `Drop` finishes
+/// the blocking outbound tail and queues the wire CLOSE at a clean frame
+/// boundary), the capacity [`AttachSlot`] is released SECOND, and the
+/// process session-registry [`SessionGuard`] is released LAST — so
+/// [`wait_drained`] only counts a session gone after the herdr CLOSE has
+/// been emitted (R3 P1-6).
+struct ActiveSession {
+    herdr: HerdrAttachStream,
+    _slot: AttachSlot,
+    _guard: SessionGuard,
+}
+
 /// Wait up to `timeout` for every spawned attach session thread to finish.
 /// Called on the main serve receive thread during shutdown, immediately
 /// after the worker queue is closed.
@@ -459,6 +493,31 @@ fn header_values<'a>(request: &'a Request, name: &'static str) -> Vec<&'a str> {
         .filter(|header| header.field.equiv(name))
         .map(|header| header.value.as_str())
         .collect()
+}
+
+/// Trim only RFC 7230 optional whitespace (spaces and horizontal tabs) from
+/// both ends of a header token. Unlike [`str::trim`] this does not strip
+/// CR/LF or other Unicode whitespace, so a malformed value carrying a
+/// trailing control byte fails an exact token comparison instead of being
+/// silently normalized.
+fn trim_ows(value: &str) -> &str {
+    value.trim_matches(|c: char| c == ' ' || c == '\t')
+}
+
+/// The `Connection: upgrade` rule for the WebSocket handshake, mirroring
+/// tiny_http 0.12's `headers.iter().find(|h| h.field.equiv("Connection"))`:
+/// only the FIRST `Connection` header value is inspected. Within that one
+/// value the comma-separated tokens are OWS-trimmed and compared
+/// case-insensitively against `upgrade` (so `keep-alive, upgrade` passes,
+/// while a second `Connection: upgrade` header after a first
+/// `keep-alive` does not).
+fn first_connection_is_upgrade(values: &[&str]) -> bool {
+    let Some(first) = values.first() else {
+        return false;
+    };
+    first
+        .split(',')
+        .any(|token| trim_ows(token).eq_ignore_ascii_case("upgrade"))
 }
 
 /// Parse an authority (`host[:port]`, or `[ipv6][:port]`) into a lowercase
@@ -599,7 +658,7 @@ fn strict_protocol_tokens(values: &[&str]) -> Result<Vec<String>, (u16, &'static
     let mut entries = Vec::new();
     for value in values {
         for token in value.split(',') {
-            let token = token.trim();
+            let token = trim_ows(token);
             if token.is_empty() || !token.bytes().all(is_token_char) {
                 return Err((
                     400,
@@ -628,26 +687,22 @@ fn validate_upgrade(request: &Request) -> Result<String, (u16, &'static str)> {
         return Err((400, "HTTP/1.1 is required for the WebSocket upgrade"));
     }
     let upgrades = header_values(request, "Upgrade");
-    if upgrades.len() != 1 || !upgrades[0].trim().eq_ignore_ascii_case("websocket") {
+    if upgrades.len() != 1 || !trim_ows(upgrades[0]).eq_ignore_ascii_case("websocket") {
         return Err((400, "Upgrade: websocket is required"));
     }
-    let connection_ok = header_values(request, "Connection")
-        .iter()
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .any(|token| token.eq_ignore_ascii_case("upgrade"));
-    if !connection_ok {
+    let connection_values = header_values(request, "Connection");
+    if !first_connection_is_upgrade(&connection_values) {
         return Err((400, "Connection must contain upgrade"));
     }
     let versions = header_values(request, "Sec-WebSocket-Version");
-    if versions.len() != 1 || versions[0].trim() != "13" {
+    if versions.len() != 1 || trim_ows(versions[0]) != "13" {
         return Err((400, "Sec-WebSocket-Version: 13 is required"));
     }
     let keys = header_values(request, "Sec-WebSocket-Key");
     if keys.len() != 1 {
         return Err((400, "Sec-WebSocket-Key is required"));
     }
-    let key = keys[0].trim();
+    let key = trim_ows(keys[0]);
     let decoded = STANDARD
         .decode(key)
         .map_err(|_| (400_u16, "Sec-WebSocket-Key is not valid base64"))?;
@@ -665,12 +720,44 @@ fn respond_json_error(request: Request, status: u16, message: &str) -> Result<()
         .map_err(|error| error.to_string())
 }
 
-/// Best-effort discard of a ticket POST body (the route defines no body),
-/// bounded so a sender that keeps writing cannot pin the handler thread.
-fn drain_request_body(request: &mut Request) {
+/// Answer a ticket POST failure with `Connection: close`. The ticket route
+/// defines no body and a refusal may happen with the body unread or oversized;
+/// the sender must not pipeline another request on this connection.
+fn respond_ticket_error(request: Request, status: u16, message: &str) -> Result<(), String> {
+    let close = Header::from_bytes("Connection", "close")
+        .expect("the static Connection: close header is valid bytes");
+    request
+        .respond(json_response(status, &json!({ "error": message })).with_header(close))
+        .map_err(|error| error.to_string())
+}
+
+/// Why a strict ticket body read was rejected.
+#[derive(Debug)]
+enum TicketBodyError {
+    /// More than [`TICKET_BODY_LIMIT`] bytes arrived. This covers a declared
+    /// length over the cap (caught earlier) and, crucially, a chunked body
+    /// with no declared length that trickles past the cap.
+    TooLarge,
+    /// The underlying reader failed before the cap tripwire fired.
+    ReadFailed(io::Error),
+}
+
+/// Read at most `TICKET_BODY_LIMIT + 1` body bytes from `reader`. The extra
+/// byte is the tripwire: `Ok(body)` means the body fit the cap (the caller
+/// discards it — the route takes no body); `Err(TicketBodyError::TooLarge)`
+/// means the sender exceeded [`TICKET_BODY_LIMIT`]. The read is bounded by
+/// `Read::take`, so a sender that keeps writing cannot grow memory or pin the
+/// worker beyond the 4097-byte read.
+fn read_ticket_body_from(reader: &mut dyn io::Read) -> Result<Vec<u8>, TicketBodyError> {
     let mut body = Vec::new();
-    let limit = u64::try_from(TICKET_BODY_LIMIT).unwrap_or(u64::MAX) + 1;
-    let _ = io::Read::take(request.as_reader(), limit).read_to_end(&mut body);
+    let cap = u64::try_from(TICKET_BODY_LIMIT + 1).unwrap_or(u64::MAX);
+    io::Read::take(reader, cap)
+        .read_to_end(&mut body)
+        .map_err(TicketBodyError::ReadFailed)?;
+    if body.len() > TICKET_BODY_LIMIT {
+        return Err(TicketBodyError::TooLarge);
+    }
+    Ok(body)
 }
 
 /// Resolve the owning herdr client, apply the visibility gate, and open the
@@ -710,7 +797,15 @@ pub(super) fn handle_route(
 /// `POST /api/agents/<addr>/attach-ticket`: authenticate, authorize, check the
 /// terminal is observable, and mint a single-use ticket. Admission order is
 /// strict: method, strict Origin, Authoritative access — only then is the
-/// request body inspected (declared length → 413, bounded drain).
+/// request body inspected. The ticket connection gets at most ONE
+/// `TransportAbort::bound`: a declared length over 4096 → one 500 ms bind
+/// and 413 (`Connection: close`) unread; `Content-Length: 0` → no bind and
+/// keep-alive; any non-empty declared length or unknown length (chunked /
+/// bodyless without Content-Length) → one 5 s bind, a 4097-byte capped read,
+/// and `Connection: close` on every answer (400 read error, 413 cap
+/// tripwire, or the 200 ticket). The cap closes the chunked >4096 B bypass
+/// and the single-bind rule avoids the relay's double-bind reset.
+#[allow(clippy::too_many_lines)]
 fn handle_ticket(
     mut request: Request,
     query: &str,
@@ -733,22 +828,74 @@ fn handle_ticket(
         Ok(principal) => principal,
         Err(reason) => return refuse(request, reason),
     };
-    // No body is defined for this route. Reject an oversized declared body
-    // before reading; otherwise drain at most TICKET_BODY_LIMIT+1 bytes so a
-    // sender that keeps writing cannot pin the worker.
-    if let Some(length) = request.body_length()
-        && length > TICKET_BODY_LIMIT
-    {
-        return respond_json_error(request, 413, "ticket request body is too large");
+    // The ticket POST is itself a request through the front-door relay; its
+    // TransportAbort lets the handler bind read/refusal deadlines on the
+    // real client connection (P1-3). A request with no registered relay
+    // client is answered 403 like the receive-loop past-the-listener case.
+    let Some(transport_client) = shared.peers.client(&request) else {
+        return respond_ticket_error(request, 403, "attach connection is no longer registered");
+    };
+    // No body is defined for this route. Admission order is preserved:
+    // Origin/auth ran before any body inspection. The R3 single-bound rule
+    // (coord clarification) applies: at most ONE `TransportAbort::bound`
+    // per ticket connection, because the relay treats a second `Bound` ask
+    // on an already-bound `Connection::Open` as a second stream and resets
+    // the socket (`client_gone`) before the refusal can flush. Every answer
+    // on a connection we bound carries `Connection: close` so it is never
+    // keep-alive reused into another bound ask.
+    let body_length = request.body_length();
+    // True only on the non-empty/chunked path that armed the 5 s read
+    // deadline; the normal `Content-Length: 0` POST stays unbound and
+    // keep-alive.
+    let mut ticket_close = false;
+    if body_length.is_some_and(|length| length > TICKET_BODY_LIMIT) {
+        // Declared oversize: one short abort deadline, then 413 unread.
+        transport_client.abort.bound(StreamDeadline::Monotonic {
+            closes_at: Instant::now() + TICKET_BODY_REFUSE_DEADLINE,
+        });
+        return respond_ticket_error(request, 413, "ticket request body is too large");
     }
-    drain_request_body(&mut request);
+    if body_length != Some(0) {
+        // Non-empty declared length (1..=4096) or unknown length
+        // (chunked, or a bodyless POST with no Content-Length): arm the 5 s
+        // read deadline exactly once, then read through the 4097-byte
+        // tripwire. The TooLarge arm must NOT bind again.
+        ticket_close = true;
+        transport_client.abort.bound(StreamDeadline::Monotonic {
+            closes_at: Instant::now() + TICKET_BODY_READ_DEADLINE,
+        });
+        match read_ticket_body_from(request.as_reader()) {
+            Ok(_body) => {
+                // The route takes no body; the bounded bytes are discarded.
+            }
+            Err(TicketBodyError::ReadFailed(error)) => {
+                eprintln!("serve-attach: ticket body read: {error}");
+                return respond_ticket_error(request, 400, "ticket request body could not be read");
+            }
+            Err(TicketBodyError::TooLarge) => {
+                // Chunked/lying sender past the cap: the 5 s deadline is
+                // already armed; answer 413 with Connection: close and do
+                // not issue a second bound.
+                return respond_ticket_error(request, 413, "ticket request body is too large");
+            }
+        }
+    }
+    // Later failures on the bounded path must also close the connection;
+    // the unbound empty-POST path keeps the ordinary JSON responder.
+    let answer_ticket_error = |request: Request, status: u16, message: &str| {
+        if ticket_close {
+            respond_ticket_error(request, status, message)
+        } else {
+            respond_json_error(request, status, message)
+        }
+    };
     let Some(address) = super::decode_agent_address(raw_addr) else {
-        return respond_json_error(request, 400, "invalid terminal address");
+        return answer_ticket_error(request, 400, "invalid terminal address");
     };
     let visibility = super::agent_visibility(&principal);
     let address_text = address.as_str().to_owned();
     if let Err((status, message)) = open_attach(shared, &address_text, visibility) {
-        return respond_json_error(request, status, &message);
+        return answer_ticket_error(request, status, &message);
     }
     // The device hash is derived from the presented credential so redemption
     // can re-check revocation without storing the credential itself.
@@ -758,7 +905,7 @@ fn handle_ticket(
         match raw {
             Some(raw) => Some(super::auth_token::hash_device_token(raw)),
             None => {
-                return respond_json_error(
+                return answer_ticket_error(
                     request,
                     500,
                     "device principal without a present credential",
@@ -796,9 +943,16 @@ fn handle_ticket(
     });
     let no_store =
         Header::from_bytes("Cache-Control", "no-store").expect("static header value is valid");
-    request
-        .respond(json_response(200, &body).with_header(no_store))
-        .map_err(|error| error.to_string())
+    let mut response = json_response(200, &body).with_header(no_store);
+    if ticket_close {
+        // The 5 s read deadline is bound to this relay connection; close it
+        // after the ticket answer rather than risk keep-alive reuse into a
+        // second bound ask.
+        let close = Header::from_bytes("Connection", "close")
+            .expect("the static Connection: close header is valid bytes");
+        response = response.with_header(close);
+    }
+    request.respond(response).map_err(|error| error.to_string())
 }
 
 /// `GET /api/agents/<addr>/attach`: validate the upgrade, authorize via ticket
@@ -978,6 +1132,13 @@ fn handle_stream(
         return respond_json_error(request, 401, "attach ticket is invalid or already used");
     }
 
+    // The SessionGuard is entered on THIS serve-request worker BEFORE the
+    // thread is spawned: if spawn fails the guard (and the slot/herdr
+    // captures) drop on this worker and the registry count stays balanced;
+    // on success the guard moves into the thread and into ActiveSession,
+    // whose field drop order releases herdr before the slot and the count
+    // (R3 P1-6).
+    let session_guard = SessionGuard::enter();
     // Move the Request into the spawned session thread via a recoverable
     // slot: if thread spawn fails we answer 503 on this worker instead of
     // leaking the request.
@@ -991,11 +1152,15 @@ fn handle_stream(
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
                 .expect("handle_stream placed the Request before spawning");
+            let session = ActiveSession {
+                herdr,
+                _slot: slot,
+                _guard: session_guard,
+            };
             run_attach_thread(
                 request,
                 &transport_client,
-                herdr,
-                slot,
+                session,
                 &key,
                 selects_main,
                 &address_text,
@@ -1015,29 +1180,46 @@ fn handle_stream(
     Ok(())
 }
 
+/// Pure cap predicate for the combined upgrade pipeline: the pre-upgrade
+/// prefix drained from tiny_http's upgraded reader plus the relay-leased
+/// frozen tail must not exceed `max_pipeline` (production passes
+/// [`MAX_PIPELINED_UPGRADE`] == [`MAX_CLIENT_BUF`] = 128 KiB). Uses
+/// saturating addition so a pathological length cannot overflow in debug
+/// builds; lengths come from bounded reads anyway.
+fn combined_pipeline_too_large(
+    prefix_len: usize,
+    trailing_len: usize,
+    max_pipeline: usize,
+) -> bool {
+    prefix_len.saturating_add(trailing_len) > max_pipeline
+}
+
 /// The spawned `serve-attach` session thread: ordered two-phase upgrade
-/// handoff through the relay, bounded pipeline-prefix drain, then the RFC
-/// 6455 session loop.
+/// handoff through the relay with a per-handoff CSPRNG grant nonce, bounded
+/// pipeline-prefix drain, then the RFC 6455 session loop. The `ActiveSession`
+/// owns the herdr stream, the capacity slot and the registry guard and drops
+/// them in that order when this function returns (or unwinds).
 #[allow(clippy::too_many_arguments)]
 fn run_attach_thread(
     request: Request,
     transport_client: &super::transport::Client,
-    mut herdr: HerdrAttachStream,
-    _slot: AttachSlot,
+    mut session: ActiveSession,
     key: &str,
     selects_main: bool,
     address: &str,
     deadline: StreamDeadline,
 ) {
-    let _session = SessionGuard::enter();
     // Bind the principal deadline to the relay connection so the ordered 101
     // pump honours it too; run_session re-checks with fresh clocks before
     // every client flush after the lease.
     transport_client.abort.bound(deadline);
 
     let accept = websocket_accept(key);
-    let done_rx = match transport_client.abort.begin_upgrade(&accept) {
-        Ok(rx) => rx,
+    // R3 P1-1: the relay mints the fresh 128-bit grant nonce; the caller no
+    // longer supplies the accept needle. The nonce is the secret marker of
+    // the internal grant header the relay's filter strips from the 101.
+    let (nonce, done_rx) = match transport_client.abort.begin_upgrade() {
+        Ok(pair) => pair,
         Err(UpgradeRefused::Draining) => {
             let _ = respond_json_error(
                 request,
@@ -1065,6 +1247,13 @@ fn run_attach_thread(
             .expect("the static subprotocol is valid header bytes");
         response = response.with_header(protocol_header);
     }
+    // The grant marker is added LAST so the wire tail is
+    // `…Sec-WebSocket-Protocol…\r\nX-Spawn-Upgrade-Grant: <nonce>\r\n\r\n`;
+    // the relay filter strips this exact line (and emits the preceding CRLF)
+    // before the block reaches the browser.
+    let grant_header = Header::from_bytes("X-Spawn-Upgrade-Grant", nonce.as_bytes())
+        .expect("the grant nonce is 32 lowercase hex chars and valid header bytes");
+    response = response.with_header(grant_header);
     let mut upgraded = request.upgrade("websocket", response);
 
     let lease = match done_rx.recv_timeout(UPGRADE_LEASE_WAIT) {
@@ -1106,17 +1295,25 @@ fn run_attach_thread(
             }
         }
     }
+    // R3 P1-4: enforce the COMBINED cap before concatenating the relay's
+    // frozen client→bridge tail: prefix (tiny_http BufReader + bridge) plus
+    // lease.trailing must fit MAX_PIPELINED_UPGRADE (= MAX_CLIENT_BUF).
+    // Overflow is a desync/abuse: reset the leased client fail-closed.
+    if combined_pipeline_too_large(prefix.len(), lease.trailing.len(), max_pipeline) {
+        eprintln!("serve-attach: combined pipeline prefix exceeds {max_pipeline} bytes; resetting");
+        reset_with_linger_zero(lease.client);
+        return;
+    }
     // Byte order: tiny_http BufReader ++ bridge kernel (drained above), then
     // the relay's frozen client→bridge tail, then live reads of the leased
     // socket inside run_session.
     prefix.extend_from_slice(&lease.trailing);
 
-    run_session(lease.client, &mut herdr, prefix, address, deadline);
-    // Run the boundary-safe HerdrAttachStream Drop (finish any partially
-    // written frame, then queue the ordered CLOSE) while the SessionGuard is
-    // still live: the registry count must only reach zero after this teardown
-    // so the serve shutdown wait actually gates it.
-    drop(herdr);
+    run_session(lease.client, &mut session.herdr, prefix, address, deadline);
+    // `session` (ActiveSession) drops here on every return path: herdr's
+    // boundary-safe Drop (finish partial outbound frame, queue ordered
+    // CLOSE) runs first, then the AttachSlot release, then the SessionGuard
+    // decrement that wait_drained gates on.
 }
 
 /// A decoded inbound WebSocket event relevant to the observe session.
@@ -1153,14 +1350,27 @@ enum ParsedFrame {
 
 /// RFC 6455 §7.4.1 close codes a peer may put in a Close frame (the
 /// status-only 1004/1005/1006 and the reserved 1015 are not wire codes).
+/// 1012 (service restart), 1013 (try again later) and 1014 (bad gateway)
+/// are accepted as valid peer codes too.
 fn valid_close_code(code: u16) -> bool {
     matches!(
         code,
-        1000 | 1001 | 1002 | 1003 | 1007 | 1008 | 1009 | 1010 | 1011
+        1000 | 1001
+            | 1002
+            | 1003
+            | 1007
+            | 1008
+            | 1009
+            | 1010
+            | 1011
+            | CLOSE_DRAIN
+            | CLOSE_TRY_AGAIN
+            | CLOSE_BAD_GATEWAY
     ) || (3000..=4999).contains(&code)
 }
 
 /// Streaming RFC 6455 decoder for masked client frames.
+#[derive(Debug)]
 struct WsDecoder {
     buf: Vec<u8>,
     message: Vec<u8>,
@@ -1168,12 +1378,21 @@ struct WsDecoder {
 }
 
 impl WsDecoder {
-    fn new(initial: Vec<u8>) -> Self {
-        Self {
+    /// Create a decoder primed with bytes already drained from the upgraded
+    /// stream and the relay lease tail. A priming buffer over
+    /// [`MAX_CLIENT_BUF`] is a 1009 protocol violation rather than an
+    /// unbounded initial allocation (the session thread's combined pipeline
+    /// cap makes this unreachable in production, but the constructor is
+    /// fail-closed on its own).
+    fn new(initial: Vec<u8>) -> Result<Self, WsProtocolError> {
+        if initial.len() > MAX_CLIENT_BUF {
+            return Err(WsProtocolError::new(CLOSE_TOO_BIG));
+        }
+        Ok(Self {
             buf: initial,
             message: Vec::new(),
             message_opcode: None,
-        }
+        })
     }
 
     /// Bytes currently held for frame parsing (the read loop pauses at the
@@ -1403,6 +1622,16 @@ fn encode_frame(opcode: u8, fin: bool, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
+/// Outcome of a deadline-aware [`WsOut::flush`].
+#[derive(Debug)]
+enum FlushError {
+    /// The session deadline had passed at a loop top before a write (or the
+    /// deadline was already expired on entry): the caller resets the client.
+    Expired,
+    /// The client socket returned a non-`WouldBlock` I/O error.
+    Io(io::Error),
+}
+
 /// Outbound WebSocket byte queue with partial-write tracking, per-frame
 /// boundary records and a hard byte cap.
 #[derive(Default)]
@@ -1431,11 +1660,56 @@ impl WsOut {
         self.push_frame(OP_TEXT, true, value.to_string().as_bytes())
     }
 
+    /// Cap-gated Close encoder; production terminal closes all go through
+    /// the cap-exempt [`WsOut::push_terminal_close`], so this stays for the
+    /// boundary/cap unit test.
+    #[cfg(test)]
     fn push_close(&mut self, code: u16, reason: &[u8]) -> bool {
         let mut payload = Vec::with_capacity(2 + reason.len().min(123));
         payload.extend_from_slice(&code.to_be_bytes());
         payload.extend_from_slice(&close_reason_bytes(reason));
         self.push_frame(OP_CLOSE, true, &payload)
+    }
+
+    /// Enqueue a terminal Close frame EXEMPT from the
+    /// [`MAX_OUTBOUND_BYTES`] data cap. A terminal close is at most ~129
+    /// bytes and must never be suppressed because the queue is already at
+    /// the cap behind a stalled client: callers flush it with the
+    /// deadline-aware [`WsOut::flush`] and then tear the session down.
+    fn push_terminal_close(&mut self, code: u16, reason: &[u8]) {
+        let mut payload = Vec::with_capacity(2 + reason.len().min(123));
+        payload.extend_from_slice(&code.to_be_bytes());
+        payload.extend_from_slice(&close_reason_bytes(reason));
+        let frame = encode_frame(OP_CLOSE, true, &payload);
+        self.bytes.extend_from_slice(&frame);
+        self.frame_ends.push(self.bytes.len());
+    }
+
+    /// Drop the already-flushed prefix of `bytes` and shift every frame-end
+    /// offset by the removed amount, dropping boundaries that fell inside
+    /// the removed prefix. The write cursor resets to 0. Called from
+    /// [`WsOut::flush`] once at least [`WS_COMPACT_AFTER_SENT`] bytes have
+    /// been written or the queue is at its hard cap, so a long-lived
+    /// backlogged session cannot retain the byte history of every frame it
+    /// ever sent (queue stays ~4.06 MiB).
+    fn compact(&mut self) {
+        let sent = self.sent;
+        if sent == 0 {
+            return;
+        }
+        self.bytes.drain(..sent);
+        for end in &mut self.frame_ends {
+            *end = end.saturating_sub(sent);
+        }
+        self.frame_ends.retain(|&end| end > 0);
+        self.sent = 0;
+    }
+
+    /// Compact when the flush progress/cap rule asks for it.
+    fn compact_if_needed(&mut self) {
+        if self.sent >= WS_COMPACT_AFTER_SENT || self.bytes.len() > MAX_OUTBOUND_BYTES {
+            self.compact();
+        }
     }
 
     fn push_pong(&mut self, payload: &[u8]) -> bool {
@@ -1475,28 +1749,43 @@ impl WsOut {
         self.sent >= self.bytes.len()
     }
 
-    /// Write as much queued data as the non-blocking socket accepts. A
-    /// `WouldBlock` leaves the remainder queued for the next poll. Returns
-    /// the number of bytes written by this call (stall-progress tracking).
-    fn flush(&mut self, client: &mut std::net::TcpStream) -> io::Result<usize> {
+    /// Write as much queued data as the non-blocking socket accepts. The
+    /// deadline is checked at the top of every loop iteration, immediately
+    /// before each `write`; an expired deadline returns
+    /// [`FlushError::Expired`] without another write. A `WouldBlock` leaves
+    /// the remainder queued (after a compaction pass) and returns the number
+    /// of bytes written by this call for stall-progress tracking.
+    fn flush(
+        &mut self,
+        client: &mut std::net::TcpStream,
+        deadline: StreamDeadline,
+    ) -> Result<usize, FlushError> {
         let mut written_total = 0;
-        while self.sent < self.bytes.len() {
+        loop {
+            if deadline_expired(deadline) {
+                return Err(FlushError::Expired);
+            }
+            if self.sent >= self.bytes.len() {
+                break;
+            }
             match client.write(&self.bytes[self.sent..]) {
                 Ok(0) => {
-                    return Err(io::Error::new(
+                    return Err(FlushError::Io(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "websocket client write returned 0",
-                    ));
+                    )));
                 }
                 Ok(written) => {
                     self.sent += written;
                     written_total += written;
+                    self.compact_if_needed();
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.compact_if_needed();
                     return Ok(written_total);
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(FlushError::Io(error)),
             }
         }
         self.bytes.clear();
@@ -1505,14 +1794,17 @@ impl WsOut {
         Ok(written_total)
     }
 
-    /// Truncate the queue to the end of the frame currently in flight: the
-    /// first recorded boundary strictly after the write cursor. That frame's
-    /// bytes are kept (so a partially-written frame is finished by the next
-    /// flush), every later whole frame is dropped, and the cursor resets.
-    /// Called when the server starts draining so the subsequent Close 1012 is
-    /// appended at a clean frame boundary (P1-5).
+    /// Truncate the queue at the frame boundary relevant to the write
+    /// cursor. When the cursor is exactly on a boundary (including `sent ==
+    /// 0`, i.e. nothing has been written yet) the ENTIRE queue is cleared:
+    /// a draining session must not send an unsent whole frame ahead of its
+    /// terminal Close. When the cursor is strictly inside a frame, keep that
+    /// frame's unsent tail (`bytes[sent..end]`) so a partially written frame
+    /// is finished by the next flush, and drop every later whole frame.
+    /// Called by [`begin_close`] before appending the terminal Close.
     fn truncate_to_current_frame(&mut self) {
-        if self.sent >= self.bytes.len() {
+        let at_boundary = self.sent == 0 || self.frame_ends.binary_search(&self.sent).is_ok();
+        if at_boundary {
             self.bytes.clear();
             self.sent = 0;
             self.frame_ends.clear();
@@ -1569,7 +1861,12 @@ struct CloseDown {
     wait_echo: bool,
 }
 
-/// Queue a close frame once. `close_sent`/`closing` are the session's state.
+/// Queue a terminal close frame once. `close_sent`/`closing` are the
+/// session's state. The queue is first truncated at the current frame
+/// boundary (finish a partially written frame's tail, drop later whole
+/// frames) and the Close is appended through the cap-exempt
+/// [`WsOut::push_terminal_close`] path so a stalled 4 MiB queue can never
+/// suppress the terminal frame.
 fn begin_close(
     out: &mut WsOut,
     close_sent: &mut bool,
@@ -1582,10 +1879,8 @@ fn begin_close(
         return;
     }
     *close_sent = true;
-    // A terminal close is tiny; if the hard cap rejects it (queue already at
-    // the cap behind a stalled client) the close-grace/flush path still
-    // tears the session down.
-    let _ = out.push_close(code, reason);
+    out.truncate_to_current_frame();
+    out.push_terminal_close(code, reason);
     *closing = Some(CloseDown {
         since: now,
         wait_echo: true,
@@ -1596,6 +1891,18 @@ fn begin_close(
 /// FRESH clock reading (never a frozen `Instant` captured at session start).
 fn deadline_expired(deadline: StreamDeadline) -> bool {
     stream_window(deadline, Clocks::now()) == StreamWindow::Expired
+}
+
+/// Shared deadline-expiry teardown for every [`WsOut::flush`] `Expired` arm:
+/// detach the herdr stream with a best-effort WIRE_CLOSE and reset the WS
+/// socket with `SO_LINGER=0` so no half-written frame reaches the browser.
+/// The [`ActiveSession`] drop still runs the blocking tail/Drop fallback after
+/// `run_session` returns.
+fn expire_session(client: std::net::TcpStream, herdr: &mut HerdrAttachStream) {
+    eprintln!("serve-attach: session deadline expired; resetting client");
+    herdr.queue_close();
+    let _ = herdr.flush_outbound();
+    reset_with_linger_zero(client);
 }
 
 /// Poll timeout: the 200 ms tick, shortened by the principal deadline (its
@@ -1642,7 +1949,18 @@ fn run_session(
     address: &str,
     deadline: StreamDeadline,
 ) {
-    let mut decoder = WsDecoder::new(trailing);
+    // `trailing` is the combined pre-upgrade prefix plus the relay's leased
+    // trailing bytes; `run_attach_thread` enforces their sum <=
+    // MAX_CLIENT_BUF before reaching here, so the constructor cap is
+    // unreachable in production — but handle it fail-closed regardless.
+    let mut decoder = match WsDecoder::new(trailing) {
+        Ok(decoder) => decoder,
+        Err(error) => {
+            eprintln!("serve-attach: initial pipeline exceeds decoder cap: {error:?}");
+            reset_with_linger_zero(client);
+            return;
+        }
+    };
     let mut out = WsOut::default();
     let mut read_chunk = [0_u8; CLIENT_READ_CHUNK];
     // Bytes forwarded to the browser but not yet acknowledged.
@@ -1665,18 +1983,19 @@ fn run_session(
         if !drain_started && draining() {
             drain_started = true;
             herdr.queue_close();
-            // Boundary truncation BEFORE queueing 1012: finish the frame in
-            // flight, drop later queued frames, so the close sits at a clean
-            // frame boundary (P1-5).
-            out.truncate_to_current_frame();
-            begin_close(
-                &mut out,
-                &mut close_sent,
-                &mut closing,
-                CLOSE_DRAIN,
-                b"server draining",
-                now,
-            );
+            // begin_close performs the boundary truncation itself and is a
+            // no-op when a terminal close is already queued; in that case we
+            // must NOT truncate (or otherwise touch) the existing close.
+            if !close_sent {
+                begin_close(
+                    &mut out,
+                    &mut close_sent,
+                    &mut closing,
+                    CLOSE_DRAIN,
+                    b"server draining",
+                    now,
+                );
+            }
         }
 
         // Stall watchdogs: an outstanding ack with no valid ack for 30 s, or
@@ -1719,20 +2038,22 @@ fn run_session(
             }
         }
 
-        // Push queued outbound bytes before waiting. The principal deadline
-        // is evaluated against a fresh clock immediately before the write.
-        if deadline_expired(deadline) {
-            reset_with_linger_zero(client);
-            return;
-        }
-        match out.flush(&mut client) {
+        // Push queued outbound bytes before waiting. `WsOut::flush` checks
+        // the deadline at every loop top immediately before a write and
+        // returns FlushError::Expired; the teardown detaches herdr and
+        // resets the socket with linger zero.
+        match out.flush(&mut client, deadline) {
             Ok(written) => note_write_progress(
                 written,
                 out.pending_bytes(),
                 &mut write_stall_since,
                 Instant::now(),
             ),
-            Err(error) => {
+            Err(FlushError::Expired) => {
+                expire_session(client, herdr);
+                return;
+            }
+            Err(FlushError::Io(error)) => {
                 eprintln!("serve-attach: websocket write: {error}");
                 return;
             }
@@ -1791,20 +2112,20 @@ fn run_session(
             }
         };
 
-        // Service writability immediately after the wait; fresh deadline
-        // check immediately before this flush too.
-        if deadline_expired(deadline) {
-            reset_with_linger_zero(client);
-            return;
-        }
-        match out.flush(&mut client) {
+        // Service writability immediately after the wait; the deadline is
+        // re-checked inside the flush loop against a fresh clock.
+        match out.flush(&mut client, deadline) {
             Ok(written) => note_write_progress(
                 written,
                 out.pending_bytes(),
                 &mut write_stall_since,
                 Instant::now(),
             ),
-            Err(error) => {
+            Err(FlushError::Expired) => {
+                expire_session(client, herdr);
+                return;
+            }
+            Err(FlushError::Io(error)) => {
                 eprintln!("serve-attach: websocket write after poll: {error}");
                 return;
             }
@@ -1903,7 +2224,10 @@ fn run_session(
                         herdr.queue_close();
                         if !close_sent {
                             close_sent = true;
-                            let _ = out.push_close(code.unwrap_or(CLOSE_NORMAL), &[]);
+                            // Echo the client's close code with no reason;
+                            // the terminal frame is cap-exempt so a backed-up
+                            // queue cannot swallow the handshake echo.
+                            out.push_terminal_close(code.unwrap_or(CLOSE_NORMAL), &[]);
                             closing = Some(CloseDown {
                                 since: Instant::now(),
                                 wait_echo: false,
@@ -2039,15 +2363,38 @@ fn run_session(
             }
             if outbound_overflow {
                 // Hard outbound cap hit: never stall silently behind a dead
-                // client. Detach herdr, best-effort 1009 + flush, then drop
-                // the client (the session thread returns and the guard frees).
+                // client. Detach herdr, flush what the socket accepts, append
+                // a cap-exempt 1009 terminal close and flush it with the
+                // same deadline discipline, then return (the ActiveSession
+                // drop releases slot/guard and the herdr Drop does its
+                // blocking tail/WIRE_CLOSE fallback).
                 eprintln!(
                     "serve-attach: outbound queue exceeded {MAX_OUTBOUND_BYTES} bytes; disconnecting 1009"
                 );
                 herdr.queue_close();
-                let _ = out.flush(&mut client);
-                let _ = out.push_close(CLOSE_TOO_BIG, b"outbound queue limit");
-                let _ = out.flush(&mut client);
+                match out.flush(&mut client, deadline) {
+                    Ok(_) => {}
+                    Err(FlushError::Expired) => {
+                        expire_session(client, herdr);
+                        return;
+                    }
+                    Err(FlushError::Io(error)) => {
+                        eprintln!("serve-attach: websocket overflow drain write: {error}");
+                        return;
+                    }
+                }
+                out.push_terminal_close(CLOSE_TOO_BIG, b"outbound queue limit");
+                match out.flush(&mut client, deadline) {
+                    Ok(_) => {}
+                    Err(FlushError::Expired) => {
+                        expire_session(client, herdr);
+                        return;
+                    }
+                    Err(FlushError::Io(error)) => {
+                        eprintln!("serve-attach: websocket 1009 close write: {error}");
+                        return;
+                    }
+                }
                 let _ = herdr.flush_outbound();
                 return;
             }
@@ -2156,7 +2503,8 @@ mod tests {
 
     #[test]
     fn decoder_reads_masked_text_and_rejects_unmasked() {
-        let mut decoder = WsDecoder::new(Vec::new());
+        let mut decoder =
+            WsDecoder::new(Vec::new()).expect("empty initial buffer is within MAX_CLIENT_BUF");
         decoder
             .push(&masked_frame(OP_TEXT, true, b"hello", [1, 2, 3, 4]))
             .expect("a small frame fits the decoder cap");
@@ -2167,14 +2515,16 @@ mod tests {
         assert_eq!(decoder.next_event().unwrap(), None);
 
         // Unmasked client frame → 1002 protocol error.
-        let mut bad = WsDecoder::new(vec![0x81, 0x05, b'h', b'e', b'l', b'l', b'o']);
+        let mut bad = WsDecoder::new(vec![0x81, 0x05, b'h', b'e', b'l', b'l', b'o'])
+            .expect("small unmasked frame fits the decoder cap");
         let error = bad.next_event().unwrap_err();
         assert_eq!(error.code, CLOSE_PROTOCOL);
     }
 
     #[test]
     fn decoder_reassembles_fragments_and_pings() {
-        let mut decoder = WsDecoder::new(Vec::new());
+        let mut decoder =
+            WsDecoder::new(Vec::new()).expect("empty initial buffer is within MAX_CLIENT_BUF");
         decoder
             .push(&masked_frame(OP_TEXT, false, b"ab", [9, 8, 7, 6]))
             .expect("fragment fits cap");
@@ -2186,7 +2536,8 @@ mod tests {
             Some(WsEvent::Text(b"abcd".to_vec()))
         );
 
-        let mut ping = WsDecoder::new(Vec::new());
+        let mut ping =
+            WsDecoder::new(Vec::new()).expect("empty initial buffer is within MAX_CLIENT_BUF");
         ping.push(&masked_frame(OP_PING, true, b"hi", [1, 1, 1, 1]))
             .expect("ping fits cap");
         assert_eq!(
@@ -2199,11 +2550,12 @@ mod tests {
     fn decoder_rejects_rsv_bits_and_non_minimal_lengths() {
         // RSV1 set on a masked text frame → 1002.
         let rsv = vec![0x91, 0x85, 1, 2, 3, 4, b'h', b'e', b'l', b'l', b'o'];
-        let mut decoder = WsDecoder::new(rsv);
+        let mut decoder = WsDecoder::new(rsv).expect("RSV test buffer is tiny");
         assert_eq!(decoder.next_event().unwrap_err().code, CLOSE_PROTOCOL);
 
         // 126 length encoding declaring 5 (< 126): non-minimal → 1002.
-        let mut short126 = WsDecoder::new(vec![0x81, 0xFE, 0x00, 0x05]);
+        let mut short126 =
+            WsDecoder::new(vec![0x81, 0xFE, 0x00, 0x05]).expect("short 126 test buffer is tiny");
         assert_eq!(
             short126.next_event().unwrap_err().code,
             CLOSE_PROTOCOL,
@@ -2211,7 +2563,8 @@ mod tests {
         );
 
         // 127 length encoding declaring 5 (< 65536): non-minimal → 1002.
-        let mut short127 = WsDecoder::new(vec![0x81, 0xFF, 0, 0, 0, 0, 0, 0, 0, 5]);
+        let mut short127 = WsDecoder::new(vec![0x81, 0xFF, 0, 0, 0, 0, 0, 0, 0, 5])
+            .expect("short 127 test buffer is tiny");
         assert_eq!(
             short127.next_event().unwrap_err().code,
             CLOSE_PROTOCOL,
@@ -2232,7 +2585,8 @@ mod tests {
             frame.push(byte ^ mask[index % 4]);
         }
         assert_eq!(frame[1] & 0x7F, 126, "test frame uses the 126 form");
-        let mut ok = WsDecoder::new(Vec::new());
+        let mut ok =
+            WsDecoder::new(Vec::new()).expect("empty initial buffer is within MAX_CLIENT_BUF");
         ok.push(&frame).expect("126-byte frame fits cap");
         assert_eq!(ok.next_event().unwrap(), Some(WsEvent::Binary(payload)));
     }
@@ -2241,27 +2595,40 @@ mod tests {
     fn decoder_validates_close_codes_and_reason_utf8() {
         // Disallowed close code 1004 → 1002.
         let bad_code = masked_frame(OP_CLOSE, true, &[0x03, 0xFC], [1, 2, 3, 4]);
-        let mut decoder = WsDecoder::new(bad_code);
+        let mut decoder = WsDecoder::new(bad_code).expect("close-code test frame is tiny");
         assert_eq!(decoder.next_event().unwrap_err().code, CLOSE_PROTOCOL);
 
         // Status-only 1006 is not a valid wire close code → 1002.
         let code_1006 = masked_frame(OP_CLOSE, true, &[0x03, 0x8A], [1, 2, 3, 4]);
-        let mut decoder = WsDecoder::new(code_1006);
+        let mut decoder = WsDecoder::new(code_1006).expect("1006 test frame is tiny");
         assert_eq!(decoder.next_event().unwrap_err().code, CLOSE_PROTOCOL);
 
         // Bad UTF-8 reason with a valid code → 1007.
         let bad_utf8 = masked_frame(OP_CLOSE, true, &[0x03, 0xE8, 0xFF, 0xFE], [1, 2, 3, 4]);
-        let mut decoder = WsDecoder::new(bad_utf8);
+        let mut decoder = WsDecoder::new(bad_utf8).expect("utf8 test frame is tiny");
         assert_eq!(decoder.next_event().unwrap_err().code, CLOSE_BAD_UTF8);
 
         // Allowed codes and a UTF-8 reason pass.
         for code in [
-            1000_u16, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 3000, 4999,
+            1000_u16,
+            1001,
+            1002,
+            1003,
+            1007,
+            1008,
+            1009,
+            1010,
+            1011,
+            CLOSE_DRAIN,
+            CLOSE_TRY_AGAIN,
+            CLOSE_BAD_GATEWAY,
+            3000,
+            4999,
         ] {
             let mut payload = code.to_be_bytes().to_vec();
             payload.extend_from_slice(b"bye");
             let frame = masked_frame(OP_CLOSE, true, &payload, [4, 3, 2, 1]);
-            let mut decoder = WsDecoder::new(frame);
+            let mut decoder = WsDecoder::new(frame).expect("close-code test frame is tiny");
             assert_eq!(
                 decoder.next_event().unwrap(),
                 Some(WsEvent::Close { code: Some(code) }),
@@ -2271,7 +2638,7 @@ mod tests {
 
         // Empty close payload is a valid close with no code.
         let empty = masked_frame(OP_CLOSE, true, &[], [1, 2, 3, 4]);
-        let mut decoder = WsDecoder::new(empty);
+        let mut decoder = WsDecoder::new(empty).expect("empty close frame is tiny");
         assert_eq!(
             decoder.next_event().unwrap(),
             Some(WsEvent::Close { code: None })
@@ -2280,7 +2647,8 @@ mod tests {
 
     #[test]
     fn decoder_buffer_cap_rejects_overflow() {
-        let mut decoder = WsDecoder::new(Vec::new());
+        let mut decoder =
+            WsDecoder::new(Vec::new()).expect("empty initial buffer is within MAX_CLIENT_BUF");
         decoder
             .push(&vec![0_u8; MAX_CLIENT_BUF])
             .expect("exactly the cap is accepted");
@@ -2347,16 +2715,31 @@ mod tests {
         assert_eq!(out.frame_ends.len(), 2);
         assert_eq!(out.frame_ends[1], out.bytes.len());
 
-        // Cursor exactly at a boundary: the whole next frame is kept.
+        // Cursor exactly at a recorded boundary (end of frame one): R3
+        // semantics CLEAR the whole queue — no unsent whole frame may sit
+        // ahead of the terminal Close that begin_close appends.
         let mut at_boundary = WsOut::default();
         assert!(at_boundary.push_frame(OP_TEXT, true, b"one"));
         assert!(at_boundary.push_frame(OP_TEXT, true, b"two"));
         let end_first = at_boundary.frame_ends[0];
-        let end_second = at_boundary.frame_ends[1];
         at_boundary.sent = end_first;
         at_boundary.truncate_to_current_frame();
-        assert_eq!(at_boundary.bytes.len(), end_second - end_first);
-        assert_eq!(at_boundary.frame_ends, vec![at_boundary.bytes.len()]);
+        assert_eq!(at_boundary.bytes.len(), 0);
+        assert_eq!(at_boundary.sent, 0);
+        assert!(at_boundary.frame_ends.is_empty());
+        // The terminal close is then appended as the sole frame and is
+        // cap-exempt via push_terminal_close.
+        at_boundary.push_terminal_close(CLOSE_DRAIN, b"server draining");
+        assert_eq!(at_boundary.frame_ends.len(), 1);
+        assert_eq!(at_boundary.frame_ends[0], at_boundary.bytes.len());
+
+        // Cursor at sent == 0 (nothing written): likewise a full clear even
+        // though 0 is not itself a recorded frame end.
+        let mut at_zero = WsOut::default();
+        assert!(at_zero.push_frame(OP_TEXT, true, b"queued"));
+        at_zero.truncate_to_current_frame();
+        assert!(at_zero.bytes.is_empty());
+        assert!(at_zero.frame_ends.is_empty());
 
         // Fully flushed queue truncates to empty.
         let mut flushed = WsOut::default();
@@ -2365,6 +2748,172 @@ mod tests {
         flushed.truncate_to_current_frame();
         assert!(flushed.bytes.is_empty());
         assert!(flushed.frame_ends.is_empty());
+    }
+
+    #[test]
+    fn ws_out_compacts_after_sent_threshold() {
+        // Four 20 KiB frames (~80 KiB queued, above WS_COMPACT_AFTER_SENT).
+        let payload = vec![b'a'; 20 * 1024];
+        let mut out = WsOut::default();
+        for _ in 0..4 {
+            assert!(out.push_frame(OP_BINARY, true, &payload));
+        }
+        assert!(out.bytes.len() > WS_COMPACT_AFTER_SENT);
+        let sent = WS_COMPACT_AFTER_SENT;
+        let expected_tail = out.bytes[sent..].to_vec();
+
+        // Compact drops the flushed prefix and shifts every boundary offset.
+        out.sent = sent;
+        out.compact();
+        assert_eq!(out.sent, 0);
+        assert_eq!(out.bytes, expected_tail);
+        for end in &out.frame_ends {
+            assert!(*end > 0 && *end <= out.bytes.len(), "boundary {end} valid");
+        }
+
+        // The compacted remainder flushes whole over a loopback TCP pair and
+        // the peer receives exactly the retained tail.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let mut peer = listener.accept().unwrap().0;
+        client.set_nonblocking(true).unwrap();
+        let written = out
+            .flush(&mut client, StreamDeadline::Unbounded)
+            .expect("unbounded deadline drains the compacted queue");
+        assert_eq!(written, expected_tail.len());
+        assert!(out.is_flushed());
+        let mut received = vec![0_u8; expected_tail.len()];
+        std::io::Read::read_exact(&mut peer, &mut received).unwrap();
+        assert_eq!(received, expected_tail);
+    }
+
+    #[test]
+    fn ws_out_flush_expired_deadline_returns_expired_and_writes_nothing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let mut peer = listener.accept().unwrap().0;
+        client.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+
+        let mut out = WsOut::default();
+        assert!(out.push_text_json(&serde_json::json!({"type": "ready"})));
+        let queued_len = out.bytes.len();
+
+        // A deadline one second in the past is Expired at the loop top,
+        // before any write syscall.
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("the clock is at least one second past the epoch");
+        let deadline = StreamDeadline::Monotonic { closes_at: past };
+        match out.flush(&mut client, deadline) {
+            Err(FlushError::Expired) => {}
+            Ok(written) => panic!("expected Expired, got Ok({written})"),
+            Err(FlushError::Io(error)) => panic!("expected Expired, got Io({error})"),
+        }
+
+        // The queue is untouched (no partial clear) and the peer has received
+        // zero bytes (nonblocking read reports WouldBlock).
+        assert_eq!(out.bytes.len(), queued_len);
+        assert_eq!(out.sent, 0);
+        let mut buf = [0_u8; 64];
+        match std::io::Read::read(&mut peer, &mut buf) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Ok(0) => panic!("peer saw EOF; the client must not have written"),
+            Ok(n) => panic!("peer read {n} bytes despite Expired"),
+            Err(error) => panic!("unexpected peer read error: {error}"),
+        }
+    }
+
+    #[test]
+    fn first_connection_header_rule_table() {
+        // P1-2 parity with tiny_http 0.12's FIRST Connection header lookup:
+        // only `header_values(request, "Connection").first()` is inspected;
+        // comma tokens are split and strict-OWS trimmed before an exact
+        // case-insensitive `upgrade` match.
+        assert!(first_connection_is_upgrade(&["upgrade"]));
+        assert!(first_connection_is_upgrade(&["Upgrade"]));
+        assert!(first_connection_is_upgrade(&["UPGRADE"]));
+        assert!(first_connection_is_upgrade(&["keep-alive, Upgrade"]));
+        assert!(first_connection_is_upgrade(&["upgrade, keep-alive"]));
+        assert!(first_connection_is_upgrade(&["  upgrade  "]));
+        assert!(first_connection_is_upgrade(&["\tupgrade\t"]));
+        assert!(first_connection_is_upgrade(&["keep-alive ,\tupgrade"]));
+        assert_eq!(trim_ows("  \t upgrade \t "), "upgrade");
+        assert_eq!(trim_ows(" \t"), "");
+
+        // A second Connection header is never inspected (first-header rule).
+        assert!(!first_connection_is_upgrade(&["keep-alive", "upgrade"]));
+        // Exact-token semantics: loose substring lookalikes do not match.
+        assert!(!first_connection_is_upgrade(&["keep-alive"]));
+        assert!(!first_connection_is_upgrade(&["upgradex"]));
+        assert!(!first_connection_is_upgrade(&["x-upgrade"]));
+        assert!(!first_connection_is_upgrade(&[""]));
+        assert!(!first_connection_is_upgrade(&[" , "]));
+        assert!(!first_connection_is_upgrade(&["keep-alive, ,"]));
+    }
+
+    /// A reader that always fails, for the ticket body error classification.
+    struct FailingTicketReader;
+
+    impl io::Read for FailingTicketReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "boom"))
+        }
+    }
+
+    #[test]
+    fn ticket_body_reader_caps_and_classifies() {
+        // A small body is returned verbatim.
+        let small = b"{}";
+        let body = read_ticket_body_from(&mut small.as_slice()).expect("small body ok");
+        assert_eq!(body, b"{}");
+
+        // Exactly TICKET_BODY_LIMIT bytes is accepted.
+        let exact = vec![b'x'; TICKET_BODY_LIMIT];
+        let body = read_ticket_body_from(&mut exact.as_slice()).expect("exact cap ok");
+        assert_eq!(body.len(), TICKET_BODY_LIMIT);
+
+        // One byte over the limit is classified TooLarge (the take cap is
+        // LIMIT + 1 so the overshoot is observable).
+        let over = vec![b'x'; TICKET_BODY_LIMIT + 1];
+        match read_ticket_body_from(&mut over.as_slice()) {
+            Err(TicketBodyError::TooLarge) => {}
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+
+        // A reader failure is classified ReadFailed with the original error.
+        match read_ticket_body_from(&mut FailingTicketReader) {
+            Err(TicketBodyError::ReadFailed(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+            }
+            other => panic!("expected ReadFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decoder_new_rejects_over_cap_initial_buffer() {
+        // The constructor cap mirrors the push cap: an initial pipeline
+        // buffer over MAX_CLIENT_BUF fails closed with 1009.
+        let huge = vec![0_u8; MAX_CLIENT_BUF + 1];
+        let error = WsDecoder::new(huge).expect_err("over-cap initial buffer rejected");
+        assert_eq!(error.code, CLOSE_TOO_BIG);
+        assert!(WsDecoder::new(vec![0_u8; MAX_CLIENT_BUF]).is_ok());
+    }
+
+    #[test]
+    fn combined_pipeline_cap_predicate_table() {
+        let cap = usize::try_from(MAX_PIPELINED_UPGRADE).expect("cap fits usize");
+        assert!(!combined_pipeline_too_large(0, 0, cap));
+        assert!(!combined_pipeline_too_large(cap, 0, cap));
+        assert!(!combined_pipeline_too_large(0, cap, cap));
+        assert!(!combined_pipeline_too_large(cap - 1, 1, cap));
+        assert!(combined_pipeline_too_large(cap, 1, cap));
+        assert!(combined_pipeline_too_large(1, cap, cap));
+        assert!(combined_pipeline_too_large(cap, cap, cap));
+        // Saturating addition: absurd lengths must not overflow/panic.
+        assert!(combined_pipeline_too_large(usize::MAX, usize::MAX, cap));
     }
 
     #[test]

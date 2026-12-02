@@ -106,6 +106,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::net::sockopt;
@@ -204,13 +205,35 @@ enum Ask {
     /// End its answer here, with these last bytes if that can still be in
     /// order (module doc).
     Finish(&'static [u8]),
-    /// Begin an ordered WebSocket upgrade handoff (issue #452 2A, R2): the
+    /// Begin an ordered WebSocket upgrade handoff (issue #452 2A, R3): the
     /// handler has validated the request and will write the `101` through
-    /// `tiny_http::Request::upgrade`; `accept` is the exact
-    /// `Sec-WebSocket-Accept` value the relay must stream-scan for. The loop
-    /// answers the begin on the registered begin channel and then drives the
-    /// ordered `Upgrading` state until the lease is granted or refused.
-    BeginUpgrade { accept: String },
+    /// `tiny_http::Request::upgrade`; `nonce` is the fresh 128-bit CSPRNG
+    /// grant nonce the handler adds as the last `X-Spawn-Upgrade-Grant`
+    /// response header and the relay's streaming filter recognizes and
+    /// strips from the bytes that reach the real client. The loop answers
+    /// the begin on the registered begin channel and then drives the ordered
+    /// `Upgrading` state until the lease is granted or refused.
+    BeginUpgrade { nonce: String },
+}
+
+/// Hex alphabet for the 128-bit upgrade grant nonce, lowercase.
+const GRANT_NONCE_HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// Mint a fresh 128-bit CSPRNG nonce rendered as exactly 32 lowercase hex
+/// chars. The nonce is the relay's secret marker for its own grant line:
+/// only a streamed `X-Spawn-Upgrade-Grant` line carrying this exact value
+/// is removed before the `101` reaches the browser.
+fn mint_grant_nonce() -> String {
+    let mut raw = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .expect("ring SystemRandom fills a fixed 16-byte buffer");
+    let mut nonce = String::with_capacity(32);
+    for byte in raw {
+        nonce.push(char::from(GRANT_NONCE_HEX[(byte >> 4) as usize]));
+        nonce.push(char::from(GRANT_NONCE_HEX[(byte & 0x0f) as usize]));
+    }
+    nonce
 }
 
 /// The raw client socket handed to a WebSocket handler after a successful
@@ -381,30 +404,34 @@ impl TransportAbort {
         self.gate.severed()
     }
 
-    /// Begin an ordered WebSocket upgrade handoff (issue #452 2A, R2).
+    /// Begin an ordered WebSocket upgrade handoff (issue #452 2A, R3).
     ///
     /// The caller has completed all HTTP/WS validation and authorization and
-    /// still owns the tiny_http [`Request`]. This registers the two oneshot
-    /// channels and asks the relay to move the connection into its ordered
-    /// `Upgrading` state. On the immediate begin ack (`Ok(())`) the caller
-    /// must then call `Request::upgrade("websocket", …)`: tiny_http writes
-    /// the `101` (ordered behind any earlier pipelined response) to the
-    /// bridge, and the relay pumps it to the real client while scanning for
-    /// the exact `Sec-WebSocket-Accept` header and the header-block
-    /// terminator. The returned receiver yields the final
-    /// [`UpgradeOutcome::Granted`] lease (real client socket plus the frozen
-    /// client→bridge tail) once the whole `101` is flushed to the client.
+    /// still owns the tiny_http [`Request`]. This mints a fresh 128-bit
+    /// grant nonce, registers the two oneshot channels and asks the relay
+    /// to move the connection into its ordered `Upgrading` state. On the
+    /// immediate begin ack (`Ok(())`) the caller receives the nonce and must
+    /// add it as the `X-Spawn-Upgrade-Grant` header of the `101` response
+    /// (last header, immediately before the empty line) and then call
+    /// `Request::upgrade("websocket", …)`: tiny_http writes the `101`
+    /// (ordered behind any earlier pipelined response) to the bridge, and
+    /// the relay pumps the filtered block to the real client — the grant
+    /// line is stripped — while recognizing the nonce and the header-block
+    /// terminator across chunk boundaries. The returned receiver yields the
+    /// final [`UpgradeOutcome::Granted`] lease (real client socket plus the
+    /// frozen client→bridge tail) once the whole filtered `101` is flushed
+    /// to the client.
     ///
     /// An immediate [`UpgradeRefused`] means the caller must answer the
     /// original request through tiny_http with a JSON error (503 draining /
     /// 502 otherwise); the connection is left relayed as before.
     pub(super) fn begin_upgrade(
         &self,
-        accept_header: &str,
-    ) -> Result<mpsc::Receiver<UpgradeOutcome>, UpgradeRefused> {
+    ) -> Result<(String, mpsc::Receiver<UpgradeOutcome>), UpgradeRefused> {
         if self.gate.severed() {
             return Err(UpgradeRefused::Severed);
         }
+        let nonce = mint_grant_nonce();
         let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
         let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
         self.door.register_begin_reply(self.connection, begin_tx);
@@ -412,11 +439,11 @@ impl TransportAbort {
         self.door.ask(
             self.connection,
             Ask::BeginUpgrade {
-                accept: accept_header.to_owned(),
+                nonce: nonce.clone(),
             },
         );
         match begin_rx.recv_timeout(ASK_WAIT) {
-            Ok(Ok(())) => Ok(done_rx),
+            Ok(Ok(())) => Ok((nonce, done_rx)),
             Ok(Err(reason)) => {
                 self.door.remove_begin_reply(self.connection);
                 self.door.remove_upgrade_reply(self.connection);
@@ -967,71 +994,206 @@ struct Drain {
     key: SocketAddr,
 }
 
-/// Streaming matcher for the exact `101` header block tiny_http writes for
-/// an upgrade: the caller header line `Sec-WebSocket-Accept: <accept>`
-/// (the accept value is the one the handler asked the relay to scan for)
-/// followed by the header-block terminator `\r\n\r\n` (a
-/// `Sec-WebSocket-Protocol` line may sit between the accept line and the
-/// terminator). Feeding is byte-wise and state carries across reads.
-struct UpgradeScan {
-    /// The exact accept header line prefix plus the expected accept value.
-    needle: Vec<u8>,
-    /// Bytes of `needle` matched so far.
-    at: usize,
-    /// Bytes of the terminator `\r\n\r\n` matched after the needle completed.
-    end_at: usize,
-    /// The accept header and the terminator have both been streamed.
-    complete: bool,
+/// Length of the fresh grant nonce: 128 bits rendered as 32 hex chars.
+const GRANT_NONCE_LEN: usize = 32;
+/// The grant header marker after its leading CRLF: ASCII case-insensitive
+/// `x-spawn-upgrade-grant` plus the exact `: ` separator (23 bytes). The
+/// marker as matched includes the preceding `\r\n`, which terminates the
+/// previous header line and is emitted even when the grant line is stripped.
+const GRANT_MARKER: &[u8] = b"\r\nx-spawn-upgrade-grant: ";
+
+/// Phase of the [`UpgradeGrantFilter`] byte automaton.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrantPhase {
+    /// Scanning the `101` block for the grant marker.
+    Scan,
+    /// The marker matched; matching the exact 32-hex nonce.
+    Nonce,
+    /// The nonce matched; matching the grant line's trailing CRLF.
+    LineEnd,
+    /// The real grant line was stripped; forwarding while watching for the
+    /// header block's empty-line CRLF.
+    AfterGrant,
+    /// The header block is complete; every later byte passes through.
+    Done,
 }
 
-impl UpgradeScan {
-    fn new(accept: &str) -> Self {
-        let mut needle = Vec::with_capacity(b"Sec-WebSocket-Accept: ".len() + accept.len());
-        needle.extend_from_slice(b"Sec-WebSocket-Accept: ");
-        needle.extend_from_slice(accept.as_bytes());
+/// Streaming filter that removes the relay's own `X-Spawn-Upgrade-Grant`
+/// line from the `101` block before the bytes reach the real browser
+/// client (issue #452 2A, R3).
+///
+/// The session thread adds the grant header LAST, so the wire tail is
+/// `…<previous header>\r\nX-Spawn-Upgrade-Grant: <nonce>\r\n\r\n`. The
+/// leading CRLF (the previous line's ending) is emitted; the grant name
+/// through its own trailing CRLF is stripped whole; the block's empty-line
+/// CRLF is forwarded and completes the filter. A candidate with a mismatched
+/// name or nonce is released verbatim and scanning resumes, so a spoofed or
+/// pipelined look-alike cannot desynchronize the stream.
+///
+/// Matching is byte-wise across arbitrary chunk boundaries with a bounded
+/// holdback (at most the 25-byte marker + 32 nonce bytes + 2 line-ending
+/// bytes): no chunk is buffered wholesale and only committable output is
+/// returned from [`UpgradeGrantFilter::feed`].
+struct UpgradeGrantFilter {
+    /// The expected 32 lowercase hex nonce bytes.
+    nonce: [u8; GRANT_NONCE_LEN],
+    phase: GrantPhase,
+    /// Candidate bytes withheld until the line proves to be the real grant.
+    hold: Vec<u8>,
+    /// Matched length of [`GRANT_MARKER`] while in [`GrantPhase::Scan`].
+    marker_at: usize,
+    /// Matched nonce bytes while in [`GrantPhase::Nonce`].
+    nonce_at: usize,
+    /// Matched trailing CRLF prefix in [`GrantPhase::LineEnd`], and the
+    /// block-terminator CRLF prefix in [`GrantPhase::AfterGrant`].
+    end_at: usize,
+}
+
+impl UpgradeGrantFilter {
+    fn new(nonce: &str) -> Self {
+        let mut bytes = [0_u8; GRANT_NONCE_LEN];
+        bytes.copy_from_slice(nonce.as_bytes());
         Self {
-            needle,
-            at: 0,
+            nonce: bytes,
+            phase: GrantPhase::Scan,
+            hold: Vec::new(),
+            marker_at: 0,
+            nonce_at: 0,
             end_at: 0,
-            complete: false,
         }
     }
 
-    /// Feed bytes read from the bridge. Returns `true` once the complete
-    /// `101` header block (accept anchor + `\r\n\r\n`) has been seen.
-    fn feed(&mut self, bytes: &[u8]) -> bool {
-        const TERMINATOR: &[u8] = b"\r\n\r\n";
-        if self.complete {
-            return true;
+    /// Whether the filtered `101` header block (grant line removed, empty
+    /// line forwarded) has been streamed completely.
+    fn complete(&self) -> bool {
+        self.phase == GrantPhase::Done
+    }
+
+    /// Feed a chunk read from the bridge; return exactly the bytes that may
+    /// be written to the real client. Held candidate bytes are released
+    /// verbatim if a candidate proves not to be the grant line.
+    fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(chunk.len());
+        for &byte in chunk {
+            self.byte(byte, &mut out);
         }
-        for &byte in bytes {
-            if self.at < self.needle.len() {
-                if byte == self.needle[self.at] {
-                    self.at += 1;
-                    if self.at == self.needle.len() {
-                        // The accept anchor is complete; hunt the terminator
-                        // from the next byte.
-                        self.end_at = 0;
-                    }
-                } else {
-                    // Restart the anchor match; the mismatching byte may
-                    // itself be the anchor's first byte (`S`, which also
-                    // occurs inside base64 accept values).
-                    self.at = usize::from(byte == self.needle[0]);
-                }
-            } else if byte == TERMINATOR[self.end_at] {
-                self.end_at += 1;
-                if self.end_at == TERMINATOR.len() {
-                    self.complete = true;
-                    return true;
-                }
-            } else {
-                // A partial terminator prefix may start at this byte (the
-                // last matched `\r` can begin a fresh candidate).
-                self.end_at = usize::from(byte == TERMINATOR[0]);
+        out
+    }
+
+    fn byte(&mut self, byte: u8, out: &mut Vec<u8>) {
+        match self.phase {
+            GrantPhase::Done => out.push(byte),
+            GrantPhase::AfterGrant => self.after_grant_byte(byte, out),
+            GrantPhase::Scan => self.scan_byte(byte, out),
+            GrantPhase::Nonce => self.nonce_byte(byte, out),
+            GrantPhase::LineEnd => self.line_end_byte(byte, out),
+        }
+    }
+
+    /// Case-insensitive comparison for the ASCII letter positions of the
+    /// marker; every other marker byte (`\r`, `\n`, `-`, `:`, space) is
+    /// exact.
+    fn marker_matches(wanted: u8, got: u8) -> bool {
+        if wanted.is_ascii_alphabetic() {
+            wanted.eq_ignore_ascii_case(&got)
+        } else {
+            wanted == got
+        }
+    }
+
+    fn scan_byte(&mut self, byte: u8, out: &mut Vec<u8>) {
+        let at = self.marker_at;
+        if at < GRANT_MARKER.len() && Self::marker_matches(GRANT_MARKER[at], byte) {
+            self.hold.push(byte);
+            self.marker_at = at + 1;
+            if self.marker_at == GRANT_MARKER.len() {
+                // The marker's leading CRLF ends the previous header line and
+                // goes out now; the name/colon/space span stays held until
+                // the nonce and line ending prove this is the real grant.
+                out.extend_from_slice(&self.hold[..2]);
+                self.hold.drain(..2);
+                self.phase = GrantPhase::Nonce;
+                self.nonce_at = 0;
             }
+            return;
         }
-        false
+        // The partial candidate failed: release every withheld byte verbatim
+        // and retry the offending byte as a possible fresh marker start
+        // (the marker begins with `\r`, its only CR).
+        out.extend_from_slice(&self.hold);
+        self.hold.clear();
+        self.marker_at = 0;
+        if byte == GRANT_MARKER[0] {
+            self.hold.push(byte);
+            self.marker_at = 1;
+        } else {
+            out.push(byte);
+        }
+    }
+
+    fn nonce_byte(&mut self, byte: u8, out: &mut Vec<u8>) {
+        if self.nonce_at < GRANT_NONCE_LEN && byte == self.nonce[self.nonce_at] {
+            self.hold.push(byte);
+            self.nonce_at += 1;
+            if self.nonce_at == GRANT_NONCE_LEN {
+                self.phase = GrantPhase::LineEnd;
+                self.end_at = 0;
+            }
+            return;
+        }
+        self.reject_candidate(byte, out);
+    }
+
+    fn line_end_byte(&mut self, byte: u8, out: &mut Vec<u8>) {
+        match self.end_at {
+            0 if byte == b'\r' => {
+                self.hold.push(byte);
+                self.end_at = 1;
+            }
+            1 if byte == b'\n' => {
+                // The real grant line is complete: the whole held span
+                // (name prefix + exact nonce + trailing CRLF) is stripped.
+                self.hold.clear();
+                self.phase = GrantPhase::AfterGrant;
+                self.end_at = 0;
+            }
+            _ => self.reject_candidate(byte, out),
+        }
+    }
+
+    /// A held candidate failed validation: flush all withheld bytes plus
+    /// `byte` verbatim, reset the automaton and let `byte` start a fresh
+    /// marker scan if it is a CR.
+    fn reject_candidate(&mut self, byte: u8, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.hold);
+        self.hold.clear();
+        self.marker_at = 0;
+        self.nonce_at = 0;
+        self.end_at = 0;
+        self.phase = GrantPhase::Scan;
+        if byte == GRANT_MARKER[0] {
+            self.hold.push(byte);
+            self.marker_at = 1;
+        } else {
+            out.push(byte);
+        }
+    }
+
+    /// After the grant line: forward everything, detecting the header
+    /// block's empty-line CRLF at the current line start.
+    fn after_grant_byte(&mut self, byte: u8, out: &mut Vec<u8>) {
+        out.push(byte);
+        if self.end_at == 0 {
+            if byte == b'\r' {
+                self.end_at = 1;
+            }
+        } else if byte == b'\n' {
+            self.phase = GrantPhase::Done;
+            self.end_at = 0;
+        } else {
+            // A partial CRLF prefix restarts at this byte if it is itself CR.
+            self.end_at = usize::from(byte == b'\r');
+        }
     }
 }
 
@@ -1043,7 +1205,8 @@ impl UpgradeScan {
 /// thread after the grant.
 struct Upgrading {
     open: Open,
-    scan: UpgradeScan,
+    /// Streams the `101` and strips the grant line before client writes.
+    filter: UpgradeGrantFilter,
     /// Final outcome channel held until grant/fail.
     done: mpsc::Sender<UpgradeOutcome>,
     /// When this state was entered (safety timeout).
@@ -1059,7 +1222,7 @@ enum Connection {
 }
 
 /// What `poll` waited on.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Source {
     Wake,
     Listener,
@@ -1263,15 +1426,33 @@ impl Relay {
                         sooner(at);
                     }
                     sooner(up.started + UPGRADE_HANDSHAKE_TIMEOUT);
-                    // Bridge output (the `101`) is always read and scanned;
-                    // the client is only waited on for writability while a
-                    // queued tail of the `101` waits to be flushed. Client
-                    // reads stay frozen until the lease is granted.
-                    sources.push(Source::Bridge(id));
-                    fds.push(PollFd::new(&up.open.bridge, PollFlags::IN));
-                    if !up.open.down.is_empty() {
-                        sources.push(Source::Client(id));
-                        fds.push(PollFd::new(&up.open.client, PollFlags::OUT));
+                    // Client first, so the ready-source aggregation merges
+                    // both sockets into one `(id, client_ready,
+                    // bridge_ready)` turn exactly as for `Open`. With no
+                    // queued down bytes the client is waited on for IN: a
+                    // clean browser close is a TCP FIN that poll reports as
+                    // POLLIN with a zero read (an empty interest mask would
+                    // NOT surface that FIN — verified against Linux poll
+                    // semantics — and the handoff would stall to its
+                    // timeout). The turn's liveness probe reads the EOF or
+                    // the one byte a half-closed client still buffered.
+                    // While a tail of the filtered `101` waits, the client
+                    // is waited on for writability.
+                    sources.push(Source::Client(id));
+                    fds.push(PollFd::new(
+                        &up.open.client,
+                        if up.open.down.is_empty() {
+                            PollFlags::IN
+                        } else {
+                            PollFlags::OUT
+                        },
+                    ));
+                    // Bridge output (the `101` with its grant line) is read
+                    // only with nothing queued to the client, keeping the
+                    // byte order strict (same discipline as `Open::turn`).
+                    if up.open.down.is_empty() {
+                        sources.push(Source::Bridge(id));
+                        fds.push(PollFd::new(&up.open.bridge, PollFlags::IN));
                     }
                 }
                 Connection::Tail(tail) => {
@@ -1502,8 +1683,8 @@ impl Relay {
     fn asked(&mut self, id: u64, ask: Ask, now: Instant) {
         // Upgrade begins consume (or reinsert) the connection themselves and
         // answer the waiting handler on its begin/done oneshots.
-        if let Ask::BeginUpgrade { accept } = ask {
-            self.begin_upgrade(id, &accept);
+        if let Ask::BeginUpgrade { nonce } = ask {
+            self.begin_upgrade(id, &nonce);
             return;
         }
         // One that is closed already was severed as it closed, and so is
@@ -1564,8 +1745,9 @@ impl Relay {
     /// [`Connection::Open`] into [`Connection::Upgrading`], acking the
     /// handler's begin channel. On refusal the connection is reinserted
     /// unchanged and the reason is sent on the begin channel; the final
-    /// outcome sender is dropped.
-    fn begin_upgrade(&mut self, id: u64, accept: &str) {
+    /// outcome sender is dropped. `nonce` is the fresh grant nonce the
+    /// handler embeds in its `X-Spawn-Upgrade-Grant` response header.
+    fn begin_upgrade(&mut self, id: u64, nonce: &str) {
         let begin_tx = self
             .door
             .begin_replies
@@ -1611,7 +1793,7 @@ impl Relay {
         };
         let up = Upgrading {
             open,
-            scan: UpgradeScan::new(accept),
+            filter: UpgradeGrantFilter::new(nonce),
             done: done_tx,
             started: Instant::now(),
         };
@@ -1619,10 +1801,11 @@ impl Relay {
         let _ = begin_tx.send(Ok(()));
     }
 
-    /// One turn of an ordered upgrade handoff: pump bridge→client with
-    /// fresh deadline checks and scan for the `101`; grant the lease once
-    /// the accept anchor plus terminator are seen and the whole header block
-    /// is flushed to the client; fail on any socket/timeout/deadline fault.
+    /// One turn of an ordered upgrade handoff: probe a client hang-up, pump
+    /// bridge→client through the grant-line filter with fresh deadline
+    /// checks, and grant the lease once the filtered `101` block (grant
+    /// stripped, empty line forwarded) is complete and fully flushed; fail
+    /// on any socket/timeout/deadline fault.
     fn upgrading_turn(
         &mut self,
         mut up: Upgrading,
@@ -1637,25 +1820,50 @@ impl Relay {
         {
             return self.upgrade_fail(up, UpgradeRefused::Severed);
         }
+        // With nothing queued, a client-ready wake under the empty interest
+        // mask means POLLHUP/POLLERR (or data buffered before a hang-up):
+        // probe liveness before pumping the bridge. A clean EOF or socket
+        // error refuses the handoff immediately; the one byte a half-closed
+        // client may still have sent joins the frozen `up` tail and the
+        // lease trailing.
+        if client_ready && up.open.down.is_empty() {
+            match sockopt::socket_error(&up.open.client) {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => {
+                    return self.upgrade_fail(up, UpgradeRefused::Severed);
+                }
+            }
+            let mut probe = [0_u8; 1];
+            match up.open.client.read(&mut probe) {
+                Ok(0) => return self.upgrade_fail(up, UpgradeRefused::Severed),
+                // The probe buffer is one byte, so any positive count is the
+                // single byte the half-closed client still had buffered.
+                Ok(_) => up.open.up.keep(&probe),
+                Err(error) if not_now(&error) => {}
+                Err(_) => return self.upgrade_fail(up, UpgradeRefused::Severed),
+            }
+        }
         // Read bridge output only with nothing queued to the client, keeping
         // the byte order strict (same discipline as `Open::turn`).
         if up.open.down.is_empty() && bridge_ready {
             match (&up.open.bridge).read(&mut self.scratch) {
                 Ok(0) => {
-                    // tiny_http ended the bridge before the scanned 101
+                    // tiny_http ended the bridge before the filtered 101
                     // completed: the upgrade never happened on the wire.
                     return self.upgrade_fail(up, UpgradeRefused::Missing);
                 }
                 Ok(read) => {
                     let chunk = &self.scratch[..read];
-                    up.scan.feed(chunk);
+                    // Only the filtered bytes (grant line stripped) are ever
+                    // written to the real client or held for a partial write.
+                    let filtered = up.filter.feed(chunk);
                     // Fresh deadline verdict immediately before the direct
                     // client write.
                     if up.open.expired(Clocks::now()) {
                         return self.upgrade_fail(up, UpgradeRefused::Severed);
                     }
-                    match send(&up.open.client, chunk) {
-                        Ok(sent) => up.open.down.keep(&chunk[sent..]),
+                    match send(&up.open.client, &filtered) {
+                        Ok(sent) => up.open.down.keep(&filtered[sent..]),
                         Err(_) => return self.upgrade_fail(up, UpgradeRefused::Severed),
                     }
                 }
@@ -1670,11 +1878,10 @@ impl Relay {
         {
             return self.upgrade_fail(up, UpgradeRefused::Severed);
         }
-        // A client writability wake with nothing queued is ignored: client
-        // reads stay frozen until grant. `client_ready` is only used to keep
-        // the poll-source contract explicit.
-        let _ = client_ready;
-        if up.scan.complete && up.open.down.is_empty() {
+        // Grant once the filter has passed the whole header block (grant
+        // line stripped, empty line forwarded) and every filtered byte is
+        // flushed to the client.
+        if up.filter.complete() && up.open.down.is_empty() {
             return self.upgrade_grant(up);
         }
         if now.saturating_duration_since(up.started) >= UPGRADE_HANDSHAKE_TIMEOUT {

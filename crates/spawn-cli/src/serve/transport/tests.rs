@@ -18,8 +18,8 @@ use tiny_http::Response;
 
 use super::{
     Ask, BoundServer, Clocks, Connection, Door, Gate, Halt, Open, PeerTable, Pending, Relay,
-    SCRATCH, Step, StreamDeadline, TransportAbort, UpgradeOutcome, UpgradeRefused, UpgradeScan,
-    reset,
+    SCRATCH, Source, Step, StreamDeadline, TransportAbort, UpgradeGrantFilter, UpgradeOutcome,
+    UpgradeRefused, reset,
 };
 
 fn door() -> BoundServer {
@@ -781,7 +781,25 @@ fn a_drained_door_keeps_its_own_deadline_for_the_workers_behind_it() {
 /// The exact RFC vector accept value for the R1 test key.
 const UPGRADE_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
 
-fn upgrade_wire_block(accept: &str, with_protocol: bool) -> Vec<u8> {
+/// A fixed 32-lowercase-hex grant nonce (same shape as
+/// [`super::mint_grant_nonce`] produces).
+const UPGRADE_GRANT_NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+/// Substring containment for byte buffers (`[u8]::contains` is element-wise).
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// The `101` block the session thread writes in R3: the standard headers,
+/// the accept line, an optional subprotocol line, and the grant header LAST
+/// (immediately before the empty line), exactly as `run_attach_thread`
+/// builds it.
+fn upgrade_wire_block(nonce: &str, accept: &str, with_protocol: bool) -> Vec<u8> {
     let mut block = Vec::new();
     block.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
     block.extend_from_slice(b"Connection: upgrade\r\n");
@@ -794,40 +812,168 @@ fn upgrade_wire_block(accept: &str, with_protocol: bool) -> Vec<u8> {
     if with_protocol {
         block.extend_from_slice(b"Sec-WebSocket-Protocol: spawn-terminal.v1\r\n");
     }
+    block.extend_from_slice(b"X-Spawn-Upgrade-Grant: ");
+    block.extend_from_slice(nonce.as_bytes());
+    block.extend_from_slice(b"\r\n");
     block.extend_from_slice(b"\r\n");
     block
 }
 
-/// The streaming scanner finds the accept anchor and the header terminator
-/// however the bytes are chunked, including a subprotocol line between them.
+/// The grant line as it appears on the wire (name through its trailing
+/// CRLF, WITHOUT the leading CRLF that terminates the previous line).
+fn grant_line(nonce: &str, name_casing: &[u8]) -> Vec<u8> {
+    let mut line = name_casing.to_vec();
+    line.extend_from_slice(b": ");
+    line.extend_from_slice(nonce.as_bytes());
+    line.extend_from_slice(b"\r\n");
+    line
+}
+
+/// Feeding the real block in every chunk size from 1 upward strips exactly
+/// the grant line (all other bytes byte-identical), completes only at the
+/// empty line, and passes later bytes through.
 #[test]
-fn upgrade_scan_matches_accept_and_terminator_across_chunks() {
+fn upgrade_grant_filter_strips_line_across_all_chunk_sizes() {
     for with_protocol in [false, true] {
-        let block = upgrade_wire_block(UPGRADE_ACCEPT, with_protocol);
-        for chunk in 1..=7 {
-            let mut scan = UpgradeScan::new(UPGRADE_ACCEPT);
+        let block = upgrade_wire_block(UPGRADE_GRANT_NONCE, UPGRADE_ACCEPT, with_protocol);
+        let stripped = grant_line(UPGRADE_GRANT_NONCE, b"X-Spawn-Upgrade-Grant");
+        let expected: Vec<u8> = block
+            .windows(stripped.len())
+            .position(|window| window == stripped)
+            .map(|at| {
+                let mut out = block[..at].to_vec();
+                out.extend_from_slice(&block[at + stripped.len()..]);
+                out
+            })
+            .expect("the grant line is in the block");
+        // Sanity: the expected output is the block without the grant line.
+        assert!(contains_bytes(&expected, b"Sec-WebSocket-Accept: "));
+        assert!(expected.ends_with(b"\r\n\r\n"));
+        assert!(!expected.windows(21).any(|w| w == b"X-Spawn-Upgrade-Grant"));
+
+        for chunk in 1..=block.len() {
+            let mut filter = UpgradeGrantFilter::new(UPGRADE_GRANT_NONCE);
+            let mut output = Vec::new();
             let mut complete_at = None;
             let mut offset = 0;
             while offset < block.len() {
                 let end = (offset + chunk).min(block.len());
-                if scan.feed(&block[offset..end]) && complete_at.is_none() {
+                let part = filter.feed(&block[offset..end]);
+                output.extend_from_slice(&part);
+                if filter.complete() && complete_at.is_none() {
                     complete_at = Some(end);
                 }
                 offset = end;
             }
             assert_eq!(
+                output, expected,
+                "protocol={with_protocol} chunk={chunk}: filtered bytes"
+            );
+            assert_eq!(
                 complete_at,
                 Some(block.len()),
-                "protocol={with_protocol} chunk={chunk}: completion only at the terminator"
+                "protocol={with_protocol} chunk={chunk}: complete only at the block end"
             );
-            assert!(scan.feed(b"more bytes afterwards"));
+            // After completion every later byte passes unchanged.
+            let tail = b"POST-upgrade-stream-bytes";
+            assert_eq!(filter.feed(tail), tail);
+            assert!(filter.complete());
         }
     }
+}
 
-    // A different accept value never completes against this block.
-    let block = upgrade_wire_block("AAAAAAAAAAAAAAAAAAAAAAAAAAA=", true);
-    let mut scan = UpgradeScan::new(UPGRADE_ACCEPT);
-    assert!(!scan.feed(&block));
+/// The header name is matched ASCII case-insensitively; the nonce is exact.
+/// A lowercase `x-spawn-upgrade-grant` name is stripped too.
+#[test]
+fn upgrade_grant_filter_accepts_lowercase_header_name() {
+    let block = upgrade_wire_block(UPGRADE_GRANT_NONCE, UPGRADE_ACCEPT, false);
+    // Rebuild with a lowercase name by replacing the canonical line.
+    let canonical = grant_line(UPGRADE_GRANT_NONCE, b"X-Spawn-Upgrade-Grant");
+    let lowercase = grant_line(UPGRADE_GRANT_NONCE, b"x-spawn-upgrade-grant");
+    let block = {
+        let at = block
+            .windows(canonical.len())
+            .position(|w| w == canonical)
+            .expect("canonical grant line");
+        let mut rebuilt = block[..at].to_vec();
+        rebuilt.extend_from_slice(&lowercase);
+        rebuilt.extend_from_slice(&block[at + canonical.len()..]);
+        rebuilt
+    };
+    let mut filter = UpgradeGrantFilter::new(UPGRADE_GRANT_NONCE);
+    let mut output = Vec::new();
+    for byte in &block {
+        output.extend_from_slice(&filter.feed(std::slice::from_ref(byte)));
+    }
+    assert!(filter.complete());
+    assert!(
+        !output
+            .windows(21)
+            .any(|w| w.eq_ignore_ascii_case(b"x-spawn-upgrade-grant"))
+    );
+    assert!(!contains_bytes(&output, UPGRADE_GRANT_NONCE.as_bytes()));
+    // The leading CRLF before the stripped name survives as the previous
+    // line's ending and the block still ends with the empty-line CRLF.
+    assert!(output.ends_with(b"\r\n\r\n"));
+}
+
+/// A spoofed grant line carrying the wrong nonce is forwarded verbatim; the
+/// real grant line later in the same stream is still stripped.
+#[test]
+fn upgrade_grant_filter_forwards_wrong_nonce_and_strips_real_one() {
+    let mut stream = upgrade_wire_block("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", UPGRADE_ACCEPT, false);
+    // Append the real block's grant+terminator tail after the spoofed block's
+    // own terminator: a pipelined/spoof look-alike followed by the real line.
+    let real = upgrade_wire_block(UPGRADE_GRANT_NONCE, UPGRADE_ACCEPT, false);
+    let real_grant = grant_line(UPGRADE_GRANT_NONCE, b"X-Spawn-Upgrade-Grant");
+    let real_at = real
+        .windows(real_grant.len())
+        .position(|w| w == real_grant)
+        .expect("real grant line");
+    stream.extend_from_slice(&real[real_at..]);
+
+    let mut filter = UpgradeGrantFilter::new(UPGRADE_GRANT_NONCE);
+    let mut output = Vec::new();
+    // Feed in awkward 3-byte chunks to exercise holdback restarts.
+    let mut offset = 0;
+    while offset < stream.len() {
+        let end = (offset + 3).min(stream.len());
+        output.extend_from_slice(&filter.feed(&stream[offset..end]));
+        offset = end;
+    }
+    assert!(filter.complete());
+    // The spoofed wrong-nonce line survives verbatim.
+    assert!(contains_bytes(
+        &output,
+        b"X-Spawn-Upgrade-Grant: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n"
+    ));
+    // The real nonce never reaches the client.
+    assert!(!contains_bytes(&output, UPGRADE_GRANT_NONCE.as_bytes()));
+    // Everything except the one real grant line is present in order.
+    let mut expected = stream.clone();
+    let at = expected
+        .windows(real_grant.len())
+        .rposition(|w| w == real_grant)
+        .expect("the real grant line is the last one");
+    expected.drain(at..at + real_grant.len());
+    assert_eq!(output, expected);
+}
+
+/// A malformed candidate (right name, short nonce, no line ending) is
+/// released verbatim and the filter keeps scanning to the real line.
+#[test]
+fn upgrade_grant_filter_releases_malformed_candidate_verbatim() {
+    let mut stream = Vec::new();
+    stream.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
+    stream.extend_from_slice(b"X-Spawn-Upgrade-Grant: short\r\n");
+    let real = upgrade_wire_block(UPGRADE_GRANT_NONCE, UPGRADE_ACCEPT, true);
+    stream.extend_from_slice(&real);
+
+    let mut filter = UpgradeGrantFilter::new(UPGRADE_GRANT_NONCE);
+    let output = filter.feed(&stream);
+    assert!(filter.complete());
+    assert!(contains_bytes(&output, b"X-Spawn-Upgrade-Grant: short\r\n"));
+    assert!(!contains_bytes(&output, UPGRADE_GRANT_NONCE.as_bytes()));
 }
 
 /// The ordered handoff end to end on real socket pairs: the begin ask moves
@@ -862,7 +1008,7 @@ fn ordered_upgrade_handoff_pumps_101_and_grants_lease() {
     relay.asked(
         0,
         Ask::BeginUpgrade {
-            accept: UPGRADE_ACCEPT.to_owned(),
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
         },
         now,
     );
@@ -878,8 +1024,9 @@ fn ordered_upgrade_handoff_pumps_101_and_grants_lease() {
     ));
 
     // tiny_http writes the 101 (here the test stands in for it on the bridge
-    // connector end), split across two writes to exercise cross-read state.
-    let block = upgrade_wire_block(UPGRADE_ACCEPT, true);
+    // connector end), grant header last, split across two writes to exercise
+    // cross-read state.
+    let block = upgrade_wire_block(UPGRADE_GRANT_NONCE, UPGRADE_ACCEPT, true);
     let split = block.len() / 2;
     backend.write_all(&block[..split]).expect("101 part 1");
     relay.turn(0, false, true, Instant::now());
@@ -903,7 +1050,8 @@ fn ordered_upgrade_handoff_pumps_101_and_grants_lease() {
     };
     assert_eq!(lease.trailing, b"pipelined-client-tail");
 
-    // The browser side received the whole ordered 101 block.
+    // The browser side received the ordered 101 block with the grant line
+    // stripped: accept and subprotocol survive, the internal nonce does not.
     let seen = read_until(&mut page, b"\r\n\r\n");
     let text = String::from_utf8_lossy(&seen);
     assert!(text.starts_with("HTTP/1.1 101"), "{text}");
@@ -914,6 +1062,14 @@ fn ordered_upgrade_handoff_pumps_101_and_grants_lease() {
     assert!(
         text.contains("Sec-WebSocket-Protocol: spawn-terminal.v1"),
         "{text}"
+    );
+    assert!(
+        !text.contains("X-Spawn-Upgrade-Grant"),
+        "the grant header must be stripped from the client block: {text}"
+    );
+    assert!(
+        !text.contains(UPGRADE_GRANT_NONCE),
+        "the grant nonce must never reach the browser: {text}"
     );
 
     // The relay closed its bridge end after the grant: the handler's drain of
@@ -969,7 +1125,7 @@ fn begin_upgrade_refused_while_draining_reinserts_open() {
     relay.asked(
         0,
         Ask::BeginUpgrade {
-            accept: UPGRADE_ACCEPT.to_owned(),
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
         },
         Instant::now(),
     );
@@ -1013,7 +1169,7 @@ fn begin_upgrade_refused_when_gate_severed() {
     relay.asked(
         0,
         Ask::BeginUpgrade {
-            accept: UPGRADE_ACCEPT.to_owned(),
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
         },
         Instant::now(),
     );
@@ -1048,7 +1204,7 @@ fn upgrade_fails_when_bridge_ends_before_101() {
     relay.asked(
         0,
         Ask::BeginUpgrade {
-            accept: UPGRADE_ACCEPT.to_owned(),
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
         },
         Instant::now(),
     );
@@ -1064,5 +1220,124 @@ fn upgrade_fails_when_bridge_ends_before_101() {
     match done_rx.recv_timeout(Duration::from_secs(5)).expect("done") {
         UpgradeOutcome::Refused(reason) => assert_eq!(reason, UpgradeRefused::Missing),
         UpgradeOutcome::Granted(_) => panic!("must not grant without a 101"),
+    }
+}
+
+/// The real client hangs up while the handoff is in flight (before any 101
+/// is pumped): the poll wait reports the client source on the exceptional
+/// HUP event even with an empty interest mask, and the turn's liveness probe
+/// sees EOF and refuses the handoff `Severed`.
+#[test]
+fn upgrade_fails_when_client_hangs_up_during_handoff() {
+    let (open, page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(open);
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+    relay
+        .door
+        .begin_replies
+        .lock()
+        .expect("begin map")
+        .insert(0, begin_tx);
+    relay
+        .door
+        .upgrade_replies
+        .lock()
+        .expect("done map")
+        .insert(0, done_tx);
+
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("begin ack"),
+        Ok(())
+    );
+    assert!(matches!(
+        relay.connections.get(&0),
+        Some(Connection::Upgrading(_))
+    ));
+
+    // The browser side vanishes before the 101 is written.
+    drop(page);
+
+    // The next wait must surface the client source: the idle Upgrading
+    // client is polled for POLLIN, and a clean peer close makes the socket
+    // readable with EOF (the turn's probe then reads Ok(0)).
+    let sources = relay.wait().expect("wait after hang-up");
+    assert!(
+        sources
+            .iter()
+            .any(|source| matches!(source, Source::Client(0))),
+        "expected the hung-up client in ready sources: {sources:?}"
+    );
+
+    relay.turn(0, true, false, Instant::now());
+    assert!(
+        !relay.connections.contains_key(&0),
+        "the hung-up handoff is torn down"
+    );
+    match done_rx.recv_timeout(Duration::from_secs(5)).expect("done") {
+        UpgradeOutcome::Refused(reason) => assert_eq!(reason, UpgradeRefused::Severed),
+        UpgradeOutcome::Granted(_) => panic!("must not grant to a hung-up client"),
+    }
+}
+
+/// A client that sends one byte and then closes during the handoff: the
+/// probe keeps that byte as the frozen tail and the following EOF refuses
+/// `Severed` (the byte is not lost — it would have been the lease tail).
+#[test]
+fn upgrade_probe_keeps_byte_before_hangup_then_refuses() {
+    let (open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(open);
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+    relay.door.begin_replies.lock().unwrap().insert(0, begin_tx);
+    relay
+        .door
+        .upgrade_replies
+        .lock()
+        .unwrap()
+        .insert(0, done_tx);
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(())
+    );
+
+    // One byte followed by FIN.
+    page.write_all(b"Z").expect("browser byte");
+    drop(page);
+
+    // First probe reads the buffered byte and keeps it; the HUP remains.
+    relay.turn(0, true, false, Instant::now());
+    let Some(Connection::Upgrading(up)) = relay.connections.remove(&0) else {
+        panic!("the first probe must not yet tear the handoff down");
+    };
+    assert_eq!(
+        up.open.up.bytes.as_slice(),
+        &b"Z"[..],
+        "the probed byte joins the frozen tail"
+    );
+    relay.connections.insert(0, Connection::Upgrading(up));
+
+    // Second probe sees EOF and refuses.
+    relay.turn(0, true, false, Instant::now());
+    assert!(!relay.connections.contains_key(&0));
+    match done_rx.recv_timeout(Duration::from_secs(5)).expect("done") {
+        UpgradeOutcome::Refused(reason) => assert_eq!(reason, UpgradeRefused::Severed),
+        UpgradeOutcome::Granted(_) => panic!("must refuse after EOF"),
     }
 }
