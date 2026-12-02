@@ -25,9 +25,14 @@ import { Badge } from "../ui/badge";
 import {
   fitScreenFontSize,
   MONO_CHAR_ADVANCE_RATIO,
+  nextRadioValue,
   spanClassName,
   type AgentStatusPill,
 } from "./agentConsoleHelpers";
+
+/** The two presentation-width modes, in radiogroup arrow order. */
+const WIDTH_MODES = ["fit", "one-to-one"] as const;
+type WidthMode = (typeof WIDTH_MODES)[number];
 
 export interface AgentScreenPanelProps {
   selectedAddress: string;
@@ -98,11 +103,24 @@ export function AgentScreenPanel({
   // on one line (200-column box borders never tear); "1:1" keeps the native
   // 12px and the viewport scrolls horizontally. This never resizes the PTY:
   // herdr-core keeps its own column count and the multi-observer contract.
-  const [widthMode, setWidthMode] = useState<"fit" | "one-to-one">("fit");
+  const [widthMode, setWidthMode] = useState<WidthMode>("fit");
   const [viewportContentWidthPx, setViewportContentWidthPx] = useState<number | null>(
     null,
   );
   const charAdvanceRatioRef = useRef<number>(MONO_CHAR_ADVANCE_RATIO);
+  // Roving-tabindex radio buttons: Arrow keys move the selection and focus.
+  const widthRadioRefs = useRef<Record<WidthMode, HTMLButtonElement | null>>({
+    fit: null,
+    "one-to-one": null,
+  });
+
+  const handleWidthRadioKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const next = nextRadioValue(WIDTH_MODES, widthMode, event.key);
+    if (next === null) return;
+    event.preventDefault();
+    setWidthMode(next);
+    widthRadioRefs.current[next]?.focus();
+  };
 
   useEffect(() => {
     const node = viewportNodeRef.current;
@@ -333,12 +351,18 @@ export function AgentScreenPanel({
             <div
               role="radiogroup"
               aria-label={tr(locale, "屏幕宽度模式", "Screen width mode")}
+              onKeyDown={handleWidthRadioKeyDown}
               className="inline-flex items-center rounded border border-white/15 p-px font-mono text-micro"
             >
               <button
+                ref={(node) => {
+                  widthRadioRefs.current.fit = node;
+                }}
                 type="button"
                 role="radio"
+                data-radio-value="fit"
                 aria-checked={widthMode === "fit"}
+                tabIndex={widthMode === "fit" ? 0 : -1}
                 onClick={() => setWidthMode("fit")}
                 title={tr(
                   locale,
@@ -356,9 +380,14 @@ export function AgentScreenPanel({
                 {tr(locale, "适应", "Fit")}
               </button>
               <button
+                ref={(node) => {
+                  widthRadioRefs.current["one-to-one"] = node;
+                }}
                 type="button"
                 role="radio"
+                data-radio-value="one-to-one"
                 aria-checked={widthMode === "one-to-one"}
+                tabIndex={widthMode === "one-to-one" ? 0 : -1}
                 onClick={() => setWidthMode("one-to-one")}
                 title={tr(
                   locale,
@@ -451,9 +480,10 @@ export function AgentScreenPanel({
             </div>
             <div className="flex flex-wrap gap-1.5">
               {activeSnapshot.choices.map((choice) => {
-                // The chord sequence is pure and deterministic; a null result
-                // means the click must not send a blind navigation sequence.
-                const chords = choiceClickChords(activeSnapshot.choices, choice);
+                // The chord sequence is pure and deterministic against this
+                // exact snapshot; a null result means the click must not send
+                // a blind navigation sequence.
+                const chords = choiceClickChords(activeSnapshot, choice);
                 const guardReason = capabilities.guarded.allowed
                   ? null
                   : capabilities.guarded.message;

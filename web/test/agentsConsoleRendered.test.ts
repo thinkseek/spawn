@@ -17,7 +17,7 @@ import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import type { TuiAction, TuiSnapshot } from "../src/agentRuntime.ts";
+import type { TuiAction, TuiChoice, TuiSnapshot } from "../src/agentRuntime.ts";
 import type { AgentStatus } from "../src/agentStatus.ts";
 import type { FleetRead } from "../src/agentRoster.ts";
 import type { FleetAgent } from "../src/fleet.ts";
@@ -353,6 +353,12 @@ class MiniWindow extends MiniEventTarget {
   event: MiniEvent | undefined = undefined;
   // react-dom walks into iframes with `instanceof win.HTMLIFrameElement`.
   HTMLIFrameElement = class HTMLIFrameElement {};
+  // react-dom gates its native composition plugin on
+  // `canUseCompositionEvent = canUseDOM && "CompositionEvent" in window`;
+  // without the constructor it never dispatches onCompositionStart/End and
+  // the draft's 50 ms post-composition commit window could not be exercised.
+  // The plain event objects `fire` builds carry every field the handlers read.
+  CompositionEvent = class CompositionEvent {};
   location = { href: "http://console.test/", search: "", hash: "" };
   history = { replaceState() {} };
   localStorage = new MiniStorage();
@@ -494,6 +500,82 @@ function snapshotOf(address: string, turn: number): TuiSnapshot {
     rule: null,
     blocker_visible: false,
     choices: [],
+    guard: guardOfTurn(turn),
+  };
+}
+
+/** A blocked Claude-Code-style question menu whose trailing footer carries
+ * the explicit `Select with numbers [1-N]…` grammar (R2 Case A). */
+function footerMenuSnapshot(address: string, turn: number, count = 3): TuiSnapshot {
+  const choices: TuiChoice[] = Array.from({ length: count }, (_, i) => ({
+    index: i + 1,
+    label: `Option ${i + 1}`,
+    selected: i === 0,
+    line_index: 1 + i,
+  }));
+  const lines = [
+    "Which action do you want?",
+    ...choices.map((choice) => `${choice.selected ? "❯" : " "} ${choice.index}. ${choice.label}`),
+    "",
+    `Select with numbers [1-${count}]. Then Enter to submit or Escape to cancel:`,
+  ];
+  return {
+    address,
+    cols: 100,
+    rows: 30,
+    live_state: { state: "live", pid: 4242 },
+    title: "question",
+    fidelity: {
+      fidelity: "styled_vt",
+      cursor: { row: 0, col: 0 },
+      alt_screen: true,
+      styled_lines: lines,
+    },
+    plain_lines: lines,
+    agent: "claude",
+    agent_status: "blocked",
+    rule: "question_menu",
+    blocker_visible: true,
+    choices,
+    guard: guardOfTurn(turn),
+  };
+}
+
+/** A contiguous arrow-navigated numbered menu 1..=3 plus one unnumbered
+ * glyph-only row the Rust parser emits with `index: null` (R2 Case B + the
+ * unsound-row rejection). No digit footer. */
+function arrowMenuSnapshot(address: string, turn: number): TuiSnapshot {
+  const choices: TuiChoice[] = [
+    { index: 1, label: "Alpha", selected: true, line_index: 1 },
+    { index: 2, label: "Beta", selected: false, line_index: 2 },
+    { index: 3, label: "Gamma", selected: false, line_index: 3 },
+    { index: null, label: "glyph-only row", selected: false, line_index: 4 },
+  ];
+  const lines = [
+    "Pick a backend:",
+    "❯ 1. Alpha",
+    "  2. Beta",
+    "  3. Gamma",
+    "  ◆ glyph-only row",
+  ];
+  return {
+    address,
+    cols: 100,
+    rows: 30,
+    live_state: { state: "live", pid: 4242 },
+    title: "menu",
+    fidelity: {
+      fidelity: "styled_vt",
+      cursor: { row: 0, col: 0 },
+      alt_screen: true,
+      styled_lines: lines,
+    },
+    plain_lines: lines,
+    agent: "claude",
+    agent_status: "blocked",
+    rule: "question_menu",
+    blocker_visible: true,
+    choices,
     guard: guardOfTurn(turn),
   };
 }
@@ -641,6 +723,10 @@ function terminalHost(addresses: readonly string[]) {
     },
     /** What happened, in order: the host's own entries and the test's marks. */
     timeline: [] as string[],
+    /** When set, the snapshot route answers this factory instead of the
+     * turn-based default; return null to fall back to `snapshotOf`. Lets R2
+     * races present a footer menu at turn 0 and a cleared screen at turn >=1. */
+    snapshotFor: null as null | ((address: string, turn: number) => TuiSnapshot | null),
     holdingSnapshots: false,
     /** While true, a held reload carries the screen as it was when the
      * request arrived: the host read it then, and the answer is late on its
@@ -720,8 +806,11 @@ function terminalHost(addresses: readonly string[]) {
             host.timeline.push(`snapshot of ${address} -> 503`);
             return answer(503, { error: "terminal host unavailable" });
           }
-          return answer(200, snapshotOf(address, turns.get(address) ?? 0), () =>
-            host.timeline.push(`snapshot of ${address} read`),
+          return answer(
+            200,
+            host.snapshotFor?.(address, turns.get(address) ?? 0) ??
+              snapshotOf(address, turns.get(address) ?? 0),
+            () => host.timeline.push(`snapshot of ${address} read`),
           );
         };
         const readOnArrival = host.answeringOnArrival ? read() : null;
@@ -859,6 +948,7 @@ type TerminalHost = ReturnType<typeof terminalHost>;
 const React = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { AgentsConsoleView } = await import("../src/components/agents/AgentsConsoleView.tsx");
+const consoleHelpers = await import("../src/components/agents/agentConsoleHelpers.ts");
 
 /** Let React and every answered request run to a standstill. React's
  * scheduler works in `setImmediate` turns here; promises settle in between. */
@@ -1084,6 +1174,50 @@ function sendButton(view: MountedConsole): MiniElement {
   );
 }
 
+/** A rendered TUI choice button, addressed by its exact `aria-label`
+ * (the visible text also carries the `[n]` / ❯ prefixes). */
+function choiceButton(view: MountedConsole, label: string): MiniElement {
+  return view.container.find(
+    `choice "${label}"`,
+    (element) =>
+      element.nodeName === "BUTTON" && element.getAttribute("aria-label") === label,
+  );
+}
+
+/** One of the console's two `role="radiogroup"` controls by its aria-label. */
+function radioGroup(view: MountedConsole, ariaLabel: string): MiniElement {
+  return view.container.find(
+    `radiogroup "${ariaLabel}"`,
+    (element) =>
+      element.getAttribute("role") === "radiogroup" &&
+      element.getAttribute("aria-label") === ariaLabel,
+  );
+}
+
+/** A radio button inside a radiogroup by its `data-radio-value`. */
+function radioByValue(group: MiniElement, value: string): MiniElement {
+  return group.find(
+    `radio "${value}"`,
+    (element) =>
+      element.getAttribute("role") === "radio" &&
+      element.getAttribute("data-radio-value") === value,
+  );
+}
+
+/** React assigns `tabIndex` as a property in the Mini-DOM (an expando);
+ * fall back to the attribute if a build sets it that way. */
+function tabIndexOf(element: MiniElement): number {
+  const property = (element as unknown as { tabIndex?: unknown }).tabIndex;
+  if (typeof property === "number") return property;
+  const attribute = element.getAttribute("tabindex");
+  return attribute === null ? -1 : Number(attribute);
+}
+
+/** The textarea the unified composer drafts into. */
+function draftField(view: MountedConsole): MiniElement {
+  return view.field(DRAFT_LABEL);
+}
+
 test("a Ctrl+C queued behind a reload reaches nobody once the console's unmount has committed", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
@@ -1207,6 +1341,10 @@ test("a composer chord waiting behind a reload stays unsent when the operator se
     "t1's screen was reloaded with t1 selected",
   );
   assert.equal(boundGuard(view), host.guardAfter(1), "and is on show");
+
+  // The t1 -> t2 -> t1 round trip cleared the drawer's manual override (the
+  // R2 lifecycle resets it on a terminal switch); reopen it in this selection.
+  await openKeysDrawer(view);
 
   // The composer is free, and a chord clicked in this selection goes out.
   assert.equal(view.button("down").hasAttribute("disabled"), false);
@@ -1793,6 +1931,9 @@ test("an action or a queue dispatch answered after its terminal was left and sel
   await settle();
   assert.deepEqual(said(view, "status"), [], "no result of the earlier selection's chord");
   assert.deepEqual(said(view, "alert"), []);
+  // The terminal round trip collapsed the drawer (override clears on switch);
+  // reopen it so this selection's own chord can be clicked.
+  await openKeysDrawer(view);
   await view.click(view.button("down"));
   assert.deepEqual(
     host.actions.map((sent) => [guardOfAction(sent.action), sent.status]),
@@ -1864,21 +2005,27 @@ test("a queue list answered late, after its terminal was left and selected again
   await view.unmount();
 });
 
-test("the composer takes one action at a time while it waits behind a reload: two clicks are one send", async () => {
+test("the composer takes one action at a time while its answer is held: two clicks are one send (R2)", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
   await openKeysDrawer(view);
-  await view.click(view.button(DIRECT_KEYBOARD_OFF));
   await chooseDirectIntent(view);
   await view.type(view.field(DRAFT_LABEL), "run the tests");
 
-  host.holdingSnapshots = true;
-  await view.press("a");
-  assert.equal(sendButton(view).hasAttribute("disabled"), false);
+  // Hold the action ANSWER (not a reload): the send has reached the host and
+  // the composer is in its submitting window. The R2 click-time pin binds to
+  // the unchanged G0 screen and the POST is the one send.
+  host.holdingActions = true;
   await view.click(sendButton(view));
-  assert.equal(host.actions.length, 1, "the text waits behind the key's reload");
+  assert.equal(host.actions.length, 1, "the send reached the host once");
+  assert.equal(host.actions[0].action.action, "send_text");
+  assert.equal(host.actions[0].status, 200);
+  assert.equal(
+    (host.actions[0].action as TuiAction & { policy: { kind: string } }).policy.kind,
+    "only_if",
+  );
 
-  // A second click on the send and a chord while the first send still waits:
+  // A second click on the send and a chord while the first answer is held:
   // both controls are disabled; the raw clicks must not queue another action.
   const sending = sendButton(view);
   const downPill = view.button("down");
@@ -1887,18 +2034,28 @@ test("the composer takes one action at a time while it waits behind a reload: tw
   fire(sending, "click", { button: 0 });
   fire(downPill, "click", { button: 0 });
   await settle();
+  assert.equal(host.actions.length, 1, "the raw clicks added no second action");
 
-  host.releaseSnapshots();
+  host.releaseActions();
+  await settle();
   await settle();
   assert.deepEqual(
     host.actions.map((sent) => [sent.action.action, sent.status]),
-    [
-      ["send_keys", 200],
-      ["send_text", 200],
-    ],
+    [["send_text", 200]],
     "the draft was submitted once, and nothing else was sent",
   );
-  assert.equal(view.button("down").hasAttribute("disabled"), false, "the composer is free again");
+  assert.equal(
+    sendButton(view).textContent.trim(),
+    "发送",
+    "the submitting label cleared once the answer landed",
+  );
+  assert.equal(
+    view.button("down").hasAttribute("disabled"),
+    false,
+    "the guarded chord pill is live again (the empty draft only disables the text send)",
+  );
+  assert.equal(view.field(DRAFT_LABEL).value, "", "the sent draft was released");
+  assert.equal(host.conflicts(), 0);
   await view.unmount();
 });
 
@@ -2025,14 +2182,15 @@ test("a sent text clears its own draft at once and never a draft typed during th
   await view.unmount();
 });
 
-test("a text edited while its send is in flight keeps the edit", async () => {
+test("R2: a direct text queued behind a held reload that moves the guard is pinned to the click screen and refused; the edited draft stays", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
   await chooseDirectIntent(view);
   const draft = view.field(DRAFT_LABEL);
 
   await view.type(draft, "first prompt");
-  // The send waits on the chain behind a Direct Keyboard key's held reload.
+  // The earlier Direct Keyboard key's action moves the turn/guard; its reload
+  // is held, so the screen on show (and the click-time pin) is still G0.
   await view.click(view.button(DIRECT_KEYBOARD_OFF));
   host.holdingSnapshots = true;
   await view.press("a");
@@ -2040,11 +2198,37 @@ test("a text edited while its send is in flight keeps the edit", async () => {
   assert.equal(host.actions.length, 1, "the text waits behind the key's reload");
   await view.type(draft, "first prompt, and more");
 
+  // The held reload lands the post-`a` screen with guard G1. The queued text
+  // link binds then: the click-time pin G0 no longer matches -> clean refusal,
+  // NO send_text POST, and the draft edited after the click is preserved.
   host.releaseSnapshots();
   await settle();
-  assert.equal(host.actions.length, 2);
-  assert.equal(host.actions[1].status, 200);
+  await settle();
+  assert.equal(host.actions.length, 1, "the pinned text is refused, never sent against G1");
+  assert.equal(host.actions[0].action.action, "send_keys");
+  assert.equal(host.actions[0].status, 200);
+  assert.equal(host.conflicts(), 0);
+  assert.match(
+    said(view, "alert").join("\n"),
+    /点击发送时的屏幕版本已变化，文本未发送/,
+    "the operator sees the changed-screen failure banner",
+  );
   assert.equal(draft.value, "first prompt, and more", "what was typed after the click is kept");
+
+  // Re-sending the preserved draft on the now-current G1 screen works: the new
+  // click captures G1 and the pin matches.
+  await view.click(sendButton(view));
+  await settle();
+  await settle();
+  assert.equal(host.actions.length, 2);
+  assert.equal(host.actions[1].action.action, "send_text");
+  assert.equal(host.actions[1].status, 200);
+  assert.equal(
+    (host.actions[1].action as TuiAction & { policy: { expected_guard?: string } }).policy
+      .expected_guard,
+    host.guardAfter(1),
+  );
+  assert.equal(draft.value, "", "the re-sent draft is released");
   await view.unmount();
 });
 
@@ -2348,6 +2532,9 @@ test("a draft left as it was is not cleared by an answer that lands in a later s
   assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "what an action consumed is released in its own selection only");
   assert.deepEqual(said(view, "status"), []);
 
+  // The t1 -> t2 -> t1 round trip collapsed the drawer; reopen it to type the
+  // chord draft in this selection.
+  await openKeysDrawer(view);
   await view.type(view.field(CHORD_DRAFT), "down enter");
   host.holdingActions = true;
   await view.click(view.button(SEND_CHORDS));
@@ -2356,6 +2543,9 @@ test("a draft left as it was is not cleared by an answer that lands in a later s
   await view.click(view.terminal("t1"));
   host.releaseActions();
   await settle();
+  // The round trip collapsed the drawer again; the lifted chord draft survived
+  // because its release is epoch-guarded (the click's selection ended).
+  await openKeysDrawer(view);
   assert.equal(view.field(CHORD_DRAFT).value, "down enter");
   assert.deepEqual(said(view, "status"), []);
   assert.equal(host.conflicts(), 0);
@@ -2642,4 +2832,410 @@ test("a refused read again after a successful one says when the list was last re
     assert.equal(rowsOfT1(), 0, `${status}: the refused list is hidden`);
     await view.unmount();
   }
+});
+
+// ---------------------------------------------------------------------------
+// R2 (Codex round 1 on PR #454): choice chord resolution + click-time guard
+// pin, the restored default policy table, the queue-intent screen-check lock,
+// IME / key-repeat / disabled-Enter hardening, and the small P2s (floor-down
+// font fit, roving radios, KeysDrawer manual-override lifecycle).
+// ---------------------------------------------------------------------------
+
+test("R2 pure: fitScreenFontSize rounds the half step DOWN before clamping", () => {
+  // 618 / (100 * 0.6) = 10.3 -> floor half-step 10 (round-to-nearest would give 10.5).
+  assert.equal(consoleHelpers.fitScreenFontSize(618, 100, 0.6), 10);
+  // 627 / 60 = 10.45 -> floor half-step 10 (nearest would step to 10.5).
+  assert.equal(consoleHelpers.fitScreenFontSize(627, 100, 0.6), 10);
+  // Exactly 10.5 stays 10.5.
+  assert.equal(consoleHelpers.fitScreenFontSize(630, 100, 0.6), 10.5);
+  // Default 0.6 ratio: 720 / (120 * 0.6) = 10.
+  assert.equal(consoleHelpers.fitScreenFontSize(720, 120), 10);
+  assert.equal(consoleHelpers.fitScreenFontSize(2000, 80), 12, "clamp to the native max");
+  assert.equal(consoleHelpers.fitScreenFontSize(100, 200), 9.5, "clamp to the readable floor");
+  assert.equal(consoleHelpers.fitScreenFontSize(Number.NaN, 80), 12);
+  assert.equal(consoleHelpers.fitScreenFontSize(0, 80), 12);
+  assert.equal(consoleHelpers.fitScreenFontSize(100, 0), 12);
+  assert.equal(consoleHelpers.fitScreenFontSize(100, 1.5), 12, "cols must be an integer");
+  assert.equal(consoleHelpers.fitScreenFontSize(100, 80, 0), 9.5, "a zero ratio falls back to 0.6; the tiny ideal then clamps to the readable floor");
+});
+
+test("R2 pure: nextRadioValue walks, wraps and skips disabled values", () => {
+  const modes = ["fit", "one-to-one"] as const;
+  assert.equal(consoleHelpers.nextRadioValue(modes, "fit", "ArrowRight"), "one-to-one");
+  assert.equal(consoleHelpers.nextRadioValue(modes, "fit", "ArrowDown"), "one-to-one");
+  assert.equal(consoleHelpers.nextRadioValue(modes, "one-to-one", "ArrowRight"), "fit", "wrap forward");
+  assert.equal(consoleHelpers.nextRadioValue(modes, "one-to-one", "ArrowLeft"), "fit");
+  assert.equal(consoleHelpers.nextRadioValue(modes, "fit", "ArrowUp"), "one-to-one", "wrap backward");
+  assert.equal(consoleHelpers.nextRadioValue(modes, "fit", "Enter"), null);
+  assert.equal(consoleHelpers.nextRadioValue(modes, "fit", "Tab"), null);
+  assert.equal(consoleHelpers.nextRadioValue(modes, "not-a-value", "ArrowRight"), null);
+
+  const intents = ["auto", "queue", "steer", "direct"] as const;
+  assert.equal(
+    consoleHelpers.nextRadioValue(intents, "auto", "ArrowDown", (value) => value === "queue"),
+    "steer",
+    "skip the disabled next value",
+  );
+  assert.equal(
+    consoleHelpers.nextRadioValue(intents, "auto", "ArrowLeft", (value) => value === "direct"),
+    "steer",
+    "backward wrap skips the disabled last value",
+  );
+  assert.equal(
+    consoleHelpers.nextRadioValue(intents, "auto", "ArrowRight", () => true),
+    null,
+    "every value disabled -> null",
+  );
+  assert.equal(consoleHelpers.nextRadioValue([], "auto", "ArrowRight"), null);
+});
+
+test("R2 rendered: the width-mode radiogroup has roving tabindex and arrow cycling with focus", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  const group = radioGroup(view, "屏幕宽度模式");
+  const fit = radioByValue(group, "fit");
+  const oneToOne = radioByValue(group, "one-to-one");
+  assert.equal(tabIndexOf(fit), 0, "the active mode is the one tab stop");
+  assert.equal(tabIndexOf(oneToOne), -1);
+  assert.equal(fit.getAttribute("aria-checked"), "true");
+  assert.equal(oneToOne.getAttribute("aria-checked"), "false");
+
+  fit.focus();
+  const right = fire(fit, "keydown", { key: "ArrowRight" });
+  assert.equal(right.defaultPrevented, true, "the radiogroup owns ArrowRight");
+  await settle();
+  assert.equal(oneToOne.getAttribute("aria-checked"), "true");
+  assert.equal(fit.getAttribute("aria-checked"), "false");
+  assert.equal(tabIndexOf(oneToOne), 0);
+  assert.equal(tabIndexOf(fit), -1);
+  assert.equal(document.activeElement, oneToOne, "focus moves to the newly selected radio");
+
+  const left = fire(oneToOne, "keydown", { key: "ArrowLeft" });
+  assert.equal(left.defaultPrevented, true);
+  await settle();
+  assert.equal(fit.getAttribute("aria-checked"), "true");
+  assert.equal(oneToOne.getAttribute("aria-checked"), "false");
+  assert.equal(document.activeElement, fit);
+
+  const enter = fire(fit, "keydown", { key: "Enter" });
+  assert.equal(enter.defaultPrevented, false, "Enter is not a radio arrow key");
+  await view.unmount();
+});
+
+test("R2 rendered: the intent radiogroup cycles auto->queue->steer->direct and wraps with roving focus", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  const group = radioGroup(view, "发送方式");
+  const auto = radioByValue(group, "auto");
+  const queue = radioByValue(group, "queue");
+  const steer = radioByValue(group, "steer");
+  const direct = radioByValue(group, "direct");
+  assert.equal(tabIndexOf(auto), 0);
+  assert.equal(tabIndexOf(queue), -1);
+  assert.equal(auto.getAttribute("aria-checked"), "true");
+
+  const down1 = fire(auto, "keydown", { key: "ArrowDown" });
+  assert.equal(down1.defaultPrevented, true);
+  await settle();
+  assert.equal(queue.getAttribute("aria-checked"), "true");
+  assert.equal(document.activeElement, queue);
+  assert.equal(tabIndexOf(queue), 0);
+
+  fire(queue, "keydown", { key: "ArrowDown" });
+  await settle();
+  assert.equal(steer.getAttribute("aria-checked"), "true");
+  assert.equal(document.activeElement, steer);
+
+  fire(steer, "keydown", { key: "ArrowDown" });
+  await settle();
+  assert.equal(direct.getAttribute("aria-checked"), "true");
+  assert.equal(document.activeElement, direct);
+
+  fire(direct, "keydown", { key: "ArrowDown" });
+  await settle();
+  assert.equal(auto.getAttribute("aria-checked"), "true", "ArrowDown wraps to auto");
+  assert.equal(document.activeElement, auto);
+
+  fire(auto, "keydown", { key: "ArrowUp" });
+  await settle();
+  assert.equal(direct.getAttribute("aria-checked"), "true", "ArrowUp wraps backward to direct");
+  assert.equal(document.activeElement, direct);
+
+  const enter = fire(direct, "keydown", { key: "Enter" });
+  assert.equal(enter.defaultPrevented, false, "Enter is not a radio arrow key");
+  await view.unmount();
+});
+
+test("R2 rendered: a footer-numbered choice clicks as the digit plus Enter, guarded against the click screen", async () => {
+  const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => footerMenuSnapshot(address, turn, 3);
+  const view = await mountConsole(host, "t1");
+
+  const option2 = choiceButton(view, "Option 2");
+  assert.equal(option2.hasAttribute("disabled"), false, "the footer grammar makes Option 2 clickable");
+  assert.equal(option2.getAttribute("data-choice-index"), "2");
+  await view.click(option2);
+
+  assert.deepEqual(
+    host.actions.map((sent) => ({ address: sent.address, action: sent.action, status: sent.status })),
+    [
+      {
+        address: "t1",
+        action: { action: "send_keys", keys: ["2", "enter"], expected_guard: host.guardAfter(0) },
+        status: 200,
+      },
+    ],
+    "Case A: the footer range turns the clicked number into [digit, Enter] on the G0 guard",
+  );
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("R2 rendered: an arrow-menu choice walks from the anchor; the unnumbered glyph row is disabled with guidance", async () => {
+  const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => arrowMenuSnapshot(address, turn);
+  const view = await mountConsole(host, "t1");
+
+  const gamma = choiceButton(view, "Gamma");
+  assert.equal(gamma.hasAttribute("disabled"), false, "Gamma is reachable by the contiguous arrow walk");
+  await view.click(gamma);
+  assert.deepEqual(
+    host.actions.map((sent) => sent.action),
+    [{ action: "send_keys", keys: ["down", "down", "enter"], expected_guard: host.guardAfter(0) }],
+    "Case B: Gamma is two Down steps from the selected Alpha anchor, then Enter",
+  );
+  assert.equal(host.conflicts(), 0);
+  await settle();
+
+  const glyph = choiceButton(view, "glyph-only row");
+  assert.equal(glyph.hasAttribute("disabled"), true, "an index:null row cannot be chord-resolved");
+  assert.equal(glyph.getAttribute("data-choice-index"), "");
+  const title = glyph.getAttribute("title") ?? "";
+  assert.match(title, /无法从当前选中项推算方向键序列/);
+  assert.match(title, /终端按键 \/ 接管/, "the tooltip points at the Keys / Takeover drawer");
+  await view.unmount();
+});
+
+test("R2 rendered: a choice queued behind a held reload that moves the menu guard is pinned and refused with no POST", async () => {
+  const host = terminalHost(["t1"]);
+  // Turn 0 (the screen on show at click time) is the footer menu G0; once the
+  // earlier `down` action moved the turn to 1, the released reload is the
+  // cleared idle screen G1 (null -> the default snapshotOf factory).
+  host.snapshotFor = (address, turn) => (turn === 0 ? footerMenuSnapshot(address, 0, 3) : null);
+  const view = await mountConsole(host, "t1");
+  await openKeysDrawer(view);
+
+  // Link 0: a manual Down pill; its action lands (turn -> 1) but its reload is held.
+  host.holdingSnapshots = true;
+  await view.click(view.button("down"));
+  assert.equal(host.actions.length, 1);
+  assert.equal(host.actions[0].action.action, "send_keys");
+  assert.equal(host.heldSnapshots, 1, "the Down action's reload is held");
+
+  // The choice is clicked against the still-shown M0 footer; its link queues
+  // behind link 0's held reload.
+  await view.click(choiceButton(view, "Option 2"));
+  assert.equal(host.actions.length, 1, "the choice link waits its turn: no POST yet");
+  assert.equal(chords(host, "2", "enter").length, 0);
+
+  // Release the reload: link 0 lands the idle G1 screen; link 1 then binds and
+  // the click-time G0 pin mismatches -> clean changed-screen refusal, zero POST.
+  host.releaseSnapshots();
+  await settle();
+  await settle();
+  assert.equal(host.actions.length, 1, "the pinned choice is refused, never sent against G1");
+  assert.deepEqual(
+    host.actions.map((sent) => sent.action),
+    [{ action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(0) }],
+  );
+  assert.equal(chords(host, "2", "enter").length, 0);
+  assert.equal(host.conflicts(), 0);
+  assert.match(
+    said(view, "alert").join("\n"),
+    /点击时的选项画面已变化/,
+    "the operator sees the choice-specific changed-screen banner",
+  );
+  await view.unmount();
+});
+
+test("R2 rendered: the direct intent sends send_text with the click screen guard under the restored policy table", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await chooseDirectIntent(view);
+  await view.type(draftField(view), "please run the suite");
+  await view.click(sendButton(view));
+
+  assert.equal(host.actions.length, 1);
+  assert.deepEqual(host.actions[0].action, {
+    action: "send_text",
+    text: "please run the suite",
+    policy: { kind: "only_if", expected_guard: host.guardAfter(0) },
+  });
+  assert.equal(host.actions[0].status, 200);
+  assert.equal(host.conflicts(), 0);
+  assert.equal(draftField(view).value, "", "the sent draft is released");
+  await view.unmount();
+});
+
+test("R2 rendered: the screen-check switch guards an auto dispatch, then locks off for the plain queue intent", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  const switchButton = view.button(QUEUE_EXPECTED_GUARD);
+  assert.equal(switchButton.getAttribute("aria-checked"), "false");
+  assert.equal(switchButton.hasAttribute("disabled"), false, "auto intent + a live guard: switch is available");
+
+  await view.click(switchButton);
+  assert.equal(view.button(QUEUE_EXPECTED_GUARD).getAttribute("aria-checked"), "true");
+  await view.type(draftField(view), "auto guarded please");
+  fire(draftField(view), "keydown", { key: "Enter" });
+  await settle();
+  await settle();
+
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.deliveries[0].status, 200);
+  assert.equal(host.deliveries[0].body.mode, "auto");
+  assert.equal(host.deliveries[0].body.expected_guard, host.guardAfter(0), "auto carries the screen guard");
+  assert.equal(draftField(view).value, "");
+  assert.equal(host.conflicts(), 0);
+
+  // Switch to the plain durable queue intent: the stored preference stays on,
+  // but the effective switch is forced off and disabled with the queue reason.
+  const intentGroup = radioGroup(view, "发送方式");
+  await view.click(radioByValue(intentGroup, "queue"));
+  const lockedSwitch = view.button(QUEUE_EXPECTED_GUARD);
+  assert.equal(lockedSwitch.hasAttribute("disabled"), true, "queue mode locks the screen check");
+  assert.equal(lockedSwitch.getAttribute("aria-checked"), "false", "the effective checked state is off");
+  assert.match(lockedSwitch.getAttribute("title") ?? "", /排队模式走持久队列投递/);
+
+  await view.type(draftField(view), "durable only");
+  await view.click(sendButton(view));
+  await settle();
+  await settle();
+  assert.equal(host.deliveries.length, 2);
+  assert.equal(host.deliveries[1].status, 200);
+  assert.equal(host.deliveries[1].body.mode, "queue");
+  assert.equal(
+    host.deliveries[1].body.expected_guard,
+    undefined,
+    "the Rust-forbidden expected_guard is absent on plain queue dispatch",
+  );
+  assert.equal(draftField(view).value, "");
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("R2 rendered: the draft textarea never sends on IME commit, a key repeat or a disabled send, and Shift+Enter keeps newline", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  const draft = draftField(view);
+
+  // Empty draft -> the send is disabled, but Enter is still swallowed first so
+  // it cannot insert a newline or bump the draft store.
+  const disabledEnter = fire(draft, "keydown", { key: "Enter" });
+  assert.equal(disabledEnter.defaultPrevented, true, "disabled-send Enter is preventDefaulted");
+  assert.equal(host.deliveries.length, 0);
+
+  await view.type(draft, "hold me");
+  const repeatEnter = fire(draft, "keydown", { key: "Enter", repeat: true });
+  assert.equal(repeatEnter.defaultPrevented, true, "a held repeat is swallowed before the send gate");
+  assert.equal(host.deliveries.length, 0);
+  assert.equal(draft.value, "hold me", "the repeat did not clear or submit the draft");
+
+  // Shift+Enter is the native newline: the handler leaves it alone.
+  const shiftEnter = fire(draft, "keydown", { key: "Enter", shiftKey: true });
+  assert.equal(shiftEnter.defaultPrevented, false, "Shift+Enter keeps the textarea newline");
+  assert.equal(host.deliveries.length, 0);
+
+  await view.type(draft, "");
+
+  // IME composition: the composing Enter (and the commit Enter right after
+  // compositionend, inside the 50 ms guard window) belongs to the IME.
+  fire(draft, "compositionstart");
+  const imeEnter = fire(draft, "keydown", { key: "Enter", isComposing: true });
+  assert.equal(imeEnter.defaultPrevented, false, "an IME-composing Enter is not swallowed");
+  fire(draft, "compositionend");
+  const commitEnter = fire(draft, "keydown", { key: "Enter" });
+  assert.equal(commitEnter.defaultPrevented, false, "the post-composition commit Enter is not sent inside the 50 ms guard window");
+  const processKey = fire(draft, "keydown", { key: "Process" });
+  assert.equal(processKey.defaultPrevented, false, "key === Process is an IME key");
+  const keyCode229 = fire(draft, "keydown", { key: "Enter", keyCode: 229 });
+  assert.equal(keyCode229.defaultPrevented, false, "keyCode 229 is an IME key");
+  assert.equal(host.deliveries.length, 0);
+
+  // After the composition window expires a plain Enter sends normally.
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await view.type(draft, "after ime");
+  const plainEnter = fire(draft, "keydown", { key: "Enter" });
+  assert.equal(plainEnter.defaultPrevented, true);
+  await settle();
+  await settle();
+  assert.equal(host.deliveries.length, 1, "normal Enter after IME still dispatches");
+  assert.equal(host.deliveries[0].body.mode, "auto");
+  assert.equal(draftField(view).value, "");
+  await view.unmount();
+});
+
+test("R2 rendered: the Keys drawer follows the prompt, a manual close survives refreshes, and the override clears on prompt/terminal change", async () => {
+  const host = terminalHost(["t1"]);
+  let menuMode: "menu" | "idle" = "menu";
+  host.snapshotFor = (address, turn) => (menuMode === "menu" ? footerMenuSnapshot(address, turn, 3) : null);
+  const view = await mountConsole(host, "t1");
+  const chordFields = () =>
+    view.container.findAll((element) => element.getAttribute("aria-label") === CHORD_DRAFT);
+  const toggle = () => view.button(KEYS_DRAWER_TOGGLE);
+
+  // The blocked menu with choices auto-opens the drawer with no toggle click.
+  assert.equal(toggle().getAttribute("aria-expanded"), "true");
+  assert.equal(chordFields().length, 1);
+
+  // A manual close is an override that survives a refresh while the prompt stays.
+  await view.click(toggle());
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  assert.equal(chordFields().length, 0);
+  await view.click(view.button(REFRESH));
+  await settle();
+  assert.equal(toggle().getAttribute("aria-expanded"), "false", "the manual close survives a same-prompt refresh");
+  assert.equal(chordFields().length, 0);
+
+  // The prompt clears: the override is reset and the drawer stays collapsed.
+  menuMode = "idle";
+  await view.click(view.button(REFRESH));
+  await settle();
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  assert.equal(chordFields().length, 0);
+
+  // The prompt returns: with the override cleared the drawer auto-opens again.
+  menuMode = "menu";
+  await view.click(view.button(REFRESH));
+  await settle();
+  assert.equal(toggle().getAttribute("aria-expanded"), "true", "the returning prompt auto-opens the drawer");
+  assert.equal(chordFields().length, 1);
+  await view.unmount();
+});
+
+test("R2 rendered: a manual Keys-drawer close resets on terminal switch and the new terminal's prompt drives it", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  host.snapshotFor = (address, turn) =>
+    address === "t1" ? footerMenuSnapshot(address, turn, 3) : null;
+  const view = await mountConsole(host, "t1");
+  const chordFields = () =>
+    view.container.findAll((element) => element.getAttribute("aria-label") === CHORD_DRAFT);
+  const toggle = () => view.button(KEYS_DRAWER_TOGGLE);
+
+  assert.equal(toggle().getAttribute("aria-expanded"), "true", "t1's menu auto-opens the drawer");
+  await view.click(toggle());
+  assert.equal(toggle().getAttribute("aria-expanded"), "false", "operator manually closes it");
+
+  // Switch to the idle t2: the address change clears the override; t2 has no prompt.
+  await view.click(view.terminal("t2"));
+  await settle();
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  assert.equal(chordFields().length, 0);
+
+  // Back to t1's menu: the terminal switch reset the override, so it auto-opens.
+  await view.click(view.terminal("t1"));
+  await settle();
+  assert.equal(toggle().getAttribute("aria-expanded"), "true", "returning to the prompted terminal auto-opens");
+  assert.equal(chordFields().length, 1);
+  await view.unmount();
 });

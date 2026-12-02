@@ -8,7 +8,7 @@ import {
   Send,
   ShieldAlert,
 } from "lucide-react";
-import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
 import {
   defaultSendPolicyMode,
@@ -27,6 +27,7 @@ import {
   COMPOSER_INTENTS,
   composerIntentLabel,
   formatActionOutcome,
+  nextRadioValue,
   QUICK_CHORDS,
   utf8ByteLength,
   type ComposerIntent,
@@ -34,6 +35,9 @@ import {
 
 export interface AgentComposerPanelProps {
   locale: Locale;
+  /** The terminal the workbench is bound to; the Keys drawer's manual
+   * override resets when the operator switches terminals. */
+  selectedAddress: string;
   isReadOnly: boolean;
   activeSnapshot: TuiSnapshot | null;
   capabilities: ActionCapabilities;
@@ -299,17 +303,32 @@ function Banners({
 }
 
 /** The four-way intent selector. The first three are the persistent queue
- * modes; `direct` takes the guarded TUI text path. */
+ * modes; `direct` takes the guarded TUI text path. Roving tabindex with
+ * Arrow-key cycling per the WAI-ARIA radiogroup pattern. */
 function IntentSelector({
   locale,
   capabilities,
   intent,
   onIntentChange,
 }: Pick<AgentComposerPanelProps, "locale" | "capabilities" | "intent" | "onIntentChange">) {
+  const radioRefs = useRef<Partial<Record<ComposerIntent, HTMLButtonElement | null>>>({});
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const next = nextRadioValue(
+      COMPOSER_INTENTS,
+      intent,
+      event.key,
+      (value) => capabilities.terminalExited && value !== "queue",
+    );
+    if (next === null) return;
+    event.preventDefault();
+    onIntentChange(next);
+    radioRefs.current[next]?.focus();
+  };
   return (
     <div
       role="radiogroup"
       aria-label={tr(locale, "发送方式", "How to send")}
+      onKeyDown={handleKeyDown}
       className="inline-flex min-w-0 flex-wrap items-center gap-0.5 rounded-control bg-inset p-0.5"
     >
       {COMPOSER_INTENTS.map((value) => {
@@ -321,9 +340,14 @@ function IntentSelector({
         return (
           <button
             key={value}
+            ref={(node) => {
+              radioRefs.current[value] = node;
+            }}
             type="button"
             role="radio"
+            data-radio-value={value}
             aria-checked={active}
+            tabIndex={active ? 0 : -1}
             disabled={disabled}
             onClick={() => onIntentChange(value)}
             title={
@@ -388,31 +412,48 @@ function InterruptButton({
   );
 }
 
-/** The explicit screen-guard switch, always available in the unified
- * workbench: it upgrades queue dispatch to `expected_guard` and direct text
- * to `only_if_guard`. Keys and choices are always guarded regardless. */
+/** The explicit screen-guard switch, always available for the guarded paths:
+ * it upgrades queue auto/steer dispatch to `expected_guard` and direct text
+ * to `only_if_guard`. Keys and choices are always guarded regardless. On the
+ * plain durable `queue` intent the switch is locked off: Rust's queue dispatch
+ * rejects `expected_guard` in that mode and the queue must stay usable on
+ * exited terminals and stale guards. The stored preference is kept so
+ * switching back restores it; the `screenCheck` prop here is the EFFECTIVE
+ * value (`intent !== "queue" && screenCheck`). */
 function GuardSwitch({
   locale,
   capabilities,
+  intent,
   screenCheck,
   onScreenCheckChange,
-}: Pick<AgentComposerPanelProps, "locale" | "capabilities" | "screenCheck" | "onScreenCheckChange">) {
+}: Pick<
+  AgentComposerPanelProps,
+  "locale" | "capabilities" | "intent" | "screenCheck" | "onScreenCheckChange"
+>) {
   const withheld = guardWithheldMessage(capabilities);
+  const queueIntent = intent === "queue";
+  const queueLockedTitle = tr(
+    locale,
+    "排队模式走持久队列投递，不携带画面 Guard；切换到自动 / 插话 / 直发后可开启「仅画面未变时送达」",
+    "Queue mode delivers through the durable queue without a screen guard; switch to Auto / Steer / Direct to enable \"Only if screen unchanged\"",
+  );
   return (
     <button
       type="button"
       role="switch"
       aria-checked={screenCheck}
-      disabled={!screenCheck && !capabilities.guarded.allowed}
+      disabled={queueIntent || (!screenCheck && !capabilities.guarded.allowed)}
       onClick={() => onScreenCheckChange(!screenCheck)}
       title={
-        withheld !== null
-          ? withheld
-          : tr(
-              locale,
-              "开启后，只有屏幕仍是当前这一版时才送达；变了就不送并提示",
-              "When on, delivery happens only while the screen is still this one; otherwise nothing is sent",
-            )
+        queueIntent
+          ? queueLockedTitle
+          : withheld !== null
+            ? withheld
+            : tr(
+                locale,
+                "开启后，只有屏幕仍是当前这一版时才送达；变了就不送并提示",
+                "When on, delivery happens only while the screen is still this one; otherwise nothing is sent",
+              )
       }
       className={cx(
         "inline-flex h-7 items-center gap-1.5 rounded-full px-2 text-micro text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
@@ -439,12 +480,18 @@ function GuardSwitch({
 }
 
 /** Compact collapsible drawer for guarded chord pills and custom sequences.
- * It unfolds by itself when the screen is blocked or presents choices. */
+ * It unfolds by itself when the screen is blocked or presents choices. The
+ * operator's toggle is a manual override (`manualOpen`): while no override
+ * exists the drawer follows the prompt; an explicit close survives 2s polls
+ * that keep the same prompt on screen. The override is cleared only on a
+ * prompt-state transition (so the auto-opened drawer collapses when the
+ * prompt clears) or a terminal switch. */
 function KeysDrawer(props: AgentComposerPanelProps) {
   const {
     locale,
     capabilities,
     activeSnapshot,
+    selectedAddress,
     chordInput,
     onChordInputChange,
     actionSubmitting,
@@ -453,10 +500,22 @@ function KeysDrawer(props: AgentComposerPanelProps) {
   } = props;
   const promptOnScreen =
     activeSnapshot?.agent_status === "blocked" || (activeSnapshot?.choices.length ?? 0) > 0;
-  const [open, setOpen] = useState(false);
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const promptRef = useRef(promptOnScreen);
+  const addressRef = useRef(selectedAddress);
   useEffect(() => {
-    if (promptOnScreen) setOpen(true);
-  }, [promptOnScreen]);
+    if (addressRef.current !== selectedAddress) {
+      addressRef.current = selectedAddress;
+      promptRef.current = promptOnScreen;
+      setManualOpen(null);
+      return;
+    }
+    if (promptRef.current !== promptOnScreen) {
+      promptRef.current = promptOnScreen;
+      setManualOpen(null);
+    }
+  }, [promptOnScreen, selectedAddress]);
+  const open = manualOpen ?? promptOnScreen;
 
   const keysReason = guardWithheldMessage(capabilities);
   const keysReasonKind = capabilities.guarded.allowed
@@ -468,7 +527,7 @@ function KeysDrawer(props: AgentComposerPanelProps) {
         <button
           type="button"
           data-keys-drawer-toggle="true"
-          onClick={() => setOpen((value) => !value)}
+          onClick={() => setManualOpen(!open)}
           aria-expanded={open}
           aria-controls="agent-keys-drawer-body"
           className={cx(
@@ -590,7 +649,11 @@ function ComposerBody(props: AgentComposerPanelProps) {
   // Queue-backed intents keep the old QueueInput gating: an exited terminal
   // locks auto/steer but the durable plain queue still accepts.
   const queueExitedLocked = capabilities.terminalExited && intent !== "queue";
-  const guardCheckedWithheld = screenCheck && withheld !== null;
+  // The plain durable "queue" mode never carries a screen guard (the Rust
+  // queue endpoint forbids expected_guard there), so the switch is
+  // effectively off for it even if the operator left the preference on.
+  const effectiveScreenCheck = intent !== "queue" && screenCheck;
+  const guardCheckedWithheld = effectiveScreenCheck && withheld !== null;
   const queueSendDisabled =
     queueSubmitting || queueExitedLocked || emptyDraft || overBytes || guardCheckedWithheld;
   const queueSendTitle = guardCheckedWithheld
@@ -601,9 +664,9 @@ function ComposerBody(props: AgentComposerPanelProps) {
         ? tr(locale, "指令超过字节上限", "Message exceeds the byte limit")
         : undefined;
 
-  // Direct text follows the same smart policy table the view sends with: a
-  // guarded policy with no usable guard withholds the button; the ungated
-  // when_unblocked path (live unblocked screen, plain-text fidelity) stays on.
+  // Direct text follows the displayed screen's policy: with the restored
+  // table every styled_vt screen is guard-bound (the view pins the guard
+  // captured at click time), and plain-text fidelity takes the ungated path.
   const directPolicyMode: SendPolicyMode = screenCheck
     ? "only_if_guard"
     : defaultSendPolicyMode(activeSnapshot);
@@ -630,15 +693,42 @@ function ComposerBody(props: AgentComposerPanelProps) {
     else onQueueDispatch();
   };
 
+  // IME composition tracking for the draft textarea. `compositionend` is
+  // followed by a short window in which the confirming Enter can still arrive
+  // as a plain keydown on some platforms; that Enter commits the candidate
+  // and must neither send nor be swallowed.
+  const composingRef = useRef(false);
+  const compositionEndedAtRef = useRef(0);
+  const handleDraftCompositionStart = () => {
+    composingRef.current = true;
+  };
+  const handleDraftCompositionEnd = () => {
+    composingRef.current = false;
+    compositionEndedAtRef.current = performance.now();
+  };
+
   const handleDraftKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    // During IME composition Enter commits the candidate; never submit.
-    if (e.nativeEvent.isComposing) return;
+    const native = e.nativeEvent;
+    const imeCommitInFlight =
+      composingRef.current ||
+      native.isComposing === true ||
+      e.key === "Process" ||
+      e.keyCode === 229 ||
+      native.keyCode === 229 ||
+      performance.now() - compositionEndedAtRef.current < 50;
+    // During IME composition Enter commits the candidate; never submit and
+    // never preventDefault (the IME owns the key).
+    if (imeCommitInFlight) return;
     if (e.key !== "Enter") return;
-    // Plain Enter sends; Shift+Enter keeps the native newline. Ctrl/Cmd+Enter
-    // also sends (the documented shortcut).
+    // Shift+Enter keeps the native newline. Ctrl/Cmd+Enter also sends (the
+    // documented shortcut).
     if (e.shiftKey && !(e.ctrlKey || e.metaKey)) return;
-    if (sendDisabled) return;
+    // Plain/Ctrl+Enter is ours: suppress the textarea's newline insertion
+    // FIRST, even when the send cannot run (a held key repeats or the send is
+    // disabled), so a held/disabled Enter never inserts a newline or bumps
+    // the draft store.
     e.preventDefault();
+    if (e.repeat || sendDisabled) return;
     submit();
   };
 
@@ -674,6 +764,8 @@ function ComposerBody(props: AgentComposerPanelProps) {
           value={textDraft}
           onChange={(e) => onTextDraftChange(e.target.value)}
           onKeyDown={handleDraftKeyDown}
+          onCompositionStart={handleDraftCompositionStart}
+          onCompositionEnd={handleDraftCompositionEnd}
           disabled={draftDisabled}
           placeholder={tr(
             locale,
@@ -702,7 +794,8 @@ function ComposerBody(props: AgentComposerPanelProps) {
         <GuardSwitch
           locale={locale}
           capabilities={capabilities}
-          screenCheck={screenCheck}
+          intent={intent}
+          screenCheck={effectiveScreenCheck}
           onScreenCheckChange={onScreenCheckChange}
         />
         <span className="ml-auto">

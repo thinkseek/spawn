@@ -21,6 +21,7 @@ import {
   capabilitiesOfLatestSnapshot,
   classifyAgentHttpError,
   choiceClickChords,
+  choiceFooterRange,
   computeReorderTargetBeforeId,
   createActionChain,
   DEFAULT_QUEUE_LEASE_MS,
@@ -67,6 +68,7 @@ import {
   parseAgentQueueList,
   parseAgentQueueReorderResult,
   parseAgentsListResponse,
+  parseChoiceFooterRange,
   parseFusedEventsReport,
   parseKeyChordList,
   parseStyledLine,
@@ -80,6 +82,7 @@ import {
   postAgentQueuePromoteWithFetch,
   postAgentQueueReorderWithFetch,
   postAgentQueueRequeueWithFetch,
+  pinnedGuardRefusal,
   queueAnswerTouchedTerminal,
   queueKeyLeaving,
   queueKeyServes,
@@ -628,7 +631,7 @@ test("PlainTextOnly fidelity blocks guarded SendKeys and only_if policies while 
   assert.equal(blockedKeys.ok, false);
 });
 
-test("defaultSendPolicyMode guards only prompt-shaped styled screens", () => {
+test("defaultSendPolicyMode binds every styled_vt screen; only plain-text stays ungated (R2)", () => {
   assert.equal(defaultSendPolicyMode(null), "when_unblocked");
   assert.equal(defaultSendPolicyMode(plainTextSnapshotFixture()), "when_unblocked");
 
@@ -637,85 +640,257 @@ test("defaultSendPolicyMode guards only prompt-shaped styled screens", () => {
   assert.ok(blockedMenu.choices.length > 0);
   assert.equal(defaultSendPolicyMode(blockedMenu), "only_if_guard");
 
-  // A blocked prompt without a parsed menu still binds the guard.
+  // R2 reversal: a live, unblocked styled screen (idle or spinner working,
+  // with or without a menu) still takes the guard-bound direct policy. The
+  // click-time pin in the view handles guard rotation; the default 自动 queue
+  // intent is the ungated chat path.
+  const liveIdle: TuiSnapshot = { ...blockedMenu, agent_status: "idle", choices: [] };
+  assert.equal(defaultSendPolicyMode(liveIdle), "only_if_guard");
+  const liveWorking: TuiSnapshot = { ...blockedMenu, agent_status: "working", choices: [] };
+  assert.equal(defaultSendPolicyMode(liveWorking), "only_if_guard");
+  const workingWithChoices: TuiSnapshot = { ...blockedMenu, agent_status: "working" };
+  assert.equal(defaultSendPolicyMode(workingWithChoices), "only_if_guard");
   const blockedNoChoices: TuiSnapshot = { ...blockedMenu, choices: [] };
   assert.equal(defaultSendPolicyMode(blockedNoChoices), "only_if_guard");
-
-  // A visible choice menu is a prompt even if the status tick says working.
-  const workingWithChoices: TuiSnapshot = {
-    ...blockedMenu,
-    agent_status: "working",
-  };
-  assert.equal(defaultSendPolicyMode(workingWithChoices), "only_if_guard");
-
-  // The spinner/timer ticks on a live unblocked styled screen must not force
-  // a guard that rotates on every snapshot tick (the false 409 guard_mismatch).
-  const liveWorking: TuiSnapshot = {
-    ...blockedMenu,
-    agent_status: "working",
-    choices: [],
-  };
-  assert.equal(defaultSendPolicyMode(liveWorking), "when_unblocked");
-
-  const liveIdle: TuiSnapshot = { ...blockedMenu, agent_status: "idle", choices: [] };
-  assert.equal(defaultSendPolicyMode(liveIdle), "when_unblocked");
 });
 
-test("choiceClickChords maps a clicked TUI choice to guarded chords", () => {
+const FOOTER_LINE =
+  "Select with numbers [1-3]. Then Enter to submit or Escape to cancel:";
+
+/** Build a choice snapshot with explicit plain lines/choices for the R2
+ * resolver tests; defaults mirror a blocked Claude-Code question menu. */
+function choiceSnapshot(overrides: {
+  choices: TuiChoice[];
+  plainLines: string[];
+  agentStatus?: TuiSnapshot["agent_status"];
+  blockerVisible?: boolean;
+  guard?: string;
+}): TuiSnapshot {
+  const base = styledSnapshotFixture("t1", overrides.guard ?? "0x0000000000000001");
+  return {
+    ...base,
+    plain_lines: overrides.plainLines,
+    choices: overrides.choices,
+    agent_status: overrides.agentStatus ?? "blocked",
+    blocker_visible: overrides.blockerVisible ?? true,
+  };
+}
+
+test("parseChoiceFooterRange and choiceFooterRange mirror the Rust footer grammar", () => {
+  assert.deepEqual(parseChoiceFooterRange(FOOTER_LINE), { lo: 1, hi: 3 });
+  assert.deepEqual(parseChoiceFooterRange(`  ${FOOTER_LINE}  `), { lo: 1, hi: 3 });
+  assert.deepEqual(parseChoiceFooterRange("Select with numbers [1-9]. Then Enter to submit or Escape to cancel:"), {
+    lo: 1,
+    hi: 9,
+  });
+  // A same-line trailing cancel hint is accepted by the Rust grammar.
+  assert.deepEqual(
+    parseChoiceFooterRange(`${FOOTER_LINE} Esc to cancel`),
+    { lo: 1, hi: 3 },
+  );
+  // Not a footer: wrong prefix/suffix, empty range, or garbage range.
+  assert.equal(parseChoiceFooterRange("Select numbers [1-3] to choose"), null);
+  assert.equal(
+    parseChoiceFooterRange("Select with numbers []. Then Enter to submit or Escape to cancel:"),
+    null,
+  );
+  assert.equal(
+    parseChoiceFooterRange("Select with numbers [a-b]. Then Enter to submit or Escape to cancel:"),
+    null,
+  );
+
+  // One-line footer as the last non-empty row.
+  assert.deepEqual(choiceFooterRange(["box line", FOOTER_LINE, ""]), { lo: 1, hi: 3 });
+  // Two-line form: a short cancel-hint line below the footer.
+  assert.deepEqual(
+    choiceFooterRange(["question", FOOTER_LINE, "Esc to cancel"]),
+    { lo: 1, hi: 3 },
+  );
+  // A long hint line (>80 chars) is not the Rust two-line hint; the footer
+  // itself is not last, so no range.
+  const longHint = `Esc to cancel ${"x".repeat(90)}`;
+  assert.equal(choiceFooterRange(["question", FOOTER_LINE, longHint]), null);
+  // The same words in transcript history with lines below are not the footer.
+  assert.equal(choiceFooterRange([FOOTER_LINE, "later status line"]), null);
+  assert.equal(choiceFooterRange([]), null);
+});
+
+test("choiceClickChords Case A: a footer digit range returns digit then Enter (R2)", () => {
+  const choices: TuiChoice[] = [
+    { index: 1, label: "unit tests", selected: true, line_index: 1 },
+    { index: 2, label: "integration tests", selected: false, line_index: 2 },
+    { index: 3, label: "all tests", selected: false, line_index: 3 },
+  ];
+  const snapshot = choiceSnapshot({
+    choices,
+    plainLines: ["? Which suite?", "❯ 1. unit tests", "  2. integration tests", "  3. all tests", "", FOOTER_LINE],
+  });
+  // The digit alone only highlights on these prompts; Enter submits.
+  assert.deepEqual(choiceClickChords(snapshot, choices[0]), ["1", "enter"]);
+  assert.deepEqual(choiceClickChords(snapshot, choices[1]), ["2", "enter"]);
+  assert.deepEqual(choiceClickChords(snapshot, choices[2]), ["3", "enter"]);
+
+  // The two-line hint form yields the same Case A chords.
+  const twoLine = choiceSnapshot({
+    choices,
+    plainLines: ["? Which suite?", FOOTER_LINE, "Esc to cancel"],
+  });
+  assert.deepEqual(choiceClickChords(twoLine, choices[2]), ["3", "enter"]);
+
+  // A target inside the footer range but whose choice object is the exact
+  // identity triple still resolves; a duplicated index is ambiguous.
+  const dup: TuiChoice[] = [
+    { index: 1, label: "first", selected: true, line_index: 1 },
+    { index: 1, label: "duplicate", selected: false, line_index: 5 },
+  ];
+  const dupSnap = choiceSnapshot({
+    choices: dup,
+    plainLines: [FOOTER_LINE],
+  });
+  assert.equal(choiceClickChords(dupSnap, dup[1]), null);
+});
+
+test("choiceClickChords Case B: a contiguous numbered menu walks from the unique anchor (R2)", () => {
+  // No footer: the classic arrow-navigated numbered menu 1..=3.
   const menu: TuiChoice[] = [
     { index: 1, label: "First", selected: true, line_index: 1 },
     { index: 2, label: "Second", selected: false, line_index: 2 },
     { index: 3, label: "Third", selected: false, line_index: 3 },
   ];
-  // Clean single-digit hotkeys win regardless of which row is highlighted.
-  assert.deepEqual(choiceClickChords(menu, menu[0]), ["1"]);
-  assert.deepEqual(choiceClickChords(menu, menu[2]), ["3"]);
-  const nine: TuiChoice = { index: 9, label: "Nine", selected: false, line_index: 9 };
-  assert.deepEqual(choiceClickChords([nine], nine), ["9"]);
+  const snapshot = choiceSnapshot({
+    choices: menu,
+    plainLines: ["Choose backend:", "❯ 1. First option", "  2. Second option", "  3. Third option"],
+  });
+  assert.deepEqual(choiceClickChords(snapshot, menu[0]), ["enter"]);
+  assert.deepEqual(choiceClickChords(snapshot, menu[1]), ["down", "enter"]);
+  assert.deepEqual(choiceClickChords(snapshot, menu[2]), ["down", "down", "enter"]);
 
-  // Choices without numeric hotkeys walk from the selected anchor by the
-  // positional delta, then confirm with Enter.
-  const arrowsDown: TuiChoice[] = [
-    { index: null, label: "A", selected: true, line_index: 1 },
-    { index: null, label: "B", selected: false, line_index: 2 },
-    { index: null, label: "C", selected: false, line_index: 3 },
+  // Anchor in the middle: walking Up.
+  const anchored: TuiChoice[] = [
+    { index: 1, label: "A", selected: false, line_index: 1 },
+    { index: 2, label: "B", selected: true, line_index: 2 },
+    { index: 3, label: "C", selected: false, line_index: 3 },
   ];
-  assert.deepEqual(choiceClickChords(arrowsDown, arrowsDown[2]), [
-    "down",
-    "down",
-    "enter",
-  ]);
-  assert.deepEqual(choiceClickChords(arrowsDown, arrowsDown[0]), ["enter"]);
+  const anchoredSnap = choiceSnapshot({
+    choices: anchored,
+    plainLines: ["menu", "1. A", "❯ 2. B", "3. C"],
+  });
+  assert.deepEqual(choiceClickChords(anchoredSnap, anchored[0]), ["up", "enter"]);
+  assert.deepEqual(choiceClickChords(anchoredSnap, anchored[2]), ["down", "enter"]);
 
-  const arrowsUp: TuiChoice[] = [
-    { index: null, label: "A", selected: false, line_index: 1 },
-    { index: null, label: "B", selected: true, line_index: 2 },
-    { index: null, label: "C", selected: false, line_index: 3 },
+  // The fixture-shaped blocked menu from styledSnapshotFixture (1..=2,
+  // anchor on 1) maps the second choice to one Down + Enter.
+  const fixtureSnap = styledSnapshotFixture();
+  assert.deepEqual(
+    choiceClickChords(fixtureSnap, fixtureSnap.choices[1]),
+    ["down", "enter"],
+  );
+  assert.deepEqual(
+    choiceClickChords(fixtureSnap, fixtureSnap.choices[0]),
+    ["enter"],
+  );
+});
+
+test("choiceClickChords returns null for every unsound or stale target (R2)", () => {
+  const footerChoices: TuiChoice[] = [
+    { index: 1, label: "First", selected: true, line_index: 1 },
+    { index: 2, label: "Second", selected: false, line_index: 2 },
   ];
-  assert.deepEqual(choiceClickChords(arrowsUp, arrowsUp[0]), ["up", "enter"]);
+  const footerSnap = choiceSnapshot({ choices: footerChoices, plainLines: [FOOTER_LINE] });
 
-  // An index outside the emitted 1..=9 band is not a clean hotkey: fall back
-  // to the deterministic positional walk.
-  const weirdIndex: TuiChoice[] = [
-    { index: 10, label: "Ten", selected: true, line_index: 1 },
-    { index: null, label: "Next", selected: false, line_index: 2 },
-  ];
-  assert.deepEqual(choiceClickChords(weirdIndex, weirdIndex[1]), ["down", "enter"]);
+  // No active prompt: even a perfect footer menu is not click-answerable.
+  const notPrompt = choiceSnapshot({
+    choices: footerChoices,
+    plainLines: [FOOTER_LINE],
+    agentStatus: "idle",
+    blockerVisible: false,
+  });
+  assert.equal(choiceClickChords(notPrompt, footerChoices[0]), null);
+  const workingNoBlocker = choiceSnapshot({
+    choices: footerChoices,
+    plainLines: [FOOTER_LINE],
+    agentStatus: "working",
+    blockerVisible: false,
+  });
+  assert.equal(choiceClickChords(workingNoBlocker, footerChoices[0]), null);
 
-  // No selected anchor to walk from, or a target outside the presented menu:
-  // null so the caller surfaces guidance instead of sending a blind sequence.
+  // Unnumbered glyph-only rows (Rust emits index:null with a selection glyph)
+  // are rejected: arrow-walking them by number is unsound.
+  const glyphRow: TuiChoice = { index: null, label: "glyph row", selected: true, line_index: 4 };
+  const glyphSnap = choiceSnapshot({
+    choices: [...footerChoices, glyphRow],
+    plainLines: ["menu", "❯ glyph row"],
+  });
+  assert.equal(choiceClickChords(glyphSnap, glyphRow), null);
+
+  // Index outside 1..=9 is not an emitted hotkey and the block is not 1..=N.
+  const ten: TuiChoice = { index: 10, label: "Ten", selected: true, line_index: 1 };
+  const tenSnap = choiceSnapshot({ choices: [ten], plainLines: ["10. Ten"] });
+  assert.equal(choiceClickChords(tenSnap, ten), null);
+
+  // Exact-identity resolution: a ghost object not in the snapshot, or a
+  // same-label/different-line target, matches zero triples.
+  const ghost: TuiChoice = { index: 1, label: "Ghost", selected: false, line_index: 9 };
+  assert.equal(choiceClickChords(footerSnap, ghost), null);
+  const wrongLine: TuiChoice = { index: 1, label: "First", selected: false, line_index: 7 };
+  assert.equal(choiceClickChords(footerSnap, wrongLine), null);
+
+  // Contiguous block but no selected anchor → no walk origin.
   const noAnchor: TuiChoice[] = [
-    { index: null, label: "A", selected: false, line_index: 1 },
-    { index: null, label: "B", selected: false, line_index: 2 },
+    { index: 1, label: "A", selected: false, line_index: 1 },
+    { index: 2, label: "B", selected: false, line_index: 2 },
   ];
-  assert.equal(choiceClickChords(noAnchor, noAnchor[0]), null);
-  const ghost: TuiChoice = {
-    index: null,
-    label: "Ghost",
-    selected: false,
-    line_index: 9,
-  };
-  assert.equal(choiceClickChords(menu, ghost), null);
+  const noAnchorSnap = choiceSnapshot({ choices: noAnchor, plainLines: ["1. A", "2. B"] });
+  assert.equal(choiceClickChords(noAnchorSnap, noAnchor[1]), null);
+
+  // Contiguous block with two selected anchors is ambiguous.
+  const twoAnchors: TuiChoice[] = [
+    { index: 1, label: "A", selected: true, line_index: 1 },
+    { index: 2, label: "B", selected: true, line_index: 2 },
+  ];
+  const twoAnchorSnap = choiceSnapshot({ choices: twoAnchors, plainLines: ["1. A", "2. B"] });
+  assert.equal(choiceClickChords(twoAnchorSnap, twoAnchors[1]), null);
+
+  // Gapped indices are not a contiguous 1..=N block and there is no footer.
+  const gapped: TuiChoice[] = [
+    { index: 1, label: "A", selected: true, line_index: 1 },
+    { index: 3, label: "C", selected: false, line_index: 3 },
+  ];
+  const gappedSnap = choiceSnapshot({ choices: gapped, plainLines: ["1. A", "3. C"] });
+  assert.equal(choiceClickChords(gappedSnap, gapped[1]), null);
+});
+
+test("pinnedGuardRefusal accepts the clicked guard and refuses every moved/withheld guard (R2)", () => {
+  const clicked = "0x000000000000000a";
+  const current = capsFor(styledSnapshotFixture("t1", clicked));
+  // Same live guard: no refusal.
+  assert.equal(pinnedGuardRefusal(current, clicked, "changed"), null);
+  // Click captured no guard (defensive): refuse.
+  const noGuardClick = pinnedGuardRefusal(current, null, "changed");
+  assert.equal(noGuardClick?.ok, false);
+  if (noGuardClick && !noGuardClick.ok) assert.equal(noGuardClick.staleGuard, undefined);
+
+  // A later screen with a different live guard: plain changed refusal (no
+  // stale marker), so the view shows the failed-action banner.
+  const moved = capsFor(styledSnapshotFixture("t1", "0x000000000000000b"));
+  const movedRefusal = pinnedGuardRefusal(moved, clicked, "screen changed");
+  assert.deepEqual(movedRefusal, { ok: false, message: "screen changed" });
+
+  // The newest snapshot predates the answered action: the guard is withheld
+  // as stale_after_action and the refusal keeps its staleGuard marker.
+  const staleCaps = withStaleGuard(current);
+  const staleRefusal = pinnedGuardRefusal(staleCaps, clicked, "screen changed");
+  assert.equal(staleRefusal?.ok, false);
+  if (staleRefusal && !staleRefusal.ok) {
+    assert.equal(staleRefusal.staleGuard, true);
+    assert.match(staleRefusal.message, /上一个动作之后的屏幕快照尚未刷新成功/);
+  }
+
+  // Plain-text fidelity withholds the guard for another reason: plain
+  // changed refusal rather than a stale banner.
+  const plainCaps = capsFor(plainTextSnapshotFixture("t1"));
+  const plainRefusal = pinnedGuardRefusal(plainCaps, clicked, "screen changed");
+  assert.deepEqual(plainRefusal, { ok: false, message: "screen changed" });
 });
 
 test("state machine reducers handle 409 guard_mismatch auto-refresh without retry, 403, and 401", () => {
