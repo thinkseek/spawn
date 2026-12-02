@@ -168,8 +168,8 @@ pub fn resolve_model_verdict(
     }
 }
 
-/// Deterministic Tier-1 outcome shared between [`Observer::certain`] and
-/// offline eval replay.
+/// Deterministic Tier-1 outcome shared between [`Observer`]'s private
+/// `certain` helper and offline eval replay.
 ///
 /// The rules tier settles a state without calling a model. This struct
 /// carries exactly the derived wait reason and attention decision so the live
@@ -190,13 +190,13 @@ pub struct CertainVerdict {
 /// Resolve the deterministic [`CertainVerdict`] for a state settled by
 /// [`rules`].
 ///
-/// This is the single derivation used by [`Observer::certain`] and by the
-/// offline `spawn-eval` replay for both the `(Rules, Certain)` and the
-/// structural-mismatch `(Jev, Certain)` arms: the wait reason comes from
-/// [`wait_reason`], attention is exactly `state == SemanticState::Blocked`,
-/// and the attention reason is `"end_stalled"` for an
-/// [`ExecutionPhase::EndStalled`] phase and `"permission"` otherwise when
-/// attention is requested.
+/// This is the single derivation used by [`Observer`]'s private `certain`
+/// helper and by the offline `spawn-eval` replay for both the
+/// `(Rules, Certain)` and the structural-mismatch `(Jev, Certain)` arms: the
+/// wait reason comes from [`wait_reason`], attention is exactly
+/// `state == SemanticState::Blocked`, and the attention reason is
+/// `"end_stalled"` for an [`ExecutionPhase::EndStalled`] phase and
+/// `"permission"` otherwise when attention is requested.
 #[must_use]
 pub fn resolve_certain_verdict(state: SemanticState, input: &JudgeInput) -> CertainVerdict {
     let attention = state == SemanticState::Blocked;

@@ -57,7 +57,12 @@ pub fn evaluate_dataset(dataset: &GoldenDataset) -> EvalReport {
             if outcome.contract_ok {
                 contract.passed += 1;
             } else {
-                for err in &outcome.errors {
+                // R4 P2-5: only wire-contract / Tier-2 shape messages consume
+                // the contract-failure budget. Expectation mismatches live in
+                // `outcome.errors` but are deliberately excluded here so a
+                // state/wait-reason drift cannot crowd out real `stuck.noul`
+                // contract failures.
+                for err in &outcome.contract_errors {
                     contract.failures.push(format!("{}: {err}", case.id));
                 }
             }
@@ -83,7 +88,12 @@ pub fn evaluate_dataset(dataset: &GoldenDataset) -> EvalReport {
 /// Evaluate a single curated snapshot case against `rules()`, `spawn_jev`,
 /// and the shared [`resolve_model_verdict`] resolution.
 pub fn evaluate_case(case: &GoldenCase) -> CaseOutcome {
+    // `errors` carries every diagnostic (contract + expectation) for the
+    // rendered report and `status`. `contract_errors` is the budgeted subset
+    // that feeds `ContractSummary::failures`; expectation mismatches are
+    // appended to `errors` only by `check_expectations` below.
     let mut errors = Vec::new();
+    let mut contract_errors = Vec::new();
     let mut structural_failures = 0usize;
     let verdict = rules(&case.input);
 
@@ -111,23 +121,27 @@ pub fn evaluate_case(case: &GoldenCase) -> CaseOutcome {
             )
         }
         (CaseTier::Rules, RulesVerdict::Ambiguous { ambiguity, guess }) => {
+            // A Rules-tier fixture whose rules verdict is Ambiguous is a
+            // structural tier-shape mismatch. It is recorded on `errors` and
+            // counted as a structural failure; it is not a Jev wire-contract
+            // failure (this arm never enters `ContractSummary`).
             errors.push(format!(
                 "expected RulesVerdict::Certain, got Ambiguous({ambiguity:?}, guess={guess:?})"
             ));
-            // The fixture's tier shape disagrees with the rules verdict: a
-            // structural harness mismatch, independent of the guessed state.
             structural_failures += 1;
             (guess, Some(ambiguity), None, true, None, true)
         }
         (CaseTier::Jev, RulesVerdict::Certain { state }) => {
-            errors.push(format!(
+            // R4 P2-5: this Tier-2 verdict-shape mismatch is a structural
+            // contract error and therefore belongs to `contract_errors` (it
+            // consumes the contract-failure budget), while the predicted
+            // deterministic fields are populated cleanly from the shared
+            // Tier-1 helper so expectation checks compare the real production
+            // semantics rather than a hardcoded approximation.
+            contract_errors.push(format!(
                 "expected RulesVerdict::Ambiguous for Tier-2 replay, got Certain({state:?})"
             ));
             structural_failures += 1;
-            // A structural fixture mismatch still fails the contract, but the
-            // predicted deterministic fields are populated cleanly from the
-            // shared Tier-1 helper so expectation checks compare the real
-            // production semantics rather than a hardcoded approximation.
             let certain = resolve_certain_verdict(state, &case.input);
             (
                 certain.state,
@@ -140,7 +154,9 @@ pub fn evaluate_case(case: &GoldenCase) -> CaseOutcome {
         }
         (CaseTier::Jev, RulesVerdict::Ambiguous { ambiguity, guess }) => {
             let tier2 = evaluate_tier2(case, ambiguity, guess);
-            errors.extend(tier2.errors);
+            // Every Tier-2 diagnostic (request/reply wire validation, missing
+            // reply, parse failure) is a wire-contract / shape error.
+            contract_errors.extend(tier2.errors);
             (
                 tier2.state,
                 Some(ambiguity),
@@ -151,6 +167,11 @@ pub fn evaluate_case(case: &GoldenCase) -> CaseOutcome {
             )
         }
     };
+
+    // Preserve all contract diagnostics on the full `errors` list BEFORE the
+    // expectation checks run, so expectation mismatches append only to
+    // `errors` and never to `contract_errors`.
+    errors.extend(contract_errors.iter().cloned());
 
     structural_failures += check_expectations(
         case,
@@ -179,6 +200,7 @@ pub fn evaluate_case(case: &GoldenCase) -> CaseOutcome {
         observed_attention_reason,
         contract_ok,
         errors,
+        contract_errors,
         structural_failures,
         status,
     }
@@ -1452,5 +1474,146 @@ mod tests {
         assert!(!outcome.contract_ok);
         assert_eq!(outcome.structural_failures, 1);
         assert_eq!(outcome.status, CaseStatus::Failed);
+    }
+
+    /// Build the R4 P2-5 fixture: a Tier-2 case whose reply is complete
+    /// except `answers.stuck.noul` (exactly one wire-contract defect), with
+    /// every expectation field derived from the resolved verdict except
+    /// `state`, which is deliberately set to a different state (one
+    /// expectation drift).
+    fn r4_stuck_noul_plus_state_mismatch_case() -> GoldenCase {
+        let input = ambiguous_input();
+        let (ambiguity, guess) = match rules(&input) {
+            RulesVerdict::Ambiguous { ambiguity, guess } => (ambiguity, guess),
+            RulesVerdict::Certain { state } => {
+                panic!("ambiguous_input must be Ambiguous, got Certain({state:?})")
+            }
+        };
+
+        let reply_body = r#"{
+          "answers": {
+            "semantic_state": {
+              "choice": "WAITING",
+              "confidence": 0.9,
+              "probabilities": {"WORKING": 0.1, "WAITING": 0.9}
+            },
+            "needs_human": {"noul": 0.1},
+            "stuck": {}
+          }
+        }"#;
+
+        // The lenient parser tolerates the missing `stuck.noul`; the strict
+        // shape validator is what records the contract defect.
+        let raw = parse_reply(reply_body).expect("lenient parser tolerates missing stuck.noul");
+        let mut helper_input = input.clone();
+        helper_input.ambiguity = Some(ambiguity);
+        let verdict = resolve_model_verdict(&helper_input, ambiguity, guess, &raw);
+        let wrong_state = SemanticState::ALL
+            .iter()
+            .copied()
+            .find(|state| *state != verdict.state)
+            .expect("a state different from the resolved one exists");
+
+        GoldenCase {
+            id: "r4_p2_5_stuck_noul_plus_state_mismatch".into(),
+            description: "one missing stuck.noul contract defect plus one state expectation drift"
+                .into(),
+            tier: CaseTier::Jev,
+            input,
+            jev_reply: Some(reply_body.to_string()),
+            human_reply: None,
+            expected: ExpectedVerdict {
+                state: wrong_state,
+                ambiguity: Some(ambiguity),
+                wait_reason: verdict.wait_reason,
+                needs_you: verdict.attention,
+                attention_reason: verdict.attention_reason,
+            },
+        }
+    }
+
+    /// R4 P2-5: a Tier-2 case with exactly one wire-contract defect (a missing
+    /// `answers.stuck.noul` field) AND one expected-state mismatch must keep
+    /// the two diagnostic classes separate. `contract_errors` and
+    /// `report.contract.failures` contain only the single wire defect, while
+    /// `CaseOutcome::errors` retains both messages. The contract budget then
+    /// tolerates the one real contract failure at `max_contract_failures: 1`
+    /// despite the expectation mismatch, and the strict budget `0` still
+    /// rejects the run. Before the fix `evaluate_dataset` pushed every
+    /// `outcome.errors` (including the state mismatch) into
+    /// `contract.failures`, so the expectation error consumed the contract
+    /// budget alongside `stuck.noul`.
+    #[test]
+    fn r4_p2_5_contract_errors_are_separated_from_expectation_errors() {
+        let case = r4_stuck_noul_plus_state_mismatch_case();
+        let outcome = evaluate_case(&case);
+        assert_eq!(
+            outcome.contract_errors.len(),
+            1,
+            "exactly the missing stuck.noul is a contract error: {:?}",
+            outcome.contract_errors
+        );
+        assert!(
+            outcome.contract_errors[0].contains("answers.stuck.noul"),
+            "the contract error must name stuck.noul, got {:?}",
+            outcome.contract_errors
+        );
+        assert_eq!(
+            outcome.errors.len(),
+            2,
+            "full diagnostics keep the contract error plus the state mismatch: {:?}",
+            outcome.errors
+        );
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.contains("state mismatch")),
+            "expected a state mismatch in errors, got {:?}",
+            outcome.errors
+        );
+        assert_eq!(outcome.status, CaseStatus::Failed);
+        // The state drift is measured by accuracy and is not a structural count.
+        assert_eq!(outcome.structural_failures, 0);
+
+        let report = evaluate_dataset(&GoldenDataset {
+            version: 1,
+            cases: vec![case.clone()],
+        });
+        assert_eq!(
+            report.contract.failures.len(),
+            1,
+            "only the wire defect reaches contract.failures: {:?}",
+            report.contract.failures
+        );
+        assert!(
+            report.contract.failures[0].contains("r4_p2_5_stuck_noul_plus_state_mismatch"),
+            "contract failure is prefixed with the case id: {:?}",
+            report.contract.failures
+        );
+
+        let lenient_contract_budget = EvalThresholds {
+            min_accuracy: 0.0,
+            min_precision: 0.0,
+            min_recall: 0.0,
+            min_f1: 0.0,
+            max_contract_failures: 1,
+        };
+        assert!(
+            report.meets_thresholds(&lenient_contract_budget),
+            "one contract failure plus a state mismatch must fit a contract budget of 1 \
+             (structural_failures={}, contract={:?})",
+            report.structural_failures,
+            report.contract.failures
+        );
+
+        let strict_contract_budget = EvalThresholds {
+            max_contract_failures: 0,
+            ..lenient_contract_budget
+        };
+        assert!(
+            !report.meets_thresholds(&strict_contract_budget),
+            "the real stuck.noul contract failure must still fail a zero budget"
+        );
     }
 }

@@ -159,7 +159,7 @@ fn validate_entries(events: &[NodeAgentEventEntry]) -> Result<(), Error> {
 
 /// The payload `spawn_node_gw_agent_events` records, the one copy the
 /// gateway and the IPC route share: `{events, usage}`. `events` are the
-/// entries, secret-redacted, each keyed as [`safe_key`] keeps its key. `usage` holds, for every entry of event kind
+/// entries, secret-redacted, each keyed as the private `safe_key` helper keeps its key. `usage` holds, for every entry of event kind
 /// `model_usage`, the [`EventKind::ModelUsage`] it stands for
 /// ([`super::agent::model_usage`], at its `observed_at_ms`), its message
 /// id and model checked as sent (bounded as a key: redaction never
