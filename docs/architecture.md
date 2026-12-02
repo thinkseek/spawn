@@ -2,7 +2,7 @@
 
 [English README](../README.md) · [中文 README](../README.zh-CN.md) · [技术方案与接口契约](./design.md) · [视图层设计](./view-architecture.md) · [舰队架构](./fleet-architecture.md) · [存储](./storage.md) · [RSI](./rsi.md) · [升级](./upgrading.md)
 
-结论：Spawn 用 12 个 Rust crate（`spawn-core`、`spawn-postgres`、`spawn-host`、`spawn-cas`、`spawn-jev`、`spawn-kdf`、`spawn-codegraph`、`spawn-node-proto`、`spawn-node-gateway`、`ghostty-vt`、`spawn-hc`、`spawn-cli`）与同仓 Go `spawn-node` 控制面前置单元连接现成组件，不实现 Agent 推理框架。Claude Code 提供计算，纯 Rust D6 CAS Merkle/Ledger 存储（`D6Workspace`，通过 `GitBorderAdapter` 与 `.sources/` 裸镜像对接）提供工作区，PostgreSQL 保存事件、对外提供 SQL 视图并以 `LISTEN/NOTIFY` 发出变更提示，Jev 判定语义状态，`spawn` 二进制提供控制核心与控制面（本地 UDS `spawn serve --ipc` 或直接 HTTP 服务，见 [spawn-ipc-v1.md](./spawn-ipc-v1.md)），独立 systemd Go 单元（`spawn-node-edge.service`、`spawn-node-gw.service`、`spawn-node-out.service`）分别承载 Thin Web + 外置 PWA 资源（`web/public/{manifest.webmanifest,sw.js,icon.svg}`）与浏览器端 WebCrypto `spawn-e2e-v2`、签名节点网关及私有出站 Jev RPC 代理，独立配套二进制 `spawn-hc` 承载内嵌 `herdr-core` 守护进程（`spawn` 自身不链接 `herdr-core` 与 `ghostty-vt`）。Spawn 自己的源码全部同步阻塞，不写 async（见第 10 节：`postgres` 驱动内部链接了 `tokio`；`herdr-core` 的异步运行时被严格隔离在独立的 `spawn-hc` 二进制中）。
+结论：Spawn 用 13 个 Rust crate（`spawn-core`、`spawn-postgres`、`spawn-host`、`spawn-cas`、`spawn-jev`、`spawn-kdf`、`spawn-codegraph`、`spawn-node-proto`、`spawn-node-gateway`、`ghostty-vt`、`spawn-hc`、`spawn-cli`、`spawn-check`）与同仓 Go `spawn-node` 控制面前置单元连接现成组件，不实现 Agent 推理框架。Claude Code 提供计算，纯 Rust D6 CAS Merkle/Ledger 存储（`D6Workspace`，通过 `GitBorderAdapter` 与 `.sources/` 裸镜像对接）提供工作区，PostgreSQL 保存事件、对外提供 SQL 视图并以 `LISTEN/NOTIFY` 发出变更提示，Jev 判定语义状态，`spawn` 二进制提供控制核心与控制面（本地 UDS `spawn serve --ipc` 或直接 HTTP 服务，见 [spawn-ipc-v1.md](./spawn-ipc-v1.md)），独立 systemd Go 单元（`spawn-node-edge.service`、`spawn-node-gw.service`、`spawn-node-out.service`）分别承载 Thin Web + 外置 PWA 资源（`web/public/{manifest.webmanifest,sw.js,icon.svg}`）与浏览器端 WebCrypto `spawn-e2e-v2`、签名节点网关及私有出站 Jev RPC 代理，独立配套二进制 `spawn-hc` 承载内嵌 `herdr-core` 守护进程（`spawn` 自身不链接 `herdr-core` 与 `ghostty-vt`）。Spawn 自己的源码全部同步阻塞，不写 async（见第 10 节：`postgres` 驱动内部链接了 `tokio`；`herdr-core` 的异步运行时被严格隔离在独立的 `spawn-hc` 二进制中）。
 
 ## 1. 能力与边界
 
@@ -36,6 +36,7 @@ Spawn 不实现：Agent 框架、提示工程、文件系统、状态机引擎�
 | `ghostty-vt` | 供 `[patch."https://github.com/herdrdev/herdr-core"]` 使用的纯 Rust VT100/xterm/OSC-7501 仿真替代层（实现 `Terminal`、`StatusReport`、`Rgb`，零 Zig / 零 C FFI / 零 `build.rs`） | serde、serde_json |
 | `spawn-hc` | 独立配套二进制 `spawn-hc`：封装 `herdr-core` CLI/守护进程与 OpenRPC Unix socket 入口，将 `herdr-core` 及其 tokio 运行时与主 `spawn` 二进制进程外隔离 | herdr-core（及patched `ghostty-vt`） |
 | `spawn-cli` | 二进制 `spawn`，装配上述实现（不含 `herdr-core`/`ghostty-vt`，通过子进程与 Unix socket 驱动 `spawn-hc`）；`spawn serve` 的 HTTP 服务、SSH 节点管理与 `spawn-node` v1 运维命令 | 上述 core/host/pg 等实现层，以及 tiny_http、rustix、ring 等 |
+| `spawn-check` | AST 与策略静态分析（空/永真/静默吞结果测试审计、lint 走私检测与 `move-check` 纯搬运验证）；同名二进制提供 `audit-tests`、`audit-lints`、`audit-core`、`audit-manifests` 与 `move-check` 子命令 | syn、proc-macro2、serde、serde_json、thiserror |
 
 ```mermaid
 flowchart LR
@@ -51,6 +52,7 @@ flowchart LR
   vt[ghostty-vt]
   hc[spawn-hc]
   cli[spawn-cli]
+  check[spawn-check<br/>AST · policy static analysis]
   pg --> core
   pg --> kdf
   jev --> core
@@ -67,7 +69,7 @@ flowchart LR
   gw --> pg
 ```
 
-依赖单向：只有 `spawn-cli` 同时依赖 `spawn` 各同步实现层；独立配套二进制 `spawn-hc` 仅封装 `herdr-core`（经 Cargo `[patch]` 使用纯 Rust `ghostty-vt`），与 `spawn` 二进制完全隔离，因此 `spawn` 不引入 `herdr-core`、`ghostty-vt` 或任何新增异步依赖；实现层之间的依赖只有两条：`spawn-postgres` 用 `spawn-kdf` 派生登录口令，`spawn-host` 的 `D6Workspace` 与 cutover/border 适配器基于 `spawn-cas` 存储内容寻址对象与 Merkle 树。`spawn-node-gateway` 是另一个二进制，只依赖 `spawn-node-proto` 与 `spawn-postgres`。
+依赖单向：只有 `spawn-cli` 同时依赖 `spawn` 各同步实现层；独立配套二进制 `spawn-hc` 仅封装 `herdr-core`（经 Cargo `[patch]` 使用纯 Rust `ghostty-vt`），与 `spawn` 二进制完全隔离，因此 `spawn` 不引入 `herdr-core`、`ghostty-vt` 或任何新增异步依赖；实现层之间的依赖只有两条：`spawn-postgres` 用 `spawn-kdf` 派生登录口令，`spawn-host` 的 `D6Workspace` 与 cutover/border 适配器基于 `spawn-cas` 存储内容寻址对象与 Merkle 树。新增的 `spawn-check` 工具 crate 是零内部依赖的 syn/AST 与策略静态分析库（含同名二进制，承担测试质量审计、lint/清单策略检查与 `move-check` 纯搬运验证，并以薄包装承接 `scripts/move-check.py`），依赖单向、无环，不被既有实现层依赖。`spawn-node-gateway` 是另一个二进制，只依赖 `spawn-node-proto` 与 `spawn-postgres`。
 
 ## 3. 一次任务的链路
 
