@@ -206,13 +206,39 @@ pub struct ReturnWriter {
     pub hold: std::time::Duration,
 }
 
+/// What a branch without a publication's head proves
+/// (`spawn_remote_return_locks.state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnState {
+    /// A push to a directory on this host, whose receiving side is killed
+    /// with it: the branch alone settles it.
+    Publishing,
+    /// A push to a source elsewhere (ssh, https) was or may have been
+    /// started, whose receiving side may still take the head: only the
+    /// branch holding it, or a later push refused while the branch lacks
+    /// it, settles it.
+    UncertainRemote,
+}
+
+impl ReturnState {
+    /// The state as the ledger names it, or `None` for any other text.
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "publishing" => Some(Self::Publishing),
+            "uncertain_remote" => Some(Self::UncertainRemote),
+            _ => None,
+        }
+    }
+}
+
 /// What [`PostgresStore::remote_return_reserve`] came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reservation {
-    /// Reserved for the writer: made, renewed, or taken over from a writer
-    /// whose hold is past its deadline.
-    Reserved,
-    /// Another writer's hold on the task's publication is live: nothing
+    /// Reserved for the writer, in its state: made, renewed, or taken over
+    /// from a writer whose hold is past its deadline.
+    Reserved(ReturnState),
+    /// Another writer's hold on the task's publication is live, or an
+    /// uncertain push of another job or head waits to be settled: nothing
     /// changed; tried again on a later pass.
     Busy,
     /// The return is no longer current (the task moved on, or the job's
@@ -230,6 +256,8 @@ pub struct HeldReturn {
     pub lease_epoch: i64,
     /// The head being pushed.
     pub head: String,
+    /// What a branch without the head proves.
+    pub state: ReturnState,
     /// Whether its writer's hold is past its deadline.
     pub expired: bool,
 }
@@ -250,29 +278,42 @@ pub enum Publication {
     Recorded(Result<bool, StoreError>),
 }
 
+/// A judging (`spawn_remote_job_fault`, `spawn_remote_job_valid`) the
+/// ledger refused because a publication of agent job `job_id`'s return is
+/// reserved (`outcome` names `reserved`): an error, so its caller keeps the
+/// job's result and judges it once the publication settles, never taking
+/// it as judged.
+fn refuse_reserved(outcome: &Value, job_id: &str) -> Result<(), StoreError> {
+    if outcome.get("reserved").and_then(Value::as_bool) == Some(true) {
+        return Err(StoreError::Rejected(format!(
+            "a publication of {job_id}'s return is under way: judged once it settles"
+        )));
+    }
+    Ok(())
+}
+
 /// The end of a publication's commit whose writer no longer holds its
 /// reservation, or whose return is no longer current
 /// ([`PostgresStore::remote_return_commit`]): nothing recorded, this
-/// writer's reservation released, and whether another writer holds the
-/// publication now.
+/// writer's `publishing` reservation of `task`'s job `job_id` at
+/// `lease_epoch` (by `fence`) released (an uncertain one stays), and
+/// whether a writer holds the publication now.
 fn unheld(
     mut tx: postgres::Transaction<'_>,
-    returned: &NodeReturn<'_>,
+    task: i64,
+    job_id: &str,
+    lease_epoch: i64,
+    fence: &str,
 ) -> Result<Publication, StoreError> {
     tx.execute(
         "select spawn_task_remote_return_release($1, $2, $3, $4)",
-        &[
-            &returned.task,
-            &returned.job_id,
-            &returned.lease_epoch,
-            &returned.writer.fence,
-        ],
+        &[&task, &job_id, &lease_epoch, &fence],
     )
     .map_err(|error| backend(&error))?;
     let taken: bool = tx
         .query_one(
             "select exists (select 1 from spawn_task_remote_return_reservation($1))",
-            &[&returned.task],
+            &[&task],
         )
         .map_err(|error| backend(&error))?
         .get(0);
@@ -1617,7 +1658,9 @@ impl PostgresStore {
 
     /// Judge a completed job's run the node's fault (owner only): a strike
     /// when `strike`, three make the node degraded; the poison rule gives
-    /// strikes back. Judged once per completion.
+    /// strikes back. Judged once per completion. An error, nothing judged,
+    /// while a publication of the agent job's return is reserved
+    /// (`refuse_reserved`).
     pub fn remote_job_fault(
         &self,
         job_id: &str,
@@ -1626,21 +1669,26 @@ impl PostgresStore {
         strike: bool,
         next: FaultNext,
     ) -> Result<FaultOutcome, StoreError> {
-        decode(self.query_json(
+        let outcome = self.query_json(
             "select spawn_remote_job_fault($1, $2, $3, $4, $5)",
             &[&job_id, &lease_epoch, &evidence, &strike, &next.as_str()],
-        )?)
+        )?;
+        refuse_reserved(&outcome, job_id)?;
+        decode(outcome)
     }
 
     /// Judge a completed job's run valid (owner only): the node's strikes
     /// go back to 0, `degraded` stays (only an undrain clears it). Judged
     /// once per completion: false when the job is not completed at
-    /// `lease_epoch`, was judged already, or its node was excluded.
+    /// `lease_epoch`, was judged already, or its node was excluded. An
+    /// error, nothing judged, while a publication of the agent job's return
+    /// is reserved (`refuse_reserved`).
     pub fn remote_job_valid(&self, job_id: &str, lease_epoch: i64) -> Result<bool, StoreError> {
         let outcome = self.query_json(
             "select spawn_remote_job_valid($1, $2)",
             &[&job_id, &lease_epoch],
         )?;
+        refuse_reserved(&outcome, job_id)?;
         Ok(outcome.get("ok").and_then(Value::as_bool).unwrap_or(false))
     }
 
@@ -1792,17 +1840,60 @@ impl PostgresStore {
             )?
             .get(0);
         match said.as_str() {
-            "reserved" => Ok(Reservation::Reserved),
             "busy" => Ok(Reservation::Busy),
             "stale" => Ok(Reservation::Stale),
-            other => Err(StoreError::Backend(format!("reserve returned {other}"))),
+            other => ReturnState::parse(other)
+                .map(Reservation::Reserved)
+                .ok_or_else(|| StoreError::Backend(format!("reserve returned {other}"))),
         }
     }
 
+    /// Mark `task`'s publication reservation of `job_id` at `lease_epoch`
+    /// that `writer` holds uncertain (owner only,
+    /// `spawn_task_remote_return_uncertain`), before its head is pushed to
+    /// a source elsewhere: from then on only the branch holding the head,
+    /// or a later push refused while the branch lacks it, settles it
+    /// ([`Self::remote_return_settled`]). True when the writer holds it.
+    pub fn remote_return_uncertain(
+        &self,
+        task: i64,
+        job_id: &str,
+        lease_epoch: i64,
+        writer: &ReturnWriter,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .query_one(
+                "select spawn_task_remote_return_uncertain($1, $2, $3, $4)",
+                &[&task, &job_id, &lease_epoch, &writer.fence],
+            )?
+            .get(0))
+    }
+
     /// Release `task`'s publication reservation of `job_id` at
+    /// `lease_epoch` that `writer` holds, whatever its state (owner only,
+    /// `spawn_task_remote_return_settled`): only on positive evidence that
+    /// its head never lands (a push of it refused while the source's branch
+    /// lacks it). True when it was released.
+    pub fn remote_return_settled(
+        &self,
+        task: i64,
+        job_id: &str,
+        lease_epoch: i64,
+        writer: &ReturnWriter,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .query_one(
+                "select spawn_task_remote_return_settled($1, $2, $3, $4)",
+                &[&task, &job_id, &lease_epoch, &writer.fence],
+            )?
+            .get(0))
+    }
+
+    /// Release `task`'s `publishing` reservation of `job_id` at
     /// `lease_epoch` that `writer` holds (owner only,
     /// `spawn_task_remote_return_release`): its push is known not to have
-    /// landed. True when it was released; another writer's is never.
+    /// landed. True when it was released; another writer's, or an
+    /// uncertain one, is never.
     pub fn remote_return_release(
         &self,
         task: i64,
@@ -1822,19 +1913,24 @@ impl PostgresStore {
     /// `spawn_task_remote_return_reservation`): read before a collection
     /// judges a job whose task may hold one.
     pub fn remote_return_reservation(&self, task: i64) -> Result<Option<HeldReturn>, StoreError> {
-        Ok(self
-            .query(
-                "select job_id, lease_epoch, head, expired
-                   from spawn_task_remote_return_reservation($1)",
-                &[&task],
-            )?
-            .first()
-            .map(|row| HeldReturn {
-                job_id: row.get(0),
-                lease_epoch: row.get(1),
-                head: row.get(2),
-                expired: row.get(3),
-            }))
+        let rows = self.query(
+            "select job_id, lease_epoch, head, state, expired
+               from spawn_task_remote_return_reservation($1)",
+            &[&task],
+        )?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let state: String = row.get(3);
+        let state = ReturnState::parse(&state)
+            .ok_or_else(|| StoreError::Corrupt(format!("a reservation's state {state}")))?;
+        Ok(Some(HeldReturn {
+            job_id: row.get(0),
+            lease_epoch: row.get(1),
+            head: row.get(2),
+            state,
+            expired: row.get(4),
+        }))
     }
 
     /// Record a published return (`returned`, its head on the agent's
@@ -1844,12 +1940,23 @@ impl PostgresStore {
     /// is current ([`Self::remote_return_reserve`]), the return is recorded as the
     /// agent's checkpoint ([`Self::node_return_record`]'s event), the report
     /// (`spawn_task_reported_remote`) in a savepoint of its own, and the
-    /// reservation released, all committed together: a report refused
+    /// reservation released whatever its state (its head is recorded), all
+    /// committed together, the job's ledger row held meanwhile so no
+    /// judging moves its epoch: a report refused
     /// leaves the task free to move on, its work recorded on its branch.
     pub fn remote_return_commit(
         &self,
         returned: NodeReturn<'_>,
     ) -> Result<Publication, StoreError> {
+        let NodeReturn {
+            task,
+            job_id,
+            lease_epoch,
+            report,
+            writer,
+            ..
+        } = returned;
+        let fence = writer.fence.as_str();
         let head = returned.artifact.commit.as_str().to_string();
         let mut event = node_return_event(
             returned.agent,
@@ -1863,22 +1970,15 @@ impl PostgresStore {
             .map_err(|error| StoreError::Backend(error.to_string()))?;
         let mut client = self.lock();
         let mut tx = client.transaction().map_err(|error| backend(&error))?;
-        let fence = returned.writer.fence.as_str();
         let reserved: bool = tx
             .query_one(
                 "select spawn_task_remote_return_held($1, $2, $3, $4, $5)",
-                &[
-                    &returned.task,
-                    &returned.job_id,
-                    &returned.lease_epoch,
-                    &head,
-                    &fence,
-                ],
+                &[&task, &job_id, &lease_epoch, &head, &fence],
             )
             .map_err(|error| backend(&error))?
             .get(0);
         if !reserved {
-            return unheld(tx, &returned);
+            return unheld(tx, task, job_id, lease_epoch, fence);
         }
         tx.query_one(
             crate::event_log::APPEND,
@@ -1898,12 +1998,7 @@ impl PostgresStore {
         let mut savepoint = tx.transaction().map_err(|error| backend(&error))?;
         let reported = savepoint.query_one(
             "select spawn_task_reported_remote($1, $2, $3, $4)",
-            &[
-                &returned.task,
-                &returned.job_id,
-                &crate::missions::masked(returned.report),
-                &head,
-            ],
+            &[&task, &job_id, &crate::missions::masked(report), &head],
         );
         let reported = match reported {
             Ok(row) => {
@@ -1916,13 +2011,8 @@ impl PostgresStore {
             }
         };
         tx.execute(
-            "select spawn_task_remote_return_release($1, $2, $3, $4)",
-            &[
-                &returned.task,
-                &returned.job_id,
-                &returned.lease_epoch,
-                &fence,
-            ],
+            "select spawn_task_remote_return_settled($1, $2, $3, $4)",
+            &[&task, &job_id, &lease_epoch, &fence],
         )
         .map_err(|error| backend(&error))?;
         tx.commit().map_err(|error| backend(&error))?;
