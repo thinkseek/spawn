@@ -10,13 +10,16 @@
 //! map never inherits main history from artifacts that do not describe the
 //! same release.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use spawn_core::feature_coverage::{FeatureRegistry, SCHEMA_VERSION};
 
 use crate::config::FeatureCoverageSource;
-use crate::feature_landings::{LANDINGS_FILE, Landings, MainCommit};
+use crate::feature_landings::{
+    LANDINGS_FILE, Landings, MainCommit, normalized_deliverables, sha256_hex,
+};
 
 use super::spawn_repo::is_spawn_repo_mission_with;
 
@@ -107,12 +110,21 @@ impl MainLandings {
     }
 }
 
-/// Verify the three release artifacts describe one release:
+/// Verify the release triple — `registry.json`, `feature-coverage.json` and
+/// `feature-landings.json` — describe one release, fail closed on any gap:
 ///
 /// * the coverage snapshot's `snapshot_head` equals the landings' `head`;
 /// * the coverage snapshot's `registry_sha256` equals the landings'
 ///   `registry_sha256`;
-/// * the sibling `registry.json`, when present, hashes to that same digest.
+/// * the sibling `registry.json` EXISTS as a regular, non-symlink file (a
+///   missing file, a dangling symlink, a directory or an unreadable file is
+///   `Unreadable`, never an optional artifact); its bytes are read ONCE and
+///   that same read is hashed, parsed as [`FeatureRegistry`] and cross-checked
+///   (no TOCTOU double read);
+/// * the registry, coverage features, landings cards and landings
+///   deliverables share one feature id set;
+/// * for every registry feature, its canonical normalized deliverable set
+///   equals the list bound in the landings file.
 ///
 /// The coverage snapshot is parsed with the same strict loader the serve
 /// layer uses, so a malformed binding field fails closed here too.
@@ -135,29 +147,87 @@ fn verify_release_binding(snapshot_path: &Path, landings: &Landings) -> Result<(
             landings.registry_sha256
         ));
     }
+
     let registry_path = snapshot_path.with_file_name("registry.json");
-    match std::fs::metadata(&registry_path) {
-        Ok(meta) if meta.is_file() => {
-            let actual = crate::feature_landings::sha256_file_hex(&registry_path)?;
-            if actual != landings.registry_sha256 {
-                return Err(format!(
-                    "release binding: sibling registry.json sha256 {actual} does not match \
-                     feature-landings.json registry_sha256 {}",
-                    landings.registry_sha256
-                ));
-            }
-        }
-        Ok(_) => {
+    // Lstat the final component: a missing sibling and a symlink — including
+    // a dangling one — are both broken release triples. The release packager
+    // stages registry.json as a regular 0644 file, so refusing symlinks here
+    // is the fail-closed choice and closes a swap race.
+    let registry_meta = std::fs::symlink_metadata(&registry_path).map_err(|error| {
+        format!(
+            "release binding: sibling registry.json {} is required as a regular file: {error}",
+            registry_path.display()
+        )
+    })?;
+    if !registry_meta.file_type().is_file() {
+        return Err(format!(
+            "release binding: sibling registry.json {} is not a regular file (symlinks, \
+             directories and other non-regular entries are refused)",
+            registry_path.display()
+        ));
+    }
+    // One read for every downstream use: the digest binds these exact bytes,
+    // the registry parse and the per-card cross-checks all derive from them.
+    let reg_bytes = std::fs::read(&registry_path).map_err(|error| {
+        format!(
+            "release binding: read sibling registry.json {}: {error}",
+            registry_path.display()
+        )
+    })?;
+    let registry_sha = sha256_hex(&reg_bytes);
+    if registry_sha != landings.registry_sha256 {
+        return Err(format!(
+            "release binding: sibling registry.json sha256 {registry_sha} does not match \
+             feature-landings.json registry_sha256 {}",
+            landings.registry_sha256
+        ));
+    }
+    let registry: FeatureRegistry = serde_json::from_slice(&reg_bytes).map_err(|error| {
+        format!(
+            "release binding: parse sibling registry.json {}: {error}",
+            registry_path.display()
+        )
+    })?;
+    if registry.schema_version != SCHEMA_VERSION {
+        return Err(format!(
+            "release binding: sibling registry.json schema_version {} is not {SCHEMA_VERSION}",
+            registry.schema_version
+        ));
+    }
+
+    let registry_ids: BTreeSet<&str> = registry.features.iter().map(|f| f.id.as_str()).collect();
+    let coverage_ids: BTreeSet<&str> = coverage.features.iter().map(|f| f.id.as_str()).collect();
+    let card_ids: BTreeSet<&str> = landings.cards.keys().map(String::as_str).collect();
+    let deliverable_ids: BTreeSet<&str> =
+        landings.deliverables.keys().map(String::as_str).collect();
+    if registry_ids != coverage_ids || registry_ids != card_ids || registry_ids != deliverable_ids {
+        let describe = |ids: &BTreeSet<&str>| ids.iter().copied().collect::<Vec<_>>().join(", ");
+        return Err(format!(
+            "release binding: feature id sets differ across registry.json [{}], \
+             feature-coverage.json [{}], feature-landings.json cards [{}] and \
+             deliverables [{}]",
+            describe(&registry_ids),
+            describe(&coverage_ids),
+            describe(&card_ids),
+            describe(&deliverable_ids)
+        ));
+    }
+
+    for feature in &registry.features {
+        let expected = normalized_deliverables(&feature.files);
+        let Some(actual) = landings.deliverables.get(&feature.id) else {
+            // Unreachable after the key-set equality above, but fail closed.
             return Err(format!(
-                "release binding: sibling {} is present but is not a regular file",
-                registry_path.display()
+                "release binding: feature-landings.json has no deliverables entry for \
+                 registry card {}",
+                feature.id
             ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
+        };
+        if expected != *actual {
             return Err(format!(
-                "release binding: stat sibling registry {}: {error}",
-                registry_path.display()
+                "release binding: card {} deliverables {actual:?} do not equal the canonical \
+                 normalized set {expected:?} of its registry files",
+                feature.id
             ));
         }
     }
