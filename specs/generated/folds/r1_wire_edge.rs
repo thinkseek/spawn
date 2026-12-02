@@ -952,9 +952,9 @@ impl Default for WireBoard {
 
 impl<'de> ::serde::Deserialize<'de> for WireBoard {
     #[allow(clippy::too_many_lines)]
-    fn deserialize<D>(dsl_deserializer: D) -> ::std::result::Result<Self, D::Error>
+    fn deserialize<D0>(dsl_deserializer: D0) -> ::std::result::Result<Self, D0::Error>
     where
-        D: ::serde::Deserializer<'de>,
+        D0: ::serde::Deserializer<'de>,
     {
         struct WireBoardVisitor;
 
@@ -966,9 +966,9 @@ impl<'de> ::serde::Deserialize<'de> for WireBoard {
             }
 
             #[allow(clippy::too_many_lines, clippy::similar_names)]
-            fn visit_map<M>(self, mut dsl_map: M) -> ::std::result::Result<WireBoard, M::Error>
+            fn visit_map<M0>(self, mut dsl_map: M0) -> ::std::result::Result<WireBoard, M0::Error>
             where
-                M: ::serde::de::MapAccess<'de>,
+                M0: ::serde::de::MapAccess<'de>,
             {
                 use ::serde::de::Error as _;
 
@@ -1445,85 +1445,85 @@ impl<'de> ::serde::Deserialize<'de> for WireBoard {
                     ::std::collections::BTreeMap::new();
                 while let Some(dsl_key) = dsl_map.next_key::<::std::string::String>()? {
                     if dsl_key.contains('\0') {
-                        return Err(M::Error::custom("NUL character in JSON object key"));
+                        return Err(M0::Error::custom("NUL character in JSON object key"));
                     }
                     let dsl_value: ::std::boxed::Box<::serde_json::value::RawValue> =
                         dsl_map.next_value()?;
-                    dsl_r7_wire_scan_0(dsl_value.get()).map_err(M::Error::custom)?;
+                    dsl_r7_wire_scan_0(dsl_value.get()).map_err(M0::Error::custom)?;
                     dsl_fields.insert(dsl_key, dsl_value);
                 }
 
                 let dsl_sf0 = match dsl_fields.get("phase") {
-                    Some(dsl_raw) => dsl_r7_decode_t0_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("phase")),
+                    Some(dsl_raw) => dsl_r7_decode_t0_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("phase")),
                 };
                 let dsl_sf1 = match dsl_fields.get("label") {
-                    Some(dsl_raw) => dsl_r7_decode_t2_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("label")),
+                    Some(dsl_raw) => dsl_r7_decode_t2_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("label")),
                 };
                 let dsl_sf2 = match dsl_fields.get("ev") {
-                    Some(dsl_raw) => dsl_r7_decode_t2_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("ev")),
+                    Some(dsl_raw) => dsl_r7_decode_t2_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("ev")),
                 };
                 let dsl_sf3 = match dsl_fields.get("ev_collision_probe") {
-                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("ev_collision_probe")),
+                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("ev_collision_probe")),
                 };
                 let dsl_sf4 = match dsl_fields.get("p_count") {
-                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("p_count")),
+                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("p_count")),
                 };
                 let dsl_sf5 = match dsl_fields.get("count") {
-                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("count")),
+                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("count")),
                 };
                 let dsl_sf6 = match dsl_fields.get("order") {
-                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("order")),
+                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("order")),
                 };
                 let dsl_sf7 = match dsl_fields.get("tag_list") {
-                    Some(dsl_raw) => dsl_r7_decode_t5_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("tag_list")),
+                    Some(dsl_raw) => dsl_r7_decode_t5_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("tag_list")),
                 };
                 let dsl_sf8 = match dsl_fields.get("dollar_probe") {
-                    Some(dsl_raw) => dsl_r7_decode_t1_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("dollar_probe")),
+                    Some(dsl_raw) => dsl_r7_decode_t1_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("dollar_probe")),
                 };
                 let dsl_sf9 = match dsl_fields.get("taskIdMirror") {
-                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("taskIdMirror")),
+                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("taskIdMirror")),
                 };
                 let dsl_sf10 = match dsl_fields.get("optional_str") {
-                    Some(dsl_raw) => dsl_r7_decode_t2_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("optional_str")),
+                    Some(dsl_raw) => dsl_r7_decode_t2_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("optional_str")),
                 };
                 let dsl_sf11 = match dsl_fields.get("required_str") {
-                    Some(dsl_raw) => dsl_r7_decode_t1_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("required_str")),
+                    Some(dsl_raw) => dsl_r7_decode_t1_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("required_str")),
                 };
                 let dsl_sf12 = match dsl_fields.get("prev_echo") {
-                    Some(dsl_raw) => dsl_r7_decode_t1_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("prev_echo")),
+                    Some(dsl_raw) => dsl_r7_decode_t1_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("prev_echo")),
                 };
                 let dsl_sf13 = match dsl_fields.get("last_ms") {
-                    Some(dsl_raw) => dsl_r7_decode_t6_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("last_ms")),
+                    Some(dsl_raw) => dsl_r7_decode_t6_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("last_ms")),
                 };
                 let dsl_sf14 = match dsl_fields.get("num_list") {
-                    Some(dsl_raw) => dsl_r7_decode_t8_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("num_list")),
+                    Some(dsl_raw) => dsl_r7_decode_t8_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("num_list")),
                 };
                 let dsl_sf15 = match dsl_fields.get("stamp_list") {
-                    Some(dsl_raw) => dsl_r7_decode_t10_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("stamp_list")),
+                    Some(dsl_raw) => dsl_r7_decode_t10_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("stamp_list")),
                 };
                 let dsl_sf16 = match dsl_fields.get("maybe_ms_state") {
-                    Some(dsl_raw) => dsl_r7_decode_t11_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("maybe_ms_state")),
+                    Some(dsl_raw) => dsl_r7_decode_t11_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("maybe_ms_state")),
                 };
                 let dsl_sf17 = match dsl_fields.get("opt_count") {
-                    Some(dsl_raw) => dsl_r7_decode_t12_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("opt_count")),
+                    Some(dsl_raw) => dsl_r7_decode_t12_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("opt_count")),
                 };
                 Ok(WireBoard {
                     phase: dsl_sf0,

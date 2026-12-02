@@ -761,6 +761,24 @@ fn r7_pg_numeric_limits_predicate_runs_before_safe_integer() {
 }
 
 #[test]
+fn r8_giant_leading_zeros_exponent_1000001_decodes_to_ten() {
+    // R8 P1#1 (Rust side locks the same boundary the TS clamp bug broke):
+    // `0.` + 999,999 fraction zeros + `1e1000001` has fracLen=1,000,000 and
+    // exp=1,000,001 -> net scale 1 after leading-zero trimming, so the exact
+    // i128 decoder yields 10. The R7 PG predicate admits it (dscale clamps to
+    // 0, base-10^4 weight 0, exponent 1,000,001 <= 1_073_741_823).
+    let token = format!("0.{}1e1000001", "0".repeat(999_999));
+    let ev = parse_event(&work_started_raw(&token))
+        .unwrap_or_else(|err| panic!("giant token must decode to 10: {err}"));
+    match ev {
+        r1::R1WireEdgeEvent::WorkStarted { task_id, .. } => {
+            assert_eq!(task_id, 10, "scale 1 normalization must produce 10");
+        }
+        other => panic!("expected WorkStarted, got {other:?}"),
+    }
+}
+
+#[test]
 fn r7_wire_string_hygiene_surrogates_and_nul() {
     // P1#2: escaped NUL inside a string literal gets the R7 diagnostic.
     let err = parse_event(r#"{"kind":"relabel","newLabel":"a\u0000b"}"#).unwrap_err();
@@ -1251,4 +1269,139 @@ fn main() {{
         .expect("heartbeat include probe must compile/run under -D warnings");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R8 P1 #3: generate one synthetic spec through the CLI and prove the
+/// artifact passes bare `rustc --edition 2024 -D warnings` both as a library
+/// and as an `include!` runtime probe whose stdout contains `marker`.
+fn r8_generated_artifact_rustc_proof(
+    tag: &str,
+    stem: &str,
+    spec_src: &str,
+    probe_for: impl FnOnce(&Path) -> String,
+    marker: &str,
+) {
+    let dir = r7_temp_dir(tag);
+    let spec = dir.join(format!("{stem}.fold"));
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+    std::fs::write(&spec, spec_src).expect("write r8 collision spec");
+
+    let generated = Command::new(spawn_dsl_bin())
+        .args([
+            "fold",
+            "compile",
+            spec.to_str().expect("spec path utf8"),
+            "--out-dir",
+            out_dir.to_str().expect("out dir utf8"),
+        ])
+        .output()
+        .expect("invoke spawn-dsl fold compile");
+    assert!(
+        generated.status.success(),
+        "CLI {stem} generation failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let artifact = out_dir.join(format!("{stem}.rs"));
+    bare_rustc_lib_deny_warnings(
+        &artifact.canonicalize().expect("canonicalize artifact"),
+        &dir,
+    )
+    .unwrap_or_else(|diag| panic!("{stem} artifact lib must pass rustc -D warnings:\n{diag}"));
+
+    let probe = probe_for(&artifact);
+    bare_rustc_include_probe_deny_warnings(&probe, &dir, marker).unwrap_or_else(|diag| {
+        panic!("{stem} include probe must compile/run under -D warnings:\n{diag}")
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R8 P1 #3 spec A: the State struct itself owns the bare `M` type base.
+const R8_STATE_M_SPEC: &str = "protocol Demo version 1 { event ping {} state M { ok: Bool = false; } fold on ping { set ok = true; } }";
+
+/// R8 P1 #3 spec B: `state D` and `enum M` (used by an event field and a
+/// state default) collide with the Deserializer/MapAccess generic bases.
+const R8_DM_SPEC: &str = r"
+protocol R8Dm version 1 {
+    enum M { Alpha, Beta }
+    event probe {
+        m: M;
+        n: Int;
+    }
+    state D {
+        x: Int = 0;
+        phase: M = M.Alpha;
+    }
+    fold on probe {
+        set x = event.n;
+        set phase = event.m;
+    }
+}
+";
+
+#[test]
+#[allow(clippy::too_many_lines)] // two specs × (lib + include probe)
+fn r8_bare_rustc_generic_param_name_collisions_deny_warnings() {
+    // R8 P1 #3: the hand-written Event/State Deserialize impls allocate their
+    // `Deserializer` (`D`) and `MapAccess` (`M`) generic parameter names
+    // through R7NameAlloc against EVERY spec identifier. Two adversarial specs
+    // must therefore still compile under bare `rustc --edition 2024
+    // -D warnings` and decode/apply at runtime:
+    //   A. `state M` owns the bare `M` type base (the State struct itself).
+    //   B. `state D` + `enum M` used as an event field and a state default.
+    r8_generated_artifact_rustc_proof(
+        "n252-r8-rustc-state-m",
+        "r8_state_m",
+        R8_STATE_M_SPEC,
+        |artifact| {
+            format!(
+                r##"
+include!("{artifact}");
+
+fn main() {{
+    let ev: DemoEvent = serde_json::from_str(r#"{{"kind":"ping"}}"#)
+        .expect("ping decodes under bare rustc");
+    let mut board = M::default();
+    assert!(!board.ok);
+    board.apply(&ev);
+    assert!(board.ok);
+    println!("r8-state-m-rustc-ok");
+}}
+"##,
+                artifact = artifact.display()
+            )
+        },
+        "r8-state-m-rustc-ok",
+    );
+
+    r8_generated_artifact_rustc_proof(
+        "n252-r8-rustc-dm",
+        "r8_dm",
+        R8_DM_SPEC,
+        |artifact| {
+            format!(
+                r##"
+include!("{artifact}");
+
+fn main() {{
+    let ev: R8DmEvent = serde_json::from_str(
+        r#"{{"kind":"probe","m":"beta","n":7}}"#,
+    )
+    .expect("probe decodes under bare rustc");
+    let mut board = D::default();
+    assert_eq!(board.x, 0);
+    assert!(matches!(board.phase, M::Alpha));
+    board.apply(&ev);
+    assert_eq!(board.x, 7);
+    assert!(matches!(board.phase, M::Beta));
+    println!("r8-dm-rustc-ok");
+}}
+"##,
+                artifact = artifact.display()
+            )
+        },
+        "r8-dm-rustc-ok",
+    );
 }

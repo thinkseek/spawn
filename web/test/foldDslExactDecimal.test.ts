@@ -27,6 +27,17 @@ import {
 //  P1#6 computed `__proto__` keys on every emitted literal/read;
 //  P2a  type-directed -0 canon wraps through Option/List;
 //  P2b  128-deep JSON nesting guard.
+//
+// R8 final-fix closures added below:
+//  P1#1 the stale TS exponent clamp at 1_000_000 is deleted; the PG-first
+//       predicate already caps the exponent at 1_073_741_823 (an exact JS
+//       safe integer), so `0.<999999 zeros>1e1000001` normalizes to 10;
+//  P1#2 the strict text parser runs wireStringOk on every DECODED string at
+//       the shared string-return chokepoint, rejecting LITERAL lone surrogates
+//       in values, object keys and ignored nested strings (paired pairs pass);
+//  P2   wireDocOk gains a depth cap (128) and an ancestor Set with
+//       try/finally deletion: cyclic in-memory docs return false, 129-deep
+//       chains return false cleanly, shared non-cyclic DAG refs stay true.
 
 const BAD_TOKENS = [
   "1.00000000000000001", // 17 fractional digits: non-integral exact value
@@ -503,6 +514,84 @@ test("r7 TS P2b nesting depth guard rejects more than 128 levels", () => {
       !/JSON nesting depth exceeded/.test((err as Error).message),
     "depth 128 is admitted by the depth counter and fails only as root",
   );
+});
+
+// ── R8 final-fix regressions (PR #449 R8) ──────────────────────────────────
+
+test("r8 TS P1#1 giant leading-zero fraction + exponent 1000001 decodes to exact 10", () => {
+  // 999,999 fraction zeros followed by the significant `1`, exponent +1000001:
+  // fracLen=1,000,000 and exp=1,000,001 give net scale 1, so the canonical
+  // integer is 10. The stale `dslE > 1_000_000` clamp rewrote the exponent
+  // to 1,000,000 and collapsed the scale to 0 -> wrong value 1.
+  const token = "0." + "0".repeat(999_999) + "1e1000001";
+  const ev = parse(workStartedJson(token));
+  assert.equal(ev.kind, "workStarted");
+  if (ev.kind !== "workStarted") throw new Error("narrowing");
+  assert.equal(ev.taskId, 10, "exact exponent (PG-capped at 1_073_741_823) must yield 10");
+});
+
+test("r8 TS P1#2 literal lone surrogates in strings/keys/nested values throw SyntaxError", () => {
+  const loneHigh = String.fromCharCode(0xd800);
+  const loneLow = String.fromCharCode(0xdc00);
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ["declared string value newLabel (lone high)", `{"kind":"relabel","newLabel":"${loneHigh}"}`],
+    ["declared string value newLabel (lone low)", `{"kind":"relabel","newLabel":"${loneLow}"}`],
+    ["object key (lone high)", `{"kind":"clearLabel","${loneHigh}":1}`],
+    ["object key (lone low)", `{"kind":"clearLabel","${loneLow}":1}`],
+    ["ignored nested string value", `{"kind":"clearLabel","ignored":{"note":"${loneHigh}"}}`],
+    ["ignored top-level string value", `{"kind":"clearLabel","note":"${loneLow}"}`],
+  ];
+  for (const [label, json] of cases) {
+    assert.throws(
+      () => parse(json),
+      (err: unknown) =>
+        err instanceof SyntaxError && /lone surrogate or NUL/.test((err as Error).message),
+      `R8 P1#2 ${label} must be rejected at the decoded-string chokepoint`,
+    );
+  }
+
+  // A valid literal surrogate pair (the emoji 😀 = U+1F600) still decodes.
+  const pair = String.fromCharCode(0xd83d, 0xde00);
+  const emoji = parse(`{"kind":"relabel","newLabel":"${pair}"}`);
+  assert.equal(emoji.kind, "relabel");
+  if (emoji.kind !== "relabel") throw new Error("narrowing");
+  assert.equal(emoji.newLabel, "😀");
+  assert.equal(emoji.newLabel.length, 2, "the pair stays two UTF-16 code units");
+  assert.equal(emoji.newLabel.codePointAt(0), 0x1f600);
+});
+
+test("r8 TS P2 wireDocOk rejects cycles and 129-deep chains but allows shared DAG refs", () => {
+  // Cyclic object: the ancestor Set detects the back-edge and returns false
+  // instead of recursing until a RangeError.
+  const cyclic: Record<string, unknown> = { kind: "clearLabel" };
+  cyclic.self = cyclic;
+  assert.equal(isR1WireEdgeEvent(cyclic), false, "cyclic object -> false");
+
+  const cyclicArray: unknown[] = [];
+  cyclicArray.push(cyclicArray);
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "clearLabel", loop: cyclicArray }),
+    false,
+    "cyclic array nested under an ignored property -> false",
+  );
+
+  // 129 nested arrays (root document is depth 0; the innermost array is
+  // entered at depth 129 > 128) must return false cleanly.
+  let deep: unknown = null;
+  for (let i = 0; i < 129; i += 1) {
+    deep = [deep];
+  }
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "clearLabel", deep }),
+    false,
+    "129-deep ignored array chain -> false without stack overflow",
+  );
+
+  // A shared non-cyclic DAG reference is visited twice; the try/finally delete
+  // after the first visit keeps the second visit allowed.
+  const shared: Record<string, unknown> = { note: "shared" };
+  const dag: Record<string, unknown> = { kind: "clearLabel", a: shared, b: shared };
+  assert.equal(isR1WireEdgeEvent(dag), true, "shared non-cyclic DAG ref -> true");
 });
 
 // ── Generator-level synthetic proofs (CLI generate -> strict tsc -> runtime) ──

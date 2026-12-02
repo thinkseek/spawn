@@ -400,17 +400,34 @@ function {ws}(dslV: unknown): dslV is string {{
   return true;
 }}
 
-/// R7 whole-document hygiene for an already-parsed wire value: every string
-/// value and every object key passes `{ws}`; arrays/objects recurse.
-function {wd}(dslRaw: unknown): boolean {{
+/// R8 whole-document hygiene for an already-parsed wire value: every string
+/// value and every object key passes `{ws}`; arrays/objects recurse. A depth
+/// cap (128) and an ancestor Set reject cyclic in-memory documents without a
+/// stack overflow; the Set entry is deleted on exit so shared non-cyclic DAG
+/// references stay allowed.
+function {wd}(dslRaw: unknown, dslDepth: number = 0, dslSeen?: Set<object>): boolean {{
+  const dslAncestors: Set<object> = dslSeen ?? new Set<object>();
+  if (dslDepth > 128) return false;
   if (typeof dslRaw === "string") return {ws}(dslRaw);
   if (Array.isArray(dslRaw)) {{
-    return dslRaw.every((dslItem) => {wd}(dslItem));
+    if (dslAncestors.has(dslRaw)) return false;
+    dslAncestors.add(dslRaw);
+    try {{
+      return dslRaw.every((dslItem) => {wd}(dslItem, dslDepth + 1, dslAncestors));
+    }} finally {{
+      dslAncestors.delete(dslRaw);
+    }}
   }}
   if (dslRaw !== null && typeof dslRaw === "object") {{
-    const dslRec = dslRaw as Record<string, unknown>;
-    return Object.keys(dslRec).every((dslKey) =>
-      {ws}(dslKey) && {wd}(dslRec[dslKey]));
+    if (dslAncestors.has(dslRaw)) return false;
+    dslAncestors.add(dslRaw);
+    try {{
+      const dslRec = dslRaw as Record<string, unknown>;
+      return Object.keys(dslRec).every((dslKey) =>
+        {ws}(dslKey) && {wd}(dslRec[dslKey], dslDepth + 1, dslAncestors));
+    }} finally {{
+      dslAncestors.delete(dslRaw);
+    }}
   }}
   return true;
 }}
@@ -766,9 +783,13 @@ function @@EXACT_INT@@(dslToken: string): number {
     }
     const dslExpBegin = dslP;
     let dslE = 0;
+    // R8 P1#1: no stale 1_000_000 clamp here. @@PG_OK@@ already admitted the
+    // token under the PG17 numeric limits, whose exponent magnitude cap is
+    // 1_073_741_823 -- itself an exact JS safe integer, so this accumulation
+    // stays exact. The old clamp silently rewrote e.g.
+    // 0.<999999 zeros>1e1000001 (scale 1 -> 10) into scale 0 -> 1.
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") {
       dslE = dslE * 10 + (dslToken.charCodeAt(dslP) - 48);
-      if (dslE > 1_000_000) dslE = 1_000_000;
       dslP += 1;
     }
     if (dslP === dslExpBegin) throw new TypeError("invalid JSON exponent: " + dslToken);
@@ -939,6 +960,13 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
       const dslCh = @@SRC@@[@@POS@@];
       if (dslCh === '"') {
         @@POS@@ += 1;
+        // R8 P1 #2: gate the DECODED string at this single chokepoint so
+        // literal lone surrogates (raw UTF-16 code units in the source text,
+        // which the escape-only checks above cannot see) are rejected for
+        // values, object keys and every nested/ignored string alike.
+        if (!@@WIRE_OK@@(dslOut)) {
+          @@FAIL@@("decoded JSON string contains a lone surrogate or NUL");
+        }
         return dslOut;
       }
       if (dslCh === "\\") {
@@ -1145,7 +1173,8 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
     .replace("@@PARSE_VALUE@@", &tn.parse_value)
     .replace("@@NUM_SYM@@", &tn.num_sym)
     .replace("@@NUM_TY@@", &tn.num_token_ty)
-    .replace("@@PG_OK@@", &tn.pg_ok);
+    .replace("@@PG_OK@@", &tn.pg_ok)
+    .replace("@@WIRE_OK@@", &tn.wire_string_ok);
     out.push_str(&skeleton);
 
     let _ = writeln!(

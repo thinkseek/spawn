@@ -1074,8 +1074,38 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
         "R7 escape-aware wire scanner emitted:\n{rust}"
     );
     assert!(
-        ts.contains("function wireDocOk(dslRaw: unknown): boolean"),
-        "R7 TS whole-document wire guard emitted:\n{ts}"
+        ts.contains(
+            "function wireDocOk(dslRaw: unknown, dslDepth: number = 0, dslSeen?: Set<object>): boolean"
+        ),
+        "R8 TS whole-document wire guard carries depth + ancestor Set:\n{ts}"
+    );
+    // R8 P2: cycle rejection via an ancestor set with try/finally deletion so
+    // shared DAG refs stay allowed, plus the depth cap.
+    assert!(ts.contains("if (dslDepth > 128) return false;"));
+    assert!(ts.contains("const dslAncestors: Set<object> = dslSeen ?? new Set<object>();"));
+    assert!(ts.contains("dslAncestors.has(dslRaw)"));
+    assert!(ts.contains("finally {"));
+    assert!(ts.contains("dslAncestors.delete(dslRaw);"));
+    // R8 P1 #2: the strict text parser gates every decoded string at the
+    // shared @@PARSE_STRING@@ return through the allocated wireStringOk.
+    assert!(ts.contains("if (!wireStringOk(dslOut)) {"));
+    assert!(ts.contains("decoded JSON string contains a lone surrogate or NUL"));
+    // R8 P1 #1: the stale 1e6 exponent clamp is gone; the PG-first predicate
+    // already bounds the exponent to an exact safe integer.
+    assert!(!ts.contains("if (dslE > 1_000_000) dslE = 1_000_000;"));
+    // R8 P1 #3: the Event visitor keeps bare D/M (first allocation); the
+    // State visitor shares the allocator and uses D0/M0 for the shipped spec.
+    assert!(
+        rust.contains(
+            "fn visit_map<M>(self, mut dsl_map: M) -> ::std::result::Result<R1WireEdgeEvent, M::Error>"
+        ),
+        "R8 Event visitor keeps the canonical M generic:\n{rust}"
+    );
+    assert!(
+        rust.contains(
+            "fn visit_map<M0>(self, mut dsl_map: M0) -> ::std::result::Result<WireBoard, M0::Error>"
+        ),
+        "R8 State visitor uses the allocated M0 generic:\n{rust}"
     );
     // P2b: TS nesting depth guard.
     assert!(ts.contains("JSON nesting depth exceeded (max 128)"));
