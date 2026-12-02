@@ -1871,6 +1871,108 @@ fn first_stale(task: i64, revision: i32, reason: &str) -> bool {
         .insert((task, revision, reason.to_string()))
 }
 
+/// Run the exact freshness chain the judge's unpinned candidate resolution
+/// uses against an already-fetched pushed head: the task report's commit
+/// must equal or be descended from the pushed head, the pushed head must
+/// pass [`freshness`] against the agent's latest checkpoint, and a stale
+/// verdict is then named by [`name_unknown`] (objective 177) and
+/// [`name_old`] (objective 194).
+///
+/// Shared by [`Judge::pushed_candidate`] (which owns the `PUSH_WAIT` retry
+/// and the lost-checkpoint re-push loop) and
+/// [`Integrator::red_probe_decision`] (which must validate the red-probe
+/// pin BEFORE the `source.main_probe` record spends the SHA in
+/// `probed_candidates`): a pin that skips this chain could spend and land
+/// older branch head A under a report naming newer commit B (Codex High CR
+/// R3 P1).
+fn validate_pushed_freshness(
+    store: &PostgresStore,
+    mirror: &Path,
+    task: &Task,
+    pushed: Option<&str>,
+) -> Result<Freshness, String> {
+    let agent = task.agent_id.as_str();
+    let checkpoint = store
+        .latest_checkpoint(agent)
+        .map_err(|error| error.to_string())?;
+    let reported = store
+        .reported_commit(task.id)
+        .map_err(|error| error.to_string())?;
+    let mirror_path = mirror.to_string_lossy().to_string();
+    let contains = |ancestor: &str, commit: &str| {
+        git(&[
+            "--git-dir",
+            &mirror_path,
+            "merge-base",
+            "--is-ancestor",
+            ancestor,
+            commit,
+        ])
+        .is_ok()
+    };
+    let verdict = report_freshness(reported.as_deref(), checkpoint.as_deref(), pushed, contains);
+    // A checkpoint the mirror lacks is named so (objective 177).
+    let named = name_unknown(
+        verdict.clone(),
+        reported.as_deref(),
+        checkpoint.as_deref(),
+        |commit| {
+            git(&[
+                "--git-dir",
+                &mirror_path,
+                "cat-file",
+                "-e",
+                &format!("{commit}^{{commit}}"),
+            ])
+            .is_ok()
+        },
+    );
+    if named != verdict {
+        return Ok(named);
+    }
+    // One built on the history before a rewrite too (objective 194).
+    Ok(name_old(
+        verdict,
+        reported.as_deref(),
+        checkpoint.as_deref(),
+        |commit| {
+            crate::rewrite_guard::why_old(store, &mirror_path, commit).unwrap_or_else(|error| {
+                eprintln!("integrate: task {}: {error}", task.id);
+                None
+            })
+        },
+    ))
+}
+
+/// Record a stale pushed branch exactly as the judge's unpinned path does:
+/// a pre-rewrite reason is said once per task/revision/reason in this
+/// integrator's life ([`first_stale`]); every other stale verdict writes a
+/// `task.gated` `verdict:"stale"` control record and a line to stdout.
+/// Returns `Ok(())` when the skip is accounted for (recorded or suppressed
+/// by the once-guard); the caller runs no gate and spends no probe.
+fn record_stale_push(
+    store: &PostgresStore,
+    main: &str,
+    task: &Task,
+    reason: &str,
+) -> Result<(), String> {
+    // Said once in this integrator's life (objective 194).
+    if reason.contains("checkpoint is from before the rewrite: ")
+        && !first_stale(task.id, task.revisions, reason)
+    {
+        return Ok(());
+    }
+    // Not a verdict on the work: the pusher has not caught up.
+    record(
+        store,
+        &json!({"type": "task.gated", "id": task.id, "verdict": "stale",
+                "revision": task.revisions, "reason": reason,
+                "inputs": inputs::known(Some(main), None), "env": null}),
+    )?;
+    println!("integrate: task {} stale: {reason}", task.id);
+    Ok(())
+}
+
 /// The re-push of `task`'s agent's lost checkpoint `checkpoint` from this
 /// host's mirror ([`sources::push_recorded`]), unless it is from before a
 /// history rewrite ([`crate::rewrite_guard::why_old`], objective 177): then
@@ -3704,11 +3806,24 @@ impl Integrator {
     /// before the first accepted verdict (the `task.reported` fold stores
     /// the checkpoint only in the event), so it cannot identify a first
     /// probe. Returns `(probe scenario, candidate SHA)`; `Err(())` is
-    /// [`RedHold::Held`], and the caller skips this mission this pass.
-    /// Best effort: a missing branch or a read failure falls back to no
-    /// candidate, i.e. the legacy interval-only probe.
+    /// [`RedHold::Held`] or a candidate that failed the same report/checkpoint
+    /// freshness checks [`Judge::pushed_candidate`] applies: the caller
+    /// skips this task this pass and no probe is spent.
+    ///
+    /// Codex High CR R3 P1: the fetched SHA is validated by
+    /// [`validate_pushed_freshness`] BEFORE it becomes `Ready.candidate`
+    /// (and thus the `source.main_probe`/ledger identity and the judge's
+    /// pinned branch). The R2 pin path skipped `pushed_candidate` entirely,
+    /// so a task reporting newer commit B while the remote branch still
+    /// pointed at older A could spend A, judge A and land A under B's
+    /// report. A stale/mismatched push is recorded exactly as the judge's
+    /// stale arm does and the task is skipped; a missing branch or a read
+    /// failure falls back to no candidate, i.e. the legacy interval-only
+    /// probe whose unpinned judge path owns the `PUSH_WAIT` retry and full
+    /// validation.
     fn red_probe_decision(
         &self,
+        store: &PostgresStore,
         mission: &Mission,
         source: &str,
         main: &str,
@@ -3722,7 +3837,32 @@ impl Integrator {
                 &task.agent_id,
                 &integrator_ref(&task.agent_id),
             ) {
-                Ok(Some(sha)) => Some(sha),
+                Ok(Some(sha)) => {
+                    match validate_pushed_freshness(store, mirror, task, Some(&sha)) {
+                        Ok(Freshness::Fresh(validated)) => Some(validated),
+                        Ok(Freshness::Stale(reason)) => {
+                            if let Err(error) = record_stale_push(store, main, task, &reason) {
+                                eprintln!(
+                                    "integrate: mission {}: record task {} stale push: {error}",
+                                    mission.id, task.id
+                                );
+                            }
+                            // Skip this task: no source.main_probe record,
+                            // no ledger append, no gate, no landing.
+                            return Err(());
+                        }
+                        // `Some(sha)` input cannot yield Nothing; keep the
+                        // fetched SHA on the defensive arm.
+                        Ok(Freshness::Nothing) => Some(sha),
+                        Err(error) => {
+                            eprintln!(
+                                "integrate: mission {}: validate task {} pushed candidate: {error}",
+                                mission.id, task.id
+                            );
+                            return Err(());
+                        }
+                    }
+                }
                 Ok(None) => None,
                 Err(error) => {
                     eprintln!(
@@ -4693,10 +4833,12 @@ impl Integrator {
                 if self.backs_off(mission, task).is_some() {
                     continue;
                 }
-                // `Err(())` is RedHold::Held for this task's resolved SHA;
-                // a resolution read failure already fell back to no SHA.
+                // `Err(())` is RedHold::Held for this task's resolved SHA,
+                // or a stale/mismatched pushed candidate that was recorded
+                // and skipped (Codex R3 P1); a resolution read failure fell
+                // back to no SHA.
                 let Ok((probe, pushed_candidate)) =
-                    self.red_probe_decision(mission, source, &main, task, &mirror)
+                    self.red_probe_decision(store, mission, source, &main, task, &mirror)
                 else {
                     continue;
                 };
@@ -5074,8 +5216,9 @@ impl Judge {
 
     /// The agent's pushed branch, fetched into the mirror, checked against
     /// the checkpoint the task's report names and the agent's latest
-    /// checkpoint ([`report_freshness`]). A lagging push is fetched again for
-    /// up to [`PUSH_WAIT`] before it counts as stale.
+    /// checkpoint ([`validate_pushed_freshness`] / [`report_freshness`]). A
+    /// lagging push is fetched again for up to [`PUSH_WAIT`] before it
+    /// counts as stale.
     fn pushed_candidate(
         store: &PostgresStore,
         mirror: &Path,
@@ -5086,67 +5229,14 @@ impl Judge {
         let checkpoint = store
             .latest_checkpoint(agent)
             .map_err(|error| error.to_string())?;
-        let reported = store
-            .reported_commit(task.id)
-            .map_err(|error| error.to_string())?;
-        let mirror_path = mirror.to_string_lossy().to_string();
-        let contains = |ancestor: &str, commit: &str| {
-            git(&[
-                "--git-dir",
-                &mirror_path,
-                "merge-base",
-                "--is-ancestor",
-                ancestor,
-                commit,
-            ])
-            .is_ok()
-        };
         let deadline = std::time::Instant::now() + PUSH_WAIT;
         let mut pushed_again = false;
         loop {
             let pushed = sources::fetch_pushed_into(mirror, source, agent, &integrator_ref(agent))
                 .map_err(|error| error.to_string())?;
-            let verdict = report_freshness(
-                reported.as_deref(),
-                checkpoint.as_deref(),
-                pushed.as_deref(),
-                contains,
-            );
+            let verdict = validate_pushed_freshness(store, mirror, task, pushed.as_deref())?;
             if !matches!(verdict, Freshness::Stale(_)) || std::time::Instant::now() >= deadline {
-                // A checkpoint the mirror lacks is named so (objective 177).
-                let named = name_unknown(
-                    verdict.clone(),
-                    reported.as_deref(),
-                    checkpoint.as_deref(),
-                    |commit| {
-                        git(&[
-                            "--git-dir",
-                            &mirror_path,
-                            "cat-file",
-                            "-e",
-                            &format!("{commit}^{{commit}}"),
-                        ])
-                        .is_ok()
-                    },
-                );
-                if named != verdict {
-                    return Ok(named);
-                }
-                // One built on the history before a rewrite too (objective
-                // 194).
-                return Ok(name_old(
-                    verdict,
-                    reported.as_deref(),
-                    checkpoint.as_deref(),
-                    |commit| {
-                        crate::rewrite_guard::why_old(store, &mirror_path, commit).unwrap_or_else(
-                            |error| {
-                                eprintln!("integrate: task {}: {error}", task.id);
-                                None
-                            },
-                        )
-                    },
-                ));
+                return Ok(verdict);
             }
             // A recorded checkpoint whose push was lost (issue #8) is pushed
             // again from this host's mirror, once a pass.
@@ -5216,20 +5306,10 @@ impl Judge {
                 Freshness::Fresh(branch) => Some(branch),
                 Freshness::Nothing => None,
                 Freshness::Stale(reason) => {
-                    // Said once in this integrator's life (objective 194).
-                    if reason.contains("checkpoint is from before the rewrite: ")
-                        && !first_stale(task.id, task.revisions, &reason)
-                    {
-                        return Ok(false);
-                    }
-                    // Not a verdict on the work: the pusher has not caught up.
-                    record(
-                        store,
-                        &json!({"type": "task.gated", "id": task.id, "verdict": "stale",
-                                "revision": task.revisions, "reason": reason,
-                                "inputs": inputs::known(Some(main), None), "env": null}),
-                    )?;
-                    println!("integrate: task {} stale: {reason}", task.id);
+                    // Same accounting as the selection-time validation in
+                    // red_probe_decision (once-guard for pre-rewrite reasons,
+                    // the task.gated stale record, the stdout line).
+                    record_stale_push(store, main, task, &reason)?;
                     return Ok(false);
                 }
             }

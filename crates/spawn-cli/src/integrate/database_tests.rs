@@ -8723,6 +8723,23 @@ fn an_older_probed_task_does_not_starve_a_fresh_sha_repair_task() {
             .task_reported_with(task_b, "done", Some(&sha_b))
             .expect("reported B")
     );
+    // Each task's report commit is also its latest artifact.committed
+    // checkpoint, so the R3 shared validator exercises BOTH the report
+    // commit and the agent latest-checkpoint checks on this happy path.
+    checkpoint(
+        &db,
+        &ready_task(&db, task_a),
+        super::now_ms(),
+        &sha_a,
+        "tool_completed",
+    );
+    checkpoint(
+        &db,
+        &ready_task(&db, task_b),
+        super::now_ms(),
+        &sha_b,
+        "tool_completed",
+    );
 
     let read_lines = |path: &std::path::Path| -> Vec<String> {
         std::fs::read_to_string(path)
@@ -8816,6 +8833,341 @@ fn an_older_probed_task_does_not_starve_a_fresh_sha_repair_task() {
         "B's gate candidate merge lists the pinned shaB as a parent: {}",
         cand_lines[2]
     );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Codex High CR R3 P1: the R2 SHA pin let the red-probe path bind the
+/// selection-fetched branch head without running the same report-commit and
+/// latest-checkpoint freshness checks `Judge::pushed_candidate` applies.
+/// A task whose report and checkpoint name newer commit B while its pushed
+/// `spawn/<agent>` branch still points at older ancestor A must therefore
+/// NOT have A spent as the probe candidate, judged, or landed under B's
+/// report. Selection now validates the fetched SHA through the shared chain,
+/// records the identical `task.gated` `verdict:"stale"` record, and skips
+/// the task before any `source.main_probe` spend. Pushing B afterwards makes
+/// the task fresh and probes it, proving the hold is transient.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_reported_commit_behind_the_pushed_branch_is_not_probed_under_the_report() {
+    // world() builds its scratch base at `spawn-db-<tag>-<pid>`; use the
+    // same path for the stub's logs and cleanup.
+    let base = std::env::temp_dir().join(format!(
+        "spawn-db-main-red-stale-pin-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let runs = base.join("runs");
+    let cands = base.join("cands");
+    let runs_path = runs.display();
+    let cands_path = cands.display();
+    // The same main-red fact the starvation model stub emits; the `cand=`
+    // line logs every gate's resolved merge parents so a stale A can never
+    // silently reach a gate for the mismatched Task B.
+    let gate = format!(
+        "echo \"base_check=${{SPAWN_GATE_BASE_CHECK-}} red_unsolved=${{SPAWN_GATE_RED_UNSOLVED-}}\" >>'{runs_path}'\n\
+         echo \"cand=$3 parents=$(git --git-dir=\"$1\" log -1 --format=%P \"$3\" 2>/dev/null || echo no-git)\" >>'{cands_path}'\n\
+         printf '{{\"host_fault\":true,\"scenario\":\"check-tests.sh\",\"on\":\"main\",\"runs\":\"1, then 1 on the candidate; 1, then 1 on the base\",\"reason\":\"r\",\"failures\":[{{\"test\":\"api::tests::adds\",\"message\":\"assertion `left == right` failed\"}}]}}\\n' >\"$SPAWN_GATE_VERDICT\"\n\
+         exit 6\n"
+    );
+    let (world_base, source, scenarios, mut integrator) = world("main-red-stale-pin", &gate);
+    assert_eq!(
+        world_base, base,
+        "world() uses the tag/pid base the logs live in"
+    );
+    integrator.judge.host = super::HostSettings {
+        server_log: None,
+        backoff: std::time::Duration::from_secs(1),
+        cap: 1,
+    };
+    // Keep the red ledger interval at the full hour so Task A's repeat is
+    // Held by the probed_candidates ledger, not a short timer.
+    integrator.red_probe_ms = 3_600_000;
+    let db = Db::new("main_red_stale_pin_r3");
+    let mission = db.gated_mission(&source, &scenarios);
+
+    // Task A is a healthy report/push parity task (lower id, first in
+    // mission order): pass 1 runs its unflagged gate and establishes the
+    // source's red row; pass 2 spends its probe. Task B is the regression
+    // target: report + latest checkpoint name newer B, the pushed branch
+    // still points at older ancestor A.
+    let task_a = db
+        .store
+        .task_assign(mission, "ephemeral", "healthy-one", "brief", "default")
+        .expect("assign healthy task");
+    let task_b = db
+        .store
+        .task_assign(mission, "ephemeral", "stale-report-one", "brief", "default")
+        .expect("assign stale-report task");
+    db.store.task_delivered(task_a, 1).expect("delivered A");
+    db.store.task_delivered(task_b, 1).expect("delivered B");
+    let agent_of = |task_id: i64| -> String {
+        db.mission(mission)["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .find(|t| t["id"] == task_id)
+            .and_then(|t| t["agent_id"].as_str())
+            .expect("the task's agent")
+            .to_string()
+    };
+    let agent_a = agent_of(task_a);
+    let agent_b = agent_of(task_b);
+
+    let sha_a = push_work(&base, &source, &agent_a, "work-a-healthy.txt");
+
+    // Build B's two stacked commits in one clone. The older A is pushed as
+    // the agent branch head; the newer B (a descendant of A) is the
+    // report/checkpoint commit and is NOT pushed to the agent ref. B is
+    // published on a side ref and fetched into the integrator mirror so the
+    // validator's object-known naming passes and the exact
+    // "behind the report's checkpoint" rule (not the unknown-commit rewrite)
+    // is the behavior under test.
+    let b_clone = base.join("agent-b-stacked");
+    let b_clone_path = b_clone.to_string_lossy().to_string();
+    git(&["clone", "-q", &source, &b_clone_path]).expect("clone B");
+    std::fs::write(b_clone.join("work-b-old.txt"), "old\n").expect("write A_old");
+    super::tests::commit_in(&b_clone_path, "B old push");
+    let sha_old = git(&["-C", &b_clone_path, "rev-parse", "HEAD"]).expect("A_old");
+    git(&[
+        "-C",
+        &b_clone_path,
+        "push",
+        "-q",
+        "origin",
+        &format!("{sha_old}:refs/heads/spawn/{agent_b}"),
+    ])
+    .expect("push the older A as B's branch head");
+    std::fs::write(b_clone.join("work-b-new.txt"), "new\n").expect("write B_new");
+    super::tests::commit_in(&b_clone_path, "B reported checkpoint");
+    let sha_reported_b = git(&["-C", &b_clone_path, "rev-parse", "HEAD"]).expect("B_new");
+    assert!(
+        git(&[
+            "-C",
+            &b_clone_path,
+            "merge-base",
+            "--is-ancestor",
+            &sha_old,
+            &sha_reported_b,
+        ])
+        .is_ok(),
+        "A_old is an ancestor of B_new in the stacked clone"
+    );
+    git(&[
+        "-C",
+        &b_clone_path,
+        "push",
+        "-q",
+        "origin",
+        &format!("{sha_reported_b}:refs/heads/r3-checkpoint-b"),
+    ])
+    .expect("publish B_new on a side ref");
+    let mirror =
+        crate::sources::ensure_mirror(&base.join("host"), Some(&source)).expect("the mirror");
+    let mirror_git = mirror.to_string_lossy().to_string();
+    git(&[
+        "--git-dir",
+        &mirror_git,
+        "fetch",
+        "-q",
+        "--",
+        &source,
+        "refs/heads/r3-checkpoint-b",
+    ])
+    .expect("B_new is known to the mirror");
+
+    assert!(
+        db.store
+            .task_reported_with(task_a, "done", Some(&sha_a))
+            .expect("reported A")
+    );
+    assert!(
+        db.store
+            .task_reported_with(task_b, "done", Some(&sha_reported_b))
+            .expect("reported B")
+    );
+    checkpoint(
+        &db,
+        &ready_task(&db, task_a),
+        super::now_ms(),
+        &sha_a,
+        "tool_completed",
+    );
+    checkpoint(
+        &db,
+        &ready_task(&db, task_b),
+        super::now_ms(),
+        &sha_reported_b,
+        "tool_completed",
+    );
+
+    let read_lines = |path: &std::path::Path| -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let pass = |integrator: &Integrator| {
+        integrator.pass_on(&db.store).expect("a pass");
+        integrator.settle();
+    };
+
+    // Pass 1: no red row yet; the oldest ready Task A runs with neither red
+    // flag and its main-red fact creates the source's red (alert once). One
+    // Ready per pass means B is not touched.
+    pass(&integrator);
+    assert_eq!(read_lines(&runs), ["base_check= red_unsolved="]);
+    assert_eq!(control_records(&db, "source.main_red").len(), 1);
+    let main = source_main(&source);
+    assert_eq!(gated(&db, mission).red.expect("red").main, main);
+
+    // Pass 2: A's report/push/checkpoint parity SHA is fresh on the red
+    // main -> its probe runs under RED_UNSOLVED and the ledger appends
+    // [shaA].
+    pass(&integrator);
+    assert_eq!(
+        read_lines(&runs),
+        ["base_check= red_unsolved=", "base_check= red_unsolved=1"]
+    );
+    let probes = control_records(&db, "source.main_probe");
+    assert_eq!(probes.len(), 1, "A's probe spent");
+    assert_eq!(probes[0]["task"], json!(task_a));
+    assert_eq!(probes[0]["candidate"], json!(sha_a));
+    assert_eq!(
+        gated(&db, mission).red.expect("red").probed_candidates,
+        vec![sha_a.clone()],
+    );
+
+    // Pass 3 (the R3 hole): A's SHA is ledger-Held at the full interval, so
+    // the scan skips A and reaches B. B's fetched head is sha_old while its
+    // report and latest checkpoint name the descendant sha_reported_b: the
+    // shared validator returns Stale "behind the report's checkpoint",
+    // red_probe_decision records the stale task.gated and skips B. No B
+    // gate, no probe spend naming sha_old, no ledger append, no landing.
+    pass(&integrator);
+    let gate_lines = read_lines(&runs);
+    assert_eq!(
+        gate_lines.len(),
+        2,
+        "the stale-report B must not start a gate: {gate_lines:?}"
+    );
+    assert_eq!(
+        read_lines(&cands).len(),
+        2,
+        "only A's two gates logged candidate merges"
+    );
+    assert_eq!(
+        verdicts(&db, task_b),
+        vec!["stale".to_string()],
+        "B gets exactly one stale verdict"
+    );
+    let stale_record = control_records(&db, "task.gated")
+        .into_iter()
+        .find(|record| record["id"] == json!(task_b) && record["verdict"] == "stale")
+        .expect("B's stale task.gated record");
+    let reason = stale_record["reason"].as_str().expect("reason string");
+    assert!(
+        reason.contains("behind the report's checkpoint"),
+        "the exact report-freshness rule fires: {reason}"
+    );
+    assert!(
+        reason.contains(&sha_old),
+        "reason names the pushed older A: {reason}"
+    );
+    assert!(
+        reason.contains(&sha_reported_b),
+        "reason names the report's newer B: {reason}"
+    );
+    assert_eq!(stale_record["revision"], json!(0));
+    assert_eq!(stale_record["inputs"]["base"], json!(main));
+    assert!(
+        stale_record["inputs"]["candidate"].is_null(),
+        "the stale record carries no judged candidate"
+    );
+
+    let probes = control_records(&db, "source.main_probe");
+    assert_eq!(probes.len(), 1, "the stale B spends no probe");
+    assert_eq!(probes[0]["candidate"], json!(sha_a));
+    let ledger = gated(&db, mission).red.expect("red").probed_candidates;
+    assert_eq!(
+        ledger,
+        vec![sha_a.clone()],
+        "only A's SHA is in the ledger: {ledger:?}"
+    );
+    assert!(
+        !ledger.iter().any(|candidate| candidate == &json!(sha_old)),
+        "the stale branch head A is never appended to probed_candidates"
+    );
+    // Nothing lands under B's report: no source.moved control record and
+    // the source main is unchanged.
+    assert!(
+        control_records(&db, "source.moved").is_empty(),
+        "no landing happened under B's report"
+    );
+    assert_eq!(source_main(&source), main, "main did not move");
+    // The judged candidate logs are A's two gates only; sha_old (B's stale
+    // branch head) never appears in any judged merge.
+    let cand_lines = read_lines(&cands);
+    assert!(
+        cand_lines[1].contains(&sha_a),
+        "A's flagged gate judged the pinned shaA: {}",
+        cand_lines[1]
+    );
+    assert!(
+        !cand_lines.iter().any(|line| line.contains(&sha_old)),
+        "stale A was never judged as B's candidate: {cand_lines:?}"
+    );
+
+    // Pass 4 (recovery): push the reported B to B's agent branch. The next
+    // scan validates Fresh (pushed == report == latest checkpoint) and B is
+    // probed once under RED_UNSOLVED: the stale hold is transient and does
+    // not poison the task or the SHA.
+    git(&[
+        "-C",
+        &b_clone_path,
+        "push",
+        "-q",
+        "origin",
+        &format!("{sha_reported_b}:refs/heads/spawn/{agent_b}"),
+    ])
+    .expect("push the reported B to B's agent branch");
+    pass(&integrator);
+    let gate_lines = read_lines(&runs);
+    assert_eq!(
+        gate_lines.len(),
+        3,
+        "B's recovery probe runs exactly one gate: {gate_lines:?}"
+    );
+    assert_eq!(gate_lines[2], "base_check= red_unsolved=1");
+    let probes = control_records(&db, "source.main_probe");
+    assert_eq!(probes.len(), 2, "B's fresh B spends the second probe");
+    assert_eq!(probes[1]["task"], json!(task_b));
+    assert_eq!(
+        probes[1]["candidate"],
+        json!(sha_reported_b),
+        "the probe names the validated reported B"
+    );
+    assert_eq!(
+        gated(&db, mission).red.expect("red").probed_candidates,
+        vec![sha_a.clone(), sha_reported_b.clone()],
+        "the ledger appends the validated B, never the stale A"
+    );
+    let cand_lines = read_lines(&cands);
+    assert_eq!(
+        cand_lines.len(),
+        3,
+        "one candidate log per gate: {cand_lines:?}"
+    );
+    assert!(
+        cand_lines[2].contains(&sha_reported_b),
+        "B's recovery gate judges a merge listing the pinned B: {}",
+        cand_lines[2]
+    );
+    let (record, _, _) = last_verdict(&db);
+    assert_eq!(record["id"], json!(task_b), "{record}");
+    assert_eq!(record["probe"], true, "{record}");
 
     let _ = std::fs::remove_dir_all(&base);
 }
