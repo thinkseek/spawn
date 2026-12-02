@@ -3080,3 +3080,518 @@ fn pr399_r3_idempotency_conflict_returns_409_signed() {
     let retry_resp: CheckpointResponse = serde_json::from_slice(&retry.body).expect("retry ack");
     assert!(retry_resp.dedup);
 }
+
+// ===========================================================================
+// PR#399 R4 Fix 1 — exact checkpoint <-> expand_root_closure provenance
+// symmetry. The three attacks all exploit the same gap: the checkpoint-time
+// gate walked only the snapshot's direct parent trees while the post-commit
+// ledger-root authorization expands the FULL recursive lineage, so a job
+// could commit a graph that transitively pins another job's objects and then
+// read them through the committed root closure.
+// ===========================================================================
+
+/// Job A's private victim graph: `snap_a` pins `tree_a` containing
+/// `secret.txt` -> `secret_d`. A enrolls, is granted, publishes every object
+/// through its own lease and commits a successful baseline checkpoint (with
+/// a positive self-GET). The returned digests are the ones an attacking
+/// Job B must never reach after an R4 rejection.
+struct R4VictimA {
+    snapshot: Digest,
+    tree: Digest,
+    secret: Digest,
+}
+
+/// R4 plan publisher for a non-fixture node. The R4 attack nodes are built
+/// with `r2_node_signer`, which derives a DISTINCT node id (sharing only the
+/// fixture boot id); unlike [`publish_golden_plan`], which verifies every
+/// ack against the hardcoded fixture `node_id()`/`boot_id()`, this verifies
+/// each signed PUT response against the client's own `(node_id, boot_id, seq)`
+/// RequestId — the same identity discipline as the R2 three-node test.
+fn publish_r4_plan(client: &mut NodeClient<'_>, plan: &[PublishObject]) {
+    for (digest, kind, bytes) in plan {
+        let seq = client.seq;
+        let reply = client.put_object(digest, *kind, bytes);
+        assert_eq!(
+            reply.status,
+            200,
+            "publish {kind:?} {digest}: {}",
+            reply.json()
+        );
+        reply.verify(&client.signer.node_id, &client.signer.boot_id, seq);
+    }
+}
+
+fn setup_r4_victim_a(owner: &PostgresStore, h: &Harness, tag: &str) -> R4VictimA {
+    let job_a = format!("agent-r4-{tag}-a");
+    let node_a = signer();
+    let (spec_a, mut seq_a) = enroll_and_beat_agent(
+        owner,
+        h,
+        &node_a,
+        &v("node_pubkey_b64u"),
+        &format!("node-r4-{tag}-a"),
+    );
+    let epoch_a = grant_agent_job(owner, h, &node_a, &spec_a, &mut seq_a, &job_a);
+    let mut client_a = NodeClient {
+        h,
+        signer: &node_a,
+        job_id: &job_a,
+        epoch: epoch_a,
+        seq: seq_a,
+    };
+
+    let (_a_scratch, local_a) = Scratch::open_store(&format!("r4-{tag}-a"));
+    let secret = format!("job-a-r4-{tag}-secret-payload");
+    let secret_bytes = secret.into_bytes();
+    let secret_d = sha256_of(&secret_bytes);
+    let built = build_snapshot(
+        &local_a,
+        vec![TreeEntry::file(
+            b"secret.txt".to_vec(),
+            &secret_d,
+            secret_bytes.len() as u64,
+        )],
+        &format!("r4 {tag} A victim root"),
+    );
+    let plan: Vec<PublishObject> = vec![
+        (secret_d.clone(), CasObjectKind::Blob, secret_bytes.clone()),
+        (
+            built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            built.tree_bytes,
+        ),
+        (
+            built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built.snap_bytes,
+        ),
+    ];
+    publish_golden_plan(&mut client_a, &plan);
+
+    let (ck_seq, ck) = client_a.post_checkpoint(&json!({
+        "lease_epoch": epoch_a,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": format!("evt-r4-{tag}-a-1"),
+        "idempotency_key": format!("idem-r4-{tag}-a-1"),
+        "reason": "manual"
+    }));
+    assert_eq!(ck.status, 200, "A baseline checkpoint: {}", ck.json());
+    ck.verify(&node_a.node_id, &node_a.boot_id, ck_seq);
+
+    // Positive control: the legitimate owner reads its own secret. A 200
+    // object GET is unsigned `application/octet-stream` (see NodeClient::
+    // get_object), so body equality is the integrity check here; only error
+    // answers (e.g. the signed 404s asserted in assert_r4_b_denied) carry
+    // Spawn-Primary-* signature headers.
+    let get_secret = client_a.get_object(&secret_d);
+    assert_eq!(
+        get_secret.status,
+        200,
+        "A own GET secret: {}",
+        String::from_utf8_lossy(&get_secret.body)
+    );
+    assert_eq!(get_secret.body, secret_bytes);
+
+    R4VictimA {
+        snapshot: built.snap_digest,
+        tree: built.tree_digest,
+        secret: secret_d,
+    }
+}
+
+/// Shared R4 attack aftermath: B's rejected checkpoint committed zero rows
+/// (the table holds only A's baseline row), and B's `have`/GET cannot reach
+/// A's snapshot, tree or secret file through its own lease.
+fn assert_r4_b_denied(
+    schema: &TestSchema,
+    client_b: &mut NodeClient<'_>,
+    job_b: &str,
+    victim: &R4VictimA,
+) {
+    let mut admin = admin_client(schema);
+    let b_rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_b],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        b_rows, 0,
+        "the R4 attack checkpoint must commit zero B rows"
+    );
+    let total_rows: i64 = admin
+        .query_one("select count(*) from spawn_remote_checkpoints", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        total_rows, 1,
+        "only A's baseline checkpoint may exist after the rejected attack"
+    );
+
+    let denied: Vec<String> = vec![
+        victim.snapshot.to_string(),
+        victim.tree.to_string(),
+        victim.secret.to_string(),
+    ];
+    let have_b = client_b.post_have(&denied);
+    assert!(
+        have_b.have.is_empty(),
+        "B must not see A's snapshot/tree/secret: {:?}",
+        have_b.have
+    );
+    assert_eq!(have_b.missing.len(), denied.len());
+
+    for digest in [&victim.snapshot, &victim.secret] {
+        let get_seq = client_b.seq;
+        let reply = client_b.get_object(digest);
+        assert_eq!(
+            reply.status,
+            404,
+            "B GET victim digest {digest} must be 404: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        assert_eq!(reply.json()["error"], "not_found");
+        reply.verify(&client_b.signer.node_id, &client_b.signer.boot_id, get_seq);
+    }
+}
+
+/// Positive control after an R4 rejection: B's lease and grant are healthy
+/// and a clean snapshot with no victim lineage checkpoints and commits one
+/// B row.
+fn r4_b_clean_checkpoint_ok(
+    client_b: &mut NodeClient<'_>,
+    local_b: &Store,
+    tag: &str,
+    job_b: &str,
+    schema: &TestSchema,
+) {
+    let payload = format!("b-r4-{tag}-clean-payload");
+    let blob_d = sha256_of(payload.as_bytes());
+    let built = build_snapshot(
+        local_b,
+        vec![TreeEntry::file(
+            b"b-clean.txt".to_vec(),
+            &blob_d,
+            payload.len() as u64,
+        )],
+        &format!("r4 {tag} B clean control"),
+    );
+    let plan: Vec<PublishObject> = vec![
+        (blob_d, CasObjectKind::Blob, payload.into_bytes()),
+        (
+            built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            built.tree_bytes,
+        ),
+        (
+            built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built.snap_bytes,
+        ),
+    ];
+    publish_r4_plan(client_b, &plan);
+
+    let (ck_seq, reply) = client_b.post_checkpoint(&json!({
+        "lease_epoch": client_b.epoch,
+        "turn_seq": 2,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": format!("evt-r4-{tag}-b-clean"),
+        "idempotency_key": format!("idem-r4-{tag}-b-clean"),
+        "reason": "manual"
+    }));
+    assert_eq!(
+        reply.status,
+        200,
+        "B clean control checkpoint after R4 rejection: {}",
+        reply.json()
+    );
+    reply.verify(&client_b.signer.node_id, &client_b.signer.boot_id, ck_seq);
+
+    let mut admin = admin_client(schema);
+    let b_rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_b],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(b_rows, 1, "B's clean control commits exactly one row");
+}
+
+/// R4 regression 1: a 3-hop ancestor chain uploaded by B
+/// (`snap_B3 -> snap_B2 -> snap_B1 -> snap_A` where `snap_A` is Job A's
+/// private root) is rejected on `POST /checkpoint` even though every B
+/// chain digest is upload-observed. The full recursive provenance expansion
+/// now reaches A's snapshot/tree/secret at gate time; zero B rows commit
+/// and B's `have`/GET stay denied for `snap_A` and A's file.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r4_chain_three_hop_ancestor_escalation_denied() {
+    let (schema, owner, h) = setup("pr399_r4_chain");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let victim = setup_r4_victim_a(&owner, &h, "chain");
+
+    let node_b = r2_node_signer(&[0x51; 32]);
+    let spec_b = enroll_r2_node(&owner, &h, &node_b, "node-r4-chain-b", [0x52; 32]);
+    let mut seq_b = 2u64;
+    let job_b = "agent-r4-chain-b";
+    let epoch_b = grant_agent_job(&owner, &h, &node_b, &spec_b, &mut seq_b, job_b);
+    let mut client_b = NodeClient {
+        h: &h,
+        signer: &node_b,
+        job_id: job_b,
+        epoch: epoch_b,
+        seq: seq_b,
+    };
+
+    let (_b_scratch, local_b) = Scratch::open_store("r4-chain-b");
+
+    // Build B1 (parents=[snap_A]) -> B2 (parents=[snap_B1]) -> B3
+    // (parents=[snap_B2]); each hop has its own B-owned file/tree/snapshot.
+    let mut chain_plan: Vec<PublishObject> = Vec::new();
+    let mut parent = victim.snapshot.clone();
+    let mut snap_b3 = None;
+    for hop in 1..=3u8 {
+        let payload = format!("b-chain-hop-{hop}-payload");
+        let blob_d = sha256_of(payload.as_bytes());
+        let tree = Tree::from_entries(vec![TreeEntry::file(
+            format!("hop{hop}.txt").into_bytes(),
+            &blob_d,
+            payload.len() as u64,
+        )])
+        .expect("hop tree");
+        let tree_bytes = tree.encode().expect("encode hop tree");
+        let tree_d = local_b.put_tree(&tree).expect("put hop tree");
+        let snap = Snapshot {
+            tree: tree_d.clone(),
+            parents: vec![parent.clone()],
+            commit_body: format!("b chain hop {hop}\n").into_bytes(),
+        };
+        let snap_bytes = snap.encode().expect("encode hop snapshot");
+        let snap_d = local_b
+            .put_merkle_snapshot(&snap)
+            .expect("put hop snapshot");
+        chain_plan.push((blob_d, CasObjectKind::Blob, payload.into_bytes()));
+        chain_plan.push((tree_d, CasObjectKind::Tree, tree_bytes));
+        chain_plan.push((snap_d.clone(), CasObjectKind::Snapshot, snap_bytes));
+        parent = snap_d;
+        snap_b3 = Some(parent.clone());
+    }
+    let snap_b3 = snap_b3.expect("three hops built");
+    publish_r4_plan(&mut client_b, &chain_plan);
+
+    // The attack checkpoint names only B3; the victim is reachable solely
+    // through the recursive embedded lineage.
+    let body = json!({
+        "lease_epoch": epoch_b,
+        "turn_seq": 1,
+        "snapshot": snap_b3.to_string(),
+        "source_event_id": "evt-r4-chain-bad",
+        "idempotency_key": "idem-r4-chain-bad",
+        "reason": "manual"
+    });
+    let (ck_seq, reply) = client_b.post_checkpoint(&body);
+    assert_r2_refusal(&reply, &node_b, ck_seq, Refusal::BadRequest);
+
+    assert_r4_b_denied(&schema, &mut client_b, job_b, &victim);
+    r4_b_clean_checkpoint_ok(&mut client_b, &local_b, "chain", job_b, &schema);
+}
+
+/// R4 regression 2: the explicit `parent_snapshot` request column names
+/// `snap_B_fake`, a snapshot B uploaded with `parents: [snap_A]`. The old
+/// gate inserted only the fake parent digest itself (upload-authorized) and
+/// never expanded the request column's closure; the commit would persist it
+/// as an authorized root and grant A. The fix expands the present parent's
+/// full closure at gate time -> signed 400, zero B rows, B denied on A.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r4_explicit_parent_fake_embeds_victim_denied() {
+    let (schema, owner, h) = setup("pr399_r4_parent");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let victim = setup_r4_victim_a(&owner, &h, "parent");
+
+    let node_b = r2_node_signer(&[0x61; 32]);
+    let spec_b = enroll_r2_node(&owner, &h, &node_b, "node-r4-parent-b", [0x62; 32]);
+    let mut seq_b = 2u64;
+    let job_b = "agent-r4-parent-b";
+    let epoch_b = grant_agent_job(&owner, &h, &node_b, &spec_b, &mut seq_b, job_b);
+    let mut client_b = NodeClient {
+        h: &h,
+        signer: &node_b,
+        job_id: job_b,
+        epoch: epoch_b,
+        seq: seq_b,
+    };
+
+    let (_b_scratch, local_b) = Scratch::open_store("r4-parent-b");
+
+    // `snap_B_fake`: B's own tree but embedded parent = A's snapshot.
+    let fake_payload = b"b-r4-parent-fake-file";
+    let fake_blob_d = sha256_of(fake_payload);
+    let fake_tree = Tree::from_entries(vec![TreeEntry::file(
+        b"fake-parent.txt".to_vec(),
+        &fake_blob_d,
+        fake_payload.len() as u64,
+    )])
+    .expect("fake parent tree");
+    let fake_tree_bytes = fake_tree.encode().expect("encode fake tree");
+    let fake_tree_d = local_b.put_tree(&fake_tree).expect("put fake tree");
+    let fake_snap = Snapshot {
+        tree: fake_tree_d.clone(),
+        parents: vec![victim.snapshot.clone()],
+        commit_body: b"b fake parent embedding A\n".to_vec(),
+    };
+    let fake_snap_bytes = fake_snap.encode().expect("encode fake snapshot");
+    let fake_snap_d = local_b
+        .put_merkle_snapshot(&fake_snap)
+        .expect("put fake snapshot");
+
+    // B's legitimate main snapshot has a clean, victim-free closure.
+    let main_payload = b"b-r4-parent-main-file";
+    let main_blob_d = sha256_of(main_payload);
+    let main_built = build_snapshot(
+        &local_b,
+        vec![TreeEntry::file(
+            b"main.txt".to_vec(),
+            &main_blob_d,
+            main_payload.len() as u64,
+        )],
+        "r4 parent B main",
+    );
+
+    let plan: Vec<PublishObject> = vec![
+        (
+            fake_blob_d.clone(),
+            CasObjectKind::Blob,
+            fake_payload.to_vec(),
+        ),
+        (fake_tree_d, CasObjectKind::Tree, fake_tree_bytes),
+        (
+            fake_snap_d.clone(),
+            CasObjectKind::Snapshot,
+            fake_snap_bytes,
+        ),
+        (main_blob_d, CasObjectKind::Blob, main_payload.to_vec()),
+        (
+            main_built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            main_built.tree_bytes,
+        ),
+        (
+            main_built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            main_built.snap_bytes,
+        ),
+    ];
+    publish_r4_plan(&mut client_b, &plan);
+
+    let body = json!({
+        "lease_epoch": epoch_b,
+        "turn_seq": 1,
+        "snapshot": main_built.snap_digest.to_string(),
+        "parent_snapshot": fake_snap_d.to_string(),
+        "source_event_id": "evt-r4-parent-bad",
+        "idempotency_key": "idem-r4-parent-bad",
+        "reason": "manual"
+    });
+    let (ck_seq, reply) = client_b.post_checkpoint(&body);
+    assert_r2_refusal(&reply, &node_b, ck_seq, Refusal::BadRequest);
+
+    assert_r4_b_denied(&schema, &mut client_b, job_b, &victim);
+    r4_b_clean_checkpoint_ok(&mut client_b, &local_b, "parent", job_b, &schema);
+}
+
+/// R4 regression 3: `context_bundle_digest` is set to `snap_evil`, a
+/// `spawn-snapshot-v1` B uploaded whose tree IS Job A's tree and whose
+/// parent is A's snapshot. Recovery columns are opaque payloads and must
+/// never decode as a Merkle root; the new type probe rejects the checkpoint
+/// with signed 400, zero B rows, and B remains denied on A's graph.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r4_bundle_digest_masquerading_as_snapshot_denied() {
+    let (schema, owner, h) = setup("pr399_r4_bundle");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let victim = setup_r4_victim_a(&owner, &h, "bundle");
+
+    let node_b = r2_node_signer(&[0x71; 32]);
+    let spec_b = enroll_r2_node(&owner, &h, &node_b, "node-r4-bundle-b", [0x72; 32]);
+    let mut seq_b = 2u64;
+    let job_b = "agent-r4-bundle-b";
+    let epoch_b = grant_agent_job(&owner, &h, &node_b, &spec_b, &mut seq_b, job_b);
+    let mut client_b = NodeClient {
+        h: &h,
+        signer: &node_b,
+        job_id: job_b,
+        epoch: epoch_b,
+        seq: seq_b,
+    };
+
+    let (_b_scratch, local_b) = Scratch::open_store("r4-bundle-b");
+
+    // `snap_evil`: a snapshot envelope pointing at A's tree and A's
+    // snapshot, published by B as the alleged context bundle.
+    let evil_snap = Snapshot {
+        tree: victim.tree.clone(),
+        parents: vec![victim.snapshot.clone()],
+        commit_body: b"b evil bundle masquerade\n".to_vec(),
+    };
+    let evil_bytes = evil_snap.encode().expect("encode evil snapshot");
+    let evil_d = local_b
+        .put_merkle_snapshot(&evil_snap)
+        .expect("put evil snapshot");
+
+    // B's clean main snapshot.
+    let main_payload = b"b-r4-bundle-main-file";
+    let main_blob_d = sha256_of(main_payload);
+    let main_built = build_snapshot(
+        &local_b,
+        vec![TreeEntry::file(
+            b"main.txt".to_vec(),
+            &main_blob_d,
+            main_payload.len() as u64,
+        )],
+        "r4 bundle B main",
+    );
+
+    let plan: Vec<PublishObject> = vec![
+        (evil_d.clone(), CasObjectKind::Snapshot, evil_bytes),
+        (main_blob_d, CasObjectKind::Blob, main_payload.to_vec()),
+        (
+            main_built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            main_built.tree_bytes,
+        ),
+        (
+            main_built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            main_built.snap_bytes,
+        ),
+    ];
+    publish_r4_plan(&mut client_b, &plan);
+
+    let body = json!({
+        "lease_epoch": epoch_b,
+        "turn_seq": 1,
+        "snapshot": main_built.snap_digest.to_string(),
+        "context_bundle_digest": evil_d.to_string(),
+        "source_event_id": "evt-r4-bundle-bad",
+        "idempotency_key": "idem-r4-bundle-bad",
+        "reason": "manual"
+    });
+    let (ck_seq, reply) = client_b.post_checkpoint(&body);
+    assert_r2_refusal(&reply, &node_b, ck_seq, Refusal::BadRequest);
+
+    assert_r4_b_denied(&schema, &mut client_b, job_b, &victim);
+    r4_b_clean_checkpoint_ok(&mut client_b, &local_b, "bundle", job_b, &schema);
+}

@@ -714,6 +714,16 @@ fn collect_authorized_blob(
     Ok(())
 }
 
+/// Maximum number of DISTINCT snapshot/commit lineage objects expanded from
+/// one authorization root (PR#399 R4 Fix 1). [`MAX_TREE_DEPTH`] bounds the
+/// directory-EDGE depth of each root tree; this cap bounds the ancestor
+/// CHAIN length (snapshot -> parent snapshot/commit -> ...) so a thousands-
+/// deep lineage cannot drive unbounded traversal/CPU. A chain reaching the
+/// cap fails closed with [`spawn_cas::CasError::BadFormat`]; the checkpoint
+/// gate maps that to a signed 400 and the grant-view cache treats the root
+/// as unprovable (no closures granted).
+pub(crate) const MAX_LINEAGE_SNAPSHOTS: usize = 1_024;
+
 /// Expands one ledger-declared authorization root into every digest
 /// reachable through its Merkle closure: the root itself, commit/snapshot
 /// trees (and parent lineage), nested trees walked with the same edge-depth,
@@ -722,7 +732,7 @@ fn collect_authorized_blob(
 /// snapshot/commit envelope is treated as a standalone plain/chunked blob
 /// (PR#399 R3 F5b: bundle/tail roots expand their index and chunks).
 /// Returns an error (fail-closed) when any object is unreadable,
-/// undecodable or the depth cap is exceeded.
+/// undecodable or the depth/lineage cap is exceeded.
 fn expand_root_closure(cas: &Store, root: &Digest) -> Result<HashSet<Digest>, spawn_cas::CasError> {
     let mut out = HashSet::new();
     out.insert(root.clone());
@@ -754,11 +764,20 @@ fn expand_root_closure(cas: &Store, root: &Digest) -> Result<HashSet<Digest>, sp
     }
 
     // Parent lineage is a graph, not a chain: dedupe while expanding and
-    // walk each parent's tree at edge depth 0.
+    // walk each parent's tree at edge depth 0. A distinct-lineage counter
+    // enforces [`MAX_LINEAGE_SNAPSHOTS`] so a pathological ancestor chain
+    // fails closed instead of traversing unbounded depth.
     let mut seen_lineage: HashSet<Digest> = HashSet::new();
+    let mut lineage_visited = 0usize;
     while let Some(parent) = lineage.pop() {
         if !seen_lineage.insert(parent.clone()) {
             continue;
+        }
+        lineage_visited = lineage_visited.saturating_add(1);
+        if lineage_visited > MAX_LINEAGE_SNAPSHOTS {
+            return Err(spawn_cas::CasError::BadFormat(
+                "snapshot ancestor lineage exceeds the 1024-object cap",
+            ));
         }
         out.insert(parent.clone());
         if let Ok(parent_snapshot) = cas.read_merkle_snapshot(&parent) {
@@ -1346,8 +1365,15 @@ impl Gateway {
         // budget slice" contract (the TTL-resume choreography relies on dedup
         // re-PUTs not refreshing or consuming the evicted entry). A corrupt
         // target fails the Keep-read probe and falls through to the
-        // repair-write path.
-        let already_verified = cas.has(digest) && cas.read_with(digest, OnDamage::Keep).is_ok();
+        // repair-write path. The probe is length-bounded at the incoming
+        // body length (`len_u64 <= CAS_MAX_OBJECT_BYTES`): a content-addressed
+        // duplicate has exactly this length, and an oversized corrupt file on
+        // disk is rejected by the fstat/read cap instead of being read
+        // unbounded into memory (PR#399 R4 Fix 2).
+        let already_verified = cas.has(digest)
+            && cas
+                .read_with_bounded(digest, OnDamage::Keep, len_u64)
+                .is_ok();
         if already_verified {
             self.cas_grants
                 .note_uploaded(&query.job_id, query.lease_epoch, digest.clone(), now);
@@ -1440,9 +1466,34 @@ impl Gateway {
             .map_err(|_| Answer::Refuse(Refusal::Unavailable))?;
         let snapshot_digest = Digest::parse(&req.snapshot).map_err(|_| BAD)?;
         let mut graph = verify_snapshot_closure(cas, &snapshot_digest)?;
-        // The optional recovery blobs join the same verified graph: verify
-        // size/presence and expand chunk indexes/chunks into the gate and
-        // retirement sets.
+
+        // PR#399 R4 Fix 1 — exact checkpoint <-> root-closure provenance
+        // symmetry. The SQL checkpoint persists every digest below as a
+        // `spawn_remote_checkpoints` column, and the ledger CAS auth later
+        // exposes all five columns as `authorized_roots`; the grant view
+        // expands each root with [`expand_root_closure`], i.e. the FULL
+        // recursive snapshot/commit lineage plus every ancestor tree, blob,
+        // chunk index and chunk. The checkpoint-time gate must walk that
+        // identical closure for every persisted root BEFORE `sync_store`
+        // and the SQL commit. The older `verify_snapshot_closure` walk only
+        // expanded the snapshot's direct parents' trees and recorded
+        // grandparents as bare digests, so a job that uploaded its own
+        // chain `B3 -> B2 -> B1 -> A(victim)` could pass the gate (every B
+        // digest was upload-observed), commit B3, and then inherit A's whole
+        // closure through the post-commit root expansion.
+        let mut provenance_digests: HashSet<Digest> = HashSet::new();
+        // Column `snapshot_digest`: the root itself, `graph.root_tree` and
+        // the complete recursive lineage/closure are all returned here.
+        provenance_digests.extend(expand_root_closure(cas, &snapshot_digest).map_err(|_| BAD)?);
+
+        // Columns `context_bundle_digest` / `transcript_tail_digest`:
+        // recovery blobs are OPAQUE payloads (plain or chunked) and must
+        // NEVER be a Merkle tree, snapshot or commit envelope. A digest
+        // that decodes as any of those is a provenance spoof (e.g. a
+        // `spawn-snapshot-v1` pointing at another job's tree) and fails
+        // closed with BAD before any commit. Genuine opaque blobs are
+        // size/presence verified and their chunk index + child chunks join
+        // both the graph and the provenance set.
         let mut extra_sizes: HashMap<Digest, u64> = HashMap::new();
         for raw in [
             req.context_bundle_digest.as_deref(),
@@ -1452,26 +1503,46 @@ impl Gateway {
         .flatten()
         {
             let digest = Digest::parse(raw).map_err(|_| BAD)?;
+            if cas.read_tree(&digest).is_ok()
+                || cas.read_merkle_snapshot(&digest).is_ok()
+                || cas.get_commit_object(&digest).is_ok()
+            {
+                return Err(BAD);
+            }
             verify_blob_present_cas(cas, &digest, None, &mut extra_sizes).map_err(|_| BAD)?;
             collect_authorized_blob(cas, &digest, &mut graph.digests).map_err(|_| BAD)?;
-            graph.digests.insert(digest);
-        }
-        // The request's explicit parent column is part of the provenance
-        // set even when the snapshot envelope's embedded parents differ.
-        if let Some(parent) = req.parent_snapshot.as_deref() {
-            let parent_digest = Digest::parse(parent).map_err(|_| BAD)?;
-            graph.digests.insert(parent_digest);
+            graph.digests.insert(digest.clone());
+            provenance_digests.insert(digest.clone());
+            collect_authorized_blob(cas, &digest, &mut provenance_digests).map_err(|_| BAD)?;
         }
 
-        // F5a: ONE authorization view for the whole checkpoint graph. Every
-        // digest — snapshot, parent lineage, trees, files, chunk indexes,
-        // chunks and recovery blobs — must be ledger-rooted or observed as
-        // uploaded by THIS job/epoch. Failure is a signed 400 with ZERO SQL
-        // commit (the ledger call below is never reached), so a job cannot
-        // checkpoint another job's graph even when the shared CAS dir holds
-        // every object.
+        // Column `parent_snapshot_digest`: the request's explicit parent is
+        // persisted even when the snapshot envelope's embedded parents
+        // differ. The digest itself always joins the gate set; when the
+        // object is present in the shared CAS (plain object or chunk index),
+        // expand its FULL closure with the same recursive lineage rules. If
+        // it is absent, the direct `view.allows` check below still applies
+        // and any later read fails closed.
+        if let Some(parent) = req.parent_snapshot.as_deref() {
+            let parent_digest = Digest::parse(parent).map_err(|_| BAD)?;
+            graph.digests.insert(parent_digest.clone());
+            provenance_digests.insert(parent_digest.clone());
+            if cas.has_blob(&parent_digest) {
+                provenance_digests
+                    .extend(expand_root_closure(cas, &parent_digest).map_err(|_| BAD)?);
+            }
+        }
+
+        // F5a: ONE authorization view for the whole checkpoint batch.
+        // Every digest in the verified graph UNION the full provenance
+        // expansion of every persisted root — snapshot, recursive parent
+        // lineage, trees, files, chunk indexes, chunks and recovery blobs —
+        // must be ledger-rooted or observed as uploaded by THIS job/epoch.
+        // Failure is a signed 400 with ZERO SQL commit (and no
+        // `sync_store`), so a job cannot checkpoint another job's graph even
+        // when the shared CAS dir holds every object.
         let view = self.cas_grants.view(cas, job_id, req.lease_epoch, now);
-        for digest in &graph.digests {
+        for digest in graph.digests.iter().chain(provenance_digests.iter()) {
             if !view.allows(digest) {
                 return Err(BAD);
             }
