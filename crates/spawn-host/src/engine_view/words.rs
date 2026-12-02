@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use spawn_core::port::ViewedLaunch;
+use spawn_sandbox::{MountSpec, emit_mount_args};
 
 use super::bwrap::{BwrapView, Mask};
 use super::contexts::{EngineDataPlan, PlannedBinds};
@@ -18,10 +19,14 @@ impl BwrapView {
     /// so sandboxed agents retain loopback access to `127.0.0.1:8791`
     /// (`model-relay` / local control plane per `#113`).
     pub(super) fn append_root_prefix(&self, words: &mut Vec<String>) -> Result<(), String> {
+        let mut prefix_mounts = Vec::new();
         if let Some(target) = &self.config.canonical_workspace {
             match std::fs::symlink_metadata(target) {
                 Ok(meta) if meta.is_dir() => {
-                    words.extend(["--ro-bind".to_string(), "/".to_string(), "/".to_string()]);
+                    prefix_mounts.push(MountSpec::RoBind {
+                        src: PathBuf::from("/"),
+                        dst: PathBuf::from("/"),
+                    });
                 }
                 Ok(_) => {
                     return Err(format!(
@@ -37,16 +42,14 @@ impl BwrapView {
                 }
             }
         } else {
-            words.extend(["--ro-bind".to_string(), "/".to_string(), "/".to_string()]);
+            prefix_mounts.push(MountSpec::RoBind {
+                src: PathBuf::from("/"),
+                dst: PathBuf::from("/"),
+            });
         }
-        words.extend([
-            "--dev".to_string(),
-            "/dev".to_string(),
-            "--proc".to_string(),
-            "/proc".to_string(),
-            "--die-with-parent".to_string(),
-            "--unshare-pid".to_string(),
-        ]);
+        prefix_mounts.extend([MountSpec::Dev, MountSpec::Proc]);
+        emit_mount_args(&prefix_mounts, words).map_err(|err| err.to_string())?;
+        words.extend(["--die-with-parent".to_string(), "--unshare-pid".to_string()]);
         Ok(())
     }
 
@@ -113,17 +116,21 @@ impl BwrapView {
         engine: Option<ViewEngine>,
         launch: &ViewedLaunch<'_>,
         binds: &PlannedBinds<'_>,
-    ) {
+    ) -> Result<(), String> {
+        let mut head_mounts = Vec::with_capacity(binds.host_inherit_binds.len() + 1);
         for (src, dest) in binds.host_inherit_binds {
-            words.extend(["--ro-bind".to_string(), path_word(src), path_word(dest)]);
+            head_mounts.push(MountSpec::RoBind {
+                src: src.clone(),
+                dst: dest.clone(),
+            });
         }
+        head_mounts.push(MountSpec::RwBind {
+            src: binds.workspace_src.to_path_buf(),
+            dst: binds.workspace_dest.to_path_buf(),
+        });
+        emit_mount_args(&head_mounts, words).map_err(|err| err.to_string())?;
 
         let mut bound_dests: Vec<&Path> = vec![binds.workspace_dest];
-        words.extend([
-            "--bind".to_string(),
-            path_word(binds.workspace_src),
-            path_word(binds.workspace_dest),
-        ]);
 
         match binds.data_plan {
             Some(EngineDataPlan::Agy(plan)) => {
@@ -161,12 +168,14 @@ impl BwrapView {
                     binds.engine_home,
                     binds.tmpdir,
                 );
+                let mut none_masks = Vec::new();
                 if engine == Some(ViewEngine::Claude) && binds.mask_claude_cc_socks {
-                    words.extend([
-                        "--tmpfs".to_string(),
-                        path_word(&binds.engine_home.join("cc-socks")),
-                    ]);
+                    none_masks.push(MountSpec::Tmpfs {
+                        dst: binds.engine_home.join("cc-socks"),
+                        size_bytes: None,
+                    });
                 }
+                emit_mount_args(&none_masks, words).map_err(|err| err.to_string())?;
                 if let Some(var) = engine.and_then(ViewEngine::home_env_var) {
                     words.extend([
                         "--setenv".to_string(),
@@ -177,13 +186,7 @@ impl BwrapView {
             }
         }
 
-        for (resolved, writable) in binds.extra_binds {
-            let flag = if *writable { "--bind" } else { "--ro-bind" };
-            words.extend([flag.to_string(), path_word(resolved), path_word(resolved)]);
-        }
-        for (src, dest) in binds.engine_ro_binaries {
-            words.extend(["--ro-bind".to_string(), path_word(src), path_word(dest)]);
-        }
+        Self::append_tail_mounts(words, binds)?;
 
         Self::append_engine_isolation_env(words, engine, binds);
         self.append_canonical_env(words, launch, binds);
@@ -192,6 +195,32 @@ impl BwrapView {
             path_word(binds.workspace_dest),
             "--".to_string(),
         ]);
+        Ok(())
+    }
+
+    fn append_tail_mounts(words: &mut Vec<String>, binds: &PlannedBinds<'_>) -> Result<(), String> {
+        let mut tail_mounts =
+            Vec::with_capacity(binds.extra_binds.len() + binds.engine_ro_binaries.len());
+        for (resolved, writable) in binds.extra_binds {
+            if *writable {
+                tail_mounts.push(MountSpec::RwBind {
+                    src: resolved.clone(),
+                    dst: resolved.clone(),
+                });
+            } else {
+                tail_mounts.push(MountSpec::RoBind {
+                    src: resolved.clone(),
+                    dst: resolved.clone(),
+                });
+            }
+        }
+        for (src, dest) in binds.engine_ro_binaries {
+            tail_mounts.push(MountSpec::RoBind {
+                src: src.clone(),
+                dst: dest.clone(),
+            });
+        }
+        emit_mount_args(&tail_mounts, words).map_err(|err| err.to_string())
     }
 
     pub(super) fn emit_mask_words(
@@ -200,18 +229,26 @@ impl BwrapView {
         files: &[PathBuf],
         words: &mut Vec<String>,
     ) -> Result<Vec<Mask>, String> {
-        let mut masks = Vec::new();
+        let mut masks = Vec::with_capacity(directories.len() + files.len());
+        let mut mounts = Vec::with_capacity(directories.len() + files.len());
         for dir in directories {
-            words.extend(["--tmpfs".to_string(), path_word(dir)]);
+            mounts.push(spawn_sandbox::MountSpec::Tmpfs {
+                dst: dir.clone(),
+                size_bytes: None,
+            });
             masks.push(Mask::Directory(dir.clone()));
         }
         if !files.is_empty() {
             let empty = self.empty_file()?;
             for file in files {
-                words.extend(["--ro-bind".to_string(), path_word(&empty), path_word(file)]);
+                mounts.push(spawn_sandbox::MountSpec::MaskFile {
+                    empty_file: empty.clone(),
+                    dst: file.clone(),
+                });
                 masks.push(Mask::File(file.clone()));
             }
         }
+        spawn_sandbox::emit_mount_args(&mounts, words).map_err(|err| err.to_string())?;
         Ok(masks)
     }
 }

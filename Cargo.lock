@@ -966,6 +966,7 @@ dependencies = [
  "spawn-core",
  "spawn-host",
  "spawn-postgres",
+ "spawn-sandbox",
 ]
 
 [[package]]
@@ -1033,6 +1034,15 @@ dependencies = [
  "spawn-kdf",
  "spawn-postgres",
  "whoami",
+]
+
+[[package]]
+name = "spawn-sandbox"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
