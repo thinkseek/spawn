@@ -168,6 +168,58 @@ pub fn resolve_model_verdict(
     }
 }
 
+/// Deterministic Tier-1 outcome shared between [`Observer::certain`] and
+/// offline eval replay.
+///
+/// The rules tier settles a state without calling a model. This struct
+/// carries exactly the derived wait reason and attention decision so the live
+/// observer and the golden replay resolve the same production semantics
+/// instead of keeping a copy that can drift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertainVerdict {
+    /// Semantic state settled by rules.
+    pub state: SemanticState,
+    /// Optional deterministic wait reason associated with `state`.
+    pub wait_reason: Option<WaitReason>,
+    /// Whether deterministic attention is requested (`needs_you`).
+    pub attention: bool,
+    /// Deterministic attention reason, when [`Self::attention`] is `true`.
+    pub attention_reason: Option<String>,
+}
+
+/// Resolve the deterministic [`CertainVerdict`] for a state settled by
+/// [`rules`].
+///
+/// This is the single derivation used by [`Observer::certain`] and by the
+/// offline `spawn-eval` replay for both the `(Rules, Certain)` and the
+/// structural-mismatch `(Jev, Certain)` arms: the wait reason comes from
+/// [`wait_reason`], attention is exactly `state == SemanticState::Blocked`,
+/// and the attention reason is `"end_stalled"` for an
+/// [`ExecutionPhase::EndStalled`] phase and `"permission"` otherwise when
+/// attention is requested.
+#[must_use]
+pub fn resolve_certain_verdict(state: SemanticState, input: &JudgeInput) -> CertainVerdict {
+    let attention = state == SemanticState::Blocked;
+    let attention_reason = if attention {
+        Some(
+            if matches!(input.phase, ExecutionPhase::EndStalled(_)) {
+                "end_stalled"
+            } else {
+                "permission"
+            }
+            .to_string(),
+        )
+    } else {
+        None
+    };
+    CertainVerdict {
+        state,
+        wait_reason: wait_reason(state, input),
+        attention,
+        attention_reason,
+    }
+}
+
 /// Whether `record` is a fact of its session the Observer judges: never
 /// the control stream, the agent ledger's telemetry (`agent.queue_updated`,
 /// `agent.observed`) or a remote agent's usage (source `usage`, AR-5C),
@@ -554,22 +606,19 @@ impl Observer {
 
     /// A state the rules settle.
     fn certain(state: SemanticState, input: &JudgeInput, seq: SessionSeq) -> Classified {
+        // The deterministic wait reason and attention decision come from the
+        // shared helper the offline golden replay also calls, so a change to
+        // this derivation is exercised by the eval suite.
+        let verdict = resolve_certain_verdict(state, input);
         let mut observation = Observation::basic(
-            state,
-            wait_reason(state, input),
+            verdict.state,
+            verdict.wait_reason,
             seq,
             Confidence::new(1.0).unwrap_or(Confidence::ZERO),
             "rules",
         );
-        observation.attention = state == SemanticState::Blocked;
-        if observation.attention {
-            let reason = if matches!(input.phase, ExecutionPhase::EndStalled(_)) {
-                "end_stalled"
-            } else {
-                "permission"
-            };
-            observation.attention_reason = Some(reason.to_string());
-        }
+        observation.attention = verdict.attention;
+        observation.attention_reason = verdict.attention_reason;
         Classified {
             observation,
             asked: None,
@@ -1229,5 +1278,92 @@ mod tests {
             .expect("append remote usage");
         assert_eq!(observer.tick().expect("a tick"), 0, "nothing judged");
         assert_eq!(observer.session_count(), 0, "no session tracked");
+    }
+
+    /// R3 P2-5: the shared `resolve_certain_verdict` helper must produce
+    /// exactly the deterministic fields `Observer::certain` writes onto the
+    /// observation, for the three attention shapes the finding names:
+    /// Blocked + `EndStalled` (`end_stalled`), Blocked + a non-`EndStalled`
+    /// phase (`permission`), and a non-Blocked state (no attention).
+    #[test]
+    fn resolve_certain_verdict_matches_observer_certain() {
+        use crate::event::EndCause;
+        use crate::observation::{SemanticState, WaitReason};
+        use crate::observe::CertainVerdict;
+        use crate::observe::resolve_certain_verdict;
+
+        let seq = crate::event::SessionSeq(7);
+
+        // 1. Blocked settled by a final checkpoint whose end keeps stalling:
+        //    the deterministic attention reason is `end_stalled`.
+        let end_stalled = crate::observe::JudgeInput {
+            phase: crate::observe::ExecutionPhase::EndStalled(EndCause::Stopped),
+            ..crate::observe::JudgeInput::default()
+        };
+        let verdict = resolve_certain_verdict(SemanticState::Blocked, &end_stalled);
+        assert_eq!(
+            verdict,
+            CertainVerdict {
+                state: SemanticState::Blocked,
+                wait_reason: None,
+                attention: true,
+                attention_reason: Some("end_stalled".to_string()),
+            }
+        );
+        let classified = super::Observer::certain(SemanticState::Blocked, &end_stalled, seq);
+        assert_eq!(classified.observation.state, verdict.state);
+        assert_eq!(classified.observation.reason, verdict.wait_reason);
+        assert_eq!(classified.observation.attention, verdict.attention);
+        assert_eq!(
+            classified.observation.attention_reason,
+            verdict.attention_reason
+        );
+        assert_eq!(classified.observation.judge, "rules");
+        assert_eq!(classified.observation.based_on_seq, seq);
+
+        // 2. Blocked with a permission dialog on a live execution: the generic
+        //    `permission` attention reason plus the structured wait reason.
+        let permission = crate::observe::JudgeInput {
+            phase: crate::observe::ExecutionPhase::Running,
+            permission_pending: true,
+            ..crate::observe::JudgeInput::default()
+        };
+        let verdict = resolve_certain_verdict(SemanticState::Blocked, &permission);
+        assert_eq!(
+            verdict.wait_reason,
+            Some(WaitReason::WaitingForUserPermission)
+        );
+        assert!(verdict.attention);
+        assert_eq!(verdict.attention_reason.as_deref(), Some("permission"));
+        let classified = super::Observer::certain(SemanticState::Blocked, &permission, seq);
+        assert_eq!(classified.observation.state, SemanticState::Blocked);
+        assert_eq!(
+            classified.observation.reason,
+            Some(WaitReason::WaitingForUserPermission)
+        );
+        assert!(classified.observation.attention);
+        assert_eq!(
+            classified.observation.attention_reason.as_deref(),
+            Some("permission")
+        );
+
+        // 3. A non-Blocked state (Working with an open busy tool): no
+        //    attention and no attention reason or wait reason here.
+        let working = crate::observe::JudgeInput {
+            phase: crate::observe::ExecutionPhase::Running,
+            open_tools: 1,
+            screen: Some(crate::screen::ScreenState::Busy),
+            ..crate::observe::JudgeInput::default()
+        };
+        let verdict = resolve_certain_verdict(SemanticState::Working, &working);
+        assert_eq!(verdict.state, SemanticState::Working);
+        assert_eq!(verdict.wait_reason, None);
+        assert!(!verdict.attention);
+        assert_eq!(verdict.attention_reason, None);
+        let classified = super::Observer::certain(SemanticState::Working, &working, seq);
+        assert_eq!(classified.observation.state, SemanticState::Working);
+        assert_eq!(classified.observation.reason, None);
+        assert!(!classified.observation.attention);
+        assert_eq!(classified.observation.attention_reason, None);
     }
 }

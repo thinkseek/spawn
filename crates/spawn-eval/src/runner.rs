@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use spawn_core::observation::{Ambiguity, SemanticState, WaitReason};
 use spawn_core::observe::{
-    ExecutionPhase, JudgeInput, RulesVerdict, resolve_model_verdict, rules, wait_reason,
+    JudgeInput, RulesVerdict, resolve_certain_verdict, resolve_model_verdict, rules,
 };
 use spawn_jev::{build_request, parse_reply};
 
@@ -96,23 +96,19 @@ pub fn evaluate_case(case: &GoldenCase) -> CaseOutcome {
         contract_ok,
     ) = match (case.tier, verdict) {
         (CaseTier::Rules, RulesVerdict::Certain { state }) => {
-            let needs_you = state == SemanticState::Blocked;
-            let attn_reason = if needs_you {
-                Some(
-                    if matches!(case.input.phase, ExecutionPhase::EndStalled(_)) {
-                        "end_stalled"
-                    } else {
-                        "permission"
-                    }
-                    .to_string(),
-                )
-            } else {
-                None
-            };
-            // The deterministic tier uses the production wait-reason helper
-            // directly; the eval keeps no copy of that derivation.
-            let wait_reason = wait_reason(state, &case.input);
-            (state, None, wait_reason, needs_you, attn_reason, true)
+            // The deterministic Tier-1 outcome is resolved by the same shared
+            // helper the live `Observer::certain` uses, so a production
+            // change to wait-reason or attention derivation is exercised by
+            // golden replay instead of a copy that can drift green.
+            let certain = resolve_certain_verdict(state, &case.input);
+            (
+                certain.state,
+                None,
+                certain.wait_reason,
+                certain.attention,
+                certain.attention_reason,
+                true,
+            )
         }
         (CaseTier::Rules, RulesVerdict::Ambiguous { ambiguity, guess }) => {
             errors.push(format!(
@@ -128,12 +124,17 @@ pub fn evaluate_case(case: &GoldenCase) -> CaseOutcome {
                 "expected RulesVerdict::Ambiguous for Tier-2 replay, got Certain({state:?})"
             ));
             structural_failures += 1;
+            // A structural fixture mismatch still fails the contract, but the
+            // predicted deterministic fields are populated cleanly from the
+            // shared Tier-1 helper so expectation checks compare the real
+            // production semantics rather than a hardcoded approximation.
+            let certain = resolve_certain_verdict(state, &case.input);
             (
-                state,
+                certain.state,
                 None,
-                wait_reason(state, &case.input),
-                state == SemanticState::Blocked,
-                None,
+                certain.wait_reason,
+                certain.attention,
+                certain.attention_reason,
                 false,
             )
         }
@@ -734,8 +735,13 @@ mod tests {
     }
 
     /// P1-1: the request validator accepts any non-empty trimmed model name
-    /// (including a custom model and padded `jev-latest`) and rejects empty
-    /// or whitespace-only model strings; it no longer hardcodes `jev-latest`.
+    /// (including a custom model and a padded default) and rejects empty or
+    /// whitespace-only model strings; it no longer hardcodes `jev-latest`.
+    ///
+    /// R3 P2-4: the mutation-diff assertion must not assume the production
+    /// default is one of the example strings. The default model is read from
+    /// the canonical request itself, and the models asserted to change the
+    /// serialized document are built to be guaranteed distinct from it.
     #[test]
     fn p1_1_model_is_only_required_to_be_nonempty_trimmed() {
         let input = ambiguous_input();
@@ -746,22 +752,57 @@ mod tests {
             "canonical request must validate: {errors:?}"
         );
 
-        for model in ["custom-model-9", "gpt-4o", "  jev-latest  "] {
+        // Learn the actual default model from the canonical request instead
+        // of hardcoding a literal that could equal `spawn_jev::DEFAULT_MODEL`
+        // (for example if it ever becomes `"gpt-4o"`).
+        let base_value: Value = serde_json::from_str(&request_json).unwrap();
+        let default_model = base_value["model"]
+            .as_str()
+            .expect("default request has string model field");
+
+        // Guaranteed-distinct models derived from the real default: one with
+        // a suffix and one padded with surrounding whitespace. Both must
+        // mutate the serialized document and still validate.
+        let distinct_model = format!("{default_model}-alt");
+        let padded_default = format!("  {default_model}  ");
+        assert_ne!(distinct_model, default_model);
+        for model in [&distinct_model, &padded_default] {
             // Mutate the parsed request document instead of searching the raw
             // serialized text for the default model literal: this stays
             // correct if `spawn_jev::DEFAULT_MODEL` changes later.
             let mut value: Value = serde_json::from_str(&request_json).unwrap();
-            value["model"] = Value::String(model.to_string());
+            value["model"] = Value::String((*model).clone());
             let mutated = serde_json::to_string(&value).unwrap();
             assert_ne!(
                 mutated, request_json,
-                "test mutation must change the serialized model field"
+                "mutation to {model:?} must change the serialized model field"
             );
             let mut errors = Vec::new();
             assert!(
                 validate_jev_request(&mutated, &input, &mut errors),
                 "model {model:?} must be accepted: {errors:?}"
             );
+        }
+
+        // Representative external model names are accepted too. The
+        // serialized-document diff is only asserted when the example actually
+        // differs from the production default; if the default ever equals
+        // one of these strings, assigning it is a no-op mutation.
+        for model in &["custom-model-9", "gpt-4o"] {
+            let mut value: Value = serde_json::from_str(&request_json).unwrap();
+            value["model"] = Value::String((*model).to_string());
+            let mutated = serde_json::to_string(&value).unwrap();
+            let mut errors = Vec::new();
+            assert!(
+                validate_jev_request(&mutated, &input, &mut errors),
+                "model {model:?} must be accepted: {errors:?}"
+            );
+            if *model != default_model {
+                assert_ne!(
+                    mutated, request_json,
+                    "mutation to {model:?} must change the serialized model field"
+                );
+            }
         }
 
         for bad in ["", "   ", "\t\n"] {
@@ -1304,5 +1345,112 @@ mod tests {
         let verdict = resolve_model_verdict(&helper_input, ambiguity, guess, &raw);
         assert_eq!(verdict.wait_reason, None);
         assert_eq!(verdict.state, outcome.predicted_state);
+    }
+
+    /// R3 P2-5: a `(CaseTier::Jev, RulesVerdict::Certain)` fixture is a
+    /// structural tier mismatch (contract fails, one structural failure and
+    /// a recorded error), but its predicted state, wait reason, attention
+    /// flag and attention reason must be populated from the shared
+    /// `spawn_core::observe::resolve_certain_verdict` helper — the same
+    /// derivation `Observer::certain` uses — rather than a hardcoded
+    /// approximation. The `(Rules, Certain)` arm is covered by the curated
+    /// golden cases plus the spawn-core parity test; this exercises the
+    /// previously-drifted Jev-Certain arm directly.
+    #[test]
+    fn r3_p2_5_jev_certain_arm_uses_shared_certain_verdict() {
+        use spawn_core::event::EndCause;
+        use spawn_core::observe::resolve_certain_verdict;
+
+        let jev_certain = |id: &'static str,
+                           input: &JudgeInput,
+                           expected_reason: Option<&'static str>| {
+            let wait_reason = resolve_certain_verdict(SemanticState::Blocked, input).wait_reason;
+            GoldenCase {
+                id: id.into(),
+                description: "Jev-tier fixture whose rules verdict is Certain".into(),
+                tier: CaseTier::Jev,
+                input: input.clone(),
+                jev_reply: None,
+                human_reply: None,
+                expected: ExpectedVerdict {
+                    state: SemanticState::Blocked,
+                    ambiguity: None,
+                    wait_reason,
+                    needs_you: true,
+                    attention_reason: expected_reason.map(str::to_string),
+                },
+            }
+        };
+
+        // 1. EndStalled -> Blocked with the `end_stalled` reason and no
+        //    structured wait reason on a default input.
+        let stalled_input = JudgeInput {
+            phase: ExecutionPhase::EndStalled(EndCause::Stopped),
+            ..JudgeInput::default()
+        };
+        let stalled = jev_certain(
+            "synthetic_jev_certain_end_stalled",
+            &stalled_input,
+            Some("end_stalled"),
+        );
+        let outcome = evaluate_case(&stalled);
+        let helper = resolve_certain_verdict(SemanticState::Blocked, &stalled_input);
+        assert_eq!(outcome.predicted_state, helper.state);
+        assert_eq!(outcome.observed_wait_reason, helper.wait_reason);
+        assert_eq!(outcome.predicted_needs_you, helper.attention);
+        assert_eq!(outcome.observed_attention_reason, helper.attention_reason);
+        assert_eq!(
+            outcome.observed_attention_reason.as_deref(),
+            Some("end_stalled")
+        );
+        assert!(
+            !outcome.contract_ok,
+            "Jev-tier Certain is a contract mismatch"
+        );
+        assert_eq!(
+            outcome.structural_failures, 1,
+            "only the tier-shape arm counts"
+        );
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.contains("expected RulesVerdict::Ambiguous for Tier-2 replay")),
+            "expected the tier-shape error, got {:?}",
+            outcome.errors
+        );
+        assert_eq!(outcome.status, CaseStatus::Failed);
+
+        // 2. Live permission dialog -> Blocked with `permission` and the
+        //    structured WaitingForUserPermission reason.
+        let permission_input = JudgeInput {
+            phase: ExecutionPhase::Running,
+            open_tools: 1,
+            permission_pending: true,
+            ..JudgeInput::default()
+        };
+        let permission = jev_certain(
+            "synthetic_jev_certain_permission",
+            &permission_input,
+            Some("permission"),
+        );
+        let outcome = evaluate_case(&permission);
+        let helper = resolve_certain_verdict(SemanticState::Blocked, &permission_input);
+        assert_eq!(outcome.predicted_state, SemanticState::Blocked);
+        assert_eq!(
+            outcome.observed_wait_reason,
+            Some(WaitReason::WaitingForUserPermission)
+        );
+        assert!(outcome.predicted_needs_you);
+        assert_eq!(
+            outcome.observed_attention_reason.as_deref(),
+            Some("permission")
+        );
+        assert_eq!(outcome.observed_wait_reason, helper.wait_reason);
+        assert_eq!(outcome.predicted_needs_you, helper.attention);
+        assert_eq!(outcome.observed_attention_reason, helper.attention_reason);
+        assert!(!outcome.contract_ok);
+        assert_eq!(outcome.structural_failures, 1);
+        assert_eq!(outcome.status, CaseStatus::Failed);
     }
 }
