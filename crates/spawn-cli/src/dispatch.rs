@@ -107,8 +107,10 @@ use std::path::Path;
 use serde::Deserialize;
 use spawn_core::command::{CommandAction, Submission};
 use spawn_core::event::ModelProfile;
+use spawn_core::follow_up;
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
 use spawn_core::observation::{Ambiguity, Observation, SemanticState};
+use spawn_core::time::Timestamp;
 use spawn_postgres::PostgresStore;
 
 use crate::deliver::{self, Work};
@@ -577,6 +579,13 @@ pub(crate) enum Why {
     /// revision or cancels it. A condition while the drift is the task's
     /// latest under its contract.
     Drift,
+    /// A scheduled one-shot follow-up ledger row (`spawn_follow_ups`,
+    /// issue #418) reached its due instant on the database clock. The row
+    /// itself is the once-only state: the digest tag
+    /// `<session> follow-up-<id>` blocks a second tell, and after the digest
+    /// command succeeds `reconcile_told_follow_ups` marks the row `told`.
+    /// News, see [`Why::is_news`].
+    FollowUp,
 }
 
 impl Why {
@@ -587,8 +596,10 @@ impl Why {
     /// their own), an objective closed solved on the base (nothing is
     /// assigned for it again) and an expired drain (its gates run again
     /// under the next integrator) are news, as is a final model record (the
-    /// recovery decided; the supervisor acts on it or not) or an external
-    /// `main` advancement notice. Every other item is a
+    /// recovery decided; the supervisor acts on it or not), an external
+    /// `main` advancement notice, and a due follow-up (its ledger row is
+    /// closed `told` by reconciliation, so no persistent condition remains in
+    /// [`Plan::told`]). Every other item is a
     /// condition that holds while its facts do (a worker's state, a stall,
     /// a path still low on disk, a gate still without room): told, it stays
     /// in [`Plan::told`] until its facts change.
@@ -609,6 +620,7 @@ impl Why {
                 | Self::DrainExpired
                 | Self::ModelFinal
                 | Self::MainAdvanced
+                | Self::FollowUp
         )
     }
 }
@@ -1049,6 +1061,34 @@ pub(crate) fn read_plan(
         }
     };
     host.extend(drift::escalations(&drifts));
+    // Wake-on-record follow-ups (#418): the ledger rows own the records and
+    // their due instants own the times. One read yields both the due items
+    // for this pass's digest and the next future due for the loop's wake
+    // timer, so an idle loop issues no extra poll statements. A read failure
+    // costs this pass its follow-up items only, exactly like the stall and
+    // drift reads; `read_plan` stays read-only for `GET /api/attention`.
+    match store.open_follow_ups() {
+        Ok((db_now, open)) => {
+            for row in follow_up::due(&open, db_now) {
+                host.push(Escalation {
+                    session_id: row.session_id().as_str().to_string(),
+                    id: row.id().escalation_id(),
+                    why: Why::FollowUp,
+                    line: row.note().as_str().to_string(),
+                    since_ms: Some(row.due_at().0),
+                });
+            }
+            if let Some(at) = follow_up::next_due(&open, db_now) {
+                // The ledger clock is the database's; map its instant onto
+                // this host's clock with the same offset the stall timers use.
+                let on_follow_up_host =
+                    |at: Timestamp| now.saturating_add(at.0.saturating_sub(db_now.0));
+                soon(on_follow_up_host(at));
+            }
+        }
+        Err(spawn_core::port::StoreError::Rejected(_)) => {}
+        Err(error) => lines.push(format!("dispatch: follow-ups: {error}")),
+    }
     let mut plan = decide_with(&rows, &work, &host, supervised, now, spawn);
     // An order no task can meet is said in the log once per tag, the
     // first pass that has it untold.
@@ -1181,6 +1221,78 @@ fn apply_delivered_and_reissues(
     Ok(())
 }
 
+/// Close follow-up ledger rows whose once-only digest has already been
+/// delivered. The supervisor facts' `told` set is the all-time set of tags
+/// on succeeded `spawn-dispatch` digest commands, so a tag present there
+/// means the supervisor was told; the min command id that filed the tag is
+/// bound to the row by [`PostgresStore::follow_up_told`].
+///
+/// This is the second phase of a crash-safe two-phase tell: the digest
+/// command succeeding is phase one (its tag blocks any duplicate digest via
+/// [`digest::told`]); this mark is phase two and frees the per-session
+/// 32-open cap. A crash between the phases is repaired on the next pass, and
+/// a failed digest command (`succeeded = false`) never enters the told set
+/// and is retried. Every failure here is a logged warning: reconciliation
+/// never returns an error and never aborts the pass.
+fn reconcile_told_follow_ups(store: &PostgresStore, rows: &[Facts], lines: &mut Vec<String>) {
+    let Some(supervisor) = rows
+        .iter()
+        .find(|facts| facts.session_id == SUPERVISOR_SESSION)
+    else {
+        return;
+    };
+    let told_tags = digest::told(Some(supervisor));
+    if told_tags.is_empty() {
+        return;
+    }
+    let open = match store.open_follow_ups() {
+        Ok((_db_now, open)) => open,
+        Err(spawn_core::port::StoreError::Rejected(_)) => return,
+        Err(error) => {
+            lines.push(format!("dispatch: follow-ups: {error}"));
+            return;
+        }
+    };
+    let mut matched: Vec<(String, &spawn_core::follow_up::OpenFollowUp)> = Vec::new();
+    for row in &open {
+        let tag = format!("{} {}", row.session_id().as_str(), row.id().escalation_id());
+        if told_tags.contains(&tag) {
+            matched.push((tag, row));
+        }
+    }
+    if matched.is_empty() {
+        return;
+    }
+    let tags: Vec<String> = matched.iter().map(|(tag, _)| tag.clone()).collect();
+    let commands = match store.delivered_dispatch_commands(SUPERVISOR_SESSION, &tags) {
+        Ok(commands) => commands,
+        Err(error) => {
+            lines.push(format!("dispatch: follow-up delivered commands: {error}"));
+            return;
+        }
+    };
+    for (tag, row) in matched {
+        let Some(command_id) = commands.get(&tag).copied() else {
+            // The told set and this map read the same succeeded-command
+            // aggregate; a missing min id is a read inconsistency, and the
+            // next pass reconciles again.
+            continue;
+        };
+        let id = row.id();
+        match store.follow_up_told(id, command_id) {
+            Ok(()) => lines.push(format!(
+                "dispatch: follow-up #{} marked told (command {})",
+                id.as_i64(),
+                command_id.0
+            )),
+            Err(error) => lines.push(format!(
+                "dispatch: follow-up #{} told mark: {error}",
+                id.as_i64()
+            )),
+        }
+    }
+}
+
 /// Run one dispatcher step against the store: collect reports from idle
 /// workers under `root` (a draft is not taken: its worker is told instead,
 /// [`deliver::collect_reports`]), then submit the plan ([`read_plan`]), with the
@@ -1237,6 +1349,10 @@ pub(crate) fn step(
             }
         }
     }
+    // Reconcile follow-ups whose digest already succeeded before read_plan
+    // reads the open ledger: closed rows are gone before the due items and
+    // the next wake are computed, and the open cap is freed.
+    reconcile_told_follow_ups(store, &rows, &mut lines);
     let Reading {
         rows,
         work,
@@ -4177,6 +4293,868 @@ mod tests {
             assert!(
                 error.starts_with(&format!("dispatch facts: {session}: ")) && error.contains(says),
                 "{fields}: {error}"
+            );
+        }
+    }
+
+    // ===================================================================
+    // Independent QA #438 / #418 acceptance (added by the QA agent,
+    // test-only): real `step` passes against an ephemeral PostgreSQL
+    // schema (`SPAWN_TEST_DATABASE_URL`), covering the once-only digest
+    // across the crash window and restart, failed-digest retry with the
+    // min-succeeded-id binding, two-FU line/tag/note separation, the
+    // read-only future-due wake mapping, cancellation, and the 32-open
+    // cap freed by reconciliation. The supervisor seed mirrors the PG
+    // template above (deployed charter start + idle observation) so the
+    // digest path carries only the seeded follow-ups.
+    // ===================================================================
+    mod qa438_acceptance {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use postgres::error::SqlState;
+        use postgres::{Client, NoTls};
+        use spawn_core::command::{CommandAction, Outcome, Submission};
+        use spawn_core::event::{ENGINE, EventKind, ModelProfile, NewEvent, SessionSeq, Source};
+        use spawn_core::follow_up::{FollowUpId, Request, When};
+        use spawn_core::id::{AgentId, ExecutionId, IdempotencyKey, Principal, SessionId};
+        use spawn_core::observation::{Ambiguity, Confidence, Observation, SemanticState};
+        use spawn_core::port::{CommandQueue, EventLog};
+        use spawn_core::time::Timestamp;
+        use spawn_postgres::PostgresStore;
+        use spawn_postgres::testing::{TestSchema, test_connect_options};
+
+        use crate::deliver::Waits;
+        use crate::supervise::{Charter, SUPERVISOR_AGENT, SUPERVISOR_SESSION};
+
+        /// One digest command filing a follow-up tag, as the QA SQL reads it.
+        struct DigestHit {
+            id: i64,
+            principal: String,
+            succeeded: Option<bool>,
+            text: String,
+        }
+
+        /// A fresh test schema plus an owner store and the fixed supervisor
+        /// seed every D-test needs. The store is declared first so its
+        /// connection closes before the schema guard is dropped.
+        struct H {
+            store: Arc<PostgresStore>,
+            schema: TestSchema,
+            url: String,
+            worker: String,
+            exec_id: String,
+        }
+
+        impl H {
+            fn new(case: &str) -> Self {
+                let schema = TestSchema::new(case);
+                let url = schema.url().to_string();
+                let store = Arc::new(
+                    PostgresStore::connect_in_schema_with_options(
+                        &url,
+                        schema.name(),
+                        &test_connect_options(),
+                    )
+                    .expect("qa438 harness connect and migrate"),
+                );
+                let h = Self {
+                    store,
+                    schema,
+                    url,
+                    worker: format!("qa438-{case}-worker"),
+                    exec_id: format!("exec_qa438_{case}"),
+                };
+                h.seed_supervisor();
+                h
+            }
+
+            /// A raw admin connection pinned to this harness schema.
+            fn admin(&self) -> Client {
+                let mut client = Client::connect(&self.url, NoTls).expect("qa438 admin client");
+                let schema_name = self.schema.name();
+                client
+                    .batch_execute(&format!("set search_path to {schema_name}"))
+                    .expect("pin the qa438 schema");
+                client
+            }
+
+            /// A second store connection in the same schema, standing in for
+            /// a restarted process that reads only persisted state.
+            fn store2(&self) -> Arc<PostgresStore> {
+                Arc::new(
+                    PostgresStore::connect_in_schema_with_options(
+                        &self.url,
+                        self.schema.name(),
+                        &test_connect_options(),
+                    )
+                    .expect("qa438 restart store"),
+                )
+            }
+
+            fn db_now_ms(&self) -> i64 {
+                self.store
+                    .open_follow_ups()
+                    .expect("read the database clock")
+                    .0
+                    .0
+            }
+
+            /// Seed the supervisor exactly like the PG dispatch template:
+            /// a succeeded Start carrying the deployed charter hash (so
+            /// `charter::give` does not replace the FU digest), the native
+            /// session/execution events, and one idle judgement.
+            fn seed_supervisor(&self) {
+                let sup_agent = SUPERVISOR_AGENT;
+                let sup_session = SUPERVISOR_SESSION;
+                let deployed = Charter::deployed("spawn");
+                let start_cmd = self
+                    .store
+                    .submit(
+                        &Principal::new("spawn-liveness").expect("principal"),
+                        &Submission {
+                            agent_id: AgentId::new(sup_agent).expect("agent"),
+                            session_id: SessionId::new(sup_session).expect("session"),
+                            idempotency_key: IdempotencyKey::new("sup-start-1").expect("key"),
+                            action: CommandAction::Start {
+                                engine: ENGINE.to_string(),
+                                prompt: "supervise".to_string(),
+                                parent_session_id: None,
+                                from: None,
+                                model: None,
+                                charter: Some(deployed.hash),
+                                model_label: None,
+                            },
+                        },
+                    )
+                    .expect("submit supervisor start");
+                let claimed_start = self
+                    .store
+                    .claim(&self.worker, Duration::from_mins(1))
+                    .expect("claim start")
+                    .expect("start command");
+                self.store
+                    .finish(&claimed_start, &Outcome::Succeeded)
+                    .expect("finish start");
+
+                self.store
+                    .append(NewEvent {
+                        agent_id: AgentId::new(sup_agent).expect("agent"),
+                        session_id: SessionId::new(sup_session).expect("session"),
+                        execution_id: Some(ExecutionId::new(self.exec_id.as_str()).expect("exec")),
+                        source: Source::Bridge,
+                        source_event_id: Some("sup-native-1".to_string()),
+                        kind: EventKind::NativeSessionStarted {
+                            engine: ENGINE.to_string(),
+                            native_session_id: "native_sup_qa438".to_string(),
+                            transcript_path: None,
+                            engine_version: None,
+                        },
+                    })
+                    .expect("append native started");
+                self.store
+                    .append(NewEvent {
+                        agent_id: AgentId::new(sup_agent).expect("agent"),
+                        session_id: SessionId::new(sup_session).expect("session"),
+                        execution_id: Some(ExecutionId::new(self.exec_id.as_str()).expect("exec")),
+                        source: Source::Bridge,
+                        source_event_id: Some("sup-exec-1".to_string()),
+                        kind: EventKind::ExecutionStarted {
+                            engine: ENGINE.to_string(),
+                            workspace: spawn_core::id::WorkspaceId::new(
+                                "agent_supervisor:/workspaces/agent_supervisor",
+                            )
+                            .expect("workspace id"),
+                            command_id: start_cmd,
+                            fork: None,
+                            model: ModelProfile::Default,
+                            transcript_from: None,
+                            launch: None,
+                        },
+                    })
+                    .expect("append execution started");
+                self.idle_obs("sup-obs-idle-1");
+            }
+
+            /// Append a fresh idle (Waiting / TurnStoppedIdle) observation
+            /// with a new source event id, advancing the digest key.
+            fn idle_obs(&self, seq_id: &str) {
+                let sup_session = SUPERVISOR_SESSION;
+                let mut admin = self.admin();
+                let latest_seq: i64 = admin
+                    .query_one(
+                        "select coalesce(max(session_seq), 1) from spawn_events
+                          where session_id = $1 and source <> 'observer'",
+                        &[&sup_session],
+                    )
+                    .expect("latest session seq")
+                    .get(0);
+                let mut observation = Observation::basic(
+                    SemanticState::Waiting,
+                    None,
+                    SessionSeq(latest_seq.cast_unsigned()),
+                    Confidence::new(0.95).expect("confidence"),
+                    "rules",
+                );
+                observation.ambiguity = Some(Ambiguity::TurnStoppedIdle);
+                self.store
+                    .append(NewEvent {
+                        agent_id: AgentId::new(SUPERVISOR_AGENT).expect("agent"),
+                        session_id: SessionId::new(SUPERVISOR_SESSION).expect("session"),
+                        execution_id: Some(ExecutionId::new(self.exec_id.as_str()).expect("exec")),
+                        source: Source::Observer,
+                        source_event_id: Some(seq_id.to_string()),
+                        kind: EventKind::ObservationRecorded { observation },
+                    })
+                    .expect("append idle observation");
+            }
+
+            /// Insert one open follow-up with an explicit id and a due offset
+            /// from the database clock; resync the id sequence so later
+            /// store-assigned ids continue above the fixtures.
+            fn seed_fu(&self, id: i64, session: &str, key: &str, note: &str, due_offset_ms: i64) {
+                let mut admin = self.admin();
+                admin
+                    .execute(
+                        "insert into spawn_follow_ups
+                            (id, session_id, key, due_ms, note, set_by, set_at_ms, status)
+                         values ($1, $2, $3, spawn_now_ms() + $4, $5, 'human',
+                                 spawn_now_ms(), 'open')",
+                        &[&id, &session, &key, &due_offset_ms, &note],
+                    )
+                    .expect("seed follow-up row");
+                admin
+                    .execute(
+                        "select setval('spawn_follow_ups_id_seq',
+                                      (select max(id) from spawn_follow_ups))",
+                        &[],
+                    )
+                    .expect("sync the follow-up id sequence");
+            }
+
+            /// Run one dispatcher step on the harness store.
+            fn pass(&self) -> (Vec<String>, Option<i64>) {
+                crate::dispatch::step(
+                    &self.store,
+                    true,
+                    "spawn",
+                    None,
+                    &crate::disk::Monitor::new(None),
+                    &crate::dispatch::Bounds::default(),
+                    Waits::default(),
+                )
+                .expect("qa438 dispatch pass")
+            }
+
+            /// Run one dispatcher step on a fresh store (restart simulation).
+            fn pass_on(store: &Arc<PostgresStore>) -> (Vec<String>, Option<i64>) {
+                crate::dispatch::step(
+                    store,
+                    true,
+                    "spawn",
+                    None,
+                    &crate::disk::Monitor::new(None),
+                    &crate::dispatch::Bounds::default(),
+                    Waits::default(),
+                )
+                .expect("qa438 restart-sim dispatch pass")
+            }
+
+            /// Claim and finish every pending command with one outcome;
+            /// returns the command ids in claim order as bigint values.
+            fn drain(&self, outcome: &Outcome) -> Vec<i64> {
+                let mut ids = Vec::new();
+                while let Some(claimed) = self
+                    .store
+                    .claim(&self.worker, Duration::from_mins(1))
+                    .expect("claim next command")
+                {
+                    let command_id =
+                        i64::try_from(claimed.command_id.0).expect("qa438 command ids fit bigint");
+                    ids.push(command_id);
+                    self.store
+                        .finish(&claimed, outcome)
+                        .expect("finish claimed command");
+                }
+                ids
+            }
+
+            /// Every `spawn-dispatch` digest command (supervisor session)
+            /// whose action tags contain `tag`, oldest first. The guarded
+            /// SRF is the same shape the reconciliation query uses.
+            fn digest_for_tag(&self, tag: &str) -> Vec<DigestHit> {
+                let sup_session = SUPERVISOR_SESSION;
+                let mut admin = self.admin();
+                admin
+                    .query(
+                        "select c.id, c.principal, c.succeeded, c.action ->> 'text' as text
+                           from spawn_commands c,
+                                jsonb_array_elements_text(c.action -> 'tags') as tag
+                          where c.session_id = $1
+                            and c.principal = 'spawn-dispatch'
+                            and jsonb_typeof(c.action -> 'tags') = 'array'
+                            and tag = $2
+                          order by c.id",
+                        &[&sup_session, &tag],
+                    )
+                    .expect("query digest hits for the tag")
+                    .iter()
+                    .map(|row| DigestHit {
+                        id: row.get(0),
+                        principal: row.get(1),
+                        succeeded: row.get(2),
+                        text: row.get::<_, Option<String>>(3).unwrap_or_default(),
+                    })
+                    .collect()
+            }
+
+            /// The full tag array filed on one command.
+            fn tags_of_command(&self, command_id: i64) -> Vec<String> {
+                let mut admin = self.admin();
+                let row = admin
+                    .query_one(
+                        "select coalesce(array_agg(t), '{}')
+                           from spawn_commands c,
+                                jsonb_array_elements_text(c.action -> 'tags') t
+                          where c.id = $1
+                            and jsonb_typeof(c.action -> 'tags') = 'array'",
+                        &[&command_id],
+                    )
+                    .expect("query the command tags");
+                row.get::<_, Vec<String>>(0)
+            }
+
+            /// `(status, told_command_id)` for one ledger row.
+            fn fu_status(&self, id: i64) -> Option<(String, Option<i64>)> {
+                let mut admin = self.admin();
+                let row = admin
+                    .query_opt(
+                        "select status, told_command_id from spawn_follow_ups where id = $1",
+                        &[&id],
+                    )
+                    .expect("query follow-up status")?;
+                Some((row.get(0), row.get(1)))
+            }
+
+            /// Row counts of the three tables a read-only `read_plan` must
+            /// not mutate.
+            fn counts(&self) -> (i64, i64, i64) {
+                let mut admin = self.admin();
+                let commands: i64 = admin
+                    .query_one("select count(*) from spawn_commands", &[])
+                    .expect("count commands")
+                    .get(0);
+                let events: i64 = admin
+                    .query_one("select count(*) from spawn_events", &[])
+                    .expect("count events")
+                    .get(0);
+                let follow_ups: i64 = admin
+                    .query_one("select count(*) from spawn_follow_ups", &[])
+                    .expect("count follow-ups")
+                    .get(0);
+                (commands, events, follow_ups)
+            }
+        }
+
+        /// Extract the follow-up id from a `"<session> follow-up-<id>"` tag.
+        fn fu_id_from_tag(tag: &str) -> i64 {
+            tag.rsplit_once("follow-up-")
+                .map(|(_, raw)| raw.parse::<i64>().expect("the tag suffix is a positive id"))
+                .expect("the tag carries the follow-up suffix")
+        }
+
+        // Area 1: a due FU is digested exactly once; the digest-succeeded /
+        // follow_up_told crash window is repaired by the NEXT pass on a fresh
+        // store, which reconciles and never re-digests.
+        #[test]
+        fn qa438_d1_due_fu_digested_once_survives_crash_and_restart() {
+            let h = H::new("qa438_d1");
+            let fu_id = 910_001_i64;
+            let session = "session_d1";
+            let tag = format!("{session} follow-up-{fu_id}");
+            let note = "QA438-D1-ALPHA rotate the backup key before noon 910001";
+            h.seed_fu(fu_id, session, "d1-once-key", note, -2_000);
+
+            // Pass A submits the one digest; the row is still open because
+            // reconciliation runs at the TOP of a pass, before this pass's
+            // digest is even submitted.
+            let (lines_a, _due_a) = h.pass();
+            assert!(
+                !lines_a.iter().any(|line| line.contains("marked told")),
+                "the submitting pass never marks its own row: {lines_a:?}"
+            );
+            let hits_a = h.digest_for_tag(&tag);
+            assert_eq!(hits_a.len(), 1, "exactly one digest files the tag");
+            let digest_id = hits_a[0].id;
+            assert_eq!(hits_a[0].principal, "spawn-dispatch");
+            assert_eq!(hits_a[0].succeeded, None, "the digest is still in flight");
+            assert!(
+                hits_a[0].text.contains(note),
+                "the full note rides the digest: {}",
+                hits_a[0].text
+            );
+            assert!(hits_a[0].text.contains("scheduled follow-up"));
+            assert_eq!(h.tags_of_command(digest_id), vec![tag.clone()]);
+            assert_eq!(h.fu_status(fu_id), Some(("open".to_string(), None::<i64>)));
+
+            // Phase one succeeds; the crash window (succeeded digest, no
+            // follow_up_told) is now open.
+            let drained = h.drain(&Outcome::Succeeded);
+            assert_eq!(drained, vec![digest_id]);
+            let hits_ok = h.digest_for_tag(&tag);
+            assert_eq!(hits_ok.len(), 1);
+            assert_eq!(hits_ok[0].succeeded, Some(true));
+
+            // Restart as a fresh process/store: pass B reconciles the window.
+            let restarted = h.store2();
+            let (lines_b, _) = H::pass_on(&restarted);
+            let mark_line =
+                format!("dispatch: follow-up #{fu_id} marked told (command {digest_id})");
+            assert!(
+                lines_b.iter().any(|line| line.contains(&mark_line)),
+                "the restart pass reconciles the crash-window row: {lines_b:?}"
+            );
+            assert_eq!(
+                h.fu_status(fu_id),
+                Some(("told".to_string(), Some(digest_id)))
+            );
+
+            // Pass C on the restarted store: no second mark, no second digest.
+            let (lines_c, _) = H::pass_on(&restarted);
+            assert!(
+                !lines_c.iter().any(|line| line.contains("marked told")),
+                "the told row is not reconciled again: {lines_c:?}"
+            );
+            assert_eq!(h.digest_for_tag(&tag).len(), 1, "the tag is digested once");
+            assert_eq!(
+                h.fu_status(fu_id),
+                Some(("told".to_string(), Some(digest_id)))
+            );
+            let binding = h
+                .store
+                .delivered_dispatch_commands(SUPERVISOR_SESSION, std::slice::from_ref(&tag))
+                .expect("delivered map");
+            assert_eq!(
+                i64::try_from(binding[&tag].0).expect("command id fits"),
+                digest_id
+            );
+        }
+
+        // Area 1/6: a FAILED digest is excluded from the told set and retried
+        // as a new command; after the retry succeeds, reconciliation binds the
+        // min SUCCEEDED id (the smaller failed id must not win).
+        #[test]
+        fn qa438_d2_failed_digest_excluded_retried_then_min_id_binds() {
+            let h = H::new("qa438_d2");
+            let fu_id = 920_001_i64;
+            let session = "session_d2";
+            let tag = format!("{session} follow-up-{fu_id}");
+            let note = "QA438-D2 BETA retry marker 920001";
+            h.seed_fu(fu_id, session, "d2-retry-key", note, -1_000);
+
+            let (lines_a, _) = h.pass();
+            assert!(
+                !lines_a.iter().any(|line| line.contains("marked told")),
+                "pass A does not self-reconcile: {lines_a:?}"
+            );
+            let first_hits = h.digest_for_tag(&tag);
+            assert_eq!(first_hits.len(), 1);
+            let first_id = first_hits[0].id;
+            assert_eq!(first_hits[0].succeeded, None);
+
+            // Generic failure text (no PANE_NOT_READY marker) so the
+            // not-ready backoff does not gate the retry.
+            let failed = h.drain(&Outcome::Failed("bridge connection reset".to_string()));
+            assert_eq!(failed, vec![first_id]);
+            assert_eq!(h.digest_for_tag(&tag)[0].succeeded, Some(false));
+            assert_eq!(h.fu_status(fu_id), Some(("open".to_string(), None::<i64>)));
+
+            // A new supervisor judgement advances the digest key; pass B's
+            // top reconcile finds no succeeded tag and leaves the row open,
+            // then the due row is digested again.
+            h.idle_obs("sup-obs-d2-retry");
+            let (lines_b, _) = h.pass();
+            assert!(
+                !lines_b.iter().any(|line| line.contains("marked told")),
+                "a failed digest never enters the told set: {lines_b:?}"
+            );
+            let retry_hits = h.digest_for_tag(&tag);
+            assert_eq!(retry_hits.len(), 2, "the failed digest is retried");
+            let second_hit = retry_hits
+                .iter()
+                .find(|hit| hit.id != first_id)
+                .expect("the retry command");
+            let second_id = second_hit.id;
+            assert!(second_id > first_id, "the retry is a newer command id");
+            assert_eq!(second_hit.succeeded, None, "the retry is in flight");
+
+            let succeeded = h.drain(&Outcome::Succeeded);
+            assert_eq!(succeeded, vec![second_id]);
+
+            // Restart pass C binds the retry command, not the failed min id.
+            let restarted = h.store2();
+            let (lines_c, _) = H::pass_on(&restarted);
+            let mark_line =
+                format!("dispatch: follow-up #{fu_id} marked told (command {second_id})");
+            assert!(
+                lines_c.iter().any(|line| line.contains(&mark_line)),
+                "reconcile binds the succeeded retry: {lines_c:?}"
+            );
+            assert_eq!(
+                h.fu_status(fu_id),
+                Some(("told".to_string(), Some(second_id)))
+            );
+            let binding = h
+                .store
+                .delivered_dispatch_commands(SUPERVISOR_SESSION, std::slice::from_ref(&tag))
+                .expect("delivered map");
+            assert_eq!(
+                i64::try_from(binding[&tag].0).expect("command id fits"),
+                second_id,
+                "the failed smaller id is excluded by the succeeded filter"
+            );
+        }
+
+        // Area 2: two due follow-ups in one session ride ONE digest command
+        // as TWO lines with two distinct tags and both full notes; the
+        // restart reconcile marks both against the same command id.
+        #[test]
+        fn qa438_d3_two_due_fus_same_session_two_lines_full_notes_distinct_tags() {
+            let h = H::new("qa438_d3");
+            let first_id = 7_301i64;
+            let second_id = 7_302i64;
+            let session = "session_d3";
+            let first_tag = format!("{session} follow-up-{first_id}");
+            let second_tag = format!("{session} follow-up-{second_id}");
+            let first_note = "QA438-D3-ALPHA-MARKER rotate the backup key before noon 7301";
+            let second_note = "QA438-D3-BETA-MARKER check replica lag after deploy 7302";
+            h.seed_fu(first_id, session, "d3-alpha-key", first_note, -2_000);
+            h.seed_fu(second_id, session, "d3-beta-key", second_note, -1_000);
+
+            let (lines_a, _) = h.pass();
+            assert!(
+                !lines_a.iter().any(|line| line.contains("marked told")),
+                "pass A does not self-reconcile: {lines_a:?}"
+            );
+            let first_hits = h.digest_for_tag(&first_tag);
+            let second_hits = h.digest_for_tag(&second_tag);
+            assert_eq!(first_hits.len(), 1);
+            assert_eq!(second_hits.len(), 1);
+            let digest_id = first_hits[0].id;
+            assert_eq!(
+                second_hits[0].id, digest_id,
+                "both tags file on the same digest command"
+            );
+            let tags = h.tags_of_command(digest_id);
+            assert_eq!(tags.len(), 2, "one tag per follow-up");
+            assert!(tags.contains(&first_tag));
+            assert!(tags.contains(&second_tag));
+            let text = &first_hits[0].text;
+            assert!(
+                text.contains("2 updates for you"),
+                "two-line opening: {text}"
+            );
+            assert!(text.contains(first_note), "first full note: {text}");
+            assert!(text.contains(second_note), "second full note: {text}");
+            assert_eq!(
+                text.matches("scheduled follow-up").count(),
+                2,
+                "each FU keeps its own heading line: {text}"
+            );
+            assert!(
+                text.contains(&format!("- {session} — scheduled follow-up:")),
+                "the bullet names the session and heading: {text}"
+            );
+
+            let drained = h.drain(&Outcome::Succeeded);
+            assert_eq!(drained, vec![digest_id]);
+
+            let restarted = h.store2();
+            let (lines_b, _) = H::pass_on(&restarted);
+            assert!(
+                lines_b.iter().any(|line| line.contains(&format!(
+                    "dispatch: follow-up #{first_id} marked told (command {digest_id})"
+                ))),
+                "first row marked: {lines_b:?}"
+            );
+            assert!(
+                lines_b.iter().any(|line| line.contains(&format!(
+                    "dispatch: follow-up #{second_id} marked told (command {digest_id})"
+                ))),
+                "second row marked: {lines_b:?}"
+            );
+            assert_eq!(
+                h.fu_status(first_id),
+                Some(("told".to_string(), Some(digest_id)))
+            );
+            assert_eq!(
+                h.fu_status(second_id),
+                Some(("told".to_string(), Some(digest_id)))
+            );
+            assert_eq!(h.digest_for_tag(&first_tag).len(), 1);
+            assert_eq!(h.digest_for_tag(&second_tag).len(), 1);
+        }
+
+        // Area 3: a future follow-up maps `next_due` onto the host clock via
+        // the DB/host offset, schedules a wake ~1 h out, is NOT digested,
+        // and `read_plan` performs zero writes.
+        #[test]
+        fn qa438_d4_future_fu_maps_next_due_and_read_plan_writes_nothing() {
+            let h = H::new("qa438_d4");
+            let fu_id = 930_001i64;
+            let session = "session_d4";
+            let tag = format!("{session} follow-up-{fu_id}");
+            h.seed_fu(
+                fu_id,
+                session,
+                "d4-future-key",
+                "QA438-D4 future marker 930001",
+                3_600_000,
+            );
+
+            let before = h.counts();
+            let host_before = crate::dispatch::now_ms();
+            let loaded = crate::dispatch::load(&h.store, Waits::default()).expect("load facts");
+            let reading = crate::dispatch::read_plan(
+                &h.store,
+                loaded,
+                |_now| Vec::new(),
+                &crate::dispatch::Bounds::default(),
+                true,
+                "spawn",
+                Some(&Charter::deployed("spawn")),
+            )
+            .expect("read_plan");
+            let host_after = crate::dispatch::now_ms();
+
+            let due = reading
+                .due_ms
+                .expect("a future follow-up schedules the next wake");
+            assert!(
+                due > host_before,
+                "the wake is in the future on the host clock: {due}"
+            );
+            // The fixture is exactly 3_600_000 ms out on the DB clock; the
+            // mapping subtracts the DB-vs-host offset, so the host wake lands
+            // within a generous 10 s transit window of host_now + 1 h.
+            assert!(
+                due >= host_before + 3_600_000 - 10_000 && due <= host_after + 3_600_000 + 10_000,
+                "mapped due {due} is not near host_now + 3_600_000 \
+                 (window [{lb}, {ub}])",
+                lb = host_before + 3_600_000 - 10_000,
+                ub = host_after + 3_600_000 + 10_000,
+            );
+            let order_tags: Vec<String> = reading
+                .plan
+                .orders
+                .iter()
+                .flat_map(|order| match &order.action {
+                    CommandAction::Input { tags, .. } => tags.clone(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert!(
+                !order_tags.contains(&tag),
+                "a future FU is not digested now"
+            );
+            assert!(
+                !reading.plan.pending.iter().any(|item| item.tag() == tag),
+                "a future FU is not a pending digest item"
+            );
+            assert_eq!(h.counts(), before, "read_plan is read-only");
+        }
+
+        // Area 4: a cancelled follow-up is never digested past its due time;
+        // the store cancel is idempotent and the open scan excludes it.
+        #[test]
+        fn qa438_d5_cancelled_fu_is_never_digested_and_cancel_is_idempotent() {
+            let h = H::new("qa438_d5");
+            let fu_id = 940_001i64;
+            let session = "session_d5";
+            let tag = format!("{session} follow-up-{fu_id}");
+            h.seed_fu(
+                fu_id,
+                session,
+                "d5-cancel-key",
+                "QA438-D5 cancelled marker 940001",
+                -5_000,
+            );
+
+            let id = FollowUpId::new(fu_id).expect("positive follow-up id");
+            h.store
+                .follow_up_cancel(id)
+                .expect("the first cancel closes the row");
+            h.store
+                .follow_up_cancel(id)
+                .expect("a repeated cancel is an idempotent no-op");
+            assert_eq!(
+                h.fu_status(fu_id),
+                Some(("cancelled".to_string(), None::<i64>))
+            );
+
+            let (lines, _) = h.pass();
+            assert!(
+                h.digest_for_tag(&tag).is_empty(),
+                "a cancelled FU is never digested"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("marked told")),
+                "no reconciliation line for a cancelled row: {lines:?}"
+            );
+            let (_, open_rows) = h.store.open_follow_ups().expect("open scan");
+            assert!(
+                open_rows.iter().all(|row| row.id() != id),
+                "the cancelled row is absent from the open scan"
+            );
+        }
+
+        // Area 5: the 32-open cap blocks the 33rd with SQLSTATE 23514; four
+        // digest batches of eight (DIGEST_ITEMS) drain Succeeded and the
+        // following passes reconcile all 32 rows, freeing the cap so the
+        // canonical Rust set accepts the 33rd row at sequence id 960033.
+        // Reconcile timing is exactly the code's contract: the mark runs at
+        // the TOP of a pass after `load`, before `read_plan`; the digest is
+        // submitted at the step's end and claimed/finished between passes.
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn qa438_d6_thirty_two_open_block_thirty_third_then_reconcile_frees_cap() {
+            let h = H::new("qa438_d6");
+            let session = "session_cap438";
+            let mut all_tags = Vec::with_capacity(32);
+            for index in 1..=32i64 {
+                let fu_id = 960_000 + index;
+                let key = format!("cap-key-{index:02}");
+                let note = format!("QA438-D6 cap row {index} marker 960{index:03}");
+                // More negative offsets for larger ids give a deterministic
+                // due order; the batch membership is asserted from the tags
+                // rather than assumed.
+                h.seed_fu(fu_id, session, &key, &note, -(60_000 + index * 1_000));
+                all_tags.push(format!("{session} follow-up-{fu_id}"));
+            }
+
+            // A fresh key (the 32 seeded keys are occupied) hits the cap
+            // check, which runs before the sequence nextval.
+            let mut admin = h.admin();
+            let now_ms = h.db_now_ms();
+            let cap_error = admin
+                .execute(
+                    "select spawn_follow_up_set($1, $2, $3, $4)",
+                    &[
+                        &session,
+                        &"cap-key-33-probe",
+                        &(now_ms + 120_000),
+                        &"cap 33 probe",
+                    ],
+                )
+                .expect_err("the 33rd open row is refused by the cap");
+            assert_eq!(
+                cap_error.as_db_error().map(postgres::error::DbError::code),
+                Some(&SqlState::CHECK_VIOLATION),
+                "the 33rd open follow-up must raise 23514: {cap_error}"
+            );
+
+            // Four cycles: pass submits one 8-tag digest; drain succeeds; the
+            // next pass's top reconcile marks the previous batch and submits
+            // the next. A fifth pass reconciles the fourth batch.
+            let mut bound: BTreeMap<i64, i64> = BTreeMap::new();
+            let mut marked_total = 0usize;
+            for batch in 0..4u32 {
+                let (lines, _) = h.pass();
+                marked_total += lines
+                    .iter()
+                    .filter(|line| line.contains("marked told"))
+                    .count();
+                let digest_ids = h.drain(&Outcome::Succeeded);
+                assert_eq!(digest_ids.len(), 1, "each pass submits exactly one digest");
+                let batch_cmd = digest_ids[0];
+                let tags = h.tags_of_command(batch_cmd);
+                assert!(tags.len() <= 8, "DIGEST_ITEMS ceiling of 8: {tags:?}");
+                for tag in tags {
+                    assert!(
+                        all_tags.contains(&tag),
+                        "batch tag belongs to the 32: {tag}"
+                    );
+                    let fu_id = fu_id_from_tag(&tag);
+                    assert!(
+                        bound.insert(fu_id, batch_cmd).is_none(),
+                        "each follow-up is batched exactly once"
+                    );
+                }
+                // The digest is the supervisor's turn of work: claiming and
+                // finishing it appends command events that advance the
+                // evidence sequence, so the seeded judgement becomes stale
+                // and the idle gate closes. Simulate the Observer's next
+                // idle judgement (the real loop records one when the
+                // supervisor's turn stops at the prompt), which both
+                // reopens the gate and advances the digest key.
+                h.idle_obs(&format!("sup-obs-d6-batch-{batch}"));
+            }
+            let (final_lines, _) = h.pass();
+            marked_total += final_lines
+                .iter()
+                .filter(|line| line.contains("marked told"))
+                .count();
+            assert_eq!(marked_total, 32, "one mark line per reconciled row");
+            assert_eq!(bound.len(), 32, "all 32 tags filed across four digests");
+
+            // Every row is told and bound to the min succeeded command the
+            // delivered map returns (each tag occurs in exactly one digest).
+            let delivered = h
+                .store
+                .delivered_dispatch_commands(SUPERVISOR_SESSION, &all_tags)
+                .expect("delivered map for all cap tags");
+            for tag in &all_tags {
+                let fu_id = fu_id_from_tag(tag);
+                let (status, told_command) = h.fu_status(fu_id).expect("seeded row exists");
+                assert_eq!(status, "told", "row {fu_id} is told after reconciliation");
+                let delivered_cmd =
+                    i64::try_from(delivered[tag].0).expect("delivered command id fits bigint");
+                assert_eq!(
+                    told_command,
+                    Some(delivered_cmd),
+                    "row {fu_id} binds the min command"
+                );
+                assert_eq!(
+                    told_command,
+                    bound.get(&fu_id).copied(),
+                    "binding matches the digest"
+                );
+            }
+
+            // The cap is freed: the canonical Rust ADT + store set accepts a
+            // fresh 33rd row and the synced sequence assigns 960033 (the
+            // failed probe consumed no sequence value).
+            let (db_now, open_rows) = h.store.open_follow_ups().expect("open scan");
+            let cap_open = open_rows
+                .iter()
+                .filter(|row| row.session_id().as_str() == session)
+                .count();
+            assert_eq!(cap_open, 0, "no open cap-session rows remain");
+            let request = Request {
+                when: When::At(Timestamp(db_now.0 + 120_000)),
+                note: "QA438-D6 cap 33 after reconcile".to_string(),
+                key: "cap-key-after-reconcile".to_string(),
+            }
+            .validate(db_now, cap_open)
+            .expect("the post-reconcile request validates with zero open rows");
+            let new_id = h
+                .store
+                .follow_up_set(&SessionId::new(session).expect("cap session id"), &request)
+                .expect("the freed cap accepts the 33rd row");
+            assert_eq!(
+                new_id.as_i64(),
+                960_033,
+                "the sequence continues above the fixtures"
+            );
+            let (_, open_after) = h.store.open_follow_ups().expect("open scan after set");
+            assert_eq!(
+                open_after
+                    .iter()
+                    .filter(|row| row.session_id().as_str() == session)
+                    .count(),
+                1,
+                "exactly the new row is open in the cap session"
             );
         }
     }

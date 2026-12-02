@@ -96,6 +96,7 @@ pub(crate) fn heading(why: Why) -> &'static str {
             "main or a sibling moved under a task and conflicts with it (replan: write its next \
              contract revision, or cancel it)"
         }
+        Why::FollowUp => "scheduled follow-up",
     }
 }
 
@@ -126,6 +127,10 @@ fn lines(pending: &[Escalation]) -> Vec<(Line<'_>, Vec<String>)> {
                 && item.why != Why::ObjectiveOrder
                 && item.why != Why::ModelFinal
                 && item.why != Why::MainAdvanced
+                // Each follow-up is its own ledger row with its own note and
+                // its own once-only tag; coalescing two for one session into a
+                // `(N of them, the latest)` line would drop the other note.
+                && item.why != Why::FollowUp
                 && line.first.session_id == item.session_id
                 && line.first.why == item.why
         }) {
@@ -2236,5 +2241,111 @@ mod tests {
         assert!(after.orders.is_empty());
         assert!(after.pending.is_empty());
         assert!(after.told.is_empty());
+    }
+
+    /// Independent QA #438 / #418: two due follow-ups for the same session
+    /// must survive grouping as TWO lines with TWO distinct tags and both
+    /// full notes in the digest text. The coalesce predicate carves
+    /// `Why::FollowUp` out explicitly; a control pair of ordinary
+    /// `Why::Report` escalations for the same session still coalesces to one
+    /// line carrying both tags and only the latest note.
+    #[test]
+    fn qa438_follow_up_escalations_keep_separate_lines_tags_and_notes() {
+        let follow_ups = vec![
+            Escalation {
+                session_id: "session_digest_qa".to_string(),
+                id: "follow-up-7101".to_string(),
+                why: Why::FollowUp,
+                line: "QA ALPHA marker: rotate the backup key before noon".to_string(),
+                since_ms: Some(1_700_000_000_001),
+            },
+            Escalation {
+                session_id: "session_digest_qa".to_string(),
+                id: "follow-up-7102".to_string(),
+                why: Why::FollowUp,
+                line: "QA BETA marker: check the replica lag after deploy".to_string(),
+                since_ms: Some(1_700_000_000_002),
+            },
+        ];
+
+        let grouped = lines(&follow_ups);
+        assert_eq!(grouped.len(), 2, "each follow-up keeps its own digest line");
+        assert_eq!(
+            grouped[0].1,
+            vec!["session_digest_qa follow-up-7101".to_string()]
+        );
+        assert_eq!(
+            grouped[1].1,
+            vec!["session_digest_qa follow-up-7102".to_string()]
+        );
+        assert_eq!(grouped[0].0.count, 1);
+        assert_eq!(grouped[1].0.count, 1);
+
+        let (rendered_lines, _tag_groups): (Vec<Line<'_>>, Vec<Vec<String>>) =
+            grouped.into_iter().unzip();
+        let rendered = text(&rendered_lines, "spawn");
+        assert!(
+            rendered.contains("2 updates for you"),
+            "the opening counts two lines: {rendered}"
+        );
+        assert!(
+            rendered.contains("QA ALPHA marker: rotate the backup key before noon"),
+            "the first full note is rendered: {rendered}"
+        );
+        assert!(
+            rendered.contains("QA BETA marker: check the replica lag after deploy"),
+            "the second full note is rendered: {rendered}"
+        );
+        assert_eq!(
+            rendered.matches("scheduled follow-up").count(),
+            2,
+            "each follow-up line carries the follow-up heading: {rendered}"
+        );
+        assert!(
+            rendered.contains("- session_digest_qa — scheduled follow-up:"),
+            "both bullets name the session and the follow-up heading: {rendered}"
+        );
+
+        // Control: ordinary report escalations for one session coalesce.
+        let reports = vec![
+            Escalation {
+                session_id: "session_report_qa".to_string(),
+                id: "report-1".to_string(),
+                why: Why::Report,
+                line: "first worker report".to_string(),
+                since_ms: None,
+            },
+            Escalation {
+                session_id: "session_report_qa".to_string(),
+                id: "report-2".to_string(),
+                why: Why::Report,
+                line: "second worker report".to_string(),
+                since_ms: None,
+            },
+        ];
+        let report_groups = lines(&reports);
+        assert_eq!(
+            report_groups.len(),
+            1,
+            "same-session ordinary reports still coalesce"
+        );
+        assert_eq!(
+            report_groups[0].1,
+            vec![
+                "session_report_qa report-1".to_string(),
+                "session_report_qa report-2".to_string()
+            ]
+        );
+        assert_eq!(report_groups[0].0.count, 2);
+        let (report_lines, _report_tags): (Vec<Line<'_>>, Vec<Vec<String>>) =
+            report_groups.into_iter().unzip();
+        let report_text = text(&report_lines, "spawn");
+        assert!(report_text.contains("1 update for you"));
+        assert!(report_text.contains("(2 of them, the latest)"));
+        assert!(report_text.contains("second worker report"));
+        assert!(
+            !report_text.contains("first worker report"),
+            "coalesced lines render only the latest note: {report_text}"
+        );
     }
 }
