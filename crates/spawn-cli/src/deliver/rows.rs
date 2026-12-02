@@ -119,6 +119,11 @@ pub(crate) struct TaskRow {
     /// handoff is sealed against it ([`handoffs`](super::handoffs)).
     #[serde(default)]
     pub(crate) contract: Option<spawn_postgres::HeldContract>,
+    /// A delivered task's agent job, when its latest delivery went to a
+    /// node (AR-5C): its session here does not do its work, so nothing of
+    /// its workspace here is its report.
+    #[serde(default)]
+    pub(crate) remote_job: Option<String>,
 }
 
 /// A resident of the roster (objective 239): its state and pool.

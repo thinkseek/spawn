@@ -1543,32 +1543,6 @@ impl PostgresStore {
             .collect())
     }
 
-    /// The agent jobs whose stored result was judged (valid, or a node's
-    /// fault that kept it) and finished at or after `since_ms`, as
-    /// `(job_id, epoch)` of that result: the job has moved past the epoch,
-    /// so nothing collects it again and the gateway's copy may go (AR-5C:
-    /// a collection that stopped after the judgement and before the
-    /// removal).
-    pub fn remote_agent_results_settled(
-        &self,
-        since_ms: i64,
-    ) -> Result<Vec<(String, i64)>, StoreError> {
-        Ok(self
-            .query(
-                "select j.job_id, (j.result ->> 'lease_epoch')::bigint
-                   from spawn_remote_jobs j
-                  where j.kind = 'agent'
-                    and j.result ->> 'lease_epoch' ~ '^[0-9]{1,18}$'
-                    and (j.result ->> 'lease_epoch')::bigint < j.lease_epoch
-                    and coalesce(j.finished_at_ms, 0) >= $1
-                  order by j.job_id",
-                &[&since_ms],
-            )?
-            .iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect())
-    }
-
     /// What a remote delivery of `task` and the collection of its agent's
     /// return read (owner only, AR-5C): `{id, mission_id, state, brief,
     /// agent_id, session_id, source, remote_job, contracted}` (`source` the

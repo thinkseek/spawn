@@ -1954,7 +1954,8 @@ pub(crate) struct AgentResults {
 /// Why an agent job's stored result was not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AgentResultUnread {
-    /// Its files are not the result (one of them missing): the node's.
+    /// Its files are not the result (one of them, or all, missing): the
+    /// node's.
     Unreadable(String),
     /// The bridge was not reached: read again on a later pass.
     Unreached(String),
@@ -2007,38 +2008,39 @@ impl AgentResults {
         }))
     }
 
-    /// `job_id`'s stored result at `lease_epoch` as a directory here, or
-    /// `None` while the gateway holds none.
+    /// Completed job `job_id`'s stored result at `lease_epoch` as a
+    /// directory here. A result the gateway no longer holds is
+    /// [`AgentResultUnread::Unreadable`] ([`remote::Spool::agent_result`]).
     pub(crate) fn read(
         &self,
         job_id: &str,
         lease_epoch: i64,
-    ) -> Result<Option<AgentResultDir>, AgentResultUnread> {
+    ) -> Result<AgentResultDir, AgentResultUnread> {
         let copied = matches!(self.spool, remote::Spool::Bridge(_));
         let staging = self.staging.join(format!("{job_id}.{lease_epoch}"));
         // A copy a crashed pass left is never read as this one.
         remote::remove_tree(&staging);
         let read = self.spool.agent_result(job_id, lease_epoch, &staging);
-        if copied && !matches!(read, Ok(Some(_))) {
+        if copied && read.is_err() {
             remote::remove_tree(&staging);
         }
         match read {
-            Ok(Some(path)) => Ok(Some(AgentResultDir { path, copied })),
-            Ok(None) => Ok(None),
+            Ok(path) => Ok(AgentResultDir { path, copied }),
             Err(remote::Unread::Unreadable(why)) => Err(AgentResultUnread::Unreadable(why)),
             Err(remote::Unread::Unreached(why)) => Err(AgentResultUnread::Unreached(why)),
             Err(remote::Unread::Stopped) => Err(AgentResultUnread::Unreached("stopped".into())),
         }
     }
 
-    /// A settled result removed from the gateway's spool.
-    pub(crate) fn remove(&self, job_id: &str, lease_epoch: i64) {
-        self.spool.remove_agent_result(job_id, lease_epoch);
+    /// A settled result removed from the gateway's spool: whether it is
+    /// gone (a failure is tried again by the next sweep).
+    pub(crate) fn remove(&self, job_id: &str, lease_epoch: i64) -> bool {
+        self.spool.remove_agent_result(job_id, lease_epoch)
     }
 
-    /// The agent results a shared spool holds, as `(job, epoch)`; none
-    /// through the bridge.
-    pub(crate) fn left(&self) -> Vec<(String, i64)> {
+    /// The agent results the gateway's spool holds, as `(job, epoch)`,
+    /// through either spool ([`remote::Spool::agent_results_left`]).
+    pub(crate) fn left(&self) -> Result<Vec<(String, i64)>, String> {
         self.spool.agent_results_left()
     }
 }
@@ -2789,7 +2791,6 @@ fn node_unjudged(task: i64, unjudged: remote::Unjudged) -> RemoteJudged {
         why,
         failure,
         base_check,
-        ..
     } = unjudged;
     println!("integrate: task {task}: not judged (remote_required): {why}");
     RemoteJudged {

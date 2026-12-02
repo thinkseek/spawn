@@ -1335,7 +1335,7 @@ fn controller_of(gate: &std::path::Path, inside: &str) -> std::path::PathBuf {
 /// What an owner's judging ends with (`judge_owner_candidate`): a
 /// judgement; an accepted candidate's fields for its `source.moved`
 /// (`Err(Ok)`); or the host's error (`Err(Err)`).
-type OwnerEnd = Result<Judged, Result<serde_json::Value, String>>;
+pub(super) type OwnerEnd = Result<Judged, Result<serde_json::Value, String>>;
 
 /// What an owner's landing gate judges, wherever it runs: the candidate
 /// on main in the mirror, its scenarios (the candidate's own), the gate's
@@ -1665,7 +1665,7 @@ impl super::Judge {
     /// An owner's landing gate run on this host: the candidate's web
     /// dependencies ([`Self::give_modules`]), the host's room, then the
     /// gate. `Err` with what the judging ends with when the gate never ran.
-    fn owner_gate_here(
+    pub(super) fn owner_gate_here(
         &self,
         store: &PostgresStore,
         request: &Request,

@@ -4990,24 +4990,31 @@ end $$;
 -- way or done (AR-5C): a command of the dispatcher's delivery of its
 -- current revision (`deliver-<task>-<revision>`, a retry `-retry-<n>` or a
 -- deploy's extra attempt `-moved-<event>`, deliver/binding.rs) that is
--- pending, held or finished without failing. A remote delivery waits for
--- none of them: its worker here may have the brief already.
+-- pending, held or finished without failing, or one that failed saying it
+-- may have typed the brief all the same (the Bridge's MAY_HAVE_TYPED,
+-- spawn_core::bridge: "may have been typed and the log cannot tell",
+-- which deliver/attempts.rs never sends again). A remote delivery waits
+-- for none of them: its worker here may have the brief already.
 create or replace function spawn_task_local_delivery_claimed(p_task bigint)
 returns boolean language sql stable as $$
     select exists (
         select 1 from spawn_commands c join mission_tasks k on k.id = p_task
          where c.idempotency_key ~ ('^deliver-' || p_task || '-' || k.revisions
                                     || '(-retry-[0-9]+)?(-moved-[0-9]+)?$')
-           and c.state not in ('failed', 'cancelled')
-           and c.succeeded is distinct from false)
+           and ((c.state not in ('failed', 'cancelled') and c.succeeded is distinct from false)
+                or (c.state <> 'cancelled'
+                    and strpos(coalesce(c.error, ''),
+                               'may have been typed and the log cannot tell') > 0)))
 $$;
 
 -- A delivery's command, submitted by the dispatcher (AR-5C), owner only:
 -- under the mission's lock every delivery takes, and only while the task
--- is still `assigned` or `revise`, so a delivery planned before the task
--- went to a node (spawn_task_delivered_remote) is never sent. The
--- command's id (spawn_submit's, the same for the same key), or null when
--- nothing was submitted.
+-- is still `assigned` or `revise`, to its own worker (`p_agent`,
+-- `p_session`), for its current revision (`p_key` a delivery key of it,
+-- deliver/binding.rs): a delivery planned before the task went to a node
+-- (spawn_task_delivered_remote), or before a review sent it back, is never
+-- sent. The command's id (spawn_submit's, the same for the same key), or
+-- null when nothing was submitted.
 create or replace function spawn_task_delivery_submit(p_task bigint, p_principal text,
                                                       p_key text, p_agent text,
                                                       p_session text, p_action jsonb)
@@ -5022,7 +5029,11 @@ begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not deliver tasks', session_user using errcode = '42501';
     end if;
-    if not exists (select 1 from mission_tasks where id = p_task and state in ('assigned', 'revise')) then
+    if not exists (select 1 from mission_tasks k
+                    where k.id = p_task and k.state in ('assigned', 'revise')
+                      and k.agent_id = p_agent and k.session_id = p_session
+                      and p_key ~ ('^deliver-' || p_task || '-' || k.revisions
+                                   || '(-retry-[0-9]+)?(-moved-[0-9]+)?$')) then
         return null;
     end if;
     select s.out_id into v_id from spawn_submit(p_principal, p_key, p_agent, p_session, p_action) s;
@@ -5100,15 +5111,30 @@ end $$;
 -- report without them is recorded as it always was, for a task with no
 -- contract only: under the mission's lock, a task with a contract takes a
 -- handoff sealed under its latest revision, and prose is refused (22023).
+--
+-- A task whose latest delivery is a remote agent's job (AR-5C) takes no
+-- report here: its session on this host (a resident's reused workspace
+-- included) is not the one doing its work. Its report is the collection's,
+-- spawn_task_reported_remote. False, and nothing recorded.
 drop function if exists spawn_task_reported(bigint, text, text);
 create or replace function spawn_task_reported(p_task bigint, p_report text, p_commit text,
                                                p_handoff jsonb default null,
                                                p_handoff_digest text default null)
 returns boolean language plpgsql security definer as $$
+begin
+    perform spawn_task_report_lock(p_task);
+    if spawn_task_remote_job(p_task) is not null then
+        return false;
+    end if;
+    return spawn_task_report_record(p_task, p_report, p_commit, p_handoff, p_handoff_digest);
+end $$;
+
+-- The mission's lock every delivery and report of task `p_task` takes, and
+-- the owner-only rule of a report.
+create or replace function spawn_task_report_lock(p_task bigint)
+returns void language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
-    v_canonical text;
-    v_latest text;
 begin
     perform spawn_lock_migrate_shared();
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
@@ -5116,6 +5142,19 @@ begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record reports', session_user using errcode = '42501';
     end if;
+end $$;
+
+-- The report of task `p_task` checked and recorded, as spawn_task_reported
+-- says, by a caller holding spawn_task_report_lock that has decided whose
+-- report it is (here, or the remote job's): never called on its own.
+create or replace function spawn_task_report_record(p_task bigint, p_report text, p_commit text,
+                                                    p_handoff jsonb, p_handoff_digest text)
+returns boolean language plpgsql security definer as $$
+declare
+    v_canonical text;
+    v_latest text;
+begin
+    perform spawn_task_report_lock(p_task);
     if (p_handoff is null) <> (p_handoff_digest is null) then
         raise exception 'a handoff and its digest are recorded together' using errcode = '22023';
     end if;
@@ -5179,19 +5218,12 @@ end $$;
 create or replace function spawn_task_reported_remote(p_task bigint, p_job text,
                                                       p_report text, p_commit text)
 returns boolean language plpgsql security definer as $$
-declare
-    v_lock_mission bigint;
 begin
-    perform spawn_lock_migrate_shared();
-    select mission_id into v_lock_mission from mission_tasks where id = p_task;
-    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
-    if spawn_mission_caller() is distinct from 'owner' then
-        raise exception '% may not record reports', session_user using errcode = '42501';
-    end if;
-    if spawn_task_remote_job(p_task) is distinct from p_job then
+    perform spawn_task_report_lock(p_task);
+    if p_job is null or spawn_task_remote_job(p_task) is distinct from p_job then
         return false;
     end if;
-    return spawn_task_reported(p_task, p_report, p_commit);
+    return spawn_task_report_record(p_task, p_report, p_commit, null, null);
 end $$;
 
 -- Append one record to the control stream under an idempotency key (the
@@ -5767,7 +5799,8 @@ revoke execute on function spawn_coord_task_repo(bigint) from public;
 -- task's worker mounts (spawn_coord_task_repo), refused with 22023
 -- otherwise; and it is written only while the task is assigned, delivered
 -- or sent back (revise): a reported task, or one its gate judges or lands,
--- keeps the contract its report passed (22023).
+-- keeps the contract its report passed (22023), and a task delivered to a
+-- remote node (AR-5C), whose agent seals no handoff, takes none (22023).
 create or replace function spawn_task_contract(p_contract text)
 returns bigint language plpgsql security definer as $$
 declare
@@ -5825,6 +5858,13 @@ begin
     if v_state not in ('assigned', 'delivered', 'revise') then
         raise exception 'task % is %: its contract changes only while it is assigned, delivered or sent back (revise); send it back first',
             v_task, v_state using errcode = '22023';
+    end if;
+    -- A task delivered to a node (AR-5C) seals no handoff there, so a
+    -- contract would leave its return unreportable: none is taken until
+    -- it is sent back or its work returns.
+    if v_state = 'delivered' and spawn_task_remote_job(v_task) is not null then
+        raise exception 'task % is delivered to a remote node: it takes no new contract; send it back or wait for its return first',
+            v_task using errcode = '22023';
     end if;
     v_next := coalesce((select max(c.revision) from coord_contracts c where c.task = v_task), 0) + 1;
     if v_revision <> v_next then
@@ -10890,6 +10930,12 @@ begin
         v_next := case when v_j.kind = 'gate' then 'fallback_local'
                        when v_j.kind = 'gate_shadow' then 'keep' else 'dead_letter' end;
     end if;
+    -- An attended job runs on its operator's node alone (spawn_node_admits):
+    -- a requeue that excludes that node leaves it nowhere to run, so it is
+    -- dead-lettered at once (a spill keeps the node, and stays queued).
+    if v_next = 'queued' and not v_spill and v_j.attended_on is not null then
+        v_next := 'dead_letter';
+    end if;
     -- A spill is a requeue on L1, the node not excluded: the row is queued
     -- as if never run (no completion fields; `holders` keeps the node for
     -- its late usage), its own cost on L1, one attempt more.
@@ -12531,6 +12577,8 @@ begin
         'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb)',
         'spawn_task_remote_job(bigint)',
         'spawn_task_reported_remote(bigint, text, text, text)',
+        'spawn_task_report_lock(bigint)',
+        'spawn_task_report_record(bigint, text, text, jsonb, text)',
         'spawn_task_reported(bigint, text)',
         'spawn_task_reported(bigint, text, text, jsonb, text)',
         'spawn_task_contract(text)', 'spawn_decision_record(text)',

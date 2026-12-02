@@ -1315,6 +1315,23 @@ fn split_mission(rest: &[String]) -> Result<(&str, Flags), String> {
 
 /// As [`split`], with `assign`'s `--again` (objective 212) and `--pin`
 /// (objective 239), which take no value.
+/// `spawn task remote` (AR-5C: the task's agent on a node, decision D1):
+/// its arguments are checked before the store is opened, so a flag it
+/// does not take, or a missing `--root`, is refused with no database.
+fn task_remote_cmd(rest: &[String]) -> Result<i32, String> {
+    let flags = Flags::parse(rest)?;
+    let lookup = crate::config::env_value;
+    let remote = crate::agent_jobs::Remote::parse(&flags, &lookup)?;
+    let root = crate::config::workspace_root(&flags)
+        .map(std::path::PathBuf::from)
+        .ok_or("--root or SPAWN_WORKSPACE_ROOT is required: the mirrors are under it")?;
+    let store = open_store()?;
+    print(&crate::agent_jobs::dispatch(
+        &store, &root, &remote, &lookup,
+    )?);
+    Ok(0)
+}
+
 fn split_task(rest: &[String]) -> Result<(&str, Flags), String> {
     let Some((verb, rest)) = rest.split_first() else {
         return Err(USAGE.to_string());
@@ -2353,6 +2370,7 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             "diff" => return task_diff_cmd(tail),
             "land" => return task_land_cmd(tail),
             "contract" => return crate::coord_cli::task_contract_command(tail),
+            "remote" => return task_remote_cmd(tail),
             _ => {}
         }
     }
@@ -2421,17 +2439,6 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             print(&moved);
         }
         "stages" => print(&store.task_stages(id(&flags, "id")?).map_err(err)?),
-        // AR-5C: the task's agent on a node (decision D1).
-        "remote" => {
-            let lookup = crate::config::env_value;
-            let remote = crate::agent_jobs::Remote::parse(&flags, &lookup)?;
-            let root = crate::config::workspace_root(&flags)
-                .map(std::path::PathBuf::from)
-                .ok_or("--root or SPAWN_WORKSPACE_ROOT is required: the mirrors are under it")?;
-            print(&crate::agent_jobs::dispatch(
-                &store, &root, &remote, &lookup,
-            )?);
-        }
         _ => return Err(USAGE.to_string()),
     }
     Ok(0)

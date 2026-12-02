@@ -1074,3 +1074,39 @@ fn a_missing_results_spool_is_503_never_404() {
     std::fs::remove_file(&harness.results).unwrap();
     std::fs::create_dir_all(&harness.results).unwrap();
 }
+
+/// The stored results listed for the integrator's sweep: each result's
+/// directory by name, sorted; a file, a symbolic link and a name that is
+/// no result's left out (the link never followed); none when the spool is
+/// empty. Only `GET`, with the token; a missing spool is `503`.
+#[test]
+fn the_stored_results_are_listed_by_name_and_never_through_a_link() {
+    let harness = Harness::start("admin_results_list", no_database());
+    let addr = harness.admin(TOKEN);
+    let list = "/internal/v1/results";
+    let empty = admin(addr, "GET", list, None);
+    assert_eq!(empty.status, 200);
+    assert_eq!(empty.json(), json!({"results": []}));
+    for name in ["agent-b.2", "agent-a.1", "gate-1.3"] {
+        std::fs::create_dir_all(harness.results.join(name)).unwrap();
+    }
+    std::fs::write(harness.results.join("agent-c.1"), b"a file").unwrap();
+    std::fs::create_dir_all(harness.results.join("no result")).unwrap();
+    let outside = harness.artifacts.join("outside");
+    std::fs::create_dir_all(outside.join("agent-e.1")).unwrap();
+    std::os::unix::fs::symlink(&outside, harness.results.join("agent-d.1")).unwrap();
+    let listed = admin(addr, "GET", list, None);
+    assert_eq!(listed.status, 200);
+    assert_eq!(
+        listed.json(),
+        json!({"results": ["agent-a.1", "agent-b.2", "gate-1.3"]})
+    );
+    assert_eq!(admin(addr, "DELETE", list, None).status, 405);
+    let wrong = send_to(addr, "GET", list, &bearer("another-token-0123456789"), None);
+    assert_eq!(wrong.status, 401);
+    std::fs::remove_dir_all(&harness.results).unwrap();
+    let gone = admin(addr, "GET", list, None);
+    assert_eq!(gone.status, 503);
+    assert_eq!(gone.json()["error"], "io");
+    std::fs::create_dir_all(&harness.results).unwrap();
+}

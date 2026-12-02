@@ -2049,7 +2049,7 @@ fn node_required_keeps_the_rejection_when_the_heads_base_fails_on_a_node() {
                 &results,
                 &head,
                 Some(6),
-                Some(fact),
+                Some(&on_grant(fact, &head)),
                 "| node gate\n",
                 |_| {},
             );
@@ -2224,30 +2224,49 @@ fn node_required_sends_a_red_mains_base_check_to_a_node_and_finds_it_green() {
 /// `main`), failing on the work's own test.
 const NODE_RED: &str = r#"{"v":1,"host_fault":true,"on":"main","scenario":"check-tests.sh","runs":"1, 1","failures":[{"test":"api::tests::adds","message":"assertion failed"}]}"#;
 
+/// The gate's `fact` as gate.sh leaves it for `grant`: naming the grant's
+/// base and candidate, as every fact in its verdict file does.
+fn on_grant(fact: &str, grant: &Value) -> String {
+    let given = granted_inputs(grant);
+    let mut fact: Value = serde_json::from_str(fact).expect("a fact");
+    fact["base"] = given["base"].clone();
+    fact["candidate"] = given["candidate"].clone();
+    fact.to_string()
+}
+
 /// Under `node-required` a red main a node's gate found on the job's own
 /// inputs is the source's, recorded as a local gate's is
 /// (`source.main_red`, the task's `host_fault` with evidence `main_red`),
-/// with nothing run here; stated on other inputs it is no fact of this
-/// main, and the judging is refused.
+/// with nothing run here; stated on other inputs (in its result, or in
+/// its verdict file) it is no fact of this main, and the judging is
+/// refused.
 #[test]
 fn node_required_records_a_red_main_a_node_found_on_the_jobs_own_inputs() {
     for (case, own) in [
-        ("required_node_red", true),
-        ("required_node_red_other", false),
+        ("required_node_red", "own"),
+        ("required_node_red_other", "inputs"),
+        ("required_node_red_fact", "fact"),
     ] {
         let world = required_world(case, Duration::from_secs(30));
         let mut node = world.node("n1");
         let results = world.results.clone();
         let ran = std::thread::spawn(move || {
             let grant = node.lease(Duration::from_mins(1)).expect("a grant");
+            let mut fact: Value =
+                serde_json::from_str(&on_grant(NODE_RED, &grant)).expect("a fact");
+            if own == "fact" {
+                fact["candidate"] = json!("9".repeat(40));
+            }
             node.finish(
                 &results,
                 &grant,
                 Some(6),
-                Some(NODE_RED),
+                Some(&fact.to_string()),
                 "| node gate\n",
                 |meta| {
-                    if !own && let Some(inputs) = meta.inputs.as_mut() {
+                    if own == "inputs"
+                        && let Some(inputs) = meta.inputs.as_mut()
+                    {
                         inputs.candidate = Some("9".repeat(40));
                     }
                 },
@@ -2258,7 +2277,7 @@ fn node_required_records_a_red_main_a_node_found_on_the_jobs_own_inputs() {
         assert_eq!(world.local_runs(), 0, "{case}: no gate on this host");
         assert_eq!(world.tripped(), 0, "{case}: no build on this host");
         let reds = world.ledger.records("source.main_red");
-        if own {
+        if own == "own" {
             assert_eq!(reds.len(), 1, "{case}: {reds:?}");
             assert_eq!(reds[0]["scenario"], "check-tests.sh");
             let gated = world.gated();
@@ -2305,7 +2324,7 @@ fn node_required_keeps_a_base_check_passed_before_a_run_without_a_verdict() {
             &results,
             &grant,
             Some(6),
-            Some(fault),
+            Some(&on_grant(fault, &grant)),
             "| node gate\n",
             |_| {},
         );
@@ -2856,6 +2875,20 @@ impl FakeBridge {
                 }
                 _ => status(400),
             }
+        } else if target == "/internal/v1/results" && method == "GET" {
+            // The gateway's listing: its results' directories, sorted.
+            let mut names: Vec<String> = std::fs::read_dir(spool)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            Response::from_data(json!({ "results": names }).to_string().into_bytes())
+                .with_status_code(200)
         } else if target == "/internal/v1/registry-manifest" && method == "PUT" {
             state.manifest = Some(body);
             status(200)
@@ -3129,11 +3162,13 @@ fn transient_bridge_trouble_is_tried_again_and_never_the_nodes_fault() {
     );
 }
 
-/// A remote agent's result through the admin bridge (AR-5C §3.5): none
-/// before the gateway stores it; then its metadata, log and bundle staged
-/// here whole, the bundle streamed to a file; once settled, removed from
-/// the gateway's spool (`DELETE`). A bundle the gateway no longer has is
-/// none staged, which the bundle's check refuses.
+/// A remote agent's result through the admin bridge (AR-5C §3.5): one the
+/// gateway does not hold is unreadable (a completed job's result is
+/// stored before its completion, so it was lost); a stored one is listed,
+/// its metadata, log and bundle staged here whole, the bundle streamed to
+/// a file; once settled, it is removed from the gateway's spool (`DELETE`)
+/// and no longer listed. A bundle the gateway no longer has is none
+/// staged, which the bundle's check refuses.
 #[test]
 fn an_agent_result_is_read_through_the_bridge_and_removed_once_settled() {
     let dir = Scratch::new("admin-agent");
@@ -3141,7 +3176,11 @@ fn an_agent_result_is_read_through_the_bridge_and_removed_once_settled() {
     let spool = remote::Spool::Bridge(fake.bridge(&dir.0));
     let job = "agent-0123456789ab-k3x9q2ma";
     let staging = dir.0.join("staging");
-    assert_eq!(spool.agent_result(job, 1, &staging).expect("asked"), None);
+    let lost = spool.agent_result(job, 1, &staging);
+    assert!(
+        matches!(lost, Err(remote::Unread::Unreadable(_))),
+        "{lost:?}"
+    );
     let bundle = b"# v2 git bundle\nthe agent's work\n".to_vec();
     let (mut meta, log) = fixtures::meta(job, 1, Some(0), None, "| session\n", "", None);
     meta.agent_return = Some(spawn_core::node_proto::result::AgentReturn {
@@ -3154,9 +3193,11 @@ fn an_agent_result_is_read_through_the_bridge_and_removed_once_settled() {
     fixtures::store_result(&fake.results, &meta, &log);
     let stored = fake.results.join(format!("{job}.1"));
     std::fs::write(stored.join("bundle"), &bundle).expect("the bundle");
+    let listed = spool.agent_results_left().expect("listed");
+    assert_eq!(listed, [(job.to_string(), 1)]);
     fake.take_calls();
     let read = spool.agent_result(job, 1, &staging).expect("read");
-    assert_eq!(read.as_deref(), Some(staging.as_path()));
+    assert_eq!(read, staging);
     assert_eq!(
         std::fs::read(staging.join("bundle")).expect("staged"),
         bundle
@@ -3177,19 +3218,101 @@ fn an_agent_result_is_read_through_the_bridge_and_removed_once_settled() {
             format!("GET {results}/bundle"),
         ]
     );
-    spool.remove_agent_result(job, 1);
+    assert!(spool.remove_agent_result(job, 1), "removed");
     assert!(!stored.exists(), "removed from the gateway's spool");
     assert_eq!(fake.take_calls(), [format!("DELETE {results}")]);
-    assert!(
-        spool.agent_results_left().is_empty(),
-        "the bridge lists none"
-    );
+    assert!(spool.agent_results_left().expect("listed").is_empty());
 
     fixtures::store_result(&fake.results, &meta, &log);
     std::fs::remove_dir_all(&staging).expect("a fresh staging");
     let read = spool.agent_result(job, 1, &staging).expect("read");
-    assert_eq!(read.as_deref(), Some(staging.as_path()));
+    assert_eq!(read, staging);
     assert!(!staging.join("bundle").exists(), "no bundle staged");
+}
+
+/// The integrator's sweep of the remote agents' results through the admin
+/// bridge (AR-5C): it lists what the gateway's spool holds and removes each
+/// agent result whose job has moved past its epoch (here with no copy of
+/// the result left in the ledger, as after a spill to L1), leaving the
+/// current epoch's and every gate's; a removal the gateway refused is
+/// tried again on the next pass.
+#[test]
+fn the_bridge_sweep_removes_settled_agent_results_and_retries_a_refused_delete() {
+    let ledger = Ledger::new("agent_sweep_bridge");
+    let dir = Scratch::new("agent-sweep-bridge");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let token = token_file(&dir.0, ADMIN_TOKEN)
+        .to_string_lossy()
+        .to_string();
+    let url = fake.url.clone();
+    let lookup = move |name: &str| match name {
+        remote::ADMIN_URL_ENV => Some(url.clone()),
+        remote::ADMIN_TOKEN_FILE_ENV => Some(token.clone()),
+        _ => None,
+    };
+    let root = dir.0.join("host");
+    let results = super::AgentResults::configured(&root, &lookup)
+        .expect("the settings")
+        .expect("a spool");
+    let job = "agent-0123456789ab-k3x9q2ma";
+    let spec = spawn_postgres::RemoteJobSpec {
+        job_id: job.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: Some(42),
+        spec: json!({"timeout_s": 14_400,
+                     "inputs": {"engine": "claude", "terminal": job,
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": "interactive"}}),
+        requires: std::collections::BTreeMap::new(),
+        cost: std::collections::BTreeMap::from([("agent_claude".to_string(), 1)]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: Some("mac24".to_string()),
+    };
+    ledger.store.remote_job_enqueue(&spec).expect("queued");
+    // Its result at epoch 1 was judged and the job moved on to epoch 2,
+    // with no copy of that result left in the ledger.
+    ledger
+        .admin()
+        .execute(
+            "update spawn_remote_jobs set lease_epoch = 2, result = null where job_id = $1",
+            &[&job],
+        )
+        .expect("moved on");
+    let gate = "gate-0123456789ab-k3x9q2ma.1";
+    for name in [format!("{job}.1"), format!("{job}.2"), gate.to_string()] {
+        std::fs::create_dir_all(fake.results.join(&name)).expect("a stored result");
+    }
+    fake.state.lock().unwrap().refuse_deletes = true;
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    assert!(
+        fake.results.join(format!("{job}.1")).exists(),
+        "refused: kept"
+    );
+    let calls = fake.take_calls();
+    assert!(
+        calls.contains(&"GET /internal/v1/results".to_string()),
+        "{calls:?}"
+    );
+    let delete = format!("DELETE /internal/v1/results/{job}.1");
+    assert!(calls.contains(&delete), "{calls:?}");
+    fake.state.lock().unwrap().refuse_deletes = false;
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    assert!(!fake.results.join(format!("{job}.1")).exists(), "swept");
+    assert!(
+        fake.results.join(format!("{job}.2")).exists(),
+        "its current epoch"
+    );
+    assert!(
+        fake.results.join(gate).exists(),
+        "a gate's is the gate path's"
+    );
+    assert!(fake.take_calls().contains(&delete));
 }
 
 /// A loopback server answering each connection in turn with the next of
