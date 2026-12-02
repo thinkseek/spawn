@@ -74,6 +74,25 @@ const ENV_BOUNDARY_ALLOWLIST: &[&str] = &[
     // read, and carries a targeted `#[allow(clippy::disallowed_methods)]` at
     // the function.
     "crates/spawn-check/src/trusted_git.rs",
+    // Hot Reload PR-B R1 rebase onto main 1bb32f8d: main's #448 (#444)
+    // server-error auto-record added two deliberate spawn-core boundary
+    // reads that the root clippy disallowed-methods policy already permits
+    // (crate-level/targeted allows, so the workspace clippy gate is green)
+    // but this file-path registry had not registered, which made the two
+    // workspace env-boundary guard tests fail deterministically on the
+    // pinned base itself (these files are byte-identical to 1bb32f8d and no
+    // PR#333 file appears in the violation list). Both are build-stamp /
+    // spool-location boundaries rather than runtime configuration knobs,
+    // and spawn-core cannot route them through spawn-cli's config boundary:
+    // - build.rs resolves SPAWN_BUILD_SHA at compile time (build scripts
+    //   run before spawn-core exists) and injects it via
+    //   `cargo:rustc-env`;
+    // - server_error::build_sha reads the operator SPAWN_BUILD_SHA override
+    //   and resolve_spool_path reads SPAWN_LOG_PATH/HOME for the redacted
+    //   JSONL error spool, the single resolver shared by the writer
+    //   bootstrap and the alerts tail settings.
+    "crates/spawn-core/build.rs",
+    "crates/spawn-core/src/server_error.rs",
 ];
 
 const FORBIDDEN_ENV_SYMS: &[&str] = &["var", "var_os", "vars", "vars_os"];
