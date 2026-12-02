@@ -607,17 +607,20 @@ pub fn snapshot_head_for_root(root: &Path) -> Result<Option<String>, String> {
 }
 
 /// Read and strictly validate an immutable precomputed coverage snapshot JSON
-/// without walking any source directory. Unconditionally marks the payload as
-/// non-writable.
-pub fn load_coverage_snapshot(snapshot_path: &Path) -> Result<ApiCoveragePayload, String> {
+/// from an already-opened file descriptor, without walking any source
+/// directory. Unconditionally marks the payload as non-writable.
+///
+/// `snapshot_path` is the logical path used in error messages; `file` is the
+/// descriptor the caller opened (the release binding opens the sibling
+/// through a pinned directory with `O_NOFOLLOW`). The exact metadata,
+/// 16 MiB cap, UTF-8 and schema/binding validation of [`load_coverage_snapshot`]
+/// is preserved here.
+pub(crate) fn load_coverage_snapshot_from_file(
+    file: File,
+    snapshot_path: &Path,
+) -> Result<ApiCoveragePayload, String> {
     use std::io::Read as _;
 
-    let file = File::open(snapshot_path).map_err(|error| {
-        format!(
-            "read coverage snapshot {}: {error}",
-            snapshot_path.display()
-        )
-    })?;
     let meta = file.metadata().map_err(|error| {
         format!(
             "stat coverage snapshot {}: {error}",
@@ -714,6 +717,18 @@ pub fn load_coverage_snapshot(snapshot_path: &Path) -> Result<ApiCoveragePayload
         payload.read_only_reason = Some(PRECOMPUTED_SNAPSHOT_READ_ONLY_REASON.to_string());
     }
     Ok(payload)
+}
+
+/// Open `snapshot_path` and validate it via
+/// [`load_coverage_snapshot_from_file`].
+pub fn load_coverage_snapshot(snapshot_path: &Path) -> Result<ApiCoveragePayload, String> {
+    let file = File::open(snapshot_path).map_err(|error| {
+        format!(
+            "read coverage snapshot {}: {error}",
+            snapshot_path.display()
+        )
+    })?;
+    load_coverage_snapshot_from_file(file, snapshot_path)
 }
 
 /// Serve feature coverage from either a live local repository or an immutable
