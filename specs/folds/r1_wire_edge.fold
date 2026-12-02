@@ -5,8 +5,9 @@ protocol R1WireEdge version 1 {
 
     // CamelCase event/field spellings are the RAW wire names on every target:
     // Rust `#[serde(rename = "workStarted")]` / `#[serde(rename = "taskId")]`,
-    // TS `kind: "workStarted"` / `taskId: number`, SQL `ev.kind = E'workStarted'`
-    // and `payload ->> E'taskId'`.
+    // TS `kind: "workStarted"` / `taskId: number`, SQL `_e0.kind = E'workStarted'`
+    // and the numeric-first extraction `((_e0.payload -> E'taskId')::numeric)::bigint`
+    // (R5 F4: integral float spellings such as `1.0`/`1e2` decode exactly).
     event workStarted {
         taskId: Int;
         workLabel: String;
@@ -193,8 +194,12 @@ protocol R1WireEdge version 1 {
     }
 
     // F10 numeric wire shapes: every RHS type-checks against its state target
-    // and every extraction is wrapped by the target-language safe-integer
-    // validation (Rust serde helpers / SQL `_dsl_safe_*` / TS recursion).
+    // and every extraction is guarded by the target-language safe-integer
+    // boundary (Rust shared f64-aware `dsl_deser_safe_integer_i64` + recursive
+    // `dsl_check_tN`; SQL recursive `dsl_chk_tN` numeric checks plus the
+    // numeric-first extraction CASE; TS `Number.isSafeInteger` recursion).
+    // R5 F4 makes integral float tokens (`1.0`, `1e2`) accepted through all
+    // three boundaries at every nesting depth.
     fold on intListProbe {
         set last_ms = event.when_ms;
         set maybe_ms_state = event.maybe_ms;

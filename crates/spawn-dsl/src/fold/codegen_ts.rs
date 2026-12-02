@@ -220,6 +220,12 @@ fn ts_type_check(ty: &TypeExpr, value: &str) -> String {
         TypeExpr::Int | TypeExpr::TimestampMs => {
             // Shared safe-integer domain ±(2^53-1): JSON numbers outside it
             // lose precision across Rust i64 / SQL bigint / JS number.
+            // R5 F4 parity: integral float SPELLINGS (`1.0`, `1e2`) parse
+            // via JSON.parse to the exact integer JS number (`1`, `100`),
+            // so `Number.isInteger` + `Number.isSafeInteger` accept them —
+            // the same normalization the Rust f64-aware visitor and the
+            // SQL numeric-first CASE perform. Fractional tokens (`1.5`) and
+            // out-of-domain spellings (`9007199254740992.0` → 2^53) fail.
             format!(
                 "typeof {value} === \"number\" && Number.isInteger({value}) && Number.isSafeInteger({value})"
             )

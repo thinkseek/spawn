@@ -32,8 +32,15 @@
 //!   enforce strict `jsonb_typeof`, recursive `List`/`Option`/enum shapes,
 //!   and the safe-integer domain ±9007199254740991 (integral + range checked
 //!   via `numeric` BEFORE any `::bigint` cast); every failure raises
-//!   SQLSTATE `22023`. Required explicit `Option<T>` fields additionally get
-//!   a `payload ? '<raw>'` presence guard (missing key → `RAISE EXCEPTION`),
+//!   SQLSTATE `22023`. Before kind dispatch, every replay row is also gated
+//!   by `jsonb_typeof(payload) is distinct from 'object'` → `22023`, so
+//!   zero-field/optional-only events cannot accept array/null/scalar
+//!   payloads. Integer/timestamp fold projections use a NULL-preserving
+//!   numeric-first CASE (`(payload -> key)::numeric::bigint`) so integral
+//!   float spellings (`1.0`, `1e2`) decode exactly instead of raising
+//!   `22P02` on the text `->> ... ::bigint` path. Required explicit
+//!   `Option<T>` fields additionally get a
+//!   `payload ? '<raw>'` presence guard (missing key → `RAISE EXCEPTION`),
 //!   matching the Rust presence-preserving `deserialize_with` and the TS
 //!   `hasOwnProperty` check. The replay chain is fail-closed: an event kind
 //!   not declared in the protocol raises `unknown event kind` (22023),
@@ -507,6 +514,25 @@ fn emit_fold_function(spec: &ProtocolSpec, names: &SqlNames, table: &ShapeTable)
         names.loop_var
     );
 
+    // R5 F3: the payload must be a JSON object for EVERY replay row, before
+    // kind dispatch. Events with no fields (`clearLabel`) or only optional
+    // fields (`noteSeen`) have no per-field shape check that could reject a
+    // non-object payload, so a row whose payload is `[]`, jsonb `null`, a
+    // number or a string would otherwise route into its branch and fold as if
+    // valid. `IS DISTINCT FROM 'object'` also covers a SQL NULL payload
+    // (defensive; the column is NOT NULL).
+    let _ = writeln!(
+        body,
+        "        if jsonb_typeof({loop}.payload) is distinct from 'object' then",
+        loop = names.loop_var
+    );
+    let _ = writeln!(
+        body,
+        "            raise exception 'DSL event payload for kind % must be a JSON object', {loop}.kind using errcode = '22023';",
+        loop = names.loop_var
+    );
+    let _ = writeln!(body, "        end if;");
+
     for (idx, ev) in spec.events.iter().enumerate() {
         emit_fold_event_branch(&mut body, spec, names, table, idx, ev);
     }
@@ -727,15 +753,22 @@ const JSON_NULL_LIT: &str = "E'null'";
 ///
 /// All wire validation (strict typeof, recursive shapes, safe-integer range)
 /// has already run unconditionally in the event branch's `dsl_chk_tN` calls,
-/// so extraction here is a plain projection. Scalar/enum fields use `->>`
-/// (text) followed by the column cast; a JSON null yields SQL `NULL`, which
-/// the cast preserves. List fields stay JSONB and use `->` wrapped in
+/// so extraction here is a plain projection. String/enum/bool scalars use
+/// `->>` (text) followed by the column cast; a JSON null yields SQL `NULL`,
+/// which the cast preserves. Integer/timestamp scalars use a numeric-first
+/// CASE over the jsonb value (`->`, not `->>`): integral JSON spellings such
+/// as `1.0` and `1e2` are stored by jsonb as numeric and render through `->>`
+/// as the original text (`'1.0'`), and `'1.0'::bigint` raises `22P02`; the
+/// `(jsonb)::numeric::bigint` path decodes them to the exact integer. SQL
+/// NULL (missing key) and jsonb `null` (explicit `Option` None) both project
+/// to SQL `NULL`. List fields stay JSONB and use `->` wrapped in
 /// `nullif(..., E'null'::jsonb)` so an explicit JSON `null` (or a missing
 /// key on a nullable shape) becomes SQL `NULL` and compares equal to a
 /// nullable state list under `IS NOT DISTINCT FROM`.
 fn render_event_member(member: &str, ev: Option<&EventDecl>, names: &SqlNames) -> String {
     let loop_var = &names.loop_var;
     let key = sql_lit(member);
+    let jv = format!("({loop_var}.payload -> {key})");
     let Some(ev_decl) = ev else {
         return format!("({loop_var}.payload ->> {key})");
     };
@@ -748,7 +781,11 @@ fn render_event_member(member: &str, ev: Option<&EventDecl>, names: &SqlNames) -
         other => other,
     };
     if matches!(inner, TypeExpr::List(_)) {
-        format!("nullif(({loop_var}.payload -> {key}), {JSON_NULL_LIT}::jsonb)")
+        format!("nullif({jv}, {JSON_NULL_LIT}::jsonb)")
+    } else if matches!(inner, TypeExpr::Int | TypeExpr::TimestampMs) {
+        format!(
+            "(case when {jv} is null or jsonb_typeof({jv}) = 'null' then null::bigint else ({jv}::numeric)::bigint end)"
+        )
     } else {
         let ty = pg_type(&names.proto, &field.ty);
         format!("({loop_var}.payload ->> {key})::{ty}")

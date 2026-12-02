@@ -8,8 +8,13 @@
 //! monotonic-deadline Python poller over structured `spawn status --json --all`
 //! output (so ended sessions such as `COMPLETED` are observable) that drives
 //! `"$SPAWN_BIN" tick` with per-subprocess timeouts clamped to the remaining
-//! deadline. Every `Run` redirects stdout and stderr into a pair of
-//! `mktemp`-created files (0600, removed by EXIT/INT/TERM traps); the Python
+//! deadline. A non-`COMPLETED` target state additionally requires the row's
+//! `live` JSON bool to be exactly `true`, so a stale ended row left in a
+//! live state cannot satisfy the wait. Every `Run` executes inside an
+//! isolating `( ... )` subshell and redirects stdout and stderr into a pair of
+//! `mktemp`-created files (0600, removed by EXIT/INT/TERM traps); the subshell
+//! confines shell special builtins (e.g. `run "exit" "0"`) so their status is
+//! captured as `last_rc` instead of terminating the gate. The Python
 //! helpers receive those file paths as positional argv and read the captured
 //! buffers as raw bytes, so trailing newlines, embedded NUL-free binary-ish
 //! content, and multi-megabyte output survive exactly (no command
@@ -480,6 +485,16 @@ def state_reached():
             continue
         if session and row.get("session_id") != session:
             continue
+        # R5 F1: a stale ended row left in a non-terminal state (e.g. a prior
+        # WAITING session whose execution has ended with live=false) must not
+        # satisfy a live transition target. The per-row `live` bool is the
+        # real liveness signal from `spawn status --json --all`; require the
+        # exact JSON `true` (missing/None/false/0 all fail). COMPLETED is
+        # itself the terminal/ended target state, so it matches with live
+        # either true or false — the poller probes --all precisely to observe
+        # ended COMPLETED sessions.
+        if wire_state != "COMPLETED" and row.get("live") is not True:
+            continue
         return True
     return False
 
@@ -749,8 +764,14 @@ fn emit_stmt(out: &mut String, stmt: &StepStmt) {
             // newlines and multi-megabyte output) stay on disk for the Python
             // helpers. `set +e` around the capture so a failing Run records
             // `last_rc` instead of aborting before assert_exit can inspect it.
+            // The command runs inside a `( ... )` subshell: a Run argv may name
+            // a shell special builtin (e.g. `run "exit" "0"` renders
+            // `'exit' '0'`, which is the `exit` builtin after quote removal),
+            // and without the subshell that builtin would terminate the whole
+            // gate before `last_rc=$?`/`assert_exit` run. The subshell's own
+            // status is exactly the captured Run result.
             let _ = writeln!(out, "set +e");
-            let _ = writeln!(out, "{cmd} > \"$_dsl_out_file\" 2> \"$_dsl_err_file\"");
+            let _ = writeln!(out, "( {cmd} ) > \"$_dsl_out_file\" 2> \"$_dsl_err_file\"");
             let _ = writeln!(out, "last_rc=$?");
             let _ = writeln!(out, "set -e");
             // Diagnostic-only view of stderr for assert_exit; the Python

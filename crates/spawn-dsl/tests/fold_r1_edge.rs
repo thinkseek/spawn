@@ -206,7 +206,7 @@ fn r3_numeric_wire_fields_enforce_safe_integer_domain_at_serde_boundary() {
     // One past the upper boundary is rejected for a concrete scalar.
     let too_big_scalar = r#"{"kind":"workStarted","taskId":9007199254740992,"workLabel":"w","altLabel":null,"tags":[]}"#;
     let err = serde_json::from_str::<R1WireEdgeEvent>(too_big_scalar)
-        .expect_err("2^53 must be rejected by dsl_deser_safe_i64");
+        .expect_err("2^53 must be rejected by dsl_deser_safe_integer_i64");
     assert!(err.to_string().contains("safe-integer range"), "{}", err);
 
     // Out-of-domain element inside a concrete List<Int>.
@@ -631,17 +631,40 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     assert!(sql.contains("for _e0 in select e.kind as kind, e.payload as payload"));
     assert!(sql.contains("_p9 := \"taskIdMirror\";"));
     assert!(sql.contains("_p11 := required_str;"));
-    // Assignment extraction now goes through plain typed extraction; the
-    // recursive chk call (below) owns validation.
+    // Assignment extraction for integer/timestamp leaves now goes through the
+    // R5 numeric-first NULL-preserving CASE: integral float spellings
+    // (`1.0`/`1e2`) cast via `numeric` to bigint instead of the text
+    // `->> ... ::bigint` path which raised 22P02 on `1.0`. The recursive
+    // chk call (below) still owns range/type validation.
     assert!(
-        sql.contains("\"order\" := (_e0.payload ->> E'taskId')::bigint;"),
-        "order extraction via _e0:\n{sql}"
+        sql.contains("\"order\" := (case when (_e0.payload -> E'taskId') is null"),
+        "order extraction uses the NULL-preserving numeric CASE:\n{sql}"
+    );
+    assert!(
+        sql.contains("else ((_e0.payload -> E'taskId')::numeric)::bigint end)"),
+        "taskId numeric-first integral-float cast:\n{sql}"
+    );
+    assert!(
+        sql.contains("jsonb_typeof((_e0.payload -> E'taskId')) = 'null'"),
+        "CASE must distinguish SQL NULL (missing key) from jsonb null:\n{sql}"
     );
 
     // Raw wire keys in event routing and extraction.
     assert!(sql.contains("if _e0.kind = E'workStarted' then"));
     assert!(sql.contains("(_e0.payload ->> E'workLabel')::text"));
-    assert!(sql.contains("(_e0.payload ->> E'taskId')::bigint"));
+    // R5 F3: every replay row passes the top-of-loop object guard BEFORE kind
+    // dispatch, so array/jsonb-null/scalar payloads raise 22023 even for
+    // zero-field or optional-only events (clearLabel/noteSeen).
+    assert!(
+        sql.contains("if jsonb_typeof(_e0.payload) is distinct from 'object' then"),
+        "R5 top-of-loop object guard:\n{sql}"
+    );
+    assert!(
+        sql.contains(
+            "raise exception 'DSL event payload for kind % must be a JSON object', _e0.kind using errcode = '22023';"
+        ),
+        "R5 object guard diagnostic with SQLSTATE 22023:\n{sql}"
+    );
 
     // ---- F10/R4 SQL: presence guards for required explicit Option fields ----
     assert!(
@@ -828,14 +851,91 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
         rust.contains("dsl_check_t7(item.as_ref())?"),
         "List<Option<T>> recursion re-borrows the element:\n{rust}"
     );
-    // Wrappers decode the concrete type with the native serde path; generic
-    // targets use the turbofish form.
-    assert!(rust.contains("fn dsl_deser_t0<'de, D>(deserializer: D) -> Result<i64, D::Error>"));
-    assert!(rust.contains("let value = i64::deserialize(deserializer)?;"));
-    assert!(rust.contains("let value = Option::<String>::deserialize(deserializer)?;"));
-    assert!(rust.contains("let value = Vec::<Vec<i64>>::deserialize(deserializer)?;"));
-    assert!(rust.contains("dsl_check_t0(value).map_err(D::Error::custom)?"));
-    assert!(rust.contains("dsl_check_t2(value.as_ref()).map_err(D::Error::custom)?"));
+    // R5 F4 wrappers: integer leaves route through the shared f64-aware safe
+    // decoder (accepts `1.0`/`1e2` via visit_f64); Option/List shapes install
+    // recursive visitors/seeds calling the CHILD shape wrapper, so integer
+    // routing reaches `Vec<Vec<i64>>` and `Vec<Option<i64>>` leaves.
+    assert!(
+        rust.contains(
+            "fn dsl_deser_safe_integer_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>"
+        ),
+        "shared f64-aware safe-int decoder emitted:\n{rust}"
+    );
+    assert!(
+        rust.contains("deserializer.deserialize_any(DslSafeIntegerVisitor)"),
+        "safe decoder uses deserialize_any to reach visit_f64:\n{rust}"
+    );
+    assert!(
+        rust.contains("fn visit_f64<E>(self, value: f64) -> Result<i64, E>"),
+        "safe visitor implements visit_f64:\n{rust}"
+    );
+    assert!(
+        rust.contains(
+            "an integral number within the safe-integer range [-9007199254740991, 9007199254740991]"
+        ),
+        "f64 rejection names the safe domain:\n{rust}"
+    );
+    assert!(
+        rust.contains("let value = dsl_deser_safe_integer_i64(deserializer)?"),
+        "t0 integer wrapper routes through the safe decoder:\n{rust}"
+    );
+    // t2 = Option<String>: custom Option visitor delegates Some to t1.
+    assert!(
+        rust.contains("let value = deserializer.deserialize_option(DslOptionVisitorT2)?"),
+        "Option wrapper uses a recursive option visitor:\n{rust}"
+    );
+    assert!(rust.contains("struct DslOptionVisitorT2;"));
+    assert!(
+        rust.contains("dsl_deser_t1(deserializer).map(Some)"),
+        "Option<String> Some delegates to the String child wrapper:\n{rust}"
+    );
+    // R5 null dispatch: internally-tagged enums buffer JSON null as
+    // Content::Unit and ContentDeserializer routes it to visit_unit (serde's
+    // own OptionVisitor overrides both visit_none and visit_unit). Every
+    // generated Option visitor must map visit_unit to None or explicit null
+    // Option fields fail before the checker runs.
+    assert!(
+        rust.contains("fn visit_unit<E>(self) -> Result<Option<String>, E>"),
+        "t2 Option visitor maps Content::Unit (JSON null) to None:\n{rust}"
+    );
+    assert!(
+        rust.contains("fn visit_unit<E>(self) -> Result<Option<i64>, E>"),
+        "integer Option visitors (t6/t7) map JSON null to None:\n{rust}"
+    );
+    // t10 = Vec<Vec<i64>>: sequence visitor + seed delegating to t4
+    // (Vec<i64>), whose own seed delegates to the t0 safe decoder.
+    assert!(
+        rust.contains("let value = deserializer.deserialize_seq(DslListVisitorT10)?"),
+        "List<List<Int>> wrapper uses a recursive sequence visitor:\n{rust}"
+    );
+    assert!(rust.contains("struct DslListSeedT10;"));
+    assert!(
+        rust.contains("impl<'de> serde::de::DeserializeSeed<'de> for DslListSeedT10 {"),
+        "list element seed implements DeserializeSeed:\n{rust}"
+    );
+    assert!(
+        rust.contains("while let Some(item) = seq.next_element_seed(DslListSeedT10)?"),
+        "sequence visitor pulls elements through the seed:\n{rust}"
+    );
+    assert!(
+        rust.contains("dsl_deser_t4(deserializer)"),
+        "t10 seed delegates each inner Vec<i64> to t4:\n{rust}"
+    );
+    assert!(
+        rust.contains("dsl_deser_t0(deserializer)"),
+        "nested integer leaf reaches the t0 wrapper from the t4 seed:\n{rust}"
+    );
+    // t11 = Vec<Option<i64>>: its seed calls t7 (Option<Int>), whose visitor
+    // maps Some through t0 — the `[1.0, null, 2e0]` path.
+    assert!(
+        rust.contains("dsl_deser_t7(deserializer)"),
+        "t11 seed delegates Option<i64> elements to t7:\n{rust}"
+    );
+    assert!(
+        rust.contains("dsl_deser_t0(deserializer).map(Some)"),
+        "Option<Int> visitor routes Some through the safe t0 decoder:\n{rust}"
+    );
+    assert!(rust.contains("dsl_check_t10(&value).map_err(D::Error::custom)?"));
     // Every event/state field carries a wrapper for its effective shape.
     assert!(
         rust.contains(
@@ -1030,6 +1130,154 @@ fn r4_nested_probe_accepts_recursive_shapes_and_rejects_bad_values() {
                 || msg.contains("expected"),
             "{label}: unexpected error: {msg}"
         );
+    }
+}
+
+#[test]
+fn r5_integral_float_tokens_accepted_at_every_depth() {
+    // R5 F4: the unified safe-integer boundary accepts integral float tokens
+    // (`1.0`, `1e2`) exactly at every nesting depth on the Rust serde path.
+    let work = r#"{"kind":"workStarted","taskId":1.0,"workLabel":"w","altLabel":null,"tags":[]}"#;
+    let ev: R1WireEdgeEvent = serde_json::from_str(work).expect("taskId 1.0 decodes as i64 1");
+    match &ev {
+        R1WireEdgeEvent::WorkStarted { task_id, .. } => assert_eq!(*task_id, 1),
+        other => panic!("expected WorkStarted, got {other:?}"),
+    }
+
+    let work_exp =
+        r#"{"kind":"workStarted","taskId":1e2,"workLabel":"w","altLabel":null,"tags":[]}"#;
+    let ev: R1WireEdgeEvent =
+        serde_json::from_str(work_exp).expect("taskId 1e2 decodes as i64 100");
+    match &ev {
+        R1WireEdgeEvent::WorkStarted { task_id, .. } => assert_eq!(*task_id, 100),
+        other => panic!("expected WorkStarted, got {other:?}"),
+    }
+
+    // Recursive shapes: List<List<Int>> and List<Option<Int>> leaves must route
+    // through the same f64-aware safe decoder via the child wrappers.
+    let nested =
+        r#"{"kind":"nestedProbe","grid":[[1.0],[2e0]],"opt_elems":[1.0,null,2e0],"phases":[]}"#;
+    let ev: R1WireEdgeEvent =
+        serde_json::from_str(nested).expect("integral floats decode through recursive shapes");
+    match ev {
+        R1WireEdgeEvent::NestedProbe {
+            grid, opt_elems, ..
+        } => {
+            assert_eq!(grid, vec![vec![1], vec![2]]);
+            assert_eq!(opt_elems, vec![Some(1), None, Some(2)]);
+        }
+        other => panic!("expected NestedProbe, got {other:?}"),
+    }
+
+    // Fold-less unfolded event with a plain scalar float token.
+    let unfolded = r#"{"kind":"unfoldedProbe","task_id":1.0,"grid":[],"maybe":null}"#;
+    let ev: R1WireEdgeEvent = serde_json::from_str(unfolded).expect("unfolded task_id 1.0 decodes");
+    match ev {
+        R1WireEdgeEvent::UnfoldedProbe { task_id, .. } => assert_eq!(task_id, 1),
+        other => panic!("expected UnfoldedProbe, got {other:?}"),
+    }
+
+    // intListProbe exercises the remaining integer shape ids: concrete
+    // List<Int>, TimestampMs, Option<TimestampMs>, Option<Int>, optional Int.
+    let ints = r#"{"kind":"intListProbe","nums":[1.0,2e0],"when_ms":100.0,"maybe_ms":2e3,"maybe_count":3.0,"maybe_extra":4e0,"stamps":[5.0,6e1]}"#;
+    let ev: R1WireEdgeEvent =
+        serde_json::from_str(ints).expect("integral float tokens decode on every integer shape");
+    match ev {
+        R1WireEdgeEvent::IntListProbe {
+            nums,
+            when_ms,
+            maybe_ms,
+            maybe_count,
+            maybe_extra,
+            stamps,
+        } => {
+            assert_eq!(nums, vec![1, 2]);
+            assert_eq!(when_ms, 100);
+            assert_eq!(maybe_ms, Some(2000));
+            assert_eq!(maybe_count, Some(3));
+            assert_eq!(maybe_extra, Some(4));
+            assert_eq!(stamps, vec![5, 60]);
+        }
+        other => panic!("expected IntListProbe, got {other:?}"),
+    }
+}
+
+#[test]
+fn r5_integral_float_tokens_rejected_at_every_depth() {
+    // R5 F4 negatives: fractional tokens, over-2^53 float spellings, wrong
+    // types and non-finite tokens are rejected at every nesting depth.
+    let bad: &[(&str, &str)] = &[
+        (
+            "taskId fractional",
+            r#"{"kind":"workStarted","taskId":1.5,"workLabel":"w","altLabel":null,"tags":[]}"#,
+        ),
+        (
+            "taskId 2^53 float",
+            r#"{"kind":"workStarted","taskId":9007199254740992.0,"workLabel":"w","altLabel":null,"tags":[]}"#,
+        ),
+        (
+            "taskId string",
+            r#"{"kind":"workStarted","taskId":"1","workLabel":"w","altLabel":null,"tags":[]}"#,
+        ),
+        (
+            "taskId bool",
+            r#"{"kind":"workStarted","taskId":true,"workLabel":"w","altLabel":null,"tags":[]}"#,
+        ),
+        (
+            "grid fractional",
+            r#"{"kind":"nestedProbe","grid":[[1.5]],"opt_elems":[],"phases":[]}"#,
+        ),
+        (
+            "grid 2^53 float",
+            r#"{"kind":"nestedProbe","grid":[[9007199254740992.0]],"opt_elems":[],"phases":[]}"#,
+        ),
+        (
+            "opt_elems fractional",
+            r#"{"kind":"nestedProbe","grid":[],"opt_elems":[1.5],"phases":[]}"#,
+        ),
+        (
+            "opt_elems 2^53 float",
+            r#"{"kind":"nestedProbe","grid":[],"opt_elems":[9007199254740992.0],"phases":[]}"#,
+        ),
+        (
+            "nums fractional",
+            r#"{"kind":"intListProbe","nums":[1.5],"when_ms":0,"maybe_ms":null,"maybe_count":null,"stamps":[]}"#,
+        ),
+        (
+            "maybe_count string",
+            r#"{"kind":"intListProbe","nums":[],"when_ms":0,"maybe_ms":null,"maybe_count":"3","stamps":[]}"#,
+        ),
+        (
+            "NaN token",
+            r#"{"kind":"workStarted","taskId":NaN,"workLabel":"w","altLabel":null,"tags":[]}"#,
+        ),
+        (
+            "Infinity token",
+            r#"{"kind":"workStarted","taskId":Infinity,"workLabel":"w","altLabel":null,"tags":[]}"#,
+        ),
+    ];
+    for (label, raw) in bad {
+        let err = serde_json::from_str::<R1WireEdgeEvent>(raw)
+            .expect_err(&format!("{label} must be rejected"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("safe-integer range")
+                || msg.contains("invalid type")
+                || msg.contains("expected")
+                || msg.contains("number"),
+            "{label}: {msg}"
+        );
+    }
+
+    // The exact 2^53 float token must name the safe domain at scalar and
+    // nested depths (the generic type-error arm is not enough for F4).
+    for raw in [
+        r#"{"kind":"workStarted","taskId":9007199254740992.0,"workLabel":"w","altLabel":null,"tags":[]}"#,
+        r#"{"kind":"nestedProbe","grid":[[9007199254740992.0]],"opt_elems":[],"phases":[]}"#,
+        r#"{"kind":"nestedProbe","grid":[],"opt_elems":[9007199254740992.0],"phases":[]}"#,
+    ] {
+        let err = serde_json::from_str::<R1WireEdgeEvent>(raw).expect_err("2^53 float rejected");
+        assert!(err.to_string().contains("safe-integer range"), "{}", err);
     }
 }
 

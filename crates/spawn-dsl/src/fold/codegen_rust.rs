@@ -10,14 +10,22 @@
 //! (`opt.as_ref() == Some(&place)` / `opt.as_deref() == Some("lit")`), so no
 //! non-Copy value is moved out of `&mut self` and no alignment clone is
 //! emitted. Every event/state field carries a ShapeTable-driven
-//! `dsl_deser_tN` wrapper that decodes the concrete Rust type through the
-//! native serde path (preserving the derive `missing field \`<raw>\``
-//! diagnostic for required explicit `Option<T>` fields) and then runs the
-//! recursive `dsl_check_tN` validator: strict typed recursion through nested
-//! `List`/`Option`/enum shapes and the shared safe-integer domain
-//! ±9007199254740991 at every integer leaf — the Rust mirror of the SQL
-//! `dsl_chk_tN` functions and the TypeScript recursive guards. Keyword fields
-//! map to suffix idents (`self_`/`super_`/`crate_`) or raw idents
+//! `dsl_deser_tN` wrapper for its effective shape. Integer/timestamp leaves
+//! decode through one shared f64-aware safe-integer visitor
+//! (`dsl_deser_safe_integer_i64`) so integral float spellings (`1.0`,
+//! `1e2`) reachable via `Visitor::visit_f64` are accepted inside the
+//! ±9007199254740991 domain while fractional/out-of-range/non-numeric
+//! tokens are rejected; `Option`/`List` shape wrappers install recursive
+//! `Visitor`/`DeserializeSeed` implementations that delegate each leaf to
+//! the child shape's wrapper, so the same routing reaches every nesting
+//! depth (`Vec<Vec<i64>>`, `Vec<Option<i64>>`, …) while the field keeps
+//! its concrete Rust type and the derive `missing field \`<raw>\``
+//! diagnostic for required explicit `Option<T>` fields is preserved. Every
+//! decoded value then runs the recursive `dsl_check_tN` validator: strict
+//! typed recursion through `List`/`Option`/enum shapes and the shared
+//! safe-integer domain at every integer leaf — the Rust mirror of the SQL
+//! `dsl_chk_tN` functions and the TypeScript recursive guards. Keyword
+//! fields map to suffix idents (`self_`/`super_`/`crate_`) or raw idents
 //! (`r#gen`/`r#union`, …) while always keeping `#[serde(rename = "<raw>")]`.
 
 use std::collections::BTreeSet;
@@ -27,40 +35,132 @@ use crate::fold::ast::{BinOp, EnumDecl, EventDecl, Expr, ProtocolSpec, TypeExpr}
 use crate::fold::codegen_sql::to_snake;
 use crate::fold::shape::{ShapeTable, effective_field_shape};
 
-/// Emit the recursive shape checkers and the per-attached-shape serde
-/// wrappers driven by the shared [`ShapeTable`] (R4 F3/F4/F6/F7).
+/// Emit the recursive shape checkers and the per-shape serde boundary
+/// wrappers driven by the shared [`ShapeTable`] (R4 F3/F4/F6/F7; R5 F4
+/// integral-float parity).
 ///
 /// For every interned [`TypeExpr`] shape the artifact gets a typed
 /// `dsl_check_t<N>(...) -> Result<(), String>` that recurses through
 /// `Option`/`Vec` and enforces the safe-integer domain at every integer
-/// leaf. For each shape actually attached to a struct field (an event's
-/// effective shape or a state field type) it additionally gets a concrete
-/// `dsl_deser_t<N>` `deserialize_with` wrapper: the field's concrete Rust
-/// type is decoded with serde's native derive path (preserving missing-field
-/// and type-mismatch diagnostics), then the recursive checker runs.
-fn emit_shape_boundary(out: &mut String, spec: &ProtocolSpec, table: &ShapeTable) {
-    let mut attached: BTreeSet<usize> = BTreeSet::new();
-    for ev in &spec.events {
-        for f in &ev.fields {
-            attached.insert(table.id_of(&effective_field_shape(f)));
-        }
-    }
-    for sf in &spec.state.fields {
-        attached.insert(table.id_of(&sf.ty));
-    }
-
+/// leaf, AND a concrete `dsl_deser_t<N>` `deserialize_with` wrapper whose
+/// signature returns `rust_type(shape)` (the field's exact concrete Rust
+/// type). Integer/timestamp wrappers route through the shared f64-aware
+/// safe decoder; `Option`/`List` wrappers are recursive visitors that call
+/// the child shape's wrapper, so float integral tokens are normalized at
+/// every depth; scalar/enum leaves use the native serde path. Emitting a
+/// wrapper for EVERY shape (not only field-attached roots) guarantees the
+/// recursive child calls always resolve and no wrapper is dead code.
+fn emit_shape_boundary(out: &mut String, table: &ShapeTable) {
     let _ = writeln!(
         out,
-        "/// Generated recursive wire-shape validators (R4 F3/F4): one typed checker\n/// per interned `TypeExpr` shape, mirroring the SQL `{{proto}}_dsl_chk_tN`\n/// PL/pgSQL functions and the TypeScript recursive guards. Every integer\n/// leaf is checked against the JavaScript safe-integer domain."
+        "/// Generated recursive wire-shape validators and serde boundaries (R4\n/// F3/F4, R5 F4): one typed checker and one decoder wrapper per interned\n/// `TypeExpr` shape, mirroring the SQL `{{proto}}_dsl_chk_tN` PL/pgSQL\n/// functions and the TypeScript recursive guards. Every integer leaf is\n/// checked against the JavaScript safe-integer domain; integral float\n/// spellings (`1.0`, `1e2`) decode through the shared f64-aware visitor."
     );
     for (id, ty) in table.shapes().iter().enumerate() {
         emit_checker_fn(out, table, id, ty);
     }
     let _ = writeln!(out);
-    for id in &attached {
-        emit_deser_wrapper(out, *id, &table.shapes()[*id]);
+    if table.shapes().iter().any(is_integer_like_shape) {
+        emit_safe_integer_decoder(out);
+    }
+    for (id, ty) in table.shapes().iter().enumerate() {
+        emit_deser_wrapper(out, table, id, ty);
     }
     let _ = writeln!(out);
+}
+
+/// Whether a shape is an integer-family leaf (`Int` or `TimestampMs`; both
+/// lower to `i64` and share the safe-integer wire domain).
+fn is_integer_like_shape(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Int | TypeExpr::TimestampMs)
+}
+
+/// Emit the shared f64-aware safe-integer decoder used by every
+/// `Int`/`TimestampMs` shape wrapper.
+///
+/// serde_json represents integral float spellings (`1.0`, `1e2`) as
+/// `visit_f64` events, which the derived `i64` visitor rejects; this visitor
+/// accepts exactly the tokens that are finite, integral, and inside
+/// ±9007199254740991 (the same domain as the `dsl_check_tN` checkers, the
+/// SQL numeric-first CASE/checks, and `Number.isSafeInteger`), and reports
+/// every other token as an `invalid_value` serde error whose message names
+/// the domain (the R5 parity tests pin that substring).
+fn emit_safe_integer_decoder(out: &mut String) {
+    out.push_str(
+        r#"/// Shared safe-integer decoder (R5 F4 parity with SQL/TS). Accepts native
+/// integer tokens in the safe range AND integral finite float tokens such as
+/// `1.0`/`1e2` (which reach `visit_f64` through serde_json); rejects
+/// fractional, out-of-range, and non-numeric tokens.
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::float_cmp
+)]
+fn dsl_deser_safe_integer_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct DslSafeIntegerVisitor;
+
+    impl serde::de::Visitor<'_> for DslSafeIntegerVisitor {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(
+                "an integer in the safe-integer range [-9007199254740991, 9007199254740991]",
+            )
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
+                return Err(E::invalid_value(
+                    serde::de::Unexpected::Signed(value),
+                    &"an integer within the safe-integer range [-9007199254740991, 9007199254740991]",
+                ));
+            }
+            Ok(value)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            if value > 9_007_199_254_740_991_u64 {
+                return Err(E::invalid_value(
+                    serde::de::Unexpected::Unsigned(value),
+                    &"an integer within the safe-integer range [-9007199254740991, 9007199254740991]",
+                ));
+            }
+            Ok(value as i64)
+        }
+
+        fn visit_f64<E>(self, value: f64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            const MIN_SAFE: f64 = -9_007_199_254_740_991.0_f64;
+            const MAX_SAFE: f64 = 9_007_199_254_740_991.0_f64;
+            if value.is_finite() && value.fract() == 0.0 && (MIN_SAFE..=MAX_SAFE).contains(&value)
+            {
+                Ok(value as i64)
+            } else {
+                Err(E::invalid_value(
+                    serde::de::Unexpected::Float(value),
+                    &"an integral number within the safe-integer range [-9007199254740991, 9007199254740991]",
+                ))
+            }
+        }
+    }
+
+    deserializer.deserialize_any(DslSafeIntegerVisitor)
+}
+
+"#,
+    );
 }
 
 /// Whether the checker for `ty` takes its value by value. Scalar `Copy`
@@ -160,27 +260,81 @@ fn emit_checker_fn(out: &mut String, table: &ShapeTable, id: usize, ty: &TypeExp
     }
 }
 
-/// Emit one concrete `dsl_deser_t<N>` serde wrapper for an attached shape.
-fn emit_deser_wrapper(out: &mut String, id: usize, ty: &TypeExpr) {
+/// Emit one concrete `dsl_deser_t<N>` serde boundary wrapper for shape `ty`
+/// (whose Rust type is exactly [`rust_type`]). The signature line is shared
+/// by every arm so the generated `deserialize_with` markers stay uniform.
+fn emit_deser_wrapper(out: &mut String, table: &ShapeTable, id: usize, ty: &TypeExpr) {
     let rty = rust_type(ty);
-    // In expression position a generic type needs the turbofish form
-    // (`Option::<String>::deserialize`); `Option<String>::deserialize` is
-    // parsed as chained comparisons.
+    let _ = writeln!(
+        out,
+        "/// Serde boundary decoder for shape `t{id}` (`{rty}`). Integer leaves\n/// use the f64-aware safe decoder; `Option`/`List` recurse through child\n/// wrappers; scalar/enum leaves use the native serde path. The decoded\n/// value then runs the recursive `dsl_check_t{id}` validator.\nfn dsl_deser_t{id}<'de, D>(deserializer: D) -> Result<{rty}, D::Error>\nwhere\n    D: serde::Deserializer<'de>,\n{{"
+    );
+    match ty {
+        TypeExpr::Int | TypeExpr::TimestampMs => emit_wrapper_integer_body(out, id),
+        TypeExpr::Option(inner) => emit_wrapper_option_body(out, table, id, inner),
+        TypeExpr::List(inner) => emit_wrapper_list_body(out, table, id, inner),
+        // String / CommitId / Bool / protocol enum: native derive decoding
+        // already enforces the concrete scalar/enum type and its diagnostics.
+        leaf => emit_wrapper_native_body(out, id, leaf),
+    }
+}
+
+/// Body for an `Int`/`TimestampMs` wrapper: the shared safe-integer visitor
+/// (accepts integral float tokens), then the uniform range checker.
+fn emit_wrapper_integer_body(out: &mut String, id: usize) {
+    let _ = writeln!(
+        out,
+        "    let value = dsl_deser_safe_integer_i64(deserializer)?;\n    dsl_check_t{id}(value).map_err(D::Error::custom)?;\n    Ok(value)\n}}\n"
+    );
+}
+
+/// Body + recursive visitor for an `Option<inner>` wrapper. `visit_none`
+/// yields `None`; `visit_some` delegates to the child shape wrapper so the
+/// inner leaf (possibly an integer or a nested list) gets the same routing.
+fn emit_wrapper_option_body(out: &mut String, table: &ShapeTable, id: usize, inner: &TypeExpr) {
+    let child = table.id_of(inner);
+    let rty = rust_type(&TypeExpr::Option(Box::new(inner.clone())));
+    let inner_rty = rust_type(inner);
+    let _ = writeln!(
+        out,
+        "    let value = deserializer.deserialize_option(DslOptionVisitorT{id})?;\n    dsl_check_t{id}(value.as_ref()).map_err(D::Error::custom)?;\n    Ok(value)\n}}\n\n/// Recursive `Option` visitor for shape `t{id}` (`{rty}`); `Some` delegates\n/// to the child wrapper `dsl_deser_t{child}` (`{inner_rty}`).\nstruct DslOptionVisitorT{id};\n\nimpl<'de> serde::de::Visitor<'de> for DslOptionVisitorT{id} {{\n    type Value = {rty};\n\n    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n        formatter.write_str(\"an optional value\")\n    }}\n\n    fn visit_none<E>(self) -> Result<{rty}, E>\n    where\n        E: serde::de::Error,\n    {{\n        Ok(None)\n    }}\n\n    fn visit_unit<E>(self) -> Result<{rty}, E>\n    where\n        E: serde::de::Error,\n    {{\n        Ok(None)\n    }}\n\n    fn visit_some<D2>(self, deserializer: D2) -> Result<{rty}, D2::Error>\n    where\n        D2: serde::Deserializer<'de>,\n    {{\n        dsl_deser_t{child}(deserializer).map(Some)\n    }}\n}}\n"
+    );
+}
+
+/// Body + seed/visitor pair for a `List<inner>` wrapper. The sequence
+/// visitor accumulates `Vec<inner_rty>` and each element is decoded through
+/// a `DeserializeSeed` that calls the child shape wrapper, which is what
+/// routes `[[1.0]]` / `[1.0, null, 2e0]` through the integer-aware decoder
+/// at arbitrary depth.
+fn emit_wrapper_list_body(out: &mut String, table: &ShapeTable, id: usize, inner: &TypeExpr) {
+    let child = table.id_of(inner);
+    let rty = rust_type(&TypeExpr::List(Box::new(inner.clone())));
+    let inner_rty = rust_type(inner);
+    let _ = writeln!(
+        out,
+        "    let value = deserializer.deserialize_seq(DslListVisitorT{id})?;\n    dsl_check_t{id}(&value).map_err(D::Error::custom)?;\n    Ok(value)\n}}\n\n/// Element seed for shape `t{id}` (`{rty}`); each element delegates to\n/// child wrapper `dsl_deser_t{child}` (`{inner_rty}`).\nstruct DslListSeedT{id};\n\nimpl<'de> serde::de::DeserializeSeed<'de> for DslListSeedT{id} {{\n    type Value = {inner_rty};\n\n    fn deserialize<D2>(self, deserializer: D2) -> Result<{inner_rty}, D2::Error>\n    where\n        D2: serde::Deserializer<'de>,\n    {{\n        dsl_deser_t{child}(deserializer)\n    }}\n}}\n\n/// Sequence visitor for shape `t{id}` (`{rty}`), accumulating elements via\n/// `DslListSeedT{id}`.\nstruct DslListVisitorT{id};\n\nimpl<'de> serde::de::Visitor<'de> for DslListVisitorT{id} {{\n    type Value = {rty};\n\n    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n        formatter.write_str(\"a sequence\")\n    }}\n\n    fn visit_seq<A>(self, mut seq: A) -> Result<{rty}, A::Error>\n    where\n        A: serde::de::SeqAccess<'de>,\n    {{\n        let mut items = Vec::new();\n        while let Some(item) = seq.next_element_seed(DslListSeedT{id})? {{\n            items.push(item);\n        }}\n        Ok(items)\n    }}\n}}\n"
+    );
+}
+
+/// Body for a scalar/enum leaf wrapper: native serde decode with the
+/// turbofish target form (in expression position a generic target needs
+/// `T::<...>::deserialize`; leaf targets are non-generic but the conversion
+/// stays general), then the checker with the argument form matching its
+/// signature (Copy leaves by value, reference-shaped leaves by `&value`).
+fn emit_wrapper_native_body(out: &mut String, id: usize, ty: &TypeExpr) {
+    let rty = rust_type(ty);
     let deser_target = match rty.find('<') {
         Some(idx) => format!("{}::<{}", &rty[..idx], &rty[idx + 1..]),
         None => rty.clone(),
     };
-    // Convert the owned decoded value to the checker's argument form:
-    // Copy leaves by value, reference-shaped checkers by `&value`, and
-    // nullable checkers (`Option<&T>`) via `value.as_ref()`.
-    let check_arg = match ty {
-        TypeExpr::Option(_) => "value.as_ref()",
-        ty if checker_takes_value(ty) => "value",
-        _ => "&value",
+    let check_arg = if checker_takes_value(ty) {
+        "value"
+    } else {
+        "&value"
     };
     let _ = writeln!(
         out,
-        "/// Serde boundary decoder for field shape `t{id}` (`{rty}`): decode the\n/// concrete type through serde's native derive path, then run the recursive\n/// shape/safe-integer check.\nfn dsl_deser_t{id}<'de, D>(deserializer: D) -> Result<{rty}, D::Error>\nwhere\n    D: serde::Deserializer<'de>,\n{{\n    let value = {deser_target}::deserialize(deserializer)?;\n    dsl_check_t{id}({check_arg}).map_err(D::Error::custom)?;\n    Ok(value)\n}}\n"
+        "    let value = {deser_target}::deserialize(deserializer)?;\n    dsl_check_t{id}({check_arg}).map_err(D::Error::custom)?;\n    Ok(value)\n}}\n"
     );
 }
 
@@ -198,7 +352,7 @@ pub fn emit_rust(spec: &ProtocolSpec) -> String {
     let _ = writeln!(out, "use serde::de::Error as _;");
     let _ = writeln!(out);
 
-    emit_shape_boundary(&mut out, spec, &table);
+    emit_shape_boundary(&mut out, &table);
     emit_rust_enums(&mut out, spec);
     emit_rust_events(&mut out, spec, &table);
     emit_rust_state(&mut out, spec, &table);

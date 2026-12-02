@@ -746,3 +746,95 @@ test("r1_wire_edge R4 keyword/nested/unfolded probes validate recursively withou
     assert.equal(applyR1WireEdgeEvent(board, ev), board, `${ev.kind} has no fold rule`);
   }
 });
+
+test("r1_wire_edge R5 integral float tokens decode across recursive TS shapes", () => {
+  // R5 F4 parity: raw JSON spellings `1.0` and `1e2` are integral numbers
+  // after JSON.parse (JS has no int/float split); the shared safe-integer
+  // predicate (Number.isInteger && Number.isSafeInteger) must accept them at
+  // every nesting depth, mirroring the Rust f64-aware visitor and the SQL
+  // numeric-first CASE.
+  const parse = (raw: string): unknown => JSON.parse(raw);
+
+  const workFloat = parse(
+    '{"kind":"workStarted","taskId":1.0,"workLabel":"w","altLabel":null,"tags":[]}',
+  );
+  assert.equal(isR1WireEdgeEvent(workFloat), true, "taskId 1.0 accepted");
+  const board1 = applyR1WireEdgeEvent(defaultWireBoard(), workFloat as R1WireEdgeEvent);
+  assert.equal(board1.count, 1);
+  assert.equal(board1.p_count, 1);
+  assert.equal(board1.order, 1);
+  assert.equal(board1.ev_collision_probe, 1);
+  assert.equal(board1.phase, "working");
+  assert.equal(board1.label, "w");
+
+  const workExp = parse(
+    '{"kind":"workStarted","taskId":1e2,"workLabel":"w","altLabel":null,"tags":[]}',
+  );
+  assert.equal(isR1WireEdgeEvent(workExp), true, "taskId 1e2 accepted");
+  const board2 = applyR1WireEdgeEvent(defaultWireBoard(), workExp as R1WireEdgeEvent);
+  assert.equal(board2.count, 100);
+  assert.equal(board2.p_count, 100);
+  assert.equal(board2.order, 100);
+
+  // Recursive shapes carry the float tokens at leaf depth.
+  const nestedFloat = parse(
+    '{"kind":"nestedProbe","grid":[[1.0],[2e0]],"opt_elems":[1.0,null,2e0],"phases":[]}',
+  );
+  assert.equal(isR1WireEdgeEvent(nestedFloat), true, "integral floats through grid/opt_elems");
+  const nestedRec = nestedFloat as { grid: number[][]; opt_elems: (number | null)[] };
+  assert.deepEqual(nestedRec.grid, [[1], [2]]);
+  assert.deepEqual(nestedRec.opt_elems, [1, null, 2]);
+
+  const unfoldedFloat = parse(
+    '{"kind":"unfoldedProbe","task_id":1.0,"grid":[],"maybe":null}',
+  );
+  assert.equal(isR1WireEdgeEvent(unfoldedFloat), true, "unfolded task_id 1.0 accepted");
+
+  const intsFloat = parse(
+    '{"kind":"intListProbe","nums":[1.0,2e0],"when_ms":100.0,"maybe_ms":2e3,"maybe_count":3.0,"maybe_extra":4e0,"stamps":[5.0,6e1]}',
+  );
+  assert.equal(isR1WireEdgeEvent(intsFloat), true, "float tokens on every integer shape");
+  const intsBoard = applyR1WireEdgeEvent(defaultWireBoard(), intsFloat as R1WireEdgeEvent);
+  assert.deepEqual(intsBoard.num_list, [1, 2]);
+  assert.equal(intsBoard.last_ms, 100);
+  assert.equal(intsBoard.maybe_ms_state, 2000);
+  assert.equal(intsBoard.opt_count, 3);
+  assert.deepEqual(intsBoard.stamp_list, [5, 60]);
+
+  // Negative raw tokens: fractional, over-2^53 float spelling, wrong types.
+  const badRaw: Array<[string, string]> = [
+    ["taskId fractional", '{"kind":"workStarted","taskId":1.5,"workLabel":"w","altLabel":null,"tags":[]}'],
+    ["taskId 2^53 float", '{"kind":"workStarted","taskId":9007199254740992.0,"workLabel":"w","altLabel":null,"tags":[]}'],
+    ["taskId string", '{"kind":"workStarted","taskId":"1","workLabel":"w","altLabel":null,"tags":[]}'],
+    ["taskId bool", '{"kind":"workStarted","taskId":true,"workLabel":"w","altLabel":null,"tags":[]}'],
+    ["grid fractional", '{"kind":"nestedProbe","grid":[[1.5]],"opt_elems":[],"phases":[]}'],
+    ["grid 2^53 float", '{"kind":"nestedProbe","grid":[[9007199254740992.0]],"opt_elems":[],"phases":[]}'],
+    ["opt_elems fractional", '{"kind":"nestedProbe","grid":[],"opt_elems":[1.5],"phases":[]}'],
+    ["opt_elems 2^53 float", '{"kind":"nestedProbe","grid":[],"opt_elems":[9007199254740992.0],"phases":[]}'],
+    ["nums fractional", '{"kind":"intListProbe","nums":[1.5],"when_ms":0,"maybe_ms":null,"maybe_count":null,"stamps":[]}'],
+    ["maybe_count string", '{"kind":"intListProbe","nums":[],"when_ms":0,"maybe_ms":null,"maybe_count":"3","stamps":[]}'],
+  ];
+  for (const [label, raw] of badRaw) {
+    assert.equal(isR1WireEdgeEvent(parse(raw)), false, `${label} rejected`);
+  }
+
+  // NaN/Infinity are not valid JSON tokens: JSON.parse itself must reject
+  // them, and direct in-memory values fail the safe-integer predicate too.
+  for (const token of ["NaN", "Infinity", "-Infinity"]) {
+    assert.throws(
+      () => JSON.parse(`{"kind":"workStarted","taskId":${token},"workLabel":"w","altLabel":null,"tags":[]}`),
+      SyntaxError,
+      `raw ${token} is not JSON`,
+    );
+  }
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "workStarted", taskId: Number.NaN, workLabel: "w", altLabel: null, tags: [] }),
+    false,
+    "NaN value rejected",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "workStarted", taskId: Number.POSITIVE_INFINITY, workLabel: "w", altLabel: null, tags: [] }),
+    false,
+    "Infinity value rejected",
+  );
+});

@@ -453,7 +453,7 @@ dsl_json_metric() {
 }
 # step: json assertions and metric extraction
 set +e
-'python3' '-c' 'import json; print(json.dumps({'\''verdict'\'':'\''accepted'\'','\''ok'\'':True,'\''score'\'':42,'\''ratio'\'':1.5,'\''items'\'':[{'\''id'\'':7,'\''name'\'':'\''alpha'\''}],'\''code'\'':'\''42'\'','\''flag'\'':'\''true'\'','\''nothing'\'':None,'\''nums'\'':[1,2],'\''obj'\'':{'\''a'\'':1}}))' > "$_dsl_out_file" 2> "$_dsl_err_file"
+( 'python3' '-c' 'import json; print(json.dumps({'\''verdict'\'':'\''accepted'\'','\''ok'\'':True,'\''score'\'':42,'\''ratio'\'':1.5,'\''items'\'':[{'\''id'\'':7,'\''name'\'':'\''alpha'\''}],'\''code'\'':'\''42'\'','\''flag'\'':'\''true'\'','\''nothing'\'':None,'\''nums'\'':[1,2],'\''obj'\'':{'\''a'\'':1}}))' ) > "$_dsl_out_file" 2> "$_dsl_err_file"
 last_rc=$?
 set -e
 last_err=$(cat "$_dsl_err_file" 2>/dev/null || true)

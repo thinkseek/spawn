@@ -318,6 +318,9 @@ begin
     maybe_ms_state := (null)::bigint;
     opt_count := (null)::bigint;
     for _e0 in select e.kind as kind, e.payload as payload from r1_wire_edge_events as e order by e.seq asc loop
+        if jsonb_typeof(_e0.payload) is distinct from 'object' then
+            raise exception 'DSL event payload for kind % must be a JSON object', _e0.kind using errcode = '22023';
+        end if;
         if _e0.kind = E'workStarted' then
             if not (_e0.payload ? E'altLabel') then
                 raise exception 'DSL event workStarted requires payload key "altLabel" (an explicit null is allowed)' using errcode = '22023';
@@ -349,10 +352,10 @@ begin
                 phase := E'working'::r1_wire_edge_wire_phase;
                 label := (_e0.payload ->> E'workLabel')::text;
                 ev := (_e0.payload ->> E'note')::text;
-                count := (_e0.payload ->> E'taskId')::bigint;
-                p_count := (_e0.payload ->> E'taskId')::bigint;
-                ev_collision_probe := (_e0.payload ->> E'taskId')::bigint;
-                "order" := (_e0.payload ->> E'taskId')::bigint;
+                count := (case when (_e0.payload -> E'taskId') is null or jsonb_typeof((_e0.payload -> E'taskId')) = 'null' then null::bigint else ((_e0.payload -> E'taskId')::numeric)::bigint end);
+                p_count := (case when (_e0.payload -> E'taskId') is null or jsonb_typeof((_e0.payload -> E'taskId')) = 'null' then null::bigint else ((_e0.payload -> E'taskId')::numeric)::bigint end);
+                ev_collision_probe := (case when (_e0.payload -> E'taskId') is null or jsonb_typeof((_e0.payload -> E'taskId')) = 'null' then null::bigint else ((_e0.payload -> E'taskId')::numeric)::bigint end);
+                "order" := (case when (_e0.payload -> E'taskId') is null or jsonb_typeof((_e0.payload -> E'taskId')) = 'null' then null::bigint else ((_e0.payload -> E'taskId')::numeric)::bigint end);
                 tag_list := nullif((_e0.payload -> E'tags'), E'null'::jsonb);
             end if;
         elsif _e0.kind = E'retagged' then
@@ -470,7 +473,7 @@ begin
             if (optional_str is not distinct from required_str) then
                 prev_echo := _p11;
                 required_str := (_e0.payload ->> E'prev')::text;
-                "taskIdMirror" := (_e0.payload ->> E'taskId')::bigint;
+                "taskIdMirror" := (case when (_e0.payload -> E'taskId') is null or jsonb_typeof((_e0.payload -> E'taskId')) = 'null' then null::bigint else ((_e0.payload -> E'taskId')::numeric)::bigint end);
             end if;
         elsif _e0.kind = E'intListProbe' then
             if not (_e0.payload ? E'maybe_ms') then
@@ -503,9 +506,9 @@ begin
             _p15 := stamp_list;
             _p16 := maybe_ms_state;
             _p17 := opt_count;
-            last_ms := (_e0.payload ->> E'when_ms')::bigint;
-            maybe_ms_state := (_e0.payload ->> E'maybe_ms')::bigint;
-            opt_count := (_e0.payload ->> E'maybe_count')::bigint;
+            last_ms := (case when (_e0.payload -> E'when_ms') is null or jsonb_typeof((_e0.payload -> E'when_ms')) = 'null' then null::bigint else ((_e0.payload -> E'when_ms')::numeric)::bigint end);
+            maybe_ms_state := (case when (_e0.payload -> E'maybe_ms') is null or jsonb_typeof((_e0.payload -> E'maybe_ms')) = 'null' then null::bigint else ((_e0.payload -> E'maybe_ms')::numeric)::bigint end);
+            opt_count := (case when (_e0.payload -> E'maybe_count') is null or jsonb_typeof((_e0.payload -> E'maybe_count')) = 'null' then null::bigint else ((_e0.payload -> E'maybe_count')::numeric)::bigint end);
             stamp_list := nullif((_e0.payload -> E'stamps'), E'null'::jsonb);
             num_list := nullif((_e0.payload -> E'nums'), E'null'::jsonb);
         elsif _e0.kind = E'optListProbe' then

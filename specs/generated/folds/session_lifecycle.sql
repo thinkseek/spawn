@@ -146,6 +146,9 @@ begin
     last_stop_outcome := (null)::session_lifecycle_stop_outcome;
     updated_at_ms := (0)::bigint;
     for _e0 in select e.kind as kind, e.payload as payload from session_lifecycle_events as e order by e.seq asc loop
+        if jsonb_typeof(_e0.payload) is distinct from 'object' then
+            raise exception 'DSL event payload for kind % must be a JSON object', _e0.kind using errcode = '22023';
+        end if;
         if _e0.kind = E'turn_started' then
             perform session_lifecycle_dsl_chk_t0((_e0.payload -> E'session_id'), E'session_id');
             perform session_lifecycle_dsl_chk_t1((_e0.payload -> E'turn'), E'turn');
@@ -156,8 +159,8 @@ begin
             _p3 := last_stop_outcome;
             _p4 := updated_at_ms;
             phase := E'working'::session_lifecycle_session_phase;
-            active_turn := (_e0.payload ->> E'turn')::bigint;
-            updated_at_ms := (_e0.payload ->> E'at_ms')::bigint;
+            active_turn := (case when (_e0.payload -> E'turn') is null or jsonb_typeof((_e0.payload -> E'turn')) = 'null' then null::bigint else ((_e0.payload -> E'turn')::numeric)::bigint end);
+            updated_at_ms := (case when (_e0.payload -> E'at_ms') is null or jsonb_typeof((_e0.payload -> E'at_ms')) = 'null' then null::bigint else ((_e0.payload -> E'at_ms')::numeric)::bigint end);
         elsif _e0.kind = E'turn_completed' then
             perform session_lifecycle_dsl_chk_t0((_e0.payload -> E'session_id'), E'session_id');
             perform session_lifecycle_dsl_chk_t1((_e0.payload -> E'turn'), E'turn');
@@ -169,7 +172,7 @@ begin
             _p4 := updated_at_ms;
             if (phase is not distinct from E'working'::session_lifecycle_session_phase) then
                 phase := E'idle'::session_lifecycle_session_phase;
-                updated_at_ms := (_e0.payload ->> E'at_ms')::bigint;
+                updated_at_ms := (case when (_e0.payload -> E'at_ms') is null or jsonb_typeof((_e0.payload -> E'at_ms')) = 'null' then null::bigint else ((_e0.payload -> E'at_ms')::numeric)::bigint end);
             end if;
         elsif _e0.kind = E'stop_requested' then
             perform session_lifecycle_dsl_chk_t0((_e0.payload -> E'session_id'), E'session_id');
@@ -182,7 +185,7 @@ begin
             _p4 := updated_at_ms;
             phase := E'stopping'::session_lifecycle_session_phase;
             last_stop_command_id := (_e0.payload ->> E'command_id')::text;
-            updated_at_ms := (_e0.payload ->> E'at_ms')::bigint;
+            updated_at_ms := (case when (_e0.payload -> E'at_ms') is null or jsonb_typeof((_e0.payload -> E'at_ms')) = 'null' then null::bigint else ((_e0.payload -> E'at_ms')::numeric)::bigint end);
         elsif _e0.kind = E'stop_confirmed' then
             perform session_lifecycle_dsl_chk_t0((_e0.payload -> E'session_id'), E'session_id');
             perform session_lifecycle_dsl_chk_t0((_e0.payload -> E'command_id'), E'command_id');
@@ -197,7 +200,7 @@ begin
                 phase := E'stopped'::session_lifecycle_session_phase;
                 last_stop_command_id := (_e0.payload ->> E'command_id')::text;
                 last_stop_outcome := (_e0.payload ->> E'outcome')::session_lifecycle_stop_outcome;
-                updated_at_ms := (_e0.payload ->> E'at_ms')::bigint;
+                updated_at_ms := (case when (_e0.payload -> E'at_ms') is null or jsonb_typeof((_e0.payload -> E'at_ms')) = 'null' then null::bigint else ((_e0.payload -> E'at_ms')::numeric)::bigint end);
             end if;
         else
             raise exception 'DSL event kind % is not declared in protocol session_lifecycle' , _e0.kind using errcode = '22023';
