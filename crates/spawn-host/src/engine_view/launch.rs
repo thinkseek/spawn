@@ -284,18 +284,25 @@ impl BwrapView {
     /// pins are backed by live open descriptors (Codex R5 P1-1).
     ///
     /// For every mask pin the unified planner opens the shared `0444` empty
-    /// mask source with `O_RDONLY|O_NOFOLLOW`, re-verifies its identity and
-    /// empty-file contract, clears `FD_CLOEXEC`, and rewrites the matching
-    /// argv slot from `--ro-bind <src> <dst>` to
-    /// `--perms 0444 --ro-bind-data <fd> <dst>`. Each pin keeps its own
-    /// [`std::fs::File`] inside the returned [`PreparedLaunch`]; the caller
-    /// must keep the value alive until `prepared.command` has been spawned.
-    /// After this call returns, unlinking or replacing the host mask path
-    /// cannot change the empty `0444` file bwrap mounts.
+    /// mask source with `O_RDONLY|O_NOFOLLOW|O_CLOEXEC`, re-verifies its
+    /// identity and empty-file contract, and rewrites the matching argv slot
+    /// from `--ro-bind <src> <dst>` to `--perms 0444 --ro-bind-data <fd>
+    /// <dst>`. Each pin keeps its own [`std::fs::File`] inside the returned
+    /// [`PreparedLaunch`]; the descriptors stay CLOEXEC at rest. Because the
+    /// workspace forbids `unsafe` code (and therefore `pre_exec`),
+    /// [`PreparedLaunch::spawn`]/[`PreparedLaunch::output`] serialize a short
+    /// window with a process-wide mutex: each pin's `FD_CLOEXEC` is cleared
+    /// only for the `Command::spawn` call and restored by an RAII guard before
+    /// the lock is released, so unrelated child processes can never inherit
+    /// the pin descriptors while the FD-pinned bwrap chain does. After this
+    /// call returns, unlinking or replacing the host mask path cannot change
+    /// the empty `0444` file bwrap mounts.
     ///
     /// The native argv already ends with `--`; append the workload
-    /// (`/bin/sh -c ...` or the engine runner) to `prepared.command` before
-    /// spawning. The legacy string Bridge/pty launch path continues to use
+    /// (`/bin/sh -c ...` or the engine runner) with the
+    /// [`PreparedLaunch::arg`] builder on a `mut` binding and then call
+    /// [`PreparedLaunch::output`] (or `spawn`/`status`). The legacy string
+    /// Bridge/pty launch path continues to use
     /// [`EngineView::wrap`](spawn_core::port::EngineView::wrap), which
     /// validates the pins but cannot carry live descriptors through the
     /// string-based [`spawn_core::port::Launch`] descriptor.

@@ -834,7 +834,6 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
     use spawn_sandbox::PinnedMountKind;
     use std::ffi::OsString;
     use std::os::fd::AsRawFd;
-    use std::process::Stdio;
 
     let Some(bwrap) = r5_host_resolve_bwrap() else {
         eprintln!("R5_HOST_P1_1_SKIP: no executable bwrap found");
@@ -858,11 +857,11 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
         exit_file: None,
     };
 
-    let prepared = view
+    let mut prepared = view
         .prepare_launch(&launch)
         .expect("BwrapView::prepare_launch builds the FD-pinned command");
 
-    let args: Vec<OsString> = prepared.command.get_args().map(OsStr::to_owned).collect();
+    let args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
     let window = args
         .windows(5)
         .find(|w| {
@@ -905,9 +904,11 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
         "post-replace host pin identity re-verification must fail closed: {recheck:?}"
     );
 
-    // Split the prepared launch: the retained pinned File must own exactly the
-    // raw FD number embedded in the rewritten argv.
-    let (mut command, files) = prepared.into_parts();
+    // R9 F6: the retained pinned Files stay owned by PreparedLaunch; the
+    // borrow accessor lets us assert the raw FD number embedded in the
+    // rewritten argv. The guarded spawn window clears FD_CLOEXEC only for the
+    // serialized clear->spawn->restore interval inside PreparedLaunch.
+    let files = prepared.pinned_files();
     assert_eq!(
         files.len(),
         1,
@@ -919,8 +920,10 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
         "the argv FD token must name the retained pinned descriptor"
     );
 
-    // Append the workload after the native argv's trailing `--`. All probe
-    // binaries are absolute because PreparedLaunch clears the launcher env.
+    // Append the workload after the native argv's trailing `--` via the
+    // PreparedLaunch builder. `output()` configures stdin null and piped
+    // stdout/stderr itself. All probe binaries are absolute because
+    // PreparedLaunch clears the launcher env.
     let dst = secret_canonical.display().to_string();
     let workload = format!(
         "echo R5_HOST_PIN_NONCE={nonce}; \
@@ -928,11 +931,8 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
          echo BYTES:; /bin/cat '{dst}' | /usr/bin/wc -c; \
          if echo write-probe > '{dst}' 2>/dev/null; then echo WRITE=OK_BAD; else echo WRITE=DENIED; fi"
     );
-    command.arg("/bin/sh").arg("-c").arg(workload);
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    let output = command
+    prepared.arg("/bin/sh").arg("-c").arg(workload);
+    let output = prepared
         .output()
         .expect("spawn the host PreparedLaunch real bwrap workload");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1021,7 +1021,7 @@ fn r6_p2_6_exit_file_verbatim_when_canonical_none() {
     let prepared = view
         .prepare_launch(&launch)
         .expect("prepare_launch with canonical_workspace=None and an exit file");
-    let args: Vec<OsString> = prepared.command.get_args().map(OsStr::to_owned).collect();
+    let args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
 
     let window = args
         .windows(3)
@@ -1074,7 +1074,6 @@ fn r6_p2_6_exit_file_reaches_workload_real_exec() {
     // workload writes its marker there and the HOST sees the exact content at
     // the verbatim workspace path after the sandbox exits.
     use spawn_core::port::ViewedLaunch;
-    use std::process::Stdio;
 
     let Some(bwrap) = r5_host_resolve_bwrap() else {
         eprintln!("R6_P2_6_REAL_SKIP: no executable bwrap found");
@@ -1098,26 +1097,24 @@ fn r6_p2_6_exit_file_reaches_workload_real_exec() {
         exit_file: Some(&exit_str),
     };
 
-    let prepared = view
+    let mut prepared = view
         .prepare_launch(&launch)
         .expect("BwrapView::prepare_launch builds the exit-file launch");
-    let (mut command, _pin_files) = prepared.into_parts();
 
     // The native argv already ends with the bwrap `--` separator; append the
-    // workload as the bwrap command. All helper paths are absolute because the
-    // PreparedLaunch command runs with env_clear (every variable is an argv
-    // --setenv word).
+    // workload as the bwrap command via the PreparedLaunch builder. All
+    // helper paths are absolute because the PreparedLaunch command runs with
+    // env_clear (every variable is an argv --setenv word). `output()`
+    // configures stdin null and piped stdout/stderr and runs the R9 F6
+    // CLOEXEC-serialized spawn window.
     let workload = format!(
         "echo R6_P2_6_EXIT_NONCE={nonce}; \
          printf '{expected_content}' > \"$SPAWN_EXIT_FILE\"; \
          echo EXIT_WRITE_RC=$?; \
          echo EXIT_FILE_CAT_BEGIN; /bin/cat \"$SPAWN_EXIT_FILE\"; echo EXIT_FILE_CAT_END"
     );
-    command.arg("/bin/sh").arg("-c").arg(workload);
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    let output = command
+    prepared.arg("/bin/sh").arg("-c").arg(workload);
+    let output = prepared
         .output()
         .expect("spawn the host exit-file real bwrap workload");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1229,7 +1226,7 @@ fn r6_p1_1_host_pin_argv_index_shifts_off_program_word() {
     let prepared = view
         .prepare_launch(&launch)
         .expect("prepare_launch splices the shifted host pin slot");
-    let args: Vec<OsString> = prepared.command.get_args().map(OsStr::to_owned).collect();
+    let args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
     let window_start = args
         .windows(5)
         .position(|w| {
@@ -1247,7 +1244,7 @@ fn r6_p1_1_host_pin_argv_index_shifts_off_program_word() {
     let window = &args[window_start..window_start + 5];
     let fd_token = window[3].clone();
 
-    let (_command, files) = prepared.into_parts();
+    let files = prepared.pinned_files();
     assert_eq!(
         files.len(),
         1,

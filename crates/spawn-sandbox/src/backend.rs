@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus, Output, Stdio};
 
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -289,25 +291,216 @@ pub struct ExecutionPlan {
 /// A launch-ready command together with the open read-only file descriptors
 /// backing every pinned [`PinnedMountKind::MaskFile`].
 ///
-/// The [`std::fs::File`] handles are kept alive for the lifetime of the
-/// [`PreparedLaunch`]; callers spawn the command while the value is in scope
-/// so the pinned mask inodes cannot be replaced behind the open descriptors.
+/// The [`std::fs::File`] handles are kept inside the value for its whole
+/// lifetime so the pinned mask inodes cannot be replaced behind the open
+/// descriptors. The command is only reachable through the documented builder
+/// and spawn/output/status APIs; callers cannot extract the raw
+/// [`std::process::Command`] and spawn it themselves.
+///
+/// # `FD_CLOEXEC` at rest and the serialized spawn window (Codex R9 F6)
+///
+/// Every pinned mask descriptor is opened with `O_CLOEXEC` and **keeps
+/// `FD_CLOEXEC` set while the [`PreparedLaunch`] is alive**. This matters
+/// because a prepared launch can sit in a test or a long-lived host process
+/// while OTHER, unrelated child processes are spawned (other test cases,
+/// helper probes, the engine's own string-based launch path); with the old
+/// code the planner cleared `FD_CLOEXEC` at prepare time and never restored
+/// it, so any unrelated `Command::spawn` in the same process inherited the
+/// pinned mask FD (a cross-launch descriptor leak).
+///
+/// The descriptor must nevertheless reach the sandbox launcher as the
+/// `--ro-bind-data <fd>` number: bwrap consumes that exact descriptor after
+/// `execve`. [`PreparedLaunch::spawn`] therefore clears `FD_CLOEXEC` on the
+/// pinned files only for the duration of the single
+/// [`std::process::Command::spawn`] call, under a process-wide mutex so two
+/// prepared launches on different threads can never interleave their
+/// clear/restore windows with another spawn. An RAII guard restores
+/// `FD_CLOEXEC` on every pin as soon as the spawn call returns (including on
+/// the clear-failure path), BEFORE the mutex is released and while the
+/// [`std::fs::File`] handles are still held; the parent's copies are then
+/// dropped. The spawned child owns its inherited duplicates.
+///
+/// The crate is `#![forbid(unsafe_code)]`, so this hand-off cannot use
+/// `CommandExt::pre_exec` (which requires `unsafe`); the serialized
+/// clear→spawn→restore window is the safe equivalent. The window is tiny and
+/// the global lock makes it process-wide exclusive; unrelated spawns on other
+/// threads either happen entirely outside the window (CLOEXEC set, pin closed
+/// at their `execve`) or block on the lock until the window closes.
 #[derive(Debug)]
 pub struct PreparedLaunch {
     /// The verified command (cleared environment, native OsString argv).
-    pub command: std::process::Command,
-    /// Open read-only FDs for the pinned empty mask files.
+    command: std::process::Command,
+    /// Open read-only FDs for the pinned empty mask files; CLOEXEC stays set
+    /// except inside the guarded spawn window.
     pinned_files: Vec<std::fs::File>,
+    /// Whether the caller explicitly configured stdin via [`Self::stdin`].
+    /// [`Self::output`] attaches `Stdio::null()` only when this is `false`.
+    stdin_configured: bool,
 }
 
 impl PreparedLaunch {
-    /// Consume the prepared launch and return the command plus the pinned FDs.
+    /// Borrow the underlying command for argv/env/program inspection.
+    #[must_use]
+    pub fn command(&self) -> &std::process::Command {
+        &self.command
+    }
+
+    /// Borrow the live pinned mask file descriptors.
     ///
-    /// The FDs must remain open until the child has been spawned; typical use
-    /// is `let mut prepared = plan.prepare_launch()?; let child = prepared.command.spawn()?;`
-    /// with `prepared` kept alive across the spawn call.
-    pub fn into_parts(self) -> (std::process::Command, Vec<std::fs::File>) {
-        (self.command, self.pinned_files)
+    /// Their `FD_CLOEXEC` flag is set at rest; tests may assert it with
+    /// `rustix::io::fcntl_getfd`.
+    #[must_use]
+    pub fn pinned_files(&self) -> &[std::fs::File] {
+        &self.pinned_files
+    }
+
+    /// Append one argument to the launch command.
+    pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Self {
+        self.command.arg(arg);
+        self
+    }
+
+    /// Append multiple arguments to the launch command.
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.command.args(args);
+        self
+    }
+
+    /// Set the working directory of the launch command.
+    pub fn current_dir<P: AsRef<Path>>(&mut self, dir: P) -> &mut Self {
+        self.command.current_dir(dir);
+        self
+    }
+
+    /// Configure the child's standard input. This marks stdin as explicitly
+    /// configured so [`Self::output`] does not replace it with `/dev/null`.
+    pub fn stdin<T: Into<Stdio>>(&mut self, stdin: T) -> &mut Self {
+        self.command.stdin(stdin);
+        self.stdin_configured = true;
+        self
+    }
+
+    /// Configure the child's standard output.
+    pub fn stdout<T: Into<Stdio>>(&mut self, stdout: T) -> &mut Self {
+        self.command.stdout(stdout);
+        self
+    }
+
+    /// Configure the child's standard error.
+    pub fn stderr<T: Into<Stdio>>(&mut self, stderr: T) -> &mut Self {
+        self.command.stderr(stderr);
+        self
+    }
+
+    /// Spawn the prepared command through the CLOEXEC serialization window.
+    ///
+    /// On Unix the pinned mask descriptors have `FD_CLOEXEC` cleared only for
+    /// this spawn (see the type docs); on non-Unix the pins are simply dropped
+    /// after the spawn attempt. The parent's pin `File` handles are closed as
+    /// soon as the spawn has been attempted; the child keeps its inherited
+    /// descriptor duplicates.
+    pub fn spawn(self) -> io::Result<Child> {
+        #[cfg(unix)]
+        {
+            Self::spawn_unix_with_cloexec_window(self)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut command = self.command;
+            let result = command.spawn();
+            drop(self.pinned_files);
+            result
+        }
+    }
+
+    /// Run the prepared command to completion and capture its output.
+    ///
+    /// Unless the caller explicitly configured stdin via [`Self::stdin`],
+    /// stdin is attached to `/dev/null` so the child never consumes the
+    /// runner's stdin; stdout and stderr are piped. The pinned descriptors
+    /// cross the guarded spawn window exactly as in [`Self::spawn`].
+    pub fn output(mut self) -> io::Result<Output> {
+        if !self.stdin_configured {
+            self.command.stdin(Stdio::null());
+        }
+        self.command.stdout(Stdio::piped());
+        self.command.stderr(Stdio::piped());
+        let child = self.spawn()?;
+        child.wait_with_output()
+    }
+
+    /// Run the prepared command to completion with the configured stdio and
+    /// return its exit status.
+    pub fn status(self) -> io::Result<ExitStatus> {
+        let mut child = self.spawn()?;
+        child.wait()
+    }
+
+    /// Unix implementation of [`Self::spawn`]: serialize the
+    /// clear-CLOEXEC → spawn → restore-CLOEXEC window process-wide.
+    #[cfg(unix)]
+    fn spawn_unix_with_cloexec_window(mut self) -> io::Result<Child> {
+        use rustix::io::{FdFlags, fcntl_setfd};
+        use std::os::unix::io::AsRawFd;
+
+        /// RAII restore of `FD_CLOEXEC` on every pinned file when the guard
+        /// drops — including the early-return path if clearing one descriptor
+        /// fails halfway through.
+        struct CloexecGuard<'a> {
+            files: &'a [std::fs::File],
+        }
+        impl Drop for CloexecGuard<'_> {
+            fn drop(&mut self) {
+                for file in self.files {
+                    // Best-effort: the descriptor is about to be closed with the
+                    // owning PreparedLaunch; a restore failure cannot change
+                    // the already-spawned child's inherited table.
+                    let _ = fcntl_setfd(file, FdFlags::CLOEXEC);
+                }
+            }
+        }
+
+        // Process-wide exclusive lock for the CLOEXEC window. A poisoned lock
+        // means another thread panicked while holding it; the window invariants
+        // (RAII restore) still hold, so take the inner guard and continue.
+        static CLOEXEC_WINDOW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = CLOEXEC_WINDOW_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let cloexec_guard = CloexecGuard {
+            files: &self.pinned_files,
+        };
+        for file in &self.pinned_files {
+            if let Err(error) = fcntl_setfd(file, FdFlags::empty()) {
+                // Capture the raw number before dropping the borrowed slice;
+                // the guard restores CLOEXEC on the already-cleared descriptors
+                // (and re-asserts it on the rest) before we release the lock
+                // and close the parent copies.
+                let raw_fd = file.as_raw_fd();
+                drop(cloexec_guard);
+                drop(lock);
+                drop(self.pinned_files);
+                return Err(io::Error::other(format!(
+                    "failed to clear FD_CLOEXEC on pinned mask fd {raw_fd}: {error}"
+                )));
+            }
+        }
+
+        let spawn_result = self.command.spawn();
+
+        // Restore CLOEXEC immediately, while the Files are still held and
+        // before the process-wide lock is released.
+        drop(cloexec_guard);
+        drop(lock);
+        // The child holds inherited duplicates; the parent copies are no
+        // longer needed and must not linger in long-lived host processes.
+        drop(self.pinned_files);
+        spawn_result
     }
 }
 
@@ -394,23 +587,29 @@ pub fn verify_pinned_mounts_list(pins: &[PinnedMount]) -> Result<(), SandboxErro
     Ok(())
 }
 
-/// Open a pinned MaskFile source with `O_RDONLY|O_NOFOLLOW` and re-verify the
-/// open descriptor against the pinned identity and the empty `0o444` contract
-/// (Codex R5 P1-1).
+/// Open a pinned MaskFile source with `O_RDONLY|O_NOFOLLOW|O_CLOEXEC` and
+/// re-verify the open descriptor against the pinned identity and the empty
+/// `0o444` contract (Codex R5 P1-1; R9 F6).
 ///
-/// The returned [`std::fs::File`] owns the descriptor; its `CLOEXEC` flag is
-/// cleared by the caller so the number can be passed to bwrap via
-/// `--ro-bind-data`.
+/// The returned [`std::fs::File`] owns the descriptor with `FD_CLOEXEC` set
+/// at rest. [`PreparedLaunch::spawn`] temporarily clears that flag only for
+/// the guarded spawn of the launcher (which references the raw number via
+/// `--ro-bind-data`), then restores it; unrelated child spawns while a
+/// [`PreparedLaunch`] is alive therefore never inherit the pin.
 #[cfg(unix)]
 fn open_pinned_mask_fd(pin: &PinnedMount) -> Result<std::fs::File, SandboxError> {
     use rustix::fs::{Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
 
-    let owned = rustix::fs::open(&pin.src, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty())
-        .map_err(|error| SandboxError::InvalidPath {
-            path: pin.src.to_string_lossy().into_owned(),
-            reason: format!("pinned MaskFile source cannot be opened with O_NOFOLLOW: {error}"),
-        })?;
+    let owned = rustix::fs::open(
+        &pin.src,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| SandboxError::InvalidPath {
+        path: pin.src.to_string_lossy().into_owned(),
+        reason: format!("pinned MaskFile source cannot be opened with O_NOFOLLOW: {error}"),
+    })?;
     let file = std::fs::File::from(owned);
     let fd_meta = file.metadata().map_err(|error| {
         SandboxError::BackendValidation(format!(
@@ -562,8 +761,8 @@ const BWRAP_OPTION_ARITY_TABLE: &[(&str, usize)] = &[
 
 /// Look up a bwrap option word in [`BWRAP_OPTION_ARITY_TABLE`], returning the
 /// canonical `'static` name and its value-token arity. Returns `None` for an
-/// unrecognized (or non-UTF-8) option word; callers treat those as unknown
-/// one-token advances (the `--flag=value` form is handled before lookup).
+/// unrecognized (or non-UTF-8) option word; the scanner's unknown-option arm
+/// and the `--flag=value` prefix validation both stop the scan on `None`.
 fn bwrap_option_table_entry(option: &OsStr) -> Option<(&'static str, usize)> {
     let name = option.to_str()?;
     BWRAP_OPTION_ARITY_TABLE
@@ -612,14 +811,29 @@ pub(crate) fn bwrap_option_positions(argv: &[OsString], has_cgroup: bool) -> Bwr
         if !word.as_encoded_bytes().starts_with(b"-") {
             break;
         }
-        // `--flag=value` is self-contained (one token); record the canonical
-        // static option name when the flag part is a known bwrap option.
-        if word.as_encoded_bytes().contains(&b'=') {
-            if let Some(name) = word.to_str().and_then(|w| w.split('=').next())
-                && let Some((static_name, _)) = bwrap_option_table_entry(OsStr::new(name))
-            {
-                options.push((i, static_name));
-            }
+        // `--flag=value` is self-contained (one token). Codex R9 F1: the
+        // flag prefix before the FIRST `=` must be valid UTF-8 AND a
+        // recognized option in the arity table before we accept and advance
+        // past the token. An unknown prefix (`--unknown=value`) or a
+        // non-UTF-8 prefix/word is handled exactly like the unknown
+        // non-`=` option arm: stop the scan at THIS index. Advancing past
+        // such a token used to let the scanner (and therefore
+        // `rewrite_mask_slot_to_fd` / `effective_cargo_exception`) consume
+        // the following real `--ro-bind <src> <dst>` window even though the
+        // foreign `=word` had no known arity/grammar.
+        if let Some(eq) = word
+            .as_encoded_bytes()
+            .iter()
+            .position(|byte| *byte == b'=')
+        {
+            let prefix_bytes = &word.as_encoded_bytes()[..eq];
+            let Ok(flag_prefix) = std::str::from_utf8(prefix_bytes) else {
+                break;
+            };
+            let Some((static_name, _)) = bwrap_option_table_entry(OsStr::new(flag_prefix)) else {
+                break;
+            };
+            options.push((i, static_name));
             i += 1;
             continue;
         }
@@ -840,25 +1054,25 @@ impl ExecutionPlan {
     /// Verify the plan and build a [`PreparedLaunch`].
     ///
     /// In addition to [`ExecutionPlan::verify_pinned_mounts`], every
-    /// [`PinnedMountKind::MaskFile`] source is opened with `O_RDONLY|O_NOFOLLOW`
-    /// via rustix and the open file descriptor is fstat'd to confirm the
-    /// pinned identity and the `0o444` empty-file contract; a final
-    /// `symlink_metadata` confirms the path itself is still a non-symlink.
+    /// [`PinnedMountKind::MaskFile`] source is opened with
+    /// `O_RDONLY|O_NOFOLLOW|O_CLOEXEC` via rustix and the open file
+    /// descriptor is fstat'd to confirm the pinned identity and the
+    /// `0o444` empty-file contract; a final `symlink_metadata` confirms the
+    /// path itself is still a non-symlink.
     ///
-    /// Codex R5 P1-1: the descriptor's `FD_CLOEXEC` flag is cleared and the
-    /// matching argv slot is rewritten from the path bind triple
+    /// Codex R5 P1-1 / R9 F6: the descriptor's `FD_CLOEXEC` flag is LEFT SET
+    /// at rest. The matching argv slot is rewritten from the path bind triple
     /// `--ro-bind <src> <dst>` to the descriptor-passing form
-    /// `--perms 0444 --ro-bind-data <fd> <dst>`. Each mask pin gets its own
-    /// [`std::fs::File`]/descriptor (two pins sharing one source but targeting
-    /// distinct destinations are matched by their exact `(src, dst)` slot
-    /// pair). The pinned descriptors have `CLOEXEC` cleared so the kernel
-    /// keeps them open across `execve`; all other Rust-owned descriptors keep
-    /// `CLOEXEC` and are closed at exec. (The pinned Rust 1.95 toolchain
-    /// removed `CommandExt::close_fds`; the default spawn path preserves the
-    /// pin, as proven by the R5 real-bwrap integration test.) The open mask
-    /// FDs are carried in the [`PreparedLaunch`] and stay alive until the
-    /// caller drops it, so unlinking or replacing the host mask path after
-    /// this call cannot change what bwrap mounts.
+    /// `--perms 0444 --ro-bind-data <fd> <dst>`; [`PreparedLaunch::spawn`]
+    /// clears `FD_CLOEXEC` on the pinned files only for the serialized spawn
+    /// window and restores it immediately afterwards. Each mask pin gets its
+    /// own [`std::fs::File`]/descriptor (two pins sharing one source but
+    /// targeting distinct destinations are matched by their exact
+    /// `(src, dst)` slot pair). The open mask FDs are carried inside the
+    /// [`PreparedLaunch`] and stay alive until the launch is spawned (then
+    /// the parent copies are closed; the child keeps inherited duplicates),
+    /// so unlinking or replacing the host mask path after this call cannot
+    /// change what bwrap mounts.
     ///
     /// The returned command uses the native [`OsString`] argv with a cleared
     /// environment and the plan's cleaned env map.
@@ -878,14 +1092,10 @@ impl ExecutionPlan {
             {
                 let file = open_pinned_mask_fd(pin)?;
                 let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&file);
-                // Clear CLOEXEC so the descriptor reaches bwrap across execve;
-                // the raw number is referenced by the rewritten argv slot.
-                rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).map_err(|error| {
-                    SandboxError::BackendValidation(format!(
-                        "clear CLOEXEC on pinned mask `{}` failed: {error}",
-                        pin.src.display()
-                    ))
-                })?;
+                // R9 F6: do NOT clear CLOEXEC here. The FD stays close-on-exec
+                // at rest so unrelated spawns cannot inherit it;
+                // PreparedLaunch::spawn opens the clear/restore window. The
+                // raw number is referenced by the rewritten argv slot.
                 mask_slots.push(MaskSlot {
                     argv_index: pin.argv_index,
                     src: pin.src.clone(),
@@ -941,22 +1151,26 @@ impl ExecutionPlan {
                 )?;
             }
         }
-        // Codex R8 P1-2: a cgroup-scoped plan whose outer program is still a
-        // BARE word (no path separator) and whose validated env omits PATH
-        // means `wrap_with_systemd` could not resolve the configured launcher
-        // through either the plan PATH or the hardcoded `/bin:/usr/bin`
-        // defpath. Spawning that bare word would let the ambient process PATH
-        // decide the executable (and would bypass the version-capability
-        // alignment); refuse BEFORE constructing the Command. A resolved
-        // launcher is always absolute (multiple components) and an explicit
-        // plan PATH is the caller's validated choice, so neither trips this.
-        if self.cgroup.is_some()
-            && self.program.components().count() <= 1
-            && !self.env.contains_key("PATH")
-        {
+        // Codex R8 P1-2 / R9 F3: a cgroup-scoped plan whose outer program is
+        // a BARE word (no path separator) is rejected UNCONDITIONALLY, no
+        // matter what the validated plan env says about PATH — absent, empty
+        // (`PATH=""`), colon-only (`PATH=":"`), a missing directory
+        // (`PATH="/missing"`), a colon list with missing entries
+        // (`PATH=":/missing"`), or a real directory (`PATH="/usr/bin"`).
+        // The planner's contract is that `wrap_with_systemd` resolves the
+        // configured launcher to an absolute path through the exclusive plan
+        // PATH or the hardcoded `/bin:/usr/bin` defpath at plan time; a bare
+        // word reaching the Command builder would be resolved by the spawn
+        // layer's PATH semantics under `env_clear()` (different from the
+        // validated byte-split/defpath resolution) and could select an
+        // unintended binary or bypass the systemd version-capability probe.
+        // An absolute resolved launcher (multiple components) and unscoped
+        // bare `bwrap` plans do not trip this.
+        if self.cgroup.is_some() && self.program.components().count() <= 1 {
             return Err(SandboxError::BackendValidation(
-                "scoped execution plan retains an unresolved bare launcher without PATH in plan env; \
-                 refusing launch without probed systemd version capability"
+                "scoped execution plan retains an unresolved bare launcher program; \
+                 a cgroup-scoped plan requires an absolute systemd-run path resolved \
+                 through the plan PATH or the /bin:/usr/bin defpath at plan time"
                     .to_string(),
             ));
         }
@@ -964,14 +1178,14 @@ impl ExecutionPlan {
         command.args(&argv);
         command.env_clear();
         command.envs(&self.env);
-        // The mask descriptors have CLOEXEC cleared and their numbers are
-        // embedded in argv; the kernel keeps them open across execve and
-        // bwrap consumes them via `--ro-bind-data`. Rust 1.95 removed
-        // `CommandExt::close_fds`; the default spawn path preserves
-        // non-CLOEXEC descriptors (proven by the R5/R6 real-bwrap pin tests).
+        // The mask descriptors stay CLOEXEC at rest; PreparedLaunch::spawn
+        // clears the flag only for this command's spawn window so the kernel
+        // keeps the pinned FDs open across execve and bwrap consumes them via
+        // `--ro-bind-data` (proven by the R5/R6/R9 real-bwrap pin tests).
         Ok(PreparedLaunch {
             command,
             pinned_files,
+            stdin_configured: false,
         })
     }
 
@@ -993,16 +1207,16 @@ impl ExecutionPlan {
         if self.cgroup.is_some() {
             remint_cgroup_unit(&mut argv);
         }
-        // Codex R8 P1-2: same unresolved-bare-launcher fail-closed guard as
-        // `prepare_launch`, applied before `Command::new` so the no-FD command
-        // builder cannot spawn an ambient-PATH bare launcher either.
-        if self.cgroup.is_some()
-            && self.program.components().count() <= 1
-            && !self.env.contains_key("PATH")
-        {
+        // Codex R8 P1-2 / R9 F3: same unconditional bare-scoped-launcher
+        // fail-closed guard as `prepare_launch`, applied before
+        // `Command::new` so the no-FD command builder cannot spawn a bare
+        // ambient-PATH launcher for ANY plan PATH state (absent, empty,
+        // colon-only, missing, or a real directory).
+        if self.cgroup.is_some() && self.program.components().count() <= 1 {
             return Err(SandboxError::BackendValidation(
-                "scoped execution plan retains an unresolved bare launcher without PATH in plan env; \
-                 refusing launch without probed systemd version capability"
+                "scoped execution plan retains an unresolved bare launcher program; \
+                 a cgroup-scoped plan requires an absolute systemd-run path resolved \
+                 through the plan PATH or the /bin:/usr/bin defpath at plan time"
                     .to_string(),
             ));
         }
@@ -1142,7 +1356,7 @@ mod r7_backend_tests {
         assert_eq!(built_args, expected);
 
         let prepared = plan.prepare_launch().expect("prepare_launch");
-        let prepared_args: Vec<&OsStr> = prepared.command.get_args().collect();
+        let prepared_args: Vec<&OsStr> = prepared.command().get_args().collect();
         assert_eq!(prepared_args, expected);
     }
 
@@ -1205,7 +1419,7 @@ mod r7_backend_tests {
 
         // prepare_launch applies the same gated, prefix-bounded remint.
         let prepared = plan.prepare_launch().expect("prepare_launch");
-        let prepared_args = arg_strings(&prepared.command);
+        let prepared_args = arg_strings(prepared.command());
         assert!(prepared_args[1].starts_with(&prefix));
         assert_ne!(prepared_args[1], args[1]);
         assert_eq!(prepared_args[9], "workload-example");
@@ -1382,10 +1596,9 @@ mod r7_backend_tests {
         let prepared = plan
             .prepare_launch()
             .expect("prepare rewrites index-less slot");
-        let (command, files) = prepared.into_parts();
-        assert_eq!(files.len(), 1);
-        let raw_fd = files[0].as_raw_fd();
-        let args = arg_strings(&command);
+        assert_eq!(prepared.pinned_files().len(), 1);
+        let raw_fd = prepared.pinned_files()[0].as_raw_fd();
+        let args = arg_strings(prepared.command());
 
         // The real triple at 4..7 was replaced by the five fd-pin tokens.
         assert_eq!(args[4], "--perms");
@@ -1417,7 +1630,7 @@ mod r7_backend_tests {
         );
         assert_eq!(args.iter().filter(|a| a.as_str() == "--ro-bind").count(), 2);
 
-        drop(files);
+        drop(prepared);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
@@ -1462,8 +1675,7 @@ mod r7_backend_tests {
         };
 
         let prepared = plan.prepare_launch().expect("scoped prepare rewrites slot");
-        let (command, files) = prepared.into_parts();
-        let args = arg_strings(&command);
+        let args = arg_strings(prepared.command());
 
         // The systemd prefix unit was reminted in place (same token count).
         assert_eq!(args[0], "--unit");
@@ -1479,7 +1691,7 @@ mod r7_backend_tests {
         assert_eq!(args[8], "--perms");
         assert_eq!(args[9], "0444");
         assert_eq!(args[10], "--ro-bind-data");
-        assert_eq!(args[11], files[0].as_raw_fd().to_string());
+        assert_eq!(args[11], prepared.pinned_files()[0].as_raw_fd().to_string());
         assert_eq!(args[12], dst.to_string_lossy());
         // Shifted tail: true bwrap `--`, workload, decoy unit preserved.
         assert_eq!(args[13], "--");
@@ -1493,7 +1705,7 @@ mod r7_backend_tests {
             1
         );
 
-        drop(files);
+        drop(prepared);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
@@ -1721,6 +1933,373 @@ mod r7_backend_tests {
                 .unwrap_or(&cargo_bin),
         );
     }
+
+    // ---- Codex R9 F1: `--flag=value` prefix validation in the scanner -----
+
+    #[test]
+    fn r9_f1_unknown_equals_prefix_stops_scan_and_blocks_slot_consumption() {
+        // Exact R9 F1 fixture: an unknown self-contained `--unknown=value` at
+        // index 0 must stop the arity scan at index 0. The following real
+        // `--ro-bind /src /dst` window at indices 1..3 must NOT be recorded, so
+        // neither mask-slot rewriting nor cargo-exception inference can
+        // consume it (the pre-R9 `=` arm advanced past every `=` token
+        // blindly and then walked index 1 as a recognized option).
+        let argv = os_words(&["--unknown=value", "--ro-bind", "/src", "/dst"]);
+        let scan = bwrap_option_positions(&argv, false);
+        assert!(
+            scan.options.is_empty(),
+            "unknown `--flag=value` prefix must record no options: {:?}",
+            scan.options
+        );
+        assert_eq!(scan.bwrap_dashdash, None);
+
+        let mut rewrite_argv = argv.clone();
+        let rewrite = rewrite_mask_slot_to_fd(
+            &mut rewrite_argv,
+            Path::new("/src"),
+            Path::new("/dst"),
+            7,
+            false,
+        );
+        let error = rewrite.expect_err("rewrite must not locate the index-1 --ro-bind window");
+        assert!(
+            matches!(error, SandboxError::BackendValidation(_)),
+            "expected BackendValidation for the missing slot, got {error:?}"
+        );
+
+        let dir = AuditedDir {
+            src: PathBuf::from("/src"),
+            dst: PathBuf::from("/opt/r9-f1/cargo-bin"),
+            kind: AuditedSourceKind::LegacyDirectory,
+            dev: 0,
+            ino: 0,
+            is_gate: true,
+            known_sockets: Vec::new(),
+            shield_roots: Vec::new(),
+            approved_root: None,
+            check_sockets: true,
+            allow_cargo_exception: None,
+        };
+        let plan = ExecutionPlan {
+            program: PathBuf::from("/usr/bin/bwrap"),
+            argv,
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: vec![dir],
+        };
+        assert!(
+            !plan.effective_cargo_exception(&plan.audited_dirs[0]),
+            "cargo inference must not consume the --ro-bind at index 1 after the unknown =word"
+        );
+    }
+
+    #[test]
+    fn r9_f1_non_utf8_equals_word_stops_scan_at_index_zero() {
+        use std::os::unix::ffi::OsStringExt;
+
+        // Invalid UTF-8 inside the flag PREFIX: the UTF-8 gate rejects the arm
+        // and the scan stops at index 0.
+        let bad_prefix = OsString::from_vec(b"--f\xffoo=bar".to_vec());
+        let argv = vec![
+            bad_prefix,
+            OsString::from("--ro-bind"),
+            OsString::from("/src"),
+            OsString::from("/dst"),
+        ];
+        let scan = bwrap_option_positions(&argv, false);
+        assert!(
+            scan.options.is_empty(),
+            "non-UTF-8 prefix must stop the scan at index 0: {:?}",
+            scan.options
+        );
+        assert_eq!(scan.bwrap_dashdash, None);
+
+        // Invalid byte in the `=value` portion with an unknown ASCII prefix:
+        // the prefix is valid UTF-8 but absent from the arity table, so the
+        // table lookup fails and the scan stops at index 0 as well.
+        let bad_value = OsString::from_vec(b"--unknown=\xffvalue".to_vec());
+        let argv = vec![bad_value, OsString::from("--die-with-parent")];
+        let scan = bwrap_option_positions(&argv, false);
+        assert!(
+            scan.options.is_empty(),
+            "unknown prefix with raw value bytes must stop at index 0: {:?}",
+            scan.options
+        );
+
+        // Positive boundary: a RECOGNIZED prefix is accepted even when the
+        // embedded value carries raw non-UTF-8 bytes (the whole token is
+        // passed through verbatim to bwrap; only the prefix grammar is
+        // scanned). The scan then continues to the following option.
+        let known_raw_value = OsString::from_vec(b"--hostname=\xffhost".to_vec());
+        let argv = vec![known_raw_value, OsString::from("--die-with-parent")];
+        let scan = bwrap_option_positions(&argv, false);
+        assert_eq!(
+            scan.options,
+            vec![(0usize, "--hostname"), (1usize, "--die-with-parent")]
+        );
+    }
+
+    #[test]
+    fn r9_f1_known_equals_prefix_records_token_and_continues() {
+        // Positive control for the validated `=` arm: a recognized
+        // `--flag=value` token is recorded under its canonical name as a
+        // single self-contained token and the scan advances to the next word.
+        let argv = os_words(&[
+            "--hostname=r9-host",
+            "--ro-bind",
+            "/r9-f1/ok-src",
+            "/r9-f1/ok-dst",
+        ]);
+        let scan = bwrap_option_positions(&argv, false);
+        assert_eq!(
+            scan.options,
+            vec![(0usize, "--hostname"), (1usize, "--ro-bind")]
+        );
+        assert_eq!(scan.bwrap_dashdash, None);
+    }
+
+    // ---- Codex R9 F6: CLOEXEC-at-rest + serialized spawn window -----------
+
+    /// Reserve the lowest descriptor numbers with long-lived `O_CLOEXEC`
+    /// holder files so every pin opened afterwards lands on a fd number above
+    /// the inheritance probe's fixed redirection target (`3`).
+    ///
+    /// The mandated behavioral probe is `if (exec 3<&<pin-fd>) ...`. When the
+    /// pin itself is fd 3 the snippet becomes the self-duplication
+    /// `exec 3<&3`, which trips a dash redirection quirk: it reports success
+    /// even though the child's `/proc/$$/fd` table proves fd 3 was closed by
+    /// CLOEXEC (verified with a standalone diagnostic). Holding the low numbers
+    /// removes that self-collision; the direct `fcntl_getfd` assertion and the
+    /// `/proc/$$/fd/<pin-fd>` companion remain the authoritative invariants.
+    fn r9_f6_reserve_low_fds() -> Vec<std::fs::File> {
+        (0..6)
+            .map(|_| std::fs::File::open("/etc/hosts").expect("reserve a low descriptor number"))
+            .collect()
+    }
+
+    /// Build a real [`PreparedLaunch`] carrying one `0444` MaskFile pin through
+    /// the production `prepare_launch` path. Returns the scratch dir (caller
+    /// removes it after dropping the prepared launch), the prepared launch,
+    /// and the raw pinned descriptor number.
+    fn r9_f6_prepared_mask(label: &str) -> (PathBuf, PreparedLaunch, i32) {
+        let scratch = r7_scratch(label);
+        let (mask, identity) = r7_mask_file(&scratch, "mask");
+        let dst = PathBuf::from(format!("/r9-f6/{label}-dst"));
+        let pin = mask_pin(mask.clone(), dst.clone(), identity, None);
+        let argv = os_words(&[
+            "--ro-bind",
+            &mask.to_string_lossy(),
+            &dst.to_string_lossy(),
+            "--",
+            "/bin/true",
+        ]);
+        let plan = ExecutionPlan {
+            program: PathBuf::from("/usr/bin/bwrap"),
+            argv,
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: vec![pin],
+            audited_dirs: Vec::new(),
+        };
+        let prepared = plan
+            .prepare_launch()
+            .expect("prepare_launch with a MaskFile pin");
+        let fd = prepared.pinned_files()[0].as_raw_fd();
+        (scratch, prepared, fd)
+    }
+
+    #[test]
+    fn r9_f6_prepared_pinned_fd_keeps_cloexec_at_rest() {
+        let (scratch, prepared, fd) = r9_f6_prepared_mask("cloexec");
+
+        // The authoritative invariant: immediately after prepare, the pinned
+        // descriptor still has FD_CLOEXEC set (the R9 regression for the old
+        // code that cleared it at prepare time and never restored it).
+        let flags = rustix::io::fcntl_getfd(&prepared.pinned_files()[0])
+            .expect("F_GETFD on the pinned mask descriptor");
+        assert!(
+            flags.contains(rustix::io::FdFlags::CLOEXEC),
+            "pinned mask fd {fd} must carry FD_CLOEXEC while the PreparedLaunch is at rest: {flags:?}"
+        );
+
+        // The rewritten argv must reference the same raw descriptor number via
+        // the descriptor-passing `--ro-bind-data` form.
+        let args = arg_strings(prepared.command());
+        assert!(
+            args.iter().any(|arg| arg == &fd.to_string()),
+            "rewritten argv must pass pinned fd {fd} via --ro-bind-data: {args:?}"
+        );
+
+        drop(prepared);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn r9_f6_unrelated_child_cannot_inherit_pinned_fd() {
+        // Keep the pin off fd 3 so the `exec 3<&<fd>` probe never becomes the
+        // unreliable self-duplication `exec 3<&3` (see the reservation helper).
+        let _low_fd_holders = r9_f6_reserve_low_fds();
+        let (scratch, prepared, fd) = r9_f6_prepared_mask("unrelated-leak");
+        assert!(
+            fd > 3,
+            "reserved low fds must push the pin above the probe target, got {fd}"
+        );
+
+        // Mandated security probe, made dash-safe: dash treats a failed
+        // `exec N<&M` redirection as fatal to the whole shell (exit 2, no
+        // output) even inside an `if` condition; wrapping the `exec` in a
+        // subshell confines that failure so the `if` reports the duplication
+        // result under both dash and bash. With FD_CLOEXEC set at rest the
+        // unrelated probe child never receives `fd`, so the subshell's
+        // `exec 3<&fd` fails and the probe prints CLOSED.
+        let leak_script =
+            format!("if (exec 3<&{fd}) 2>/dev/null; then echo LEAKED; else echo CLOSED; fi");
+        let leak_out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&leak_script)
+            .output()
+            .expect("spawn the unrelated fd-inheritance probe shell");
+        assert_eq!(
+            String::from_utf8_lossy(&leak_out.stdout).trim(),
+            "CLOSED",
+            "an unrelated child must not inherit pinned mask fd {fd}; \
+             stderr={}",
+            String::from_utf8_lossy(&leak_out.stderr)
+        );
+
+        // Companion check through the probe shell's own /proc fd table.
+        let proc_script =
+            format!("if [ -e /proc/$$/fd/{fd} ]; then echo PROC_LEAKED; else echo PROC_CLOSED; fi");
+        let proc_out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&proc_script)
+            .output()
+            .expect("spawn the /proc fd-table probe shell");
+        assert_eq!(
+            String::from_utf8_lossy(&proc_out.stdout).trim(),
+            "PROC_CLOSED",
+            "/proc/$$/fd/{fd} must not exist in the unrelated probe child"
+        );
+
+        drop(prepared);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn r9_f6_two_prepared_launches_isolate_pins_and_pass_own_fd() {
+        // Reserve low descriptor numbers first so both pins land above the
+        // probe's fixed target fd 3 (avoids the dash `3<&3` self-collision).
+        let _low_fd_holders = r9_f6_reserve_low_fds();
+        let scratch = r7_scratch("two-launches");
+        let (mask_a, identity_a) = r7_mask_file(&scratch, "mask-a");
+        let (mask_b, identity_b) = r7_mask_file(&scratch, "mask-b");
+        let pin_a = mask_pin(
+            mask_a.clone(),
+            PathBuf::from("/r9-f6/two-a"),
+            identity_a,
+            None,
+        );
+        let pin_b = mask_pin(
+            mask_b.clone(),
+            PathBuf::from("/r9-f6/two-b"),
+            identity_b,
+            None,
+        );
+
+        // Open the pins through the production opener so they carry the same
+        // O_CLOEXEC + identity contract as prepare_launch's pins.
+        let file_a = open_pinned_mask_fd(&pin_a).expect("open pin A");
+        let file_b = open_pinned_mask_fd(&pin_b).expect("open pin B");
+        let fd_a = file_a.as_raw_fd();
+        let fd_b = file_b.as_raw_fd();
+        assert!(
+            fd_a > 3 && fd_b > 3,
+            "pins must sit above probe target 3: {fd_a}, {fd_b}"
+        );
+        assert!(
+            rustix::io::fcntl_getfd(&file_a)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        assert!(
+            rustix::io::fcntl_getfd(&file_b)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+
+        // While both PreparedLaunch values are live and neither has spawned,
+        // unrelated children see NEITHER pin.
+        for (label, fd) in [("a", fd_a), ("b", fd_b)] {
+            let script =
+                format!("if (exec 3<&{fd}) 2>/dev/null; then echo LEAKED; else echo CLOSED; fi");
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .output()
+                .expect("unrelated probe spawn");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "CLOSED",
+                "unrelated probe must not inherit pin {label} fd {fd}"
+            );
+        }
+
+        // p1's workload reports whether its OWN pin reached its child (via the
+        // guarded clear window) and whether p2's pin leaked into that child
+        // (p2's CLOEXEC is never cleared by p1's window).
+        let script_a = format!(
+            r#"own=$(/usr/bin/readlink /proc/$$/fd/{fd_a} 2>/dev/null); \
+if [ -e /proc/$$/fd/{fd_b} ]; then p2=LEAK; else p2=ABSENT; fi; \
+case "$own" in *mask-a*) echo "P1_OWN_OK p2=$p2";; \
+  *) echo "P1_OWN_BAD=$own p2=$p2";; esac"#
+        );
+        let mut p1_command = std::process::Command::new("/bin/sh");
+        p1_command.arg("-c").arg(script_a);
+        let p1 = PreparedLaunch {
+            command: p1_command,
+            pinned_files: vec![file_a],
+            stdin_configured: false,
+        };
+        // p2 stays live but is never spawned in this test; its pin must remain
+        // CLOEXEC at rest throughout p1's guarded spawn.
+        let mut p2_command = std::process::Command::new("/bin/sh");
+        p2_command.arg("-c").arg("/bin/true");
+        let p2 = PreparedLaunch {
+            command: p2_command,
+            pinned_files: vec![file_b],
+            stdin_configured: false,
+        };
+
+        let output = p1.output().expect("spawn p1 through the CLOEXEC window");
+        assert!(
+            output.status.success(),
+            "p1 probe shell must succeed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("P1_OWN_OK"),
+            "p1 child must inherit its own pin fd {fd_a} through the guarded window: {stdout}"
+        );
+        assert!(
+            stdout.contains("p2=ABSENT"),
+            "p2 pin fd {fd_b} must stay CLOEXEC and must not leak into p1's child: {stdout}"
+        );
+        assert!(
+            rustix::io::fcntl_getfd(&p2.pinned_files()[0])
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC),
+            "p2's pin must still have CLOEXEC set after p1's spawn window"
+        );
+
+        drop(p2);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
 }
 
 /// Codex R8 P1-2 launch-guard and P2-3 implicit-workload-boundary coverage.
@@ -1796,9 +2375,12 @@ mod r8_backend_tests {
 
     #[test]
     fn r8_p1_2_guard_does_not_fire_for_absolute_explicit_path_or_unscoped() {
-        // Positive controls pin the guard's exact conditions: an absolute
-        // resolved launcher, an explicit plan PATH (even without resolving the
-        // bare word here), or no cgroup scope all build successfully.
+        // Codex R9 F3 rewrote the old "explicit PATH makes a bare scoped
+        // launcher acceptable" expectation: the guard now rejects EVERY bare
+        // cgroup-scoped program regardless of the plan PATH state (the
+        // planner must resolve systemd-run to an absolute path). The positive
+        // controls that remain are: an absolute resolved scoped launcher and
+        // an unscoped bare `bwrap` plan, both of which build and prepare.
         let absolute = ExecutionPlan {
             program: PathBuf::from("/usr/bin/systemd-run"),
             argv: r8_os_words(&["--user", "--scope"]),
@@ -1815,6 +2397,9 @@ mod r8_backend_tests {
             "absolute program prepares"
         );
 
+        // A bare scoped `systemd-run` with an explicit real PATH is now
+        // REJECTED by both builders (R9 F3); the exhaustive PATH matrix lives
+        // in `r9_f3_bare_scoped_guard_fires_for_every_path_state`.
         let explicit_path = ExecutionPlan {
             program: PathBuf::from("systemd-run"),
             argv: r8_os_words(&["--user", "--scope"]),
@@ -1825,9 +2410,19 @@ mod r8_backend_tests {
             pinned_mounts: Vec::new(),
             audited_dirs: Vec::new(),
         };
+        let build_err = explicit_path
+            .build_command()
+            .expect_err("R9 F3: bare scoped launcher with explicit PATH must be rejected");
         assert!(
-            explicit_path.build_command().is_ok(),
-            "an explicit plan PATH is the caller's validated choice"
+            build_err.to_string().contains("unresolved bare launcher"),
+            "guard must name the bare launcher: {build_err}"
+        );
+        let prepare_err = explicit_path
+            .prepare_launch()
+            .expect_err("R9 F3: bare scoped launcher with explicit PATH must not prepare");
+        assert!(
+            prepare_err.to_string().contains("unresolved bare launcher"),
+            "guard must name the bare launcher: {prepare_err}"
         );
 
         let unscoped = ExecutionPlan {
@@ -1844,6 +2439,61 @@ mod r8_backend_tests {
             unscoped.build_command().is_ok(),
             "unscoped bwrap plans are not subject to the systemd launcher guard"
         );
+        assert!(
+            unscoped.prepare_launch().is_ok(),
+            "unscoped bare bwrap plan prepares (no cgroup guard)"
+        );
+    }
+
+    #[test]
+    fn r9_f3_bare_scoped_guard_fires_for_every_path_state() {
+        // Codex R9 F3: the unconditional bare-scoped guard must fire on BOTH
+        // builders for every plan PATH state named in the finding: key absent,
+        // empty string, colon-only, a missing directory, a colon list with a
+        // missing entry, and a real directory. None of these may let a bare
+        // `systemd-run` reach Command construction.
+        let path_states: Vec<Option<&str>> = vec![
+            None,
+            Some(""),
+            Some(":"),
+            Some("/missing-r9-f3-path"),
+            Some(":/missing-r9-f3-path"),
+            Some("/usr/bin"),
+        ];
+        for path_state in path_states {
+            let mut env = BTreeMap::new();
+            if let Some(value) = path_state {
+                env.insert("PATH".to_string(), OsString::from(value));
+            }
+            let plan = ExecutionPlan {
+                program: PathBuf::from("systemd-run"),
+                argv: r8_os_words(&["--user", "--scope", "--"]),
+                env,
+                workdir: None,
+                cgroup: Some(r8_cgroup()),
+                notes: Vec::new(),
+                pinned_mounts: Vec::new(),
+                audited_dirs: Vec::new(),
+            };
+            let label = match path_state {
+                None => "PATH absent".to_string(),
+                Some(value) => format!("PATH={value:?}"),
+            };
+            let build_err = plan.build_command().expect_err(&format!(
+                "{label}: build_command must reject the bare scoped launcher"
+            ));
+            assert!(
+                build_err.to_string().contains("unresolved bare launcher"),
+                "{label}: build error must name the guard: {build_err}"
+            );
+            let prepare_err = plan.prepare_launch().expect_err(&format!(
+                "{label}: prepare_launch must reject the bare scoped launcher"
+            ));
+            assert!(
+                prepare_err.to_string().contains("unresolved bare launcher"),
+                "{label}: prepare error must name the guard: {prepare_err}"
+            );
+        }
     }
 
     // ---- R8 P2-3: scanner stops at the implicit workload boundary ----------
