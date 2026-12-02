@@ -34,6 +34,14 @@ const blocker = (value: Partial<FeatureBlocker>): FeatureBlocker => ({
   agent_id: null,
   session_id: null,
   scenario: null,
+  since_ms: null,
+  red_ms: null,
+  probed_ms: null,
+  main: null,
+  current_main: null,
+  stale: false,
+  failure_count: 0,
+  failures: [],
   ...value,
 });
 
@@ -691,4 +699,83 @@ test("evidence lines, gaps and kinds read in Chinese while English stays the def
   assert.equal(featureKindLabel("domain", "zh"), "领域");
   assert.equal(featureKindLabel("research-initiative", "zh"), "研究计划");
   assert.equal(featureKindLabel("domain", "en"), "domain");
+});
+
+test("unmapped objectives normalize canonical id or legacy objective field", () => {
+  const map = normalizeFeatureMap({
+    missions: [
+      {
+        id: 1,
+        unmapped: [
+          { objective: 12, title: "Legacy field", status: "open" },
+          { id: 13, objective: 13, title: "Dual field", status: "open" },
+          { id: 14, title: "Canonical id only", status: "open" },
+        ],
+      },
+    ],
+  });
+  const unmapped = map.missions[0].unmapped;
+  assert.deepEqual(
+    unmapped.map((item) => item.id),
+    [12, 13, 14],
+  );
+  assert.deepEqual(
+    unmapped.map((item) => objectiveName(1, item.id)),
+    ["1/012", "1/013", "1/014"],
+  );
+});
+
+test("blockers format active and stale main_red contexts in Chinese and English", () => {
+  const activeRed = blocker({
+    kind: "main_red",
+    scenario: "check-tests.sh",
+    main: "163aba1800000000000000000000000000000000",
+    current_main: "163aba1800000000000000000000000000000000",
+    stale: false,
+    failure_count: 2,
+    failures: ["t1", "t2"],
+  });
+  assert.equal(
+    blockerText(activeRed, "zh"),
+    "主干 163aba18 检查 check-tests.sh 失败（2 项失败）",
+  );
+  assert.equal(
+    blockerText(activeRed, "en"),
+    "main is red on check-tests.sh (163aba18) · 2 failed",
+  );
+
+  const staleRed = blocker({
+    kind: "main_red",
+    scenario: "check-tests.sh",
+    main: "163aba1800000000000000000000000000000000",
+    current_main: "efcd63cb00000000000000000000000000000000",
+    stale: true,
+    failure_count: 1,
+    failures: ["t1"],
+  });
+  assert.equal(
+    blockerText(staleRed, "zh"),
+    "旧基线 163aba18 的 check-tests.sh 检查曾失败（当前已推进至 efcd63cb，等待复测）",
+  );
+  assert.equal(
+    blockerText(staleRed, "en"),
+    "main was red on check-tests.sh at 163aba18 (now at efcd63cb, awaiting re-check)",
+  );
+
+  assert.equal(
+    blockerText(blocker({ kind: "main_red", scenario: "check-web" }), "zh"),
+    "主干检查 check-web 失败",
+  );
+  assert.equal(
+    blockerText(blocker({ kind: "mission_paused", reason: "人工暂停" }), "zh"),
+    "任务已暂停：人工暂停",
+  );
+  assert.equal(
+    blockerText(blocker({ kind: "mission_halted", reason: "gate failed" }), "zh"),
+    "任务已中止：gate failed",
+  );
+  assert.equal(
+    blockerText(blocker({ kind: "sent_back", task: 7, reason: "补测试" }), "zh"),
+    "任务 #7 已退回修改：补测试",
+  );
 });

@@ -131,13 +131,16 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
   const closed = closedReason(agent.watched, agent.status, locale);
   // It waits on its owner (a fact of its records): the reply bar says why.
   const waiting = agent.status?.kind === "needs_owner";
-  // Opened to reply ("Open agent" on a Home item asking for one): the reply
-  // box takes the focus, and the drawer scrolls to it.
-  const [focusReply] = useState(() => takeReplyFocus(sessionId));
+  // Opened to reply ("Open agent" on a Home item asking for one): consume the
+  // one-shot focus request on commit (not in a render-phase initializer that
+  // React Suspense can discard and retry), then scroll to and focus the box.
+  const [focusReply, setFocusReply] = useState(false);
   const replyRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
-    if (focusReply) replyRef.current?.scrollIntoView({ block: "nearest" });
-  }, [focusReply]);
+    if (!takeReplyFocus(sessionId)) return;
+    setFocusReply(true);
+    replyRef.current?.scrollIntoView({ block: "nearest" });
+  }, [sessionId]);
 
   return (
     <Drawer

@@ -1,30 +1,47 @@
 //! An agy `PLANNER_RESPONSE` step: its model call's usage and the tools it
 //! starts.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use super::agy_pending::{agy_cancel_intent, agy_finish_pending};
 use super::normalized::{Normalized, keyed};
-use super::summary::{tool_summary, tool_summary_whole};
+use super::summary::{sanitize_words_summary, tool_summary, tool_summary_whole};
 use super::utc::utc_ms;
 use crate::event::EventKind;
 
-/// The summary of an agy tool call: a command's as a Bash command's
-/// ([`tool_summary`]), nothing for the others.
+/// The summary of an agy tool call: `run_command` mapped to `Bash`, other
+/// file/search/web/subagent tools delegated to [`tool_summary`], and `mcp_*`
+/// calls with a `toolSummary` field sanitized through leading plain words.
 fn agy_summary(name: &str, args: Option<&Value>) -> (Option<String>, bool) {
-    let command = args
-        .and_then(|args| args.get("CommandLine"))
-        .and_then(Value::as_str);
-    match (name, command) {
-        ("run_command", Some(command)) => {
-            let input = serde_json::json!({ "command": command });
-            (
-                tool_summary("Bash", Some(&input)),
-                tool_summary_whole("Bash", Some(&input)),
-            )
-        }
-        _ => (None, false),
+    let decoded: Option<Cow<'_, Value>> = match args {
+        Some(v @ Value::Object(_)) => Some(Cow::Borrowed(v)),
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(Value::is_object)
+            .map(Cow::Owned),
+        _ => None,
+    };
+    let Some(args) = decoded.as_deref() else {
+        return (None, false);
+    };
+    if name == "run_command"
+        && let Some(command) = args.get("CommandLine").and_then(Value::as_str)
+    {
+        let input = serde_json::json!({ "command": command });
+        return (
+            tool_summary("Bash", Some(&input)),
+            tool_summary_whole("Bash", Some(&input)),
+        );
     }
+    if let Some(summary) = tool_summary(name, Some(args)) {
+        return (Some(summary), tool_summary_whole(name, Some(args)));
+    }
+    if let Some(ts) = args.get("toolSummary").and_then(Value::as_str) {
+        return (sanitize_words_summary(ts), false);
+    }
+    (None, false)
 }
 
 /// An agy `PLANNER_RESPONSE` step ([`agy_line`](super::agy::agy_line)): its model call's usage,

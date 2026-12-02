@@ -205,6 +205,7 @@ impl World {
             captures: Mutex::new(0),
             delayed: Mutex::new(HashSet::new()),
             keys: Mutex::new(Vec::new()),
+            read_paths: Mutex::new(Vec::new()),
             runner_fails: std::sync::atomic::AtomicBool::new(false),
             runner_failures: std::sync::atomic::AtomicUsize::new(0),
             kill_fails: std::sync::atomic::AtomicBool::new(false),
