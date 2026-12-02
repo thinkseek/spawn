@@ -1075,14 +1075,22 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     );
     assert!(
         ts.contains(
-            "function wireDocOk(dslRaw: unknown, dslDepth: number = 0, dslSeen?: Set<object>): boolean"
+            "function wireDocOk(dslRaw: unknown, dslDepth: number = 1, dslSeen?: globalThis.Set<object>): boolean"
         ),
-        "R8 TS whole-document wire guard carries depth + ancestor Set:\n{ts}"
+        "R8/R9 TS whole-document wire guard carries root-counted depth + globalThis Set:\n{ts}"
     );
     // R8 P2: cycle rejection via an ancestor set with try/finally deletion so
     // shared DAG refs stay allowed, plus the depth cap.
     assert!(ts.contains("if (dslDepth > 128) return false;"));
-    assert!(ts.contains("const dslAncestors: Set<object> = dslSeen ?? new Set<object>();"));
+    // R9 P1: the intrinsic Set is qualified via globalThis so a spec declaring
+    // `state Set` / `enum Set` cannot shadow the generic and trip TS2315.
+    assert!(ts.contains(
+        "const dslAncestors: globalThis.Set<object> = dslSeen ?? new globalThis.Set<object>();"
+    ));
+    assert!(ts.contains("const KNOWN_R1_WIRE_EDGE_KINDS = new globalThis.Set<string>(["));
+    // R9 P2: the root event object counts as container depth 1, matching the
+    // strict parser's per-container `depth += 1` / `depth > 128` gate.
+    assert!(ts.contains("dslDepth: number = 1"));
     assert!(ts.contains("dslAncestors.has(dslRaw)"));
     assert!(ts.contains("finally {"));
     assert!(ts.contains("dslAncestors.delete(dslRaw);"));
