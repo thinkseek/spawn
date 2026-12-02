@@ -634,7 +634,7 @@ struct SafeCratePolicy {
     require_missing_docs: bool,
 }
 
-const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 12] = [
+const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 13] = [
     SafeCratePolicy {
         name: "spawn-core",
         entry_files: &["lib.rs"],
@@ -693,6 +693,11 @@ const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 12] = [
     SafeCratePolicy {
         name: "spawn-check",
         entry_files: &["lib.rs", "main.rs"],
+        require_missing_docs: true,
+    },
+    SafeCratePolicy {
+        name: "spawn-sandbox",
+        entry_files: &["lib.rs"],
         require_missing_docs: true,
     },
 ];
@@ -828,7 +833,7 @@ fn assert_safe_crate_policy(root: &Path, policy: &SafeCratePolicy) {
     }
 }
 
-/// Issue #98 boundary guard: all 11 safe workspace crates (8 library crates,
+/// Issue #98 boundary guard: all 13 safe workspace crates (library crates,
 /// `spawn-node-gateway` lib + bin, `spawn-hc`, and `spawn-cli`) declare
 /// `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]` where required, and
 /// contain zero non-test `unsafe` tokens in `src/`.

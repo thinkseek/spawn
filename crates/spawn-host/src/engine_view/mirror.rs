@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use spawn_sandbox::{MountSpec, emit_mount_args};
+
 use super::paths::path_word;
 
 pub(super) fn emit_root_mirror_for_target(
@@ -18,22 +20,31 @@ pub(super) fn emit_root_mirror_for_target(
         })
         .collect();
     let refs: Vec<&std::ffi::OsStr> = parts.iter().map(std::ffi::OsString::as_os_str).collect();
-    mirror_dir_for_target(words, Path::new("/"), &refs)
+    let mut mounts = Vec::new();
+    mirror_dir_for_target(&mut mounts, Path::new("/"), &refs)?;
+    emit_mount_args(&mounts, words).map_err(|err| err.to_string())
 }
 
 fn mirror_dir_for_target(
-    words: &mut Vec<String>,
+    mounts: &mut Vec<MountSpec>,
     dir: &Path,
     remaining: &[&std::ffi::OsStr],
 ) -> Result<(), String> {
     if remaining.is_empty() {
-        words.extend(["--dir".to_string(), path_word(dir)]);
+        mounts.push(MountSpec::Dir {
+            dst: dir.to_path_buf(),
+        });
         return Ok(());
     }
     if dir != Path::new("/") {
-        words.extend(["--dir".to_string(), path_word(dir)]);
+        mounts.push(MountSpec::Dir {
+            dst: dir.to_path_buf(),
+        });
     }
-    words.extend(["--tmpfs".to_string(), path_word(dir)]);
+    mounts.push(MountSpec::Tmpfs {
+        dst: dir.to_path_buf(),
+        size_bytes: None,
+    });
     let is_root = dir == Path::new("/");
     let mut entries: Vec<(std::ffi::OsString, PathBuf)> = std::fs::read_dir(dir)
         .map_err(|error| format!("read {}: {error}", dir.display()))?
@@ -51,40 +62,40 @@ fn mirror_dir_for_target(
         };
         if meta.file_type().is_symlink() {
             if let Ok(link_target) = std::fs::read_link(&path) {
-                words.extend([
-                    "--symlink".to_string(),
-                    path_word(&link_target),
-                    path_word(&path),
-                ]);
+                mounts.push(MountSpec::Symlink {
+                    target: path_word(&link_target),
+                    link: path,
+                });
             }
         } else {
-            words.extend([
-                "--ro-bind-try".to_string(),
-                path_word(&path),
-                path_word(&path),
-            ]);
+            mounts.push(MountSpec::RoBindTry {
+                src: path.clone(),
+                dst: path,
+            });
         }
     }
     let next = dir.join(head);
     if is_root {
-        words.extend([
-            "--dir".to_string(),
-            "/dev".to_string(),
-            "--dir".to_string(),
-            "/proc".to_string(),
-        ]);
+        mounts.push(MountSpec::Dir {
+            dst: PathBuf::from("/dev"),
+        });
+        mounts.push(MountSpec::Dir {
+            dst: PathBuf::from("/proc"),
+        });
     }
     if remaining.len() == 1 {
-        words.extend(["--dir".to_string(), path_word(&next)]);
+        mounts.push(MountSpec::Dir { dst: next });
     } else if std::fs::symlink_metadata(&next).is_ok_and(|meta| meta.is_dir()) {
-        mirror_dir_for_target(words, &next, &remaining[1..])?;
+        mirror_dir_for_target(mounts, &next, &remaining[1..])?;
     } else {
         let mut cur = dir.to_path_buf();
         for comp in remaining {
             cur.push(comp);
-            words.extend(["--dir".to_string(), path_word(&cur)]);
+            mounts.push(MountSpec::Dir { dst: cur.clone() });
         }
     }
-    words.extend(["--remount-ro".to_string(), path_word(dir)]);
+    mounts.push(MountSpec::RemountRo {
+        dst: dir.to_path_buf(),
+    });
     Ok(())
 }

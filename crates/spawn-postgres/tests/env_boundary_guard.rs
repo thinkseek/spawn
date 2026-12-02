@@ -1,4 +1,4 @@
-//! Workspace-wide static env boundary guard across all 13 workspace crates.
+//! Workspace-wide static env boundary guard across all 14 workspace crates.
 //!
 //! Enforces five invariants across every member crate listed in root `Cargo.toml`:
 //!
@@ -54,6 +54,7 @@ const WORKSPACE_CRATES: &[&str] = &[
     "crates/spawn-cli",
     "crates/spawn-node-gateway",
     "crates/spawn-check",
+    "crates/spawn-sandbox",
 ];
 
 const ENV_BOUNDARY_ALLOWLIST: &[&str] = &[
