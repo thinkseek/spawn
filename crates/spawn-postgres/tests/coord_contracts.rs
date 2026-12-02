@@ -15,7 +15,7 @@ use serde_json::json;
 use spawn_core::coord::LeaseMode::{Exclusive, Shared};
 use spawn_core::coord::{FileLockLease, TaskContract};
 use spawn_core::port::StoreError;
-use spawn_postgres::{PostgresStore, RemoteJobKind, RemoteJobSpec};
+use spawn_postgres::{DeliveryFence, PostgresStore, RemoteJobKind, RemoteJobSpec};
 
 mod common;
 use common::coord::{contract, contract_on, lease, refusal, text};
@@ -382,9 +382,18 @@ fn a_task_delivered_to_a_remote_node_takes_no_new_contract() {
     let (store, schema) = store("coord_remote_contract");
     let m = mission(&store, "remote");
     let [remote, assigned, local] = ["r", "a", "l"].map(|b| task(&store, m, b));
+    let worker = store
+        .task_remote_facts(remote)
+        .expect("the facts")
+        .expect("the task");
+    let fence = DeliveryFence {
+        revisions: 0,
+        agent_id: worker["agent_id"].as_str().expect("an agent"),
+        session_id: worker["session_id"].as_str().expect("a session"),
+    };
     assert!(
         store
-            .task_delivered_remote(remote, &agent_job(remote, m))
+            .task_delivered_remote(remote, &fence, &agent_job(remote, m))
             .expect("delivered to a node")
     );
     let mut client = admin(&schema);

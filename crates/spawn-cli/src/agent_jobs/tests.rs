@@ -209,7 +209,7 @@ fn an_unattended_agent_takes_l0_and_an_attended_one_only_its_engine_slot() {
     let artifacts = [baseline()];
     let job = |remote: &Remote| -> RemoteJobSpec {
         job_spec(&Job {
-            job_id: JOB,
+            id: JOB,
             task: 7,
             mission: 3,
             repo: "spawn",
@@ -1083,6 +1083,18 @@ fn a_task_sent_back_is_delivered_again_on_its_agents_branch() {
     assert_eq!(said["base"], head.as_str());
     assert_eq!(world.job(again).base_commit.as_deref(), Some(head.as_str()));
     assert_eq!(world.facts().remote_job.as_deref(), Some(again));
+    // Its prompt carries the review that sent it back.
+    let prompt = world.job(again).spec["inputs"]["initial_prompt"].clone();
+    let prompt = prompt.as_str().expect("a prompt").to_string();
+    assert!(
+        prompt.contains("the parser still fails on tabs"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("was sent back by the supervisor"),
+        "{prompt}"
+    );
+    assert!(prompt.starts_with("Fix the parser."), "{prompt}");
 }
 
 /// A task with a contract is refused before anything is published or
@@ -1111,7 +1123,7 @@ fn a_contracted_task_is_refused_with_nothing_published_or_queued() {
     assert_eq!(published, 0, "nothing is published for a contracted task");
     let artifacts = [baseline()];
     let spec = job_spec(&Job {
-        job_id: JOB,
+        id: JOB,
         task: world.task,
         mission,
         repo: "spawn",
@@ -1120,7 +1132,10 @@ fn a_contracted_task_is_refused_with_nothing_published_or_queued() {
         remote: &world.remote(),
         artifacts: &artifacts,
     });
-    let refused = world.store.task_delivered_remote(world.task, &spec);
+    let facts = world.facts();
+    let refused = world
+        .store
+        .task_delivered_remote(world.task, &facts.fence(), &spec);
     let refused = refused.expect_err("the ledger refuses it").to_string();
     assert!(refused.contains("has a contract"), "{refused}");
     assert!(world.queued_agents().is_empty());
@@ -1484,4 +1499,199 @@ fn a_branch_that_cannot_be_read_is_never_judged_refused() {
         None,
         "no scratch ref left"
     );
+}
+
+/// A remote delivery is recorded only while the task is still the one it
+/// read: one fenced on another revision, or another worker, queues nothing
+/// and records nothing; its own fence delivers it.
+#[test]
+fn a_remote_delivery_read_before_the_task_moved_on_is_never_queued() {
+    let world = World::new("stale_remote", "Fix the parser.");
+    let facts = world.facts();
+    let artifacts = [baseline()];
+    let main = git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"]);
+    let remote = world.remote();
+    let spec = job_spec(&Job {
+        id: JOB,
+        task: world.task,
+        mission: facts.mission_id,
+        repo: "spawn",
+        base: &main,
+        prompt: "Fix the parser.",
+        remote: &remote,
+        artifacts: &artifacts,
+    });
+    let own = facts.fence();
+    let stale = [
+        DeliveryFence {
+            revisions: own.revisions + 1,
+            ..own
+        },
+        DeliveryFence {
+            agent_id: "agent_worker_other_1",
+            ..own
+        },
+        DeliveryFence {
+            session_id: "session_worker_other_1",
+            ..own
+        },
+    ];
+    for fence in &stale {
+        let delivered = world.store.task_delivered_remote(world.task, fence, &spec);
+        assert!(!delivered.expect("the ledger"), "{fence:?}");
+        assert!(
+            world.queued_agents().is_empty(),
+            "{fence:?}: nothing queued"
+        );
+        assert_eq!(world.facts().state, "assigned", "{fence:?}");
+        assert!(world.records("task.delivered").is_empty(), "{fence:?}");
+    }
+    let delivered = world.store.task_delivered_remote(world.task, &own, &spec);
+    assert!(delivered.expect("the ledger"), "its own fence");
+    assert_eq!(world.queued_agents().len(), 1);
+}
+
+/// A sent-back task's remote prompt names the review that sent it back,
+/// and a brief that leaves no room for it is refused before anything is
+/// published.
+#[test]
+fn a_revisions_prompt_carries_its_review_within_the_bound() {
+    let facts = |brief: &str, note: Option<&str>| TaskFacts {
+        mission_id: 3,
+        state: "revise".to_string(),
+        revisions: 1,
+        review_note: note.map(str::to_string),
+        brief: brief.to_string(),
+        agent_id: "agent_worker_w_7".to_string(),
+        session_id: "session_worker_w_7".to_string(),
+        source: None,
+        remote_job: None,
+        contracted: false,
+    };
+    let revised =
+        task_prompt(7, &facts("Fix the parser.", Some("tabs still fail"))).expect("a prompt");
+    assert!(
+        revised.starts_with("Fix the parser.\n\nTask #7 was sent back"),
+        "{revised}"
+    );
+    assert!(revised.contains("tabs still fail"), "{revised}");
+    assert!(revised.ends_with(PROMPT_FOOTER), "{revised}");
+    let unnoted = task_prompt(7, &facts("Fix the parser.", None)).expect("a prompt");
+    assert!(unnoted.contains("see the review"), "{unnoted}");
+    let assigned = TaskFacts {
+        state: "assigned".to_string(),
+        ..facts("Fix the parser.", Some("ignored"))
+    };
+    assert_eq!(task_prompt(7, &assigned), prompt("Fix the parser."));
+    let full = "b".repeat(MAX_PROMPT_BYTES - PROMPT_FOOTER.len() - 2);
+    assert!(prompt(&full).is_ok(), "the brief alone fits");
+    let refused = task_prompt(7, &facts(&full, Some("tabs"))).expect_err("past 6 KiB");
+    assert!(refused.contains("6144"), "{refused}");
+}
+
+/// A shared results spool that cannot be read (its mount gone) holds up
+/// collection: the completed job is read again on a later pass, never the
+/// node's fault, and nothing is settled.
+#[test]
+fn an_unavailable_shared_spool_leaves_completed_jobs_for_a_later_pass() {
+    let world = World::new("spool_gone", "Fix the parser.");
+    let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
+    world.finish(&meta, &log, &bundle);
+    let gone = world.dir.0.join("results-unmounted");
+    std::fs::rename(world.results(), &gone).expect("the spool goes");
+    let collected = world.collect();
+    let [(id, Collected::Later(why))] = collected.as_slice() else {
+        panic!("{collected:?}");
+    };
+    assert_eq!(id, &job);
+    assert!(why.contains("results"), "{why}");
+    let row = world.job(&job);
+    assert_eq!(row.state(), RemoteJobState::Completed, "not settled");
+    assert_eq!(row.lease_epoch, epoch, "its epoch kept");
+    assert!(row.fault_nodes.is_empty(), "the node not struck");
+    std::fs::rename(&gone, world.results()).expect("the spool comes back");
+    let reported = Collected::Reported {
+        task: world.task,
+        head,
+    };
+    assert_eq!(world.collect(), [(job, reported)]);
+}
+
+/// Only the Bridge's whole `MAY_HAVE_TYPED` text holds a failed local
+/// delivery's task: an error naming a part of it typed nothing, and the
+/// task may go to a node.
+#[test]
+fn a_failure_naming_only_part_of_may_have_typed_does_not_hold_the_task() {
+    let world = World::new("typed_prefix", "Fix the parser.");
+    assert!(world.submit_local().is_some(), "the local delivery sent");
+    let marker = spawn_core::bridge::MAY_HAVE_TYPED;
+    let (part, _) = marker.split_once(';').expect("a marker of two clauses");
+    world
+        .admin()
+        .execute(
+            "update spawn_commands set state = 'failed', succeeded = false, error = $2
+              where idempotency_key like $1",
+            &[&format!("deliver-{}-%", world.task), &part],
+        )
+        .expect("failed");
+    world.dispatch().expect("delivered: nothing was typed");
+}
+
+/// `ls-remote` lists a ref for a pattern that is only its tail: only a
+/// line naming the branch exactly is the branch.
+#[test]
+fn only_a_ref_named_exactly_is_the_agents_branch() {
+    let wanted = "refs/heads/spawn/agent_a";
+    let oid = "1".repeat(40);
+    let decoy = format!("{oid}\trefs/heads/x/refs/heads/spawn/agent_a\n");
+    assert!(!lists_ref(&decoy, wanted));
+    assert!(!lists_ref("", wanted));
+    assert!(!lists_ref(
+        &format!("{oid}\trefs/heads/spawn/agent_ab\n"),
+        wanted
+    ));
+    assert!(lists_ref(&format!("{decoy}{oid}\t{wanted}\n"), wanted));
+}
+
+/// An ancestry git cannot read (a head it does not hold: git ends with
+/// 128, not with 1) is an error, tried again later, never "the branch does
+/// not hold it";
+/// a branch the source has only as a longer name holding the same tail is
+/// no branch of the agent's.
+#[test]
+fn an_unreadable_ancestry_or_a_decoy_branch_is_never_judged_refused() {
+    let dir = Scratch::new("branch-ancestry");
+    let seed = dir.0.join("seed").to_string_lossy().to_string();
+    git(&["init", "-q", "--initial-branch=main", &seed]);
+    std::fs::write(dir.0.join("seed/README.md"), "base\n").expect("write");
+    commit_in(&seed, "base");
+    let source = dir.0.join("source.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &seed, &source]);
+    let mirror = dir.0.join("mirror.git");
+    let mirror_path = mirror.to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &source, &mirror_path]);
+    let decoy = "HEAD:refs/heads/x/refs/heads/spawn/agent_a";
+    git(&["-C", &seed, "push", "-q", &source, decoy]);
+    let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
+    let holds = |head: &str| branch_holds(&mirror, source.as_str(), "agent_a", JOB, head);
+    assert_eq!(holds(head.as_str()), Ok(false), "only a decoy of that tail");
+    git(&[
+        "-C",
+        &seed,
+        "push",
+        "-q",
+        &source,
+        "HEAD:refs/heads/spawn/agent_a",
+    ]);
+    assert_eq!(holds(head.as_str()), Ok(true));
+    let unknown = "e".repeat(40);
+    let unread = holds(unknown.as_str()).expect_err("git cannot read that ancestry");
+    assert!(unread.contains("merge-base"), "{unread}");
+    assert!(is_ancestor(&mirror_path, &head, &head).expect("read"));
+    assert!(is_ancestor(&mirror_path, &unknown, &head).is_err());
 }

@@ -154,6 +154,20 @@ pub struct RemoteJobSpec {
     pub attended_on: Option<String>,
 }
 
+/// The task a remote delivery read (AR-5C `spawn task remote`): its
+/// revision count and its worker. The delivery is recorded only while the
+/// task is still this one, under the mission's lock
+/// ([`PostgresStore::task_delivered_remote`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveryFence<'a> {
+    /// `mission_tasks.revisions` when it was read.
+    pub revisions: i32,
+    /// Its worker's agent.
+    pub agent_id: &'a str,
+    /// Its worker's session.
+    pub session_id: &'a str,
+}
+
 /// An `agent` job a node completed and nobody has consumed yet
 /// ([`PostgresStore::remote_agent_jobs_completed`]): its result waits in
 /// `<results>/<job_id>.<lease_epoch>/`, since judging it valid or a fault
@@ -1491,16 +1505,27 @@ impl PostgresStore {
     /// Deliver task `task` to a remote agent (owner only, atomic): the
     /// checks of a delivery, then `job` (an `agent` job of this task)
     /// queued and `task.delivered` recorded naming it. False, with nothing
-    /// queued, when the task is not `assigned` or `revise`.
+    /// queued, when the task is not `assigned` or `revise`, or is no longer
+    /// the task `fence` read (its revision, its worker).
     pub fn task_delivered_remote(
         &self,
         task: i64,
+        fence: &DeliveryFence<'_>,
         job: &RemoteJobSpec,
     ) -> Result<bool, StoreError> {
         let job =
             serde_json::to_value(job).map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(self
-            .query_one("select spawn_task_delivered_remote($1, $2)", &[&task, &job])?
+            .query_one(
+                "select spawn_task_delivered_remote($1, $2, $3, $4, $5)",
+                &[
+                    &task,
+                    &fence.revisions,
+                    &fence.agent_id,
+                    &fence.session_id,
+                    &job,
+                ],
+            )?
             .get(0))
     }
 
@@ -1544,8 +1569,9 @@ impl PostgresStore {
     }
 
     /// What a remote delivery of `task` and the collection of its agent's
-    /// return read (owner only, AR-5C): `{id, mission_id, state, brief,
-    /// agent_id, session_id, source, remote_job, contracted}` (`source` the
+    /// return read (owner only, AR-5C): `{id, mission_id, state,
+    /// revisions, review_note, brief, agent_id, session_id, source,
+    /// remote_job, contracted}` (`source` the
     /// mission's first, or null; `remote_job` the job its latest
     /// `task.delivered` names, or null; `contracted` whether it has a
     /// contract, whose handoff a remote agent does not seal), or `None` when
@@ -1555,6 +1581,7 @@ impl PostgresStore {
             .query_one(
                 "select (select jsonb_build_object(
                             'id', k.id, 'mission_id', k.mission_id, 'state', k.state,
+                            'revisions', k.revisions, 'review_note', k.review_note,
                             'brief', k.brief, 'agent_id', k.agent_id,
                             'session_id', k.session_id, 'source', m.sources ->> 0,
                             'remote_job', spawn_task_remote_job(k.id),

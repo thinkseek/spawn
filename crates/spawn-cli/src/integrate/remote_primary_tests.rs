@@ -2243,9 +2243,9 @@ fn on_grant(fact: &str, grant: &Value) -> String {
 #[test]
 fn node_required_records_a_red_main_a_node_found_on_the_jobs_own_inputs() {
     for (case, own) in [
-        ("required_node_red", "own"),
-        ("required_node_red_other", "inputs"),
-        ("required_node_red_fact", "fact"),
+        ("req_node_red", "own"),
+        ("req_node_red_other", "inputs"),
+        ("req_node_red_fact", "fact"),
     ] {
         let world = required_world(case, Duration::from_secs(30));
         let mut node = world.node("n1");
@@ -2297,7 +2297,7 @@ fn node_required_records_a_red_main_a_node_found_on_the_jobs_own_inputs() {
 /// `source.main_green`, and the judging refused.
 #[test]
 fn node_required_keeps_a_base_check_passed_before_a_run_without_a_verdict() {
-    let mut world = required_world("required_green_unjudged", Duration::from_secs(30));
+    let mut world = required_world("req_green_unjudged", Duration::from_secs(30));
     let main =
         crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
             .expect("main")
@@ -2349,6 +2349,7 @@ fn node_required_keeps_a_base_check_passed_before_a_run_without_a_verdict() {
 fn node_required_stops_a_left_gate_instead_of_adopting_it() {
     let world = required_world("required_left", Duration::from_millis(300));
     let root = world.dir.0.join("host");
+    std::fs::create_dir_all(&root).expect("the integrator's root");
     let main =
         crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
             .expect("main")
@@ -2802,6 +2803,9 @@ struct BridgeState {
     busy_reads: usize,
     /// Every `DELETE` answered `503`, nothing removed.
     refuse_deletes: bool,
+    /// The most names one page of the listing holds (the gateway's 1000
+    /// when `None`).
+    page_limit: Option<usize>,
 }
 
 /// A loopback admin bridge answering as the gateway's does (a real HTTP
@@ -2875,8 +2879,16 @@ impl FakeBridge {
                 }
                 _ => status(400),
             }
-        } else if target == "/internal/v1/results" && method == "GET" {
-            // The gateway's listing: its results' directories, sorted.
+        } else if let Some(query) = target
+            .strip_prefix("/internal/v1/results")
+            .filter(|rest| method == "GET" && (rest.is_empty() || rest.starts_with('?')))
+        {
+            // The gateway's listing: its results' directories, sorted, a
+            // page at a time (those after `after`, `page_limit` at most).
+            let after = query
+                .trim_start_matches('?')
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("after="));
             let mut names: Vec<String> = std::fs::read_dir(spool)
                 .map(|entries| {
                     entries
@@ -2887,8 +2899,19 @@ impl FakeBridge {
                 })
                 .unwrap_or_default();
             names.sort();
-            Response::from_data(json!({ "results": names }).to_string().into_bytes())
-                .with_status_code(200)
+            names.retain(|name| after.is_none_or(|after| name.as_str() > after));
+            let limit = state.page_limit.unwrap_or(1000);
+            let mut next = None;
+            if names.len() > limit {
+                names.truncate(limit);
+                next = names.last().cloned();
+            }
+            Response::from_data(
+                json!({ "results": names, "next_after": next })
+                    .to_string()
+                    .into_bytes(),
+            )
+            .with_status_code(200)
         } else if target == "/internal/v1/registry-manifest" && method == "PUT" {
             state.manifest = Some(body);
             status(200)
@@ -3313,6 +3336,126 @@ fn the_bridge_sweep_removes_settled_agent_results_and_retries_a_refused_delete()
         "a gate's is the gate path's"
     );
     assert!(fake.take_calls().contains(&delete));
+}
+
+/// The admin bridge's listing read a page at a time (AR-5C §3.5): the
+/// client follows `next_after` until the gateway names none, so a spool
+/// holding more results than one page lists every one of them once, in
+/// order; a page of one ends the walk on its own.
+#[test]
+fn the_bridge_lists_every_stored_result_a_page_at_a_time() {
+    let dir = Scratch::new("admin-pages");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let stored = [
+        "agent-a.1",
+        "agent-b.1",
+        "agent-b.2",
+        "agent-c.4",
+        "gate-1.3",
+    ];
+    for name in stored {
+        std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
+    }
+    fake.state.lock().unwrap().page_limit = Some(2);
+    let bridge = fake.bridge(&dir.0);
+    let listed = bridge
+        .list_results(Instant::now() + Duration::from_secs(10), &|| false)
+        .expect("listed");
+    assert_eq!(listed, stored, "every result once, in order");
+    assert_eq!(
+        fake.take_calls(),
+        [
+            "GET /internal/v1/results",
+            "GET /internal/v1/results?after=agent-b.1",
+            "GET /internal/v1/results?after=agent-c.4",
+        ]
+    );
+    fake.state.lock().unwrap().page_limit = Some(stored.len());
+    let whole = bridge
+        .list_results(Instant::now() + Duration::from_secs(10), &|| false)
+        .expect("listed");
+    assert_eq!(whole, stored);
+    assert_eq!(fake.take_calls(), ["GET /internal/v1/results"], "one page");
+}
+
+/// The integrator's sweep over a listing longer than one page: the stale
+/// epochs of an agent job named on the later pages are removed as those
+/// on the first are, its current epoch and a gate's result kept.
+#[test]
+fn the_bridge_sweep_removes_settled_results_named_past_the_first_page() {
+    let ledger = Ledger::new("agent_sweep_pages");
+    let dir = Scratch::new("agent-sweep-pages");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let token = token_file(&dir.0, ADMIN_TOKEN)
+        .to_string_lossy()
+        .to_string();
+    let url = fake.url.clone();
+    let lookup = move |name: &str| match name {
+        remote::ADMIN_URL_ENV => Some(url.clone()),
+        remote::ADMIN_TOKEN_FILE_ENV => Some(token.clone()),
+        _ => None,
+    };
+    let root = dir.0.join("host");
+    let results = super::AgentResults::configured(&root, &lookup)
+        .expect("the settings")
+        .expect("a spool");
+    let job = "agent-0123456789ab-p4g3s5wk";
+    let spec = spawn_postgres::RemoteJobSpec {
+        job_id: job.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: Some(42),
+        spec: json!({"timeout_s": 14_400,
+                     "inputs": {"engine": "claude", "terminal": job,
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": "interactive"}}),
+        requires: std::collections::BTreeMap::new(),
+        cost: std::collections::BTreeMap::from([("agent_claude".to_string(), 1)]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: Some("mac24".to_string()),
+    };
+    ledger.store.remote_job_enqueue(&spec).expect("queued");
+    ledger
+        .admin()
+        .execute(
+            "update spawn_remote_jobs set lease_epoch = 4, result = null where job_id = $1",
+            &[&job],
+        )
+        .expect("moved on");
+    let gate = "gate-0123456789ab-k3x9q2ma.1";
+    let mut stored: Vec<String> = (1..=4).map(|epoch| format!("{job}.{epoch}")).collect();
+    stored.push(gate.to_string());
+    for name in &stored {
+        std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
+    }
+    fake.state.lock().unwrap().page_limit = Some(1);
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    let calls = fake.take_calls();
+    for epoch in 1..=3 {
+        assert!(
+            !fake.results.join(format!("{job}.{epoch}")).exists(),
+            "epoch {epoch}: swept"
+        );
+        let delete = format!("DELETE /internal/v1/results/{job}.{epoch}");
+        assert!(calls.contains(&delete), "{calls:?}");
+    }
+    assert!(
+        fake.results.join(format!("{job}.4")).exists(),
+        "its current epoch"
+    );
+    assert!(
+        fake.results.join(gate).exists(),
+        "a gate's is the gate path's"
+    );
+    for after in &stored[..stored.len() - 1] {
+        let page = format!("GET /internal/v1/results?after={after}");
+        assert!(calls.contains(&page), "{page}: {calls:?}");
+    }
 }
 
 /// A loopback server answering each connection in turn with the next of
