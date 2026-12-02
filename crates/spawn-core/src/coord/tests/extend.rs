@@ -1,32 +1,32 @@
 #![cfg(test)]
 
-//! `fold_facts`/`cited`: a mission's verified facts, each once, and the
+//! `fact_digests`/`cited`: a mission's verified facts by digest, and the
 //! files they cite; `extension`: a checkpoint's uncovered paths extend its
 //! task's contract unless another task holds them exclusively.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::samples::{PROMPTS, REGISTRY, fact, lease, packet, path, test_fact};
 use crate::coord::{
-    Canonical, Extension, FileLockLease, LeaseMode, LeasePath, RepoPath, cited, extension,
-    fact_digests, fold_facts,
+    Canonical, Extension, Fact, FileLockLease, LeaseMode, LeasePath, RepoPath, Sha256, cited,
+    extension, fact_digests,
 };
 
 fn set(list: &[&str]) -> BTreeSet<RepoPath> {
     list.iter().map(|item| path(item)).collect()
 }
 
+/// `facts` by digest, as the CLI's bounded fold keys them.
+fn by_digest(facts: &[Fact]) -> BTreeMap<Sha256, Fact> {
+    facts
+        .iter()
+        .map(|fact| (fact.digest().expect("digest"), fact.clone()))
+        .collect()
+}
+
 #[test]
-fn facts_fold_once_by_digest_and_only_blob_evidence_is_cited() {
-    let first = packet();
-    let mut second = packet();
-    second.task = 613;
-    let facts = fold_facts(&[first.clone(), second]).expect("folds");
-    assert_eq!(
-        facts.len(),
-        first.facts.len(),
-        "the same fact in two packets is one fact"
-    );
+fn only_blob_evidence_is_cited() {
+    let facts = by_digest(&packet().facts);
     let digest = fact().digest().expect("digest");
     assert!(fact_digests(&facts).contains(&digest));
     let cited = cited(&facts);
@@ -37,9 +37,9 @@ fn facts_fold_once_by_digest_and_only_blob_evidence_is_cited() {
 }
 
 #[test]
-fn no_packets_fold_no_facts() {
-    let facts = fold_facts(&[]).expect("folds");
-    assert!(facts.is_empty() && cited(&facts).is_empty());
+fn no_facts_cite_nothing() {
+    let facts = BTreeMap::new();
+    assert!(fact_digests(&facts).is_empty() && cited(&facts).is_empty());
 }
 
 fn own() -> BTreeSet<FileLockLease> {

@@ -7,10 +7,6 @@
 //!   source (or on all), each with its latest contract and its session's
 //!   latest checkpoint, judged when main moves there or the checkpoint is
 //!   new;
-//! - [`PostgresStore::mission_handoffs`]: the latest sealed handoff of each
-//!   task of a mission, each checked against its recorded digest, and
-//!   whether its task is open: the facts a bundle folds and drift
-//!   classification cites;
 //! - [`PostgresStore::lease_holders`]: the leases other open tasks hold on
 //!   a source, read when a checkpoint touches paths outside its leases;
 //! - [`PostgresStore::task_drifted`]: the record, keyed
@@ -22,9 +18,8 @@
 //!   extension answers no drift and a substantive revision answers them all.
 
 use serde::Deserialize;
-use serde_json::Value;
 use spawn_core::control::{ControlRecord, TaskDriftedRecord};
-use spawn_core::coord::{Canonical, DriftAction, DriftCause, FileLockLease, HandoffPacket};
+use spawn_core::coord::{DriftAction, DriftCause, FileLockLease};
 use spawn_core::port::StoreError;
 
 use crate::PostgresStore;
@@ -48,17 +43,6 @@ pub struct DriftTarget {
     pub head_event: Option<i64>,
     /// Its latest contract.
     pub held: HeldContract,
-}
-
-/// The latest sealed handoff of a task of a mission.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissionHandoff {
-    /// The `task.reported` record's event id.
-    pub event: i64,
-    /// Whether its task is still open.
-    pub open: bool,
-    /// The handoff, checked against the digest its record names.
-    pub packet: HandoffPacket,
 }
 
 /// A drift of an open task under its latest contract, for the dispatcher.
@@ -104,26 +88,6 @@ select coalesce(jsonb_agg(jsonb_build_object(
  where ($1::text is null or c.source = $1) and k.id is distinct from $2::bigint
    and spawn_coord_task_open(k.id)";
 
-/// The latest sealed handoff of each task of mission `$1`, with the digest
-/// its `task.reported` names, that record's event id and whether the task
-/// is open.
-const MISSION_HANDOFFS: &str = r"
-select coalesce(jsonb_agg(jsonb_build_object('digest', h.digest, 'handoff', h.handoff,
-                                             'event', h.event,
-                                             'open', spawn_coord_task_open(h.task))
-                          order by h.task), '[]'::jsonb)
-  from (select distinct on (k.id) k.id as task, e.id as event,
-               e.kind -> 'detail' -> 'record' ->> 'handoff_digest' as digest,
-               e.kind -> 'detail' -> 'record' -> 'handoff' as handoff
-          from mission_tasks k
-          join spawn_events e
-            on e.session_id = 'session_control' and e.event_name = 'control.recorded'
-           and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
-           and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
-           and jsonb_typeof(e.kind -> 'detail' -> 'record' -> 'handoff') = 'object'
-         where k.mission_id = $1
-         order by k.id, e.session_seq desc) h";
-
 /// The leases open tasks but `$2` hold on source `$1`.
 const LEASE_HOLDERS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
@@ -147,8 +111,9 @@ select coalesce(jsonb_agg(jsonb_build_object(
        order by k.id, e.id), '[]'::jsonb)
   from spawn_events e
   join mission_tasks k on k.id = spawn_record_id(e.kind -> 'detail' -> 'record' ->> 'id')
-  cross join lateral (select l.valid_digests from coord_contracts l where l.task = k.id
-                       order by l.revision desc limit 1) c
+  cross join lateral (select spawn_coord_held_digests(l.task, l.revision) as valid_digests
+                        from (select c.task, c.revision from coord_contracts c where c.task = k.id
+                               order by c.revision desc limit 1) l) c
  where e.session_id = 'session_control' and e.event_name = 'control.recorded'
    and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.drifted'
    and e.kind -> 'detail' -> 'record' ->> 'contract' = any(c.valid_digests)
@@ -174,39 +139,6 @@ impl PostgresStore {
                 .map_err(StoreError::Backend)?;
         }
         Ok(targets)
-    }
-
-    /// The latest sealed handoff of each task of mission `mission`, by task,
-    /// each with its `task.reported`'s event id and whether its task is
-    /// open; a handoff whose bytes do not rebuild to the digest its record
-    /// names is refused, so every fact folded from these is the one sealed.
-    pub fn mission_handoffs(&self, mission: i64) -> Result<Vec<MissionHandoff>, StoreError> {
-        let rows = self.query_json(MISSION_HANDOFFS, &[&mission])?;
-        let rows = rows.as_array().cloned().unwrap_or_default();
-        let mut packets = Vec::with_capacity(rows.len());
-        for row in rows {
-            let digest = row
-                .get("digest")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let packet: HandoffPacket = serde_json::from_value(row["handoff"].clone())
-                .map_err(|error| StoreError::Backend(format!("a recorded handoff: {error}")))?;
-            let rebuilt = packet
-                .digest()
-                .map_err(|error| StoreError::Backend(format!("a recorded handoff: {error}")))?;
-            if rebuilt.to_string() != digest {
-                return Err(StoreError::Backend(format!(
-                    "task {}'s handoff recorded as {digest} rebuilds as {rebuilt}",
-                    packet.task
-                )));
-            }
-            packets.push(MissionHandoff {
-                event: row.get("event").and_then(Value::as_i64).unwrap_or_default(),
-                open: row.get("open").and_then(Value::as_bool).unwrap_or(false),
-                packet,
-            });
-        }
-        Ok(packets)
     }
 
     /// The leases the open tasks but `task` hold on `source`, by task.

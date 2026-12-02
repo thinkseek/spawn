@@ -4,10 +4,10 @@
 //!
 //! For each open contracted task on the source (but the one that landed):
 //! the paths main changed (`Δmain`, a Merkle diff of `from` and `to`), the
-//! paths the task changed from its effective base, the files its
-//! mission's facts cite and, only where `Δmain` meets what it touched, the
-//! write-free merge probe of (effective base, `to`, head); then
-//! `coord::classify`. No overlap records nothing; otherwise one
+//! paths the task changed from its effective base, the files the facts of
+//! its bundle cite (`cited_by`) and, only where `Δmain` meets what it
+//! touched, the write-free merge probe of (effective base, `to`, head);
+//! then `coord::classify`. No overlap records nothing; otherwise one
 //! `task.drifted` keyed `drift-<task>-main-<to>`. Nothing here ever fails
 //! or delays the landing: what goes wrong is said, and no drift is
 //! recorded for it.
@@ -20,7 +20,7 @@ use spawn_core::id::CommitId;
 use spawn_host::CasMerkleStore;
 use spawn_postgres::{DriftTarget, PostgresStore};
 
-use super::{Cited, Measured, may_conflict, open_d6};
+use super::{Measured, cited_by, may_conflict, open_d6};
 use crate::deliver::D6Tree;
 
 /// Judge the move of `source`'s main from `from` to `to`, recorded as
@@ -66,10 +66,9 @@ fn judge(
         to: CommitId::new(to).map_err(|error| error.to_string())?,
         event,
     };
-    let mut cited = Cited::default();
     let mut lines = Vec::new();
     for target in &targets {
-        let judged = action(store, &cas, target, &delta, &main_to, &mut cited).and_then(|action| {
+        let judged = action(store, &cas, target, &delta, &main_to).and_then(|action| {
             action.map_or(Ok(None), |action| {
                 record(store, target, cause.clone(), action).map(Some)
             })
@@ -86,14 +85,16 @@ fn judge(
     Ok(lines)
 }
 
-/// What the move `delta` (main now at `main_to`) asks of `target`.
-fn action(
+/// What the move `delta` (main now at `main_to`) asks of `target`: its
+/// cited facts are those of the bundle its worker was delivered
+/// ([`cited_by`]), judged from the same context store as the trees, with a
+/// fresh fold as the fallback when that delivered bundle is gone.
+pub(super) fn action(
     store: &PostgresStore,
     cas: &CasMerkleStore,
     target: &DriftTarget,
     delta: &BTreeSet<RepoPath>,
     main_to: &D6Tree<'_>,
-    cited: &mut Cited,
 ) -> Result<Option<DriftAction>, String> {
     let (touched, conflicts) = match Measured::of(cas, store, target)? {
         Some(measured) => {
@@ -107,12 +108,11 @@ fn action(
         }
         None => (BTreeSet::new(), BTreeSet::new()),
     };
-    let cited = cited.of(store, target.mission)?;
     Ok(classify(
         delta,
         &target.held.contract.leases,
         &touched,
-        cited,
+        &cited_by(store, cas, target)?,
         &conflicts,
     ))
 }
