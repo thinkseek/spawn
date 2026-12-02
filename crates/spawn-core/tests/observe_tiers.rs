@@ -568,6 +568,7 @@ fn a_hung_tool_under_a_busy_spinner_still_asks_for_attention() {
         EventKind::ToolCompleted {
             tool_use_id: "t1".to_string(),
             duration_ms: None,
+            output_preview: None,
         },
     );
     busy(&fixture.store);
@@ -1401,6 +1402,7 @@ fn tool_completed(store: &MemoryStore, id: &str) {
         EventKind::ToolCompleted {
             tool_use_id: id.to_string(),
             duration_ms: None,
+            output_preview: None,
         },
     );
 }
@@ -1670,6 +1672,7 @@ fn long_log(store: &MemoryStore) {
                     EventKind::ToolCompleted {
                         tool_use_id: format!("t{tool}"),
                         duration_ms: None,
+                        output_preview: None,
                     },
                 );
             }

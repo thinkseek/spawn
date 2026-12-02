@@ -604,6 +604,52 @@ impl TryFrom<RawRemoteJob> for RemoteJob {
     }
 }
 
+/// Role of a filesystem reported in a v1 node heartbeat (`beat.disks`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeDiskRole {
+    /// Filesystem mounted at `/`.
+    Root,
+    /// Writable local data filesystem (`/data*`, `/mnt/*`, `/srv/*`, or roomy volume).
+    Data,
+    /// Sized RAM-backed `tmpfs`/`ramfs` filesystem (`L0`).
+    Memory,
+    /// Any other physical/boot mount.
+    Other,
+}
+
+impl NodeDiskRole {
+    /// Canonical lowercase role label matching the wire protocol and JSON API.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Root => "root",
+            Self::Data => "data",
+            Self::Memory => "memory",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// One mounted filesystem entry projected out of a v1 node's latest heartbeat (`beat.disks`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDisk {
+    /// Absolute mount point path (e.g. `/`, `/data00`, `/data01`).
+    pub mount_point: String,
+    /// Filesystem type (e.g. `ext4`, `xfs`, `tmpfs`, `apfs`).
+    pub fs_type: String,
+    /// Placement role (`root`, `data`, `memory`, `other`).
+    pub role: NodeDiskRole,
+    /// Whether the mount is read-only.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Total filesystem capacity in bytes.
+    pub total_bytes: u64,
+    /// Unprivileged available space in bytes.
+    pub avail_bytes: u64,
+    /// Used percentage (`0..=100`, matching `df` capacity semantics).
+    pub used_pct: u8,
+}
+
 /// A v1 node as the ledger holds it (its key and token digest left out).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "RawNodeV1")]
@@ -697,6 +743,12 @@ pub struct NodeV1 {
     /// Total agent scratch budget in MiB (`beat.scratch_budget_mb.total`), if reported.
     #[serde(default)]
     pub scratch_total_mb: Option<u64>,
+    /// Ephemeral RAM workspace budget in bytes (`beat.ephemeral_ram_budget_bytes`), if reported.
+    #[serde(default)]
+    pub ephemeral_ram_budget_bytes: Option<u64>,
+    /// Filesystems discovered and reported in `beat.disks`, empty if unreported.
+    #[serde(default)]
+    pub disks: Vec<NodeDisk>,
 }
 
 #[derive(Deserialize)]
@@ -749,6 +801,10 @@ struct RawNodeV1 {
     scratch_free_mb: Option<u64>,
     #[serde(default)]
     scratch_total_mb: Option<u64>,
+    #[serde(default)]
+    ephemeral_ram_budget_bytes: Option<u64>,
+    #[serde(default)]
+    disks: Vec<NodeDisk>,
 }
 
 impl TryFrom<RawNodeV1> for NodeV1 {
@@ -798,6 +854,8 @@ impl TryFrom<RawNodeV1> for NodeV1 {
             root_disk_misuse: raw.root_disk_misuse,
             scratch_free_mb: raw.scratch_free_mb,
             scratch_total_mb: raw.scratch_total_mb,
+            ephemeral_ram_budget_bytes: raw.ephemeral_ram_budget_bytes,
+            disks: raw.disks,
         })
     }
 }
@@ -807,11 +865,12 @@ impl TryFrom<RawNodeV1> for NodeV1 {
 /// object, `build_sha` 7 to 64 lowercase hex, `node_version` 1 to 64
 /// printable ASCII characters, non-negative integer telemetry fields
 /// (`load1_milli`, `mem_available_mb`, `mem_total_bytes`, `mem_avail_bytes`,
-/// `tmpfs_free_mb`, `tmpfs_total_mb`, `scratch_free_mb`, `scratch_total_mb`),
-/// and `capacities` object; `spec_matched` whether there is a beat object
-/// and it names the spec the ledger holds (the grant's own `v_need_spec`
-/// test, negated; never true for a node that never beat, whose spec and
-/// beat are both null);
+/// `ephemeral_ram_budget_bytes`, `tmpfs_free_mb`, `tmpfs_total_mb`,
+/// `scratch_free_mb`, `scratch_total_mb`), `disks` (validated array of
+/// filesystem objects), and `capacities` object; `spec_matched` whether
+/// there is a beat object and it names the spec the ledger holds (the
+/// grant's own `v_need_spec` test, negated; never true for a node that
+/// never beat, whose spec and beat are both null);
 /// `beat_state` the beat's `state` (a snake-case
 /// word, `unknown` when the beat holds none) and null only when there is
 /// no beat object at all; `unready_reasons` always an array (its JSON
@@ -847,6 +906,10 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
         case when jsonb_typeof(n.beat -> 'mem_avail_bytes') = 'number'
                   and (n.beat ->> 'mem_avail_bytes') ~ '^[0-9]{1,18}$'
              then n.beat -> 'mem_avail_bytes' end,
+        'ephemeral_ram_budget_bytes',
+        case when jsonb_typeof(n.beat -> 'ephemeral_ram_budget_bytes') = 'number'
+                  and (n.beat ->> 'ephemeral_ram_budget_bytes') ~ '^[0-9]{1,18}$'
+             then n.beat -> 'ephemeral_ram_budget_bytes' end,
         'tmpfs_free_mb',
         case when jsonb_typeof(n.beat #> '{tmpfs_budget_mb,free}') = 'number'
                   and (n.beat #>> '{tmpfs_budget_mb,free}') ~ '^[0-9]{1,18}$'
@@ -867,6 +930,45 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
         case when jsonb_typeof(n.beat #> '{scratch_budget_mb,total}') = 'number'
                   and (n.beat #>> '{scratch_budget_mb,total}') ~ '^[0-9]{1,18}$'
              then n.beat #> '{scratch_budget_mb,total}' end,
+        'disks',
+        case when jsonb_typeof(n.beat -> 'disks') = 'array'
+             then coalesce(
+                    (select jsonb_agg(
+                              jsonb_build_object(
+                                'mount_point', e.elem -> 'mount_point',
+                                'fs_type', e.elem -> 'fs_type',
+                                'role', e.elem -> 'role',
+                                'read_only', coalesce(
+                                    jsonb_typeof(e.elem -> 'read_only') = 'boolean'
+                                    and (e.elem ->> 'read_only') = 'true',
+                                    false
+                                ),
+                                'total_bytes', e.elem -> 'total_bytes',
+                                'avail_bytes', e.elem -> 'avail_bytes',
+                                'used_pct', e.elem -> 'used_pct'
+                              )
+                              order by e.ord)
+                       from jsonb_array_elements(n.beat -> 'disks') with ordinality as e(elem, ord)
+                      where jsonb_typeof(e.elem) = 'object'
+                        and jsonb_typeof(e.elem -> 'mount_point') = 'string'
+                        and (e.elem ->> 'mount_point') ~ '^/'
+                        and length(e.elem ->> 'mount_point') <= 256
+                        and jsonb_typeof(e.elem -> 'fs_type') = 'string'
+                        and (e.elem ->> 'fs_type') ~ '^[A-Za-z0-9._-]{1,32}$'
+                        and jsonb_typeof(e.elem -> 'role') = 'string'
+                        and (e.elem ->> 'role') in ('root', 'data', 'memory', 'other')
+                        and case when jsonb_typeof(e.elem -> 'total_bytes') = 'number'
+                                      and jsonb_typeof(e.elem -> 'avail_bytes') = 'number'
+                                      and (e.elem ->> 'total_bytes') ~ '^[0-9]{1,18}$'
+                                      and (e.elem ->> 'avail_bytes') ~ '^[0-9]{1,18}$'
+                                 then (e.elem ->> 'avail_bytes')::bigint <= (e.elem ->> 'total_bytes')::bigint
+                                 else false end
+                        and case when jsonb_typeof(e.elem -> 'used_pct') = 'number'
+                                      and (e.elem ->> 'used_pct') ~ '^[0-9]{1,3}$'
+                                 then (e.elem ->> 'used_pct')::int <= 100
+                                 else false end),
+                    '[]'::jsonb)
+             else '[]'::jsonb end,
         'spec_matched',
         coalesce(jsonb_typeof(n.beat) = 'object'
                  and n.spec_sha256 is not distinct from (n.beat ->> 'spec_sha256'),
@@ -1581,8 +1683,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        FaultNext, FaultOutcome, FaultStrike, NodeStatus, NodeV1, RemoteJob, RemoteJobProgress,
-        RemoteJobState,
+        FaultNext, FaultOutcome, FaultStrike, NodeDiskRole, NodeStatus, NodeV1, RemoteJob,
+        RemoteJobProgress, RemoteJobState,
     };
 
     fn base_node_json() -> Value {
@@ -1691,7 +1793,7 @@ mod tests {
             parsed.capacities,
             Some(json!({"gate_sandbox": {"free": 3, "total": 4}}))
         );
-        // Readiness fields default when a row predates them.
+        // Readiness and disk fields default when a row predates them.
         assert!(parsed.unready_reasons.is_empty());
         assert_eq!(parsed.beat_state, None);
         assert!(!parsed.spec_matched);
@@ -1700,6 +1802,8 @@ mod tests {
             (parsed.scratch_free_mb, parsed.scratch_total_mb),
             (None, None)
         );
+        assert_eq!(parsed.ephemeral_ram_budget_bytes, None);
+        assert!(parsed.disks.is_empty());
         let mut with_readiness = base_node_json();
         with_readiness["beat_state"] = json!("draining");
         with_readiness["spec_matched"] = json!(true);
@@ -1707,6 +1811,26 @@ mod tests {
         with_readiness["root_disk_misuse"] = json!(true);
         with_readiness["scratch_free_mb"] = json!(7);
         with_readiness["scratch_total_mb"] = json!(9);
+        with_readiness["ephemeral_ram_budget_bytes"] = json!(1_600_000_000_000_u64);
+        with_readiness["disks"] = json!([
+            {
+                "mount_point": "/",
+                "fs_type": "ext4",
+                "role": "root",
+                "total_bytes": 100_000,
+                "avail_bytes": 45_000,
+                "used_pct": 55
+            },
+            {
+                "mount_point": "/data01",
+                "fs_type": "xfs",
+                "role": "data",
+                "read_only": false,
+                "total_bytes": 3_500_000,
+                "avail_bytes": 3_000_000,
+                "used_pct": 15
+            }
+        ]);
         let parsed: NodeV1 = serde_json::from_value(with_readiness).unwrap();
         assert_eq!(parsed.unready_reasons, ["disk_low_root", "mem_low"]);
         assert_eq!(parsed.beat_state.as_deref(), Some("draining"));
@@ -1716,6 +1840,14 @@ mod tests {
             (parsed.scratch_free_mb, parsed.scratch_total_mb),
             (Some(7), Some(9))
         );
+        assert_eq!(
+            parsed.ephemeral_ram_budget_bytes,
+            Some(1_600_000_000_000_u64)
+        );
+        assert_eq!(parsed.disks.len(), 2);
+        assert_eq!(parsed.disks[0].role, NodeDiskRole::Root);
+        assert_eq!(parsed.disks[1].role, NodeDiskRole::Data);
+        assert_eq!(parsed.disks[1].mount_point, "/data01");
 
         let mut pending_json = base_node_json();
         pending_json["status"] = json!("pending");

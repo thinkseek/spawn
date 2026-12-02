@@ -299,6 +299,7 @@ fn run_event_writer_loop(
             EventKind::ToolCompleted {
                 tool_use_id: format!("tool_{idx}"),
                 duration_ms: Some(12),
+                output_preview: None,
             }
         };
         let t0 = Instant::now();

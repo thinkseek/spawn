@@ -1190,6 +1190,7 @@ fn open_tools_are_started_minus_finished_in_live_executions() {
             EventKind::ToolCompleted {
                 tool_use_id: "a".to_string(),
                 duration_ms: Some(5),
+                output_preview: None,
             },
         ))
         .expect("append succeeds");
@@ -3864,6 +3865,7 @@ fn a_revival_that_worked_before_it_was_lost_is_not_a_failure() {
                     EventKind::ToolCompleted {
                         tool_use_id: format!("toolu_{number}"),
                         duration_ms: Some(5),
+                        output_preview: None,
                     },
                 ))
                 .expect("progress");

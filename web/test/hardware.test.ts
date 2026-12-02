@@ -11,6 +11,7 @@ import {
   isolatedIndices,
   nearestBucket,
   normalizeHardware,
+  physicalDisks,
   telemetryCoverage,
   usedOfTotalText,
   type HardwareSeriesPoint,
@@ -217,4 +218,46 @@ test("diskSpace prefers free space, falls back to capacity, and usedOfTotalText 
   assert.equal(usedOfTotalText(604 * GIB, 1946 * GIB), "604G / 1.9T");
   assert.equal(usedOfTotalText(null, 31 * GIB), "31G");
   assert.equal(usedOfTotalText(null, null), "—");
+});
+
+test("normalizeHardware parses physical/memory disks strictly and physicalDisks filters and orders", () => {
+  const parsed = normalizeHardware({
+    summary: {
+      total_disk_bytes: 7_200 * GIB,
+      free_disk_bytes: 4_500 * GIB,
+    },
+    nodes: [
+      {
+        name: "n252",
+        kind: "node-v1",
+        disk_total_bytes: 7_200 * GIB,
+        disk_free_bytes: 4_500 * GIB,
+        ephemeral_ram_budget_bytes: 1_500 * GIB,
+        disks: [
+          { mount_point: "/dev/shm", fs_type: "tmpfs", role: "memory", total_bytes: 1000 * GIB, avail_bytes: 1000 * GIB, used_pct: 0 },
+          { mount_point: "/data01", fs_type: "xfs", role: "data", total_bytes: 3500 * GIB, avail_bytes: 3000 * GIB, used_pct: 14 },
+          { mount_point: "/data00", fs_type: "xfs", role: "data", total_bytes: 3500 * GIB, avail_bytes: 1455 * GIB, used_pct: 58 },
+          { mount_point: "/", fs_type: "ext4", role: "root", total_bytes: 99 * GIB, avail_bytes: 45 * GIB, used_pct: 55 },
+          // Malformed disk entries must be dropped safely.
+          { mount_point: "/bad", fs_type: "xfs", role: "nvme", total_bytes: 100, avail_bytes: 50, used_pct: 50 },
+          { mount_point: "/overflow", fs_type: "xfs", role: "data", total_bytes: 100, avail_bytes: 200, used_pct: 50 },
+        ],
+      },
+    ],
+    series: [],
+  });
+
+  assert.equal(parsed.summary.total_disk_bytes, 7_200 * GIB);
+  assert.equal(parsed.summary.free_disk_bytes, 4_500 * GIB);
+  const node = parsed.nodes[0]!;
+  assert.equal(node.ephemeral_ram_budget_bytes, 1_500 * GIB);
+  assert.equal(node.disks.length, 4);
+  assert.deepEqual(
+    physicalDisks(node.disks).map((d) => [d.role, d.mount_point]),
+    [
+      ["root", "/"],
+      ["data", "/data00"],
+      ["data", "/data01"],
+    ],
+  );
 });
