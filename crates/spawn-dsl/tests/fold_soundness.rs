@@ -259,9 +259,9 @@ fn ts_codegen_emits_optional_fields_validators_and_null_coalescing() {
     assert!(ts.contains("MODE_VALUES.includes(rec[\"mode\"])"));
     // Boolean check and full List element validation.
     assert!(ts.contains("typeof rec[\"on\"] === \"boolean\""));
-    assert!(ts.contains("tags: Array<string> }"));
+    assert!(ts.contains("tags: globalThis.Array<string> }"));
     assert!(ts.contains(
-        "Array.isArray(rec[\"tags\"]) && rec[\"tags\"].every((item) => wireStringOk(item))"
+        "globalThis.Array.isArray(rec[\"tags\"]) && rec[\"tags\"].every((item) => wireStringOk(item))"
     ));
     // List event field into nullable List state passes through (no coalesce:
     // the source is a required array).

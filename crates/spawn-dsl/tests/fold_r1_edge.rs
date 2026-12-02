@@ -786,13 +786,15 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
 
     // ---- TS: deep equality, presence, safe integers, null coalescing ----
     assert!(ts.contains("export function dslDeepEq(a: unknown, b: unknown): boolean"));
-    assert!(ts.contains("Object.prototype.hasOwnProperty.call(rec, \"altLabel\")"));
-    assert!(ts.contains("Object.prototype.hasOwnProperty.call(rec, \"maybe_nums\")"));
+    // R10 P1: every intrinsic reference is reached through `globalThis.` so a
+    // spec declaring `state Record`/`state Object` cannot shadow the globals.
+    assert!(ts.contains("globalThis.Object.prototype.hasOwnProperty.call(rec, \"altLabel\")"));
+    assert!(ts.contains("globalThis.Object.prototype.hasOwnProperty.call(rec, \"maybe_nums\")"));
     // R7 P1 #6: every runtime field read uses bracket indexing on the raw
     // wire key (dot access would break for `__proto__` and diverge from the
     // computed-key emission); the safe-integer/deep-equality checks survive.
-    assert!(ts.contains("Number.isSafeInteger(rec[\"taskId\"])"));
-    assert!(ts.contains("Number.isSafeInteger(rec[\"maybe_extra\"])"));
+    assert!(ts.contains("globalThis.Number.isSafeInteger(rec[\"taskId\"])"));
+    assert!(ts.contains("globalThis.Number.isSafeInteger(rec[\"maybe_extra\"])"));
     assert!(ts.contains("event[\"note\"] ?? null"));
     assert!(ts.contains("dslDeepEq(event[\"tags\"], state[\"tag_list\"])"));
     // The optional field keeps the `?` marker; required Options do not.
@@ -801,13 +803,13 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     assert!(ts.contains("maybe_extra?: number | null;"));
     // R4: the union's last variant is now unfoldedProbe (was optListProbe).
     assert!(
-        ts.contains("| { kind: \"unfoldedProbe\"; task_id: number; grid: Array<Array<number>>; maybe: number | null };"),
+        ts.contains("| { kind: \"unfoldedProbe\"; task_id: number; grid: globalThis.Array<globalThis.Array<number>>; maybe: number | null };"),
         "new union tail:\n{ts}"
     );
     // R4 TS recursive guards for the new probes and the fail-closed default.
     assert!(ts.contains("kind: \"keywordProbe\"; self: number; gen: string"));
-    assert!(ts.contains("typeof rec[\"self\"] === \"number\" && Number.isInteger(rec[\"self\"]) && Number.isSafeInteger(rec[\"self\"])"));
-    assert!(ts.contains("rec[\"grid\"].every((item) => Array.isArray(item) && item.every((item) => typeof item === \"number\""));
+    assert!(ts.contains("typeof rec[\"self\"] === \"number\" && globalThis.Number.isInteger(rec[\"self\"]) && globalThis.Number.isSafeInteger(rec[\"self\"])"));
+    assert!(ts.contains("rec[\"grid\"].every((item) => globalThis.Array.isArray(item) && item.every((item) => typeof item === \"number\""));
     assert!(ts.contains("rec[\"opt_elems\"].every((item) => (item === null || item === undefined"));
     assert!(ts.contains(
         "rec[\"phases\"].every((item) => typeof item === \"string\" && WIRE_PHASE_VALUES.includes(item))"
@@ -820,7 +822,7 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     // The validator rejects array roots, killing `Object.assign([], {kind})`.
     assert!(
         ts.contains(
-            "if (typeof raw !== \"object\" || raw === null || Array.isArray(raw)) return false;"
+            "if (typeof raw !== \"object\" || raw === null || globalThis.Array.isArray(raw)) return false;"
         ),
         "R6 is*Event rejects array roots:\n{ts}"
     );
@@ -829,8 +831,10 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
         "R6 parse entry emitted:\n{ts}"
     );
     assert!(
-        ts.contains("const dslNumSym: unique symbol = Symbol(\"dslExactNumber\");"),
-        "number leaves carry a function-local Symbol token wrapper:\n{ts}"
+        ts.contains("const dslNumSym = globalThis.Symbol(\"dslExactNumber\");"),
+        "number leaves carry a function-local globalThis.Symbol token wrapper (no \
+         `: unique symbol` annotation, which would fail strict tsc against the \
+         globalThis.Symbol return type):\n{ts}"
     );
     assert!(ts.contains("type DslNumToken = { readonly [dslNumSym]: string };"));
     assert!(ts.contains("function dslExactInt(dslToken: string): number {"));
@@ -843,19 +847,25 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
         "TS range errors concatenate the pinned domain:\n{ts}"
     );
     assert!(ts.contains("function dslParseNumber(): DslNumToken {"));
-    assert!(ts.contains("Object.create(null) as Record<string, unknown>"));
+    assert!(ts.contains("globalThis.Object.create(null) as globalThis.Record<string, unknown>"));
     assert!(ts.contains("FoldSpec event JSON root must be a plain object"));
     // One local decoder per interned shape; the nested matrix ids are present.
     assert!(ts.contains("function dslDecodeT0(dslNode: unknown): number {"));
-    assert!(ts.contains("function dslDecodeT4(dslNode: unknown): Array<number> {"));
-    assert!(ts.contains("function dslDecodeT9(dslNode: unknown): Array<number> | null {"));
-    assert!(ts.contains("function dslDecodeT10(dslNode: unknown): Array<Array<number>> {"));
-    assert!(ts.contains("function dslDecodeT11(dslNode: unknown): Array<number | null> {"));
+    assert!(ts.contains("function dslDecodeT4(dslNode: unknown): globalThis.Array<number> {"));
+    assert!(
+        ts.contains("function dslDecodeT9(dslNode: unknown): globalThis.Array<number> | null {")
+    );
+    assert!(ts.contains(
+        "function dslDecodeT10(dslNode: unknown): globalThis.Array<globalThis.Array<number>> {"
+    ));
+    assert!(
+        ts.contains("function dslDecodeT11(dslNode: unknown): globalThis.Array<number | null> {")
+    );
     // Required-field presence diagnostics mirror the Rust missing_field pins.
-    assert!(ts.contains("throw new SyntaxError(\"missing field `altLabel`\");"));
-    assert!(ts.contains("throw new SyntaxError(\"missing field `maybe_nums`\");"));
-    assert!(ts.contains("throw new SyntaxError(\"missing field `maybe`\");"));
-    assert!(ts.contains("throw new SyntaxError(\"missing field `self`\");"));
+    assert!(ts.contains("throw new globalThis.SyntaxError(\"missing field `altLabel`\");"));
+    assert!(ts.contains("throw new globalThis.SyntaxError(\"missing field `maybe_nums`\");"));
+    assert!(ts.contains("throw new globalThis.SyntaxError(\"missing field `maybe`\");"));
+    assert!(ts.contains("throw new globalThis.SyntaxError(\"missing field `self`\");"));
     // -0 normalization in reducer assignments (n === 0 catches +/- zero).
     assert!(ts.contains("function dslCanonInt(n: number): number {"));
     assert!(ts.contains("return n === 0 ? 0 : n;"));
