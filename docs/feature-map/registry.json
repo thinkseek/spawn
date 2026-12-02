@@ -2657,6 +2657,8 @@
         "crates/spawn-cli/src/nodes/power/tests.rs",
         "crates/spawn-cli/src/nodes/tests.rs",
         "crates/spawn-cli/src/nodes/v1.rs",
+        "crates/spawn-cli/src/nodes/rollout.rs",
+        "crates/spawn-cli/src/nodes/release.rs",
         "crates/spawn-node-gateway/Cargo.toml",
         "crates/spawn-node-gateway/src/admin.rs",
         "crates/spawn-node-gateway/src/artifacts.rs",
@@ -2724,6 +2726,7 @@
         "crates/spawn-postgres/src/nodes.rs",
         "crates/spawn-postgres/src/remote_jobs.rs",
         "crates/spawn-postgres/tests/nodes.rs",
+        "crates/spawn-postgres/tests/node_release.rs",
         "crates/spawn-postgres/tests/remote_jobs.rs",
         "deploy/systemd/spawn-node-edge.path",
         "deploy/systemd/spawn-node-gateway.path",
@@ -2794,6 +2797,7 @@
           "crates/spawn-node-gateway/tests/ledger.rs",
           "crates/spawn-node-proto/tests/node_protocol_v1.rs",
           "crates/spawn-postgres/tests/nodes.rs",
+          "crates/spawn-postgres/tests/node_release.rs",
           "web/test/nodes.test.ts"
         ],
         "deploys": [

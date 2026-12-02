@@ -4540,7 +4540,12 @@ fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) ->
     state
 }
 
-fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> Value {
+fn v1_node_json(
+    node: &spawn_postgres::NodeV1,
+    now: i64,
+    lost_after_ms: i64,
+    release: Option<&spawn_postgres::NodeRelease>,
+) -> Value {
     let hw = hardware::project_v1_hardware(node);
     let heartbeat = node.last_beat_ms.map(|at_ms| {
         json!({
@@ -4553,6 +4558,7 @@ fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> 
             "power": node.power,
         })
     });
+    let rollout = crate::nodes::rollout::rollout_for(node, release);
     json!({
         "name": node.name,
         "proto": "node-v1",
@@ -4570,6 +4576,8 @@ fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> 
         "power": node.power,
         "build_sha": node.build_sha,
         "node_version": node.node_version,
+        "upgrade": node.upgrade,
+        "rollout": crate::nodes::rollout::rollout_json(rollout.as_ref()),
         "arch": hw.arch,
         "os": hw.os,
         "labels": hw.labels,
@@ -4592,6 +4600,7 @@ fn merge_nodes_with_v1(
     now: i64,
     threshold: u8,
     lost_after_ms: i64,
+    release: Option<&spawn_postgres::NodeRelease>,
 ) -> Value {
     crate::nodes::power::with_soft_drain(&mut p1, threshold);
     let mut all = match p1 {
@@ -4608,7 +4617,7 @@ fn merge_nodes_with_v1(
             v1.iter()
                 .zip(&originals)
                 .map(|(node, original_state)| {
-                    let mut obj = v1_node_json(node, now, lost_after_ms);
+                    let mut obj = v1_node_json(node, now, lost_after_ms, release);
                     let mapped = if node.drained {
                         "drained"
                     } else if node.status == spawn_postgres::NodeStatus::Active
@@ -4688,12 +4697,23 @@ fn merged_nodes(store: &spawn_postgres::PostgresStore) -> Result<Value, String> 
     } else {
         node_v1_lost_after_ms(store)?
     };
+    // Issue #350: the active release drives each node's `rollout` verdict.
+    // A missing ledger (older schema) or a read error degrades to null
+    // rollouts rather than failing the whole nodes API.
+    let release = match store.node_release() {
+        Ok(release) => release,
+        Err(error) => {
+            eprintln!("/api/nodes: active node release not read: {error}");
+            None
+        }
+    };
     Ok(merge_nodes_with_v1(
         p1,
         &v1,
         now_ms(),
         crate::nodes::power::low_battery_from_env(),
         lost_ms,
+        release.as_ref(),
     ))
 }
 
@@ -12477,6 +12497,7 @@ mod tests {
             scratch_total_mb: None,
             ephemeral_ram_budget_bytes: None,
             disks: Vec::new(),
+            upgrade: None,
         }
     }
 
@@ -12598,6 +12619,7 @@ mod tests {
             now,
             20,
             spawn_postgres::DEFAULT_NODE_LOST_MS,
+            None,
         );
         let rows = merged.as_array().expect("merged array");
         assert_eq!(rows.len(), 6);
@@ -12672,6 +12694,7 @@ mod tests {
             now,
             20,
             spawn_postgres::DEFAULT_NODE_LOST_MS,
+            None,
         );
         let row = &merged.as_array().expect("merged array")[0];
         assert_eq!(row["arch"], "x86_64");
@@ -12718,10 +12741,10 @@ mod tests {
         // Default 30s: 20s silent stays active, 35s silent becomes lost.
         let default_ms = super::node_v1_lost_after_ms(&reader).expect("default policy via reader");
         assert_eq!(default_ms, 30_000);
-        let at_20s = super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, default_ms);
+        let at_20s = super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, default_ms, None);
         assert_eq!(at_20s[0]["state"], "active");
         assert_eq!(at_20s[0]["lost"], false);
-        let at_35s = super::merge_nodes_with_v1(json!([]), &batch, 1_035_000, 0, default_ms);
+        let at_35s = super::merge_nodes_with_v1(json!([]), &batch, 1_035_000, 0, default_ms, None);
         assert_eq!(at_35s[0]["state"], "lost");
         assert_eq!(at_35s[0]["lost"], true);
 
@@ -12731,7 +12754,8 @@ mod tests {
             .unwrap();
         let tuned_15s = super::node_v1_lost_after_ms(&reader).expect("15s policy via reader");
         assert_eq!(tuned_15s, 15_000);
-        let at_20s_short = super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, tuned_15s);
+        let at_20s_short =
+            super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, tuned_15s, None);
         assert_eq!(at_20s_short[0]["state"], "lost");
         assert_eq!(at_20s_short[0]["lost"], true);
 
@@ -12741,7 +12765,8 @@ mod tests {
             .unwrap();
         let tuned_120s = super::node_v1_lost_after_ms(&reader).expect("120s policy via reader");
         assert_eq!(tuned_120s, 120_000);
-        let at_50s_long = super::merge_nodes_with_v1(json!([]), &batch, 1_050_000, 0, tuned_120s);
+        let at_50s_long =
+            super::merge_nodes_with_v1(json!([]), &batch, 1_050_000, 0, tuned_120s, None);
         assert_eq!(at_50s_long[0]["state"], "active");
         assert_eq!(at_50s_long[0]["lost"], false);
     }

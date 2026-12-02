@@ -19,9 +19,11 @@ use crate::open_store;
 use crate::verify::now_ms;
 
 pub(crate) mod power;
+mod release;
+pub(crate) mod rollout;
 mod v1;
 
-pub(crate) const USAGE: &str = "usage: spawn node list [--json]\n       spawn node drain|undrain|remove <name>   (owner only)\n       spawn node enroll-token <name> [--cell <cell>] [--primary-pubkey <base64url> | --primary-pubkey-file <path>]   (owner only; spawn-node v1)\n       spawn node revoke <name>   (owner only; spawn-node v1)";
+pub(crate) const USAGE: &str = "usage: spawn node list [--json]\n       spawn node drain|undrain|remove <name>   (owner only)\n       spawn node enroll-token <name> [--cell <cell>] [--primary-pubkey <base64url> | --primary-pubkey-file <path>]   (owner only; spawn-node v1)\n       spawn node revoke <name>   (owner only; spawn-node v1)\n       spawn node release <tag> [--dir <path>] [--build-sha <sha>]   (owner only; stage a fleet release)\n       spawn node release off   (owner only; disarm the active release)";
 
 /// The `spawn node` verbs retired, each refused with the way to v1: the
 /// P1 SSH track's (ADR-008 Purge-2B) and the sync mesh's (Phase 2d).
@@ -185,6 +187,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         "enroll-token" => v1::enroll_token_command(words),
         "revoke" => v1::revoke_command(words),
         "list" => v1::list_command(words),
+        "release" => release::release_command(words),
         "drain" | "undrain" | "remove" => {
             let (name, more) = name_word(words)?;
             if let Some(word) = more.first() {
