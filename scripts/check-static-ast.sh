@@ -710,6 +710,7 @@ for _r14_env_name in $_r14_env_names; do
         CARGO_TARGET_DIR|CARGO_BUILD_TARGET_DIR|CARGO_BUILD_BUILD_DIR|\
         RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|\
         RUSTDOC|RUSTDOCFLAGS|CARGO_BUILD_RUSTDOC|CARGO_BUILD_RUSTDOCFLAGS|\
+        RUSTUP_TOOLCHAIN|\
         CC|CXX|AR|LD|LINKER|HOST_CC|TARGET_CC|\
         LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|\
         RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)
@@ -876,6 +877,9 @@ _BLOCKED_EXACT_ENV = {
     "RUSTDOCFLAGS",
     "CARGO_BUILD_RUSTDOC",
     "CARGO_BUILD_RUSTDOCFLAGS",
+    # Codex High R15 F6: never let a caller rustup toolchain override the
+    # controller root's rust-toolchain.toml pin for the metadata subprocess.
+    "RUSTUP_TOOLCHAIN",
     "CC",
     "CXX",
     "AR",
@@ -1016,6 +1020,7 @@ for offline in (True, False):
             text=True,
             check=False,
             env=METADATA_ENV,
+            cwd=controller_root,
         )
     except OSError as exc:
         fail(f"failed to launch trusted cargo {cargo_bin!r}: {exc}")

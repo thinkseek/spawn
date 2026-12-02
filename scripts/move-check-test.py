@@ -769,6 +769,57 @@ def run(argv: list[str], cwd: str, env: dict[str, str]) -> subprocess.CompletedP
     return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False)
 
 
+def run_r15_raw_mod_symlink_probe(scratch: str, env: dict[str, str]) -> tuple[bool, str]:
+    """Codex High R15 F5 CLI regression.
+
+    An unchanged ``120000`` symlink ``src/type.rs -> type_real.rs`` exists in
+    both endpoints; the head adds ``mod r#type;`` (raw identifier whose
+    filesystem name is ``type``) alongside a genuine function move. The
+    checker must resolve the raw module to ``src/type.rs`` and reject the
+    activation through the non-regular symlink entry, naming both the path and
+    git mode ``120000`` with exit 1.
+    """
+    repo = os.path.join(scratch, "r15-raw-type-repo")
+    src_dir = os.path.join(repo, "src")
+    os.makedirs(src_dir, exist_ok=True)
+    with open(os.path.join(src_dir, "lib.rs"), "w") as out:
+        out.write(
+            "fn r15_raw_type_keep() -> u32 { 7 }\n\n"
+            "fn r15_raw_type_moved() -> u32 { 42 }\n"
+        )
+    with open(os.path.join(src_dir, "type_real.rs"), "w") as out:
+        out.write("pub fn r15_type_real() -> u32 { 9 }\n")
+    os.symlink("type_real.rs", os.path.join(src_dir, "type.rs"))
+    run(["git", "init", "-q", "-b", "main"], repo, env)
+    run(["git", "add", "-A"], repo, env)
+    run(["git", "commit", "-q", "-m", "r15 base"], repo, env)
+    start = run(["git", "rev-parse", "HEAD"], repo, env).stdout.strip()
+
+    with open(os.path.join(src_dir, "lib.rs"), "w") as out:
+        out.write(
+            "mod moved;\n"
+            "mod r#type;\n\n"
+            "fn r15_raw_type_keep() -> u32 { 7 }\n"
+        )
+    with open(os.path.join(src_dir, "moved.rs"), "w") as out:
+        out.write("fn r15_raw_type_moved() -> u32 { 42 }\n")
+    run(["git", "add", "-A"], repo, env)
+    run(["git", "commit", "-q", "-m", "r15 head"], repo, env)
+
+    done = run(
+        [sys.executable, "-I", CHECK, "-C", repo, start, "HEAD", "src/lib.rs"],
+        repo,
+        env,
+    )
+    output = done.stdout + done.stderr
+    ok = (
+        done.returncode == 1
+        and "src/type.rs" in output
+        and "120000" in output
+    )
+    return ok, output
+
+
 def main() -> int:
     parent = os.environ.get("TMPDIR") or tempfile.gettempdir()
     scratch = tempfile.mkdtemp(prefix="move-check-test-", dir=parent)
@@ -786,6 +837,7 @@ def main() -> int:
                GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
     repo = os.path.join(scratch, "repo")
     failed = 0
+    r15_failed = 0
     try:
         os.mkdir(repo)
         run(["git", "init", "-q", "-b", "main"], repo, env)
@@ -826,11 +878,25 @@ def main() -> int:
             print(f"{'ok' if ok else 'FAILED'}: {name} (exit {done.returncode}, expected {expect})")
             if not ok:
                 print("    " + output.strip().replace("\n", "\n    "))
+
+        # Codex High R15 F5: raw-identifier module resolution through the
+        # unchanged 120000 symlink at src/type.rs (separate scratch repo).
+        r15_ok, r15_output = run_r15_raw_mod_symlink_probe(scratch, env)
+        if r15_ok:
+            print("ok: r15_f5 raw module symlink probe (mod r#type -> src/type.rs mode 120000 rejected)")
+        else:
+            r15_failed += 1
+            print("FAILED: r15_f5 raw module symlink probe (expected exit 1 naming src/type.rs and 120000)")
+            print("    " + r15_output.strip().replace("\n", "\n    "))
     finally:
         if scratch.startswith(os.path.realpath(parent) + os.sep) or scratch.startswith(parent + os.sep):
             shutil.rmtree(scratch)
     print(f"move-check-test: {len(CASES) - failed} of {len(CASES)} cases pass")
-    return 1 if failed else 0
+    print(
+        "move-check-test: r15_f5 raw-mod symlink probe "
+        f"{'pass' if r15_failed == 0 else 'FAIL'}"
+    )
+    return 1 if (failed or r15_failed) else 0
 
 
 if __name__ == "__main__":
