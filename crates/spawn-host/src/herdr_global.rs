@@ -47,6 +47,28 @@ const MAX_WIRE_PAYLOAD: usize = 16 << 20;
 const MAX_PAINT_BYTES: usize = 2 << 20;
 const MAX_HELLO_LINE_BYTES: usize = 64 * 1024;
 
+/// Maximum number of UTF-8 chars copied from an untrusted attach reply or
+/// core refusal into a [`GlobalHerdrError`] message. Error strings are logged
+/// and may be forwarded to the browser, so malformed/oversized replies must
+/// never produce unbounded or raw-payload error text.
+const ATTACH_ERROR_TEXT_MAX_CHARS: usize = 256;
+/// Maximum chars kept from a JSON-RPC refusal `data.kind` token.
+const ATTACH_ERROR_KIND_MAX_CHARS: usize = 64;
+
+/// Truncate `text` to at most `max_chars` Unicode scalar values on a char
+/// boundary, appending an ASCII `...` marker when something was dropped.
+fn bounded_attach_text(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut bounded = kept;
+        bounded.push_str("...");
+        bounded
+    } else {
+        kept
+    }
+}
+
 /// Visibility filter applied to global Herdr terminal discovery and snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoveryScope {
@@ -1049,7 +1071,10 @@ impl HerdrGlobalClient {
         let hello_resp: Value = serde_json::from_str(&hello_line).map_err(|err| {
             GlobalHerdrError::new(
                 GlobalErrorKind::Internal,
-                format!("herdr-core hello invalid JSON: {err}"),
+                format!(
+                    "herdr-core hello invalid JSON: {}",
+                    bounded_attach_text(&err.to_string(), ATTACH_ERROR_TEXT_MAX_CHARS)
+                ),
             )
         })?;
         if hello_resp.get("error").is_some() || hello_resp["result"]["framed"] != true {
@@ -1242,7 +1267,10 @@ impl HerdrAttachStream {
         let hello_resp: Value = serde_json::from_str(&hello_line).map_err(|err| {
             GlobalHerdrError::new(
                 GlobalErrorKind::Internal,
-                format!("herdr-core hello invalid JSON: {err}"),
+                format!(
+                    "herdr-core hello invalid JSON: {}",
+                    bounded_attach_text(&err.to_string(), ATTACH_ERROR_TEXT_MAX_CHARS)
+                ),
             )
         })?;
         if hello_resp.get("error").is_some() || hello_resp["result"]["framed"] != true {
@@ -1386,6 +1414,19 @@ impl HerdrAttachStream {
             match self.stream.read(&mut chunk) {
                 Ok(0) => {
                     self.eof = true;
+                    if !self.inbound.is_empty() {
+                        // A clean EOF may only follow a complete frame boundary.
+                        // Bytes left in `inbound` are the head of a frame whose
+                        // header/payload never arrived: surface a truncation
+                        // error instead of silently dropping the tail.
+                        return Err(GlobalHerdrError::new(
+                            GlobalErrorKind::Internal,
+                            format!(
+                                "herdr attach stream ended with a truncated frame ({} buffered byte(s))",
+                                self.inbound.len()
+                            ),
+                        ));
+                    }
                     return Ok(None);
                 }
                 Ok(n) => {
@@ -1483,10 +1524,18 @@ impl AsFd for HerdrAttachStream {
 
 impl Drop for HerdrAttachStream {
     fn drop(&mut self) {
-        // Best-effort detach for paths that did not explicitly queue/flush a
-        // CLOSE. The socket is non-blocking, so a single write is enough for
-        // the 9-byte frame and any error is ignored: closing the fd makes the
-        // core detach the viewer regardless.
+        // Detach at a clean wire-frame boundary. Any queued frame that was
+        // only partially written (the socket was non-blocking and `flush`
+        // returned WouldBlock) is completed with blocking writes first; the
+        // CLOSE frame is always queued AFTER the preceding frames, so it can
+        // never be appended in the middle of a CREDIT/DATA frame. All errors
+        // are ignored: closing the fd makes the core detach the viewer too.
+        let _ = self.stream.set_nonblocking(false);
+        if self.out_sent < self.outbound.len() {
+            let _ = self.stream.write_all(&self.outbound[self.out_sent..]);
+            self.outbound.clear();
+            self.out_sent = 0;
+        }
         if self.close_queued {
             return;
         }
@@ -1495,7 +1544,7 @@ impl Drop for HerdrAttachStream {
         frame.extend_from_slice(&self.channel.to_le_bytes());
         frame.push(WIRE_CLOSE);
         frame.extend_from_slice(&0_u32.to_le_bytes());
-        let _ = self.stream.write(&frame);
+        let _ = self.stream.write_all(&frame);
     }
 }
 
@@ -1524,16 +1573,22 @@ fn read_attach_channel_reply(
         let reply: Value = serde_json::from_slice(&payload).map_err(|err| {
             GlobalHerdrError::new(
                 GlobalErrorKind::Internal,
-                format!("{ctx} invalid JSON reply: {err}"),
+                format!(
+                    "{ctx} invalid JSON reply: {}",
+                    bounded_attach_text(&err.to_string(), ATTACH_ERROR_TEXT_MAX_CHARS)
+                ),
             )
         })?;
         if let Some(error) = reply.get("error") {
             let refusal = RpcFailure::Refused {
-                kind: error["data"]["kind"]
-                    .as_str()
-                    .unwrap_or("internal")
-                    .to_string(),
-                message: error["message"].as_str().unwrap_or_default().to_string(),
+                kind: bounded_attach_text(
+                    error["data"]["kind"].as_str().unwrap_or("internal"),
+                    ATTACH_ERROR_KIND_MAX_CHARS,
+                ),
+                message: bounded_attach_text(
+                    error["message"].as_str().unwrap_or_default(),
+                    ATTACH_ERROR_TEXT_MAX_CHARS,
+                ),
             };
             return Err(refusal.into_error("terminal.attach"));
         }
@@ -1543,7 +1598,10 @@ fn read_attach_channel_reply(
             .ok_or_else(|| {
                 GlobalHerdrError::new(
                     GlobalErrorKind::Internal,
-                    format!("terminal.attach missing channel: {reply}"),
+                    format!(
+                        "terminal.attach missing channel: {}",
+                        bounded_attach_text(&reply.to_string(), ATTACH_ERROR_TEXT_MAX_CHARS)
+                    ),
                 )
             })?;
         let resize_notifications = reply["result"]["resize_notifications"]
@@ -3694,5 +3752,89 @@ time.sleep(30)
         let err = HerdrAttachStream::open(&sock, "gone", 80, 24).expect_err("attach error");
         assert_eq!(err.kind, GlobalErrorKind::NotFound, "{err}");
         srv.join().expect("server");
+    }
+
+    #[test]
+    fn bounded_attach_text_truncates_on_char_boundary() {
+        assert_eq!(bounded_attach_text("short", 256), "short");
+        assert_eq!(bounded_attach_text("abcdef", 3), "abc...");
+        // Exactly at the limit is not truncated.
+        let exact = "x".repeat(10);
+        assert_eq!(bounded_attach_text(&exact, 10), exact);
+        // Multibyte text: truncation never splits a UTF-8 sequence.
+        let text = "é".repeat(100);
+        let bounded = bounded_attach_text(&text, 10);
+        assert_eq!(bounded.chars().count(), 13); // 10 kept chars + "..."
+        assert!(bounded.ends_with("..."));
+        assert!(bounded[..bounded.len() - 3].chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn herdr_attach_stream_partial_eof_reports_truncation() {
+        let (mut att, mut peer) = attach_stream_pair(21);
+
+        // A frame header declaring 10 payload bytes, but only 3 payload
+        // bytes arrive before the core closes the socket.
+        let mut truncated = [0_u8; WIRE_HEADER_LEN];
+        truncated[0..4].copy_from_slice(&21_u32.to_le_bytes());
+        truncated[4] = WIRE_DATA;
+        truncated[5..9].copy_from_slice(&10_u32.to_le_bytes());
+        peer.write_all(&truncated).expect("send partial header");
+        peer.write_all(&[1_u8, 2, 3]).expect("send partial payload");
+        assert_eq!(
+            att.poll_frame().expect("incomplete frame waits for more"),
+            None
+        );
+
+        drop(peer);
+        // The session loop polls repeatedly; retry briefly so a heavily
+        // loaded host cannot hide the just-closed EOF behind one WouldBlock.
+        let mut truncation = None;
+        for _ in 0..50 {
+            match att.poll_frame() {
+                Err(error) => {
+                    truncation = Some(error);
+                    break;
+                }
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        let err = truncation.expect("EOF mid-frame must be a truncation error");
+        assert_eq!(err.kind, GlobalErrorKind::Internal);
+        assert!(err.message.contains("truncated frame"), "{}", err.message);
+        assert!(err.message.contains("12 buffered"), "{}", err.message);
+    }
+
+    #[test]
+    fn herdr_attach_stream_drop_completes_partial_frame_then_close_at_boundary() {
+        let (mut att, mut peer) = attach_stream_pair(31);
+
+        // Queue one CREDIT frame and simulate a flush that wrote only its
+        // first 3 bytes before WouldBlock: those bytes are already in the
+        // socket, `out_sent` accounts for them.
+        att.queue_credit(0x1122_3344);
+        let partial = att.outbound[..3].to_vec();
+        att.stream
+            .write_all(&partial)
+            .expect("write first 3 credit bytes");
+        att.out_sent = 3;
+        assert!(!att.close_queued);
+
+        // Drop must finish the CREDIT tail with blocking writes and then emit
+        // exactly one CLOSE at the clean frame boundary.
+        drop(att);
+
+        let (ch, kind, payload) = read_attach_test_frame(&mut peer).expect("completed credit");
+        assert_eq!(ch, 31);
+        assert_eq!(kind, WIRE_CREDIT);
+        assert_eq!(payload, 0x1122_3344_u32.to_le_bytes());
+
+        let (ch, kind, payload) = read_attach_test_frame(&mut peer).expect("boundary close");
+        assert_eq!(ch, 31);
+        assert_eq!(kind, WIRE_CLOSE);
+        assert!(payload.is_empty());
+
+        // The peer end is closed with the handle; no duplicate CLOSE follows.
+        assert_eq!(read_attach_test_frame(&mut peer), None);
     }
 }

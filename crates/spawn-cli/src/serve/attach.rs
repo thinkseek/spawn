@@ -23,23 +23,40 @@
 //!   (`SpawnManagedOnly` for read-only viewers), and the principal's stream
 //!   deadline.
 //!
-//! The raw client `TcpStream` is handed over by the acknowledged relay
-//! handoff ([`super::transport::TransportAbort::take_upgrade`]): the `101` is
-//! written directly to the detached socket, never through `tiny_http`'s
-//! `Request::upgrade`. One dedicated `serve-attach` thread runs one
-//! `rustix::event::poll` loop over the non-blocking client socket and the
-//! non-blocking herdr stream; all framing is reassembled here.
+//! The ordered upgrade handoff is a two-phase acknowledged protocol with
+//! [`super::transport::TransportAbort::begin_upgrade`]: the relay first moves
+//! the connection into its `Upgrading` state (freezing client→bridge
+//! forwarding, keeping bridge→client pumping with a fresh deadline check
+//! before every write, and streaming-scanning the `101` for the expected
+//! `Sec-WebSocket-Accept` plus the header terminator) and only then does the
+//! handler call tiny_http's [`Request::upgrade`], which writes the `101`
+//! through tiny_http's ordered writer (behind any earlier pipelined
+//! response), flushes it, and returns the stream owning the request's reader
+//! (including its 1 KiB header `BufReader`). Once the scanned header block
+//! is fully flushed the relay grants an [`UpgradeOutcome::Granted`] lease
+//! carrying the real client socket and the frozen client→bridge tail; the
+//! handler drains the upgraded stream to EOF (ordered behind the relay's
+//! shutdown of its bridge write side), appends the lease tail, and enters
+//! the session loop on the live client socket.
+//!
+//! Admission (route validation, Origin/auth, address/visibility, the herdr
+//! open and the capacity slot) runs on a bounded `serve-request` worker; only
+//! the long-lived session runs on a dedicated `serve-attach` thread. A
+//! process-wide [`SessionRegistry`] counts live session threads and the serve
+//! shutdown path waits up to [`SHUTDOWN_DRAIN_WAIT`] for them to reach their
+//! 1012 boundary close, so process exit is actually gated.
 //!
 //! Capacity is bounded independently of the ordinary stream slots because the
 //! brief counts loopback peers too: at most [`WS_SLOTS`] sessions process-wide
 //! and [`WS_PER_PEER`] per client IP. SIGTERM sets [`drain_all`]; every
-//! session sends WebSocket close `1012` and queues herdr `CLOSE`.
+//! session truncates its outbound queue to the current frame boundary, sends
+//! WebSocket close `1012` there, and queues herdr `CLOSE`.
 
 use std::collections::HashMap;
 use std::io::{self, Read as _, Write as _};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -50,7 +67,7 @@ use rustix::io::Errno;
 use rustix::net::sockopt;
 use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
-use tiny_http::{Header, Method, Request};
+use tiny_http::{Header, Method, Request, Response};
 
 use spawn_host::herdr_global::{
     DiscoveryScope, HerdrAttachFrame, HerdrAttachStream, HerdrGlobalClient, SocketScope,
@@ -58,7 +75,7 @@ use spawn_host::herdr_global::{
 
 use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
 use super::device_auth::{self, DeviceLookup};
-use super::transport::UpgradeRefused;
+use super::transport::{UpgradeOutcome, UpgradeRefused};
 use super::{Shared, json_response, not_allowed, refuse};
 
 /// The only WebSocket subprotocol this server selects. The ticket rides as a
@@ -103,6 +120,33 @@ const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// Maximum bytes drained from a ticket POST body (the route takes no body).
 const TICKET_BODY_LIMIT: usize = 4096;
+
+/// Hard cap on the inbound decoder buffer. Reads are paused at the cap and a
+/// push that would exceed it is a 1009 close: a peer that trickles an
+/// unbounded frame must not grow the session memory without bound.
+const MAX_CLIENT_BUF: usize = 128 * 1024;
+
+/// Hard cap on queued outbound WebSocket bytes for one session, enforced on
+/// EVERY enqueue (data chunks, pong, close). An enqueue past it cleanly closes
+/// the session (1009) instead of stalling forever behind a dead client.
+const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+
+/// No valid ack while credit is outstanding, or zero flush write progress
+/// while outbound bytes are queued, for this long → 1011 policy close.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum post-handshake bytes drained from the tiny_http upgraded stream
+/// before the relay lease tail is appended. More means a desync/abuse and
+/// the session is reset.
+const MAX_PIPELINED_UPGRADE: u64 = 128 * 1024;
+
+/// Wait for the relay's final upgrade outcome after `Request::upgrade` has
+/// written the 101 (the relay itself bounds the ordered handoff to 10 s).
+const UPGRADE_LEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// Main-thread shutdown wait for spawned attach session threads to finish
+/// their 1012 boundary close and exit.
+pub(super) const SHUTDOWN_DRAIN_WAIT: Duration = Duration::from_secs(3);
 
 /// Claimed terminal size sent in the attach handshake when the core has not
 /// yet supplied a real size (the core normally pushes the real size first).
@@ -158,15 +202,10 @@ fn parse_attach_path(path: &str) -> Option<(AttachRoute, &str)> {
     None
 }
 
-/// Whether a raw request target (query included) is an attach route, for the
-/// receive loop's thread dispatch.
-pub(super) fn is_attach(request: &Request) -> bool {
-    let target = request.url();
-    let path = target.split_once('?').map_or(target, |(path, _)| path);
-    is_attach_path(path)
-}
-
 /// Whether a canonicalized path (query already split) is an attach route.
+/// The receive loop no longer special-cases attach: both routes go through
+/// the bounded worker queue and reach [`handle_route`] via
+/// [`super::handle_api_request`].
 pub(super) fn is_attach_path(path: &str) -> bool {
     parse_attach_path(path).is_some()
 }
@@ -265,6 +304,61 @@ fn draining() -> bool {
     DRAINING.load(Ordering::Acquire)
 }
 
+/// Process-wide count of live `serve-attach` session threads, with a
+/// condvar the shutdown path waits on so process exit is gated on the
+/// 1012 boundary closes landing (the signal closure runs on a detached
+/// signal thread and cannot join them).
+struct SessionRegistry {
+    active: Mutex<usize>,
+    changed: Condvar,
+}
+
+static SESSIONS: LazyLock<SessionRegistry> = LazyLock::new(|| SessionRegistry {
+    active: Mutex::new(0),
+    changed: Condvar::new(),
+});
+
+/// RAII marker for one spawned attach session thread: increments on entry,
+/// decrements and notifies on drop.
+struct SessionGuard;
+
+impl SessionGuard {
+    fn enter() -> Self {
+        let mut active = SESSIONS
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *active = active.saturating_add(1);
+        SESSIONS.changed.notify_all();
+        Self
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let mut active = SESSIONS
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        SESSIONS.changed.notify_all();
+    }
+}
+
+/// Wait up to `timeout` for every spawned attach session thread to finish.
+/// Called on the main serve receive thread during shutdown, immediately
+/// after the worker queue is closed.
+pub(super) fn wait_drained(timeout: Duration) {
+    let active = SESSIONS
+        .active
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _ = SESSIONS
+        .changed
+        .wait_timeout_while(active, timeout, |count| *count > 0)
+        .unwrap_or_else(PoisonError::into_inner);
+}
+
 /// The only attach mode in PR 2A: passive observation. Recorded in tickets so
 /// a later mode cannot be silently accepted by an old ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +367,7 @@ enum AttachMode {
 }
 
 /// A minted, single-use attach capability.
+#[derive(Debug, Clone)]
 struct Ticket {
     /// Canonical `scheme://host:port` Origin the POST was checked against.
     origin: String,
@@ -316,6 +411,17 @@ impl TicketMap {
             }
         }
         self.by_token.insert(token, ticket);
+    }
+
+    /// Clone the ticket without consuming it; an expired ticket is absent.
+    /// Used for the full pre-redemption validation (Origin/address/mode/
+    /// device revocation); [`TicketMap::redeem`] then performs the race-safe
+    /// single-use removal.
+    fn peek(&self, token: &str, now: Instant) -> Option<Ticket> {
+        self.by_token
+            .get(token)
+            .filter(|ticket| ticket.expires > now)
+            .cloned()
     }
 
     /// Remove and return the ticket; a removed ticket is never redeemable
@@ -426,8 +532,10 @@ fn canonical_origin_key(origin: &str, https_request: bool) -> Option<String> {
 }
 
 /// Strict same-origin key for an attach request: exactly one non-`null`
-/// `Origin` that names the request's `Host` under the shared parity rule,
-/// canonicalized for ticket comparison.
+/// `Origin` and exactly one non-empty `Host` that names the Origin under the
+/// shared parity rule, canonicalized for ticket comparison. Duplicate Host
+/// headers are rejected (the first/last ambiguity must not be resolved by
+/// guessing).
 fn strict_origin_key(request: &Request) -> Option<String> {
     let origins = header_values(request, "Origin");
     if origins.len() != 1 {
@@ -437,7 +545,11 @@ fn strict_origin_key(request: &Request) -> Option<String> {
     if raw_origin.trim().is_empty() || raw_origin.trim() == "null" {
         return None;
     }
-    let host = super::header(request, "Host")?;
+    let hosts = header_values(request, "Host");
+    if hosts.len() != 1 || hosts[0].trim().is_empty() {
+        return None;
+    }
+    let host = hosts[0];
     let https_request = device_auth::is_https_request(request);
     if !device_auth::origin_names_host(Some(host), Some(raw_origin), https_request) {
         return None;
@@ -453,21 +565,68 @@ fn websocket_accept(key: &str) -> String {
     STANDARD.encode(hasher.finalize())
 }
 
-/// All offered `Sec-WebSocket-Protocol` entries across repeated headers,
-/// split on commas and trimmed.
-fn protocol_entries(request: &Request) -> Vec<String> {
-    header_values(request, "Sec-WebSocket-Protocol")
-        .iter()
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_owned)
-        .collect()
+/// RFC 7230 token character set: `!#$%&'*+-.^_`|~` plus digits/letters.
+fn is_token_char(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'a'..=b'z'
+            | b'A'..=b'Z'
+            | b'0'..=b'9'
+            | b'!'
+            | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+    )
+}
+
+/// Strictly validate every comma token across the given
+/// `Sec-WebSocket-Protocol` header values (repeated headers included).
+/// OWS around commas is trimmed; an empty entry (e.g. `a,`) or a token
+/// containing whitespace/separators/malformed bytes is rejected with a 400
+/// instead of being silently filtered.
+fn strict_protocol_tokens(values: &[&str]) -> Result<Vec<String>, (u16, &'static str)> {
+    let mut entries = Vec::new();
+    for value in values {
+        for token in value.split(',') {
+            let token = token.trim();
+            if token.is_empty() || !token.bytes().all(is_token_char) {
+                return Err((
+                    400,
+                    "Sec-WebSocket-Protocol contains an empty or malformed token",
+                ));
+            }
+            entries.push(token.to_owned());
+        }
+    }
+    Ok(entries)
+}
+
+/// Collect and strictly validate all offered `Sec-WebSocket-Protocol`
+/// entries across repeated headers.
+fn strict_protocol_entries(request: &Request) -> Result<Vec<String>, (u16, &'static str)> {
+    let values = header_values(request, "Sec-WebSocket-Protocol");
+    strict_protocol_tokens(&values)
 }
 
 /// Validate the RFC 6455 upgrade headers. Returns the trimmed 16-byte key as
 /// base64 text, or `(close/status code, static message)` for an HTTP error.
 fn validate_upgrade(request: &Request) -> Result<String, (u16, &'static str)> {
+    // RFC 6455 runs over HTTP/1.1; tiny_http parses the version and the
+    // ordered upgrade writer assumes the 1.1 framing.
+    if request.http_version() != &tiny_http::HTTPVersion(1, 1) {
+        return Err((400, "HTTP/1.1 is required for the WebSocket upgrade"));
+    }
     let upgrades = header_values(request, "Upgrade");
     if upgrades.len() != 1 || !upgrades[0].trim().eq_ignore_ascii_case("websocket") {
         return Err((400, "Upgrade: websocket is required"));
@@ -549,7 +708,9 @@ pub(super) fn handle_route(
 }
 
 /// `POST /api/agents/<addr>/attach-ticket`: authenticate, authorize, check the
-/// terminal is observable, and mint a single-use ticket.
+/// terminal is observable, and mint a single-use ticket. Admission order is
+/// strict: method, strict Origin, Authoritative access — only then is the
+/// request body inspected (declared length → 413, bounded drain).
 fn handle_ticket(
     mut request: Request,
     query: &str,
@@ -561,7 +722,6 @@ fn handle_ticket(
             .respond(not_allowed("POST"))
             .map_err(|error| error.to_string());
     }
-    drain_request_body(&mut request);
     let Some(origin) = strict_origin_key(&request) else {
         return respond_json_error(
             request,
@@ -573,6 +733,15 @@ fn handle_ticket(
         Ok(principal) => principal,
         Err(reason) => return refuse(request, reason),
     };
+    // No body is defined for this route. Reject an oversized declared body
+    // before reading; otherwise drain at most TICKET_BODY_LIMIT+1 bytes so a
+    // sender that keeps writing cannot pin the worker.
+    if let Some(length) = request.body_length()
+        && length > TICKET_BODY_LIMIT
+    {
+        return respond_json_error(request, 413, "ticket request body is too large");
+    }
+    drain_request_body(&mut request);
     let Some(address) = super::decode_agent_address(raw_addr) else {
         return respond_json_error(request, 400, "invalid terminal address");
     };
@@ -657,20 +826,38 @@ fn handle_stream(
             "forbidden: a strict same-origin Origin is required",
         );
     };
-    let entries = protocol_entries(&request);
-    let selects_main = entries.iter().any(|entry| entry == WS_SUBPROTOCOL);
-    let ticket_token = entries
+    let entries = match strict_protocol_entries(&request) {
+        Ok(entries) => entries,
+        Err((status, message)) => return respond_json_error(request, status, message),
+    };
+    let main_offers = entries
+        .iter()
+        .filter(|entry| entry.as_str() == WS_SUBPROTOCOL)
+        .count();
+    if main_offers > 1 {
+        return respond_json_error(
+            request,
+            400,
+            "at most one spawn-terminal.v1 protocol offer is allowed",
+        );
+    }
+    let selects_main = main_offers == 1;
+    let ticket_tokens = entries
         .iter()
         .filter_map(|entry| entry.strip_prefix(TICKET_PROTOCOL_PREFIX))
         .collect::<Vec<_>>();
-    if ticket_token.len() > 1 {
+    if ticket_tokens.len() > 1 {
         return respond_json_error(request, 400, "at most one attach ticket protocol entry");
     }
 
     // Resolve (address, visibility, deadline) from either the ticket or the
-    // direct credential. The herdr stream is opened BEFORE the relay handoff
-    // so every failure is still an ordinary tiny_http JSON error.
-    let (address_text, visibility, deadline) = if let Some(token) = ticket_token.first().copied() {
+    // direct credential. For a ticket the stored capability is PEEKED (not
+    // consumed) and every binding is checked first; redemption happens only
+    // after capacity is reserved, so a race loser gets a clean 401 and a
+    // capacity refusal never burns a ticket.
+    let (address_text, visibility, deadline, ticket_token) = if let Some(token) =
+        ticket_tokens.first().copied()
+    {
         if !valid_ticket_token(token) {
             return respond_json_error(request, 401, "attach ticket is malformed");
         }
@@ -681,12 +868,13 @@ fn handle_stream(
                 &format!("Sec-WebSocket-Protocol must offer {WS_SUBPROTOCOL}"),
             );
         }
+        let now = Instant::now();
         let ticket = TICKETS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .redeem(token, Instant::now());
+            .peek(token, now);
         let Some(ticket) = ticket else {
-            return respond_json_error(request, 401, "attach ticket is invalid or already used");
+            return respond_json_error(request, 401, "attach ticket is invalid or expired");
         };
         if ticket.origin != origin {
             return respond_json_error(request, 403, "attach ticket was minted for another Origin");
@@ -694,11 +882,24 @@ fn handle_stream(
         if ticket.mode != AttachMode::Observe {
             return respond_json_error(request, 400, "unsupported attach mode");
         }
-        let Some(address) = super::decode_agent_address(&ticket.address) else {
+        let Some(ticket_address) = super::decode_agent_address(&ticket.address) else {
             return respond_json_error(request, 400, "ticket names an invalid terminal address");
         };
-        if address.as_str() != ticket.address {
+        if ticket_address.as_str() != ticket.address {
             return respond_json_error(request, 400, "ticket terminal address is not canonical");
+        }
+        // The URL address segment must name the exact canonical terminal
+        // the ticket was minted for (P2-1): a ticket for t1 must not
+        // authorize /api/agents/t2/attach.
+        let Some(path_address) = super::decode_agent_address(raw_addr) else {
+            return respond_json_error(request, 400, "invalid terminal address");
+        };
+        if path_address.as_str() != ticket.address {
+            return respond_json_error(
+                request,
+                403,
+                "attach ticket is bound to a different terminal address",
+            );
         }
         if let Some(device_hash) = &ticket.device_hash {
             match device_auth::device_hash_still_active(shared, device_hash) {
@@ -715,7 +916,12 @@ fn handle_stream(
                 }
             }
         }
-        (ticket.address, ticket.visibility, ticket.deadline)
+        (
+            ticket.address,
+            ticket.visibility,
+            ticket.deadline,
+            Some(token.to_owned()),
+        )
     } else {
         let principal = match super::access(&request, query, shared, DeviceLookup::Authoritative) {
             Ok(principal) => principal,
@@ -726,10 +932,12 @@ fn handle_stream(
         };
         let visibility = super::agent_visibility(&principal);
         let deadline = principal.stream_deadline(Instant::now());
-        (address.as_str().to_owned(), visibility, deadline)
+        (address.as_str().to_owned(), visibility, deadline, None)
     };
 
-    let mut herdr = match open_attach(shared, &address_text, visibility) {
+    // Open the passive herdr stream on the worker so every failure is still
+    // an ordinary JSON error before any session thread or capacity is taken.
+    let herdr = match open_attach(shared, &address_text, visibility) {
         Ok(stream) => stream,
         Err((status, message)) => return respond_json_error(request, status, &message),
     };
@@ -739,57 +947,176 @@ fn handle_stream(
     let Some(transport_client) = shared.peers.client(&request) else {
         return respond_json_error(request, 403, "attach connection is no longer registered");
     };
-    let lease = match transport_client.abort.take_upgrade() {
-        Ok(lease) => lease,
-        Err(UpgradeRefused::Draining) => {
+
+    // Capacity is reserved on the serve-request worker (503 JSON here); the
+    // guard moves into the session thread and is released when the session
+    // ends, which `wait_drained` can wait on during shutdown.
+    let slot = match take_slot(Some(transport_client.peer.ip())) {
+        Ok(slot) => slot,
+        Err(AttachBusy::Peer) => {
             return respond_json_error(
+                request,
+                503,
+                "busy: too many observe sessions from this address",
+            );
+        }
+        Err(AttachBusy::All) => {
+            return respond_json_error(request, 503, "busy: too many observe sessions at once");
+        }
+    };
+
+    // Race-safe single-use redemption after every check and capacity
+    // reservation; a concurrent redemption or expiry loses with a 401 and
+    // the slot guard drops on this return.
+    if let Some(token) = &ticket_token
+        && TICKETS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .redeem(token, Instant::now())
+            .is_none()
+    {
+        return respond_json_error(request, 401, "attach ticket is invalid or already used");
+    }
+
+    // Move the Request into the spawned session thread via a recoverable
+    // slot: if thread spawn fails we answer 503 on this worker instead of
+    // leaking the request.
+    let request_slot = Arc::new(Mutex::new(Some(request)));
+    let session_request = Arc::clone(&request_slot);
+    let spawned = std::thread::Builder::new()
+        .name("serve-attach".to_owned())
+        .spawn(move || {
+            let request = session_request
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .expect("handle_stream placed the Request before spawning");
+            run_attach_thread(
+                request,
+                &transport_client,
+                herdr,
+                slot,
+                &key,
+                selects_main,
+                &address_text,
+                deadline,
+            );
+        });
+    if let Err(error) = spawned {
+        eprintln!("serve: no thread for an attach session: {error}");
+        if let Some(request) = request_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = respond_json_error(request, 503, "could not start the observe session");
+        }
+    }
+    Ok(())
+}
+
+/// The spawned `serve-attach` session thread: ordered two-phase upgrade
+/// handoff through the relay, bounded pipeline-prefix drain, then the RFC
+/// 6455 session loop.
+#[allow(clippy::too_many_arguments)]
+fn run_attach_thread(
+    request: Request,
+    transport_client: &super::transport::Client,
+    mut herdr: HerdrAttachStream,
+    _slot: AttachSlot,
+    key: &str,
+    selects_main: bool,
+    address: &str,
+    deadline: StreamDeadline,
+) {
+    let _session = SessionGuard::enter();
+    // Bind the principal deadline to the relay connection so the ordered 101
+    // pump honours it too; run_session re-checks with fresh clocks before
+    // every client flush after the lease.
+    transport_client.abort.bound(deadline);
+
+    let accept = websocket_accept(key);
+    let done_rx = match transport_client.abort.begin_upgrade(&accept) {
+        Ok(rx) => rx,
+        Err(UpgradeRefused::Draining) => {
+            let _ = respond_json_error(
                 request,
                 503,
                 "server is draining; reconnect to resume observe",
             );
+            return;
         }
         Err(UpgradeRefused::Severed | UpgradeRefused::Missing) => {
-            return respond_json_error(request, 502, "transport could not hand over the client");
+            let _ = respond_json_error(request, 502, "transport could not hand over the client");
+            return;
         }
     };
 
-    // From here the raw client socket is ours; the tiny_http Request (and its
-    // bridge dup) is dropped. Its eventual Drop 500 write hits the closed
-    // relay bridge and is ignored.
-    drop(request);
-    let mut client = lease.client;
-
-    let accept = websocket_accept(&key);
-    let mut handshake = format!(
-        "HTTP/1.1 101 Switching Protocols\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Accept: {accept}\r\n"
-    )
-    .into_bytes();
+    // The 101 goes through tiny_http (not a hand-written socket write): its
+    // ordered writer places it behind any earlier pipelined response and
+    // raw_print emits the exact upgrade headers and flushes. `upgrade`
+    // extracts the request reader/writer, so the Request Drop no longer
+    // synthesizes a 500.
+    let accept_header = Header::from_bytes("Sec-WebSocket-Accept", accept.as_bytes())
+        .expect("the accept value is valid ASCII header bytes");
+    let mut response = Response::empty(101).with_header(accept_header);
     if selects_main {
-        handshake.extend_from_slice(b"Sec-WebSocket-Protocol: ");
-        handshake.extend_from_slice(WS_SUBPROTOCOL.as_bytes());
-        handshake.extend_from_slice(b"\r\n");
+        let protocol_header = Header::from_bytes("Sec-WebSocket-Protocol", WS_SUBPROTOCOL)
+            .expect("the static subprotocol is valid header bytes");
+        response = response.with_header(protocol_header);
     }
-    handshake.extend_from_slice(b"\r\n");
+    let mut upgraded = request.upgrade("websocket", response);
 
-    if let Err(error) = client.set_nonblocking(false) {
-        eprintln!("serve-attach: handshake socket mode: {error}");
-        return Ok(());
-    }
-    if let Err(error) = client.write_all(&handshake) {
-        eprintln!("serve-attach: handshake write failed: {error}");
-        return Ok(());
-    }
-    let _ = client.flush();
-    if let Err(error) = client.set_nonblocking(true) {
-        eprintln!("serve-attach: session socket mode: {error}");
-        return Ok(());
-    }
+    let lease = match done_rx.recv_timeout(UPGRADE_LEASE_WAIT) {
+        Ok(UpgradeOutcome::Granted(lease)) => lease,
+        Ok(UpgradeOutcome::Refused(reason)) => {
+            eprintln!("serve-attach: upgrade refused after 101: {reason:?}");
+            return;
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!("serve-attach: upgrade lease timed out");
+            return;
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            eprintln!("serve-attach: upgrade relay vanished");
+            return;
+        }
+    };
 
-    run_session(client, &mut herdr, lease.trailing, &address_text, deadline);
-    Ok(())
+    // Drain the ordered prefix held by tiny_http's header BufReader and the
+    // bridge kernel until the relay shuts its bridge write side at grant
+    // (EOF). Cap at MAX_PIPELINED_UPGRADE+1; more is a desync/abuse.
+    let mut prefix = Vec::new();
+    let drain_result =
+        io::Read::take(&mut upgraded, MAX_PIPELINED_UPGRADE + 1).read_to_end(&mut prefix);
+    drop(upgraded);
+    let max_pipeline = usize::try_from(MAX_PIPELINED_UPGRADE).expect("the pipeline cap is 128 KiB");
+    let too_large = prefix.len() > max_pipeline;
+    match drain_result {
+        Ok(_) if !too_large => {}
+        Ok(_) => {
+            reset_with_linger_zero(lease.client);
+            return;
+        }
+        Err(error) => {
+            eprintln!("serve-attach: pipelined prefix drain: {error}");
+            if too_large {
+                reset_with_linger_zero(lease.client);
+                return;
+            }
+        }
+    }
+    // Byte order: tiny_http BufReader ++ bridge kernel (drained above), then
+    // the relay's frozen client→bridge tail, then live reads of the leased
+    // socket inside run_session.
+    prefix.extend_from_slice(&lease.trailing);
+
+    run_session(lease.client, &mut herdr, prefix, address, deadline);
+    // Run the boundary-safe HerdrAttachStream Drop (finish any partially
+    // written frame, then queue the ordered CLOSE) while the SessionGuard is
+    // still live: the registry count must only reach zero after this teardown
+    // so the serve shutdown wait actually gates it.
+    drop(herdr);
 }
 
 /// A decoded inbound WebSocket event relevant to the observe session.
@@ -824,6 +1151,15 @@ enum ParsedFrame {
     Close(Option<u16>),
 }
 
+/// RFC 6455 §7.4.1 close codes a peer may put in a Close frame (the
+/// status-only 1004/1005/1006 and the reserved 1015 are not wire codes).
+fn valid_close_code(code: u16) -> bool {
+    matches!(
+        code,
+        1000 | 1001 | 1002 | 1003 | 1007 | 1008 | 1009 | 1010 | 1011
+    ) || (3000..=4999).contains(&code)
+}
+
 /// Streaming RFC 6455 decoder for masked client frames.
 struct WsDecoder {
     buf: Vec<u8>,
@@ -840,8 +1176,21 @@ impl WsDecoder {
         }
     }
 
-    fn push(&mut self, bytes: &[u8]) {
+    /// Bytes currently held for frame parsing (the read loop pauses at the
+    /// cap until events are parsed and consumed).
+    fn buffer_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Append freshly read bytes. A buffer that would exceed
+    /// [`MAX_CLIENT_BUF`] is a protocol violation answered with 1009: a peer
+    /// that trickles an unbounded frame must not grow session memory.
+    fn push(&mut self, bytes: &[u8]) -> Result<(), WsProtocolError> {
+        if self.buf.len().saturating_add(bytes.len()) > MAX_CLIENT_BUF {
+            return Err(WsProtocolError::new(CLOSE_TOO_BIG));
+        }
         self.buf.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// Return the next complete message/control event, or a protocol error.
@@ -918,6 +1267,10 @@ impl WsDecoder {
         let second = self.buf[1];
         let fin = first & 0x80 != 0;
         let opcode = first & 0x0F;
+        // No extension is negotiated: any RSV bit is a protocol error (1002).
+        if first & 0x70 != 0 {
+            return Err(WsProtocolError::new(CLOSE_PROTOCOL));
+        }
         let masked = second & 0x80 != 0;
         let length_bits = second & 0x7F;
 
@@ -927,7 +1280,12 @@ impl WsDecoder {
                 return Ok(None);
             }
             header_len = 4;
-            usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]]))
+            let declared = u16::from_be_bytes([self.buf[2], self.buf[3]]);
+            // RFC 6455 §5.2: the length MUST use the minimal encoding.
+            if declared < 126 {
+                return Err(WsProtocolError::new(CLOSE_PROTOCOL));
+            }
+            usize::from(declared)
         } else if length_bits == 127 {
             if self.buf.len() < 10 {
                 return Ok(None);
@@ -943,6 +1301,9 @@ impl WsDecoder {
                 self.buf[8],
                 self.buf[9],
             ]);
+            if raw < 65_536 {
+                return Err(WsProtocolError::new(CLOSE_PROTOCOL));
+            }
             usize::try_from(raw).unwrap_or(usize::MAX)
         } else {
             usize::from(length_bits)
@@ -991,7 +1352,16 @@ impl WsDecoder {
                         } else if payload.len() == 1 {
                             return Err(WsProtocolError::new(CLOSE_PROTOCOL));
                         } else {
-                            Some(u16::from_be_bytes([payload[0], payload[1]]))
+                            let code = u16::from_be_bytes([payload[0], payload[1]]);
+                            if !valid_close_code(code) {
+                                return Err(WsProtocolError::new(CLOSE_PROTOCOL));
+                            }
+                            // The reason is UTF-8 (RFC 6455 §5.5.1); a bad
+                            // encoding is a 1007, distinct from a bad code.
+                            if std::str::from_utf8(&payload[2..]).is_err() {
+                                return Err(WsProtocolError::new(CLOSE_BAD_UTF8));
+                            }
+                            Some(code)
                         };
                         Ok(Some(ParsedFrame::Close(code)))
                     }
@@ -1033,40 +1403,51 @@ fn encode_frame(opcode: u8, fin: bool, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// Outbound WebSocket byte queue with partial-write tracking.
+/// Outbound WebSocket byte queue with partial-write tracking, per-frame
+/// boundary records and a hard byte cap.
 #[derive(Default)]
 struct WsOut {
     bytes: Vec<u8>,
     sent: usize,
+    /// Absolute end offset in [`WsOut::bytes`] of each enqueued frame.
+    frame_ends: Vec<usize>,
 }
 
 impl WsOut {
-    fn push_frame(&mut self, opcode: u8, fin: bool, payload: &[u8]) {
-        self.bytes
-            .extend_from_slice(&encode_frame(opcode, fin, payload));
+    /// Encode and append one frame. Returns `false` and queues nothing when
+    /// the hard [`MAX_OUTBOUND_BYTES`] cap on *unsent* bytes would be
+    /// exceeded; the session then disconnects with 1009 instead of stalling.
+    fn push_frame(&mut self, opcode: u8, fin: bool, payload: &[u8]) -> bool {
+        let frame = encode_frame(opcode, fin, payload);
+        if self.pending_bytes().saturating_add(frame.len()) > MAX_OUTBOUND_BYTES {
+            return false;
+        }
+        self.bytes.extend_from_slice(&frame);
+        self.frame_ends.push(self.bytes.len());
+        true
     }
 
-    fn push_text_json(&mut self, value: &Value) {
-        self.push_frame(OP_TEXT, true, value.to_string().as_bytes());
+    fn push_text_json(&mut self, value: &Value) -> bool {
+        self.push_frame(OP_TEXT, true, value.to_string().as_bytes())
     }
 
-    fn push_close(&mut self, code: u16, reason: &[u8]) {
+    fn push_close(&mut self, code: u16, reason: &[u8]) -> bool {
         let mut payload = Vec::with_capacity(2 + reason.len().min(123));
         payload.extend_from_slice(&code.to_be_bytes());
         payload.extend_from_slice(&close_reason_bytes(reason));
-        self.push_frame(OP_CLOSE, true, &payload);
+        self.push_frame(OP_CLOSE, true, &payload)
     }
 
-    fn push_pong(&mut self, payload: &[u8]) {
-        self.push_frame(OP_PONG, true, payload);
+    fn push_pong(&mut self, payload: &[u8]) -> bool {
+        self.push_frame(OP_PONG, true, payload)
     }
 
     /// Send terminal output as one binary message, fragmented at
-    /// [`OUT_FRAME_CHUNK`] (herdr already chunks VT at 16 KiB).
-    fn push_binary_message(&mut self, data: &[u8]) {
+    /// [`OUT_FRAME_CHUNK`]. Returns `false` if any chunk hit the hard cap;
+    /// earlier chunks of the same fragmented message may already be queued.
+    fn push_binary_message(&mut self, data: &[u8]) -> bool {
         if data.is_empty() {
-            self.push_frame(OP_BINARY, true, &[]);
-            return;
+            return self.push_frame(OP_BINARY, true, &[]);
         }
         let mut offset = 0;
         while offset < data.len() {
@@ -1078,9 +1459,12 @@ impl WsOut {
             } else {
                 OP_CONTINUATION
             };
-            self.push_frame(opcode, fin, chunk);
+            if !self.push_frame(opcode, fin, chunk) {
+                return false;
+            }
             offset = end;
         }
+        true
     }
 
     fn pending_bytes(&self) -> usize {
@@ -1092,8 +1476,10 @@ impl WsOut {
     }
 
     /// Write as much queued data as the non-blocking socket accepts. A
-    /// `WouldBlock` leaves the remainder queued for the next poll.
-    fn flush(&mut self, client: &mut std::net::TcpStream) -> io::Result<()> {
+    /// `WouldBlock` leaves the remainder queued for the next poll. Returns
+    /// the number of bytes written by this call (stall-progress tracking).
+    fn flush(&mut self, client: &mut std::net::TcpStream) -> io::Result<usize> {
+        let mut written_total = 0;
         while self.sent < self.bytes.len() {
             match client.write(&self.bytes[self.sent..]) {
                 Ok(0) => {
@@ -1102,15 +1488,49 @@ impl WsOut {
                         "websocket client write returned 0",
                     ));
                 }
-                Ok(written) => self.sent += written,
+                Ok(written) => {
+                    self.sent += written;
+                    written_total += written;
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(written_total);
+                }
                 Err(error) => return Err(error),
             }
         }
         self.bytes.clear();
         self.sent = 0;
-        Ok(())
+        self.frame_ends.clear();
+        Ok(written_total)
+    }
+
+    /// Truncate the queue to the end of the frame currently in flight: the
+    /// first recorded boundary strictly after the write cursor. That frame's
+    /// bytes are kept (so a partially-written frame is finished by the next
+    /// flush), every later whole frame is dropped, and the cursor resets.
+    /// Called when the server starts draining so the subsequent Close 1012 is
+    /// appended at a clean frame boundary (P1-5).
+    fn truncate_to_current_frame(&mut self) {
+        if self.sent >= self.bytes.len() {
+            self.bytes.clear();
+            self.sent = 0;
+            self.frame_ends.clear();
+            return;
+        }
+        let Some(end) = self
+            .frame_ends
+            .iter()
+            .copied()
+            .find(|&frame_end| frame_end > self.sent)
+        else {
+            // No boundary beyond the cursor: leave the unsent tail intact.
+            return;
+        };
+        let kept = self.bytes[self.sent..end].to_vec();
+        self.bytes = kept;
+        self.sent = 0;
+        self.frame_ends = vec![self.bytes.len()];
     }
 }
 
@@ -1162,35 +1582,31 @@ fn begin_close(
         return;
     }
     *close_sent = true;
-    out.push_close(code, reason);
+    // A terminal close is tiny; if the hard cap rejects it (queue already at
+    // the cap behind a stalled client) the close-grace/flush path still
+    // tears the session down.
+    let _ = out.push_close(code, reason);
     *closing = Some(CloseDown {
         since: now,
         wait_echo: true,
     });
 }
 
-/// The absolute monotonic instant at which the session must end, if any.
-fn deadline_at(deadline: StreamDeadline) -> Option<Instant> {
-    match deadline {
-        StreamDeadline::Unbounded => None,
-        StreamDeadline::Monotonic { closes_at } => Some(closes_at),
-        StreamDeadline::WallClock { .. } => match stream_window(deadline, Clocks::now()) {
-            StreamWindow::Unbounded => None,
-            StreamWindow::Remaining(remaining) => Some(Instant::now() + remaining),
-            StreamWindow::Expired => Some(Instant::now()),
-        },
-    }
+/// Whether the principal's stream deadline has passed, evaluated against a
+/// FRESH clock reading (never a frozen `Instant` captured at session start).
+fn deadline_expired(deadline: StreamDeadline) -> bool {
+    stream_window(deadline, Clocks::now()) == StreamWindow::Expired
 }
 
-/// Poll timeout: the 200 ms tick, shortened by the deadline and close grace.
-fn poll_timeout(
-    deadline_at: Option<Instant>,
-    closing: Option<&CloseDown>,
-    now: Instant,
-) -> Timespec {
+/// Poll timeout: the 200 ms tick, shortened by the principal deadline (its
+/// remaining window is recomputed from fresh clocks on every tick) and the
+/// close grace.
+fn poll_timeout(deadline: StreamDeadline, closing: Option<&CloseDown>, now: Instant) -> Timespec {
     let mut wait = Duration::from_millis(TICK_MILLIS);
-    if let Some(at) = deadline_at {
-        wait = wait.min(at.saturating_duration_since(now));
+    match stream_window(deadline, Clocks::now()) {
+        StreamWindow::Unbounded => {}
+        StreamWindow::Remaining(remaining) => wait = wait.min(remaining),
+        StreamWindow::Expired => wait = Duration::ZERO,
     }
     if let Some(down) = closing {
         let grace_end = down.since.checked_add(CLOSE_GRACE).unwrap_or(down.since);
@@ -1204,6 +1620,17 @@ fn poll_timeout(
 fn reset_with_linger_zero(client: std::net::TcpStream) {
     let _ = sockopt::set_socket_linger(&client, Some(Duration::ZERO));
     drop(client);
+}
+
+/// Update the zero-write-progress stall anchor after a flush attempt.
+fn note_write_progress(written: usize, pending: usize, since: &mut Option<Instant>, now: Instant) {
+    if pending == 0 {
+        *since = None;
+    } else if written > 0 || since.is_none() {
+        // Any write progress restarts the 30 s window; a zero-write flush
+        // with no anchor yet starts it.
+        *since = Some(now);
+    }
 }
 
 /// Run one observe session until the client or herdr side ends it.
@@ -1221,12 +1648,15 @@ fn run_session(
     // Bytes forwarded to the browser but not yet acknowledged.
     let mut pending_ack: u64 = 0;
     let mut ready_sent = false;
-    let deadline_at = deadline_at(deadline);
     let mut closing: Option<CloseDown> = None;
     let mut close_sent = false;
     let mut client_echoed_close = false;
     let mut drain_started = false;
     let mut client_eof = false;
+    // Stall watchdogs (P1-3): anchors for the two 30 s no-progress windows.
+    let mut ack_stall_since: Option<Instant> = None;
+    let mut write_stall_since: Option<Instant> = None;
+    let mut protocol_failure: Option<WsProtocolError> = None;
 
     loop {
         let now = Instant::now();
@@ -1235,6 +1665,10 @@ fn run_session(
         if !drain_started && draining() {
             drain_started = true;
             herdr.queue_close();
+            // Boundary truncation BEFORE queueing 1012: finish the frame in
+            // flight, drop later queued frames, so the close sits at a clean
+            // frame boundary (P1-5).
+            out.truncate_to_current_frame();
             begin_close(
                 &mut out,
                 &mut close_sent,
@@ -1245,18 +1679,63 @@ fn run_session(
             );
         }
 
-        // Principal deadline: reset without a graceful close.
-        if let Some(at) = deadline_at
-            && at.saturating_duration_since(now).is_zero()
-        {
+        // Stall watchdogs: an outstanding ack with no valid ack for 30 s, or
+        // queued outbound bytes with zero flush write progress for 30 s, ends
+        // the session with 1011 rather than stalling forever.
+        if !close_sent {
+            if pending_ack > 0 {
+                let since = ack_stall_since.get_or_insert(now);
+                if now.duration_since(*since) >= STALL_TIMEOUT {
+                    eprintln!("serve-attach: ack stall for {STALL_TIMEOUT:?}; closing 1011");
+                    herdr.queue_close();
+                    begin_close(
+                        &mut out,
+                        &mut close_sent,
+                        &mut closing,
+                        CLOSE_INTERNAL,
+                        b"observe ack stall",
+                        now,
+                    );
+                }
+            } else {
+                ack_stall_since = None;
+            }
+            if !close_sent && out.pending_bytes() > 0 {
+                let since = write_stall_since.get_or_insert(now);
+                if now.duration_since(*since) >= STALL_TIMEOUT {
+                    eprintln!("serve-attach: write stall for {STALL_TIMEOUT:?}; closing 1011");
+                    herdr.queue_close();
+                    begin_close(
+                        &mut out,
+                        &mut close_sent,
+                        &mut closing,
+                        CLOSE_INTERNAL,
+                        b"observe write stall",
+                        now,
+                    );
+                }
+            } else if out.pending_bytes() == 0 {
+                write_stall_since = None;
+            }
+        }
+
+        // Push queued outbound bytes before waiting. The principal deadline
+        // is evaluated against a fresh clock immediately before the write.
+        if deadline_expired(deadline) {
             reset_with_linger_zero(client);
             return;
         }
-
-        // Push queued outbound bytes before waiting.
-        if let Err(error) = out.flush(&mut client) {
-            eprintln!("serve-attach: websocket write: {error}");
-            return;
+        match out.flush(&mut client) {
+            Ok(written) => note_write_progress(
+                written,
+                out.pending_bytes(),
+                &mut write_stall_since,
+                Instant::now(),
+            ),
+            Err(error) => {
+                eprintln!("serve-attach: websocket write: {error}");
+                return;
+            }
         }
         if let Err(error) = herdr.flush_outbound() {
             eprintln!("serve-attach: herdr outbound write: {error}");
@@ -1297,7 +1776,7 @@ fn run_session(
                 PollFd::new(&client, client_events),
                 PollFd::new(herdr, herdr_events),
             ];
-            let timeout = poll_timeout(deadline_at, closing.as_ref(), now);
+            let timeout = poll_timeout(deadline, closing.as_ref(), now);
             match poll(&mut fds[..], Some(&timeout)) {
                 Ok(_) => Ok((fds[0].revents(), fds[1].revents())),
                 Err(error) => Err(error),
@@ -1312,25 +1791,47 @@ fn run_session(
             }
         };
 
-        // Service writability immediately after the wait.
-        if let Err(error) = out.flush(&mut client) {
-            eprintln!("serve-attach: websocket write after poll: {error}");
+        // Service writability immediately after the wait; fresh deadline
+        // check immediately before this flush too.
+        if deadline_expired(deadline) {
+            reset_with_linger_zero(client);
             return;
+        }
+        match out.flush(&mut client) {
+            Ok(written) => note_write_progress(
+                written,
+                out.pending_bytes(),
+                &mut write_stall_since,
+                Instant::now(),
+            ),
+            Err(error) => {
+                eprintln!("serve-attach: websocket write after poll: {error}");
+                return;
+            }
         }
         if let Err(error) = herdr.flush_outbound() {
             eprintln!("serve-attach: herdr outbound write after poll: {error}");
             return;
         }
 
-        // Read every available client byte.
+        // Read every available client byte, pausing at the decoder buffer cap
+        // so the event loop can consume complete frames first.
         if client_rev.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
             loop {
+                if decoder.buffer_len() >= MAX_CLIENT_BUF {
+                    break;
+                }
                 match client.read(&mut read_chunk) {
                     Ok(0) => {
                         client_eof = true;
                         break;
                     }
-                    Ok(read) => decoder.push(&read_chunk[..read]),
+                    Ok(read) => {
+                        if let Err(error) = decoder.push(&read_chunk[..read]) {
+                            protocol_failure = Some(error);
+                            break;
+                        }
+                    }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => {
@@ -1342,7 +1843,6 @@ fn run_session(
         }
 
         // Process all complete inbound WS events.
-        let mut protocol_failure: Option<WsProtocolError> = None;
         loop {
             match decoder.next_event() {
                 Ok(Some(event)) => match event {
@@ -1357,6 +1857,13 @@ fn run_session(
                                 pending_ack -= ack;
                                 let credit = u32::try_from(ack).expect("guard proved u32");
                                 herdr.queue_credit(credit);
+                                // A valid ack is progress: restart the ack
+                                // stall window, or clear it once fully acked.
+                                ack_stall_since = if pending_ack == 0 {
+                                    None
+                                } else {
+                                    Some(Instant::now())
+                                };
                             }
                             _ => {
                                 herdr.queue_close();
@@ -1384,14 +1891,19 @@ fn run_session(
                             );
                         }
                     }
-                    WsEvent::Ping(payload) => out.push_pong(&payload),
+                    WsEvent::Ping(payload) => {
+                        if !out.push_pong(&payload) {
+                            protocol_failure = Some(WsProtocolError::new(CLOSE_TOO_BIG));
+                            break;
+                        }
+                    }
                     WsEvent::Pong(_) => {}
                     WsEvent::Close { code } => {
                         client_echoed_close = true;
                         herdr.queue_close();
                         if !close_sent {
                             close_sent = true;
-                            out.push_close(code.unwrap_or(CLOSE_NORMAL), &[]);
+                            let _ = out.push_close(code.unwrap_or(CLOSE_NORMAL), &[]);
                             closing = Some(CloseDown {
                                 since: Instant::now(),
                                 wait_echo: false,
@@ -1406,7 +1918,7 @@ fn run_session(
                 }
             }
         }
-        if let Some(error) = protocol_failure {
+        if let Some(error) = protocol_failure.take() {
             herdr.queue_close();
             begin_close(
                 &mut out,
@@ -1428,43 +1940,60 @@ fn run_session(
 
         // Pull herdr frames unless we are closing or our WS queue is backed up.
         if !close_sent && out.pending_bytes() < OUTPUT_HIGH_WATER {
-            loop {
+            let mut outbound_overflow = false;
+            'pull: loop {
                 match herdr.poll_frame() {
                     Ok(Some(frame)) => match frame {
                         HerdrAttachFrame::Resize { cols, rows } => {
-                            if ready_sent {
+                            let queued = if ready_sent {
                                 out.push_text_json(&json!({
                                     "type": "size",
                                     "cols": cols,
                                     "rows": rows,
-                                }));
+                                }))
                             } else {
-                                out.push_text_json(&json!({
+                                let ready = json!({
                                     "type": "ready",
                                     "mode": "observe",
                                     "address": address,
                                     "cols": cols,
                                     "rows": rows,
-                                }));
+                                });
                                 ready_sent = true;
+                                out.push_text_json(&ready)
+                            };
+                            if !queued {
+                                outbound_overflow = true;
+                                break 'pull;
                             }
                         }
                         HerdrAttachFrame::Data(bytes) => {
                             if !ready_sent {
                                 // Defensive: the core guarantees the real size
                                 // RESIZE first; if it did not, announce defaults.
-                                out.push_text_json(&json!({
+                                let ready = json!({
                                     "type": "ready",
                                     "mode": "observe",
                                     "address": address,
                                     "cols": DEFAULT_COLS,
                                     "rows": DEFAULT_ROWS,
-                                }));
+                                });
                                 ready_sent = true;
+                                if !out.push_text_json(&ready) {
+                                    outbound_overflow = true;
+                                    break 'pull;
+                                }
                             }
+                            let was_unacked = pending_ack == 0;
                             pending_ack = pending_ack
                                 .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-                            out.push_binary_message(&bytes);
+                            if was_unacked {
+                                ack_stall_since = Some(Instant::now());
+                            }
+                            if !out.push_binary_message(&bytes) {
+                                outbound_overflow = true;
+                                break 'pull;
+                            }
                         }
                         HerdrAttachFrame::Close(reason) => {
                             herdr.queue_close();
@@ -1507,6 +2036,20 @@ fn run_session(
                         break;
                     }
                 }
+            }
+            if outbound_overflow {
+                // Hard outbound cap hit: never stall silently behind a dead
+                // client. Detach herdr, best-effort 1009 + flush, then drop
+                // the client (the session thread returns and the guard frees).
+                eprintln!(
+                    "serve-attach: outbound queue exceeded {MAX_OUTBOUND_BYTES} bytes; disconnecting 1009"
+                );
+                herdr.queue_close();
+                let _ = out.flush(&mut client);
+                let _ = out.push_close(CLOSE_TOO_BIG, b"outbound queue limit");
+                let _ = out.flush(&mut client);
+                let _ = herdr.flush_outbound();
+                return;
             }
         }
     }
@@ -1614,7 +2157,9 @@ mod tests {
     #[test]
     fn decoder_reads_masked_text_and_rejects_unmasked() {
         let mut decoder = WsDecoder::new(Vec::new());
-        decoder.push(&masked_frame(OP_TEXT, true, b"hello", [1, 2, 3, 4]));
+        decoder
+            .push(&masked_frame(OP_TEXT, true, b"hello", [1, 2, 3, 4]))
+            .expect("a small frame fits the decoder cap");
         assert_eq!(
             decoder.next_event().unwrap(),
             Some(WsEvent::Text(b"hello".to_vec()))
@@ -1630,19 +2175,259 @@ mod tests {
     #[test]
     fn decoder_reassembles_fragments_and_pings() {
         let mut decoder = WsDecoder::new(Vec::new());
-        decoder.push(&masked_frame(OP_TEXT, false, b"ab", [9, 8, 7, 6]));
-        decoder.push(&masked_frame(OP_CONTINUATION, true, b"cd", [5, 4, 3, 2]));
+        decoder
+            .push(&masked_frame(OP_TEXT, false, b"ab", [9, 8, 7, 6]))
+            .expect("fragment fits cap");
+        decoder
+            .push(&masked_frame(OP_CONTINUATION, true, b"cd", [5, 4, 3, 2]))
+            .expect("fragment fits cap");
         assert_eq!(
             decoder.next_event().unwrap(),
             Some(WsEvent::Text(b"abcd".to_vec()))
         );
 
         let mut ping = WsDecoder::new(Vec::new());
-        ping.push(&masked_frame(OP_PING, true, b"hi", [1, 1, 1, 1]));
+        ping.push(&masked_frame(OP_PING, true, b"hi", [1, 1, 1, 1]))
+            .expect("ping fits cap");
         assert_eq!(
             ping.next_event().unwrap(),
             Some(WsEvent::Ping(b"hi".to_vec()))
         );
+    }
+
+    #[test]
+    fn decoder_rejects_rsv_bits_and_non_minimal_lengths() {
+        // RSV1 set on a masked text frame → 1002.
+        let rsv = vec![0x91, 0x85, 1, 2, 3, 4, b'h', b'e', b'l', b'l', b'o'];
+        let mut decoder = WsDecoder::new(rsv);
+        assert_eq!(decoder.next_event().unwrap_err().code, CLOSE_PROTOCOL);
+
+        // 126 length encoding declaring 5 (< 126): non-minimal → 1002.
+        let mut short126 = WsDecoder::new(vec![0x81, 0xFE, 0x00, 0x05]);
+        assert_eq!(
+            short126.next_event().unwrap_err().code,
+            CLOSE_PROTOCOL,
+            "126 with u16 < 126 must be rejected"
+        );
+
+        // 127 length encoding declaring 5 (< 65536): non-minimal → 1002.
+        let mut short127 = WsDecoder::new(vec![0x81, 0xFF, 0, 0, 0, 0, 0, 0, 0, 5]);
+        assert_eq!(
+            short127.next_event().unwrap_err().code,
+            CLOSE_PROTOCOL,
+            "127 with u64 < 65536 must be rejected"
+        );
+
+        // A legal 126-length frame (126 bytes payload) still parses. The
+        // shared `masked_frame` helper only emits the 7-bit length form, so
+        // build the extended-length wire bytes explicitly.
+        let payload = vec![b'x'; 126];
+        let mask = [7_u8, 6, 5, 4];
+        let mut frame = Vec::with_capacity(2 + 2 + 4 + payload.len());
+        frame.push(0x80 | OP_BINARY); // FIN + binary
+        frame.push(0x80 | 0x7e); // masked + 126 marker (0x7e)
+        frame.extend_from_slice(&126_u16.to_be_bytes());
+        frame.extend_from_slice(&mask);
+        for (index, byte) in payload.iter().enumerate() {
+            frame.push(byte ^ mask[index % 4]);
+        }
+        assert_eq!(frame[1] & 0x7F, 126, "test frame uses the 126 form");
+        let mut ok = WsDecoder::new(Vec::new());
+        ok.push(&frame).expect("126-byte frame fits cap");
+        assert_eq!(ok.next_event().unwrap(), Some(WsEvent::Binary(payload)));
+    }
+
+    #[test]
+    fn decoder_validates_close_codes_and_reason_utf8() {
+        // Disallowed close code 1004 → 1002.
+        let bad_code = masked_frame(OP_CLOSE, true, &[0x03, 0xFC], [1, 2, 3, 4]);
+        let mut decoder = WsDecoder::new(bad_code);
+        assert_eq!(decoder.next_event().unwrap_err().code, CLOSE_PROTOCOL);
+
+        // Status-only 1006 is not a valid wire close code → 1002.
+        let code_1006 = masked_frame(OP_CLOSE, true, &[0x03, 0x8A], [1, 2, 3, 4]);
+        let mut decoder = WsDecoder::new(code_1006);
+        assert_eq!(decoder.next_event().unwrap_err().code, CLOSE_PROTOCOL);
+
+        // Bad UTF-8 reason with a valid code → 1007.
+        let bad_utf8 = masked_frame(OP_CLOSE, true, &[0x03, 0xE8, 0xFF, 0xFE], [1, 2, 3, 4]);
+        let mut decoder = WsDecoder::new(bad_utf8);
+        assert_eq!(decoder.next_event().unwrap_err().code, CLOSE_BAD_UTF8);
+
+        // Allowed codes and a UTF-8 reason pass.
+        for code in [
+            1000_u16, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 3000, 4999,
+        ] {
+            let mut payload = code.to_be_bytes().to_vec();
+            payload.extend_from_slice(b"bye");
+            let frame = masked_frame(OP_CLOSE, true, &payload, [4, 3, 2, 1]);
+            let mut decoder = WsDecoder::new(frame);
+            assert_eq!(
+                decoder.next_event().unwrap(),
+                Some(WsEvent::Close { code: Some(code) }),
+                "close code {code} must be accepted"
+            );
+        }
+
+        // Empty close payload is a valid close with no code.
+        let empty = masked_frame(OP_CLOSE, true, &[], [1, 2, 3, 4]);
+        let mut decoder = WsDecoder::new(empty);
+        assert_eq!(
+            decoder.next_event().unwrap(),
+            Some(WsEvent::Close { code: None })
+        );
+    }
+
+    #[test]
+    fn decoder_buffer_cap_rejects_overflow() {
+        let mut decoder = WsDecoder::new(Vec::new());
+        decoder
+            .push(&vec![0_u8; MAX_CLIENT_BUF])
+            .expect("exactly the cap is accepted");
+        assert_eq!(decoder.buffer_len(), MAX_CLIENT_BUF);
+        let error = decoder
+            .push(&[0_u8])
+            .expect_err("one byte over the cap is a protocol error");
+        assert_eq!(error.code, CLOSE_TOO_BIG);
+    }
+
+    #[test]
+    fn strict_protocol_tokens_table() {
+        assert_eq!(
+            strict_protocol_tokens(&["spawn-terminal.v1"]).unwrap(),
+            vec!["spawn-terminal.v1"]
+        );
+        assert_eq!(
+            strict_protocol_tokens(&["spawn-terminal.v1, spawn-attach-ticket-abc"]).unwrap(),
+            vec!["spawn-terminal.v1", "spawn-attach-ticket-abc"]
+        );
+        // Whitespace around comma tokens is trimmed.
+        assert_eq!(
+            strict_protocol_tokens(&["a, b ,c"]).unwrap(),
+            vec!["a", "b", "c"]
+        );
+        // Every RFC 7230 token character is accepted.
+        assert!(strict_protocol_tokens(&["!#$%&'*+-.^_`|~09AZaz"]).is_ok());
+        // Empty / malformed entries are rejected, never filtered.
+        assert!(strict_protocol_tokens(&[""]).is_err());
+        assert!(strict_protocol_tokens(&["a,,b"]).is_err());
+        assert!(strict_protocol_tokens(&["a, ,b"]).is_err());
+        assert!(strict_protocol_tokens(&["spawn terminal.v1"]).is_err());
+        assert!(strict_protocol_tokens(&["a/b"]).is_err());
+        assert!(strict_protocol_tokens(&["a(b)"]).is_err());
+        assert!(strict_protocol_tokens(&["a;b"]).is_err());
+        assert!(strict_protocol_tokens(&["a,b\u{0001}"]).is_err());
+    }
+
+    #[test]
+    fn ws_out_enforces_cap_and_truncates_at_frame_boundary() {
+        let mut out = WsOut::default();
+        assert!(out.push_frame(OP_TEXT, true, b"frame-one"));
+        assert!(out.push_frame(OP_TEXT, true, b"frame-two"));
+        assert!(out.push_frame(OP_TEXT, true, b"frame-three"));
+        assert_eq!(out.frame_ends.len(), 3);
+        let first_end = out.frame_ends[0];
+        let second_end = out.frame_ends[1];
+
+        // A single frame larger than the hard cap is refused and queues nothing.
+        let huge = vec![0_u8; MAX_OUTBOUND_BYTES];
+        assert!(!out.push_frame(OP_BINARY, true, &huge));
+        assert_eq!(out.frame_ends.len(), 3, "rejected frame adds no boundary");
+
+        // Simulate the first frame fully written and three bytes of the
+        // second frame written: truncation keeps the second frame's tail.
+        out.sent = first_end + 3;
+        out.truncate_to_current_frame();
+        assert_eq!(out.sent, 0);
+        assert_eq!(out.frame_ends, vec![out.bytes.len()]);
+        assert_eq!(out.bytes.len(), second_end - (first_end + 3));
+
+        // The drain Close is appended at the new boundary and fits the cap.
+        assert!(out.push_close(CLOSE_DRAIN, b"server draining"));
+        assert_eq!(out.frame_ends.len(), 2);
+        assert_eq!(out.frame_ends[1], out.bytes.len());
+
+        // Cursor exactly at a boundary: the whole next frame is kept.
+        let mut at_boundary = WsOut::default();
+        assert!(at_boundary.push_frame(OP_TEXT, true, b"one"));
+        assert!(at_boundary.push_frame(OP_TEXT, true, b"two"));
+        let end_first = at_boundary.frame_ends[0];
+        let end_second = at_boundary.frame_ends[1];
+        at_boundary.sent = end_first;
+        at_boundary.truncate_to_current_frame();
+        assert_eq!(at_boundary.bytes.len(), end_second - end_first);
+        assert_eq!(at_boundary.frame_ends, vec![at_boundary.bytes.len()]);
+
+        // Fully flushed queue truncates to empty.
+        let mut flushed = WsOut::default();
+        assert!(flushed.push_pong(b"hi"));
+        flushed.sent = flushed.bytes.len();
+        flushed.truncate_to_current_frame();
+        assert!(flushed.bytes.is_empty());
+        assert!(flushed.frame_ends.is_empty());
+    }
+
+    #[test]
+    fn ticket_peek_does_not_consume() {
+        let now = Instant::now();
+        let mut map = TicketMap {
+            by_token: HashMap::new(),
+        };
+        map.insert(
+            "peek-me".to_owned(),
+            test_ticket(now + Duration::from_secs(30)),
+            now,
+        );
+        let peeked = map.peek("peek-me", now).expect("a live ticket is peekable");
+        assert_eq!(peeked.address, "t1");
+        // Peeking clones without consuming: redemption still succeeds.
+        assert!(map.peek("peek-me", now).is_some());
+        assert!(map.redeem("peek-me", now).is_some());
+        assert!(map.peek("peek-me", now).is_none());
+
+        // Expired tickets are not peekable.
+        map.insert(
+            "expired".to_owned(),
+            test_ticket(
+                now.checked_sub(Duration::from_secs(1))
+                    .expect("the current instant is at least one second old"),
+            ),
+            now,
+        );
+        assert!(map.peek("expired", now).is_none());
+        assert!(map.peek("missing", now).is_none());
+    }
+
+    #[test]
+    fn session_registry_guard_counts_and_wait_drains() {
+        // Block-scoped read: the guard must be released before this thread
+        // enters its own SessionGuard (std Mutex is not reentrant).
+        let baseline = {
+            let active = SESSIONS
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *active
+        };
+
+        let guard = SessionGuard::enter();
+        {
+            let active = SESSIONS
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(*active, baseline + 1);
+        }
+        // With the session still active the wait times out (short bound).
+        wait_drained(Duration::from_millis(20));
+        drop(guard);
+        // After the guard drops the condvar is notified and the wait returns.
+        wait_drained(Duration::from_secs(1));
+        let active = SESSIONS
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(*active, baseline);
     }
 
     #[test]

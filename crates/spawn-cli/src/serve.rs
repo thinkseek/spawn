@@ -910,6 +910,12 @@ fn serve_requests_with_queue(
                 if !queue.close_by(server.stopped_by()) {
                     eprintln!("serve: requests still under way past the deadline are left behind");
                 }
+                // The signal closure only flips the process-wide drain latch
+                // (the detached serve-signals thread cannot gate exit). Wait
+                // here on the main receive thread for live serve-attach
+                // sessions to reach their boundary-truncated Close 1012 and
+                // exit, so process shutdown is actually ordered (P1-5).
+                attach::wait_drained(attach::SHUTDOWN_DRAIN_WAIT);
                 return error;
             }
         };
@@ -950,37 +956,12 @@ fn serve_requests_with_queue(
             }
             continue;
         }
-        if attach::is_attach(&request) {
-            let taken = attach::take_slot(shared.peer(&request).map(|peer| peer.ip()));
-            let Ok(slot) = taken else {
-                let busy = json_response(
-                    503,
-                    &json!({ "error": match taken.err() {
-                        Some(attach::AttachBusy::Peer) => {
-                            "busy: too many observe sessions from this address"
-                        }
-                        _ => "busy: too many observe sessions at once",
-                    } }),
-                );
-                if let Err(error) = request.respond(busy) {
-                    eprintln!("serve: {error}");
-                }
-                continue;
-            };
-            let shared = Arc::clone(shared);
-            let spawned = std::thread::Builder::new()
-                .name("serve-attach".to_string())
-                .spawn(move || {
-                    let _slot = slot;
-                    if let Err(error) = handle(request, &shared) {
-                        eprintln!("serve: {error}");
-                    }
-                });
-            if let Err(error) = spawned {
-                eprintln!("serve: no thread for an attach session: {error}");
-            }
-            continue;
-        }
+        // Attach routes (`/api/agents/<addr>/attach[-ticket]`) no longer get
+        // a receive-loop slot/thread special case: they enter the bounded
+        // serve-request queue like every other API request, run all
+        // validation/auth/open/capacity admission on the worker, and only
+        // then spawn their own `serve-attach` session thread inside
+        // `attach::handle_stream` (P1-2).
         if let Err(request) = queue.offer(request) {
             let busy = json_response(503, &json!({ "error": "busy: too many requests at once" }));
             if let Err(error) = request.respond(busy) {

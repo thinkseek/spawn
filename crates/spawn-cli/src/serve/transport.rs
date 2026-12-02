@@ -111,7 +111,7 @@ use rustix::io::Errno;
 use rustix::net::sockopt;
 use tiny_http::{Request, Server};
 
-use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
+pub(super) use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
 
 /// The most one read takes, and so the most that waits for a side that
 /// does not take it.
@@ -132,6 +132,12 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 /// The longest a caller waits for the loop to do what it asked. The loop
 /// waits on nothing but `poll`, so this is only ever reached if it is gone.
 const ASK_WAIT: Duration = Duration::from_secs(5);
+/// The longest the relay keeps an upgrade in its ordered `Upgrading` state:
+/// from the begin ack until the scanned `101` header block is fully handed
+/// to the client and the lease is granted. The handler writes the `101`
+/// immediately after the begin ack, so this is a safety bound, not a normal
+/// wait.
+const UPGRADE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How far the loop has got with one client, in the order it gets there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -189,7 +195,7 @@ impl Gate {
 }
 
 /// What a handler asks the loop to do with its client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Ask {
     /// Hold it to its stream's deadline (module doc).
     Bound(StreamDeadline),
@@ -198,34 +204,40 @@ enum Ask {
     /// End its answer here, with these last bytes if that can still be in
     /// order (module doc).
     Finish(&'static [u8]),
-    /// Detach the raw client socket for a WebSocket upgrade (issue #452 2A):
-    /// the handler has validated the request and writes the 101 itself.
-    TakeUpgrade,
+    /// Begin an ordered WebSocket upgrade handoff (issue #452 2A, R2): the
+    /// handler has validated the request and will write the `101` through
+    /// `tiny_http::Request::upgrade`; `accept` is the exact
+    /// `Sec-WebSocket-Accept` value the relay must stream-scan for. The loop
+    /// answers the begin on the registered begin channel and then drives the
+    /// ordered `Upgrading` state until the lease is granted or refused.
+    BeginUpgrade { accept: String },
 }
 
 /// The raw client socket handed to a WebSocket handler after a successful
-/// [`Ask::TakeUpgrade`]. `trailing` holds client bytes the relay had read but
-/// not yet forwarded to the bridge when it detached (the unflushed tail of
-/// the client→bridge pending buffer); the handler prepends them to the
-/// upgraded byte stream.
+/// ordered upgrade handoff. `trailing` holds client bytes the relay had read
+/// but not yet forwarded to the bridge when it froze client→bridge forwarding
+/// (the unflushed tail of the client→bridge pending buffer); the handler
+/// appends them after the bytes drained from the `tiny_http` upgraded stream.
 pub(super) struct UpgradeLease {
     pub(super) client: TcpStream,
     pub(super) trailing: Vec<u8>,
 }
 
-/// Why a [`TransportAbort::take_upgrade`] handoff was refused.
+/// Why a [`TransportAbort::begin_upgrade`] handoff was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UpgradeRefused {
     /// The door is draining or stopping: no new long-lived session.
     Draining,
     /// The connection's gate was severed (client gone, reset, or answer ended).
     Severed,
-    /// The relay no longer holds the connection, or did not answer in time.
+    /// The relay no longer holds the connection, the bridge/101 failed, or the
+    /// relay did not answer in time.
     Missing,
 }
 
-/// The relay's reply to a take-upgrade ask, sent on the handler's oneshot.
-enum UpgradeOutcome {
+/// The relay's final reply to an upgrade handoff, sent on the handler's
+/// done oneshot once the ordered `101` has been pumped and the lease is ready.
+pub(super) enum UpgradeOutcome {
     Granted(UpgradeLease),
     Refused(UpgradeRefused),
 }
@@ -265,9 +277,14 @@ impl Stopping {
 struct Door {
     wake: UnixStream,
     asks: Mutex<Vec<(u64, Ask)>>,
-    /// Oneshot reply senders for pending [`Ask::TakeUpgrade`] handoffs, keyed
-    /// by connection id. Registered before the ask is pushed and removed by
-    /// the relay when it answers (or by the caller on timeout).
+    /// Oneshot reply senders for the immediate begin ack of pending
+    /// [`Ask::BeginUpgrade`] handoffs, keyed by connection id. Registered
+    /// before the ask is pushed and taken by the relay when it transitions
+    /// the connection to [`Connection::Upgrading`] (or refuses it).
+    begin_replies: Mutex<HashMap<u64, mpsc::Sender<Result<(), UpgradeRefused>>>>,
+    /// Final outcome senders for pending upgrade handoffs, keyed by
+    /// connection id. On a successful begin the sender moves into the
+    /// [`Upgrading`] state; on an immediate refusal the relay drops it.
     upgrade_replies: Mutex<HashMap<u64, mpsc::Sender<UpgradeOutcome>>>,
     halt: OnceLock<Halt>,
     until: OnceLock<Instant>,
@@ -291,6 +308,20 @@ impl Door {
             .unwrap_or_else(PoisonError::into_inner)
             .push((connection, ask));
         self.wake();
+    }
+
+    fn register_begin_reply(&self, connection: u64, tx: mpsc::Sender<Result<(), UpgradeRefused>>) {
+        self.begin_replies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(connection, tx);
+    }
+
+    fn remove_begin_reply(&self, connection: u64) {
+        self.begin_replies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&connection);
     }
 
     fn register_upgrade_reply(&self, connection: u64, tx: mpsc::Sender<UpgradeOutcome>) {
@@ -350,36 +381,58 @@ impl TransportAbort {
         self.gate.severed()
     }
 
-    /// Hand this connection's raw client socket to a WebSocket handler
-    /// (issue #452 2A).
+    /// Begin an ordered WebSocket upgrade handoff (issue #452 2A, R2).
     ///
-    /// The relay removes the [`PeerTable`] key and its [`Connection::Open`]
-    /// state (closing the relay's bridge end), then returns the client stream
-    /// plus any unflushed client bytes. The caller has already completed all
-    /// HTTP/WS validation and authorization and writes the `101` directly to
-    /// the returned socket — never through `tiny_http::Request::upgrade`,
-    /// which would write to the bridge. A refusal is returned as
-    /// [`UpgradeRefused`]; the caller then answers the original request
-    /// through tiny_http normally.
-    pub(super) fn take_upgrade(&self) -> Result<UpgradeLease, UpgradeRefused> {
+    /// The caller has completed all HTTP/WS validation and authorization and
+    /// still owns the tiny_http [`Request`]. This registers the two oneshot
+    /// channels and asks the relay to move the connection into its ordered
+    /// `Upgrading` state. On the immediate begin ack (`Ok(())`) the caller
+    /// must then call `Request::upgrade("websocket", …)`: tiny_http writes
+    /// the `101` (ordered behind any earlier pipelined response) to the
+    /// bridge, and the relay pumps it to the real client while scanning for
+    /// the exact `Sec-WebSocket-Accept` header and the header-block
+    /// terminator. The returned receiver yields the final
+    /// [`UpgradeOutcome::Granted`] lease (real client socket plus the frozen
+    /// client→bridge tail) once the whole `101` is flushed to the client.
+    ///
+    /// An immediate [`UpgradeRefused`] means the caller must answer the
+    /// original request through tiny_http with a JSON error (503 draining /
+    /// 502 otherwise); the connection is left relayed as before.
+    pub(super) fn begin_upgrade(
+        &self,
+        accept_header: &str,
+    ) -> Result<mpsc::Receiver<UpgradeOutcome>, UpgradeRefused> {
         if self.gate.severed() {
             return Err(UpgradeRefused::Severed);
         }
-        let (tx, rx) = mpsc::channel();
-        self.door.register_upgrade_reply(self.connection, tx);
-        self.door.ask(self.connection, Ask::TakeUpgrade);
-        match rx.recv_timeout(ASK_WAIT) {
-            Ok(UpgradeOutcome::Granted(lease)) => Ok(lease),
-            Ok(UpgradeOutcome::Refused(reason)) => Err(reason),
+        let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+        let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+        self.door.register_begin_reply(self.connection, begin_tx);
+        self.door.register_upgrade_reply(self.connection, done_tx);
+        self.door.ask(
+            self.connection,
+            Ask::BeginUpgrade {
+                accept: accept_header.to_owned(),
+            },
+        );
+        match begin_rx.recv_timeout(ASK_WAIT) {
+            Ok(Ok(())) => Ok(done_rx),
+            Ok(Err(reason)) => {
+                self.door.remove_begin_reply(self.connection);
+                self.door.remove_upgrade_reply(self.connection);
+                Err(reason)
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.door.remove_begin_reply(self.connection);
                 self.door.remove_upgrade_reply(self.connection);
                 eprintln!(
-                    "serve: transport did not grant upgrade for connection {} within {ASK_WAIT:?}",
+                    "serve: transport did not begin upgrade for connection {} within {ASK_WAIT:?}",
                     self.connection
                 );
                 Err(UpgradeRefused::Missing)
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.door.remove_begin_reply(self.connection);
                 self.door.remove_upgrade_reply(self.connection);
                 Err(UpgradeRefused::Missing)
             }
@@ -391,9 +444,10 @@ impl TransportAbort {
         if self.gate.severed() {
             return;
         }
+        let described = format!("{ask:?}");
         self.door.ask(self.connection, ask);
         if !self.gate.wait(reached, ASK_WAIT) {
-            eprintln!("serve: the transport did not do as asked ({ask:?}) within {ASK_WAIT:?}");
+            eprintln!("serve: the transport did not do as asked ({described}) within {ASK_WAIT:?}");
         }
     }
 }
@@ -500,6 +554,7 @@ impl BoundServer {
         let door = Arc::new(Door {
             wake,
             asks: Mutex::new(Vec::new()),
+            begin_replies: Mutex::new(HashMap::new()),
             upgrade_replies: Mutex::new(HashMap::new()),
             halt: OnceLock::new(),
             until: OnceLock::new(),
@@ -912,9 +967,93 @@ struct Drain {
     key: SocketAddr,
 }
 
+/// Streaming matcher for the exact `101` header block tiny_http writes for
+/// an upgrade: the caller header line `Sec-WebSocket-Accept: <accept>`
+/// (the accept value is the one the handler asked the relay to scan for)
+/// followed by the header-block terminator `\r\n\r\n` (a
+/// `Sec-WebSocket-Protocol` line may sit between the accept line and the
+/// terminator). Feeding is byte-wise and state carries across reads.
+struct UpgradeScan {
+    /// The exact accept header line prefix plus the expected accept value.
+    needle: Vec<u8>,
+    /// Bytes of `needle` matched so far.
+    at: usize,
+    /// Bytes of the terminator `\r\n\r\n` matched after the needle completed.
+    end_at: usize,
+    /// The accept header and the terminator have both been streamed.
+    complete: bool,
+}
+
+impl UpgradeScan {
+    fn new(accept: &str) -> Self {
+        let mut needle = Vec::with_capacity(b"Sec-WebSocket-Accept: ".len() + accept.len());
+        needle.extend_from_slice(b"Sec-WebSocket-Accept: ");
+        needle.extend_from_slice(accept.as_bytes());
+        Self {
+            needle,
+            at: 0,
+            end_at: 0,
+            complete: false,
+        }
+    }
+
+    /// Feed bytes read from the bridge. Returns `true` once the complete
+    /// `101` header block (accept anchor + `\r\n\r\n`) has been seen.
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        const TERMINATOR: &[u8] = b"\r\n\r\n";
+        if self.complete {
+            return true;
+        }
+        for &byte in bytes {
+            if self.at < self.needle.len() {
+                if byte == self.needle[self.at] {
+                    self.at += 1;
+                    if self.at == self.needle.len() {
+                        // The accept anchor is complete; hunt the terminator
+                        // from the next byte.
+                        self.end_at = 0;
+                    }
+                } else {
+                    // Restart the anchor match; the mismatching byte may
+                    // itself be the anchor's first byte (`S`, which also
+                    // occurs inside base64 accept values).
+                    self.at = usize::from(byte == self.needle[0]);
+                }
+            } else if byte == TERMINATOR[self.end_at] {
+                self.end_at += 1;
+                if self.end_at == TERMINATOR.len() {
+                    self.complete = true;
+                    return true;
+                }
+            } else {
+                // A partial terminator prefix may start at this byte (the
+                // last matched `\r` can begin a fresh candidate).
+                self.end_at = usize::from(byte == TERMINATOR[0]);
+            }
+        }
+        false
+    }
+}
+
+/// A connection mid ordered upgrade handoff. The relay keeps pumping
+/// bridge→client (the `101` and anything after it) with a fresh deadline
+/// check before every client write, but freezes client→bridge forwarding:
+/// bytes already read into `open.up` stay there and become the lease tail,
+/// while bytes still in the client socket are read live by the session
+/// thread after the grant.
+struct Upgrading {
+    open: Open,
+    scan: UpgradeScan,
+    /// Final outcome channel held until grant/fail.
+    done: mpsc::Sender<UpgradeOutcome>,
+    /// When this state was entered (safety timeout).
+    started: Instant,
+}
+
 /// One connection, as far as it has got.
 enum Connection {
     Open(Open),
+    Upgrading(Upgrading),
     Tail(Tail),
     Drain(Drain),
 }
@@ -981,8 +1120,14 @@ impl Drop for Relay {
     fn drop(&mut self) {
         self.peers.clear();
         for connection in self.connections.values() {
-            if let Connection::Open(open) = connection {
-                open.gate.sever();
+            match connection {
+                Connection::Open(open) => open.gate.sever(),
+                Connection::Upgrading(up) => {
+                    up.open.gate.sever();
+                    // The handler waits on `done`; dropping the sender makes
+                    // its recv fail and the thread exit.
+                }
+                Connection::Tail(_) | Connection::Drain(_) => {}
             }
         }
     }
@@ -1053,6 +1198,19 @@ impl Relay {
         let _ = self.door.until.set(stopping.until());
         self.stopping = Some(stopping);
         let ids: Vec<u64> = self.connections.keys().copied().collect();
+        // Fail upgrade handoffs still in the ordered state before any turn:
+        // a stopping/draining door grants no new long-lived session. The
+        // handler's done receiver gets `Draining` and answers/returns.
+        let upgrading: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| matches!(self.connections.get(id), Some(Connection::Upgrading(_))))
+            .collect();
+        for id in upgrading {
+            if let Some(Connection::Upgrading(up)) = self.connections.remove(&id) {
+                self.upgrade_fail(up, UpgradeRefused::Draining);
+            }
+        }
         for id in ids {
             if let Some(Connection::Open(open)) = self.connections.get_mut(&id) {
                 // As if the client had sent its end: tiny_http is told so
@@ -1096,6 +1254,24 @@ impl Relay {
                     if !bridge.is_empty() {
                         sources.push(Source::Bridge(id));
                         fds.push(PollFd::new(&open.bridge, bridge));
+                    }
+                }
+                Connection::Upgrading(up) => {
+                    // The deadline of the carried stream and the handshake
+                    // safety bound both wake the loop.
+                    if let Some(at) = up.open.wake_at(clocks) {
+                        sooner(at);
+                    }
+                    sooner(up.started + UPGRADE_HANDSHAKE_TIMEOUT);
+                    // Bridge output (the `101`) is always read and scanned;
+                    // the client is only waited on for writability while a
+                    // queued tail of the `101` waits to be flushed. Client
+                    // reads stay frozen until the lease is granted.
+                    sources.push(Source::Bridge(id));
+                    fds.push(PollFd::new(&up.open.bridge, PollFlags::IN));
+                    if !up.open.down.is_empty() {
+                        sources.push(Source::Client(id));
+                        fds.push(PollFd::new(&up.open.client, PollFlags::OUT));
                     }
                 }
                 Connection::Tail(tail) => {
@@ -1223,6 +1399,7 @@ impl Relay {
         };
         let next = match connection {
             Connection::Open(open) => self.step(open, client_ready, bridge_ready, now),
+            Connection::Upgrading(up) => self.upgrading_turn(up, client_ready, bridge_ready, now),
             Connection::Tail(tail) => self.tail(tail, now),
             Connection::Drain(drain) => self.drain(drain),
         };
@@ -1323,10 +1500,10 @@ impl Relay {
     }
 
     fn asked(&mut self, id: u64, ask: Ask, now: Instant) {
-        // Upgrade handoffs consume (or reinsert) the connection themselves and
-        // answer the waiting handler on its oneshot.
-        if matches!(ask, Ask::TakeUpgrade) {
-            self.take_upgrade(id);
+        // Upgrade begins consume (or reinsert) the connection themselves and
+        // answer the waiting handler on its begin/done oneshots.
+        if let Ask::BeginUpgrade { accept } = ask {
+            self.begin_upgrade(id, &accept);
             return;
         }
         // One that is closed already was severed as it closed, and so is
@@ -1353,68 +1530,193 @@ impl Relay {
                 None
             }
             (Ask::Finish(last), Connection::Open(open)) => self.finish(open, last, now),
+            // A deadline bound while the ordered upgrade handoff is in flight
+            // still governs the Upgrading pump: record it and acknowledge the
+            // Bound wait (the attach thread normally binds before BeginUpgrade).
+            (Ask::Bound(deadline), Connection::Upgrading(mut up)) => {
+                if up.open.deadline == StreamDeadline::Unbounded {
+                    up.open.deadline = deadline;
+                    up.open.gate.reach(Reached::Bound);
+                }
+                Some(Connection::Upgrading(up))
+            }
+            // An abort during the handoff tears it down as severed: reset the
+            // real client and refuse the waiting upgrade caller.
+            (Ask::Abort, Connection::Upgrading(up)) => {
+                self.upgrade_fail(up, UpgradeRefused::Severed)
+            }
+            // Finish has no meaning for an upgrading attach; leave the
+            // handoff to its scan/grant/timeout path.
+            (Ask::Finish(_), Connection::Upgrading(up)) => Some(Connection::Upgrading(up)),
             // Tail/Drain connections are left untouched by these asks; the
-            // TakeUpgrade arm is unreachable here (the early branch in
+            // BeginUpgrade arm is unreachable here (the early branch in
             // `asked` handles it) but keeps the match exhaustive.
             (Ask::Bound(_) | Ask::Finish(_), connection @ Connection::Tail(_))
             | (_, connection @ Connection::Drain(_))
-            | (Ask::TakeUpgrade, connection) => Some(connection),
+            | (Ask::BeginUpgrade { .. }, connection) => Some(connection),
         };
         if let Some(next) = next {
             self.connections.insert(id, next);
         }
     }
 
-    /// Process an [`Ask::TakeUpgrade`] from a WebSocket handler: detach the
-    /// raw client from its bridge and peer entry on success, or put the
-    /// connection back and report the refusal reason. The outcome is sent on
-    /// the handler's oneshot (the reply sender was registered in the door).
-    fn take_upgrade(&mut self, id: u64) {
-        let tx = self
+    /// Process an [`Ask::BeginUpgrade`]: validate the door state and move the
+    /// [`Connection::Open`] into [`Connection::Upgrading`], acking the
+    /// handler's begin channel. On refusal the connection is reinserted
+    /// unchanged and the reason is sent on the begin channel; the final
+    /// outcome sender is dropped.
+    fn begin_upgrade(&mut self, id: u64, accept: &str) {
+        let begin_tx = self
+            .door
+            .begin_replies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        let done_tx = self
             .door
             .upgrade_replies
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
-        let Some(tx) = tx else {
+        let (Some(begin_tx), Some(done_tx)) = (begin_tx, done_tx) else {
+            // The caller timed out or gave up and removed its registrations.
             return;
         };
         let Some(connection) = self.connections.remove(&id) else {
-            let _ = tx.send(UpgradeOutcome::Refused(UpgradeRefused::Missing));
+            let _ = begin_tx.send(Err(UpgradeRefused::Missing));
+            let _ = done_tx.send(UpgradeOutcome::Refused(UpgradeRefused::Missing));
             return;
         };
-        let outcome = match connection {
-            Connection::Open(open) => {
-                if self.door.halt.get().is_some() {
-                    // Draining or stopping: no new long-lived session.
-                    self.connections.insert(id, Connection::Open(open));
-                    UpgradeOutcome::Refused(UpgradeRefused::Draining)
-                } else if open.gate.severed() {
-                    self.connections.insert(id, Connection::Open(open));
-                    UpgradeOutcome::Refused(UpgradeRefused::Severed)
-                } else {
-                    self.peers.remove(&open.key);
-                    let Open { client, up, .. } = open;
-                    // Bytes read from the client but never written to the
-                    // bridge are the first bytes of the upgraded stream.
-                    let trailing = up.bytes[up.sent..].to_vec();
-                    // Dropping `open` closes the relay's bridge end. The
-                    // Request the handler holds owns tiny_http's bridge side;
-                    // its eventual Drop 500 write fails on the closed bridge
-                    // and is ignored.
-                    UpgradeOutcome::Granted(UpgradeLease { client, trailing })
-                }
-            }
-            Connection::Tail(tail) => {
-                self.connections.insert(id, Connection::Tail(tail));
-                UpgradeOutcome::Refused(UpgradeRefused::Severed)
-            }
-            Connection::Drain(drain) => {
-                self.connections.insert(id, Connection::Drain(drain));
-                UpgradeOutcome::Refused(UpgradeRefused::Severed)
+        let reason = if self.door.halt.get().is_some() {
+            // Draining or stopping: no new long-lived session.
+            Some(UpgradeRefused::Draining)
+        } else {
+            match &connection {
+                Connection::Open(open) if !open.gate.severed() => None,
+                Connection::Open(_)
+                | Connection::Tail(_)
+                | Connection::Drain(_)
+                | Connection::Upgrading(_) => Some(UpgradeRefused::Severed),
             }
         };
-        let _ = tx.send(outcome);
+        if let Some(reason) = reason {
+            self.connections.insert(id, connection);
+            let _ = begin_tx.send(Err(reason));
+            // `done_tx` drops here: the caller never waits on the done
+            // receiver after a failed begin.
+            return;
+        }
+        let Connection::Open(open) = connection else {
+            unreachable!("the reason match accepted only a healthy Open");
+        };
+        let up = Upgrading {
+            open,
+            scan: UpgradeScan::new(accept),
+            done: done_tx,
+            started: Instant::now(),
+        };
+        self.connections.insert(id, Connection::Upgrading(up));
+        let _ = begin_tx.send(Ok(()));
+    }
+
+    /// One turn of an ordered upgrade handoff: pump bridge→client with
+    /// fresh deadline checks and scan for the `101`; grant the lease once
+    /// the accept anchor plus terminator are seen and the whole header block
+    /// is flushed to the client; fail on any socket/timeout/deadline fault.
+    fn upgrading_turn(
+        &mut self,
+        mut up: Upgrading,
+        client_ready: bool,
+        bridge_ready: bool,
+        now: Instant,
+    ) -> Option<Connection> {
+        // Flush queued `101` bytes to the client before waiting/read; the
+        // deadline is read afresh immediately before this write.
+        if !up.open.down.is_empty()
+            && (up.open.expired(Clocks::now()) || up.open.down.flush(&up.open.client).is_err())
+        {
+            return self.upgrade_fail(up, UpgradeRefused::Severed);
+        }
+        // Read bridge output only with nothing queued to the client, keeping
+        // the byte order strict (same discipline as `Open::turn`).
+        if up.open.down.is_empty() && bridge_ready {
+            match (&up.open.bridge).read(&mut self.scratch) {
+                Ok(0) => {
+                    // tiny_http ended the bridge before the scanned 101
+                    // completed: the upgrade never happened on the wire.
+                    return self.upgrade_fail(up, UpgradeRefused::Missing);
+                }
+                Ok(read) => {
+                    let chunk = &self.scratch[..read];
+                    up.scan.feed(chunk);
+                    // Fresh deadline verdict immediately before the direct
+                    // client write.
+                    if up.open.expired(Clocks::now()) {
+                        return self.upgrade_fail(up, UpgradeRefused::Severed);
+                    }
+                    match send(&up.open.client, chunk) {
+                        Ok(sent) => up.open.down.keep(&chunk[sent..]),
+                        Err(_) => return self.upgrade_fail(up, UpgradeRefused::Severed),
+                    }
+                }
+                Err(error) if not_now(&error) => {}
+                Err(_) => return self.upgrade_fail(up, UpgradeRefused::Missing),
+            }
+        }
+        // Flush the tail a partial direct write left, again with a fresh
+        // deadline check before the write.
+        if !up.open.down.is_empty()
+            && (up.open.expired(Clocks::now()) || up.open.down.flush(&up.open.client).is_err())
+        {
+            return self.upgrade_fail(up, UpgradeRefused::Severed);
+        }
+        // A client writability wake with nothing queued is ignored: client
+        // reads stay frozen until grant. `client_ready` is only used to keep
+        // the poll-source contract explicit.
+        let _ = client_ready;
+        if up.scan.complete && up.open.down.is_empty() {
+            return self.upgrade_grant(up);
+        }
+        if now.saturating_duration_since(up.started) >= UPGRADE_HANDSHAKE_TIMEOUT {
+            return self.upgrade_fail(up, UpgradeRefused::Missing);
+        }
+        Some(Connection::Upgrading(up))
+    }
+
+    /// Complete the handoff: close the relay's bridge write side so the
+    /// handler's drained `upgraded` stream reaches EOF after the bytes
+    /// tiny_http's BufReader and the bridge kernel hold, drop the bridge
+    /// end, remove the peer entry, and send the lease (real client socket +
+    /// frozen client→bridge tail). A failed send means the caller timed out
+    /// or cancelled: reset the client with SO_LINGER=0 immediately.
+    fn upgrade_grant(&mut self, up: Upgrading) -> Option<Connection> {
+        let _ = up.open.bridge.shutdown(Shutdown::Write);
+        self.peers.remove(&up.open.key);
+        let Open {
+            client,
+            up: pending_up,
+            ..
+        } = up.open;
+        let trailing = pending_up.bytes[pending_up.sent..].to_vec();
+        let lease = UpgradeLease { client, trailing };
+        match up.done.send(UpgradeOutcome::Granted(lease)) {
+            Err(mpsc::SendError(UpgradeOutcome::Granted(lease))) => {
+                reset(lease.client);
+                None
+            }
+            Ok(()) | Err(mpsc::SendError(_)) => None,
+        }
+    }
+
+    /// Abort an in-flight handoff: reset the real client (it may have
+    /// received part of the `101`), sever its gate, drop the bridge and
+    /// peer entry, and tell the handler the refusal reason.
+    fn upgrade_fail(&mut self, up: Upgrading, reason: UpgradeRefused) -> Option<Connection> {
+        reset(up.open.client);
+        up.open.gate.sever();
+        self.peers.remove(&up.open.key);
+        let _ = up.done.send(UpgradeOutcome::Refused(reason));
+        None
     }
 
     /// [`TransportAbort::finish`]: the answer ends here. `last` is handed
@@ -1453,6 +1755,10 @@ impl Relay {
             .iter()
             .filter(|(_, connection)| match connection {
                 Connection::Open(open) => !open.down.is_empty() && open.expired(Clocks::now()),
+                Connection::Upgrading(up) => {
+                    up.open.expired(Clocks::now())
+                        || now.saturating_duration_since(up.started) >= UPGRADE_HANDSHAKE_TIMEOUT
+                }
                 Connection::Tail(tail) => tail.until <= now,
                 Connection::Drain(_) => false,
             })
@@ -1461,6 +1767,10 @@ impl Relay {
         for id in late {
             let next = match self.connections.remove(&id) {
                 Some(Connection::Open(open)) => self.client_gone(open),
+                Some(Connection::Upgrading(up)) => {
+                    self.upgrade_fail(up, UpgradeRefused::Severed);
+                    None
+                }
                 Some(Connection::Tail(_)) | None => None,
                 Some(drain @ Connection::Drain(_)) => Some(drain),
             };
