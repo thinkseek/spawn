@@ -327,10 +327,16 @@ static CACHE: Mutex<TtlCache> = Mutex::new(TtlCache::new(CACHE_TTL));
 /// Every read, in turn: each opens the reader's one connection again (the
 /// pooled slot is parked between them), so no two are held at once.
 fn read(freshness: super::Freshness) -> Result<Inputs, String> {
+    // Load the label facts (a cached input whose cold miss opens and releases
+    // its own reader lease) BEFORE taking this read's store. Otherwise, with
+    // SPAWN_SERVE_READS_POOL=1 the store below holds the only pool slot while
+    // `label_context`'s cold miss asks for a second one and self-stalls to
+    // the busy timeout (R2-1: cold /api/home -> 503).
+    let label_ctx = super::label_context(freshness)?;
     let (agents, restarts_24h, disk, now_ms) = {
         let store = super::open_store()?;
         let mut agents = store.fleet_board().map_err(super::err)?;
-        super::labels::label_fleet(&mut agents, &super::label_context(freshness)?);
+        super::labels::label_fleet(&mut agents, &label_ctx);
         super::agent_status::with_status(&mut agents);
         let health = store.fleet_health().map_err(super::err)?;
         let disk = crate::disk::report(&store.host_disk().map_err(super::err)?);

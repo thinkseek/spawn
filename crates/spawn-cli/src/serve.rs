@@ -12803,6 +12803,49 @@ mod tests {
         });
     }
 
+    /// R2-1 (PR #313 Part-1 CR P1): with a reader pool of size 1 a cold
+    /// `/api/home` must succeed. `home::read` used to take the request's own
+    /// store first and then call `label_context`, whose cold label-facts load
+    /// opens a SECOND lease on the same size-1 pool; the nested acquire waits
+    /// out the busy timeout and the whole home read fails (HTTP 503 under
+    /// `SPAWN_SERVE_READS_POOL=1`). The label facts are now loaded (and their
+    /// lease released/parked) before the request store is taken.
+    #[test]
+    fn cold_home_succeeds_under_a_size_one_reader_pool() {
+        use std::time::Duration;
+        in_test_schema(|owner, _store| {
+            // A unique pool target per schema URL, so no ambient cache slot or
+            // other test's pool can mask the nested-lease ordering.
+            let pool = super::ipc::RoleConnPool::new(
+                "reads-r2-home",
+                zeroize::Zeroizing::new(owner.to_string()),
+                1,
+                Duration::from_millis(750),
+            );
+            let home = super::run_with_reader_pool_status(
+                &pool,
+                false,
+                || super::home::home(super::Freshness::Now),
+                |result: &Result<serde_json::Value, String>| result.is_err(),
+                |error: super::ipc::PoolError| -> Result<serde_json::Value, String> {
+                    Err(error.to_string())
+                },
+            );
+            let home = home.expect(
+                "cold /api/home read succeeds with a size-1 reader pool (R2-1: \
+                 label facts must load before the request store)",
+            );
+            assert!(home["system_status"].is_object(), "{home:#}");
+            assert_eq!(
+                home["cluster"]["topology"]["kind"], "single_host",
+                "{home:#}"
+            );
+            assert!(home["supervisor"]["state"]["kind"].is_string(), "{home:#}");
+            // The single slot must be back in the pool with no leaked lease.
+            assert_eq!(pool.stats().0, 0, "no reader connection left in use");
+        });
+    }
+
     #[test]
     fn merge_nodes_with_v1_surfaces_enrolled_v1_nodes_with_telemetry_and_no_secrets() {
         let now = 1_000_000;

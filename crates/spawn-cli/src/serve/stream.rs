@@ -142,6 +142,63 @@ pub(super) const PROBE_FRAME: &str = ":\n\n";
 pub(super) const CLIENT_BUFFER: usize = 256;
 /// The listener's read of the log while anyone streams, notified or not.
 const POLL: Duration = Duration::from_millis(250);
+
+/// The wait budget of one log re-page cycle in [`listen`] (R2-3).
+///
+/// After a non-empty catch-up page the first `hear` is a non-blocking drain
+/// (`Duration::ZERO`) of notices already queued; that pass then re-pages the
+/// authoritative log immediately (its `deadline` is `None`, so
+/// [`PollWait::repage_after`] always ends the cycle). For an empty page the
+/// cycle opens an ABSOLUTE deadline `POLL` ahead: every `hear` waits only for
+/// the time left on that deadline, and a pass holding only cost/foreign
+/// notices shrinks the next wait (`note_drained`) instead of restarting a
+/// fresh `POLL`. Continuous cost-only notices less than `POLL` apart can
+/// therefore never starve the event-log re-page past `POLL`.
+struct PollWait {
+    /// Absolute end of the quiet wait; `None` for the non-empty-page drain
+    /// that re-pages after its first pass.
+    deadline: Option<Instant>,
+    /// The next `hear` uses `Duration::ZERO`: the initial non-empty drain,
+    /// or an immediate re-drain after a full [`spawn_postgres::HEAR_BATCH_MAX`]
+    /// batch left more notices buffered.
+    zero_timeout: bool,
+}
+
+impl PollWait {
+    fn new(page_empty: bool, now: Instant) -> Self {
+        Self {
+            deadline: page_empty.then(|| now + POLL),
+            zero_timeout: !page_empty,
+        }
+    }
+
+    /// The timeout to pass to the next [`spawn_postgres::Listener::hear`].
+    fn timeout(&self, now: Instant) -> Duration {
+        if self.zero_timeout {
+            Duration::ZERO
+        } else {
+            self.deadline.map_or(Duration::ZERO, |deadline| {
+                deadline.saturating_duration_since(now)
+            })
+        }
+    }
+
+    /// Whether the cycle must re-page the committed watermark after this
+    /// pass: an `spawn_events` notice, a quiet timeout with no notices at
+    /// all, or the absolute `POLL` deadline reached even though every pass
+    /// so far held only cost/foreign notices.
+    fn repage_after(&self, wake: &spawn_postgres::Hear, now: Instant) -> bool {
+        wake.event_wake || wake.drained == 0 || self.deadline.is_none_or(|deadline| now >= deadline)
+    }
+
+    /// Record a pass that did not end the cycle. A full batch may have left
+    /// more notices buffered, so drain again without waiting; a partial batch
+    /// returns to the deadline-bounded quiet wait.
+    fn note_drained(&mut self, drained: usize) {
+        self.zero_timeout = drained >= spawn_postgres::HEAR_BATCH_MAX;
+    }
+}
+
 /// The longest one write to a page may take: a page that stops reading
 /// (its socket buffer full) ends its stream after this, never holding a
 /// stream slot until the kernel gives up on the connection.
@@ -631,32 +688,29 @@ pub(super) fn listen<S: StoreHandle>(
                     // POLL timeout (the advisory-notification backstop). A pass
                     // that heard only matching cost notices publishes one cost
                     // frame and waits again WITHOUT querying the log: cost
-                    // folds are non-log frames (ADR-003 Finding 5).
-                    let mut timeout = if page.is_empty() {
-                        POLL
-                    } else {
-                        Duration::ZERO
-                    };
+                    // folds are non-log frames (ADR-003 Finding 5). The wait
+                    // runs against one absolute POLL deadline per cycle so a
+                    // stream of cost-only notices cannot keep restarting the
+                    // 250 ms wait and starve the re-page (R2-3).
+                    let mut poll = PollWait::new(page.is_empty(), Instant::now());
                     loop {
+                        let now = Instant::now();
                         let wake = listener
-                            .hear(timeout, &schema)
+                            .hear(poll.timeout(now), &schema)
                             .map_err(|error| error.to_string())?;
                         if wake.cost_changed {
                             hub.publish(&Arc::new(cost()));
                         }
-                        if wake.event_wake || wake.drained == 0 {
-                            // A log notice, or a timeout with no notice at all:
-                            // re-page the committed watermark.
+                        if poll.repage_after(&wake, Instant::now()) {
+                            // A log notice, a timeout with no notice at all, or
+                            // the absolute POLL deadline: re-page the committed
+                            // watermark.
                             break;
                         }
                         // A bounded batch held only cost/foreign notices. If it
                         // filled the batch cap, drain the remainder at once;
-                        // otherwise resume the quiet wait at POLL.
-                        timeout = if wake.drained >= spawn_postgres::HEAR_BATCH_MAX {
-                            Duration::ZERO
-                        } else {
-                            POLL
-                        };
+                        // otherwise resume the deadline-bounded quiet wait.
+                        poll.note_drained(wake.drained);
                     }
                 }
                 Ok(())
