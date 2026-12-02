@@ -1,0 +1,14 @@
+scenario "check-json-metric" {
+    step "json assertions and metric extraction" {
+        run "python3" "-c" "import json; print(json.dumps({'verdict':'accepted','ok':True,'score':42,'ratio':1.5,'items':[{'id':7,'name':'alpha'}]}))";
+        assert_exit 0;
+        assert_json_eq "$.verdict" "accepted";
+        assert_json_eq "$.ok" "true";
+        assert_json_eq "$.score" "42";
+        assert_json_eq "$.ratio" "1.5";
+        assert_json_eq "$.items[0].id" "7";
+        assert_json_eq "$.items[0].name" "alpha";
+        metric "json_score" from_json "$.score";
+        metric "json_item_id" from_json "$.items[0].id";
+    }
+}
