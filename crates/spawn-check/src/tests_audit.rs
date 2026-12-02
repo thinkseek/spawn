@@ -1059,18 +1059,53 @@ fn peel_outer_wrappers(expr: &Expr) -> &Expr {
     }
 }
 
-/// Collect every identifier bound by a pattern, looking through type
-/// ascriptions, parentheses, references, and tuple patterns. Used to register
-/// `let f = ...` / `let (f, _g) = ...` closure bindings.
+/// Collect every identifier bound by a pattern, recursively looking through
+/// type ascriptions, parentheses, references, tuple/tuple-struct/slice/struct/
+/// or-patterns, and `@` subpatterns (Codex High R11 Finding 6). Used to
+/// register `let f = ...` / `let (f, _g) = ...` closure bindings and to strip
+/// closure parameter names from the captured-environment map so a parameter
+/// that shadows an outer closure is not treated as the outer binding.
+///
+/// The old collector only handled `Ident`/`Type`/`Paren`/`Reference`/`Tuple`,
+/// so `|Arg(h)|` (tuple-struct), `|Pair { f: h }|` (struct), `|[h]|` (slice),
+/// `|(h | h)|` (or), and `|x @ Arg(h)|` (`@` subpattern) silently failed to
+/// bind `h`; the shadow swap then left the OUTER `h` in the captured map and a
+/// body call `h()` resolved to the outer closure, masking a real assertion.
 fn pat_bound_idents(pat: &Pat, out: &mut Vec<String>) {
     match pat {
-        Pat::Ident(ident) => out.push(ident.ident.to_string()),
+        Pat::Ident(ident) => {
+            out.push(ident.ident.to_string());
+            // `x @ SubPat` binds `x` AND all idents inside the subpattern.
+            if let Some((_at, subpat)) = &ident.subpat {
+                pat_bound_idents(subpat, out);
+            }
+        }
         Pat::Type(typed) => pat_bound_idents(&typed.pat, out),
         Pat::Paren(paren) => pat_bound_idents(&paren.pat, out),
         Pat::Reference(reference) => pat_bound_idents(&reference.pat, out),
         Pat::Tuple(tuple) => {
             for elem in &tuple.elems {
                 pat_bound_idents(elem, out);
+            }
+        }
+        Pat::TupleStruct(tuple_struct) => {
+            for elem in &tuple_struct.elems {
+                pat_bound_idents(elem, out);
+            }
+        }
+        Pat::Struct(struct_pat) => {
+            for field in &struct_pat.fields {
+                pat_bound_idents(&field.pat, out);
+            }
+        }
+        Pat::Slice(slice) => {
+            for elem in &slice.elems {
+                pat_bound_idents(elem, out);
+            }
+        }
+        Pat::Or(or_pat) => {
+            for case in &or_pat.cases {
+                pat_bound_idents(case, out);
             }
         }
         _ => {}
@@ -1525,6 +1560,146 @@ fn r10_p2_4_control() {
             no_assertions_count(src),
             0,
             "the outer h() call is a live assertion not shadowed by `other`: {src}"
+        );
+    }
+
+    /// Codex High R11 Finding 6 (verbatim Codex repro): a tuple-struct
+    /// pattern parameter `Arg(h)` must bind `h` through the recursive pattern
+    /// collector, so the inline closure's parameter shadows the outer
+    /// assertion closure. The body `h()` invokes the no-op `Arg(|| {})`
+    /// argument; the outer `h` assertion must not be credited and the test
+    /// emits exactly one `NoAssertions` diagnostic.
+    #[test]
+    fn r11_f6_tuple_struct_pattern_param_shadows_outer_h() {
+        let src = r"#[test]
+fn r11_f6_tuple_struct() {
+    struct Arg(fn());
+    let h = || assert!(std::hint::black_box(true));
+    (|Arg(h)| h())(Arg(|| {}));
+}
+";
+        assert_eq!(
+            no_assertions_count(src),
+            1,
+            "TupleStruct pattern `Arg(h)` must collect h as a param name: {src}"
+        );
+    }
+
+    /// Struct-field pattern `Pair { f: h }` binds the inner ident `h`.
+    #[test]
+    fn r11_f6_struct_field_pattern_param_shadows_outer_h() {
+        let src = r"#[test]
+fn r11_f6_struct_pat() {
+    struct Pair { f: fn() }
+    let h = || assert!(std::hint::black_box(true));
+    (|Pair { f: h }| h())(Pair { f: || {} });
+}
+";
+        assert_eq!(
+            no_assertions_count(src),
+            1,
+            "Struct field pattern `Pair {{ f: h }}` must bind h: {src}"
+        );
+    }
+
+    /// Slice pattern `[h]` binds the element ident `h`.
+    #[test]
+    fn r11_f6_slice_pattern_param_shadows_outer_h() {
+        let src = r"#[test]
+fn r11_f6_slice_pat() {
+    let h = || assert!(std::hint::black_box(true));
+    (|[h]| h())([|| {}]);
+}
+";
+        assert_eq!(
+            no_assertions_count(src),
+            1,
+            "Slice pattern `[h]` must bind h: {src}"
+        );
+    }
+
+    /// Or-pattern `(h | h)` binds `h` in every alternative.
+    #[test]
+    fn r11_f6_or_pattern_param_shadows_outer_h() {
+        let src = r"#[test]
+fn r11_f6_or_pat() {
+    let h = || assert!(std::hint::black_box(true));
+    (|(h | h)| h())(|| {});
+}
+";
+        assert_eq!(
+            no_assertions_count(src),
+            1,
+            "Or pattern `(h | h)` must bind h across cases: {src}"
+        );
+    }
+
+    /// `@` subpattern `x @ Arg(h)` binds both the outer `x` and the nested
+    /// tuple-struct ident `h`.
+    #[test]
+    fn r11_f6_at_subpattern_recurses_into_inner_pattern() {
+        let src = r"#[test]
+fn r11_f6_at_pat() {
+    struct Arg(fn());
+    let h = || assert!(std::hint::black_box(true));
+    (|x @ Arg(h)| h())(Arg(|| {}));
+}
+";
+        assert_eq!(
+            no_assertions_count(src),
+            1,
+            "`x @ Arg(h)` must recurse through the @ subpattern and bind h: {src}"
+        );
+    }
+
+    /// Control: the tuple-struct parameter binds an UNRELATED name `other`;
+    /// the body calls both the no-op `other()` argument and the outer `h()`
+    /// assertion closure, which is not stripped. The black_box assertion is
+    /// a real live check, so no `NoAssertions` diagnostic is emitted.
+    #[test]
+    fn r11_f6_tuple_struct_unrelated_param_control_keeps_outer_assertion() {
+        let src = r"#[test]
+fn r11_f6_control() {
+    struct Arg(fn());
+    let h = || assert!(std::hint::black_box(true));
+    (|Arg(other)| {
+        other();
+        h();
+    })(Arg(|| {}));
+}
+";
+        assert_eq!(
+            no_assertions_count(src),
+            0,
+            "unrelated TupleStruct param `other` must not strip outer h: {src}"
+        );
+    }
+
+    /// Direct unit coverage of the recursive `pat_bound_idents` arms and the
+    /// resulting `closure_param_names` vectors.
+    #[test]
+    fn r11_f6_pat_bound_idents_direct_arms() {
+        let cases: &[(&str, Vec<&str>)] = &[
+            ("|Arg(h)| h()", vec!["h"]),
+            ("|Pair { f: h }| h()", vec!["h"]),
+            ("|[h]| h()", vec!["h"]),
+            ("|x @ Arg(h)| x", vec!["x", "h"]),
+            ("|(a, (b, c))| a", vec!["a", "b", "c"]),
+            ("|&d| d", vec!["d"]),
+        ];
+        for (pat_src, expected) in cases {
+            let closure: ExprClosure = syn::parse_str(pat_src).expect("closure parses");
+            let names = closure_param_names(&closure);
+            let expected_owned: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(&names, &expected_owned, "pattern {pat_src}");
+        }
+        let or_closure: ExprClosure =
+            syn::parse_str("|(h | h)| h()").expect("or-pattern closure parses");
+        let or_names = closure_param_names(&or_closure);
+        assert_eq!(
+            or_names.iter().filter(|n| n.as_str() == "h").count(),
+            2,
+            "every Or case contributes its bound ident: {or_names:?}"
         );
     }
 }

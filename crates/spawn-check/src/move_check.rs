@@ -1132,6 +1132,16 @@ fn cfg_attr_meta_has_cfg_payload(meta: &Meta) -> bool {
     let Ok(entries) = crate::lints::parse_meta_entries(&list.tokens) else {
         return true;
     };
+    // Codex High R11 (Finding 3): an empty payload list such as
+    // `#[cfg_attr(unix, cfg_attr())]` recurses here with zero entries. The
+    // old `entries[1..]` slice panicked with "start index 1 out of range for
+    // slice of length 0". A `cfg_attr()` with no predicate and no applied
+    // attribute is malformed; fail closed and treat it as a configuration
+    // gate (conservative reachability exclusion), matching the parse-failure
+    // branch above.
+    if entries.is_empty() {
+        return true;
+    }
     // entries[0] is the condition predicate; the remaining entries are the
     // attributes applied when the predicate holds.
     entries[1..].iter().any(cfg_payload_meta_is_gate)
@@ -1850,8 +1860,15 @@ pub fn verify_pure_move_with_context(
         early_violations.extend(cfg_attr_path_violations(path, text));
     }
 
-    // P1-7: kept items must not cross `macro_rules!` textual-scoping boundaries.
-    early_violations.extend(macro_boundary_order_violations(base_source, head_source));
+    // P1-7: extracted inline modules must not cross `macro_rules!` textual
+    // scoping boundaries. This Phase-2 pairing is retention-independent and
+    // stays an early veto. The Phase-1 kept-item rank/identity check is
+    // retention-aware and runs inside `run_move_match_pipeline` for both the
+    // greedy pass and every subset candidate (Codex High R11 Finding 2).
+    early_violations.extend(macro_boundary_inline_mod_violations(
+        base_source,
+        head_source,
+    ));
 
     let added_map = load_added_files(added_files, &mut early_violations);
     if !early_violations.is_empty() {
@@ -1887,6 +1904,8 @@ pub fn verify_pure_move_with_context(
     // the exact pre-R10 code path.
     let greedy = run_move_match_pipeline(
         &source_path,
+        base_source,
+        head_source,
         &base_items,
         &head_items,
         &head,
@@ -1930,6 +1949,8 @@ pub fn verify_pure_move_with_context(
             for candidate in enumerate_macro_retention_candidates(&groups) {
                 let report = run_move_match_pipeline(
                     &source_path,
+                    base_source,
+                    head_source,
                     &base_items,
                     &head_items,
                     &head,
@@ -1960,6 +1981,8 @@ pub fn verify_pure_move_with_context(
 #[allow(clippy::too_many_lines)]
 fn run_move_match_pipeline<'a>(
     source_path: &str,
+    base_source: &str,
+    head_source: &str,
     base_items: &[ParsedItem],
     head_items: &[ParsedItem],
     head: &HeadCollection,
@@ -1972,6 +1995,16 @@ fn run_move_match_pipeline<'a>(
 ) -> MoveCheckReport {
     let mut violations: Vec<MoveViolation> = Vec::new();
     let mut flags: Vec<MoveFlag> = seed_flags.to_vec();
+
+    // Codex High R11 Finding 2: the kept-item macro boundary rank and
+    // invocation-identity gates are evaluated per retention choice. The
+    // greedy (`None`) run reproduces the historical raw comparison; each
+    // subset candidate gets the retention-adjusted, identity-aware check.
+    violations.extend(macro_boundary_kept_rank_violations(
+        base_source,
+        head_source,
+        retention,
+    ));
 
     let (base_remaining, matched_head_mod_slots) = match_head_against_base(
         base_items,
@@ -2161,32 +2194,39 @@ fn duplicate_macro_rule_groups(
 /// bounded; real moves have one or two duplicate groups).
 const MACRO_RETENTION_CANDIDATE_CAP: usize = 64;
 
+/// Maximum number of per-group `R`-of-`K` index combinations materialized by the
+/// bounded generator. The priority order (greedy prefix, opposite suffix,
+/// boundary splits, then lex fill) puts the semantically likely retention
+/// shapes first, so the search never needs the full `C(K,R)` set (which is
+/// ~6.0e8 for `32 choose 16` and used to OOM the gate).
+const MACRO_RETENTION_GROUP_COMBO_CAP: usize = 128;
+
 /// Enumerate deterministic alternative retention subsets for the ambiguous
 /// groups. For each group the greedy choice is the first `R` base indices
-/// (first-fit in source order); the enumeration yields every `R`-of-`K`
-/// combination in lexicographic order and the cartesian product across groups,
-/// skipping the all-greedy tuple (already evaluated as the greedy pass). The
-/// total number of emitted candidates is capped at
+/// (prefix combo 0 in [`bounded_index_combinations`], matching first-fit in
+/// source order); the bounded generator then yields the opposite suffix,
+/// boundary splits, and a lex fill. The cartesian product across groups skips
+/// the all-greedy tuple (already evaluated as the greedy pass) and the total
+/// number of emitted candidates is capped at
 /// [`MACRO_RETENTION_CANDIDATE_CAP`].
 fn enumerate_macro_retention_candidates(
     groups: &[DuplicateMacroGroup],
 ) -> Vec<MacroRetentionCandidate> {
-    // Per-group lexicographic list of R-of-K index combinations; combo 0 is
-    // the greedy first-R prefix that `match_head_against_base` produces.
+    // Per-group ordered list of R-of-K index combinations; combo 0 is the
+    // greedy first-R prefix that `match_head_against_base` produces.
     let mut group_combos: Vec<Vec<BTreeSet<usize>>> = Vec::with_capacity(groups.len());
     for group in groups {
         let mut combos = Vec::new();
-        for index_combo in index_combinations(group.base_indices.len(), group.head_slots) {
+        for index_combo in bounded_index_combinations(
+            group.base_indices.len(),
+            group.head_slots,
+            MACRO_RETENTION_GROUP_COMBO_CAP,
+        ) {
             let retained: BTreeSet<usize> = index_combo
                 .into_iter()
                 .map(|bit| group.base_indices[bit])
                 .collect();
             combos.push(retained);
-            // Defensive bound for pathological duplicate counts; the search is
-            // best-effort and the total candidate count is capped below.
-            if combos.len() >= 128 {
-                break;
-            }
         }
         group_combos.push(combos);
     }
@@ -2235,34 +2275,89 @@ fn enumerate_macro_retention_candidates(
     candidates
 }
 
-/// All lexicographic `r`-element index combinations of `0..k`; the first
-/// combo is the greedy prefix `[0, .., r-1]`.
-fn index_combinations(k: usize, r: usize) -> Vec<Vec<usize>> {
-    fn recurse(
-        start: usize,
-        k: usize,
-        r: usize,
-        current: &mut Vec<usize>,
-        out: &mut Vec<Vec<usize>>,
-    ) {
-        if current.len() == r {
-            out.push(current.clone());
-            return;
-        }
-        let need = r - current.len();
-        // `i` must leave enough larger indices for the remaining slots.
-        for i in start..=k - need {
-            current.push(i);
-            recurse(i + 1, k, r, current, out);
-            current.pop();
-        }
+/// Enumerate at most `limit` deterministic `r`-element index combinations of
+/// `0..n` in RETENTION-SEARCH PRIORITY ORDER (Codex High R11 Finding 1):
+///
+/// 1. the greedy prefix `[0, 1, .., r-1]` — always combo index 0 so the
+///    caller's all-greedy tuple skip and the greedy first-fit alignment hold;
+/// 2. the opposite suffix `[n-r, .., n-1]` — for `n = 32, r = 16` this is
+///    `[16, .., 31]`, the valid "move the first 16 duplicates + the interleaved
+///    `fn`, retain the last 16" shape that a pure prefix/lex search would only
+///    reach after materializing ~6e8 combinations;
+/// 3. boundary splits `[0..j] ++ [n-(r-j)..n]` for `j = 0..=r` (the j=0 and
+///    j=r cases duplicate steps 2 and 1 and are deduped);
+/// 4. a lexicographic fill of the remaining combinations via the iterative
+///    rightmost-increment algorithm until `limit` unique combos are emitted or
+///    `C(n, r)` is exhausted.
+///
+/// The old recursive `index_combinations` fully materialized `C(n, r)`
+/// vectors before the caller's cap could take effect (`32 choose 16` ≈
+/// 601 million), causing an OOM/hang on the R11 stress fixture. This generator
+/// is iterative, allocates only the returned ≤ `limit` vectors, and does O(r)
+/// work per emitted combo plus the bounded boundary prefixes.
+/// Insert one combination into the bounded output, deduping against `seen`
+/// and stopping once `limit` unique combos are held.
+fn push_bounded_combo(
+    out: &mut Vec<Vec<usize>>,
+    seen: &mut BTreeSet<Vec<usize>>,
+    limit: usize,
+    combo: Vec<usize>,
+) {
+    if out.len() >= limit {
+        return;
     }
-    let mut out = Vec::new();
-    if r > k {
+    if seen.insert(combo.clone()) {
+        out.push(combo);
+    }
+}
+
+fn bounded_index_combinations(n: usize, r: usize, limit: usize) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+    if r > n || limit == 0 {
         return out;
     }
-    let mut current = Vec::with_capacity(r);
-    recurse(0, k, r, &mut current, &mut out);
+    // 1. Greedy prefix (must remain the first emitted combo).
+    push_bounded_combo(&mut out, &mut seen, limit, (0..r).collect());
+    // 2. Opposite suffix.
+    if r > 0 {
+        push_bounded_combo(&mut out, &mut seen, limit, ((n - r)..n).collect());
+    }
+    // 3. Boundary splits: a prefix of length `j` followed by a suffix of
+    //    length `r - j`.
+    for j in 0..=r {
+        let mut combo = Vec::with_capacity(r);
+        combo.extend(0..j);
+        let suffix_len = r - j;
+        if suffix_len > 0 {
+            combo.extend((n - suffix_len)..n);
+        }
+        push_bounded_combo(&mut out, &mut seen, limit, combo);
+    }
+    // 4. Lexicographic fill from the prefix using the standard next-combination
+    //    advance (rightmost position that can be incremented, tail reset). The
+    //    same `combo` is advanced repeatedly, walking the whole lex sequence.
+    if out.len() < limit {
+        let mut combo: Vec<usize> = (0..r).collect();
+        loop {
+            let mut i = r;
+            while i > 0 && combo[i - 1] == n - r + (i - 1) {
+                i -= 1;
+            }
+            if i == 0 {
+                break; // every combination exhausted
+            }
+            let pos = i - 1;
+            combo[pos] += 1;
+            for j in (pos + 1)..r {
+                combo[j] = combo[j - 1] + 1;
+            }
+            push_bounded_combo(&mut out, &mut seen, limit, combo.clone());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
     out
 }
 
@@ -5352,6 +5447,9 @@ struct BoundaryEntry {
     rank: usize,
     /// Whether this entry is itself a `macro_rules!` definition.
     is_macro_rules: bool,
+    /// Rule name for a `macro_rules! name { ... }` entry (Codex High R11
+    /// Finding 2 invocation-identity resolution); `None` otherwise.
+    macro_name: Option<String>,
     /// Module pairing info when this entry is a `mod` item.
     mod_info: Option<BoundaryModInfo>,
 }
@@ -5363,7 +5461,12 @@ fn macro_boundary_sequence(source: &str, items: &[Item]) -> Vec<BoundaryEntry> {
     for item in items {
         // `ItemMacro.ident` is `Some(rule_name)` for `macro_rules! name { ... }`
         // and `None` for ordinary macro invocations at item position.
-        let is_macro_rules = matches!(item, Item::Macro(macro_item) if macro_item.ident.is_some());
+        let (is_macro_rules, macro_name) = match item {
+            Item::Macro(macro_item) if macro_item.ident.is_some() => {
+                (true, macro_item.ident.as_ref().map(ToString::to_string))
+            }
+            _ => (false, None),
+        };
         let rank = boundary_count;
         if is_macro_rules {
             boundary_count += 1;
@@ -5386,23 +5489,23 @@ fn macro_boundary_sequence(source: &str, items: &[Item]) -> Vec<BoundaryEntry> {
             label: item_label(item),
             rank,
             is_macro_rules,
+            macro_name,
             mod_info,
         });
     }
     sequence
 }
 
-/// P1-7/P1-9: reject kept items and extracted inline modules that cross a
-/// `macro_rules!` textual-scoping boundary between the base and head versions
-/// of the modified source file.
-///
-/// Matching is strict 1-to-1 with consumed-slot bitmaps so duplicate identical
-/// items each consume a distinct head slot and every pair's rank is checked.
-/// Base inline `mod foo { ... }` blocks are additionally paired with head
-/// out-of-line `mod foo;` declarations by exact name + outer header signature.
-/// When neither endpoint defines any `macro_rules!` item this is a no-op, so
-/// ordering-independent moves in the legacy fixtures stay green.
-fn macro_boundary_order_violations(base_source: &str, head_source: &str) -> Vec<MoveViolation> {
+/// Phase 2 of the P1-7/P1-9 boundary check: base inline `mod foo { ... }`
+/// blocks paired with head out-of-line `mod foo;` declarations by exact name
+/// and outer header signature, strict 1-to-1. This pairing is independent of
+/// the duplicate-macro retention subset (an inline module is either extracted
+/// or not), so it stays an early veto in
+/// [`verify_pure_move_with_context`].
+fn macro_boundary_inline_mod_violations(
+    base_source: &str,
+    head_source: &str,
+) -> Vec<MoveViolation> {
     let Ok(base_file) = syn::parse_file(base_source) else {
         return Vec::new();
     };
@@ -5411,44 +5514,8 @@ fn macro_boundary_order_violations(base_source: &str, head_source: &str) -> Vec<
     };
     let base_sequence = macro_boundary_sequence(base_source, &base_file.items);
     let head_sequence = macro_boundary_sequence(head_source, &head_file.items);
-    let base_has_rules = base_sequence.iter().any(|entry| entry.is_macro_rules);
-    let head_has_rules = head_sequence.iter().any(|entry| entry.is_macro_rules);
-    if !base_has_rules && !head_has_rules {
-        return Vec::new();
-    }
     let mut violations = Vec::new();
 
-    // Phase 1: kept top-level items, strict 1-to-1 over identical token vectors.
-    let mut used_head = vec![false; head_sequence.len()];
-    for base_entry in &base_sequence {
-        // Items moved into added files have no identical counterpart in the
-        // head source and are handled by the body matcher; only kept items are
-        // subject to the boundary-order rule.
-        let Some(head_pos) = head_sequence
-            .iter()
-            .enumerate()
-            .find_map(|(idx, head_entry)| {
-                (!used_head[idx] && head_entry.tokens == base_entry.tokens).then_some(idx)
-            })
-        else {
-            continue;
-        };
-        used_head[head_pos] = true;
-        let head_entry = &head_sequence[head_pos];
-        if head_entry.rank != base_entry.rank {
-            violations.push(MoveViolation {
-                location: "head".to_string(),
-                message: format!(
-                    "item `{}` crossed a `macro_rules!` boundary (base rank {}, head rank {}); \
-                     macro_rules textual scoping makes reordering across a shadowing definition unsafe",
-                    base_entry.label, base_entry.rank, head_entry.rank
-                ),
-            });
-        }
-    }
-
-    // Phase 2: extracted inline modules paired with head out-of-line stubs by
-    // exact name and outer header signature, also 1-to-1.
     let mut used_head_mod = vec![false; head_sequence.len()];
     for base_entry in base_sequence.iter().filter(|entry| {
         entry
@@ -5486,6 +5553,271 @@ fn macro_boundary_order_violations(base_source: &str, head_source: &str) -> Vec<
             });
         }
     }
+    violations
+}
+
+/// Collect the names of ordinary macro invocations (`name!()` / `name!{}` /
+/// `name![]`) anywhere inside one top-level item. `macro_rules!` definitions
+/// themselves are excluded (their rule bodies are opaque token templates, not
+/// invocations at the enclosing scope).
+struct MacroInvocationNameCollector {
+    names: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for MacroInvocationNameCollector {
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if let Some(segment) = mac.path.segments.last() {
+            let name = segment.ident.to_string();
+            if name != "macro_rules" && !self.names.contains(&name) {
+                self.names.push(name);
+            }
+        }
+        visit::visit_macro(self, mac);
+    }
+}
+
+fn macro_invocation_names(item: &Item) -> Vec<String> {
+    let mut collector = MacroInvocationNameCollector { names: Vec::new() };
+    collector.visit_item(item);
+    collector.names
+}
+
+/// Nearest preceding top-level `macro_rules!` occurrence named `name` before
+/// sequence position `before_pos` (textual shadowing resolution order).
+fn nearest_preceding_macro_binding(
+    sequence: &[BoundaryEntry],
+    before_pos: usize,
+    name: &str,
+) -> Option<usize> {
+    sequence
+        .iter()
+        .enumerate()
+        .take(before_pos)
+        .filter(|(_, entry)| entry.is_macro_rules && entry.macro_name.as_deref() == Some(name))
+        .map(|(pos, _)| pos)
+        .next_back()
+}
+
+/// Phase 1 of the P1-7/P1-9 boundary check, made RETENTION-AWARE inside the
+/// match pipeline (Codex High R11 Finding 2).
+///
+/// The old checker compared every paired kept item's raw base macro rank with
+/// its raw head rank before the retention-subset search knew which token-
+/// identical base `macro_rules!` occurrences stayed in the head and which
+/// moved into added files. In the Codex fixture a kept `g` sits after the
+/// SECOND of two identical macros in base (raw rank 2) but after the single
+/// retained macro in head (rank 1), so the early raw comparison vetoed the
+/// valid suffix-retention assignment before the search could try it.
+///
+/// `retention = None` runs the greedy first-fit mapping and reproduces the
+/// historical raw rank comparison and violation wording exactly (the greedy
+/// failure still carries the `macro_rules!` marker that triggers the subset
+/// search). `Some(candidate)` evaluates one enumerated subset:
+///
+/// 1. each base macro occurrence's retained/removed status comes from the
+///    candidate's forced sets (uncontrolled macros fall back to first-fit);
+/// 2. kept items' compared base rank counts only RETAINED preceding macros;
+/// 3. the invocation-identity rule: for each macro invocation in a paired
+///    kept item whose name has a top-level base binding, the base binding
+///    occurrence must be retained and must map (sorted retained base macro
+///    slots -> sorted head macro slots) to exactly the head occurrence the
+///    verbatim head invocation resolves to. A moved-out binding or a different
+///    retained duplicate rejects this candidate.
+#[allow(clippy::too_many_lines)]
+fn macro_boundary_kept_rank_violations(
+    base_source: &str,
+    head_source: &str,
+    retention: Option<&MacroRetentionCandidate>,
+) -> Vec<MoveViolation> {
+    let Ok(base_file) = syn::parse_file(base_source) else {
+        return Vec::new();
+    };
+    let Ok(head_file) = syn::parse_file(head_source) else {
+        return Vec::new();
+    };
+    let base_sequence = macro_boundary_sequence(base_source, &base_file.items);
+    let head_sequence = macro_boundary_sequence(head_source, &head_file.items);
+    if !base_sequence.iter().any(|entry| entry.is_macro_rules)
+        && !head_sequence.iter().any(|entry| entry.is_macro_rules)
+    {
+        return Vec::new();
+    }
+
+    // Strict 1-to-1 token pairing with a consumed-slot bitmap, identical to
+    // the historical Phase-1 loop. For non-macro kept items with unique token
+    // vectors this is the exact head counterpart; for ambiguous macro groups
+    // the candidate identity map below overrides the first-fit assignment.
+    let mut used_head = vec![false; head_sequence.len()];
+    let mut pair: Vec<Option<usize>> = vec![None; base_sequence.len()];
+    for (b_idx, base_entry) in base_sequence.iter().enumerate() {
+        let Some(head_pos) = head_sequence
+            .iter()
+            .enumerate()
+            .find_map(|(idx, head_entry)| {
+                (!used_head[idx] && head_entry.tokens == base_entry.tokens).then_some(idx)
+            })
+        else {
+            continue;
+        };
+        used_head[head_pos] = true;
+        pair[b_idx] = Some(head_pos);
+    }
+
+    // Retention status of every base macro occurrence under this evaluation.
+    let mut base_macro_retained: BTreeMap<usize, bool> = BTreeMap::new();
+    for (b_idx, entry) in base_sequence.iter().enumerate() {
+        if !entry.is_macro_rules {
+            continue;
+        }
+        let retained = match retention {
+            None => pair[b_idx].is_some(),
+            Some(candidate) => {
+                if candidate.forced_retained.contains(&b_idx) {
+                    true
+                } else if candidate.forced_removed.contains(&b_idx) {
+                    false
+                } else {
+                    pair[b_idx].is_some()
+                }
+            }
+        };
+        base_macro_retained.insert(b_idx, retained);
+    }
+
+    // Identity map: base macro occurrence position -> head macro slot position
+    // that the retained definition occupies in this evaluation.
+    let mut base_to_head_macro: BTreeMap<usize, usize> = BTreeMap::new();
+    if retention.is_some() {
+        let retained_base_macros: Vec<usize> = base_macro_retained
+            .iter()
+            .filter_map(|(b_idx, kept)| (*kept).then_some(*b_idx))
+            .collect();
+        let head_macros: Vec<usize> = head_sequence
+            .iter()
+            .enumerate()
+            .filter_map(|(h_idx, entry)| entry.is_macro_rules.then_some(h_idx))
+            .collect();
+        for (b_idx, h_idx) in retained_base_macros.iter().zip(head_macros.iter()) {
+            base_to_head_macro.insert(*b_idx, *h_idx);
+        }
+    } else {
+        for (b_idx, head_pos) in pair.iter().enumerate() {
+            if base_sequence[b_idx].is_macro_rules
+                && let Some(h_idx) = head_pos
+            {
+                base_to_head_macro.insert(b_idx, *h_idx);
+            }
+        }
+    }
+
+    let mut violations = Vec::new();
+
+    // Rank comparison for paired kept non-macro items. A candidate-forced
+    // removed macro is a moved item and is adjudicated by the moved-body rank
+    // gates; macro entries themselves are covered by the identity map.
+    for (b_idx, base_entry) in base_sequence.iter().enumerate() {
+        if base_entry.is_macro_rules {
+            continue;
+        }
+        let Some(h_idx) = pair[b_idx] else {
+            continue;
+        };
+        let head_entry = &head_sequence[h_idx];
+        let base_rank = match retention {
+            None => base_entry.rank,
+            Some(_) => base_sequence
+                .iter()
+                .enumerate()
+                .take(b_idx)
+                .filter(|(p, entry)| {
+                    entry.is_macro_rules && base_macro_retained.get(p) == Some(&true)
+                })
+                .count(),
+        };
+        if head_entry.rank != base_rank {
+            violations.push(MoveViolation {
+                location: "head".to_string(),
+                message: format!(
+                    "item `{}` crossed a `macro_rules!` boundary (base rank {}, head rank {}); \
+                     macro_rules textual scoping makes reordering across a shadowing definition unsafe",
+                    base_entry.label, base_rank, head_entry.rank
+                ),
+            });
+        }
+    }
+
+    // Invocation-identity strengthening. Paired items have byte-identical
+    // normalized token vectors on both sides, so the invocation name set is
+    // the same; only the surrounding macro occurrence layout can differ.
+    for (b_idx, base_entry) in base_sequence.iter().enumerate() {
+        if base_entry.is_macro_rules {
+            continue;
+        }
+        let Some(h_idx) = pair[b_idx] else {
+            continue;
+        };
+        let Some(base_item) = base_file.items.get(b_idx) else {
+            continue;
+        };
+        for name in macro_invocation_names(base_item) {
+            // Only adjudicate names bound by a top-level `macro_rules!` in
+            // this source; imported/other-file macros are outside this gate.
+            let Some(base_binding) = nearest_preceding_macro_binding(&base_sequence, b_idx, &name)
+            else {
+                continue;
+            };
+            if base_macro_retained.get(&base_binding) != Some(&true) {
+                violations.push(MoveViolation {
+                    location: "head".to_string(),
+                    message: format!(
+                        "kept item `{}` invokes macro `{name}` whose base binding \
+                         (macro_rules occurrence at top-level position {base_binding}) is moved out \
+                         of the retained head source under this retention assignment; the invocation \
+                         would resolve to a different definition after the move",
+                        base_entry.label
+                    ),
+                });
+                continue;
+            }
+            let Some(&expected_head_binding) = base_to_head_macro.get(&base_binding) else {
+                violations.push(MoveViolation {
+                    location: "head".to_string(),
+                    message: format!(
+                        "kept item `{}` invokes macro `{name}` bound at base occurrence \
+                         {base_binding} which has no matching retained head macro slot under this \
+                         retention assignment",
+                        base_entry.label
+                    ),
+                });
+                continue;
+            };
+            match nearest_preceding_macro_binding(&head_sequence, h_idx, &name) {
+                None => violations.push(MoveViolation {
+                    location: "head".to_string(),
+                    message: format!(
+                        "kept item `{}` invokes macro `{name}` in the head but no preceding \
+                         `macro_rules! {name}` definition is visible at its head position; the \
+                         retained definition identity does not match the base resolution",
+                        base_entry.label
+                    ),
+                }),
+                Some(head_binding) if head_binding != expected_head_binding => {
+                    violations.push(MoveViolation {
+                        location: "head".to_string(),
+                        message: format!(
+                            "kept item `{}` invokes macro `{name}` that resolves to base occurrence \
+                             {base_binding} (mapped to head macro position {expected_head_binding}) \
+                             but the verbatim head invocation resolves to a different retained \
+                             duplicate at head position {head_binding}; retention identity mismatch",
+                            base_entry.label
+                        ),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
     violations
 }
 
@@ -6864,5 +7196,405 @@ mod r10_p1_1_child;
         assert!(!has_any_cfg_attr(&r10_attrs_of(
             "#[allow(dead_code)]\nfn x() {}\n"
         )));
+    }
+}
+
+#[cfg(test)]
+mod r11_move_check_unit_tests {
+    //! Codex High R11 (PR #409, R10 review) unit tests:
+    //! - Finding 1: bounded `R`-of-`K` combination generator with the
+    //!   prefix -> suffix -> boundary -> lex priority order (no full
+    //!   `C(32,16)` materialization) and the 16+fn+16 stress move;
+    //! - Finding 2: retention-aware kept-item macro boundary ranks plus the
+    //!   invocation-identity rule for the `m#1, f, m#2, g` fixture;
+    //! - Finding 3: empty nested `cfg_attr()` payload fails closed without
+    //!   panicking on `entries[1..]`.
+    use super::*;
+
+    const R11_F2_M: &str = "macro_rules! r11_f2_m {\n    () => { 1 };\n}\n";
+    const R11_F1_M: &str = "macro_rules! r11_f1_m {\n    () => { 1 };\n}\n";
+
+    fn r11_ctx(
+        source: &str,
+        base: &str,
+        head: &str,
+        added: &[(&str, &str)],
+        tree: &[&str],
+    ) -> MoveCheckReport {
+        let tree_paths: Vec<String> = tree.iter().map(ToString::to_string).collect();
+        verify_pure_move_with_context(source, base, head, added, Some(&tree_paths), None)
+    }
+
+    fn r11_attrs_of(src: &str) -> Vec<Attribute> {
+        let file = syn::parse_file(src).expect("parse r11 fixture file");
+        let Some(item) = file.items.into_iter().next() else {
+            panic!("r11 fixture has one item");
+        };
+        match item {
+            Item::Fn(item) => item.attrs,
+            Item::Mod(item) => item.attrs,
+            Item::Struct(item) => item.attrs,
+            Item::Use(item) => item.attrs,
+            Item::Macro(item) => item.attrs,
+            _ => Vec::new(),
+        }
+    }
+
+    fn sixteen_macros() -> String {
+        (0..16).map(|_| R11_F1_M.to_string()).collect::<String>()
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 1: bounded combination generator
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r11_f1_bounded_generator_ordering_cap_and_no_full_materialization() {
+        // The exact Codex stress shape: 32 choose 16 (~601 million combos).
+        let start = std::time::Instant::now();
+        let combos = bounded_index_combinations(32, 16, MACRO_RETENTION_GROUP_COMBO_CAP);
+        let elapsed = start.elapsed();
+
+        // Combo 0 is always the greedy prefix [0..16].
+        assert_eq!(combos[0], (0..16).collect::<Vec<usize>>());
+        // Combo 1 is the opposite suffix [16..32] — the valid retention
+        // shape for "move the first 16 duplicates + interleaved fn".
+        assert_eq!(combos[1], (16..32).collect::<Vec<usize>>());
+        // The cap is honored exactly and the generator never materializes
+        // C(32,16).
+        assert_eq!(combos.len(), MACRO_RETENTION_GROUP_COMBO_CAP);
+        for combo in &combos {
+            assert_eq!(combo.len(), 16);
+            assert!(combo.iter().all(|i| *i < 32));
+            for w in combo.windows(2) {
+                assert!(w[0] < w[1], "combos must be strictly increasing: {combo:?}");
+            }
+        }
+        let unique: BTreeSet<&Vec<usize>> = combos.iter().collect();
+        assert_eq!(unique.len(), combos.len(), "emitted combos must be unique");
+        // Iterative bounded generation must be effectively instant (debug
+        // build included); the old recursive version OOMed/hung here.
+        assert!(
+            elapsed.as_secs() < 5,
+            "bounded generator took too long: {elapsed:?}"
+        );
+
+        // Small exhaustive case: n=4, r=2 has only 6 combos; the generator
+        // must emit ALL of them with prefix first and suffix second.
+        let all = bounded_index_combinations(4, 2, 128);
+        assert_eq!(all[0], vec![0, 1]);
+        assert_eq!(all[1], vec![2, 3]);
+        let expected: BTreeSet<Vec<usize>> = [
+            vec![0, 1],
+            vec![0, 2],
+            vec![0, 3],
+            vec![1, 2],
+            vec![1, 3],
+            vec![2, 3],
+        ]
+        .into_iter()
+        .collect();
+        let got: BTreeSet<Vec<usize>> = all.into_iter().collect();
+        assert_eq!(got, expected, "small case must enumerate every combo");
+
+        // A tight cap stops after `limit` with the priority prefixes intact.
+        let capped = bounded_index_combinations(32, 16, 3);
+        assert_eq!(capped.len(), 3);
+        assert_eq!(capped[0], (0..16).collect::<Vec<_>>());
+        assert_eq!(capped[1], (16..32).collect::<Vec<_>>());
+
+        // Degenerate inputs.
+        assert!(bounded_index_combinations(2, 3, 128).is_empty());
+        assert!(bounded_index_combinations(32, 16, 0).is_empty());
+        assert_eq!(
+            bounded_index_combinations(5, 0, 128),
+            vec![Vec::<usize>::new()]
+        );
+    }
+
+    #[test]
+    fn r11_f1_sixteen_identical_macros_with_interleaved_fn_suffix_retention_accepted() {
+        // Exact Codex R11 Finding 1 end-to-end stress:
+        //   base: 16 identical `m` (top_index 0..15), `f -> m!()` (16),
+        //         16 more identical `m` (top_index 17..32).
+        //   move the FIRST 16 macros + `f` to src/moved.rs; head keeps
+        //   `mod moved;` followed by the LAST 16 retained copies.
+        // The old recursive generator tried to materialize C(32,16) before
+        // capping and OOMed; the bounded generator emits the suffix combo as
+        // candidate #1 and the pipeline accepts immediately.
+        let first16 = sixteen_macros();
+        let last16 = sixteen_macros();
+        let base = format!(
+            "{first16}\npub fn r11_f1_f() -> u32 {{\n    r11_f1_m!();\n    7\n}}\n\n{last16}"
+        );
+        let head = format!("mod moved;\n\n{last16}");
+        let moved =
+            format!("{first16}\npub fn r11_f1_f() -> u32 {{\n    r11_f1_m!();\n    7\n}}\n");
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", moved.as_str())];
+
+        let start = std::time::Instant::now();
+        let report = r11_ctx("src/lib.rs", &base, &head, &added, &tree);
+        let elapsed = start.elapsed();
+        assert!(
+            report.ok,
+            "the 16+fn+16 suffix-retention move must be accepted without \
+             materializing C(32,16): violations = {:#?}",
+            report.violations
+        );
+        assert_eq!(
+            report.moved_items, 17,
+            "the first 16 macros and the interleaved f are the 17 moved items"
+        );
+        assert!(
+            elapsed.as_secs() < 15,
+            "stress move check took too long (possible combinatorial blowup): {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn r11_f1_illegal_reversed_stress_layout_still_rejected() {
+        // Illegal variant of the stress shape: inside moved.rs the dependent
+        // `f` is placed BEFORE the 16 co-moved macros, reversing the base
+        // boundary interleaving (f follows the first macro block in base).
+        // No retention subset can preserve the per-target rank delta; the
+        // report must stay a rejection and the capped search must terminate.
+        let first16 = sixteen_macros();
+        let last16 = sixteen_macros();
+        let base = format!(
+            "{first16}\npub fn r11_f1_bad_f() -> u32 {{\n    r11_f1_m!();\n    7\n}}\n\n{last16}"
+        );
+        let head = format!("mod moved;\n\n{last16}");
+        let moved_reversed =
+            format!("pub fn r11_f1_bad_f() -> u32 {{\n    r11_f1_m!();\n    7\n}}\n\n{first16}");
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", moved_reversed.as_str())];
+
+        let report = r11_ctx("src/lib.rs", &base, &head, &added, &tree);
+        assert!(
+            !report.ok,
+            "reversing f before the 16 co-moved macros must remain rejected: {report:?}"
+        );
+        assert!(
+            report.violations.iter().any(|v| {
+                v.message.contains("macro_rules!")
+                    || v.message.contains("macro boundary")
+                    || v.message.contains("rank")
+            }),
+            "the rejection must be macro-rank related: {:#?}",
+            report.violations
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 2: retention-aware kept-item boundary + identity rule
+    // ------------------------------------------------------------------
+
+    fn r11_f2_base_positive() -> String {
+        // m#1 (pos0), f -> m!() (pos1), m#2 (pos2), g -> m!() (pos3).
+        format!(
+            "{R11_F2_M}\npub fn r11_f2_f() -> u32 {{\n    r11_f2_m!();\n    2\n}}\n\n\
+             {R11_F2_M}\npub fn r11_f2_g() -> u32 {{\n    r11_f2_m!();\n    3\n}}\n"
+        )
+    }
+
+    fn r11_f2_head_g_after_m() -> String {
+        // Head: `mod moved;`, the retained (second) macro, then g AFTER it.
+        format!(
+            "mod moved;\n\n{R11_F2_M}\npub fn r11_f2_g() -> u32 {{\n    r11_f2_m!();\n    3\n}}\n"
+        )
+    }
+
+    fn r11_f2_moved_m1_and_f() -> String {
+        format!("{R11_F2_M}\npub fn r11_f2_f() -> u32 {{\n    r11_f2_m!();\n    2\n}}\n")
+    }
+
+    #[test]
+    fn r11_f2_g_after_retained_second_macro_suffix_candidate_accepted() {
+        // Exact Codex High R11 Finding 2 positive fixture. The early raw
+        // rank check used to veto g (base rank 2 vs head rank 1) BEFORE the
+        // subset search; now the greedy run records the crossing and the
+        // suffix candidate (retain base top_index 2 = m#2) is evaluated with
+        // retention-adjusted ranks and the invocation-identity rule, and the
+        // full pipeline accepts the move.
+        let base = r11_f2_base_positive();
+        let head = r11_f2_head_g_after_m();
+        let moved = r11_f2_moved_m1_and_f();
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", moved.as_str())];
+
+        let report = r11_ctx("src/lib.rs", &base, &head, &added, &tree);
+        assert!(
+            report.ok,
+            "the exact R11 F2 fixture (move m#1+f, keep m#2+g) must pass: \
+             violations = {:#?}",
+            report.violations
+        );
+        assert_eq!(
+            report.moved_items, 2,
+            "m#1 and f are the two moved items: {report:?}"
+        );
+
+        // Direct checker contract: the suffix candidate is clean while the
+        // greedy (None) mapping still reports the raw 2-vs-1 crossing so the
+        // search is triggered.
+        let suffix = MacroRetentionCandidate {
+            forced_retained: BTreeSet::from([2]),
+            forced_removed: BTreeSet::from([0]),
+        };
+        let candidate_violations = macro_boundary_kept_rank_violations(&base, &head, Some(&suffix));
+        assert!(
+            candidate_violations.is_empty(),
+            "suffix retention must satisfy adjusted ranks and identity: {candidate_violations:#?}"
+        );
+        let greedy_violations = macro_boundary_kept_rank_violations(&base, &head, None);
+        assert!(
+            greedy_violations
+                .iter()
+                .any(|v| v.message.contains("crossed a `macro_rules!` boundary")),
+            "greedy raw rank mismatch must still be reported to trigger search: \
+             {greedy_violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r11_f2_control_head_g_before_retained_macro_end_to_end_rejected() {
+        // Control (a): the head keeps g BEFORE the retained macro. Head g's
+        // invocation has no preceding `macro_rules! m` at all and its head
+        // rank (0) disagrees with the adjusted base rank (1); every candidate
+        // must reject and the end-to-end report must be a macro violation.
+        let base = r11_f2_base_positive();
+        let head = format!(
+            "mod moved;\n\npub fn r11_f2_g() -> u32 {{\n    r11_f2_m!();\n    3\n}}\n\n{R11_F2_M}"
+        );
+        let moved = r11_f2_moved_m1_and_f();
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", moved.as_str())];
+
+        let report = r11_ctx("src/lib.rs", &base, &head, &added, &tree);
+        assert!(
+            !report.ok,
+            "g placed before the retained macro in head must be rejected: {report:?}"
+        );
+        assert!(
+            report.violations.iter().any(|v| {
+                v.message.contains("macro_rules!")
+                    || v.message.contains("boundary")
+                    || v.message.contains("resolves")
+                    || v.message.contains("identity")
+            }),
+            "the rejection must be a macro boundary/identity violation: {:#?}",
+            report.violations
+        );
+
+        // The suffix candidate itself must fail the identity/rank checker.
+        let suffix = MacroRetentionCandidate {
+            forced_retained: BTreeSet::from([2]),
+            forced_removed: BTreeSet::from([0]),
+        };
+        let violations = macro_boundary_kept_rank_violations(&base, &head, Some(&suffix));
+        assert!(
+            !violations.is_empty(),
+            "head-g-before-m suffix candidate must violate: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r11_f2_control_wrong_candidate_moves_the_binding_occurrence_rejected() {
+        // Controls (b) and (c) at the candidate-identity level:
+        //
+        // (b) Positive-order base `m#1, f, m#2, g` where g resolves to m#2
+        //     (pos2). A candidate that retains m#1 (prefix) and forces m#2
+        //     removed moves the very occurrence g binds -> identity reject.
+        let base = r11_f2_base_positive();
+        let head = r11_f2_head_g_after_m();
+        let wrong_prefix = MacroRetentionCandidate {
+            forced_retained: BTreeSet::from([0]),
+            forced_removed: BTreeSet::from([2]),
+        };
+        let violations = macro_boundary_kept_rank_violations(&base, &head, Some(&wrong_prefix));
+        assert!(
+            violations.iter().any(|v| v.message.contains("is moved out")
+                || v.message.contains("retention identity mismatch")),
+            "moving g's base binding m#2 must reject the prefix candidate: {violations:#?}"
+        );
+
+        // (c) Base `m#1, g, m#2`: g sits BETWEEN the duplicates and resolves
+        //     to m#1 (pos0). The suffix candidate maps the head slot to m#2
+        //     while g's base resolution is m#1 -> reject (raw ranks happen to
+        //     be equal 1==1, which is exactly why the identity rule exists).
+        let base_c = format!(
+            "{R11_F2_M}\npub fn r11_f2_c_g() -> u32 {{\n    r11_f2_m!();\n    3\n}}\n\n{R11_F2_M}"
+        );
+        let head_c = format!(
+            "mod moved;\n\n{R11_F2_M}\npub fn r11_f2_c_g() -> u32 {{\n    r11_f2_m!();\n    3\n}}\n"
+        );
+        let suffix_for_c = MacroRetentionCandidate {
+            forced_retained: BTreeSet::from([2]),
+            forced_removed: BTreeSet::from([0]),
+        };
+        let bad = macro_boundary_kept_rank_violations(&base_c, &head_c, Some(&suffix_for_c));
+        assert!(
+            !bad.is_empty(),
+            "g originally bound to m#1 must not be remapped to retained m#2: {bad:#?}"
+        );
+        assert!(
+            bad.iter()
+                .any(|v| v.message.contains("crossed a `macro_rules!` boundary")
+                    || v.message.contains("moved out")
+                    || v.message.contains("identity mismatch")),
+            "control (c) must be a rank/identity violation: {bad:#?}"
+        );
+
+        // The identity-preserving prefix assignment for the same fixture
+        // (retain m#1, move m#2) is clean under the checker.
+        let prefix_for_c = MacroRetentionCandidate {
+            forced_retained: BTreeSet::from([0]),
+            forced_removed: BTreeSet::from([2]),
+        };
+        let good = macro_boundary_kept_rank_violations(&base_c, &head_c, Some(&prefix_for_c));
+        assert!(
+            good.is_empty(),
+            "retaining g's actual binding m#1 must pass identity: {good:#?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 3: empty nested cfg_attr must not panic
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r11_f3_empty_nested_cfg_attr_fails_closed_without_panic() {
+        // Exact Codex High R11 Finding 3 repro: the inner `cfg_attr()` has
+        // zero meta entries; the old `entries[1..]` slice panicked with
+        // "start index 1 out of range for slice of length 0".
+        let attrs = r11_attrs_of("#[cfg_attr(unix, cfg_attr())]\nfn r11_f3_x() {}\n");
+        assert!(
+            has_any_cfg_attr(&attrs),
+            "empty malformed nested cfg_attr must fail closed as a gate"
+        );
+
+        // Deeper nesting with an empty payload at the bottom.
+        let deep = r11_attrs_of(
+            "#[cfg_attr(unix, cfg_attr(debug_assertions, cfg_attr()))]\nfn r11_f3_y() {}\n",
+        );
+        assert!(has_any_cfg_attr(&deep));
+
+        // A direct end-to-end move check carrying the malformed attribute on
+        // the moved item must return a report instead of panicking.
+        let base = "#[cfg_attr(unix, cfg_attr())]\npub fn r11_f3_f() -> u32 { 1 }\n";
+        let head = "mod moved;\n";
+        let moved = "#[cfg_attr(unix, cfg_attr())]\npub fn r11_f3_f() -> u32 { 1 }\n";
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", moved)];
+        let report = r11_ctx("src/lib.rs", base, head, &added, &tree);
+        // The malformed attribute travels with the moved function verbatim;
+        // the move is accepted and — crucially — the classifier did not panic.
+        assert!(
+            report.ok,
+            "the F3 fixture must return a report instead of panicking: {:#?}",
+            report.violations
+        );
+        assert_eq!(report.moved_items, 1);
     }
 }

@@ -734,6 +734,30 @@ impl<'ast> PurityVisitor<'_> {
         // [`Self::prescan_scope_uses`]).
         let must_active = allow_erase;
 
+        // Codex High R11 (Finding 5): the name this leaf actually binds in the
+        // enclosing scope. A normal `Name` leaf binds its own ident
+        // (`use crate::x::Instant;` -> `Instant`); a `Rename` binds the rename
+        // (`use std as host;` -> `host`, `use std::{self as h};` -> `h`); but
+        // a `self` leaf inside a group binds the PARENT path segment
+        // (`use crate::portable::host::{self};` -> `host`, NOT the literal
+        // `self`). The old erase arm removed `aliases[local_name]` where
+        // `local_name` was the leaf ident `"self"`, so a block-local
+        // `use crate::portable::host::{self};` failed to erase the outer
+        // file-scope `use std as host;` alias; later `host::fs::metadata`
+        // calls were then falsely canonicalized to `std::fs`. The same
+        // parent name must key the forbidden-`std::fs::{self}` binding.
+        let bound_name = match leaf {
+            UseTree::Rename(rename) => rename.rename.to_string(),
+            _ if raw_canonical
+                .last()
+                .is_some_and(|segment| segment == "self")
+                && raw_canonical.len() >= 2 =>
+            {
+                raw_canonical[raw_canonical.len() - 2].clone()
+            }
+            _ => local_name.to_string(),
+        };
+
         // `use std::fs;` / `use std::fs as sfs;` / `use std::{fs, net};` /
         // `use s::fs as myfs;` (with `s -> ["std"]`): the leaf itself is the
         // forbidden standard submodule (an expansion of exactly
@@ -771,7 +795,6 @@ impl<'ast> PurityVisitor<'_> {
                 }
             });
             if let Some(canonical_name) = self_forbidden {
-                let bound_name = raw_canonical[raw_canonical.len() - 2].clone();
                 self.bind_alias_prefixes_all(&bound_name, self_prefixes, bind_std, must_active);
                 if emit {
                     self.push_import_diag(leaf, &canonical_name);
@@ -812,7 +835,11 @@ impl<'ast> PurityVisitor<'_> {
             // MUST-active use; a `#[cfg(test)]` gate (may-inactive) or an
             // unknown/conditional `cfg_attr` composition (may-active but not
             // must-active) must leave the definite outer `std` alias in place.
-            self.aliases.remove(local_name);
+            // Codex High R11 (Finding 5): erase under the leaf's ACTUAL bound
+            // name. For a grouped `self` leaf that is the parent segment
+            // (`host`), so a block-local `use crate::portable::host::{self};`
+            // shadows/removes an outer `use std as host;` alias for the block.
+            self.aliases.remove(&bound_name);
         }
     }
 
@@ -1034,7 +1061,10 @@ fn cfg_attr_list_may_be_active(list: &syn::MetaList) -> bool {
     let Ok(entries) = crate::lints::parse_meta_entries(&list.tokens) else {
         return true;
     };
-    entries[1..].iter().all(cfg_payload_may_be_active)
+    // Codex High R11 (Finding 3): `skip(1)` rather than `entries[1..]` so an
+    // empty malformed `cfg_attr()` list cannot panic on the out-of-range slice;
+    // with no applied payloads the universal quantification is vacuously true.
+    entries.iter().skip(1).all(cfg_payload_may_be_active)
 }
 
 /// Value of a direct `#[cfg(P)]` attribute's predicate.
@@ -1099,7 +1129,11 @@ fn cfg_attr_list_must_be_active(list: &syn::MetaList) -> bool {
     let Ok(entries) = crate::lints::parse_meta_entries(&list.tokens) else {
         return false;
     };
-    entries[1..].iter().all(cfg_payload_must_be_active)
+    // Codex High R11 (Finding 3): `skip(1)` rather than `entries[1..]` so an
+    // empty malformed `cfg_attr()` list (reached via a nested
+    // `#[cfg_attr(unix, cfg_attr())]` on a `use`) cannot panic; zero payloads
+    // are vacuously must-active.
+    entries.iter().skip(1).all(cfg_payload_must_be_active)
 }
 
 /// Codex High R9 P2-3: whether a `use` item is definitely present in the
@@ -1696,6 +1730,172 @@ fn r10_p2_2_two_branches() {
             diags.len(),
             1,
             "every stored prefix expansion must be checked: {diags:?}"
+        );
+        assert!(
+            diags[0].message.contains("`std::fs`"),
+            "{}",
+            diags[0].message
+        );
+    }
+
+    #[test]
+    fn r11_f5_grouped_self_leaf_binds_parent_name_and_erases_outer_std_alias() {
+        // Codex High R11 Finding 5 (verbatim Codex repro): an outer file-scope
+        // `use std as host;` binds `host -> {["std"]}`. Inside `f`, the
+        // block-local grouped self import `use crate::portable::host::{self};`
+        // binds the PARENT segment name `host` (the `self` leaf re-exports the
+        // `crate::portable::host` module under that name) and is MUST-active,
+        // so it must erase the stale outer `host` alias for the block. The
+        // old erase arm removed `aliases["self"]` (the leaf ident) instead of
+        // `aliases["host"]`, leaving the outer std prefix in place; the later
+        // `host::fs::metadata("x")` was then falsely canonicalized to
+        // `std::fs` and produced a spurious host-IO path diagnostic.
+        let src = r#"
+use std as host;
+
+fn r11_f5_grouped_self() {
+    use crate::portable::host::{self};
+    let _ = host::fs::metadata("x");
+}
+"#;
+        let diags = host_path_diags(src);
+        assert!(
+            diags.is_empty(),
+            "the grouped `self` leaf must erase the outer `host` std alias \
+             under the parent bound name: {diags:?}"
+        );
+        let all = audit_core_purity("crates/spawn-core/src/r11_f5_alias.rs", src);
+        assert!(
+            all.is_empty(),
+            "the crate-local grouped self import and its path are pure: {all:?}"
+        );
+    }
+
+    #[test]
+    fn r11_f5_grouped_self_inside_nested_group_also_erases() {
+        // Same fix through a nested group: `use crate::portable::{host::{self},
+        // other};` walks the outer group -> the `host::{self}` path -> the
+        // inner group's self leaf; the bound name is still the parent `host`.
+        let src = r#"
+use std as host;
+
+fn r11_f5_nested_group() {
+    use crate::portable::{host::{self}, other};
+    let _ = host::fs::metadata("x");
+    let _ = other::value();
+}
+"#;
+        let diags = host_path_diags(src);
+        assert!(
+            diags.is_empty(),
+            "nested grouped self must erase the outer host alias: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn r11_f5_control_std_fs_self_binding_still_emits_import_and_path() {
+        // Control for the unified bound-name computation: the forbidden
+        // `use std::fs::{self};` self leaf binds the parent name `fs` to the
+        // canonical `std::fs` prefix and must still emit BOTH the import
+        // diagnostic and the later `fs::metadata` path diagnostic.
+        let src = r#"
+fn r11_f5_std_fs_self() {
+    use std::fs::{self};
+    let _ = fs::metadata("x");
+}
+"#;
+        let path_diags = host_path_diags(src);
+        assert_eq!(
+            path_diags.len(),
+            1,
+            "`fs::metadata` after `use std::fs::{{self}}` is caught once: {path_diags:?}"
+        );
+        assert!(
+            path_diags[0].message.contains("`std::fs`"),
+            "canonical path must render std::fs: {}",
+            path_diags[0].message
+        );
+        let all = audit_core_purity("crates/spawn-core/src/r11_f5_alias.rs", src);
+        assert!(
+            all.iter().any(|d| d
+                .message
+                .contains("disallowed host IO/clock import `std::fs`")),
+            "the `use std::fs::{{self}}` import itself must be flagged: {all:?}"
+        );
+    }
+
+    #[test]
+    fn r11_f5_control_renamed_self_as_h_does_not_erase_outer_host() {
+        // Control: `use crate::portable::host::{self as h};` binds the RENAME
+        // `h` (not the parent `host`), so the MUST-active erase removes only
+        // `h`; the outer file-scope `use std as host;` survives and the
+        // subsequent `host::fs::metadata` call is still caught as `std::fs`.
+        let src = r#"
+use std as host;
+
+fn r11_f5_renamed_self() {
+    use crate::portable::host::{self as h};
+    let _ = host::fs::metadata("x");
+    let _ = h::fs::metadata("x");
+}
+"#;
+        let diags = host_path_diags(src);
+        assert_eq!(
+            diags.len(),
+            1,
+            "the `self as h` rename must not erase the outer `host` alias; \
+             only the literal outer-host call resolves to std::fs: {diags:?}"
+        );
+        assert!(
+            diags[0].message.contains("`std::fs`"),
+            "{}",
+            diags[0].message
+        );
+    }
+
+    #[test]
+    fn r11_f5_control_literal_std_root_call_still_caught_with_std_self_use() {
+        // Baseline control: `use std::{self};` re-binds the `std` root under
+        // the name `std`; a literal `std::fs::metadata` call is flagged by
+        // the canonical path check regardless of the alias map.
+        let src = r#"
+use std::{self};
+
+fn r11_f5_literal_std() {
+    let _ = std::fs::metadata("x");
+}
+"#;
+        let diags = host_path_diags(src);
+        assert_eq!(diags.len(), 1, "literal std::fs call is caught: {diags:?}");
+        assert!(
+            diags[0].message.contains("`std::fs`"),
+            "{}",
+            diags[0].message
+        );
+    }
+
+    #[test]
+    fn r11_f3_empty_nested_cfg_attr_on_use_does_not_panic_and_stays_may_active() {
+        // Finding 3 hardening on the invariants side: a malformed empty
+        // `#[cfg_attr(unix, cfg_attr())]` composition on a `use` must not
+        // panic on `entries[1..]`; the empty payload list is vacuously
+        // may/must-active and the unconditional-ish std alias still binds.
+        let attrs = use_attrs("#[cfg_attr(unix, cfg_attr())]\nuse std as host;");
+        assert!(use_attrs_may_be_active_in_production(&attrs));
+        assert!(use_attrs_must_be_active_in_production(&attrs));
+        let src = r#"
+#[cfg_attr(unix, cfg_attr())]
+use std as host;
+
+fn r11_f3_cfg_attr_use() {
+    let _ = host::fs::metadata("x");
+}
+"#;
+        let diags = host_path_diags(src);
+        assert_eq!(
+            diags.len(),
+            1,
+            "the std alias still binds and is caught: {diags:?}"
         );
         assert!(
             diags[0].message.contains("`std::fs`"),

@@ -221,16 +221,30 @@ resolve_trusted_utility() {
         fi
         # Codex High R10 P2-4: when resolving the canonicalizer itself
         # (`readlink`), the verified candidate must pass the functional
-        # `-f /` probe. A candidate that is a real executable file outside the
-        # candidate root but is broken or impersonating (exits non-zero on
+        # `-f -- /` probe. A candidate that is a real executable file outside
+        # the candidate root but is broken or impersonating (exits non-zero on
         # `-f`) is rejected HERE, so the fixed-seed loop and the PATH loop
         # resume their search for a working readlink instead of adopting the
         # bad one. The post-resolution guard below is kept as defense in
         # depth for the top-level result.
+        #
+        # Codex High R11 (Finding 7): the probe must check BOTH the exit
+        # status AND non-empty, correct stdout using the EXACT argv
+        # `canonical_path` later uses (`-f -- <path>`). A silent mock that
+        # does `#!/bin/sh\nexit 0` passed the old exit-code-only
+        # `"$_ra_canon" -f / >/dev/null` probe, was adopted as READLINK_BIN,
+        # and then made every `canonical_path` call fail on empty output
+        # (or, with a mock printing garbage, return a bogus canonical path).
+        # Require the root probe to print exactly `/` (command substitution
+        # strips trailing newlines); anything else fails closed and resumes
+        # the search.
         if [ "$_rtu_name" = "readlink" ]; then
-            if ! "$_ra_canon" -f / >/dev/null 2>&1; then
-                return 1
-            fi
+            _rl_probe=$("$_ra_canon" -f -- / 2>/dev/null) || _rl_probe=""
+            [ -n "$_rl_probe" ] || return 1
+            case "$_rl_probe" in
+                /) ;;
+                *) return 1 ;;
+            esac
         fi
         printf '%s\n' "$_ra_canon"
         return 0
@@ -284,8 +298,20 @@ fi
 # Codex High R9 P1-1: the resolved canonicalizer must actually work; a
 # non-functional or hostile seed is discarded so canonical_path fails closed
 # instead of executing a broken/impersonating binary.
-if [ -n "$READLINK_BIN" ] && ! "$READLINK_BIN" -f / >/dev/null 2>&1; then
-    echo "check-static-ast: resolved readlink '$READLINK_BIN' failed '-f /'; ignoring it" >&2
+#
+# Codex High R11 (Finding 7): mirror the strengthened `_rtu_accept` probe with
+# the exact `canonical_path` argv (`-f -- /`) and require a non-empty stdout
+# that is the genuine root resolution `/`. The old exit-code-only check let a
+# silent `exit 0` mock through (rc=0, no output), after which every
+# `canonical_path` call failed on empty stdout.
+_rl_top_probe=""
+if [ -n "$READLINK_BIN" ]; then
+    _rl_top_probe=$("$READLINK_BIN" -f -- / 2>/dev/null) || _rl_top_probe=""
+fi
+if [ -z "$READLINK_BIN" ] || [ -z "$_rl_top_probe" ] || [ "$_rl_top_probe" != "/" ]; then
+    if [ -n "$READLINK_BIN" ]; then
+        echo "check-static-ast: resolved readlink '$READLINK_BIN' failed the '-f -- /' stdout probe (got ${_rl_top_probe:-<empty>}); ignoring it" >&2
+    fi
     READLINK_BIN=""
 fi
 
