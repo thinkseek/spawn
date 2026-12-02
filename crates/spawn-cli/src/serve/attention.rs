@@ -3025,15 +3025,21 @@ Baked for 41s · done 8:53 PM";
     }
 
     /// The exact redacted reply `question().text` must project for
-    /// [`qa_443_transcript`]: every credential span becomes `[redacted]`,
-    /// the `HUMAN:`/`For the owner:`/`Main question:` labels, the `--password=`
-    /// and `X-Api-Key:` names, the second header word `more`, and the blank
-    /// paragraph break are all preserved.
+    /// [`qa_443_transcript`] under the R2 contract (`acd95438`): every
+    /// credential span becomes `[redacted]`, the `HUMAN:`/`For the owner:`/
+    /// `Main question:` labels, the `--password=` and `X-Api-Key:` names,
+    /// the semicolon after the header value, and the blank paragraph break
+    /// are all preserved. The frozen R1 pin kept the second header word
+    /// (`X-Api-Key: [redacted] more`); R2's `BareValue` two-token collapse
+    /// swallows `lettersonly more` into ONE marker, so the line reads
+    /// `X-Api-Key: [redacted]; confirm …`. The marker count stays five:
+    /// three `ghp_` collisions + one password flag + one collapsed header
+    /// span (the collapse is a single marker, not two).
     fn qa_443_expected_reply() -> &'static str {
         concat!(
             "HUMAN: Should I rotate the owner token [redacted] before the window closes?\n",
             "For the owner: rotate the GitHub token [redacted] now\n",
-            "Main question: the deploy command uses --password=[redacted] and sends header X-Api-Key: [redacted] more; confirm the rollout with the same token [redacted].\n",
+            "Main question: the deploy command uses --password=[redacted] and sends header X-Api-Key: [redacted]; confirm the rollout with the same token [redacted].\n",
             "\n",
             "Paragraph two preserves ordinary prose, blank lines and the HUMAN paragraph shape."
         )
@@ -3106,11 +3112,15 @@ Baked for 41s · done 8:53 PM";
         ));
         assert!(text.contains("For the owner: rotate the GitHub token [redacted] now"));
         assert!(text.contains("--password=[redacted]"));
-        assert!(text.contains("X-Api-Key: [redacted] more"));
+        // R2: `lettersonly more` collapses to one header marker; the
+        // semicolon and the following clause survive, and the old R1
+        // one-token rendering with a surviving ` more` is gone.
+        assert!(text.contains("X-Api-Key: [redacted]; confirm the rollout"));
+        assert!(!text.contains("X-Api-Key: [redacted] more"));
         assert_eq!(
             text.matches("[redacted]").count(),
             5,
-            "three ghp collisions + password + header token = five masked spans"
+            "three ghp collisions + password + one collapsed header span = five markers"
         );
     }
 
@@ -3243,6 +3253,85 @@ Baked for 41s · done 8:53 PM";
                 .expect("text")
                 .contains("\n\nSecond paragraph"),
             "paragraph structure preserved"
+        );
+    }
+
+    /// R2 acceptance through the real `question()` projection: a hand-built
+    /// transcript-branch `Said` whose reply carries all three Mac Fable R1
+    /// P1 bare-header leaks (`PRIVATE-TOKEN: Basic …`,
+    /// `X-Api-Key: Token …`, `X-Auth-Token: Bearer …`), the mixed
+    /// alphanumeric first-token edge, a lone token, and the
+    /// `Authorization: Basic …` SchemeCarrying contrast must project the
+    /// exact R2 renderings. This exercises the R2 production change in
+    /// `question()` (`said.reply.as_deref().map(redact)` — the filtered
+    /// `Option<&str>` mapped directly, no empty-string fallback).
+    #[test]
+    fn qa_443_r2_question_bare_header_two_token_collapse_through_projection() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+        let reply = concat!(
+            "PRIVATE-TOKEN: Basic dXNlcjpwYXNz\n",
+            "X-Api-Key: Token 0123456789abcdef0123\n",
+            "X-Auth-Token: Bearer abc123\n",
+            "X-Api-Key: abc123xyz more\n",
+            "X-Api-Key: lettersonly\n",
+            "Authorization: Basic dXNlcjpwYXNz"
+        );
+        let said = super::Said {
+            reply: Some(reply.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let question = question(supervisor, observation, &turn, Some(&said));
+        assert_eq!(question["source"], json!("transcript"));
+        let expected = concat!(
+            "PRIVATE-TOKEN: [redacted]\n",
+            "X-Api-Key: [redacted]\n",
+            "X-Auth-Token: [redacted]\n",
+            "X-Api-Key: [redacted] more\n",
+            "X-Api-Key: [redacted]\n",
+            "Authorization: Basic [redacted]"
+        );
+        assert_eq!(
+            question["text"].as_str(),
+            Some(expected),
+            "R2 two-token collapse must project byte-for-byte through question()"
+        );
+
+        // The whole projected question JSON carries none of the raw R2
+        // fragments, including the scheme-shaped first tokens that the R1
+        // rendering left standing on BareValue headers.
+        let rendered = question.to_string();
+        for fragment in [
+            "dXNlcjpwYXNz",
+            "0123456789abcdef0123",
+            "abc123",
+            "abc123xyz",
+            "lettersonly",
+            "Basic dXNlc",
+            "Token 0123",
+            "Bearer abc123",
+        ] {
+            assert!(
+                !rendered.contains(fragment),
+                "qa_443 r2 attention: raw fragment {fragment:?} leaked into question JSON: {rendered}"
+            );
+        }
+
+        // The projected text is a strict redaction fixed point, and a Said
+        // without a HUMAN line projects a null human object.
+        let text = question["text"].as_str().expect("text");
+        assert_eq!(
+            spawn_core::redact::redact(text),
+            text,
+            "projected R2 question text must be idempotent"
+        );
+        assert!(
+            question["human"].is_null(),
+            "a Said with no human line projects null human: {question}"
         );
     }
 }
