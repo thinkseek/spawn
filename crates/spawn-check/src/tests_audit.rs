@@ -559,6 +559,38 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
     }
 }
 
+/// The body of a closure that produces an async future when invoked
+/// (Codex High R6 P2-7).
+///
+/// Rust 2024 stabilized `async || { ... }` async closures: the closure itself
+/// carries `asyncness` and its body is an ordinary block/expression that runs
+/// when the future returned by calling the closure is polled. The older shape
+/// is a synchronous closure whose body is an `async { ... }` block
+/// (`|| async { ... }`).
+enum AsyncBodyRef<'a> {
+    /// An `async { ... }` block (the body of a synchronous closure returning a
+    /// future), or the block body of an `async || { ... }` closure after the
+    /// caller unwraps the outer [`Expr::Block`].
+    Block(&'a syn::Block),
+    /// The raw body expression of an `async || expr` closure (which may
+    /// itself be an [`Expr::Block`]).
+    Expr(&'a Expr),
+}
+
+/// Classify the body of a closure that yields a pollable future. Returns
+/// `None` for an ordinary synchronous closure with a non-async body.
+fn closure_async_body(closure: &ExprClosure) -> Option<AsyncBodyRef<'_>> {
+    if closure.asyncness.is_some() {
+        // `async || { ... }` / `async || expr`: the closure is itself async;
+        // its body executes when the future returned by calling it is polled.
+        return Some(AsyncBodyRef::Expr(closure.body.as_ref()));
+    }
+    match peel_outer_wrappers(closure.body.as_ref()) {
+        Expr::Async(async_block) => Some(AsyncBodyRef::Block(&async_block.block)),
+        _ => None,
+    }
+}
+
 impl<'ast> BodyInspector<'_, 'ast> {
     /// Walk a call whose callee is an inline closure expression or a tracked
     /// local closure binding. Returns `true` when the call was recognized as a
@@ -568,7 +600,8 @@ impl<'ast> BodyInspector<'_, 'ast> {
     ///
     /// `awaited` is true when the call is the base of an `.await`: in that
     /// case the produced future is polled and the closure body (including a
-    /// nested `async {}` block) is live.
+    /// nested `async {}` block or an `async || {}` async-closure body) is
+    /// live.
     fn walk_closure_call(&mut self, call: &'ast syn::ExprCall, awaited: bool) -> bool {
         let callee = peel_outer_wrappers(call.func.as_ref());
         let bound: Option<&'ast ExprClosure> = match callee {
@@ -595,13 +628,16 @@ impl<'ast> BodyInspector<'_, 'ast> {
             self.visit_expr(arg);
         }
 
-        let body_is_async = matches!(peel_outer_wrappers(closure.body.as_ref()), Expr::Async(_));
-        if awaited || (closure.asyncness.is_none() && !body_is_async) {
+        // Codex High R6 P2-7: an `async || ...` closure (Rust 2024 async
+        // closure) is itself future-producing, exactly like a synchronous
+        // closure whose body is an `async { ... }` block.
+        let produces_future = closure.asyncness.is_some()
+            || matches!(peel_outer_wrappers(closure.body.as_ref()), Expr::Async(_));
+        if awaited || !produces_future {
             self.walk_closure_body(closure);
         }
-        // A non-awaited `async || ...` closure or a synchronous closure
-        // returning an `async {}` block defers its body; assertions there
-        // are not live checks of the enclosing test.
+        // A non-awaited future-producing closure defers its body; assertions
+        // there are not live checks of the enclosing test until `.await`.
         true
     }
 
@@ -612,15 +648,27 @@ impl<'ast> BodyInspector<'_, 'ast> {
             return;
         }
         self.closure_depth += 1;
-        match peel_outer_wrappers(closure.body.as_ref()) {
-            Expr::Async(async_block) => {
+        match closure_async_body(closure) {
+            Some(AsyncBodyRef::Block(block)) => {
                 // `(|| async { ... })()` awaited: the async block's statements
                 // run when the returned future is polled.
-                self.visit_block(&async_block.block);
+                self.visit_block(block);
             }
-            _ => {
-                // Use the free traversal so the closure's own `visit_expr_closure`
-                // no-op override is bypassed for the body expression.
+            Some(AsyncBodyRef::Expr(body)) => match peel_outer_wrappers(body) {
+                // `(async || { ... })().await`: the async closure's block body
+                // runs when its returned future is polled (R6 P2-7). In this
+                // syn version `Expr::Block` carries an `ExprBlock` wrapper.
+                Expr::Block(expr_block) => self.visit_block(&expr_block.block),
+                _ => {
+                    // `async || expr` with a non-block body; traverse the body
+                    // expression with all assertion/await overrides active.
+                    visit::visit_expr(self, body);
+                }
+            },
+            None => {
+                // Ordinary synchronous closure body. Use the free traversal so
+                // the closure's own `visit_expr_closure` no-op override is
+                // bypassed for the body expression.
                 visit::visit_expr(self, closure.body.as_ref());
             }
         }
@@ -699,9 +747,16 @@ impl<'ast> BodyInspector<'_, 'ast> {
             }
             _ => return None,
         };
-        match peel_outer_wrappers(closure.body.as_ref()) {
-            Expr::Async(async_block) => Some(&async_block.block),
-            _ => None,
+        // Codex High R6 P2-7: support both `let f = || async { ... };`
+        // (a synchronous closure returning an async block) and the Rust 2024
+        // `let f = async || { ... };` async closure whose body is a block.
+        match closure_async_body(closure) {
+            Some(AsyncBodyRef::Block(block)) => Some(block),
+            Some(AsyncBodyRef::Expr(body)) => match peel_outer_wrappers(body) {
+                Expr::Block(expr_block) => Some(&expr_block.block),
+                _ => None,
+            },
+            None => None,
         }
     }
 
@@ -871,7 +926,17 @@ fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String>
     // qualify, even when the raw token streams are identical.
     let lhs_expr: Expr = syn::parse2(args[0].clone()).ok()?;
     let rhs_expr: Expr = syn::parse2(args[1].clone()).ok()?;
-    if !is_deterministic_literal_expr(&lhs_expr) || !is_deterministic_literal_expr(&rhs_expr) {
+    // Codex High R6 P2-8: strip transparent parentheses/groups bottom-up
+    // BEFORE the determinism gate so unary-wrapped literals such as
+    // `[-(1)]` / `!(true)` classify through the peeled inner literal. The
+    // stripped trees are reused for the structural token comparison below.
+    let mut lhs_stripped = lhs_expr.clone();
+    let mut rhs_stripped = rhs_expr.clone();
+    StripParens.visit_expr_mut(&mut lhs_stripped);
+    StripParens.visit_expr_mut(&mut rhs_stripped);
+    if !is_deterministic_literal_expr(&lhs_stripped)
+        || !is_deterministic_literal_expr(&rhs_stripped)
+    {
         return None;
     }
     let lhs = normalized_tokens(&args[0]);
@@ -895,10 +960,6 @@ fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String>
     // operands (`assert_eq!([(1)], [1])`, `assert_eq!((2, (3)), (2, 3))`)
     // are stripped bottom-up from the parsed expressions before comparing
     // their rendered token streams.
-    let mut lhs_stripped = lhs_expr.clone();
-    let mut rhs_stripped = rhs_expr.clone();
-    StripParens.visit_expr_mut(&mut lhs_stripped);
-    StripParens.visit_expr_mut(&mut rhs_stripped);
     let lhs_stripped_norm = normalized_tokens(&lhs_stripped.to_token_stream());
     let rhs_stripped_norm = normalized_tokens(&rhs_stripped.to_token_stream());
     if !lhs_stripped_norm.is_empty() && lhs_stripped_norm == rhs_stripped_norm {
@@ -955,15 +1016,19 @@ fn is_deterministic_literal_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Lit(ExprLit { lit, .. }) => !matches!(lit, Lit::Float(_)),
         Expr::Unary(unary) => match unary.op {
+            // Codex High R6 P2-8: peel transparent wrappers around the inner
+            // literal so `-(1)` / `!((true))` classify exactly like `-1` /
+            // `!true` (the binary-assert path strips wrappers first, but the
+            // predicate stays correct for any direct caller).
             UnOp::Neg(_) => matches!(
-                unary.expr.as_ref(),
+                peel_outer_wrappers(unary.expr.as_ref()),
                 Expr::Lit(ExprLit {
                     lit: Lit::Int(_),
                     ..
                 })
             ),
             UnOp::Not(_) => matches!(
-                unary.expr.as_ref(),
+                peel_outer_wrappers(unary.expr.as_ref()),
                 Expr::Lit(ExprLit {
                     lit: Lit::Bool(_),
                     ..

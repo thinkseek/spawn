@@ -179,11 +179,22 @@ def tree(files: dict[str, str]) -> dict[str, str]:
     return files
 
 
-CASES: list[tuple[str, int, dict[str, str], str, str]] = []
+# A case may additionally seed files that already exist in the BASE endpoint
+# (written into the per-case "another base" commit). Those paths are absent
+# from the base..head diff and therefore model pre-existing, unreviewed tree
+# files that an added loader may activate (R6 P1-3 force-parent activation).
+CASES: list[tuple[str, int, dict[str, str], str, str, dict[str, str]]] = []
 
 
-def case(name: str, expect: int, files: dict[str, str], says: str = "", base: str = BASE) -> None:
-    CASES.append((name, expect, files, says, base))
+def case(
+    name: str,
+    expect: int,
+    files: dict[str, str],
+    says: str = "",
+    base: str = BASE,
+    base_files: dict[str, str] | None = None,
+) -> None:
+    CASES.append((name, expect, files, says, base, base_files or {}))
 
 
 # Passes.
@@ -305,6 +316,147 @@ case("r5_p1_9: nested include whose parent directory does not shift passes", 0,
       "src/r5inc_load.rs": R5_INC_SAME_ITEM},
      "", R5_INC_SAME_ITEM)
 
+# ---------------------------------------------------------------------------
+# Codex High R6 regression cases (R7 round), driven through the real
+# move-check.py launcher + compiled spawn-check binary in scratch git repos.
+# The harness source anchor is src/big.rs: a pathless `mod x;` resolves via
+# the stem rule to src/big/x.rs, while an explicit `#[path = "..."]` joins
+# against the declaring file's parent (src/). These mirror the r6_*
+# integration tests in crates/spawn-check/tests/static_checks.rs.
+# ---------------------------------------------------------------------------
+
+R6_P13_ITEM = 'fn r6_p1_3_moved() -> u32 {\n    13\n}\n'
+R6_P13_HEAD = '#[path = "nodes/a.rs"]\nmod r6p13_a;\n'
+R6_P13_A = R6_P13_ITEM + '\nmod r6p13_helper;\n'
+R6_P13_HELPER_PREEXISTING = 'pub fn r6p13_existing_helper() -> u32 { 4 }\n'
+R6_P13_HELPER_REVIEWED = 'pub fn r6_p1_3_helper() -> u32 {\n    7\n}\n'
+
+# R6 P1-3 (exact Codex fixture): the added nodes/a.rs is loaded through an
+# explicit #[path], so its pathless `mod r6p13_helper;` resolves with
+# force_parent=true to src/nodes/r6p13_helper.rs. That helper is a PRE-EXISTING
+# file (seeded in the base commit via base_files, unchanged at head), so the
+# activation gate must fail closed naming it and the parent-directory rule.
+case("r6_p1_3: explicit #[path] loader activates a pre-existing force-parent helper", 1,
+     {SOURCE: R6_P13_HEAD,
+      "src/nodes/a.rs": R6_P13_A},
+     "activates pre-existing unreviewed file",
+     R6_P13_ITEM,
+     {"src/nodes/r6p13_helper.rs": R6_P13_HELPER_PREEXISTING})
+
+# R6 P1-3 control: the same wiring where the helper is itself an added file
+# under review (its item moved from the base alongside the root item) is a
+# pure move and passes with two moved items.
+case("r6_p1_3: force-parent wiring to a reviewed added helper passes", 0,
+     {SOURCE: R6_P13_HEAD,
+      "src/nodes/a.rs": R6_P13_A,
+      "src/nodes/r6p13_helper.rs": R6_P13_HELPER_REVIEWED},
+     "",
+     R6_P13_ITEM + "\n" + R6_P13_HELPER_REVIEWED)
+
+R6_P14_ITEM = '#[cfg(unix)]\nfn r6_cfg_attr_item() -> u32 { 1 }\n'
+
+# R6 P1-4: #[cfg_attr(unix, cfg(windows))] composes a contradictory cfg layer
+# on the route. The opaque atom is not a subset of the moved item's {unix}
+# set -> hard cfg-route violation (exit 1), not an advisory.
+case("r6_p1_4: cfg_attr wrapping a contradictory nested cfg blocks the move", 1,
+     {SOURCE: '#[cfg_attr(unix, cfg(windows))]\n'
+               '#[path = "r6cfgattr.rs"]\nmod r6cfgattr;\n',
+      "src/r6cfgattr.rs": R6_P14_ITEM},
+     "cfg_attr(unix,cfg(windows))",
+     R6_P14_ITEM)
+
+# R6 P1-4 control (Rust-level only): a cfg_attr applying an ordinary payload
+# (`#[cfg_attr(test, allow(dead_code))]`, no nested cfg) contributes zero cfg
+# atoms; the move_check unit test `r6_p1_4_cfg_attr_ordinary_payloads_yield_no_atoms`
+# and the static_checks control pin that. End-to-end, an UNCONDITIONAL item
+# behind any cfg_attr edge is still conservatively rejected by the separate R4
+# unconditional-reachability gate (which keys on has_cfg_attr), so that shape
+# is not asserted as a pass here; the contradictory nested-cfg case above is
+# the P1-4 end-to-end contract.
+
+R6_P15_ITEM = 'fn r6_p1_5_item() -> u32 { 5 }\n'
+R6_P15_DUAL_HEAD = (
+    '#[cfg(unix)]\nmod r6p15;\n\n'
+    '#[cfg(all(unix, target_pointer_width = "64"))]\nmod r6p15;\n'
+)
+
+# R6 P1-5: two declaration sites of the same mod name with distinct cfg
+# predicates must keep distinct route identity and trip the duplicate-route
+# violation (the pathless stem layout puts the target at src/big/r6p15.rs).
+case("r6_p1_5: dual cfg declaration sites create two distinct routes", 1,
+     {SOURCE: R6_P15_DUAL_HEAD,
+      "src/big/r6p15.rs": R6_P15_ITEM},
+     "2 distinct mod declaration routes",
+     R6_P15_ITEM)
+
+R6_P16_BASE = r"""macro_rules! r6p16_m1 {
+    () => { 1 };
+}
+
+macro_rules! r6p16_m2 {
+    () => { 2 };
+}
+
+fn r6p16_use_m1() -> u32 {
+    r6p16_m1!();
+    r6p16_m2!();
+    3
+}
+"""
+R6_P16_HEAD = "mod r6p16_outer;\n"
+R6_P16_CHILD = r"""macro_rules! r6p16_m2 {
+    () => { 2 };
+}
+
+fn r6p16_use_m1() -> u32 {
+    r6p16_m1!();
+    r6p16_m2!();
+    3
+}
+"""
+R6_P16_OUTER_PASS = r"""macro_rules! r6p16_m1 {
+    () => { 1 };
+}
+
+mod r6p16_child;
+"""
+R6_P16_OUTER_FAIL = r"""mod r6p16_child;
+
+macro_rules! r6p16_m1 {
+    () => { 1 };
+}
+"""
+
+# R6 P1-6 PASS: m1 precedes the `mod r6p16_child;` edge in outer.rs, so the
+# cumulative added macro rank is 1 and root+cum+cand equals every base rank.
+case("r6_p1_6: cumulative macro rank chain passes when the intermediate macro precedes the edge",
+     0,
+     {SOURCE: R6_P16_HEAD,
+      "src/big/r6p16_outer.rs": R6_P16_OUTER_PASS,
+      "src/big/r6p16_outer/r6p16_child.rs": R6_P16_CHILD},
+     "",
+     R6_P16_BASE)
+
+# R6 P1-6 FAIL: the child edge precedes m1, so cum=0 and m2/use_m1 break the
+# rank equation; exactly the two chain violations are emitted.
+case("r6_p1_6: child edge before the intermediate macro breaks the cumulative rank chain", 1,
+     {SOURCE: R6_P16_HEAD,
+      "src/big/r6p16_outer.rs": R6_P16_OUTER_FAIL,
+      "src/big/r6p16_outer/r6p16_child.rs": R6_P16_CHILD},
+     "macro-scope chain across intermediate modules",
+     R6_P16_BASE)
+
+R6_P17_ITEM = 'fn r6_raw_inc() { r#include_str!("data.txt"); }\n'
+
+# R6 P1-7: the raw-identifier spelling r#include_str! renders as
+# `r#include_str`; the family mapper strips r# and the source-relative
+# include shift gate fires across src/ -> src/r6inc.
+case("r6_p1_7: raw-identifier r#include_str! across parent dirs is caught", 1,
+     {SOURCE: '#[path = "r6inc/load.rs"]\nmod r6inc_load;\n',
+      "src/r6inc/load.rs": R6_P17_ITEM},
+     "source-relative `include_str!`",
+     R6_P17_ITEM)
+
 
 def run(argv: list[str], cwd: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False)
@@ -337,13 +489,20 @@ def main() -> int:
                 out.write(text)
         run(["git", "add", "-A"], repo, env)
         run(["git", "commit", "-q", "-m", "base"], repo, env)
-        for name, expect, files, says, base in CASES:
+        for name, expect, files, says, base, base_files in CASES:
             run(["git", "checkout", "-q", "--detach", "main"], repo, env)
             run(["git", "clean", "-qfd"], repo, env)
-            if base != BASE:
-                with open(os.path.join(repo, SOURCE), "w") as out:
-                    out.write(base)
-                run(["git", "commit", "-qam", "another base"], repo, env)
+            if base != BASE or base_files:
+                if base != BASE:
+                    with open(os.path.join(repo, SOURCE), "w") as out:
+                        out.write(base)
+                for path, text in base_files.items():
+                    target = os.path.join(repo, path)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with open(target, "w") as out:
+                        out.write(text)
+                run(["git", "add", "-A"], repo, env)
+                run(["git", "commit", "-q", "-m", "another base"], repo, env)
             start = run(["git", "rev-parse", "HEAD"], repo, env).stdout.strip()
             for path, text in files.items():
                 os.makedirs(os.path.dirname(os.path.join(repo, path)), exist_ok=True)

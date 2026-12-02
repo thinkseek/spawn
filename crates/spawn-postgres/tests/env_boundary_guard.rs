@@ -60,14 +60,17 @@ const ENV_BOUNDARY_ALLOWLIST: &[&str] = &[
     "crates/spawn-cli/src/config.rs",
     "crates/spawn-node-gateway/src/main.rs",
     "crates/spawn-postgres/src/testing.rs",
-    // Codex High R5 P1-1: the standalone spawn-check move-check gate must
-    // resolve its trusted `git` binary itself. `resolve_trusted_git` scans the
-    // inherited PATH with `std::env::var_os("PATH")` but accepts ONLY absolute
-    // entries whose executable realpath stays outside the audited candidate
-    // repository (plus /usr/bin/git and /bin/git); it is a trust-boundary
-    // scan, not a configuration read, and carries a targeted
-    // `#[allow(clippy::disallowed_methods)]` at the function.
-    "crates/spawn-check/src/main.rs",
+    // Codex High R5 P1-1 / R6 P2-1: the standalone spawn-check move-check
+    // gate must resolve its trusted `git` binary itself. The resolver now
+    // lives in its own bin module `trusted_git.rs` (moved out of main.rs in
+    // R6); `resolve_trusted_git` scans the inherited PATH with
+    // `std::env::var_os("PATH")` but accepts ONLY absolute entries whose
+    // canonical target AND candidate parent stay outside the audited
+    // candidate repository (plus /usr/bin/git and /bin/git), and returns the
+    // canonical binary path. It is a trust-boundary scan, not a configuration
+    // read, and carries a targeted `#[allow(clippy::disallowed_methods)]` at
+    // the function.
+    "crates/spawn-check/src/trusted_git.rs",
 ];
 
 const FORBIDDEN_ENV_SYMS: &[&str] = &["var", "var_os", "vars", "vars_os"];

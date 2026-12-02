@@ -80,10 +80,34 @@ fi
 # first and then from ABSOLUTE-only PATH entries. Never execute a bare tool
 # name through the unvalidated inherited PATH (R5 P1-1). The lookup uses only
 # `[ -f ]`/`[ -x ]` (which follow symlinks) and no external helper.
+#
+# Codex High R6 P1-1: every candidate is containment-checked against the
+# physical candidate root (`candidate_root=$(pwd -P)` above). The fixed
+# `/usr/bin` and `/bin` seeds are skipped when their physical directory lies
+# inside the candidate tree (a layout where the candidate owns those paths);
+# each PATH entry is physicalized with `cd -P` so a symlinked entry directory
+# cannot alias an in-candidate tool into an apparently outside entry, and
+# entries equal to or below the candidate root (including symlink bins planted
+# inside it) are skipped. The path-prefix test is self-contained here because
+# this resolver is invoked before the later `path_is_inside` helper is defined.
 resolve_trusted_utility() {
     _rtu_name=$1
+    _rtu_cand=$candidate_root
+    # True when $1 is $2 itself or lives below $2 via a path-component prefix.
+    _rtu_path_inside() {
+        case "$1" in
+            "$2" | "$2"/*) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
     for _rtu_fixed in "/usr/bin/$_rtu_name" "/bin/$_rtu_name"; do
         if [ -f "$_rtu_fixed" ] && [ -x "$_rtu_fixed" ]; then
+            _rtu_fixed_dir=${_rtu_fixed%/*}
+            if _rtu_fixed_dir_real=$(CDPATH= cd -P -- "$_rtu_fixed_dir" 2>/dev/null && pwd -P); then
+                if _rtu_path_inside "$_rtu_fixed_dir_real" "$_rtu_cand"; then
+                    continue
+                fi
+            fi
             printf '%s\n' "$_rtu_fixed"
             return 0
         fi
@@ -95,7 +119,17 @@ resolve_trusted_utility() {
             /*) ;;
             *) continue ;;
         esac
-        _rtu_bin="$_rtu_entry/$_rtu_name"
+        # Physicalize the entry directory so symlinked PATH entries (or
+        # symlinked ancestor components) cannot hide an in-candidate tool.
+        if ! _rtu_dir=$(CDPATH= cd -P -- "$_rtu_entry" 2>/dev/null && pwd -P); then
+            continue
+        fi
+        if _rtu_path_inside "$_rtu_dir" "$_rtu_cand"; then
+            # The tool directory is candidate-controlled content; skip it and
+            # keep looking at later PATH entries.
+            continue
+        fi
+        _rtu_bin="$_rtu_dir/$_rtu_name"
         if [ -f "$_rtu_bin" ] && [ -x "$_rtu_bin" ]; then
             IFS=$_rtu_saved_ifs
             printf '%s\n' "$_rtu_bin"
