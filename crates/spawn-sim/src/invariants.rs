@@ -11,7 +11,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::world::{
-    CommandKind, CommandStatus, LoopRole, SimEvent, StopLifecycle, WorldState, event_names,
+    CommandKind, CommandStatus, LoopRole, SimEvent, StopLifecycle, TaskState, WorldState,
+    event_names,
 };
 
 /// The five causal-invariant categories in `docs/design.md` §14.
@@ -469,7 +470,7 @@ fn check_orphan_checkpoints_have_no_dropped_landing(world: &WorldState) -> Optio
 }
 
 /// Derive the carried substantive fact watermark at the durable log prefix
-/// `world.log[..before]` for the task window `task_id`.
+/// `world.log[..before]`.
 ///
 /// `TaskState.latest_fact_seq` is ONE global 1-based append position, not a
 /// per-task counter: every `WorldState::record_fact` call advances it to the
@@ -483,14 +484,26 @@ fn check_orphan_checkpoints_have_no_dropped_landing(world: &WorldState) -> Optio
 /// `TaskInferredIdle { observed_seq: 0, latest_fact_seq: 0 }` after a
 /// transition is contradicted by the carried position). Meta events
 /// (`ObservationRecorded`, `TaskInferredIdle`, `TaskWaitStarted`) never move
-/// the watermark; their task stamp only anchors the reconstructed active
-/// window.
-fn derive_task_fact_watermark(world: &WorldState, before: usize, task_id: u64) -> u64 {
+/// the watermark.
+///
+/// The active projection window is reconstructed MONOTONICALLY from the log
+/// instead of being overwritten by every event's task stamp:
+/// - it starts at `TaskState::default().task_id` (`0`); real runs initialize
+///   the projection to task 1 and hand-built fixtures open directly on
+///   `task_id: 1` with no task-0 record, so the first task-scoped
+///   substantive event bootstraps the initial window forward (only while no
+///   window is tracked yet);
+/// - it advances only on a terminal `TaskLanded`/`TaskSuperseded` whose
+///   stamped id closes the tracked window (`active -> task_id + 1`), exactly
+///   the `start_next_task` step the engine performs right after that record;
+/// - meta events never touch the tracker, and stale task stamps on
+///   substantive events never move it backward. A delayed meta record from a
+///   superseded task therefore cannot rewind `active_task`, which would
+///   otherwise make that retired task's late `CommandFinished` count as a
+///   fact of the new lineage.
+fn derive_task_fact_watermark(world: &WorldState, before: usize) -> u64 {
     let mut watermark = 0u64;
-    // Reconstruct the active projection task as the log unfolds. Real runs
-    // anchor it at task 1; hand-built checker fixtures may start at any task,
-    // so seed the tracker with the queried task window.
-    let mut active_task = task_id;
+    let mut active_task = TaskState::default().task_id;
     for (i, ev) in world.log[..before].iter().enumerate() {
         let position = (i + 1) as u64; // events are 1-based append positions
         match ev {
@@ -504,7 +517,25 @@ fn derive_task_fact_watermark(world: &WorldState, before: usize, task_id: u64) -
             | SimEvent::TaskLanded { task_id: t, .. }
             | SimEvent::TaskSuperseded { task_id: t, .. } => {
                 watermark = position;
-                active_task = *t;
+                // Forward bootstrap of the first window: synthetic logs have
+                // no task-0 record and real runs set the projection to task 1
+                // before appending their first event.
+                if active_task == 0 {
+                    active_task = *t;
+                }
+                // A terminal event closes the tracked window; the engine then
+                // calls start_next_task, moving the projection to `t + 1`
+                // while preserving the watermark. Only a terminal matching
+                // the reconstructed window advances the tracker; a stale
+                // terminal for an older task does not move it (its fact
+                // position still advances the global scalar above).
+                if matches!(
+                    ev,
+                    SimEvent::TaskLanded { .. } | SimEvent::TaskSuperseded { .. }
+                ) && *t == active_task
+                {
+                    active_task = t + 1;
+                }
             }
             // Global fact with no task id; its append position advances the
             // active task's carried watermark.
@@ -512,35 +543,30 @@ fn derive_task_fact_watermark(world: &WorldState, before: usize, task_id: u64) -
                 watermark = position;
             }
             // A bare CommandFinished moves the scalar only when the completed
-            // command belongs to the active projection task (a stale command
-            // of a prior task completed after a transition does not).
+            // command belongs to the reconstructed active projection task —
+            // the same `cmd.task_id == world.task.task_id` test performed by
+            // `step_bridge`. A stale command of a prior task completed after
+            // a transition does not advance the new window's scalar.
             SimEvent::CommandFinished { cmd_id, .. } => {
-                let belongs_to_active = world
-                    .commands
-                    .iter()
-                    .find(|c| c.id == *cmd_id)
-                    .is_some_and(|c| c.task_id == active_task);
-                if belongs_to_active {
-                    watermark = position;
+                if let Some(cmd) = world.commands.iter().find(|c| c.id == *cmd_id) {
+                    // A leading completion before any task-scoped fact
+                    // bootstraps the window from the command's owning task:
+                    // every command row is stamped with the projection task
+                    // active when the command was issued.
+                    if active_task == 0 {
+                        active_task = cmd.task_id;
+                    }
+                    if cmd.task_id == active_task {
+                        watermark = position;
+                    }
                 }
             }
-            // Meta/inference events do not advance the substantive watermark,
-            // but their task stamp anchors the reconstructed active window.
-            SimEvent::ObservationRecorded { task_id: t, .. }
-            | SimEvent::TaskInferredIdle { task_id: t, .. }
-            | SimEvent::TaskWaitStarted { task_id: t, .. } => {
-                active_task = *t;
-            }
-        }
-        // A terminal task event is immediately followed by
-        // `start_next_task`, which moves the active projection to
-        // `task_id + 1` while preserving the watermark. The terminal event
-        // itself was appended under the old window, so the switch happens
-        // after processing it.
-        if let SimEvent::TaskLanded { task_id: t, .. }
-        | SimEvent::TaskSuperseded { task_id: t, .. } = ev
-        {
-            active_task = t + 1;
+            // Meta/inference events do not advance the substantive watermark
+            // and never anchor or rewind the reconstructed active window:
+            // their task stamp may belong to a delayed or retired window.
+            SimEvent::ObservationRecorded { .. }
+            | SimEvent::TaskInferredIdle { .. }
+            | SimEvent::TaskWaitStarted { .. } => {}
         }
     }
     watermark
@@ -597,7 +623,7 @@ fn check_absence_is_not_state(world: &WorldState) -> Option<String> {
         let SimEvent::ObservationRecorded { task_id, fact_seq } = ev else {
             continue;
         };
-        let watermark_at_obs = derive_task_fact_watermark(world, obs_idx, *task_id);
+        let watermark_at_obs = derive_task_fact_watermark(world, obs_idx);
         if *fact_seq > watermark_at_obs {
             return Some(format!(
                 "Observer recorded ObservationRecorded for task {task_id} at log #{} claiming fact_seq={fact_seq}, but the carried fact watermark at that point is only {watermark_at_obs}: the observation covers a fact appended after the observation (CausalObservationTimeBound shape)",
@@ -615,7 +641,7 @@ fn check_absence_is_not_state(world: &WorldState) -> Option<String> {
         else {
             continue;
         };
-        let derived_watermark = derive_task_fact_watermark(world, idx, *task_id);
+        let derived_watermark = derive_task_fact_watermark(world, idx);
 
         // (1) The cited observation watermark must name a real prior
         //     ObservationRecorded for this exact task and fact_seq.
@@ -725,13 +751,16 @@ fn check_cross_loop_ordering(world: &WorldState) -> Option<String> {
                 gate_idx + 1
             ));
         };
-        // (b) The cited checkpoint is the exact record at the global 1-based
-        //     position `checkpoint_seq - 1`: a `TurnCheckpoint` owned by this
-        //     task, self-consistently stamped with `checkpoint_seq`, naming
-        //     the gate commit, and strictly before the matching report. This
-        //     rejects a checkpoint at log position 1 stamped `seq: 7` (even
-        //     when the report and gate all cite 7) and a checkpoint window
-        //     belonging to another task.
+        // (b) The cited checkpoint is resolved by its global sequence as a
+        //     1-based append position: `checkpoint_seq` IS the 1-based log
+        //     position, so the corresponding 0-based `Vec` index is
+        //     `checkpoint_seq - 1` (see `exact_checkpoint_at`). The record
+        //     at that index must be a `TurnCheckpoint` owned by this task,
+        //     self-consistently stamped with `checkpoint_seq`, naming the
+        //     gate commit, and strictly before the matching report. This
+        //     rejects a checkpoint at log position 1 (0-based index 0)
+        //     stamped `seq: 7` (even when the report and gate all cite 7)
+        //     and a checkpoint window belonging to another task.
         if !exact_checkpoint_at(world, *checkpoint_seq, *task_id, commit, report_idx) {
             let cp_idx_desc = usize::try_from(*checkpoint_seq)
                 .ok()
@@ -1706,6 +1735,78 @@ mod tests {
         assert!(
             detail.contains("active task moved on") || detail.contains("active_task=2"),
             "detail must name the active-projection mismatch: {detail}"
+        );
+    }
+
+    // --- Codex R3 P1 regression tests (two evidence-identity findings) ---
+
+    /// R3 finding 1: a stale meta event stamped with a retired task must not
+    /// rewind the replayed `active_task` during watermark reconstruction.
+    ///
+    /// Codex's exact counterexample: task 1 is superseded at log position 2;
+    /// a delayed task-1 `ObservationRecorded` lands at position 3; task 1's
+    /// own `CommandFinished` lands at position 4 (its command row is owned
+    /// by the retired task-1 window); task 2's observation at position 5
+    /// claims the rewound watermark `4` and its `TaskInferredIdle` at
+    /// position 6 cites it. The monotonic replay keeps the active window at
+    /// task 2 after the supersede, so the stale position-4 completion does
+    /// not advance task 2's carried watermark (which stays at the position-2
+    /// transition). The position-5 observation claiming `fact_seq=4` then
+    /// covers a fact that did not exist at its append point and the whole
+    /// shape must be rejected as `AbsenceIsNotState`.
+    #[test]
+    fn stale_meta_event_does_not_rewind_active_window_watermark() {
+        let mut world = WorldState::default();
+        // Position 1: task 1's opening substantive fact.
+        world.log.push(SimEvent::ExecutionStarted { task_id: 1 });
+        // Position 2: task 1 is superseded; the projection moves to task 2.
+        world.log.push(SimEvent::TaskSuperseded {
+            task_id: 1,
+            reason: "superseded_by_task_two".to_string(),
+            commit: "c1".to_string(),
+        });
+        // Position 3: delayed observation still stamped with retired task 1.
+        world.log.push(SimEvent::ObservationRecorded {
+            task_id: 1,
+            fact_seq: 2,
+        });
+        // Position 4: task 1's command completion arrives after the transition.
+        world.commands.push(SimCommand {
+            id: 1,
+            task_id: 1,
+            kind: CommandKind::Stop,
+            status: CommandStatus::Succeeded,
+        });
+        world.log.push(SimEvent::CommandFinished {
+            cmd_id: 1,
+            succeeded: true,
+        });
+        // The active projection is now task 2.
+        world.task.task_id = 2;
+        // Position 5: task 2's observer claims the rewound watermark 4.
+        world.log.push(SimEvent::ObservationRecorded {
+            task_id: 2,
+            fact_seq: 4,
+        });
+        // Position 6: task 2's dispatcher infers idle citing that claim.
+        world.log.push(SimEvent::TaskInferredIdle {
+            task_id: 2,
+            observed_seq: 4,
+            latest_fact_seq: 4,
+        });
+
+        assert_eq!(
+            violation_id(&world),
+            Some(InvariantId::AbsenceIsNotState),
+            "stale meta rewind must let the Absence checker catch the \
+             future-fact observation/idle contradiction"
+        );
+        let detail = check_absence_is_not_state(&world).expect("absence violation");
+        assert!(
+            detail.contains("fact_seq=4") && detail.contains("only 2"),
+            "task-2 observation claiming 4 must be bounded by the carried \
+             watermark 2 (the stale task-1 CommandFinished at position 4 \
+             must not rewind/advance the active window): {detail}"
         );
     }
 }
