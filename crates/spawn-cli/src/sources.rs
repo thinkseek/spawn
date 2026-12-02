@@ -1598,29 +1598,23 @@ fn mission_mirror_within(
     if ref_commit(&staging, "refs/heads/main").is_none() {
         return failed(MainUnread::NoMain(source.to_string()));
     }
-    match std::fs::rename(&staging, &mirror) {
+    match publish_mirror(root, &mirror, &staging) {
         Ok(()) => Ok(mirror),
-        Err(_) if mirror_ready(&mirror) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            Ok(mirror)
-        }
-        Err(_) => match replace_broken_mirror(root, &mirror, &staging) {
-            Ok(()) => Ok(mirror),
-            Err(error) => failed(MainUnread::Failed(error)),
-        },
+        Err(error) => failed(MainUnread::Failed(error)),
     }
 }
 
-/// Put the clone in `staging` in place of what is at `mirror` but is no
-/// mirror (no `refs/heads/main`: a directory a crash or an earlier version
-/// left), under an exclusive lock (`<root>/.sources-mirror.lock`, made only
-/// here) so two callers never swap it at once. What is there is moved
-/// aside first ([`mirror_beside`], never followed if a link) and removed
-/// once the clone is in place; a mirror there by the time the lock is held
-/// is kept, and `staging` removed.
-fn replace_broken_mirror(root: &Path, mirror: &Path, staging: &Path) -> Result<(), WorkspaceError> {
+/// Publish the checked clone in `staging` as `mirror`, under an exclusive
+/// lock on `<root>/.sources-mirror.lock` (opened never through a link,
+/// [`spawn_host::open_lock_nofollow`]), so no two callers publish, or swap
+/// out, a mirror at once; the clone itself ran before, unlocked. A mirror
+/// there by the time the lock is held is kept, and `staging` removed.
+/// Anything else there (no `refs/heads/main`: a directory a crash or an
+/// earlier version left, or a link) is moved aside first ([`mirror_beside`],
+/// never followed) and removed once the clone is in place.
+fn publish_mirror(root: &Path, mirror: &Path, staging: &Path) -> Result<(), WorkspaceError> {
     let lock_path = root.join(".sources-mirror.lock");
-    let lock = std::fs::File::create(&lock_path)
+    let lock = spawn_host::open_lock_nofollow(&lock_path)
         .and_then(|lock| lock.lock().map(|()| lock))
         .map_err(|error| unavailable(format!("lock {}: {error}", lock_path.display())))?;
     if mirror_ready(mirror) {
@@ -1657,9 +1651,18 @@ fn replace_broken_mirror(root: &Path, mirror: &Path, staging: &Path) -> Result<(
 }
 
 /// Whether `mirror` is a repository holding `refs/heads/main`, as a mirror
-/// published by [`mission_mirror_within`] is.
+/// published by [`mission_mirror_within`] is: a directory of its own and a
+/// `HEAD` file in it, neither a link (a link to a repository elsewhere is
+/// no mirror of this root's), and the branch.
 fn mirror_ready(mirror: &Path) -> bool {
-    mirror.join("HEAD").is_file() && ref_commit(mirror, "refs/heads/main").is_some()
+    let unlinked = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| !meta.file_type().is_symlink())
+    };
+    unlinked(mirror).is_some_and(|meta| meta.is_dir())
+        && unlinked(&mirror.join("HEAD")).is_some_and(|meta| meta.is_file())
+        && ref_commit(mirror, "refs/heads/main").is_some()
 }
 
 /// A staging directory of this call's own beside `mirror`
@@ -5313,14 +5316,172 @@ mod tests {
         let timeout = std::time::Duration::from_secs(30);
 
         break_mirror();
-        let got = super::ensure_mirror_within(&root, Some(&source), timeout).expect("recovered");
-        assert_eq!(got, mirror);
+        let recovered =
+            super::ensure_mirror_within(&root, Some(&source), timeout).expect("recovered");
+        assert_eq!(recovered, mirror);
         whole("ensure_mirror_within");
 
         break_mirror();
         super::MissionWorkspaces::ensure_border_within(&root, &mirror, &source, timeout)
             .expect("recovered");
         whole("ensure_border_within");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A bare source repository under `base` whose `refs/heads/main` holds
+    /// one commit: the source and that commit.
+    fn seeded_source(base: &Path) -> (String, String) {
+        let git = |arguments: &[&str]| super::test_git(arguments).expect("git");
+        let seed = base.join("seed").to_string_lossy().to_string();
+        git(&["init", "-q", "--initial-branch=main", &seed]);
+        std::fs::write(base.join("seed/README.md"), "base\n").expect("write");
+        git(&["-C", &seed, "add", "-A"]);
+        git(&[
+            "-C",
+            &seed,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "base",
+        ]);
+        let source = base.join("source.git").to_string_lossy().to_string();
+        git(&["clone", "-q", "--bare", &seed, &source]);
+        let head = git(&["--git-dir", &source, "rev-parse", "refs/heads/main"]);
+        (source, head)
+    }
+
+    /// The names in `root`'s `.sources`.
+    fn sources_names(root: &Path) -> Vec<String> {
+        std::fs::read_dir(root.join(".sources"))
+            .expect(".sources")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    /// A link where the mirror goes, even to a whole repository holding
+    /// `refs/heads/main`, is no mirror of this root's: a clone replaces the
+    /// link, and the repository it pointed at is left as it was. A link
+    /// where the publishing lock goes is never opened through: the mirror
+    /// is refused, and the file it points at keeps its bytes.
+    #[test]
+    fn links_where_the_mirror_or_its_lock_goes_are_never_followed() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-linked-mirror-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let (source, head) = seeded_source(&base);
+        let elsewhere = base.join("elsewhere.git").to_string_lossy().to_string();
+        super::test_git(&["clone", "-q", "--bare", &source, &elsewhere]).expect("clone");
+        std::fs::write(Path::new(&elsewhere).join("marker"), "elsewhere\n").expect("marker");
+        let root = base.join("root");
+        let mirror = super::mirror_path(&root, Some(&source)).expect("the mirror's path");
+        let timeout = std::time::Duration::from_secs(30);
+
+        std::fs::create_dir_all(root.join(".sources")).expect(".sources");
+        std::os::unix::fs::symlink(&elsewhere, &mirror).expect("a linked mirror");
+        assert!(!super::mirror_ready(&mirror));
+        let replaced =
+            super::ensure_mirror_within(&root, Some(&source), timeout).expect("replaced");
+        assert_eq!(replaced, mirror);
+        let meta = std::fs::symlink_metadata(&mirror).expect("the mirror");
+        assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{meta:?}");
+        assert_eq!(
+            super::ref_commit(&mirror, "refs/heads/main"),
+            Some(head.clone())
+        );
+        assert!(!mirror.join("marker").exists());
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&elsewhere).join("marker")).expect("kept"),
+            "elsewhere\n"
+        );
+        assert_eq!(
+            super::ref_commit(Path::new(&elsewhere), "refs/heads/main"),
+            Some(head)
+        );
+        assert_eq!(sources_names(&root).len(), 1, "{:?}", sources_names(&root));
+
+        std::fs::remove_dir_all(root.join(".sources")).expect("remove .sources");
+        let kept = base.join("kept.txt");
+        std::fs::write(&kept, "keep\n").expect("kept");
+        let lock = root.join(".sources-mirror.lock");
+        std::fs::remove_file(&lock).expect("the lock file");
+        std::os::unix::fs::symlink(&kept, &lock).expect("a linked lock");
+        let refused = super::ensure_mirror_within(&root, Some(&source), timeout);
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(std::fs::read_to_string(&kept).expect("kept"), "keep\n");
+        assert!(std::fs::symlink_metadata(&mirror).is_err(), "no mirror");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Callers finding one broken mirror at once (a `HEAD` and junk, no
+    /// `refs/heads/main`) each clone, and publish under the lock: one moves
+    /// the broken one aside and its clone in, the rest find the mirror
+    /// whole and drop theirs. Every one gets it, and nothing (no clone, no
+    /// broken one) is left beside it.
+    #[test]
+    fn callers_finding_one_broken_mirror_at_once_all_get_it_whole() {
+        const CALLERS: usize = 6;
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-racing-broken-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let (source, head) = seeded_source(&base);
+        let root = base.join("root");
+        let mirror = super::mirror_path(&root, Some(&source)).expect("the mirror's path");
+        std::fs::create_dir_all(&mirror).expect("a broken mirror");
+        std::fs::write(mirror.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        std::fs::write(mirror.join("junk"), "junk\n").expect("junk");
+        assert!(!super::mirror_ready(&mirror));
+
+        let barrier = std::sync::Barrier::new(CALLERS);
+        let (barrier, at, from) = (&barrier, root.as_path(), source.as_str());
+        let mirrors: Vec<_> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    scope.spawn(move || {
+                        barrier.wait();
+                        super::ensure_mirror_within(
+                            at,
+                            Some(from),
+                            std::time::Duration::from_secs(30),
+                        )
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .map(|caller| caller.join().expect("a caller"))
+                .collect()
+        });
+        for got in mirrors {
+            assert_eq!(got.expect("every caller gets the mirror"), mirror);
+        }
+        assert_eq!(super::ref_commit(&mirror, "refs/heads/main"), Some(head));
+        assert!(!mirror.join("junk").exists(), "replaced whole");
+        let names = sources_names(&root);
+        assert_eq!(names.len(), 1, "the mirror alone: {names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.contains(".clone.") && !name.contains(".broken.")),
+            "{names:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

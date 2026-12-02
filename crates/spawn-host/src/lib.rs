@@ -75,7 +75,7 @@ pub use merkle_merge::{
     MergeSnapshotSpec, ShadowOracleSummary, build_merge_snapshot, classify_shadow_merge,
     merge_snapshots, merge_text_3way, merge_trees, predict_conflicts, validate_single_merge_base,
 };
-pub use process::{current_uid, undumpable};
+pub use process::{current_uid, open_lock_nofollow, undumpable};
 pub use reflink::{CloneKind, clone_or_copy, reflink_file, reflink_supported};
 pub use root::canonical_root;
 #[cfg(any(test, feature = "testing"))]

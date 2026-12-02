@@ -1344,16 +1344,18 @@ impl CasMerkleStore {
     /// taken as tracked too, as the base's are: scanned (and descended
     /// into) though an ignore rule matches it. A pending merge of main
     /// tracks main's tree so; a fast-forward taken up again after a crash
-    /// tracks the trees it was bringing the workspace to, and with
-    /// `tracked_runtime` a path one of them tracks is scanned though it is
-    /// an engine's runtime file or build output main does not track (the
-    /// target tracks it, so its entry is the target's).
+    /// tracks its head's tree and the trees it was bringing the workspace
+    /// to. In `recovery` (a fast-forward's), a path one of them tracks is
+    /// scanned though it is an engine's runtime file or build output main
+    /// does not track (that tree tracks it, so its entry is that tree's),
+    /// and a gitlink's directory one of them has files in, holding some,
+    /// is read for them.
     pub(crate) fn scan_workspace_tree_tracking(
         &self,
         workspace_dir: &Path,
         policy: &TrackedSetPolicy<'_>,
         tracked: &[&Digest],
-        tracked_runtime: bool,
+        recovery: bool,
     ) -> Result<Vec<ScannedEntry>, D6StoreError> {
         let base_map = self.flatten_opt_tree(policy.base_tree)?;
         let pending_map = self.flatten_trees(tracked)?;
@@ -1363,7 +1365,7 @@ impl CasMerkleStore {
             base_map: &base_map,
             pending_map: &pending_map,
             main_map: &main_map,
-            tracked_runtime,
+            recovery,
             matcher,
             entries: Vec::new(),
         };
@@ -1409,15 +1411,15 @@ impl CasMerkleStore {
     /// [`Self::verify_no_ignored_untracked_leaks`], every path of the
     /// `tracked` trees taken as tracked too
     /// ([`Self::scan_workspace_tree_tracking`]): never a leak, though an
-    /// ignore rule matches it, nor, with `tracked_runtime`, though it is an
-    /// engine's runtime file or build output main does not track.
+    /// ignore rule matches it, nor, in `recovery`, though it is an engine's
+    /// runtime file or build output main does not track.
     pub(crate) fn verify_no_ignored_untracked_leaks_tracking(
         &self,
         workspace_dir: &Path,
         candidate_tree: &Digest,
         policy: &TrackedSetPolicy<'_>,
         tracked: &[&Digest],
-        tracked_runtime: bool,
+        recovery: bool,
     ) -> Result<(), D6StoreError> {
         let base_map = self.flatten_opt_tree(policy.base_tree)?;
         let pending_map = self.flatten_trees(tracked)?;
@@ -1434,7 +1436,7 @@ impl CasMerkleStore {
             }
             let in_base = base_map.contains_key(rel_bytes) || pending_map.contains_key(rel_bytes);
             let in_both = (in_base && main_map.contains_key(rel_bytes))
-                || (tracked_runtime && pending_map.contains_key(rel_bytes));
+                || (recovery && pending_map.contains_key(rel_bytes));
             if matches_engine_runtime(rel_bytes) && !in_both {
                 return Err(D6StoreError::IgnoredLeak {
                     path: rel_str,
@@ -2135,10 +2137,12 @@ struct WorkspaceScanner<'a> {
     base_map: &'a BTreeMap<Vec<u8>, TreeEntry>,
     pending_map: &'a BTreeMap<Vec<u8>, TreeEntry>,
     main_map: &'a BTreeMap<Vec<u8>, TreeEntry>,
-    /// Whether a path `pending_map` tracks is kept though it is an
-    /// engine's runtime file or build output main does not track
-    /// ([`CasMerkleStore::scan_workspace_tree_tracking`]).
-    tracked_runtime: bool,
+    /// A fast-forward's recovery scan
+    /// ([`CasMerkleStore::scan_workspace_tree_tracking`]): a path
+    /// `pending_map` tracks is kept though it is an engine's runtime file
+    /// or build output main does not track, and a gitlink's directory it
+    /// has files in, holding some, is read for them.
+    recovery: bool,
     matcher: IgnoreMatcher,
     entries: Vec<ScannedEntry>,
 }
@@ -2174,10 +2178,17 @@ impl WorkspaceScanner<'_> {
             let ftype = meta.file_type();
 
             if ftype.is_dir() {
+                // A gitlink's directory is the gitlink, unless in recovery a
+                // tracked tree has files there and the directory holds
+                // some (a fast-forward replacing the gitlink with them cut
+                // short): then what is in it is read like any directory.
                 if let Some(TreeEntry {
                     kind: TreeEntryKind::Gitlink,
                     ..
                 }) = self.base_map.get(&rel_path)
+                    && !(self.recovery
+                        && has_descendant(self.pending_map, &rel_path)
+                        && fs::read_dir(entry.path())?.next().is_some())
                 {
                     let base_entry = &self.base_map[&rel_path];
                     if let Some(oid) = base_entry.gitlink_oid() {
@@ -2193,7 +2204,7 @@ impl WorkspaceScanner<'_> {
                     || has_descendant(self.pending_map, &rel_path);
                 let in_both_dir = (has_base_or_pending_dir
                     && has_descendant(self.main_map, &rel_path))
-                    || (self.tracked_runtime && has_descendant(self.pending_map, &rel_path));
+                    || (self.recovery && has_descendant(self.pending_map, &rel_path));
                 if (matches_engine_runtime(&rel_path) || matches_build_output(&rel_path))
                     && !in_both_dir
                 {
@@ -2249,10 +2260,10 @@ impl WorkspaceScanner<'_> {
     /// Whether `rel_path` (`in_base`: tracked by the base or a pending
     /// tree) counts as tracked by both the base and main, as an engine's
     /// runtime file or build output must be to be kept: or by a tracked
-    /// tree alone, when `tracked_runtime`.
+    /// tree alone, in recovery.
     fn in_both(&self, rel_path: &[u8], in_base: bool) -> bool {
         (in_base && self.main_map.contains_key(rel_path))
-            || (self.tracked_runtime && self.pending_map.contains_key(rel_path))
+            || (self.recovery && self.pending_map.contains_key(rel_path))
     }
 
     fn should_skip_leaf(

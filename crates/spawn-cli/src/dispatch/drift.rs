@@ -177,7 +177,7 @@ pub(super) fn react(
                             tags: Vec::new(),
                         },
                     );
-                    submit(store, principal, order)
+                    submit(store, principal, order, None)
                         .map(|_sent| format!("dispatch: {key} -> {}", drift.session_id))
                 });
                 lines.push(line.unwrap_or_else(|error| {
