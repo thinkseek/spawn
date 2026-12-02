@@ -269,6 +269,7 @@ test("a landing reads as what landed it: a task, a solve on the base, or a gated
     event: 40,
     commit: "453cc14134a1bd51459f0358bbc131eaf225a3bb",
     base: null,
+    pr: null,
     ...value,
   });
   assert.equal(landingLabel(landing({}), "2h ago"), "landed task #12 · 453cc14134 · 2h ago");
@@ -294,6 +295,44 @@ test("a landing reads as what landed it: a task, a solve on the base, or a gated
     landingLabel(landing({ kind: "owner_landing", task: null, commit: null, at_ms: null }), ""),
     "gated owner landing",
   );
+});
+
+test("a commit on main reads as a merge with its pull request, never as a task", () => {
+  const map = normalizeFeatureMap({
+    missions: [
+      {
+        id: 4,
+        features: [
+          feature({
+            evidence: {
+              landings: [
+                {
+                  kind: "main_commit",
+                  objective: null,
+                  task: null,
+                  event: null,
+                  at_ms: 1_795_954_742_000,
+                  commit: "9e2d4d28121a6dd8a2fa56adce3d8ddaa71de16e",
+                  base: null,
+                  pr: 304,
+                  commits: 148,
+                },
+              ],
+            },
+          }),
+        ],
+      },
+    ],
+  });
+  const landing = map.missions[0].features[0].evidence.landings[0];
+  assert.equal(landing.pr, 304);
+  assert.equal(landingLabel(landing, "1d ago"), "merged on main (PR #304) · 9e2d4d2812 · 1d ago");
+  assert.equal(landingLabel(landing, "", "zh"), "已合并进主干 (PR #304) · 9e2d4d2812");
+  assert.equal(
+    landingLabel({ ...landing, pr: null, commit: null }, ""),
+    "merged on main",
+  );
+  assert.ok(!landingLabel(landing, "").includes("task"));
 });
 
 test("sources keep their kind and stable reference, native or external", () => {

@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use super::{
     TruthCache, compute_or_get_truth_answer, resolve_truth_target, with_test_default_project,
 };
+use crate::config::FeatureCoverageSource;
 use crate::serve::answers;
+use crate::serve::feature_map::truth_target::mission_truth_target;
 
 struct TempRepo(PathBuf);
 
@@ -258,5 +260,143 @@ fn query_project_and_mission_resolution_enforces_boundaries() {
         let (st, body) = resolve_truth_target("project=default").unwrap_err();
         assert_eq!(st, 404);
         assert_eq!(body["code"], "project_not_found");
+    });
+}
+
+/// A mission's truth target is read only: a live repository in place, and
+/// on a deployment that serves a precomputed snapshot (no source tree) the
+/// deployment's own project, which the unscoped route reads too.
+#[test]
+fn a_mission_truth_target_is_resolved_read_only() {
+    let repo = TempRepo::new("mission-target");
+    write_fixture_repo(&repo.0, true, false);
+    let reg_path = repo.0.join("docs/feature-map/registry.json");
+    with_test_default_project(&repo.0, &reg_path, || {
+        let live = FeatureCoverageSource::LiveRepo {
+            root: PathBuf::from("/srv/mission"),
+            registry: PathBuf::from("/srv/mission/docs/feature-map/registry.json"),
+        };
+        assert_eq!(
+            mission_truth_target(live).expect("a live repository"),
+            (
+                PathBuf::from("/srv/mission"),
+                PathBuf::from("/srv/mission/docs/feature-map/registry.json")
+            )
+        );
+        let snapshot = FeatureCoverageSource::PrecomputedSnapshot {
+            snapshot_path: PathBuf::from("/srv/current/feature-coverage.json"),
+        };
+        assert_eq!(
+            mission_truth_target(snapshot.clone()).expect("the deployment's project"),
+            resolve_truth_target("").expect("the unscoped target")
+        );
+        let missing = repo.0.join("docs/feature-map/missing.json");
+        with_test_default_project(&repo.0, &missing, || {
+            let (status, body) = mission_truth_target(snapshot).unwrap_err();
+            assert_eq!(status, 404);
+            assert_eq!(body["code"], "registry_not_found");
+        });
+    });
+}
+
+/// R7 of the 11-30 capability map audit, through the real store and the
+/// route's own answer: `GET /api/features/truth?mission=4` on a deployment
+/// that serves a precomputed coverage snapshot (gcp-edge) answered the
+/// association write's 409 `registry_read_only` ("the association was not
+/// saved"), and the map page swallowed it. It is a read: Spawn's mission
+/// answers the deployment's own project, as the unscoped route does, and
+/// another project's mission whose registry is not here answers that.
+#[test]
+fn a_mission_scoped_truth_read_never_answers_the_write_refusal() {
+    let url = std::env::var("SPAWN_TEST_DATABASE_URL")
+        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
+    let schema = spawn_postgres::testing::TestSchema::new("feature_truth_mission");
+    let _store = spawn_postgres::PostgresStore::connect_in_schema_with_options(
+        &url,
+        &schema,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("a schema of its own, migrated");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let owner = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    let mut client =
+        postgres::Client::connect(&owner, postgres::NoTls).expect("the owner connects");
+    let repo = TempRepo::new("mission-route");
+    write_fixture_repo(&repo.0, true, false);
+    let reg_path = repo.0.join("docs/feature-map/registry.json");
+    let backlog = repo.0.join("rsi/backlog");
+    std::fs::create_dir_all(&backlog).unwrap();
+    // Mission 4 tracks Spawn's own repository (the canonical bare
+    // repository this host derives, as gcp-edge's mission 4 does); mission 6
+    // another project's. Both registries are on the old host's paths,
+    // absent here.
+    let spawn_repo = crate::config::canonical_spawn_mission_repo()
+        .expect("HOME or a SPAWN_* path names Spawn's own mission repository");
+    for (id, source, registry) in [
+        (
+            4_i64,
+            spawn_repo.display().to_string(),
+            "/srv/old-host/spawn-rsi/controllers/spawn/docs/feature-map/registry.json",
+        ),
+        (
+            6_i64,
+            "/srv/old-host/spawn-rsi/missions/supply-pa.git".to_string(),
+            "/srv/old-host/spawn-rsi/controllers/supply-pa/docs/feature-map/registry.json",
+        ),
+    ] {
+        client
+            .query_one(
+                "select spawn_control_record($1)",
+                &[
+                    &json!({"type": "mission.added", "id": id, "text": format!("mission {id}"),
+                          "origin": "human", "sources": [source]}),
+                ],
+            )
+            .expect("a mission");
+        client
+            .query_one(
+                "select spawn_mission_configure($1, $2, $3, $4, $5)",
+                &[
+                    &id,
+                    &"/g",
+                    &"gate",
+                    &None::<Value>,
+                    &json!({"backlog": backlog.display().to_string(), "resident": "rsi",
+                            "features": registry}),
+                ],
+            )
+            .expect("configured");
+    }
+    let snapshot = FeatureCoverageSource::PrecomputedSnapshot {
+        snapshot_path: repo.0.join("current/feature-coverage.json"),
+    };
+    crate::serve::with_reader_url(&owner, || {
+        crate::serve::with_test_feature_coverage_source(snapshot, || {
+            with_test_default_project(&repo.0, &reg_path, || {
+                let scoped = super::super::feature_truth_answer("mission=4");
+                assert_eq!(scoped.status, 200, "{}", scoped.body);
+                let body: Value = serde_json::from_str(&scoped.body).expect("json");
+                assert_eq!(body["registry_path"], reg_path.display().to_string());
+                assert_eq!(body["project"], "TruthSample");
+                let unscoped = super::super::feature_truth_answer("");
+                assert_eq!(unscoped.status, 200, "{}", unscoped.body);
+                assert_eq!(scoped.body, unscoped.body);
+                // Another project's registry this host cannot read is that
+                // read's own error, and a mission the store does not hold is
+                // a plain 404: never the association write's refusal.
+                let other = super::super::feature_truth_answer("mission=6");
+                assert_eq!(other.status, 400, "{}", other.body);
+                assert!(
+                    other.body.contains("not_a_coverage_registry"),
+                    "{}",
+                    other.body
+                );
+                let absent = super::super::feature_truth_answer("mission=99");
+                assert_eq!(absent.status, 404, "{}", absent.body);
+                for refused in [&other.body, &absent.body] {
+                    assert!(!refused.contains("registry_read_only"), "{refused}");
+                }
+            });
+        });
     });
 }
