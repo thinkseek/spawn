@@ -1381,9 +1381,20 @@ fn handle_stream(
     // The closure owns its Client clone; the outer `transport_client` stays
     // available for the spawn-failure refusal below.
     let session_client = transport_client.clone();
+    // R7 P2-9: the #444 server-error route attribution lives in a
+    // thread-local RequestScope installed by the serve boundary on THIS
+    // worker; thread-locals do not cross `thread::spawn`. Capture the
+    // canonical route before spawning and re-enter the scope as the first
+    // statement of the session thread so the pre-upgrade 502/503 branches
+    // in run_attach_thread record `/api/agents/:address/attach` instead of
+    // the root fallback `/`.
+    let request_route = spawn_core::server_error::current_route();
     let spawned = std::thread::Builder::new()
         .name("serve-attach".to_owned())
         .spawn(move || {
+            let _route_scope = request_route
+                .as_deref()
+                .map(spawn_core::server_error::enter_request_scope);
             let request = session_request
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -2141,12 +2152,36 @@ struct CloseDown {
     wait_echo: bool,
 }
 
+/// How [`begin_close`] treats frames already queued in [`WsOut`].
+///
+/// R7 P1-2: a graceful terminal event from the herdr side (a Herdr
+/// `Close` frame or a clean herdr EOF) means every complete frame already
+/// queued — including the final `Data("final output")` — is legitimate
+/// output the browser must receive BEFORE the 1000 Close, so those paths
+/// use [`CloseQueue::PreserveQueued`]. The same preservation applies to a
+/// plain client TCP FIN drain (R7 P2-3): the browser may still be draining
+/// a large final payload when it half-closes its write side.
+///
+/// The failure/stall arms (protocol error, backpressure watchdog, overflow,
+/// write failure) keep the historical truncation: a partially written frame
+/// tail is finished and later whole frames are dropped so the terminal Close
+/// is the last coherent frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseQueue {
+    /// Keep all complete queued frames; append the terminal Close after them.
+    PreserveQueued,
+    /// Truncate to the current frame boundary before appending the Close.
+    TruncateToCurrentFrame,
+}
+
 /// Queue a terminal close frame once. `close_sent`/`closing` are the
-/// session's state. The queue is first truncated at the current frame
-/// boundary (finish a partially written frame's tail, drop later whole
-/// frames) and the Close is appended through the cap-exempt
-/// [`WsOut::push_terminal_close`] path so a stalled 4 MiB queue can never
-/// suppress the terminal frame.
+/// session's state. With [`CloseQueue::TruncateToCurrentFrame`] the queue is
+/// first truncated at the current frame boundary (finish a partially written
+/// frame's tail, drop later whole frames); with
+/// [`CloseQueue::PreserveQueued`] every already-complete queued frame is
+/// retained and the Close is appended after them. The Close goes through the
+/// cap-exempt [`WsOut::push_terminal_close`] path so a stalled 4 MiB queue
+/// can never suppress the terminal frame.
 fn begin_close(
     out: &mut WsOut,
     close_sent: &mut bool,
@@ -2154,12 +2189,15 @@ fn begin_close(
     code: u16,
     reason: &[u8],
     now: Instant,
+    queue: CloseQueue,
 ) {
     if *close_sent {
         return;
     }
     *close_sent = true;
-    out.truncate_to_current_frame();
+    if queue == CloseQueue::TruncateToCurrentFrame {
+        out.truncate_to_current_frame();
+    }
     out.push_terminal_close(code, reason);
     *closing = Some(CloseDown {
         since: now,
@@ -2364,6 +2402,7 @@ fn run_session(
                     CLOSE_DRAIN,
                     b"server draining",
                     now,
+                    CloseQueue::TruncateToCurrentFrame,
                 );
             }
         }
@@ -2384,6 +2423,7 @@ fn run_session(
                         CLOSE_INTERNAL,
                         b"observe ack stall",
                         now,
+                        CloseQueue::TruncateToCurrentFrame,
                     );
                 }
             } else {
@@ -2401,6 +2441,7 @@ fn run_session(
                         CLOSE_INTERNAL,
                         b"observe write stall",
                         now,
+                        CloseQueue::TruncateToCurrentFrame,
                     );
                 }
             } else if out.pending_bytes() == 0 {
@@ -2445,6 +2486,7 @@ fn run_session(
                     CLOSE_INTERNAL,
                     b"herdr outbound write failed",
                     Instant::now(),
+                    CloseQueue::TruncateToCurrentFrame,
                 );
             }
         }
@@ -2532,6 +2574,7 @@ fn run_session(
                     CLOSE_INTERNAL,
                     b"herdr outbound write failed",
                     Instant::now(),
+                    CloseQueue::TruncateToCurrentFrame,
                 );
             }
         }
@@ -2615,6 +2658,7 @@ fn run_session(
                                     CLOSE_POLICY,
                                     b"only {\"type\":\"ack\",\"bytes\":n} is accepted",
                                     Instant::now(),
+                                    CloseQueue::TruncateToCurrentFrame,
                                 );
                             }
                         }
@@ -2629,6 +2673,7 @@ fn run_session(
                                 CLOSE_POLICY,
                                 b"binary frames are not accepted on an observe session",
                                 Instant::now(),
+                                CloseQueue::TruncateToCurrentFrame,
                             );
                         }
                     }
@@ -2671,6 +2716,7 @@ fn run_session(
                 error.code,
                 b"websocket protocol error",
                 Instant::now(),
+                CloseQueue::TruncateToCurrentFrame,
             );
         }
 
@@ -2700,6 +2746,10 @@ fn run_session(
                     CLOSE_NORMAL,
                     b"client closed read side",
                     Instant::now(),
+                    // R7 P2-3: a plain TCP FIN must not truncate a large
+                    // final payload the browser is still draining; keep every
+                    // complete queued frame and append the 1000 after them.
+                    CloseQueue::PreserveQueued,
                 );
                 if let Some(down) = closing.as_mut() {
                     down.wait_echo = false;
@@ -2775,6 +2825,11 @@ fn run_session(
                                 CLOSE_NORMAL,
                                 &close_reason_bytes(&reason),
                                 Instant::now(),
+                                // R7 P1-2: the herdr Close is a graceful
+                                // terminal event; complete frames already
+                                // queued (e.g. the final Data output) must
+                                // reach the browser before the 1000 Close.
+                                CloseQueue::PreserveQueued,
                             );
                             break;
                         }
@@ -2789,6 +2844,10 @@ fn run_session(
                                 CLOSE_NORMAL,
                                 b"terminal connection closed",
                                 Instant::now(),
+                                // R7 P1-2: a clean herdr EOF is graceful;
+                                // preserve queued complete output frames and
+                                // order the 1000 Close after them.
+                                CloseQueue::PreserveQueued,
                             );
                         }
                         break;
@@ -2803,6 +2862,7 @@ fn run_session(
                             CLOSE_INTERNAL,
                             b"terminal stream error",
                             Instant::now(),
+                            CloseQueue::TruncateToCurrentFrame,
                         );
                         break;
                     }
@@ -2829,6 +2889,7 @@ fn run_session(
                     CLOSE_TOO_BIG,
                     b"outbound queue limit",
                     Instant::now(),
+                    CloseQueue::TruncateToCurrentFrame,
                 );
             }
         }
@@ -3310,6 +3371,7 @@ mod tests {
             CLOSE_TOO_BIG,
             b"outbound queue limit",
             Instant::now(),
+            CloseQueue::TruncateToCurrentFrame,
         );
         assert!(close_sent, "begin_close marks the close sent");
         assert!(closing.is_some(), "begin_close arms the close-down state");
@@ -3413,6 +3475,7 @@ mod tests {
             CLOSE_TOO_BIG,
             b"outbound queue limit",
             Instant::now(),
+            CloseQueue::TruncateToCurrentFrame,
         );
         assert!(close_sent);
         assert!(
@@ -4159,5 +4222,674 @@ mod tests {
         drop(guards);
         // After release the peer can take again.
         let _again = take_slot(Some(ip)).expect("peer slot released");
+    }
+
+    // ── R7 (PR #460 R7 work order): CloseQueue preservation, plain-FIN
+    // large-payload ordering and #444 route-scope propagation. ──────────
+
+    /// One reassembled WebSocket message observed on the browser read side.
+    /// Server frames are always unmasked; fragmented binary/text messages
+    /// are grouped by their FIN chain.
+    #[derive(Debug, PartialEq, Eq)]
+    enum R7WsMessage {
+        Text(Vec<u8>),
+        Binary(Vec<u8>),
+        Close(u16, Vec<u8>),
+    }
+
+    /// Walk a server→browser byte stream into complete messages, reassembling
+    /// fragmented messages and decoding Close payloads. Panics on any
+    /// framing violation (the session must emit a coherent RFC 6455 stream).
+    fn r7_parse_ws_messages(wire: &[u8]) -> Vec<R7WsMessage> {
+        let mut messages = Vec::new();
+        let mut pos = 0;
+        let mut frag_opcode: Option<u8> = None;
+        let mut frag_payload: Vec<u8> = Vec::new();
+        while pos < wire.len() {
+            assert!(pos + 2 <= wire.len(), "truncated WS frame header at {pos}");
+            let first = wire[pos];
+            let second = wire[pos + 1];
+            pos += 2;
+            let fin = first & 0x80 != 0;
+            let opcode = first & 0x0f;
+            assert!(second & 0x80 == 0, "server frames must be unmasked");
+            let mut len = (second & 0x7f) as usize;
+            if len == 126 {
+                assert!(pos + 2 <= wire.len(), "truncated 126 length");
+                len = u16::from_be_bytes(wire[pos..pos + 2].try_into().unwrap()) as usize;
+                pos += 2;
+            } else if len == 127 {
+                assert!(pos + 8 <= wire.len(), "truncated 127 length");
+                let big_len = u64::from_be_bytes(wire[pos..pos + 8].try_into().unwrap());
+                len = usize::try_from(big_len).expect("WS payload length fits usize");
+                pos += 8;
+            }
+            assert!(
+                pos + len <= wire.len(),
+                "truncated WS payload: need {len} at {pos}"
+            );
+            let payload = wire[pos..pos + len].to_vec();
+            pos += len;
+            match opcode {
+                OP_CONTINUATION => frag_payload.extend_from_slice(&payload),
+                OP_TEXT | OP_BINARY => {
+                    frag_opcode = Some(opcode);
+                    frag_payload = payload;
+                }
+                OP_CLOSE => {
+                    let code = if payload.len() >= 2 {
+                        u16::from_be_bytes(payload[..2].try_into().unwrap())
+                    } else {
+                        0
+                    };
+                    let reason = if payload.len() > 2 {
+                        payload[2..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    messages.push(R7WsMessage::Close(code, reason));
+                    continue;
+                }
+                OP_PING | OP_PONG => {}
+                other => panic!("unexpected server WS opcode {other}"),
+            }
+            if fin && let Some(opcode) = frag_opcode.take() {
+                let assembled = std::mem::take(&mut frag_payload);
+                match opcode {
+                    OP_TEXT => messages.push(R7WsMessage::Text(assembled)),
+                    OP_BINARY => messages.push(R7WsMessage::Binary(assembled)),
+                    _ => {}
+                }
+            }
+        }
+        messages
+    }
+
+    /// Drain a browser socket on a dedicated thread; the first time `trigger`
+    /// appears in the accumulated server bytes, send one masked client Close
+    /// 1000 through a cloned writer so the session exits via the echoed-close
+    /// path instead of waiting out the 2 s CLOSE_GRACE. Returns the join
+    /// handle yielding every byte the browser received.
+    fn r7_spawn_auto_close_reader(
+        mut browser: std::net::TcpStream,
+        trigger: &[u8],
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        let mut writer = browser
+            .try_clone()
+            .expect("clone browser writer for the Close reply");
+        browser
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("browser read timeout");
+        let trigger = trigger.to_vec();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            let mut replied = false;
+            loop {
+                match browser.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        seen.extend_from_slice(&chunk[..read]);
+                        if !replied && r6_contains(&seen, &trigger) {
+                            replied = true;
+                            let close = masked_frame(
+                                OP_CLOSE,
+                                true,
+                                &[0x03, 0xE8],
+                                [0x11, 0x22, 0x33, 0x44],
+                            );
+                            let _ = writer.write_all(&close);
+                        }
+                    }
+                }
+            }
+            seen
+        })
+    }
+
+    /// Read one complete tiny_http response (headers + Content-Length body),
+    /// tolerating a keep-alive connection that stays open after the body.
+    fn r7_read_one_http_response(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            if let Some(marker) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                let header_end = marker + 4;
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_length = headers.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(length) = content_length
+                    && buf.len() >= header_end + length
+                {
+                    return buf;
+                }
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return buf,
+                Ok(read) => buf.extend_from_slice(&chunk[..read]),
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::TimedOut =>
+                {
+                    return buf;
+                }
+                Err(error) => panic!("reading tiny_http response: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn r7_run_session_herdr_close_preserves_data_before_1000() {
+        use std::net::TcpListener;
+
+        // R7 P1-2a: a graceful herdr Close immediately after the final Data
+        // frame is a terminal event, not a truncation point. The browser must
+        // observe ready(TEXT) -> "final output"(BINARY) -> 1000 Close with
+        // an empty reason, in that order, with the Close as the final bytes.
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+            conn.write_all(&r6_mock_wire_frame(7, 0, b"final output"))
+                .expect("mock writes final Data frame");
+            conn.write_all(&r6_mock_wire_frame(7, 2, &[]))
+                .expect("mock writes graceful herdr Close");
+            conn.flush().expect("mock flushes final frames");
+            r6_mock_read_until_close(conn, frames);
+        });
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "t1", 80, 24)
+            .expect("HerdrAttachStream::open against R7 close-preserve mock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let browser = std::net::TcpStream::connect(peer_addr).expect("connect browser peer");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+
+        // The herdr-Close path maps the empty WIRE_CLOSE payload to a 1000
+        // Close with no reason: wire prefix 88 02 03 e8.
+        let reader = r7_spawn_auto_close_reader(browser, &[0x88, 0x02, 0x03, 0xE8]);
+
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "t1",
+            StreamDeadline::Unbounded,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "session must exit on the echoed Close promptly, elapsed={elapsed:?}"
+        );
+
+        let seen = reader.join().expect("browser reader thread joined");
+        let messages = r7_parse_ws_messages(&seen);
+        assert_eq!(
+            messages.len(),
+            3,
+            "expected ready TEXT, final BINARY and 1000 Close: {seen:?}"
+        );
+        match &messages[0] {
+            R7WsMessage::Text(text) => {
+                let ready: Value = serde_json::from_slice(text).expect("ready frame is JSON");
+                assert_eq!(ready["type"], "ready");
+                assert_eq!(ready["mode"], "observe");
+            }
+            other => panic!("first message must be ready TEXT, got {other:?}"),
+        }
+        assert_eq!(
+            messages[1],
+            R7WsMessage::Binary(b"final output".to_vec()),
+            "the final Data payload must be preserved ahead of the Close"
+        );
+        assert_eq!(
+            messages[2],
+            R7WsMessage::Close(1000, Vec::new()),
+            "empty herdr Close reason maps to a 1000 Close with empty reason"
+        );
+        assert_eq!(
+            &seen[seen.len() - 4..],
+            &[0x88, 0x02, 0x03, 0xE8],
+            "the 1000 Close must be the final wire bytes: {seen:?}"
+        );
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, payload)| *channel == 7 && *kind == 2 && payload.is_empty()),
+            "the session must queue a channel-7 WIRE_CLOSE: {recorded:?}"
+        );
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_run_session_immediate_herdr_eof_preserves_ready_before_1000() {
+        use std::net::TcpListener;
+
+        // R7 P1-2b: the initial RESIZE (which produces `ready`) and a clean
+        // herdr EOF arrive before the browser has read anything. The
+        // PreserveQueued EOF arm must retain the never-flushed ready frame
+        // and order the 1000 Close carrying "terminal connection closed"
+        // after it (the R4 Truncate contract would have dropped the queue).
+        let (sock_path, dir, _mock_frames, mock) = spawn_r6_mock_herdr(|_conn, _frames| {
+            // No further frames: returning drops the mock UnixStream,
+            // delivering a clean EOF to the session.
+        });
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "t1", 80, 24)
+            .expect("HerdrAttachStream::open against immediate-EOF mock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let browser = std::net::TcpStream::connect(peer_addr).expect("connect browser peer");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+
+        // EOF Close: payload is code 1000 (03 e8) + 26-byte reason, so the
+        // frame header is 88 1c.
+        let reader = r7_spawn_auto_close_reader(browser, &[0x88, 0x1c, 0x03, 0xE8]);
+
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "t1",
+            StreamDeadline::Unbounded,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "echo-driven EOF close must exit promptly, elapsed={elapsed:?}"
+        );
+
+        let seen = reader.join().expect("browser reader thread joined");
+        let messages = r7_parse_ws_messages(&seen);
+        assert_eq!(
+            messages.len(),
+            2,
+            "expected ready TEXT then the EOF Close: {seen:?}"
+        );
+        match &messages[0] {
+            R7WsMessage::Text(text) => {
+                let ready: Value = serde_json::from_slice(text).expect("ready frame is JSON");
+                assert_eq!(ready["type"], "ready");
+                assert_eq!(ready["mode"], "observe");
+            }
+            other => panic!("first message must be ready TEXT, got {other:?}"),
+        }
+        match &messages[1] {
+            R7WsMessage::Close(code, reason) => {
+                assert_eq!(*code, 1000);
+                assert_eq!(reason, b"terminal connection closed");
+            }
+            other => panic!("second message must be the EOF Close, got {other:?}"),
+        }
+        assert!(
+            seen.ends_with(b"terminal connection closed"),
+            "the EOF reason must be the final wire bytes: {seen:?}"
+        );
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r7_run_session_plain_client_fin_preserves_large_payload_before_close() {
+        use std::net::{Shutdown, TcpListener};
+
+        // R7 P2-3: a plain client TCP FIN (no WS Close frame) while a ~2 MiB
+        // final output is still draining must preserve every queued binary
+        // fragment and append the 1000 Close with reason "client closed read
+        // side" AFTER the fully reassembled payload. Deterministic
+        // backpressure: shrink the session send buffer and the browser
+        // receive buffer, and gate the browser reader until the FIN has been
+        // issued so the large queue is provably unsent at the FIN arm.
+        const PAYLOAD_LEN: usize = 2 * 1024 * 1024;
+        let release_reader = Arc::new(AtomicBool::new(false));
+        let release_for_fin = Arc::clone(&release_reader);
+
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(move |conn, frames| {
+            let payload = vec![0xAB_u8; PAYLOAD_LEN];
+            conn.write_all(&r6_mock_wire_frame(7, 0, &payload))
+                .expect("mock writes the 2 MiB Data frame");
+            conn.flush().expect("mock flushes the big Data frame");
+            r6_mock_read_until_close(conn, frames);
+        });
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "t1", 80, 24)
+            .expect("HerdrAttachStream::open against large-payload mock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let browser = std::net::TcpStream::connect(peer_addr).expect("connect browser peer");
+        browser.set_nodelay(true).expect("browser TCP_NODELAY");
+        // Cap the browser kernel receive buffer (the gated reader does not
+        // read until the FIN has been issued). The requested size is doubled
+        // by the kernel, so this caps received-but-unread data at ~512 KiB.
+        let _ = rustix::net::sockopt::set_socket_recv_buffer_size(&browser, 256 * 1024);
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+        client
+            .set_nodelay(true)
+            .expect("session client TCP_NODELAY");
+        // Cap the session send buffer at ~128 KiB effective. Together the two
+        // hard caps keep at most ~640 KiB of the ~2.1 MiB stream in kernel
+        // buffers when the FIN arm runs, so well over 1 MiB is still queued
+        // in WsOut and the PreserveQueued Close path is deterministically
+        // exercised. These sizes also avoid the pathological ~41 ms
+        // ACK-clock pacing that 8 KiB/128 KiB tuning induces on this kernel
+        // (~540 KiB/s, which would let the 2 s CLOSE_GRACE backstop fire
+        // before the preserved tail drains); with 64 KiB/256 KiB the tail
+        // drains at loopback speed once the reader is released.
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&client, 64 * 1024);
+
+        // Gated reader: reads nothing until the FIN has been sent, capping
+        // how much of the payload the kernel can buffer on the browser side.
+        let reader_browser = browser.try_clone().expect("clone browser for gated reader");
+        let release_for_reader = Arc::clone(&release_reader);
+        let reader = std::thread::spawn(move || {
+            let mut stream = reader_browser;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("gated reader timeout");
+            while !release_for_reader.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => seen.extend_from_slice(&chunk[..read]),
+                }
+            }
+            seen
+        });
+
+        // FIN thread: give the session time to pull and start flushing the
+        // big payload, then half-close the browser write side (plain FIN)
+        // and release the reader for a full-speed drain.
+        let fin_browser = browser.try_clone().expect("clone browser for the FIN");
+        let fin_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            fin_browser
+                .shutdown(Shutdown::Write)
+                .expect("browser half-closes its write side (TCP FIN)");
+            release_for_fin.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "t1",
+            StreamDeadline::Unbounded,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "the large-payload FIN session must drain promptly, elapsed={elapsed:?}"
+        );
+        fin_thread.join().expect("FIN thread joined");
+
+        let seen = reader.join().expect("gated browser reader joined");
+        let messages = r7_parse_ws_messages(&seen);
+        assert_eq!(
+            messages.len(),
+            3,
+            "expected ready + one reassembled BINARY + FIN Close, got {} messages",
+            messages.len()
+        );
+        match &messages[0] {
+            R7WsMessage::Text(text) => {
+                let ready: Value = serde_json::from_slice(text).expect("ready frame is JSON");
+                assert_eq!(ready["type"], "ready");
+                assert_eq!(ready["mode"], "observe");
+            }
+            other => panic!("first message must be ready TEXT, got {other:?}"),
+        }
+        match &messages[1] {
+            R7WsMessage::Binary(payload) => {
+                assert_eq!(
+                    payload.len(),
+                    PAYLOAD_LEN,
+                    "the fragmented 2 MiB message must reassemble exactly"
+                );
+                assert!(
+                    payload.iter().all(|byte| *byte == 0xAB),
+                    "the reassembled payload must preserve every pattern byte"
+                );
+            }
+            other => panic!("second message must be the reassembled BINARY, got {other:?}"),
+        }
+        match &messages[2] {
+            R7WsMessage::Close(code, reason) => {
+                assert_eq!(*code, 1000);
+                assert_eq!(reason, b"client closed read side");
+            }
+            other => panic!("last message must be the FIN-arm Close, got {other:?}"),
+        }
+        assert!(
+            seen.ends_with(b"client closed read side"),
+            "the FIN Close reason must be the final wire bytes: tail={:?}",
+            &seen[seen.len().saturating_sub(40)..]
+        );
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, _payload)| *channel == 7 && *kind == 2),
+            "the plain-FIN arm must queue a channel-7 WIRE_CLOSE: {recorded:?}"
+        );
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R7 P2-9: the #444 server-error route attribution captured on the
+    /// serve boundary thread must be re-entered inside the spawned
+    /// `serve-attach` thread, so the pre-upgrade 502 (transport Severed)
+    /// and 503 (Draining) JSON refusals are spooled under
+    /// `/api/agents/:address/attach` instead of the `/` fallback.
+    ///
+    /// The process-global server-error sink is also installed by the #444
+    /// hook tests in `serve.rs`, whose serial lock is private to that test
+    /// module and `serve.rs` is outside this R7 change's four-file scope.
+    /// The assertion therefore runs in a re-execed single-test child whose
+    /// global sink is uncontended; the in-process test only awaits the
+    /// child verdict. The child executes the SAME real chain (tiny_http
+    /// Request → `run_attach_thread` → `respond_json_error` →
+    /// `json_response` → `capture_server_error` → spool).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test-only re-exec child marker
+    fn r7_attach_route_scope_propagates_to_502_and_503_spool() {
+        if std::env::var_os("SPAWN_R7_ROUTE_SPOOL_CHILD").is_some() {
+            r7_attach_route_spool_child();
+            return;
+        }
+        let exe = std::env::current_exe().expect("the running test executable path");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("serve::attach::tests::r7_attach_route_scope_propagates_to_502_and_503_spool")
+            .env("SPAWN_R7_ROUTE_SPOOL_CHILD", "1")
+            .env("RUST_BACKTRACE", "1")
+            .output()
+            .expect("re-exec this test as an isolated single-test child");
+        assert!(
+            output.status.success(),
+            "isolated route-spool child failed (status {:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[allow(clippy::too_many_lines)] // two full 502/503 chain iterations
+    fn r7_attach_route_spool_child() {
+        use std::net::TcpStream;
+
+        const ROUTE: &str = "/api/agents/:address/attach";
+
+        let seq = R6_MOCK_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let spool_dir = std::env::temp_dir().join(format!(
+            "pr460-r7-route-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&spool_dir).expect("create the R7 route spool directory");
+        let spool_path = spool_dir.join("server-errors.jsonl");
+
+        spawn_core::server_error::install(spawn_core::server_error::Spool::new(spool_path.clone()));
+
+        for (reason, expected_status, expected_message) in [
+            (
+                UpgradeRefused::Severed,
+                502_u16,
+                "transport could not hand over the client",
+            ),
+            (
+                UpgradeRefused::Draining,
+                503_u16,
+                "server is draining; reconnect to resume observe",
+            ),
+        ] {
+            // A real mock herdr backs the ActiveSession even though the
+            // refusal returns before any herdr frame is exchanged.
+            let (sock_path, herdr_dir, _mock_frames, mock) =
+                spawn_r6_mock_herdr(|_conn, _frames| {});
+            let herdr = HerdrAttachStream::open(&sock_path, ":address", 80, 24)
+                .expect("open the mock herdr for the route-scope case");
+
+            let server =
+                tiny_http::Server::http("127.0.0.1:0").expect("bind a real tiny_http test server");
+            let addr = server
+                .server_addr()
+                .to_ip()
+                .expect("the test server listens on an IP socket");
+
+            let mut raw = TcpStream::connect(addr).expect("raw upgrade client connects");
+            let request_wire = format!(
+                "GET {ROUTE} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            raw.write_all(request_wire.as_bytes())
+                .expect("write the raw WebSocket upgrade request");
+
+            let request = server
+                .recv()
+                .expect("tiny_http receives the attach request");
+
+            let client = crate::serve::transport::Client::test_refusing_upgrade(reason);
+            let slot = take_slot(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+                .expect("one loopback attach slot is available");
+            let guard = SessionGuard::enter();
+            let session = ActiveSession {
+                herdr,
+                _slot: slot,
+                _guard: guard,
+            };
+
+            // Mirror the R7 P2-9 prelude in handle_stream: the boundary
+            // thread owns the RequestScope; capture the canonical route and
+            // re-enter it as the first statement of the session thread.
+            let outer_scope = spawn_core::server_error::enter_request_scope(ROUTE);
+            let captured_route = spawn_core::server_error::current_route();
+            assert_eq!(captured_route.as_deref(), Some(ROUTE));
+
+            let session_thread = std::thread::spawn(move || {
+                let _route_scope = captured_route
+                    .as_deref()
+                    .map(spawn_core::server_error::enter_request_scope);
+                run_attach_thread(
+                    request,
+                    &client,
+                    session,
+                    "dGhlIHNhbXBsZSBub25jZQ==",
+                    false,
+                    ":address",
+                    StreamDeadline::Unbounded,
+                );
+            });
+            session_thread
+                .join()
+                .expect("the route-case session thread finishes");
+            drop(outer_scope);
+
+            let response = r7_read_one_http_response(&mut raw);
+            let response_text = String::from_utf8_lossy(&response);
+            let status_line = response_text.lines().next().unwrap_or("");
+            assert!(
+                status_line.starts_with(&format!("HTTP/1.1 {expected_status}")),
+                "case {reason:?}: expected HTTP {expected_status} status line, got: {response_text:?}"
+            );
+            assert!(
+                response_text.contains(expected_message),
+                "case {reason:?}: the JSON error message {expected_message:?} is missing: {response_text:?}"
+            );
+
+            mock.join().expect("route-case mock herdr thread joined");
+            let _ = std::fs::remove_dir_all(&herdr_dir);
+        }
+
+        spawn_core::server_error::flush_sink();
+        let records = spawn_core::server_error::read_records(&spool_path)
+            .expect("the R7 route spool is readable");
+        let route_records: Vec<&spawn_core::server_error::ServerErrorRecord> = records
+            .iter()
+            .filter(|record| record.route == ROUTE)
+            .collect();
+        assert_eq!(
+            route_records.len(),
+            2,
+            "the 502 and 503 refusals must each spool one record under {ROUTE:?}; all records={records:?}"
+        );
+        let mut statuses: Vec<u16> = route_records.iter().map(|record| record.status).collect();
+        statuses.sort_unstable();
+        assert_eq!(
+            statuses,
+            vec![502, 503],
+            "route records carry the refusal statuses"
+        );
+        for record in &route_records {
+            assert_eq!(
+                record.service,
+                spawn_core::server_error::Service::SpawnServe
+            );
+            assert!(
+                record
+                    .summary
+                    .contains("transport could not hand over the client")
+                    || record.summary.contains("server is draining"),
+                "unexpected captured summary: {}",
+                record.summary
+            );
+        }
+
+        spawn_core::server_error::uninstall();
+        let _ = std::fs::remove_dir_all(&spool_dir);
     }
 }

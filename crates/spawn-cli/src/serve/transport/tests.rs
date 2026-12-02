@@ -20,8 +20,8 @@ use super::{
     Ask, BoundServer, CLOSE_SENTINEL_LEN, ClientFraming, Clocks, Closing, Connection, Door,
     FrameError, Gate, Halt, MAX_ABORT_DEADLINES, MAX_CHUNK_SIZE_LINE, MAX_RELAY_CONTENT_LENGTH,
     MAX_RELAY_HEADER_BYTES, MAX_UPGRADE_TAIL, NEXT_ABORT_TOKEN, Open, PeerTable, Pending,
-    PendingReject, Rejecting, Relay, SCRATCH, SentinelFilter, Source, Step, StreamDeadline,
-    TransportAbort, UpgradeGrantFilter, UpgradeOutcome, UpgradeRefused, classify_request_line,
+    PendingReject, Rejecting, Relay, RequestLineInfo, SCRATCH, SentinelFilter, Source, Step,
+    StreamDeadline, TransportAbort, UpgradeGrantFilter, UpgradeOutcome, UpgradeRefused,
     closing_deadline_passed, mint_close_sentinel, parse_header_routing, reset,
     tiny_http_connection_closes,
 };
@@ -2738,8 +2738,10 @@ fn r6_header_line_control_bytes_and_spaced_field_name_are_raw_400() {
     ));
 }
 
-/// R6 P2-4 + P1-4 predicate table: `classify_request_line` (HEAD token with
-/// leading spaces; HTTP/1.0 third token) and
+/// R6 P2-4 + P1-4 predicate table (R7 P2-4 migrated to
+/// `RequestLineInfo::parse`): the request-line facts (HEAD token with the
+/// R7 byte-trim set SP/HT/VT/FF/CR/LF; HTTP/1.0 third token; the
+/// tiny_http WrongRequestLine reject set) and
 /// `tiny_http_connection_closes` mirror tiny_http client.rs:246-262 exactly:
 /// FIRST Connection header lowercased; `contains("close")` closes; else
 /// `contains("upgrade")` closes for the relay's bridge-lifetime latch; else
@@ -2747,25 +2749,57 @@ fn r6_header_line_control_bytes_and_spaced_field_name_are_raw_400() {
 /// HTTP/1.1 default keep alive.
 #[test]
 fn r6_request_line_and_connection_close_predicate_table() {
-    // (request line, expected is_head, expected http10). HTTP methods are
-    // case-sensitive tokens: only the canonical uppercase `HEAD` (with
-    // leading ASCII spaces skipped) sets is_head; lowercase `head` does
-    // not, matching tiny_http's Method parse.
-    let lines: &[(&[u8], bool, bool)] = &[
-        (b"GET / HTTP/1.1", false, false),
-        (b"HEAD /x HTTP/1.1", true, false),
-        (b"head /x HTTP/1.1", false, false),
-        (b"  HEAD /x HTTP/1.1", true, false),
-        (b"\tHEAD /x HTTP/1.1", false, false), // only SP is skipped, not HT
-        (b"GET / HTTP/1.0", false, true),
-        (b"POST /c HTTP/1.0", false, true),
-        (b"HEAD / HTTP/1.0", true, true),
-        (b"GET / HTTP/2.0", false, false), // only the literal HTTP/1.0 token
+    // (request line, expected is_head, expected http10, expected
+    // tiny_http_rejects). HTTP methods are case-sensitive tokens: only the
+    // canonical uppercase `HEAD` sets is_head; lowercase `head` does not,
+    // matching tiny_http's Method parse. R7 P2-4 trims SP/HT/VT/FF/CR/LF
+    // from BOTH ends before splitting on SP, so a leading TAB before HEAD
+    // now yields is_head=true (the R6 row pinned the old SP-only trim).
+    let lines: &[(&[u8], bool, bool, bool)] = &[
+        (b"GET / HTTP/1.1", false, false, false),
+        (b"HEAD /x HTTP/1.1", true, false, false),
+        (b"head /x HTTP/1.1", false, false, false),
+        (b"  HEAD /x HTTP/1.1", true, false, false),
+        (b"\tHEAD /x HTTP/1.1", true, false, false),
+        (b"GET / HTTP/1.0", false, true, false),
+        (b"POST /c HTTP/1.0", false, true, false),
+        (b"HEAD / HTTP/1.0", true, true, false),
+        (b"GET / HTTP/2.0", false, false, false), // HTTP/2.0 is a supported version token
+        // R7 P2-4 pinned trim/version/reject vectors.
+        (b"  GET / HTTP/1.0", false, true, false),
+        (b"\tHEAD / HTTP/1.1", true, false, false),
+        (b"  GET / HTTP/1.1  ", false, false, false),
+        (b"\x0bGET / HTTP/1.1\x0c", false, false, false),
+        (b"GET / HTTP/1.1\r", false, false, false),
+        (b"GET / HTTP/0.9", false, false, false),
+        (b"GET / HTTP/3.0", false, false, false),
+        (b"GET / HTTP/1.9", false, false, true), // unknown version -> WrongRequestLine
+        (b"GET /", false, false, true),          // missing version token
+        (b"GET", false, false, true),            // missing path + version
+        (b"GET /\xff HTTP/1.1", false, false, true), // non-ASCII line
+        // Embedded bare CR/LF inside the target stays lenient (R5 Fix A):
+        // three SP tokens with a supported version -> no tiny_http reject.
+        (
+            b"GET /api/session/x\rX-Injected:1 HTTP/1.1",
+            false,
+            false,
+            false,
+        ),
+        (
+            b"GET /api/session/x\nX-Injected:1 HTTP/1.1",
+            false,
+            false,
+            false,
+        ),
     ];
-    for (line, want_head, want_http10) in lines {
-        let (is_head, http10) = classify_request_line(line);
-        assert_eq!(is_head, *want_head, "is_head for {line:?}");
-        assert_eq!(http10, *want_http10, "http10 for {line:?}");
+    for (line, want_head, want_http10, want_rejects) in lines {
+        let info = RequestLineInfo::parse(line);
+        assert_eq!(info.is_head, *want_head, "is_head for {line:?}");
+        assert_eq!(info.http10, *want_http10, "http10 for {line:?}");
+        assert_eq!(
+            info.tiny_http_rejects, *want_rejects,
+            "tiny_http_rejects for {line:?}"
+        );
     }
 
     // (http10, FIRST Connection value ALREADY ASCII-lowercased, expected close)
@@ -3634,4 +3668,392 @@ fn r5steer_backend_broken_does_not_deliver_parked_reject() {
         !clean,
         "the client is reset with SO_LINGER=0, not closed cleanly"
     );
+}
+
+// ───────────── R7 Codex CR R6 verdict FIX: P1-1 / P2-4 / P2-5 / P2-6 ─────────────
+
+/// R7 P2-4: the request-line parser parity table named in the R7 work order.
+/// The broad 22-row matrix lives in
+/// `r6_request_line_and_connection_close_predicate_table`; this test pins the
+/// exact trim/version/reject contract plus two end-to-end routing teeth that
+/// the pre-R7 SP-only split got wrong (a leading TAB before HEAD hid the HEAD
+/// fact; leading spaces before `GET / HTTP/1.0` failed to latch the
+/// HTTP/1.0 close predicate).
+#[test]
+fn r7_request_line_info_parity_table() {
+    let parse = RequestLineInfo::parse;
+    // Work-order pins.
+    assert_eq!(
+        parse(b"  GET / HTTP/1.0"),
+        RequestLineInfo {
+            is_head: false,
+            http10: true,
+            tiny_http_rejects: false
+        }
+    );
+    assert_eq!(
+        parse(b"\tHEAD / HTTP/1.1"),
+        RequestLineInfo {
+            is_head: true,
+            http10: false,
+            tiny_http_rejects: false
+        }
+    );
+    assert_eq!(
+        parse(b"  GET / HTTP/1.1  "),
+        RequestLineInfo {
+            is_head: false,
+            http10: false,
+            tiny_http_rejects: false
+        }
+    );
+    // Unknown / missing version and missing path are WrongRequestLine.
+    assert!(parse(b"GET / HTTP/1.9").tiny_http_rejects);
+    assert!(parse(b"GET /").tiny_http_rejects);
+    assert!(parse(b"GET").tiny_http_rejects);
+    // Non-ASCII anywhere rejects.
+    assert!(parse(b"GET /\xff HTTP/1.1").tiny_http_rejects);
+    assert!(parse(b"GET / HTTP/1.1\xff").tiny_http_rejects);
+    // Supported version tokens tiny_http 0.12 accepts.
+    for version in [
+        b"HTTP/0.9".as_slice(),
+        b"HTTP/1.0",
+        b"HTTP/1.1",
+        b"HTTP/2.0",
+        b"HTTP/3.0",
+    ] {
+        let mut line = b"GET / ".to_vec();
+        line.extend_from_slice(version);
+        assert!(
+            !parse(&line).tiny_http_rejects,
+            "{version:?} must be a supported version"
+        );
+    }
+    // Embedded bare CR/LF inside the target stays lenient (R5 Fix A parity
+    // with the hostile-legacy integration vector: the injected segment has
+    // no SP after its colon, so the line still has exactly three SP tokens).
+    assert!(!parse(b"GET /x\rY:1 HTTP/1.1").tiny_http_rejects);
+    assert!(!parse(b"GET /x\nY:1 HTTP/1.1").tiny_http_rejects);
+    // VT/FF and trailing CR are line-trim whitespace.
+    assert!(!parse(b"\x0bGET / HTTP/1.1\x0c").tiny_http_rejects);
+    assert!(parse(b"HEAD /x HTTP/1.1\r").is_head);
+
+    // End-to-end tooth 1: a leading TAB before HEAD now carries is_head into
+    // the oversized-CL 413 (the R6 parser saw method `\tHEAD` and omitted the
+    // HEAD-only no-body rule).
+    let tab_head = b"\tHEAD /big HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n";
+    let err = parse_header_routing(&tab_head[..tab_head.len() - 4]).unwrap_err();
+    assert!(
+        matches!(err, FrameError::ContentTooLarge { is_head: true }),
+        "leading-TAB HEAD must parse as HEAD: {err:?}"
+    );
+
+    // End-to-end tooth 2: leading spaces before an HTTP/1.0 request line trim
+    // correctly and latch the tiny_http HTTP/1.0 default-close predicate.
+    let spaced_http10 = b"  GET / HTTP/1.0\r\n\r\n";
+    let routed = parse_header_routing(&spaced_http10[..spaced_http10.len() - 4]).unwrap();
+    assert!(
+        routed.connection_close,
+        "trimmed HTTP/1.0 defaults to close"
+    );
+    assert!(!routed.is_head);
+}
+
+/// R7 P1-1 cases (b) and (c): only the FIRST `Expect` header decides the
+/// 417 close latch, and `100-continue` (case-insensitive, OWS-trimmed) does
+/// not fail. A non-`100-continue` first Expect latches `connection_close` so
+/// the Open error table takes branch 4 for a later pipelined malformed block.
+#[test]
+fn r7_expect_first_value_latch_table() {
+    let routing_of = |wire: &[u8]| parse_header_routing(&wire[..wire.len() - 4]).unwrap();
+
+    // (b) `Expect: 100-continue` -> latch false on HTTP/1.1.
+    let routed = routing_of(b"GET /a HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n");
+    assert!(!routed.connection_close);
+
+    // Case-insensitive token and OWS trimming.
+    let routed = routing_of(b"GET /a HTTP/1.1\r\nExpect: 100-CONTINUE\r\n\r\n");
+    assert!(!routed.connection_close);
+    let routed = routing_of(b"GET /a HTTP/1.1\r\nExpect:  100-continue  \r\n\r\n");
+    assert!(!routed.connection_close);
+
+    // A non-100 first Expect fails -> close latch (tiny_http emits 417).
+    let routed = routing_of(b"GET /a HTTP/1.1\r\nExpect: unsupported\r\n\r\n");
+    assert!(routed.connection_close);
+    let routed = routing_of(b"GET /a HTTP/1.1\r\nExpect: nope\r\n\r\n");
+    assert!(routed.connection_close);
+    // An empty Expect value is not 100-continue: fail closed.
+    let routed = routing_of(b"GET /a HTTP/1.1\r\nExpect:\r\n\r\n");
+    assert!(routed.connection_close);
+
+    // (c) FIRST Expect wins: 100-continue first, unsupported second -> the
+    // second is ignored for the decision (still forwarded verbatim).
+    let routed =
+        routing_of(b"GET /a HTTP/1.1\r\nExpect: 100-continue\r\nExpect: unsupported\r\n\r\n");
+    assert!(
+        !routed.connection_close,
+        "the FIRST Expect (100-continue) must govern: {routed:?}"
+    );
+
+    // Reverse order: the first unsupported value governs even though a later
+    // 100-continue is present.
+    let routed =
+        routing_of(b"GET /a HTTP/1.1\r\nExpect: unsupported\r\nExpect: 100-continue\r\n\r\n");
+    assert!(
+        routed.connection_close,
+        "the FIRST Expect (unsupported) must govern: {routed:?}"
+    );
+
+    // The Expect latch composes with (does not suppress) the Connection
+    // predicate: 100-continue plus `Connection: close` still closes.
+    let routed =
+        routing_of(b"GET /a HTTP/1.1\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n");
+    assert!(routed.connection_close);
+}
+
+/// R7 P1-1 case (a): `Expect: unsupported` on request 1 plus a malformed
+/// pipelined header block in the same read slice must take Open branch 4 via
+/// the latched `bridge_will_close`: the relay parks/appends NO 400, forwards
+/// exactly request 1 to the bridge and half-closes the bridge write. The
+/// bridge's own 417 is then pumped to the client as the sole response.
+#[test]
+fn r7_expect_unsupported_pipelined_malformed_only_417() {
+    let (mut open, mut page, mut backend) = r6_open_fixture();
+    let request1 = b"GET /attach HTTP/1.1\r\nHost: x\r\nExpect: unsupported\r\n\r\n";
+    let bad2 = b"GET /two HTTP/1.1\r\nX-Bad: \x01\r\n\r\n";
+    page.write_all(&[request1.as_slice(), bad2.as_slice()].concat())
+        .expect("write Expect request + pipelined malformed block");
+
+    let mut clock = r6_now_clock();
+    let step = open.turn(true, false, &mut [0u8; 8192], &mut clock);
+    assert!(
+        matches!(step, Step::Keep),
+        "branch-4 turn keeps the loop: {step:?}"
+    );
+    assert!(open.bridge_used, "request 1 reached the bridge");
+    assert!(
+        open.bridge_will_close,
+        "the first unsupported Expect latches bridge_will_close"
+    );
+    assert!(open.client_ended);
+    assert!(
+        open.pending_reject.is_none(),
+        "branch 4 parks no relay 400 behind the bridge's 417"
+    );
+    assert!(open.bridge_told, "the bridge write side is half-closed");
+
+    // The mock tiny_http reads exactly request 1 and observes the clean FIN.
+    let (seen, clean) = read_out(&mut backend);
+    assert_eq!(seen, request1, "the bridge got exactly the Expect request");
+    assert!(clean, "the bridge read ends cleanly after request 1");
+
+    // tiny_http's own 417 (request.rs:162-170) is the response the client
+    // must receive, and it is the ONLY one.
+    let bridge_417 =
+        b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    backend
+        .write_all(bridge_417)
+        .expect("bridge writes its 417");
+    backend
+        .shutdown(Shutdown::Write)
+        .expect("bridge closes its write after the 417");
+
+    // Turn 2 pumps the bridge 417 to the real client through the same path.
+    let step = open.turn(false, true, &mut [0u8; 8192], &mut clock);
+    assert!(
+        matches!(step, Step::Keep),
+        "the 417 pump keeps the loop: {step:?}"
+    );
+    let mut client_got = vec![0_u8; bridge_417.len()];
+    page.read_exact(&mut client_got)
+        .expect("the client reads the bridge 417 bytes");
+    assert_eq!(
+        &client_got, bridge_417,
+        "the client receives exactly the bridge's 417, byte-for-byte"
+    );
+    assert!(
+        !client_got.windows(3).any(|w| w == b"400"),
+        "no relay-appended 400 may ride after the 417: {client_got:?}"
+    );
+    assert!(open.pending_reject.is_none());
+
+    // Turn 3 observes the bridge's clean EOF after the 417 close.
+    let step = open.turn(false, true, &mut [0u8; 8192], &mut clock);
+    assert!(
+        matches!(step, Step::BackendEnded),
+        "the bridge close after 417 ends the backend: {step:?}"
+    );
+}
+
+/// R7 P2-5: the chunk CRLF arms emit CR and LF atomically. A `\rX` pair in
+/// one slice is a BadRequest with ZERO bytes appended (the R6 arm pushed the
+/// CR before validating the LF); a lone `\r` at a slice boundary is deferred
+/// with zero output and only paired with the next `\n`; the same contract
+/// holds for both the per-chunk and the final zero-chunk CRLF states.
+#[test]
+fn r7_chunk_crlf_atomic_no_malformed_bytes() {
+    // One-slice `\rX` in the fresh state: error and zero emitted bytes, and
+    // the state is left at `seen_cr = false` (no partial transition).
+    for fresh in [
+        ClientFraming::ChunkedChunkCrlf { seen_cr: false },
+        ClientFraming::ChunkedFinalCrlf { seen_cr: false },
+    ] {
+        let mut framing = fresh;
+        let mut out = Vec::new();
+        let err = framing.feed(b"\rX", &mut out).unwrap_err();
+        assert!(matches!(err, FrameError::BadRequest), "{err:?}");
+        assert!(
+            out.is_empty(),
+            "no CR may be emitted before LF validation: {out:?}"
+        );
+        match framing {
+            ClientFraming::ChunkedChunkCrlf { seen_cr }
+            | ClientFraming::ChunkedFinalCrlf { seen_cr } => {
+                assert!(!seen_cr, "a rejected two-byte pair must not latch seen_cr");
+            }
+            other => panic!("the state must remain a CRLF state after the error: {other:?}"),
+        }
+    }
+
+    // Pre-latched seen_cr with a wrong next byte: error, still zero output.
+    for latched in [
+        ClientFraming::ChunkedChunkCrlf { seen_cr: true },
+        ClientFraming::ChunkedFinalCrlf { seen_cr: true },
+    ] {
+        let mut framing = latched;
+        let mut out = Vec::new();
+        let err = framing.feed(b"X", &mut out).unwrap_err();
+        assert!(matches!(err, FrameError::BadRequest), "{err:?}");
+        assert!(
+            out.is_empty(),
+            "the deferred CR must never be emitted on a bad LF: {out:?}"
+        );
+    }
+
+    // Cross-slice happy path for the per-chunk CRLF: lone CR emits nothing,
+    // then the LF completes exactly one atomic `\r\n` and moves to ChunkedSize.
+    let mut framing = ClientFraming::ChunkedChunkCrlf { seen_cr: false };
+    let mut out = Vec::new();
+    framing.feed(b"\r", &mut out).unwrap();
+    assert!(
+        out.is_empty(),
+        "a lone boundary CR is deferred, not emitted"
+    );
+    assert!(
+        matches!(framing, ClientFraming::ChunkedChunkCrlf { seen_cr: true }),
+        "the lone CR latches seen_cr"
+    );
+    framing.feed(b"\n", &mut out).unwrap();
+    assert_eq!(out, b"\r\n", "the cross-slice pair emits exactly one CRLF");
+    assert!(
+        matches!(framing, ClientFraming::ChunkedSize { .. }),
+        "the chunk CRLF transitions to the next size line"
+    );
+
+    // One-slice happy path for the final CRLF transitions back to Headers.
+    let mut framing = ClientFraming::ChunkedFinalCrlf { seen_cr: false };
+    let mut out = Vec::new();
+    framing.feed(b"\r\n", &mut out).unwrap();
+    assert_eq!(out, b"\r\n");
+    assert!(
+        matches!(framing, ClientFraming::Headers { .. }),
+        "the final CRLF returns to Headers for pipelining"
+    );
+
+    // Cross-slice happy path for the final CRLF via the latched arm.
+    let mut framing = ClientFraming::ChunkedFinalCrlf { seen_cr: true };
+    let mut out = Vec::new();
+    framing.feed(b"\n", &mut out).unwrap();
+    assert_eq!(out, b"\r\n");
+    assert!(matches!(framing, ClientFraming::Headers { .. }));
+
+    // End-to-end regression: a complete chunked body with its CRLFs split
+    // across arbitrary feed boundaries forwards byte-exactly.
+    let wire =
+        b"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    let mut framing = ClientFraming::new();
+    let mut out = Vec::new();
+    // Feed one byte at a time through the whole message.
+    for byte in wire {
+        framing.feed(std::slice::from_ref(byte), &mut out).unwrap();
+    }
+    assert_eq!(
+        out, wire,
+        "byte-at-a-time feeding must forward the whole message"
+    );
+    assert!(matches!(framing, ClientFraming::Headers { .. }));
+}
+
+/// R7 P2-6: the 10 s upgrade handshake budget is checked at the TOP of
+/// `upgrading_turn` (point 1), before any filtered 101 byte is written and
+/// before the `filter.complete() && down.is_empty()` grant arm. A backdated
+/// `started` with a complete filter therefore refuses `UpgradeRefused::Missing`
+/// (not Severed), resets the client with zero bytes sent, removes the
+/// connection and delivers the refusal on the done channel.
+#[test]
+fn r7_upgrading_handshake_timeout_fails_missing_before_grant() {
+    let (open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(())
+    );
+
+    let block = upgrade_wire_block(UPGRADE_GRANT_NONCE, UPGRADE_ACCEPT, false);
+    {
+        let Some(Connection::Upgrading(up)) = relay.connections.get_mut(&0) else {
+            panic!("the begin ack must install Connection::Upgrading");
+        };
+        // The exact grant condition is satisfied: the whole 101 block has
+        // passed the grant filter and no filtered tail is queued.
+        let filtered = up.filter.feed(&block);
+        assert!(!filtered.is_empty());
+        assert!(up.filter.complete());
+        assert!(up.open.down.is_empty());
+        // R7 P2-6: the handshake started 11 s ago (> 10 s budget).
+        up.started = Instant::now().checked_sub(Duration::from_secs(11)).unwrap();
+    }
+
+    relay.turn(0, false, false, Instant::now());
+    assert!(
+        !relay.connections.contains_key(&0),
+        "the expired handshake refuses and removes the handoff"
+    );
+    assert!(gate.severed(), "the fail path severs the client gate");
+    match done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("done outcome")
+    {
+        UpgradeOutcome::Refused(reason) => {
+            assert_eq!(
+                reason,
+                UpgradeRefused::Missing,
+                "handshake timeout is Missing"
+            );
+        }
+        UpgradeOutcome::Granted(_) => panic!("an expired handshake must never grant"),
+    }
+
+    // Zero client bytes were ever written (the filtered block was dropped in
+    // setup and the point-1 guard fires before the write pump); the reset is
+    // an RST, so the peer sees an empty failed read rather than a clean EOF.
+    let (seen, clean) = read_out(&mut page);
+    assert!(
+        seen.is_empty(),
+        "no 101 byte may reach the client after timeout: {seen:?}"
+    );
+    assert!(!clean, "the timeout fail resets with SO_LINGER=0");
 }
