@@ -8,11 +8,15 @@
 //! `workspace` repository plus a 40-hex base commit, and an unattended job
 //! charges an L0 (`tmpfs_mb`) or L1 (`scratch_mb`) tier while running under
 //! the namespace jail. Enqueue ranks the fleet with
-//! [`spawn_core::node_proto::recovery::rank_nodes_for_agent`] and pins the
-//! chosen node through `spec.target_node_id`; recover runs the closed
+//! [`spawn_core::node_proto::recovery::rank_nodes_for_agent`], assigns the
+//! winner's exact cell, and pins only when the operator names a target
+//! (attended jobs always name their operator node; an unattended fleet arm
+//! leaves `target_node_id` null so a host fault can fail over). Recover
+//! stays inside the old job's cell, runs the closed
 //! [`spawn_core::node_proto::recovery::RemoteRecoveryPlan`] and asks the
-//! owner-only SQL `spawn_remote_job_recover` to fence the old lease, merge
-//! the durable checkpoint and requeue a pinned successor.
+//! owner-only SQL `spawn_remote_job_recover` to fence the old lease, rewrite
+//! the successor's `inputs.terminal`, merge the durable checkpoint and
+//! enqueue a single canonical successor (repeat calls dedupe to it).
 //!
 //! The pure seam is `spawn_core::node_proto::agent`: who may run an agent
 //! job (`agent::eligible`, owner decision 5A, which the ledger's
@@ -60,6 +64,19 @@ const DEFAULT_TMPFS_MB: i64 = 32_768;
 
 /// Default workspace repository slug when `--workspace-repo` is absent.
 const DEFAULT_WORKSPACE_REPO: &str = "spawn";
+
+/// Resolved placement of a new enqueue, in tuple order:
+/// `(attended_on, cell_id, target_node_id, prompt_mode, tmpfs_mb,
+/// eligible_count, preferred_winner)`.
+type Placement = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    PromptMode,
+    i64,
+    usize,
+    Option<RecoveryTarget>,
+);
 
 /// Input specification for enqueueing a remote agent job (`kind = 'agent'`).
 #[derive(Debug, Clone)]
@@ -334,17 +351,16 @@ fn run_enqueue(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
 
     let job_id = next_job_id("agent");
 
-    // Placement and pin differ by attendance class (AR-5C): an unattended job
-    // ranks namespace-jailed nodes and is pinned to the best; an attended job
-    // is pinned to the named operator node and needs no jail/tier.
-    let placement: (
-        Option<String>,
-        Option<String>,
-        PromptMode,
-        i64,
-        usize,
-        Option<RecoveryTarget>,
-    ) = if attended {
+    // Placement and pin differ by attendance class (AR-5C) and by whether the
+    // operator named a target (R2-2/R2-3):
+    //   * attended            -> the named operator node, its cell, pinned;
+    //   * unattended + target -> the named node after the same eligibility
+    //                             rank gate, its cell, pinned;
+    //   * unattended no target-> fleet rank, cell inherited from the winner,
+    //                             and NO `target_node_id` pin so a host fault
+    //                             can fail over to another cell peer.
+    // The tuple order is documented on [`Placement`].
+    let placement: Placement = if attended {
         let wanted = parsed.target_node.as_deref().ok_or_else(|| {
             format!("--attendance attended requires --target-node <name-or-id>\n{USAGE}")
         })?;
@@ -375,9 +391,49 @@ fn run_enqueue(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
         let chosen = ranked.into_iter().next();
         (
             Some(node.name.clone()),
+            Some(node.cell_id.clone()),
             Some(node_id),
             PromptMode::Interactive,
             0,
+            1,
+            chosen,
+        )
+    } else if let Some(wanted) = parsed.target_node.as_deref() {
+        // R2-2: an explicit unattended target gets the same closed eligibility
+        // gate as a ranked winner (active, not drained/degraded, namespace
+        // jail + runtime 2 + a free engine slot) before we pin and assign cell.
+        let node = nodes
+            .iter()
+            .find(|node| node.name.as_str() == wanted || node.node_id.as_deref() == Some(wanted))
+            .ok_or_else(|| format!("target node {wanted:?} not found"))?;
+        let node_id = node
+            .node_id
+            .clone()
+            .ok_or_else(|| format!("target node {wanted:?} lacks a node id"))?;
+        let candidate = node_v1_to_candidate(node, engine)
+            .ok_or_else(|| format!("target node {wanted:?} has no parseable node spec"))?;
+        let ranked = rank_nodes_for_agent(
+            &[candidate],
+            engine,
+            Attendance::Unattended,
+            Some(&base),
+            None,
+        );
+        if ranked.is_empty() {
+            return Err(format!(
+                "node {:?} is not eligible for an unattended {engine} job (active, not \
+                 drained or degraded, namespace-jailed agent-runtime 2 with a free \
+                 agent_{engine} slot)",
+                node.name
+            ));
+        }
+        let chosen = ranked.into_iter().next();
+        (
+            None,
+            Some(node.cell_id.clone()),
+            Some(node_id),
+            PromptMode::Oneshot,
+            DEFAULT_TMPFS_MB,
             1,
             chosen,
         )
@@ -391,21 +447,31 @@ fn run_enqueue(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
         );
         let eligible_count = ranked.len();
         let chosen = ranked.first().cloned();
-        let target_node_id = chosen.as_ref().map(|target| target.node_id.clone());
+        // R2-2: the job's cell is the winner's exact cell so the ledger's
+        // cell-scoped grant scan (`j.cell_id = v_n.cell_id`) can place it.
+        // R2-3: no `target_node_id` pin on the fleet arm.
+        let cell_id = chosen.as_ref().and_then(|target| {
+            nodes
+                .iter()
+                .find(|node| node.node_id.as_deref() == Some(target.node_id.as_str()))
+                .map(|node| node.cell_id.clone())
+        });
         (
             None,
-            target_node_id,
+            cell_id,
+            None,
             PromptMode::Oneshot,
             DEFAULT_TMPFS_MB,
             eligible_count,
             chosen,
         )
     };
-    let (attended_on, target_node_id, prompt_mode, tmpfs_mb, eligible_count, preferred) = placement;
+    let (attended_on, cell_id, target_node_id, prompt_mode, tmpfs_mb, eligible_count, preferred) =
+        placement;
 
     let spec = RemoteAgentJobSpec {
         job_id: job_id.clone(),
-        cell_id: None,
+        cell_id,
         priority: None,
         mission_id: None,
         task_id: None,
@@ -564,6 +630,16 @@ fn checkpoint_row_to_state(row: &RemoteCheckpointRow) -> Result<RemoteCheckpoint
     })
 }
 
+/// Classify the origin node's health for the recovery planner (R2-4).
+///
+/// An active, non-drained, non-degraded origin is `Online`: whether its live
+/// terminal is still adoptable is read from the job's last projected progress
+/// — a `Leased` row means the lease (and the spawn-hc PTY cgroup) is the
+/// current one, so the plan is `SameHostHotAdopt`; a queued/dead-lettered
+/// job has no live lease and a checkpoint native session drives
+/// `SameHostNativeResume`. The previous catch-all mapped every active origin
+/// to `LostOrRevoked`, making both same-host plans unreachable and excluding
+/// the attended operator's own node from its recovery ranking.
 fn origin_health_for_job(
     nodes: &[NodeV1],
     origin_id: &str,
@@ -573,20 +649,64 @@ fn origin_health_for_job(
         .iter()
         .find(|node| node.node_id.as_deref() == Some(origin_id))
     {
-        Some(node) if node.drained => HostHealth::Drained,
-        Some(node) if !matches!(node.status, NodeStatus::Active) || node.lost_recorded => {
+        None => HostHealth::LostOrRevoked,
+        Some(node)
+            if !matches!(node.status, NodeStatus::Active)
+                || node.lost_recorded
+                || node.degraded =>
+        {
             HostHealth::LostOrRevoked
         }
-        Some(_)
-            if matches!(
-                progress,
-                RemoteJobProgress::Cancelled | RemoteJobProgress::Queued { .. }
-            ) =>
-        {
-            HostHealth::Fenced
-        }
-        Some(_) | None => HostHealth::LostOrRevoked,
+        Some(node) if node.drained => HostHealth::Drained,
+        Some(_) if matches!(progress, RemoteJobProgress::Cancelled) => HostHealth::Fenced,
+        Some(_) => HostHealth::Online {
+            terminal_alive: matches!(progress, RemoteJobProgress::Leased { .. }),
+        },
     }
+}
+
+/// Resolve an explicit `recover --target-node <name-or-id>` to its node id
+/// (R2-2). The target must exist, sit in the old job's exact cell, and pass
+/// the same closed eligibility rank gate as a planner-chosen target — active,
+/// not drained/degraded, runtime-2/jail/capacity gates and the job's
+/// attendance binding. Every error here is returned BEFORE the SQL recover
+/// call; `spawn_remote_job_recover` repeats the cell/attendance check as the
+/// backstop and returns `ineligible_target` on any mismatch.
+fn resolve_explicit_recovery_target(
+    nodes: &[NodeV1],
+    wanted: &str,
+    old_job_id: &str,
+    job_cell: &str,
+    engine: &str,
+    attendance: Attendance<'_>,
+    base_commit: Option<&str>,
+) -> Result<String, String> {
+    let node = nodes
+        .iter()
+        .find(|node| node.name == wanted || node.node_id.as_deref() == Some(wanted))
+        .ok_or_else(|| format!("target node {wanted:?} not found"))?;
+    if node.cell_id != job_cell {
+        return Err(format!(
+            "target node {wanted:?} is in cell {:?} but job {old_job_id} is in cell {:?}; \
+             recovery cannot cross cells",
+            node.cell_id, job_cell
+        ));
+    }
+    let node_id = node
+        .node_id
+        .clone()
+        .ok_or_else(|| format!("target node {wanted:?} lacks a node id"))?;
+    let candidate = node_v1_to_candidate(node, engine)
+        .ok_or_else(|| format!("target node {wanted:?} has no parseable node spec"))?;
+    let ranked = rank_nodes_for_agent(&[candidate], engine, attendance, base_commit, None);
+    if ranked.is_empty() {
+        return Err(format!(
+            "target node {wanted:?} is not an eligible recovery target for {engine} job \
+             {old_job_id} (it must be active, not drained/degraded, in cell {job_cell:?} and \
+             satisfy the attendance and runtime-2 gates)"
+        ));
+    }
+    Ok(node_id)
 }
 
 fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
@@ -620,7 +740,15 @@ fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
         None => Attendance::Unattended,
     };
     let nodes = store.nodes_v1().map_err(|error| error.to_string())?;
-    let candidates: Vec<NodeCandidate> = nodes
+    // R2-2: recovery stays inside the old job's exact cell. The ledger's
+    // grant scan only places a job on a node with `j.cell_id = n.cell_id`,
+    // so ranking another cell's nodes could only produce a target that never
+    // receives the successor's lease.
+    let cell_nodes: Vec<&NodeV1> = nodes
+        .iter()
+        .filter(|node| node.cell_id == old_job.cell_id)
+        .collect();
+    let candidates: Vec<NodeCandidate> = cell_nodes
         .iter()
         .filter_map(|node| node_v1_to_candidate(node, engine))
         .collect();
@@ -630,6 +758,8 @@ fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
         .map(|checkpoint| checkpoint.node_id.as_str())
         .or_else(|| old_job.progress.node_id())
         .unwrap_or_default();
+    // Health is read from the full node table (the origin row is unique by
+    // id); only the ranking candidates are cell-scoped above.
     let origin_health = origin_health_for_job(&nodes, origin_id, &old_job.progress);
     let plan = plan_recovery(
         origin_id,
@@ -641,11 +771,15 @@ fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
         old_job.base_commit.as_deref(),
     );
     let chosen_target_id = if let Some(ref wanted) = target_node {
-        nodes
-            .iter()
-            .find(|node| node.name == *wanted || node.node_id.as_deref() == Some(wanted.as_str()))
-            .and_then(|node| node.node_id.clone())
-            .ok_or_else(|| format!("target node {wanted:?} not found or lacks node_id"))?
+        resolve_explicit_recovery_target(
+            &nodes,
+            wanted,
+            &old_job_id,
+            &old_job.cell_id,
+            engine,
+            attendance,
+            old_job.base_commit.as_deref(),
+        )?
     } else {
         match &plan {
             RemoteRecoveryPlan::CrossHostCheckpointFailover { target, .. } => {
@@ -666,10 +800,21 @@ fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
     if outcome["ok"] != true {
         return Err(format!("recover rejected: {}", outcome["error"]));
     }
+    // R2-5: a retried call after a lost response is deduped by SQL and
+    // returns the FIRST successor's id; print that canonical id rather than
+    // the fresh (unused) id we generated locally.
+    let reported_new_id = outcome["new_job_id"]
+        .as_str()
+        .unwrap_or(new_job_id.as_str());
     if json_out {
         println!("{}", json!({ "plan": plan, "recovery": outcome }));
+    } else if outcome["dedup"].as_bool().unwrap_or(false) {
+        println!(
+            "recovered {old_job_id} -> {reported_new_id} (dedup: existing successor) on \
+             {chosen_target_id}"
+        );
     } else {
-        println!("recovered {old_job_id} -> {new_job_id} on {chosen_target_id}");
+        println!("recovered {old_job_id} -> {reported_new_id} on {chosen_target_id}");
     }
     Ok(0)
 }
@@ -700,9 +845,15 @@ mod tests {
         AgentInputs, AgentWorkspace, Grant, GrantInputs, JobKind, PromptMode,
     };
     use spawn_core::node_proto::json::OrderedMap;
+    use spawn_core::node_proto::recovery::{
+        HostHealth, RemoteCheckpointState, RemoteRecoveryPlan, plan_recovery,
+    };
     use spawn_core::node_proto::result::{AgentReturn, ResultMeta, RunOutcome, split_body};
     use spawn_core::node_proto::spec::{Holds, NodeSpec};
-    use spawn_postgres::{NodeEnroll, PostgresStore, RemoteJobKind, RemoteJobSpec};
+    use spawn_postgres::{
+        NodeAction, NodeEnroll, NodeStatus, NodeV1, PostgresStore, RemoteJobKind,
+        RemoteJobProgress, RemoteJobSpec,
+    };
 
     /// `proto.AgentEventsPush.Marshal()` of `spawn-node@94e5bc16`, verbatim:
     /// a tool call and one model call's usage, from terminal `t7`.
@@ -1023,6 +1174,94 @@ mod tests {
         /// Enroll and beat node `name` with a stage-1 spec; its id.
         fn node(&self, name: &str) -> String {
             self.node_with(name, 7, &json!({"v": 1, "name": name, "holds": {}}))
+        }
+
+        /// Enroll an agent-runtime-2 node in an explicit scheduling `cell`
+        /// with the probed spec and one ready beat advertising `free`
+        /// `agent_claude` slots; returns its node id.
+        fn node_agent_cell(&self, name: &str, seed: u8, cell: &str, free: u64) -> String {
+            let token = [seed; 32];
+            let pubkey = [seed.wrapping_add(100); 32];
+            self.store
+                .node_enroll_token(name, Some(cell), &token, 600_000)
+                .expect("a cell token");
+            let spec = json!({
+                "v": 1, "name": name, "cell_id": cell,
+                "labels": ["os:linux", SANDBOX_LABEL],
+                "resources_total": {"cores": 32, "mem_mb": 128_000, "disk_mb": 1_000_000},
+                "capacities_total": {SANDBOX_POOL: 4, "agent_claude": 8},
+                "tmpfs_budget_mb": 16_384, "holds": {},
+                "versions": {
+                    "spawn-node": "ar5c",
+                    HERDR_VERSION: "0.5.0",
+                    AGENT_RUNTIME: AGENT_RUNTIME_VERSION,
+                    AGENT_JAIL: "bwrap 0.9.0",
+                },
+            });
+            let enrolled = self
+                .store
+                .node_gw_enroll(
+                    &NodeEnroll {
+                        token_sha256: &token,
+                        pubkey: &pubkey,
+                        boot_id: BOOT,
+                        spec_sha256: SPEC_SHA,
+                        spec: &spec,
+                    },
+                    |answer| answer["ok"] == true,
+                )
+                .expect("enroll");
+            assert!(enrolled.committed, "{}", enrolled.answer);
+            let node = enrolled.answer["node_id"].as_str().unwrap().to_string();
+            let beat = json!({"v": 1, "cell_id": cell, "state": "idle",
+                              "spec_sha256": SPEC_SHA,
+                              "capacities": {"agent_claude": {"free": free, "total": 8}},
+                              "tmpfs_budget_mb": {"free": 16_384, "total": 16_384},
+                              "leases": [], "lease_results_pending": [],
+                              "warm_bases": [], "edge": "timer"});
+            let beaten = self
+                .store
+                .node_gw_beat(&node, BOOT, 1, &beat, |_| true)
+                .expect("a beat");
+            assert!(beaten.committed, "{}", beaten.answer);
+            node
+        }
+
+        /// The job id whose `inputs.initial_prompt` is exactly `marker`.
+        fn job_id_by_prompt(&self, marker: &str) -> String {
+            let mut admin = self.admin();
+            admin
+                .query_one(
+                    "select job_id from spawn_remote_jobs \
+                      where spec -> 'inputs' ->> 'initial_prompt' = $1 \
+                      order by enqueued_at_ms desc, job_id desc limit 1",
+                    &[&marker],
+                )
+                .expect("the marker job")
+                .get(0)
+        }
+
+        /// The raw job row as JSON.
+        fn job_row(&self, job_id: &str) -> Value {
+            self.admin()
+                .query_one(
+                    "select to_jsonb(j) as j from spawn_remote_jobs j where job_id = $1",
+                    &[&job_id],
+                )
+                .unwrap()
+                .get("j")
+        }
+
+        /// Count agent jobs carrying `recovered_from_job_id = old`.
+        fn successor_count(&self, old: &str) -> i64 {
+            self.admin()
+                .query_one(
+                    "select count(*) from spawn_remote_jobs \
+                      where spec ->> 'recovered_from_job_id' = $1",
+                    &[&old],
+                )
+                .unwrap()
+                .get(0)
         }
 
         /// The `agent.observed` rows of session `session`, in order.
@@ -1675,10 +1914,14 @@ mod tests {
         assert_eq!(row["spec"]["inputs"]["prompt_mode"], "oneshot");
         assert_eq!(row["cost"]["agent_claude"], 1);
         assert_eq!(row["cost"]["tmpfs_mb"], 32_768);
-        // Equal profiles and beats: the deterministic name sort pins cli-node-a.
-        assert_eq!(
-            row["spec"]["target_node_id"].as_str(),
-            Some(node_a.as_str())
+        // R2-2/R2-3: the fleet arm inherits the deterministic winner's cell
+        // (equal profiles and beats -> name sort pins cli-node-a for ranking)
+        // but leaves `target_node_id` absent so a host fault can fail over.
+        assert_eq!(row["cell_id"].as_str(), Some("c0"));
+        assert!(
+            row["spec"].get("target_node_id").is_none(),
+            "fleet enqueue must not pin: {}",
+            row["spec"]
         );
         assert!(row["attended_on"].is_null());
 
@@ -1729,11 +1972,690 @@ mod tests {
             .unwrap()
             .get("j");
         assert_eq!(row2["attended_on"], "cli-node-b");
+        assert_eq!(row2["cell_id"].as_str(), Some("c0"));
         assert_eq!(row2["spec"]["inputs"]["prompt_mode"], "interactive");
         assert!(row2["cost"].get("tmpfs_mb").is_none());
         assert_eq!(
             row2["spec"]["target_node_id"].as_str(),
             Some(node_b.as_str())
         );
+    }
+
+    /// Build a full [`NodeV1`] fixture for the R2-4 health seam; only the
+    /// health-relevant flags vary.
+    fn health_node_fixture(
+        id: &str,
+        name: &str,
+        status: NodeStatus,
+        drained: bool,
+        degraded: bool,
+        lost_recorded: bool,
+        spec: Option<Value>,
+    ) -> NodeV1 {
+        NodeV1 {
+            name: name.to_string(),
+            node_id: Some(id.to_string()),
+            cell_id: "c0".to_string(),
+            status,
+            drained,
+            degraded,
+            lost_recorded,
+            host_fault_strikes: 0,
+            boot_id: Some(BOOT.to_string()),
+            beat_seq: 1,
+            last_beat_ms: Some(1_764_400_000_000),
+            spec_sha256: Some(SPEC_SHA.to_string()),
+            spec,
+            warm_bases: vec![BASE.to_string()],
+            power: None,
+            build_sha: None,
+            node_version: None,
+            load1_milli: Some(500),
+            mem_available_mb: Some(1_500_000),
+            mem_total_bytes: None,
+            mem_avail_bytes: None,
+            tmpfs_free_mb: None,
+            tmpfs_total_mb: None,
+            capacities: Some(json!({"agent_claude": {"free": 8, "total": 8}})),
+            spec_matched: true,
+            beat_state: Some("idle".to_string()),
+            unready_reasons: Vec::new(),
+            root_disk_misuse: false,
+            scratch_free_mb: None,
+            scratch_total_mb: None,
+            ephemeral_ram_budget_bytes: None,
+            disks: Vec::new(),
+            upgrade: None,
+        }
+    }
+
+    fn r2_checkpoint_state(origin_id: &str, native: Option<&str>) -> RemoteCheckpointState {
+        RemoteCheckpointState {
+            job_id: "agent-r24-pure-0001".to_string(),
+            lease_epoch: 1,
+            turn_seq: 2,
+            node_id: origin_id.to_string(),
+            snapshot_digest: format!("sha256:{}", "aa".repeat(32)),
+            tree_digest: format!("sha256:{}", "bb".repeat(32)),
+            context_bundle_digest: None,
+            transcript_tail_digest: None,
+            native_session_id: native.map(str::to_string),
+            summary: Some("r2-4".to_string()),
+            recorded_at_ms: 1_764_400_000_000,
+        }
+    }
+
+    /// R2-4: `origin_health_for_job` implements the exact arm order and the
+    /// classified health drives the closed planner to the same-host plans
+    /// (the pre-R2 catch-all mapped every active origin to LostOrRevoked and
+    /// made HotAdopt/NativeResume unreachable).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r2_4_origin_health_arms_drive_same_host_plans() {
+        let origin_id = "a".repeat(64);
+        let spec_value = serde_json::to_value(spec_of(
+            "cli-op",
+            4,
+            8,
+            &["os:linux", SANDBOX_LABEL],
+            &PROBED,
+        ))
+        .expect("spec json");
+        let active = health_node_fixture(
+            &origin_id,
+            "cli-op",
+            NodeStatus::Active,
+            false,
+            false,
+            false,
+            Some(spec_value.clone()),
+        );
+        let nodes = vec![active.clone()];
+
+        let leased = RemoteJobProgress::Leased {
+            node_id: origin_id.clone(),
+            leased_at_ms: 1,
+            lease_expires_ms: 2,
+        };
+        assert_eq!(
+            super::origin_health_for_job(&nodes, &origin_id, &leased),
+            HostHealth::Online {
+                terminal_alive: true
+            }
+        );
+        for progress in [
+            RemoteJobProgress::Queued {
+                queue_deadline_ms: None,
+            },
+            RemoteJobProgress::DeadLetter,
+        ] {
+            assert_eq!(
+                super::origin_health_for_job(&nodes, &origin_id, &progress),
+                HostHealth::Online {
+                    terminal_alive: false
+                }
+            );
+        }
+        assert_eq!(
+            super::origin_health_for_job(&nodes, &origin_id, &RemoteJobProgress::Cancelled),
+            HostHealth::Fenced
+        );
+        // No origin row at all.
+        assert_eq!(
+            super::origin_health_for_job(&nodes, "missing-node", &leased),
+            HostHealth::LostOrRevoked
+        );
+        // Non-active, lost-recorded and degraded all collapse to LostOrRevoked.
+        for (status, drained, degraded, lost) in [
+            (NodeStatus::Revoked, false, false, false),
+            (NodeStatus::Active, false, false, true),
+            (NodeStatus::Active, false, true, false),
+        ] {
+            let node = health_node_fixture(
+                &origin_id,
+                "cli-op",
+                status,
+                drained,
+                degraded,
+                lost,
+                Some(spec_value.clone()),
+            );
+            assert_eq!(
+                super::origin_health_for_job(&[node], &origin_id, &leased),
+                HostHealth::LostOrRevoked,
+                "status={status:?} drained={drained} degraded={degraded} lost={lost}"
+            );
+        }
+        // Drain is its own arm (after the LostOrRevoked flags).
+        let drained_node = health_node_fixture(
+            &origin_id,
+            "cli-op",
+            NodeStatus::Active,
+            true,
+            false,
+            false,
+            Some(spec_value),
+        );
+        assert_eq!(
+            super::origin_health_for_job(&[drained_node], &origin_id, &leased),
+            HostHealth::Drained
+        );
+
+        // Plan wiring through the CLI's NodeV1 -> NodeCandidate seam.
+        let candidate = super::node_v1_to_candidate(&active, "claude")
+            .expect("the active operator converts to a candidate");
+        let candidates = vec![candidate];
+        let ckpt = r2_checkpoint_state(&origin_id, Some("nat-cli-op-7"));
+
+        let hot = plan_recovery(
+            &origin_id,
+            HostHealth::Online {
+                terminal_alive: true,
+            },
+            Some(&ckpt),
+            &candidates,
+            "claude",
+            Attendance::Unattended,
+            Some(BASE),
+        );
+        assert!(
+            matches!(
+                hot,
+                RemoteRecoveryPlan::SameHostHotAdopt {
+                    ref node_id,
+                    ref job_id,
+                    lease_epoch: 1,
+                    turn_seq: 2,
+                    native_session_id: Some(ref nat),
+                } if node_id == &origin_id
+                    && job_id == "agent-r24-pure-0001"
+                    && nat == "nat-cli-op-7"
+            ),
+            "{hot:?}"
+        );
+
+        let resume = plan_recovery(
+            &origin_id,
+            HostHealth::Online {
+                terminal_alive: false,
+            },
+            Some(&ckpt),
+            &candidates,
+            "claude",
+            Attendance::Unattended,
+            Some(BASE),
+        );
+        assert!(
+            matches!(
+                resume,
+                RemoteRecoveryPlan::SameHostNativeResume {
+                    ref node_id,
+                    ref resume_native_session_id,
+                    turn_seq: 2,
+                    ..
+                } if node_id == &origin_id && resume_native_session_id == "nat-cli-op-7"
+            ),
+            "{resume:?}"
+        );
+
+        // R2-4's headline: an attended job on its healthy operator node plans
+        // same-host resume rather than NoEligibleNode / cross-host failover.
+        let attended_resume = plan_recovery(
+            &origin_id,
+            HostHealth::Online {
+                terminal_alive: false,
+            },
+            Some(&ckpt),
+            &candidates,
+            "claude",
+            Attendance::Attended { node: "cli-op" },
+            Some(BASE),
+        );
+        assert!(
+            matches!(
+                attended_resume,
+                RemoteRecoveryPlan::SameHostNativeResume { .. }
+            ),
+            "healthy attended operator must resume on its own node: {attended_resume:?}"
+        );
+    }
+
+    /// R2-2/R2-5 CLI half: an attended job on a healthy operator is granted,
+    /// checkpointed and recovered through `run_recover`; the SQL rewrites the
+    /// terminal and keeps the attended/cell binding, and a second CLI recover
+    /// with a fresh generated id dedupes to the first successor.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r2_cli_attended_operator_recover_is_single_successor() {
+        let ledger = Ledger::new("ra400_r2_att");
+        let op = ledger.node_agent_cell("cli-att-op", 51, "c0", 8);
+
+        let marker = "r2-cli-att-marker-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--attendance".into(),
+                    "attended".into(),
+                    "--target-node".into(),
+                    "cli-att-op".into(),
+                    "--prompt".into(),
+                    marker.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("attended enqueue"),
+            0
+        );
+        let old_id = ledger.job_id_by_prompt(marker);
+        let old_row = ledger.job_row(&old_id);
+        assert_eq!(old_row["cell_id"], "c0");
+        assert_eq!(old_row["attended_on"], "cli-att-op");
+        assert_eq!(
+            old_row["spec"]["target_node_id"].as_str(),
+            Some(op.as_str())
+        );
+
+        // Grant the attended lease on its operator (seq 2 after the enroll beat).
+        let grant_beat = json!({"v": 1, "cell_id": "c0", "state": "idle",
+                                "spec_sha256": SPEC_SHA,
+                                "capacities": {"agent_claude": {"free": 8, "total": 8}},
+                                "tmpfs_budget_mb": {"free": 16_384, "total": 16_384},
+                                "leases": [], "lease_results_pending": [],
+                                "warm_bases": [], "edge": "timer"});
+        let grant_answer = ledger
+            .store
+            .node_gw_beat(&op, BOOT, 2, &grant_beat, |_| true)
+            .expect("grant beat")
+            .answer;
+        let grants = grant_answer["grants"].as_array().expect("grants");
+        assert_eq!(grants.len(), 1, "{grant_answer}");
+        assert_eq!(grants[0]["job_id"].as_str(), Some(old_id.as_str()));
+        assert_eq!(grants[0]["lease_epoch"].as_i64(), Some(1));
+
+        let ckpt_payload = json!({
+            "turn_seq": 1,
+            "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
+            "tree_digest": format!("sha256:{}", "bb".repeat(32)),
+            "git_oid": "cc".repeat(20),
+            "native_session_id": "nat-cli-att-1",
+            "source_event_id": "evt-r2-cli-att",
+            "idempotency_key": "idem-r2-cli-att",
+            "summary": "R2 CLI attended checkpoint"
+        });
+        let ckpt = ledger
+            .store
+            .node_gw_checkpoint(&op, BOOT, &old_id, 1, &ckpt_payload, |v| v["ok"] == true)
+            .expect("checkpoint call");
+        assert!(ckpt.committed, "{}", ckpt.answer);
+
+        // First CLI recover: planner sees Online{terminal_alive=true} (Leased)
+        // -> SameHostHotAdopt -> explicit chosen target is the operator itself.
+        assert_eq!(
+            super::run_recover(
+                &ledger.store,
+                &["--job-id".into(), old_id.clone(), "--json".into()],
+            )
+            .expect("first cli recover"),
+            0
+        );
+        let successors = ledger
+            .admin()
+            .query(
+                "select job_id from spawn_remote_jobs \
+                  where spec ->> 'recovered_from_job_id' = $1",
+                &[&old_id],
+            )
+            .unwrap();
+        assert_eq!(successors.len(), 1, "exactly one successor");
+        let new_id: String = successors[0].get(0);
+        let new_row = ledger.job_row(&new_id);
+        assert_eq!(new_row["spec"]["inputs"]["terminal"], new_id);
+        assert_eq!(new_row["cell_id"], "c0");
+        assert_eq!(new_row["attended_on"], "cli-att-op");
+        assert_eq!(
+            new_row["spec"]["target_node_id"].as_str(),
+            Some(op.as_str())
+        );
+        assert_eq!(ledger.job_row(&old_id)["state"], "cancelled");
+        assert_eq!(ledger.successor_count(&old_id), 1);
+
+        // A retried recover with the same explicit operator target generates a
+        // fresh proposed id locally, but the SQL dedup lookup returns the first
+        // successor; the non-JSON path prints that canonical id. The explicit
+        // target passes the CLI cell/eligibility gate even though the old job
+        // is already cancelled (a plan-driven retry would correctly plan
+        // Fenced -> NoEligibleNode before reaching the ledger).
+        assert_eq!(
+            super::run_recover(
+                &ledger.store,
+                &[
+                    "--job-id".into(),
+                    old_id.clone(),
+                    "--target-node".into(),
+                    "cli-att-op".into(),
+                ],
+            )
+            .expect("dedup cli recover still Ok"),
+            0
+        );
+        assert_eq!(ledger.successor_count(&old_id), 1);
+        let total_agent: i64 = ledger
+            .admin()
+            .query_one(
+                "select count(*) from spawn_remote_jobs where kind = 'agent'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(total_agent, 2, "old + one successor only");
+        let recovery_events: i64 = ledger
+            .admin()
+            .query_one(
+                "select count(*) from spawn_events where source_event_id = $1",
+                &[&format!("remote_job:{new_id}:recovery")],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(recovery_events, 1);
+    }
+
+    /// R2-2 CLI cell scoping: fleet enqueue inherits the winner's cell with no
+    /// pin; an explicit unattended target is rank-gated, pinned and cell-bound;
+    /// an attended target binds its cell; a stage-1 node fails the agent gate;
+    /// cross-cell / drained / revoked recovery targets are refused by the CLI
+    /// before any SQL fence and leave the old job queued; a fresh same-cell
+    /// explicit target recovers end to end.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r2_cli_multi_cell_enqueue_and_recover_target_gates() {
+        let ledger = Ledger::new("ra400_r2_cells");
+        let cell_a = ledger.node_agent_cell("cli-cell-a", 61, "c0", 8);
+        let cell_b = ledger.node_agent_cell("cli-cell-b", 62, "c1", 8);
+        let cell_c = ledger.node_agent_cell("cli-cell-c", 63, "c0", 8);
+        // Stage-1 spec only: no agent runtime/jail/capability spec.
+        let bad = ledger.node("cli-cell-bad");
+        assert_ne!(cell_a, cell_b);
+        assert_ne!(cell_a, bad);
+
+        // Fleet arm: name sort among equally-profiled winners picks cli-cell-a
+        // (c0); the job carries c0 and NO target pin.
+        let fleet_marker = "r2-cell-fleet-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--prompt".into(),
+                    fleet_marker.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("fleet enqueue"),
+            0
+        );
+        let fleet_id = ledger.job_id_by_prompt(fleet_marker);
+        let fleet_row = ledger.job_row(&fleet_id);
+        assert_eq!(fleet_row["cell_id"], "c0");
+        assert!(fleet_row["spec"].get("target_node_id").is_none());
+        assert!(fleet_row["attended_on"].is_null());
+
+        // Explicit unattended target in c1: rank gate passes, cell + pin set.
+        let explicit_marker = "r2-cell-explicit-c1-0002";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--target-node".into(),
+                    "cli-cell-b".into(),
+                    "--prompt".into(),
+                    explicit_marker.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("explicit c1 enqueue"),
+            0
+        );
+        let explicit_id = ledger.job_id_by_prompt(explicit_marker);
+        let explicit_row = ledger.job_row(&explicit_id);
+        assert_eq!(explicit_row["cell_id"], "c1");
+        assert_eq!(
+            explicit_row["spec"]["target_node_id"].as_str(),
+            Some(cell_b.as_str())
+        );
+        assert!(explicit_row["attended_on"].is_null());
+        assert_eq!(explicit_row["spec"]["inputs"]["prompt_mode"], "oneshot");
+
+        // Attended target in c1 keeps the operator name and the c1 cell.
+        let att_marker = "r2-cell-att-c1-0003";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--attendance".into(),
+                    "attended".into(),
+                    "--target-node".into(),
+                    "cli-cell-b".into(),
+                    "--prompt".into(),
+                    att_marker.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("attended c1 enqueue"),
+            0
+        );
+        let att_id = ledger.job_id_by_prompt(att_marker);
+        let att_row = ledger.job_row(&att_id);
+        assert_eq!(att_row["cell_id"], "c1");
+        assert_eq!(att_row["attended_on"], "cli-cell-b");
+        assert_eq!(
+            att_row["spec"]["target_node_id"].as_str(),
+            Some(cell_b.as_str())
+        );
+
+        // A stage-1 node is not an eligible agent target: the CLI errors and
+        // writes no job.
+        let bad_marker = "r2-cell-bad-target-0004";
+        let bad_err = super::run_enqueue(
+            &ledger.store,
+            &[
+                "--engine".into(),
+                "claude".into(),
+                "--base-commit".into(),
+                BASE.into(),
+                "--target-node".into(),
+                "cli-cell-bad".into(),
+                "--prompt".into(),
+                bad_marker.into(),
+            ],
+        )
+        .expect_err("stage-1 node fails the agent gate");
+        assert!(
+            bad_err.contains("not eligible") || bad_err.contains("no parseable node spec"),
+            "expected an eligibility/spec gate error, got {bad_err}"
+        );
+        assert!(ledger.admin().query_opt(
+            "select 1 from spawn_remote_jobs where spec -> 'inputs' ->> 'initial_prompt' = $1",
+            &[&bad_marker],
+        ).unwrap().is_none());
+
+        // Cross-cell recovery target is refused by the CLI cell check.
+        let cross_err = super::run_recover(
+            &ledger.store,
+            &[
+                "--job-id".into(),
+                fleet_id.clone(),
+                "--target-node".into(),
+                "cli-cell-b".into(),
+            ],
+        )
+        .expect_err("cross-cell recover refused");
+        assert!(cross_err.contains("cannot cross cells"), "got {cross_err}");
+        assert_eq!(ledger.job_row(&fleet_id)["state"], "queued");
+
+        // Drain the fleet winner's node: the explicit recovery rank gate empties.
+        assert!(
+            ledger
+                .store
+                .node_admin("cli-cell-a", NodeAction::Drain)
+                .expect("drain a")
+        );
+        let drain_err = super::run_recover(
+            &ledger.store,
+            &[
+                "--job-id".into(),
+                fleet_id.clone(),
+                "--target-node".into(),
+                "cli-cell-a".into(),
+            ],
+        )
+        .expect_err("drained target refused");
+        assert!(
+            drain_err.contains("not an eligible recovery target"),
+            "got {drain_err}"
+        );
+        assert_eq!(ledger.job_row(&fleet_id)["state"], "queued");
+
+        // Revoke it too: still refused at the CLI gate, old job untouched.
+        assert!(
+            ledger
+                .store
+                .node_admin("cli-cell-a", NodeAction::Revoke)
+                .expect("revoke a")
+        );
+        let revoke_err = super::run_recover(
+            &ledger.store,
+            &[
+                "--job-id".into(),
+                fleet_id.clone(),
+                "--target-node".into(),
+                "cli-cell-a".into(),
+            ],
+        )
+        .expect_err("revoked target refused");
+        assert!(
+            revoke_err.contains("not an eligible recovery target"),
+            "got {revoke_err}"
+        );
+        let fleet_after = ledger.job_row(&fleet_id);
+        assert_eq!(fleet_after["state"], "queued");
+        assert_eq!(fleet_after["lease_epoch"], 0);
+
+        // The fleet job from the first scenario stays queued in c0 (the gate
+        // probes above must leave it untouched); cancel it through the admin
+        // connection so the positive C beat has exactly one c0 candidate.
+        assert_eq!(
+            ledger
+                .admin()
+                .execute(
+                    "update spawn_remote_jobs set state = 'cancelled' where job_id = $1",
+                    &[&fleet_id],
+                )
+                .unwrap(),
+            1
+        );
+
+        // Positive explicit-target path inside c0 on the fresh healthy node C:
+        // enqueue pinned to C, grant + checkpoint, CLI recover names C and the
+        // SQL guard accepts (same cell, active, healthy).
+        let pos_marker = "r2-cell-positive-0005";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--target-node".into(),
+                    "cli-cell-c".into(),
+                    "--prompt".into(),
+                    pos_marker.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("positive c0 explicit enqueue"),
+            0
+        );
+        let pos_id = ledger.job_id_by_prompt(pos_marker);
+        // The oneshot job charges the 32 GiB L0 tmpfs tier; advertise a budget
+        // that fits so `spawn_node_place` grants on L0 instead of spilling.
+        let grant_beat = json!({"v": 1, "cell_id": "c0", "state": "idle",
+                                "spec_sha256": SPEC_SHA,
+                                "capacities": {"agent_claude": {"free": 8, "total": 8}},
+                                "tmpfs_budget_mb": {"free": 1_048_576, "total": 1_048_576},
+                                "leases": [], "lease_results_pending": [],
+                                "warm_bases": [], "edge": "timer"});
+        let grant_answer = ledger
+            .store
+            .node_gw_beat(&cell_c, BOOT, 2, &grant_beat, |_| true)
+            .expect("grant beat c")
+            .answer;
+        let grants = grant_answer["grants"].as_array().expect("grants");
+        assert_eq!(grants.len(), 1, "{grant_answer}");
+        assert_eq!(grants[0]["job_id"].as_str(), Some(pos_id.as_str()));
+        let ckpt_payload = json!({
+            "turn_seq": 1,
+            "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
+            "tree_digest": format!("sha256:{}", "bb".repeat(32)),
+            "git_oid": "cc".repeat(20),
+            "source_event_id": "evt-r2-cell-pos",
+            "idempotency_key": "idem-r2-cell-pos",
+            "summary": "R2 cell positive"
+        });
+        let ckpt = ledger
+            .store
+            .node_gw_checkpoint(&cell_c, BOOT, &pos_id, 1, &ckpt_payload, |v| {
+                v["ok"] == true
+            })
+            .expect("checkpoint");
+        assert!(ckpt.committed, "{}", ckpt.answer);
+        assert_eq!(
+            super::run_recover(
+                &ledger.store,
+                &[
+                    "--job-id".into(),
+                    pos_id.clone(),
+                    "--target-node".into(),
+                    "cli-cell-c".into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("positive explicit recover"),
+            0
+        );
+        assert_eq!(ledger.successor_count(&pos_id), 1);
+        let succ_id: String = ledger
+            .admin()
+            .query_one(
+                "select job_id from spawn_remote_jobs \
+                  where spec ->> 'recovered_from_job_id' = $1",
+                &[&pos_id],
+            )
+            .unwrap()
+            .get(0);
+        let succ = ledger.job_row(&succ_id);
+        assert_eq!(succ["spec"]["inputs"]["terminal"], succ_id);
+        assert_eq!(succ["cell_id"], "c0");
+        assert_eq!(
+            succ["spec"]["target_node_id"].as_str(),
+            Some(cell_c.as_str())
+        );
+        assert_eq!(ledger.job_row(&pos_id)["state"], "cancelled");
     }
 }

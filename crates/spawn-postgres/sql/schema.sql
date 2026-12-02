@@ -9966,6 +9966,14 @@ create index if not exists spawn_remote_jobs_held
     on spawn_remote_jobs (node_id) where state in ('leased', 'result_pending');
 create index if not exists spawn_remote_jobs_judging
     on spawn_remote_jobs (judging_id) where judging_id is not null;
+-- R2-5 (PR#400): one recovery successor per old job. A repeated
+-- `spawn_remote_job_recover` whose response was lost finds the canonical
+-- successor by this key and returns its id instead of inserting a second
+-- job from the same checkpoint. Non-recovery rows carry no key and are
+-- excluded from the partial index.
+create unique index if not exists spawn_remote_jobs_recovered_from_unique
+    on spawn_remote_jobs ((spec ->> 'recovered_from_job_id'))
+    where (spec ->> 'recovered_from_job_id') is not null;
 
 -- AR-5C: an `agent` job (a remote agent session). A database made before
 -- it gets the kind here; a fresh one has it above, and this does nothing.
@@ -12623,7 +12631,15 @@ begin
     -- An attended job runs on its operator's node alone (spawn_node_admits):
     -- a requeue that excludes that node leaves it nowhere to run, so it is
     -- dead-lettered at once (a spill keeps the node, and stays queued).
-    if v_next = 'queued' and not v_spill and v_j.attended_on is not null then
+    -- R2-3 (PR#400): an unattended job explicitly pinned to one node via
+    -- `spec.target_node_id` is equally unschedulable once that pinned node is
+    -- excluded by a non-spill host fault: dead-letter instead of looping in
+    -- `queued` with zero eligible nodes. An unpinned unattended job carries
+    -- no pin (the CLI leaves target_node_id null) and fails over to another
+    -- node in its cell; a spill keeps the faulting node and stays queued.
+    if v_next = 'queued' and not v_spill
+       and (v_j.attended_on is not null
+            or (v_j.spec ->> 'target_node_id') = v_j.node_id) then
         v_next := 'dead_letter';
     end if;
     -- A spill is a requeue on L1, the node not excluded: the row is queued
@@ -12752,6 +12768,8 @@ declare
     v_now bigint := spawn_now_ms();
     v_old spawn_remote_jobs;
     v_ckpt spawn_remote_checkpoints;
+    v_target spawn_node_state;
+    v_existing_successor text;
     v_origin_node text;
     v_origin_name text := 'control';
     v_fenced_epoch bigint;
@@ -12764,7 +12782,9 @@ begin
             using errcode = '42501';
     end if;
     perform spawn_lock_migrate_shared();
-    if coalesce(p_new_job_id, '') = ''
+    -- R2-1: the successor id uses the runtime-2 job-id grammar (the same
+    -- predicate `spawn_remote_agent_job_problem` applies to `job_id`).
+    if coalesce(p_new_job_id, '') !~ '^[a-z0-9][a-z0-9_-]{7,63}$'
        or (p_recovery_spec is not null and jsonb_typeof(p_recovery_spec) is distinct from 'object') then
         return jsonb_build_object('ok', false, 'error', 'bad_request');
     end if;
@@ -12773,6 +12793,45 @@ begin
     if not found then
         return jsonb_build_object('ok', false, 'error', 'unknown_job');
     end if;
+
+    -- R2-5: a job that already reached its successful terminal state is not
+    -- recovered. The ledger's success state is `completed`; `succeeded` is
+    -- accepted as well for callers using the CR's vocabulary.
+    if v_old.state in ('completed', 'succeeded') then
+        return jsonb_build_object('ok', false, 'error', 'already_succeeded');
+    end if;
+
+    -- R2-5: single-successor idempotency. The partial unique index
+    -- `spawn_remote_jobs_recovered_from_unique` is the hard guarantee; this
+    -- lookup lets a lost-response retry return the first successor and emit
+    -- neither a second job nor a second recovery event.
+    select j.job_id into v_existing_successor
+      from spawn_remote_jobs j
+     where (j.spec ->> 'recovered_from_job_id') = p_job_id
+     limit 1;
+    if found then
+        select c.* into v_ckpt
+          from spawn_remote_checkpoints c
+         where c.job_id = p_job_id
+         order by c.recorded_at_ms desc, c.lease_epoch desc, c.turn_seq desc
+         limit 1;
+        return jsonb_build_object(
+            'ok', true,
+            'dedup', true,
+            'old_job_id', p_job_id,
+            'new_job_id', v_existing_successor,
+            'fenced_epoch', v_old.lease_epoch,
+            'checkpoint', to_jsonb(v_ckpt)
+        );
+    end if;
+
+    -- R2-1: only a runtime-2 agent job whose spec carries an object `inputs`
+    -- can be copied into a valid successor.
+    if v_old.kind is distinct from 'agent'
+       or jsonb_typeof(v_old.spec -> 'inputs') is distinct from 'object' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request');
+    end if;
+
     select c.* into v_ckpt
       from spawn_remote_checkpoints c
      where c.job_id = p_job_id
@@ -12780,6 +12839,24 @@ begin
      limit 1;
     if not found then
         return jsonb_build_object('ok', false, 'error', 'no_checkpoint');
+    end if;
+
+    -- R2-2: validate an explicit pin BEFORE fencing/cancelling `v_old`.
+    -- This is a plain read of the node row (no `for update` row lock), so the
+    -- lock order stays safe against `spawn_node_gw_beat`, which locks the
+    -- node row before the job rows. Every rejection below returns before any
+    -- write to `v_old`; the job row lock taken above is released at commit of
+    -- the implicit read-only transaction, so the old job is untouched.
+    if p_target_node_id is not null then
+        select n.* into v_target from spawn_node_state n where n.node_id = p_target_node_id;
+        if not found
+           or v_target.status is distinct from 'active'
+           or v_target.drained
+           or v_target.degraded
+           or v_target.cell_id is distinct from v_old.cell_id
+           or (v_old.attended_on is not null and v_target.name is distinct from v_old.attended_on) then
+            return jsonb_build_object('ok', false, 'error', 'ineligible_target');
+        end if;
     end if;
 
     v_origin_node := v_old.node_id;
@@ -12818,6 +12895,12 @@ begin
                   'recovered_from_job_id', p_job_id,
                   'checkpoint', to_jsonb(v_ckpt)
               );
+    -- R2-1: restore the runtime-2 contract `inputs.terminal == job_id` on the
+    -- successor. The copied inputs still name the OLD job id; without this
+    -- rewrite the successor's model.usage attribution and terminal handshake
+    -- would target the fenced predecessor. `create_if_missing = true` keeps a
+    -- spec whose inputs object exists (validated above) well-formed.
+    v_spec := jsonb_set(v_spec, '{inputs,terminal}', to_jsonb(p_new_job_id), true);
     if p_target_node_id is not null then
         v_spec := v_spec || jsonb_build_object('target_node_id', p_target_node_id);
     end if;
@@ -12853,6 +12936,7 @@ begin
 
     return jsonb_build_object(
         'ok', true,
+        'dedup', false,
         'old_job_id', p_job_id,
         'new_job_id', p_new_job_id,
         'fenced_epoch', v_fenced_epoch,
