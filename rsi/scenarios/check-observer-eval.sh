@@ -186,6 +186,52 @@
 #     `#!/nonexistent/interp` file still passes the magic gate and is mapped
 #     to exit 2 by the 126/127 normalizer (Probes U1..U4).
 #
+# R14 closes the three High R14 P2 findings in this controller:
+#   - P2-1: the pinned (`SPAWN_EVAL_BIN`) and discovered prebuilt
+#     (`target/debug/spawn-eval`) tail no longer launches the evaluator as a
+#     POSIX asynchronous child (`"$bin" ... &`) under a non-interactive shell
+#     with job control off. In that mode the shell forces SIGINT/SIGQUIT to
+#     SIG_IGN in the background child at fork() (verified `/proc/<pid>/status`
+#     SigIgn bit 0x2 under both dash and bash); SIG_IGN survives execve, so a
+#     wrapper such as `exec sleep 60` kept SIGINT ignored and the R13
+#     pinned_cancel INT forward was ignored until the ~0.5s KILL escalation.
+#     `resolve_exec_helper` now selects a STRICTLY VERIFIED raw-exec helper
+#     (ordered: PATH python3, PATH perl, /usr/bin/python3, /usr/bin/perl; each
+#     must print exactly `exec-probe-ok`, so an exit-0/broken shim falls
+#     through). When one exists the pinned/prebuilt tail replaces the
+#     controller process with a FOREGROUND `exec "$helper" ...` whose inline
+#     code calls Python raw `os.execv` (never `os.execvp`, so ENOEXEC is not
+#     retried through /bin/sh) or Perl `exec { $t } @ARGV`; the PID chain
+#     collapses controller == helper == evaluator and the default SIGINT/TERM
+#     dispositions of a foreground gate run are preserved (caught handlers
+#     reset to SIG_DFL across exec; only SIG_IGN persists, and no async `&`
+#     installs it). Any target launch failure gets the guarded stable
+#     diagnostic and `os._exit(2)`/`exit 2` (never a Python shutdown 120 or
+#     a Perl die 255). The R13 tracked-background + pinned_cancel path is
+#     retained verbatim and used ONLY when no helper exists (Probes V1).
+#   - P2-2: a `#!` first line longer than 125 characters cannot fit safely in
+#     the kernel binfmt header (BINPRM_BUF_SIZE is 128 on some kernels and
+#     256 on others); Linux rejects the over-long interpreter with ENOEXEC and
+#     a POSIX shell then falls back to interpreting the file as a shell script
+#     whose `#!` line is a comment, exiting 0 (the truncated-shebang false
+#     pass). `has_exec_magic` now rejects a shebang line whose length exceeds
+#     125 BEFORE execution (the newline then lies within the first 126 bytes),
+#     and the fallback `setsid` evaluator launch uses the same verified helper
+#     (`setsid "$exec_helper_bin" ...` + marker + raw execv) instead of
+#     `setsid sh -c '... exec "$@"'`, whose dash ENOEXEC fallback could turn
+#     the failure into exit 0; the python/perl fallback evaluator launchers
+#     switch `os.execvp` to raw `os.execv` and self-exit 2 via `os._exit`
+#     (Probes W1/W2).
+#   - P2-3: `has_exec_magic` no longer rejects an execute-only (mode 0111)
+#     real ELF/Mach-O. Such a file is non-empty (the `[ -s ]` zero-byte hole
+#     is still rejected first) but cannot be opened O_RDONLY by `od`/`[ -r ]`;
+#     execve(2) requires only the execute bit and the kernel loads the binary
+#     itself. A non-empty unreadable candidate is accepted at the magic gate
+#     and validated by the real raw exec: a 0111 real ELF runs (Probes X1/X2),
+#     while a 0111 0-byte file fails `[ -s ]` and 0111 garbage/corrupt content
+#     fails exec with ENOEXEC/EACCES and is mapped to exit 2 (Probe X3); no
+#     POSIX shell can open an unreadable 0111 file to reinterpret it.
+#
 # The script NEVER changes the working directory of the caller. It evaluates
 # the tree under test whose checkout is the caller's current working
 # directory; every path is resolved from the physical working directory
@@ -435,6 +481,20 @@ has_exec_magic() {
     # hole and must be rejected here.
     [ -s "$_hem_file" ] || return 1
 
+    # R14 P2-3: an execute-only file (mode 0111, e.g. a real ELF copied with
+    # `chmod 0111`) cannot be opened O_RDONLY, so the `od` reader below and
+    # `[ -r ]` both fail even though execve(2) needs only the execute bit and
+    # the kernel can load the binary. A non-empty unreadable candidate is
+    # accepted here and validated by the REAL launch (the raw os.execv /
+    # `exec { $t }` chain or the tracked launcher): a genuine 0111 ELF runs
+    # (Probes X1/X2); a 0111 0-byte file was already rejected by `[ -s ]`;
+    # 0111 garbage/corrupt content fails execve with ENOEXEC/EACCES and is
+    # mapped to exit 2 at the launch site (Probe X3). No POSIX shell can open
+    # an unreadable 0111 file to reinterpret it as an empty script either.
+    if [ ! -r "$_hem_file" ]; then
+        return 0
+    fi
+
     _hem_od=""
     for _hem_cand in /usr/bin/od /bin/od; do
         if [ -x "$_hem_cand" ]; then
@@ -485,6 +545,21 @@ has_exec_magic() {
     # (never a binary header that happens to start with 0x23 0x21).
     _hem_line=""
     IFS= read -r _hem_line < "$_hem_file" 2>/dev/null || true
+    # R14 P2-2 Layer B: reject an over-long `#!` first line BEFORE any exec.
+    # Linux copies the shebang header into the kernel binfmt buffer
+    # (BINPRM_BUF_SIZE is 128 on some kernels and 256 on others); an
+    # interpreter line that does not fit is rejected with ENOEXEC, after which
+    # a POSIX shell falls back to running the file as a shell script and the
+    # `#!` line is a comment -> false exit 0 (the truncated-shebang hole).
+    # `${#_hem_line}` excludes the terminating newline (which `read` strips),
+    # so a length <= 125 puts the newline within the first 126 bytes and the
+    # whole header safely inside a 128-byte buffer; every real interpreter path
+    # (`/bin/sh`, `/usr/bin/python3`, ...) is far shorter. A no-newline file
+    # whose first line is <= 125 is harmless. The length is always a decimal
+    # count under POSIX parameter-length expansion.
+    if [ "${#_hem_line}" -gt 125 ]; then
+        return 1
+    fi
     _hem_interp=${_hem_line#\#!}
     # Strip leading spaces and tabs (the kernel and common shebang forms allow
     # optional whitespace after `#!`).
@@ -515,6 +590,73 @@ has_exec_magic() {
 # an empty script exiting 0.
 is_exec_file() {
     [ -f "$1" ] && [ -x "$1" ] && has_exec_magic "$1"
+}
+
+# R14 P2-1/P2-2: select a STRICTLY VERIFIED raw-exec helper used by the
+# pinned/prebuilt foreground tail and by the `setsid` fallback evaluator launch.
+# The helper replaces the controller/launcher process with the evaluator through
+# the raw execve family (Python `os.execv` / Perl `exec { $t }`) so an ENOEXEC
+# target is never silently retried through a POSIX shell that could turn a bad
+# or over-long shebang into an empty-script exit 0, and so the evaluator keeps
+# the controller's exact PID and the normal foreground signal dispositions.
+# Candidates are tried in the prescribed order; each is run with a
+# zero-side-effect capability probe whose captured stdout must be EXACTLY
+# `exec-probe-ok` (command substitution strips the trailing newline). A broken
+# shim that exits 127, an exit-0 fake that prints nothing, or a wrapper that
+# emits extra text fails the equality and the chain falls through. The two
+# absolute trusted paths cover a hostile/minimal PATH whose `python3`/`perl`
+# entries are shims while the system interpreters are intact. On success the
+# globals `exec_helper_kind` (`python3`|`perl`) and `exec_helper_bin` are set;
+# otherwise both stay empty and callers keep the tracked background paths.
+exec_helper_kind=""
+exec_helper_bin=""
+_eh_probe_ok() {
+    _eh_kind=$1
+    _eh_bin=$2
+    [ -n "$_eh_bin" ] || return 1
+    case "$_eh_bin" in
+        /*) [ -x "$_eh_bin" ] || return 1 ;;
+    esac
+    _eh_out=""
+    case "$_eh_kind" in
+        python3)
+            _eh_out=$("$_eh_bin" -I -c 'import os; print("exec-probe-ok")' 2>/dev/null || true)
+            ;;
+        perl)
+            _eh_out=$("$_eh_bin" -e 'print "exec-probe-ok\n"' 2>/dev/null || true)
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    [ "$_eh_out" = "exec-probe-ok" ]
+}
+resolve_exec_helper() {
+    exec_helper_kind=""
+    exec_helper_bin=""
+    _eh_py_path=$(command -v python3 2>/dev/null || true)
+    if _eh_probe_ok python3 "$_eh_py_path"; then
+        exec_helper_kind=python3
+        exec_helper_bin=$_eh_py_path
+        return 0
+    fi
+    _eh_pl_path=$(command -v perl 2>/dev/null || true)
+    if _eh_probe_ok perl "$_eh_pl_path"; then
+        exec_helper_kind=perl
+        exec_helper_bin=$_eh_pl_path
+        return 0
+    fi
+    if _eh_probe_ok python3 /usr/bin/python3; then
+        exec_helper_kind=python3
+        exec_helper_bin=/usr/bin/python3
+        return 0
+    fi
+    if _eh_probe_ok perl /usr/bin/perl; then
+        exec_helper_kind=perl
+        exec_helper_bin=/usr/bin/perl
+        return 0
+    fi
+    return 1
 }
 
 # R12 P2-1: read the process group ID of `$1` from `/proc/<pid>/stat`. The
@@ -900,6 +1042,13 @@ if [ ! -f "$golden" ]; then
 fi
 
 bin=""
+
+# R14 P2-1/P2-2: resolve the verified raw-exec helper once, before any launch
+# decision. Failure is non-fatal: with no working helper the pinned tail keeps
+# the R13 tracked-background path and the fallback keeps its pure `setsid sh`
+# path / pgroup launchers (the fallback selection below still refuses when no
+# session backend exists).
+resolve_exec_helper || true
 
 # 1. Explicit caller pin (the prescribed verification exports this). The
 #    variable presence is tested with `${SPAWN_EVAL_BIN+set}` so an explicitly
@@ -1484,27 +1633,81 @@ except OSError as exc:
         child_armed=1
         case "$pgroup_mode" in
             setsid)
-                # The inner `sh` writes the marker after the new session is
-                # established (setsid(2) already succeeded in the setsid
-                # process before it execs `sh`), then `shift`s past the
-                # marker argument and `exec`s the evaluator with the exact
-                # dataset arguments. If util-linux setsid itself fails in
-                # setsid(2) BEFORE execing `sh` (for example an EPERM wrapper
-                # path), the marker is never created and setsid's non-zero
-                # status is caught by the marker check below. A failed
-                # evaluator exec (bad `#!` interpreter) makes the inner sh
-                # exit 126/127 after the marker was written; the wait mapping
-                # handles that.
-                setsid sh -c 'printf ok > "$1" 2>/dev/null || exit 2; shift; exec "$@"' _ \
-                    "$eval_launch_marker" \
-                    "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
+                # R14 P2-2 Layer A: when `resolve_exec_helper` verified a raw-exec
+                # helper, the outer `setsid` already establishes the new session
+                # (setsid(2) succeeds in the setsid process before it execs the
+                # helper), so launch the helper DIRECTLY instead of
+                # `setsid sh -c '... exec "$@"'`. The helper writes the ready
+                # marker after startup and raw-execs the ABSOLUTE evaluator
+                # path via `os.execv` (no execvp shell fallback) or Perl
+                # `exec { $t }`; a launch failure gets the guarded stable
+                # diagnostic and `os._exit(2)`/`exit 2`. This closes the
+                # dash ENOEXEC -> interpret-file-as-empty-script -> exit 0
+                # path for a truncated/over-long shebang even if Layer B were
+                # bypassed. The pure `setsid sh -c` chain is kept verbatim for
+                # the `exec_helper_kind=""` case (no working python3/perl).
+                if [ "$exec_helper_kind" = python3 ]; then
+                    setsid "$exec_helper_bin" -I -c '
+import os, sys
+marker = sys.argv[1]
+target = sys.argv[2]
+try:
+    with open(marker, "w") as _m:
+        _m.write("ok\n")
+except Exception as exc:
+    if sys.stderr is not None:
+        try:
+            sys.stderr.write("check-observer-eval: setsid exec-helper ready-marker write failed: %s\n" % exc)
+            sys.stderr.flush()
+        except Exception:
+            pass
+    os._exit(2)
+try:
+    os.execv(target, sys.argv[2:])
+except OSError as exc:
+    if sys.stderr is not None:
+        try:
+            sys.stderr.write("check-observer-eval: failed to execute evaluator %s (%s); mapping the launch failure to exit 2\n" % (target, exc))
+            sys.stderr.flush()
+        except Exception:
+            pass
+    os._exit(2)
+' "$eval_launch_marker" \
+                        "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
+                elif [ "$exec_helper_kind" = perl ]; then
+                    setsid "$exec_helper_bin" -e 'my $m=$ARGV[0]; my $t=$ARGV[1]; open(my $mf,">",$m) or exit 2; print {$mf} "ok\n"; close($mf) or exit 2; exec { $t } @ARGV[1..$#ARGV]; print STDERR "check-observer-eval: failed to execute evaluator $t ($!); mapping the launch failure to exit 2\n"; exit 2;' -- \
+                        "$eval_launch_marker" \
+                        "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
+                else
+                    # The inner `sh` writes the marker after the new session is
+                    # established (setsid(2) already succeeded in the setsid
+                    # process before it execs `sh`), then `shift`s past the
+                    # marker argument and `exec`s the evaluator with the exact
+                    # dataset arguments. If util-linux setsid itself fails in
+                    # setsid(2) BEFORE execing `sh` (for example an EPERM wrapper
+                    # path), the marker is never created and setsid's non-zero
+                    # status is caught by the marker check below. A failed
+                    # evaluator exec (bad `#!` interpreter) makes the inner sh
+                    # exit 126/127 after the marker was written; the wait mapping
+                    # handles that.
+                    setsid sh -c 'printf ok > "$1" 2>/dev/null || exit 2; shift; exec "$@"' _ \
+                        "$eval_launch_marker" \
+                        "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
+                fi
                 ;;
             python3)
-                # R11 P2-2 + R12 P2-2: fail-closed exit-2 launcher with the
-                # closed-stderr-safe diagnostic guard and the ready marker
-                # written after os.setsid() and before os.execvp. argv is
+                # R11 P2-2 + R12 P2-2 + R14 P2-2: fail-closed exit-2 launcher
+                # with the closed-stderr-safe diagnostic guard and the ready
+                # marker written after os.setsid() and before the exec. argv is
                 # `['-c', marker, evaluator, --dataset, ...]`, so the
                 # evaluator is sys.argv[2] and the exec argv is sys.argv[2:].
+                # R14: use RAW os.execv on the ABSOLUTE evaluator path (never
+                # os.execvp, whose ENOEXEC shell retry could turn a bad
+                # shebang into an empty-script exit 0) and terminate with
+                # os._exit(2) after flushing the guarded diagnostic so CPython
+                # shutdown cannot flush a broken/closed stderr and reaped
+                # status 120 (R12 P1). The legacy `python launcher exec
+                # failed` substring is retained for the R11 Probe M assertions.
                 python3 -I -c '
 import os, sys
 marker = sys.argv[1]
@@ -1515,9 +1718,10 @@ except OSError as exc:
     if sys.stderr is not None:
         try:
             sys.stderr.write("check-observer-eval: python launcher setsid failed: %s\n" % exc)
+            sys.stderr.flush()
         except Exception:
             pass
-    sys.exit(2)
+    os._exit(2)
 try:
     with open(marker, "w") as _marker_f:
         _marker_f.write("ok\n")
@@ -1525,28 +1729,36 @@ except Exception as exc:
     if sys.stderr is not None:
         try:
             sys.stderr.write("check-observer-eval: python launcher ready-marker write failed: %s\n" % exc)
+            sys.stderr.flush()
         except Exception:
             pass
-    sys.exit(2)
+    os._exit(2)
 try:
-    os.execvp(target, sys.argv[2:])
+    os.execv(target, sys.argv[2:])
 except OSError as exc:
     if sys.stderr is not None:
         try:
-            sys.stderr.write("check-observer-eval: python launcher exec failed for %s: %s\n" % (target, exc))
+            sys.stderr.write("check-observer-eval: python launcher exec failed for %s: %s; failed to execute evaluator %s (%s); mapping the launch failure to exit 2\n" % (target, exc, target, exc))
+            sys.stderr.flush()
         except Exception:
             pass
-    sys.exit(2)
+    os._exit(2)
 ' \
                     "$eval_launch_marker" \
                     "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
                 ;;
             perl)
-                # R11 P2-2 + R12 P2-2: explicit exit 2 on setsid/marker/exec
-                # failure (never `die`). @ARGV is (marker, evaluator,
-                # --dataset, ...); the marker is created after setsid and
-                # `exec { $t } @ARGV[1..]` runs the evaluator with its args.
-                perl -MPOSIX -e 'my $m=$ARGV[0]; my $t=$ARGV[1]; POSIX::setsid() > 0 or exit 2; open(my $mf, ">", $m) or exit 2; print {$mf} "ok\n"; close($mf) or exit 2; exec { $t } @ARGV[1..$#ARGV]; print STDERR "check-observer-eval: perl launcher exec failed: $!\n"; exit 2;' -- \
+                # R11 P2-2 + R12 P2-2 + R14 P2-2: explicit exit 2 on
+                # setsid/marker/exec failure (never `die`). @ARGV is (marker,
+                # evaluator, --dataset, ...); the marker is created after
+                # setsid and `exec { $t } @ARGV[1..]` runs the evaluator with
+                # its args. The diagnostic keeps the legacy `perl launcher
+                # exec failed` substring (R11 Probe M) and adds the stable
+                # `failed to execute evaluator ... mapping the launch failure
+                # to exit 2` wording. Layer B rejects over-long shebangs
+                # before this point, so the known Perl execvp ENOEXEC shell
+                # fallback cannot turn a W probe into a false success.
+                perl -MPOSIX -e 'my $m=$ARGV[0]; my $t=$ARGV[1]; POSIX::setsid() > 0 or exit 2; open(my $mf, ">", $m) or exit 2; print {$mf} "ok\n"; close($mf) or exit 2; exec { $t } @ARGV[1..$#ARGV]; print STDERR "check-observer-eval: perl launcher exec failed: $!; failed to execute evaluator $t ($!); mapping the launch failure to exit 2\n"; exit 2;' -- \
                     "$eval_launch_marker" \
                     "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
                 ;;
@@ -1633,7 +1845,49 @@ except OSError as exc:
 fi
 
 log_info "check-observer-eval: pwd=$pwd_real dataset=$golden using $bin"
-# R12 P2-3 + R13 P2-2: run the resolved/pinned evaluator as a TRACKED
+
+# R14 P2-1: preferred pinned/prebuilt launch — collapse the controller into the
+# evaluator through a verified raw-exec helper with a FOREGROUND `exec` (no
+# `&`, no pinned_cancel traps). The chain is controller shell -> helper
+# (python3/perl) -> raw os.execv / `exec { $t }` -> $bin, so the evaluator has
+# the controller's exact PID and the DEFAULT SIGINT/SIGTERM dispositions of a
+# foreground gate run. This removes the POSIX async-list behavior where a
+# non-interactive shell (`set +m`) forks a `"$bin" ... &` child with
+# SIGINT/SIGQUIT forced to SIG_IGN (SigIgn mask 0x6 under both dash and bash);
+# that ignore survives execve and made a signal-forwarded `exec sleep` wrapper
+# ignore INT until the R13 KILL escalation. The helper uses the RAW execve
+# family (Python `os.execv`, never `os.execvp`, so an ENOEXEC target raises
+# instead of being retried through /bin/sh; Perl `exec { $t }`) and maps ANY
+# target launch failure — ENOEXEC from an over-long/bad shebang (Layer B
+# rejects those earlier for magic-validated paths), ENOENT for a missing
+# interpreter, EACCES, or a corrupt execute-only file — to the guarded stable
+# diagnostic and exit 2 via `os._exit(2)` (no CPython shutdown flush that can
+# turn a closed stderr into wait status 120) or Perl `exit 2` (no die/255).
+# On success the `exec` replaces this shell and never returns; the `exit 2`
+# after it is an unreachable safety net against any exec-builtin return.
+if [ "$exec_helper_kind" = python3 ]; then
+    exec "$exec_helper_bin" -I -c '
+import os, sys
+target = sys.argv[1]
+try:
+    os.execv(target, [target] + sys.argv[2:])
+except OSError as exc:
+    if sys.stderr is not None:
+        try:
+            sys.stderr.write("check-observer-eval: failed to execute evaluator %s (%s); mapping the launch failure to exit 2\n" % (target, exc))
+            sys.stderr.flush()
+        except Exception:
+            pass
+    os._exit(2)
+' "$bin" --dataset "$golden" --min-accuracy 1.0
+    exit 2
+elif [ "$exec_helper_kind" = perl ]; then
+    exec "$exec_helper_bin" -e 'my $t=$ARGV[0]; exec { $t } @ARGV; print STDERR "check-observer-eval: failed to execute evaluator $t ($!); mapping the launch failure to exit 2\n"; exit 2;' -- "$bin" --dataset "$golden" --min-accuracy 1.0
+    exit 2
+fi
+
+# R12 P2-3 + R13 P2-2: FALLBACK for `exec_helper_kind=""` (no verified
+# python3/perl on the host). Run the resolved/pinned evaluator as a TRACKED
 # BACKGROUND child with explicit status capture and PID-directed signal
 # forwarding instead of a foreground `if "$bin" ...` (and instead of the
 # pre-R12 `exec`). A bad shebang in a SPAWN_EVAL_BIN pin (Probe Q1/U1/U4) or
