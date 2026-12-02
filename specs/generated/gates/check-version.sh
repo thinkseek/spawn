@@ -57,7 +57,7 @@ dsl_stdout_contains() {
 }
 # step: version output
 set +e
-"$SPAWN_BIN" 'version' > "$_dsl_out_file" 2> "$_dsl_err_file"
+( "$SPAWN_BIN" 'version' ) > "$_dsl_out_file" 2> "$_dsl_err_file"
 last_rc=$?
 set -e
 last_err=$(cat "$_dsl_err_file" 2>/dev/null || true)

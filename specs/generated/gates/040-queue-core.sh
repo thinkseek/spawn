@@ -100,6 +100,16 @@ def state_reached():
             continue
         if session and row.get("session_id") != session:
             continue
+        # R5 F1: a stale ended row left in a non-terminal state (e.g. a prior
+        # WAITING session whose execution has ended with live=false) must not
+        # satisfy a live transition target. The per-row `live` bool is the
+        # real liveness signal from `spawn status --json --all`; require the
+        # exact JSON `true` (missing/None/false/0 all fail). COMPLETED is
+        # itself the terminal/ended target state, so it matches with live
+        # either true or false — the poller probes --all precisely to observe
+        # ended COMPLETED sessions.
+        if wire_state != "COMPLETED" and row.get("live") is not True:
+            continue
         return True
     return False
 
@@ -179,7 +189,7 @@ dsl_stdout_contains() {
 "$SPAWN_BIN" submit --agent 'agent_040_queue_core' --session 'session_040_queue_core' --action '{"type":"input","text":"check queue"}' >/dev/null || exit 1
 dsl_tick_until 'working' 10 'session_040_queue_core' || exit 1
 set +e
-"$SPAWN_BIN" 'version' > "$_dsl_out_file" 2> "$_dsl_err_file"
+( "$SPAWN_BIN" 'version' ) > "$_dsl_out_file" 2> "$_dsl_err_file"
 last_rc=$?
 set -e
 last_err=$(cat "$_dsl_err_file" 2>/dev/null || true)

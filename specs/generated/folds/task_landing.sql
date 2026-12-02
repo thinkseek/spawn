@@ -127,6 +127,9 @@ begin
     last_verdict := (E'pending'::task_landing_verdict)::task_landing_verdict;
     updated_at_ms := (0)::bigint;
     for _e0 in select e.kind as kind, e.payload as payload from task_landing_events as e order by e.seq asc loop
+        if jsonb_typeof(_e0.payload) is distinct from 'object' then
+            raise exception 'DSL event payload for kind % must be a JSON object', _e0.kind using errcode = '22023';
+        end if;
         if _e0.kind = E'checkpoint_recorded' then
             perform task_landing_dsl_chk_t0((_e0.payload -> E'task_id'), E'task_id');
             perform task_landing_dsl_chk_t0((_e0.payload -> E'checkpoint_seq'), E'checkpoint_seq');
@@ -137,8 +140,8 @@ begin
             _p3 := main_commit;
             _p4 := last_verdict;
             _p5 := updated_at_ms;
-            latest_checkpoint_seq := (_e0.payload ->> E'checkpoint_seq')::bigint;
-            updated_at_ms := (_e0.payload ->> E'at_ms')::bigint;
+            latest_checkpoint_seq := (case when (_e0.payload -> E'checkpoint_seq') is null or jsonb_typeof((_e0.payload -> E'checkpoint_seq')) = 'null' then null::bigint else ((_e0.payload -> E'checkpoint_seq')::numeric)::bigint end);
+            updated_at_ms := (case when (_e0.payload -> E'at_ms') is null or jsonb_typeof((_e0.payload -> E'at_ms')) = 'null' then null::bigint else ((_e0.payload -> E'at_ms')::numeric)::bigint end);
         elsif _e0.kind = E'task_gated' then
             perform task_landing_dsl_chk_t0((_e0.payload -> E'task_id'), E'task_id');
             perform task_landing_dsl_chk_t0((_e0.payload -> E'revision'), E'revision');
@@ -151,9 +154,9 @@ begin
             _p3 := main_commit;
             _p4 := last_verdict;
             _p5 := updated_at_ms;
-            gated_revision := (_e0.payload ->> E'revision')::bigint;
+            gated_revision := (case when (_e0.payload -> E'revision') is null or jsonb_typeof((_e0.payload -> E'revision')) = 'null' then null::bigint else ((_e0.payload -> E'revision')::numeric)::bigint end);
             last_verdict := (_e0.payload ->> E'verdict')::task_landing_verdict;
-            updated_at_ms := (_e0.payload ->> E'at_ms')::bigint;
+            updated_at_ms := (case when (_e0.payload -> E'at_ms') is null or jsonb_typeof((_e0.payload -> E'at_ms')) = 'null' then null::bigint else ((_e0.payload -> E'at_ms')::numeric)::bigint end);
         elsif _e0.kind = E'task_landed' then
             perform task_landing_dsl_chk_t0((_e0.payload -> E'task_id'), E'task_id');
             perform task_landing_dsl_chk_t0((_e0.payload -> E'revision'), E'revision');
@@ -168,7 +171,7 @@ begin
             if ((landed is not distinct from false) and (last_verdict is not distinct from E'accepted'::task_landing_verdict)) then
                 landed := true;
                 main_commit := (_e0.payload ->> E'main_commit')::text;
-                updated_at_ms := (_e0.payload ->> E'at_ms')::bigint;
+                updated_at_ms := (case when (_e0.payload -> E'at_ms') is null or jsonb_typeof((_e0.payload -> E'at_ms')) = 'null' then null::bigint else ((_e0.payload -> E'at_ms')::numeric)::bigint end);
             end if;
         else
             raise exception 'DSL event kind % is not declared in protocol task_landing' , _e0.kind using errcode = '22023';

@@ -2,10 +2,12 @@
 use serde::{Deserialize, Serialize};
 use serde::de::Error as _;
 
-/// Generated recursive wire-shape validators (R4 F3/F4): one typed checker
-/// per interned `TypeExpr` shape, mirroring the SQL `{proto}_dsl_chk_tN`
-/// PL/pgSQL functions and the TypeScript recursive guards. Every integer
-/// leaf is checked against the JavaScript safe-integer domain.
+/// Generated recursive wire-shape validators and serde boundaries (R4
+/// F3/F4, R5 F4): one typed checker and one decoder wrapper per interned
+/// `TypeExpr` shape, mirroring the SQL `{proto}_dsl_chk_tN` PL/pgSQL
+/// functions and the TypeScript recursive guards. Every integer leaf is
+/// checked against the JavaScript safe-integer domain; integral float
+/// spellings (`1.0`, `1e2`) decode through the shared f64-aware visitor.
 /// Recursive wire-shape check for shape `t0` (`i64`).
 fn dsl_check_t0(value: i64) -> Result<(), String> {
     if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
@@ -121,21 +123,96 @@ fn dsl_check_t15(value: Option<&Vec<i64>>) -> Result<(), String> {
     }
 }
 
-/// Serde boundary decoder for field shape `t0` (`i64`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Shared safe-integer decoder (R5 F4 parity with SQL/TS). Accepts native
+/// integer tokens in the safe range AND integral finite float tokens such as
+/// `1.0`/`1e2` (which reach `visit_f64` through serde_json); rejects
+/// fractional, out-of-range, and non-numeric tokens.
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::float_cmp
+)]
+fn dsl_deser_safe_integer_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct DslSafeIntegerVisitor;
+
+    impl serde::de::Visitor<'_> for DslSafeIntegerVisitor {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(
+                "an integer in the safe-integer range [-9007199254740991, 9007199254740991]",
+            )
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
+                return Err(E::invalid_value(
+                    serde::de::Unexpected::Signed(value),
+                    &"an integer within the safe-integer range [-9007199254740991, 9007199254740991]",
+                ));
+            }
+            Ok(value)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            if value > 9_007_199_254_740_991_u64 {
+                return Err(E::invalid_value(
+                    serde::de::Unexpected::Unsigned(value),
+                    &"an integer within the safe-integer range [-9007199254740991, 9007199254740991]",
+                ));
+            }
+            Ok(value as i64)
+        }
+
+        fn visit_f64<E>(self, value: f64) -> Result<i64, E>
+        where
+            E: serde::de::Error,
+        {
+            const MIN_SAFE: f64 = -9_007_199_254_740_991.0_f64;
+            const MAX_SAFE: f64 = 9_007_199_254_740_991.0_f64;
+            if value.is_finite() && value.fract() == 0.0 && (MIN_SAFE..=MAX_SAFE).contains(&value)
+            {
+                Ok(value as i64)
+            } else {
+                Err(E::invalid_value(
+                    serde::de::Unexpected::Float(value),
+                    &"an integral number within the safe-integer range [-9007199254740991, 9007199254740991]",
+                ))
+            }
+        }
+    }
+
+    deserializer.deserialize_any(DslSafeIntegerVisitor)
+}
+
+/// Serde boundary decoder for shape `t0` (`i64`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t0` validator.
 fn dsl_deser_t0<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = i64::deserialize(deserializer)?;
+    let value = dsl_deser_safe_integer_i64(deserializer)?;
     dsl_check_t0(value).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t1` (`String`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Serde boundary decoder for shape `t1` (`String`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t1` validator.
 fn dsl_deser_t1<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -145,129 +222,462 @@ where
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t2` (`Option<String>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Serde boundary decoder for shape `t2` (`Option<String>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t2` validator.
 fn dsl_deser_t2<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<String>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_option(DslOptionVisitorT2)?;
     dsl_check_t2(value.as_ref()).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t3` (`Vec<String>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Recursive `Option` visitor for shape `t2` (`Option<String>`); `Some` delegates
+/// to the child wrapper `dsl_deser_t1` (`String`).
+struct DslOptionVisitorT2;
+
+impl<'de> serde::de::Visitor<'de> for DslOptionVisitorT2 {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an optional value")
+    }
+
+    fn visit_none<E>(self) -> Result<Option<String>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Option<String>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_some<D2>(self, deserializer: D2) -> Result<Option<String>, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t1(deserializer).map(Some)
+    }
+}
+
+/// Serde boundary decoder for shape `t3` (`Vec<String>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t3` validator.
 fn dsl_deser_t3<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Vec::<String>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_seq(DslListVisitorT3)?;
     dsl_check_t3(&value).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t4` (`Vec<i64>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Element seed for shape `t3` (`Vec<String>`); each element delegates to
+/// child wrapper `dsl_deser_t1` (`String`).
+struct DslListSeedT3;
+
+impl<'de> serde::de::DeserializeSeed<'de> for DslListSeedT3 {
+    type Value = String;
+
+    fn deserialize<D2>(self, deserializer: D2) -> Result<String, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t1(deserializer)
+    }
+}
+
+/// Sequence visitor for shape `t3` (`Vec<String>`), accumulating elements via
+/// `DslListSeedT3`.
+struct DslListVisitorT3;
+
+impl<'de> serde::de::Visitor<'de> for DslListVisitorT3 {
+    type Value = Vec<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Vec<String>, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(DslListSeedT3)? {
+            items.push(item);
+        }
+        Ok(items)
+    }
+}
+
+/// Serde boundary decoder for shape `t4` (`Vec<i64>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t4` validator.
 fn dsl_deser_t4<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Vec::<i64>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_seq(DslListVisitorT4)?;
     dsl_check_t4(&value).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t5` (`i64`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Element seed for shape `t4` (`Vec<i64>`); each element delegates to
+/// child wrapper `dsl_deser_t0` (`i64`).
+struct DslListSeedT4;
+
+impl<'de> serde::de::DeserializeSeed<'de> for DslListSeedT4 {
+    type Value = i64;
+
+    fn deserialize<D2>(self, deserializer: D2) -> Result<i64, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t0(deserializer)
+    }
+}
+
+/// Sequence visitor for shape `t4` (`Vec<i64>`), accumulating elements via
+/// `DslListSeedT4`.
+struct DslListVisitorT4;
+
+impl<'de> serde::de::Visitor<'de> for DslListVisitorT4 {
+    type Value = Vec<i64>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Vec<i64>, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(DslListSeedT4)? {
+            items.push(item);
+        }
+        Ok(items)
+    }
+}
+
+/// Serde boundary decoder for shape `t5` (`i64`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t5` validator.
 fn dsl_deser_t5<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = i64::deserialize(deserializer)?;
+    let value = dsl_deser_safe_integer_i64(deserializer)?;
     dsl_check_t5(value).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t6` (`Option<i64>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Serde boundary decoder for shape `t6` (`Option<i64>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t6` validator.
 fn dsl_deser_t6<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<i64>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_option(DslOptionVisitorT6)?;
     dsl_check_t6(value.as_ref()).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t7` (`Option<i64>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Recursive `Option` visitor for shape `t6` (`Option<i64>`); `Some` delegates
+/// to the child wrapper `dsl_deser_t5` (`i64`).
+struct DslOptionVisitorT6;
+
+impl<'de> serde::de::Visitor<'de> for DslOptionVisitorT6 {
+    type Value = Option<i64>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an optional value")
+    }
+
+    fn visit_none<E>(self) -> Result<Option<i64>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Option<i64>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_some<D2>(self, deserializer: D2) -> Result<Option<i64>, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t5(deserializer).map(Some)
+    }
+}
+
+/// Serde boundary decoder for shape `t7` (`Option<i64>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t7` validator.
 fn dsl_deser_t7<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<i64>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_option(DslOptionVisitorT7)?;
     dsl_check_t7(value.as_ref()).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t8` (`Vec<i64>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Recursive `Option` visitor for shape `t7` (`Option<i64>`); `Some` delegates
+/// to the child wrapper `dsl_deser_t0` (`i64`).
+struct DslOptionVisitorT7;
+
+impl<'de> serde::de::Visitor<'de> for DslOptionVisitorT7 {
+    type Value = Option<i64>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an optional value")
+    }
+
+    fn visit_none<E>(self) -> Result<Option<i64>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Option<i64>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_some<D2>(self, deserializer: D2) -> Result<Option<i64>, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t0(deserializer).map(Some)
+    }
+}
+
+/// Serde boundary decoder for shape `t8` (`Vec<i64>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t8` validator.
 fn dsl_deser_t8<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Vec::<i64>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_seq(DslListVisitorT8)?;
     dsl_check_t8(&value).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t9` (`Option<Vec<i64>>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Element seed for shape `t8` (`Vec<i64>`); each element delegates to
+/// child wrapper `dsl_deser_t5` (`i64`).
+struct DslListSeedT8;
+
+impl<'de> serde::de::DeserializeSeed<'de> for DslListSeedT8 {
+    type Value = i64;
+
+    fn deserialize<D2>(self, deserializer: D2) -> Result<i64, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t5(deserializer)
+    }
+}
+
+/// Sequence visitor for shape `t8` (`Vec<i64>`), accumulating elements via
+/// `DslListSeedT8`.
+struct DslListVisitorT8;
+
+impl<'de> serde::de::Visitor<'de> for DslListVisitorT8 {
+    type Value = Vec<i64>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Vec<i64>, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(DslListSeedT8)? {
+            items.push(item);
+        }
+        Ok(items)
+    }
+}
+
+/// Serde boundary decoder for shape `t9` (`Option<Vec<i64>>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t9` validator.
 fn dsl_deser_t9<'de, D>(deserializer: D) -> Result<Option<Vec<i64>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<Vec<i64>>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_option(DslOptionVisitorT9)?;
     dsl_check_t9(value.as_ref()).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t10` (`Vec<Vec<i64>>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Recursive `Option` visitor for shape `t9` (`Option<Vec<i64>>`); `Some` delegates
+/// to the child wrapper `dsl_deser_t4` (`Vec<i64>`).
+struct DslOptionVisitorT9;
+
+impl<'de> serde::de::Visitor<'de> for DslOptionVisitorT9 {
+    type Value = Option<Vec<i64>>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an optional value")
+    }
+
+    fn visit_none<E>(self) -> Result<Option<Vec<i64>>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Option<Vec<i64>>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_some<D2>(self, deserializer: D2) -> Result<Option<Vec<i64>>, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t4(deserializer).map(Some)
+    }
+}
+
+/// Serde boundary decoder for shape `t10` (`Vec<Vec<i64>>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t10` validator.
 fn dsl_deser_t10<'de, D>(deserializer: D) -> Result<Vec<Vec<i64>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Vec::<Vec<i64>>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_seq(DslListVisitorT10)?;
     dsl_check_t10(&value).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t11` (`Vec<Option<i64>>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Element seed for shape `t10` (`Vec<Vec<i64>>`); each element delegates to
+/// child wrapper `dsl_deser_t4` (`Vec<i64>`).
+struct DslListSeedT10;
+
+impl<'de> serde::de::DeserializeSeed<'de> for DslListSeedT10 {
+    type Value = Vec<i64>;
+
+    fn deserialize<D2>(self, deserializer: D2) -> Result<Vec<i64>, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t4(deserializer)
+    }
+}
+
+/// Sequence visitor for shape `t10` (`Vec<Vec<i64>>`), accumulating elements via
+/// `DslListSeedT10`.
+struct DslListVisitorT10;
+
+impl<'de> serde::de::Visitor<'de> for DslListVisitorT10 {
+    type Value = Vec<Vec<i64>>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Vec<Vec<i64>>, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(DslListSeedT10)? {
+            items.push(item);
+        }
+        Ok(items)
+    }
+}
+
+/// Serde boundary decoder for shape `t11` (`Vec<Option<i64>>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t11` validator.
 fn dsl_deser_t11<'de, D>(deserializer: D) -> Result<Vec<Option<i64>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Vec::<Option<i64>>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_seq(DslListVisitorT11)?;
     dsl_check_t11(&value).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t12` (`WirePhase`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Element seed for shape `t11` (`Vec<Option<i64>>`); each element delegates to
+/// child wrapper `dsl_deser_t7` (`Option<i64>`).
+struct DslListSeedT11;
+
+impl<'de> serde::de::DeserializeSeed<'de> for DslListSeedT11 {
+    type Value = Option<i64>;
+
+    fn deserialize<D2>(self, deserializer: D2) -> Result<Option<i64>, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t7(deserializer)
+    }
+}
+
+/// Sequence visitor for shape `t11` (`Vec<Option<i64>>`), accumulating elements via
+/// `DslListSeedT11`.
+struct DslListVisitorT11;
+
+impl<'de> serde::de::Visitor<'de> for DslListVisitorT11 {
+    type Value = Vec<Option<i64>>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Vec<Option<i64>>, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(DslListSeedT11)? {
+            items.push(item);
+        }
+        Ok(items)
+    }
+}
+
+/// Serde boundary decoder for shape `t12` (`WirePhase`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t12` validator.
 fn dsl_deser_t12<'de, D>(deserializer: D) -> Result<WirePhase, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -277,40 +687,147 @@ where
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t13` (`Vec<WirePhase>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Serde boundary decoder for shape `t13` (`Vec<WirePhase>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t13` validator.
 fn dsl_deser_t13<'de, D>(deserializer: D) -> Result<Vec<WirePhase>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Vec::<WirePhase>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_seq(DslListVisitorT13)?;
     dsl_check_t13(&value).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t14` (`Option<Vec<String>>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Element seed for shape `t13` (`Vec<WirePhase>`); each element delegates to
+/// child wrapper `dsl_deser_t12` (`WirePhase`).
+struct DslListSeedT13;
+
+impl<'de> serde::de::DeserializeSeed<'de> for DslListSeedT13 {
+    type Value = WirePhase;
+
+    fn deserialize<D2>(self, deserializer: D2) -> Result<WirePhase, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t12(deserializer)
+    }
+}
+
+/// Sequence visitor for shape `t13` (`Vec<WirePhase>`), accumulating elements via
+/// `DslListSeedT13`.
+struct DslListVisitorT13;
+
+impl<'de> serde::de::Visitor<'de> for DslListVisitorT13 {
+    type Value = Vec<WirePhase>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a sequence")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Vec<WirePhase>, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(DslListSeedT13)? {
+            items.push(item);
+        }
+        Ok(items)
+    }
+}
+
+/// Serde boundary decoder for shape `t14` (`Option<Vec<String>>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t14` validator.
 fn dsl_deser_t14<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<Vec<String>>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_option(DslOptionVisitorT14)?;
     dsl_check_t14(value.as_ref()).map_err(D::Error::custom)?;
     Ok(value)
 }
 
-/// Serde boundary decoder for field shape `t15` (`Option<Vec<i64>>`): decode the
-/// concrete type through serde's native derive path, then run the recursive
-/// shape/safe-integer check.
+/// Recursive `Option` visitor for shape `t14` (`Option<Vec<String>>`); `Some` delegates
+/// to the child wrapper `dsl_deser_t3` (`Vec<String>`).
+struct DslOptionVisitorT14;
+
+impl<'de> serde::de::Visitor<'de> for DslOptionVisitorT14 {
+    type Value = Option<Vec<String>>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an optional value")
+    }
+
+    fn visit_none<E>(self) -> Result<Option<Vec<String>>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Option<Vec<String>>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_some<D2>(self, deserializer: D2) -> Result<Option<Vec<String>>, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t3(deserializer).map(Some)
+    }
+}
+
+/// Serde boundary decoder for shape `t15` (`Option<Vec<i64>>`). Integer leaves
+/// use the f64-aware safe decoder; `Option`/`List` recurse through child
+/// wrappers; scalar/enum leaves use the native serde path. The decoded
+/// value then runs the recursive `dsl_check_t15` validator.
 fn dsl_deser_t15<'de, D>(deserializer: D) -> Result<Option<Vec<i64>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<Vec<i64>>::deserialize(deserializer)?;
+    let value = deserializer.deserialize_option(DslOptionVisitorT15)?;
     dsl_check_t15(value.as_ref()).map_err(D::Error::custom)?;
     Ok(value)
+}
+
+/// Recursive `Option` visitor for shape `t15` (`Option<Vec<i64>>`); `Some` delegates
+/// to the child wrapper `dsl_deser_t8` (`Vec<i64>`).
+struct DslOptionVisitorT15;
+
+impl<'de> serde::de::Visitor<'de> for DslOptionVisitorT15 {
+    type Value = Option<Vec<i64>>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an optional value")
+    }
+
+    fn visit_none<E>(self) -> Result<Option<Vec<i64>>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Option<Vec<i64>>, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
+    }
+
+    fn visit_some<D2>(self, deserializer: D2) -> Result<Option<Vec<i64>>, D2::Error>
+    where
+        D2: serde::Deserializer<'de>,
+    {
+        dsl_deser_t8(deserializer).map(Some)
+    }
 }
 
 

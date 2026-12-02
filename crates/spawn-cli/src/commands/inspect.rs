@@ -9,10 +9,18 @@ use crate::Flags;
 use crate::config::open_store;
 
 /// The usage of `spawn status`, the only copy (main's help reads it).
+///
+/// R5 P2 wording: the `live` flag is a field of every JSON session row
+/// (true for live sessions, false for ended ones); the human table is the
+/// default view and its heading summarizes the LIVE session count; `--all`
+/// additionally lists ended sessions. The usage line itself stays pinned by
+/// `crates/spawn-cli/tests/help.rs`.
 pub(crate) const STATUS_USAGE: &str = "usage: spawn status [--json] [--all]\n      \
                                        (single-command overview of active fleet sessions, open tasks, and\n       \
-                                       uncleared alerts; human table by default, stable JSON with --json;\n       \
-                                       --all also lists ended sessions, each with its true `live` bool)";
+                                       uncleared alerts; the human table is the default and its heading\n       \
+                                       summarizes the live session count, while stable JSON is selected with\n       \
+                                       --json and every JSON session row carries its true `live` bool;\n       \
+                                       --all also lists ended sessions, each with `live: false`)";
 
 /// The usage of `spawn fleet`, the only copy (main's help reads it).
 pub(crate) const FLEET_USAGE: &str = "usage: spawn fleet\n      \

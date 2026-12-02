@@ -1417,3 +1417,147 @@ fn tick_until_all_flag_observes_ended_session_with_live_false() {
         "--all view must include the ended row with live=false: {all_out}"
     );
 }
+
+// ===== R5 F1: strict liveness for non-COMPLETED tick targets =====
+
+#[test]
+fn r5_tick_rejects_stale_ended_waiting_row_with_session_filter() {
+    // R5 F1: a WAITING row whose session has ended (live=false) is stale and
+    // must NOT satisfy `tick_until state="waiting"` even when the session id
+    // matches. The poller still probes `status --json --all` (so the row is
+    // visible), but the new `live is True` gate rejects the exact JSON false
+    // until the deadline → the tick helper exits 1 and the gate aborts.
+    let dir = fresh_dir("r5-stale-wait-session");
+    let mock = write_mock_spawn(&dir);
+    let sh = write_gate(
+        &dir,
+        "r5-stale-wait-session",
+        &tick_gate(1, "session_r5", "waiting", false),
+    );
+    let ran = run_sh(
+        &sh,
+        &[
+            ("SPAWN_BIN", mock.to_str().unwrap()),
+            ("MOCK_STATUS_STATE", "WAITING"),
+            ("MOCK_STATUS_LIVE", "false"),
+            ("MOCK_SESSION_ID", "session_r5"),
+        ],
+    );
+    assert_eq!(
+        ran.status, 1,
+        "stale ended WAITING row must time out: {}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("timed out after 1s waiting for state=waiting session=session_r5"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.elapsed >= Duration::from_millis(700),
+        "deadline budget should be honored, elapsed={:?}",
+        ran.elapsed
+    );
+    assert!(
+        ran.elapsed < Duration::from_secs(10),
+        "timeout took too long: {:?}",
+        ran.elapsed
+    );
+}
+
+#[test]
+fn r5_tick_rejects_stale_ended_waiting_row_without_session_filter() {
+    // Same stale-row trap with NO session filter: the state match alone plus
+    // live=false must still be rejected by the R5 liveness gate.
+    let dir = fresh_dir("r5-stale-wait-no-session");
+    let mock = write_mock_spawn(&dir);
+    let src = "scenario \"r5-stale-no-session\" {\n    step \"wait\" {\n        tick_until state=\"waiting\" timeout_s=1;\n        run \"true\";\n        assert_exit 0;\n    }\n}\n";
+    let sh = write_gate(&dir, "r5-stale-wait-no-session", src);
+    let ran = run_sh(
+        &sh,
+        &[
+            ("SPAWN_BIN", mock.to_str().unwrap()),
+            ("MOCK_STATUS_STATE", "WAITING"),
+            ("MOCK_STATUS_LIVE", "false"),
+            ("MOCK_SESSION_ID", "session_any"),
+        ],
+    );
+    assert_eq!(ran.status, 1, "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains("timed out after 1s waiting for state=waiting"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        !ran.stderr.contains("session="),
+        "no session filter means no session suffix in the diagnostic: {}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn r5_tick_accepts_ended_completed_row_without_session_filter() {
+    // R5 F1 exemption: COMPLETED is itself the terminal/ended target state,
+    // so a live=false COMPLETED row still satisfies the poller (the reason
+    // the probe uses --all). This locks the exception opposite the WAITING
+    // stale-row rejection above (the session-filtered COMPLETED case is
+    // covered by `tick_until_all_flag_observes_ended_session_with_live_false`).
+    let dir = fresh_dir("r5-completed-ended");
+    let mock = write_mock_spawn(&dir);
+    let src = "scenario \"r5-completed-ended\" {\n    step \"wait\" {\n        tick_until state=\"completed\" timeout_s=2;\n        run \"true\";\n        assert_exit 0;\n    }\n}\n";
+    let sh = write_gate(&dir, "r5-completed-ended", src);
+    let ran = run_sh(
+        &sh,
+        &[
+            ("SPAWN_BIN", mock.to_str().unwrap()),
+            ("MOCK_STATUS_STATE", "COMPLETED"),
+            ("MOCK_STATUS_LIVE", "false"),
+            ("MOCK_SESSION_ID", "session_done_r5"),
+        ],
+    );
+    assert_eq!(
+        ran.status, 0,
+        "ended COMPLETED row must be accepted by the terminal-state exemption: {}",
+        ran.stderr
+    );
+    assert!(
+        ran.elapsed < Duration::from_secs(5),
+        "COMPLETED should be observed on the first poll, elapsed={:?}",
+        ran.elapsed
+    );
+}
+
+// ===== R5 F2: Run shell builtins are confined to a subshell =====
+
+#[test]
+fn r5_run_exit_builtin_is_confined_to_subshell() {
+    // `run "exit" "0"` renders `'exit' '0'`; after quote removal that is the
+    // `exit` special builtin with status 0. It must execute inside a capturing
+    // subshell so it cannot terminate the gate script: `last_rc` records 0 and
+    // the following `assert_exit 9` fails with the exact diagnostic, making
+    // the gate exit 1. Before the R5 fix the bare `exit 0` killed the whole
+    // script with status 0 before assert_exit ran.
+    let dir = fresh_dir("r5-run-exit-subshell");
+    let src = "scenario \"r5-subshell-exit\" {\n    step \"exit-builtin\" {\n        run \"exit\" \"0\";\n        assert_exit 9;\n    }\n}\n";
+    let sh = write_gate(&dir, "r5-run-exit-subshell", src);
+    let script = fs::read_to_string(&sh).expect("read generated gate script");
+    assert!(
+        script.contains(
+            "set +e\n( 'exit' '0' ) > \"$_dsl_out_file\" 2> \"$_dsl_err_file\"\nlast_rc=$?\nset -e"
+        ),
+        "Run must wrap the command in a capturing subshell:\n{script}"
+    );
+    let ran = run_sh(&sh, &[]);
+    assert_eq!(
+        ran.status, 1,
+        "assert_exit 9 against a captured exit 0 must fail the gate:\nstdout={}\nstderr={}",
+        ran.stdout, ran.stderr
+    );
+    assert!(
+        ran.stderr.contains("assert_exit: expected 9 but got 0"),
+        "{}",
+        ran.stderr
+    );
+}
