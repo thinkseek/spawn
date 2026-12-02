@@ -119,7 +119,20 @@ scenario "check-version" ratchet {
     assert!(bundle.posix_sh.contains("# rsi: ratchet"));
     assert!(bundle.posix_sh.contains("export SPAWN_LOG='off'"));
     assert!(bundle.posix_sh.contains("\"$SPAWN_BIN\" 'version'"));
-    assert!(bundle.posix_sh.contains("grep -Fq -e 'spawn ' --"));
+    // R3 F4: `assert_stdout_contains` is a literal full-buffer substring
+    // check via `python3 -I` (`needle in out`), never `grep -Fq -e` (which
+    // treats newlines in the needle as OR patterns and mangles leading-dash
+    // / empty / trailing-newline cases).
+    assert!(bundle.posix_sh.contains("DSL_CONTAINS_PY="));
+    assert!(
+        bundle
+            .posix_sh
+            .contains("needle = os.environ.get(\"DSL_CONTAINS_NEEDLE\", \"\")")
+    );
+    assert!(bundle.posix_sh.contains("if needle in out:"));
+    assert!(bundle.posix_sh.contains("dsl_stdout_contains() {"));
+    assert!(bundle.posix_sh.contains("dsl_stdout_contains 'spawn '"));
+    assert!(!bundle.posix_sh.contains("grep -Fq -e"));
 
     // Conflicting ratchet + task_only must fail static check.
     let conflict = src.replace("ratchet", "ratchet task_only");

@@ -7,7 +7,10 @@ export type R1WireEdgeEvent =
   | { kind: "retagged"; tags: Array<string> }
   | { kind: "noteSeen"; note?: string | null }
   | { kind: "relabel"; newLabel: string }
-  | { kind: "clearLabel" };
+  | { kind: "clearLabel" }
+  | { kind: "prevProbe"; prev: string; taskId: number }
+  | { kind: "intListProbe"; nums: Array<number>; when_ms: number; maybe_ms: number | null; maybe_count: number | null; maybe_extra?: number | null; stamps: Array<number> }
+  | { kind: "optListProbe"; maybe_nums: Array<number> | null };
 
 export interface WireBoard {
   phase: WirePhase;
@@ -19,6 +22,15 @@ export interface WireBoard {
   order: number;
   tag_list: Array<string> | null;
   dollar_probe: string;
+  taskIdMirror: number;
+  optional_str: string | null;
+  required_str: string;
+  prev_echo: string;
+  last_ms: number;
+  num_list: Array<number> | null;
+  stamp_list: Array<number> | null;
+  maybe_ms_state: number | null;
+  opt_count: number | null;
 }
 
 export function defaultWireBoard(): WireBoard {
@@ -31,11 +43,20 @@ export function defaultWireBoard(): WireBoard {
     count: 0,
     order: 0,
     tag_list: null,
-    dollar_probe: "$spawn_dsl_0$",
+    dollar_probe: "@@SPAWN_DSL_DOLLAR_TAG@@ | $dsl_0$ | $dsl_1$ | $spawn_dsl_0$",
+    taskIdMirror: 0,
+    optional_str: null,
+    required_str: "base",
+    prev_echo: "",
+    last_ms: 0,
+    num_list: null,
+    stamp_list: null,
+    maybe_ms_state: null,
+    opt_count: null,
   };
 }
 
-const KNOWN_R1_WIRE_EDGE_KINDS = new Set<string>(["workStarted", "retagged", "noteSeen", "relabel", "clearLabel"]);
+const KNOWN_R1_WIRE_EDGE_KINDS = new Set<string>(["workStarted", "retagged", "noteSeen", "relabel", "clearLabel", "prevProbe", "intListProbe", "optListProbe"]);
 
 export function isR1WireEdgeEvent(raw: unknown): raw is R1WireEdgeEvent {
   if (typeof raw !== "object" || raw === null) return false;
@@ -68,6 +89,27 @@ export function isR1WireEdgeEvent(raw: unknown): raw is R1WireEdgeEvent {
     }
     case "clearLabel": {
       return true;
+    }
+    case "prevProbe": {
+      return (
+        typeof rec.prev === "string" &&
+        typeof rec.taskId === "number" && Number.isInteger(rec.taskId) && Number.isSafeInteger(rec.taskId)
+      );
+    }
+    case "intListProbe": {
+      return (
+        Array.isArray(rec.nums) && rec.nums.every((item) => typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item)) &&
+        typeof rec.when_ms === "number" && Number.isInteger(rec.when_ms) && Number.isSafeInteger(rec.when_ms) &&
+        (Object.prototype.hasOwnProperty.call(rec, "maybe_ms") && (rec.maybe_ms === null || typeof rec.maybe_ms === "number" && Number.isInteger(rec.maybe_ms) && Number.isSafeInteger(rec.maybe_ms))) &&
+        (Object.prototype.hasOwnProperty.call(rec, "maybe_count") && (rec.maybe_count === null || typeof rec.maybe_count === "number" && Number.isInteger(rec.maybe_count) && Number.isSafeInteger(rec.maybe_count))) &&
+        (rec.maybe_extra === undefined || rec.maybe_extra === null || typeof rec.maybe_extra === "number" && Number.isInteger(rec.maybe_extra) && Number.isSafeInteger(rec.maybe_extra)) &&
+        Array.isArray(rec.stamps) && rec.stamps.every((item) => typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item))
+      );
+    }
+    case "optListProbe": {
+      return (
+        (Object.prototype.hasOwnProperty.call(rec, "maybe_nums") && (rec.maybe_nums === null || Array.isArray(rec.maybe_nums) && rec.maybe_nums.every((item) => typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item))))
+      );
     }
     default:
       return false;
@@ -139,6 +181,31 @@ export function applyR1WireEdgeEvent(
         ...state,
         p_count: 99,
         order: 7,
+      };
+    }
+    case "prevProbe": {
+      if (!(state.optional_str === state.required_str)) return state;
+      return {
+        ...state,
+        prev_echo: state.required_str,
+        required_str: event.prev,
+        taskIdMirror: event.taskId,
+      };
+    }
+    case "intListProbe": {
+      return {
+        ...state,
+        last_ms: event.when_ms,
+        maybe_ms_state: event.maybe_ms ?? null,
+        opt_count: event.maybe_count ?? null,
+        stamp_list: event.stamps,
+        num_list: event.nums,
+      };
+    }
+    case "optListProbe": {
+      return {
+        ...state,
+        num_list: event.maybe_nums ?? null,
       };
     }
   }

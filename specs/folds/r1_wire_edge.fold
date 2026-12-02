@@ -33,6 +33,40 @@ protocol R1WireEdge version 1 {
     event clearLabel {
     }
 
+    // F6 regression: an event field literally named `prev` must keep its
+    // pattern binding (the per-arm state snapshot is `_dsl_prev`, never
+    // `prev`), and an `Option<String>` state field compared with a concrete
+    // `String` state field must compile as pure borrows
+    // (`optional_str.as_ref() == Some(&required_str)`). The fold also proves
+    // simultaneous assignment ordering: `prev_echo` captures the OLD
+    // `required_str` from the snapshot while `required_str` takes `event.prev`.
+    event prevProbe {
+        prev: String;
+        taskId: Int;
+    }
+
+    // F10 regression: safe-integer boundaries at every numeric wire shape —
+    // concrete scalars, required explicit Option scalars, concrete lists, and
+    // Option lists — all validated on the Rust serde boundary, in the SQL
+    // PL/pgSQL helpers, and in the TS recursive check.
+    event intListProbe {
+        nums: List<Int>;
+        when_ms: TimestampMs;
+        maybe_ms: Option<TimestampMs>;
+        maybe_count: Option<Int>;
+        // `optional` keyword on a numeric scalar: absent key → None via
+        // #[serde(default)], present values still pass the safe-int helper.
+        maybe_extra: Int optional;
+        stamps: List<TimestampMs>;
+    }
+
+    // Required explicit `Option<List<Int>>`: the JSON key must be present
+    // (Rust presence helper + SQL `payload ?` guard + TS hasOwnProperty),
+    // explicit null is `None`/SQL NULL, and list elements are safe integers.
+    event optListProbe {
+        maybe_nums: Option<List<Int>>;
+    }
+
     state WireBoard {
         phase: WirePhase = WirePhase.Idle;
         // Concrete default coerced into Option<T> by the Rust codegen
@@ -47,9 +81,28 @@ protocol R1WireEdge version 1 {
         // `order` is a SQL reserved word: the column must be double-quoted.
         order: Int = 0;
         tag_list: Option<List<String>> = null;
-        // User data containing the first candidate dollar tag forces the
-        // generator to select `$spawn_dsl_1$` for its dollar-quoted bodies.
-        dollar_probe: String = "$spawn_dsl_0$";
+        // User data containing the global placeholder text AND the first two
+        // `$dsl_i$` candidate tags. The generator must never perform a global
+        // placeholder replace (which would corrupt this literal) and must pick
+        // `$dsl_2$` for the fold function body because `$dsl_0$`/`$dsl_1$`
+        // already occur here; the literal text is preserved verbatim in the
+        // SQL E-string and in the Rust/TS state default.
+        dollar_probe: String = "@@SPAWN_DSL_DOLLAR_TAG@@ | $dsl_0$ | $dsl_1$ | $spawn_dsl_0$";
+        // F8: camelCase raw spelling becomes a quoted SQL column
+        // (`"taskIdMirror"`) while the Rust ident is `task_id_mirror` and the
+        // TS/JSON key stays `taskIdMirror`.
+        taskIdMirror: Int = 0;
+        // F6: nullable vs concrete String state fields compared with borrows.
+        optional_str: Option<String> = null;
+        required_str: String = "base";
+        prev_echo: String = "";
+        // F10: numeric state fields exercise the state-side serde safe-int
+        // helpers and the bigint SQL columns.
+        last_ms: TimestampMs = 0;
+        num_list: Option<List<Int>> = null;
+        stamp_list: Option<List<TimestampMs>> = null;
+        maybe_ms_state: Option<TimestampMs> = null;
+        opt_count: Option<Int> = null;
     }
 
     fold on workStarted {
@@ -86,11 +139,39 @@ protocol R1WireEdge version 1 {
         set ev = event.newLabel;
     }
 
-    // Null comparison against an Option state field renders
-    // `None::<String>`; the empty event has an empty match pattern.
+    // Null comparison against an Option state field renders the idiomatic
+    // `state.label.is_none()` (Rust) / `label is null` (SQL); the empty event
+    // has an empty match pattern.
     fold on clearLabel {
         when state.label == null;
         set p_count = 99;
         set order = 7;
+    }
+
+    // F6 borrow-comparison + `prev` field shadow regression. The guard
+    // renders `self.optional_str.as_ref() == Some(&self.required_str)`; the
+    // snapshot `_dsl_prev` preserves the old `required_str` for `prev_echo`
+    // while `required_str` is then updated from the event's `prev` binding.
+    fold on prevProbe {
+        when state.optional_str == state.required_str;
+        set prev_echo = state.required_str;
+        set required_str = event.prev;
+        set taskIdMirror = event.taskId;
+    }
+
+    // F10 numeric wire shapes: every RHS type-checks against its state target
+    // and every extraction is wrapped by the target-language safe-integer
+    // validation (Rust serde helpers / SQL `_dsl_safe_*` / TS recursion).
+    fold on intListProbe {
+        set last_ms = event.when_ms;
+        set maybe_ms_state = event.maybe_ms;
+        set opt_count = event.maybe_count;
+        set stamp_list = event.stamps;
+        set num_list = event.nums;
+    }
+
+    // F10 required Option<List<Int>> presence + safe list elements.
+    fold on optListProbe {
+        set num_list = event.maybe_nums;
     }
 }

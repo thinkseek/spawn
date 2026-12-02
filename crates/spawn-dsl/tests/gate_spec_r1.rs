@@ -80,12 +80,40 @@ fn json_gate(assertions: &str) -> String {
 }
 
 /// Mock `spawn` CLI driven by environment variables.
+///
+/// It mirrors the real wire contract enforced by `spawn-core::id` and
+/// `SemanticState::key`: `submit` ids must carry the `agent_`/`session_`
+/// prefixes (violations exit 3, like the real CLI's id validation), and
+/// `status --json` reports UPPERCASE states (`WORKING`/`WAITING/...`).
+/// `MOCK_STATE_FILE`, when set, is read by the status arm so a `tick` arm can
+/// flip the observed state mid-scenario (the F2 immediate-check regression).
 const MOCK_SPAWN_SH: &str = r#"#!/bin/sh
 # Mock spawn CLI for spawn-dsl gate_spec_r1 process tests.
 case "$1" in
   submit)
     if [ -n "${MOCK_SUBMIT_LOG:-}" ]; then
       printf '%s\n' "$*" >> "$MOCK_SUBMIT_LOG"
+    fi
+    mock_agent=""; mock_session=""; mock_action=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --agent) mock_agent="$2"; shift 2 ;;
+        --session) mock_session="$2"; shift 2 ;;
+        --action) mock_action="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    case "$mock_agent" in
+      agent_[A-Za-z0-9_-]*) ;;
+      *) echo "mock submit: invalid agent id `$mock_agent` (expected agent_ prefix)" >&2; exit 3 ;;
+    esac
+    case "$mock_session" in
+      session_[A-Za-z0-9_-]*) ;;
+      *) echo "mock submit: invalid session id `$mock_session` (expected session_ prefix)" >&2; exit 3 ;;
+    esac
+    if [ -z "$mock_action" ]; then
+      echo "mock submit: missing --action" >&2
+      exit 3
     fi
     exit 0
     ;;
@@ -94,12 +122,27 @@ case "$1" in
     exit 0
     ;;
   status)
-    printf '{"sessions":[{"session_id":"%s","agent_id":"claude","state":"%s","live":true}]}' \
-      "${MOCK_SESSION_ID:-s1}" "${MOCK_STATUS_STATE:-working}"
+    mock_state="${MOCK_STATUS_STATE:-WORKING}"
+    if [ -n "${MOCK_STATE_FILE:-}" ] && [ -r "${MOCK_STATE_FILE}" ]; then
+      mock_file_state=$(cat "${MOCK_STATE_FILE}")
+      if [ -n "$mock_file_state" ]; then
+        mock_state="$mock_file_state"
+      fi
+    fi
+    printf '{"sessions":[{"session_id":"%s","agent_id":"%s","state":"%s","live":true}]}' \
+      "${MOCK_SESSION_ID:-session_mock}" "${MOCK_AGENT_ID:-agent_mock}" "$mock_state"
     echo
     exit 0
     ;;
   tick)
+    # Deterministic delayed transition: sleep first (the poller's tick timeout
+    # is clamped to the remaining budget), then publish the new wire state.
+    if [ -n "${MOCK_TICK_FLIP_DELAY_S:-}" ]; then
+      sleep "$MOCK_TICK_FLIP_DELAY_S"
+      if [ -n "${MOCK_STATE_FILE:-}" ]; then
+        printf '%s\n' "${MOCK_TICK_FLIP_STATE:-WORKING}" > "$MOCK_STATE_FILE"
+      fi
+    fi
     if [ -n "${MOCK_TICK_SLEEP:-}" ]; then
       exec sleep "$MOCK_TICK_SLEEP"
     fi
@@ -126,7 +169,7 @@ fn write_mock_spawn(dir: &Path) -> PathBuf {
 
 fn tick_gate(timeout_s: u32, session: &str, state: &str, submit: bool) -> String {
     let submit_line = if submit {
-        "        submit agent=\"claude\" session=\"s1\" action=\"{\\\"type\\\":\\\"input\\\",\\\"text\\\":\\\"check queue\\\"}\";\n"
+        "        submit agent=\"agent_r1\" session=\"session_r1\" action=\"{\\\"type\\\":\\\"input\\\",\\\"text\\\":\\\"check queue\\\"}\";\n"
     } else {
         ""
     };
@@ -187,25 +230,25 @@ fn strict_json_rejects_type_confusions_with_diagnostic_types() {
         Case {
             payload: r#"{"code":42}"#,
             assertion: r#"assert_json_eq "$.code" "\"42\"";"#,
-            expected_markers: &["mismatch", "number(int)", "string"],
+            expected_markers: &["mismatch", "number", "string"],
         },
         // string "42" vs number 42.
         Case {
             payload: r#"{"code":"42"}"#,
             assertion: r#"assert_json_eq "$.code" "42";"#,
-            expected_markers: &["mismatch", "string", "number(int)"],
+            expected_markers: &["mismatch", "string", "number"],
         },
         // true vs 1 (bool is not int under the strict comparator).
         Case {
             payload: r#"{"flag":true}"#,
             assertion: r#"assert_json_eq "$.flag" "1";"#,
-            expected_markers: &["mismatch", "bool", "number(int)"],
+            expected_markers: &["mismatch", "bool", "number"],
         },
         // 1 vs true.
         Case {
             payload: r#"{"n":1}"#,
             assertion: r#"assert_json_eq "$.n" "true";"#,
-            expected_markers: &["mismatch", "number(int)", "bool"],
+            expected_markers: &["mismatch", "number", "bool"],
         },
         // null vs the JSON string "null".
         Case {
@@ -370,7 +413,7 @@ fn shell_metacharacter_needle_is_quoted_data_never_code() {
     let name_marker = format!("CMNAME{n}");
     let operand_marker = format!("CMOP{n}");
     let comment_src = format!(
-        "scenario \"r1-comment-{name_marker}\" {{\n    step \"label-{name_marker}\" {{\n        tick_until session=\"sess-{operand_marker}\" state=\"working\" timeout_s=1;\n        assert_stdout_contains \"needle-{operand_marker}\";\n    }}\n}}\n"
+        "scenario \"r1-comment-{name_marker}\" {{\n    step \"label-{name_marker}\" {{\n        tick_until session=\"session_{operand_marker}\" state=\"working\" timeout_s=1;\n        assert_stdout_contains \"needle-{operand_marker}\";\n    }}\n}}\n"
     );
     let bundle = compile_gate_spec(&comment_src).expect("comment-marker gate compiles");
     for line in bundle.posix_sh.lines() {
@@ -382,7 +425,11 @@ fn shell_metacharacter_needle_is_quoted_data_never_code() {
         }
     }
     // The operand markers are present as quoted call arguments.
-    assert!(bundle.posix_sh.contains(&format!("sess-{operand_marker}")));
+    assert!(
+        bundle
+            .posix_sh
+            .contains(&format!("session_{operand_marker}"))
+    );
     assert!(
         bundle
             .posix_sh
@@ -401,13 +448,20 @@ fn tick_happy_path_filters_session_and_passes_exact_submit_payload() {
     let dir = fresh_dir("tick-happy");
     let mock = write_mock_spawn(&dir);
     let submit_log = dir.join("submit.log");
-    let sh = write_gate(&dir, "tick-happy", &tick_gate(5, "s1", "working", true));
+    let sh = write_gate(
+        &dir,
+        "tick-happy",
+        &tick_gate(5, "session_r1", "working", true),
+    );
     let ran = run_sh(
         &sh,
         &[
             ("SPAWN_BIN", mock.to_str().unwrap()),
-            ("MOCK_STATUS_STATE", "working"),
-            ("MOCK_SESSION_ID", "s1"),
+            // The mock reports the real uppercase wire state; the compiler maps
+            // the DSL lowercase `working` to `WORKING`.
+            ("MOCK_STATUS_STATE", "WORKING"),
+            ("MOCK_SESSION_ID", "session_r1"),
+            ("MOCK_AGENT_ID", "agent_r1"),
             ("MOCK_SUBMIT_LOG", submit_log.to_str().unwrap()),
         ],
     );
@@ -419,8 +473,75 @@ fn tick_happy_path_filters_session_and_passes_exact_submit_payload() {
 
     let logged = fs::read_to_string(&submit_log).expect("submit log written");
     assert!(
-        logged.contains("submit --agent claude --session s1 --action {\"type\":\"input\",\"text\":\"check queue\"}"),
+        logged.contains("submit --agent agent_r1 --session session_r1 --action {\"type\":\"input\",\"text\":\"check queue\"}"),
         "exact structured submit payload must reach SPAWN_BIN as one argv:\n{logged}"
+    );
+}
+
+#[test]
+fn mock_spawn_rejects_unprefixed_ids_like_the_real_cli() {
+    let dir = fresh_dir("mock-id-guard");
+    let mock = write_mock_spawn(&dir);
+
+    let bad = Command::new("sh")
+        .arg(mock.as_path())
+        .args([
+            "submit",
+            "--agent",
+            "claude",
+            "--session",
+            "s1",
+            "--action",
+            "{}",
+        ])
+        .output()
+        .expect("run mock");
+    assert_eq!(
+        bad.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("invalid agent id"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    let bad_session = Command::new("sh")
+        .arg(mock.as_path())
+        .args([
+            "submit",
+            "--agent",
+            "agent_ok",
+            "--session",
+            "s1",
+            "--action",
+            "{}",
+        ])
+        .output()
+        .expect("run mock");
+    assert_eq!(bad_session.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&bad_session.stderr).contains("invalid session id"));
+
+    let good = Command::new("sh")
+        .arg(mock.as_path())
+        .args([
+            "submit",
+            "--agent",
+            "agent_040_queue_core",
+            "--session",
+            "session_040_queue_core",
+            "--action",
+            "{\"type\":\"input\"}",
+        ])
+        .output()
+        .expect("run mock");
+    assert_eq!(
+        good.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
     );
 }
 
@@ -429,13 +550,17 @@ fn tick_timeout_uses_monotonic_deadline_and_exits_one_near_budget() {
     let dir = fresh_dir("tick-timeout");
     let mock = write_mock_spawn(&dir);
     let tick_log = dir.join("ticks.log");
-    let sh = write_gate(&dir, "tick-timeout", &tick_gate(1, "s1", "working", false));
+    let sh = write_gate(
+        &dir,
+        "tick-timeout",
+        &tick_gate(1, "session_r1", "working", false),
+    );
     let ran = run_sh(
         &sh,
         &[
             ("SPAWN_BIN", mock.to_str().unwrap()),
-            ("MOCK_STATUS_STATE", "waiting"),
-            ("MOCK_SESSION_ID", "s1"),
+            ("MOCK_STATUS_STATE", "WAITING"),
+            ("MOCK_SESSION_ID", "session_r1"),
             ("MOCK_TICK_LOG", tick_log.to_str().unwrap()),
         ],
     );
@@ -470,13 +595,17 @@ fn tick_timeout_uses_monotonic_deadline_and_exits_one_near_budget() {
 fn tick_hanging_tick_subprocess_is_clamped_to_deadline() {
     let dir = fresh_dir("tick-hang");
     let mock = write_mock_spawn(&dir);
-    let sh = write_gate(&dir, "tick-hang", &tick_gate(1, "s1", "working", false));
+    let sh = write_gate(
+        &dir,
+        "tick-hang",
+        &tick_gate(1, "session_r1", "working", false),
+    );
     let ran = run_sh(
         &sh,
         &[
             ("SPAWN_BIN", mock.to_str().unwrap()),
-            ("MOCK_STATUS_STATE", "waiting"),
-            ("MOCK_SESSION_ID", "s1"),
+            ("MOCK_STATUS_STATE", "WAITING"),
+            ("MOCK_SESSION_ID", "session_r1"),
             // The mock's tick arm execs `sleep 30`; the per-call timeout must
             // kill it at the ~1s deadline instead of waiting 30s.
             ("MOCK_TICK_SLEEP", "30"),
@@ -499,7 +628,11 @@ fn tick_hanging_tick_subprocess_is_clamped_to_deadline() {
 #[test]
 fn tick_without_executable_spawn_bin_exits_two() {
     let dir = fresh_dir("tick-no-bin");
-    let sh = write_gate(&dir, "tick-no-bin", &tick_gate(1, "s1", "working", false));
+    let sh = write_gate(
+        &dir,
+        "tick-no-bin",
+        &tick_gate(1, "session_r1", "working", false),
+    );
 
     let ran_missing = run_sh(&sh, &[("SPAWN_BIN", "/nonexistent/n252-spawn-bin")]);
     assert_eq!(ran_missing.status, 2, "missing SPAWN_BIN must exit 2");
@@ -575,4 +708,332 @@ fn compile_time_rejects_bare_nan_infinity_expected_operands() {
             "token {token}: {msg}"
         );
     }
+}
+
+#[test]
+fn compile_time_rejects_wire_ids_without_spawn_prefixes() {
+    let cases: [(&str, &str); 3] = [
+        (
+            r#"scenario "bad-agent" {
+    step "s" {
+        submit agent="claude" session="session_ok" action="{}";
+        assert_exit 0;
+    }
+}
+"#,
+            "agent_",
+        ),
+        (
+            r#"scenario "bad-session" {
+    step "s" {
+        submit agent="agent_ok" session="s1" action="{}";
+        assert_exit 0;
+    }
+}
+"#,
+            "session_",
+        ),
+        (
+            r#"scenario "bad-tick-session" {
+    step "s" {
+        tick_until session="sess-x" state="working" timeout_s=1;
+        assert_stdout_contains "ok";
+    }
+}
+"#,
+            "session_",
+        ),
+    ];
+    for (src, marker) in cases {
+        let err = compile_gate_spec(src).expect_err("unprefixed wire id must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(marker) && msg.contains("prefix"),
+            "expected prefix diagnostic containing `{marker}`: {msg}"
+        );
+    }
+
+    // The shipped 040 queue-core gate now speaks the real wire contract.
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let src = std::fs::read_to_string(root.join("specs/gates/040-queue-core.gate"))
+        .expect("040-queue-core.gate exists");
+    let bundle = compile_gate_spec(&src).expect("updated 040 gate compiles");
+    assert!(bundle.posix_sh.contains("agent_040_queue_core"));
+    assert!(bundle.posix_sh.contains("session_040_queue_core"));
+    assert!(!bundle.posix_sh.contains("agent=\"claude\""));
+}
+
+#[test]
+fn strict_json_decimal_numbers_keep_exact_values_beyond_float64() {
+    let dir = fresh_dir("decimal-accept");
+    let payload = r#"{"big_float":9007199254740992.0,"big_next":9007199254740993.0,"big_int":9007199254740993,"huge_a":1e400,"huge_b":2e400,"tiny":0.0000001}"#;
+    let assertions = r#"
+        assert_json_eq "$.big_float" "9007199254740992.0";
+        assert_json_eq "$.big_int" "9007199254740993";
+        assert_json_eq "$.huge_a" "1e400";
+        assert_json_eq "$.huge_b" "2e400";
+        assert_json_eq "$.tiny" "0.0000001";
+        metric "tiny_m" from_json "$.tiny";
+    "#;
+    let sh = write_gate(&dir, "decimal-accept", &json_gate(assertions));
+    let ran = run_sh(&sh, &[("MOCK_JSON", payload)]);
+    assert_eq!(
+        ran.status, 0,
+        "decimal exactness gate must pass:\nstdout={}\nstderr={}",
+        ran.stdout, ran.stderr
+    );
+    assert!(
+        ran.stdout.contains("METRIC tiny_m tiny=0.0000001"),
+        "fixed-point tiny metric line missing: {}",
+        ran.stdout
+    );
+
+    // The float64 rounding collision 9007199254740992.0 vs 9007199254740993.0
+    // must be a mismatch with exact decimal diagnostics on both sides.
+    let dir2 = fresh_dir("decimal-precision-mismatch");
+    let sh2 = write_gate(
+        &dir2,
+        "decimal-precision",
+        &json_gate(r#"assert_json_eq "$.x" "9007199254740993.0";"#),
+    );
+    let ran2 = run_sh(&sh2, &[("MOCK_JSON", r#"{"x":9007199254740992.0}"#)]);
+    assert_ne!(ran2.status, 0);
+    assert!(ran2.stderr.contains("mismatch"), "{}", ran2.stderr);
+    assert!(
+        ran2.stderr.contains("9007199254740992.0") && ran2.stderr.contains("9007199254740993.0"),
+        "diagnostics must preserve exact decimal literals:\n{}",
+        ran2.stderr
+    );
+
+    // Overflow-scale tokens must stay distinct instead of both becoming inf.
+    let dir3 = fresh_dir("decimal-huge-mismatch");
+    let sh3 = write_gate(
+        &dir3,
+        "decimal-huge",
+        &json_gate(r#"assert_json_eq "$.a" "2e400";"#),
+    );
+    let ran3 = run_sh(&sh3, &[("MOCK_JSON", r#"{"a":1e400}"#)]);
+    assert_ne!(
+        ran3.status, 0,
+        "1e400 and 2e400 must not compare equal after Decimal parsing:\n{}",
+        ran3.stderr
+    );
+    assert!(ran3.stderr.contains("mismatch"), "{}", ran3.stderr);
+    assert!(
+        !ran3.stderr.contains("inf"),
+        "diagnostics must not mention inf:\n{}",
+        ran3.stderr
+    );
+}
+
+#[test]
+fn metric_formats_fixed_point_and_rejects_negative_and_bool() {
+    // Tiny decimal stays fixed-point (the old float `str()` emitted 1e-07).
+    let dir = fresh_dir("metric-tiny");
+    let sh = write_gate(
+        &dir,
+        "metric-tiny",
+        &json_gate(r#"metric "score" from_json "$.score";"#),
+    );
+    let ran = run_sh(&sh, &[("MOCK_JSON", r#"{"score":0.0000001}"#)]);
+    assert_eq!(ran.status, 0, "{}", ran.stderr);
+    assert!(
+        ran.stdout.contains("METRIC score score=0.0000001"),
+        "{}",
+        ran.stdout
+    );
+
+    // Exponent spelling in the source still renders plain fixed point.
+    let dir_e = fresh_dir("metric-exp");
+    let sh_e = write_gate(
+        &dir_e,
+        "metric-exp",
+        &json_gate(r#"metric "score" from_json "$.score";"#),
+    );
+    let ran_e = run_sh(&sh_e, &[("MOCK_JSON", r#"{"score":1e-7}"#)]);
+    assert_eq!(ran_e.status, 0, "{}", ran_e.stderr);
+    assert!(
+        ran_e.stdout.contains("METRIC score score=0.0000001"),
+        "{}",
+        ran_e.stdout
+    );
+
+    // Large integer renders without exponent or precision loss.
+    let dir_big = fresh_dir("metric-big");
+    let sh_big = write_gate(
+        &dir_big,
+        "metric-big",
+        &json_gate(r#"metric "score" from_json "$.score";"#),
+    );
+    let ran_big = run_sh(
+        &sh_big,
+        &[("MOCK_JSON", r#"{"score":123456789012345678901234567890}"#)],
+    );
+    assert_eq!(ran_big.status, 0, "{}", ran_big.stderr);
+    assert!(
+        ran_big
+            .stdout
+            .contains("METRIC score score=123456789012345678901234567890"),
+        "{}",
+        ran_big.stdout
+    );
+
+    // Negative metric values cannot match the consumer `[0-9.]+` regex.
+    let dir_neg = fresh_dir("metric-negative");
+    let sh_neg = write_gate(
+        &dir_neg,
+        "metric-negative",
+        &json_gate(r#"metric "score" from_json "$.score";"#),
+    );
+    let ran_neg = run_sh(&sh_neg, &[("MOCK_JSON", r#"{"score":-0.5}"#)]);
+    assert_ne!(ran_neg.status, 0);
+    assert!(
+        ran_neg.stderr.contains("must be non-negative"),
+        "{}",
+        ran_neg.stderr
+    );
+
+    // Bool is not a metric number (bool-before-number distinction).
+    let dir_bool = fresh_dir("metric-bool");
+    let sh_bool = write_gate(
+        &dir_bool,
+        "metric-bool",
+        &json_gate(r#"metric "score" from_json "$.score";"#),
+    );
+    let ran_bool = run_sh(&sh_bool, &[("MOCK_JSON", r#"{"score":true}"#)]);
+    assert_ne!(ran_bool.status, 0);
+    assert!(
+        ran_bool.stderr.contains("is not numeric"),
+        "{}",
+        ran_bool.stderr
+    );
+}
+
+#[test]
+fn contains_uses_literal_full_buffer_substring_with_newlines() {
+    // Positive: an embedded newline in the needle matches the same newline in
+    // the captured stdout as one literal buffer.
+    let ok_src = r#"
+scenario "r3-contains-multiline-ok" {
+    step "capture" {
+        run "python3" "-I" "-c" "import sys; sys.stdout.write('alpha'+chr(10)+'beta')";
+        assert_exit 0;
+        assert_stdout_contains "alpha\nbeta";
+    }
+}
+"#;
+    let dir = fresh_dir("contains-ml-ok");
+    let sh = write_gate(&dir, "contains-ml-ok", ok_src);
+    let ran = run_sh(&sh, &[]);
+    assert_eq!(
+        ran.status, 0,
+        "multiline literal needle should match:\n{}",
+        ran.stderr
+    );
+
+    // The F4 regression: `alpha\nbeta` must NOT become grep OR-patterns
+    // (`alpha` OR empty) that match stdout containing only `alpha`.
+    let neg_src = r#"
+scenario "r3-contains-multiline-neg" {
+    step "capture" {
+        run "python3" "-I" "-c" "import sys; sys.stdout.write('alpha')";
+        assert_exit 0;
+        assert_stdout_contains "alpha\nbeta";
+    }
+}
+"#;
+    let dir2 = fresh_dir("contains-ml-neg");
+    let sh2 = write_gate(&dir2, "contains-ml-neg", neg_src);
+    let ran2 = run_sh(&sh2, &[]);
+    assert_ne!(
+        ran2.status, 0,
+        "newline needle must be literal, not OR-split"
+    );
+    assert!(
+        ran2.stderr.contains("needle not found in stdout: alpha"),
+        "diagnostic must show the literal needle prefix:\n{}",
+        ran2.stderr
+    );
+
+    // Empty needle is a literal substring of every buffer (including empty).
+    let empty_src = r#"
+scenario "r3-contains-empty" {
+    step "capture" {
+        run "true";
+        assert_exit 0;
+        assert_stdout_contains "";
+    }
+}
+"#;
+    let dir3 = fresh_dir("contains-empty");
+    let sh3 = write_gate(&dir3, "contains-empty", empty_src);
+    let ran3 = run_sh(&sh3, &[]);
+    assert_eq!(ran3.status, 0, "empty needle must match:\n{}", ran3.stderr);
+
+    // A trailing-newline needle is treated as a literal newline character
+    // (the old grep split produced an empty alternative that matched). The
+    // command-substitution capture strips trailing output newlines, so the
+    // strict literal comparison correctly fails here.
+    let trail_src = r#"
+scenario "r3-contains-trailing-nl" {
+    step "capture" {
+        run "python3" "-I" "-c" "print('alpha')";
+        assert_exit 0;
+        assert_stdout_contains "alpha\n";
+    }
+}
+"#;
+    let dir4 = fresh_dir("contains-trail-nl");
+    let sh4 = write_gate(&dir4, "contains-trail-nl", trail_src);
+    let ran4 = run_sh(&sh4, &[]);
+    assert_ne!(ran4.status, 0);
+    assert!(
+        ran4.stderr.contains("needle not found in stdout: alpha"),
+        "{}",
+        ran4.stderr
+    );
+}
+
+#[test]
+fn tick_checks_status_immediately_after_tick_and_returns_at_transition() {
+    // F2 regression: the mock `tick` sleeps 0.8s of a 1.0s budget and then
+    // publishes WORKING to the state file. The poller must run tick with the
+    // clamped budget, probe status immediately, and succeed at ~0.8s instead of
+    // sleeping a poll interval and missing the deadline check (old ordering
+    // returned exit 1 at ~1.0s).
+    let dir = fresh_dir("tick-immediate");
+    let mock = write_mock_spawn(&dir);
+    let state_file = dir.join("flip-state");
+    let sh = write_gate(
+        &dir,
+        "tick-immediate",
+        &tick_gate(1, "session_r1", "working", false),
+    );
+    let start = Instant::now();
+    let ran = run_sh(
+        &sh,
+        &[
+            ("SPAWN_BIN", mock.to_str().unwrap()),
+            ("MOCK_STATUS_STATE", "WAITING"),
+            ("MOCK_SESSION_ID", "session_r1"),
+            ("MOCK_STATE_FILE", state_file.to_str().unwrap()),
+            ("MOCK_TICK_FLIP_DELAY_S", "0.8"),
+            ("MOCK_TICK_FLIP_STATE", "WORKING"),
+        ],
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(
+        ran.status, 0,
+        "immediate post-tick status check must observe the flip:\nstdout={}\nstderr={}",
+        ran.stdout, ran.stderr
+    );
+    assert!(
+        elapsed >= Duration::from_millis(650),
+        "returned implausibly early for an 0.8s flip: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "poller wasted the budget/interval instead of returning at the transition: {elapsed:?}\nstderr={}",
+        ran.stderr
+    );
 }

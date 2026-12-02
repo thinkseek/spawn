@@ -69,6 +69,7 @@ pub fn compile_ir(ast: &ScenarioAst) -> CompiledScenario {
 const JSON_PY_COMMON: &str = r#"
 import json
 import sys
+from decimal import Decimal
 
 def reject_constant(token):
     raise ValueError("non-standard JSON constant is not allowed: " + token)
@@ -130,10 +131,10 @@ def type_name(value):
         return "null"
     if isinstance(value, bool):
         return "bool"
-    if isinstance(value, int):
-        return "number(int)"
-    if isinstance(value, float):
-        return "number(float)"
+    # Every JSON number is parsed as Decimal (see json_loads_strict below),
+    # so the diagnostic type marker is a single exact `number`.
+    if isinstance(value, Decimal):
+        return "number"
     if isinstance(value, str):
         return "string"
     if isinstance(value, list):
@@ -142,12 +143,63 @@ def type_name(value):
         return "object"
     return type(value).__name__
 
+def json_loads_strict(raw):
+    # Decimal on BOTH integer and float tokens: Python's float64 parsing rounds
+    # large integers (9007199254740993 -> 9007199254740992) and turns overflow
+    # tokens such as 1e400 into inf. Decimal keeps the exact source value and
+    # rejects non-standard NaN/Infinity constants via reject_constant.
+    return json.loads(
+        raw,
+        parse_int=Decimal,
+        parse_float=Decimal,
+        parse_constant=reject_constant,
+    )
+
+def diag_json(value):
+    # Render parsed values for diagnostics without Decimal's non-JSON
+    # serialization (and without quoting Decimal literals as strings).
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(diag_json(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(
+            json.dumps(str(key), ensure_ascii=False) + ": " + diag_json(val)
+            for key, val in value.items()
+        ) + "}"
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+def decimal_fixed(value):
+    # Canonical plain fixed-point rendering for METRIC lines (the consumer
+    # regex is `[0-9.]+`). `format(d, "f")` is exact and never emits exponent
+    # notation or rounds to the decimal context precision (unlike
+    # `d.normalize()`, which rounds at the default 28 significant digits);
+    # strip redundant trailing fractional zeros afterwards so 42.0 -> 42 while
+    # 0.0000001 stays 0.0000001.
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if text in ("", "-", "-0"):
+        return "0"
+    return text
+
 def typed_eq(a, b):
     # `bool` is a subclass of `int` in Python; require exact bool-vs-bool so
     # `true` never compares equal to `1` (and `false` to `0`).
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a is b
-    # Exact JSON type: int 42 != float 42.0, string "42" != number 42.
+    # Numbers on both sides are exact Decimals; compare numeric value exactly
+    # (Decimal('42') == Decimal('42.0'), and 9007199254740992.0 !=
+    # 9007199254740993.0 because the source tokens are preserved exactly).
+    if isinstance(a, Decimal) or isinstance(b, Decimal):
+        return isinstance(a, Decimal) and isinstance(b, Decimal) and a == b
+    # Exact JSON type rules for the remaining types: string "42" != number 42.
     if type(a) is not type(b):
         return False
     if isinstance(a, dict):
@@ -169,7 +221,7 @@ raw = os.environ.get("DSL_LAST_OUT", "")
 last_err = os.environ.get("DSL_LAST_ERR", "")
 
 try:
-    data = json.loads(raw, parse_constant=reject_constant)
+    data = json_loads_strict(raw)
 except ValueError as exc:
     sys.stderr.write("assert_json_eq: last stdout is not strict JSON: %s\n" % exc)
     if last_err:
@@ -189,7 +241,7 @@ except KeyError:
     sys.exit(1)
 
 try:
-    expected = json.loads(expected_text, parse_constant=reject_constant)
+    expected = json_loads_strict(expected_text)
 except json.JSONDecodeError:
     # A non-JSON operand is a literal expected string (e.g. `accepted`).
     expected = expected_text
@@ -205,9 +257,9 @@ if not typed_eq(actual, expected):
         "assert_json_eq: `%s` mismatch: expected %s (%s), got %s (%s)\n"
         % (
             path,
-            json.dumps(expected, sort_keys=True, ensure_ascii=False),
+            diag_json(expected),
             type_name(expected),
-            json.dumps(actual, sort_keys=True, ensure_ascii=False),
+            diag_json(actual),
             type_name(actual),
         )
     )
@@ -219,7 +271,6 @@ if not typed_eq(actual, expected):
 /// Body of the strict `metric ... from_json` helper (appended to
 /// [`JSON_PY_COMMON`]).
 const JSON_METRIC_BODY_PY: &str = r#"
-import math
 import os
 
 name = os.environ.get("DSL_METRIC_NAME", "")
@@ -227,7 +278,7 @@ path = os.environ.get("DSL_JSON_PATH", "")
 raw = os.environ.get("DSL_LAST_OUT", "")
 
 try:
-    data = json.loads(raw, parse_constant=reject_constant)
+    data = json_loads_strict(raw)
 except ValueError as exc:
     sys.stderr.write("metric %s: last stdout is not strict JSON: %s\n" % (name, exc))
     sys.exit(1)
@@ -256,25 +307,49 @@ except KeyError:
     sys.stderr.write("metric %s: path `%s` not found in JSON output\n" % (name, path))
     sys.exit(1)
 
-if isinstance(cur, bool) or not isinstance(cur, (int, float)):
+# The metric line is consumed by spawn-gate's verdict regex `[0-9.]+`, so the
+# value must be a plain non-negative fixed-point number: no bool, no sign, no
+# exponent notation, no NaN/Infinity. Decimal parsing keeps values like
+# 0.0000001 exact instead of rendering `1e-07` via float `str()`.
+if isinstance(cur, bool) or not isinstance(cur, Decimal):
     sys.stderr.write("metric %s: value at `%s` is not numeric\n" % (name, path))
     sys.exit(1)
-if not math.isfinite(float(cur)):
+if cur.is_nan() or cur.is_infinite():
     sys.stderr.write("metric %s: value at `%s` is not finite\n" % (name, path))
     sys.exit(1)
+if cur < 0:
+    sys.stderr.write(
+        "metric %s: value at `%s` must be non-negative, got %s\n"
+        % (name, path, format(cur, "f"))
+    )
+    sys.exit(1)
+rendered = decimal_fixed(cur)
+if not rendered or any(ch not in "0123456789." for ch in rendered):
+    sys.stderr.write(
+        "metric %s: value at `%s` cannot be rendered as a fixed-point number: %s\n"
+        % (name, path, rendered)
+    )
+    sys.exit(1)
 
-print("METRIC %s %s=%s" % (name, key, cur))
+print("METRIC %s %s=%s" % (name, key, rendered))
 "#;
 
 /// Monotonic-deadline `tick_until` poller.
 ///
-/// Reads `DSL_TICK_STATE`, `DSL_TICK_TIMEOUT_S`, `DSL_TICK_SESSION`, and
-/// `DSL_TICK_SPAWN_BIN` from the environment. Each CLI subprocess gets a
-/// timeout equal to the remaining monotonic deadline (capped for the status
-/// probe only to keep polls responsive), so a hanging `tick` can never run
-/// past the wait budget and the timeout floor is exact (fixes the old
-/// integer-second `date +%s` race that could report timeout after ~1s for a
-/// 2s budget).
+/// Reads `DSL_TICK_STATE` (the DSL lowercase spelling), `DSL_TICK_TIMEOUT_S`,
+/// `DSL_TICK_SESSION`, and `DSL_TICK_SPAWN_BIN` from the environment. The DSL
+/// state vocabulary (`working/waiting/blocked/completed`) is normalized to the
+/// real `spawn status --json` wire vocabulary (`WORKING/WAITING/BLOCKED/
+/// COMPLETED`, see `spawn-core::observation::SemanticState::key`).
+///
+/// Loop order per iteration: drive one `tick` with a subprocess timeout equal
+/// to the *entire* remaining monotonic budget, then probe `status --json`
+/// IMMEDIATELY (again clamped to the exact remaining budget) while time remains,
+/// and only then sleep `min(poll_interval, remaining)`. A state reached
+/// shortly after a long-ish tick therefore returns at the real transition time
+/// instead of wasting a poll interval and possibly skipping the check at the
+/// deadline. Every subprocess timeout is strictly clamped to the remaining
+/// budget, so a hanging CLI can never run past the wait deadline.
 const DSL_TICK_PY: &str = r#"
 import json
 import os
@@ -282,10 +357,27 @@ import subprocess
 import sys
 import time
 
+# DSL `tick_until state=` vocabulary -> the uppercase wire states emitted by
+# `spawn status --json` (SemanticState::key).
+WIRE_STATES = {
+    "working": "WORKING",
+    "waiting": "WAITING",
+    "blocked": "BLOCKED",
+    "completed": "COMPLETED",
+}
+
 state = os.environ.get("DSL_TICK_STATE", "")
 session = os.environ.get("DSL_TICK_SESSION", "")
 timeout_text = os.environ.get("DSL_TICK_TIMEOUT_S", "")
 spawn_bin = os.environ.get("DSL_TICK_SPAWN_BIN", "")
+
+wire_state = WIRE_STATES.get(state)
+if wire_state is None:
+    sys.stderr.write(
+        "tick_until: unsupported state `%s` (expected one of working, waiting, blocked, completed)\n"
+        % state
+    )
+    sys.exit(2)
 
 try:
     timeout_s = float(timeout_text)
@@ -302,7 +394,9 @@ def remaining():
     return max(0.0, deadline - time.monotonic())
 
 def run_cli(args, timeout):
-    if timeout <= 0.0:
+    # The timeout is always the exact remaining monotonic budget (or a smaller
+    # caller-provided cap); never pass a non-positive timeout to subprocess.
+    if timeout is None or timeout <= 0.0:
         return None
     try:
         return subprocess.run(
@@ -322,7 +416,8 @@ def state_reached():
     rem = remaining()
     if rem <= 0.0:
         return False
-    proc = run_cli(["status", "--json"], min(rem, 5.0))
+    # Structured status probe; its timeout is clamped to the exact budget left.
+    proc = run_cli(["status", "--json"], rem)
     if proc is None or proc.returncode != 0:
         return False
     try:
@@ -335,7 +430,9 @@ def state_reached():
     for row in sessions:
         if not isinstance(row, dict):
             continue
-        if row.get("state") != state:
+        # Compare the normalized uppercase wire state and, when given, the
+        # exact target session id (real IDs carry `session_`/`agent_` prefixes).
+        if row.get("state") != wire_state:
             continue
         if session and row.get("session_id") != session:
             continue
@@ -343,16 +440,20 @@ def state_reached():
     return False
 
 while True:
-    if remaining() <= 0.0:
-        break
-    if state_reached():
-        sys.exit(0)
     rem = remaining()
     if rem <= 0.0:
         break
-    # Drive the queue forward; the tick call is clamped to the deadline.
+    # 1) Drive the queue forward; the tick call is clamped to the whole budget.
     run_cli(["tick"], rem)
-    sleep_for = min(0.25, remaining())
+    # 2) Check the structured state IMMEDIATELY while budget remains, before
+    #    any sleep, so a transition caused by this tick is observed at once.
+    if state_reached():
+        sys.exit(0)
+    # 3) Wait only the smaller of the poll interval and the remaining budget.
+    rem = remaining()
+    if rem <= 0.0:
+        break
+    sleep_for = min(0.25, rem)
     if sleep_for > 0.0:
         time.sleep(sleep_for)
 
@@ -364,6 +465,32 @@ message = "tick_until: timed out after %ss waiting for state=%s" % (timeout_text
 if session:
     message += " session=%s" % session
 sys.stderr.write(message + "\n")
+sys.exit(1)
+"#;
+
+/// Literal full-buffer substring check for `assert_stdout_contains`.
+///
+/// The previous implementation piped `$last_out` through `grep -Fq -e <needle>`,
+/// where a needle containing newlines was split by grep into multiple
+/// OR-patterns (and an empty line alternative matched everything). This helper
+/// passes the needle through the environment (so leading `-` and shell
+/// metacharacters are data) and performs one exact Python substring test over
+/// the captured stdout buffer: empty needles match, and embedded newlines are
+/// literal.
+const DSL_CONTAINS_PY: &str = r#"
+import os
+import sys
+
+needle = os.environ.get("DSL_CONTAINS_NEEDLE", "")
+out = os.environ.get("DSL_LAST_OUT", "")
+last_err = os.environ.get("DSL_LAST_ERR", "")
+
+if needle in out:
+    sys.exit(0)
+
+sys.stderr.write("assert_stdout_contains: needle not found in stdout: %s\n" % needle)
+if last_err:
+    sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
 sys.exit(1)
 "#;
 
@@ -402,6 +529,9 @@ pub fn compile_posix_sh(ast: &ScenarioAst) -> String {
     }
     if scenario_has_json(ast) {
         emit_json_helpers(&mut out);
+    }
+    if scenario_has_contains(ast) {
+        emit_contains_helper(&mut out);
     }
 
     for step in &ast.steps {
@@ -460,6 +590,13 @@ fn scenario_has_json(ast: &ScenarioAst) -> bool {
         .any(|s| matches!(s, StepStmt::AssertJsonEq { .. } | StepStmt::Metric { .. }))
 }
 
+fn scenario_has_contains(ast: &ScenarioAst) -> bool {
+    ast.steps
+        .iter()
+        .flat_map(|s| &s.stmts)
+        .any(|s| matches!(s, StepStmt::AssertStdoutContains { .. }))
+}
+
 /// Emit the monotonic `tick_until` polling function and its embedded Python.
 fn emit_tick_helper(out: &mut String) {
     let _ = writeln!(out, "DSL_TICK_PY={}", sh_quote(DSL_TICK_PY));
@@ -500,6 +637,19 @@ DSL_LAST_ERR=\"$last_err\" python3 -I -c \"$DSL_JSON_METRIC_PY\" || {{
         printf '%s\\n' \"$last_err\" >&2
         exit 1
     }}
+}}"
+    );
+}
+
+/// Emit the literal full-buffer `assert_stdout_contains` helper.
+fn emit_contains_helper(out: &mut String) {
+    let _ = writeln!(out, "DSL_CONTAINS_PY={}", sh_quote(DSL_CONTAINS_PY));
+    let _ = writeln!(
+        out,
+        "\
+dsl_stdout_contains() {{
+    DSL_CONTAINS_NEEDLE=\"$1\" DSL_LAST_OUT=\"$last_out\" DSL_LAST_ERR=\"$last_err\" \
+python3 -I -c \"$DSL_CONTAINS_PY\"
 }}"
     );
 }
@@ -563,20 +713,13 @@ fn emit_stmt(out: &mut String, stmt: &StepStmt) {
             );
         }
         StepStmt::AssertStdoutContains { needle, .. } => {
-            // `-e`/`--` ensure a needle beginning with `-` is treated as data.
-            let _ = writeln!(
-                out,
-                "\
-if printf '%s\\n' \"$last_out\" | grep -Fq -e {} --; then
-    :
-else
-    printf 'assert_stdout_contains: needle not found in stdout: %s\\n' {} >&2
-    printf '%s\\n' \"$last_err\" >&2
-    exit 1
-fi",
-                sh_quote(needle),
-                sh_quote(needle)
-            );
+            // The needle is passed as a quoted positional argument and reaches
+            // Python through the environment, so leading `-`, shell
+            // metacharacters, and embedded newlines are all literal data. The
+            // helper performs one exact substring test over the whole buffer
+            // (no grep newline→OR-pattern splitting). Under `set -e` a
+            // non-zero helper status aborts the scenario.
+            let _ = writeln!(out, "dsl_stdout_contains {}", sh_quote(needle));
         }
         StepStmt::AssertJsonEq {
             json_path,
