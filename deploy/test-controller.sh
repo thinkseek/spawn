@@ -49,6 +49,14 @@
 # gate-matching generation for reuse, so a writable matching plant at the
 # content-addressed name advances allocation to .g2 instead of failing mv -T.
 #
+# R6 regressions (Codex R6 P1 #1 + P2): mtime_ns forces LC_ALL=C on stat so a
+# comma decimal LC_NUMERIC (de_DE/fr_FR/es_ES/it_IT) cannot turn %.9Y into
+# `sec,frac`, defeat the dot parse, and re-tie same-second generations (the
+# ns switch is re-run under a detected comma locale plus a direct mtime_ns
+# harness assertion); and the generation-name suffix search is unbounded, so
+# planting .g2.. .g12 as occupied leaves .g13 free and a real `ctl build`
+# publishes <base>.g13 instead of dying with the old hardcoded cap.
+#
 # TEST_CONTROLLER_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
 
@@ -1073,6 +1081,108 @@ check "R5#3 no staging tmp directory is left behind" \
   [ -z "$(find "$dir" -maxdepth 1 -name ".r5alloc-$R5A.tmp.*" -print -quit 2>/dev/null)" ]
 check "R5#3 the failed-old-behavior mv error is absent from the build log" \
   bash -c '! grep -qi "Directory not empty\|mv: cannot" "$1" || true' _ "$scratch/r5-p3-build"
+
+echo
+echo "== R6 P1 #1 + P2: comma-locale ns switch; unbounded .g<N> allocation"
+# --- R6 P1 #1: mtime_ns must force LC_ALL=C so a comma LC_NUMERIC cannot
+#     turn stat %.9Y's dot into a comma, defeat the dot parse, and re-tie
+#     same-second generations (the pre-fix code fell back to whole seconds
+#     and the >= tie-keeps-last glob order selected the OLDER ffffffff).
+r6_loc=""
+for cand_loc in de_DE.UTF-8 de_DE.utf8 fr_FR.UTF-8 fr_FR.utf8 es_ES.UTF-8 es_ES.utf8 it_IT.UTF-8 it_IT.utf8; do
+  if LC_NUMERIC="$cand_loc" stat -c '%.9Y' -- "$scratch" 2>/dev/null | grep -q ','; then
+    r6_loc=$cand_loc
+    break
+  fi
+done
+if [ -n "$r6_loc" ]; then
+  check "R6#1 a comma decimal locale is available ($r6_loc) and raw %.9Y uses a comma" \
+    bash -c 'LC_NUMERIC="$1" stat -c "%.9Y" -- "$2" | grep -q ","' _ "$r6_loc" "$scratch"
+
+  r6loc_old=r6loc-$R5A-ffffffff
+  r6loc_new=r6loc-$R5A-00000001
+  mkdir -p "$dir/$r6loc_old" "$dir/$r6loc_new"
+  printf '%s\n' "$R5A" >"$dir/$r6loc_old/.controller"
+  printf '%s\n' "$R5A" >"$dir/$r6loc_new/.controller"
+  touch -d '@1700000000.100000000' -- "$dir/$r6loc_old"
+  touch -d '@1700000000.900000000' -- "$dir/$r6loc_new"
+  # Read-only AFTER stamping: chmod changes ctime only, never the dir mtime.
+  chmod a-w -- "$dir/$r6loc_old" "$dir/$r6loc_new"
+  check "R6#1 raw whole-second stats tie under the comma locale" \
+    bash -c 'LC_NUMERIC="$1" stat -c %Y "$2" | grep -qx 1700000000 && LC_NUMERIC="$1" stat -c %Y "$3" | grep -qx 1700000000' \
+    _ "$r6_loc" "$dir/$r6loc_old" "$dir/$r6loc_new"
+
+  # Directly exercise the REAL mtime_ns function sourced from the controller
+  # under the comma locale. The sourced dispatch reaches `*) usage` -> die ->
+  # `exit 1`; shadow exit with a returning function so sourcing completes and
+  # the assertions run. Save the positional paths BEFORE source because the
+  # controller's dispatch `shift` consumes the wrapper's positional params.
+  check "R6#1 mtime_ns emits concatenated ns integers under LC_NUMERIC=$r6_loc" \
+    env LC_NUMERIC="$r6_loc" bash -c '
+      exit() { return 0; }
+      f_new=$2
+      f_old=$3
+      source "$1" 2>/dev/null
+      [ "$(mtime_ns "$f_new")" = "1700000000900000000" ] &&
+      [ "$(mtime_ns "$f_old")" = "1700000000100000000" ]
+    ' _ "$script" "$dir/$r6loc_new" "$dir/$r6loc_old"
+
+  set +e
+  LC_NUMERIC="$r6_loc" bash "$script" switch r6loc "$R5A" 2>"$scratch/r6-p1-switch"
+  r6loc_rc=$?
+  set -e
+  check "R6#1 comma-locale switch rc0 under $r6_loc" [ "$r6loc_rc" -eq 0 ]
+  check "R6#1 under a comma locale the newer .900000000 generation 00000001 is selected" \
+    [ "$(readlink "$dir/r6loc" 2>/dev/null)" = "$r6loc_new" ]
+  check "R6#1 the comma-locale switch did not select the older ffffffff" \
+    bash -c '[ "$(readlink "$1/r6loc" 2>/dev/null)" != "$2" ]' _ "$dir" "$r6loc_old"
+  check "R6#1 the comma-locale switch logged the newer generation" \
+    grep -q "r6loc -> $r6loc_new" "$scratch/r6-p1-switch"
+else
+  check "R6#1 a comma decimal locale is installed for the locale regression" false
+fi
+
+# --- R6 P2: the .g<N> suffix search is unbounded. Plant the content-addressed
+#     base AND every .g2.. .g12 suffix as occupied non-reusable directories;
+#     the old `for n in 2..12` loop died with "cannot allocate a free
+#     generation name"; the unbounded while allocates .g13 and a real build
+#     publishes it with the requested gate bytes and read-only mode.
+r6g13_commit=$(r5commit R6-G13)
+r6g13_gate=$scratch/r6-g13-gate
+cat >"$r6g13_gate" <<'SH'
+#!/bin/sh
+printf 'r6-g13-gate-bytes\n'
+exit 0
+SH
+chmod 0755 "$r6g13_gate"
+r6g13_g8=$(sha256sum "$r6g13_gate" | awk '{ print substr($1, 1, 8) }')
+r6g13_primary=$dir/r6g13-$r6g13_commit
+r6g13_base=$dir/r6g13-$r6g13_commit-$r6g13_g8
+mkdir -p "$r6g13_primary"
+printf '%s\n' "$r6g13_commit" >"$r6g13_primary/.controller"
+mkdir -p "$r6g13_base"
+for n in $(seq 2 12); do mkdir -p "$r6g13_base.g$n"; done
+check "R6#2 planted base plus .g2.. .g12 are all occupied" \
+  bash -c 'c=$1; [ -d "$c" ] || exit 1; for n in $(seq 2 12); do [ -d "$c.g$n" ] || exit 1; done' \
+    _ "$r6g13_base"
+set +e
+r6g13_out=$(ctl build r6g13 "$r5git" "$r6g13_commit" "" "$r6g13_gate" 2>"$scratch/r6-g13-build")
+r6g13_st=$?
+set -e
+check "R6#2 build with base and .g2.. .g12 occupied succeeds rc0 (unbounded suffix)" \
+  [ "$r6g13_st" -eq 0 ]
+check "R6#2 the allocator publishes the free .g13 name" [ "$r6g13_out" = "$r6g13_base.g13" ]
+check "R6#2 the .g13 generation carries the requested gate bytes" \
+  cmp -s "$r6g13_gate" "$r6g13_base.g13/bin/spawn-gate"
+check "R6#2 the installed gate is executable with mode 0555" \
+  bash -c '[ "$(stat -c %a "$1/bin/spawn-gate")" = 555 ]' _ "$r6g13_base.g13"
+check "R6#2 the .g13 root has no write bits and names the commit" \
+  [ "$(find "$r6g13_base.g13" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ] && \
+  [ "$(cat "$r6g13_base.g13/.controller")" = "$r6g13_commit" ]
+check "R6#2 the planted .g12 occupant is untouched" [ -d "$r6g13_base.g12" ]
+check "R6#2 the planted .g2 occupant is untouched" [ -d "$r6g13_base.g2" ]
+check "R6#2 no allocation-cap failure is logged" \
+  bash -c '! grep -q "cannot allocate a free generation name" "$1"' _ "$scratch/r6-g13-build"
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-controller: all passed"; else
