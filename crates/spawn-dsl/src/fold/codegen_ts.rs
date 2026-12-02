@@ -405,11 +405,27 @@ function {ws}(dslV: unknown): dslV is string {{
 /// cap (128) and an ancestor Set reject cyclic in-memory documents without a
 /// stack overflow; the Set entry is deleted on exit so shared non-cyclic DAG
 /// references stay allowed.
-function {wd}(dslRaw: unknown, dslDepth: number = 0, dslSeen?: Set<object>): boolean {{
-  const dslAncestors: Set<object> = dslSeen ?? new Set<object>();
-  if (dslDepth > 128) return false;
+///
+/// R9 P1: every intrinsic `Set` reference is qualified through
+/// `globalThis.Set` so a spec declaring `state Set` / `enum Set` (a
+/// module-local type binding named `Set`) cannot shadow the generic intrinsic
+/// and trigger TS2315 ("Type 'Set' is not generic") in strict tsc.
+/// R9 P2: `dslDepth` starts at 1 because the root event object itself counts
+/// as container depth 1, aligned with the strict text parser which increments
+/// depth on every opening brace or bracket entry and rejects at
+/// `depth > 128`. Thus a root event plus 127 nested arrays (128 containers)
+/// passes both paths, while root plus 128 nested arrays (129 containers, even
+/// with an empty innermost array) is rejected by both `parse*EventJson` and
+/// `is*Event`.
+function {wd}(dslRaw: unknown, dslDepth: number = 1, dslSeen?: globalThis.Set<object>): boolean {{
+  const dslAncestors: globalThis.Set<object> = dslSeen ?? new globalThis.Set<object>();
+  // String leaves are hygiene-checked but never count toward container depth.
   if (typeof dslRaw === "string") return {ws}(dslRaw);
   if (Array.isArray(dslRaw)) {{
+    // R9 P2: dslDepth is the container depth along this path (the root event
+    // object is depth 1); the gate sits at container entry exactly like the
+    // strict parser's per-container increment + `depth > 128` rejection.
+    if (dslDepth > 128) return false;
     if (dslAncestors.has(dslRaw)) return false;
     dslAncestors.add(dslRaw);
     try {{
@@ -419,6 +435,7 @@ function {wd}(dslRaw: unknown, dslDepth: number = 0, dslSeen?: Set<object>): boo
     }}
   }}
   if (dslRaw !== null && typeof dslRaw === "object") {{
+    if (dslDepth > 128) return false;
     if (dslAncestors.has(dslRaw)) return false;
     dslAncestors.add(dslRaw);
     try {{
@@ -429,6 +446,7 @@ function {wd}(dslRaw: unknown, dslDepth: number = 0, dslSeen?: Set<object>): boo
       dslAncestors.delete(dslRaw);
     }}
   }}
+  // Numbers, booleans, null and undefined are scalar leaves: accepted.
   return true;
 }}
 "#
@@ -460,7 +478,9 @@ fn emit_ts_validator(out: &mut String, spec: &ProtocolSpec, tn: &TsNames) {
         .collect();
     let _ = writeln!(
         out,
-        "const KNOWN_{upper_name}_KINDS = new Set<string>([{}]);\n",
+        // R9 P1: qualify the intrinsic through `globalThis` so a spec-declared
+        // `Set` identifier cannot shadow the constructor in value position.
+        "const KNOWN_{upper_name}_KINDS = new globalThis.Set<string>([{}]);\n",
         kinds.join(", ")
     );
     let _ = writeln!(

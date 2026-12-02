@@ -38,6 +38,19 @@ import {
 //  P2   wireDocOk gains a depth cap (128) and an ancestor Set with
 //       try/finally deletion: cyclic in-memory docs return false, 129-deep
 //       chains return false cleanly, shared non-cyclic DAG refs stay true.
+//
+// R9 final-fix closures added below:
+//  P1   every generated TS intrinsic `Set` reference is qualified through
+//       `globalThis.Set`, so a spec declaring `state Set` / `enum Set` (a
+//       module-local type binding named `Set`) cannot shadow the generic and
+//       trigger TS2315 under strict standalone tsc; a synthetic `Demo` spec
+//       with `state Set` is compiled and proof-checked.
+//  P2   `wireDocOk` counts the root event object as container depth 1,
+//       exactly like the strict text parser (`depth += 1` per container,
+//       reject `depth > 128`): a root event plus 127 nested arrays (128
+//       total containers) passes BOTH `parse*EventJson` and `is*Event`, while
+//       root plus 128 nested arrays (129 total, innermost empty) is rejected
+//       by BOTH.
 
 const BAD_TOKENS = [
   "1.00000000000000001", // 17 fractional digits: non-integral exact value
@@ -575,8 +588,9 @@ test("r8 TS P2 wireDocOk rejects cycles and 129-deep chains but allows shared DA
     "cyclic array nested under an ignored property -> false",
   );
 
-  // 129 nested arrays (root document is depth 0; the innermost array is
-  // entered at depth 129 > 128) must return false cleanly.
+  // 129 nested arrays under the root event: after the R9 depth alignment the
+  // root object counts as depth 1, so the innermost array is entered at
+  // depth 130 > 128 and the guard returns false cleanly.
   let deep: unknown = null;
   for (let i = 0; i < 129; i += 1) {
     deep = [deep];
@@ -592,6 +606,76 @@ test("r8 TS P2 wireDocOk rejects cycles and 129-deep chains but allows shared DA
   const shared: Record<string, unknown> = { note: "shared" };
   const dag: Record<string, unknown> = { kind: "clearLabel", a: shared, b: shared };
   assert.equal(isR1WireEdgeEvent(dag), true, "shared non-cyclic DAG ref -> true");
+});
+
+// ── R9 final-fix regressions (PR #449 R9) ─────────────────────────────────
+
+/**
+ * Build a chain of exactly `n` nested arrays whose INNERMOST array is empty.
+ * Array #n is `[]`; array #k (1 <= k < n) is `[array #(k+1)]`. Wrapping the
+ * chain as an ignored `deep` field of a root event object therefore yields
+ * `n + 1` total containers (root object + n arrays).
+ */
+function emptyInnermostArrayChain(n: number): unknown[] {
+  let node: unknown = [];
+  for (let i = 1; i < n; i += 1) {
+    node = [node];
+  }
+  return node as unknown[];
+}
+
+test("r9 TS P2 root-counted depth parity: 128 containers pass and 129 empty-inner reject on both paths", () => {
+  // The strict text parser counts the root event object as depth 1 (it does
+  // `depth += 1` on every `{`/`[` entry and throws when `depth > 128`). The
+  // aligned wireDocOk starts `dslDepth = 1` with the same gate. The boundary
+  // is pinned with an EMPTY innermost array so no leaf recursion can mask the
+  // off-by-one at the container-entry check.
+  const boundaryCases: ReadonlyArray<readonly [number, boolean, string]> = [
+    [127, true, "root + 127 arrays = 128 containers (max admitted)"],
+    [128, false, "root + 128 arrays = 129 containers (over cap, empty inner)"],
+  ];
+  for (const [nestedArrays, shouldPass, label] of boundaryCases) {
+    const doc: Record<string, unknown> = {
+      kind: "clearLabel",
+      deep: emptyInnermostArrayChain(nestedArrays),
+    };
+    const json = JSON.stringify(doc);
+
+    // Path 1: the strict text parser `parse*EventJson`.
+    if (shouldPass) {
+      const ev = parse(json);
+      assert.equal(ev.kind, "clearLabel", `parse must admit ${label}`);
+    } else {
+      assert.throws(
+        () => parse(json),
+        (err: unknown) =>
+          err instanceof SyntaxError &&
+          /JSON nesting depth exceeded/.test((err as Error).message),
+        `parse must reject ${label}`,
+      );
+    }
+
+    // Path 2: the structural guard `is*Event` on the equivalent live document
+    // (JSON.parse reproduces the same container shape).
+    const live = JSON.parse(json) as unknown;
+    assert.equal(
+      isR1WireEdgeEvent(live),
+      shouldPass,
+      `is*Event parity with parse for ${label}`,
+    );
+  }
+
+  // The admitted side also works when the innermost container carries a scalar
+  // leaf (the counter counts containers, not leaves): root + 127 arrays with
+  // a number at the center is still exactly 128 containers.
+  let leafChain: unknown = 0;
+  for (let i = 0; i < 127; i += 1) {
+    leafChain = [leafChain];
+  }
+  const leafDoc = { kind: "clearLabel", deep: leafChain };
+  assert.equal(isR1WireEdgeEvent(leafDoc), true, "128 containers with scalar leaf -> is*Event true");
+  const leafEv = parse(JSON.stringify(leafDoc));
+  assert.equal(leafEv.kind, "clearLabel", "128 containers with scalar leaf -> parse true");
 });
 
 // ── Generator-level synthetic proofs (CLI generate -> strict tsc -> runtime) ──
@@ -725,6 +809,42 @@ function runStrictTscProof(tsPath: string): void {
       .join("\n");
     const fallback = e.message ?? String(error);
     throw new Error(`strict tsc proof failed for generated artifact ${tsPath}:\n${detail || fallback}`);
+  }
+}
+
+/// Run the same standalone strict tsc invocation as `runStrictTscProof` but
+/// return the combined diagnostics text instead of throwing, so a proof test
+/// can assert on specific diagnostics (e.g. the absence of TS2315).
+function runStrictTscDiagnostics(tsPath: string): string {
+  const tscJs = join(REPO_ROOT, "web", "node_modules", "typescript", "bin", "tsc");
+  try {
+    execFileSync(
+      process.execPath,
+      [
+        tscJs,
+        "--noEmit",
+        "--strict",
+        "--noUnusedLocals",
+        "--noUnusedParameters",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+        "--moduleResolution",
+        "bundler",
+        "--isolatedModules",
+        "--skipLibCheck",
+        tsPath,
+      ],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    return "";
+  } catch (error) {
+    const e = error as { stdout?: unknown; stderr?: unknown };
+    return [e.stdout, e.stderr]
+      .map((chunk) => (typeof chunk === "string" ? chunk : ""))
+      .filter((chunk) => chunk.length > 0)
+      .join("\n");
   }
 }
 
@@ -863,6 +983,81 @@ test("r7 synthetic P1#5 strict-tsc proof: Heartbeat omits conditional int kit", 
     assert.throws(
       () => m.parseR7HeartbeatEventJson('{"kind":"nope"}'),
       /unknown event kind: nope/,
+    );
+  } finally {
+    rmSync(art.dir, { recursive: true, force: true });
+  }
+});
+
+// ── R9 final-fix synthetic proofs (PR #449 R9) ───────────────────────────
+
+// R9 P1: the exact Codex R8 finding — a protocol whose state is literally
+// named `Set` emits `export interface Set { ok: boolean }`, which shadows the
+// global generic `Set` inside the generated module. The wire guard must reach
+// the intrinsic through `globalThis.Set` so strict tsc reports zero TS2315.
+const R9_SET_SHADOW_SPEC = `protocol Demo version 1 {
+  event ping {}
+  state Set { ok: Bool = false; }
+  fold on ping { set ok = true; }
+}
+`;
+
+test("r9 synthetic P1 strict-tsc proof: state Set shadowing yields zero TS2315 and works at runtime", async () => {
+  const art = await compileSyntheticTs(R9_SET_SHADOW_SPEC, "r9_set_shadow");
+  try {
+    // The generated module declares the spec state type `Set` ...
+    assert.match(art.source, /export interface Set \{\s*ok: boolean;\s*\}/);
+    // ... while every intrinsic Set reference is qualified via globalThis.
+    assert.match(
+      art.source,
+      /function wireDocOk\(dslRaw: unknown, dslDepth: number = 1, dslSeen\?: globalThis\.Set<object>\): boolean/,
+    );
+    assert.match(
+      art.source,
+      /const dslAncestors: globalThis\.Set<object> = dslSeen \?\? new globalThis\.Set<object>\(\);/,
+    );
+    assert.match(
+      art.source,
+      /const KNOWN_DEMO_KINDS = new globalThis\.Set<string>\(\["ping"\]\);/,
+    );
+    // No unqualified generic Set reference (type or constructor) remains.
+    assert.doesNotMatch(art.source, /(?:^|[^.\w$])Set</);
+    assert.doesNotMatch(art.source, /new Set\(/);
+
+    // Explicit standalone strict-tsc diagnostic sweep: the compileSyntheticTs
+    // helper already ran this exact tsc invocation (and would have thrown on
+    // any error); here we additionally pin the absence of TS2315 and require
+    // a completely clean diagnostic stream.
+    const diagnostics = runStrictTscDiagnostics(art.tsPath);
+    assert.doesNotMatch(diagnostics, /TS2315/, `strict tsc must not report TS2315:\n${diagnostics}`);
+    assert.equal(diagnostics.trim(), "", `strict standalone tsc must be clean:\n${diagnostics}`);
+
+    const m = art.mod;
+    const state0 = m.defaultSet();
+    assert.deepEqual(state0, { ok: false }, "default Set board");
+    assert.equal(m.isDemoEvent({ kind: "ping" }), true, "fieldless ping passes the guard");
+    assert.equal(m.isDemoEvent({ kind: "ping", ignored: 1 }), true, "ignored fields allowed");
+    const ev = m.parseDemoEventJson('{"kind":"ping"}');
+    assert.equal(ev.kind, "ping");
+    const state1 = m.applyDemoEvent(state0, ev);
+    assert.equal(state1.ok, true, "fold flips Set.ok to true");
+    assert.equal(state0.ok, false, "apply must be pure");
+
+    // R9 P2 parity on the very artifact whose wireDocOk was just fixed:
+    // root + 127 arrays = 128 containers passes both paths; root + 128 arrays
+    // = 129 containers with an empty innermost array is rejected by both.
+    const passDoc = { kind: "ping", deep: emptyInnermostArrayChain(127) };
+    assert.equal(m.isDemoEvent(passDoc), true, "Demo: 128 containers -> isDemoEvent true");
+    assert.doesNotThrow(
+      () => m.parseDemoEventJson(JSON.stringify(passDoc)),
+      "Demo: 128 containers -> parseDemoEventJson admits",
+    );
+    const rejectDoc = { kind: "ping", deep: emptyInnermostArrayChain(128) };
+    assert.equal(m.isDemoEvent(rejectDoc), false, "Demo: 129 containers empty-inner -> isDemoEvent false");
+    assert.throws(
+      () => m.parseDemoEventJson(JSON.stringify(rejectDoc)),
+      /JSON nesting depth exceeded/,
+      "Demo: 129 containers empty-inner -> parseDemoEventJson rejects",
     );
   } finally {
     rmSync(art.dir, { recursive: true, force: true });

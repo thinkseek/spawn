@@ -51,11 +51,27 @@ function wireStringOk(dslV: unknown): dslV is string {
 /// cap (128) and an ancestor Set reject cyclic in-memory documents without a
 /// stack overflow; the Set entry is deleted on exit so shared non-cyclic DAG
 /// references stay allowed.
-function wireDocOk(dslRaw: unknown, dslDepth: number = 0, dslSeen?: Set<object>): boolean {
-  const dslAncestors: Set<object> = dslSeen ?? new Set<object>();
-  if (dslDepth > 128) return false;
+///
+/// R9 P1: every intrinsic `Set` reference is qualified through
+/// `globalThis.Set` so a spec declaring `state Set` / `enum Set` (a
+/// module-local type binding named `Set`) cannot shadow the generic intrinsic
+/// and trigger TS2315 ("Type 'Set' is not generic") in strict tsc.
+/// R9 P2: `dslDepth` starts at 1 because the root event object itself counts
+/// as container depth 1, aligned with the strict text parser which increments
+/// depth on every opening brace or bracket entry and rejects at
+/// `depth > 128`. Thus a root event plus 127 nested arrays (128 containers)
+/// passes both paths, while root plus 128 nested arrays (129 containers, even
+/// with an empty innermost array) is rejected by both `parse*EventJson` and
+/// `is*Event`.
+function wireDocOk(dslRaw: unknown, dslDepth: number = 1, dslSeen?: globalThis.Set<object>): boolean {
+  const dslAncestors: globalThis.Set<object> = dslSeen ?? new globalThis.Set<object>();
+  // String leaves are hygiene-checked but never count toward container depth.
   if (typeof dslRaw === "string") return wireStringOk(dslRaw);
   if (Array.isArray(dslRaw)) {
+    // R9 P2: dslDepth is the container depth along this path (the root event
+    // object is depth 1); the gate sits at container entry exactly like the
+    // strict parser's per-container increment + `depth > 128` rejection.
+    if (dslDepth > 128) return false;
     if (dslAncestors.has(dslRaw)) return false;
     dslAncestors.add(dslRaw);
     try {
@@ -65,6 +81,7 @@ function wireDocOk(dslRaw: unknown, dslDepth: number = 0, dslSeen?: Set<object>)
     }
   }
   if (dslRaw !== null && typeof dslRaw === "object") {
+    if (dslDepth > 128) return false;
     if (dslAncestors.has(dslRaw)) return false;
     dslAncestors.add(dslRaw);
     try {
@@ -75,10 +92,11 @@ function wireDocOk(dslRaw: unknown, dslDepth: number = 0, dslSeen?: Set<object>)
       dslAncestors.delete(dslRaw);
     }
   }
+  // Numbers, booleans, null and undefined are scalar leaves: accepted.
   return true;
 }
 
-const KNOWN_TASK_LANDING_KINDS = new Set<string>(["checkpoint_recorded", "task_gated", "task_landed"]);
+const KNOWN_TASK_LANDING_KINDS = new globalThis.Set<string>(["checkpoint_recorded", "task_gated", "task_landed"]);
 
 export function isTaskLandingEvent(raw: unknown): raw is TaskLandingEvent {
   if (!wireDocOk(raw)) return false;
