@@ -1,0 +1,35 @@
+name: Docs Check
+
+# Documentation consistency gates: Markdown links/anchors (including CJK
+# slugs, strict GitHub GFM "each whitespace -> one hyphen" slugs with the
+# non-collapsing `--` behaviour, and real <a id>/<a name> HTML anchors),
+# EN/ZH heading parity, embedded SHA-256 manifests (fail-closed on zero
+# entries), and registry.json structural validity (test suites run in CR).
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Only PR runs cancel a stale run in the same PR group. Push runs key on
+  # refs/heads/main and must never cancel each other (a green main run is a
+  # required signal); workflow_dispatch runs likewise do not cancel.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docs-consistency:
+    name: Docs links, anchors, checksums and registry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Python 3 standard library only; `python3 -I` runs in isolated mode
+      # (no user site-packages, no PYTHON* env leakage).
+      - name: Verify docs links, anchors, checksums and registry
+        run: python3 -I scripts/check-docs.py

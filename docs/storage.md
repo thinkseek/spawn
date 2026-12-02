@@ -827,7 +827,9 @@ outside Spawn's cleanup), the mirrors under `<root>/.sources`, which hold
 branches, and the transcript archive under `<root>/.transcripts`, which
 holds the agents' history; none of them is pruned automatically.
 
-### Systemic Auto-GC (`spawn gc` & `spawn-gc.timer`) {#systemic-auto-gc}
+<a id="systemic-auto-gc"></a>
+
+### Systemic Auto-GC (`spawn gc` & `spawn-gc.timer`)
 
 Complementary to `spawn-maintenance.timer` and CAS `spawn storage gc`, the
 3-layer systemic auto-GC (plus the opt-in host scratch sweep, item 3) reconciles

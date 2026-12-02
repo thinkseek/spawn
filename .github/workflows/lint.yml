@@ -1,0 +1,176 @@
+name: Lint
+
+# Fast lint-only gates for every change to main: Rust fmt/clippy, shell/Python
+# hygiene plus credential audits, and web typecheck/contrast/build (test
+# suites run in CR / pr-verify). The documentation checks live in
+# docs-check.yml.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # PR runs share one group per PR so a new push cancels the stale PR run.
+  # Push/dispatch runs key on the ref (e.g. refs/heads/main); cancellation is
+  # restricted to pull_request events so successive pushes to main never
+  # cancel an in-flight main run that CI status depends on.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust-lint:
+    name: Rust fmt and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.95.0 (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy --workspace --all-targets --locked -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  scripts-lint:
+    name: Shell, Python and credential checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so the whitespace step can diff the introduced commits.
+          fetch-depth: 0
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Whitespace errors and conflict markers
+        env:
+          # Event SHAs are passed through the environment (never interpolated
+          # into the shell text). They are hex commit ids or the all-zero
+          # initial-push sentinel; the controlled event_name enum selects the
+          # range strategy. No PR title or branch name is ever embedded.
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Precise conflict-marker forms. Setext heading underlines (long runs
+          # of '=') and horizontal rules ('---') do not match these patterns.
+          if git grep -n -E '^(<{7} |>{7} |=======$)' -- .; then
+            echo "::error::Conflict markers found in tracked files"
+            exit 1
+          fi
+          # Check whitespace errors in the commits this run introduces. The
+          # checkout above uses fetch-depth: 0 (full history), so every event
+          # SHA is already present locally and no extra `git fetch` is needed.
+          case "$EVENT_NAME" in
+            pull_request)
+              # Three-dot base...head diff checks only changes introduced by the PR branch.
+              git diff --check "$PR_BASE_SHA...$PR_HEAD_SHA"
+              ;;
+            push)
+              if [[ "$PUSH_BEFORE" =~ ^0+$ ]]; then
+                # Initial push / branch creation: github.event.before is the
+                # all-zero sentinel. Diff the whole tree against the empty
+                # tree so the initial commits are covered too.
+                empty_tree=$(git hash-object -t tree /dev/null)
+                git diff --check "$empty_tree..$PUSH_AFTER"
+              else
+                # Every commit the push introduced (not just the tip commit).
+                git diff --check "$PUSH_BEFORE..$PUSH_AFTER"
+              fi
+              ;;
+            *)
+              # workflow_dispatch and any other event: check the tip commit.
+              git diff --check HEAD~1..HEAD
+              ;;
+          esac
+
+      - name: Compile all tracked Python scripts under scripts/ and deploy/
+        run: |
+          set -euo pipefail
+          mapfile -t PY_FILES < <(git ls-files 'scripts/' 'deploy/' | grep -E '\.py$' | sort)
+          printf 'Compiling %d Python file(s):\n' "${#PY_FILES[@]}"
+          printf '  %s\n' "${PY_FILES[@]}"
+          python3 -m py_compile "${PY_FILES[@]}"
+
+      - name: Credential print audit
+        run: sh rsi/scenarios/check-credential-prints.sh
+
+      - name: Credential health checks
+        run: sh rsi/scenarios/check-credential-health.sh
+
+      - name: ShellCheck strict on the new docs test harness
+        run: shellcheck scripts/test-check-docs.sh
+
+      - name: ShellCheck error-level sweep over scripts/ and deploy/
+        run: |
+          set -euo pipefail
+          mapfile -t SH_FILES < <(git ls-files 'scripts/' 'deploy/' | grep -E '\.sh$' | sort)
+          # Eight pre-existing shebang-less POSIX libraries are only ever
+          # sourced (their headers declare strict POSIX sh); SC2148 (unknown
+          # dialect) is resolved per file by pinning --shell=sh.
+          SH_LIBS='scripts/blackbox/lib-herdr.sh scripts/blackbox/phase.sh scripts/disk.sh scripts/pg-url.sh scripts/rsi/gate-pg.sh scripts/stage.sh scripts/timing/lib.sh scripts/timing/timing.sh'
+          for f in "${SH_FILES[@]}"; do
+            case " $SH_LIBS " in
+              *" $f "*)
+                # Shebang-less POSIX libraries: pin the dialect so SC2148
+                # (unknown shell) does not apply and sh rules are used.
+                shellcheck --shell=sh -S error "$f"
+                ;;
+              *)
+                # deploy/test-session-backup.sh has one pre-existing SC2066
+                # in a deliberate single-value guard loop on main (c277fc28);
+                # every other ShellCheck error still applies to it.
+                if [ "$f" = "deploy/test-session-backup.sh" ]; then
+                  shellcheck -S error --exclude=SC2066 "$f"
+                else
+                  shellcheck -S error "$f"
+                fi
+                ;;
+            esac
+          done
+
+  web-lint:
+    name: Web typecheck, contrast and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web dependencies (frozen lockfile)
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: TypeScript typecheck (tsc --noEmit)
+        run: pnpm --dir web exec tsc --noEmit
+
+      - name: Theme WCAG contrast audit
+        run: node web/scripts/contrast.mjs
+
+      - name: Production web build
+        run: pnpm --dir web run build
