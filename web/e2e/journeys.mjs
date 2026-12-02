@@ -374,7 +374,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
           () => [...document.querySelectorAll("section button[aria-pressed]")].find((b) => b.querySelector("span")?.innerText === "n252")?.innerText,
           { what: "n252's card" },
         );
-        assert.match(n252, /211G \/ 512G · 41\.2%/, "n252's memory is not its own reading");
+        assert.match(n252, /211G \/ 512G · 可用 301G · 41\.2%/, "n252's memory is not its own reading");
         const n199 = await card("n199");
         assert.ok(n199 && !/NaN|undefined|Infinity/.test(n199), `n199's card: ${n199}`);
         assert.ok(!/NaN|Infinity/.test(await bodyText(page)), "a NaN shows");
