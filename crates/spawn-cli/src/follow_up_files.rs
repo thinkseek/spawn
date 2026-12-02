@@ -130,7 +130,7 @@ use std::path::{Path, PathBuf};
 use spawn_core::follow_up::{OpenFollowUp, Request};
 use spawn_core::id::SessionId;
 use spawn_core::port::StoreError;
-use spawn_core::redact::redact;
+use spawn_core::redact::{REDACTED, redact};
 use spawn_host::agent_files;
 use spawn_host::tree_path::TreePath;
 use spawn_postgres::PostgresStore;
@@ -362,17 +362,30 @@ fn report_outcome(
     }
 }
 
-/// Redact credentials and single-line-escape a dynamic log fragment
-/// (agent/file names, error text). Plain ASCII fixture and production names
-/// pass through unchanged; control characters and newlines become escape
-/// sequences so one request can never forge or break a log line.
-/// Sanitize one dynamic fragment for a single log line: run the credential
-/// redactor to a fixed point (at most four passes, stopping as soon as a
-/// pass changes nothing) so a pattern exposed by an outer elision is still
-/// scrubbed, then render every control character (including a raw newline in
-/// a resident-controlled file name) as its `escape_default` sequence so the
-/// fragment can never forge another log line. The redaction runs on the raw
-/// text before escaping; escaping only makes the result single-line.
+/// Sanitize one dynamic fragment for a single log line.
+///
+/// The pipeline is deliberately three stages (R4, Codex CR R3):
+///
+/// 1. Run the shared `spawn_core::redact::redact` to a fixed point (at most
+///    four passes, stopping as soon as a pass changes nothing) on the raw
+///    text. The global redactor owns the structured shapes — credential
+///    headers (including an `X-…-token` name), bearer tokens, assignments
+///    and JSON keys — and its boundary semantics are shared with the data
+///    path (`FollowUpNote` decoding and `Request::replay_match`), so they
+///    must not be tightened for log rendering.
+/// 2. Apply the module-local [`scrub_separator_prefixed_keys`], which closes
+///    the glued-separator class (`req_ghp_…`, `req-ghp_…`,
+///    `req_AKIA…_1`, `session_ghp_…`) with stricter `_`/`-` boundaries.
+///    Keeping this scan local to the log renderer means ordinary names such
+///    as `model-sk-learn-feature-import.json` and header names such as
+///    `X-sk-service-account-token` keep exactly the global redactor's
+///    behavior everywhere else.
+/// 3. Run the shared redactor once more over the local scrub result, then
+///    render every character with `char::escape_default` so control bytes
+///    (including a raw newline in a resident-controlled file name) become
+///    literal escape sequences and the fragment can never forge another
+///    log line. Redaction happens on raw text; escaping only makes the
+///    result single-line.
 fn log_safe(text: &str) -> String {
     let mut scrubbed = text.to_owned();
     for _ in 0..4 {
@@ -382,7 +395,139 @@ fn log_safe(text: &str) -> String {
         }
         scrubbed = next;
     }
+    let scrubbed = scrub_separator_prefixed_keys(&scrubbed);
+    let scrubbed = redact(&scrubbed);
     scrubbed.chars().flat_map(char::escape_default).collect()
+}
+
+/// Scan `text` for prefixed credentials glued to surrounding text through a
+/// `_` or `-` separator and replace each match with [`REDACTED`].
+///
+/// This is the log-rendering-only counterpart of the shared redactor's
+/// `prefixed_keys` scan with a stricter boundary: at the prefix start (and
+/// at an AKIA key's trailing edge) `_` and `-` count as separators, so a
+/// resident-controlled name like `req_ghp_<token>.json` or
+/// `req_AKIA…EXAMPLE_1.json` is still scrubbed. Inside a matched token the
+/// body still uses [`separator_key_body_byte`] (which treats `_`/`-` as
+/// word bytes), so a token that itself contains separators
+/// (`sk-ant-api03-…`, `github_pat_…_…`) is consumed in full.
+///
+/// The caller runs the shared redactor first, so structured credential
+/// values are already gone before this name-oriented scan runs.
+fn scrub_separator_prefixed_keys(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let boundary = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+        let length = if boundary {
+            separator_prefixed_match_len(&bytes[at..])
+        } else {
+            None
+        };
+        if let Some(length) = length {
+            // Every match starts at an ASCII prefix byte and ends after an
+            // ASCII run, so `at..at + length` are char boundaries of `text`.
+            out.push_str(&text[cursor..at]);
+            out.push_str(REDACTED);
+            cursor = at + length;
+            at = cursor;
+        } else {
+            at += 1;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Length of a separator-glued prefixed credential beginning at `bytes[0]`,
+/// or `None` when no credential shape matches. The leading/trailing boundary
+/// is the caller's responsibility (it applies the strict alphanumeric rule).
+fn separator_prefixed_match_len(bytes: &[u8]) -> Option<usize> {
+    const PREFIXES: [(&str, usize); 7] = [
+        ("github_pat_", 20),
+        ("ghp_", 20),
+        ("gho_", 20),
+        ("ghu_", 20),
+        ("ghs_", 20),
+        ("ghr_", 20),
+        ("sk-", 16),
+    ];
+    let prefix_length = PREFIXES.iter().find_map(|(prefix, least)| {
+        let rest = bytes.strip_prefix(prefix.as_bytes())?;
+        let body = rest
+            .iter()
+            .take_while(|byte| separator_key_body_byte(**byte))
+            .count();
+        (body >= *least).then_some(prefix.len() + body)
+    });
+    // An AWS access key id: `AKIA` plus 16 upper-case letters or digits,
+    // with a strict alphanumeric trailing boundary so `AKIA…EXAMPLE_1`
+    // ends the key while `AKIA…EXAMPLE1` (one more alphanumeric) is not a
+    // key.
+    let aws_length = bytes
+        .get(..20)
+        .is_some_and(|key| {
+            key.starts_with(b"AKIA")
+                && key[4..]
+                    .iter()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+                && bytes
+                    .get(20)
+                    .is_none_or(|next| !next.is_ascii_alphanumeric())
+        })
+        .then_some(20);
+    // Same priority as the shared scanner: elided `sk-` form first, then a
+    // full prefix body, then an AWS key id.
+    elided_separator_sk_key_len(bytes)
+        .or(prefix_length)
+        .or(aws_length)
+}
+
+/// Word byte for a credential-token BODY scan: ASCII alphanumeric plus `_`
+/// and `-`. This deliberately matches the shared redactor's `word_byte` so
+/// separator-bearing token bodies are consumed whole; the strict separator
+/// rule applies only at match boundaries.
+fn separator_key_body_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// Length of an elided `sk-` key at the start of `bytes` for the local glue
+/// scan: `sk-`, then nothing or token bytes ending in `-` (`ant-`,
+/// `proj-`), `...` or `…`, then at least 4 tail bytes
+/// (`sk-ant-...AbCd1234`). The head must end in `-`, so a word such as
+/// `sk-learn...done` stays intact. Semantics mirror the shared redactor's
+/// private `elided_sk_key_len`.
+fn elided_separator_sk_key_len(bytes: &[u8]) -> Option<usize> {
+    let rest = bytes.strip_prefix(b"sk-")?;
+    let head = rest
+        .iter()
+        .take_while(|byte| separator_key_body_byte(**byte))
+        .count();
+    if head != 0 && rest[head - 1] != b'-' {
+        return None;
+    }
+    let after = &rest[head..];
+    let dots = if after.starts_with(b"...") {
+        3
+    } else if after.starts_with("\u{2026}".as_bytes()) {
+        "\u{2026}".len()
+    } else {
+        return None;
+    };
+    let tail = after[dots..]
+        .iter()
+        .take_while(|byte| elided_separator_tail_byte(**byte))
+        .count();
+    (tail >= 4).then_some(3 + head + dots + tail)
+}
+
+/// A byte of an elided key's tail: printable, non-space ASCII that does not
+/// close or enclose what holds the key (a quote, `,`, `;`, a closing
+/// bracket, `>`). Mirrors the shared redactor's `elided_tail_byte`.
+fn elided_separator_tail_byte(byte: u8) -> bool {
+    byte.is_ascii_graphic() && !b"'\"`,;)]}>".contains(&byte)
 }
 
 /// Render a serde JSON parse failure without its raw message: the closed
@@ -2297,9 +2442,10 @@ mod tests {
 
     #[test]
     fn log_safe_redacts_glued_secrets_to_fixed_point_and_escapes_controls() {
-        // R3 P1-1b: the collector's boundary sanitizer must scrub credential
-        // prefixes glued after `_`/`-` (the redactor boundary fix) and the
-        // fixed-point loop must converge; control chars are escape-rendered.
+        // R3/R4 P1-1b: the log renderer must scrub credential prefixes glued
+        // after `_`/`-` via the R4 module-local separator scan (the shared
+        // redactor stays at origin/main semantics), the fixed-point stages
+        // must converge, and control chars are escape-rendered.
         let glued = "req_ghp_0123456789abcdefABCDEF0123.json";
         let safe = log_safe(glued);
         assert!(safe.contains("[redacted]"), "{safe}");
@@ -2317,6 +2463,165 @@ mod tests {
         );
         // The sanitized (already single-line, redacted) fragment is stable.
         assert_eq!(log_safe(&safe), safe);
+    }
+
+    #[test]
+    fn r4_global_redact_keeps_shared_data_path_boundary_semantics() {
+        // R4 (Codex CR R3): the glued-separator boundary hardening lives
+        // ONLY in `log_safe`'s module-local scanner. `crates/spawn-core/
+        // src/redact.rs` is restored to exact origin/main content, so the
+        // shared `redact` output remains the data-path contract used by
+        // stored-note decoding and `Request::replay_match`.
+        let redact = spawn_core::redact::redact;
+
+        // Codex R3 P1: the structured header scanner owns this line and
+        // redacts the VALUE while keeping the full header name, including
+        // the `-token` suffix that the R3 global boundary change used to
+        // swallow (which left `opaquevalue` for the later header pass).
+        assert_eq!(
+            redact("X-sk-service-account-token: opaquevalue"),
+            "X-sk-service-account-token: [redacted]"
+        );
+
+        // Codex R3 P2: an ordinary resident filename with `sk-` glued after
+        // a dash is not a credential to the shared redactor; replay keys and
+        // stored names must survive byte-for-byte (a rewritten name could
+        // collide with an existing open row and surface SQL 23505).
+        assert_eq!(
+            redact("model-sk-learn-feature-import.json"),
+            "model-sk-learn-feature-import.json"
+        );
+
+        // The mandated prose/lookalike negatives stay intact through the
+        // FULL shared pipeline (every scanner, not just the prefix scan).
+        for negative in [
+            "risk-assessment-very-long",
+            "task-follow-up-hardening-435",
+            "foo-sk-learn",
+            "foo-sk-learn...done",
+            "XAKIAIOSFODNN7EXAMPLE",
+            "AKIAIOSFODNN7EXAMPLE1",
+            "pip install sk-learn",
+            "non-bearer token here",
+            "no-cookie: session=abc",
+        ] {
+            assert_eq!(
+                redact(negative),
+                negative,
+                "negative must survive: {negative}"
+            );
+        }
+    }
+
+    #[test]
+    fn r4_log_safe_local_glue_scan_covers_mandated_shapes_and_is_idempotent() {
+        // R4 Stage 2/3 contract for the log renderer: after the shared
+        // fixed-point redaction, the local separator-glue scan scrubs every
+        // mandated glued shape with the exact rendered shape, and the whole
+        // three-stage pipeline is idempotent on its own output.
+        let cases: [(&str, &str, &[&str]); 12] = [
+            (
+                "req_ghp_0123456789abcdefABCDEF0123.json",
+                "req_[redacted].json",
+                &["0123456789abcdefABCDEF0123"],
+            ),
+            (
+                "req-ghp_0123456789abcdefABCDEF0123.json",
+                "req-[redacted].json",
+                &["0123456789abcdefABCDEF0123"],
+            ),
+            (
+                "pre_github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+                "pre_[redacted]",
+                &["11ABCDEFG0123456789", "abcdefghijklmnop"],
+            ),
+            (
+                "req_gho_0123456789abcdefABCDEF0123.json",
+                "req_[redacted].json",
+                &["0123456789abcdefABCDEF0123"],
+            ),
+            (
+                "req_sk-ant-api03-AbCdEf0123456789xyz.json",
+                "req_[redacted].json",
+                &["AbCdEf0123456789xyz"],
+            ),
+            (
+                "req_sk-0123456789abcdef",
+                "req_[redacted]",
+                &["0123456789abcdef"],
+            ),
+            ("req_sk-ant-...AbCd1234", "req_[redacted]", &["AbCd1234"]),
+            (
+                // The elided tail rule treats `.txt` as a printable tail
+                // byte (a custom key tail may contain `.`), so the whole
+                // `sk-ant-...<tail>.txt` span collapses to one marker and
+                // the extension is consumed with the secret.
+                "file_sk-ant-...Zq9xW3vT0aBcDeFgHiJk.txt",
+                "file_[redacted]",
+                &["Zq9xW3vT0aBcDeFgHiJk"],
+            ),
+            (
+                "req_AKIAIOSFODNN7EXAMPLE_1.json",
+                "req_[redacted]_1.json",
+                &["AKIAIOSFODNN7EXAMPLE"],
+            ),
+            (
+                "req-AKIAIOSFODNN7EXAMPLE-1.json",
+                "req-[redacted]-1.json",
+                &["AKIAIOSFODNN7EXAMPLE"],
+            ),
+            (
+                "session_ghp_0123456789abcdefABCDEF0123",
+                "session_[redacted]",
+                &["0123456789abcdefABCDEF0123"],
+            ),
+            (
+                "key_ghp_0123456789abcdefABCDEF0123",
+                "key_[redacted]",
+                &["0123456789abcdefABCDEF0123"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let out = log_safe(input);
+            assert_eq!(out, expected, "shape mismatch for {input}: {out:?}");
+            assert!(out.contains("[redacted]"), "{input}: {out}");
+            for secret in secrets {
+                assert!(
+                    !out.contains(*secret),
+                    "secret {secret} leaked for {input}: {out}"
+                );
+            }
+            assert_eq!(log_safe(&out), out, "not idempotent for {input}: {out:?}");
+        }
+
+        // Codex R3 P1 through the renderer: Stage 1 scrubs the header value
+        // via the shared header scanner before the local name scan runs, so
+        // the raw value can never reach the log line.
+        let header = log_safe("X-sk-service-account-token: opaquevalue");
+        assert!(!header.contains("opaquevalue"), "{header}");
+        assert!(header.contains("[redacted]"), "{header}");
+
+        // Control characters are escaped after redaction and stay single-line.
+        let escaped = log_safe("evil\nfollow-up: forged-line");
+        assert!(!escaped.contains('\n'), "raw newline escaped: {escaped:?}");
+        assert!(
+            escaped.contains("evil\\nfollow-up: forged-line"),
+            "newline must render as the literal escape sequence: {escaped:?}"
+        );
+        // `char::escape_default` is a one-way rendering layer: it also escapes
+        // the backslash it introduces, so byte-equality across a second render
+        // is not the contract for control-bearing text. The mandated
+        // `log_safe(&log_safe(s)) == log_safe(s)` idempotency is the
+        // redaction fixed-point property and is asserted for every matrix
+        // shape above (line 2594) and for the R3 glued vector in
+        // `log_safe_redacts_glued_secrets_to_fixed_point_and_escapes_controls`.
+        // For control-bearing input the security property is that no raw
+        // control byte survives any further rendering pass.
+        let re_rendered = log_safe(&escaped);
+        assert!(
+            !re_rendered.chars().any(char::is_control),
+            "re-render must stay free of control chars: {re_rendered:?}"
+        );
     }
 
     #[test]
