@@ -13,13 +13,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use spawn_core::port::StoreError;
 use spawn_core::server_error::{ServerErrorRecord, Service, Spool, build_record};
 
 use super::super::server_errors::{
-    EpisodeSync, MAX_SHAPES_PER_SERVICE, OVERFLOW_FINGERPRINT, SpoolWatch, episode_key,
-    parse_episode_key, read_spool_appended,
+    EpisodeSync, MAX_RETAINED_EPISODES, MAX_RETAINED_SHAPE_CURRENT, MAX_SHAPES_PER_SERVICE,
+    OVERFLOW_FINGERPRINT, SpoolWatch, episode_key, parse_episode_key, read_spool_appended,
 };
 use super::super::{Event, Monitor, Settings};
 use super::{commit, decided, fires, monitor, settings};
@@ -1003,4 +1003,355 @@ fn alert_evidence_carries_only_redacted_sample() {
     assert!(!rendered.contains("dXNlcjpwYXNz"));
     assert!(!rendered.contains("plaintext-token"));
     assert!(!rendered.contains("fragment"));
+}
+
+// ── R3 Author Round 3 regressions for Codex High CR R2 (4 P1 + P2) ──────────
+
+/// R3 P1#2 (reader level): a fresh cursor (`SpoolWatch::new`,
+/// `seated == false`) drains `<spool>.1` from offset zero BEFORE seating on
+/// the active file, in generation order, through the same carry/line
+/// pipeline. The R2 code seated the cursor on the active identity first and
+/// only opened `.1` on a later identity rotation, so a rotation that
+/// happened while the monitor was down was never drained.
+#[test]
+fn r3_cold_start_reader_drains_backup_before_active() {
+    let tmp = TempSpool::new("r3-cold-read");
+    let path = tmp.path().to_path_buf();
+
+    let backup_line = raw_line("serve", FP_A, 1_000, "cold-backup");
+    fs::write(tmp.backup(), [backup_line, b"\n".to_vec()].concat()).unwrap();
+    let active_line = raw_line("serve", FP_B, 2_000, "cold-active");
+    fs::write(&path, [active_line, b"\n".to_vec()].concat()).unwrap();
+
+    let mut watch = SpoolWatch::new();
+    assert!(!watch.seated);
+    let read = read_spool_appended(&path, &mut watch)
+        .unwrap()
+        .expect("a read happened");
+    assert_eq!(
+        read.lines.len(),
+        2,
+        "cold backup generation first, then active: {read:?}"
+    );
+    assert!(
+        read.lines[0].contains("\"at_ms\":1000"),
+        "{}",
+        read.lines[0]
+    );
+    assert!(read.lines[0].contains("cold-backup"));
+    assert!(
+        read.lines[1].contains("\"at_ms\":2000"),
+        "{}",
+        read.lines[1]
+    );
+    assert!(read.lines[1].contains("cold-active"));
+
+    // The watch is now seated on the active identity at EOF; the cold backup
+    // is not read a second time through the rotation path.
+    let again = read_spool_appended(&path, &mut watch).unwrap();
+    assert!(again.is_none(), "EOF second pass is silent: {again:?}");
+}
+
+/// R3 P1#2 (Monitor level): with no seed watermark, the cold `.1` record and
+/// the active record for the same shape merge into ONE episode whose key is
+/// the backup record's first time — proving the drained generation enters
+/// the fold in order rather than being skipped.
+#[test]
+fn r3_cold_start_monitor_folds_backup_then_active_in_order() {
+    let tmp = TempSpool::new("r3-cold-mon");
+    fs::write(
+        tmp.backup(),
+        [
+            raw_line("serve", FP_A, 1_000, "from-backup"),
+            b"\n".to_vec(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path(),
+        [
+            raw_line("serve", FP_A, 2_000, "from-active"),
+            b"\n".to_vec(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+
+    let mut monitor = monitor_for(tmp.path());
+    let events = read_decided(&mut monitor, 2_000);
+    let key = episode_key(Service::SpawnServe, FP_A, 1_000);
+    assert_eq!(fires(&events), [key.as_str()], "{events:?}");
+    let episode = &monitor.server_episodes[&key];
+    assert_eq!(
+        episode.count, 2,
+        "backup + active merged in generation order"
+    );
+    assert_eq!(episode.last_at_ms, 2_000);
+}
+
+/// R3 P1#3: the seed watermark is the max of `evidence.last_at_ms` and
+/// `cleared_evidence.last_at_ms`. A cleared row whose clear payload carries
+/// the newer timestamp (grown episode accepted after delayed updates) must
+/// dedup a spool record between the two timestamps on the first reconcile
+/// read; a record newer than the cleared timestamp still recurs as a fresh
+/// episode. Both records are in the active file here to isolate the
+/// watermark fix from the cold-`.1` drain.
+#[test]
+#[allow(clippy::too_many_lines)] // seed blob + two-record fold + event assertions
+fn r3_cleared_evidence_watermark_dedupes_newer_clear_timestamp() {
+    let old_key = episode_key(Service::SpawnServe, FP_A, 1_000);
+    let rows = json!([
+        {"key": old_key, "kind": "server_error", "subject": "serve", "state": "cleared",
+         "fired_event_id": 31, "fired_at_ms": 0,
+         "evidence": {"service": "serve", "fingerprint": FP_A, "count": 1,
+                      "first_at_ms": 1_000, "last_at_ms": 2_000, "route": "/db",
+                      "status": 500, "sample": "old fire evidence", "build_sha": null,
+                      "reading_ms": 2_000},
+         "cleared_evidence": {"service": "serve", "fingerprint": FP_A, "count": 9,
+                              "first_at_ms": 1_000, "last_at_ms": 9_000, "route": "/db",
+                              "status": 500, "sample": "grown clear evidence", "build_sha": null,
+                              "reading_ms": 1_809_000}},
+    ]);
+    let tmp = TempSpool::new("r3-watermark");
+    let mut monitor = monitor_for(tmp.path());
+    monitor.seed_rows(&rows);
+    let shape = ("serve".to_owned(), FP_A.to_owned());
+    assert_eq!(
+        monitor.server_seed_watermarks[&shape], 9_000,
+        "watermark must span evidence and cleared_evidence"
+    );
+
+    write_spool(
+        tmp.path(),
+        &[
+            record(
+                Service::SpawnServe,
+                FP_A,
+                "/db",
+                500,
+                "mid backlog",
+                8_000,
+                None,
+            ),
+            record(
+                Service::SpawnServe,
+                FP_A,
+                "/db",
+                500,
+                "later recurrence",
+                9_500,
+                None,
+            ),
+        ],
+    );
+    let events = read_decided(&mut monitor, 9_500);
+    let recurrence_key = episode_key(Service::SpawnServe, FP_A, 9_500);
+    assert_eq!(fires(&events), [recurrence_key.as_str()], "{events:?}");
+    assert!(
+        !monitor
+            .server_episodes
+            .contains_key(&episode_key(Service::SpawnServe, FP_A, 8_000)),
+        "the record between the two watermark timestamps must be reconciled away"
+    );
+    assert_eq!(monitor.server_episodes[&recurrence_key].count, 1);
+}
+
+/// R3 P1#4 (pruning lifecycle): a Synced episode whose store row is cleared
+/// and whose newest record is past the quiet window is reclaimed together
+/// with its shape mapping on a later tick; the pruned episode emits nothing
+/// and stays gone on subsequent EOF ticks. The Fire/Clear are driven through
+/// the mock flush Ok seam so the sync markers match production.
+#[test]
+fn r3_prune_evicts_synced_cleared_episode_after_quiet_window() {
+    let tmp = TempSpool::new("r3-prune");
+    let key = episode_key(Service::SpawnServe, FP_A, 1_000_000);
+    let shape = ("serve".to_owned(), FP_A.to_owned());
+    write_spool(
+        tmp.path(),
+        &[record(
+            Service::SpawnServe,
+            FP_A,
+            "/p",
+            500,
+            "prune boom",
+            1_000_000,
+            None,
+        )],
+    );
+    let mut monitor = monitor_for(tmp.path());
+
+    let mut events = Vec::new();
+    let mut lines = Vec::new();
+    monitor.read_server_errors(1_000_000, &mut events, &mut lines);
+    monitor.flush_with(1_000_000, &events, &mut lines, |_record| Ok(1));
+    assert_eq!(monitor.server_episodes[&key].sync, EpisodeSync::Synced);
+
+    // The quiet Clear is derived at the window boundary and accepted.
+    let clears = read(&mut monitor, 2_800_000);
+    assert_eq!(clears.len(), 1, "{clears:?}");
+    monitor.flush_with(2_800_000, &clears, &mut lines, |_record| Ok(2));
+    assert_eq!(monitor.known[&key].state, "cleared");
+    assert_eq!(monitor.server_episodes[&key].sync, EpisodeSync::Synced);
+    assert!(monitor.server_shape_current.contains_key(&shape));
+
+    // One more quiet window later the prune pass reclaims episode + mapping.
+    let later = read(&mut monitor, 4_600_000);
+    assert!(later.is_empty(), "pruned episode must not emit: {later:?}");
+    assert!(
+        !monitor.server_episodes.contains_key(&key),
+        "aged synced cleared episode must be pruned"
+    );
+    assert!(
+        !monitor.server_shape_current.contains_key(&shape),
+        "its shape mapping must be pruned with the episode"
+    );
+    assert!(read(&mut monitor, 4_600_001).is_empty());
+}
+
+/// R3 P1#4 (aged-backlog cap): the 256-shape admission cap counts ALL
+/// retained mappings, independent of the quiet window. 300 distinct shapes
+/// stamped at 1 000 ms and replayed at 10 000 000 ms (far past the window)
+/// admit exactly 256 normal shapes; indices 256..299 (44 shapes) fold into
+/// the single overflow bucket. The R2 age-filtered count treated every old
+/// shape as inactive and bypassed the cap, creating 300 episodes.
+#[test]
+fn r3_aged_backlog_cap_is_age_independent() {
+    let tmp = TempSpool::new("r3-aged-cap");
+    let mut records = Vec::new();
+    for index in 0..300usize {
+        let fingerprint = format!("{index:016x}");
+        records.push(record(
+            Service::SpawnServe,
+            &fingerprint,
+            &format!("/old/{index}"),
+            500,
+            &format!("old shape {index}"),
+            1_000,
+            None,
+        ));
+    }
+    write_spool(tmp.path(), &records);
+    let mut monitor = monitor_for(tmp.path());
+    let events = read_decided(&mut monitor, 10_000_000);
+
+    let overflow_key = episode_key(Service::SpawnServe, OVERFLOW_FINGERPRINT, 1_000);
+    let fire_keys = fires(&events);
+    assert_eq!(
+        fire_keys.len(),
+        MAX_SHAPES_PER_SERVICE + 1,
+        "256 normal + one overflow fire: {events:?}"
+    );
+    assert!(fire_keys.contains(&overflow_key.as_str()));
+    let normal = fire_keys
+        .iter()
+        .filter(|key| !key.contains(&format!(":{OVERFLOW_FINGERPRINT}:")))
+        .count();
+    assert_eq!(normal, MAX_SHAPES_PER_SERVICE);
+    assert_eq!(
+        monitor.server_episodes.len(),
+        MAX_SHAPES_PER_SERVICE + 1,
+        "one episode per admitted normal shape plus the overflow bucket"
+    );
+    assert_eq!(
+        monitor.server_shape_current.len(),
+        MAX_SHAPES_PER_SERVICE + 1
+    );
+    let overflow = &monitor.server_episodes[&overflow_key];
+    assert!(overflow.overflow);
+    assert_eq!(overflow.count, 44, "indices 256..299 all join overflow");
+}
+
+/// R3 P1#4 (hard bounds backstop): 4 200 seeded open episodes exceed both
+/// `MAX_RETAINED_EPISODES` (4 096) and `MAX_RETAINED_SHAPE_CURRENT`
+/// (1 024). After their store rows are marked cleared but before the quiet
+/// age gate crosses (now only 1 s after the 1 000 ms records), a read runs
+/// the hard-cap trims: the oldest terminal entries go first and both maps
+/// settle at the shape cap (1 024), with the newest fingerprints retained.
+#[test]
+fn r3_hard_caps_trim_oldest_terminal_episodes_and_mappings() {
+    let total = MAX_RETAINED_EPISODES + 104; // 4 200: over both hard caps
+    let mut rows = Vec::with_capacity(total);
+    for index in 0..total {
+        let fingerprint = format!("{index:016x}");
+        let key = episode_key(Service::SpawnServe, &fingerprint, 1_000);
+        rows.push(json!({
+            "key": key, "kind": "server_error", "subject": "serve", "state": "open",
+            "fired_event_id": index + 1, "fired_at_ms": 0,
+            "evidence": {"service": "serve", "fingerprint": fingerprint, "count": 1,
+                         "first_at_ms": 1_000, "last_at_ms": 1_000, "route": "/h",
+                         "status": 500, "sample": "hard cap", "build_sha": null,
+                         "reading_ms": 1_000},
+        }));
+    }
+    let tmp = TempSpool::new("r3-hard-cap");
+    let mut monitor = monitor_for(tmp.path());
+    monitor.seed_rows(&Value::Array(rows));
+    assert_eq!(monitor.server_episodes.len(), total);
+    assert_eq!(monitor.server_shape_current.len(), total);
+
+    // The store has since cleared every seeded alert (terminal rows).
+    for row in monitor.known.values_mut() {
+        row.state = "cleared".to_owned();
+    }
+
+    let events = read(&mut monitor, 2_000);
+    assert!(
+        events.is_empty(),
+        "terminal episodes emit nothing: {events:?}"
+    );
+    assert_eq!(
+        monitor.server_shape_current.len(),
+        MAX_RETAINED_SHAPE_CURRENT
+    );
+    assert_eq!(monitor.server_episodes.len(), MAX_RETAINED_SHAPE_CURRENT);
+
+    // Eviction order arithmetic: the episode cap removes `total - EP` = 104
+    // oldest keys (indices 0..103); the shape cap then removes
+    // `EP - SH` = 3 072 oldest remaining mappings (indices 104..3175); the
+    // first survivor is index 3 176 and the newest (4 199) survives.
+    let episode_cap_evicted = total - MAX_RETAINED_EPISODES;
+    let shape_trimmed = MAX_RETAINED_EPISODES - MAX_RETAINED_SHAPE_CURRENT;
+    let first_survivor = episode_cap_evicted + shape_trimmed;
+    let fp = |index: usize| format!("{index:016x}");
+    let shape_of = |index: usize| ("serve".to_owned(), fp(index));
+
+    assert!(
+        !monitor.server_shape_current.contains_key(&shape_of(0)),
+        "oldest episode-cap victim evicted"
+    );
+    assert!(
+        !monitor
+            .server_shape_current
+            .contains_key(&shape_of(episode_cap_evicted)),
+        "first shape-cap victim evicted"
+    );
+    assert!(
+        !monitor
+            .server_shape_current
+            .contains_key(&shape_of(first_survivor - 1)),
+        "last shape-cap victim evicted"
+    );
+    assert!(
+        monitor
+            .server_shape_current
+            .contains_key(&shape_of(first_survivor)),
+        "first survivor retained"
+    );
+    assert!(
+        monitor
+            .server_shape_current
+            .contains_key(&shape_of(total - 1)),
+        "newest mapping retained"
+    );
+    assert!(monitor.server_episodes.contains_key(&episode_key(
+        Service::SpawnServe,
+        &fp(first_survivor),
+        1_000
+    )));
+    assert!(!monitor.server_episodes.contains_key(&episode_key(
+        Service::SpawnServe,
+        &fp(first_survivor - 1),
+        1_000
+    )));
 }
