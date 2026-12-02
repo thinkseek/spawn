@@ -1252,7 +1252,17 @@ _eip_elf_check() {
                     if [ "$_eci_seen_nul" = 0 ]; then
                         _eci_dec=$(( 0x$_eci_it ))
                         _eci_oct=$(printf '%03o' "$_eci_dec")
-                        _eci_octesc="${_eci_octesc}\\${_eci_oct}"
+                        # R21 P2 (Codex High R21, macOS /bin/ksh audit): emit
+                        # the POSIX `\0ddd` octal form with the literal leading
+                        # `0` after the backslash. Under ksh93's `printf %b`
+                        # the bare `\ddd` escape (the `_eci_oct` three-digit
+                        # value alone) is left as literal escape text, so the
+                        # reconstructed PT_INTERP path never matches a real
+                        # loader and the ELF preflight fails on macOS. The
+                        # `\0` prefix is also accepted by dash/bash and GNU
+                        # printf, decoding to the identical byte (verified for
+                        # ordinary paths and trailing-LF interpreter names).
+                        _eci_octesc="${_eci_octesc}\\0${_eci_oct}"
                     fi
                 done
                 if [ "$_eci_last_tok" != 00 ]; then
@@ -1338,21 +1348,30 @@ _eh_probe_ok() {
     case "$_eh_bin" in
         /*) [ -x "$_eh_bin" ] || return 1 ;;
     esac
-    # R17 P2-3: byte-exact, NUL-proof probe verification replacing the old
-    # tolerant two-line sentinel parser. The probe stdout is piped through a
-    # TRUSTED absolute `od -v -An -tx1` (the `-v` defeats duplicate-row `*`
-    # collapse) inside a nested FD-capture block: the od hex payload rides FD4
-    # into `_eh_cap`, while the shell-tracked wait status and background PID
-    # are emitted as `rc:pid` on FD3 and captured as `_eh_meta`, then appended
-    # to the cap as the unique trailing `META=<rc>:<pid>` line. The payload is
-    # normalized (lowercased; every token must be exactly two hex digits) and
-    # compared EXACTLY against the normalized od of
-    # `printf 'exec-probe-ok:<pid>\n'` for the tracked PID. A NUL byte (od token
-    # `00`), an extra LF/blank line, extra output, a non-zero wait, a decimal
-    # malformation, or a PID mismatch all fail under both dash and bash. The
-    # normalizer is NESTED so the retained R16 extracted-probe unit harness
-    # (awk from `^_eh_probe_ok()` to the first column-0 `}`) captures a
-    # self-contained function.
+    # R21 P2 (Codex High R21; proactive audit of macOS /bin/ksh = ksh93):
+    # byte-exact, NUL-proof probe verification. The candidate probe is
+    # backgrounded directly and its OWN stdout (the `exec-probe-ok:<pid>\n`
+    # line) is concatenated, in strict stream order, with a binary NUL frame
+    # record `\000<rc>:<pid>` emitted only AFTER `wait` reaps the probe, and
+    # the whole group is piped through a TRUSTED absolute `od -v -An -tx1`
+    # (the `-v` defeats duplicate-row `*` collapse) inside ONE command
+    # substitution (`_eh_raw`). The previous nested `3>&1`/`4>&1` capture
+    # layout routed the od hex over outer FD4 into `_eh_cap` and the
+    # `rc:pid` meta over FD3 as a trailing `META=` line; under ksh93 virtual
+    # subshells nested as `$( ... $( ... ) ... )` the outer FD4 was swallowed
+    # and the capture came back empty, rejecting genuine /usr/bin/python3 and
+    # /usr/bin/perl. The raw od tokens are now parsed in pure POSIX shell:
+    # every token must be exactly two hex digits; exactly one `00` token (the
+    # frame NUL) may occur; tokens before it concatenate to the probe payload
+    # hex and must equal the normalized od of
+    # `printf 'exec-probe-ok:<pid>\n'` for the tracked PID; tokens after it
+    # decode the decimal `rc:pid` frame (only `30..39` digits and `3a` colon
+    # are accepted). A NUL inside the probe output (a spoof), an extra LF or
+    # any extra output, a second NUL, a non-zero wait, a decimal malformation,
+    # or a PID mismatch all fail under dash, bash, and ksh. The normalizer is
+    # NESTED so the retained extracted-probe unit harness (awk from
+    # `^_eh_probe_ok()` to the first column-0 `}`) captures a self-contained
+    # function.
     # R18 P2-3: the hex normalizer is now a PURE POSIX shell function that
     # takes the raw od text as `$1` and spawns ZERO external commands (in
     # particular no bare `tr`). The previous implementation piped its input
@@ -1413,64 +1432,80 @@ _eh_probe_ok() {
     fi
     [ -n "$_eh_od" ] || return 1
 
-    _eh_cap=$(
+    _eh_raw=$(
         {
-            _eh_meta=$(
-                {
-                    {
-                        if [ "$_eh_kind" = python3 ]; then
-                            "$_eh_bin" -I -c 'import os; print("exec-probe-ok:%d" % os.getpid())' 2>/dev/null 3>&- 4>&- &
-                        elif [ "$_eh_kind" = perl ]; then
-                            "$_eh_bin" -e 'print "exec-probe-ok:$$\n"' 2>/dev/null 3>&- 4>&- &
-                        else
-                            exit 3
-                        fi
-                        _eh_p=$!
-                        _eh_rc=0
-                        wait "$_eh_p" || _eh_rc=$?
-                        printf '%s:%s' "$_eh_rc" "$_eh_p" >&3
-                    } | "$_eh_od" -v -An -tx1 2>/dev/null 3>&- >&4
-                } 3>&1
-            )
-            printf '\nMETA=%s\n' "$_eh_meta" >&4
-        } 4>&1
+            if [ "$_eh_kind" = python3 ]; then
+                "$_eh_bin" -I -c 'import os; print("exec-probe-ok:%d" % os.getpid())' 2>/dev/null &
+            elif [ "$_eh_kind" = perl ]; then
+                "$_eh_bin" -e 'print "exec-probe-ok:$$\n"' 2>/dev/null &
+            else
+                exit 3
+            fi
+            _eh_p=$!
+            _eh_rc=0
+            wait "$_eh_p" || _eh_rc=$?
+            printf '\000%s:%s' "$_eh_rc" "$_eh_p"
+        } | "$_eh_od" -v -An -tx1 2>/dev/null
     ) || return 1
 
-    # The cap ends with the unique trailing META line (command substitution
-    # stripped the final newline); split on the last LF.
-    case "$_eh_cap" in
-        *"$nl"*) _eh_meta_line=${_eh_cap##*"$nl"} ;;
-        *) return 1 ;;
+    case "$_eh_raw" in
+        *[!0-9a-fA-F" $tab$nl"]*) return 1 ;;
     esac
-    case "$_eh_meta_line" in
-        META=*) _eh_meta_val=${_eh_meta_line#META=} ;;
-        *) return 1 ;;
-    esac
-    _eh_payload=${_eh_cap%"$nl$_eh_meta_line"}
-    # The hex payload must never itself contain a META marker (spoofed extra
-    # output trying to inject a second meta line).
-    case "$_eh_payload" in
-        *META=*) return 1 ;;
-    esac
-    case "$_eh_meta_val" in
-        *:*) ;;
-        *) return 1 ;;
-    esac
+    _eh_got_hex=""
+    _eh_meta_val=""
+    _eh_nul_seen=0
+    # shellcheck disable=SC2086
+    set -- $_eh_raw
+    for _eh_tok in "$@"; do
+        case "$_eh_tok" in
+            [0-9a-fA-F][0-9a-fA-F])
+                _eh_hi=${_eh_tok%?}; _eh_lo=${_eh_tok#?}
+                case "$_eh_hi" in A) _eh_hi=a;; B) _eh_hi=b;; C) _eh_hi=c;; D) _eh_hi=d;; E) _eh_hi=e;; F) _eh_hi=f;; esac
+                case "$_eh_lo" in A) _eh_lo=a;; B) _eh_lo=b;; C) _eh_lo=c;; D) _eh_lo=d;; E) _eh_lo=e;; F) _eh_lo=f;; esac
+                _eh_tok=${_eh_hi}${_eh_lo}
+                ;;
+            *) return 1 ;;
+        esac
+        if [ "$_eh_tok" = 00 ]; then
+            _eh_nul_seen=$(( _eh_nul_seen + 1 ))
+            [ "$_eh_nul_seen" = 1 ] || return 1
+            continue
+        fi
+        if [ "$_eh_nul_seen" = 0 ]; then
+            _eh_got_hex=${_eh_got_hex}${_eh_tok}
+        else
+            case "$_eh_tok" in
+                30) _eh_meta_val=${_eh_meta_val}0 ;;
+                31) _eh_meta_val=${_eh_meta_val}1 ;;
+                32) _eh_meta_val=${_eh_meta_val}2 ;;
+                33) _eh_meta_val=${_eh_meta_val}3 ;;
+                34) _eh_meta_val=${_eh_meta_val}4 ;;
+                35) _eh_meta_val=${_eh_meta_val}5 ;;
+                36) _eh_meta_val=${_eh_meta_val}6 ;;
+                37) _eh_meta_val=${_eh_meta_val}7 ;;
+                38) _eh_meta_val=${_eh_meta_val}8 ;;
+                39) _eh_meta_val=${_eh_meta_val}9 ;;
+                3a) _eh_meta_val=${_eh_meta_val}: ;;
+                *) return 1 ;;
+            esac
+        fi
+    done
+    [ "$_eh_nul_seen" = 1 ] || return 1
+    case "$_eh_meta_val" in *:*) ;; *) return 1 ;; esac
     _eh_rc=${_eh_meta_val%%:*}
     _eh_p=${_eh_meta_val#*:}
     case "$_eh_rc" in '' | *[!0-9]*) return 1 ;; esac
     case "$_eh_p" in '' | *[!0-9]*) return 1 ;; esac
     [ "$_eh_rc" = 0 ] || return 1
-    # The tracked background PID must not be the controller shell itself.
+    [ "$_eh_p" -gt 0 ] 2>/dev/null || return 1
     [ "$_eh_p" != "$$" ] || return 1
 
-    # R18 P2-3: normalize the captured ACTUAL od hex (`_eh_payload`) and the
-    # EXPECTED od hex (`_eh_want_raw` = the trusted absolute-od encoding of
-    # `exec-probe-ok:<pid>\n`, including the trailing LF byte) through the same
-    # argument-taking, zero-subprocess normalizer. There is no longer a pipe
-    # into `_eh_norm_hex` and no bare `tr` anywhere on this comparison path, so
-    # a PATH-shimmed `tr` cannot collapse both sides to a forged constant.
-    _eh_got_hex=$(_eh_norm_hex "$_eh_payload") || return 1
+    # The EXPECTED hex is the trusted absolute-od encoding of
+    # `exec-probe-ok:<pid>\n` for the tracked PID (including the trailing LF
+    # byte), normalized through the same argument-taking, zero-subprocess
+    # `_eh_norm_hex`. The actual payload hex was parsed directly above from the
+    # single NUL-framed pipeline; no bare `tr` exists on this comparison path,
+    # so a PATH-shimmed `tr` cannot collapse both sides to a forged constant.
     _eh_want_raw=$(printf 'exec-probe-ok:%s\n' "$_eh_p" \
         | "$_eh_od" -v -An -tx1 2>/dev/null) || return 1
     _eh_want_hex=$(_eh_norm_hex "$_eh_want_raw") || return 1
