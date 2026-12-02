@@ -4,8 +4,16 @@
 # Builds a small valid repository in a mktemp directory, then injects one
 # failure per rule and asserts check-docs.py exits non-zero and names the
 # offending file/target. Every check rule gets a happy-path coverage in the
-# base fixture (including CJK anchors, explicit {#id} anchors, fenced/inline
-# code link hiding and external URI schemes).
+# base fixture (including CJK anchors, real GitHub <a id>/<a name> anchors,
+# strict GFM double-hyphen slugs, fenced/inline code link hiding — including
+# fences indented inside list items — and external URI schemes).
+#
+# The mutation suite additionally pins the review fixes: fail-closed zero
+# checksum sections (indented/emptied systemd README, emptied IPC MANIFEST,
+# removed affectui.sha256 mention / empty referenced manifest), the GitHub
+# "each whitespace -> one hyphen, no collapse" anchor parity, rejection of
+# Pandoc {#id} attributes, the unclosed-fence error, indented list fences,
+# and code-span <placeholder> slug fidelity (inner words survive).
 #
 # Runs in a few seconds with only python3 + coreutils + sha256sum.
 set -u
@@ -85,7 +93,7 @@ English · [简体中文](./README.zh-CN.md)
 ## Section One
 
 A relative doc [guide](./docs/guide.md) and an in-page [anchor](#section-one).
-An explicit-id heading is reachable as [custom anchor](#custom-anchor).
+A raw HTML anchor is reachable as [custom anchor](#custom-anchor).
 
 ```markdown
 [broken inside a fence](./fenced-broken.md)
@@ -96,7 +104,9 @@ Inline code hides a whole fake link: `[broken inline](./inline-broken.md)`.
 External schemes are skipped: [web](https://example.com/path),
 [mail](mailto:ops@example.com), [thread](t3-thread://thread/123).
 
-## Custom Anchor {#custom-anchor}
+<a id="custom-anchor"></a>
+
+## Custom Anchor
 
 Custom anchor body.
 
@@ -114,7 +124,9 @@ EOF
 
 见[指南](./docs/guide.md)与[页内锚点](#第一节)，以及[自定义锚点](#custom-anchor)。
 
-## 自定义锚点 {#custom-anchor}
+<a id="custom-anchor"></a>
+
+## 自定义锚点
 
 自定义锚点正文。
 
@@ -127,7 +139,7 @@ EOF
 # Guide
 
 Back to [README](../README.md) and the [top anchor](#guide).
-A cross-file explicit id: [storage GC](./storage.md#systemic-auto-gc).
+A cross-file HTML anchor: [storage GC](./storage.md#systemic-auto-gc).
 EOF
 
   cat > "$d/docs/storage.md" <<'EOF'
@@ -137,7 +149,9 @@ EOF
 
 Disk room body.
 
-### Systemic Auto-GC (`spawn gc` & timer) {#systemic-auto-gc}
+<a id="systemic-auto-gc"></a>
+
+### Systemic Auto-GC (`spawn gc` & timer)
 
 Systemic GC body.
 EOF
@@ -392,6 +406,145 @@ if [ "$RC" -eq 2 ]; then
 else
   not_ok "T14 missing --root expected rc2, got rc$RC"
 fi
+
+# --- T15: systemd README hash lines indented -> 0 entries -> fail closed -
+FIX=$(new_fixture)
+sed -i -E 's/^([0-9a-fA-F]{64}[[:space:]]+)/  \1/' "$FIX/deploy/systemd/README.md"
+run_check "$FIX"
+expect_rc1 "T15 indented systemd checksum lines hide all entries and fail closed"
+expect_contains "T15 names deploy/systemd/README.md" "deploy/systemd/README.md"
+expect_contains "T15 reports the minimum-entry rule" "at least one sha256sum"
+
+# --- T16: systemd README checksum lines emptied -> fail closed ------------
+FIX=$(new_fixture)
+sed -i -E '/^[0-9a-fA-F]{64}[[:space:]]/d' "$FIX/deploy/systemd/README.md"
+run_check "$FIX"
+expect_rc1 "T16 emptied systemd checksum section fails closed"
+expect_contains "T16 reports the minimum-entry rule" "at least one sha256sum"
+
+# --- T17: spawn-ipc-v1 MANIFEST.sha256 emptied -> fail closed -------------
+FIX=$(new_fixture)
+: > "$FIX/crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256"
+run_check "$FIX"
+expect_rc1 "T17 emptied spawn-ipc-v1 MANIFEST fails closed"
+expect_contains "T17 names MANIFEST.sha256" "MANIFEST.sha256"
+expect_contains "T17 reports the minimum-entry rule" "at least one sha256 entry"
+
+# --- T18: affectui.sha256 mention reworded away -> no manifest refs -------
+FIX=$(new_fixture)
+sed -i 's#src/components/ui/affectui\.sha256#src/components/ui/affectui-manifest.txt#g' \
+  "$FIX/web/THIRD_PARTY_NOTICES.md"
+run_check "$FIX"
+expect_rc1 "T18 removing the affectui.sha256 manifest mention fails closed"
+expect_contains "T18 reports the missing *.sha256 reference" "*.sha256"
+expect_contains "T18 names THIRD_PARTY_NOTICES.md" "THIRD_PARTY_NOTICES.md"
+
+# --- T19: referenced *.sha256 manifest exists but has 0 entries -----------
+FIX=$(new_fixture)
+: > "$FIX/web/src/components/ui/affectui.sha256"
+run_check "$FIX"
+expect_rc1 "T19 empty referenced affectui.sha256 manifest fails closed"
+expect_contains "T19 names the empty manifest" "affectui.sha256"
+expect_contains "T19 reports zero manifest entries" "contains zero sha256 entries"
+
+# --- T20: strict GFM double-hyphen slug (#safety--recovery) passes --------
+FIX=$(new_fixture)
+cat >> "$FIX/docs/guide.md" <<'EOF'
+
+## Safety & Recovery
+
+The review example resolves at [safety double hyphen](#safety--recovery).
+EOF
+run_check "$FIX"
+expect_rc0 "T20 GitHub GFM slug safety--recovery (each space -> '-', no collapse) passes"
+
+# --- T21: collapsed single-hyphen slug (#safety-recovery) fails -----------
+FIX=$(new_fixture)
+cat >> "$FIX/docs/guide.md" <<'EOF'
+
+## Safety & Recovery
+
+The collapsed form is [safety single hyphen](#safety-recovery).
+EOF
+run_check "$FIX"
+expect_rc1 "T21 collapsed safety-recovery anchor fails under strict GFM rules"
+expect_contains "T21 names the rejected collapsed anchor" "safety-recovery"
+
+# --- T22: Pandoc {#id} heading attribute is NOT a GitHub anchor ----------
+FIX=$(new_fixture)
+printf '\n## Legacy Heading {#legacy-id}\n\n[legacy attribute anchor](#legacy-id)\n' \
+  >> "$FIX/README.md"
+run_check "$FIX"
+expect_rc1 "T22 Pandoc {#legacy-id} attribute is rejected as a GitHub anchor"
+expect_contains "T22 reports the broken legacy-id anchor" "legacy-id"
+
+# --- T23: real GitHub <a id>/<a name> HTML anchors pass --------------------
+FIX=$(new_fixture)
+cat >> "$FIX/docs/guide.md" <<'EOF'
+
+<a id="explicit-html-anchor"></a>
+<a name="named-html-anchor"></a>
+
+## Real HTML Anchor Heading
+
+[id link](#explicit-html-anchor) and [name link](#named-html-anchor).
+EOF
+run_check "$FIX"
+expect_rc0 "T23 raw <a id> and <a name> HTML anchors resolve"
+
+# --- T24: file ending with an unclosed code fence fails -------------------
+FIX=$(new_fixture)
+cat >> "$FIX/README.md" <<'EOF'
+
+```markdown
+[fake link inside the unclosed fence](./unclosed-fake.md)
+EOF
+run_check "$FIX"
+expect_rc1 "T24 unclosed fenced code block fails closed"
+expect_contains "T24 reports an unclosed code fence" "unclosed code fence"
+
+# --- T25: indented fence inside a list item hides fake links --------------
+FIX=$(new_fixture)
+cat >> "$FIX/docs/guide.md" <<'EOF'
+
+- List item whose fence is indented to the content column:
+
+    ```text
+    [fake link inside indented fence](./should-not-exist.md)
+    ```
+
+  A real link after the fence: [back to README](../README.md).
+EOF
+run_check "$FIX"
+expect_rc0 "T25 indented list-item fence is tracked and its fake links are skipped"
+
+# --- T26: angle placeholders inside inline code keep their inner words ----
+# GitHub escapes code content before slugging; only the punctuation chars
+# (< > / .) are dropped, so `fm/<x>.json` contributes `fmxjson` (no spaces
+# are introduced where punctuation was removed).
+FIX=$(new_fixture)
+cat >> "$FIX/docs/guide.md" <<'EOF'
+
+## Manifest Placeholder (`fm/<x>.json`)
+
+Code-span angle brackets are literal to the slugger:
+[placeholder slug](#manifest-placeholder-fmxjson).
+EOF
+run_check "$FIX"
+expect_rc0 "T26 <placeholder> inside inline code slugs with inner words kept (GitHub parity)"
+
+# --- T27: the old blanket HTML-tag strip deleted <x> words and must fail ---
+FIX=$(new_fixture)
+cat >> "$FIX/docs/guide.md" <<'EOF'
+
+## Manifest Placeholder (`fm/<x>.json`)
+
+The over-stripped slug that deleted the <x> token must not resolve:
+[over-stripped slug](#manifest-placeholder-fmjson).
+EOF
+run_check "$FIX"
+expect_rc1 "T27 deleting code-placeholder words via tag stripping is rejected"
+expect_contains "T27 names the over-stripped anchor" "manifest-placeholder-fmjson"
 
 printf '\ncheck-docs-test: %d passed, %d failed\n' "$OK_COUNT" "$BAD_COUNT"
 if [ "$BAD_COUNT" -ne 0 ]; then
