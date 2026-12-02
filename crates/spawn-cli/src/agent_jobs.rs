@@ -38,9 +38,8 @@
 //! report are each done once. Results whose judgement a pass recorded and
 //! then stopped before removing are swept on later passes ([`sweep`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -54,6 +53,7 @@ use spawn_core::node_proto::result::{
     AGENT_DRAINED, AgentReturn, ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED,
     TMPFS_BUDGET_EXCEEDED,
 };
+use spawn_core::port::StoreError;
 use spawn_postgres::{
     FaultNext, PostgresStore, RemoteAgentCompleted, RemoteJobKind, RemoteJobSpec,
 };
@@ -95,12 +95,6 @@ const BUNDLE: &str = "bundle";
 /// job again, the node not struck. The node's own disk
 /// ([`SCRATCH_BUDGET_EXCEEDED`]) strikes it.
 const REQUEUED: [&str; 2] = [TMPFS_BUDGET_EXCEEDED, AGENT_DRAINED];
-
-/// How far back a pass looks for judged results to sweep ([`sweep`]).
-const SWEEP_WINDOW: Duration = Duration::from_hours(24);
-
-/// The judged results a sweep removed in this process (once each).
-static SWEPT: Mutex<BTreeSet<(String, i64)>> = Mutex::new(BTreeSet::new());
 
 /// The ref a returned head is fetched to in the source's mirror, under the
 /// job's id; kept after a push the source refused, so the work stays
@@ -543,7 +537,7 @@ enum Stop {
     Later(String),
 }
 
-/// Collect every completed agent job whose result the gateway stored in
+/// Collect every completed agent job's result from the gateway's spool
 /// `results`, with the integrator's mirrors under `root`: one line each,
 /// and what each came to; then the judged results left behind are swept.
 pub(crate) fn collect(
@@ -561,10 +555,11 @@ pub(crate) fn collect(
     let mut collected = Vec::new();
     for job in jobs {
         let outcome = match results.read(&job.job_id, job.lease_epoch) {
-            Ok(Some(dir)) => collect_one(store, root, results, &job, dir.path()),
-            // Not stored yet: the gateway answers for it on a later pass.
-            Ok(None) => continue,
+            Ok(dir) => collect_one(store, root, results, &job, dir.path()),
+            // The bridge not reached: read on a later pass.
             Err(AgentResultUnread::Unreached(why)) => Collected::Later(why),
+            // Completed, its result lost (the gateway writes it before the
+            // ledger completes the job): the node's, never waited for.
             Err(AgentResultUnread::Unreadable(why)) => fault(
                 store,
                 results,
@@ -718,7 +713,51 @@ fn report(
             );
             valid(store, results, job, Collected::Unclaimed(why))
         }
+        // Refused for good (the task's rules, never the ledger's trouble):
+        // the run is valid, its work kept on the agent's branch, and a
+        // person is told once; never tried again on every pass.
+        Err(error) if refused_for_good(&error) => {
+            let why = format!(
+                "task {task} refused the report ({error}); the work is on the agent's branch at {}",
+                returned.head
+            );
+            alert_unreported(store, &job.job_id, task, &why);
+            valid(store, results, job, Collected::Unclaimed(why))
+        }
         Err(error) => Collected::Later(format!("report task {task}: {error}")),
+    }
+}
+
+/// Whether the ledger refused a write for good: a privilege or rule
+/// refusal ([`StoreError::Rejected`]), or an invalid value (SQLSTATE
+/// `22023`, which the store keeps in its backend error's text).
+fn refused_for_good(error: &StoreError) -> bool {
+    match error {
+        StoreError::Rejected(_) => true,
+        StoreError::Backend(text) => text.contains("(22023)"),
+        _ => false,
+    }
+}
+
+/// The alert of a remote agent's return the task refused (`why`): once
+/// per job (key `remote_agent_unreported:<job>`), open until a person
+/// judges it; the task stays delivered.
+fn alert_unreported(store: &PostgresStore, job_id: &str, task: i64, why: &str) {
+    let key = format!("remote_agent_unreported:{job_id}");
+    let record = json!({
+        "type": "alert.fired", "key": key, "kind": "remote_agent_unreported",
+        "subject": format!("task #{task}"),
+        "evidence": {"job_id": job_id, "task": task, "reason": why},
+        "text": format!(
+            "task #{task}: its remote agent job {job_id} returned work the task did not take \
+             ({why}): a person decides what the task gets next"
+        ),
+        "notice": false,
+    });
+    match store.alert_record(&record) {
+        Ok(_) => println!("spawn: task #{task}: remote agent job {job_id} unreported: {why}"),
+        Err(error) if error.to_string().contains("was already fired") => {}
+        Err(error) => eprintln!("spawn: alert {key}: {error}"),
     }
 }
 
@@ -827,8 +866,11 @@ fn push_head(
     match crate::push::push_commit(mirror, source, &returned.head, agent) {
         Pushed::Done => Ok(()),
         Pushed::Rejected(why) => {
-            if branch_holds(mirror, source, agent, &job.job_id, &returned.head) {
-                return Ok(());
+            match branch_holds(mirror, source, agent, &job.job_id, &returned.head) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                // The branch not read: nothing known against the work.
+                Err(error) => return Err(Stop::Later(error)),
             }
             let kept = scratch.unwrap_or("its base");
             Err(Stop::Fault(Failure::dead(
@@ -844,12 +886,19 @@ fn push_head(
 }
 
 /// Whether the source's `spawn/<agent>` holds `head` (at it, or behind
-/// it), read into the mirror at a scratch ref of `job`'s.
-fn branch_holds(mirror: &Path, source: &str, agent: &str, job: &str, head: &str) -> bool {
+/// it), read into the mirror at a scratch ref of `job`'s; a branch the
+/// source does not have holds nothing. A branch that could not be read
+/// (the source unreachable, a fetch that failed) is an error: the push is
+/// tried again on a later pass, never judged refused.
+fn branch_holds(
+    mirror: &Path,
+    source: &str,
+    agent: &str,
+    job: &str,
+    head: &str,
+) -> Result<bool, String> {
     let path = mirror.to_string_lossy().to_string();
-    let Ok(source) = crate::sources::MissionSource::parse(source) else {
-        return false;
-    };
+    let source = crate::sources::MissionSource::parse(source)?;
     let tip = format!("{RETURNS_REF}/{job}.tip");
     let wanted = format!("+refs/heads/spawn/{agent}:{tip}");
     let fetched = git(&[
@@ -862,18 +911,28 @@ fn branch_holds(mirror: &Path, source: &str, agent: &str, job: &str, head: &str)
         source.as_str(),
         &wanted,
     ]);
-    let holds = fetched.is_ok()
-        && git(&[
-            "--git-dir",
-            &path,
-            "merge-base",
-            "--is-ancestor",
-            head,
-            &tip,
-        ])
-        .is_ok();
+    if let Err(error) = fetched {
+        let branch = format!("refs/heads/spawn/{agent}");
+        let listed = git(&["ls-remote", "--heads", "--", source.as_str(), &branch]);
+        return match listed {
+            Ok(listed) if listed.trim().is_empty() => Ok(false),
+            _ => Err(format!(
+                "read spawn/{agent} of {}: {error}",
+                source.as_str()
+            )),
+        };
+    }
+    let holds = git(&[
+        "--git-dir",
+        &path,
+        "merge-base",
+        "--is-ancestor",
+        head,
+        &tip,
+    ])
+    .is_ok();
     let _ = git(&["--git-dir", &path, "update-ref", "-d", &tip]);
-    holds
+    Ok(holds)
 }
 
 /// `git` with `arguments`, its stdout.
@@ -1009,36 +1068,31 @@ fn valid(
     }
 }
 
-/// The judged results the gateway's spool still holds, removed: a pass
-/// that recorded a judgement and stopped before the removal leaves one. In
-/// a shared spool, every agent result whose job has moved past its epoch
-/// (nothing collects it again); through either spool, the results judged
-/// in the last [`SWEEP_WINDOW`], each once in this process.
+/// The judged results the gateway's spool still holds, removed: every
+/// agent result it lists ([`AgentResults::left`], either spool) whose job
+/// has moved past its epoch (judged valid or the node's fault, a spill to
+/// L1 included, whatever the ledger kept of the result) or is gone from
+/// the ledger. Nothing collects such a result again. A removal that fails
+/// stays listed, and the next pass tries again.
 fn sweep(store: &PostgresStore, results: &AgentResults) {
-    for (job, epoch) in results.left() {
-        if let Ok(Some(row)) = store.remote_job(&job)
-            && row.lease_epoch > epoch
-        {
-            results.remove(&job, epoch);
-        }
-    }
-    let window = i64::try_from(SWEEP_WINDOW.as_millis()).unwrap_or(i64::MAX);
-    let settled = store
-        .now_ms()
-        .and_then(|now| store.remote_agent_results_settled(now.saturating_sub(window)));
-    let settled = match settled {
-        Ok(settled) => settled,
+    let left = match results.left() {
+        Ok(left) => left,
         Err(error) => {
-            eprintln!("integrate: the remote agents' judged results: {error}");
+            eprintln!("integrate: the remote agents' results left: {error}");
             return;
         }
     };
-    let mut swept = SWEPT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (job, epoch) in settled {
-        if swept.insert((job.clone(), epoch)) {
-            results.remove(&job, epoch);
+    for (job, epoch) in left {
+        let settled = match store.remote_job(&job) {
+            Ok(Some(row)) => row.lease_epoch > epoch,
+            Ok(None) => true,
+            Err(error) => {
+                eprintln!("integrate: remote agent {job}: {error}");
+                continue;
+            }
+        };
+        if settled && !results.remove(&job, epoch) {
+            eprintln!("integrate: remote agent {job}.{epoch}'s result: removed on a later pass");
         }
     }
 }

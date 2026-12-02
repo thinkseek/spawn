@@ -849,6 +849,20 @@ fn task_remote_help_prints_its_line_without_a_database() {
     }
 }
 
+/// `spawn task remote` checks its arguments before it opens a store: a
+/// flag it does not take (`--attended` for `--attended-on`) is refused at
+/// once, naming the flag, with no database configured and none asked.
+#[test]
+fn task_remote_refuses_an_unknown_flag_without_a_database() {
+    let output = spawn(&["task", "remote", "--id", "7", "--attended", "mac24"], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("not --attended"), "{stderr}");
+    assert!(!stderr.contains("SPAWN_DATABASE_URL"), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+}
+
 fn run_test_git(cwd: Option<&std::path::Path>, args: &[&str]) -> String {
     let mut cmd = spawn_host::test_git_command();
     if let Some(path) = cwd {

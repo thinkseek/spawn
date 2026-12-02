@@ -603,15 +603,27 @@ impl World {
     }
 
     /// A local delivery of the task submitted as the dispatcher submits
-    /// one (`deliver-<task>-<revisions>`); its command, if any was.
+    /// one (`deliver-<task>-<revisions>`, to its worker); its command, if
+    /// any was.
     fn submit_local(&self) -> Option<spawn_core::id::CommandId> {
-        use spawn_core::command::{CommandAction, Submission};
-        use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
         let facts = self.facts();
         let key = format!("deliver-{}-{}", self.task, self.revisions());
+        self.submit_delivery(&key, &facts.agent_id, &facts.session_id)
+    }
+
+    /// A delivery command of the task under `key`, to `agent`'s `session`,
+    /// as the dispatcher submits one; its command, if any was.
+    fn submit_delivery(
+        &self,
+        key: &str,
+        agent: &str,
+        session: &str,
+    ) -> Option<spawn_core::id::CommandId> {
+        use spawn_core::command::{CommandAction, Submission};
+        use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
         let submission = Submission {
-            agent_id: AgentId::new(facts.agent_id).expect("an agent"),
-            session_id: SessionId::new(facts.session_id).expect("a session"),
+            agent_id: AgentId::new(agent).expect("an agent"),
+            session_id: SessionId::new(session).expect("a session"),
             idempotency_key: IdempotencyKey::new(key).expect("a key"),
             action: CommandAction::Start {
                 engine: DEFAULT_ENGINE.to_string(),
@@ -1277,4 +1289,199 @@ fn a_report_of_a_job_the_task_is_not_delivered_as_is_refused() {
         .task_reported_remote(world.task, job, "r", &main);
     assert!(taken.expect("the ledger"), "its own job's report");
     assert_eq!(world.facts().state, "reported");
+}
+
+/// A task delivered to a node takes no report from this host: a prose
+/// report (with a commit or without) is refused and moves nothing, and the
+/// collection's report of its own job still closes it.
+#[test]
+fn a_local_report_never_closes_a_task_delivered_to_a_node() {
+    let world = World::new("local_report", "Fix the parser.");
+    let said = world.dispatch().expect("delivered");
+    let job = said["remote_job"].as_str().expect("a job");
+    let main = git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"]);
+    let local = world.store.task_reported(world.task, "done here");
+    assert!(!local.expect("the ledger"), "a report without a commit");
+    let local = world
+        .store
+        .task_reported_with(world.task, "done here", Some(main.as_str()));
+    assert!(!local.expect("the ledger"), "a report with a commit");
+    assert_eq!(world.facts().state, "delivered");
+    assert!(world.records("task.reported").is_empty());
+    let remote = world
+        .store
+        .task_reported_remote(world.task, job, "r", &main);
+    assert!(remote.expect("the ledger"), "its job's report");
+    assert_eq!(world.facts().state, "reported");
+}
+
+/// A local delivery that failed saying it may have typed the brief all
+/// the same still holds the task: no delivery to a node is queued. Only
+/// a failure that typed nothing lets the task go to a node.
+#[test]
+fn a_local_delivery_that_may_have_typed_still_holds_the_task() {
+    let world = World::new("may_have_typed", "Fix the parser.");
+    assert!(world.submit_local().is_some(), "the local delivery sent");
+    let failed = |error: &str| {
+        world
+            .admin()
+            .execute(
+                "update spawn_commands set state = 'failed', succeeded = false, error = $2
+                  where idempotency_key like $1",
+                &[&format!("deliver-{}-%", world.task), &error],
+            )
+            .expect("failed");
+    };
+    let typed = format!("the delivery {}", spawn_core::bridge::MAY_HAVE_TYPED);
+    failed(&typed);
+    let refused = world.dispatch().expect_err("it may have typed");
+    assert!(refused.contains("under way"), "{refused}");
+    assert!(world.queued_agents().is_empty(), "nothing queued");
+    failed("the pane was not ready: nothing typed");
+    world.dispatch().expect("delivered once nothing was typed");
+}
+
+/// A delivery planned before the task moved on is never sent: one keyed
+/// for another revision, or to a worker the task no longer has, submits
+/// nothing; its own key to its own worker does.
+#[test]
+fn a_stale_or_misdirected_local_delivery_is_never_sent() {
+    let world = World::new("stale_delivery", "Fix the parser.");
+    let facts = world.facts();
+    let (agent, session) = (facts.agent_id.as_str(), facts.session_id.as_str());
+    let revision = world.revisions();
+    let task = world.task;
+    let stale = format!("deliver-{task}-{}", revision + 1);
+    assert_eq!(
+        world.submit_delivery(&stale, agent, session),
+        None,
+        "another revision"
+    );
+    let own = format!("deliver-{task}-{revision}");
+    let other = "agent_worker_other_1";
+    assert_eq!(
+        world.submit_delivery(&own, other, session),
+        None,
+        "another worker"
+    );
+    let elsewhere = "session_worker_other_1";
+    assert_eq!(
+        world.submit_delivery(&own, agent, elsewhere),
+        None,
+        "another session"
+    );
+    let foreign = format!("deliver-{}-{revision}", task + 1);
+    assert_eq!(
+        world.submit_delivery(&foreign, agent, session),
+        None,
+        "another task"
+    );
+    assert!(world.local_deliveries().is_empty(), "no command");
+    let retry = format!("{own}-retry-1");
+    assert!(
+        world.submit_delivery(&retry, agent, session).is_some(),
+        "a retry"
+    );
+    assert_eq!(world.local_deliveries().len(), 1);
+}
+
+/// An attended job runs on its operator's node alone: a run that ends the
+/// node's way and would queue the job again (a drain, a self-fence) leaves
+/// it nowhere to go, so it is dead-lettered at once, with its alert.
+#[test]
+fn an_attended_job_that_would_be_queued_again_is_dead_lettered() {
+    let world = World::new("attended_fault", "Fix the parser.");
+    let attended = Remote {
+        attended_on: Some("n252".to_string()),
+        ..world.remote()
+    };
+    dispatch(&world.store, &world.root(), &attended, &world.lookup()).expect("delivered");
+    let (job, epoch, _) = world.lease();
+    let (mut meta, log) = meta(&job, epoch, None);
+    change(AGENT_DRAINED, &mut meta, &mut Vec::new());
+    world.finish(&meta, &log, &[]);
+    let collected = world.collect();
+    let [(_, Collected::Faulted { failure, next })] = collected.as_slice() else {
+        panic!("{collected:?}");
+    };
+    assert_eq!(failure.evidence, AGENT_DRAINED);
+    assert_eq!(
+        (failure.strike, *next),
+        (false, Some(FaultNext::DeadLetter))
+    );
+    assert_eq!(world.job(&job).state(), RemoteJobState::DeadLetter);
+    assert_eq!(world.dead_alerts(&job).len(), 1);
+    assert_eq!(world.facts().state, "delivered");
+}
+
+/// A completed job whose stored result is gone (the gateway stores it
+/// before the ledger completes the job, so it was lost) is the node's
+/// fault at once, never waited for on every pass.
+#[test]
+fn a_completed_job_whose_result_is_gone_is_the_nodes_fault() {
+    let world = World::new("result_gone", "Fix the parser.");
+    let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
+    world.finish(&meta, &log, &bundle);
+    let stored = world.result_dir(&job, meta.lease_epoch);
+    std::fs::remove_dir_all(&stored).expect("lost");
+    let collected = world.collect();
+    let [(_, Collected::Faulted { failure, next })] = collected.as_slice() else {
+        panic!("{collected:?}");
+    };
+    assert_eq!(failure.evidence, "unreadable_result");
+    assert_eq!((failure.strike, *next), (true, Some(FaultNext::Queued)));
+    assert_eq!(world.job(&job).state(), RemoteJobState::Queued);
+    assert_eq!(world.collect(), [], "judged once");
+}
+
+/// Whether the agent's branch holds a returned head: a branch the source
+/// does not have holds nothing; one at or past the head holds it; a source
+/// that cannot be read is an error (the push tried again on a later pass),
+/// never a refusal.
+#[test]
+fn a_branch_that_cannot_be_read_is_never_judged_refused() {
+    let dir = Scratch::new("branch-holds");
+    let seed = dir.0.join("seed").to_string_lossy().to_string();
+    git(&["init", "-q", "--initial-branch=main", &seed]);
+    std::fs::write(dir.0.join("seed/README.md"), "base\n").expect("write");
+    commit_in(&seed, "base");
+    let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
+    let source = dir.0.join("source.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &seed, &source]);
+    let mirror = dir.0.join("mirror.git");
+    let mirror_path = mirror.to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &source, &mirror_path]);
+    let holds = |source: &str| branch_holds(&mirror, source, "agent_a", JOB, &head);
+    assert_eq!(holds(source.as_str()), Ok(false), "no spawn/agent_a");
+    git(&[
+        "-C",
+        &seed,
+        "push",
+        "-q",
+        &source,
+        "HEAD:refs/heads/spawn/agent_a",
+    ]);
+    assert_eq!(holds(source.as_str()), Ok(true), "at the head");
+    let gone = dir.0.join("gone.git").to_string_lossy().to_string();
+    assert!(
+        holds(gone.as_str()).is_err(),
+        "an unreadable source is no refusal"
+    );
+    assert_eq!(
+        crate::sources::test_git(&[
+            "--git-dir",
+            &mirror_path,
+            "rev-parse",
+            "--verify",
+            &format!("{RETURNS_REF}/{JOB}.tip")
+        ])
+        .ok(),
+        None,
+        "no scratch ref left"
+    );
 }

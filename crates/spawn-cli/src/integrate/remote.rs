@@ -310,10 +310,11 @@ impl Spool {
     /// it); a shared one is left to `spawn gc`. Best effort and bounded:
     /// each try has [`ADMIN_RECLAIM_IO`], a transient failure is tried
     /// again a few times after a short pause, and a stop ends it at once.
-    /// A failure is said, never the judging's.
-    pub(super) fn reclaim(&self, job_id: &str, lease_epoch: i64, stopped: Stopped<'_>) {
+    /// A failure is said, never the judging's. Whether the result is gone
+    /// from the gateway (a shared one: left to `spawn gc`, said gone).
+    pub(super) fn reclaim(&self, job_id: &str, lease_epoch: i64, stopped: Stopped<'_>) -> bool {
         let Self::Bridge(bridge) = self else {
-            return;
+            return true;
         };
         let mut pause = ADMIN_RETRY_FIRST;
         for attempt in 1..=ADMIN_RECLAIM_TRIES {
@@ -321,11 +322,11 @@ impl Spool {
                 eprintln!(
                     "integrate: stopped; {job_id}.{lease_epoch}'s result is left on the gateway"
                 );
-                return;
+                return false;
             }
             let deadline = Instant::now() + ADMIN_RECLAIM_IO;
             match bridge.delete_result(job_id, lease_epoch, deadline, stopped) {
-                Ok(()) => return,
+                Ok(()) => return true,
                 Err(BridgeFault::Transient(why)) if attempt < ADMIN_RECLAIM_TRIES => {
                     eprintln!("integrate: {why}; tried again");
                     let until = Instant::now() + pause;
@@ -338,70 +339,100 @@ impl Spool {
                 }
                 Err(fault) => {
                     eprintln!("integrate: {fault}; the result is left on the gateway");
-                    return;
+                    return false;
                 }
             }
         }
+        false
     }
 }
 
 impl Spool {
-    /// Where an agent job's stored result is read (AR-5C collection), or
-    /// `None` while the gateway holds none: shared, the gateway's own
-    /// directory; bridged, a copy made in `staging`
-    /// ([`AdminBridge::agent_result`]).
+    /// Where a completed agent job's stored result is read (AR-5C
+    /// collection): shared, the gateway's own directory; bridged, a copy
+    /// made in `staging` ([`AdminBridge::agent_result`]). The gateway
+    /// writes a result's files before the ledger completes its job, so a
+    /// completed job whose metadata is missing has lost its result: that is
+    /// [`Unread::Unreadable`], the node's, never a result still to come.
     pub(super) fn agent_result(
         &self,
         job_id: &str,
         lease_epoch: i64,
         staging: &Path,
-    ) -> Result<Option<PathBuf>, Unread> {
+    ) -> Result<PathBuf, Unread> {
         match self {
             Self::Shared { results, .. } => {
                 let dir = results.join(format!("{job_id}.{lease_epoch}"));
-                Ok(dir.is_dir().then_some(dir))
+                match std::fs::symlink_metadata(dir.join("meta.json")) {
+                    Ok(meta) if meta.is_file() => Ok(dir),
+                    Ok(_) => Err(Unread::Unreadable(format!(
+                        "{}/meta.json is no file",
+                        dir.display()
+                    ))),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Err(Unread::Unreadable(format!(
+                            "{} holds no stored result of a completed job",
+                            dir.display()
+                        )))
+                    }
+                    Err(error) => Err(Unread::Unreached(format!("{}: {error}", dir.display()))),
+                }
             }
-            Self::Bridge(bridge) => Ok(bridge
-                .agent_result(job_id, lease_epoch, staging)?
-                .then(|| staging.to_path_buf())),
+            Self::Bridge(bridge) => {
+                bridge.agent_result(job_id, lease_epoch, staging)?;
+                Ok(staging.to_path_buf())
+            }
         }
     }
 
     /// An agent job's settled result removed from the gateway's spool:
     /// shared, its directory here; bridged, the gateway's
-    /// ([`Self::reclaim`]). Gone already is fine; a failure is said.
-    pub(super) fn remove_agent_result(&self, job_id: &str, lease_epoch: i64) {
+    /// ([`Self::reclaim`]). Whether it is gone (gone already included); a
+    /// failure is said, and the next sweep tries again.
+    pub(super) fn remove_agent_result(&self, job_id: &str, lease_epoch: i64) -> bool {
         match self {
             Self::Shared { results, .. } => {
                 let dir = results.join(format!("{job_id}.{lease_epoch}"));
-                if let Err(error) = std::fs::remove_dir_all(&dir)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    eprintln!("integrate: remove {}: {error}", dir.display());
+                match std::fs::remove_dir_all(&dir) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        eprintln!("integrate: remove {}: {error}", dir.display());
+                        false
+                    }
+                    // Removed, or gone already.
+                    _ => true,
                 }
             }
             Self::Bridge(_) => self.reclaim(job_id, lease_epoch, &|| false),
         }
     }
 
-    /// The agent results left in a shared spool (`<job>.<epoch>` of an
-    /// `agent-…` job); none through the bridge, which lists nothing.
-    pub(super) fn agent_results_left(&self) -> Vec<(String, i64)> {
-        let Self::Shared { results, .. } = self else {
-            return Vec::new();
+    /// The agent results the gateway's spool holds, as `(job, epoch)` of
+    /// each `<job>.<epoch>` of an `agent-…` job: shared, its directory
+    /// read here; bridged, the gateway's listing
+    /// ([`AdminBridge::list_results`]). A spool that cannot be read is an
+    /// error (the sweep waits for the next pass).
+    pub(super) fn agent_results_left(&self) -> Result<Vec<(String, i64)>, String> {
+        let names = match self {
+            Self::Shared { results, .. } => match std::fs::read_dir(results) {
+                Ok(entries) => entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .collect(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => return Err(format!("{}: {error}", results.display())),
+            },
+            Self::Bridge(bridge) => bridge
+                .list_results(Instant::now() + ADMIN_RECLAIM_IO, &|| false)
+                .map_err(|fault| fault.to_string())?,
         };
-        let Ok(entries) = std::fs::read_dir(results) else {
-            return Vec::new();
-        };
-        entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
+        Ok(names
+            .iter()
+            .filter_map(|name| {
                 let (job, epoch) = name.rsplit_once('.')?;
                 let epoch = epoch.parse::<i64>().ok()?;
                 job.starts_with("agent-").then(|| (job.to_string(), epoch))
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -1332,24 +1363,23 @@ impl AdminBridge {
     /// collection): its `meta.json` and `log`, and the bundle its metadata
     /// names streamed to a file there, at most [`Limit::ResultBundle`] (a
     /// longer one is left out, so the bundle's check refuses the result).
-    /// `Ok(false)` when the gateway holds no metadata for it (`404`).
+    /// Metadata or log the gateway does not hold (`404`) is
+    /// [`Unread::Unreadable`]; the bridge's trouble is [`Unread::Unreached`].
     pub(super) fn agent_result(
         &self,
         job_id: &str,
         lease_epoch: i64,
         staging: &Path,
-    ) -> Result<bool, Unread> {
+    ) -> Result<(), Unread> {
         let deadline = Instant::now() + ADMIN_IO;
         let stopped: Stopped<'_> = &|| false;
         let unreached = |fault: BridgeFault| match fault {
             BridgeFault::Absent(why) => Unread::Unreadable(why),
             BridgeFault::Transient(why) | BridgeFault::Permanent(why) => Unread::Unreached(why),
         };
-        let line = match self.result_file(job_id, lease_epoch, "meta.json", deadline, stopped) {
-            Ok(line) => line,
-            Err(BridgeFault::Absent(_)) => return Ok(false),
-            Err(fault) => return Err(unreached(fault)),
-        };
+        let line = self
+            .result_file(job_id, lease_epoch, "meta.json", deadline, stopped)
+            .map_err(unreached)?;
         let log = self
             .result_file(job_id, lease_epoch, "log", deadline, stopped)
             .map_err(unreached)?;
@@ -1361,22 +1391,44 @@ impl AdminBridge {
         let named = ResultMeta::parse(line.strip_suffix(b"\n").unwrap_or(&line))
             .map_or(0, |meta| meta.bundle_bytes());
         if named == 0 {
-            return Ok(true);
+            return Ok(());
         }
         let path = staging.join("bundle");
         let mut file = std::fs::File::create_new(&path).map_err(local)?;
         let target = format!("/internal/v1/results/{job_id}.{lease_epoch}/bundle");
         let limit = spawn_core::node_proto::Limit::ResultBundle.bytes() as u64;
         match self.download(&target, &mut file, limit, deadline, stopped) {
-            Ok(Some(_)) => Ok(true),
+            Ok(Some(_)) => Ok(()),
             // Over the limit, or none: no bundle, which its check refuses.
             Ok(None) | Err(BridgeFault::Absent(_)) => {
                 drop(file);
-                std::fs::remove_file(&path).map_err(local)?;
-                Ok(true)
+                std::fs::remove_file(&path).map_err(local)
             }
             Err(fault) => Err(unreached(fault)),
         }
+    }
+
+    /// The names of the results the gateway's spool holds (`GET
+    /// /internal/v1/results`, `<job>.<epoch>` each): what a sweep removes
+    /// once the ledger settled it, whatever the ledger kept of it.
+    pub(super) fn list_results(
+        &self,
+        deadline: Instant,
+        stopped: Stopped<'_>,
+    ) -> Result<Vec<String>, BridgeFault> {
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            results: Vec<String>,
+        }
+        let target = "/internal/v1/results";
+        let what = format!("the admin bridge GET {target}");
+        let answer = self.call("GET", target, Upload::Empty, deadline, stopped)?;
+        if answer.status != 200 {
+            return Err(answer.fault(&what));
+        }
+        serde_json::from_slice::<Listed>(&answer.body)
+            .map(|listed| listed.results)
+            .map_err(|error| BridgeFault::Permanent(format!("{what}: {error}")))
     }
 
     /// The gateway's directory of a result removed (gone already is fine).
@@ -3292,7 +3344,6 @@ pub(super) enum PrimaryOutcome {
 /// check it passed on the base before the candidate. At least one is set.
 #[derive(Debug)]
 pub(super) struct Unjudged {
-    pub(super) job_id: String,
     pub(super) given: Value,
     pub(super) env: Value,
     pub(super) why: String,
@@ -3399,13 +3450,28 @@ fn node_env(stored: &Stored, node: &str) -> Value {
     json!({"host": said("host"), "toolchain": toolchain, "runner": format!("node:{node}")})
 }
 
-/// Whether the node's run of a job stated the job's own inputs, all five
-/// of them ([`super::inputs::unequal`]): what it found is of these commits.
+/// Whether the node's run of a job stated the job's own inputs: all five
+/// in its result ([`super::inputs::unequal`]), and the base and candidate
+/// in its gate's verdict file (gate.sh writes both into every fact it
+/// leaves there), as [`judge_verdict`] asks of a verdict. Only then is
+/// what it found of these commits.
 fn inputs_verified(meta: &ResultMeta, given: &Value) -> bool {
-    meta.inputs
+    let stated = meta
+        .inputs
         .as_ref()
         .and_then(|inputs| serde_json::to_value(inputs).ok())
-        .is_some_and(|theirs| super::inputs::unequal(&theirs, given).is_empty())
+        .is_some_and(|theirs| super::inputs::unequal(&theirs, given).is_empty());
+    let line: Value = meta
+        .verdict_raw
+        .as_deref()
+        .and_then(|line| serde_json::from_str(line.trim()).ok())
+        .unwrap_or(Value::Null);
+    let judged = ["base", "candidate"].into_iter().all(|field| {
+        line[field]
+            .as_str()
+            .is_some_and(|commit| Some(commit) == given[field].as_str())
+    });
+    stated && judged
 }
 
 /// Whether a gate's `failure` is a fact about the base, not the node: main
@@ -4058,7 +4124,6 @@ impl Primary {
             return Settled::Local(why);
         }
         Settled::Believed(PrimaryOutcome::Unjudged(Box::new(Unjudged {
-            job_id: job_id.clone(),
             given: given.clone(),
             env: node_env(stored, node),
             why,
@@ -4262,6 +4327,43 @@ pub(super) mod tests {
             Some(&job_inputs()),
         );
         Stored { meta, log }
+    }
+
+    /// A node's run is of the job's inputs only when its result states all
+    /// five and its verdict file names the job's base and candidate: a fact
+    /// on other commits, or on none, is no fact of this job's, even with
+    /// the result's inputs equal.
+    #[test]
+    fn a_run_is_of_the_jobs_inputs_only_when_result_and_verdict_file_say_so() {
+        let given = job_inputs();
+        let red = |base: &str, candidate: &str| {
+            format!(
+                r#"{{"v":1,"host_fault":true,"on":"main","scenario":"check-tests.sh","runs":"1, 1","failures":[],"base":"{base}","candidate":"{candidate}"}}"#
+            )
+        };
+        let other = "9".repeat(40);
+        let unnamed = r#"{"v":1,"host_fault":true,"on":"main","scenario":"check-tests.sh"}"#;
+        let own = red(BASE, CANDIDATE);
+        assert!(inputs_verified(
+            &stored(Some(6), Some(&own), "", "").meta,
+            &given
+        ));
+        for (case, verdict) in [
+            ("another base", Some(red(&other, CANDIDATE))),
+            ("another candidate", Some(red(BASE, &other))),
+            ("no commits named", Some(unnamed.to_string())),
+            ("no verdict file", None),
+        ] {
+            let stored = stored(Some(6), verdict.as_deref(), "", "");
+            assert!(!inputs_verified(&stored.meta, &given), "{case}");
+        }
+        let mut stated = stored(Some(6), Some(&own), "", "");
+        stated.meta.inputs = Some(result_inputs(&json!({
+            "base": BASE, "candidate": CANDIDATE, "controller": other,
+            "scenarios_sha256": SCENARIOS, "scenario": null})));
+        assert!(!inputs_verified(&stated.meta, &given), "another controller");
+        stated.meta.inputs = None;
+        assert!(!inputs_verified(&stated.meta, &given), "no inputs stated");
     }
 
     pub(in crate::integrate) fn verdict_on(word: &str, base: &str, candidate: &str) -> String {

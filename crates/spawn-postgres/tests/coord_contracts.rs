@@ -15,7 +15,7 @@ use serde_json::json;
 use spawn_core::coord::LeaseMode::{Exclusive, Shared};
 use spawn_core::coord::{FileLockLease, TaskContract};
 use spawn_core::port::StoreError;
-use spawn_postgres::PostgresStore;
+use spawn_postgres::{PostgresStore, RemoteJobKind, RemoteJobSpec};
 
 mod common;
 use common::coord::{contract, contract_on, lease, refusal, text};
@@ -347,4 +347,53 @@ fn leases_pass_from_a_task_over_budget_to_its_continuation_and_go_when_it_ends()
         "an abort gives them up"
     );
     hold(&store, m, stranger, &[lease("src/", Shared)]).expect("free again");
+}
+
+/// Task `task`'s attended agent job on a node (AR-5C `spawn task remote`).
+fn agent_job(task: i64, mission: i64) -> RemoteJobSpec {
+    let id = format!("agent-task-{task:06}");
+    RemoteJobSpec {
+        job_id: id.clone(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: Some(mission),
+        task_id: Some(task),
+        spec: json!({"timeout_s": 14_400,
+                     "inputs": {"engine": "claude", "terminal": id,
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": "interactive"}}),
+        requires: std::collections::BTreeMap::new(),
+        cost: std::collections::BTreeMap::from([("agent_claude".to_string(), 1)]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: Some("mac24".to_string()),
+    }
+}
+
+/// A task delivered to a remote node (AR-5C) takes no new contract
+/// (22023): its agent seals no handoff, so its return could never be
+/// reported. A task assigned, or delivered to its session here, takes one
+/// as before.
+#[test]
+fn a_task_delivered_to_a_remote_node_takes_no_new_contract() {
+    let (store, schema) = store("coord_remote_contract");
+    let m = mission(&store, "remote");
+    let [remote, assigned, local] = ["r", "a", "l"].map(|b| task(&store, m, b));
+    assert!(
+        store
+            .task_delivered_remote(remote, &agent_job(remote, m))
+            .expect("delivered to a node")
+    );
+    let mut client = admin(&schema);
+    let to_node = contract(remote, m, SOURCE, 1, &[lease("src/r/", Exclusive)]);
+    let (code, message) = refusal(&contract_on(&mut client, &to_node).expect_err("refused"));
+    assert_eq!(code, "22023", "{message}");
+    assert!(message.contains("delivered to a remote node"), "{message}");
+    assert!(leases_of(&schema, remote).is_empty(), "no lease taken");
+    hold(&store, m, assigned, &[lease("src/a/", Exclusive)]).expect("an assigned task takes one");
+    store.task_delivered(local, 301).expect("delivered here");
+    hold(&store, m, local, &[lease("src/l/", Exclusive)]).expect("a task delivered here takes one");
 }

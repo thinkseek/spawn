@@ -14,6 +14,7 @@
 //! | `HEAD /internal/v1/artifacts/<algo:hex>` | `200` (mtime refreshed, `Spawn-Artifact-Size`) or `404` |
 //! | `PUT /internal/v1/artifacts/<algo:hex>` | streamed to `<artifacts>/.tmp/`, hashed, renamed into place: `200`; `400` on a digest mismatch |
 //! | `PUT /internal/v1/registry-manifest` | checked as `GET /node/v1/registry-manifest` checks it, written atomically: `200` |
+//! | `GET /internal/v1/results` | `{"results":[…]}`: the stored results' names (`<job>.<epoch>`, sorted), each a directory under the spool, none followed |
 //! | `GET /internal/v1/results/<job>.<epoch>/<file>` | `meta.json`, `log`, `verdict` or `bundle`: the bytes, or `404` |
 //! | `DELETE /internal/v1/results/<job>.<epoch>` | the result's directory removed: `200`; `404` when absent; `409` while a node uploads it |
 //!
@@ -56,6 +57,9 @@ pub const PREFIX: &str = "/internal/";
 const ARTIFACTS: &str = "/internal/v1/artifacts/";
 const MANIFEST: &str = "/internal/v1/registry-manifest";
 const RESULTS: &str = "/internal/v1/results/";
+/// The listing of the stored results: an integrator removes the ones it
+/// settled whatever its own ledger kept of them.
+const RESULTS_LIST: &str = "/internal/v1/results";
 /// The response header carrying an artifact's size on a `HEAD` hit.
 pub const HEADER_ARTIFACT_SIZE: &str = "Spawn-Artifact-Size";
 /// The largest artifact taken: a baseline bundle or a cargo registry pack.
@@ -469,6 +473,12 @@ impl Admin {
                 _ => error(405, "method_not_allowed"),
             };
         }
+        if target == RESULTS_LIST {
+            return match method.as_str() {
+                "GET" => bodiless(&|| self.list_results()),
+                _ => error(405, "method_not_allowed"),
+            };
+        }
         if let Some(rest) = target.strip_prefix(RESULTS) {
             return match (method.as_str(), rest.split_once('/')) {
                 ("GET", Some((name, file))) => bodiless(&|| self.get_result(name, file)),
@@ -675,6 +685,47 @@ impl Admin {
             .header("Content-Type", "application/octet-stream"),
             Ok(_) => error(404, "not_found"),
             Err(why) => self.fault("result", &why),
+        }
+    }
+
+    /// `GET` of the stored results' names: every entry of the spool, read
+    /// from its descriptor, that is a result's name ([`result_name`]) and a
+    /// directory itself (a symlink, a file or any other name is left out,
+    /// and nothing is followed), sorted. One small name each: the spool
+    /// holds the results not yet reclaimed, never many.
+    fn list_results(&self) -> Response {
+        let root = match self.results_root() {
+            Ok(root) => root,
+            Err(why) => return self.fault("results", &why),
+        };
+        let listed = rustix::fs::Dir::read_from(&root).and_then(|dir| {
+            let mut names = Vec::new();
+            for entry in dir {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                if result_name(name).is_none() {
+                    continue;
+                }
+                let kind = match rustix::fs::statat(&root, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                    // Gone meanwhile (reclaimed): not listed.
+                    Err(errno) if errno == Errno::NOENT => continue,
+                    Err(errno) => return Err(errno),
+                };
+                if kind == FileType::Directory {
+                    names.push(name.to_string());
+                }
+            }
+            Ok(names)
+        });
+        match listed {
+            Ok(mut names) => {
+                names.sort();
+                json(200, &serde_json::json!({ "results": names }))
+            }
+            Err(errno) => self.fault("results", &errno.into()),
         }
     }
 
