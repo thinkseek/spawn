@@ -7,7 +7,11 @@ description = "Offline golden replay evaluation harness for Observer rules and J
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
+# `preserve_order` keeps the parsed `questions.semantic_state.criteria` object
+# in the wire's declaration order, which the P1-4 contract check validates
+# structurally at that exact JSON path (the service renders criteria as
+# labelled options in field order).
+serde_json = { workspace = true, features = ["preserve_order"] }
 spawn-core = { workspace = true }
 spawn-jev = { workspace = true }
 thiserror = { workspace = true }
