@@ -184,6 +184,44 @@ pub(super) fn tool_summary_whole(tool: &str, input: Option<&Value>) -> bool {
         && crate::redact::redact(&text) == text
 }
 
+fn grep_search_summary(input: &Value) -> Option<(String, bool)> {
+    let pattern = first_input_text(input, &["Query", "query", "Pattern", "pattern"])?;
+    let place = first_string_or_array_item(
+        input,
+        &[
+            "SearchPath",
+            "search_path",
+            "path",
+            "Path",
+            "Includes",
+            "includes",
+        ],
+    );
+    let (shown, _) = grep_summary(pattern, place);
+    Some((shown, false))
+}
+
+fn find_by_name_summary(input: &Value) -> Option<(String, bool)> {
+    let pattern = first_input_text(input, &["Pattern", "pattern"]).map(plain_path);
+    let dir = first_input_text(
+        input,
+        &[
+            "SearchDirectory",
+            "search_directory",
+            "DirectoryPath",
+            "path",
+            "Path",
+        ],
+    )
+    .map(plain_path);
+    match (pattern, dir) {
+        (Some((p, _)), Some((d, _))) => Some((format!("{p} in {d}"), false)),
+        (Some((p, _)), None) => Some((p, false)),
+        (None, Some((d, _))) => Some((d, false)),
+        (None, None) => None,
+    }
+}
+
 /// A tool call's summary before redaction and the cut, and whether it is
 /// all of what it reads (no word or segment left out).
 fn summary_text(tool: &str, input: &Value) -> Option<(String, bool)> {
@@ -216,22 +254,7 @@ fn summary_text(tool: &str, input: &Value) -> Option<(String, bool)> {
             input_text(input, "pattern")?,
             input_text(input, "path").or_else(|| input_text(input, "glob")),
         ),
-        "grep_search" => {
-            let pattern = first_input_text(input, &["Query", "query", "Pattern", "pattern"])?;
-            let place = first_string_or_array_item(
-                input,
-                &[
-                    "SearchPath",
-                    "search_path",
-                    "path",
-                    "Path",
-                    "Includes",
-                    "includes",
-                ],
-            );
-            let (shown, _) = grep_summary(pattern, place);
-            (shown, false)
-        }
+        "grep_search" => grep_search_summary(input)?,
         "Glob" => {
             let (pattern, pattern_whole) = plain_path(input_text(input, "pattern")?);
             match input_text(input, "path") {
@@ -242,26 +265,7 @@ fn summary_text(tool: &str, input: &Value) -> Option<(String, bool)> {
                 None => (pattern, pattern_whole),
             }
         }
-        "find_by_name" => {
-            let pattern = first_input_text(input, &["Pattern", "pattern"]).map(plain_path);
-            let dir = first_input_text(
-                input,
-                &[
-                    "SearchDirectory",
-                    "search_directory",
-                    "DirectoryPath",
-                    "path",
-                    "Path",
-                ],
-            )
-            .map(plain_path);
-            match (pattern, dir) {
-                (Some((p, _)), Some((d, _))) => (format!("{p} in {d}"), false),
-                (Some((p, _)), None) => (p, false),
-                (None, Some((d, _))) => (d, false),
-                (None, None) => return None,
-            }
-        }
+        "find_by_name" => find_by_name_summary(input)?,
         "list_dir" | "LS" | "ls" => plain_path(first_input_text(
             input,
             &["DirectoryPath", "directory_path", "path", "Path"],
