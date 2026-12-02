@@ -1912,12 +1912,16 @@ pub(crate) fn agent_job_id(base: &str) -> String {
 /// branch. Its baseline bundle is published where the gateway reads it
 /// (`SPAWN_NODE_ARTIFACTS`, or the admin bridge, from `lookup`). A node
 /// that holds the base warm is not sent the bundle (the gateway's
-/// `build_grant`).
+/// `build_grant`). The base must hold `returned`, the commit of the agent's
+/// work returned from a node and recorded here, if any: a `spawn/<agent>`
+/// removed (main taken instead) or made again without it is refused before
+/// anything is published, since the job would start behind that work.
 pub(crate) fn publish_agent_base(
     root: &Path,
     source: &str,
     agent: &str,
     revise: bool,
+    returned: Option<&str>,
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<AgentBase, String> {
     let spool = remote::spool_from(lookup)?;
@@ -1940,6 +1944,15 @@ pub(crate) fn publish_agent_base(
         }
     };
     gate::validate_revision("base", &base)?;
+    if let Some(commit) = returned
+        && base != commit
+        && !crate::agent_jobs::is_ancestor(&path, commit, &base).unwrap_or(false)
+    {
+        return Err(format!(
+            "the base {base} of {agent}'s job on {source} lacks its work returned from a node \
+             ({commit}): spawn/{agent} there was removed or made again without it"
+        ));
+    }
     let staging = root.join(".remote-agent");
     let artifacts = match spool {
         remote::Spool::Shared { artifacts, .. } => remote::Artifacts::new(artifacts),

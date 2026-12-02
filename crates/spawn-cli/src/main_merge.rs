@@ -109,23 +109,31 @@ fn mounted(root: &Path, agent: &str) -> Option<WorkspaceId> {
     mounted_for_settings(None, root, agent)
 }
 
-/// The workspace of `agent` mounted under `root` (or configured D6 L1 `tmpfs_root`).
+/// The workspace of `agent` mounted under `root` (or configured D6 L1
+/// `tmpfs_root`): a directory of its own there, never a link to one
+/// elsewhere ([`real_directory`]).
 fn mounted_for_settings(
     settings: Option<&crate::config::WorkspaceSettings>,
     root: &Path,
     agent: &str,
 ) -> Option<WorkspaceId> {
     let directory = root.join(agent);
-    if directory.is_dir() {
+    if real_directory(&directory) {
         return WorkspaceId::new(format!("{agent}:{}", directory.display())).ok();
     }
     if let Some(policy) = settings.and_then(|s| s.d6.l1_policy()) {
         let l1_dir = spawn_host::canonical_root(&policy.tmpfs_root).join(agent);
-        if l1_dir.is_dir() {
+        if real_directory(&l1_dir) {
             return WorkspaceId::new(format!("{agent}:{}", l1_dir.display())).ok();
         }
     }
     None
+}
+
+/// Whether `path` is a directory and not a link to one.
+fn real_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
 }
 
 /// Merge main into the workspace of `agent` mounted under `root`, through

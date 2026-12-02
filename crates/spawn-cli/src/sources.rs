@@ -1221,9 +1221,10 @@ impl MissionWorkspaces {
     /// cloned here, when an export first needs it. A source that cannot be
     /// reached fails this, and the caller says so and retries later; it
     /// never turns into an empty bare repository git would accept writes
-    /// into.
+    /// into. A directory there that is no mirror (no `refs/heads/main`) is
+    /// not taken for one ([`mirror_ready`]): it is cloned over.
     fn ensure_border(root: &Path, repo: &Path, source: &str) -> Result<(), WorkspaceError> {
-        if repo.join("HEAD").is_file() {
+        if mirror_ready(repo) {
             return Ok(());
         }
         ensure_mirror(root, Some(source))?;
@@ -1238,7 +1239,7 @@ impl MissionWorkspaces {
         source: &str,
         timeout: Duration,
     ) -> Result<(), WorkspaceError> {
-        if repo.join("HEAD").is_file() {
+        if mirror_ready(repo) {
             return Ok(());
         }
         ensure_mirror_within(root, Some(source), timeout)?;
@@ -1394,7 +1395,7 @@ impl MissionWorkspaces {
                 None => Ok(false),
             };
         };
-        let moved = self.take_published(&routed, &repo, &source, agent, workspace, ready)?;
+        let moved = self.take_published(&routed, agent, workspace, ready, returned)?;
         if let Some(commit) = returned {
             let d6 = routed.store.d6_workspace();
             let here = d6
@@ -1416,16 +1417,23 @@ impl MissionWorkspaces {
     }
 
     /// [`Self::reconcile_published`]'s move: `agent`'s branch here brought
-    /// up to the source's `spawn/<agent>` through the mirror `repo`.
+    /// up to the source's `spawn/<agent>` through the mission mirror. A
+    /// source branch that does not hold the agent's recorded return
+    /// (`returned`: it was removed and made again without it) is refused
+    /// before anything here moves: neither D6 nor the mounted workspace is
+    /// taken to it.
     fn take_published(
         &self,
         routed: &Routed,
-        repo: &Path,
-        source: &str,
         agent: &str,
         workspace: Option<&WorkspaceId>,
         ready: &dyn Fn() -> Result<(), String>,
+        returned: Option<&str>,
     ) -> Result<bool, WorkspaceError> {
+        let Some((repo, source)) = &routed.mirror else {
+            return Ok(false);
+        };
+        let (repo, source) = (repo.as_path(), source.as_str());
         let timeout = crate::push::REMOTE_RETURN_PROBE_TIMEOUT;
         Self::ensure_border_within(&self.root, repo, source, timeout)?;
         let Some(published) = fetch_published(repo, source, agent)? else {
@@ -1440,6 +1448,15 @@ impl MissionWorkspaces {
             if here == published || mirror_is_ancestor(repo, &published, &here) {
                 return Ok(false);
             }
+        }
+        if let Some(commit) = returned
+            && published != commit
+            && !mirror_is_ancestor(repo, commit, &published)
+        {
+            return Err(unavailable(format!(
+                "{source}'s spawn/{agent} at {published} lacks {agent}'s work returned from a \
+                 node ({commit}): not taken"
+            )));
         }
         if d6.try_resolve_snapshot(&published)?.is_none() {
             Self::import_source(routed, repo, source)?;
@@ -1587,11 +1604,56 @@ fn mission_mirror_within(
             let _ = std::fs::remove_dir_all(&staging);
             Ok(mirror)
         }
-        Err(error) => failed(MainUnread::Failed(unavailable(format!(
+        Err(_) => match replace_broken_mirror(root, &mirror, &staging) {
+            Ok(()) => Ok(mirror),
+            Err(error) => failed(MainUnread::Failed(error)),
+        },
+    }
+}
+
+/// Put the clone in `staging` in place of what is at `mirror` but is no
+/// mirror (no `refs/heads/main`: a directory a crash or an earlier version
+/// left), under an exclusive lock (`<root>/.sources-mirror.lock`, made only
+/// here) so two callers never swap it at once. What is there is moved
+/// aside first ([`mirror_beside`], never followed if a link) and removed
+/// once the clone is in place; a mirror there by the time the lock is held
+/// is kept, and `staging` removed.
+fn replace_broken_mirror(root: &Path, mirror: &Path, staging: &Path) -> Result<(), WorkspaceError> {
+    let lock_path = root.join(".sources-mirror.lock");
+    let lock = std::fs::File::create(&lock_path)
+        .and_then(|lock| lock.lock().map(|()| lock))
+        .map_err(|error| unavailable(format!("lock {}: {error}", lock_path.display())))?;
+    if mirror_ready(mirror) {
+        drop(lock);
+        let _ = std::fs::remove_dir_all(staging);
+        return Ok(());
+    }
+    let broken = mirror_beside(mirror, "broken");
+    let there = std::fs::symlink_metadata(mirror).is_ok();
+    if there {
+        std::fs::rename(mirror, &broken)
+            .map_err(|error| unavailable(format!("move aside {}: {error}", mirror.display())))?;
+    }
+    if let Err(error) = std::fs::rename(staging, mirror) {
+        if there {
+            let _ = std::fs::rename(&broken, mirror);
+        }
+        return Err(unavailable(format!(
             "publish the mirror {}: {error}",
             mirror.display()
-        )))),
+        )));
     }
+    drop(lock);
+    if there {
+        let directory = std::fs::symlink_metadata(&broken)
+            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+        let _ = if directory {
+            std::fs::remove_dir_all(&broken)
+        } else {
+            std::fs::remove_file(&broken)
+        };
+    }
+    Ok(())
 }
 
 /// Whether `mirror` is a repository holding `refs/heads/main`, as a mirror
@@ -1604,13 +1666,19 @@ fn mirror_ready(mirror: &Path) -> bool {
 /// (`.<mirror>.clone.<pid>.<n>`), which a clone fills before it is renamed
 /// into place ([`mission_mirror_within`]).
 fn mirror_staging(mirror: &Path) -> PathBuf {
+    mirror_beside(mirror, "clone")
+}
+
+/// A fresh path of this call's own beside `mirror`, for `what`
+/// (`.<mirror>.<what>.<pid>.<n>`).
+fn mirror_beside(mirror: &Path, what: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = mirror
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     mirror.with_file_name(format!(
-        ".{name}.clone.{}.{}",
+        ".{name}.{what}.{}.{}",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ))
@@ -5180,6 +5248,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A directory where the mirror goes that is no mirror (a `HEAD` and
+    /// junk, no `refs/heads/main`: a crash's or an earlier version's) is
+    /// never taken for one: a clone replaces it whole, through
+    /// `ensure_mirror_within` and through the border a reconciliation
+    /// makes sure of, and nothing is left beside the mirror.
+    #[test]
+    fn a_broken_mirror_without_main_is_replaced_whole() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-broken-mirror-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let git = |arguments: &[&str]| super::test_git(arguments).expect("git");
+        let seed = base.join("seed").to_string_lossy().to_string();
+        git(&["init", "-q", "--initial-branch=main", &seed]);
+        std::fs::write(base.join("seed/README.md"), "base\n").expect("write");
+        git(&["-C", &seed, "add", "-A"]);
+        git(&[
+            "-C",
+            &seed,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "base",
+        ]);
+        let source = base.join("source.git").to_string_lossy().to_string();
+        git(&["clone", "-q", "--bare", &seed, &source]);
+        let head = git(&["--git-dir", &source, "rev-parse", "refs/heads/main"]);
+        let root = base.join("root");
+        let mirror = super::mirror_path(&root, Some(&source)).expect("the mirror's path");
+        let break_mirror = || {
+            let _ = std::fs::remove_dir_all(&mirror);
+            std::fs::create_dir_all(&mirror).expect("a broken mirror");
+            std::fs::write(mirror.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+            std::fs::write(mirror.join("junk"), "junk\n").expect("junk");
+            assert!(!super::mirror_ready(&mirror));
+        };
+        let whole = |how: &str| {
+            assert_eq!(
+                super::ref_commit(&mirror, "refs/heads/main"),
+                Some(head.clone()),
+                "{how}"
+            );
+            assert!(!mirror.join("junk").exists(), "{how}: replaced whole");
+            let names: Vec<String> = std::fs::read_dir(root.join(".sources"))
+                .expect(".sources")
+                .map(|entry| {
+                    entry
+                        .expect("an entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            assert_eq!(names.len(), 1, "{how}: the mirror alone: {names:?}");
+        };
+        let timeout = std::time::Duration::from_secs(30);
+
+        break_mirror();
+        let got = super::ensure_mirror_within(&root, Some(&source), timeout).expect("recovered");
+        assert_eq!(got, mirror);
+        whole("ensure_mirror_within");
+
+        break_mirror();
+        super::MissionWorkspaces::ensure_border_within(&root, &mirror, &source, timeout)
+            .expect("recovered");
+        whole("ensure_border_within");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A branch here behind the work collected from a node onto the
     /// source's `spawn/<agent>` (AR-5C) takes it before local work is
     /// admitted (`reconcile_published`): not while the worker is busy, nor
@@ -5323,6 +5467,20 @@ mod tests {
         );
         std::fs::remove_file(view.join("loose.txt")).expect("remove");
         assert_eq!(head(), c1, "nothing moved while refused");
+        // A return recorded for the agent (B) that the source's branch,
+        // made again at C2 (a descendant of C1 without B), does not hold:
+        // never taken, D6 and the mounted workspace left at C1.
+        let lost = "0123456789abcdef0123456789abcdef01234567";
+        let unrelated = workspaces.reconcile_published(agent, Some(&ws), &|| Ok(()), Some(lost));
+        assert!(
+            matches!(&unrelated, Err(error) if error.to_string().contains("not taken")),
+            "{unrelated:?}"
+        );
+        assert_eq!(head(), c1, "D6 stays at C1");
+        assert!(
+            !view.join("remote.txt").exists(),
+            "the workspace stays at C1"
+        );
 
         assert!(
             workspaces

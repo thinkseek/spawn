@@ -911,6 +911,129 @@ fn a_remote_delivery_refuses_an_agent_bound_to_another_source() {
     assert_eq!(published, 0, "nothing is published for a task refused");
 }
 
+/// A resident that ran before its first mission task works on the default
+/// repository (`agent_source` is `None`): it is never delivered to a node
+/// either. Nothing is published or queued.
+#[test]
+fn a_remote_delivery_refuses_a_resident_on_the_default_repository() {
+    use spawn_core::event::{ENGINE, EventKind, ModelProfile, NewEvent, Source};
+    use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId};
+    use spawn_core::port::EventLog;
+    let world = World::new("deliver_default_repo", "Fix the parser.");
+    world
+        .store
+        .resident_propose("early", "Owns it")
+        .expect("propose");
+    world.store.resident_approve("early").expect("approve");
+    world
+        .store
+        .append(NewEvent {
+            agent_id: AgentId::new("agent_resident_early").expect("an agent"),
+            session_id: SessionId::new("session_resident_early").expect("a session"),
+            execution_id: Some(ExecutionId::new("exec_resident_early_1").expect("an execution")),
+            source: Source::Bridge,
+            source_event_id: Some("early-start".to_string()),
+            kind: EventKind::ExecutionStarted {
+                engine: ENGINE.to_string(),
+                workspace: spawn_core::id::WorkspaceId::new("1:/workspaces/early")
+                    .expect("a workspace"),
+                command_id: CommandId(1),
+                fork: None,
+                model: ModelProfile::Default,
+                transcript_from: None,
+                launch: None,
+            },
+        })
+        .expect("started before its first task");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mission = world.facts().mission_id;
+    let task = world
+        .store
+        .task_assign(mission, "resident", "early", "Fix the parser.", "default")
+        .expect("its first task");
+    let agent = TaskFacts::read(&world.store, task)
+        .expect("the task")
+        .agent_id;
+    assert_eq!(agent, "agent_resident_early");
+    assert_eq!(
+        world.store.agent_source(&agent).expect("read"),
+        None,
+        "bound to the default repository"
+    );
+    let remote = Remote {
+        task,
+        ..world.remote()
+    };
+    let refused = dispatch(&world.store, &world.root(), &remote, &world.lookup())
+        .expect_err("bound to the default repository");
+    assert!(refused.contains("the default repository"), "{refused}");
+    assert!(world.queued_agents().is_empty());
+    let published = std::fs::read_dir(world.artifacts()).map_or(0, Iterator::count);
+    assert_eq!(published, 0, "nothing is published for a task refused");
+}
+
+/// A task sent back whose agent's `spawn/<agent>` on the source no longer
+/// holds the work returned from a node (made again at main, or removed so
+/// a new task's base would be main) is refused before its base is
+/// published or a job queued: the job would start behind that work. Once
+/// the branch holds it again, the task is delivered on it.
+#[test]
+fn a_delivery_whose_base_lost_the_returned_work_is_refused() {
+    let world = World::new("revise_lost", "Fix the parser.");
+    let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
+    world.finish(&meta, &log, &bundle);
+    let collected = world.collect();
+    assert!(
+        matches!(collected.as_slice(), [(_, Collected::Reported { .. })]),
+        "{collected:?}"
+    );
+    world
+        .store
+        .task_review(world.task, false, "the parser still fails on tabs", None)
+        .expect("sent back");
+    let agent = world.facts().agent_id;
+    let returned = world.store.agent_remote_return_head(&agent).expect("read");
+    assert_eq!(returned.map(|(_, commit)| commit), Some(head.clone()));
+    let spawn_ref = format!("refs/heads/spawn/{agent}");
+    let main = git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"]);
+
+    git(&["--git-dir", &world.source, "update-ref", &spawn_ref, &main]);
+    let refused = world.dispatch().expect_err("made again at main");
+    assert!(
+        refused.contains("lacks its work returned from a node"),
+        "{refused}"
+    );
+    assert_eq!(world.facts().state, "revise", "not delivered");
+    assert!(world.queued_agents().is_empty(), "nothing queued");
+
+    git(&["--git-dir", &world.source, "update-ref", "-d", &spawn_ref]);
+    let lookup = world.lookup();
+    let fresh = crate::integrate::publish_agent_base(
+        &world.root(),
+        &world.source,
+        &agent,
+        false,
+        Some(&head),
+        &lookup,
+    );
+    let Err(refused) = fresh else {
+        panic!("a new task's base, main, lacks the returned work");
+    };
+    assert!(
+        refused.contains("lacks its work returned from a node"),
+        "{refused}"
+    );
+
+    git(&["--git-dir", &world.source, "update-ref", &spawn_ref, &head]);
+    let said = world.dispatch().expect("delivered on the branch again");
+    assert_eq!(said["base"], head.as_str());
+}
+
 #[test]
 fn a_returned_head_is_pushed_recorded_and_reported_then_judged_valid() {
     let world = World::new("collect", "Fix the parser.");
@@ -2741,9 +2864,16 @@ fn a_new_tasks_base_is_its_agents_unmerged_branch_or_main() {
     let head = |name: &str| git(&["-C", &seed, "rev-parse", name]);
     let lookup = world.lookup();
     let base = || {
-        crate::integrate::publish_agent_base(&world.root(), &world.source, agent, false, &lookup)
-            .expect("a base")
-            .base
+        crate::integrate::publish_agent_base(
+            &world.root(),
+            &world.source,
+            agent,
+            false,
+            None,
+            &lookup,
+        )
+        .expect("a base")
+        .base
     };
     let main = head("main");
     assert_eq!(base(), main, "no branch: main");
