@@ -57,11 +57,16 @@
 #        d. `$default_target/debug/spawn-eval` (only when the default is contained)
 #   4. Last resort: after the R5 P2-4 pre-build layout guard (target dir and
 #      `target/debug` are non-symlink directories whose physical path is
-#      contained, and no symlink/directory sits at the output path), run
-#      `CARGO_TARGET_DIR="$target_dir" cargo build --frozen --quiet
-#       --manifest-path "$pwd_real/Cargo.toml" -p spawn-eval --bin spawn-eval`
-#      and then require `$target_dir/debug/spawn-eval` to pass
-#      `is_in_tree_exec_file` before `exec`.
+#      contained, and no symlink/directory sits at the output path), create a
+#      brand-new private in-tree root `target/.check-observer-eval.XXXXXX`
+#      (0700) and run
+#      `CARGO_TARGET_DIR=<root> CARGO_BUILD_BUILD_DIR=<root> cargo build
+#       --frozen --quiet --manifest-path "$pwd_real/Cargo.toml"
+#       --target-dir <root> -p spawn-eval --bin spawn-eval`
+#      (R6 P2-1: a fresh empty root means `debug/deps` cannot pre-exist as an
+#      external symlink). The produced `<root>/debug/spawn-eval` must pass
+#      `is_in_tree_exec_file`; it is run with the golden dataset and its exit
+#      status is propagated while an EXIT/INT/TERM trap removes `<root>`.
 #
 # Exit status of this controller (and the `spawn-eval` process it `exec`s,
 # whose status is propagated):
@@ -102,8 +107,23 @@ has_newline() {
 # after removing the sentinel dot and exactly one terminator newline, any
 # remaining newline means the directory path itself contains one and the
 # capture fails closed (return 1).
+#
+# R6 P2-2: the capture is immune to a non-empty `CDPATH`. A bare relative
+# operand such as `.` or `baseline_sub` makes POSIX `cd` search `CDPATH` and
+# print the chosen destination to stdout, which (with that stdout captured)
+# appends an extra path before `pwd -P` and trips the newline check, exiting
+# 2 on a valid relative `SPAWN_BASELINE_TREE`. Every relative operand is
+# therefore prefixed with `./` (so it is anchored to the current directory and
+# contains a slash), `CDPATH` is forced empty for the `cd` builtin, and the
+# `cd` stdout is redirected to /dev/null.
 capture_physical_dir() {
-    _cpd_raw=$(cd -P -- "$1" 2>/dev/null && pwd -P && printf .) || return 1
+    _cpd_arg=$1
+    case "$_cpd_arg" in
+        "") return 1 ;;
+        /*) ;;
+        *) _cpd_arg=./$_cpd_arg ;;
+    esac
+    _cpd_raw=$(CDPATH= cd -P -- "$_cpd_arg" >/dev/null 2>&1 && pwd -P && printf .) || return 1
     _cpd_raw=${_cpd_raw%.}
     case "$_cpd_raw" in
         *"$nl") _cpd_raw=${_cpd_raw%"$nl"} ;;
@@ -437,28 +457,85 @@ if [ -z "$bin" ]; then
         bin=$default_target/debug/spawn-eval
     fi
 
-    # Last resort: build the frozen debug binary in the resolved target
-    # directory so an inherited out-of-tree `CARGO_TARGET_DIR` cannot redirect
-    # the build. The R5 P2-4 layout guard runs BEFORE cargo so a symlinked
-    # debug directory cannot write artifacts outside the checkout. A build
-    # failure or a missing/uncontained produced binary is a harness fault
-    # (exit 2), never an execution of an untrusted candidate.
+    # Last resort: build the frozen debug binary in a BRAND-NEW private
+    # in-tree target root. The R5 P2-4 layout guard runs BEFORE cargo, but
+    # even a non-symlink `target/` and `target/debug/` can contain
+    # intermediate symlinked directories such as `target/debug/deps ->
+    # /tmp/outside_deps`; cargo would write build artifacts through those
+    # links outside the checkout. R6 P2-1 therefore creates a fresh empty
+    # `target/.check-observer-eval.XXXXXX` directory (0700) and pins
+    # CARGO_TARGET_DIR, CARGO_BUILD_BUILD_DIR and `--target-dir` all to it,
+    # so `debug/` and `debug/deps/` cannot pre-exist as external symlinks.
+    # The private root is removed by an EXIT/INT/TERM trap after the built
+    # binary has run and its status has been propagated.
     if [ -z "$bin" ]; then
         if ! prebuild_layout_is_contained; then
             echo "check-observer-eval: refusing fallback cargo build: target layout under $target_dir is not a contained non-symlink directory (R5 P2-4 guard); no build was invoked" >&2
             exit 2
         fi
-        echo "check-observer-eval: no in-tree prebuilt spawn-eval found; running frozen cargo build from $pwd_real with CARGO_TARGET_DIR=$target_dir" >&2
-        if ! CARGO_TARGET_DIR="$target_dir" cargo build --frozen --quiet \
-            --manifest-path "$pwd_real/Cargo.toml" -p spawn-eval --bin spawn-eval; then
+
+        # 1. Ensure `$target_dir` itself is a non-symlink directory physically
+        #    inside `$pwd_real`; create it only after the physical resolution
+        #    proves the missing path stays in the tree.
+        if [ -L "$target_dir" ]; then
+            echo "check-observer-eval: refusing fallback build: target directory $target_dir is a symlink" >&2
+            exit 2
+        fi
+        if [ ! -e "$target_dir" ]; then
+            if ! resolve_physical_dir "$target_dir" || ! is_within_tree "$RESOLVED_DIR"; then
+                echo "check-observer-eval: refusing fallback build: target directory $target_dir cannot be resolved inside $pwd_real" >&2
+                exit 2
+            fi
+            mkdir -p -- "$target_dir"
+        fi
+        if [ ! -d "$target_dir" ] || [ -L "$target_dir" ]; then
+            echo "check-observer-eval: refusing fallback build: target directory $target_dir is not a non-symlink directory" >&2
+            exit 2
+        fi
+        if ! capture_physical_dir "$target_dir" || ! is_within_tree "$CAPTURED_DIR"; then
+            echo "check-observer-eval: refusing fallback build: target directory $target_dir is not physically inside $pwd_real" >&2
+            exit 2
+        fi
+
+        # 2. Create the brand-new private build root inside `$target_dir`.
+        fallback_target=$(mktemp -d "$target_dir/.check-observer-eval.XXXXXX") || {
+            echo "check-observer-eval: cannot create a private fallback target under $target_dir" >&2
+            exit 2
+        }
+        chmod 0700 "$fallback_target"
+        trap 'rm -rf -- "$fallback_target"' EXIT INT TERM
+        if ! capture_physical_dir "$fallback_target" || ! is_within_tree "$CAPTURED_DIR"; then
+            echo "check-observer-eval: private fallback target $fallback_target escapes the tree under $pwd_real" >&2
+            exit 2
+        fi
+
+        echo "check-observer-eval: no in-tree prebuilt spawn-eval found; running frozen cargo build in private target $fallback_target" >&2
+        # 3. Pin BOTH cargo output environment variables and --target-dir to
+        #    the fresh empty root so no pre-existing symlinked intermediate
+        #    directory can redirect artifacts outside the checkout.
+        if ! CARGO_TARGET_DIR="$fallback_target" \
+             CARGO_BUILD_BUILD_DIR="$fallback_target" \
+             cargo build --frozen --quiet \
+                 --manifest-path "$pwd_real/Cargo.toml" \
+                 --target-dir "$fallback_target" \
+                 -p spawn-eval --bin spawn-eval; then
             echo "check-observer-eval: fallback cargo build failed for $pwd_real" >&2
             exit 2
         fi
-        if ! is_in_tree_exec_file "$target_dir/debug/spawn-eval"; then
-            echo "check-observer-eval: fallback build did not produce an in-tree executable $target_dir/debug/spawn-eval" >&2
+
+        # 4. The produced binary must be a contained non-symlink executable
+        #    under the private root. Run it directly (not via `exec`, so the
+        #    cleanup trap still fires), capture its status and propagate it.
+        if ! is_in_tree_exec_file "$fallback_target/debug/spawn-eval"; then
+            echo "check-observer-eval: fallback build did not produce an in-tree executable $fallback_target/debug/spawn-eval" >&2
             exit 2
         fi
-        bin=$target_dir/debug/spawn-eval
+        if "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0; then
+            fallback_rc=0
+        else
+            fallback_rc=$?
+        fi
+        exit "$fallback_rc"
     fi
 fi
 
