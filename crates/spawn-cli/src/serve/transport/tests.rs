@@ -17,9 +17,12 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tiny_http::Response;
 
 use super::{
-    Ask, BoundServer, CLOSE_SENTINEL_LEN, Clocks, Connection, Door, Gate, Halt, MAX_UPGRADE_TAIL,
-    Open, PeerTable, Pending, Relay, SCRATCH, SentinelFilter, Source, Step, StreamDeadline,
-    TransportAbort, UpgradeGrantFilter, UpgradeOutcome, UpgradeRefused, mint_close_sentinel, reset,
+    Ask, BoundServer, CLOSE_SENTINEL_LEN, ClientFraming, Clocks, Closing, Connection, Door,
+    FrameError, Gate, Halt, MAX_ABORT_DEADLINES, MAX_CHUNK_SIZE_LINE, MAX_RELAY_CONTENT_LENGTH,
+    MAX_RELAY_HEADER_BYTES, MAX_UPGRADE_TAIL, NEXT_ABORT_TOKEN, Open, PeerTable, Pending,
+    PendingReject, Rejecting, Relay, SCRATCH, SentinelFilter, Source, Step, StreamDeadline,
+    TransportAbort, UpgradeGrantFilter, UpgradeOutcome, UpgradeRefused, closing_deadline_passed,
+    mint_close_sentinel, parse_header_routing, reset,
 };
 
 fn door() -> BoundServer {
@@ -593,7 +596,14 @@ fn relayed(deadline: StreamDeadline, queued: &[u8]) -> (Open, TcpStream, TcpStre
         client_ended: false,
         bridge_told: false,
         deadline,
-        abort_at: None,
+        abort_deadlines: Vec::new(),
+        // Existing relay tests exercise raw byte forwarding / upgrade state
+        // machines; the R5 framing automaton is covered by its own matrix and
+        // relay-level tests. Passthrough preserves the old "bytes go both
+        // ways untouched" semantics for these fixtures.
+        framing: ClientFraming::Passthrough,
+        bridge_used: false,
+        pending_reject: None,
     };
     (open, page, backend)
 }
@@ -613,9 +623,6 @@ fn relay_of(open: Open) -> Relay {
         door: Arc::new(Door {
             wake,
             asks: Mutex::new(Vec::new()),
-            begin_replies: Mutex::new(HashMap::new()),
-            upgrade_replies: Mutex::new(HashMap::new()),
-            terminal_replies: Mutex::new(HashMap::new()),
             halt: OnceLock::new(),
             until: OnceLock::new(),
         }),
@@ -993,24 +1000,14 @@ fn ordered_upgrade_handoff_pumps_101_and_grants_lease() {
 
     let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
     let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
-    relay
-        .door
-        .begin_replies
-        .lock()
-        .expect("begin map")
-        .insert(0, begin_tx);
-    relay
-        .door
-        .upgrade_replies
-        .lock()
-        .expect("done map")
-        .insert(0, done_tx);
 
     let now = Instant::now();
     relay.asked(
         0,
         Ask::BeginUpgrade {
             nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
         },
         now,
     );
@@ -1111,23 +1108,13 @@ fn begin_upgrade_refused_while_draining_reinserts_open() {
 
     let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
     let (done_tx, _done_rx) = mpsc::channel::<UpgradeOutcome>();
-    relay
-        .door
-        .begin_replies
-        .lock()
-        .expect("begin map")
-        .insert(0, begin_tx);
-    relay
-        .door
-        .upgrade_replies
-        .lock()
-        .expect("done map")
-        .insert(0, done_tx);
 
     relay.asked(
         0,
         Ask::BeginUpgrade {
             nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
         },
         Instant::now(),
     );
@@ -1141,8 +1128,8 @@ fn begin_upgrade_refused_while_draining_reinserts_open() {
         matches!(relay.connections.get(&0), Some(Connection::Open(_))),
         "the Open connection is reinserted"
     );
-    assert!(relay.door.begin_replies.lock().unwrap().is_empty());
-    assert!(relay.door.upgrade_replies.lock().unwrap().is_empty());
+    // R5 P1-3: the refusal rides the embedded begin channel; there are no
+    // id-keyed reply maps left to drain.
 }
 
 /// A severed gate (client gone) refuses the begin and keeps the connection
@@ -1155,23 +1142,13 @@ fn begin_upgrade_refused_when_gate_severed() {
 
     let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
     let (done_tx, _done_rx) = mpsc::channel::<UpgradeOutcome>();
-    relay
-        .door
-        .begin_replies
-        .lock()
-        .expect("begin map")
-        .insert(0, begin_tx);
-    relay
-        .door
-        .upgrade_replies
-        .lock()
-        .expect("done map")
-        .insert(0, done_tx);
 
     relay.asked(
         0,
         Ask::BeginUpgrade {
             nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
         },
         Instant::now(),
     );
@@ -1195,18 +1172,13 @@ fn upgrade_fails_when_bridge_ends_before_101() {
     let mut relay = relay_of(open);
     let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
     let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
-    relay.door.begin_replies.lock().unwrap().insert(0, begin_tx);
-    relay
-        .door
-        .upgrade_replies
-        .lock()
-        .unwrap()
-        .insert(0, done_tx);
 
     relay.asked(
         0,
         Ask::BeginUpgrade {
             nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
         },
         Instant::now(),
     );
@@ -1237,23 +1209,13 @@ fn upgrade_fails_when_client_hangs_up_during_handoff() {
     let mut relay = relay_of(open);
     let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
     let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
-    relay
-        .door
-        .begin_replies
-        .lock()
-        .expect("begin map")
-        .insert(0, begin_tx);
-    relay
-        .door
-        .upgrade_replies
-        .lock()
-        .expect("done map")
-        .insert(0, done_tx);
 
     relay.asked(
         0,
         Ask::BeginUpgrade {
             nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
         },
         Instant::now(),
     );
@@ -1304,17 +1266,12 @@ fn upgrade_probe_keeps_byte_before_hangup_then_refuses() {
     let mut relay = relay_of(open);
     let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
     let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
-    relay.door.begin_replies.lock().unwrap().insert(0, begin_tx);
-    relay
-        .door
-        .upgrade_replies
-        .lock()
-        .unwrap()
-        .insert(0, done_tx);
     relay.asked(
         0,
         Ask::BeginUpgrade {
             nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
         },
         Instant::now(),
     );
@@ -1351,17 +1308,12 @@ fn upgrade_pipelined_tail_over_cap_is_refused_severed() {
     let mut relay = relay_of(open);
     let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
     let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
-    relay.door.begin_replies.lock().unwrap().insert(0, begin_tx);
-    relay
-        .door
-        .upgrade_replies
-        .lock()
-        .unwrap()
-        .insert(0, done_tx);
     relay.asked(
         0,
         Ask::BeginUpgrade {
             nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
         },
         Instant::now(),
     );
@@ -1412,17 +1364,12 @@ fn upgrade_pipelined_small_tail_preserved_in_order_on_grant() {
     let mut relay = relay_of(open);
     let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
     let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
-    relay.door.begin_replies.lock().unwrap().insert(0, begin_tx);
-    relay
-        .door
-        .upgrade_replies
-        .lock()
-        .unwrap()
-        .insert(0, done_tx);
     relay.asked(
         0,
         Ask::BeginUpgrade {
             nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
         },
         Instant::now(),
     );
@@ -1643,11 +1590,13 @@ fn sentinel_filter_matches_exact_marker_across_chunks_and_releases_mismatch() {
     assert!(!filter.complete());
 }
 
-/// R4 required test 3 (WI-2): a short unconditional `abort_at` on a connection
-/// with EMPTY `down` (no response bytes queued) still severs the stalled
-/// client: the deadline merges into `Open::wake_at`, `expire`/`Open::turn`
-/// fire `client_gone`, the gate reaches Severed and the client sees an
-/// abortive reset (SO_LINGER=0), not a clean EOF.
+/// R4 required test 3 (WI-2), R5 P1-4 tokenized: a short armed deadline on
+/// a connection with EMPTY `down` (no response bytes queued) still severs
+/// the stalled client: the earliest token deadline merges into
+/// `Open::wake_at`, `expire`/`Open::turn` fire `client_gone`, the gate
+/// reaches Severed and the client sees an abortive reset (SO_LINGER=0), not
+/// a clean EOF. The RAII guard stays live for the whole exchange; its drop
+/// clears only its own token.
 #[test]
 fn abort_at_with_empty_down_severs_stalled_connection() {
     let (open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
@@ -1659,18 +1608,24 @@ fn abort_at_with_empty_down_severs_stalled_connection() {
         door: Arc::clone(&relay.door),
     };
 
-    abort.abort_at(Instant::now() + Duration::from_millis(50));
-    // Mimic one run-loop iteration: the ask wake makes `wait` return the
-    // Wake source; drain it and deliver the queued ask.
+    let armed_at = Instant::now() + Duration::from_millis(50);
+    let abort_guard = abort.arm_abort_at(armed_at);
+    let token = abort_guard.token;
+    assert!(token >= 1, "tokens come from the process-wide atomic");
+    // Mimic one run-loop iteration: the arm ask wakes `wait`; drain the wake
+    // byte and deliver the queued ask exactly as the loop does.
     let _ = relay.wait().expect("wake wait");
     while matches!((&relay.woken).read(&mut relay.scratch), Ok(read) if read > 0) {}
     let asks = std::mem::take(&mut *relay.door.asks.lock().unwrap());
+    assert_eq!(asks.len(), 1, "the arm produced exactly one ask");
     for (id, ask) in asks {
         relay.asked(id, ask, Instant::now());
     }
     assert!(matches!(
         relay.connections.get(&0),
-        Some(Connection::Open(open)) if open.abort_at.is_some()
+        Some(Connection::Open(open))
+            if open.abort_deadlines == vec![(token, armed_at)]
+                && open.earliest_abort_at() == Some(armed_at)
     ));
 
     // Drive expire + turns until the 50 ms deadline fires (both enforcement
@@ -1687,7 +1642,7 @@ fn abort_at_with_empty_down_severs_stalled_connection() {
     }
     assert!(
         gate.severed(),
-        "abort_at must sever the empty-down connection"
+        "the tokenized abort deadline must sever the empty-down connection"
     );
 
     // The real client handle gets an abortive reset with no bytes.
@@ -1710,18 +1665,13 @@ fn upgrading_fin_with_write_blocked_fails_immediately() {
     let mut relay = relay_of(open);
     let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
     let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
-    relay.door.begin_replies.lock().unwrap().insert(0, begin_tx);
-    relay
-        .door
-        .upgrade_replies
-        .lock()
-        .unwrap()
-        .insert(0, done_tx);
 
     relay.asked(
         0,
         Ask::BeginUpgrade {
             nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
         },
         Instant::now(),
     );
@@ -1759,4 +1709,1419 @@ fn upgrading_fin_with_write_blocked_fails_immediately() {
         UpgradeOutcome::Refused(reason) => assert_eq!(reason, UpgradeRefused::Severed),
         UpgradeOutcome::Granted(_) => panic!("must not grant to a FIN'd write-blocked client"),
     }
+}
+
+// ───────────────────── R5 P1-2/P1-3/P1-4/P1-7 regression matrix ─────────────────────
+
+/// Feed one slice through a framing automaton and return the validated bytes
+/// it emitted.
+fn framing_feed(framing: &mut ClientFraming, input: &[u8]) -> Result<Vec<u8>, FrameError> {
+    let mut out = Vec::with_capacity(input.len());
+    framing.feed(input, &mut out)?;
+    Ok(out)
+}
+
+/// Drain the door's wake pipe and deliver every queued ask to the relay,
+/// exactly as one `Relay::run` iteration's ask phase does.
+fn drain_asks(relay: &mut Relay) {
+    while matches!((&relay.woken).read(&mut relay.scratch), Ok(read) if read > 0) {}
+    let asks = std::mem::take(&mut *relay.door.asks.lock().unwrap());
+    for (id, ask) in asks {
+        relay.asked(id, ask, Instant::now());
+    }
+}
+
+/// R5 P1-2: the 431 refusal is an exact raw wire literal and the header cap
+/// trips both in one oversized slice and across uneven chunk boundaries,
+/// emitting none of the rejected block.
+#[test]
+fn framing_431_raw_bytes_are_exact_and_trip_across_chunk_boundaries() {
+    let expected = FrameError::HeaderTooLarge.raw_response();
+    assert_eq!(
+        expected,
+        b"HTTP/1.1 431 Request Header Fields Too Large\r\n\
+          Content-Type: text/plain; charset=utf-8\r\n\
+          Content-Length: 0\r\n\
+          Connection: close\r\n\r\n"
+    );
+    assert!(expected.ends_with(b"\r\n\r\n"));
+
+    let big = vec![b'X'; MAX_RELAY_HEADER_BYTES + 1];
+    let mut framing = ClientFraming::new();
+    let mut out = Vec::new();
+    let err = framing.feed(&big, &mut out).unwrap_err();
+    assert!(matches!(err, FrameError::HeaderTooLarge));
+    assert!(out.is_empty(), "the rejected block emits nothing: {out:?}");
+
+    // The same overflow reached across uneven chunk boundaries.
+    let mut framing = ClientFraming::new();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut chunk_index = 0usize;
+    let mut tripped = false;
+    while pos < big.len() {
+        let size = (chunk_index % 13) + 1;
+        let end = (pos + size).min(big.len());
+        match framing.feed(&big[pos..end], &mut out) {
+            Ok(()) => {}
+            Err(FrameError::HeaderTooLarge) => {
+                tripped = true;
+                break;
+            }
+            Err(other) => panic!("expected HeaderTooLarge, got {other:?}"),
+        }
+        pos = end;
+        chunk_index += 1;
+    }
+    assert!(tripped, "the cap must trip across chunk boundaries");
+    assert!(out.is_empty());
+}
+
+/// R5 P1-2: conflicting duplicate Content-Length values are a raw 400 with
+/// no forwarded byte; identical duplicates are accepted (tiny_http's
+/// first-CL-wins reading is unambiguous when the values agree).
+#[test]
+fn framing_duplicate_cl_conflict_is_raw_400_but_equal_duplicates_pass() {
+    let expected = FrameError::BadRequest.raw_response();
+    assert_eq!(
+        expected,
+        b"HTTP/1.1 400 Bad Request\r\n\
+          Content-Type: text/plain; charset=utf-8\r\n\
+          Content-Length: 0\r\n\
+          Connection: close\r\n\r\n"
+    );
+
+    let conflict =
+        b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n";
+    let mut framing = ClientFraming::new();
+    let mut out = Vec::new();
+    let err = framing.feed(conflict, &mut out).unwrap_err();
+    assert!(matches!(err, FrameError::BadRequest));
+    assert!(out.is_empty());
+
+    let equal =
+        b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello";
+    let mut framing = ClientFraming::new();
+    let out = framing_feed(&mut framing, equal).expect("equal duplicate CL is unambiguous");
+    assert_eq!(out, equal);
+    assert!(
+        matches!(framing, ClientFraming::Headers { .. }),
+        "the five body bytes were consumed and the automaton returned to Headers"
+    );
+}
+
+/// R5 P1-2: every all-digits CL over the 4 MiB cap (including u128/u64
+/// overflow) is a raw 413 carrying the exact 44-byte JSON body with a
+/// dynamically correct `Content-Length: 44`; exactly 4 MiB passes.
+#[test]
+fn framing_cl_caps_are_raw_413_with_exact_json_body() {
+    let body = b"{\"error\":\"request content length too large\"}";
+    assert_eq!(
+        body.len(),
+        44,
+        "the wire Content-Length is the true body length (the work order's 43 was a miscount)"
+    );
+    let raw = FrameError::ContentTooLarge.raw_response();
+    assert!(raw.starts_with(b"HTTP/1.1 413 Payload Too Large\r\n"));
+    assert!(contains_bytes(
+        &raw,
+        b"Content-Type: application/json; charset=utf-8\r\n"
+    ));
+    assert!(contains_bytes(&raw, b"Content-Length: 44\r\n"));
+    assert!(contains_bytes(&raw, b"Connection: close\r\n\r\n"));
+    assert!(raw.ends_with(body));
+
+    let bad_values: &[&[u8]] = &[
+        b"4194305",                                 // MAX_RELAY_CONTENT_LENGTH + 1
+        b"999999999999999999999999999999999999999", // 40 nines: u128 overflow
+        b"18446744073709551616",                    // u64::MAX + 1
+    ];
+    for value in bad_values {
+        let request = format!(
+            "POST /ticket HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            std::str::from_utf8(value).unwrap()
+        )
+        .into_bytes();
+        let mut framing = ClientFraming::new();
+        let mut out = Vec::new();
+        let err = framing.feed(&request, &mut out).unwrap_err();
+        assert!(
+            matches!(err, FrameError::ContentTooLarge),
+            "CL {value:?} must be a raw 413, got {err:?}"
+        );
+        assert!(
+            out.is_empty(),
+            "CL {value:?} rejected bytes must not be forwarded: {out:?}"
+        );
+    }
+
+    // Exactly at the cap with no body in the slice: accepted and parked as
+    // a FixedBody of the cap size.
+    let boundary = b"POST /ticket HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4194304\r\n\r\n";
+    let mut framing = ClientFraming::new();
+    let out = framing_feed(&mut framing, boundary).expect("CL exactly at the cap passes");
+    assert_eq!(out, boundary);
+    assert!(
+        matches!(
+            framing,
+            ClientFraming::FixedBody { remaining }
+                if remaining == MAX_RELAY_CONTENT_LENGTH
+        ),
+        "boundary CL must enter FixedBody with the full cap remaining"
+    );
+}
+
+/// R5 P1-2: the chunked automaton tracks size/data/CRLF/trailer states and
+/// forwards every validated byte verbatim; non-hex, 2^64-overflow and
+/// over-long size lines fail closed 400.
+#[test]
+fn framing_chunked_valid_tracker_and_rejects_bad_or_oversize_size_line() {
+    let header = b"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let mut framing = ClientFraming::new();
+    let mut out = framing_feed(&mut framing, header).expect("TE header accepted");
+    assert!(matches!(framing, ClientFraming::ChunkedSize { .. }));
+
+    out.extend_from_slice(&framing_feed(&mut framing, b"4\r\n").expect("size line"));
+    assert!(matches!(
+        framing,
+        ClientFraming::ChunkedData { remaining: 4 }
+    ));
+
+    out.extend_from_slice(&framing_feed(&mut framing, b"Wiki").expect("chunk data"));
+    assert!(matches!(
+        framing,
+        ClientFraming::ChunkedChunkCrlf { seen_cr: false }
+    ));
+
+    out.extend_from_slice(&framing_feed(&mut framing, b"\r\n").expect("chunk CRLF"));
+    assert!(matches!(framing, ClientFraming::ChunkedSize { .. }));
+
+    out.extend_from_slice(
+        &framing_feed(&mut framing, b"0\r\n\r\n").expect("last chunk and trailer end"),
+    );
+    assert!(matches!(framing, ClientFraming::Headers { .. }));
+
+    let expected = [
+        header.as_slice(),
+        b"4\r\n".as_slice(),
+        b"Wiki".as_slice(),
+        b"\r\n".as_slice(),
+        b"0\r\n\r\n".as_slice(),
+    ]
+    .concat();
+    assert_eq!(
+        out, expected,
+        "every validated chunk byte is forwarded verbatim"
+    );
+
+    // Non-hex size line.
+    let mut framing = ClientFraming::new();
+    framing.feed(header, &mut Vec::new()).unwrap();
+    let mut out = Vec::new();
+    let err = framing.feed(b"ZZ\r\n", &mut out).unwrap_err();
+    assert!(matches!(err, FrameError::BadRequest));
+    assert!(out.is_empty());
+
+    // Hex size 2^64 overflows u64 (and usize on a 64-bit target).
+    let mut framing = ClientFraming::new();
+    framing.feed(header, &mut Vec::new()).unwrap();
+    let err = framing
+        .feed(b"10000000000000000\r\n", &mut Vec::new())
+        .unwrap_err();
+    assert!(matches!(err, FrameError::BadRequest));
+
+    // A size line longer than MAX_CHUNK_SIZE_LINE with no LF yet.
+    let mut framing = ClientFraming::new();
+    framing.feed(header, &mut Vec::new()).unwrap();
+    let long_line = vec![b'a'; MAX_CHUNK_SIZE_LINE + 1];
+    let err = framing.feed(&long_line, &mut Vec::new()).unwrap_err();
+    assert!(matches!(err, FrameError::BadRequest));
+}
+
+/// R5 P1-2: a first Connection value containing `upgrade` (case-insensitive
+/// substring, mirroring tiny_http) enters Passthrough and every later byte
+/// passes untouched; ordinary CL pipelining returns to Headers between
+/// requests with exact same-slice accounting.
+#[test]
+fn framing_upgrade_connection_enters_passthrough_and_pipeline_cl_reuses_headers() {
+    let upgrade = b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\nWS-FRAME-BYTES";
+    let mut framing = ClientFraming::new();
+    let out = framing_feed(&mut framing, upgrade).expect("upgrade block valid");
+    assert_eq!(out, upgrade);
+    assert!(matches!(framing, ClientFraming::Passthrough));
+    let later = framing_feed(&mut framing, b"\x81\x8eabc").expect("passthrough bytes");
+    assert_eq!(later, b"\x81\x8eabc");
+
+    let pipeline = b"POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloGET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut framing = ClientFraming::new();
+    let out = framing_feed(&mut framing, pipeline).expect("pipeline valid");
+    assert_eq!(out, pipeline);
+    assert!(matches!(framing, ClientFraming::Headers { .. }));
+}
+
+/// R5 P1-2: a header block whose terminator has not arrived is buffered with
+/// zero output, then released verbatim when the final CRLF pair arrives.
+#[test]
+fn framing_incomplete_header_block_buffers_without_output() {
+    let mut framing = ClientFraming::new();
+    let out = framing_feed(&mut framing, b"GET / HTTP/1.1\r\nHost: x\r\n").expect("partial header");
+    assert!(out.is_empty());
+    assert!(matches!(framing, ClientFraming::Headers { .. }));
+    let out = framing_feed(&mut framing, b"\r\n").expect("terminator completes the block");
+    assert_eq!(out, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+}
+
+/// R5 P1-2 end-to-end over a real door: an over-cap CL gets the exact 413
+/// raw wire bytes and a clean close, the peer entry is removed, and the
+/// request never reaches tiny_http.
+#[test]
+fn framing_real_socket_413_wire_is_exact_and_never_reaches_tiny_http() {
+    let server = door();
+    let mut client = connect(&server);
+    client
+        .write_all(b"POST /ticket HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4194305\r\n\r\n")
+        .expect("write oversized CL");
+    let (seen, clean) = read_out(&mut client);
+    assert_eq!(seen, FrameError::ContentTooLarge.raw_response());
+    assert!(
+        clean,
+        "the raw refusal is followed by a clean close in order"
+    );
+    eventually("the peer entry is removed after the refusal", || {
+        clients(&server) == 0
+    });
+    let late = server
+        .recv_timeout(Duration::from_millis(400))
+        .expect("recv_timeout works");
+    assert!(
+        late.is_none(),
+        "the rejected request must never reach tiny_http"
+    );
+}
+
+/// R5 P1-2 end-to-end: conflicting duplicate CL over a real socket yields the
+/// exact raw 400 with `Connection: close`, one status line, peer removal and
+/// no tiny_http request.
+#[test]
+fn framing_real_socket_duplicate_cl_is_raw_400_and_never_reaches_tiny_http() {
+    let server = door();
+    let mut client = connect(&server);
+    client
+        .write_all(
+            b"POST /ticket HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n",
+        )
+        .expect("write conflicting CL");
+    let (seen, clean) = read_out(&mut client);
+    assert_eq!(seen, FrameError::BadRequest.raw_response());
+    assert!(clean);
+    let text = String::from_utf8_lossy(&seen);
+    assert_eq!(
+        text.matches("HTTP/1.1").count(),
+        1,
+        "exactly one status line: {text}"
+    );
+    assert!(text.contains("Connection: close"));
+    eventually("the peer entry is removed after the refusal", || {
+        clients(&server) == 0
+    });
+    assert!(
+        server
+            .recv_timeout(Duration::from_millis(300))
+            .unwrap()
+            .is_none(),
+        "the rejected request must never reach tiny_http"
+    );
+}
+
+/// R5 P1-2 end-to-end across relay reads: 69632 header bytes without a
+/// terminator trip the 64 KiB accumulator cap on the second read and the
+/// client receives the exact raw 431.
+#[test]
+fn framing_real_socket_oversized_header_is_raw_431_across_reads() {
+    let server = door();
+    let mut client = connect(&server);
+    client
+        .write_all(&vec![b'A'; MAX_RELAY_HEADER_BYTES + 4096])
+        .expect("write oversized header");
+    let (seen, clean) = read_out(&mut client);
+    assert_eq!(seen, FrameError::HeaderTooLarge.raw_response());
+    assert!(clean);
+    let text = String::from_utf8_lossy(&seen);
+    assert_eq!(text.matches("HTTP/1.1").count(), 1);
+    assert!(text.starts_with("HTTP/1.1 431"), "{text}");
+    eventually("the peer entry is removed after the refusal", || {
+        clients(&server) == 0
+    });
+}
+
+/// R5 P1-2: a refused client does not poison the door — a subsequent good
+/// client's request reaches tiny_http and is answered normally.
+#[test]
+fn framing_refusal_leaves_the_door_healthy_for_the_next_client() {
+    let server = door();
+    {
+        let mut bad = connect(&server);
+        bad.write_all(
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+        )
+        .unwrap();
+        let (seen, clean) = read_out(&mut bad);
+        assert_eq!(seen, FrameError::BadRequest.raw_response());
+        assert!(clean);
+        eventually("the bad peer is removed", || clients(&server) == 0);
+    }
+    let mut good = connect(&server);
+    good.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let request = server
+        .recv()
+        .expect("the healthy request still reaches tiny_http");
+    request
+        .respond(Response::from_string("ok"))
+        .expect("the healthy request is answered");
+    let (seen, clean) = read_out(&mut good);
+    let text = String::from_utf8_lossy(&seen);
+    assert!(clean, "the healthy client gets a clean close");
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.ends_with("ok"), "{text}");
+    eventually("the good peer is removed", || clients(&server) == 0);
+}
+
+/// R5 P1-2 positive integration: a valid CL request followed by a pipelined
+/// close request in one write is forwarded in order to tiny_http; both
+/// answers come back in request order and the connection closes cleanly.
+#[test]
+fn framing_real_socket_forwards_valid_cl_and_pipelined_requests_in_order() {
+    let server = door();
+    let mut client = connect(&server);
+    let pipeline = b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloGET /second HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    client.write_all(pipeline).expect("pipeline write");
+
+    let first = server.recv().expect("first pipelined request");
+    let second = server.recv().expect("second pipelined request");
+    first
+        .respond(Response::from_string("one"))
+        .expect("answer one");
+    second
+        .respond(Response::from_string("two"))
+        .expect("answer two");
+
+    let (seen, clean) = read_out(&mut client);
+    let text = String::from_utf8_lossy(&seen);
+    assert!(clean, "both answers and the final close arrive cleanly");
+    assert!(text.contains("HTTP/1.1 200"), "{text}");
+    let at_one = text.find("one").expect("first body");
+    let at_two = text.find("two").expect("second body");
+    assert!(at_one < at_two, "answers stay in request order: {text}");
+    eventually("the peer is removed after the close", || {
+        clients(&server) == 0
+    });
+}
+
+/// R5 P1-2 ordering: when the rejected request shares a read slice with a
+/// validated earlier pipelined request, the earlier bytes reach the bridge
+/// first; the raw refusal is parked and flushed only at BackendEnded, after
+/// the earlier backend response — never before it.
+#[test]
+fn deferred_framing_reject_is_delivered_after_earlier_backend_response() {
+    let first_req = b"GET /first HTTP/1.1\r\nHost: x\r\n\r\n";
+    let bad_req =
+        b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n";
+    let combined = [first_req.as_slice(), bad_req.as_slice()].concat();
+
+    let (mut open, mut page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
+    // The relayed fixture defaults to Passthrough for the legacy byte tests;
+    // this test exercises the real R5 automaton.
+    open.framing = ClientFraming::new();
+    let mut relay = relay_of(open);
+
+    page.write_all(&combined)
+        .expect("write the pipelined slice");
+    relay.turn(0, true, false, Instant::now());
+
+    let Some(Connection::Open(open)) = relay.connections.get(&0) else {
+        panic!("the connection stays Open with a parked reject");
+    };
+    assert!(
+        open.pending_reject.is_some(),
+        "the conflict after a validated prefix must park the refusal"
+    );
+
+    // The validated first request reached the fake tiny_http, and the
+    // end-of-turn freeze shut the relay→bridge write after the empty up
+    // backlog drained.
+    let mut first = Vec::new();
+    backend
+        .read_to_end(&mut first)
+        .expect("read the forwarded prefix");
+    assert_eq!(first, first_req);
+
+    // tiny_http answers the first request; the relay pumps it to the page.
+    let fake200 = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+    backend.write_all(fake200).expect("fake backend answer");
+    relay.turn(0, false, true, Instant::now());
+
+    // tiny_http ends its side: BackendEnded flushes the parked 400 AFTER
+    // the already-pumped 200 bytes.
+    drop(backend);
+    relay.turn(0, false, true, Instant::now());
+
+    let (seen, clean) = read_out(&mut page);
+    let expected = [
+        fake200.as_slice(),
+        FrameError::BadRequest.raw_response().as_slice(),
+    ]
+    .concat();
+    assert_eq!(seen, expected, "the 200 must precede the parked 400");
+    assert!(
+        clean,
+        "BackendEnded closes the client in order after the flush"
+    );
+}
+
+/// R5 P1-3: two concurrent terminal closes on one connection carry their
+/// own embedded ack channels; the first moves the connection to Closing and
+/// gets Ok, the second gets Err without any id-keyed map slot clobbering.
+#[test]
+fn two_concurrent_terminal_closes_use_embedded_acks_without_map_clobber() {
+    let (open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(open);
+
+    let (ack1_tx, ack1_rx) = mpsc::channel::<Result<(), ()>>();
+    let (ack2_tx, ack2_rx) = mpsc::channel::<Result<(), ()>>();
+    relay.asked(
+        0,
+        Ask::BeginTerminalClose {
+            sentinel: mint_close_sentinel(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            ack: ack1_tx,
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        ack1_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(()),
+        "the first begin transitions to Closing"
+    );
+    assert!(matches!(
+        relay.connections.get(&0),
+        Some(Connection::Closing(_))
+    ));
+
+    relay.asked(
+        0,
+        Ask::BeginTerminalClose {
+            sentinel: mint_close_sentinel(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            ack: ack2_tx,
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        ack2_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Err(()),
+        "a second begin on a Closing connection is refused on its own channel"
+    );
+    assert!(matches!(
+        relay.connections.get(&0),
+        Some(Connection::Closing(_))
+    ));
+}
+
+/// R5 P1-3: the production handle path `TransportAbort::begin_terminal_close`
+/// mints the sentinel, sends the embedded-ack ask and blocks on its channel;
+/// a test thread pumping `drain_asks` completes the handshake and returns
+/// the exact 45-byte sentinel while the relay holds Connection::Closing.
+#[test]
+fn terminal_close_handle_uses_embedded_ack_channel() {
+    let (open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    let abort = TransportAbort {
+        connection: 0,
+        gate: Arc::clone(&gate),
+        door: Arc::clone(&relay.door),
+    };
+
+    let worker = std::thread::spawn(move || {
+        abort.begin_terminal_close(Instant::now() + Duration::from_secs(5))
+    });
+    let start = Instant::now();
+    while !worker.is_finished() {
+        drain_asks(&mut relay);
+        assert!(
+            Instant::now().saturating_duration_since(start) < Duration::from_secs(5),
+            "the embedded-ack handshake must complete promptly"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let sentinel = worker
+        .join()
+        .expect("the handle thread must not panic")
+        .expect("the relay acks the terminal close");
+    assert_eq!(sentinel.len(), CLOSE_SENTINEL_LEN);
+    assert!(
+        sentinel.starts_with('\0'),
+        "the sentinel carries its NUL marker"
+    );
+    assert!(matches!(
+        relay.connections.get(&0),
+        Some(Connection::Closing(_))
+    ));
+}
+
+/// R5 P1-4: two RAII guards mint distinct process-unique tokens; the relay
+/// keeps both `(token, deadline)` entries; dropping one guard clears only
+/// its own token via its embedded Clear ask; dropping the second empties
+/// the set.
+#[test]
+fn abort_at_guards_have_independent_tokens_and_clear_only_theirs() {
+    let (open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    let abort = TransportAbort {
+        connection: 0,
+        gate: Arc::clone(&gate),
+        door: Arc::clone(&relay.door),
+    };
+
+    let d1 = Instant::now() + Duration::from_secs(30);
+    let d2 = Instant::now() + Duration::from_mins(1);
+    let g1 = abort.arm_abort_at(d1);
+    let g2 = abort.arm_abort_at(d2);
+    assert_ne!(g1.token, g2.token, "tokens are process-unique");
+    assert!(g2.token > g1.token, "tokens come from a monotonic atomic");
+    assert!(
+        NEXT_ABORT_TOKEN.load(Ordering::Relaxed) > g2.token,
+        "the atomic has advanced past every minted token"
+    );
+
+    drain_asks(&mut relay);
+    let Some(Connection::Open(open)) = relay.connections.get(&0) else {
+        panic!("the connection stays Open with two deadlines");
+    };
+    assert_eq!(open.abort_deadlines.len(), 2);
+    assert!(open.abort_deadlines.contains(&(g1.token, d1)));
+    assert!(open.abort_deadlines.contains(&(g2.token, d2)));
+    assert_eq!(open.earliest_abort_at(), Some(d1));
+
+    drop(g1);
+    drain_asks(&mut relay);
+    let Some(Connection::Open(open)) = relay.connections.get(&0) else {
+        panic!("the connection stays Open after one clear");
+    };
+    assert_eq!(
+        open.abort_deadlines,
+        vec![(g2.token, d2)],
+        "the first guard's Clear must remove only its own token"
+    );
+
+    drop(g2);
+    drain_asks(&mut relay);
+    let Some(Connection::Open(open)) = relay.connections.get(&0) else {
+        panic!("the connection stays Open after the second clear");
+    };
+    assert!(
+        open.abort_deadlines.is_empty(),
+        "the second guard clears its own token: {:?}",
+        open.abort_deadlines
+    );
+}
+
+/// R5 P1-4: the deadline set is capped at MAX_ABORT_DEADLINES; overflow
+/// evicts the entry with the latest deadline (with strictly increasing
+/// deadlines the newest arms are evicted, leaving the oldest 32).
+#[test]
+fn abort_deadline_set_caps_at_32_evicting_latest_deadline() {
+    let (open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(open);
+    let base = Instant::now();
+    for token in 1000..1034u64 {
+        let until = base + Duration::from_secs((token - 1000) + 1);
+        relay.asked(0, Ask::AbortAt { token, until }, base);
+    }
+    let Some(Connection::Open(open)) = relay.connections.get(&0) else {
+        panic!("the connection stays Open");
+    };
+    assert_eq!(open.abort_deadlines.len(), MAX_ABORT_DEADLINES);
+    let tokens: Vec<u64> = open
+        .abort_deadlines
+        .iter()
+        .map(|(token, _)| *token)
+        .collect();
+    for token in 1000..1032u64 {
+        assert!(
+            tokens.contains(&token),
+            "the oldest deadline {token} is retained"
+        );
+    }
+    assert!(!tokens.contains(&1032), "the 33rd arm is evicted");
+    assert!(!tokens.contains(&1033), "the 34th arm is evicted");
+    assert_eq!(
+        open.earliest_abort_at(),
+        Some(base + Duration::from_secs(1))
+    );
+}
+
+/// R5 P1-7: the Closing deadline verdict is true only once the hard deadline
+/// passed OR the carried stream deadline expired; a fresh future deadline
+/// with an unbounded stream is still live.
+#[test]
+fn closing_deadline_verdict_uses_deadline_or_stream_expiry() {
+    let (open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let closing = Closing {
+        open,
+        filter: SentinelFilter::new(&mint_close_sentinel()),
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    assert!(!closing_deadline_passed(&closing));
+
+    let (open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let expired_deadline = Closing {
+        open,
+        filter: SentinelFilter::new(&mint_close_sentinel()),
+        deadline: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+    };
+    assert!(closing_deadline_passed(&expired_deadline));
+
+    let past_stream = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    let (open, _page, _backend) = relayed(
+        StreamDeadline::Monotonic {
+            closes_at: past_stream,
+        },
+        b"",
+    );
+    let stream_expired = Closing {
+        open,
+        filter: SentinelFilter::new(&mint_close_sentinel()),
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    assert!(
+        closing_deadline_passed(&stream_expired),
+        "an expired carried stream deadline must also pass the Closing verdict"
+    );
+}
+
+/// R5 P1-7 end-to-end sweep: a Closing whose hard deadline is 30 ms out is
+/// reaped by `Relay::expire`; the client sees an abortive reset with no
+/// terminal bytes (the response was never pumped).
+#[test]
+fn expired_closing_deadline_resets_client_via_expire_sweep() {
+    let (open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    let (ack_tx, ack_rx) = mpsc::channel::<Result<(), ()>>();
+    relay.asked(
+        0,
+        Ask::BeginTerminalClose {
+            sentinel: mint_close_sentinel(),
+            deadline: Instant::now() + Duration::from_millis(30),
+            ack: ack_tx,
+        },
+        Instant::now(),
+    );
+    assert_eq!(ack_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+    assert!(matches!(
+        relay.connections.get(&0),
+        Some(Connection::Closing(_))
+    ));
+
+    let start = Instant::now();
+    while !gate.severed() {
+        assert!(
+            Instant::now().saturating_duration_since(start) < Duration::from_secs(5),
+            "the expire sweep must reap the overdue Closing"
+        );
+        relay.expire(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (seen, clean) = read_out(&mut page);
+    assert!(
+        seen.is_empty(),
+        "no terminal bytes reach the reset client: {seen:?}"
+    );
+    assert!(
+        !clean,
+        "deadline expiry resets with SO_LINGER=0, not a clean EOF"
+    );
+}
+
+// ───────────── R5 PRE-PUSH STEER Fix 1–6 targeted regression teeth ─────────────
+
+/// Fix 1: a multi-line chunked trailer (`X-Foo` + `X-Baz`) is forwarded
+/// exactly once across uneven feeds, the trailer buffer is cleared after
+/// each line (the old code re-matched the same LF, double-emitted and
+/// underflow-panicked), and the empty terminator returns to Headers so a
+/// pipelined follow-up request is parsed in the same or a later feed.
+#[test]
+fn r5steer_multiline_trailer_clears_buffer_and_pipelines_followup() {
+    let header = b"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let zero = b"0\r\n";
+    let trailer1 = b"X-Foo: bar\r\n";
+    let trailer2 = b"X-Baz: qux\r\n";
+    let terminator = b"\r\n";
+    let followup = b"GET /next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+
+    let mut framing = ClientFraming::new();
+    let mut emitted = Vec::new();
+    for chunk in [
+        header.as_slice(),
+        zero,
+        trailer1,
+        trailer2,
+        terminator,
+        followup,
+    ] {
+        emitted.extend_from_slice(
+            &framing_feed(&mut framing, chunk).expect("valid chunked trailer + pipeline"),
+        );
+    }
+    let expected: Vec<u8> = [
+        header.as_slice(),
+        zero,
+        trailer1,
+        trailer2,
+        terminator,
+        followup,
+    ]
+    .concat();
+    assert_eq!(
+        emitted, expected,
+        "every validated trailer/pipeline byte is forwarded exactly once"
+    );
+    assert!(
+        matches!(framing, ClientFraming::Headers { .. }),
+        "the empty trailer terminator returns to Headers"
+    );
+
+    let more = b"GET /again HTTP/1.1\r\nHost: x\r\n\r\n";
+    let out = framing_feed(&mut framing, more).expect("a later request parses cleanly");
+    assert_eq!(out, more);
+
+    // The entire sequence in ONE slice exercises the outer re-drive loop and
+    // the same clear/accounting path.
+    let whole: Vec<u8> = [
+        header.as_slice(),
+        zero,
+        trailer1,
+        trailer2,
+        terminator,
+        followup,
+    ]
+    .concat();
+    let mut framing = ClientFraming::new();
+    let out = framing_feed(&mut framing, &whole).expect("one-slice multi-line trailer");
+    assert_eq!(out, whole);
+    assert!(matches!(framing, ClientFraming::Headers { .. }));
+}
+
+/// Fix 1/7: a whitespace-only non-empty trailer segment (`"   \r\n"`, the
+/// exact steer shape) is a 400, not the empty terminator; the malformed line
+/// is never forwarded. A bare-LF variant is rejected by the strict CRLF rule.
+#[test]
+fn r5steer_whitespace_only_trailer_line_is_raw_400() {
+    let prefix = b"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+    let mut framing = ClientFraming::new();
+    framing_feed(&mut framing, prefix).expect("reach ChunkedTrailer");
+    assert!(matches!(framing, ClientFraming::ChunkedTrailer { .. }));
+
+    let mut out = Vec::new();
+    let err = framing.feed(b"   \r\n", &mut out).unwrap_err();
+    assert!(
+        matches!(err, FrameError::BadRequest),
+        "whitespace trailer: {err:?}"
+    );
+    assert!(
+        out.is_empty(),
+        "the malformed trailer line is not forwarded: {out:?}"
+    );
+    assert!(
+        FrameError::BadRequest
+            .raw_response()
+            .starts_with(b"HTTP/1.1 400")
+    );
+
+    let bare_lf =
+        b"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n   \n\r\n";
+    let mut framing = ClientFraming::new();
+    let err = framing.feed(bare_lf, &mut Vec::new()).unwrap_err();
+    assert!(
+        matches!(err, FrameError::BadRequest),
+        "bare-LF whitespace trailer: {err:?}"
+    );
+}
+
+/// Fix 1: cumulative trailer bytes (each line counted with its CRLF) over
+/// MAX_RELAY_HEADER_BYTES fail closed 400; a small valid multi-line trailer
+/// still passes and returns to Headers.
+#[test]
+fn r5steer_cumulative_trailer_over_cap_is_raw_400() {
+    let mut msg = Vec::from(
+        b"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".as_slice(),
+    );
+    let mut line = 0u32;
+    while msg.len() < MAX_RELAY_HEADER_BYTES + 2048 {
+        msg.extend_from_slice(format!("X-Trailer-{line}: {}\r\n", "y".repeat(128)).as_bytes());
+        line += 1;
+    }
+    msg.extend_from_slice(b"\r\n");
+    let mut framing = ClientFraming::new();
+    let err = framing.feed(&msg, &mut Vec::new()).unwrap_err();
+    assert!(
+        matches!(err, FrameError::BadRequest),
+        "cumulative trailer cap must be 400: {err:?}"
+    );
+
+    let ok = [
+        b"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".as_slice(),
+        b"X-Foo: bar\r\n".as_slice(),
+        b"X-Baz: qux\r\n".as_slice(),
+        b"\r\n".as_slice(),
+    ]
+    .concat();
+    let mut framing = ClientFraming::new();
+    let out = framing_feed(&mut framing, &ok).expect("a small multi-line trailer passes");
+    assert_eq!(out, ok);
+    assert!(matches!(framing, ClientFraming::Headers { .. }));
+}
+
+/// Fix 3(a): every non-all-digit or empty Content-Length is a raw 400 — in
+/// particular the steer vector `+18446744073709551615`, which Rust's
+/// integer `FromStr` accepts with a leading `+` and which previously
+/// bypassed the all-digits cap into tiny_http's usize parse.
+#[test]
+fn r5steer_content_length_plus_sign_or_empty_is_raw_400() {
+    let bad_values: &[&[u8]] = &[b"+18446744073709551615", b"", b"-1", b"5 0", b"0x10"];
+    for value in bad_values {
+        let request = [
+            b"POST /t HTTP/1.1\r\nHost: x\r\nContent-Length: ".as_slice(),
+            value,
+            b"\r\n\r\n".as_slice(),
+        ]
+        .concat();
+        let mut framing = ClientFraming::new();
+        let err = framing.feed(&request, &mut Vec::new()).unwrap_err();
+        assert!(
+            matches!(err, FrameError::BadRequest),
+            "CL {value:?} must be a raw 400, got {err:?}"
+        );
+    }
+
+    let plus = b"POST /t HTTP/1.1\r\nHost: x\r\nContent-Length: +18446744073709551615\r\n\r\n";
+    let mut framing = ClientFraming::new();
+    let err = framing.feed(plus, &mut Vec::new()).unwrap_err();
+    assert!(matches!(err, FrameError::BadRequest));
+    assert_eq!(
+        FrameError::BadRequest.raw_response(),
+        b"HTTP/1.1 400 Bad Request\r\n\
+          Content-Type: text/plain; charset=utf-8\r\n\
+          Content-Length: 0\r\n\
+          Connection: close\r\n\r\n"
+    );
+}
+
+/// Fix 3(b): a COMPLETE header block (>64 KiB, terminating `\r\n\r\n` in one
+/// slice) trips the cumulative cap as raw 431 BEFORE parsing/forwarding —
+/// the cap must be evaluated on `block_end`, not only on the no-terminator
+/// accumulator branch.
+#[test]
+fn r5steer_complete_oversized_header_block_in_one_slice_is_raw_431() {
+    let mut block = b"GET / HTTP/1.1\r\nHost: x\r\nX-Pad: ".to_vec();
+    block.extend(vec![b'A'; MAX_RELAY_HEADER_BYTES]);
+    block.extend_from_slice(b"\r\n\r\n");
+    assert!(block.len() > MAX_RELAY_HEADER_BYTES);
+
+    let mut framing = ClientFraming::new();
+    let mut out = Vec::new();
+    let err = framing.feed(&block, &mut out).unwrap_err();
+    assert!(
+        matches!(err, FrameError::HeaderTooLarge),
+        "complete oversized block: {err:?}"
+    );
+    assert!(
+        out.is_empty(),
+        "the cap trips before parse and before any forward: {out:?}"
+    );
+    assert!(
+        FrameError::HeaderTooLarge
+            .raw_response()
+            .starts_with(b"HTTP/1.1 431")
+    );
+}
+
+/// Fix 3(c) + pre-commit steer Fix A: the strict CRLF splitter rejects a
+/// bare LF / stray CR INSIDE A HEADER SEGMENT (tiny_http's line reader
+/// only terminates lines on CRLF, so the relay's CRLF-accounted automaton
+/// must not diverge on header framing). Bare CR/LF in the REQUEST LINE is
+/// intentionally exempt and is pinned by
+/// `r5steer_request_line_bare_cr_lf_passes_routing_header_rejects`.
+#[test]
+fn r5steer_bare_lf_in_header_block_is_raw_400() {
+    let shapes: &[&[u8]] = &[
+        // Bare LF between two header lines (no CR before the LF).
+        b"GET / HTTP/1.1\r\nHost: x\nX-Y: z\r\n\r\n",
+        // Stray LF inside the last header segment while a proper CRLFCRLF ends.
+        b"GET / HTTP/1.1\r\nHost: x\r\nX-Y: z\n\r\n\r\n",
+        // Stray CR inside a header segment (CR not followed by LF).
+        b"GET / HTTP/1.1\r\nHost: x\rX-Y: z\r\n\r\n",
+        // Bare LF inside an injected header field line.
+        b"GET / HTTP/1.1\r\nHost: x\r\nX-Injected: 1\nX-Real: 2\r\n\r\n",
+    ];
+    for msg in shapes {
+        let mut framing = ClientFraming::new();
+        let mut out = Vec::new();
+        let err = framing.feed(msg, &mut out).unwrap_err();
+        assert!(
+            matches!(err, FrameError::BadRequest),
+            "header bare-CR/LF shape {msg:?}: {err:?}"
+        );
+        assert!(
+            out.is_empty(),
+            "malformed header block is never forwarded: {out:?}"
+        );
+    }
+}
+
+/// Pre-commit steer Fix A: the hostile-legacy-path wire shape puts a bare
+/// LF (and a stray CR) INSIDE THE REQUEST TARGET/request line. tiny_http
+/// 0.12 accepts it (its line terminator is CRLF only, but the request line
+/// is split on spaces and the target may contain the control byte), so the
+/// request must reach the handler for the application's own 401 +
+/// sanitization. `parse_header_routing` therefore accepts the request-line
+/// control bytes and the framing automaton forwards the block verbatim;
+/// the same control bytes in a header line remain a raw 400.
+#[test]
+fn r5steer_request_line_bare_cr_lf_passes_routing_header_rejects() {
+    // Exact first vector of serve::tests::a_hostile_legacy_path_...
+    let bare_lf_request = b"GET /api/session/x\nX-Injected:1 HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    let routing = parse_header_routing(b"GET /api/session/x\nX-Injected:1 HTTP/1.1\r\nHost: x")
+        .expect("bare LF inside the request line is left to tiny_http");
+    assert!(!routing.has_te);
+    assert!(routing.first_cl.is_none());
+
+    // Stray CR in the request line is likewise accepted.
+    parse_header_routing(b"GET /api/session/x\rX-Injected:1 HTTP/1.1\r\nHost: x")
+        .expect("bare CR inside the request line is left to tiny_http");
+
+    // The full wire message feeds the automaton: Ok, byte-exact forward,
+    // and the connection returns to the Headers state for pipelining.
+    let hostile_lf = b"GET /api/session/x\nX-Injected:1 HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut framing = ClientFraming::new();
+    let mut out = Vec::new();
+    framing
+        .feed(hostile_lf, &mut out)
+        .expect("the hostile request-line shape is forwarded, not refused");
+    assert_eq!(out, hostile_lf);
+    assert!(matches!(framing, ClientFraming::Headers { .. }));
+
+    // The integration test's second vector (stray CR in the target) also
+    // forwards verbatim.
+    let hostile_cr = b"GET /api/session/x\rX-Injected:1 HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut framing = ClientFraming::new();
+    let mut out = Vec::new();
+    framing
+        .feed(hostile_cr, &mut out)
+        .expect("bare CR request-line shape is forwarded");
+    assert_eq!(out, hostile_cr);
+
+    // The same control bytes in a HEADER line still fail routing raw 400.
+    assert!(matches!(
+        parse_header_routing(b"GET / HTTP/1.1\r\nHost: x\nX-Y: z"),
+        Err(FrameError::BadRequest)
+    ));
+    assert!(matches!(
+        parse_header_routing(b"GET / HTTP/1.1\r\nHost: x\rX-Y: z"),
+        Err(FrameError::BadRequest)
+    ));
+
+    // Empty block / empty request line remain 400.
+    assert!(matches!(
+        parse_header_routing(b""),
+        Err(FrameError::BadRequest)
+    ));
+    assert!(matches!(
+        parse_header_routing(b"\r\nHost: x"),
+        Err(FrameError::BadRequest)
+    ));
+
+    // The exact integration vector with its trailing CRLF parses too.
+    assert!(parse_header_routing(bare_lf_request).is_ok());
+}
+
+/// Fix C: an unterminated chunked trailer line counts against the SAME
+/// cumulative 64KiB cap as completed trailer lines (a multi-line trailer
+/// whose last line never gets its LF cannot grow past the cap). The first
+/// complete line is a validated prefix and is emitted before the cap trips
+/// on the next slice, matching `feed`'s prefix contract.
+#[test]
+fn r5steer_unterminated_trailer_line_respects_cumulative_cap() {
+    let mut framing = ClientFraming::ChunkedTrailer {
+        buf: Vec::new(),
+        total: 0,
+    };
+    // One complete ~46KiB trailer line, then an unterminated ~22KiB line:
+    // cumulative > 64KiB even though the completed line's buffer was
+    // cleared and the current `buf` alone is only ~22KiB.
+    let mut msg = Vec::new();
+    msg.extend_from_slice(b"X-A: ");
+    msg.extend_from_slice(&vec![b'a'; 46_000]);
+    msg.extend_from_slice(b"\r\n");
+    msg.extend_from_slice(b"X-B: ");
+    msg.extend_from_slice(&vec![b'b'; 22_000]); // no LF yet
+    let mut out = Vec::new();
+    let err = framing.feed(&msg, &mut out).unwrap_err();
+    assert!(
+        matches!(err, FrameError::BadRequest),
+        "cumulative trailer cap: {err:?}"
+    );
+    // The complete first line (46007 bytes incl. CRLF) is the validated
+    // prefix; the over-cap unterminated line is never forwarded.
+    assert_eq!(out.len(), 5 + 46_000 + 2);
+    assert!(out.starts_with(b"X-A: "));
+    assert!(!out.contains(&b'b'));
+}
+
+/// Fix 3(d): a message carrying both Transfer-Encoding and Content-Length is
+/// RFC 9112 §6.3 smuggling ambiguity and is rejected raw 400 before any byte
+/// reaches the bridge, in either header order and even with CL: 0.
+#[test]
+fn r5steer_te_and_content_length_together_is_raw_400() {
+    let messages: &[&[u8]] = &[
+        b"POST /t HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+        b"POST /t HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"POST /t HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 4096\r\n\r\n",
+    ];
+    for msg in messages {
+        let mut framing = ClientFraming::new();
+        let mut out = Vec::new();
+        let err = framing.feed(msg, &mut out).unwrap_err();
+        assert!(
+            matches!(err, FrameError::BadRequest),
+            "TE+CL must be 400: {err:?}"
+        );
+        assert!(
+            out.is_empty(),
+            "the ambiguous block is never forwarded: {out:?}"
+        );
+    }
+}
+
+/// Fix 3(e): when the first `Connection` value contains `upgrade` AND a TE
+/// header is present, the automaton chooses Passthrough FIRST — matching
+/// tiny_http request.rs's upgrade-before-chunked decision (a WebSocket
+/// upgrade may also carry TE). TE without upgrade still enters ChunkedSize.
+#[test]
+fn r5steer_connection_upgrade_with_te_enters_passthrough_first() {
+    let msg = b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\
+                Transfer-Encoding: chunked\r\n\r\nWS-FRAME";
+    let mut framing = ClientFraming::new();
+    let out = framing_feed(&mut framing, msg).expect("upgrade+TE block is valid");
+    assert_eq!(out, msg);
+    assert!(
+        matches!(framing, ClientFraming::Passthrough),
+        "Connection: upgrade must win over TE: {framing:?}"
+    );
+
+    let te_only = b"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let mut framing = ClientFraming::new();
+    framing_feed(&mut framing, te_only).unwrap();
+    assert!(matches!(framing, ClientFraming::ChunkedSize { .. }));
+}
+
+/// Fix 6: a chunk-size line must end with CRLF (bare LF → 400) and the
+/// complete line including CRLF is bounded by MAX_CHUNK_SIZE_LINE; a normal
+/// CRLF size line with chunk extensions is accepted and tracked.
+#[test]
+fn r5steer_chunked_size_line_requires_crlf_and_respects_complete_line_cap() {
+    let header = b"POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    let mut framing = ClientFraming::new();
+    framing_feed(&mut framing, header).unwrap();
+    let err = framing.feed(b"4\n", &mut Vec::new()).unwrap_err();
+    assert!(
+        matches!(err, FrameError::BadRequest),
+        "bare-LF size line: {err:?}"
+    );
+
+    let mut framing = ClientFraming::new();
+    framing_feed(&mut framing, header).unwrap();
+    let mut long_line = vec![b'a'; MAX_CHUNK_SIZE_LINE];
+    long_line.extend_from_slice(b"\r\n");
+    let err = framing.feed(&long_line, &mut Vec::new()).unwrap_err();
+    assert!(
+        matches!(err, FrameError::BadRequest),
+        "complete size line over {MAX_CHUNK_SIZE_LINE} bytes: {err:?}"
+    );
+
+    let mut framing = ClientFraming::new();
+    framing_feed(&mut framing, header).unwrap();
+    let out = framing_feed(&mut framing, b"4;foo=bar\r\n").expect("CRLF size with extension");
+    assert_eq!(out, b"4;foo=bar\r\n");
+    assert!(matches!(
+        framing,
+        ClientFraming::ChunkedData { remaining: 4 }
+    ));
+}
+
+/// Fix 5 unit tooth: `Open::stream_wake_at` reports the deadline even when
+/// `down` is empty and already expired (where `wake_at` suppresses the
+/// Expired wake), and reports the remaining instant for a live deadline.
+#[test]
+fn r5steer_stream_wake_at_is_unconditional_for_expired_empty_down() {
+    let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    let (open, _page, _backend) = relayed(StreamDeadline::Monotonic { closes_at: past }, b"");
+    assert!(open.down.is_empty());
+    let clocks = Clocks::now();
+    assert!(
+        open.wake_at(clocks).is_none(),
+        "wake_at gates the Expired wake on queued bytes"
+    );
+    let wake = open
+        .stream_wake_at(clocks)
+        .expect("stream_wake_at wakes at expiry");
+    assert!(
+        wake <= clocks.monotonic + Duration::from_millis(50),
+        "the expired wake is now/past: {wake:?}"
+    );
+
+    let future = Instant::now() + Duration::from_secs(30);
+    let (open, _page, _backend) = relayed(StreamDeadline::Monotonic { closes_at: future }, b"");
+    let clocks = Clocks::now();
+    let wake = open
+        .stream_wake_at(clocks)
+        .expect("a remaining deadline wakes");
+    assert!(wake >= clocks.monotonic + Duration::from_secs(29));
+    assert!(wake <= future + Duration::from_millis(50));
+
+    let (open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    assert!(open.stream_wake_at(Clocks::now()).is_none());
+}
+
+/// Fix 5 wiring tooth: a `Closing` with an already-expired stream deadline and
+/// an EMPTY filtered backlog arms a ~zero poll timeout via the new
+/// `stream_wake_at` call in `Relay::wait`; the wait returns promptly instead
+/// of blocking until the 30 s hard Closing deadline.
+#[test]
+fn r5steer_wait_returns_promptly_when_closing_stream_deadline_expired() {
+    let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    let (closing_open, _page, _backend) =
+        relayed(StreamDeadline::Monotonic { closes_at: past }, b"");
+    let closing = Closing {
+        open: closing_open,
+        filter: SentinelFilter::new(&mint_close_sentinel()),
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    let (dummy, _dp, _db) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(dummy);
+    relay.connections.insert(0, Connection::Closing(closing));
+
+    let start = Instant::now();
+    let sources = relay.wait().expect("the zero-timeout poll succeeds");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the expired stream wake must make wait return immediately, took {elapsed:?}"
+    );
+    assert!(
+        sources.is_empty(),
+        "idle fds with a zero timeout report nothing: {sources:?}"
+    );
+}
+
+/// Fix 2: a `Rejecting` drain whose first non-blocking write is short parks
+/// the suffix in `down` and stays Rejecting; a reader thread then drains the
+/// whole payload across turns and the state completes through `ended` to
+/// Tail with the gate severed and every byte delivered exactly once.
+#[test]
+fn r5steer_rejecting_partial_write_parks_suffix_and_drains() {
+    let (client, mut page) = loopback_pair();
+    // A tiny SEND buffer on the relay side makes the first single
+    // non-blocking write deterministically short (the peer is not reading
+    // yet). Do NOT shrink the peer's receive buffer: an 8 KiB SO_RCVBUF on
+    // the reader plus coarse turn pacing triggers a pathological delayed-ACK
+    // drain on loopback (~50 KB/s in this kernel); the production refusal
+    // literals are ~200 bytes and are poll-POLLOUT driven regardless.
+    let _ = rustix::net::sockopt::set_socket_send_buffer_size(&client, 8 * 1024);
+    page.set_read_timeout(None)
+        .expect("the draining reader has no timeout");
+
+    let payload = vec![b'R'; 256 * 1024];
+    let gate = Arc::new(Gate::new());
+    let mut down = Pending::default();
+    down.keep(&payload);
+    let rejecting = Rejecting {
+        client,
+        gate: Arc::clone(&gate),
+        down,
+        deadline: Instant::now() + Duration::from_secs(30),
+        stream_deadline: StreamDeadline::Unbounded,
+    };
+    let (dummy, _dp, _db) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(dummy);
+    relay
+        .connections
+        .insert(0, Connection::Rejecting(rejecting));
+
+    relay.turn(0, true, false, Instant::now());
+    let saw_partial = match relay.connections.get(&0) {
+        Some(Connection::Rejecting(r)) => r.down.pending() > 0,
+        _ => panic!("expected a parked Rejecting with a non-empty suffix after one flush"),
+    };
+    assert!(
+        saw_partial,
+        "the 256 KiB payload must leave a suffix after one short write"
+    );
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let reader = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let _ = page.read_to_end(&mut seen);
+        let _ = tx.send(seen);
+    });
+
+    let start = Instant::now();
+    let mut received = None;
+    // The reader drops its peer socket as soon as read_to_end returns, which
+    // makes the following Tail turn observe EOF and remove the connection;
+    // record the Tail transition the moment a turn produces it.
+    let mut saw_tail = false;
+    while start.elapsed() < Duration::from_secs(5) {
+        relay.turn(0, true, false, Instant::now());
+        if matches!(relay.connections.get(&0), Some(Connection::Tail(_))) {
+            saw_tail = true;
+        }
+        match rx.try_recv() {
+            Ok(seen) => {
+                received = Some(seen);
+                break;
+            }
+            Err(mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(2)),
+            Err(mpsc::TryRecvError::Disconnected) => panic!("the reader thread vanished"),
+        }
+    }
+    let seen = received.expect("the parked suffix drains to the reader within 5 s");
+    assert_eq!(
+        seen, payload,
+        "the reader receives every parked byte exactly once"
+    );
+    reader.join().expect("the reader thread joins");
+    assert!(gate.severed(), "completion via ended() severs the gate");
+    assert!(saw_tail, "a fully drained refusal completes to Tail");
+}
+
+/// Fix 2: a Rejecting state whose own 500 ms drain deadline is already past
+/// is removed on the next turn: client reset (RST), gate severed, no tail
+/// bytes written.
+#[test]
+fn r5steer_rejecting_deadline_expiry_resets_and_severs() {
+    let (client, mut page) = loopback_pair();
+    let gate = Arc::new(Gate::new());
+    let mut down = Pending::default();
+    down.keep(b"partial-tail-bytes");
+    let rejecting = Rejecting {
+        client,
+        gate: Arc::clone(&gate),
+        down,
+        deadline: Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap(),
+        stream_deadline: StreamDeadline::Unbounded,
+    };
+    let (dummy, _dp, _db) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(dummy);
+    relay
+        .connections
+        .insert(0, Connection::Rejecting(rejecting));
+
+    relay.turn(0, true, false, Instant::now());
+    assert!(
+        !relay.connections.contains_key(&0),
+        "an overdue Rejecting is removed"
+    );
+    assert!(gate.severed(), "deadline expiry severs the gate");
+    let (seen, clean) = read_out(&mut page);
+    assert!(
+        seen.is_empty(),
+        "no tail bytes are written after expiry: {seen:?}"
+    );
+    assert!(
+        !clean,
+        "expiry resets with SO_LINGER=0 rather than a clean close"
+    );
+}
+
+/// Fix 2: the carried stream deadline expiring while a refusal is still
+/// draining likewise resets/severs even though the Rejecting's own deadline
+/// is far in the future.
+#[test]
+fn r5steer_rejecting_stream_expiry_resets_and_severs() {
+    let (client, mut page) = loopback_pair();
+    let gate = Arc::new(Gate::new());
+    let mut down = Pending::default();
+    down.keep(b"partial-tail-bytes");
+    let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    let rejecting = Rejecting {
+        client,
+        gate: Arc::clone(&gate),
+        down,
+        deadline: Instant::now() + Duration::from_secs(30),
+        stream_deadline: StreamDeadline::Monotonic { closes_at: past },
+    };
+    let (dummy, _dp, _db) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(dummy);
+    relay
+        .connections
+        .insert(0, Connection::Rejecting(rejecting));
+
+    relay.turn(0, true, false, Instant::now());
+    assert!(
+        !relay.connections.contains_key(&0),
+        "a stream-expired Rejecting is removed"
+    );
+    assert!(gate.severed());
+    let (seen, clean) = read_out(&mut page);
+    assert!(seen.is_empty());
+    assert!(!clean);
+}
+
+/// Fix 2 core regression: when the bridge fails (`Step::BackendBroken`)
+/// while a raw refusal is parked behind an already-forwarded earlier
+/// request, the parked refusal is NOT delivered — the connection is reset and
+/// its gate severed. The old code ran the blocking flush here and could emit
+/// the deferred 400 after a broken backend (and froze the Relay thread).
+#[test]
+fn r5steer_backend_broken_does_not_deliver_parked_reject() {
+    let (mut open, mut page, backend) = relayed(StreamDeadline::Unbounded, b"");
+    open.framing = ClientFraming::new();
+    // The exact parked shape Open::turn leaves after a validated prefix plus
+    // a rejected pipelined second request.
+    open.bridge_used = true;
+    open.client_ended = true;
+    open.pending_reject = Some(PendingReject {
+        raw: FrameError::BadRequest.raw_response(),
+    });
+    let gate = Arc::clone(&open.gate);
+
+    // Force the bridge end to RST so the relay's next bridge read is
+    // BackendBroken rather than a clean BackendEnded (read-to-end = 0).
+    reset(backend);
+    ready(&open.bridge, PollFlags::IN);
+
+    let mut relay = relay_of(open);
+    relay.turn(0, false, true, Instant::now());
+
+    assert!(
+        !relay.connections.contains_key(&0),
+        "BackendBroken removes the connection"
+    );
+    assert!(gate.severed(), "BackendBroken severs the gate");
+    let (seen, clean) = read_out(&mut page);
+    assert!(
+        seen.is_empty(),
+        "the parked refusal must not be delivered on BackendBroken: {seen:?}"
+    );
+    assert!(
+        !clean,
+        "the client is reset with SO_LINGER=0, not closed cleanly"
+    );
 }

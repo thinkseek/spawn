@@ -1650,15 +1650,22 @@ fn read_attach_channel_reply(
             )
         })?;
         if let Some(error) = reply.get("error") {
+            // R5 point 9 (QA R4 regression): pass the RAW protocol fields here
+            // and let `RpcFailure::into_error` perform the single
+            // redact→escape→bound pass. Pre-bounding with
+            // `bounded_attach_text` ran redact twice: the second pass
+            // re-matched the escaped `Authorization:` tail (the escaped C0
+            // sequences are printable backslash runs with no ASCII whitespace)
+            // and collapsed the preserved control suffix to one marker,
+            // dropping `\nsecond\tline\u001b[31mRED`. This aligns this path
+            // with the raw-field `call_rpc_raw` / `read_attach_first_paint`
+            // paths.
             let refusal = RpcFailure::Refused {
-                kind: bounded_attach_text(
-                    error["data"]["kind"].as_str().unwrap_or("internal"),
-                    ATTACH_ERROR_KIND_MAX_CHARS,
-                ),
-                message: bounded_attach_text(
-                    error["message"].as_str().unwrap_or_default(),
-                    ATTACH_ERROR_TEXT_MAX_CHARS,
-                ),
+                kind: error["data"]["kind"]
+                    .as_str()
+                    .unwrap_or("internal")
+                    .to_owned(),
+                message: error["message"].as_str().unwrap_or_default().to_owned(),
             };
             return Err(refusal.into_error("terminal.attach"));
         }
@@ -3884,6 +3891,127 @@ time.sleep(30)
         assert!(!bounded_controls.contains('\u{1b}'));
         assert!(bounded_controls.contains("\\n"));
         assert!(bounded_controls.contains("\\u001b"));
+    }
+
+    /// The exact decoded `error.message` from the Seed QA R4 tooth
+    /// `host_attach_rpc_error_redacts_escapes_and_classifies`
+    /// (`crates/spawn-host/tests/qa_460_r3_herdr_attach.rs`): the wire
+    /// JSON carries `\n` / `\t` / `\u001b` JSON escapes which serde
+    /// decodes into real LF/TAB/ESC control bytes, and the message embeds
+    /// a Bearer credential that must be redacted.
+    const QA460_R3_ATTACH_REFUSAL_MESSAGE: &str = "attach failed Authorization: Bearer \
+         qa460R3HOSTSECRET9fK2mX7\nsecond\tline\u{1b}[31mRED";
+
+    fn assert_qa460_r3_refusal_contract(message: &str) {
+        // Byte-exact pinned output of the single redact→escape→bound pass
+        // over the QA fixture. The credential value is replaced by one
+        // marker (the `Authorization: Bearer` scheme words stay), and the
+        // decoded C0 controls are re-escaped to literal backslash sequences
+        // with the ANSI tail intact. The R4 double-pass produced only
+        // `…Authorization: Bearer [redacted]` (tail collapsed).
+        const EXPECTED: &str = "herdr-core terminal.attach refused (busy): attach failed \
+             Authorization: Bearer [redacted]\\nsecond\\tline\\u001b[31mRED";
+        assert_eq!(message, EXPECTED, "exact single-sanitize refusal wire text");
+        // The closed kind token classifies as StateConflict and the mapped
+        // diagnostic keeps the method/kind prefix.
+        assert!(
+            message.starts_with("herdr-core terminal.attach refused (busy): "),
+            "unexpected mapped prefix/message: {message:?}"
+        );
+        // The credential value never survives any sanitize pass.
+        assert!(
+            !message.contains("qa460R3HOSTSECRET9fK2mX7"),
+            "raw credential leaked through the attach refusal mapping: {message:?}"
+        );
+        assert!(
+            message.contains("[redacted]"),
+            "redaction marker missing: {message:?}"
+        );
+        // No raw C0/DEL control byte may reach the forwarded diagnostic.
+        assert!(!message.contains('\n'), "raw LF survived: {message:?}");
+        assert!(!message.contains('\t'), "raw TAB survived: {message:?}");
+        assert!(!message.contains('\u{1b}'), "raw ESC survived: {message:?}");
+        // The control suffix must be preserved as literal backslash escapes
+        // AFTER the single redact→escape→bound pass. This is the exact tail
+        // the R4 double-sanitize regression collapsed: the second
+        // `redact::headers` SchemeCarrying pass re-matched the escaped
+        // `Authorization:` run (printable backslash sequences with no ASCII
+        // whitespace) and folded `\nsecond\tline\u001b[31mRED` into the
+        // marker.
+        assert!(
+            message.contains("\\nsecond\\tline\\u001b[31mRED"),
+            "escaped control tail was dropped or re-collapsed: {message:?}"
+        );
+    }
+
+    #[test]
+    fn rpc_failure_refused_sanitizes_raw_fields_exactly_once() {
+        // R5 point 9: `read_attach_channel_reply` passes the RAW kind and
+        // message into `RpcFailure::Refused`; `into_error` owns the single
+        // `bounded_attach_text` (redact → escape C0/DEL → char bound).
+        // Calling `into_error` directly on the raw decoded payload pins the
+        // single-pass contract and the preserved control tail.
+        let err = RpcFailure::Refused {
+            kind: "busy".to_owned(),
+            message: QA460_R3_ATTACH_REFUSAL_MESSAGE.to_owned(),
+        }
+        .into_error("terminal.attach");
+        assert_eq!(err.kind, GlobalErrorKind::StateConflict, "{err}");
+        eprintln!("R5 single-pass refusal message: {:?}", err.message);
+        assert_qa460_r3_refusal_contract(&err.message);
+    }
+
+    #[test]
+    fn attach_channel_rpc_error_frame_redacts_escapes_and_classifies() {
+        // End-to-end replica of the Seed QA R4 tooth through the real framed
+        // attach path: mock herdr core performs the framed hello handshake,
+        // answers the attach request with a channel-0 DATA frame carrying
+        // the exact QA JSON-RPC error (built via `serde_json`, so the real
+        // controls are serialized as JSON `\n`/`\t`/`\u001b` escapes and
+        // decoded back by `read_attach_channel_reply`), then
+        // `HerdrAttachStream::open` returns the mapped `GlobalHerdrError`.
+        // This fails against the R4 double-bounding wiring and passes with
+        // the R5 raw-field / single-sanitize fix.
+        let dir = temp_dir("shg-attach-rpc-error-r5");
+        let sock = dir.0.join("rpc-error.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            // Consume the framed hello line (terminated by LF).
+            let mut byte = [0_u8; 1];
+            loop {
+                conn.read_exact(&mut byte).expect("hello byte");
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            conn.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"generation\":1,\"framed\":true}}\n",
+            )
+            .expect("hello reply");
+            let _ = read_attach_test_frame(&mut conn).expect("attach request frame");
+            // serde_json emits the C0 controls as JSON string escapes,
+            // byte-for-byte equivalent to the QA fixture literal.
+            let error = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {
+                    "code": -32_000,
+                    "data": { "kind": "busy" },
+                    "message": QA460_R3_ATTACH_REFUSAL_MESSAGE,
+                }
+            })
+            .to_string();
+            conn.write_all(&attach_wire_frame(0, WIRE_DATA, error.as_bytes()))
+                .expect("rpc error frame");
+            conn.flush().expect("flush error frame");
+        });
+        let err = HerdrAttachStream::open(&sock, "qa460host", 80, 24)
+            .expect_err("JSON-RPC error must fail open");
+        assert_eq!(err.kind, GlobalErrorKind::StateConflict, "{err}");
+        eprintln!("R5 framed refusal message: {:?}", err.message);
+        assert_qa460_r3_refusal_contract(&err.message);
+        srv.join().expect("mock herdr thread");
     }
 
     #[test]
