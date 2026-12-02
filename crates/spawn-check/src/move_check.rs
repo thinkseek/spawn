@@ -451,6 +451,13 @@ struct PkgAutoDiscovery {
     autotests: bool,
     autoexamples: bool,
     autobenches: bool,
+    /// `[package] autolib` (Cargo default `true`). When false the conventional
+    /// `src/lib.rs` auto-root is suppressed (Codex High R9 P1-2).
+    autolib: bool,
+    /// A top-level `[lib]` table with an explicit `path = "..."` was parsed.
+    /// The conventional `src/lib.rs` is then NOT the package library root and
+    /// must be demoted to an ordinary module file (Codex High R9 P1-2).
+    has_explicit_lib_path: bool,
     has_package_table: bool,
 }
 
@@ -462,15 +469,27 @@ impl PkgAutoDiscovery {
             autotests: true,
             autoexamples: true,
             autobenches: true,
+            autolib: true,
+            has_explicit_lib_path: false,
             has_package_table: false,
         }
     }
 
     /// Whether a standard-root path relative to this package prefix belongs to
-    /// an auto-discovery category that the manifest explicitly disabled.
+    /// an auto-discovery category that the manifest explicitly disabled, or
+    /// the default library spelling that an explicit `[lib] path` /
+    /// `autolib = false` has demoted to an ordinary module (Codex High R9
+    /// P1-2).
     fn auto_root_suppressed(&self, rel: &str) -> bool {
-        if !self.has_package_table {
+        if !self.has_package_table && !self.has_explicit_lib_path {
             return false;
+        }
+        // The default library root: suppressed when the manifest names a
+        // different (or no) library target. An explicit `[lib] path =
+        // "src/lib.rs"` is inserted into `roots` directly by the manifest
+        // parse arm, so this suppression never drops that explicit root.
+        if rel == "src/lib.rs" || rel == "lib.rs" {
+            return self.has_explicit_lib_path || !self.autolib;
         }
         if rel == "src/main.rs" || rel.starts_with("src/bin/") {
             return !self.autobins;
@@ -484,8 +503,6 @@ impl PkgAutoDiscovery {
         if rel.starts_with("benches/") {
             return !self.autobenches;
         }
-        // `src/lib.rs` is governed by `autolib`, which the R5 finding does not
-        // ask us to model; it stays an autodiscovered root.
         false
     }
 }
@@ -502,6 +519,7 @@ impl PkgAutoDiscovery {
 /// except categories explicitly disabled by `[package] autobins` /
 /// `autotests` / `autoexamples` / `autobenches = false`. Unparseable manifests
 /// fail open (all standard roots remain).
+#[allow(clippy::too_many_lines)]
 pub fn extract_cargo_target_roots(
     manifests: &[(&str, &str)],
     head_rust_paths: &[String],
@@ -545,12 +563,22 @@ pub fn extract_cargo_target_roots(
                     .get("autobenches")
                     .and_then(toml::Value::as_bool)
                     .unwrap_or(true);
+                pkg.autolib = package
+                    .get("autolib")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(true);
             }
 
             // `[lib]` is a top-level table (NOT under `[package]`).
             if let Some(lib) = table.get("lib").and_then(toml::Value::as_table) {
                 match lib.get("path").and_then(toml::Value::as_str) {
-                    Some(path) => add_relative(&mut roots, path),
+                    Some(path) => {
+                        // Codex High R9 P1-2: an explicit library path makes
+                        // the conventional `src/lib.rs` a plain module file
+                        // unless that same spelling is the explicit path.
+                        pkg.has_explicit_lib_path = true;
+                        add_relative(&mut roots, path);
+                    }
                     None => add_relative(&mut roots, "src/lib.rs"),
                 }
             }
@@ -618,14 +646,15 @@ pub fn extract_cargo_target_roots(
 
     // Explicit tree-presence insertion for the two default crate roots (the
     // scan above already covers them; this keeps the default-root contract
-    // explicit and honors `autobins = false` for `src/main.rs`).
+    // explicit and honors the `autobins` / `autolib` switches and an
+    // explicit `[lib] path` via `auto_root_suppressed`, Codex High R9 P1-2).
     for pkg in &packages {
         for default_rel in ["src/lib.rs", "src/main.rs"] {
             let candidate = format!("{}{default_rel}", pkg.prefix);
             if !tree.contains(candidate.as_str()) || roots.contains(&candidate) {
                 continue;
             }
-            if default_rel == "src/main.rs" && !pkg.autobins {
+            if pkg.auto_root_suppressed(default_rel) {
                 continue;
             }
             roots.insert(candidate);
@@ -1147,22 +1176,27 @@ fn collect_cfg_attr_nested_cfg_atoms(meta: &Meta, out: &mut BTreeSet<String>) {
         } else if is_nested_cfg_attr {
             // Codex High R7 P1-3: recurse into the inner cfg_attr FIRST into a
             // temporary set. Only when that inner wrapper actually applies a
-            // nested `cfg(...)` chain do we record the outer composition as
-            // one opaque atom and propagate the inner atoms. An inner
-            // cfg_attr whose payload is an ordinary attribute
+            // nested `cfg(...)` chain do we record the outer composition. An
+            // inner cfg_attr whose payload is an ordinary attribute
             // (`allow(dead_code)`, `derive(...)`, ...) contributes ZERO cfg
             // atoms; emitting the composed opaque atom anyway made
             // `#[cfg_attr(unix, cfg_attr(debug_assertions, allow(dead_code)))]`
             // poison route atom sets and rejected valid moves of
             // `#[cfg(unix)]` items behind that edge.
+            //
+            // Codex High R9 P1-3: the inner atoms must be RE-WRAPPED by the
+            // outer predicate and the standalone inner atoms must NOT be
+            // propagated into `out`. The old `out.extend(nested_atoms)`
+            // leaked `cfg_attr(inner,cfg(...))` as a sibling atom of the
+            // fully-wrapped chain, so an item gated by the full outer+inner
+            // chain matched a destination edge carrying only the inner
+            // wrapper and an over-gated move was wrongly accepted. The exact
+            // atom set for `#[cfg_attr(O, cfg_attr(I, cfg(C)))]` is now the
+            // single fully-wrapped atom `cfg_attr(O,cfg_attr(I,cfg(C)))`.
             let mut nested_atoms = BTreeSet::new();
             collect_cfg_attr_nested_cfg_atoms(applied, &mut nested_atoms);
-            if !nested_atoms.is_empty() {
-                out.insert(format!(
-                    "cfg_attr({pred_render},{})",
-                    render_meta_canonical(applied)
-                ));
-                out.extend(nested_atoms);
+            for inner_atom in nested_atoms {
+                out.insert(format!("cfg_attr({pred_render},{inner_atom})"));
             }
         }
     }
@@ -1764,10 +1798,20 @@ pub fn verify_pure_move_with_context(
     let added_body_items = flatten_added_items(&added_map, &mut flags);
 
     // R5 P1-8: for every base top-level item index, count the RETAINED
-    // (head-kept, token-present) top-level `macro_rules!` definitions
-    // preceding it. This is the external rank a co-moved group must preserve
-    // against the head `mod` root position.
-    let head_kept_token_set: BTreeSet<&Vec<String>> = head.kept_items.iter().collect();
+    // (head-kept, 1:1 matched) top-level `macro_rules!` definitions preceding
+    // it. This is the external rank a co-moved group must preserve against the
+    // head `mod` root position.
+    //
+    // Codex High R9 P1-5: retention is decided by the exact 1-to-1 match
+    // outcome (`base_remaining` = base items that did NOT consume a head kept
+    // slot), NOT by a `BTreeSet<&Vec<String>>` of token vectors. A token-set
+    // collapsed two token-identical `macro_rules!` definitions into one entry,
+    // so when the first identical macro stayed in the head source and the
+    // second was moved into an added file, BOTH base macros were counted as
+    // retained and the moved `fn`'s base rank was inflated by one, rejecting
+    // the valid `1 + 1 + 0 = 2` chain.
+    let removed_top_indices: BTreeSet<usize> =
+        base_remaining.iter().map(|item| item.top_index).collect();
     let mut base_retained_before: BTreeMap<usize, usize> = BTreeMap::new();
     let mut retained_macro_count = 0usize;
     for item in &base_items {
@@ -1778,7 +1822,7 @@ pub fn verify_pure_move_with_context(
                 is_macro_rules: true,
                 ..
             }
-        ) && head_kept_token_set.contains(&item.raw_tokens)
+        ) && !removed_top_indices.contains(&item.top_index)
         {
             retained_macro_count += 1;
         }
@@ -2765,7 +2809,19 @@ fn head_tree_gate_violations(
     // declarations collapses into one BFS state and carries no moved body, so
     // the old consumed-only check never inspected its route count even though
     // every body below it is compiled under two module paths/scopes.
+    //
+    // Codex High R9 P1-4: the duplicate-route gate is scoped to files ADDED
+    // by this move. Two pre-existing unchanged declarations sharing one
+    // pre-existing `#[path = "shared.rs"]` file (present identically in base
+    // and head) are the repository's own reviewed layout and must not block an
+    // unrelated move into a new singly-wired helper; the new-mod-activation
+    // gate below still rejects a NEW route that activates an unreviewed
+    // pre-existing file.
+    let added_paths: BTreeSet<&str> = added_map.iter().map(|a| a.path).collect();
     for path in &reach.live {
+        if !added_paths.contains(path.as_str()) {
+            continue;
+        }
         if let Some(routes) = reach.routes.get(path)
             && routes.len() > 1
         {
@@ -5613,15 +5669,24 @@ mod r6_move_check_unit_tests {
         let attrs =
             attrs_of("#[cfg_attr(unix, cfg_attr(feature = \"x\", cfg(windows)))]\nfn x() {}\n");
         let atoms = cfg_atom_set(&attrs);
+        // Codex High R9 P1-3: the chain contributes EXACTLY one atom -- the
+        // fully outer-wrapped composition. The standalone inner atom must
+        // NOT leak (it made an over-gated item match an inner-only route).
+        let expected = "cfg_attr(unix,cfg_attr(feature = \"x\",cfg(windows)))".to_string();
+        assert_eq!(
+            atoms,
+            BTreeSet::from([expected.clone()]),
+            "atom set: {atoms:?}"
+        );
+        assert!(
+            !atoms.contains("cfg_attr(feature = \"x\",cfg(windows))"),
+            "standalone inner atom must be absent: {atoms:?}"
+        );
         assert!(
             atoms
                 .iter()
                 .any(|atom| atom.starts_with("cfg_attr(unix,cfg_attr(")),
             "outer composition atom expected: {atoms:?}"
-        );
-        assert!(
-            atoms.contains("cfg_attr(feature = \"x\",cfg(windows))"),
-            "inner cfg_attr atom expected: {atoms:?}"
         );
     }
 
@@ -5845,22 +5910,17 @@ mod r7_move_check_unit_tests {
         }
 
         // Control: when the inner wrapper really applies a nested cfg, the
-        // outer composition atom AND the compact inner cfg_attr atom are both
-        // recorded. The outer composition renders the whole inner meta through
-        // the token normalizer (spacing is canonical but not compact); lock the
-        // stable prefix rather than the whitespace.
+        // chain records EXACTLY the fully-wrapped composition atom (Codex
+        // High R9 P1-3): the standalone compact inner cfg_attr atom must no
+        // longer leak into the set.
         let atoms = cfg_atom_set(&attrs_of(
             "#[cfg_attr(unix, cfg_attr(debug_assertions, cfg(windows)))]\nfn x() {}\n",
         ));
+        let expected = "cfg_attr(unix,cfg_attr(debug_assertions,cfg(windows)))".to_string();
+        assert_eq!(atoms, BTreeSet::from([expected]), "atom set: {atoms:?}");
         assert!(
-            atoms
-                .iter()
-                .any(|atom| atom.starts_with("cfg_attr(unix,cfg_attr(debug_assertions")),
-            "outer composition atom expected: {atoms:?}"
-        );
-        assert!(
-            atoms.contains("cfg_attr(debug_assertions,cfg(windows))"),
-            "inner cfg_attr composition atom expected: {atoms:?}"
+            !atoms.contains("cfg_attr(debug_assertions,cfg(windows))"),
+            "standalone inner cfg_attr atom must be absent: {atoms:?}"
         );
         assert!(
             atoms.iter().any(|atom| atom.contains("cfg(windows)")),
@@ -5968,5 +6028,186 @@ mod r7_move_check_unit_tests {
             !roots.contains("crates/demo/custom/tests/deep.rs"),
             "custom lib's internal tests/ subtree is ordinary modules: {roots:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod r9_move_check_unit_tests {
+    //! Codex High R9 (PR #409, R8 review) unit tests for the custom-lib-root
+    //! demotion (P1-2) and the nested `cfg_attr` atom wrapping (P1-3).
+    use super::*;
+
+    fn attrs_of(src: &str) -> Vec<Attribute> {
+        let file = syn::parse_file(src).expect("parse r9 fixture file");
+        let Some(item) = file.items.into_iter().next() else {
+            panic!("fixture has one item");
+        };
+        match item {
+            Item::Fn(item) => item.attrs,
+            Item::Struct(item) => item.attrs,
+            Item::Mod(item) => item.attrs,
+            Item::Use(item) => item.attrs,
+            Item::Macro(item) => item.attrs,
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn r9_p1_2_explicit_lib_path_demotes_default_src_lib_to_module() {
+        // Exact R8 P1-2 layout: the Cargo library root is `src/entry.rs`
+        // (`[lib] path`); `src/entry.rs` declares `mod lib;` which loads the
+        // ordinary file `src/lib.rs`; that file declares `mod child;` whose
+        // pathless child must resolve under the STEM directory `src/lib/`.
+        let manifests = [(
+            "Cargo.toml",
+            "[package]\nname = \"r9p12-demo\"\nversion = \"0.1.0\"\n\n\
+             [lib]\npath = \"src/entry.rs\"\n",
+        )];
+        let paths = ["src/entry.rs", "src/lib.rs", "src/lib/child.rs"].map(str::to_string);
+        let roots = extract_cargo_target_roots(&manifests, &paths);
+        assert!(
+            roots.contains("src/entry.rs"),
+            "explicit [lib] path must be a root: {roots:?}"
+        );
+        assert!(
+            !roots.contains("src/lib.rs"),
+            "the default src/lib.rs must be demoted to an ordinary module when \
+             [lib] path names another file: {roots:?}"
+        );
+
+        // `mod child;` inside the demoted `src/lib.rs` resolves to the stem
+        // directory `src/lib/child.rs` (NOT the target-root parent rule
+        // `src/child.rs`).
+        let candidates =
+            resolve_mod_candidates_with_roots("src/lib.rs", "child", None, Some(&roots))
+                .expect("candidates");
+        assert!(
+            candidates.contains(&"src/lib/child.rs".to_string()),
+            "stem resolution must find src/lib/child.rs: {candidates:?}"
+        );
+        assert!(
+            !candidates.contains(&"src/child.rs".to_string()),
+            "demoted src/lib.rs must not use the target-root parent rule: {candidates:?}"
+        );
+
+        // `mod lib;` inside the explicit root `src/entry.rs` still resolves
+        // to `src/lib.rs` via the target-root parent rule.
+        let entry_candidates =
+            resolve_mod_candidates_with_roots("src/entry.rs", "lib", None, Some(&roots))
+                .expect("entry candidates");
+        assert!(
+            entry_candidates.contains(&"src/lib.rs".to_string()),
+            "mod lib from the explicit entry root must resolve src/lib.rs: {entry_candidates:?}"
+        );
+
+        // Discrimination guard: if `src/lib.rs` were wrongly kept as a root
+        // (the R8 bug), `mod child;` would resolve to `src/child.rs`.
+        let buggy_roots = BTreeSet::from(["src/entry.rs".to_string(), "src/lib.rs".to_string()]);
+        let buggy =
+            resolve_mod_candidates_with_roots("src/lib.rs", "child", None, Some(&buggy_roots))
+                .expect("buggy candidates");
+        assert!(
+            buggy.contains(&"src/child.rs".to_string()),
+            "documents the old wrong resolution the fix prevents: {buggy:?}"
+        );
+    }
+
+    #[test]
+    fn r9_p1_2_autolib_false_suppresses_default_src_lib_root() {
+        let manifests = [(
+            "Cargo.toml",
+            "[package]\nname = \"r9p12-no-lib\"\nautolib = false\n",
+        )];
+        let paths = ["src/lib.rs", "src/main.rs"].map(str::to_string);
+        let roots = extract_cargo_target_roots(&manifests, &paths);
+        assert!(
+            !roots.contains("src/lib.rs"),
+            "autolib = false must suppress the default src/lib.rs root: {roots:?}"
+        );
+        assert!(
+            roots.contains("src/main.rs"),
+            "autobins stays default-true so src/main.rs remains a root: {roots:?}"
+        );
+
+        // With src/lib.rs demoted, its children use the stem directory.
+        let candidates =
+            resolve_mod_candidates_with_roots("src/lib.rs", "helper", None, Some(&roots))
+                .expect("candidates");
+        assert!(
+            candidates.contains(&"src/lib/helper.rs".to_string()),
+            "autolib=false demotes src/lib.rs to stem resolution: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn r9_p1_2_explicit_lib_path_equal_to_default_still_keeps_root() {
+        // `[lib] path = "src/lib.rs"` explicitly names the conventional
+        // spelling: the direct manifest insertion must survive suppression.
+        let manifests = [(
+            "Cargo.toml",
+            "[package]\nname = \"r9p12-same\"\n\n[lib]\npath = \"src/lib.rs\"\n",
+        )];
+        let paths = ["src/lib.rs"].map(str::to_string);
+        let roots = extract_cargo_target_roots(&manifests, &paths);
+        assert!(
+            roots.contains("src/lib.rs"),
+            "an explicit [lib] path equal to the default must keep src/lib.rs: {roots:?}"
+        );
+    }
+
+    #[test]
+    fn r9_p1_3_two_level_chain_emits_single_fully_wrapped_atom() {
+        let attrs = attrs_of(
+            "#[cfg_attr(feature = \"outer\", cfg_attr(feature = \"inner\", \
+             cfg(feature = \"enabled\")))]\nfn r9_p1_3_chain_item() -> u32 { 3 }\n",
+        );
+        let atoms = cfg_atom_set(&attrs);
+        let expected = BTreeSet::from([
+            "cfg_attr(feature = \"outer\",cfg_attr(feature = \"inner\",cfg(feature = \"enabled\")))"
+                .to_string(),
+        ]);
+        assert_eq!(atoms, expected, "exact fully-wrapped atom set: {atoms:?}");
+        assert!(
+            !atoms.contains("cfg_attr(feature = \"inner\",cfg(feature = \"enabled\"))"),
+            "the standalone inner atom must not leak: {atoms:?}"
+        );
+
+        // The destination edge carrying ONLY the inner wrapper has exactly the
+        // inner atom -- the R8 reject/accept discrimination.
+        let edge_attrs =
+            attrs_of("#[cfg_attr(feature = \"inner\", cfg(feature = \"enabled\"))]\nmod r9p13;\n");
+        let edge_atoms = cfg_atom_set(&edge_attrs);
+        assert_eq!(
+            edge_atoms,
+            BTreeSet::from(
+                ["cfg_attr(feature = \"inner\",cfg(feature = \"enabled\"))".to_string()]
+            )
+        );
+    }
+
+    #[test]
+    fn r9_p1_3_three_level_chain_wraps_cleanly() {
+        let attrs = attrs_of("#[cfg_attr(a, cfg_attr(b, cfg_attr(c, cfg(d))))]\nfn f() {}\n");
+        let atoms = cfg_atom_set(&attrs);
+        assert_eq!(
+            atoms,
+            BTreeSet::from(["cfg_attr(a,cfg_attr(b,cfg_attr(c,cfg(d))))".to_string()]),
+            "three-level chain must yield one fully wrapped atom: {atoms:?}"
+        );
+    }
+
+    #[test]
+    fn r9_p1_3_ordinary_only_nested_payload_emits_zero_atoms() {
+        for src in [
+            "#[cfg_attr(unix, cfg_attr(debug_assertions, allow(dead_code)))]\nfn x() {}\n",
+            "#[cfg_attr(feature = \"outer\", cfg_attr(feature = \"inner\", allow(unused)))]\n\
+             fn x() {}\n",
+        ] {
+            let atoms = cfg_atom_set(&attrs_of(src));
+            assert!(
+                atoms.is_empty(),
+                "ordinary nested payload yields no atoms: {src}: {atoms:?}"
+            );
+        }
     }
 }

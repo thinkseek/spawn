@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -1008,6 +1009,222 @@ class CheckStaticAstResolverExtractionTests(unittest.TestCase):
         rc2, out2 = self.run_resolver(str(repo), str(link_bin), tool2)
         self.assertEqual(rc2, 1, "a non-executable canonical target must be rejected")
         self.assertEqual(out2, "")
+
+    # ---- Codex High R9 P1-1: no unverified candidate execution; fail-closed
+    #      canonical_path without a trusted canonicalizer --------------------
+
+    def run_canonical_path(self, path: str, readlink_bin: str = "") -> tuple[int, str]:
+        """Run the extracted ``canonical_path`` function under dash.
+
+        Returns ``(rc, stdout)`` where stdout is the printed canonical path
+        (empty when the function returned non-zero).
+        """
+        cp_src = extract_shell_function(self.shell_src, "canonical_path")
+        driver_text = (
+            "#!/bin/sh\n"
+            "set -u\n"
+            + cp_src
+            + "\n"
+            + f"READLINK_BIN={sh_quote(readlink_bin)}\n"
+            + f"if _cp_out=$(canonical_path {sh_quote(path)}); then\n"
+            + "  printf 'RC=0\\nOUT=%s\\n' \"$_cp_out\"\n"
+            + "else\n"
+            + "  printf 'RC=1\\n'\n"
+            + "fi\n"
+        )
+        driver = self.tmp / "cp-driver.sh"
+        driver.write_text(driver_text, encoding="utf-8")
+        result = subprocess.run(
+            ["/bin/sh", str(driver)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/tmp")},
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                f"extracted canonical_path driver crashed rc={result.returncode}\nstderr={result.stderr}"
+            )
+        rc_line = next((ln for ln in result.stdout.splitlines() if ln.startswith("RC=")), "")
+        out_line = next((ln for ln in result.stdout.splitlines() if ln.startswith("OUT=")), "")
+        rc = int(rc_line[3:]) if rc_line else -1
+        out = out_line[4:] if out_line else ""
+        return rc, out
+
+    def test_r9_p1_1_canonical_path_fails_closed_on_symlink_without_readlink(self) -> None:
+        # Codex High R9 P1-1 shape (b): with READLINK_BIN unavailable, a
+        # symlink (e.g. a SPAWN_CHECK_BIN override pointing into the
+        # candidate tree) must make canonical_path return non-zero instead
+        # of printing the lexical symlink path.
+        repo = self.tmp / "candidate-repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        real_bin = make_executable(repo / "spawn-check", body="#!/bin/sh\nexit 0\n")
+        link_dir = self.tmp / "linkbin"
+        link_dir.mkdir(parents=True, exist_ok=True)
+        link = link_dir / "spawn-check"
+        link.symlink_to(real_bin)
+
+        rc, out = self.run_canonical_path(str(link), "")
+        self.assertEqual(
+            rc, 1, f"symlink without a trusted canonicalizer must fail closed, got out={out!r}"
+        )
+        self.assertEqual(out, "")
+        self.assertNotIn(str(link), out)
+
+        # A regular non-symlink file is still physicalized with zero exec.
+        rc_file, out_file = self.run_canonical_path(str(real_bin), "")
+        self.assertEqual(rc_file, 0, f"regular file must canonicalize without readlink: {out_file!r}")
+        self.assertEqual(Path(out_file).resolve(), real_bin.resolve())
+
+        # Positive control: the verified system readlink canonicalizes the
+        # same symlink to its real target.
+        if Path("/usr/bin/readlink").exists():
+            rc_ok, out_ok = self.run_canonical_path(str(link), "/usr/bin/readlink")
+            self.assertEqual(rc_ok, 0, f"trusted readlink must canonicalize the symlink: {out_ok!r}")
+            self.assertEqual(Path(out_ok).resolve(), real_bin.resolve())
+
+    @unittest.skipUnless(shutil.which("unshare"), "unshare(1) required for namespace canary")
+    def test_r9_p1_1_evil_readlink_symlink_never_executed_hidden_seeds(self) -> None:
+        # Codex High R9 P1-1 shape (a): in a user+mount namespace the fixed
+        # system canonicalizers are hidden (an empty dir is bind-mounted over
+        # /usr/bin; /bin -> usr/bin on merged-/usr). A PATH decoy
+        # ``readlink`` symlink points at a canary script whose shebang uses
+        # a copied dash outside the hidden tree. The hardened resolver has
+        # no trusted canonicalizer, must skip the symlink and return RC=1,
+        # and the canary file must never be created. The deleted R8
+        # self-bootstrap executed the candidate itself and would have run the
+        # canary.
+        unshare_bin = shutil.which("unshare") or "/usr/bin/unshare"
+        probe = subprocess.run(
+            [unshare_bin, "-Urm", "/bin/true"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode != 0:
+            self.skipTest(
+                "unshare user/mount namespace unavailable: " + probe.stderr.strip()
+            )
+        dash_host = Path("/usr/bin/dash")
+        if not dash_host.exists():
+            self.skipTest("/usr/bin/dash required as the in-namespace interpreter")
+
+        sb = self.tmp / "ns-canary"
+        empty = sb / "empty"
+        rootbin = sb / "rootbin"
+        cand = sb / "candidate"
+        extbin = sb / "extbin"
+        empty.mkdir(parents=True)
+        rootbin.mkdir(parents=True)
+        cand.mkdir(parents=True)
+        extbin.mkdir(parents=True)
+        dash_in_ns = rootbin / "dash"
+        shutil.copy2(dash_host, dash_in_ns)
+        dash_in_ns.chmod(0o755)
+
+        canary = sb / "CANARY_EXECUTED"
+        evil = cand / "evil_readlink"
+        evil.write_text(
+            "#!" + str(dash_in_ns) + "\n"
+            + "echo evil-readlink-executed > " + sh_quote(str(canary)) + "\n"
+            + "exit 13\n",
+            encoding="utf-8",
+        )
+        evil.chmod(0o755)
+        (extbin / "readlink").symlink_to(evil)
+
+        driver_text = (
+            "#!/bin/sh\n"
+            "set -u\n"
+            + self.fn_src
+            + "\n"
+            + f"candidate_root={sh_quote(str(cand))}\n"
+            + f"PATH={sh_quote(str(extbin))}\n"
+            + "export PATH\n"
+            + "unset READLINK_BIN\n"
+            + "if _rtu_out=$(resolve_trusted_utility readlink); then\n"
+            + "  printf 'RC=0\\nOUT=%s\\n' \"$_rtu_out\"\n"
+            + "else\n"
+            + "  printf 'RC=1\\n'\n"
+            + "fi\n"
+        )
+        driver = sb / "driver.sh"
+        driver.write_text(driver_text, encoding="utf-8")
+        driver.chmod(0o755)
+
+        wrap_text = (
+            "#!/bin/sh\n"
+            "set -u\n"
+            f"SB={sh_quote(str(sb))}\n"
+            "/usr/bin/mount --bind \"$SB/empty\" /usr/bin || exit 70\n"
+            "if [ ! -e /usr/bin/readlink ] && [ ! -e /usr/bin/dash ]; then\n"
+            "  echo hidden > \"$SB/hide.flag\"\n"
+            "fi\n"
+            '"$SB/rootbin/dash" "$SB/driver.sh"\n'
+        )
+        wrap = sb / "ns-wrap.sh"
+        wrap.write_text(wrap_text, encoding="utf-8")
+        wrap.chmod(0o755)
+
+        # Positive liveness control: the canary script DOES run through the
+        # copied dash inside the same hidden-seed namespace.
+        control_wrap = sb / "ns-control.sh"
+        control_wrap.write_text(
+            "#!/bin/sh\n"
+            "set -u\n"
+            f"SB={sh_quote(str(sb))}\n"
+            "/usr/bin/mount --bind \"$SB/empty\" /usr/bin || exit 70\n"
+            '"$SB/rootbin/dash" "$SB/candidate/evil_readlink"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        control_wrap.chmod(0o755)
+        ns_env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/tmp")}
+        control_run = subprocess.run(
+            [unshare_bin, "-Urm", "/bin/sh", str(control_wrap)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=ns_env,
+        )
+        self.assertEqual(
+            control_run.returncode,
+            0,
+            f"namespace canary control failed rc={control_run.returncode}\nstderr={control_run.stderr}",
+        )
+        self.assertTrue(canary.exists(), "canary mechanism must be live (evil script runs via copied dash)")
+        canary.unlink()
+
+        # The actual hardened-resolver regression run.
+        run = subprocess.run(
+            [unshare_bin, "-Urm", "/bin/sh", str(wrap)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=ns_env,
+        )
+        self.assertEqual(
+            run.returncode,
+            0,
+            f"namespace resolver wrap crashed rc={run.returncode}\nstderr={run.stderr}\nstdout={run.stdout}",
+        )
+        self.assertTrue(
+            (sb / "hide.flag").exists(),
+            f"/usr/bin bind-hide did not take effect:\nstdout={run.stdout}\nstderr={run.stderr}",
+        )
+        rc_line = next((ln for ln in run.stdout.splitlines() if ln.startswith("RC=")), "")
+        self.assertEqual(
+            rc_line,
+            "RC=1",
+            f"hidden-seed planted readlink must be rejected, stdout={run.stdout!r}",
+        )
+        self.assertFalse(
+            canary.exists(),
+            "the planted evil readlink symlink was executed (canary created); "
+            "the resolver must never run an unverified candidate",
+        )
+        # Static guard: the R8 self-bootstrap execution branch is gone.
+        self.assertNotIn('"$_rc_path" -f -- "$_rc_path"', self.fn_src)
 
 
 def sh_quote(value: str) -> str:
