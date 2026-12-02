@@ -525,10 +525,53 @@ fn offer_slot(admin: &mut postgres::Client) -> (Option<String>, Option<i64>) {
     (row.get(0), row.get(1))
 }
 
+/// Read the offer timestamp (`offer_at_ms`) from the singleton ledger row.
+fn offer_at_ms(admin: &mut postgres::Client) -> i64 {
+    admin
+        .query_one(
+            "select offer_at_ms from spawn_node_release where id = 1",
+            &[],
+        )
+        .expect("read offer_at_ms")
+        .get(0)
+}
+
+/// Read the R3 release-scoped cooldown map (`node_id -> expiry_ms`).
+fn cooldown_map(admin: &mut postgres::Client) -> Value {
+    admin
+        .query_one(
+            "select offer_cooldowns from spawn_node_release where id = 1",
+            &[],
+        )
+        .expect("read offer_cooldowns")
+        .get(0)
+}
+
+/// Backdate the current offer slot by `age_ms` so tests simulate TTL
+/// passage without sleeping 180 s.
+fn age_offer(admin: &mut postgres::Client, age_ms: i64) {
+    admin
+        .execute(
+            "update spawn_node_release set offer_at_ms = spawn_now_ms() - $1 \
+             where id = 1",
+            &[&age_ms],
+        )
+        .expect("backdate the offer slot");
+}
+
+/// The server's current `spawn_now_ms()`, for bounding cooldown stamps.
+fn server_now(admin: &mut postgres::Client) -> i64 {
+    admin
+        .query_one("select spawn_now_ms()", &[])
+        .expect("server now")
+        .get(0)
+}
+
 /// P1#1 (sequential half): the first beating node claims the one slot; a
 /// second sequential beat is refused while the slot is fresh; the same
-/// holder is re-offered and its slot refreshed; reaching the target SHA
-/// reconciles the slot closed and hands it to the next node.
+/// holder is re-offered on ordinary beats but its `offer_at_ms` is NOT
+/// advanced (R3: only matching upgrade progress refreshes the TTL); reaching
+/// the target SHA reconciles the slot closed and hands it to the next node.
 #[test]
 fn offer_slot_is_claimed_once_by_sequential_beats() {
     let (store, schema) = common::store("nr_slot_seq");
@@ -556,30 +599,24 @@ fn offer_slot_is_claimed_once_by_sequential_beats() {
     );
     assert_eq!(offer_slot(&mut admin), (Some(a.clone()), Some(1)));
 
-    // The same holder A keeps receiving the offer on later behind beats and
-    // the reservation liveness is refreshed (offer_at_ms moves forward).
-    let at_before: i64 = admin
-        .query_one(
-            "select offer_at_ms from spawn_node_release where id = 1",
-            &[],
-        )
-        .unwrap()
-        .get(0);
+    // R3 P1#1: the same holder A keeps receiving the offer on later
+    // ordinary behind beats, but an ordinary heartbeat must NOT advance
+    // offer_at_ms — only a matching `upgrading` progress beat may refresh
+    // the TTL (otherwise a release-ignoring legacy holder re-arms the
+    // 180 s window on every beat and stalls the rollout). Backdate the slot
+    // to 100 s ago (aged but inside the TTL) so millisecond clock granularity
+    // cannot mask a refresh.
+    age_offer(&mut admin, 100_000);
+    let at_before = offer_at_ms(&mut admin);
     let answer = beat(&store, &a, 2, &behind);
     assert!(
         answer.get("release").is_some(),
         "the slot holder is re-offered until progress: {answer}"
     );
-    let at_after: i64 = admin
-        .query_one(
-            "select offer_at_ms from spawn_node_release where id = 1",
-            &[],
-        )
-        .unwrap()
-        .get(0);
-    assert!(
-        at_after >= at_before,
-        "offer_at_ms refreshed: {at_before} -> {at_after}"
+    assert_eq!(
+        offer_at_ms(&mut admin),
+        at_before,
+        "R3: an ordinary same-holder beat must not refresh offer_at_ms"
     );
     assert_eq!(offer_slot(&mut admin), (Some(a.clone()), Some(1)));
 
@@ -978,4 +1015,460 @@ fn set_release_and_beat_valid_reject_json_null_fields() {
         .unwrap()
         .get(0);
     assert!(valid);
+}
+
+/// R3 P1#1 mandated exact sequence: a healthy legacy node that claims the
+/// offer but ignores `release` can no longer stall the rollout.
+///
+/// 1. legacy node claims the slot;
+/// 2. repeated ordinary beats (slot aged inside the TTL) do NOT advance
+///    `offer_at_ms`;
+/// 3. after the slot ages past the 180 s TTL with no matching upgrading
+///    progress, the legacy beat enters the release-scoped cooldown and gets
+///    `release = null`, and the triplet is cleared;
+/// 4. the legacy node beating first again stays cooldown-blocked;
+/// 5. an upgrade-capable node claims the freed reservation immediately
+///    (the legacy cooldown entry survives; the claimer has none);
+/// 6. the capable node's matching `upgrading` progress beat refreshes
+///    `offer_at_ms`, retains the slot and clears its own cooldown entry.
+#[test]
+#[allow(clippy::too_many_lines)] // one six-phase scenario; splitting would obscure the phase ordering
+fn r3_legacy_holder_cooldown_capable_claim_and_progress_refresh() {
+    let (store, schema) = common::store("nr_r3_cool_seq");
+    store
+        .set_node_release("v0.7.0", TARGET_SHA, &assets_amd_arm())
+        .expect("publish seq 1");
+    let legacy = enroll_labeled(&store, "nr-r3-legacy", 81, &["os:linux", "arch:x86_64"]);
+    let capable = enroll_labeled(&store, "nr-r3-capable", 82, &["os:linux", "arch:x86_64"]);
+    let zero = "0".repeat(40);
+    let behind = beat_body(Some(zero.as_str()), None);
+    let mut admin = common::admin(&schema);
+
+    // 1. The legacy node claims the one slot and receives the offer.
+    let answer = beat(&store, &legacy, 1, &behind);
+    assert!(answer.get("release").is_some(), "legacy claims: {answer}");
+    assert_eq!(offer_slot(&mut admin), (Some(legacy.clone()), Some(1)));
+    let claimed_at = offer_at_ms(&mut admin);
+    assert!(
+        server_now(&mut admin) - claimed_at < 5_000,
+        "the claim stamps v_now"
+    );
+
+    // 2. Repeated ordinary beats do not advance offer_at_ms. The slot is
+    // backdated to 100 s ago (aged but inside the 180 s TTL), so the exact
+    // equality below pins the no-refresh write rather than clock jitter.
+    age_offer(&mut admin, 100_000);
+    let aged_at = offer_at_ms(&mut admin);
+    for seq in 2..=4 {
+        let answer = beat(&store, &legacy, seq, &behind);
+        assert!(
+            answer.get("release").is_some(),
+            "the same holder is re-offered on ordinary beats: {answer}"
+        );
+        assert_eq!(
+            offer_at_ms(&mut admin),
+            aged_at,
+            "ordinary beat {seq} must not refresh offer_at_ms"
+        );
+    }
+
+    // 3. Age the slot past the TTL and beat the legacy node again: the
+    // expiry transition cools the old holder and frees the triplet; the
+    // cooldown gate withholds the offer from this very beat.
+    age_offer(&mut admin, 181_000);
+    let now_before = server_now(&mut admin);
+    let answer = beat(&store, &legacy, 5, &behind);
+    assert_eq!(answer["ok"], true, "the cooled beat is still a valid ack");
+    assert!(
+        answer.get("release").is_none(),
+        "the expired legacy holder's post-expiry beat is cooled: {answer}"
+    );
+    assert_eq!(
+        offer_slot(&mut admin),
+        (None, None),
+        "the expiry transition clears the reservation triplet"
+    );
+    let cooldowns = cooldown_map(&mut admin);
+    let until = cooldowns[&legacy]
+        .as_i64()
+        .expect("the legacy cooldown expiry is stamped as a number");
+    let now_after = server_now(&mut admin);
+    assert!(
+        until >= now_before + 180_000 - 10_000 && until <= now_after + 180_000 + 10_000,
+        "cooldown[{legacy}] = now + 180000, got {until} around {now_before}..{now_after}"
+    );
+
+    // 4. The legacy node beating first again remains cooldown-blocked and
+    // cannot re-claim ahead of a capable node.
+    let answer = beat(&store, &legacy, 6, &behind);
+    assert!(
+        answer.get("release").is_none(),
+        "an active cooldown blocks the legacy re-claim: {answer}"
+    );
+    assert_eq!(offer_slot(&mut admin), (None, None));
+
+    // 5. The upgrade-capable node claims the expired reservation at once.
+    let answer = beat(&store, &capable, 1, &behind);
+    let offer = answer
+        .get("release")
+        .expect("the capable node claims the freed slot immediately");
+    assert_eq!(offer["seq"], 1);
+    assert_eq!(offer["tag"], "v0.7.0");
+    assert_eq!(
+        offer_slot(&mut admin),
+        (Some(capable.clone()), Some(1)),
+        "the capable node owns the slot"
+    );
+    let cooldowns = cooldown_map(&mut admin);
+    assert!(
+        cooldowns.get(&legacy).is_some(),
+        "the legacy cooldown entry survives the new claim: {cooldowns}"
+    );
+    assert!(
+        cooldowns.get(&capable).is_none(),
+        "a fresh claim drops the claimer's cooldown entry: {cooldowns}"
+    );
+
+    // 6. Backdate the capable holder's slot past the TTL, then report
+    // matching active `upgrading` progress for seq 1. The holder-progress
+    // check prevents the expiry->cooldown transition; the progress branch
+    // alone refreshes offer_at_ms and keeps the slot.
+    age_offer(&mut admin, 200_000);
+    let backdated = offer_at_ms(&mut admin);
+    let upgrading = json!({"seq": 1, "state": "upgrading", "build_sha": TARGET_SHA});
+    let answer = beat(
+        &store,
+        &capable,
+        2,
+        &beat_body(Some(zero.as_str()), Some(upgrading)),
+    );
+    assert!(
+        answer.get("release").is_none(),
+        "the upgrading beat is fleet-halted and gets no offer: {answer}"
+    );
+    assert_eq!(
+        offer_slot(&mut admin),
+        (Some(capable.clone()), Some(1)),
+        "the progressing holder retains the slot"
+    );
+    let refreshed = offer_at_ms(&mut admin);
+    assert!(
+        refreshed > backdated,
+        "the matching progress beat refreshes offer_at_ms: {backdated} -> {refreshed}"
+    );
+    let age_ms = server_now(&mut admin) - refreshed;
+    assert!(
+        (0..10_000).contains(&age_ms),
+        "the refreshed stamp is server-now-ish, age {age_ms} ms"
+    );
+    let cooldowns = cooldown_map(&mut admin);
+    assert!(
+        cooldowns.get(&capable).is_none(),
+        "a progress beat clears its own cooldown entry: {cooldowns}"
+    );
+    assert!(
+        cooldowns.get(&legacy).is_some(),
+        "the other node's cooldown entry is untouched: {cooldowns}"
+    );
+}
+
+/// R3 P1#1 guarantees (b)/(c) plus map pruning: the expiry transition prunes
+/// entries at/past `v_now` while keeping unrelated active entries; an active
+/// cooldown blocks the same node's ordinary beats; once its entry has
+/// expired the lone node retries and re-claims (the transient-hiccup case).
+#[test]
+fn r3_cooldown_prunes_expired_entries_and_lone_node_retries() {
+    let (store, schema) = common::store("nr_r3_cool_retry");
+    store
+        .set_node_release("v0.7.0", TARGET_SHA, &assets_amd_arm())
+        .expect("publish seq 1");
+    let node = enroll_labeled(&store, "nr-r3-retry", 83, &["os:linux", "arch:x86_64"]);
+    let zero = "0".repeat(40);
+    let behind = beat_body(Some(zero.as_str()), None);
+    let mut admin = common::admin(&schema);
+
+    // The lone node claims the slot.
+    let answer = beat(&store, &node, 1, &behind);
+    assert!(
+        answer.get("release").is_some(),
+        "lone node claims: {answer}"
+    );
+    assert_eq!(offer_slot(&mut admin), (Some(node.clone()), Some(1)));
+
+    // Seed the cooldown map with one stale entry (must be pruned) and one
+    // unrelated active entry (must survive), then age the held slot past TTL.
+    admin
+        .execute(
+            "update spawn_node_release set offer_cooldowns = jsonb_build_object(\
+             'ghost-old', spawn_now_ms() - 1000, \
+             'ghost-future', spawn_now_ms() + 60000) where id = 1",
+            &[],
+        )
+        .unwrap();
+    age_offer(&mut admin, 181_000);
+
+    // The expiry transition prunes ghost-old, keeps ghost-future and adds
+    // the holder's fresh entry; this beat is cooled and gets no release.
+    let answer = beat(&store, &node, 2, &behind);
+    assert!(
+        answer.get("release").is_none(),
+        "the holder enters cooldown on expiry: {answer}"
+    );
+    assert_eq!(offer_slot(&mut admin), (None, None));
+    let cooldowns = cooldown_map(&mut admin);
+    assert!(
+        cooldowns.get("ghost-old").is_none(),
+        "expired cooldown entries are pruned: {cooldowns}"
+    );
+    assert!(
+        cooldowns.get("ghost-future").is_some(),
+        "unrelated active entries survive pruning: {cooldowns}"
+    );
+    assert!(
+        cooldowns[&node].as_i64().is_some(),
+        "the expired holder is cooled: {cooldowns}"
+    );
+
+    // The active cooldown blocks the same node's next ordinary beat.
+    let answer = beat(&store, &node, 3, &behind);
+    assert!(
+        answer.get("release").is_none(),
+        "an active cooldown blocks the next beat: {answer}"
+    );
+
+    // Simulate the cooldown TTL elapsing for this node only.
+    admin
+        .execute(
+            "update spawn_node_release set offer_cooldowns = \
+             offer_cooldowns || jsonb_build_object($1::text, spawn_now_ms() - 1) where id = 1",
+            &[&node],
+        )
+        .unwrap();
+
+    // Guarantee (c): the transiently hiccuping lone node retries after the
+    // cooldown expires and re-claims the same seq.
+    let answer = beat(&store, &node, 4, &behind);
+    let offer = answer
+        .get("release")
+        .expect("the lone node retries after its cooldown expires");
+    assert_eq!(offer["seq"], 1);
+    assert_eq!(
+        offer_slot(&mut admin),
+        (Some(node.clone()), Some(1)),
+        "the retry re-arms the slot"
+    );
+    let cooldowns = cooldown_map(&mut admin);
+    assert!(
+        cooldowns.get(&node).is_none(),
+        "the re-claim removes the node's expired entry: {cooldowns}"
+    );
+    assert!(
+        cooldowns.get("ghost-future").is_some(),
+        "the unrelated active entry is still untouched: {cooldowns}"
+    );
+}
+
+/// R3 P1#1 cooldown exception: a beat reporting matching active
+/// `upgrading` progress clears the beating node's cooldown entry even when
+/// the slot is already empty (the progress branch rewrites the map), while
+/// the fleet-wide upgrading gate still withholds the offer.
+#[test]
+fn r3_matching_progress_clears_an_active_cooldown_entry() {
+    let (store, schema) = common::store("nr_r3_cool_prog");
+    store
+        .set_node_release("v0.7.0", TARGET_SHA, &assets_amd_arm())
+        .expect("publish seq 1");
+    let node = enroll_labeled(&store, "nr-r3-prog", 84, &["os:linux", "arch:x86_64"]);
+    let zero = "0".repeat(40);
+    let behind = beat_body(Some(zero.as_str()), None);
+    let mut admin = common::admin(&schema);
+
+    let answer = beat(&store, &node, 1, &behind);
+    assert!(answer.get("release").is_some());
+    age_offer(&mut admin, 181_000);
+    let answer = beat(&store, &node, 2, &behind);
+    assert!(answer.get("release").is_none(), "expiry cools the holder");
+    assert!(cooldown_map(&mut admin).get(&node).is_some());
+
+    let upgrading = json!({"seq": 1, "state": "upgrading", "build_sha": TARGET_SHA});
+    let answer = beat(
+        &store,
+        &node,
+        3,
+        &beat_body(Some(zero.as_str()), Some(upgrading)),
+    );
+    assert!(
+        answer.get("release").is_none(),
+        "a fresh upgrading beat is fleet-halted: {answer}"
+    );
+    let cooldowns = cooldown_map(&mut admin);
+    assert!(
+        cooldowns.get(&node).is_none(),
+        "matching upgrade progress clears the active cooldown entry: {cooldowns}"
+    );
+    assert_eq!(
+        offer_slot(&mut admin),
+        (None, None),
+        "a progress beat does not arm a claim by itself"
+    );
+}
+
+/// The exact `spawn_node_release` shape shipped by R2 head `f6cdd51d7`
+/// (PR#464 R2): the tag grammar is an unnamed column CHECK, so PostgreSQL
+/// auto-names it `spawn_node_release_tag_check` (and its regex accepts the
+/// bare literal `"v"` by backtracking); there is no `offer_cooldowns` column.
+const LEGACY_R2_RELEASE_DDL: &str = r"
+create table if not exists spawn_node_release (
+    id integer primary key check (id = 1),
+    seq bigint not null check (seq >= 1),
+    tag text not null check (tag ~ '^v?[A-Za-z0-9._-]{1,64}$'),
+    build_sha text not null check (build_sha ~ '^[0-9a-f]{7,64}$'),
+    assets jsonb not null default '{}'::jsonb
+        check (jsonb_typeof(assets) = 'object'),
+    updated_at_ms bigint not null default 0,
+    offer_node_id text,
+    offer_seq bigint,
+    offer_at_ms bigint,
+    constraint spawn_node_release_offer_triplet_chk check (
+        (offer_node_id is null and offer_seq is null and offer_at_ms is null)
+        or (offer_node_id is not null and offer_seq is not null and offer_at_ms is not null
+            and offer_seq >= 1 and offer_at_ms >= 0))
+);
+";
+
+/// R3 migration test: a schema holding the R2-shaped ledger (with a live
+/// row) applies the current `schema.sql` three times idempotently; the
+/// cooldown column appears with the object default, the auto-named legacy
+/// tag CHECK is replaced by the named parity constraint that rejects bare
+/// `"v"`, and both the table CHECK and the owner RPC enforce the tightened
+/// grammar (`"v"` rejected with 23514/22023; `"vv"` accepted, matching
+/// Rust's strip-one-leading-`v` rule).
+#[test]
+#[allow(clippy::too_many_lines)] // migration + constraint/RPC assertions form one idempotency scenario
+fn r3_migrates_the_r2_ledger_table_idempotently() {
+    let schema = common::Schema::new("nr_r3_mig");
+    let name = schema.name().to_string();
+    let mut admin = common::admin(&schema);
+    admin
+        .batch_execute(&format!(
+            "{}; set search_path to {name}; {LEGACY_R2_RELEASE_DDL}",
+            spawn_postgres::made_schema_sql(&name),
+        ))
+        .expect("create the schema and the R2 legacy ledger");
+    admin
+        .execute(
+            "insert into spawn_node_release \
+             (id, seq, tag, build_sha, assets, updated_at_ms) \
+             values (1, 1, 'v0.7.0', $1, $2, 1700000000000)",
+            &[&TARGET_SHA, &json!({"linux/amd64": digest('a')})],
+        )
+        .expect("a legacy row is present before migration");
+
+    // `tests/node_release.rs` sits one directory below the crate root, so
+    // the schema path is `../sql/schema.sql` (the `common/mod.rs` helper
+    // uses `../../sql` because it lives one level deeper).
+    let schema_sql = include_str!("../sql/schema.sql");
+    for apply in 1..=2 {
+        admin
+            .batch_execute(&format!("set search_path to {name}; {schema_sql}"))
+            .unwrap_or_else(|error| panic!("R3 schema apply #{apply} must be idempotent: {error}"));
+    }
+
+    // The R3 column exists as jsonb and the surviving legacy row got `{}`.
+    let data_type: String = admin
+        .query_one(
+            "select data_type from information_schema.columns \
+             where table_schema = current_schema() \
+               and table_name = 'spawn_node_release' \
+               and column_name = 'offer_cooldowns'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(data_type, "jsonb", "offer_cooldowns is a jsonb column");
+    let cooldowns: Value = admin
+        .query_one(
+            "select offer_cooldowns from spawn_node_release where id = 1",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        cooldowns,
+        json!({}),
+        "the legacy row defaults to an empty map"
+    );
+    let tag: String = admin
+        .query_one("select tag from spawn_node_release where id = 1", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(tag, "v0.7.0", "the legacy row survives the migration");
+
+    // Exactly one grammar constraint with the R3 name; the auto-named R2
+    // inline check is gone (not duplicated).
+    let grammar_count: i64 = admin
+        .query_one(
+            "select count(*) from pg_constraint \
+             where conrelid = 'spawn_node_release'::regclass \
+               and conname = 'spawn_node_release_tag_grammar_chk'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(grammar_count, 1, "the R3 grammar constraint exists once");
+    let legacy_count: i64 = admin
+        .query_one(
+            "select count(*) from pg_constraint \
+             where conrelid = 'spawn_node_release'::regclass \
+               and conname = 'spawn_node_release_tag_check'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(legacy_count, 0, "the auto-named R2 tag check was replaced");
+
+    // The migrated TABLE CHECK rejects the bare literal "v" (23514).
+    let error = admin
+        .execute("update spawn_node_release set tag = 'v' where id = 1", &[])
+        .expect_err("the migrated grammar CHECK rejects bare \"v\"");
+    assert_eq!(
+        error.code(),
+        Some(&SqlState::CHECK_VIOLATION),
+        "bare v must violate the table check: {error}"
+    );
+
+    // The owner RPC applies the same grammar with 22023 before any write.
+    let error = admin
+        .query_one(
+            "select spawn_node_set_release('v', $1, $2)",
+            &[&TARGET_SHA, &json!({"linux/amd64": digest('a')})],
+        )
+        .expect_err("the RPC rejects bare \"v\"");
+    assert_eq!(
+        error.code(),
+        Some(&SqlState::INVALID_PARAMETER_VALUE),
+        "bare v must be a 22023 parameter error: {error}"
+    );
+
+    // "vv" is accepted by all three grammars: Rust strips exactly one
+    // leading lowercase v and validates the remaining body "v".
+    let row: Value = admin
+        .query_one(
+            "select spawn_node_set_release('vv', $1, $2)",
+            &[&TARGET_SHA, &json!({"linux/amd64": digest('a')})],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(row["tag"], "vv");
+    let tag: String = admin
+        .query_one("select tag from spawn_node_release where id = 1", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(tag, "vv", "the table CHECK accepts the double-v tag");
+
+    // A third re-apply after the grammar swap stays green (the DO block's
+    // guard sees the named constraint and does not touch the legacy name).
+    admin
+        .batch_execute(&format!("set search_path to {name}; {schema_sql}"))
+        .expect("a third schema apply after migration is idempotent");
 }

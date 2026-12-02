@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 use spawn_postgres::{ActiveRemoteJobRefs, NodeRelease};
 
 use super::blobs::{
-    ArtifactSweepCtx, protect_node_release, protect_registry_manifest, prune_artifact_blobs,
-    sweep_artifacts_cache_and_tmp,
+    ArtifactSweepCtx, RELEASE_GC_LOCK_FILE, protect_node_release, protect_registry_manifest,
+    prune_artifact_blobs, sweep_artifacts_cache_and_tmp,
 };
 use super::paths::{
     age_exceeds, max_dir_mtime_no_follow, remove_verified_entry, verified_child_path,
@@ -133,7 +133,7 @@ fn prune_node_artifacts(
         if name.starts_with('.')
             || matches!(
                 name.as_str(),
-                "registry-manifest.json" | "sha256" | "blake3"
+                "registry-manifest.json" | "sha256" | "blake3" | RELEASE_GC_LOCK_FILE
             )
             || meta.file_type().is_symlink()
         {
@@ -154,7 +154,7 @@ fn prune_node_artifacts(
 }
 
 #[allow(clippy::too_many_arguments)] // sweep inputs are independent and passed positionally by the GC orchestrator/tests
-pub(super) fn sweep_artifacts(
+pub(crate) fn sweep_artifacts(
     artifacts_dir: &Path,
     results_dir: &Path,
     artifact_retention_days: u64,

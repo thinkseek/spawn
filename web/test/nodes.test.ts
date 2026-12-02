@@ -545,20 +545,19 @@ test("rolloutOf fails closed on malformed or unknown projections", () => {
 
 test("rolloutOf validates release tag grammar aligned to the SQL CHECK", () => {
   const target = "0123456789abcdef0123456789abcdef01234567";
-  // Accepted: the same alphabet/bounds as `^v?[A-Za-z0-9._-]{1,64}$` and
-  // the Rust `valid_tag` (optional single leading v, 1..=64 body chars).
-  // Note the literal SQL regex also matches the bare string "v": its
-  // optional `v?` backtracks and the body class consumes the `v` (verified
-  // against Postgres). The Rust publisher's `valid_tag` is stricter there
-  // (strips one leading v and requires a 1..=64 body) and pins bare "v" as
-  // invalid in crates/spawn-cli release tests; the web projection mirrors
-  // the SQL CHECK grammar exactly.
+  // Accepted: the same alphabet/bounds as the R3 SQL CHECK
+  // (`tag <> 'v' and tag ~ '^v?[A-Za-z0-9._-]{1,64}$'`) and the Rust
+  // `valid_tag`/`is_release_tag` (strip exactly one optional leading v, then
+  // 1..=64 body chars). R3 closes the bare-"v" backtracking divergence in
+  // all three grammars: the plain regex accepts "v" because the optional
+  // `v?` matches empty and the body class consumes the v, so SQL adds
+  // `tag <> 'v'` and the web regex adds `(?!v$)`. `"vv"` stays accepted by
+  // all three (Rust strips one v and validates the body "v").
   const goodTags = [
     "v0.7.0",
     "0.1.7",
     "v1",
     "v-",
-    "v",
     "vv",
     "release-2026.12.02_rc1",
     `v${"a".repeat(64)}`,
@@ -576,9 +575,11 @@ test("rolloutOf validates release tag grammar aligned to the SQL CHECK", () => {
       `accept rolled_back ${tag}`,
     );
   }
-  // Rejected: whitespace/control/path/separator chars and overlong/empty.
-  // The raw value is tested (no trim), so trailing newline/space must fail.
+  // Rejected: the bare literal "v" (R3 parity), whitespace/control/path/
+  // separator chars and overlong/empty. The raw value is tested (no trim),
+  // so trailing newline/space must fail.
   const badTags = [
+    "v",
     "v0.7.0 bad",
     "v0.7.0\n",
     "v0.7.0\r\n",

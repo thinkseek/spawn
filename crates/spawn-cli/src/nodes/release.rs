@@ -334,6 +334,69 @@ fn open_regular_no_follow(path: &Path) -> Result<fs::File, String> {
     Ok(file)
 }
 
+/// Read a small owner-authored manifest (`SHA256SUMS`, `RELEASE.json`)
+/// through an `O_NOFOLLOW` fd and require a regular file. A missing path
+/// yields `Ok(None)` so callers keep their existing fallback semantics; a
+/// symlink or a non-regular final component is a hard error. Deep directory
+/// components are covered by the release-dir containment walk; the explicit
+/// openat2 directory-fd refactor is out of scope for R3.
+fn read_manifest_no_follow(path: &Path) -> Result<Option<String>, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nofollow_flags())
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!("open {} with O_NOFOLLOW: {error}", path.display()));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("fstat {}: {error}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "{} is not a regular non-symlink manifest",
+            path.display()
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    Ok(Some(text))
+}
+
+/// R3 P2: validate the shape of `RELEASE.json`. The publisher only reads the
+/// flat `build_sha` field, but the manifest is owner-authored and travels
+/// with the release directory; reject any object key containing `/`
+/// (recursively, including inside arrays) so a hostile or confused manifest
+/// cannot smuggle path-shaped sibling keys that later tooling might resolve
+/// relative to the release dir.
+fn validate_release_json_keys(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if key.contains('/') {
+                    return Err(format!(
+                        "RELEASE.json key {key:?} must not contain '/' (manifest keys are flat)"
+                    ));
+                }
+                validate_release_json_keys(child)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_release_json_keys(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Hash an already-open file by reading it from offset 0.
 fn hash_open_file(file: &mut fs::File) -> Result<String, String> {
     file.seek(SeekFrom::Start(0))
@@ -719,19 +782,18 @@ fn resolve_build_sha(
         return Ok(sha.to_string());
     }
     let json_path = dir.join("RELEASE.json");
-    match fs::read_to_string(&json_path) {
-        Ok(raw) => {
-            let value: Value = serde_json::from_str(&raw)
-                .map_err(|error| format!("{} is not valid JSON: {error}", json_path.display()))?;
-            let sha = value
-                .get("build_sha")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{} has no string \"build_sha\"", json_path.display()))?;
-            validate_build_sha(sha)?;
-            return Ok(sha.to_string());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("read {}: {error}", json_path.display())),
+    // R3 P2: read RELEASE.json through O_NOFOLLOW and reject path-shaped
+    // sibling keys before trusting `build_sha`.
+    if let Some(raw) = read_manifest_no_follow(&json_path)? {
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|error| format!("{} is not valid JSON: {error}", json_path.display()))?;
+        validate_release_json_keys(&value)?;
+        let sha = value
+            .get("build_sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{} has no string \"build_sha\"", json_path.display()))?;
+        validate_build_sha(sha)?;
+        return Ok(sha.to_string());
     }
     let staged = staged_amd64.ok_or_else(|| {
         format!(
@@ -786,8 +848,10 @@ pub(super) fn publish_release(
     }
     let real_dir = ensure_real_dir(dir, "release directory")?;
     let sums_path = real_dir.join("SHA256SUMS");
-    let sums_text = fs::read_to_string(&sums_path)
-        .map_err(|error| format!("read {}: {error}", sums_path.display()))?;
+    // R3 P2: open the manifest through O_NOFOLLOW so a symlinked
+    // SHA256SUMS cannot redirect the strict parse.
+    let sums_text = read_manifest_no_follow(&sums_path)?
+        .ok_or_else(|| format!("missing {}", sums_path.display()))?;
     let sums = parse_sha256sums(&sums_text)?;
     // P1#3/P1#4/P1#5: strict containment + digest verification + CAS
     // staging (with reuse mtime refresh) all happen before any execution or
@@ -821,13 +885,21 @@ pub(super) fn release_command(words: &[String]) -> Result<i32, String> {
             dir,
             build_sha,
         } => {
-            let store = open_store()?;
             let dir_path = match dir {
                 Some(path) => PathBuf::from(path),
                 None => std::env::current_dir()
                     .map_err(|error| format!("current working directory: {error}"))?,
             };
             let artifacts_root = resolve_artifacts_dir()?;
+            // R3 P1#2: serialize the CAS reuse/presence check + staging and
+            // the `spawn_node_set_release` ledger commit against `spawn gc`
+            // blob pruning. The dedicated `.release-gc.lock` flock is taken
+            // BEFORE opening Postgres — the same file-lock -> DB order the GC
+            // path uses in `gc::standard_sweeps` — so the two paths cannot
+            // deadlock. The guard is held across `publish_release` (the
+            // ledger write is its last step) and released at this arm's end.
+            let _release_gc_lock = crate::gc::acquire_release_gc_lock(&artifacts_root)?;
+            let store = open_store()?;
             let release = publish_release(
                 &store,
                 &tag,
@@ -855,7 +927,11 @@ pub(super) fn release_command(words: &[String]) -> Result<i32, String> {
 mod tests {
     #![allow(clippy::disallowed_methods)]
 
+    use std::sync::Arc;
+    use std::thread;
+
     use super::*;
+    use spawn_postgres::ActiveRemoteJobRefs;
     use spawn_postgres::testing::TestSchema;
 
     /// A unique temp directory removed on drop.
@@ -1581,5 +1657,379 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
         assert!(store.node_release().unwrap().is_none());
         // Clearing again is idempotent (None).
         assert_eq!(store.clear_node_release().unwrap(), None);
+    }
+
+    // ── R3 P2: manifest hardening (tag parity is covered in web + SQL) ──
+
+    #[test]
+    fn release_json_validation_rejects_slash_shaped_keys() {
+        let good = serde_json::json!({
+            "build_sha": "0123456789abcdef0123456789abcdef01234567",
+            "tag": "v0.7.0",
+            "nested": {"flat": 1, "ok": [true, null, "x"]},
+        });
+        validate_release_json_keys(&good).expect("flat and nested-flat keys accepted");
+
+        for bad in [
+            serde_json::json!({
+                "build_sha": "0123456789abcdef0123456789abcdef01234567",
+                "../evil": 1
+            }),
+            serde_json::json!({"nested": {"a/b": 1}}),
+            serde_json::json!({"items": [{"x/y": 2}]}),
+            serde_json::json!({"a": {"b": [{"c/d": 3}]}}),
+        ] {
+            let err = validate_release_json_keys(&bad)
+                .expect_err("a slash-shaped manifest key is rejected");
+            assert!(err.contains("must not contain '/'"), "{err}");
+        }
+    }
+
+    #[test]
+    fn manifest_reader_reads_regular_and_refuses_symlink_and_missing() {
+        let dir = TempDir::new("manifest-nofollow");
+        let regular = dir.path().join("SHA256SUMS");
+        fs::write(
+            &regular,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  \
+             spawn-node-linux-amd64\n",
+        )
+        .unwrap();
+        let text = read_manifest_no_follow(&regular)
+            .expect("read regular manifest")
+            .expect("present manifest");
+        assert!(text.contains("spawn-node-linux-amd64"));
+
+        // A missing manifest keeps the caller's fallback semantics (Ok(None)).
+        assert!(
+            read_manifest_no_follow(&dir.path().join("RELEASE.json"))
+                .expect("missing manifest is Ok(None)")
+                .is_none()
+        );
+
+        // A symlinked final component is refused by O_NOFOLLOW even though
+        // its target is a perfectly regular owner file.
+        let target_dir = TempDir::new("manifest-nofollow-target");
+        let target = target_dir.path().join("RELEASE.json");
+        fs::write(
+            &target,
+            b"{\"build_sha\":\"0123456789abcdef0123456789abcdef01234567\"}",
+        )
+        .unwrap();
+        let link = dir.path().join("RELEASE.json");
+        std::os::unix::fs::symlink(&target, &link).expect("create manifest symlink");
+        let err = read_manifest_no_follow(&link).expect_err("symlinked manifest refused");
+        assert!(
+            err.contains("O_NOFOLLOW") || err.contains("not a regular"),
+            "the refusal must name the no-follow/regular-file guard: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_build_sha_rejects_slash_key_and_accepts_clean_json() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let bad = TempDir::new("json-slash-key");
+        fs::write(
+            bad.path().join("RELEASE.json"),
+            format!(r#"{{"build_sha":"{sha}","../spawn-node-linux-amd64":"pwn"}}"#),
+        )
+        .unwrap();
+        let err = resolve_build_sha(bad.path(), None, None)
+            .expect_err("a slash sibling key fails build-SHA resolution");
+        assert!(err.contains("must not contain '/'"), "{err}");
+
+        let clean = TempDir::new("json-clean");
+        fs::write(
+            clean.path().join("RELEASE.json"),
+            format!(r#"{{"build_sha":"{sha}"}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_build_sha(clean.path(), None, None)
+                .expect("a clean RELEASE.json resolves its build_sha"),
+            sha
+        );
+    }
+
+    // ── R3 P1#2: publish vs GC blob pruning serialization ──
+
+    /// One round's unique release tree plus a pre-aged CAS copy, shared by
+    /// the deterministic interleaving tests and the threaded race test.
+    struct RaceFixture {
+        _art: TempDir,
+        _results: TempDir,
+        _rel: TempDir,
+        art: PathBuf,
+        results: PathBuf,
+        rel: PathBuf,
+        blob: PathBuf,
+        hex: String,
+        tag: String,
+        build_sha: String,
+    }
+
+    fn race_fixture(label: &str, round: u32) -> RaceFixture {
+        let art_dir = TempDir::new(&format!("{label}-art-{round}"));
+        let results_dir = TempDir::new(&format!("{label}-results-{round}"));
+        let rel_dir = TempDir::new(&format!("{label}-rel-{round}"));
+        let art = art_dir.path().to_path_buf();
+        let results = results_dir.path().to_path_buf();
+        let rel = rel_dir.path().to_path_buf();
+        let bytes = format!("r3 {label} round {round} unique release payload\n").into_bytes();
+        let hex = sha256_hex(&bytes);
+        fs::write(rel_dir.path().join("spawn-node-linux-amd64"), &bytes).unwrap();
+        fs::write(
+            rel_dir.path().join("SHA256SUMS"),
+            format!("{hex}  spawn-node-linux-amd64\n"),
+        )
+        .unwrap();
+        let blob = art.join("sha256").join(&hex[..2]).join(&hex);
+        fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        fs::write(&blob, &bytes).unwrap();
+        // The pre-staged CAS copy is 30 days old, past the 7-day retention:
+        // an unprotected sweep would unlink it.
+        let old = SystemTime::now() - std::time::Duration::from_hours(720);
+        let aged = fs::OpenOptions::new().write(true).open(&blob).unwrap();
+        aged.set_modified(old).unwrap();
+        drop(aged);
+        let tag = format!("v0.7.{round}");
+        let build_sha = format!("0123456789abcdef0123456789abcdef{round:08x}");
+        RaceFixture {
+            _art: art_dir,
+            _results: results_dir,
+            _rel: rel_dir,
+            art,
+            results,
+            rel,
+            blob,
+            hex,
+            tag,
+            build_sha,
+        }
+    }
+
+    /// Re-open a committed CAS blob through O_NOFOLLOW and verify its hash.
+    fn assert_blob_intact(blob: &Path, hex: &str) {
+        assert!(
+            blob.is_file(),
+            "the committed release's CAS file must exist: {}",
+            blob.display()
+        );
+        let mut file = open_regular_no_follow(blob).expect("open committed blob O_NOFOLLOW");
+        let actual = hash_open_file(&mut file).expect("hash committed blob");
+        assert_eq!(
+            actual, hex,
+            "the committed CAS file must re-hash to the ledger digest"
+        );
+    }
+
+    /// Interleaving 1: GC holds the release/GC lock and unlinks the expired,
+    /// unprotected blob BEFORE publish acquires the lock. Publish then finds
+    /// the blob absent and freshly re-stages it, committing the ledger last;
+    /// the committed CAS file must exist with a valid SHA-256.
+    #[test]
+    fn r3_interleave_gc_unlinks_before_publish_restages() {
+        let schema = TestSchema::new("pr350_r3_il_gc_first");
+        let store = schema.store();
+        let fx = race_fixture("il_gc_first", 0);
+
+        // GC critical section as `gc::standard_sweeps` runs it: the lock is
+        // taken before any DB use; here no release is armed yet.
+        let gc_lock = crate::gc::acquire_release_gc_lock(&fx.art).expect("gc lock");
+        let refs = ActiveRemoteJobRefs::default();
+        let mut warnings = Vec::new();
+        let gc_outcome = crate::gc::sweep_artifacts(
+            &fx.art,
+            &fx.results,
+            7,
+            true,
+            Some(&refs),
+            None,
+            SystemTime::now(),
+            &mut warnings,
+        )
+        .expect("gc sweep");
+        assert!(warnings.is_empty(), "gc warnings: {warnings:?}");
+        assert_eq!(
+            gc_outcome.pruned_artifacts,
+            vec![format!("sha256/{}/{}", &fx.hex[..2], fx.hex)],
+            "GC unlinks the expired unprotected pre-staged blob"
+        );
+        assert!(
+            !fx.blob.exists(),
+            "the GC-first interleaving really unlinks"
+        );
+        drop(gc_lock);
+
+        // Publish critical section: same lock, then stage (absent blob ->
+        // fresh copy) and the ledger commit as the LAST step.
+        let pub_lock = crate::gc::acquire_release_gc_lock(&fx.art).expect("publish lock");
+        let published = publish_release(&store, &fx.tag, &fx.rel, Some(&fx.build_sha), &fx.art)
+            .expect("publish after the GC unlink re-stages the blob");
+        drop(pub_lock);
+
+        assert_eq!(published.tag, fx.tag);
+        assert_eq!(
+            published.assets.get("linux/amd64").map(String::as_str),
+            Some(format!("sha256:{}", fx.hex).as_str())
+        );
+        assert_blob_intact(&fx.blob, &fx.hex);
+        let ledger = store
+            .node_release()
+            .unwrap()
+            .expect("the ledger is committed");
+        assert_eq!(ledger.tag, fx.tag);
+        assert!(
+            ledger
+                .asset_digests()
+                .any(|digest| digest == format!("sha256:{}", fx.hex)),
+            "the committed ledger references the re-staged digest"
+        );
+    }
+
+    /// Interleaving 2: publish commits the release (its CAS reuse path also
+    /// touches the blob mtime) BEFORE GC reads the ledger. The test then
+    /// backdates the committed blob again so the age gate alone would reap
+    /// it; GC with the committed ledger must preserve it via the protected
+    /// snapshot and the unlink-site release re-check.
+    #[test]
+    fn r3_interleave_publish_commits_before_gc_preserves() {
+        let schema = TestSchema::new("pr350_r3_il_pub_first");
+        let store = schema.store();
+        let fx = race_fixture("il_pub_first", 1);
+
+        let pub_lock = crate::gc::acquire_release_gc_lock(&fx.art).expect("publish lock");
+        let published = publish_release(&store, &fx.tag, &fx.rel, Some(&fx.build_sha), &fx.art)
+            .expect("publish before GC");
+        drop(pub_lock);
+        assert_blob_intact(&fx.blob, &fx.hex);
+
+        // Re-age the committed blob past retention: survival can only come
+        // from the ledger digest protection, not the reuse mtime touch.
+        let old = SystemTime::now() - std::time::Duration::from_hours(720);
+        let aged = fs::OpenOptions::new().write(true).open(&fx.blob).unwrap();
+        aged.set_modified(old).unwrap();
+        drop(aged);
+
+        let gc_lock = crate::gc::acquire_release_gc_lock(&fx.art).expect("gc lock");
+        let release = store.node_release().unwrap().expect("the committed ledger");
+        let refs = ActiveRemoteJobRefs::default();
+        let mut warnings = Vec::new();
+        let outcome = crate::gc::sweep_artifacts(
+            &fx.art,
+            &fx.results,
+            7,
+            true,
+            Some(&refs),
+            Some(&release),
+            SystemTime::now(),
+            &mut warnings,
+        )
+        .expect("gc after the publish commit");
+        drop(gc_lock);
+
+        assert!(warnings.is_empty(), "gc warnings: {warnings:?}");
+        assert!(
+            outcome.pruned_artifacts.is_empty(),
+            "the committed release blob is protected even when aged: {:?}",
+            outcome.pruned_artifacts
+        );
+        assert_blob_intact(&fx.blob, &fx.hex);
+        assert_eq!(published.seq, release.seq);
+    }
+
+    /// R3 P1#2 concurrency regression: twelve rounds of REAL concurrent
+    /// publish and GC threads, each running the production lock protocol
+    /// (acquire `.release-gc.lock` -> Postgres -> stage/commit or ledger
+    /// read + sweep) over a pre-aged expired CAS blob. The flock serializes
+    /// the critical sections, so each round is exactly one of the two
+    /// interleavings pinned deterministically by the sibling tests; the
+    /// invariant must hold after EVERY round: the committed release's CAS
+    /// file exists and re-hashes to its ledger digest.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r3_concurrent_publish_and_gc_never_loses_committed_blob() {
+        let schema = TestSchema::new("pr350_r3_lock_race");
+        let store = Arc::new(schema.store());
+        let rounds = 12u32;
+
+        for round in 0..rounds {
+            let fx = race_fixture("lock_race", round);
+            let hex = fx.hex.clone();
+
+            // Publish side: the lock is acquired before any Postgres use,
+            // matching `release_command`'s Publish arm. Each thread owns its
+            // own path/string clones (the flock serializes the sections).
+            let publish_store = Arc::clone(&store);
+            let publish_art = fx.art.clone();
+            let publish_rel = fx.rel.clone();
+            let publish_tag = fx.tag.clone();
+            let publish_sha = fx.build_sha.clone();
+            let publisher = thread::spawn(move || -> Result<(), String> {
+                let _lock = crate::gc::acquire_release_gc_lock(&publish_art)?;
+                publish_release(
+                    &publish_store,
+                    &publish_tag,
+                    &publish_rel,
+                    Some(&publish_sha),
+                    &publish_art,
+                )?;
+                Ok(())
+            });
+
+            // GC side: same lock, then the ledger read and the apply sweep,
+            // matching `gc::standard_sweeps`'s artifact branch.
+            let gc_store = Arc::clone(&store);
+            let gc_art = fx.art.clone();
+            let gc_results = fx.results.clone();
+            let gc = thread::spawn(move || -> Result<(Vec<String>, Vec<String>), String> {
+                let _lock = crate::gc::acquire_release_gc_lock(&gc_art)?;
+                let release = gc_store.node_release().map_err(|error| error.to_string())?;
+                let refs = ActiveRemoteJobRefs::default();
+                let mut warnings = Vec::new();
+                let outcome = crate::gc::sweep_artifacts(
+                    &gc_art,
+                    &gc_results,
+                    7,
+                    true,
+                    Some(&refs),
+                    release.as_ref(),
+                    SystemTime::now(),
+                    &mut warnings,
+                )?;
+                Ok((outcome.pruned_artifacts, warnings))
+            });
+
+            publisher
+                .join()
+                .expect("publisher thread did not panic")
+                .expect("publish round succeeds");
+            let (_pruned, warnings) = gc
+                .join()
+                .expect("gc thread did not panic")
+                .expect("gc round succeeds");
+            assert!(
+                warnings.is_empty(),
+                "round {round} gc warnings: {warnings:?}"
+            );
+
+            // Post-join invariant: this round's committed ledger names the
+            // unique digest and the CAS file is present with valid bytes —
+            // whether GC unlinked the pre-staged copy first (publish
+            // re-staged) or publish committed first (GC preserved).
+            let ledger = store
+                .node_release()
+                .unwrap()
+                .unwrap_or_else(|| panic!("round {round}: a release must be committed"));
+            assert_eq!(ledger.tag, fx.tag, "round {round} ledger tag");
+            assert!(
+                ledger
+                    .asset_digests()
+                    .any(|digest| digest == format!("sha256:{hex}")),
+                "round {round} ledger references {hex}: {:?}",
+                ledger.assets
+            );
+            assert_blob_intact(&fx.blob, &hex);
+        }
     }
 }
