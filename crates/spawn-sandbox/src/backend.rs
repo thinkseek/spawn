@@ -1,6 +1,7 @@
 //! Sandbox backend abstraction, execution plans, and typed validation errors.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,12 @@ pub struct ExecutionPlan {
     /// Top-level launcher executable (e.g., `/usr/bin/bwrap` or `systemd-run`).
     pub program: PathBuf,
     /// Ordered argument list passed directly to `execve`.
-    pub argv: Vec<String>,
+    ///
+    /// Native [`OsString`] storage so non-UTF-8 paths (for example a mask
+    /// source or workspace containing arbitrary bytes) survive planning and
+    /// reach `Command::arg` without a `to_string_lossy()` round-trip that
+    /// would corrupt the path.
+    pub argv: Vec<OsString>,
     /// Cleaned environment handed to the top-level launcher.
     pub env: BTreeMap<String, String>,
     /// Working directory inside the sandbox (`None` => backend default, no `--chdir`).

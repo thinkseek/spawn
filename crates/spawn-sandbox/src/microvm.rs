@@ -8,13 +8,24 @@
 //! launcher can execute. The config builder is unit-tested so the eventual
 //! launcher wiring has a stable, correct contract.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{ExecutionPlan, SandboxBackend, SandboxError};
 use crate::isolation::NetworkPolicy;
 use crate::profile::{SandboxProfile, normalize_abs_path};
+
+/// Require a filesystem path to be valid UTF-8 before embedding it in the
+/// Firecracker JSON config. Non-UTF-8 paths are a clean
+/// [`SandboxError::InvalidPath`] here rather than being lossily rendered or
+/// reaching `serde_json` with an ambiguous representation.
+fn require_utf8_path<'a>(path: &'a Path, field: &str) -> Result<&'a str, SandboxError> {
+    path.to_str().ok_or_else(|| SandboxError::InvalidPath {
+        path: path.to_string_lossy().into_owned(),
+        reason: format!("{field} must be valid UTF-8 for the Firecracker JSON config"),
+    })
+}
 
 /// Supported hypervisor engines for [`MicroVmBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +120,11 @@ impl MicroVmBackend {
             let _ = normalize_abs_path(workdir)?;
         }
         let uds_path = normalize_abs_path(&self.config.vsock_uds_path)?;
+        // Validate every Path input as strict UTF-8 BEFORE constructing the
+        // JSON value so a non-UTF-8 path yields a clean typed error.
+        let kernel_image = require_utf8_path(&self.config.kernel_image, "kernel_image")?;
+        let rootfs_image = require_utf8_path(&self.config.rootfs_image, "rootfs_image")?;
+        let uds_path_str = require_utf8_path(&uds_path, "vsock_uds_path")?;
         let boot_args = format!(
             "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/spawn-vm-init spawn.net={}",
             match profile.isolation.network {
@@ -120,13 +136,13 @@ impl MicroVmBackend {
         let config_path = PathBuf::from(format!("/tmp/{}.vm.json", profile.name));
         let config = serde_json::json!({
             "boot-source": {
-                "kernel_image_path": self.config.kernel_image,
+                "kernel_image_path": kernel_image,
                 "boot_args": boot_args,
             },
             "drives": [
                 {
                     "drive_id": "rootfs",
-                    "path_on_host": self.config.rootfs_image,
+                    "path_on_host": rootfs_image,
                     "is_root_device": true,
                     "is_read_only": self.config.rootfs_mode == RootfsMode::ReadOnlyWithCowOverlay,
                 }
@@ -139,7 +155,7 @@ impl MicroVmBackend {
             "vsock": {
                 "vsock_id": "1",
                 "guest_cid": self.config.vsock_cid,
-                "uds_path": uds_path,
+                "uds_path": uds_path_str,
             },
         });
         Ok(FirecrackerConfigBundle {
@@ -188,38 +204,27 @@ impl SandboxBackend for MicroVmBackend {
         }
     }
 
-    fn plan(&self, profile: &SandboxProfile) -> Result<ExecutionPlan, SandboxError> {
-        if profile.command.is_empty() {
-            return Err(SandboxError::BackendValidation(
-                "microVM command cannot be empty".to_string(),
-            ));
-        }
-        // Validate the configuration and build the correct bundle so callers
-        // get typed validation errors, but never return an executable plan:
-        // the launcher wiring (materialize config file, start Firecracker,
-        // hand guest_command over vsock) is not implemented yet. Returning an
-        // argv that references a config file nobody writes would be a
-        // fail-open fake.
-        match self.config.hypervisor {
-            VmHypervisor::Firecracker => {
-                let _bundle = self.build_firecracker_config(profile)?;
-                Err(SandboxError::UnsupportedOnHost(
-                    "Firecracker backend cannot launch yet: the config-file \
-                     materialization and guest-command vsock handoff are not \
-                     implemented; use BwrapBackend"
-                        .to_string(),
-                ))
-            }
-            VmHypervisor::AppleVirtualization => {
-                self.validate_config()?;
-                profile.env.validate()?;
-                Err(SandboxError::UnsupportedOnHost(
-                    "Apple Virtualization backend cannot launch yet: the \
-                     config-file and guest-command handoff are not implemented; \
-                     use BwrapBackend"
-                        .to_string(),
-                ))
-            }
-        }
+    fn plan(&self, _profile: &SandboxProfile) -> Result<ExecutionPlan, SandboxError> {
+        // R2 P2-3: the microVM launcher wiring (materialize the config file,
+        // start Firecracker/Apple VZ, hand the guest command over vsock) is
+        // not implemented. Return the backend-contract error FIRST, before any
+        // command/config/profile validation, so callers can never observe a
+        // validation error from this planner and mistake it for a launchable
+        // plan. The config bundle builder remains independently tested for the
+        // eventual launcher wiring.
+        Err(match self.config.hypervisor {
+            VmHypervisor::Firecracker => SandboxError::UnsupportedOnHost(
+                "Firecracker backend cannot launch yet: the config-file \
+                 materialization and guest-command vsock handoff are not \
+                 implemented; use BwrapBackend"
+                    .to_string(),
+            ),
+            VmHypervisor::AppleVirtualization => SandboxError::UnsupportedOnHost(
+                "Apple Virtualization backend cannot launch yet: the \
+                 config-file and guest-command handoff are not implemented; \
+                 use BwrapBackend"
+                    .to_string(),
+            ),
+        })
     }
 }
