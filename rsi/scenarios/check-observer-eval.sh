@@ -1230,22 +1230,48 @@ _eip_elf_check() {
                 # so there is no globbing and spaces/metacharacters are safe.
                 # The full p_filesz read must end in NUL (the kernel requires
                 # the interpreter string to be NUL-terminated).
+                #
+                # R18 P2-2: do NOT break at the first `00`. The loop walks
+                # every one of the p_filesz tokens so `_eci_last_tok` is ALWAYS
+                # the true final (p_filesz-th) byte of the segment; the check
+                # below therefore validates the actual last byte rather than the
+                # first terminator. `_eci_seen_nul` records that a NUL was
+                # encountered; octal escapes are accumulated only for the bytes
+                # BEFORE that first NUL (the decoded interpreter path). Bytes
+                # after the first NUL are still iterated (and their final token
+                # is what `_eci_last_tok` captures) but never encoded.
                 _eci_last_tok=""
                 _eci_octesc=""
+                _eci_seen_nul=0
                 for _eci_it in $_eci_ip; do
                     _eci_last_tok=$_eci_it
                     if [ "$_eci_it" = 00 ]; then
-                        break
+                        _eci_seen_nul=1
+                        continue
                     fi
-                    _eci_dec=$(( 0x$_eci_it ))
-                    _eci_oct=$(printf '%03o' "$_eci_dec")
-                    _eci_octesc="${_eci_octesc}\\${_eci_oct}"
+                    if [ "$_eci_seen_nul" = 0 ]; then
+                        _eci_dec=$(( 0x$_eci_it ))
+                        _eci_oct=$(printf '%03o' "$_eci_dec")
+                        _eci_octesc="${_eci_octesc}\\${_eci_oct}"
+                    fi
                 done
                 if [ "$_eci_last_tok" != 00 ]; then
                     _eci_diag "PT_INTERP path in $_eci_cur is not NUL-terminated within p_filesz=$_eci_pfs"
                     return 1
                 fi
-                _eci_interp=$(printf '%b' "$_eci_octesc" 2>/dev/null) || _eci_interp=""
+                # R18 P2-1: append a literal `x` sentinel to the `printf %b`
+                # output so command substitution can never strip a trailing LF
+                # that is itself a byte of the decoded interpreter path. A
+                # PT_INTERP such as `/tmp/ld.so\n\0` names a loader whose
+                # filename ends in a newline; without the sentinel the trailing
+                # LF is eaten by `$(...)` and the preflight would stat the wrong
+                # path (the no-LF sibling), desynchronizing from the kernel
+                # exec. The sentinel is removed only from the final position.
+                _eci_interp=$(printf '%bx' "$_eci_octesc" 2>/dev/null) || _eci_interp=""
+                case "$_eci_interp" in
+                    *x) _eci_interp=${_eci_interp%x} ;;
+                    *) _eci_interp="" ;;
+                esac
                 case "$_eci_interp" in
                     /*) ;;
                     *)
@@ -1327,15 +1353,47 @@ _eh_probe_ok() {
     # normalizer is NESTED so the retained R16 extracted-probe unit harness
     # (awk from `^_eh_probe_ok()` to the first column-0 `}`) captures a
     # self-contained function.
+    # R18 P2-3: the hex normalizer is now a PURE POSIX shell function that
+    # takes the raw od text as `$1` and spawns ZERO external commands (in
+    # particular no bare `tr`). The previous implementation piped its input
+    # into a nested `tr 'A-F' 'a-f'` resolved on the candidate-controlled
+    # PATH: a `tr` shim that printed a constant (e.g. `aa`) made BOTH the
+    # actual payload and the expected hex normalize to the same constant, so
+    # the exact byte comparison accepted a silent exit-0 fake interpreter.
+    # Characters are validated BEFORE `set -- $1` so glob metacharacters
+    # (`* ? [`) or non-hex bytes can never reach word splitting / pathname
+    # expansion; the allowed set is hex digits plus the od whitespace
+    # (space/tab/newline, with `$tab`/`$nl` expanded inside the quoted bracket
+    # members). Every whitespace-separated token must be exactly two hex
+    # digits; uppercase nibbles are lowercased with parameter expansion only.
     _eh_norm_hex() {
-        _enh_lc=$(tr 'A-F' 'a-f' 2>/dev/null) || return 1
+        case "$1" in
+            *[!0-9a-fA-F" $tab$nl"]*) return 1 ;;
+        esac
         _enh_out=""
         # shellcheck disable=SC2086
-        set -- $_enh_lc
+        set -- $1
         for _enh_tok in "$@"; do
             case "$_enh_tok" in
-                [0-9a-f][0-9a-f]) _enh_out=${_enh_out}${_enh_tok} ;;
-                *) return 1 ;;
+                [0-9a-f][0-9a-f])
+                    _enh_out=${_enh_out}${_enh_tok}
+                    ;;
+                [0-9a-fA-F][0-9a-fA-F])
+                    _enh_hi=${_enh_tok%?}
+                    _enh_lo=${_enh_tok#?}
+                    case "$_enh_hi" in
+                        A) _enh_hi=a ;; B) _enh_hi=b ;; C) _enh_hi=c ;;
+                        D) _enh_hi=d ;; E) _enh_hi=e ;; F) _enh_hi=f ;;
+                    esac
+                    case "$_enh_lo" in
+                        A) _enh_lo=a ;; B) _enh_lo=b ;; C) _enh_lo=c ;;
+                        D) _enh_lo=d ;; E) _enh_lo=e ;; F) _enh_lo=f ;;
+                    esac
+                    _enh_out=${_enh_out}${_enh_hi}${_enh_lo}
+                    ;;
+                *)
+                    return 1
+                    ;;
             esac
         done
         printf '%s' "$_enh_out"
@@ -1410,12 +1468,18 @@ _eh_probe_ok() {
     # The tracked background PID must not be the controller shell itself.
     [ "$_eh_p" != "$$" ] || return 1
 
-    _eh_norm_payload=$(printf '%s' "$_eh_payload" | _eh_norm_hex) || return 1
-    _eh_want_hex=$(printf 'exec-probe-ok:%s\n' "$_eh_p" \
-        | "$_eh_od" -v -An -tx1 2>/dev/null \
-        | _eh_norm_hex) || return 1
-    [ -n "$_eh_norm_payload" ] || return 1
-    [ "$_eh_norm_payload" = "$_eh_want_hex" ] || return 1
+    # R18 P2-3: normalize the captured ACTUAL od hex (`_eh_payload`) and the
+    # EXPECTED od hex (`_eh_want_raw` = the trusted absolute-od encoding of
+    # `exec-probe-ok:<pid>\n`, including the trailing LF byte) through the same
+    # argument-taking, zero-subprocess normalizer. There is no longer a pipe
+    # into `_eh_norm_hex` and no bare `tr` anywhere on this comparison path, so
+    # a PATH-shimmed `tr` cannot collapse both sides to a forged constant.
+    _eh_got_hex=$(_eh_norm_hex "$_eh_payload") || return 1
+    _eh_want_raw=$(printf 'exec-probe-ok:%s\n' "$_eh_p" \
+        | "$_eh_od" -v -An -tx1 2>/dev/null) || return 1
+    _eh_want_hex=$(_eh_norm_hex "$_eh_want_raw") || return 1
+    [ -n "$_eh_got_hex" ] || return 1
+    [ "$_eh_got_hex" = "$_eh_want_hex" ] || return 1
     return 0
 }
 resolve_exec_helper() {
