@@ -169,7 +169,7 @@ pub struct DeliveryFence<'a> {
 }
 
 /// A node's return of an agent job, as
-/// [`PostgresStore::remote_return_publish`] records it.
+/// [`PostgresStore::remote_return_commit`] records it.
 #[derive(Debug)]
 pub struct NodeReturn<'a> {
     /// The task the job is delivered as.
@@ -188,18 +188,16 @@ pub struct NodeReturn<'a> {
     pub report: &'a str,
 }
 
-/// What [`PostgresStore::remote_return_publish`] came to.
+/// What [`PostgresStore::remote_return_commit`] came to.
 #[derive(Debug)]
-pub enum Publication<E> {
-    /// The task is no longer delivered as the job, or may not be reported:
-    /// nothing published, nothing recorded.
+pub enum Publication {
+    /// The task no longer holds the publication's reservation: nothing
+    /// recorded.
     Stale,
-    /// The publication failed (its error): nothing recorded.
-    Unpublished(E),
-    /// Published and the return recorded as the agent's checkpoint; the
-    /// report's own outcome (`spawn_task_reported_remote`'s: taken, not
-    /// taken, or refused and rolled back alone).
-    Published(Result<bool, StoreError>),
+    /// The return recorded as the agent's checkpoint and the reservation
+    /// released; the report's own outcome (`spawn_task_reported_remote`'s:
+    /// taken, not taken, or refused and rolled back alone).
+    Recorded(Result<bool, StoreError>),
 }
 
 /// The `artifact.committed` (reason `node_returned`) of agent job `job_id`
@@ -1677,23 +1675,58 @@ impl PostgresStore {
         Ok(self.append(event)?.inserted)
     }
 
-    /// Publish a node's return (`returned`) under the lock every delivery
-    /// and report of its task takes (`spawn_task_remote_return_lock`), in
-    /// one transaction (owner only, AR-5C): only while the task is still
-    /// delivered as the job and may be reported, `publish` runs (the push of
-    /// the returned head to the agent's branch), then the return is
-    /// recorded as the agent's checkpoint ([`Self::node_return_record`]'s
-    /// event) and the report (`spawn_task_reported_remote`) in a savepoint
-    /// of its own, all committed together. A cancel, a reassign or another
-    /// delivery waits for it, or comes first and nothing is published. The
-    /// store is held meanwhile: `publish` must not use it. A session the
-    /// server ends meanwhile (its idle-in-transaction timeout) records
-    /// nothing, and the next collection finds the head pushed already.
-    pub fn remote_return_publish<E>(
+    /// Reserve the publication of agent job `job_id`'s return (`head`,
+    /// stored at `lease_epoch`) for `task` (owner only, AR-5C,
+    /// `spawn_task_remote_return_reserve`), in a short transaction of its
+    /// own: true while the task is still delivered as the job and may be
+    /// reported, and holds no other publication (this one again is true).
+    /// While reserved, a cancel or a reassign of the task is refused
+    /// (55000). No git runs under it: the push comes after, outside any
+    /// transaction.
+    pub fn remote_return_reserve(
+        &self,
+        task: i64,
+        job_id: &str,
+        lease_epoch: i64,
+        head: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .query_one(
+                "select spawn_task_remote_return_reserve($1, $2, $3, $4)",
+                &[&task, &job_id, &lease_epoch, &head],
+            )?
+            .get(0))
+    }
+
+    /// Release `task`'s publication reservation of `job_id` at
+    /// `lease_epoch` (owner only, `spawn_task_remote_return_release`): its
+    /// push is known not to have landed.
+    pub fn remote_return_release(
+        &self,
+        task: i64,
+        job_id: &str,
+        lease_epoch: i64,
+    ) -> Result<(), StoreError> {
+        self.execute(
+            "select spawn_task_remote_return_release($1, $2, $3)",
+            &[&task, &job_id, &lease_epoch],
+        )?;
+        Ok(())
+    }
+
+    /// Record a published return (`returned`, its head on the agent's
+    /// branch already), in one short transaction (owner only, AR-5C): under
+    /// the lock every delivery and report of the task takes, only while
+    /// the task still holds this publication's reservation
+    /// ([`Self::remote_return_reserve`]), the return is recorded as the
+    /// agent's checkpoint ([`Self::node_return_record`]'s event), the report
+    /// (`spawn_task_reported_remote`) in a savepoint of its own, and the
+    /// reservation released, all committed together: a report refused
+    /// leaves the task free to move on, its work recorded on its branch.
+    pub fn remote_return_commit(
         &self,
         returned: NodeReturn<'_>,
-        publish: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Publication<E>, StoreError> {
+    ) -> Result<Publication, StoreError> {
         let head = returned.artifact.commit.as_str().to_string();
         let mut event = node_return_event(
             returned.agent,
@@ -1707,18 +1740,20 @@ impl PostgresStore {
             .map_err(|error| StoreError::Backend(error.to_string()))?;
         let mut client = self.lock();
         let mut tx = client.transaction().map_err(|error| backend(&error))?;
-        let fresh: bool = tx
+        let reserved: bool = tx
             .query_one(
-                "select spawn_task_remote_return_lock($1, $2)",
-                &[&returned.task, &returned.job_id],
+                "select spawn_task_remote_return_held($1, $2, $3, $4)",
+                &[
+                    &returned.task,
+                    &returned.job_id,
+                    &returned.lease_epoch,
+                    &head,
+                ],
             )
             .map_err(|error| backend(&error))?
             .get(0);
-        if !fresh {
+        if !reserved {
             return Ok(Publication::Stale);
-        }
-        if let Err(error) = publish() {
-            return Ok(Publication::Unpublished(error));
         }
         tx.query_one(
             crate::event_log::APPEND,
@@ -1755,8 +1790,13 @@ impl PostgresStore {
                 Err(backend(&error))
             }
         };
+        tx.execute(
+            "select spawn_task_remote_return_release($1, $2, $3)",
+            &[&returned.task, &returned.job_id, &returned.lease_epoch],
+        )
+        .map_err(|error| backend(&error))?;
         tx.commit().map_err(|error| backend(&error))?;
-        Ok(Publication::Published(reported))
+        Ok(Publication::Recorded(reported))
     }
 
     /// One remote job, or `None`.

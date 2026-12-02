@@ -4,7 +4,6 @@
 use serde_json::{Map, Value, json};
 use spawn_core::command::CommandAction;
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
-use spawn_core::port::CommandQueue;
 
 use super::credentials::{Credentials, credentials_path};
 use super::facts::End;

@@ -227,6 +227,7 @@ mod tests {
             preset_model_label: None,
             contract: None,
             remote_job: None,
+            reassign_from_remote: false,
         }
     }
 

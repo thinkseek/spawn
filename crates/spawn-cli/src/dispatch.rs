@@ -109,7 +109,6 @@ use spawn_core::command::{CommandAction, Submission};
 use spawn_core::event::ModelProfile;
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
 use spawn_core::observation::{Ambiguity, Observation, SemanticState};
-use spawn_core::port::CommandQueue;
 use spawn_postgres::PostgresStore;
 
 use crate::deliver::{self, Work};

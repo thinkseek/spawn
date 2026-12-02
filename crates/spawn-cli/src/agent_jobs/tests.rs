@@ -1890,9 +1890,10 @@ fn a_bundle_whose_pack_is_truncated_or_lacks_its_head_is_the_nodes() {
 }
 
 /// Only git's words about the bundle's own data make a refusal the node's
-/// ([`is_bundle_defect`]): its header, a prerequisite, its pack. A bundle
-/// that cannot be opened, a hook, a lock, a full, read-only or refused
-/// disk are this host's.
+/// ([`is_bundle_defect`]): its header (git 2.39's words and 2.52's), a
+/// prerequisite, its pack. A bundle that cannot be opened, a hook, a lock,
+/// a full, read-only or refused disk are this host's, whatever else git
+/// says with them, and so is an index-pack that only died.
 #[test]
 fn only_words_about_the_bundles_data_are_a_bundle_defect() {
     for defect in [
@@ -1900,7 +1901,8 @@ fn only_words_about_the_bundles_data_are_a_bundle_defect() {
         "git --git-dir: error: Repository lacks these prerequisite commits:\nerror: 1b75",
         "git --git-dir: fatal: early EOF\nerror: index-pack died",
         "git --git-dir: fatal: bad object 0c18\nerror: /r/b.bundle did not send all necessary objects",
-        "git --git-dir: fatal: Index-Pack Failed",
+        "git --git-dir: error: Unknown Capability 'object-format=sha512'",
+        "git --git-dir: error: unrecognized bundle hash algorithm: sha512",
     ] {
         assert!(is_bundle_defect(defect), "{defect}");
     }
@@ -1911,6 +1913,9 @@ fn only_words_about_the_bundles_data_are_a_bundle_defect() {
         "git --git-dir: fatal: write error: No space left on device",
         "git --git-dir: fatal: unable to create temporary file: Permission denied",
         "git --git-dir: fatal: unable to write file: Read-only file system",
+        "git --git-dir: fatal: write error: No space left on device\nerror: index-pack died",
+        "git --git-dir: fatal: early EOF\nfatal: Too many open files",
+        "git --git-dir: fatal: index-pack failed",
         "",
     ] {
         assert!(!is_bundle_defect(host), "{host}");
@@ -1973,11 +1978,117 @@ fn an_unopenable_bundle_or_a_hook_is_a_later_pass_and_a_bad_header_the_nodes() {
     );
 }
 
+/// A new task's base on its agent's branch (`publish_agent_base`): the
+/// source's main while `spawn/<agent>` is absent or merged into main; the
+/// branch's head while it holds work main does not (ahead of main, or
+/// apart from it after main moved on), so the work returned on that base
+/// fast-forwards the branch.
+#[test]
+fn a_new_tasks_base_is_its_agents_unmerged_branch_or_main() {
+    let world = World::new("base_reused", "Fix the parser.");
+    let seed = world.dir.0.join("seed").to_string_lossy().to_string();
+    let agent = "agent_resident_core";
+    let branch = format!("refs/heads/spawn/{agent}");
+    let push = |refspec: &str| git(&["-C", &seed, "push", "-q", "--force", &world.source, refspec]);
+    let head = |name: &str| git(&["-C", &seed, "rev-parse", name]);
+    let lookup = world.lookup();
+    let base = || {
+        crate::integrate::publish_agent_base(&world.root(), &world.source, agent, false, &lookup)
+            .expect("a base")
+            .base
+    };
+    let main = head("main");
+    assert_eq!(base(), main, "no branch: main");
+    push(&format!("main:{branch}"));
+    assert_eq!(base(), main, "merged: main");
+    std::fs::write(world.dir.0.join("seed/work.txt"), "work\n").expect("write");
+    commit_in(&seed, "work main lacks");
+    let unmerged = head("HEAD");
+    push(&format!("HEAD:{branch}"));
+    assert_eq!(base(), unmerged, "ahead of main: the branch");
+    git(&["-C", &seed, "checkout", "-q", "-b", "moved", &main]);
+    std::fs::write(world.dir.0.join("seed/other.txt"), "other\n").expect("write");
+    commit_in(&seed, "main moves on");
+    push("HEAD:refs/heads/main");
+    assert_eq!(base(), unmerged, "apart from main: the branch");
+    git(&[
+        "-C",
+        &seed,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "merge",
+        "-q",
+        "--no-edit",
+        "--no-gpg-sign",
+        &unmerged,
+    ]);
+    push("HEAD:refs/heads/main");
+    assert_eq!(base(), head("HEAD"), "merged at last: main");
+}
+
+/// A pass that reserved a publication and stopped once its push landed (a
+/// crash) is finished by the next: a cancel waits meanwhile (55000), the
+/// same publication reserves again, and a push that fails then (here from
+/// a mirror without the head) is judged by the branch, which holds the
+/// head: the return and its report are recorded and the reservation
+/// released, so the task may be cancelled again.
+#[test]
+fn a_publication_whose_push_landed_before_a_crash_is_recorded_on_the_next_pass() {
+    let world = World::new("publish_crash", "Fix the parser.");
+    let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
+    let returned = agent_return(&base, &head, &bundle, "done");
+    let (meta, log) = meta(&job, epoch, Some(returned.clone()));
+    world.finish(&meta, &log, &bundle);
+    let completed = world.completed().into_iter().next().expect("the job");
+    let facts = world.facts();
+    assert!(
+        world
+            .store
+            .remote_return_reserve(world.task, &job, epoch, &head)
+            .expect("reserved")
+    );
+    let work = world
+        .dir
+        .0
+        .join(format!("node-work-{}", world.clones.get()));
+    let work = work.to_string_lossy().to_string();
+    let branch = format!("{head}:refs/heads/spawn/{}", facts.agent_id);
+    git(&["-C", &work, "push", "-q", &world.source, &branch]);
+    let waits = world
+        .store
+        .task_cancel(world.task)
+        .expect_err("a cancel waits");
+    assert!(waits.to_string().contains("(55000)"), "{waits}");
+
+    let empty = world.dir.0.join("empty.git");
+    let empty_dir = empty.to_string_lossy().to_string();
+    git(&["init", "-q", "--bare", &empty_dir]);
+    let published = publish(
+        &world.store,
+        &empty,
+        &world.source,
+        &completed,
+        &facts,
+        &returned,
+        None,
+    );
+    assert!(matches!(published, Ok(Some(Ok(true)))), "{published:?}");
+    assert_eq!(world.records("task.reported").len(), 1);
+    assert_eq!(world.checkpoints().len(), 1);
+    assert_eq!(world.agent_branch().as_deref(), Some(head.as_str()));
+    world
+        .store
+        .task_cancel(world.task)
+        .expect("released: a cancel goes");
+}
+
 /// A task cancelled or reassigned after its return was read and before it
-/// is published takes nothing: under the lock its report takes the
-/// publication finds it moved on, so `spawn/<agent>` is not pushed, no
-/// return is recorded, and the work stays at the job's scratch ref; the
-/// collection then judges the run valid with nothing reported.
+/// is published takes nothing: the publication's reservation finds it
+/// moved on, so `spawn/<agent>` is not pushed, no return is recorded, and
+/// the work stays at the job's scratch ref; the collection then judges the
+/// run valid with nothing reported.
 #[test]
 fn a_task_cancelled_or_reassigned_before_its_publication_publishes_nothing() {
     for case in ["cancelled", "reassigned"] {

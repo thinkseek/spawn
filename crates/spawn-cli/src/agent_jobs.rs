@@ -382,8 +382,8 @@ pub(crate) fn dispatch(
     let task = remote.task;
     let facts = TaskFacts::read(store, task)?;
     let revise = match facts.state.as_str() {
-        "assigned" => None,
-        "revise" => Some(facts.agent_id.as_str()),
+        "assigned" => false,
+        "revise" => true,
         other => {
             return Err(format!(
                 "task {task} is {other}: only an assigned task, or one sent back, is delivered"
@@ -400,7 +400,7 @@ pub(crate) fn dispatch(
         format!("task {task}'s mission has no source: a remote agent works on a repository")
     })?;
     let initial = task_prompt(task, &facts)?;
-    let base = crate::integrate::publish_agent_base(root, source, revise, lookup)?;
+    let base = crate::integrate::publish_agent_base(root, source, &facts.agent_id, revise, lookup)?;
     let job_id = crate::integrate::agent_job_id(&base.base);
     let spec = job_spec(&Job {
         id: &job_id,
@@ -897,11 +897,7 @@ fn alert_unreported(
 
 /// The returned head on the agent's branch and on its record: fetched from
 /// `bundle` into the source's mirror (when there are commits) and checked
-/// (a commit, on the job's base) before any lock; then, under the lock
-/// every delivery and report of the task takes and only while the task is
-/// still delivered as `job` ([`PostgresStore::remote_return_publish`]),
-/// pushed without force to `spawn/<agent>` (or found there already),
-/// recorded as the agent's checkpoint, and the report recorded: what the
+/// (a commit, on the job's base), then published ([`publish`]): what the
 /// report came to. `None` when the task moved on first (cancelled,
 /// reassigned, delivered again): nothing pushed or recorded, the work kept
 /// at the job's scratch ref ([`RETURNS_REF`]).
@@ -942,9 +938,82 @@ fn deliver_work(
         }
         return Err(stop);
     }
+    let published = publish(
+        store,
+        &mirror,
+        source,
+        job,
+        facts,
+        returned,
+        scratch.as_deref(),
+    )?;
+    if published.is_some()
+        && let Some(scratch) = &scratch
+    {
+        let _ = git(&["--git-dir", &path, "update-ref", "-d", scratch]);
+    }
+    Ok(published)
+}
+
+/// `returned.head` published for the task (`facts`) in three steps, no git
+/// run while a transaction or a lock is held: its publication reserved
+/// ([`PostgresStore::remote_return_reserve`]: the task still delivered as
+/// `job`; a cancel or a reassign waits meanwhile), pushed without force to
+/// `spawn/<agent>` within [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`]
+/// ([`push_head`]), then recorded with its report and the reservation
+/// released ([`PostgresStore::remote_return_commit`]): what the report came
+/// to, or `None` when the task moved on first. A push that failed is
+/// judged by the branch ([`branch_holds`]): holding the head, it is
+/// recorded; not holding it, the reservation is released (the push is
+/// dead, its process group killed and reaped); unread, the reservation is
+/// kept for the next pass, which reserves the same publication again.
+fn publish(
+    store: &PostgresStore,
+    mirror: &Path,
+    source: &str,
+    job: &RemoteAgentCompleted,
+    facts: &TaskFacts,
+    returned: &AgentReturn,
+    scratch: Option<&str>,
+) -> Result<Option<Result<bool, StoreError>>, Stop> {
     let agent = facts.agent_id.as_str();
+    let ledger = |what: &str, error: StoreError| {
+        Stop::Later(format!("{what} the return of {}: {error}", job.job_id))
+    };
+    let reserved = store
+        .remote_return_reserve(facts.id, &job.job_id, job.lease_epoch, &returned.head)
+        .map_err(|error| ledger("reserve", error))?;
+    if !reserved {
+        return Ok(None);
+    }
+    let release = || {
+        store
+            .remote_return_release(facts.id, &job.job_id, job.lease_epoch)
+            .map_err(|error| ledger("release", error))
+    };
+    match push_head(mirror, source, job, facts, returned, scratch) {
+        Ok(()) => {}
+        Err(Stop::Fault(failure)) => {
+            release()?;
+            return Err(Stop::Fault(failure));
+        }
+        Err(Stop::Later(why)) => {
+            match branch_holds(mirror, source, agent, &job.job_id, &returned.head) {
+                Ok(true) => {}
+                Ok(false) => {
+                    release()?;
+                    return Err(Stop::Later(why));
+                }
+                Err(unread) => {
+                    return Err(Stop::Later(format!(
+                        "{why}; spawn/{agent} unread ({unread}): the publication stays reserved"
+                    )));
+                }
+            }
+        }
+    }
     let artifact = ArtifactRef {
-        project: crate::integrate::mirror_repo(&mirror),
+        project: crate::integrate::mirror_repo(mirror),
         branch: BranchName::new(agent).map_err(|error| Stop::Later(error.to_string()))?,
         commit: CommitId::new(returned.head.as_str())
             .map_err(|error| Stop::Later(error.to_string()))?,
@@ -954,30 +1023,21 @@ fn deliver_work(
     } else {
         returned.report.as_str()
     };
-    let published = store
-        .remote_return_publish(
-            NodeReturn {
-                task: facts.id,
-                agent,
-                session: &facts.session_id,
-                job_id: &job.job_id,
-                lease_epoch: job.lease_epoch,
-                artifact,
-                report: text,
-            },
-            || push_head(&mirror, source, job, facts, returned, scratch.as_deref()),
-        )
-        .map_err(|error| Stop::Later(format!("publish {}'s return: {error}", job.job_id)))?;
-    match published {
-        Publication::Stale => Ok(None),
-        Publication::Unpublished(stop) => Err(stop),
-        Publication::Published(reported) => {
-            if let Some(scratch) = &scratch {
-                let _ = git(&["--git-dir", &path, "update-ref", "-d", scratch]);
-            }
-            Ok(Some(reported))
-        }
-    }
+    let committed = store
+        .remote_return_commit(NodeReturn {
+            task: facts.id,
+            agent,
+            session: &facts.session_id,
+            job_id: &job.job_id,
+            lease_epoch: job.lease_epoch,
+            artifact,
+            report: text,
+        })
+        .map_err(|error| ledger("record", error))?;
+    Ok(match committed {
+        Publication::Stale => None,
+        Publication::Recorded(reported) => Some(reported),
+    })
 }
 
 /// Whether `head` is work on `base` in `mirror`: a commit (never a tag,
@@ -1010,7 +1070,7 @@ fn check_head(mirror: &str, base: &str, head: &str) -> Result<(), Stop> {
 /// `merge-base --is-ancestor` exits: 0 yes, 1 no. Any other ending (a
 /// missing or corrupt object, a signal, git not run) is an error, never a
 /// "no".
-fn is_ancestor(mirror: &str, ancestor: &str, of: &str) -> Result<bool, String> {
+pub(crate) fn is_ancestor(mirror: &str, ancestor: &str, of: &str) -> Result<bool, String> {
     let output = crate::sources::controller_git()
         .args([
             "--git-dir",
@@ -1032,8 +1092,9 @@ fn is_ancestor(mirror: &str, ancestor: &str, of: &str) -> Result<bool, String> {
     }
 }
 
-/// `returned.head` pushed without force to the source's `spawn/<agent>`. A
-/// refusal is no refusal when the branch holds the head already (a pass
+/// `returned.head` pushed without force to the source's `spawn/<agent>`,
+/// within [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`] (past it the push is
+/// killed and reaped: a failure, a later pass). A refusal is no refusal when the branch holds the head already (a pass
 /// that pushed it and stopped before its judgement); otherwise the branch
 /// moved on, and the job is dead-lettered with its work kept in the mirror
 /// at `scratch` for a person.
@@ -1046,7 +1107,14 @@ fn push_head(
     scratch: Option<&str>,
 ) -> Result<(), Stop> {
     let agent = facts.agent_id.as_str();
-    match crate::push::push_commit(mirror, source, &returned.head, agent) {
+    let pushed = crate::push::push_commit_bounded(
+        mirror,
+        source,
+        &returned.head,
+        agent,
+        crate::push::REMOTE_RETURN_PUSH_TIMEOUT,
+    );
+    match pushed {
         Pushed::Done => Ok(()),
         Pushed::Rejected(why) => {
             match branch_holds(mirror, source, agent, &job.job_id, &returned.head) {
@@ -1286,7 +1354,7 @@ fn fetch_refused(fetch: &Fetch<'_>, name: &str, probes: &Path, error: &str) -> S
         Err(why) => return later(&why),
     };
     let file = fetch.bundle.to_string_lossy().to_string();
-    let probed = git(&[
+    let outcome = git(&[
         "--git-dir",
         &probe.git_dir(),
         "-c",
@@ -1298,7 +1366,7 @@ fn fetch_refused(fetch: &Fetch<'_>, name: &str, probes: &Path, error: &str) -> S
         &file,
         &format!("+{name}:refs/heads/probe"),
     ]);
-    match probed {
+    match outcome {
         Ok(_) => later("a probe repository took the bundle: the mirror is at fault"),
         Err(why)
             if is_bundle_defect(
@@ -1321,10 +1389,12 @@ fn fetch_refused(fetch: &Fetch<'_>, name: &str, probes: &Path, error: &str) -> S
 const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 
 /// What git says when a bundle's own data is unsound: a header it cannot
-/// read, a prerequisite the bundle lacks, a pack cut short or corrupt.
-/// Matched without case, against git's words alone (the caller removes the
-/// paths it named, which a job id could make look like one).
-const BUNDLE_DEFECTS: [&str; 27] = [
+/// read (git 2.39's words and 2.52's), a prerequisite the bundle lacks, a
+/// pack cut short or corrupt. Matched without case, against git's words
+/// alone (the caller removes the paths it named, which a job id could make
+/// look like one). Not `index-pack died` or `failed`: git says so of any
+/// index-pack that ended, its host's trouble included.
+const BUNDLE_DEFECTS: [&str; 31] = [
     "does not look like a v2 or v3 bundle file",
     "does not look like a git bundle",
     "is not a git bundle",
@@ -1336,8 +1406,12 @@ const BUNDLE_DEFECTS: [&str; 27] = [
     "unrecognized header",
     "early EOF",
     "unexpected EOF",
-    "index-pack died",
-    "index-pack failed",
+    "premature end of pack file",
+    "pack signature mismatch",
+    "pack version",
+    "serious inflate inconsistency",
+    "unknown capability",
+    "unrecognized bundle hash algorithm",
     "pack has bad object",
     "bad object",
     "did not send all necessary objects",
@@ -1354,14 +1428,34 @@ const BUNDLE_DEFECTS: [&str; 27] = [
     "malformed",
 ];
 
+/// What git says when this host failed it, whatever else it says: a full,
+/// read-only or refused disk, an I/O error, no file or memory left. Matched
+/// without case, before [`BUNDLE_DEFECTS`]: a write that failed cuts the
+/// pack short too.
+const HOST_ERRORS: [&str; 10] = [
+    "no space left on device",
+    "disk quota exceeded",
+    "read-only file system",
+    "permission denied",
+    "input/output error",
+    "unable to create temporary file",
+    "failed to write",
+    "cannot write",
+    "too many open files",
+    "cannot allocate memory",
+];
+
 /// Whether git's `error` says the bundle's own data is unsound
-/// ([`BUNDLE_DEFECTS`]): only then is a refusal the node's. Anything else
-/// (a full or read-only disk, a permission, a hook, a lock) is this host's.
+/// ([`BUNDLE_DEFECTS`]) and nothing of this host's failing
+/// ([`HOST_ERRORS`]): only then is a refusal the node's. Anything else (a
+/// full or read-only disk, a permission, a hook, a lock) is this host's.
 fn is_bundle_defect(error: &str) -> bool {
     let error = error.to_lowercase();
-    BUNDLE_DEFECTS
-        .iter()
-        .any(|defect| error.contains(&defect.to_lowercase()))
+    let says = |list: &[&str]| {
+        list.iter()
+            .any(|words| error.contains(&words.to_lowercase()))
+    };
+    !says(&HOST_ERRORS) && says(&BUNDLE_DEFECTS)
 }
 
 /// A throwaway bare repository under `probes` that borrows a mirror's
@@ -1545,13 +1639,11 @@ pub(crate) fn sweep_up_to(
                 );
             }
         }
-        match page.next_after {
-            Some(next) => after = Some(next),
-            None => {
-                keep_cursor(&cursor, None, 0);
-                return;
-            }
-        }
+        let Some(next) = page.next_after else {
+            keep_cursor(&cursor, None, 0);
+            return;
+        };
+        after = Some(next);
     }
     keep_cursor(&cursor, after.as_deref(), 0);
 }

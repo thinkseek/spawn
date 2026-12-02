@@ -25,7 +25,9 @@
 //! source refused.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -65,13 +67,27 @@ pub(crate) fn push_branch(mirror: &Path, source: &str, branch: &str) -> Pushed {
     push_refspec(mirror, source, &refspec)
 }
 
+/// The longest a node's returned head is pushed for (AR-5C collection,
+/// [`push_commit_bounded`]): past it the push and everything it started are
+/// killed, and its outcome is read from the source's branch.
+pub(crate) const REMOTE_RETURN_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Push `commit` (a full id the mirror holds) from `mirror` to the source's
-/// `spawn/<branch>`, without force: [`Pushed::Rejected`] when the branch is
-/// not an ancestor of it (AR-5C: a node's returned work on a branch that
-/// moved meanwhile).
-pub(crate) fn push_commit(mirror: &Path, source: &str, commit: &str, branch: &str) -> Pushed {
+/// `spawn/<branch>`, without force, within `timeout`: [`Pushed::Rejected`]
+/// when the branch is not an ancestor of it (AR-5C: a node's returned work
+/// on a branch that moved meanwhile). Past `timeout` git and everything it
+/// started (its process group: a local `receive-pack`, a hook, a transport
+/// helper) are killed and reaped before [`Pushed::Failed`] says so, so
+/// nothing of the push runs on once this returns.
+pub(crate) fn push_commit_bounded(
+    mirror: &Path,
+    source: &str,
+    commit: &str,
+    branch: &str,
+    timeout: Duration,
+) -> Pushed {
     let refspec = format!("{commit}:{}", pushed_ref(branch));
-    push_refspec(mirror, source, &refspec)
+    push_refspec_within(mirror, source, &refspec, Some(timeout))
 }
 
 /// Force-push a dedicated `refs/spawn/*` reference from `mirror` to `source`.
@@ -85,19 +101,36 @@ pub(crate) fn push_ref(mirror: &Path, source: &str, local_ref: &str, remote_ref:
 }
 
 fn push_refspec(mirror: &Path, source: &str, refspec: &str) -> Pushed {
+    push_refspec_within(mirror, source, refspec, None)
+}
+
+/// `git push` of `refspec` from `mirror` to `source`, for at most
+/// `timeout` when one is given ([`output_within`]).
+fn push_refspec_within(
+    mirror: &Path,
+    source: &str,
+    refspec: &str,
+    timeout: Option<Duration>,
+) -> Pushed {
     // Not a source git may be given: no push can ever succeed, so it is not
     // retried.
     if let Err(error) = crate::sources::MissionSource::parse(source) {
         return Pushed::Rejected(error);
     }
-    let output = crate::sources::controller_git()
+    let mut command = crate::sources::controller_git();
+    command
         .arg("--git-dir")
         .arg(mirror)
-        .args(["push", "--porcelain", "--", source, refspec])
-        .output();
+        .args(["push", "--porcelain", "--", source, refspec]);
+    let output = match timeout {
+        Some(timeout) => output_within(command, timeout),
+        None => command
+            .output()
+            .map_err(|error| format!("run git: {error}")),
+    };
     let output = match output {
         Ok(output) => output,
-        Err(error) => return Pushed::Failed(format!("run git: {error}")),
+        Err(why) => return Pushed::Failed(why),
     };
     if output.status.success() {
         return Pushed::Done;
@@ -120,6 +153,56 @@ fn push_refspec(mirror: &Path, source: &str, refspec: &str) -> Pushed {
         return Pushed::Failed(format!("{line}: {stderr}"));
     }
     Pushed::Failed(stderr)
+}
+
+/// `command`'s output, run in a process group of its own for at most
+/// `timeout`: past it the whole group is killed and the child reaped before
+/// why is returned. The group is killed however the command ends, so
+/// nothing it started outlives it. Its stdout and stderr are read on
+/// threads of their own, so a full pipe never stalls it.
+fn output_within(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    use std::os::unix::process::CommandExt as _;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| format!("run git: {error}"))?;
+    let group = rustix::process::Pid::from_child(&child);
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() >= deadline => {
+                break Err(format!("push timed out after {} s", timeout.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => break Err(format!("wait for git: {error}")),
+        }
+    };
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    let _ = child.kill();
+    let _ = child.wait();
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    Ok(Output {
+        status: ended?,
+        stdout,
+        stderr,
+    })
+}
+
+/// Everything `pipe` gives until it closes, read on a thread of its own.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
 }
 
 type PushFn = dyn Fn(&Path, &str, &str) -> Pushed + Send + Sync;
@@ -701,6 +784,68 @@ mod tests {
         assert!(others.iter().all(|other| Arc::ptr_eq(&first, other)));
         assert!(!Arc::ptr_eq(&first, &super::shared("/another-source")));
         assert_eq!(first.threads(), 0, "no thread before the first push");
+    }
+
+    /// A bounded push past its time is killed with everything it started
+    /// (here the source's `pre-receive` hook, which would write a file
+    /// after the limit) and reaped before it fails, and the source's branch
+    /// does not move; one within its time lands.
+    #[test]
+    fn a_bounded_push_past_its_time_is_killed_with_its_hook() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("spawn-push-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let git = |arguments: &[&str]| crate::sources::test_git(arguments).expect("git");
+        let seed = dir.join("seed").to_string_lossy().to_string();
+        git(&["init", "-q", "--initial-branch=main", &seed]);
+        std::fs::write(dir.join("seed/a"), "a\n").expect("write");
+        git(&["-C", &seed, "add", "-A"]);
+        git(&[
+            "-C",
+            &seed,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "a",
+        ]);
+        let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
+        let source = dir.join("source.git").to_string_lossy().to_string();
+        git(&["init", "-q", "--bare", &source]);
+        let landed = dir.join("landed");
+        let hook = Path::new(&source).join("hooks").join("pre-receive");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\nsleep 3\ntouch '{}'\n", landed.display()),
+        )
+        .expect("a hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mirror = dir.join("seed").join(".git");
+        let started = Instant::now();
+        let pushed =
+            super::push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(1));
+        assert!(
+            matches!(&pushed, Pushed::Failed(why) if why.contains("timed out")),
+            "{pushed:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "ended at its time: {:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!landed.exists(), "the hook died with the push");
+        let branch = "refs/heads/spawn/agent_a";
+        assert_eq!(git(&["ls-remote", &source, branch]), "", "nothing pushed");
+        std::fs::remove_file(&hook).expect("the hook goes");
+        let pushed =
+            super::push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(30));
+        assert_eq!(pushed, Pushed::Done);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

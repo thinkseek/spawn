@@ -1903,32 +1903,41 @@ pub(crate) fn agent_job_id(base: &str) -> String {
     remote::job_id("agent", base)
 }
 
-/// The base of a remote agent job on `source`, under the integrator's
-/// `root`: the source's main, or for a task sent back (`revise`, the
-/// agent's id) the head of its `spawn/<agent>`; fetched into the source's
-/// mirror, and its baseline bundle published where the gateway reads it
+/// The base of `agent`'s remote job on `source`, under the integrator's
+/// `root`, fetched into the source's mirror: for a task sent back
+/// (`revise`) the head of its `spawn/<agent>`, which it must have; for a
+/// new task the source's main, unless `spawn/<agent>` (a reused resident's
+/// branch) holds work main does not (ahead of it, or apart from it after
+/// main moved on): then that head, so the returned work fast-forwards the
+/// branch. Its baseline bundle is published where the gateway reads it
 /// (`SPAWN_NODE_ARTIFACTS`, or the admin bridge, from `lookup`). A node
 /// that holds the base warm is not sent the bundle (the gateway's
 /// `build_grant`).
 pub(crate) fn publish_agent_base(
     root: &Path,
     source: &str,
-    revise: Option<&str>,
+    agent: &str,
+    revise: bool,
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<AgentBase, String> {
     let spool = remote::spool_from(lookup)?;
     let mirror = sources::ensure_mirror(root, Some(source)).map_err(|error| error.to_string())?;
     sources::refresh(&mirror, source).map_err(String::from)?;
-    let base = match revise {
-        None => {
-            let path = mirror.to_string_lossy().to_string();
-            git(&["--git-dir", &path, "rev-parse", "refs/heads/main"])?
+    let path = mirror.to_string_lossy().to_string();
+    let tip = sources::fetch_pushed_into(&mirror, source, agent, &integrator_ref(agent))
+        .map_err(|error| error.to_string())?;
+    let base = match tip {
+        Some(tip) if revise => tip,
+        None if revise => return Err(format!("{source} has no spawn/{agent} to revise")),
+        tip => {
+            let main = git(&["--git-dir", &path, "rev-parse", "refs/heads/main"])?
                 .trim()
-                .to_string()
+                .to_string();
+            match tip {
+                Some(tip) if !crate::agent_jobs::is_ancestor(&path, &tip, &main)? => tip,
+                _ => main,
+            }
         }
-        Some(agent) => sources::fetch_pushed_into(&mirror, source, agent, &integrator_ref(agent))
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("{source} has no spawn/{agent} to revise"))?,
     };
     gate::validate_revision("base", &base)?;
     let staging = root.join(".remote-agent");
