@@ -320,7 +320,7 @@ pub use remote_jobs::{
     MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeAction, NodeEnroll,
     NodeFailoverPolicy, NodeReturn, NodeStatus, NodeV1, Publication, RemoteAgentCompleted,
     RemoteJob, RemoteJobKind, RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState,
-    Reservation, ResultPreflight, ReturnWriter, SweepOutcome,
+    Reservation, ResultPreflight, ReturnState, ReturnWriter, SweepOutcome,
 };
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;

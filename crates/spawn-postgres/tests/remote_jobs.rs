@@ -17,7 +17,7 @@ use spawn_core::port::{CommandQueue, StoreError};
 use spawn_postgres::{
     DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GcPolicy, NodeAction, NodeEnroll,
     NodeReturn, NodeStatus, PostgresStore, Publication, RemoteJobKind, RemoteJobProgress,
-    RemoteJobSpec, RemoteJobState, Reservation, ReturnWriter,
+    RemoteJobSpec, RemoteJobState, Reservation, ReturnState, ReturnWriter,
 };
 
 /// The schema's own text, and its S1 block's markers.
@@ -2851,10 +2851,14 @@ fn a_publication_under_way_holds_off_a_cancel_and_a_reassign() {
             .remote_return_reserve(task, job, epoch, head, &ours)
             .expect("reserved or refused")
     };
-    assert_eq!(reserve(job, 1, &head), Reservation::Reserved, "reserved");
     assert_eq!(
         reserve(job, 1, &head),
-        Reservation::Reserved,
+        Reservation::Reserved(ReturnState::Publishing),
+        "reserved"
+    );
+    assert_eq!(
+        reserve(job, 1, &head),
+        Reservation::Reserved(ReturnState::Publishing),
         "the same publication again"
     );
     assert_eq!(
@@ -2888,7 +2892,7 @@ fn a_publication_under_way_holds_off_a_cancel_and_a_reassign() {
     completed_at(&schema, job, 2);
     assert_eq!(
         reserve(job, 2, &other),
-        Reservation::Reserved,
+        Reservation::Reserved(ReturnState::Publishing),
         "a later epoch takes it over"
     );
     assert_eq!(
@@ -3006,7 +3010,10 @@ fn a_live_publication_is_never_taken_over_or_released_by_another_writer() {
             .remote_return_reserve(task, &job, epoch, &head, by)
             .expect("reserved or refused")
     };
-    assert_eq!(reserve(1, &first), Reservation::Reserved);
+    assert_eq!(
+        reserve(1, &first),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
     assert_eq!(reserve(1, &second), Reservation::Busy, "the same return");
     completed_at(&schema, &job, 2);
     assert_eq!(reserve(2, &second), Reservation::Busy, "a later epoch");
@@ -3039,7 +3046,7 @@ fn a_live_publication_is_never_taken_over_or_released_by_another_writer() {
     expire(&schema, task);
     assert_eq!(
         reserve(2, &second),
-        Reservation::Reserved,
+        Reservation::Reserved(ReturnState::Publishing),
         "taken over past its deadline"
     );
     let (by, epoch, left) = holder(&mut client);
@@ -3092,7 +3099,7 @@ fn a_publication_under_way_holds_off_every_closer_of_its_task() {
         store
             .remote_return_reserve(task, &agent.job_id, 1, &head, &ours)
             .expect("reserved"),
-        Reservation::Reserved
+        Reservation::Reserved(ReturnState::Publishing)
     );
     let code = |error: &postgres::Error| error.code().map(|code| code.code().to_string());
     for (what, sql) in [
@@ -3178,7 +3185,10 @@ fn a_commit_appends_nothing_unless_its_writer_holds_a_current_return() {
             .remote_return_reserve(task, &job, epoch, &head, by)
             .expect("reserved or refused")
     };
-    assert_eq!(reserve(1, &first), Reservation::Reserved);
+    assert_eq!(
+        reserve(1, &first),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
     completed_at(&schema, &job, 2);
     assert!(
         matches!(commit(1, &first), Publication::Stale),
@@ -3191,9 +3201,16 @@ fn a_commit_appends_nothing_unless_its_writer_holds_a_current_return() {
         "its reservation released"
     );
 
-    assert_eq!(reserve(2, &first), Reservation::Reserved);
+    assert_eq!(
+        reserve(2, &first),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
     expire(&schema, task);
-    assert_eq!(reserve(2, &second), Reservation::Reserved, "taken over");
+    assert_eq!(
+        reserve(2, &second),
+        Reservation::Reserved(ReturnState::Publishing),
+        "taken over"
+    );
     assert!(matches!(commit(2, &first), Publication::Busy), "taken over");
     assert_eq!(counted(&mut client, checkpoints), 0, "nothing appended");
     assert_eq!(
@@ -3207,6 +3224,253 @@ fn a_commit_appends_nothing_unless_its_writer_holds_a_current_return() {
     );
     assert_eq!(counted(&mut client, checkpoints), 1);
     assert_eq!(counted(&mut client, reservations), 0);
+}
+
+/// An agent job is never judged while a publication of its return is
+/// reserved (`spawn_remote_job_fault`, `spawn_remote_job_valid`): both are
+/// refused (an error naming the publication), and the ledger's epoch stays.
+/// A judging is serialized behind a publication's commit (under the task's
+/// mission lock, the job's row held): it waits while the commit's
+/// transaction is open, and is judged once it ends, the reservation gone.
+#[test]
+fn a_judging_waits_while_its_return_is_being_published() {
+    let (store, schema) = store("rj_return_judging");
+    let mut client = admin(&schema);
+    let (_, task, job) = completed_remote(&store, &schema, "agent-task-judge001");
+    let head = "d".repeat(40);
+    let ours = writer("collector-a");
+    assert_eq!(
+        store
+            .remote_return_reserve(task, &job, 1, &head, &ours)
+            .expect("reserved"),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    let fault = store
+        .remote_job_fault(&job, 1, "unreadable_result", false, FaultNext::Keep)
+        .expect_err("a fault waits");
+    assert!(fault.to_string().contains("under way"), "{fault}");
+    let valid = store
+        .remote_job_valid(&job, 1)
+        .expect_err("a valid run waits");
+    assert!(valid.to_string().contains("under way"), "{valid}");
+    let epoch = |client: &mut Client| -> i64 {
+        client
+            .query_one(
+                "select lease_epoch from spawn_remote_jobs where job_id = $1",
+                &[&job],
+            )
+            .expect("the job")
+            .get(0)
+    };
+    assert_eq!(epoch(&mut client), 1, "nothing judged");
+
+    // A commit's transaction: the held check, then the release, open.
+    let mut commit = admin(&schema);
+    let mut tx = commit.transaction().expect("a transaction");
+    let checked: bool = tx
+        .query_one(
+            "select spawn_task_remote_return_held($1, $2, 1, $3, $4)",
+            &[&task, &job, &head, &ours.fence],
+        )
+        .expect("held")
+        .get(0);
+    assert!(checked, "the commit's check");
+    let released: bool = tx
+        .query_one(
+            "select spawn_task_remote_return_settled($1, $2, 1, $3)",
+            &[&task, &job, &ours.fence],
+        )
+        .expect("released")
+        .get(0);
+    assert!(released);
+    let judge = {
+        let (schema, job) = (schema.to_string(), job.clone());
+        std::thread::spawn(move || {
+            admin(&schema)
+                .query_one("select spawn_remote_job_valid($1, 1)", &[&job])
+                .map(|row| row.get::<_, Value>(0))
+                .map_err(|error| error.to_string())
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!judge.is_finished(), "the judging waits for the commit");
+    assert_eq!(epoch(&mut client), 1, "nothing judged meanwhile");
+    tx.commit().expect("the commit ends");
+    let answer = judge.join().expect("the judging").expect("judged");
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(epoch(&mut client), 2, "judged once the commit ended");
+}
+
+/// An `uncertain_remote` reservation (a push to a source elsewhere was
+/// started: `spawn_task_remote_return_uncertain`) keeps its state through
+/// a renewal and a takeover, holds off a reservation of another head,
+/// and is never released as a plain release (`publishing` only): only its
+/// writer's settled release (`spawn_task_remote_return_settled`) drops it.
+/// Even a return no longer current leaves it in place.
+#[test]
+fn an_uncertain_reservation_is_released_only_as_settled() {
+    let (store, schema) = store("rj_return_uncertain");
+    let (_, task, job) = completed_remote(&store, &schema, "agent-task-uncert01");
+    let (head, other) = ("d".repeat(40), "e".repeat(40));
+    let (first, second) = (writer("collector-a"), writer("collector-b"));
+    let reserve = |epoch: i64, head: &str, by: &ReturnWriter| {
+        store
+            .remote_return_reserve(task, &job, epoch, head, by)
+            .expect("reserved or refused")
+    };
+    assert_eq!(
+        reserve(1, &head, &first),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    assert!(
+        !store
+            .remote_return_uncertain(task, &job, 1, &second)
+            .expect("refused"),
+        "only its writer marks it"
+    );
+    assert!(
+        store
+            .remote_return_uncertain(task, &job, 1, &first)
+            .expect("marked")
+    );
+    assert_eq!(
+        reserve(1, &head, &first),
+        Reservation::Reserved(ReturnState::UncertainRemote),
+        "renewed, still uncertain"
+    );
+    assert_eq!(
+        reserve(1, &other, &first),
+        Reservation::Busy,
+        "another head"
+    );
+    assert!(
+        !store
+            .remote_return_release(task, &job, 1, &first)
+            .expect("refused"),
+        "never a plain release"
+    );
+    let standing = store
+        .remote_return_reservation(task)
+        .expect("read")
+        .expect("held");
+    assert_eq!(
+        (standing.state, standing.head.as_str(), standing.expired),
+        (ReturnState::UncertainRemote, head.as_str(), false)
+    );
+    expire(&schema, task);
+    assert_eq!(
+        reserve(1, &head, &second),
+        Reservation::Reserved(ReturnState::UncertainRemote),
+        "taken over, still uncertain"
+    );
+    completed_at(&schema, &job, 2);
+    assert_eq!(reserve(2, &other, &first), Reservation::Busy, "held live");
+    expire(&schema, task);
+    assert_eq!(
+        reserve(1, &head, &first),
+        Reservation::Stale,
+        "an epoch the ledger moved past"
+    );
+    assert!(
+        store
+            .remote_return_reservation(task)
+            .expect("read")
+            .is_some(),
+        "an uncertain reservation stays"
+    );
+    assert!(
+        !store
+            .remote_return_settled(task, &job, 1, &first)
+            .expect("refused"),
+        "not its writer"
+    );
+    assert!(
+        store
+            .remote_return_settled(task, &job, 1, &second)
+            .expect("settled"),
+        "its writer's settled release"
+    );
+    assert!(
+        store
+            .remote_return_reservation(task)
+            .expect("read")
+            .is_none()
+    );
+}
+
+/// A resident's task is never delivered to a node while another task of
+/// its session is delivered (`spawn_task_delivered_remote`): its worker
+/// may be at work in the shared workspace though its delivery's command
+/// finished. False, nothing queued; once that task is cancelled, the
+/// delivery goes.
+#[test]
+fn a_session_with_a_delivered_sibling_takes_no_node_delivery() {
+    let (store, schema) = store("rj_session_sibling");
+    let mission = store
+        .mission_add("Remote agents", &json!(["/tmp/source.git"]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let sibling = store
+        .task_assign(mission, "resident", "core", "this first", "default")
+        .expect("a task");
+    let remote = store
+        .task_assign(mission, "resident", "core", "fix it remotely", "default")
+        .expect("a task");
+    let worker = worker_of(&store, sibling);
+    let action = json!({"type": "input", "text": "this first"});
+    let sent = store
+        .task_delivery_submit(
+            sibling,
+            &dispatcher(),
+            &command_to(&worker, &format!("deliver-{sibling}-0"), action),
+        )
+        .expect("submitted")
+        .expect("sent");
+    let sent = i64::try_from(sent.0).expect("an id");
+    store.task_delivered(sibling, sent).expect("recorded");
+    let delivered: String = admin(&schema)
+        .query_one("select state from mission_tasks where id = $1", &[&sibling])
+        .expect("the sibling")
+        .get(0);
+    assert_eq!(delivered, "delivered");
+    let claimed = store
+        .claim("w1", std::time::Duration::from_mins(1))
+        .expect("claim")
+        .expect("the sibling's delivery");
+    store
+        .finish(&claimed, &spawn_core::command::Outcome::Succeeded)
+        .expect("typed");
+    let state: String = admin(&schema)
+        .query_one("select state from spawn_commands where id = $1", &[&sent])
+        .expect("the command")
+        .get(0);
+    assert_eq!(state, "finished");
+    let mut agent = agent_job("agent-task-sibling2", None);
+    agent.task_id = Some(remote);
+    agent.mission_id = Some(mission);
+    let fence = worker_fence(&worker_of(&store, remote));
+    assert!(
+        !store
+            .task_delivered_remote(remote, &fence, &agent)
+            .expect("judged"),
+        "while its sibling is delivered"
+    );
+    let queued: i64 = admin(&schema)
+        .query_one(
+            "select count(*) from spawn_remote_jobs where task_id = $1",
+            &[&remote],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(queued, 0, "nothing queued");
+    store.task_cancel(sibling).expect("the sibling cancelled");
+    assert!(
+        store
+            .task_delivered_remote(remote, &fence, &agent)
+            .expect("delivered"),
+        "once no sibling is delivered"
+    );
 }
 
 /// A dead-lettered agent job its delivered task still waits on outlives

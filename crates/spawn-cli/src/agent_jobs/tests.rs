@@ -1549,7 +1549,7 @@ fn a_missing_result_whose_push_landed_is_recorded_not_faulted() {
                 .store
                 .remote_return_reserve(world.task, &job, epoch, &head, &crashed_writer())
                 .expect("reserved"),
-            Reservation::Reserved
+            Reservation::Reserved(ReturnState::Publishing)
         );
         if landed {
             let work = world
@@ -1616,7 +1616,7 @@ fn a_reservation_of_a_task_moved_on_is_dropped_once_its_hold_ends() {
             .store
             .remote_return_reserve(world.task, &job, epoch, &head, &crashed_writer())
             .expect("reserved"),
-        Reservation::Reserved
+        Reservation::Reserved(ReturnState::Publishing)
     );
     world
         .admin()
@@ -1641,11 +1641,134 @@ fn a_reservation_of_a_task_moved_on_is_dropped_once_its_hold_ends() {
     assert!(world.records("task.reported").is_empty());
 }
 
+/// A publication marked uncertain (a push of its head to a source
+/// elsewhere was started, `spawn_task_remote_return_uncertain`) whose
+/// result went missing is never released on a branch read without the
+/// head: past the crashed collector's hold, with no head in the mirror to
+/// push again, every pass leaves it reserved and the job unjudged. Once the
+/// mirror holds the head, a pass pushes it again: it lands, and the return
+/// is recorded and the run judged valid.
+#[test]
+fn an_uncertain_push_stays_reserved_though_its_result_is_lost() {
+    let world = World::new("uncertain_lost", "Fix the parser.");
+    let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
+    world.finish(&meta, &log, &bundle);
+    let crashed = crashed_writer();
+    assert_eq!(
+        world
+            .store
+            .remote_return_reserve(world.task, &job, epoch, &head, &crashed)
+            .expect("reserved"),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    assert!(
+        world
+            .store
+            .remote_return_uncertain(world.task, &job, epoch, &crashed)
+            .expect("marked")
+    );
+    std::fs::remove_dir_all(world.result_dir(&job, meta.lease_epoch)).expect("lost");
+    expire_publication(&world);
+    for pass in 0..2 {
+        let collected = world.collect();
+        let [(_, Collected::Later(why))] = collected.as_slice() else {
+            panic!("pass {pass}: {collected:?}");
+        };
+        assert!(why.contains("uncertain push"), "pass {pass}: {why}");
+        assert_eq!(reservations(&world), 1, "pass {pass}: kept");
+        assert_eq!(
+            world.job(&job).state(),
+            RemoteJobState::Completed,
+            "unjudged"
+        );
+        assert_ne!(
+            world.agent_branch().as_deref(),
+            Some(head.as_str()),
+            "nothing pushed"
+        );
+    }
+    let work = world
+        .dir
+        .0
+        .join(format!("node-work-{}", world.clones.get()));
+    let work = work.to_string_lossy().to_string();
+    let mirror = world.mirror().to_string_lossy().to_string();
+    git(&[
+        "-C",
+        &work,
+        "push",
+        "-q",
+        &mirror,
+        &format!("{head}:refs/heads/held-for-test"),
+    ]);
+    let collected = world.collect();
+    assert_eq!(
+        collected,
+        [(
+            job.clone(),
+            Collected::Reported {
+                task: world.task,
+                head: head.clone()
+            }
+        )]
+    );
+    assert_eq!(world.agent_branch().as_deref(), Some(head.as_str()));
+    assert_eq!(reservations(&world), 0, "settled");
+}
+
+/// A replacement collector's fresh mirror that lacks a head never pushed
+/// reads the source's `spawn/<agent>` whole and finds the head not on it
+/// (`branch_holds`), never an unread branch (git's exit 128 for an object
+/// it does not have); a shallow mirror proves nothing, an error.
+#[test]
+fn a_fresh_mirror_without_an_unpushed_head_finds_it_not_on_the_branch() {
+    let dir = Scratch::new("branch-absent");
+    let seed = dir.0.join("seed").to_string_lossy().to_string();
+    git(&["init", "-q", "--initial-branch=main", &seed]);
+    std::fs::write(dir.0.join("seed/README.md"), "base\n").expect("write");
+    commit_in(&seed, "base");
+    let source = dir.0.join("source.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &seed, &source]);
+    git(&[
+        "-C",
+        &seed,
+        "push",
+        "-q",
+        &source,
+        "HEAD:refs/heads/spawn/agent_a",
+    ]);
+    std::fs::write(dir.0.join("seed/work.txt"), "never pushed\n").expect("write");
+    commit_in(&seed, "work");
+    let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
+    let mirror = dir.0.join("mirror.git");
+    let mirror_path = mirror.to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &source, &mirror_path]);
+    assert_eq!(
+        branch_holds(&mirror, &source, "agent_a", JOB, &head),
+        Ok(false),
+        "readable, and the head is not on it"
+    );
+    let shallow = dir.0.join("shallow.git");
+    let shallow_path = shallow.to_string_lossy().to_string();
+    let url = format!("file://{source}");
+    git(&["clone", "-q", "--bare", "--depth", "1", &url, &shallow_path]);
+    assert!(
+        branch_holds(&shallow, &source, "agent_a", JOB, &head).is_err(),
+        "a shallow mirror proves nothing"
+    );
+}
+
 /// What a publication whose push did not land comes to by the branch: a
 /// branch holding the head records it; one without it releases the
-/// reservation when the push is known dead, and keeps it when a push to a
-/// source elsewhere ran past its time; an unread branch keeps it. Only a
-/// source on this host is pushed by a process the kill reaches.
+/// reservation when the push is known dead, and keeps it when the
+/// reservation is uncertain (a push to a source elsewhere, which may still
+/// take it); an unread branch keeps it. Only a source on this host is
+/// pushed by a process the kill reaches.
 #[test]
 fn a_timed_out_push_elsewhere_stays_unresolved_until_its_branch_tells() {
     let unread = Err("unreachable".to_string());
@@ -2275,7 +2398,7 @@ fn a_publication_whose_push_landed_before_a_crash_is_recorded_on_the_next_pass()
             .store
             .remote_return_reserve(world.task, &job, epoch, &head, &crashed_writer())
             .expect("reserved"),
-        Reservation::Reserved
+        Reservation::Reserved(ReturnState::Publishing)
     );
     let work = world
         .dir
@@ -2304,10 +2427,10 @@ fn a_publication_whose_push_landed_before_a_crash_is_recorded_on_the_next_pass()
             None,
         )
     };
-    let held = publish_now();
+    let waiting = publish_now();
     assert!(
-        matches!(&held, Err(Stop::Later(why)) if why.contains("another collector")),
-        "{held:?}"
+        matches!(&waiting, Err(Stop::Later(why)) if why.contains("another collector")),
+        "{waiting:?}"
     );
     expire_publication(&world);
     let published = publish_now();
