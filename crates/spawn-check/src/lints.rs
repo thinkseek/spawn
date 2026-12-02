@@ -340,11 +340,15 @@ fn audit_crate_lint_attrs_mode(
 /// Match an unconditional top-level crate-root `#![forbid(unsafe_code)]`.
 ///
 /// The attribute must be an inner (`#![...]`) attribute on the file root, its
-/// directive path must be exactly `forbid`, and its payload must be the single
-/// lint path `unsafe_code`. A `#![cfg_attr(cond, forbid(unsafe_code))]` root
-/// attribute has directive path `cfg_attr` and is therefore not counted; a
+/// directive path must be the UNQUALIFIED identifier `forbid` (exactly one
+/// segment with no leading colon — so `tool::forbid(unsafe_code)` and
+/// `::forbid(unsafe_code)` are different directives and never count), and its
+/// payload must be the single unqualified lint path `unsafe_code`
+/// (`Path::is_ident` rejects `::unsafe_code` and `crate::unsafe_code`). A
+/// `#![cfg_attr(cond, forbid(unsafe_code))]` root attribute has directive path
+/// `cfg_attr` and is therefore not counted; a
 /// `#![forbid(dead_code, reason = "unsafe_code")]` payload has more than one
-/// meta entry and is not counted either.
+/// meta entry and is not counted either (Codex High R3 P2-5).
 fn root_has_unconditional_forbid_unsafe(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
         if !matches!(attr.style, syn::AttrStyle::Inner(_)) {
@@ -353,21 +357,13 @@ fn root_has_unconditional_forbid_unsafe(attrs: &[Attribute]) -> bool {
         let Meta::List(list) = &attr.meta else {
             return false;
         };
-        let directive = list
-            .path
-            .segments
-            .last()
-            .map(|segment| segment.ident.to_string())
-            .unwrap_or_default();
-        if directive != "forbid" {
+        if !list.path.is_ident("forbid") {
             return false;
         }
         let Ok(metas) = parse_meta_entries(&list.tokens) else {
             return false;
         };
-        metas.len() == 1
-            && matches!(&metas[0], Meta::Path(path)
-                if path.segments.len() == 1 && path.segments[0].ident == "unsafe_code")
+        metas.len() == 1 && matches!(&metas[0], Meta::Path(path) if path.is_ident("unsafe_code"))
     })
 }
 

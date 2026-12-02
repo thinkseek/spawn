@@ -202,7 +202,7 @@ case("an import the source no longer needs, removed and flagged", 0,
      {SOURCE: moved_join(SHOWN_MOVED, "use join::join;\n").replace("use std::fmt;\n", ""),
       "src/big/join.rs": JOIN_FILE, "src/big/shown.rs": SHOWN_FILE}, "import removed: use std")
 case("a run diffed as the previous item's } plus the item", 0,
-     {SOURCE: SLIDE_BASE.replace(SLIDE_MIDDLE, ""), "src/big/middle.rs": SLIDE_MIDDLE_FILE}, "", SLIDE_BASE)
+     {SOURCE: SLIDE_BASE.replace(SLIDE_MIDDLE, "mod middle;\n"), "src/big/middle.rs": SLIDE_MIDDLE_FILE}, "", SLIDE_BASE)
 
 case("an #[allow] on an added use passes, flagged", 0,
      {SOURCE: moved_join(BASE, "#[allow(warnings)]\nuse join::join;\n"), "src/big/join.rs": JOIN_FILE},

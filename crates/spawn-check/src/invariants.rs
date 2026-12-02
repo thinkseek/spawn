@@ -5,7 +5,7 @@
 //! - [`audit_commit_map_usage`]: flags direct raw commit comparisons when
 //!   commit-map resolution is expected (issues #173 / #177 / #178 / #385).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -35,7 +35,7 @@ pub fn audit_core_purity(path: &str, source: &str) -> Vec<Diagnostic> {
     let mut visitor = PurityVisitor {
         path,
         diagnostics: Vec::new(),
-        aliases: HashMap::new(),
+        aliases: BTreeMap::new(),
     };
     visitor.visit_file(&parsed);
     visitor.diagnostics
@@ -44,10 +44,15 @@ pub fn audit_core_purity(path: &str, source: &str) -> Vec<Diagnostic> {
 struct PurityVisitor<'a> {
     path: &'a str,
     diagnostics: Vec<Diagnostic>,
-    /// File-wide map from a locally bound module name to its canonical
-    /// `std::<fs|process|net|env>` path. Covers `use std::fs;`,
-    /// `use std::fs as sfs;`, `use std::{fs, net};` and `use std::fs::{self}`.
-    aliases: HashMap<String, String>,
+    /// File/module-wide map from a locally bound name to its FULL canonical
+    /// prefix segments rooted at `std` (Codex High R3 P2-6). Covers every
+    /// `use` spelling: `use std::fs;` (`fs -> ["std","fs"]`),
+    /// `use std::fs as sfs;` (`sfs -> ["std","fs"]`), `use std as s;`
+    /// (`s -> ["std"]`), `use std::time as t;` (`t -> ["std","time"]`),
+    /// `use std::time::{Instant as Clock, SystemTime as Wall};`
+    /// (`Clock -> ["std","time","Instant"]`), and chained aliases such as
+    /// `use s::fs as myfs;` (`myfs -> ["std","fs"]` when `s -> ["std"]`).
+    aliases: BTreeMap<String, Vec<String>>,
 }
 
 impl<'ast> Visit<'ast> for PurityVisitor<'_> {
@@ -118,14 +123,17 @@ impl PurityVisitor<'_> {
                 }
             }
             UseTree::Glob(glob) => {
-                // Codex High R2 P2-4: a glob import under a forbidden host
-                // IO/clock submodule of `std` (the `fs`, `net`, `process`,
-                // and `env` siblings, including nested `use std::{fs::*};`
-                // spellings) is itself a purity violation.
-                // `prefix` holds the accumulated path segments before `*`.
-                if prefix.len() >= 2
-                    && prefix[0] == "std"
-                    && let Some(canonical_name) = forbidden_std_sub(&prefix[1])
+                // Codex High R2 P2-4 / R3 P2-6: a glob import under a forbidden
+                // host IO/clock submodule of `std` (the `fs`, `net`, `process`,
+                // and `env` siblings, including nested `use std::{fs::*};` and
+                // alias-rooted spellings such as `use s::fs::*;` with
+                // `use std as s;`) is itself a purity violation. `prefix`
+                // holds the accumulated raw path segments before `*`; resolve a
+                // leading alias first.
+                let canonical_prefix = self.canonicalize_segments(prefix);
+                if canonical_prefix.len() >= 2
+                    && canonical_prefix[0] == "std"
+                    && let Some(canonical_name) = forbidden_std_sub(&canonical_prefix[1])
                 {
                     let start = glob.span().start();
                     self.diagnostics.push(Diagnostic::new(
@@ -143,38 +151,70 @@ impl PurityVisitor<'_> {
         }
     }
 
-    /// Classify one leaf of a `use` tree.
-    fn bind_use_leaf(&mut self, canonical: &[String], local_name: String, leaf: &UseTree) {
-        // `use std::fs;` / `use std::fs as sfs;` / `use std::{fs, net};`:
-        // the leaf itself is the forbidden standard submodule (canonical len 2).
+    /// Rewrite a raw path's leading segment through the alias map, producing
+    /// the fully canonical segment list. Only the FIRST segment is an alias
+    /// key in Rust path resolution (`s::fs::read`); alias values are already
+    /// canonical because every binding is stored through this same helper.
+    fn canonicalize_segments(&self, segments: &[String]) -> Vec<String> {
+        let mut canonical = Vec::with_capacity(segments.len());
+        for (idx, segment) in segments.iter().enumerate() {
+            if idx == 0
+                && let Some(prefix) = self.aliases.get(segment)
+            {
+                canonical.extend(prefix.iter().cloned());
+            } else {
+                canonical.push(segment.clone());
+            }
+        }
+        canonical
+    }
+
+    /// Classify one leaf of a `use` tree. `raw_canonical` is the accumulated
+    /// raw segment path (which may start with a locally aliased name such as
+    /// `s`); it is canonicalized through the alias map before classification.
+    fn bind_use_leaf(&mut self, raw_canonical: &[String], local_name: String, leaf: &UseTree) {
+        let canonical = self.canonicalize_segments(raw_canonical);
+
+        // `use std::fs;` / `use std::fs as sfs;` / `use std::{fs, net};` /
+        // `use s::fs as myfs;` (with `s -> ["std"]`): the leaf itself is the
+        // forbidden standard submodule (canonical len 2).
         if canonical.len() == 2
             && canonical[0] == "std"
             && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
         {
-            self.aliases.insert(local_name, canonical_name.clone());
+            self.aliases.insert(local_name, canonical);
             self.push_import_diag(leaf, &canonical_name);
             return;
         }
         // `use std::fs::{self}`: the `self` leaf re-binds the accumulated
         // prefix module under its own name (`fs`).
-        if canonical.last().is_some_and(|segment| segment == "self")
+        if raw_canonical
+            .last()
+            .is_some_and(|segment| segment == "self")
             && canonical.len() == 3
             && canonical[0] == "std"
             && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
         {
             self.aliases
-                .insert(canonical[1].clone(), canonical_name.clone());
+                .insert(canonical[1].clone(), canonical[..2].to_vec());
             self.push_import_diag(leaf, &canonical_name);
             return;
         }
-        // Deep member imports such as `use std::fs::read_to_string;` are not
-        // module aliases, but importing through a forbidden submodule is itself
-        // a purity violation.
-        if canonical.len() >= 3
-            && canonical[0] == "std"
-            && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
-        {
-            self.push_import_diag(leaf, &canonical_name);
+        // Every other import rooted at `std` binds its local name to the full
+        // canonical prefix so later expression paths resolve through it:
+        // `use std as s;` -> `s = ["std"]`;
+        // `use std::time as t;` -> `t = ["std","time"]`;
+        // `use std::time::{Instant as Clock}` -> `Clock = ["std","time","Instant"]`;
+        // `use std::fs::read_to_string;` -> `read_to_string = ["std","fs","read_to_string"]`.
+        if canonical.first().is_some_and(|first| first == "std") {
+            // Importing a deep member through a forbidden IO submodule is
+            // itself a purity violation (e.g. `use std::fs::read_to_string;`).
+            if canonical.len() >= 3
+                && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
+            {
+                self.push_import_diag(leaf, &canonical_name);
+            }
+            self.aliases.insert(local_name, canonical);
         }
     }
 
@@ -190,23 +230,19 @@ impl PurityVisitor<'_> {
         ));
     }
 
-    /// Resolve an expression path, rewriting a file-wide alias first so that
-    /// `sfs::write(..)` after `use std::fs as sfs;` is caught as `std::fs`.
+    /// Resolve an expression path, rewriting a leading alias first so that
+    /// `sfs::write(..)` after `use std::fs as sfs;`, `s::time::Instant::now()`
+    /// after `use std as s;`, and `myfs::read(..)` after
+    /// `use s::fs as myfs;` are all caught under their canonical `std` path
+    /// (Codex High R3 P2-6).
     fn resolve_forbidden_path(&self, path: &Path) -> Option<String> {
         let segments: Vec<String> = path
             .segments
             .iter()
             .map(|segment| segment.ident.to_string())
             .collect();
-        if let Some(canonical) = segments.first().and_then(|first| self.aliases.get(first)) {
-            let mut canonical_segments: Vec<String> =
-                canonical.split("::").map(str::to_string).collect();
-            canonical_segments.extend(segments.iter().skip(1).cloned());
-            if let Some(found) = forbidden_path_segments(&canonical_segments) {
-                return Some(found);
-            }
-        }
-        forbidden_path(path)
+        let canonical = self.canonicalize_segments(&segments);
+        forbidden_path_segments(&canonical)
     }
 }
 
@@ -223,15 +259,6 @@ fn has_cfg_test(attrs: &[Attribute]) -> bool {
 
 fn forbidden_std_sub(ident: &str) -> Option<String> {
     matches!(ident, "fs" | "process" | "net" | "env").then(|| format!("std::{ident}"))
-}
-
-fn forbidden_path(path: &Path) -> Option<String> {
-    let segments: Vec<String> = path
-        .segments
-        .iter()
-        .map(|segment| segment.ident.to_string())
-        .collect();
-    forbidden_path_segments(&segments)
 }
 
 fn forbidden_path_segments(segments: &[String]) -> Option<String> {

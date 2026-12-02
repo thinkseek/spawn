@@ -1,15 +1,21 @@
 //! AST-based test-quality checks for Rust test functions.
 //!
-//! Catches empty test bodies, tautological assertions (`assert!(true)`,
-//! `assert_eq!(x, x)`, `assert!(a == a)`), tests without any assertion or
-//! `#[should_panic]`, and silently discarded assertion/check `Result`s.
+//! Catches empty test bodies, provably tautological assertions on
+//! deterministic literals (`assert!(true)`, `assert!(!false)`,
+//! `assert_eq!(1, 1)`, `assert_eq!((42, "a"), (42, "a"))`), tests without any
+//! assertion or `#[should_panic]`, and silently discarded assertion/`Result`
+//! calls. Comparisons of variables, arithmetic, fields, calls, or floats are
+//! never classified as tautological (Codex High R3 P2-8).
 
 use proc_macro2::TokenStream;
 use quote_free::normalized_tokens;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Attribute, BinOp, Expr, ExprLit, ExprMethodCall, ItemFn, Lit, Macro, Pat, Stmt};
+use syn::{
+    Attribute, Expr, ExprLit, ExprMethodCall, ItemFn, ItemMod, Lit, Macro, Meta, Pat, Stmt, UnOp,
+};
 
+use crate::lints::parse_meta_entries;
 use crate::{CheckKind, Diagnostic, Severity};
 
 mod quote_free {
@@ -105,7 +111,6 @@ fn audit_rust_tests_filtered(
 
     let mut visitor = TestFileVisitor {
         path,
-        source,
         touched_ranges,
         diagnostics: Vec::new(),
     };
@@ -115,7 +120,6 @@ fn audit_rust_tests_filtered(
 
 struct TestFileVisitor<'a> {
     path: &'a str,
-    source: &'a str,
     touched_ranges: Option<&'a [(usize, usize)]>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -179,7 +183,6 @@ impl TestFileVisitor<'_> {
         let should_panic = has_should_panic_attr(&func.attrs);
         let mut inspector = BodyInspector {
             path: self.path,
-            source: self.source,
             test_name: &name,
             meaningful_checks: 0,
             swallowed_calls: Vec::new(),
@@ -216,13 +219,54 @@ impl TestFileVisitor<'_> {
     }
 }
 
-fn is_test_attr(attr: &Attribute) -> bool {
-    let path = attr.path();
+/// True when a path names the test attribute in any spelling: bare `test`,
+/// or a qualified path whose final segment is `test`
+/// (`core::prelude::v1::test`, `std::test`).
+fn path_is_test_attr(path: &syn::Path) -> bool {
     path.is_ident("test")
-        || path
-            .segments
-            .last()
-            .is_some_and(|seg| seg.ident == "test" && path.segments.len() > 1)
+        || (path.segments.len() > 1 && path.segments.last().is_some_and(|seg| seg.ident == "test"))
+}
+
+/// Inspect one payload meta of a `#[cfg_attr(cond, ...)]` attribute. A
+/// `Meta::Path` is the applied attribute itself; a nested `cfg_attr(...)`
+/// list is recursed into with its condition argument skipped (Codex High R3
+/// P2-7).
+fn meta_payload_is_test(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => path_is_test_attr(path),
+        Meta::List(list) => {
+            if !list.path.is_ident("cfg_attr") {
+                return false;
+            }
+            let Ok(entries) = parse_meta_entries(&list.tokens) else {
+                return false;
+            };
+            // entries[0] is the cfg condition; only the remaining entries are
+            // the attributes applied when the condition holds.
+            entries.iter().skip(1).any(meta_payload_is_test)
+        }
+        Meta::NameValue(_) => false,
+    }
+}
+
+fn is_test_attr(attr: &Attribute) -> bool {
+    if path_is_test_attr(attr.path()) {
+        return true;
+    }
+    // `#[cfg_attr(<cond>, test)]` and
+    // `#[cfg_attr(all(unix, not(miri)), core::prelude::v1::test)]` discover
+    // the test attribute inside the conditional payload. The cfg condition
+    // itself (e.g. `cfg_attr(test, ...)`) is never mistaken for the test
+    // attribute because only payload arguments after the condition are read.
+    if attr.path().is_ident("cfg_attr")
+        && let Meta::List(list) = &attr.meta
+    {
+        let Ok(entries) = parse_meta_entries(&list.tokens) else {
+            return false;
+        };
+        return entries.iter().skip(1).any(meta_payload_is_test);
+    }
+    false
 }
 
 fn has_test_attr(attrs: &[Attribute]) -> bool {
@@ -248,7 +292,6 @@ fn is_noop_stmt(stmt: &Stmt) -> bool {
 
 struct BodyInspector<'a> {
     path: &'a str,
-    source: &'a str,
     test_name: &'a str,
     meaningful_checks: usize,
     swallowed_calls: Vec<(usize, usize, String)>,
@@ -256,6 +299,17 @@ struct BodyInspector<'a> {
 }
 
 impl<'ast> Visit<'ast> for BodyInspector<'_> {
+    fn visit_item_fn(&mut self, _node: &'ast ItemFn) {
+        // Codex High R3 P2-7: a nested `fn` item is a separate definition
+        // that is not executed by the enclosing test; assertions inside it
+        // must not count toward the enclosing test's check count.
+    }
+
+    fn visit_item_mod(&mut self, _node: &'ast ItemMod) {
+        // Nested modules (and the test functions they contain) are separate
+        // items, not checks performed by the enclosing test body.
+    }
+
     fn visit_local(&mut self, node: &'ast syn::Local) {
         if pat_is_wild(&node.pat)
             && let Some(init) = &node.init
@@ -295,7 +349,7 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
 
         match ident.as_str() {
             "assert" | "debug_assert" => {
-                if let Some(reason) = check_single_assert(self.source, &mac.tokens) {
+                if let Some(reason) = check_single_assert(&mac.tokens) {
                     self.diagnostics.push(Diagnostic::new(
                         self.path,
                         line,
@@ -351,6 +405,15 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
         visit::visit_expr_method_call(self, node);
     }
 
+    fn visit_expr_closure(&mut self, _node: &'ast syn::ExprClosure) {
+        // Codex High R3 P2-7: an uncalled closure (`let _c = || assert!(..);`
+        // or `let _f = || { assert!(..); };`) never executes its body as part
+        // of the enclosing test, so assertions inside it contribute zero
+        // meaningful checks. The immediately-invoked closure case is handled
+        // explicitly in `visit_expr_call`, which walks the closure body via
+        // the recursion free function (bypassing this no-op override).
+    }
+
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
         if let Expr::Path(path) = node.func.as_ref()
             && let Some(last) = path.path.segments.last()
@@ -365,6 +428,24 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
                 self.meaningful_checks += 1;
             }
         }
+
+        // Codex High R3 P2-7: recognize an immediately-invoked closure,
+        // including a parenthesized callee (`(|| { assert!(..); })()` and
+        // `((|| assert!(..)))()`). Its body DOES execute, so walk the closure
+        // body and the call arguments explicitly; the generic call walk would
+        // re-enter the `visit_expr_closure` no-op override.
+        let mut callee = node.func.as_ref();
+        while let Expr::Paren(paren) = callee {
+            callee = &paren.expr;
+        }
+        if let Expr::Closure(closure) = callee {
+            visit::visit_expr_closure(self, closure);
+            for arg in &node.args {
+                self.visit_expr(arg);
+            }
+            return;
+        }
+
         visit::visit_expr_call(self, node);
     }
 
@@ -434,28 +515,29 @@ fn split_top_level_args(tokens: &TokenStream) -> Vec<TokenStream> {
     args
 }
 
-fn check_single_assert(source: &str, tokens: &TokenStream) -> Option<String> {
+/// Audit a single-argument `assert!` / `debug_assert!` condition for a
+/// provably tautological literal (Codex High R3 P2-8). Only bool literals and
+/// boolean-`not` of bool literals are flagged: `assert!(true)`,
+/// `assert!(false)`, `assert!(!true)`, `assert!(!false)`. Comparisons such as
+/// `assert!(x == x)` are NOT provably tautological here (overloaded `PartialEq`
+/// or side-effecting operands) and are left to the ordinary check count.
+fn check_single_assert(tokens: &TokenStream) -> Option<String> {
     let args = split_top_level_args(tokens);
     let cond_tokens = args.first()?;
     let expr: Expr = syn::parse2(cond_tokens.clone()).ok()?;
     match &expr {
         Expr::Lit(ExprLit {
             lit: Lit::Bool(b), ..
-        }) if b.value => Some("true".to_string()),
-        Expr::Binary(bin) if matches!(bin.op, BinOp::Eq(_) | BinOp::Le(_) | BinOp::Ge(_)) => {
-            // Only a syntactically identical pair of PURE operands is a
-            // tautology. Side-effecting operands (`counter() == counter()`,
-            // `iter.next() == iter.next()`) may evaluate differently and must
-            // not be flagged.
-            if !expr_is_pure(&bin.left) || !expr_is_pure(&bin.right) {
-                return None;
-            }
-            let lhs_stream = crate::tokenize_span(source, bin.left.span())?;
-            let rhs_stream = crate::tokenize_span(source, bin.right.span())?;
-            let lhs = normalized_tokens(&lhs_stream);
-            let rhs = normalized_tokens(&rhs_stream);
-            (!lhs.is_empty() && lhs == rhs).then(|| format!("{lhs} == {rhs}"))
-        }
+        }) => Some(b.value.to_string()),
+        Expr::Unary(unary) => match unary.op {
+            UnOp::Not(_) => match unary.expr.as_ref() {
+                Expr::Lit(ExprLit {
+                    lit: Lit::Bool(b), ..
+                }) => Some(format!("!{}", b.value)),
+                _ => None,
+            },
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -465,12 +547,14 @@ fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String>
     if args.len() < 2 {
         return None;
     }
-    // Purity gate: raw token equality alone is insufficient —
-    // `assert_ne!(iter.next(), iter.next())` compares two distinct side
-    // effects and is a meaningful assertion, not a tautology.
+    // Codex High R3 P2-8: tautology requires BOTH sides to be syntactically
+    // identical AND provably deterministic / reflexive literals. Variables
+    // (`x`), arithmetic (`a + b`), negated variables (`-x`), field accesses,
+    // calls, and float literals (NaN != NaN, overloaded operators) never
+    // qualify, even when the raw token streams are identical.
     let lhs_expr: Expr = syn::parse2(args[0].clone()).ok()?;
     let rhs_expr: Expr = syn::parse2(args[1].clone()).ok()?;
-    if !expr_is_pure(&lhs_expr) || !expr_is_pure(&rhs_expr) {
+    if !is_deterministic_literal_expr(&lhs_expr) || !is_deterministic_literal_expr(&rhs_expr) {
         return None;
     }
     let lhs = normalized_tokens(&args[0]);
@@ -498,21 +582,44 @@ fn pat_is_wild(pat: &Pat) -> bool {
     }
 }
 
-/// Heuristic purity for assertion operands: only leaf paths, literals and
-/// compositions of pure expressions are considered deterministic. Calls,
-/// method calls, macros, blocks, assignments, struct literals and indexing
-/// are impure: `a[index]` desugars to an `Index::index` method call whose
-/// implementation (or panic) may have side effects (Codex High R2 P2-5).
-fn expr_is_pure(expr: &Expr) -> bool {
+/// Strict syntactic determinism / reflexivity gate for tautological assertion
+/// operands (Codex High R3 P2-8).
+///
+/// Accepted shapes are literal values that cannot invoke overloaded operators
+/// or evaluate to a non-reflexive value: every [`Lit`] except float literals
+/// (`1.0` may be `NaN`), negation of an integer literal (`-1`), boolean `!`
+/// of a bool literal (`!true`), and transparent compositions — parentheses,
+/// references, tuples and arrays whose elements recursively satisfy the same
+/// predicate.
+///
+/// Variables (`x`), unary ops on non-literals (`-x`), binary expressions
+/// (`a + b`), field accesses (`s.x`), calls (`foo()`), indexing and float
+/// literals are NOT provably deterministic/reflexive and therefore never
+/// qualify as tautological.
+fn is_deterministic_literal_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Path(_) | Expr::Lit(_) => true,
-        Expr::Field(field) => expr_is_pure(&field.base),
-        Expr::Unary(unary) => expr_is_pure(&unary.expr),
-        Expr::Binary(binary) => expr_is_pure(&binary.left) && expr_is_pure(&binary.right),
-        Expr::Paren(paren) => expr_is_pure(&paren.expr),
-        Expr::Reference(reference) => expr_is_pure(&reference.expr),
-        Expr::Array(array) => array.elems.iter().all(expr_is_pure),
-        Expr::Tuple(tuple) => tuple.elems.iter().all(expr_is_pure),
+        Expr::Lit(ExprLit { lit, .. }) => !matches!(lit, Lit::Float(_)),
+        Expr::Unary(unary) => match unary.op {
+            UnOp::Neg(_) => matches!(
+                unary.expr.as_ref(),
+                Expr::Lit(ExprLit {
+                    lit: Lit::Int(_),
+                    ..
+                })
+            ),
+            UnOp::Not(_) => matches!(
+                unary.expr.as_ref(),
+                Expr::Lit(ExprLit {
+                    lit: Lit::Bool(_),
+                    ..
+                })
+            ),
+            _ => false,
+        },
+        Expr::Paren(paren) => is_deterministic_literal_expr(&paren.expr),
+        Expr::Reference(reference) => is_deterministic_literal_expr(&reference.expr),
+        Expr::Tuple(tuple) => tuple.elems.iter().all(is_deterministic_literal_expr),
+        Expr::Array(array) => array.elems.iter().all(is_deterministic_literal_expr),
         _ => false,
     }
 }
