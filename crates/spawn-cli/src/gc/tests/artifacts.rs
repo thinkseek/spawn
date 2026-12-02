@@ -8,8 +8,9 @@ use std::time::{Duration, SystemTime};
 use spawn_postgres::NodeRelease;
 
 use super::{
-    ActiveRemoteJobRefs, TempDir, confirm_still_expired_before_delete, set_old_mtime,
-    sweep_artifacts, write_file,
+    ActiveRemoteJobRefs, ArtifactGcOutcome, ArtifactSweepCtx, TempDir,
+    confirm_still_expired_before_delete, prune_artifact_blobs, set_old_mtime, sweep_artifacts,
+    write_file,
 };
 
 #[test]
@@ -230,4 +231,126 @@ fn node_release_asset_blobs_are_protected_from_blob_gc() {
         vec![format!("sha256/d1/{release_hex}")]
     );
     assert!(!art.join("sha256/d1").join(release_hex).exists());
+}
+
+fn node_release_ledger(seq: i64, tag: &str, hex: &str, updated_at_ms: i64) -> NodeRelease {
+    let mut assets = std::collections::BTreeMap::new();
+    assets.insert("linux/amd64".to_string(), format!("sha256:{hex}"));
+    NodeRelease {
+        seq,
+        tag: tag.to_string(),
+        build_sha: "0123456789abcdef".to_string(),
+        assets,
+        updated_at_ms,
+    }
+}
+
+#[test]
+fn reused_touched_release_blob_survives_sweep_artifacts() {
+    let tmp = TempDir::new("reuse_touch_sweep");
+    let art = tmp.0.join("node-artifacts");
+    let res = tmp.0.join("node-results");
+
+    let release_hex = "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3";
+    let orphan_hex = "e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4";
+
+    // The release blob is 30 days old (past the 7-day retention) but the
+    // publish-reuse path refreshed its mtime to now (mirrors
+    // `stage_blob`'s reuse touch via the O_NOFOLLOW fd).
+    let release_blob = art.join("sha256/d3").join(release_hex);
+    write_file(
+        &release_blob,
+        b"spawn-node-linux-amd64-release-binary",
+        Some(30 * 86_400),
+    );
+    OpenOptions::new()
+        .write(true)
+        .open(&release_blob)
+        .expect("open reused blob for touch")
+        .set_modified(SystemTime::now())
+        .expect("touch reused blob");
+    write_file(
+        &art.join("sha256/e4").join(orphan_hex),
+        b"orphan-blob",
+        Some(30 * 86_400),
+    );
+
+    let release = node_release_ledger(8, "v0.8.1", release_hex, 1_764_000_000_000);
+    let job_refs = ActiveRemoteJobRefs::default();
+    let mut warnings = Vec::new();
+
+    let swept = sweep_artifacts(
+        &art,
+        &res,
+        7,
+        true,
+        Some(&job_refs),
+        Some(&release),
+        SystemTime::now(),
+        &mut warnings,
+    )
+    .expect("sweep after reuse touch");
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    assert!(
+        release_blob.exists(),
+        "reused blob whose mtime was refreshed must survive the sweep"
+    );
+    assert_eq!(
+        swept.pruned_artifacts,
+        vec![format!("sha256/e4/{orphan_hex}")]
+    );
+    assert!(!art.join("sha256/e4").join(orphan_hex).exists());
+}
+
+#[test]
+fn old_release_referenced_blob_spared_at_unlink_site() {
+    let tmp = TempDir::new("release_digest_unlink");
+    let art = tmp.0.join("node-artifacts");
+    let job_refs = ActiveRemoteJobRefs::default();
+
+    // An OLD release-referenced blob with an EMPTY protected snapshot (the GC
+    // scanned the ledger before the publish reused it) is still spared by the
+    // in-loop release digest re-check at the unlink site.
+    let race_hex = "d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5";
+    let race_blob = art.join("sha256/d5").join(race_hex);
+    write_file(
+        &race_blob,
+        b"armed-blob-missed-by-snapshot",
+        Some(30 * 86_400),
+    );
+
+    let race_release = node_release_ledger(9, "v0.8.2", race_hex, 1_764_000_000_001);
+    let art_canon = fs::canonicalize(&art).expect("canonicalize artifacts root");
+    let ctx = ArtifactSweepCtx {
+        retention: Duration::from_hours(168),
+        apply: true,
+        refs: &job_refs,
+        now: SystemTime::now(),
+    };
+    let empty_protected = std::collections::BTreeSet::new();
+    let mut out = ArtifactGcOutcome::default();
+    let mut direct_warnings = Vec::new();
+    prune_artifact_blobs(
+        &ctx,
+        &art_canon,
+        &art,
+        &empty_protected,
+        Some(&race_release),
+        &mut out,
+        &mut direct_warnings,
+    )
+    .expect("direct blob prune with release re-check");
+    assert!(
+        race_blob.exists(),
+        "unlink-site release digest re-check must spare the armed blob"
+    );
+    assert!(
+        out.pruned_artifacts.is_empty(),
+        "no blob may be pruned while the release ledger references it: {:?}",
+        out.pruned_artifacts
+    );
+    assert!(
+        direct_warnings.is_empty(),
+        "unexpected warnings: {direct_warnings:?}"
+    );
 }

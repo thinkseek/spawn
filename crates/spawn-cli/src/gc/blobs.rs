@@ -198,6 +198,12 @@ pub(super) fn prune_artifact_blobs(
     art_canon: &Path,
     artifacts_dir: &Path,
     protected: &BTreeSet<String>,
+    // P1#5: the active release ledger re-read by the caller immediately
+    // before the sweep. Even if the `protected` snapshot predates a publish
+    // that reused an expired CAS blob, the digest is re-checked here at the
+    // unlink site; the mtime re-stat in `confirm_still_expired_before_delete`
+    // is the second half of the race closure (the reuse path touches mtime).
+    release: Option<&NodeRelease>,
     out: &mut ArtifactGcOutcome,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -234,6 +240,11 @@ pub(super) fn prune_artifact_blobs(
                 }
                 let digest = format!("{algo}:{}", hex.to_ascii_lowercase());
                 if protected.contains(&digest) {
+                    continue;
+                }
+                // Unlink-site re-check against the live release ledger handed
+                // to this sweep (defense in depth for the publish/GC race).
+                if release.is_some_and(|r| r.asset_digests().any(|d| d == digest.as_str())) {
                     continue;
                 }
                 let mtime = blob_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
