@@ -66,12 +66,12 @@ impl ResourceLimits {
                 "memory_max_bytes must be > 0".to_string(),
             ));
         }
-        if let Some((quota, period)) = self.cpu_quota_us
-            && (quota == 0 || period == 0)
-        {
-            return Err(SandboxError::InvalidLimits(
-                "cpu_quota_us quota and period must both be > 0".to_string(),
-            ));
+        if let Some((quota, period)) = self.cpu_quota_us {
+            // Validate the Linux cpu.max enforceable range and exact 0.01%
+            // precision up front; the emission block below renders the same
+            // strict formatter. An inexact ratio fails closed instead of being
+            // truncated/rounded into a silently different budget.
+            validate_cpu_bandwidth(quota, period)?;
         }
         if let Some(pids) = self.pids_max
             && pids == 0
@@ -121,11 +121,12 @@ impl ResourceLimits {
             properties.push(("MemoryMax".to_string(), mem.to_string()));
         }
         if let Some((quota, period)) = self.cpu_quota_us {
-            // Exact percentage: never round a sub-1% quota up to 1%, which
-            // would silently grant 2x (or more) CPU budget for tight limits.
+            // Exact two-decimal CPUQuota (e.g. 12_340/100_000 -> "12.34%");
+            // the validation pass above already rejected out-of-range or
+            // fractional-basis-point ratios, so this cannot fail here.
             properties.push((
                 "CPUQuota".to_string(),
-                format!("{}%", format_cpu_quota_percent(quota, period)),
+                format_cpu_quota_percent_exact(quota, period)?,
             ));
             // Pin the quota period so the percentage is unambiguous and the
             // kernel cgroup period matches the planner's arithmetic.
@@ -134,9 +135,11 @@ impl ResourceLimits {
         if let Some(pids) = self.pids_max {
             properties.push(("TasksMax".to_string(), pids.to_string()));
         }
-        if let Some(nofile) = self.nofile_limit {
-            properties.push(("LimitNOFILE".to_string(), nofile.to_string()));
-        }
+        // NOTE: `nofile_limit` is intentionally NOT emitted as
+        // `--property=LimitNOFILE=` here. `LimitNOFILE` is a `.service`
+        // property and `systemd-run --user --scope` rejects it for transient
+        // scopes; `BwrapBackend::plan` fails closed with
+        // `UnsupportedOnHost` whenever `nofile_limit` is requested.
         if let Some(timeout) = self.wall_timeout_secs {
             properties.push(("RuntimeMaxSec".to_string(), timeout.to_string()));
         }
@@ -158,37 +161,134 @@ impl ResourceLimits {
     }
 }
 
-/// Format `quota / period * 100` as an exact decimal percentage with up to
-/// six fractional digits, trimming trailing zeros.
+/// Minimum `cpu.max` period accepted by the planner (1 ms), matching the
+/// Linux cgroup v2 enforceable period floor.
+pub const CPU_PERIOD_MIN_US: u64 = 1_000;
+/// Maximum `cpu.max` period accepted by the planner (1 s), the Linux ceiling.
+pub const CPU_PERIOD_MAX_US: u64 = 1_000_000;
+/// Minimum CPU quota accepted by the planner (1 ms of CPU time per period).
+pub const CPU_QUOTA_MIN_US: u64 = 1_000;
+
+/// Validate the Linux `cpu.max` bandwidth pair against the enforceable range.
 ///
-/// Examples: `(500, 100_000) => "0.5"`, `(1, 1_000) => "0.1"`,
-/// `(200_000, 100_000) => "200"`, `(333, 1_000) => "33.3"`.
-pub fn format_cpu_quota_percent(quota_us: u64, period_us: u64) -> String {
-    // scaled = percent * 1_000_000, computed in u128 to avoid overflow.
-    let scaled = u128::from(quota_us)
-        .saturating_mul(100)
-        .saturating_mul(1_000_000)
-        / u128::from(period_us);
-    let whole = scaled / 1_000_000;
-    let frac = (scaled % 1_000_000) as u32;
-    if frac == 0 {
-        whole.to_string()
-    } else {
-        let frac_str = format!("{frac:06}").trim_end_matches('0').to_string();
-        format!("{whole}.{frac_str}")
+/// `period_us` must lie in `1_000..=1_000_000` (1 ms .. 1 s) and
+/// `quota_us` must be at least `1_000` (1 ms). Zero or out-of-range values
+/// fail closed with [`SandboxError::InvalidLimits`] instead of being passed
+/// to `systemd-run` or the kernel.
+pub fn validate_cpu_bandwidth(quota_us: u64, period_us: u64) -> Result<(), SandboxError> {
+    if !(CPU_PERIOD_MIN_US..=CPU_PERIOD_MAX_US).contains(&period_us) {
+        return Err(SandboxError::InvalidLimits(format!(
+            "cpu_period_us must be in {CPU_PERIOD_MIN_US}..={CPU_PERIOD_MAX_US} \
+             (the Linux cpu.max period range of 1 ms..1 s), got {period_us}"
+        )));
     }
+    if quota_us < CPU_QUOTA_MIN_US {
+        return Err(SandboxError::InvalidLimits(format!(
+            "cpu_quota_us must be >= {CPU_QUOTA_MIN_US} (at least 1 ms of CPU \
+             time per period), got {quota_us}"
+        )));
+    }
+    Ok(())
+}
+
+/// Format `quota_us / period_us * 100` as an exact `CPUQuota=` percentage at
+/// `0.01%` (basis-point) precision.
+///
+/// The ratio is accepted only when `(quota * 10_000)` is divisible by
+/// `period`; the resulting basis points render as exactly two decimal digits
+/// (`100_000/100_000 => "100.00%"`, `50_000/100_000 => "50.00%"`,
+/// `12_340/100_000 => "12.34%"`). A ratio that would need a fractional
+/// basis point (`12_345/100_000` -> `12.345%`) is rejected rather than
+/// truncated or rounded, which could silently change the enforced budget.
+/// Out-of-range periods/quotas are rejected by [`validate_cpu_bandwidth`].
+pub fn format_cpu_quota_percent_exact(
+    quota_us: u64,
+    period_us: u64,
+) -> Result<String, SandboxError> {
+    validate_cpu_bandwidth(quota_us, period_us)?;
+    // basis points of a percent: percent * 100 = quota/period * 10_000.
+    let scaled = u128::from(quota_us).saturating_mul(10_000);
+    let period = u128::from(period_us);
+    if scaled % period != 0 {
+        return Err(SandboxError::InvalidLimits(format!(
+            "cpu quota {quota_us}/{period_us} is not exact to 0.01% precision: \
+             quota*10000={scaled} is not divisible by period {period_us}; choose \
+             a ratio yielding an exact two-decimal CPUQuota"
+        )));
+    }
+    let basis_points = scaled / period;
+    // Format in u128: a large-but-valid quota must not truncate through a
+    // `as u64` cast, and `Display` renders the whole part exactly.
+    Ok(format!("{}.{:02}%", basis_points / 100, basis_points % 100))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::format_cpu_quota_percent;
+    use super::{format_cpu_quota_percent_exact, validate_cpu_bandwidth};
+    use crate::backend::SandboxError;
 
     #[test]
-    fn cpu_percent_is_exact_below_one_percent() {
-        assert_eq!(format_cpu_quota_percent(500, 100_000), "0.5");
-        assert_eq!(format_cpu_quota_percent(1, 1_000), "0.1");
-        assert_eq!(format_cpu_quota_percent(250, 100_000), "0.25");
-        assert_eq!(format_cpu_quota_percent(200_000, 100_000), "200");
-        assert_eq!(format_cpu_quota_percent(333, 1_000), "33.3");
+    fn cpu_quota_formats_exact_two_decimal_percentages() {
+        assert_eq!(
+            format_cpu_quota_percent_exact(100_000, 100_000).unwrap(),
+            "100.00%"
+        );
+        assert_eq!(
+            format_cpu_quota_percent_exact(50_000, 100_000).unwrap(),
+            "50.00%"
+        );
+        assert_eq!(
+            format_cpu_quota_percent_exact(12_340, 100_000).unwrap(),
+            "12.34%"
+        );
+        assert_eq!(
+            format_cpu_quota_percent_exact(5_000, 100_000).unwrap(),
+            "5.00%"
+        );
+        // One millisecond of a one-second period is exactly 0.10%.
+        assert_eq!(
+            format_cpu_quota_percent_exact(1_000, 1_000_000).unwrap(),
+            "0.10%"
+        );
+        // Quota above the period is a multi-core quota (200%).
+        assert_eq!(
+            format_cpu_quota_percent_exact(200_000, 100_000).unwrap(),
+            "200.00%"
+        );
+    }
+
+    #[test]
+    fn cpu_quota_rejects_inexact_basis_point_ratios() {
+        // 12_345/100_000 = 12.345% -> 1234.5 basis points.
+        let err = format_cpu_quota_percent_exact(12_345, 100_000)
+            .expect_err("fractional basis-point ratio must fail closed");
+        assert!(matches!(err, SandboxError::InvalidLimits(_)), "{err:?}");
+    }
+
+    #[test]
+    fn cpu_bandwidth_rejects_out_of_range_period_and_quota() {
+        // Period below 1 ms.
+        assert!(matches!(
+            validate_cpu_bandwidth(1_000, 500),
+            Err(SandboxError::InvalidLimits(_))
+        ));
+        // Period above 1 s.
+        assert!(matches!(
+            validate_cpu_bandwidth(1_000, 2_000_000),
+            Err(SandboxError::InvalidLimits(_))
+        ));
+        // Quota below 1 ms.
+        assert!(matches!(
+            validate_cpu_bandwidth(250, 100_000),
+            Err(SandboxError::InvalidLimits(_))
+        ));
+        assert!(matches!(
+            format_cpu_quota_percent_exact(250, 100_000),
+            Err(SandboxError::InvalidLimits(_))
+        ));
+        // Boundaries are accepted.
+        assert!(validate_cpu_bandwidth(1_000, 1_000).is_ok());
+        assert!(validate_cpu_bandwidth(1_000, 1_000_000).is_ok());
+        assert!(validate_cpu_bandwidth(1_000_000, 1_000_000).is_ok());
     }
 }

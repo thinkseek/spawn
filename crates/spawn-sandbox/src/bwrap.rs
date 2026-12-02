@@ -1,6 +1,7 @@
 //! Bubblewrap (`bwrap`) backend planner with optional `systemd-run` cgroup v2 wrapper.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::backend::{ExecutionPlan, SandboxBackend, SandboxError};
@@ -41,8 +42,22 @@ impl SandboxBackend for BwrapBackend {
                 "sandbox command cannot be empty".to_string(),
             ));
         }
+        // `LimitNOFILE=` is a systemd *service* property: `systemd-run
+        // --user --scope` rejects it for transient scopes, and plain bwrap
+        // has no rlimit flag for RLIMIT_NOFILE. Fail closed before compiling
+        // anything instead of silently dropping the requested descriptor cap.
+        if profile.limits.nofile_limit.is_some() {
+            return Err(SandboxError::UnsupportedOnHost(
+                "ResourceLimits.nofile_limit is not enforceable by the bwrap \
+                 backend: `systemd-run --scope` rejects `LimitNOFILE=` (a \
+                 .service-only property) and bwrap cannot set RLIMIT_NOFILE; \
+                 remove nofile_limit or enforce the descriptor limit in the \
+                 process launcher"
+                    .to_string(),
+            ));
+        }
         let workdir = match &profile.workdir {
-            Some(dir) => Some(normalize_abs_path(dir)?.to_string_lossy().into_owned()),
+            Some(dir) => Some(normalize_abs_path(dir)?),
             None => None,
         };
         profile.env.validate()?;
@@ -56,23 +71,29 @@ impl SandboxBackend for BwrapBackend {
             return Err(SandboxError::MissingWritableRoot);
         }
 
+        // Native OsString argv end-to-end: paths with arbitrary (non-UTF-8)
+        // bytes are never rounded through `to_string_lossy` in argv construction.
         let mut bwrap_args = Vec::new();
-        emit_mount_args(&profile.mounts, &mut bwrap_args)?;
+        emit_mount_args_os(&profile.mounts, &mut bwrap_args)?;
         append_isolation_args(profile, &mut bwrap_args);
         if profile.env.clear_env {
-            bwrap_args.push("--clearenv".to_string());
+            bwrap_args.push(OsString::from("--clearenv"));
         }
         for key in &profile.env.unset_vars {
-            bwrap_args.extend(["--unsetenv".to_string(), key.clone()]);
+            bwrap_args.push(OsString::from("--unsetenv"));
+            bwrap_args.push(OsString::from(key));
         }
         for (key, val) in &profile.env.vars {
-            bwrap_args.extend(["--setenv".to_string(), key.clone(), val.clone()]);
+            bwrap_args.push(OsString::from("--setenv"));
+            bwrap_args.push(OsString::from(key));
+            bwrap_args.push(OsString::from(val));
         }
         if let Some(dir) = &workdir {
-            bwrap_args.extend(["--chdir".to_string(), dir.clone()]);
+            bwrap_args.push(OsString::from("--chdir"));
+            bwrap_args.push(dir.as_os_str().to_owned());
         }
-        bwrap_args.push("--".to_string());
-        bwrap_args.extend(profile.command.iter().cloned());
+        bwrap_args.push(OsString::from("--"));
+        bwrap_args.extend(profile.command.iter().cloned().map(OsString::from));
 
         // Plain bwrap has no cgroup enforcement; a limit field without the
         // systemd scope wrapper must fail closed rather than silently ignore it.
@@ -152,32 +173,34 @@ fn ensure_isolation_supported(profile: &SandboxProfile) -> Result<(), SandboxErr
     Ok(())
 }
 
-/// Validate and serialize `mounts` into bubblewrap CLI flag pairs.
+/// Validate and serialize `mounts` into native bubblewrap CLI arguments
+/// ([`OsString`], so non-UTF-8 paths are preserved byte-for-byte).
 ///
 /// Every path is lexically normalized through
 /// [`crate::profile::normalize_abs_path`] so equivalent spellings
 /// (`//`, `/./`, `/foo//bar`) cannot bypass root checks. Writable binds onto
 /// the normalized root `/` are refused, and [`MountSpec::MaskFile`] sources
-/// must be real, empty, read-only regular files (never `/dev/null`, symlinks,
-/// directories, or FIFOs).
-pub fn emit_mount_args(
-    mounts: &[MountSpec],
-    bwrap_args: &mut Vec<String>,
-) -> Result<(), SandboxError> {
+/// must be real, empty, exactly-`0444` regular files with no symlink
+/// components and a non-world-writable real parent directory.
+fn emit_mount_args_os(mounts: &[MountSpec], args: &mut Vec<OsString>) -> Result<(), SandboxError> {
     for mount in mounts {
         match mount {
             MountSpec::RoBind { src, dst } => {
-                let s = normalize_abs_path(src)?.to_string_lossy().into_owned();
-                let d = normalize_abs_path(dst)?.to_string_lossy().into_owned();
-                bwrap_args.extend(["--ro-bind".to_string(), s, d]);
+                let s = normalize_abs_path(src)?;
+                let d = normalize_abs_path(dst)?;
+                args.push(OsString::from("--ro-bind"));
+                args.push(s.into_os_string());
+                args.push(d.into_os_string());
             }
             MountSpec::RoBindTry { src, dst } => {
-                let s = normalize_abs_path(src)?.to_string_lossy().into_owned();
-                let d = normalize_abs_path(dst)?.to_string_lossy().into_owned();
-                bwrap_args.extend(["--ro-bind-try".to_string(), s, d]);
+                let s = normalize_abs_path(src)?;
+                let d = normalize_abs_path(dst)?;
+                args.push(OsString::from("--ro-bind-try"));
+                args.push(s.into_os_string());
+                args.push(d.into_os_string());
             }
             MountSpec::RwBind { src, dst } => {
-                let s = normalize_abs_path(src)?.to_string_lossy().into_owned();
+                let s = normalize_abs_path(src)?;
                 let d = normalize_abs_path(dst)?;
                 if d.as_os_str() == "/" {
                     return Err(SandboxError::InvalidPath {
@@ -186,33 +209,43 @@ pub fn emit_mount_args(
                             .to_string(),
                     });
                 }
-                bwrap_args.extend(["--bind".to_string(), s, d.to_string_lossy().into_owned()]);
+                args.push(OsString::from("--bind"));
+                args.push(s.into_os_string());
+                args.push(d.into_os_string());
             }
             MountSpec::Dir { dst } => {
-                let d = normalize_abs_path(dst)?.to_string_lossy().into_owned();
-                bwrap_args.extend(["--dir".to_string(), d]);
+                let d = normalize_abs_path(dst)?;
+                args.push(OsString::from("--dir"));
+                args.push(d.into_os_string());
             }
             MountSpec::RemountRo { dst } => {
-                let d = normalize_abs_path(dst)?.to_string_lossy().into_owned();
-                bwrap_args.extend(["--remount-ro".to_string(), d]);
+                let d = normalize_abs_path(dst)?;
+                args.push(OsString::from("--remount-ro"));
+                args.push(d.into_os_string());
             }
             MountSpec::Tmpfs { dst, size_bytes } => {
-                let d = normalize_abs_path(dst)?.to_string_lossy().into_owned();
+                let d = normalize_abs_path(dst)?;
                 if let Some(sz) = size_bytes {
-                    bwrap_args.extend(["--size".to_string(), sz.to_string()]);
+                    args.push(OsString::from("--size"));
+                    args.push(OsString::from(sz.to_string()));
                 }
-                bwrap_args.extend(["--tmpfs".to_string(), d]);
+                args.push(OsString::from("--tmpfs"));
+                args.push(d.into_os_string());
             }
             MountSpec::MaskFile { empty_file, dst } => {
                 let empty = validate_empty_mask_file(empty_file)?;
-                let d = normalize_abs_path(dst)?.to_string_lossy().into_owned();
-                bwrap_args.extend(["--ro-bind".to_string(), empty, d]);
+                let d = normalize_abs_path(dst)?;
+                args.push(OsString::from("--ro-bind"));
+                args.push(empty.into_os_string());
+                args.push(d.into_os_string());
             }
             MountSpec::Dev => {
-                bwrap_args.extend(["--dev".to_string(), "/dev".to_string()]);
+                args.push(OsString::from("--dev"));
+                args.push(OsString::from("/dev"));
             }
             MountSpec::Proc => {
-                bwrap_args.extend(["--proc".to_string(), "/proc".to_string()]);
+                args.push(OsString::from("--proc"));
+                args.push(OsString::from("/proc"));
             }
             MountSpec::Symlink { target, link } => {
                 if target.contains('\0') {
@@ -221,10 +254,40 @@ pub fn emit_mount_args(
                         reason: "symlink target contains NUL".to_string(),
                     });
                 }
-                let l = normalize_abs_path(link)?.to_string_lossy().into_owned();
-                bwrap_args.extend(["--symlink".to_string(), target.clone(), l]);
+                let l = normalize_abs_path(link)?;
+                args.push(OsString::from("--symlink"));
+                args.push(OsString::from(target.clone()));
+                args.push(l.into_os_string());
             }
         }
+    }
+    Ok(())
+}
+
+/// Validate and serialize `mounts` into bubblewrap CLI flag pairs as UTF-8
+/// [`String`]s.
+///
+/// This is the String-view entry point used by the spawn-host native word
+/// stream (`engine_view::words` and `engine_view::mirror`). The
+/// [`BwrapBackend`] planner itself uses the OsString-native
+/// `emit_mount_args_os` core so non-UTF-8 paths survive planning. Every emitted
+/// argument must be valid UTF-8 for this wrapper; a non-UTF-8 argument fails
+/// with [`SandboxError::InvalidPath`] rather than being lossily corrupted.
+pub fn emit_mount_args(
+    mounts: &[MountSpec],
+    bwrap_args: &mut Vec<String>,
+) -> Result<(), SandboxError> {
+    let mut os_args = Vec::new();
+    emit_mount_args_os(mounts, &mut os_args)?;
+    for arg in os_args {
+        bwrap_args.push(arg.into_string().map_err(|raw| {
+            SandboxError::InvalidPath {
+                path: raw.to_string_lossy().into_owned(),
+                reason: "bwrap argument is not valid UTF-8; use the OsString-native \
+                     BwrapBackend plan for non-UTF-8 paths"
+                    .to_string(),
+            }
+        })?);
     }
     Ok(())
 }
@@ -234,19 +297,26 @@ pub fn emit_mount_args(
 ///
 /// The file must:
 /// - be an absolute lexical path (normalized, no `..`);
-/// - not be `/dev/null` (which is a character device and would make the mask
-///   silently read as EOF in a way that diverges from a real empty file);
+/// - not be `/` or `/dev/null` (which is a character device and would make the
+///   mask silently read as EOF in a way that diverges from a real empty file);
 /// - exist and be a regular file according to `symlink_metadata` (so symlinks,
 ///   directories, FIFOs, and devices are rejected without following links);
 /// - have length zero;
-/// - be non-writable by anyone (`mode & 0o222 == 0`; the canonical fixture is
-///   mode `0o444`).
+/// - have permission bits exactly `0o444` (read-only for everyone, no owner
+///   write and no setuid/setgid/sticky bits in the low nine bits); modes such
+///   as `0o400` or `0o555` are rejected because the mask contract is the
+///   world-readable empty fixture;
+/// - have a canonical path equal to its lexical normalization, proving no path
+///   component is a symlink alias;
+/// - live in a parent that `symlink_metadata` identifies as a real directory
+///   (not a symlink) and that is not world-writable (`mode & 0o002 == 0`).
 ///
-/// Returns the normalized path as a string for argv emission.
-pub fn validate_empty_mask_file(empty_file: &Path) -> Result<String, SandboxError> {
+/// Returns the lexically normalized path as a [`PathBuf`] for native argv
+/// emission.
+pub fn validate_empty_mask_file(empty_file: &Path) -> Result<PathBuf, SandboxError> {
     let normalized = normalize_abs_path(empty_file)?;
     let rendered = normalized.to_string_lossy().into_owned();
-    if normalized.as_os_str() == "/" || rendered == "/dev/null" {
+    if normalized == Path::new("/") || normalized == Path::new("/dev/null") {
         return Err(SandboxError::InvalidPath {
             path: rendered,
             reason: "MaskFile must use a real 0444 empty regular file, never /dev/null".to_string(),
@@ -260,8 +330,8 @@ pub fn validate_empty_mask_file(empty_file: &Path) -> Result<String, SandboxErro
     if !metadata.file_type().is_file() {
         return Err(SandboxError::InvalidPath {
             path: rendered,
-            reason: "mask empty file must be a regular file (symlinks, directories, FIFOs, \
-                     and devices are rejected)"
+            reason: "mask empty file must be a regular non-symlink file (symlinks, directories, \
+                     FIFOs, and devices are rejected)"
                 .to_string(),
         });
     }
@@ -274,30 +344,81 @@ pub fn validate_empty_mask_file(empty_file: &Path) -> Result<String, SandboxErro
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.mode() & 0o222 != 0 {
+        let mode = metadata.mode();
+        if mode & 0o777 != 0o444 {
             return Err(SandboxError::InvalidPath {
                 path: rendered,
                 reason: format!(
-                    "mask empty file must be read-only (mode 0o444, got {:04o}); \
-                     writable mask files are rejected",
-                    metadata.mode() & 0o7777
+                    "mask empty file must have permission bits exactly 0o444, got {:04o}; \
+                     modes such as 0o400/0o555 or any writable bit are rejected",
+                    mode & 0o7777
                 ),
             });
         }
     }
-    Ok(rendered)
+    let canonical =
+        std::fs::canonicalize(&normalized).map_err(|error| SandboxError::InvalidPath {
+            path: rendered.clone(),
+            reason: format!("mask empty file cannot be canonicalized: {error}"),
+        })?;
+    if canonical != normalized {
+        return Err(SandboxError::InvalidPath {
+            path: rendered,
+            reason: format!(
+                "mask empty file path must contain no symlink components: lexical `{}` but \
+                 canonical `{}`",
+                normalized.display(),
+                canonical.display()
+            ),
+        });
+    }
+    let parent = normalized
+        .parent()
+        .ok_or_else(|| SandboxError::InvalidPath {
+            path: rendered.clone(),
+            reason: "mask empty file must have a parent directory".to_string(),
+        })?;
+    let parent_rendered = parent.to_string_lossy().into_owned();
+    let parent_metadata =
+        std::fs::symlink_metadata(parent).map_err(|error| SandboxError::InvalidPath {
+            path: parent_rendered.clone(),
+            reason: format!(
+                "mask empty file parent cannot be stat'd with symlink_metadata: {error}"
+            ),
+        })?;
+    if !parent_metadata.file_type().is_dir() {
+        return Err(SandboxError::InvalidPath {
+            path: parent_rendered,
+            reason: "mask empty file parent must be a real directory, not a symlink".to_string(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if parent_metadata.mode() & 0o002 != 0 {
+            return Err(SandboxError::InvalidPath {
+                path: parent_rendered,
+                reason: format!(
+                    "mask empty file parent must not be world-writable (mode {:04o})",
+                    parent_metadata.mode() & 0o7777
+                ),
+            });
+        }
+    }
+    Ok(normalized)
 }
 
-fn append_isolation_args(profile: &SandboxProfile, bwrap_args: &mut Vec<String>) {
+/// Append the isolation flags this planner actually enforces, as native args.
+fn append_isolation_args(profile: &SandboxProfile, args: &mut Vec<OsString>) {
     if profile.isolation.die_with_parent {
-        bwrap_args.push("--die-with-parent".to_string());
+        args.push(OsString::from("--die-with-parent"));
     }
     if profile.isolation.unshare_pid {
-        bwrap_args.push("--unshare-pid".to_string());
+        args.push(OsString::from("--unshare-pid"));
     }
     match profile.isolation.network {
         NetworkPolicy::LoopbackOnly | NetworkPolicy::HostLoopbackRelayOnly => {
-            bwrap_args.push("--unshare-net".to_string());
+            args.push(OsString::from("--unshare-net"));
         }
         NetworkPolicy::Inherited => {}
     }
@@ -306,39 +427,41 @@ fn append_isolation_args(profile: &SandboxProfile, bwrap_args: &mut Vec<String>)
         inside_gid,
     } = profile.isolation.userns
     {
-        bwrap_args.extend([
-            "--unshare-user".to_string(),
-            "--uid".to_string(),
-            inside_uid.to_string(),
-            "--gid".to_string(),
-            inside_gid.to_string(),
+        args.extend([
+            OsString::from("--unshare-user"),
+            OsString::from("--uid"),
+            OsString::from(inside_uid.to_string()),
+            OsString::from("--gid"),
+            OsString::from(inside_gid.to_string()),
         ]);
     }
 }
 
+/// Wrap a native bwrap argv stream in `systemd-run --user --scope` when a
+/// cgroup plan is active.
 fn wrap_with_systemd(
     backend: &BwrapBackend,
     cgroup: Option<&crate::limits::CgroupV2Plan>,
-    bwrap_args: Vec<String>,
-) -> (PathBuf, Vec<String>) {
+    bwrap_args: Vec<OsString>,
+) -> (PathBuf, Vec<OsString>) {
     if let Some(cg) = cgroup {
         let mut wrapped = vec![
-            "--user".to_string(),
-            "--scope".to_string(),
-            "--unit".to_string(),
-            cg.scope_name.clone(),
+            OsString::from("--user"),
+            OsString::from("--scope"),
+            OsString::from("--unit"),
+            OsString::from(cg.scope_name.clone()),
         ];
         if let Some(slice) = &cg.slice {
-            wrapped.push(format!("--slice={slice}"));
+            wrapped.push(OsString::from(format!("--slice={slice}")));
         }
         for (k, v) in &cg.properties {
             // Always use the long `--property=KEY=VAL` form; the short `-p=`
             // spelling is accepted by systemd-run but is inconsistent and
             // was the source of a contract assertion mismatch.
-            wrapped.push(format!("--property={k}={v}"));
+            wrapped.push(OsString::from(format!("--property={k}={v}")));
         }
-        wrapped.push("--".to_string());
-        wrapped.push(backend.bwrap_program.display().to_string());
+        wrapped.push(OsString::from("--"));
+        wrapped.push(backend.bwrap_program.as_os_str().to_owned());
         wrapped.extend(bwrap_args);
         (backend.systemd_run_program.clone(), wrapped)
     } else {

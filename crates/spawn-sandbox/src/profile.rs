@@ -102,9 +102,11 @@ pub struct EnvPolicy {
     #[serde(default)]
     pub unset_vars: Vec<String>,
     /// Keys explicitly permitted even if they match the generic `*TOKEN*`
-    /// pattern (for example a non-secret `GITHUB_TOKEN` used as a label).
-    /// This override can NEVER bypass the mandatory secret rules
-    /// (database URLs, provider API keys, `*_SECRET`, `*_PASSWORD`,
+    /// pattern (for example a non-secret `BUILD_TRACE_TOKEN` used as a
+    /// label). This override can NEVER bypass the mandatory secret rules
+    /// (database URLs, provider API keys, `*_SECRET` / `*_SECRET_*` such as
+    /// `AWS_SECRET_ACCESS_KEY`, `*_AUTH_TOKEN` such as
+    /// `ANTHROPIC_AUTH_TOKEN`, `SPAWN_SERVE_TOKEN`, `*_PASSWORD`,
     /// `PGPASSWORD`); those are rejected before this set is consulted.
     pub explicit_safe_keys: BTreeSet<String>,
 }
@@ -143,15 +145,29 @@ impl EnvPolicy {
 /// Mandatory secret environment-name rules that no caller may override.
 ///
 /// Covers database connection URLs (including the Spawn test database URL),
-/// provider API keys, generic secret/password suffixes, and PostgreSQL's
-/// password variable. Matching is case-insensitive on the upper-cased name.
+/// provider API keys, generic secret/password suffixes and infixes (so
+/// `AWS_SECRET_ACCESS_KEY` matches `*_SECRET_*` as well as `MY_APP_SECRET`
+/// matching `*_SECRET`), auth-token credential names (`ANTHROPIC_AUTH_TOKEN`
+/// and every `*_AUTH_TOKEN`), the Spawn control-plane serve token, and
+/// PostgreSQL's password variable. Matching is case-insensitive on the
+/// upper-cased name. Because [`EnvPolicy::validate`] evaluates this tier
+/// before the generic `*TOKEN*` / `explicit_safe_keys` tier, an entry in
+/// [`EnvPolicy::explicit_safe_keys`] can never smuggle any of these through.
 pub fn is_mandatory_secret_env(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     upper.contains("DATABASE_URL")
         || upper.ends_with("_API_KEY")
-        || upper.ends_with("_SECRET")
+        // `*_SECRET` (e.g. `MY_APP_SECRET`) and `*_SECRET_*`
+        // (e.g. `AWS_SECRET_ACCESS_KEY`, `SPAWN_VIEWER_SECRET_KEY`).
+        || upper.contains("_SECRET")
         || upper.ends_with("_PASSWORD")
         || upper.contains("PGPASSWORD")
+        // Credential-bearing auth tokens are mandatory even though they are
+        // also generic `*TOKEN*` names: `ANTHROPIC_AUTH_TOKEN`,
+        // `OPENAI_AUTH_TOKEN`, ...
+        || upper.contains("AUTH_TOKEN")
+        // The Spawn serve/control-plane token is a mandatory credential name.
+        || upper == "SPAWN_SERVE_TOKEN"
 }
 
 /// Generic token-shaped names that are denied by default but may be explicitly
@@ -220,7 +236,7 @@ impl SandboxProfile {
         command: Vec<String>,
     ) -> Result<Self, SandboxError> {
         let home = validate_host_home(host_home)?;
-        let tree = normalize_abs_path(tree_rw)?;
+        let tree = validate_workspace_path(tree_rw, &home)?;
         let mut approved = Vec::with_capacity(approved_toolchain_paths.len());
         for path in approved_toolchain_paths {
             approved.push(validate_approved_toolchain_path(path, &home)?);
@@ -245,6 +261,14 @@ impl SandboxProfile {
             },
             MountSpec::Dev,
             MountSpec::Proc,
+            // Private tmpfs shields over every host runtime directory that
+            // can carry pathname Unix sockets or stray temp files. All four
+            // are emitted BEFORE the workspace, approved-toolchain, and
+            // pg-socket binds; a later bind of a subdirectory (for example a
+            // workspace under `/tmp` or the one PG socket file) stacks on the
+            // empty shield and re-exposes only that path. `/var/run` is a
+            // symlink to `/run` on typical Linux hosts and is shielded by
+            // name as well.
             MountSpec::Tmpfs {
                 dst: PathBuf::from("/tmp"),
                 size_bytes: None,
@@ -255,6 +279,10 @@ impl SandboxProfile {
             },
             MountSpec::Tmpfs {
                 dst: PathBuf::from("/run"),
+                size_bytes: None,
+            },
+            MountSpec::Tmpfs {
+                dst: PathBuf::from("/var/run"),
                 size_bytes: None,
             },
             // Shield the real host home first; every home-restoring bind
@@ -321,11 +349,12 @@ impl SandboxProfile {
         command: Vec<String>,
     ) -> Result<Self, SandboxError> {
         let home = validate_host_home(host_home)?;
-        let tree = normalize_abs_path(tree_rw)?;
-        for path in approved_toolchain_paths {
-            validate_approved_toolchain_path(path, &home)?;
-        }
-        let pg_socket = pg_socket.map(normalize_abs_path).transpose()?;
+        let tree = validate_workspace_path(tree_rw, &home)?;
+        let approved: Vec<PathBuf> = approved_toolchain_paths
+            .iter()
+            .map(|path| validate_approved_toolchain_path(path, &home))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pg_socket = pg_socket.map(validate_pg_socket_path).transpose()?;
 
         let mut mounts = vec![
             MountSpec::RoBind {
@@ -334,12 +363,24 @@ impl SandboxProfile {
             },
             MountSpec::Dev,
             MountSpec::Proc,
+            // Runtime-directory shields (see `gate_build`): hide every host
+            // pathname Unix socket under `/tmp`, `/var/tmp`, `/run`, and
+            // `/var/run` before any workspace/toolchain/PG bind restores a
+            // single sub-path.
             MountSpec::Tmpfs {
                 dst: PathBuf::from("/tmp"),
                 size_bytes: None,
             },
             MountSpec::Tmpfs {
+                dst: PathBuf::from("/var/tmp"),
+                size_bytes: None,
+            },
+            MountSpec::Tmpfs {
                 dst: PathBuf::from("/run"),
+                size_bytes: None,
+            },
+            MountSpec::Tmpfs {
+                dst: PathBuf::from("/var/run"),
                 size_bytes: None,
             },
             // Shield the real host home before any approved home restore.
@@ -348,11 +389,10 @@ impl SandboxProfile {
                 size_bytes: None,
             },
         ];
-        for path in approved_toolchain_paths {
-            let normalized = normalize_abs_path(path)?;
+        for normalized in &approved {
             mounts.push(MountSpec::RoBind {
                 src: normalized.clone(),
-                dst: normalized,
+                dst: normalized.clone(),
             });
         }
         mounts.push(MountSpec::RwBind {
@@ -580,9 +620,10 @@ pub fn normalize_abs_path(path: &Path) -> Result<PathBuf, SandboxError> {
     Ok(normalized)
 }
 
-/// Path components that denote credential/secret stores which must never be
-/// restored through the home-shield exception.
-const SECRET_PATH_COMPONENTS: &[&str] = &[
+/// Path components that denote credential stores/directories which must never
+/// be restored through a home-shield exception. Matching is component-wise and
+/// case-sensitive (the conventional on-disk names are lower-case).
+const SECRET_STORE_COMPONENTS: &[&str] = &[
     ".ssh",
     ".gnupg",
     ".gpg",
@@ -597,9 +638,22 @@ const SECRET_PATH_COMPONENTS: &[&str] = &[
     "gnupg",
 ];
 
-/// File names that denote secret material even when the parent directory is a
-/// generic toolchain location.
-const SECRET_PATH_FILE_NAMES: &[&str] = &[
+/// Entry names that denote secret material even when the parent is a generic
+/// location (for example `~/.cargo/credentials.toml`, `~/.claude.json`, or a
+/// workspace directory that happens to contain `.pgpass`).
+///
+/// These are matched against EVERY path component, so a credential leaf nested
+/// under a toolchain root (`.cargo/credentials`, `.cargo/credentials.toml`)
+/// is caught without blanket-denying the non-secret `.cargo/registry` cache
+/// that the gate build explicitly restores.
+const SECRET_ENTRY_NAMES: &[&str] = &[
+    ".claude.json",
+    ".git-credentials",
+    ".pgpass",
+    ".netrc",
+    "netrc",
+    ".npmrc",
+    ".pypirc",
     "credentials",
     "credentials.toml",
     "auth.json",
@@ -607,50 +661,288 @@ const SECRET_PATH_FILE_NAMES: &[&str] = &[
     "id_ed25519",
     "id_ecdsa",
     ".env",
-    "netrc",
+    "spawn.env",
 ];
+
+/// Whole runtime directories that may carry pathname Unix sockets. A
+/// `pg_socket` value must name the socket FILE inside one of these, never the
+/// directory itself.
+const RUNTIME_SOCKET_ROOTS: &[&str] = &["/run", "/var/run", "/tmp", "/var/tmp"];
+
+/// Build an [`SandboxError::InvalidPath`] with a rendered (lossy) path; error
+/// strings are the one place a String API is required.
+fn invalid_path(path: &Path, reason: impl std::fmt::Display) -> SandboxError {
+    SandboxError::InvalidPath {
+        path: path.to_string_lossy().into_owned(),
+        reason: reason.to_string(),
+    }
+}
+
+/// Return the denied credential entry name found as any normal path component.
+fn secret_entry_hit(path: &Path) -> Option<&'static str> {
+    for component in path.components() {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        if let Some(denied) = SECRET_STORE_COMPONENTS
+            .iter()
+            .chain(SECRET_ENTRY_NAMES.iter())
+            .find(|denied| name.as_ref() == **denied)
+        {
+            return Some(*denied);
+        }
+    }
+    None
+}
+
+/// `candidate` is the shield root itself or an ancestor of `host_home`
+/// (component-wise lexical check: for `host_home = /home/u`, candidates
+/// `/home/u`, `/home`, and `/` all match).
+fn is_home_or_ancestor(candidate: &Path, host_home: &Path) -> bool {
+    candidate == host_home || host_home.starts_with(candidate)
+}
+
+/// Canonicalize the longest existing prefix of `path` and re-append the
+/// non-existent tail components lexically.
+///
+/// This resolves symlinked parents even when the final leaf is missing (for
+/// example a workspace path beneath a symlink that aliases the host home, or
+/// a synthetic `/home/owner/.cargo/registry` where `/home/owner` does not
+/// exist). Returns `None` only when no absolute prefix can be resolved.
+fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(&existing) {
+            Ok(canonical) => {
+                let mut resolved = canonical;
+                for part in tail.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Some(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = existing.file_name()?;
+                tail.push(name.to_owned());
+                existing = existing.parent()?.to_path_buf();
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Audit the immediate entries of an existing directory for known credential
+/// store/file names. Returns the offending entry path when one is found.
+fn scan_directory_for_secret_entries(dir: &Path) -> Result<Option<PathBuf>, SandboxError> {
+    let entries = std::fs::read_dir(dir).map_err(|error| {
+        invalid_path(
+            dir,
+            format!("cannot read host directory to audit credential entries: {error}"),
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            invalid_path(
+                dir,
+                format!("cannot read a directory entry while auditing credentials: {error}"),
+            )
+        })?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_secret = SECRET_STORE_COMPONENTS
+            .iter()
+            .any(|denied| name.as_ref() == *denied)
+            || SECRET_ENTRY_NAMES
+                .iter()
+                .any(|denied| name.as_ref() == *denied);
+        if is_secret {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+/// Shared fail-closed validation for every host path that is bind-mounted
+/// after the home shield: the gate workspace and each explicitly approved
+/// toolchain/SDK path.
+///
+/// Four layers are applied:
+/// 1. Lexical normalization (absolute, no `..`/NUL) plus rejection of the
+///    host home itself and any lexical ancestor of it (`/`, `/home`, ...).
+/// 2. Lexical denial of every known credential-store component/file name
+///    (works for synthetic paths that do not exist on disk).
+/// 3. Real-path resolution via [`canonicalize_lenient`]: reject symlink aliases
+///    whose canonical target equals the canonical host home, is an ancestor of
+///    it, or traverses a denied credential entry.
+/// 4. For an existing directory, scan its immediate entries for credential
+///    stores/files that would be exposed by the bind.
+///
+/// `role` is the caller-facing noun used in error messages.
+fn validate_host_mapped_path(
+    path: &Path,
+    host_home: &Path,
+    role: &str,
+) -> Result<PathBuf, SandboxError> {
+    let normalized = normalize_abs_path(path)?;
+    let home = normalize_abs_path(host_home)?;
+
+    if is_home_or_ancestor(&normalized, &home) {
+        return Err(invalid_path(
+            &normalized,
+            format!(
+                "{role} must not be the host home itself or an ancestor of it \
+                 (such as `/` or `/home`): mounting it would expose the whole \
+                 home credential store through the sandbox"
+            ),
+        ));
+    }
+    if let Some(denied) = secret_entry_hit(&normalized) {
+        return Err(invalid_path(
+            &normalized,
+            format!("{role} crosses denied credential entry '{denied}'"),
+        ));
+    }
+
+    let home_resolved = canonicalize_lenient(&home).unwrap_or_else(|| home.clone());
+    if let Some(candidate_resolved) = canonicalize_lenient(&normalized) {
+        if candidate_resolved == home_resolved || home_resolved.starts_with(&candidate_resolved) {
+            return Err(invalid_path(
+                &normalized,
+                format!(
+                    "{role} resolves to the host home or an ancestor of it \
+                     (symlink alias or bind mount?); canonical candidate `{}` \
+                     vs canonical host home `{}`",
+                    candidate_resolved.display(),
+                    home_resolved.display()
+                ),
+            ));
+        }
+        if let Some(denied) = secret_entry_hit(&candidate_resolved) {
+            return Err(invalid_path(
+                &normalized,
+                format!(
+                    "{role} resolves through denied credential entry '{denied}' \
+                     (canonical path `{}`)",
+                    candidate_resolved.display()
+                ),
+            ));
+        }
+        if std::fs::metadata(&candidate_resolved).is_ok_and(|metadata| metadata.is_dir())
+            && let Some(secret_entry) = scan_directory_for_secret_entries(&candidate_resolved)?
+        {
+            return Err(invalid_path(
+                &normalized,
+                format!(
+                    "{role} directory directly contains a protected credential \
+                     entry `{}`; move the credential store out of the mounted \
+                     tree or choose a different {role} root",
+                    secret_entry.display()
+                ),
+            ));
+        }
+    }
+    Ok(normalized)
+}
+
+/// Validate the gate workspace (the read-write candidate tree) before it is
+/// bind-mounted after the home and runtime shields.
+///
+/// See the private `validate_host_mapped_path` helper for the full
+/// lexical/real-path/entry checks.
+pub fn validate_workspace_path(
+    workspace: &Path,
+    host_home: &Path,
+) -> Result<PathBuf, SandboxError> {
+    validate_host_mapped_path(workspace, host_home, "workspace")
+}
 
 /// Validate an explicit toolchain/SDK path approved for a read-only bind
 /// through the `host_home` tmpfs shield.
 ///
 /// The path must be absolute and lexically normalized, must not be the shield
-/// root itself (`host_home`), and must not point at a known credential store
-/// or secret file. Approval is explicit per path; nothing under the real home
-/// is restored implicitly.
+/// root itself or an ancestor of it, must not lexically or canonically point
+/// at a known credential store/secret file (including symlink aliases), and
+/// an existing directory must not directly contain credential entries.
+/// Approval is explicit per path; nothing under the real home is restored
+/// implicitly.
 pub fn validate_approved_toolchain_path(
     path: &Path,
     host_home: &Path,
 ) -> Result<PathBuf, SandboxError> {
-    let normalized = normalize_abs_path(path)?;
-    let home = normalize_abs_path(host_home)?;
-    if normalized == home {
-        return Err(SandboxError::InvalidPath {
-            path: normalized.to_string_lossy().into_owned(),
-            reason: "the host home shield root itself cannot be approved as a toolchain path"
-                .to_string(),
-        });
+    validate_host_mapped_path(path, host_home, "approved toolchain path")
+}
+
+/// Validate the optional PostgreSQL Unix-domain socket path exposed after the
+/// `/run`, `/var/run`, `/tmp`, and `/var/tmp` tmpfs shields.
+///
+/// The path must be absolute and normalized. Naming a whole runtime root
+/// (`/run`, `/var/run`, `/tmp`, `/var/tmp`, including canonical symlink
+/// spellings such as `/var/run -> /run`) is rejected: the shields hide those
+/// directories and only the single socket file may be re-exposed. When the
+/// path exists, `symlink_metadata` must identify a real Unix socket
+/// (`FileTypeExt::is_socket`); symlinks, regular files, directories, and
+/// FIFOs fail closed. A synthetic path that does not exist yet is accepted at
+/// abstract plan time (the launcher fails when the bind source is missing).
+pub fn validate_pg_socket_path(pg_socket: &Path) -> Result<PathBuf, SandboxError> {
+    let normalized = normalize_abs_path(pg_socket)?;
+    for root in RUNTIME_SOCKET_ROOTS {
+        let root_path = normalize_abs_path(Path::new(root))?;
+        if normalized == root_path {
+            return Err(invalid_path(
+                &normalized,
+                format!(
+                    "pg_socket must name the PostgreSQL socket file, not the whole runtime directory `{root}`"
+                ),
+            ));
+        }
     }
-    for component in normalized.components() {
-        if let std::path::Component::Normal(part) = component {
-            let name = part.to_string_lossy();
-            if SECRET_PATH_COMPONENTS.contains(&name.as_ref()) {
-                return Err(SandboxError::InvalidPath {
-                    path: normalized.to_string_lossy().into_owned(),
-                    reason: format!(
-                        "approved toolchain path crosses secret-store component '{name}'"
-                    ),
-                });
+    if let Some(resolved) = canonicalize_lenient(&normalized) {
+        for root in RUNTIME_SOCKET_ROOTS {
+            if let Ok(root_canonical) = std::fs::canonicalize(Path::new(root))
+                && resolved == root_canonical
+            {
+                return Err(invalid_path(
+                    &normalized,
+                    format!("pg_socket resolves to the whole runtime directory `{root}`"),
+                ));
             }
         }
     }
-    if let Some(file_name) = normalized.file_name()
-        && let Some(name) = file_name.to_str()
-        && SECRET_PATH_FILE_NAMES.contains(&name)
-    {
-        return Err(SandboxError::InvalidPath {
-            path: normalized.to_string_lossy().into_owned(),
-            reason: format!("approved toolchain path names a secret file '{name}'"),
-        });
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if !metadata.file_type().is_socket() {
+                    return Err(invalid_path(
+                        &normalized,
+                        "pg_socket exists but is not a Unix domain socket (symlinks, \
+                         regular files, directories and FIFOs are rejected)"
+                            .to_string(),
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = metadata;
+                return Err(invalid_path(
+                    &normalized,
+                    "pg_socket validation of Unix domain sockets is only supported on Unix hosts"
+                        .to_string(),
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Abstract plan construction with a socket path that does not
+            // exist yet; the real launch binds it once PostgreSQL creates it.
+        }
+        Err(error) => {
+            return Err(invalid_path(
+                &normalized,
+                format!("pg_socket cannot be stat'd with symlink_metadata: {error}"),
+            ));
+        }
     }
     Ok(normalized)
 }

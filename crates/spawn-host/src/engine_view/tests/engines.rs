@@ -4,6 +4,7 @@ use super::{
     AgyBrain, AgyDataDir, AgyWorkerHome, BwrapView, EnginePaths, EngineViews, ViewConfig,
     ViewEngine, lookup,
 };
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[test]
@@ -125,21 +126,26 @@ fn agy_data_dir_env_parses_all_four_home_and_brain_layouts() {
 /// `BwrapView` stream can be compared against a re-planned
 /// `spawn_sandbox::BwrapBackend` argv even though the two planners place
 /// non-mount flags differently.
-fn mount_stream(words: &[String]) -> Vec<String> {
+///
+/// Generic over the word storage: the native planner uses `Vec<String>` while
+/// the unified `ExecutionPlan.argv` is `Vec<OsString>` (R2 P1-3). All fixture
+/// paths here are UTF-8, so the extracted stream is rendered as `String`.
+fn mount_stream<W: AsRef<OsStr>>(words: &[W]) -> Vec<String> {
     let mut stream = Vec::new();
     let mut i = 0;
     while i < words.len() {
-        let arity = match words[i].as_str() {
-            "--ro-bind" | "--ro-bind-try" | "--bind" | "--symlink" => 2,
-            "--dir" | "--remount-ro" | "--tmpfs" | "--dev" | "--proc" | "--size" => 1,
+        let word = words[i].as_ref();
+        let arity = match word.to_str() {
+            Some("--ro-bind" | "--ro-bind-try" | "--bind" | "--symlink") => 2,
+            Some("--dir" | "--remount-ro" | "--tmpfs" | "--dev" | "--proc" | "--size") => 1,
             _ => {
                 i += 1;
                 continue;
             }
         };
-        stream.push(words[i].clone());
+        stream.push(word.to_string_lossy().into_owned());
         for arg in &words[i + 1..=i + arity] {
-            stream.push(arg.clone());
+            stream.push(arg.as_ref().to_string_lossy().into_owned());
         }
         i += 1 + arity;
     }
@@ -148,9 +154,11 @@ fn mount_stream(words: &[String]) -> Vec<String> {
 
 /// A codex-only view fixture (it creates only the codex engine home, never a
 /// sibling-engine tree) with a fresh scratch home, workspace, runtime dir, and
-/// codex engine home. `canonical` sets `canonical_workspace` (use
-/// `Some("/workspace")` for the missing-target root mirror); `secret_file` is
-/// written and registered as an extra file mask.
+/// codex engine home. `canonical` sets `canonical_workspace` (pass a unique
+/// nonexistent path such as
+/// `format!("/spawn-test-missing-canonical-root-{}", process::id())` for the
+/// missing-target root mirror); `secret_file` is written and registered as an
+/// extra file mask.
 fn codex_fixture(
     scratch: &crate::Scratch,
     canonical: Option<PathBuf>,
@@ -220,8 +228,19 @@ fn p1_5_missing_canonical_workspace_mount_stream_round_trips_exactly_in_order() 
     use spawn_sandbox::{BwrapBackend, ResourceLimits, SandboxBackend};
 
     let scratch = crate::Scratch::new("spawn-view-p15-mirror-roundtrip");
+    // R2 P2-4: use a unique, guaranteed-missing canonical root instead of the
+    // generic `/workspace` spelling, which may exist as a real directory on
+    // some CI/host images and would change the mirror branch under test.
+    let missing_canonical_root = PathBuf::from(format!(
+        "/spawn-test-missing-canonical-root-{}",
+        std::process::id()
+    ));
+    assert!(
+        !missing_canonical_root.exists(),
+        "the dynamic missing canonical root must not exist on the host"
+    );
     let (view, workspace, codex_home) =
-        codex_fixture(&scratch, Some(PathBuf::from("/workspace")), None);
+        codex_fixture(&scratch, Some(missing_canonical_root.clone()), None);
     let launch = ViewedLaunch {
         engine: "codex",
         workspace: &workspace.display().to_string(),
@@ -259,7 +278,10 @@ fn p1_5_missing_canonical_workspace_mount_stream_round_trips_exactly_in_order() 
             engine_id: "codex".to_string()
         }
     );
-    assert_eq!(profile.workdir.as_deref(), Some(Path::new("/workspace")));
+    assert_eq!(
+        profile.workdir.as_deref(),
+        Some(missing_canonical_root.as_path())
+    );
     assert!(
         profile
             .mounts
