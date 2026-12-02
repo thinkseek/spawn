@@ -54,10 +54,10 @@ select coalesce((select jsonb_build_object(
 /// `[{id, halt, paused, main_red}]`, each of the three null when absent.
 /// `halt` is the `mission.halted` record the fold keeps (`{reason, event,
 /// at_ms}`), `paused` the owner's `mission.paused` (`{reason, event,
-/// at_ms}`), and `main_red` the source's red main (`{scenario, since_ms,
-/// red_ms}`), which stops the integrator starting a gate. A blocker names a
-/// fact, not a judgement: the feature map decides which capabilities it
-/// holds back.
+/// at_ms}`), and `main_red` the source's red main (`{scenario, main,
+/// since_ms, red_ms, probed_ms, failures}`), which stops the integrator
+/// starting a gate. A blocker names a fact, not a judgement: the feature
+/// map decides which capabilities it holds back.
 pub(crate) const MISSION_BLOCKERS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
          'id', m.id,
@@ -67,8 +67,9 @@ select coalesce(jsonb_agg(jsonb_build_object(
                      'reason', m.pause_reason, 'event', m.pause_event,
                      'at_ms', m.pause_at_ms) end,
          'main_red', (select jsonb_build_object(
-                             'scenario', r.scenario, 'since_ms', r.since_ms,
-                             'red_ms', r.red_ms)
+                             'scenario', r.scenario, 'main', r.main,
+                             'since_ms', r.since_ms, 'red_ms', r.red_ms,
+                             'probed_ms', r.probed_ms, 'failures', r.failures)
                         from mission_source_reds r
                        where r.source = m.sources ->> 0))
          order by m.id), '[]'::jsonb)

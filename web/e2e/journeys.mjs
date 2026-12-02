@@ -513,7 +513,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
 
     test("J-UI-07 Feature map: blocker banner shows and clears, view modes and the Coverage tab switch cleanly", async () => {
       await journey("J-UI-07", viewport, "remote-operator", "#/features", async (page) => {
-        await page.waitForText("main is red on check-web");
+        await page.waitForText("主干检查 check-web 失败");
         const pressed = (label) =>
           page.evaluate((want) => [...document.querySelectorAll("button[aria-pressed=true]")].some((b) => b.innerText.trim() === want), label);
         assert.ok(await pressed("依赖"), "Dependencies is not the default view");
@@ -545,7 +545,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.evaluate(() => {
           location.hash = "#/features";
         });
-        await page.waitFor(() => !document.body.innerText.includes("main is red on check-web") && document.querySelector("[data-spine-scroll-shell]") !== null, {
+        await page.waitFor(() => !document.body.innerText.includes("主干检查 check-web 失败") && document.querySelector("[data-spine-scroll-shell]") !== null, {
           what: "the banner to clear",
         });
         await assertNoOverflow(page, "feature map");

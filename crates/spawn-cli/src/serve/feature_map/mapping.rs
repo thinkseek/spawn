@@ -10,7 +10,7 @@ use super::fields::{
 };
 use super::graph::validate_graph;
 use super::model::{Native, Spec};
-use super::provenance::provenance_of;
+use super::provenance::{provenance_of, resolve_objective_binding};
 use super::sources::sources_of;
 
 /// Allowed values for a feature's `kind` field.
@@ -76,6 +76,7 @@ pub(super) fn parse_mapping(value: &Value, mission_id: i64) -> Result<Vec<Spec>,
             features.len()
         ));
     }
+    let objective_binding = registry.then(|| resolve_objective_binding(features, mission_id));
     let mut specs = Vec::with_capacity(features.len());
     let mut ids = BTreeSet::new();
     let mut claims: BTreeMap<u32, String> = BTreeMap::new();
@@ -128,8 +129,8 @@ pub(super) fn parse_mapping(value: &Value, mission_id: i64) -> Result<Vec<Spec>,
         if registry {
             optional_text(object, "status_note", &at)?;
         }
-        let sources = if registry {
-            provenance_of(object, &at, mission_id)?
+        let sources = if let Some(binding) = objective_binding {
+            provenance_of(object, &at, binding)?
         } else {
             sources_of(object, &at, mission_id, &id, &mut claims)?
         };

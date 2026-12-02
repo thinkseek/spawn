@@ -262,3 +262,117 @@ fn the_store_gives_the_map_the_four_states() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Unmapped backlog objectives emit canonical `"id"` (alongside legacy
+/// `"objective"`), and `main_red` blockers distinguish an active failure on
+/// the current baseline from a stale historical failure superseded by a newer
+/// deploy or baseline move.
+#[test]
+fn unmapped_emits_id_and_main_red_tracks_staleness_and_failures() {
+    let red_main = "163aba1800000000000000000000000000000000";
+    let newer_main = "efcd63cb00000000000000000000000000000000";
+    let mut active_mission = mission();
+    active_mission["baseline"] = json!(red_main);
+    let blockers = vec![json!({
+        "id": 4,
+        "halt": null,
+        "paused": null,
+        "main_red": {
+            "scenario": "check-tests.sh",
+            "main": red_main,
+            "since_ms": 1_000,
+            "red_ms": 2_000,
+            "probed_ms": null,
+            "failures": [
+                {"test": "spawn_core::fold::refold_matches", "message": "failed"},
+                {"test": "spawn_core::fold::refold_matches", "message": "dup"},
+                "spawn_cli::cost::pricing"
+            ]
+        }
+    })];
+    let active_answer = build(
+        std::slice::from_ref(&active_mission),
+        &json!({"landings": [], "verifications": []}),
+        &json!([]),
+        &Value::Null,
+        &json!(blockers),
+        5_000,
+    );
+    let active_row = &active_answer["missions"][0];
+    assert_eq!(active_row["blocker"]["kind"], "main_red");
+    assert_eq!(active_row["blocker"]["main"], red_main);
+    assert_eq!(active_row["blocker"]["current_main"], red_main);
+    assert_eq!(active_row["blocker"]["stale"], false);
+    assert_eq!(active_row["blocker"]["failure_count"], 3);
+    assert_eq!(
+        active_row["blocker"]["failures"],
+        json!([
+            "spawn_core::fold::refold_matches",
+            "spawn_cli::cost::pricing"
+        ])
+    );
+    assert_eq!(active_row["counts"]["blocked"], 5);
+    assert_eq!(active_row["features"][0]["blocked"]["kind"], "main_red");
+
+    // After a newer successful deploy ships `newer_main`, the historical
+    // `main_red` stays visible as stale on the mission without blocking features.
+    let deployments = vec![json!({
+        "event": 500,
+        "at_ms": 3_000,
+        "ok": true,
+        "head": newer_main,
+        "by": "deploy",
+        "reason": ""
+    })];
+    let stale_deploy_answer = build(
+        std::slice::from_ref(&active_mission),
+        &json!({"landings": [], "verifications": []}),
+        &json!(deployments),
+        &deployments[0],
+        &json!(blockers),
+        5_000,
+    );
+    let stale_deploy_row = &stale_deploy_answer["missions"][0];
+    assert_eq!(stale_deploy_row["blocker"]["kind"], "main_red");
+    assert_eq!(stale_deploy_row["blocker"]["stale"], true);
+    assert_eq!(stale_deploy_row["blocker"]["main"], red_main);
+    assert_eq!(stale_deploy_row["blocker"]["current_main"], newer_main);
+    assert_eq!(stale_deploy_row["counts"]["blocked"], 0);
+    assert_eq!(stale_deploy_row["features"][0]["blocked"], Value::Null);
+
+    // Moving `mission.baseline` directly without a deploy also marks it stale,
+    // and unmapped objectives carry both `"id"` and `"objective"`.
+    let mut moved_mission = mission();
+    moved_mission["baseline"] = json!(newer_main);
+    moved_mission["features_file"] = Value::Null;
+    // Empty mapping file simulated via missing non-spawn mapping wouldn't leave unmapped unless specs drop an objective;
+    // test via a temporary mapping file covering only objective 1.
+    let dir = std::env::temp_dir().join(format!("spawn-feature-unmapped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let map_path = dir.join("partial.json");
+    std::fs::write(
+        &map_path,
+        json!({"features": [{"id": "only-one", "title": "Only One", "sources": [{"kind": "objective", "objective": 1}]}]}).to_string(),
+    )
+    .expect("write partial mapping");
+    moved_mission["features_file"] = json!(map_path.display().to_string());
+    let stale_baseline_answer = build(
+        std::slice::from_ref(&moved_mission),
+        &json!({"landings": [], "verifications": []}),
+        &json!([]),
+        &Value::Null,
+        &json!(blockers),
+        5_000,
+    );
+    let stale_row = &stale_baseline_answer["missions"][0];
+    assert_eq!(stale_row["blocker"]["stale"], true);
+    assert_eq!(stale_row["blocker"]["current_main"], newer_main);
+    assert_eq!(stale_row["counts"]["blocked"], 0);
+    let unmapped = stale_row["unmapped"].as_array().expect("unmapped array");
+    assert_eq!(unmapped.len(), 4);
+    assert_eq!(unmapped[0]["id"], 2);
+    assert_eq!(unmapped[0]["objective"], 2);
+    assert_eq!(unmapped[0]["title"], "Two");
+    let _ = std::fs::remove_dir_all(&dir);
+}
