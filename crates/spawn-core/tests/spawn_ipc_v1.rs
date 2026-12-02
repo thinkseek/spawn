@@ -76,9 +76,12 @@ fn spawn_ipc_v1_route_table_enforces_roles_pools_and_caps() {
     );
 
     let pools = table["pools"].as_object().unwrap();
-    assert_eq!(pools["reads"], 16);
-    assert_eq!(pools["writes"], 4);
-    assert_eq!(pools["node"], 16);
+    // CODE-2 (L4-004/L4-002): golden pool sizes match the spawn-cli serve/ipc
+    // defaults READS/WRITES/NODE/EVENTS_POOL_SIZE = 6/2/6/2 (parity test in
+    // crates/spawn-cli/src/serve/ipc/tests.rs locks the cross-crate link).
+    assert_eq!(pools["reads"], 6);
+    assert_eq!(pools["writes"], 2);
+    assert_eq!(pools["node"], 6);
     assert_eq!(pools["events"], 2);
 
     let routes = table["routes"].as_array().unwrap();

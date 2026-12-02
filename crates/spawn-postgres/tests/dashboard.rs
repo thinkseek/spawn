@@ -148,6 +148,7 @@ fn the_board_dates_the_current_state_from_its_first_judgement_and_names_the_open
             EventKind::ToolCompleted {
                 tool_use_id: "b".to_string(),
                 duration_ms: Some(1),
+                output_preview: None,
             },
         ),
     ] {

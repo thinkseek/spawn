@@ -44,11 +44,20 @@
 # Subcommands / read-only modes:
 #   (no args)                      periodic 5-minute health check over credentials.manifest
 #   --audit-keep-migration [--json]  read-only migration classification of spawn-*.service units
-#                                    (no DB, no alerts, never reads .env or /run/keep files)
+#                                    (no DB, no alerts, never reads .env or /run/keep files);
+#                                    proxy-topology lint over every logical Environment= directive
+#                                    within [Service] of scanned spawn-*.service units and drop-ins:
+#                                    a directive carrying the dead 127.0.0.1:10801 proxy literal is
+#                                    a proxy violation (comment/blank/";" lines, non-[Service]
+#                                    sections, and other directives are exempt), reported as
+#                                    proxy_topology (JSON) / summary_proxy (human) by unit, file,
+#                                    line number, and matched literal (never echoing raw directive
+#                                    text); the audit exits 1 when any such violation exists
 #   --validate-manifest <path>     dry-run validation of a multi-row manifest (exit 2 on error)
 #
-# Exit 0, faults or not (periodic / audit modes); 2 on invalid arguments, missing audit dir, or when
-# the manifest cannot be read/validated (zero rows checked, zero alerts emitted).
+# Exit 0 for the periodic check (faults or not) and for a clean audit; the audit exits 1 when an
+# active directive carries the dead 10801 proxy literal; 2 on invalid arguments, missing audit dir,
+# or when the manifest cannot be read/validated (zero rows checked, zero alerts emitted).
 set -u
 kind=credential_health
 here=$(cd "$(dirname "$0")" && pwd)
@@ -60,6 +69,11 @@ grace=${CH_BOOT_GRACE_S:-900}
 deploy_units=${CH_DEPLOY_SYSTEMD_DIR-}
 host_subject=spawn-units
 cred_classes="delivery_missing not_loaded service_down auth_failure call_failure legacy_env scanner_source"
+# CODE-1 (ledger L6-003): the dead local proxy literal removed from
+# deploy/systemd/spawn-integrate.service; the --audit-keep-migration proxy lint
+# guards every logical [Service] Environment= directive in spawn-*.service units/drop-ins
+# without echoing raw directive lines.
+dead_proxy_literal=127.0.0.1:10801
 row_sep=$'\x1f'
 
 say() { printf 'credential-health: %s\n' "$*"; }
@@ -247,8 +261,76 @@ json_string_array() {
   fi
 }
 
+# Return 0 iff a physical unit line ends with an odd number of literal '\'
+# characters (an unescaped systemd line continuation per systemd conf-parser.c).
+has_unescaped_trailing_backslash() {
+  local s=$1 bs=0
+  while [[ $s == *\\ ]]; do
+    s=${s%\\}
+    bs=$((bs + 1))
+  done
+  [ $((bs % 2)) -eq 1 ]
+}
+
+audit_service_directive() {
+  local dir_line=$1 dir_line_no=$2 dir_path=$3
+  local rhs cred_id env_path proxy_rel
+  if [[ $dir_line =~ ^LoadCredential[[:space:]]*= ]]; then
+    rhs=$(trim "${dir_line#*=}")
+    rhs=${rhs#\"}; rhs=${rhs%\"}
+    cred_id=$(trim "${rhs%%:*}")
+    [ -n "$cred_id" ] && append_unique_item load_creds "$cred_id"
+  elif [[ $dir_line =~ ^EnvironmentFile[[:space:]]*= ]]; then
+    rhs=$(trim "${dir_line#*=}")
+    rhs=${rhs#\"}; rhs=${rhs%\"}
+    env_path=$(trim "$rhs")
+    [ -n "$env_path" ] && append_unique_item env_files "$env_path"
+  elif [[ $dir_line =~ ^Type[[:space:]]*= ]]; then
+    rhs=$(trim "${dir_line#*=}")
+    rhs=${rhs#\"}; rhs=${rhs%\"}
+    [ -n "$rhs" ] && unit_type=$rhs
+  elif [[ $dir_line =~ ^RestartPreventExitStatus[[:space:]]*= ]]; then
+    rhs=$(trim "${dir_line#*=}")
+    rhs=${rhs#\"}; rhs=${rhs%\"}
+    restart_statuses="${restart_statuses:+$restart_statuses }$rhs"
+  elif [[ $dir_line =~ ^Environment[[:space:]]*= ]]; then
+    # CODE-1/L6-003 proxy-topology guard. Only logical Environment= directives inside
+    # [Service] reach this branch (comments, non-[Service] sections, and continued
+    # non-Environment directives like ExecStart= are filtered above). Never echo raw
+    # directive text because inline tokens may appear on the same Environment= line.
+    if [[ $dir_line == *"$dead_proxy_literal"* ]]; then
+      proxy_ok=false
+      append_unique_item proxy_violations "$u"
+      proxy_rel=${dir_path#"$audit_dir"/}
+      proxy_human_lines+=("PROXY-LINT active $dead_proxy_literal in $u ($proxy_rel:$dir_line_no)")
+      proxy_records+=("$(jq -cn \
+        --arg unit "$u" \
+        --arg file "$proxy_rel" \
+        --argjson line "$dir_line_no" \
+        --arg dead_literal "$dead_proxy_literal" \
+        '{unit: $unit, file: $file, line: $line, dead_proxy_literal: $dead_literal}')")
+    fi
+  fi
+}
+
+process_unit_logical_line() {
+  local line=$1 line_no=$2 path=$3
+  line=$(trim "$line")
+  [ -z "$line" ] && return 0
+  if [[ $line == \[?*\] ]]; then
+    if [ "$line" = "[Service]" ]; then
+      in_service=1
+    else
+      in_service=0
+    fi
+    return 0
+  fi
+  [ "$in_service" -eq 1 ] && audit_service_directive "$line" "$line_no" "$path"
+}
+
 audit_keep_migration() {
-  local audit_dir="" u path drop line rhs cred_id env_path status ef has_sensitive
+  local audit_dir="" u path drop line status ef has_sensitive
+  local raw t in_service phys_line logical logical_start continuing utf8_bom
   local unit_type restart_statuses restart_guard_ready has_78 has_243 st_tok
   local total=0 n_keep=0 n_none=0 n_pending=0
   local go_checked=false go_ok=true
@@ -260,8 +342,10 @@ audit_keep_migration() {
   local -a go_violations=() unit_records=() human_lines=()
   local -a backup_unit_names=() core_unit_names=() path_violations=() path_records=()
   local -a sys_violations=() sys_unit_names=()
+  local -a proxy_violations=() proxy_records=() proxy_human_lines=()
+  local proxy_ok=true
   local lc_json ef_json sk_json go_v_json lc_disp ef_disp sk_disp
-  local bu_json cu_json pv_json pr_json sv_json su_json
+  local bu_json cu_json pv_json pr_json sv_json su_json pxv_json pxr_json
 
   if [ -n "${deploy_units-}" ]; then
     audit_dir=$deploy_units
@@ -273,6 +357,7 @@ audit_keep_migration() {
     audit_dir=$unit_dir
   fi
   [ -d "$audit_dir" ] || { say "audit directory not found: $audit_dir"; exit 2; }
+  utf8_bom=$(printf '\357\273\277')
 
   mapfile -t unit_names < <(
     for path in "$audit_dir"/spawn-*.service; do
@@ -292,29 +377,44 @@ audit_keep_migration() {
     unit_type=simple
     restart_statuses=""
     for path in "${scan_files[@]}"; do
-      while IFS= read -r line || [ -n "$line" ]; do
-        line=$(trim "$line")
-        case $line in "" | "#"* | ";"*) continue ;; esac
-        if [[ $line =~ ^LoadCredential[[:space:]]*= ]]; then
-          rhs=$(trim "${line#*=}")
-          rhs=${rhs#\"}; rhs=${rhs%\"}
-          cred_id=$(trim "${rhs%%:*}")
-          [ -n "$cred_id" ] && append_unique_item load_creds "$cred_id"
-        elif [[ $line =~ ^EnvironmentFile[[:space:]]*= ]]; then
-          rhs=$(trim "${line#*=}")
-          rhs=${rhs#\"}; rhs=${rhs%\"}
-          env_path=$(trim "$rhs")
-          [ -n "$env_path" ] && append_unique_item env_files "$env_path"
-        elif [[ $line =~ ^Type[[:space:]]*= ]]; then
-          rhs=$(trim "${line#*=}")
-          rhs=${rhs#\"}; rhs=${rhs%\"}
-          [ -n "$rhs" ] && unit_type=$rhs
-        elif [[ $line =~ ^RestartPreventExitStatus[[:space:]]*= ]]; then
-          rhs=$(trim "${line#*=}")
-          rhs=${rhs#\"}; rhs=${rhs%\"}
-          restart_statuses="${restart_statuses:+$restart_statuses }$rhs"
+      in_service=0
+      phys_line=0
+      logical=""
+      logical_start=0
+      continuing=0
+      while IFS= read -r raw || [ -n "$raw" ]; do
+        phys_line=$((phys_line + 1))
+        raw=${raw%$'\r'}
+        [ "$phys_line" -eq 1 ] && raw=${raw#"$utf8_bom"}
+        t=$(trim "$raw")
+        # In systemd.syntax(7), #/; comments are ignored even mid-continuation.
+        case $t in "#"* | ";"*) continue ;; esac
+        if [ "$continuing" -eq 0 ]; then
+          [ -z "$t" ] && continue
+          logical_start=$phys_line
+          if has_unescaped_trailing_backslash "$raw"; then
+            logical="${raw%\\} "
+            continuing=1
+            continue
+          fi
+          logical=$raw
+        else
+          if [ -z "$t" ]; then
+            continuing=0
+          elif has_unescaped_trailing_backslash "$raw"; then
+            logical+="${raw%\\} "
+            continue
+          else
+            logical+=$raw
+            continuing=0
+          fi
         fi
+        process_unit_logical_line "$logical" "$logical_start" "$path"
+        logical=""
       done <"$path"
+      if [ "$continuing" -eq 1 ] && [ -n "$logical" ]; then
+        process_unit_logical_line "$logical" "$logical_start" "$path"
+      fi
     done
 
     restart_guard_ready=false
@@ -504,6 +604,12 @@ audit_keep_migration() {
     pv_json=$(json_string_array ${path_violations[@]+"${path_violations[@]}"})
     sv_json=$(json_string_array ${sys_violations[@]+"${sys_violations[@]}"})
     su_json=$(json_string_array ${sys_unit_names[@]+"${sys_unit_names[@]}"})
+    pxv_json=$(json_string_array ${proxy_violations[@]+"${proxy_violations[@]}"})
+    if [ "${#proxy_records[@]}" -eq 0 ]; then
+      pxr_json='[]'
+    else
+      pxr_json=$(printf '%s\n' "${proxy_records[@]}" | jq -s .)
+    fi
     if [ "${#path_records[@]}" -eq 0 ]; then
       pr_json='[]'
     else
@@ -541,6 +647,10 @@ audit_keep_migration() {
       --argjson sys_ok "$sys_ok" \
       --argjson sys_violations "$sv_json" \
       --argjson sys_units "$su_json" \
+      --argjson proxy_ok "$proxy_ok" \
+      --arg proxy_literal "$dead_proxy_literal" \
+      --argjson proxy_violations "$pxv_json" \
+      --argjson proxy_records "$pxr_json" \
       '{
         audit_dir: $audit_dir,
         counts: {
@@ -553,6 +663,12 @@ audit_keep_migration() {
           checked: $go_checked,
           ok: $go_ok,
           violations: $go_violations
+        },
+        proxy_topology: {
+          dead_proxy_literal: $proxy_literal,
+          ok: $proxy_ok,
+          violations: $proxy_violations,
+          records: $proxy_records
         },
         backup_units: {
           total: $backup_total,
@@ -596,6 +712,18 @@ audit_keep_migration() {
       "$sys_total" "$([ "$sys_ok" = true ] && printf ok || printf violation)"
     printf 'summary_k4: core_daemon_units=%d/%d(restart_guard_ready=%d)\n' \
       "$core_keep" "$core_total" "$core_guard_ready"
+    proxy_violations_disp=$(IFS=,; printf '%s' "${proxy_violations[*]-}")
+    [ -n "$proxy_violations_disp" ] || proxy_violations_disp="-"
+    printf 'summary_proxy: dead_proxy=%s %s violations=%s\n' \
+      "$dead_proxy_literal" \
+      "$([ "$proxy_ok" = true ] && printf ok || printf violation)" \
+      "$proxy_violations_disp"
+    for proxy_line in "${proxy_human_lines[@]}"; do
+      printf '  %s\n' "$proxy_line"
+    done
+  fi
+  if [ "$proxy_ok" != true ]; then
+    return 1
   fi
   return 0
 }
@@ -608,7 +736,7 @@ case $mode in
     ;;
   audit)
     audit_keep_migration
-    exit 0
+    exit $?
     ;;
 esac
 

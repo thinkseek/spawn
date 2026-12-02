@@ -264,3 +264,90 @@ fn the_repository_registry_maps_every_backlog_objective() {
         "4/029 is its own node"
     );
 }
+
+/// A portable registry (either bare `"001"` entries or a single historical
+/// mission prefix `"4/001"` across a fresh DB whose mission is `#1`) maps all
+/// backlog objectives natively to the active mission; a multi-mission registry
+/// keeps strict mission-prefix isolation.
+#[test]
+fn portable_registry_rebinds_single_mission_and_accepts_bare_objectives() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let specs = read_mapping(&root.join("docs/feature-map/registry.json"), 1)
+        .expect("docs/feature-map/registry.json rebinds cleanly to mission 1");
+    let backlog: std::collections::BTreeSet<u32> = std::fs::read_dir(root.join("rsi/backlog"))
+        .expect("rsi/backlog")
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            name.strip_suffix(".json")?.parse().ok()
+        })
+        .collect();
+    let mapped_for_m1: std::collections::BTreeSet<u32> = specs
+        .iter()
+        .filter(|spec| spec.kind != "domain")
+        .flat_map(|spec| spec.objectives.iter().copied())
+        .collect();
+    assert_eq!(
+        mapped_for_m1, backlog,
+        "mission #1 covers every backlog objective via single-mission registry rebinding"
+    );
+    assert!(
+        specs
+            .iter()
+            .flat_map(|spec| &spec.sources)
+            .any(|source| source.kind == "objective" && source.reference == "objective:1/001")
+    );
+    assert!(
+        specs
+            .iter()
+            .flat_map(|spec| &spec.sources)
+            .any(|source| source.reference == "external-objective:t559u")
+    );
+
+    let bare_registry = json!({
+        "schema_version": 1,
+        "features": [
+            {
+                "id": "cap-bare",
+                "title": "Bare objective capability",
+                "kind": "capability",
+                "provenance": {"objectives": ["001", "29", "4/001", "t559u"]}
+            }
+        ]
+    });
+    let bare_m1 = parse_mapping(&bare_registry, 1).expect("bare objectives bind to mission 1");
+    assert_eq!(bare_m1[0].objectives, vec![1, 29]);
+    let refs_m1: Vec<&str> = bare_m1[0]
+        .sources
+        .iter()
+        .map(|source| source.reference.as_str())
+        .collect();
+    assert_eq!(
+        refs_m1,
+        vec![
+            "objective:1/001",
+            "objective:1/029",
+            "external-objective:4/001",
+            "external-objective:t559u",
+        ]
+    );
+    let bare_m4 = parse_mapping(&bare_registry, 4).expect("bare + 4/001 deduplicate on mission 4");
+    assert_eq!(bare_m4[0].objectives, vec![1, 29]);
+    assert_eq!(bare_m4[0].sources[0].reference, "objective:4/001");
+    let bare_m0 = parse_mapping(&bare_registry, 0).expect("mission 0 keeps bare objectives native");
+    assert_eq!(bare_m0[0].objectives, vec![1, 29, 1]);
+    assert_eq!(bare_m0[0].sources[0].reference, "objective:001");
+    assert_eq!(bare_m0[0].sources[2].reference, "objective:4/001");
+
+    // Multi-mission registry (`4/001` and `5/003`) does NOT rebind when read for mission 1.
+    let multi = json!({
+        "schema_version": 1,
+        "features": [
+            {"id": "cap-a", "title": "A", "provenance": {"objectives": ["4/001", "5/003"]}}
+        ]
+    });
+    let multi_m1 = parse_mapping(&multi, 1).expect("multi-mission read on 1");
+    assert!(multi_m1[0].objectives.is_empty());
+    let multi_m4 = parse_mapping(&multi, 4).expect("multi-mission read on 4");
+    assert_eq!(multi_m4[0].objectives, vec![1]);
+    assert_eq!(multi_m4[0].sources[1].reference, "external-objective:5/003");
+}

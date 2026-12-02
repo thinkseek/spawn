@@ -1,12 +1,12 @@
 # Feature Map Mind Map
 
-The Feature Map (`#/features`) defaults to an interactive **Mind Map** view over a mission's capabilities, while keeping the **State Columns** audit view one click away and preserving Spawn's core invariant: **the UI never derives capability state**. Every state (`planned`, `implemented`, `verified`, `live`) and its four independent booleans come straight from Spawn's server-side records in `crates/spawn-cli/src/serve/feature_map.rs`.
+The Feature Map (`#/features`) defaults to an interactive **Mind Map** view over a mission's capabilities, while keeping the **State Columns** audit view one click away and preserving Spawn's core invariant: **the UI never derives capability state**. Every state (`planned`, `implemented`, `verified`, `live`) and its four independent booleans come straight from Spawn's server-side records in the split module `crates/spawn-cli/src/serve/feature_map/mod.rs` (API handler in `crates/spawn-cli/src/serve/feature_map/answer.rs`).
 
 ## 1. Architecture & Library Seams
 
 | Layer | File | Responsibility |
 | --- | --- | --- |
-| Backend schema, validation & API | [`crates/spawn-cli/src/serve/feature_map.rs`](../crates/spawn-cli/src/serve/feature_map.rs) | Parses optional `parent`, `kind`, `tags`, `files`, `relations` on each feature; enforces strict structural & cycle validation; emits per-feature fields and mission-level `graph` summary in `GET /api/features` |
+| Backend schema, validation & API | [`crates/spawn-cli/src/serve/feature_map/mod.rs`](../crates/spawn-cli/src/serve/feature_map/mod.rs) (split module directory; schema mapping in `feature_map/mapping.rs`, strict field/path/relation validation in `feature_map/fields.rs` and `feature_map/graph.rs`, handler in `feature_map/answer.rs`) | Parses optional `parent`, `kind`, `tags`, `files`, `relations` on each feature; enforces strict structural & cycle validation; emits per-feature fields and mission-level `graph` summary in `GET /api/features` |
 | Normalized read model | [`web/src/features.ts`](../web/src/features.ts) | Normalizes all server fields (with backward-compatible defaults for older payloads) without deriving states |
 | Pure graph & layout engine | [`web/src/featuresGraph.ts`](../web/src/featuresGraph.ts) | Zero-React, zero-DOM module: mind-map tree construction, dense-mission auto-clustering & folding, bidirectional file index, typed-relation index, graph validation, search with ancestor expansion, and deterministic left-to-right Bezier layout |
 | Interactive canvas | [`web/src/components/features/FeatureMindMap.tsx`](../web/src/components/features/FeatureMindMap.tsx) | Pan/zoom SVG + HTML canvas (drag from anywhere, cards included, with mouse, touch or pen; two-finger pinch; wheel zoom in proportion to the wheel's delta), expand/collapse controls with `+N` descendant badges, live search, relation-kind legend & toggles, and connected-subgraph hover/selection highlighting |

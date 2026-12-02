@@ -79,17 +79,23 @@ pub(super) fn agy_finish_pending(cursor: &mut crate::driver::LineCursor) -> Vec<
     cursor
         .pending_tools
         .drain(..)
-        .map(|(made, index)| agy_completed(&native, made, index))
+        .map(|(made, index)| agy_completed(&native, made, index, None))
         .collect()
 }
 
 /// The end of the agy tool call `index` of step `made`.
-pub(super) fn agy_completed(native: &str, made: u64, index: usize) -> Normalized {
+pub(super) fn agy_completed(
+    native: &str,
+    made: u64,
+    index: usize,
+    output_preview: Option<String>,
+) -> Normalized {
     let id = format!("{native}:{made}:{index}");
     keyed(
         EventKind::ToolCompleted {
             tool_use_id: id.clone(),
             duration_ms: None,
+            output_preview,
         },
         format!("{id}:completed"),
     )

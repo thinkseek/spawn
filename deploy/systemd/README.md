@@ -16,7 +16,7 @@ main, changes nothing live until that commit is gated and deployed.
 | `spawn-integrate` | `spawn integrate`: lands gated missions' work through the controller's `scripts/rsi/gate.sh` (below), assigns objective tasks (RSI is an objective mission) | never; a halt is per mission, cleared by `spawn mission resume` |
 | `spawn-serve` | `spawn serve`: UI and API, read as `spawn_reader`, and a person's input to a session typed as `spawn_human` (the one write, `POST /api/session/<id>/input`); the UI is the build `deploy.sh` installs in `~/.local/share/spawn-rsi/web` (`SPAWN_WEB_DIR`), on `SPAWN_SERVE_ADDRESS` (default `127.0.0.1:8787`). Off loopback (e.g. `0.0.0.0:8787` for the LAN) it refuses to start without `SPAWN_SERVE_TOKEN`; open the UI once as `http://<host>:8787/?token=<token>` | never; without the token it exits and restarts every 3 s |
 | `spawn-jev-relay` (and `.path`) | `scripts/jev-relay.py` on 127.0.0.1:8790, holding the API key (Keep's `/run/keep/typesafe.api-key`, by `LoadCredential`; objective 201). Without the file (after a reboot, until Keep delivers again) it fails with 243 and stays stopped; `spawn-jev-relay.path` starts it when Keep writes the file | never; stopped while the key file is absent or empty, until Keep writes it |
-| `spawn-model-relay` (and `.path` staged) | `scripts/model-relay.py` on 127.0.0.1:8791 (`GET /healthz` -> `{"ok":true}`): the engines' model calls, `deepseek-*` to DeepSeek with `DEEPSEEK_API_KEY` (dual-mode ready for Keep `$CREDENTIALS_DIRECTORY/deepseek.api-key`, exit `78` fail-closed; currently still fed by `~/.config/spawn/model-relay.env`, 0600, until operator Wave K1 cutover), everything else to the gateway of `~/.claude/settings.json` with the engine's own auth ([fleet-architecture.md §3.3](../../docs/fleet-architecture.md#33-engine-models)) | never (`RestartPreventExitStatus=243 78` once cut over to Keep) |
+| `spawn-model-relay` (and `.path` staged) | `scripts/model-relay.py` on 127.0.0.1:8791 (`GET /healthz` -> `{"ok":true}`): the engines' model calls, `deepseek-*` to DeepSeek with `DEEPSEEK_API_KEY` (dual-mode ready for Keep `$CREDENTIALS_DIRECTORY/deepseek.api-key`, exit `78` fail-closed; currently still fed by `~/.config/spawn/model-relay.env`, 0600, until operator Wave K1 cutover), everything else to the gateway of `~/.claude/settings.json` with the engine's own auth ([fleet-architecture.md §3.3](../../docs/fleet-architecture.md#33-engine-models)) | never; the unit already ships `RestartPreventExitStatus=78 243` at `spawn-model-relay.service:19` (the order of the two statuses is immaterial; the `:18` comment names the Keep LoadCredential missing/invalid case), so the fail-closed exit `78` and the env-file exit `243` already prevent a restart loop today. There is no active `LoadCredential=` directive yet (only the `:8` comment naming it); the pending Wave K1 step is the cutover from the current `EnvironmentFile=%h/.config/spawn/model-relay.env` (`:9`) to `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key`, tracked in the Keep matrix below |
 | `spawn-node-gateway` | `spawn-node-gateway` on `SPAWN_NODE_GATEWAY_LISTEN` (default 127.0.0.1:18096): the signed HTTP front of the node ledger for spawn-node v1 ([node-protocol-v1.md](../../docs/node-protocol-v1.md)), logged in as the restricted `spawn_node_gateway` login from `~/.config/spawn/node-gateway.env` (0600), never `spawn.env`; installed by hand (below) | never (`Restart=always`) |
 | `spawn-core` | **Phase 2 opt-in** (`SPAWN_DEPLOY_EDGE_MODE=go-uds`): `spawn serve --ipc --ipc-sock %t/spawn/core.sock`, the local UDS IPC control core with zero direct TCP edge exposure ([spawn-ipc-v1.md](../../docs/spawn-ipc-v1.md)) | never (`Restart=always`) |
 | `spawn-node-edge` (and `.path` staged) | **Phase 2 opt-in** (`SPAWN_DEPLOY_EDGE_MODE=go-uds`): `spawn-node front --serve edge --core-sock %t/spawn/core.sock --listen ${SPAWN_SERVE_ADDRESS} --web ${SPAWN_WEB_DIR}` HTTP/SSE & PWA front (dual-mode ready for Keep `$CREDENTIALS_DIRECTORY/spawn-serve.token` + `--require-serve-token-credential` fail-closed exit `78` per `thinkseek/spawn-node#12`; currently retains optional `EnvironmentFile=-%h/.config/spawn/node-edge.env` until Wave K2 cutover; zero `spawn.env` / `*DATABASE_URL*`) | never (`RestartPreventExitStatus=243 78` once cut over to Keep) |
@@ -24,8 +24,8 @@ main, changes nothing live until that commit is gated and deployed.
 | `spawn-node-out` | **Phase 2 opt-in** (`SPAWN_DEPLOY_EDGE_MODE=go-uds`): `spawn-node front --serve outbound --out-sock %t/spawn/out.sock` outbound Jev relay with `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key`, `RestartPreventExitStatus=243 78`, and zero `spawn.env` / `*DATABASE_URL*` | never; stays stopped while Keep key is absent or empty |
 | `spawn-fleet-test-db` | PostgreSQL 16 on a Unix socket only (`~/.local/share/spawn-rsi/fleet-pg`): the fleet's test server, which engines get as `SPAWN_TEST_DATABASE_URL` once it checks out (below) | never (`Restart=on-failure`) |
 | `spawn-backup` (`.timer`) | `spawn backup dump`: the hourly encrypted `pg_dump` of the event log to R2, bucket-locked, expired by R2's lifecycle; install, keys, windows and cost in [deploy/backup](../backup/README.md) | oneshot, hourly at :00 + up to 5 min |
-| `spawn-backup-bundle` (`.timer`) | `spawn backup bundle`: the daily encrypted bundle of the mission sources and the 14-day transcript window — a full bundle the ISO week's first (or when none is within 7 days), an increment against its base otherwise; with `SPAWN_BACKUP_SYNC_DIR` (the unit sets `/var/tmp/spawn/sync`) the notes folder too, read only, staged on the workspace's disk (never /tmp), its new or changed files scanned for credential values first (a hit, a place the scan could not search or a file it cannot read drops that part, never the rest); a failed run retries twice (15 min apart) | oneshot, daily at 04:00 + up to 1 h |
-| `spawn-backup-verify` (`.timer`) | `spawn backup verify`: the daily restore drill — the newest dump restored into a scratch database of its own on `SPAWN_BACKUP_DRILL_DATABASE_URL` and compared with its record (never the live database), and the newest bundle fetched, unpacked and compared with its own | oneshot, daily at 05:00 + up to 1 h |
+| `spawn-backup-bundle` (`.timer`) | `spawn backup bundle`: the daily encrypted bundle of the mission sources and the 14-day transcript window — a full bundle the ISO week's first (or when none is within 7 days), an increment against its base otherwise; with `SPAWN_BACKUP_SYNC_DIR` (the unit sets `/var/tmp/spawn/sync`) the notes folder too, read only, staged on the workspace's disk (never /tmp), its new or changed files scanned for credential values first (a hit, a place the scan could not search or a file it cannot read drops that part, never the rest); a failed run retries twice (15 min apart) | oneshot, daily at 04:00 + up to 30 min (`RandomizedDelaySec=30min`) |
+| `spawn-backup-verify` (`.timer`) | `spawn backup verify`: the daily restore drill — the newest dump restored into a scratch database of its own on `SPAWN_BACKUP_DRILL_DATABASE_URL` and compared with its record (never the live database), and the newest bundle fetched, unpacked and compared with its own | oneshot, daily at 05:00 + up to 15 min (`RandomizedDelaySec=15min`) |
 | `spawn-nightly@<source>` (`.timer`) | `scripts/rsi/nightly.sh <source>` from the controller: the scenarios in `rsi/scenarios/nightly/` (moved out of the gate), each judged by the gate on live `main` against itself, alone on a held host; the fact file `$SPAWN_WORKSPACE_ROOT/nightly/<source>.json` (green, red, flaky or skipped) and one `nightly_red` alert per red (below) | oneshot, daily at 02:30 + up to 10 min |
 | `spawn-nightly-stale@<source>` (`.timer`) | `scripts/rsi/nightly.sh --stale <source>`: whether the nightly covers anything (two skipped runs in a row, no fact younger than 26 h, or none though its timer fired: one `nightly_stale` alert); no run, no gate | oneshot, hourly |
 | `spawn-credential-health` (`.timer`) | `scripts/keep/credential-health.sh` from the controller, every 5 minutes, for each row of `scripts/keep/credentials.manifest` (today one: `typesafe.api-key`): Keep's `/run/keep/<id>` is present (after a 15-minute boot grace), loaded by its unit (`spawn-jev-relay`; not newer than its start), the unit is up, its newest relayed calls are not refused (401/403) or failing (3 non-200), and no legacy env file (`typesafe.env`), `EnvironmentFile=` naming it or `Environment=` setting its keys is back in any `spawn-*` unit or drop-in. One owner alert per row and fault class (kind `credential_health`, subject the id), cleared when it ends; it opens no credential. With `CH_DEPLOY_SYSTEMD_DIR` set (the unit sets none) it also compares the installed `spawn-*` units with that folder (`unit_drift`) | oneshot, every 5 min (first 5 min after boot) |
@@ -444,14 +444,28 @@ this tree. Until the lead installs 147, the host runs 146's
 installed 2026-11-12 from 4f247ef1) and has no `session-blocks.py`:
 
 ```text
-e9e5f2431e1e8289972fe969eee7a386d8e5fb5fd4c82827a7eebdca0c898589  deploy/session-backup.sh
+02fc1258370b90dac07aaf70183deb70a224ac057fbc5edbefc5ffd8597bf10e  deploy/session-backup.sh
 c534ff6dbecfdb32afce70a337b39266f6b92b534db070a19c6bcae37364f57b  deploy/session-blocks.py
-d9befa41fdb9743f6eebfc257bf3b26ea54a24dc95b0af90fe40d319f8695a14  deploy/test-session-backup.sh
+57287b69ae1f14342cb74fcca9d9f56d158cb07da1df4c6765d1800521aac7c2  deploy/test-session-backup.sh
 e653439c64c7bc9cdea7c5e1fe4e2c3f15fa9fd73e97b3ee572c4224c2ef4881  deploy/systemd/system/spawn-session-backup-drill.service
 51be45c296935f0356322d298d65084138f644826fcea78ddaf6d4eadebb310c  deploy/systemd/system/spawn-session-backup-drill.timer
 c7bccae226da53c5a7ec8c3597bdb71a35b7d8eb3f70fb3ebc1bf10ef1b02148  deploy/systemd/system/spawn-session-backup.service
 229ab22eb5e4604125e4a677cf1d5a52f67912de63a8578414e6d0d3d4c0dccb  deploy/systemd/system/spawn-session-backup.timer
 ```
+
+> **Hash reverification (2026-12-02, audit pin `66cfaab5b7eb09c96c531abf0afe45700d36fd01`):**
+> all seven `sha256sum` values in the fence above were recomputed from the
+> pinned tree and match the seven reviewed files byte-for-byte. The five unit
+> and `session-blocks.py` entries were already current; the two script entries
+> are updated here to their HEAD hashes — `deploy/session-backup.sh` is
+> `02fc1258370b90dac07aaf70183deb70a224ac057fbc5edbefc5ffd8597bf10e` and
+> `deploy/test-session-backup.sh` is
+> `57287b69ae1f14342cb74fcca9d9f56d158cb07da1df4c6765d1800521aac7c2` —
+> replacing the earlier #147-era manifest strings
+> `e9e5f2431e1e8289972fe969eee7a386d8e5fb5fd4c82827a7eebdca0c898589` and
+> `d9befa41fdb9743f6eebfc257bf3b26ea54a24dc95b0af90fe40d319f8695a14`.
+> Re-run `sha256sum` on these seven paths at every reviewed commit before the
+> root install described below.
 
 A later change installs the same way. Root never runs or installs a file an
 account can change, and runs no git in a checkout. Root copies the files
@@ -501,8 +515,9 @@ What protects the credentials ships in the binary: the deploy, then the
 units, in this order.
 
 1. Deploy the commit (`deploy/deploy.sh`, above). The new binary gives
-   engines the deny rules (`CREDENTIAL_DENY` in
-   `crates/spawn-core/src/bridge.rs`: Claude Code rules in bypass mode,
+   engines the deny rules (`CREDENTIAL_DENY` defined at
+   `crates/spawn-core/src/bridge/deny.rs:86` and re-exported via
+   `crates/spawn-core/src/bridge/mod.rs`: Claude Code rules in bypass mode,
    not a sandbox, [design.md](../../docs/design.md)), makes `spawn loop`,
    `spawn integrate` and `spawn serve` not dumpable (their
    `/proc/<pid>/environ` is no longer readable by the engines, which run as
@@ -546,8 +561,15 @@ Three guards keep a full disk from corrupting state or wedging the fleet
 ([docs/storage.md](../../docs/storage.md#disk-room)); the first two ship in
 the binary and the checkout, the third is a timer to install.
 
-- The gate exits 3 (an abort, retried) with less than
-  `SPAWN_GATE_MIN_FREE_GB` (default 10) GiB free in `TMPDIR`.
+- The gate exits 5 with a `{"v":1,"no_room":true,...}` fact when less than
+  `SPAWN_GATE_MIN_FREE_GB` (default 10) GiB is free in `TMPDIR`
+  (`scripts/disk.sh`; `scripts/rsi/gate.sh` maps the low-room result to
+  `exit 5` before any scratch is made). This is distinct from exit 3, the
+  gate's preflight/infrastructure refusal class (a `TMPDIR` outside the
+  allowed tree, a bad root or bind setup, a missing required tool, or any
+  other disk-check error): the integrator records the exit-5 fact as
+  `no_room`, retries with backoff, and never counts it as a candidate
+  verdict or toward a halt. See [storage.md](../../docs/storage.md#disk-room).
 - `spawn loop` records a `host.disk` warning when the workspace root or
   `TMPDIR` falls under `SPAWN_DISK_WARN_GB` (default 20) GiB free, and starts
   no new executions under `SPAWN_DISK_FLOOR_GB` (default 2). The fleet view's
@@ -571,13 +593,20 @@ Settings, in `spawn.env`: `SPAWN_MAINTENANCE_KEEP_DUMPS` (5),
 `SPAWN_MAINTENANCE_SCRATCH_AGE_MIN` (1440: only for a scratch that holds no
 record of its gate, and never under `SPAWN_GATE_WALL_CLOCK_MINUTES`).
 
-- `spawn-gc.timer` (installed alongside `spawn-gc.service`): runs
-  `spawn gc --apply --json` every 15 minutes (`OnBootSec=5min`,
-  `RandomizedDelaySec=60s`, `Persistent=true`, `Nice=19`,
-  `IOSchedulingClass=idle`, `MemoryMax=128M`) under the owner role via
+- `spawn-gc.timer` (installed alongside `spawn-gc.service`): the timer fires
+  every 15 minutes on the calendar (`OnCalendar=*:0/15`) with
+  `RandomizedDelaySec=60s` jitter and `Persistent=true` (a run missed while
+  the host was off happens at boot); the timer has no `OnBootSec` directive.
+  The paired `spawn-gc.service` runs
+  `ExecStart=%h/.local/share/spawn-rsi/bin/spawn gc --apply --json`
+  (`spawn-gc.service:14`) under the owner role via
   `~/.local/share/spawn-rsi/spawn.env` (isolated from `spawn-serve`'s
-  restricted `spawn_reader`/`spawn_human` logins). Preview with
-  `spawn gc --json` before enabling:
+  restricted `spawn_reader`/`spawn_human` logins), and carries the resource
+  controls `Nice=19` (`:16`), `IOSchedulingClass=idle` (`:17`) and
+  `MemoryMax=128M` (`:18`). The boot-relative `OnBootSec=5min` plus
+  `OnUnitActiveSec=5min` cadence belongs to `spawn-credential-health.timer`
+  (the every-5-minute credential check in the table above), not to the GC
+  timer. Preview with `spawn gc --json` before enabling:
 
 ```sh
 cp deploy/systemd/spawn-gc.service deploy/systemd/spawn-gc.timer ~/.config/systemd/user/
@@ -787,7 +816,9 @@ bash scripts/keep/credential-health.sh --audit-keep-migration
 bash scripts/keep/credential-health.sh --audit-keep-migration --json | jq .
 ```
 
-Baseline classification across the 27 checked `deploy/systemd/spawn-*.service` units: `total=27`, `keep_managed=2`, `no_secrets=5`, `pending_migration=20`, `go_units_pg_isolation=ok`.
+The classification below is the **2026-11-27 snapshot at commit `372f31a5`** (feat(keep) Wave K1, PR #202), when the non-recursive glob `deploy/systemd/spawn-*.service` held 27 units: `total=27`, `keep_managed=2`, `no_secrets=5`, `pending_migration=20`, `go_units_pg_isolation=ok`. The five `no_secrets` units at that snapshot were `spawn-agent-presence`, `spawn-agent-presence-upload`, `spawn-fleet-test-db`, `spawn-node-gw` and `spawn-shadow-observe`.
+
+Recomputed at the audit pin `66cfaab5b7eb09c96c531abf0afe45700d36fd01` (2026-12-02) with `CH_UNIT_DIR=deploy/systemd bash scripts/keep/credential-health.sh --audit-keep-migration` (exit 0), the same non-recursive glob holds **28** units and the summary line is `total=28 keep_managed=2 no_secrets=4 pending_migration=22 go_units_pg_isolation=ok`. The delta is fully accounted for: `spawn-shadow-observe.service` was deleted by the Purge-2A change `5fc1aeaa` (PR #303), moving `no_secrets` 5 -> 4; `spawn-gc.service` (added in `91099b99`, PR #298) and `spawn-upgrade-watchdog.service` (added in `53cdb006`, PR #247) are both classified `pending_migration`, moving that count 20 -> 22. The two `keep_managed` units are unchanged: `spawn-jev-relay.service` and `spawn-node-out.service`.
 
 Validate a staged multi-row manifest (including `unix://%t/spawn/out.sock|/out/v1/health` or `http://127.0.0.1:8791/healthz`) offline before cutting over `scripts/keep/credentials.manifest`:
 
@@ -959,7 +990,7 @@ The gate's sandbox is not the host: it has no systemd user manager and no
 delegated cgroup (the owner's ruling, 2026-11-06), so an objective whose
 scenario judges the host's resource envelopes cannot run in it. Such a
 scenario exits 6, the gate's host-fault exit, with its own `cannot_judge`
-fact (`rsi/scenarios/029.sh`'s `cannot_judge()`). On the base the gate
+fact (`rsi/scenarios/nightly/029.sh`'s `cannot_judge()`). On the base the gate
 caches the result `cannot_judge`, so the scenario stops no other landing;
 on the candidate it is skipped as a regression, and an objective-29 task is
 never rejected or aborted for it: the integrator records a `host_fault`
@@ -971,8 +1002,8 @@ regression (scripts/rsi/gate.sh).
 
 | Objective | Scenario | Why the gate cannot judge it |
 | --- | --- | --- |
-| 029 | `rsi/scenarios/029.sh` | every execution and gate runs in a systemd user scope with memory and CPU limits; the sandbox has no user manager to make one |
-| 238 | `rsi/scenarios/238.sh` | spawn-backup.service's start limit is the user manager's: the scenario runs the unit's settings in a transient user timer and service, and the sandbox has no user manager to make them |
+| 029 | `rsi/scenarios/nightly/029.sh` | every execution and gate runs in a systemd user scope with memory and CPU limits; the sandbox has no user manager to make one |
+| 238 | `rsi/scenarios/nightly/238.sh` | spawn-backup.service's start limit is the user manager's: the scenario runs the unit's settings in a transient user timer and service, and the sandbox has no user manager to make them |
 
 A new objective of this kind says so in its scenario's header and adds a row
 here.
