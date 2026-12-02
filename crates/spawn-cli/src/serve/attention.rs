@@ -906,7 +906,10 @@ fn screen_said(facts: &Facts, turn: Option<&Value>) -> Option<Said> {
 /// transcript file is missing (the control plane may run on another host
 /// than the engine's). All line parsing stays in [`said`] /
 /// [`screen_said`] and their [`owner_lines`]; this helper only selects
-/// which of the two existing reads stands and projects the words.
+/// which of the two existing reads stands and projects the words, masking
+/// every projected line with [`spawn_core::redact::redact`] so raw
+/// transcript secrets never enter the context store or
+/// `spawn_commands.action`.
 pub(crate) fn supervisor_owner_lines(store: &spawn_postgres::PostgresStore) -> Vec<String> {
     // The supervisor's facts are the same `dispatch_facts` rows the
     // attention pass reads; parsed without the pass's `check` so a row
@@ -932,12 +935,29 @@ pub(crate) fn supervisor_owner_lines(store: &spawn_postgres::PostgresStore) -> V
 /// [`attention`], including not falling back when the transcript was read
 /// but carried no owner line.
 fn supervisor_owner_lines_from(turn: &Value, supervisor: Option<&Facts>) -> Vec<String> {
-    let said = transcript_tail(turn).map(|bytes| said(&bytes));
-    let read = said.or_else(|| supervisor.and_then(|facts| screen_said(facts, Some(turn))));
+    supervisor_owner_lines_select(
+        transcript_tail(turn).map(|bytes| said(&bytes)),
+        turn,
+        supervisor,
+    )
+}
+
+/// Pure selector behind [`supervisor_owner_lines_from`]: chooses the
+/// transcript's [`Said`] when readable, otherwise the judgement's
+/// [`screen_said`], and masks each projected line with
+/// [`spawn_core::redact::redact`] so unredacted secrets cannot reach the
+/// context store or `spawn_commands.action`.
+fn supervisor_owner_lines_select(
+    transcript_said: Option<Said>,
+    turn: &Value,
+    supervisor: Option<&Facts>,
+) -> Vec<String> {
+    let read =
+        transcript_said.or_else(|| supervisor.and_then(|facts| screen_said(facts, Some(turn))));
     read.map_or_else(Vec::new, |said| {
         said.for_owner
             .into_iter()
-            .map(|(words, _at_ms)| words)
+            .map(|(words, _at_ms)| spawn_core::redact::redact(&words))
             .collect()
     })
 }
@@ -1066,8 +1086,8 @@ fn line_time(line: &str) -> Option<i64> {
 mod tests {
     use super::{
         FOR_OWNER_ITEMS, answer, asks, for_owner, list_item, named_tasks, owner_lines, owner_note,
-        question, review_ask, said, screen_said, supervisor_owner_lines_from, task_states,
-        waiting_holds,
+        question, review_ask, said, screen_said, supervisor_owner_lines_from,
+        supervisor_owner_lines_select, task_states, waiting_holds,
     };
     use crate::deliver::Work;
     use crate::dispatch::{Escalation, Facts, Why, decide_with};
@@ -1676,6 +1696,91 @@ Baked for 41s · done 8:53 PM";
             NOW - 60_000,
         ));
         assert!(supervisor_owner_lines_from(&Value::Null, Some(&quiet_supervisor)).is_empty());
+    }
+
+    #[test]
+    fn supervisor_owner_lines_redact_credentials_from_transcript_and_screen() {
+        let mut fallback_observation = judged("WAITING", 0.66, true, 41);
+        fallback_observation["evidence"]["screen_tail"] =
+            json!("claude: For the owner: fallback line should not override transcript");
+        let screen_fallback = facts(&row(
+            "session_supervisor",
+            "agent_supervisor",
+            &fallback_observation,
+            NOW - 60_000,
+        ));
+        let transcript = [
+            line("user", &json!("status?"), "2026-11-06T10:00:00.000Z"),
+            line(
+                "assistant",
+                &json!(
+                    "For the owner: deploy ffc9fe7 after checks pass\n\
+                     For the owner: rotate token ghp_0123456789abcdefABCDEF0123 rejected\n\
+                     For the owner: auth failed for sk-ant-api03-AbCdEf0123456789xyz, retry"
+                ),
+                "2026-11-06T10:00:30.000Z",
+            ),
+        ]
+        .concat();
+        let projected = supervisor_owner_lines_select(
+            Some(said(transcript.as_bytes())),
+            &Value::Null,
+            Some(&screen_fallback),
+        );
+        assert_eq!(projected.len(), 3);
+        assert_eq!(
+            projected,
+            vec![
+                "auth failed for [redacted], retry",
+                "rotate token [redacted] rejected",
+                "deploy ffc9fe7 after checks pass",
+            ]
+        );
+        for line in &projected {
+            assert!(!line.contains("ghp_"), "{line}");
+            assert!(!line.contains("0123456789abcdefABCDEF0123"), "{line}");
+            assert!(!line.contains("sk-ant-"), "{line}");
+            assert!(!line.contains("AbCdEf0123456789xyz"), "{line}");
+            assert!(!line.contains("fallback line"), "{line}");
+        }
+        assert!(projected[0].contains("[redacted]"));
+        assert!(projected[1].contains("[redacted]"));
+
+        // A readable transcript without owner lines yields empty and does not
+        // fall back to `screen_said`.
+        let quiet_transcript = [
+            line("user", &json!("status?"), "2026-11-06T10:01:00.000Z"),
+            line(
+                "assistant",
+                &json!("All green; nothing for the owner."),
+                "2026-11-06T10:01:10.000Z",
+            ),
+        ]
+        .concat();
+        assert!(
+            supervisor_owner_lines_select(
+                Some(said(quiet_transcript.as_bytes())),
+                &Value::Null,
+                Some(&screen_fallback),
+            )
+            .is_empty()
+        );
+
+        // Screen-tail fallback also masks credentials in the projection.
+        let mut secret_observation = judged("WAITING", 0.66, true, 42);
+        secret_observation["evidence"]["screen_tail"] = json!(
+            "claude: For the owner: token ghp_0123456789abcdefABCDEF0123 expired in screen tail"
+        );
+        let screen_secret = facts(&row(
+            "session_supervisor",
+            "agent_supervisor",
+            &secret_observation,
+            NOW - 30_000,
+        ));
+        let from_screen = supervisor_owner_lines_from(&Value::Null, Some(&screen_secret));
+        assert_eq!(from_screen, vec!["token [redacted] expired in screen tail"]);
+        assert!(!from_screen[0].contains("ghp_"));
+        assert!(!from_screen[0].contains("0123456789abcdefABCDEF0123"));
     }
 
     /// PR #352 review: a turn that ended on an ordinary report, judged
