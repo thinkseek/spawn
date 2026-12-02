@@ -1,9 +1,11 @@
 name: Docs Check
 
 # Documentation consistency gates: Markdown links/anchors (including CJK
-# slugs and explicit {#id} anchors), EN/ZH heading parity, embedded
-# SHA-256 manifests, and registry.json structural validity — plus the Rust
-# contract tests that pin the feature registry and docs API contracts.
+# slugs, strict GitHub GFM "each whitespace -> one hyphen" slugs with the
+# non-collapsing `--` behaviour, and real <a id>/<a name> HTML anchors),
+# EN/ZH heading parity, embedded SHA-256 manifests (fail-closed on zero
+# entries), and registry.json structural validity — plus the Rust contract
+# tests that pin the feature registry and docs API contracts.
 on:
   pull_request:
     branches: [main]
@@ -16,7 +18,10 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Only PR runs cancel a stale run in the same PR group. Push runs key on
+  # refs/heads/main and must never cancel each other (a green main run is a
+  # required signal); workflow_dispatch runs likewise do not cancel.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   docs-consistency:
@@ -52,9 +57,32 @@ jobs:
           --test feature_coverage
           --test spawn_ipc_v1
 
-      - name: spawn-cli docs/registry contract tests
-        run: >-
-          cargo test --locked -p spawn-cli --bin spawn --
-          routes_match_docs_api_md
-          docs_architecture_md_names_every_workspace_crate_and_no_stale_claim
-          built_in_seed_covers_every_feature_in_repository_registry
+      # Exact full module paths (verified with
+      # `cargo test -p spawn-cli --bin spawn -- --list`) plus `--exact` so a
+      # renamed/moved test cannot be silently skipped by a substring filter.
+      # Each test is run separately and the output is asserted to contain a
+      # real passing result: an exact filter that matches nothing makes the
+      # libtest harness report "0 passed" and exit 0, which must not be green.
+      - name: spawn-cli docs/registry contract tests (exact names)
+        env:
+          DOCS_CONTRACT_TESTS: |
+            serve::tests::routes_match_docs_api_md
+            serve::tests::docs_architecture_md_names_every_workspace_crate_and_no_stale_claim
+            serve::feature_map::tests::translate::built_in_seed_covers_every_feature_in_repository_registry
+        run: |
+          set -euo pipefail
+          mapfile -t TESTS < <(printf '%s\n' "$DOCS_CONTRACT_TESTS" | sed '/^[[:space:]]*$/d')
+          if [ "${#TESTS[@]}" -ne 3 ]; then
+            echo "::error::expected exactly 3 docs contract tests, got ${#TESTS[@]}"
+            exit 1
+          fi
+          for t in "${TESTS[@]}"; do
+            echo "::group::docs contract test: $t"
+            out=$(cargo test --locked -p spawn-cli --bin spawn -- "$t" --exact 2>&1 || true)
+            printf '%s\n' "$out"
+            echo "::endgroup::"
+            if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$out"; then
+              echo "::error::docs contract test '$t' did not run and pass (expected >=1 passed; a zero-match exact filter reports 0 passed)"
+              exit 1
+            fi
+          done

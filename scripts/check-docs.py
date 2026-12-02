@@ -14,25 +14,36 @@ Checks
 ------
 1. Relative Markdown links in ``README.md``, ``README.zh-CN.md``,
    ``docs/**/*.md`` and ``deploy/**/*.md``. Fenced code blocks (``` and
-   ~~~), inline code spans and URI schemes (``http:``, ``https:``,
-   ``mailto:``, ``t3-thread:``, ...) are ignored. Broken paths are reported
-   as ``file:line: target``.
-2. Internal ``#anchor`` links against GitHub-compatible heading slugs. The
-   slugger keeps Unicode letters/numbers/marks (so CJK headings slug to
-   themselves), lower-cases, drops punctuation and turns whitespace into
-   hyphens, with GitHub's duplicate-heading ``-1``/``-2`` suffixes.
+   ~~~, including fences indented inside list items), inline code spans and
+   URI schemes (``http:``, ``https:``, ``mailto:``, ``t3-thread:``, ...) are
+   ignored. Broken paths are reported as ``file:line: target``. A file that
+   ends with an unclosed code fence is itself a finding.
+2. Internal ``#anchor`` links against GitHub-compatible anchor ids. The
+   heading slugger mirrors GitHub's GFM slugger: lower-case, keep Unicode
+   letters/numbers/marks (so CJK headings slug to themselves) plus ``-``/
+   ``_``/whitespace, drop every other punctuation character, and map EACH
+   surviving whitespace character to one ``-`` WITHOUT collapsing runs
+   (``Safety & Recovery`` -> strip ``&`` -> ``safety  recovery`` ->
+   ``safety--recovery``). Duplicate headings get GitHub's ``-1``/``-2``
+   suffixes. Real GitHub-supported raw HTML anchors ``<a id="...">`` and
+   ``<a name="...">`` are also accepted. Pandoc-style ``{#id}`` heading
+   attributes are NOT accepted: github.com does not render them as ids.
 3. Heading-structure parity between ``README.md`` and
    ``README.zh-CN.md``: identical heading count and level sequence
    (the contract established by PR #412).
 4. Every ``sha256sum``-style ``<64-hex>  <path>`` line embedded in
    ``deploy/systemd/README.md`` is verified against the repository-root
-   relative paths the fence actually uses.
+   relative paths the fence actually uses. The section must contain at least
+   one such entry; an empty or indentation-hidden checksum section fails
+   closed instead of passing with ``0 entries``.
 5. Checksums referenced from ``web/THIRD_PARTY_NOTICES.md``: inline
    ``sha256sum`` lines (paths relative to ``web/``) and every referenced
    ``*.sha256`` manifest (entries resolved relative to that manifest's
-   directory, as ``sha256sum -c`` does).
+   directory, as ``sha256sum -c`` does). The notice must reference at least
+   one ``*.sha256`` manifest and every referenced manifest must contain at
+   least one entry; otherwise the gate fails closed.
 6. ``crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256`` against its
-   fixture files.
+   fixture files; the manifest must contain at least one entry.
 7. Fast structural validation of ``docs/feature-map/registry.json``:
    valid JSON, unique feature IDs, no ``*``/``?`` globs in file lists,
    no absolute/``..`` paths, and every listed file (and provenance
@@ -58,11 +69,18 @@ HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 # A sha256sum line: 64 hex chars, whitespace, optional binary marker '*',
 # then the file name. Anchored at column 0 so prose hashes embedded in
 # sentences (e.g. "(`session-backup.sh` (a243...," ) are never treated as
-# manifest entries.
+# manifest entries. Indenting a hash line therefore hides it from the count,
+# which the minimum-entry fail-closed checks turn into a failure.
 SHA_LINE_RE = re.compile(
     r"^(?P<hash>[0-9a-fA-F]{64})[ \t]+(?P<binary>\*?)(?P<path>[^ \t*].*?)[ \t]*$"
 )
-FENCE_RE = re.compile(r"^ {0,3}(?P<marker>`{3,}|~{3,})(?P<info>.*)$")
+# Fenced code block marker. Leading spaces/tabs are accepted so fences nested
+# inside list items (indented to the list content column, e.g. four/five
+# spaces in docs/d6-cas-v1.md:165 or deploy/systemd/README.md:836+) are
+# tracked. The marker character (` or ~) and its length are paired by the
+# scanner; a closing fence must use the same character and at least the
+# opening length with no info string.
+FENCE_RE = re.compile(r"^(?P<lead>[ \t]*)(?P<marker>`{3,}|~{3,})(?P<info>.*)$")
 ATX_HEADING_RE = re.compile(r"^(?P<hashes>#{1,6})[ \t]+(?P<text>.+?)[ \t]*#*[ \t]*$")
 # Inline link: [label](destination). Images share the same shape and are
 # checked too (their target is a relative asset path).
@@ -71,10 +89,31 @@ INLINE_CODE_RE = re.compile(r"`+[^`\n]*?`+")
 SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 SHA_MANIFEST_REF_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.sha256")
 PATH_LIKE_RE = re.compile(r"[\\/]|\.[A-Za-z0-9]{1,8}$")
-# Explicit heading identifiers (Markdown attribute extension), e.g.
-# ``### Systemic Auto-GC (...) {#systemic-auto-gc}``. When present the
-# author-declared id is a valid anchor in addition to the generated slug.
-EXPLICIT_HEADING_ID_RE = re.compile(r"\{#([A-Za-z0-9][A-Za-z0-9_-]*)\}")
+# Real GitHub-supported explicit anchors: raw HTML <a id="..."> /
+# <a name="...">. Pandoc-style ``{#custom-id}`` heading attributes are
+# intentionally not recognized: github.com's GFM renderer does not turn them
+# into element ids (the braces/hash stay in the visible heading text and are
+# slugged literally).
+HTML_A_TAG_RE = re.compile(r"<a\b[^>]*>", re.IGNORECASE)
+HTML_ANCHOR_ATTR_RE = re.compile(
+    r"""\b(?P<attr>id|name)\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)'|(?P<uq>[^\s"'>]+))""",
+    re.IGNORECASE,
+)
+
+
+def html_anchor_ids(line: str) -> list[str]:
+    """Return every ``id``/``name`` value declared on ``<a>`` tags in ``line``."""
+    ids: list[str] = []
+    for tag in HTML_A_TAG_RE.finditer(line):
+        for attr in HTML_ANCHOR_ATTR_RE.finditer(tag.group(0)):
+            value = attr.group("dq")
+            if value is None:
+                value = attr.group("sq")
+            if value is None:
+                value = attr.group("uq")
+            if value:
+                ids.append(value)
+    return ids
 
 
 class Report:
@@ -109,6 +148,13 @@ def line_number_of(text: str, needle: str, start: int = 0) -> int:
     return text.count("\n", 0, idx) + 1
 
 
+def line_at_offset(text: str, offset: int) -> int:
+    """1-based line number containing character offset ``offset``."""
+    if offset < 0:
+        return 1
+    return text.count("\n", 0, offset) + 1
+
+
 def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
@@ -117,24 +163,58 @@ def read_text(path: Path) -> str:
 # GitHub-compatible heading slugs (ASCII + CJK)
 # ---------------------------------------------------------------------------
 
+# Tag-like text INSIDE inline code (``<aa>`` placeholders, ``<->``) is not
+# HTML: the Markdown renderer escapes it and the slug tail drops only the
+# punctuation characters, keeping the inner words. Real raw HTML tags outside
+# code are stripped so attribute/tag names never leak into the slug.
+HEADING_HTML_TAG_RE = re.compile(r"<[^>]+>")
+HEADING_CODE_RE = re.compile(r"`+([^`\n]*?)`+")
+
+
+def visible_heading_text(text: str) -> str:
+    """Lower-cased visible text of a heading before the char-class slug tail.
+
+    Approximates the Markdown -> HTML -> textContent step of GitHub's anchor
+    pipeline: inline code spans contribute their content verbatim (backticks
+    are decoration); links/images contribute their visible label; real raw
+    HTML tags outside code are stripped. The char-class tail in
+    :func:`slugify_heading` matches the canonical ``github-slugger`` package
+    on every heading in this repository (447/447 in the R-fix audit).
+    """
+    slug = text.strip().lower()
+    # Links and images contribute their visible label (a label may itself
+    # contain inline code, which the segment pass below unwraps).
+    slug = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", slug)
+    slug = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", slug)
+
+    pieces: list[str] = []
+    pos = 0
+    for match in HEADING_CODE_RE.finditer(slug):
+        # Plain Markdown segment: strip real HTML tag syntax only.
+        pieces.append(HEADING_HTML_TAG_RE.sub("", slug[pos : match.start()]))
+        # Code segment: keep the content exactly (angle brackets etc. are
+        # literal characters to the slugger's punctuation filter).
+        pieces.append(match.group(1))
+        pos = match.end()
+    pieces.append(HEADING_HTML_TAG_RE.sub("", slug[pos:]))
+    return "".join(pieces)
+
+
 def slugify_heading(text: str, used: set[str]) -> str:
     """Return the GitHub anchor slug for a heading.
 
-    Mirrors the GitHub slugger behaviour used by github.com rendering:
+    Mirrors the GitHub GFM slugger behaviour used by github.com rendering:
     lower-case, drop inline Markdown decoration to its visible text, keep
     Unicode letters/numbers/combining marks plus ``-``/``_``/whitespace,
-    drop every other punctuation character, collapse whitespace runs to
-    single hyphens, and suffix duplicate slugs with ``-1``, ``-2``, ...
+    drop every other punctuation character, and map EACH surviving
+    whitespace character to a single hyphen WITHOUT collapsing consecutive
+    whitespace (``Safety & Recovery`` -> ``safety  recovery`` after dropping
+    ``&`` -> ``safety--recovery``). Leading/trailing whitespace left by
+    dropped edge punctuation is trimmed first, matching the slugger's
+    ``.trim()``. Duplicate slugs are suffixed ``-1``, ``-2``, ...
     CJK ideographs are Unicode letters and are therefore preserved.
     """
-    slug = text.strip().lower()
-    # Inline code keeps its content (backticks are decoration).
-    slug = re.sub(r"`+([^`]+?)`+", r"\1", slug)
-    # Images and links contribute their visible label.
-    slug = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", slug)
-    slug = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", slug)
-    # Raw HTML tags are removed.
-    slug = re.sub(r"<[^>]+>", "", slug)
+    slug = visible_heading_text(text)
 
     kept: list[str] = []
     for ch in slug:
@@ -146,7 +226,8 @@ def slugify_heading(text: str, used: set[str]) -> str:
             kept.append(ch)
         # Everything else (punctuation/symbols) is dropped.
     slug = "".join(kept).strip()
-    slug = re.sub(r"\s+", "-", slug)
+    # One hyphen per whitespace character; runs are intentionally NOT collapsed.
+    slug = re.sub(r"\s", "-", slug)
 
     base = slug
     suffix = 1
@@ -157,12 +238,26 @@ def slugify_heading(text: str, used: set[str]) -> str:
     return slug
 
 
-def parse_headings(text: str) -> list[tuple[int, int, str]]:
-    """Return ``(level, line_number, raw_text)`` for ATX headings outside fences."""
+def scan_markdown(
+    text: str,
+) -> tuple[list[tuple[int, int, str]], list[tuple[int, str]], int | None]:
+    """Scan Markdown line structure outside fenced code blocks.
+
+    Returns ``(headings, html_anchors, unclosed_fence_line)``:
+
+    * ``headings`` is a list of ``(level, line_number, raw_text)`` for ATX
+      headings;
+    * ``html_anchors`` is a list of ``(line_number, anchor_id)`` for real
+      ``<a id="...">`` / ``<a name="...">`` anchors;
+    * ``unclosed_fence_line`` is the 1-based opening line of a fence still
+      open at end of file, or ``None`` when every fence closes.
+    """
     headings: list[tuple[int, int, str]] = []
+    anchors: list[tuple[int, str]] = []
     in_fence = False
     fence_char = ""
     fence_len = 0
+    fence_open_line = 0
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         fence = FENCE_RE.match(raw_line)
         if fence:
@@ -173,30 +268,41 @@ def parse_headings(text: str) -> list[tuple[int, int, str]]:
                 in_fence = True
                 fence_char = ch
                 fence_len = length
+                fence_open_line = lineno
                 continue
             if ch == fence_char and length >= fence_len and not fence.group("info").strip():
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
+                fence_open_line = 0
                 continue
         if in_fence:
             continue
+        for anchor_id in html_anchor_ids(raw_line):
+            anchors.append((lineno, anchor_id))
         heading = ATX_HEADING_RE.match(raw_line)
         if heading:
             headings.append(
                 (len(heading.group("hashes")), lineno, heading.group("text"))
             )
-    return headings
+    unclosed_fence_line = fence_open_line if in_fence else None
+    return headings, anchors, unclosed_fence_line
+
+
+def parse_headings(text: str) -> list[tuple[int, int, str]]:
+    """Return ``(level, line_number, raw_text)`` for ATX headings outside fences."""
+    return scan_markdown(text)[0]
 
 
 def heading_slug_set(text: str) -> set[str]:
     used: set[str] = set()
     slugs: set[str] = set()
-    for _level, _line, heading_text in parse_headings(text):
+    headings, anchors, _unclosed = scan_markdown(text)
+    for _level, _line, heading_text in headings:
         slugs.add(slugify_heading(heading_text, used))
-        # Author-declared ``{#custom-id}`` anchors are authoritative.
-        for explicit in EXPLICIT_HEADING_ID_RE.findall(heading_text):
-            slugs.add(explicit)
+    # Real GitHub-supported raw HTML anchors are authoritative ids.
+    for _line, anchor_id in anchors:
+        slugs.add(anchor_id)
     return slugs
 
 
@@ -228,6 +334,15 @@ def split_destination(raw_dest: str) -> str:
 def check_markdown_file(md_path: Path, root: Path, report: Report, slug_cache: dict[Path, set[str]]) -> None:
     text = read_text(md_path)
     report.md_files += 1
+
+    _headings, _anchors, unclosed_fence_line = scan_markdown(text)
+    if unclosed_fence_line is not None:
+        report.fail(
+            md_path,
+            unclosed_fence_line,
+            "unclosed code fence: this ```/~~~ fence has no matching closing fence "
+            "before end of file (close every fenced block)",
+        )
 
     def slugs_for(target: Path) -> set[str]:
         resolved = target.resolve()
@@ -390,21 +505,42 @@ def verify_sha_lines(
 def check_checksums(root: Path, report: Report) -> None:
     # 1) deploy/systemd/README.md: the reviewed-files fence uses paths that
     #    are relative to the repository root (deploy/..., deploy/systemd/...).
+    #    At least one column-0 sha256sum entry must be present: an emptied
+    #    or indentation-hidden section must fail rather than pass with 0.
     systemd_readme = root / "deploy" / "systemd" / "README.md"
     if systemd_readme.is_file():
-        verify_sha_lines(systemd_readme, read_text(systemd_readme), root, report)
+        systemd_entries = verify_sha_lines(
+            systemd_readme, read_text(systemd_readme), root, report
+        )
+        if systemd_entries < 1:
+            report.fail(
+                systemd_readme,
+                1,
+                "deploy/systemd/README.md must contain at least one sha256sum checksum "
+                "entry (found 0 well-formed column-0 lines); an empty or indented "
+                "checksum section is a fail-closed error",
+            )
     else:
         report.fail("deploy/systemd/README.md", 1, "file missing")
 
     # 2) web/THIRD_PARTY_NOTICES.md: inline entries (web-relative) plus the
     #    *.sha256 manifests the notice points at (entries relative to the
-    #    manifest directory, matching `sha256sum -c`).
+    #    manifest directory, matching `sha256sum -c`). The notice must name
+    #    at least one manifest and each manifest must have >= 1 entry.
     notices = root / "web" / "THIRD_PARTY_NOTICES.md"
     web_dir = root / "web"
     if notices.is_file():
         notices_text = read_text(notices)
         verify_sha_lines(notices, notices_text, web_dir, report)
         refs = sorted(set(SHA_MANIFEST_REF_RE.findall(notices_text)))
+        if not refs:
+            report.fail(
+                notices,
+                1,
+                "web/THIRD_PARTY_NOTICES.md must reference at least one '*.sha256' "
+                "checksum manifest (found 0); rewording/removing the manifest mention "
+                "must not silently pass",
+            )
         for ref in refs:
             manifest = web_dir / ref
             if not manifest.is_file():
@@ -415,11 +551,21 @@ def check_checksums(root: Path, report: Report) -> None:
                     f"referenced checksum manifest does not exist under web/: {ref}",
                 )
                 continue
-            verify_sha_lines(manifest, read_text(manifest), manifest.parent, report)
+            manifest_entries = verify_sha_lines(
+                manifest, read_text(manifest), manifest.parent, report
+            )
+            if manifest_entries < 1:
+                report.fail(
+                    manifest,
+                    1,
+                    f"referenced checksum manifest {ref} contains zero sha256 entries; "
+                    "a manifest with no entries is a fail-closed error",
+                )
     else:
         report.fail("web/THIRD_PARTY_NOTICES.md", 1, "file missing")
 
     # 3) The spawn-ipc-v1 fixture manifest (bare file names, manifest dir).
+    #    It must carry at least one entry.
     ipc_manifest = (
         root
         / "crates"
@@ -429,7 +575,16 @@ def check_checksums(root: Path, report: Report) -> None:
         / "MANIFEST.sha256"
     )
     if ipc_manifest.is_file():
-        verify_sha_lines(ipc_manifest, read_text(ipc_manifest), ipc_manifest.parent, report)
+        ipc_entries = verify_sha_lines(
+            ipc_manifest, read_text(ipc_manifest), ipc_manifest.parent, report
+        )
+        if ipc_entries < 1:
+            report.fail(
+                ipc_manifest,
+                1,
+                "crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256 must contain "
+                "at least one sha256 entry (found 0); an emptied manifest is a fail-closed error",
+            )
     else:
         report.fail(
             f"crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256",
@@ -469,10 +624,18 @@ def check_registry(root: Path, report: Report) -> None:
             continue
         fid = feature.get("id")
         id_needle = json.dumps(fid) if isinstance(fid, str) else None
-        id_pos = raw.find(f'"id": {id_needle}', search_from) if id_needle else -1
-        if id_pos < 0 and id_needle:
-            id_pos = raw.find(id_needle, search_from)
-        id_line = line_number_of(raw, raw[id_pos : id_pos + 1] or '"id"') if id_pos >= 0 else 1
+        # Locate this feature's own `"id"` key (the key+value pair first,
+        # then the quoted value alone) at/after the previous feature. The
+        # reported line is derived from the offset directly — never from a
+        # one-character needle searched from the top of the file.
+        id_pos = -1
+        if id_needle:
+            id_pos = raw.find(f'"id": {id_needle}', search_from)
+            if id_pos < 0:
+                id_pos = raw.find(f'"id":{id_needle}', search_from)
+            if id_pos < 0:
+                id_pos = raw.find(id_needle, search_from)
+        id_line = line_at_offset(raw, id_pos) if id_pos >= 0 else 1
         if not isinstance(fid, str) or not fid:
             report.fail(rel_registry, id_line, "feature is missing a string 'id'")
             continue
@@ -494,7 +657,7 @@ def check_registry(root: Path, report: Report) -> None:
                 continue
             entry_needle = json.dumps(entry)
             entry_pos = raw.find(entry_needle, id_pos if id_pos >= 0 else 0)
-            entry_line = line_number_of(raw, entry_needle, max(entry_pos, 0))
+            entry_line = line_at_offset(raw, entry_pos) if entry_pos >= 0 else id_line
             if "*" in entry or "?" in entry:
                 report.fail(
                     rel_registry,

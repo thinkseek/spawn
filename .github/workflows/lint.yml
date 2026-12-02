@@ -15,10 +15,12 @@ permissions:
   contents: read
 
 concurrency:
-  # PR runs share one group per PR so a new push cancels the stale run;
-  # push/dispatch runs key on the ref and never cancel each other.
+  # PR runs share one group per PR so a new push cancels the stale PR run.
+  # Push/dispatch runs key on the ref (e.g. refs/heads/main); cancellation is
+  # restricted to pull_request events so successive pushes to main never
+  # cancel an in-flight main run that CI status depends on.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust-lint:
@@ -35,6 +37,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Fetch the FULL locked dependency graph before any build. The
+      # env_boundary_guard test shells out to
+      # `cargo tree --offline --locked --workspace -e normal,build --target all`,
+      # which needs target-specific crates for every target (e.g. the
+      # Windows-only `anstyle-wincon v3.0.11` pulled by clap/anstream).
+      # A Linux-host clippy/test run only downloads the host-target subset, so
+      # on a fresh runner the offline `cargo tree --target all` fails with a
+      # missing cached crate; `cargo fetch --locked` populates the registry
+      # cache for all targets first.
+      - name: Fetch all locked dependencies (all targets)
+        run: cargo fetch --locked
+
       - name: cargo fmt --all -- --check
         run: cargo fmt --all -- --check
 
@@ -50,6 +64,10 @@ jobs:
 
       # env_boundary_guard is a workspace static-analysis test (it shells out
       # to cargo/clippy/cargo-tree and scans source); it needs no PostgreSQL.
+      # Its `cargo tree --offline --locked --target all` audit additionally
+      # requires the all-target locked crates, which the earlier
+      # `cargo fetch --locked` step downloads (see that step for the
+      # anstyle-wincon/Windows failure mode on fresh runners).
       - name: spawn-postgres env boundary guard (no database required)
         run: cargo test --locked -p spawn-postgres --test env_boundary_guard
 
@@ -68,6 +86,16 @@ jobs:
           sudo apt-get install -y shellcheck
 
       - name: Whitespace errors and conflict markers
+        env:
+          # Event SHAs are passed through the environment (never interpolated
+          # into the shell text). They are hex commit ids or the all-zero
+          # initial-push sentinel; the controlled event_name enum selects the
+          # range strategy. No PR title or branch name is ever embedded.
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
           # Precise conflict-marker forms. Setext heading underlines (long runs
@@ -76,20 +104,31 @@ jobs:
             echo "::error::Conflict markers found in tracked files"
             exit 1
           fi
-          # Check whitespace errors in the commits this run introduces. Only
-          # the controlled github.event_name enum is interpolated; no PR
-          # title or branch name is ever embedded in a shell command.
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git fetch --no-tags --depth=50 origin "main:refs/remotes/origin/main" || true
-            base=$(git merge-base HEAD origin/main 2>/dev/null || true)
-            if [ -n "$base" ]; then
-              git diff --check "$base"...HEAD
-            else
+          # Check whitespace errors in the commits this run introduces. The
+          # checkout above uses fetch-depth: 0 (full history), so every event
+          # SHA is already present locally and no extra `git fetch` is needed.
+          case "$EVENT_NAME" in
+            pull_request)
+              # Direct base..head diff is exactly the PR's introduced changes.
+              git diff --check "$PR_BASE_SHA..$PR_HEAD_SHA"
+              ;;
+            push)
+              if [[ "$PUSH_BEFORE" =~ ^0+$ ]]; then
+                # Initial push / branch creation: github.event.before is the
+                # all-zero sentinel. Diff the whole tree against the empty
+                # tree so the initial commits are covered too.
+                empty_tree=$(git hash-object -t tree /dev/null)
+                git diff --check "$empty_tree..$PUSH_AFTER"
+              else
+                # Every commit the push introduced (not just the tip commit).
+                git diff --check "$PUSH_BEFORE..$PUSH_AFTER"
+              fi
+              ;;
+            *)
+              # workflow_dispatch and any other event: check the tip commit.
               git diff --check HEAD~1..HEAD
-            fi
-          else
-            git diff --check HEAD~1..HEAD
-          fi
+              ;;
+          esac
 
       - name: Compile all tracked Python scripts under scripts/ and deploy/
         run: |
