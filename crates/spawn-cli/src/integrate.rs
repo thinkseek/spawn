@@ -5241,6 +5241,10 @@ impl Judge {
         {
             return Ok(snap.tree.to_string());
         }
+        // The Git fallback reads the mirror only while it is one of its
+        // own, held ([`sources::hold_safe_mirror`]).
+        let _hold =
+            sources::hold_safe_mirror(Path::new(mirror_path)).map_err(|error| error.to_string())?;
         git(&[
             "--git-dir",
             mirror_path,
@@ -5270,6 +5274,10 @@ impl Judge {
             }
             (D6SnapshotLookup::NotInD6, D6SnapshotLookup::NotInD6) => {}
         }
+        // The Git fallback reads the mirror (the diff, then each blob) only
+        // while it is one of its own, held ([`sources::hold_safe_mirror`]).
+        let _hold =
+            sources::hold_safe_mirror(Path::new(mirror_path)).map_err(|error| error.to_string())?;
         let diff = sources::controller_git()
             .args([
                 "--git-dir",
@@ -5414,6 +5422,10 @@ impl Judge {
             }
             (D6SnapshotLookup::NotInD6, D6SnapshotLookup::NotInD6) => {}
         }
+        // The Git fallback reads the mirror only while it is one of its
+        // own, held ([`sources::hold_safe_mirror`]).
+        let _hold =
+            sources::hold_safe_mirror(Path::new(mirror_path)).map_err(|error| error.to_string())?;
         let out = sources::controller_git()
             .args([
                 "--git-dir",
@@ -5483,6 +5495,10 @@ impl Judge {
         if !mirror.join("HEAD").is_file() {
             return Ok(());
         }
+        // Imported only while the mirror is one of its own, held
+        // ([`sources::hold_safe_mirror`]): nothing is imported into D6 from
+        // a repository a link at its path leads to.
+        let hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
         spawn_host::GitBorderAdapter::new()
             .import_bare_repo(
                 d6.store(),
@@ -5497,6 +5513,7 @@ impl Judge {
                     d6.project_name()
                 )
             })?;
+        drop(hold);
         // Re-resolve after the import so the caller's branch selects the D6
         // landing/conflict path for the now-recorded main row.
         let _ = Self::lookup_d6_snapshot(d6, main)?;

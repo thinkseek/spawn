@@ -2602,6 +2602,91 @@ fn a_head_a_broken_mirror_cannot_read_is_a_later_pass_never_the_nodes() {
     assert!(matches!(checked, Err(Stop::Later(_))), "{checked:?}");
 }
 
+/// The collector's reads of a source's mirror (`branch_holds_within`,
+/// `check_head`, `ensure_base`) run only under a hold of a mirror of its
+/// own: while a publication holds its lock, each waits within its bound and
+/// then leaves the read to a later pass; a mirror substituted by a link to
+/// a whole copy (one that holds the head) is refused before git runs,
+/// though the copy would answer every read.
+#[test]
+fn the_collectors_mirror_reads_wait_within_their_bound_and_refuse_a_linked_mirror() {
+    let dir = Scratch::new("held-mirror-reads");
+    let seed = dir.0.join("seed").to_string_lossy().to_string();
+    git(&["init", "-q", "--initial-branch=main", &seed]);
+    std::fs::write(dir.0.join("seed/README.md"), "base\n").expect("write");
+    commit_in(&seed, "base");
+    let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
+    let source = dir.0.join("source.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &seed, &source]);
+    let root = dir.0.join("root");
+    let mirror = crate::sources::ensure_mirror(&root, Some(&source)).expect("the mirror");
+    let path = mirror.to_string_lossy().to_string();
+    assert!(
+        check_head(&path, &head, &head).is_ok(),
+        "a mirror of its own"
+    );
+    assert!(ensure_base(&path, &source, "agent_a", &head));
+
+    let lock_path = crate::sources::mirror_lock_for(&mirror).expect("a .sources mirror");
+    let lock = spawn_host::open_lock_nofollow(&lock_path).expect("the mirror's lock");
+    lock.lock().expect("held, as a publication holds it");
+    let began = Instant::now();
+    let read = branch_holds_within(
+        &mirror,
+        &source,
+        "agent_a",
+        JOB,
+        &head,
+        Duration::from_secs(1),
+    );
+    assert!(
+        matches!(&read, Err(why) if why.contains("timed out")),
+        "{read:?}"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    let began = Instant::now();
+    let (checked, based) = std::thread::scope(|scope| {
+        let checked = scope.spawn(|| check_head(&path, &head, &head));
+        let based = scope.spawn(|| ensure_base(&path, &source, "agent_a", &head));
+        (
+            checked.join().expect("check_head"),
+            based.join().expect("ensure_base"),
+        )
+    });
+    let took = began.elapsed();
+    assert!(matches!(checked, Err(Stop::Later(_))), "{checked:?}");
+    assert!(!based, "no base while the lock is held");
+    assert!(
+        took < crate::push::REMOTE_RETURN_PROBE_TIMEOUT + Duration::from_secs(10),
+        "ended within the bound: {took:?}"
+    );
+    drop(lock);
+
+    let elsewhere = dir.0.join("elsewhere.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", "--no-local", &source, &elsewhere]);
+    std::fs::remove_dir_all(&mirror).expect("the mirror goes");
+    std::os::unix::fs::symlink(&elsewhere, &mirror).expect("a linked mirror");
+    let read = branch_holds_within(
+        &mirror,
+        &source,
+        "agent_a",
+        JOB,
+        &head,
+        Duration::from_secs(30),
+    );
+    assert!(
+        matches!(&read, Err(why) if why.contains("not a mirror of its own")),
+        "{read:?}"
+    );
+    let checked = check_head(&path, &head, &head);
+    assert!(matches!(checked, Err(Stop::Later(_))), "{checked:?}");
+    assert!(!ensure_base(&path, &source, "agent_a", &head));
+}
+
 /// A bundle the mirror cannot take (here a ref lock left in the mirror,
 /// where the fetch writes the job's scratch ref) after the bundle itself
 /// verified is the mirror's trouble: the job waits, its result kept and

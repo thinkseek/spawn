@@ -42,6 +42,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustix::fd::OwnedFd;
+use rustix::fs::{AtFlags, Mode, OFlags};
 use spawn_cas::{Digest, GitOid};
 use spawn_core::id::{BranchName, CommitId, WorkspaceId};
 use spawn_core::port::{BaseMerge, Branch, Commit, Hold, SetAside, WorkspaceError, WorkspaceStore};
@@ -54,6 +56,8 @@ use spawn_host::{
 use spawn_postgres::{PostgresStore, RefKind};
 
 use crate::push::{Pushed, Pusher, pushed_ref};
+
+mod pinned;
 
 /// Least time between two refreshes of one mirror's `main` at turn ends.
 pub(crate) const REFRESH_EVERY: Duration = Duration::from_secs(30);
@@ -1460,13 +1464,10 @@ impl MissionWorkspaces {
         // Read, and imported from, under one hold of the mirror, while it
         // is a mirror of its own: no publication swaps it between the
         // fetch and the import. The hold ends before the branch moves and
-        // its export takes a hold of its own.
-        let hold = MirrorHold::safe(repo).ok_or_else(|| {
-            unavailable(format!(
-                "the mission mirror {} is not a mirror of its own: not read",
-                repo.display()
-            ))
-        })?;
+        // its export takes a hold of its own. Its lock is waited for within
+        // the read's bound ([`hold_safe_mirror_within`]): a publication
+        // holding it longer leaves the reconciliation to a later pass.
+        let hold = hold_safe_mirror_within(repo, Instant::now() + timeout)?;
         let Some(published) = fetch_published(repo, source, agent)? else {
             return Ok(false);
         };
@@ -1544,17 +1545,26 @@ impl MissionWorkspaces {
 /// first use; an empty scratch repository when the mission has none.
 pub(crate) fn ensure_mirror(root: &Path, source: Option<&str>) -> Result<PathBuf, WorkspaceError> {
     let Some(source) = source else {
-        let mirror = mirror_path(root, None)?;
-        let directory = root.join(".sources");
-        sources_directory_unlinked(&directory)?;
-        std::fs::create_dir_all(&directory)
-            .map_err(|error| unavailable(format!("create {}: {error}", directory.display())))?;
-        if !mirror.exists() {
-            git(&["init", "--quiet", "--bare", &mirror.to_string_lossy()])?;
-        }
-        return Ok(mirror);
+        return scratch_mirror(root);
     };
     mission_mirror(root, source).map_err(WorkspaceError::from)
+}
+
+/// The scratch repository of a root whose mission has no source
+/// (`<root>/.sources/scratch.git`), an empty bare repository made on first
+/// use as a mission's mirror is: in a staging directory beside `.sources`
+/// ([`Staged`]), published into it under the mirror's lock
+/// ([`publish_mirror`]). One there laid out as a repository of its own is
+/// kept; a `.sources` that is a link or a file is refused.
+fn scratch_mirror(root: &Path) -> Result<PathBuf, WorkspaceError> {
+    let mirror = mirror_path(root, None)?;
+    if mirror_layout_safe(&mirror) {
+        return Ok(mirror);
+    }
+    let staged = Staged::new(root, &mirror)?;
+    git(&["init", "--quiet", "--bare", &staged.path.to_string_lossy()])?;
+    publish_mirror(&staged, root, &mirror, None, || true)?;
+    Ok(mirror)
 }
 
 /// [`ensure_mirror`] whose clone of a missing mirror is bounded by `timeout`
@@ -1580,35 +1590,30 @@ pub(crate) fn mission_mirror(root: &Path, source: &str) -> Result<PathBuf, MainU
     mission_mirror_within(root, source, None)
 }
 
-/// [`mission_mirror`], its clone (when the mirror is missing) bounded by
-/// `timeout` when one is given ([`crate::push::git_bounded`]): past it git
-/// and everything it started are killed and reaped, and the clone fails as
-/// any clone does.
+/// [`mission_mirror`], bounded by `timeout` when one is given: the clone
+/// ([`crate::push::git_bounded`]: past it git and everything it started
+/// are killed and reaped, and the clone fails as any clone does) and the
+/// wait for the mirror's lock to publish it ([`lock_exclusive_within`])
+/// share that one bound.
 ///
 /// A mirror is used once it is a repository holding `refs/heads/main`.
 /// Otherwise the source is cloned into a staging directory of this call's
-/// own beside it ([`mirror_staging`]), checked there, and renamed into
-/// place: a reader never sees a partial mirror, and two callers cloning
-/// the same missing mirror at once never remove or write into each
-/// other's work (the one whose rename loses uses the winner's mirror). A
-/// clone that fails, or a source without `refs/heads/main`, removes only
-/// its own staging directory, and `.sources` when that left it empty.
+/// own under the root, beside `.sources` and never in it ([`Staged`]),
+/// checked there, and renamed into place ([`publish_mirror`]): a reader
+/// never sees a partial mirror, two callers cloning the same missing
+/// mirror at once never remove or write into each other's work (the one
+/// whose rename loses uses the winner's mirror), and git never writes
+/// through a `.sources` replaced meanwhile. A `.sources` that is a link or
+/// a file is refused before anything is cloned. A clone that fails, or a
+/// source without `refs/heads/main`, removes only its own staging
+/// directory.
 fn mission_mirror_within(
     root: &Path,
     source: &str,
     timeout: Option<Duration>,
 ) -> Result<PathBuf, MainUnread> {
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mirror = mirror_path(root, Some(source)).map_err(MainUnread::Failed)?;
-    let directory = root.join(".sources");
-    // Nothing is staged through a link at `.sources`: refused before the
-    // directory is made, and before anything is cloned into it.
-    sources_directory_unlinked(&directory).map_err(MainUnread::Failed)?;
-    std::fs::create_dir_all(&directory).map_err(|error| {
-        MainUnread::Failed(unavailable(format!(
-            "create {}: {error}",
-            directory.display()
-        )))
-    })?;
     // A source is handed to git only once it is one ([`MissionSource`]):
     // a source stored before the check is refused here, not run.
     let source =
@@ -1617,13 +1622,8 @@ fn mission_mirror_within(
     if mirror_ready(&mirror) {
         return Ok(mirror);
     }
-    let staging = mirror_staging(&mirror);
-    let failed = |error: MainUnread| -> Result<PathBuf, MainUnread> {
-        let _ = std::fs::remove_dir_all(&staging);
-        let _ = std::fs::remove_dir(&directory);
-        Err(error)
-    };
-    let target = staging.to_string_lossy().to_string();
+    let staged = Staged::new(root, &mirror).map_err(MainUnread::Failed)?;
+    let target = staged.path.to_string_lossy().to_string();
     // A clone of its own (`--no-local`): a source on this host is read as
     // any other, so the mirror never borrows its objects (no
     // `objects/info/alternates` copied, no hard links into it).
@@ -1636,97 +1636,179 @@ fn mission_mirror_within(
         source,
         target.as_str(),
     ];
-    let cloned = if let Some(timeout) = timeout {
-        crate::push::git_bounded(&clone, timeout)
+    let cloned = if let Some(deadline) = deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        crate::push::git_bounded(&clone, left)
             .map(|_| ())
             .map_err(|unanswered| unavailable(unanswered.to_string()))
     } else {
         git(&clone).map(|_| ())
     };
-    if let Err(error) = cloned {
-        return failed(MainUnread::Failed(error));
-    }
+    cloned.map_err(MainUnread::Failed)?;
     // The mission's branch is its source's `refs/heads/main`, in the clone
     // as on the source (D6). A source that has none is refused here, and
     // nothing falls back to its `HEAD`, which is only whichever branch
     // someone last checked out. The refused clone is never published, so
     // every later read clones and refuses again rather than writing into a
     // repository that lacks the mission's branch.
-    if ref_commit(&staging, "refs/heads/main").is_none() {
-        return failed(MainUnread::NoMain(source.to_string()));
+    if ref_commit(&staged.path, "refs/heads/main").is_none() {
+        return Err(MainUnread::NoMain(source.to_string()));
     }
     // Nothing is published that is not laid out as a mirror of its own: a
     // mirror never ready would be cloned over, again and again.
-    if !mirror_layout_safe(&staging) {
-        return failed(MainUnread::Failed(unavailable(format!(
+    if !pinned::mirror_layout_safe_at(&staged.root, staged.name.as_str()) {
+        return Err(MainUnread::Failed(unavailable(format!(
             "the clone of {source} is not a repository of its own (a link in it, or borrowed \
              objects): not published"
         ))));
     }
-    match publish_mirror(root, &mirror, &staging) {
-        Ok(()) => Ok(mirror),
-        Err(error) => failed(MainUnread::Failed(error)),
+    publish_mirror(&staged, root, &mirror, deadline, || {
+        ref_commit(&mirror, "refs/heads/main").is_some()
+    })
+    .map_err(MainUnread::Failed)?;
+    Ok(mirror)
+}
+
+/// A staging directory of this call's own directly under a root (as its
+/// links resolve, held open: [`pinned::open_canonical_root_dir`]), never
+/// in its `.sources` (`.sources-clone-<mirror's name>.<pid>.<n>`), which a
+/// clone or an init fills before [`publish_mirror`] renames it into
+/// place. Whatever is left of it when dropped is removed through the
+/// root's descriptor ([`pinned::remove_entry_at`]).
+struct Staged {
+    /// The root, held open.
+    root: OwnedFd,
+    /// The staging directory's name in the root.
+    name: String,
+    /// Its path, for git.
+    path: PathBuf,
+}
+
+impl Staged {
+    /// A fresh staging directory for `mirror` under `root` (made when
+    /// missing). A `.sources` there that is no directory of its own (a
+    /// link, wherever it leads, or a file) is refused first: nothing is
+    /// cloned for a place a link holds.
+    fn new(root: &Path, mirror: &Path) -> Result<Self, WorkspaceError> {
+        let (canonical, root_fd) = pinned::open_canonical_root_dir(root, true)
+            .map_err(|error| unavailable(format!("open the root {}: {error}", root.display())))?;
+        if let Err(error) = pinned::open_sources_dir_at(&root_fd, false)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(sources_refused(&canonical, &error));
+        }
+        let mirror_name = mirror.file_name().unwrap_or_default().to_string_lossy();
+        let name = fresh_name(&format!(".sources-clone-{mirror_name}"));
+        let path = canonical.join(&name);
+        rustix::fs::mkdirat(&root_fd, name.as_str(), Mode::from_raw_mode(0o755))
+            .map_err(|error| unavailable(format!("make {}: {error}", path.display())))?;
+        Ok(Self {
+            root: root_fd,
+            name,
+            path,
+        })
     }
 }
 
-/// Publish the checked clone in `staging` as `mirror`, under an exclusive
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = pinned::remove_entry_at(&self.root, self.name.as_str());
+    }
+}
+
+/// Why the `.sources` of the root `canonical` was not taken: it is a link
+/// or a file, or it could not be read (`error`).
+fn sources_refused(canonical: &Path, error: &std::io::Error) -> WorkspaceError {
+    unavailable(format!(
+        "{} is not a directory of its own (a link, or a file): no mirror is made or published \
+         in it ({error})",
+        canonical.join(pinned::SOURCES).display()
+    ))
+}
+
+/// Publish the checked `staged` directory as `mirror`, under an exclusive
 /// hold of `mirror`'s own lock ([`mirror_lock_path`], opened never through
-/// a link, [`spawn_host::open_lock_nofollow`]), so no two callers publish,
-/// or swap out, that mirror at once, and none does while a reader holds it
-/// ([`MirrorHold`]); another source's mirror is never waited on. The clone
-/// itself ran before, unlocked. A mirror
-/// there by the time the lock is held is kept, and `staging` removed.
-/// Anything else there (no `refs/heads/main`: a directory a crash or an
-/// earlier version left, or a link) is moved aside first ([`mirror_beside`],
-/// never followed) and removed once the clone is in place.
-fn publish_mirror(root: &Path, mirror: &Path, staging: &Path) -> Result<(), WorkspaceError> {
+/// a link, [`spawn_host::open_lock_nofollow`]), waited for until
+/// `deadline` when one is given ([`lock_exclusive_within`]), so no two
+/// callers publish, or swap out, that mirror at once, and none does while
+/// a reader holds it ([`MirrorHold`]); another source's mirror is never
+/// waited on. The clone itself ran before, unlocked. Under the lock the
+/// root's `.sources` is made when missing and opened, never through a link
+/// ([`pinned::open_sources_dir_at`]), and every move after acts through
+/// that descriptor ([`publish_pinned`]): a `.sources` that is a link is
+/// refused, and one replaced meanwhile is never written through. What was
+/// moved aside is removed once the lock is released, through it too.
+fn publish_mirror(
+    staged: &Staged,
+    root: &Path,
+    mirror: &Path,
+    deadline: Option<Instant>,
+    keeps: impl FnOnce() -> bool,
+) -> Result<(), WorkspaceError> {
     let lock_path = mirror_lock_path(root, mirror);
-    let lock = spawn_host::open_lock_nofollow(&lock_path)
-        .and_then(|lock| lock.lock().map(|()| lock))
-        .map_err(|error| unavailable(format!("lock {}: {error}", lock_path.display())))?;
-    // Nothing is published, or moved aside, through a link at `.sources`
-    // (`staging` is in it too): it is refused, and `staging` left to its
-    // caller.
-    sources_directory_unlinked(&root.join(".sources"))?;
-    if mirror_ready(mirror) {
-        drop(lock);
-        let _ = std::fs::remove_dir_all(staging);
-        return Ok(());
+    let unlocked =
+        |error: std::io::Error| unavailable(format!("lock {}: {error}", lock_path.display()));
+    let lock = spawn_host::open_lock_nofollow(&lock_path).map_err(unlocked)?;
+    let locked = match deadline {
+        Some(deadline) => lock_exclusive_within(&lock, deadline),
+        None => lock.lock(),
+    };
+    locked.map_err(unlocked)?;
+    let sources = pinned::open_sources_dir_at(&staged.root, true)
+        .map_err(|error| sources_refused(&spawn_host::canonical_root(root), &error))?;
+    let name = mirror.file_name().unwrap_or_default();
+    let published = publish_pinned(staged, &sources, name, keeps);
+    drop(lock);
+    if let Ok(Some(broken)) = &published {
+        let _ = pinned::remove_entry_at(&sources, broken.as_str());
     }
-    let broken = mirror_beside(mirror, "broken");
-    let there = std::fs::symlink_metadata(mirror).is_ok();
+    published.map(|_| ())
+}
+
+/// [`publish_mirror`]'s moves, through descriptors alone: the root's
+/// (`staged.root`) and its `.sources`' (`sources`, opened once). A mirror
+/// `name` there laid out as one of its own
+/// ([`pinned::mirror_layout_safe_at`]), in the `.sources` the root still
+/// names ([`pinned::is_sources_of`]), and holding what `keeps` asks of it,
+/// is kept (`staged` is removed when dropped). Anything else there (no
+/// `refs/heads/main`: a directory a crash or an earlier version left, or a
+/// link) is moved aside, never followed, and the staged directory renamed
+/// in: the name it was moved aside to, for its removal. A rename that
+/// fails puts back what was there.
+fn publish_pinned(
+    staged: &Staged,
+    sources: &OwnedFd,
+    name: &std::ffi::OsStr,
+    keeps: impl FnOnce() -> bool,
+) -> Result<Option<String>, WorkspaceError> {
+    let shown = name.to_string_lossy();
+    if pinned::mirror_layout_safe_at(sources, name)
+        && pinned::is_sources_of(&staged.root, sources)
+        && keeps()
+    {
+        return Ok(None);
+    }
+    let broken = fresh_name(&format!(".{shown}.broken"));
+    let there = rustix::fs::statat(sources, name, AtFlags::SYMLINK_NOFOLLOW).is_ok();
     if there {
-        std::fs::rename(mirror, &broken)
-            .map_err(|error| unavailable(format!("move aside {}: {error}", mirror.display())))?;
+        rustix::fs::renameat(sources, name, sources, broken.as_str()).map_err(|error| {
+            unavailable(format!("move aside the mirror .sources/{shown}: {error}"))
+        })?;
     }
-    if let Err(error) = std::fs::rename(staging, mirror) {
+    if let Err(error) = rustix::fs::renameat(&staged.root, staged.name.as_str(), sources, name) {
         let restored = if there {
-            std::fs::rename(&broken, mirror).map_err(|restore| {
-                format!(
-                    "; and putting back what was there ({}) failed: {restore}",
-                    broken.display()
-                )
+            rustix::fs::renameat(sources, broken.as_str(), sources, name).map_err(|restore| {
+                format!("; and putting back what was there (.sources/{broken}) failed: {restore}")
             })
         } else {
             Ok(())
         };
         return Err(unavailable(format!(
-            "publish the mirror {}: {error}{}",
-            mirror.display(),
+            "publish the mirror .sources/{shown}: {error}{}",
             restored.err().unwrap_or_default()
         )));
     }
-    drop(lock);
-    if there {
-        let directory = std::fs::symlink_metadata(&broken)
-            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
-        let _ = if directory {
-            std::fs::remove_dir_all(&broken)
-        } else {
-            std::fs::remove_file(&broken)
-        };
-    }
-    Ok(())
+    Ok(there.then_some(broken))
 }
 
 /// Whether `mirror` is a repository holding `refs/heads/main`, as a mirror
@@ -1736,54 +1818,47 @@ fn mirror_ready(mirror: &Path) -> bool {
     mirror_layout_safe(mirror) && ref_commit(mirror, "refs/heads/main").is_some()
 }
 
-/// Whether `mirror` is laid out as a bare repository of its own: a
-/// directory holding a `HEAD` file and `objects` and `refs` directories,
-/// no `objects/info/alternates` (objects borrowed from elsewhere), and no
-/// link anywhere in it ([`holds_no_link`]), nor at the root's `.sources`
-/// it is in: git run on it reads and writes only it, never a repository
-/// elsewhere a link leads to (no mirror of this root's).
+/// Whether `mirror` is laid out as a bare repository of its own, read
+/// through descriptors and never through a link
+/// ([`pinned::mirror_layout_safe_at`]): a directory holding a `HEAD` file
+/// and `objects` and `refs` directories, no `objects/info/alternates`
+/// (objects borrowed from elsewhere), and no link anywhere in it. A mirror
+/// in a root's `.sources` is read through that root (as its links resolve)
+/// and its `.sources` opened never through a link
+/// ([`pinned::open_sources_dir_at`]), so a `.sources` that is a link
+/// refuses every mirror under it; a repository anywhere else, through the
+/// directory it is in. Git run on a mirror laid out so reads and writes
+/// only it, never a repository elsewhere a link leads to (no mirror of
+/// this root's).
 fn mirror_layout_safe(mirror: &Path) -> bool {
-    let unlinked = |path: &Path| {
-        std::fs::symlink_metadata(path)
-            .ok()
-            .filter(|meta| !meta.file_type().is_symlink())
-    };
-    let directory = |path: &Path| unlinked(path).is_some_and(|meta| meta.is_dir());
-    let sources = mirror
-        .parent()
-        .filter(|parent| parent.file_name().is_some_and(|name| name == ".sources"));
-    sources.is_none_or(directory)
-        && directory(mirror)
-        && unlinked(&mirror.join("HEAD")).is_some_and(|meta| meta.is_file())
-        && directory(&mirror.join("objects"))
-        && directory(&mirror.join("refs"))
-        && matches!(
-            std::fs::symlink_metadata(mirror.join("objects/info/alternates")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        )
-        && holds_no_link(mirror)
-}
-
-/// Whether nothing under the directory `directory`, read without following
-/// a link, is one; an entry that cannot be read counts as one.
-fn holds_no_link(directory: &Path) -> bool {
-    let Ok(mut entries) = std::fs::read_dir(directory) else {
+    let (Some(parent), Some(name)) = (mirror.parent(), mirror.file_name()) else {
         return false;
     };
-    entries.all(|entry| {
-        entry.is_ok_and(|found| {
-            found.file_type().is_ok_and(|kind| {
-                !kind.is_symlink() && (!kind.is_dir() || holds_no_link(&found.path()))
-            })
-        })
-    })
-}
-
-/// A staging directory of this call's own beside `mirror`
-/// (`.<mirror>.clone.<pid>.<n>`), which a clone fills before it is renamed
-/// into place ([`mission_mirror_within`]).
-fn mirror_staging(mirror: &Path) -> PathBuf {
-    mirror_beside(mirror, "clone")
+    if parent
+        .file_name()
+        .is_some_and(|directory| directory == pinned::SOURCES)
+    {
+        let Some(root) = parent.parent() else {
+            return false;
+        };
+        let Ok((_, root_fd)) = pinned::open_canonical_root_dir(root, false) else {
+            return false;
+        };
+        return pinned::open_sources_dir_at(&root_fd, false)
+            .is_ok_and(|sources| pinned::mirror_layout_safe_at(&sources, name));
+    }
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    rustix::fs::openat(
+        rustix::fs::CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .is_ok_and(|directory| pinned::mirror_layout_safe_at(&directory, name))
 }
 
 /// The lock of the mirror `mirror` under `root`'s `.sources`:
@@ -1797,30 +1872,9 @@ fn mirror_lock_path(root: &Path, mirror: &Path) -> PathBuf {
     spawn_host::canonical_root(root).join(format!(".sources-{name}.lock"))
 }
 
-/// `Ok` when `directory`, a root's `.sources`, is a directory of its own,
-/// or not there yet (it is made then); an error when anything else is
-/// there (a link, wherever it leads, or a file) or it cannot be read: no
-/// mirror is cloned, made or published through it, so nothing is written
-/// where a link leads.
-fn sources_directory_unlinked(directory: &Path) -> Result<(), WorkspaceError> {
-    match std::fs::symlink_metadata(directory) {
-        Ok(meta) if meta.is_dir() => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => Err(unavailable(format!(
-            "{} is not a directory of its own (a link, or a file): no mirror is made or \
-             published in it",
-            directory.display()
-        ))),
-        Err(error) => Err(unavailable(format!(
-            "read {}: {error}",
-            directory.display()
-        ))),
-    }
-}
-
 /// [`mirror_lock_path`] of `mirror` when it is in a root's `.sources`;
 /// `None` for a repository anywhere else (no mirror this root publishes).
-fn mirror_lock_for(mirror: &Path) -> Option<PathBuf> {
+pub(crate) fn mirror_lock_for(mirror: &Path) -> Option<PathBuf> {
     let directory = mirror.parent()?;
     if directory.file_name()? != ".sources" {
         return None;
@@ -1841,12 +1895,17 @@ pub(crate) struct MirrorHold {
 }
 
 impl MirrorHold {
-    /// Hold `mirror`'s lock shared.
-    fn shared(mirror: &Path) -> std::io::Result<Self> {
+    /// Hold `mirror`'s lock shared, waiting for it until `deadline` when
+    /// one is given ([`lock_shared_within`]), as long as it takes otherwise.
+    fn shared(mirror: &Path, deadline: Option<Instant>) -> std::io::Result<Self> {
         let lock = mirror_lock_for(mirror)
-            .map(|path| {
-                spawn_host::open_lock_nofollow(&path)
-                    .and_then(|lock| lock.lock_shared().map(|()| lock))
+            .map(|path| -> std::io::Result<std::fs::File> {
+                let lock = spawn_host::open_lock_nofollow(&path)?;
+                match deadline {
+                    Some(deadline) => lock_shared_within(&lock, deadline)?,
+                    None => lock.lock_shared()?,
+                }
+                Ok(lock)
             })
             .transpose()?;
         Ok(Self { _lock: lock })
@@ -1865,7 +1924,22 @@ impl MirrorHold {
 /// cannot be taken (never waived) or the mirror is not one of its own:
 /// nothing is to be read from or run on it.
 pub(crate) fn hold_safe_mirror(mirror: &Path) -> Result<MirrorHold, WorkspaceError> {
-    let hold = MirrorHold::shared(mirror)
+    hold_safe(mirror, None)
+}
+
+/// [`hold_safe_mirror`], its lock waited for until `deadline` at most
+/// ([`lock_shared_within`]): a publication holding it past then is an
+/// error, which the caller tries again later, never a wait past its bound.
+pub(crate) fn hold_safe_mirror_within(
+    mirror: &Path,
+    deadline: Instant,
+) -> Result<MirrorHold, WorkspaceError> {
+    hold_safe(mirror, Some(deadline))
+}
+
+/// [`hold_safe_mirror`], bounded by `deadline` when one is given.
+fn hold_safe(mirror: &Path, deadline: Option<Instant>) -> Result<MirrorHold, WorkspaceError> {
+    let hold = MirrorHold::shared(mirror, deadline)
         .map_err(|error| unavailable(format!("hold the mirror {}: {error}", mirror.display())))?;
     if !mirror_layout_safe(mirror) {
         return Err(unavailable(format!(
@@ -1877,19 +1951,56 @@ pub(crate) fn hold_safe_mirror(mirror: &Path) -> Result<MirrorHold, WorkspaceErr
     Ok(hold)
 }
 
-/// A fresh path of this call's own beside `mirror`, for `what`
-/// (`.<mirror>.<what>.<pid>.<n>`).
-fn mirror_beside(mirror: &Path, what: &str) -> PathBuf {
+/// How long a lock wait bounded by a deadline ([`lock_shared_within`],
+/// [`lock_exclusive_within`]) sleeps between two tries.
+const LOCK_RETRY: Duration = Duration::from_millis(10);
+
+/// Lock `file` shared, tried again until `deadline`
+/// ([`std::fs::File::try_lock_shared`]): [`std::io::ErrorKind::TimedOut`]
+/// once it passes with the lock still held exclusively elsewhere.
+fn lock_shared_within(file: &std::fs::File, deadline: Instant) -> std::io::Result<()> {
+    lock_within(deadline, || file.try_lock_shared())
+}
+
+/// Lock `file` exclusively, tried again until `deadline`
+/// ([`std::fs::File::try_lock`]): [`std::io::ErrorKind::TimedOut`] once it
+/// passes with the lock still held elsewhere.
+fn lock_exclusive_within(file: &std::fs::File, deadline: Instant) -> std::io::Result<()> {
+    lock_within(deadline, || file.try_lock())
+}
+
+/// `try_lock` until it takes the lock, sleeping [`LOCK_RETRY`] (at most
+/// what is left) between tries, or until `deadline` passes.
+fn lock_within(
+    deadline: Instant,
+    try_lock: impl Fn() -> Result<(), std::fs::TryLockError>,
+) -> std::io::Result<()> {
+    loop {
+        match try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for the mirror's lock",
+            ));
+        }
+        std::thread::sleep(left.min(LOCK_RETRY));
+    }
+}
+
+/// A fresh name of this call's own: `stem`, the process's id and a count
+/// (`<stem>.<pid>.<n>`).
+fn fresh_name(stem: &str) -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let name = mirror
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    mirror.with_file_name(format!(
-        ".{name}.{what}.{}.{}",
+    format!(
+        "{stem}.{}.{}",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ))
+    )
 }
 
 /// Why a mission's mirror could not follow its source's `refs/heads/main`
@@ -2048,11 +2159,36 @@ pub(crate) fn push_recorded(
 /// lock ([`MirrorHold`]), so no publication swaps it between them; a lock
 /// that cannot be taken fails the refresh before git runs.
 pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), MainUnread> {
+    refresh_and(mirror, source, |_| Ok(()))
+}
+
+/// [`refresh`], then the commit `git_ref` names in the mirror, read under
+/// the same hold of it as the fetch: no publication swaps the mirror
+/// between the fetch and the read, so the commit is the one fetched (a
+/// mission's main, which may halt it). A refresh that failed reads
+/// nothing.
+pub(crate) fn refresh_ref(
+    mirror: &Path,
+    source: &str,
+    git_ref: &str,
+) -> Result<String, WorkspaceError> {
+    refresh_and(mirror, source, |path| {
+        git(&["--git-dir", path, "rev-parse", git_ref]).map_err(MainUnread::Failed)
+    })
+    .map_err(WorkspaceError::from)
+}
+
+/// [`refresh`], then `read` (given the mirror's path) under the same hold.
+fn refresh_and<T>(
+    mirror: &Path,
+    source: &str,
+    read: impl FnOnce(&str) -> Result<T, MainUnread>,
+) -> Result<T, MainUnread> {
     let path = mirror.to_string_lossy();
     MissionSource::parse(source).map_err(|error| {
         MainUnread::Failed(unavailable(format!("not refreshing {path}: {error}")))
     })?;
-    let _hold = MirrorHold::shared(mirror).map_err(|error| {
+    let _hold = MirrorHold::shared(mirror, None).map_err(|error| {
         MainUnread::Failed(unavailable(format!(
             "not refreshing {path}: its lock: {error}"
         )))
@@ -2082,7 +2218,7 @@ pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), MainUnread> {
             "could not refresh {path} from {source}: {error}"
         ))));
     }
-    Ok(())
+    read(&*path)
 }
 
 /// The commit a ref of a bare repository points at, if it exists.
@@ -6346,6 +6482,159 @@ mod tests {
         let lock = super::mirror_lock_path(&root, &mirror);
         assert_eq!(super::mirror_lock_path(&alias, &through), lock);
         assert_eq!(super::mirror_lock_for(&through), Some(lock));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A bounded push (AR-5C's collection) from a mirror whose lock a
+    /// publication holds waits for it within the push's bound, then fails
+    /// as a push that can be tried again ([`Pushed::Failed`], git never
+    /// run, nothing pushed), not past the bound; a bounded hold of the
+    /// mirror does the same. Once the lock is free, the push lands.
+    #[test]
+    fn a_bounded_push_from_a_mirror_held_by_a_publication_fails_within_its_bound() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-bounded-lock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let (source, head) = seeded_source(&base);
+        let root = base.join("root");
+        let mirror = super::ensure_mirror(&root, Some(&source)).expect("the mirror");
+        let agent = "agent_bounded";
+        let published = crate::push::pushed_ref(agent);
+        let lock = spawn_host::open_lock_nofollow(&super::mirror_lock_path(&root, &mirror))
+            .expect("the mirror's lock");
+        lock.lock().expect("held, as a publication holds it");
+
+        let began = std::time::Instant::now();
+        let pushed = crate::push::push_commit_bounded(
+            &mirror,
+            &source,
+            &head,
+            agent,
+            std::time::Duration::from_secs(1),
+        );
+        let took = began.elapsed();
+        assert!(
+            matches!(&pushed, Ok(Pushed::Failed(why)) if why.contains("timed out")),
+            "{pushed:?}"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "ended within its bound: {took:?}"
+        );
+        assert_eq!(
+            super::ref_commit(Path::new(&source), &published),
+            None,
+            "nothing pushed"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        assert!(super::hold_safe_mirror_within(&mirror, deadline).is_err());
+
+        drop(lock);
+        let pushed = crate::push::push_commit_bounded(
+            &mirror,
+            &source,
+            &head,
+            agent,
+            std::time::Duration::from_secs(30),
+        );
+        assert_eq!(pushed, Ok(Pushed::Done));
+        assert_eq!(
+            super::ref_commit(Path::new(&source), &published),
+            Some(head)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A root's `.sources`, once opened ([`super::pinned`]), is acted in
+    /// through its descriptor alone: replaced by a link to a directory
+    /// holding the same names, a removal through it removes in the pinned
+    /// directory, and a staged mirror published through it lands there,
+    /// never behind the link. A publication that opens `.sources` afresh
+    /// refuses the link, and so does the scratch mirror; nothing is written
+    /// behind it, and no staging directory is left in the root.
+    #[test]
+    fn a_sources_replaced_by_a_link_after_it_was_pinned_is_never_written_through() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-pinned-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let (source, head) = seeded_source(&base);
+        let root = base.join("root");
+        let mirror = super::mirror_path(&root, Some(&source)).expect("the mirror's path");
+        let name = mirror
+            .file_name()
+            .expect("the mirror's name")
+            .to_os_string();
+        let (_, root_fd) = super::pinned::open_canonical_root_dir(&root, true).expect("the root");
+        let sources = super::pinned::open_sources_dir_at(&root_fd, true).expect(".sources");
+        std::fs::create_dir_all(root.join(".sources/victim/deep")).expect("an entry");
+        std::fs::write(root.join(".sources/victim/deep/file"), "mine\n").expect("its file");
+        let staged = super::Staged::new(&root, &mirror).expect("staged");
+        super::test_git(&[
+            "clone",
+            "-q",
+            "--bare",
+            "--no-local",
+            &source,
+            &staged.path.to_string_lossy(),
+        ])
+        .expect("the clone");
+        let refused = super::Staged::new(&root, &mirror).expect("staged again");
+        std::fs::write(refused.path.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+
+        let outside = base.join("outside");
+        std::fs::create_dir_all(outside.join("victim/deep")).expect("outside");
+        std::fs::write(outside.join("victim/deep/keep"), "keep\n").expect("keep");
+        let pinned_at = root.join("pinned-sources");
+        std::fs::rename(root.join(".sources"), &pinned_at).expect(".sources moved");
+        std::os::unix::fs::symlink(&outside, root.join(".sources")).expect("a linked .sources");
+
+        super::pinned::remove_entry_at(&sources, "victim").expect("removed");
+        assert!(
+            !pinned_at.join("victim").exists(),
+            "removed where it was pinned"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim/deep/keep")).expect("kept"),
+            "keep\n"
+        );
+        let published = super::publish_pinned(&staged, &sources, &name, || true);
+        assert!(matches!(published, Ok(None)), "{published:?}");
+        assert_eq!(
+            super::ref_commit(&pinned_at.join(&name), "refs/heads/main"),
+            Some(head),
+            "published where it was pinned"
+        );
+        assert!(!outside.join(&name).exists(), "nothing behind the link");
+
+        let again = super::publish_mirror(&refused, &root, &mirror, None, || true);
+        assert!(again.is_err(), "{again:?}");
+        let scratch = super::ensure_mirror(&root, None);
+        assert!(scratch.is_err(), "{scratch:?}");
+        drop((staged, refused));
+        let mut behind: Vec<_> = std::fs::read_dir(&outside)
+            .expect("outside")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        behind.sort();
+        assert_eq!(
+            behind,
+            vec![std::ffi::OsString::from("victim")],
+            "nothing written behind the link"
+        );
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .expect("the root")
+            .map(|entry| entry.expect("an entry").file_name())
+            .filter(|entry| entry.to_string_lossy().starts_with(".sources-clone-"))
+            .collect();
+        assert!(left.is_empty(), "no staging left: {left:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
