@@ -2099,6 +2099,7 @@
         "crates/spawn-core/src/coord/tests/wire.rs",
         "crates/spawn-core/src/coord/text.rs",
         "crates/spawn-core/src/coord/wire.rs",
+        "crates/spawn-core/src/follow_up.rs",
         "crates/spawn-core/src/mission.rs",
         "crates/spawn-core/testdata/context-v1/MANIFEST.sha256",
         "crates/spawn-core/testdata/context-v1/context-bundle.ctx",
