@@ -374,10 +374,14 @@ pub(crate) fn passfile_store_error(error: &passfile::PassfileConfigError) -> Sto
 fn backend(error: &postgres::Error) -> StoreError {
     if let Some(db) = error.as_db_error() {
         return match db.code() {
-            // Not allowed, or a second active execution of one session.
+            // Not allowed, or a second active execution of one session. The
+            // SQLSTATE is embedded in the message so callers that must
+            // distinguish a privilege rejection (42501, a file that must be
+            // retained for a later pass, issue #442) from other verdicts can
+            // classify the same `StoreError::Rejected` variant.
             &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
             | &postgres::error::SqlState::EXCLUSION_VIOLATION => {
-                StoreError::Rejected(db.message().to_string())
+                StoreError::Rejected(format!("{} ({})", db.message(), db.code().code()))
             }
             // The server is going away, or coming back (a restart: an
             // administrator's shutdown, a crash's, a server that cannot
