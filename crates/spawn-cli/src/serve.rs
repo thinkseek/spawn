@@ -11631,10 +11631,21 @@ mod tests {
             "blake3",
             "全部代码同步阻塞",
         ] {
-            assert!(
-                !doc.contains(stale),
-                "docs/architecture.md says {stale:?} again"
-            );
+            // The bare crate-count needle is a digit run: the current count
+            // `用 15 个 Rust crate` contains `5 个 Rust crate` as a suffix.
+            // Flag it only when the matched digit is not the tail of a larger
+            // count, so a real regression to five crates still fails.
+            let stale_present = if stale.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                doc.match_indices(stale).any(|(idx, _)| {
+                    doc[..idx]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_ascii_digit())
+                })
+            } else {
+                doc.contains(stale)
+            };
+            assert!(!stale_present, "docs/architecture.md says {stale:?} again");
         }
     }
 
