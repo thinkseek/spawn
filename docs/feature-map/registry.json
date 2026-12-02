@@ -2831,6 +2831,7 @@
         "crates/spawn-cli/src/serve/core_lines/quiet.rs",
         "crates/spawn-cli/src/serve/core_lines/trends.rs",
         "crates/spawn-cli/tests/cost_page.rs",
+        "crates/spawn-cli/tests/scorecard_api.rs",
         "crates/spawn-host/examples/always_on_control_plane_bench.rs",
         "crates/spawn-postgres/src/cost.rs",
         "crates/spawn-postgres/src/scorecard.rs",
