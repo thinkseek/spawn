@@ -2955,4 +2955,291 @@ Baked for 41s · done 8:53 PM";
         assert_eq!(view["supervisor"]["for_owner"][0]["text"], json!(collision));
         assert_eq!(view["supervisor"]["for_owner"][1]["text"], json!(collision));
     }
+
+    // --- Independent contract acceptance suite for PR #443 / issue #436 ---
+    //
+    // QA-authored against the #436 contract, independently of the fix: on the
+    // transcript branch `question()` must run BOTH the latest reply
+    // (`supervisor.question.text`) and the last `HUMAN:` line
+    // (`supervisor.question.human.text`) through `spawn_core::redact::redact`,
+    // because the transcript tail is read straight from the engine file at
+    // serve time and bypasses the append-time redaction pass. Secrets in a
+    // `For the owner:` collision line, in main prose/flags/header shapes and
+    // in the HUMAN line must all be masked while ordinary prose and the
+    // paragraph structure survive. The tests drive the real `said` reader,
+    // the real `question()` projection and the same `answer(...)` wiring the
+    // `GET /api/attention` handler uses — no live engine or database.
+
+    /// Every raw secret the qa_443 attention fixtures embed must be absent
+    /// from any projected JSON.
+    fn qa_443_assert_no_secret(rendered: &str) {
+        for fragment in [
+            "ghp_0123456789abcdefABCDEF0123",
+            "0123456789abcdefABCDEF0123",
+            "qaSecretPass123",
+            "lettersonly",
+            "sk-ant-api03-AbCdEf0123456789xyz",
+            "AbCdEf0123456789xyz",
+            "directPass42",
+        ] {
+            assert!(
+                !rendered.contains(fragment),
+                "qa_443: raw credential fragment {fragment:?} leaked into question/attention JSON: {rendered}"
+            );
+        }
+    }
+
+    /// The fixed timestamp of the qa_443 transcript.
+    fn qa_443_at_ms() -> i64 {
+        crate::scorecard::time::parse_rfc3339("2026-12-02T12:00:00.000Z")
+            .expect("a fixed RFC3339 timestamp")
+    }
+
+    /// The #436 transcript: one newest assistant turn whose reply carries
+    /// (1) a `HUMAN:` question embedding the shared GitHub token, (2) a
+    /// `For the owner:` line repeating that same token (the collision the
+    /// issue names), (3) main question prose with a `--password=` flag and
+    /// the #437 `X-Api-Key: lettersonly more` header shape plus a third
+    /// repeat of the token, and (4) a blank-line-separated ordinary
+    /// paragraph that must survive.
+    fn qa_443_transcript() -> String {
+        let at = "2026-12-02T12:00:00.000Z";
+        [
+            line("user", &json!("supervisor, status?"), at),
+            line(
+                "assistant",
+                &json!(concat!(
+                    "HUMAN: Should I rotate the owner token ghp_0123456789abcdefABCDEF0123 before the window closes?\n",
+                    "For the owner: rotate the GitHub token ghp_0123456789abcdefABCDEF0123 now\n",
+                    "Main question: the deploy command uses --password=qaSecretPass123 and sends header X-Api-Key: lettersonly more; confirm the rollout with the same token ghp_0123456789abcdefABCDEF0123.\n",
+                    "\n",
+                    "Paragraph two preserves ordinary prose, blank lines and the HUMAN paragraph shape."
+                )),
+                at,
+            ),
+        ]
+        .concat()
+    }
+
+    /// The exact redacted reply `question().text` must project for
+    /// [`qa_443_transcript`]: every credential span becomes `[redacted]`,
+    /// the `HUMAN:`/`For the owner:`/`Main question:` labels, the `--password=`
+    /// and `X-Api-Key:` names, the second header word `more`, and the blank
+    /// paragraph break are all preserved.
+    fn qa_443_expected_reply() -> &'static str {
+        concat!(
+            "HUMAN: Should I rotate the owner token [redacted] before the window closes?\n",
+            "For the owner: rotate the GitHub token [redacted] now\n",
+            "Main question: the deploy command uses --password=[redacted] and sends header X-Api-Key: [redacted] more; confirm the rollout with the same token [redacted].\n",
+            "\n",
+            "Paragraph two preserves ordinary prose, blank lines and the HUMAN paragraph shape."
+        )
+    }
+
+    /// #436 unit contract on the transcript branch: the raw transcript
+    /// `Said` really contains the secrets (fixture sanity), and the real
+    /// `question()` projection masks `text` and `human.text` byte-for-byte
+    /// while keeping source/time and the prose/paragraph structure.
+    #[test]
+    fn qa_443_question_transcript_masks_reply_and_human_every_secret() {
+        let at_ms = qa_443_at_ms();
+        let transcript = qa_443_transcript();
+        let turn = json!({"transcript": "/qa-443/supervisor.jsonl", "workspace": "qa:/w",
+                          "turn_ended_at_ms": at_ms});
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        assert!(
+            asks(supervisor).is_some(),
+            "the fixture supervisor asks this turn"
+        );
+
+        // The reader sees the engine's raw words: the fixture is genuinely
+        // secret-bearing, so a no-redaction regression cannot pass silently.
+        let raw = said(transcript.as_bytes());
+        let raw_reply = raw.reply.clone().expect("the latest reply");
+        for secret in [
+            "ghp_0123456789abcdefABCDEF0123",
+            "qaSecretPass123",
+            "lettersonly",
+        ] {
+            assert!(raw_reply.contains(secret), "raw reply carries {secret}");
+        }
+        assert_eq!(
+            raw.human.as_ref().map(|(text, _)| text.as_str()),
+            Some(
+                "Should I rotate the owner token ghp_0123456789abcdefABCDEF0123 before the window closes?"
+            )
+        );
+        assert_eq!(raw.human.as_ref().and_then(|(_, at)| *at), Some(at_ms));
+
+        // The exact call `attention()` makes on the RAW transcript Said;
+        // `question()` itself owns the #436 redaction pass.
+        let question = question(supervisor, observation, &turn, Some(&raw));
+        assert_eq!(question["source"], json!("transcript"));
+        assert_eq!(question["asked_at_ms"], json!(at_ms));
+        assert_eq!(
+            question["text"].as_str(),
+            Some(qa_443_expected_reply()),
+            "supervisor.question.text must be the fully redacted reply with structure intact"
+        );
+        assert_eq!(
+            question["human"]["text"].as_str(),
+            Some("Should I rotate the owner token [redacted] before the window closes?"),
+            "supervisor.question.human.text must mask the HUMAN-line token"
+        );
+        assert_eq!(question["human"]["at_ms"], json!(at_ms));
+
+        // Whole-question security scan plus explicit structural preservation.
+        qa_443_assert_no_secret(&question.to_string());
+        let text = question["text"].as_str().expect("text");
+        assert!(
+            text.contains("\n\n"),
+            "the blank paragraph break survives: {text:?}"
+        );
+        assert!(text.starts_with("HUMAN: Should I rotate the owner token [redacted]"));
+        assert!(text.contains(
+            "Paragraph two preserves ordinary prose, blank lines and the HUMAN paragraph shape."
+        ));
+        assert!(text.contains("For the owner: rotate the GitHub token [redacted] now"));
+        assert!(text.contains("--password=[redacted]"));
+        assert!(text.contains("X-Api-Key: [redacted] more"));
+        assert_eq!(
+            text.matches("[redacted]").count(),
+            5,
+            "three ghp collisions + password + header token = five masked spans"
+        );
+    }
+
+    /// #436 handler-wiring projection: replicate `attention()`'s exact
+    /// sequence — raw `transcript_said` into `question(...)`, the cloned
+    /// `transcript_said` through `select_supervisor_said` (the shared owner
+    /// redaction pass) and the per-line `owner_note` shaping the handler
+    /// uses, then `answer(...)` — and prove the `supervisor.question` object
+    /// in the returned view is fully masked alongside the collision
+    /// `for_owner` line, with zero secret fragments in the whole answer.
+    #[test]
+    fn qa_443_attention_wiring_projects_masked_question_through_answer() {
+        let at_ms = qa_443_at_ms();
+        let transcript = qa_443_transcript();
+        let turn = json!({"transcript": "/qa-443/wiring.jsonl", "workspace": "qa:/w",
+                          "turn_ended_at_ms": at_ms});
+        let (rows, work, host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+
+        // `attention()`: `let parsed = transcript_tail(&turn).map(|b| said(&b));`
+        // then `question(..., transcript_said.as_ref())` and
+        // `select_supervisor_said(transcript_said.clone(), ...)`.
+        let transcript_said = said(transcript.as_bytes());
+        let question_value = question(supervisor, observation, &turn, Some(&transcript_said));
+        let selected =
+            select_supervisor_said(Some(transcript_said.clone()), &turn, Some(supervisor))
+                .expect("a readable transcript selects a Said");
+        assert_eq!(
+            selected.current, 1,
+            "the single newest turn wrote one owner line"
+        );
+        assert_eq!(selected.for_owner.len(), 1);
+        assert_eq!(
+            selected.for_owner[0].0, "rotate the GitHub token [redacted] now",
+            "the For-the-owner collision line is masked by the shared selector"
+        );
+        // The same per-line shaping `owner_notes` applies (empty task board:
+        // the line names no task id).
+        let for_owner = qa_for_owner_json(&selected.for_owner, selected.current, &BTreeMap::new());
+
+        let plan = decide_with(&rows, &work, &host, true, NOW, "spawn");
+        let view = answer(
+            &rows,
+            &plan,
+            &Value::Null,
+            &question_value,
+            &for_owner,
+            &[],
+            NOW,
+        );
+
+        // The handler's `supervisor.question` is the redacted projection.
+        let question = &view["supervisor"]["question"];
+        assert_eq!(question["source"], json!("transcript"));
+        assert_eq!(
+            question["text"].as_str(),
+            Some(qa_443_expected_reply()),
+            "end-to-end supervisor.question.text is masked"
+        );
+        assert_eq!(
+            question["human"]["text"].as_str(),
+            Some("Should I rotate the owner token [redacted] before the window closes?"),
+            "end-to-end supervisor.question.human.text is masked"
+        );
+        assert_eq!(question["human"]["at_ms"], json!(at_ms));
+        // The collision owner line sits beside the question, also masked.
+        assert_eq!(
+            view["supervisor"]["for_owner"][0]["text"],
+            json!("rotate the GitHub token [redacted] now")
+        );
+        assert_eq!(view["supervisor"]["for_owner"][0]["current"], json!(true));
+        // The complete attention-style answer (queues, supervisor, owner
+        // lines) carries no raw secret anywhere.
+        qa_443_assert_no_secret(&view.to_string());
+        // And the projected question strings are stable under another pass.
+        assert_eq!(
+            spawn_core::redact::redact(question["text"].as_str().expect("text")),
+            question["text"].as_str().expect("text")
+        );
+        assert_eq!(
+            spawn_core::redact::redact(question["human"]["text"].as_str().expect("human")),
+            question["human"]["text"].as_str().expect("human")
+        );
+    }
+
+    /// #436 second shape: a hand-built transcript-branch `Said` carrying an
+    /// Anthropic prefix key in the reply prose and a `--password=` flag in a
+    /// later paragraph, plus a key inside the `HUMAN:` line. Pins exact
+    /// redaction and the preservation of the blank-line paragraph break and
+    /// the surrounding prose; complements the transcript-reader fixture so a
+    /// parser change cannot hide a `question()` redaction gap.
+    #[test]
+    fn qa_443_question_direct_said_masks_human_key_and_keeps_paragraphs() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+        let reply = "First paragraph with sk-ant-api03-AbCdEf0123456789xyz in prose.\n\n\
+                     Second paragraph: ordinary words and a --password=directPass42 flag.\n\
+                     End.";
+        let said = super::Said {
+            reply: Some(reply.to_string()),
+            human: Some((
+                "Paste sk-ant-api03-AbCdEf0123456789xyz here?".to_string(),
+                Some(NOW - 5_000),
+            )),
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let question = question(supervisor, observation, &turn, Some(&said));
+        assert_eq!(question["source"], json!("transcript"));
+        assert_eq!(
+            question["text"].as_str(),
+            Some(
+                "First paragraph with [redacted] in prose.\n\n\
+                 Second paragraph: ordinary words and a --password=[redacted] flag.\n\
+                 End."
+            )
+        );
+        assert_eq!(
+            question["human"]["text"].as_str(),
+            Some("Paste [redacted] here?")
+        );
+        assert_eq!(question["human"]["at_ms"], json!(NOW - 5_000));
+        qa_443_assert_no_secret(&question.to_string());
+        assert!(
+            question["text"]
+                .as_str()
+                .expect("text")
+                .contains("\n\nSecond paragraph"),
+            "paragraph structure preserved"
+        );
+    }
 }

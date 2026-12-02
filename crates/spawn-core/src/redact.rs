@@ -2206,4 +2206,296 @@ mod tests {
         assert!(!preview.contains("sk-0123456789abcdefghij"), "{preview}");
         assert!(preview.contains(REDACTED), "{preview}");
     }
+
+    // --- Independent contract acceptance suite for PR #443 / issue #437 ---
+    //
+    // QA-authored against the #437 contract, independently of the fix: the
+    // leading all-letter-word scheme skip in `headers()` is restricted to
+    // the two RFC 7235 authorization headers (`Authorization`,
+    // `Proxy-Authorization`). On every other credential header
+    // (`X-Api-Key`, `PRIVATE-TOKEN`, `X-Auth-Token`, `X-Client-Secret`,
+    // `X-Db-Password`, `Cookie`) the first value token is the secret itself
+    // and must be masked whole — never kept as a fake scheme word.
+
+    /// Assert none of the raw secret tokens survives as a *standalone* value
+    /// token in a redacted rendering. Matching is boundary-aware: a token that
+    /// only occurs inside a larger preserved word (e.g. the placeholder
+    /// `word` inside the header name `Password`) is not the leaked credential;
+    /// the exact-rendering pins in each test carry the primary contract.
+    fn qa_443_assert_absent(rendered: &str, tokens: &[&str], label: &str) {
+        let bytes = rendered.as_bytes();
+        let is_word_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+        for &token in tokens {
+            let needle = token.as_bytes();
+            let mut search_from = 0;
+            while let Some(rel) = bytes[search_from..]
+                .windows(needle.len())
+                .position(|window| window == needle)
+            {
+                let at = search_from + rel;
+                let before_ok = at.checked_sub(1).is_none_or(|i| !is_word_byte(bytes[i]));
+                let after_ok = bytes
+                    .get(at + needle.len())
+                    .is_none_or(|&c| !is_word_byte(c));
+                assert!(
+                    !(before_ok && after_ok),
+                    "{label}: raw credential token {token:?} survived as a standalone value: {rendered:?}"
+                );
+                search_from = at + 1;
+            }
+        }
+    }
+
+    /// The new predicate gates scheme preservation to the two standard
+    /// authorization headers, case-insensitively; every suffix/cookie
+    /// credential header is outside it.
+    #[test]
+    fn qa_443_authorization_header_predicate_matches_only_the_two_headers() {
+        for name in [
+            &b"Authorization"[..],
+            &b"authorization"[..],
+            &b"AUTHORIZATION"[..],
+        ] {
+            assert!(
+                super::authorization_header(name),
+                "{name:?} is an auth header"
+            );
+        }
+        for name in [
+            &b"Proxy-Authorization"[..],
+            &b"proxy-authorization"[..],
+            &b"PROXY-AUTHORIZATION"[..],
+        ] {
+            assert!(
+                super::authorization_header(name),
+                "{name:?} is an auth header"
+            );
+        }
+        for name in [
+            &b"X-Api-Key"[..],
+            &b"PRIVATE-TOKEN"[..],
+            &b"X-Auth-Token"[..],
+            &b"X-Client-Secret"[..],
+            &b"X-Db-Password"[..],
+            &b"Cookie"[..],
+            &b"x-api-key"[..],
+            &b"Content-Type"[..],
+        ] {
+            assert!(
+                !super::authorization_header(name),
+                "{name:?} must not keep a scheme word"
+            );
+        }
+    }
+
+    /// #437 core contract: non-authorization credential headers shaped
+    /// `Name: <all-letter-token> <more value>` mask the FIRST (all-letter)
+    /// token. At the pinned production head the pre-fix behaviour kept that
+    /// token as a fake scheme and masked only the following word; these
+    /// exact renderings are the regression guard. Every case is also strict
+    /// idempotent.
+    #[test]
+    fn qa_443_non_authorization_headers_mask_the_all_letter_first_token() {
+        let r = REDACTED;
+        // (input, exact expected rendering after the whole redactor pipeline,
+        //  the all-letter secret that must never survive)
+        let cases: &[(&str, String, &str)] = &[
+            (
+                "X-Api-Key: lettersonly more",
+                format!("X-Api-Key: {r} more"),
+                "lettersonly",
+            ),
+            (
+                "PRIVATE-TOKEN: alpha beta",
+                format!("PRIVATE-TOKEN: {r} beta"),
+                "alpha",
+            ),
+            (
+                "X-Auth-Token: word rest",
+                format!("X-Auth-Token: {r} rest"),
+                "word",
+            ),
+            (
+                "X-Client-Secret: word rest",
+                format!("X-Client-Secret: {r} rest"),
+                "word",
+            ),
+            (
+                "X-Db-Password: word rest",
+                format!("X-Db-Password: {r} rest"),
+                "word",
+            ),
+            // A real cookie is `name=value`; the header pass masks the whole
+            // `session=lettersonly` value span (the `=` is not a stop).
+            (
+                "Cookie: session=lettersonly",
+                format!("Cookie: {r}"),
+                "lettersonly",
+            ),
+            // A multi-pair cookie: the session credential goes; the unrelated
+            // tracking pair is ordinary text and stays.
+            (
+                "Cookie: session=lettersonly; tracking=zzz",
+                format!("Cookie: {r}; tracking=zzz"),
+                "lettersonly",
+            ),
+        ];
+        for (input, expected, secret) in cases {
+            let once = redact(input);
+            assert_eq!(&once, expected, "exact rendering for {input:?}");
+            qa_443_assert_absent(&once, &[*secret], "qa_443 non-auth header");
+            assert!(
+                once.contains(REDACTED),
+                "a marker is expected for {input:?}"
+            );
+            assert_eq!(redact(&once), once, "strict idempotency for {input:?}");
+        }
+
+        // The literal issue #437 report string, inside a curl `-H` wrapper as
+        // the review encountered it: the all-letter token is the secret, the
+        // second word is value prose, and the header name, quotes and URL
+        // survive.
+        let curl = "curl -H 'X-Api-Key: lettersonly more' https://api.example/v1";
+        let got = redact(curl);
+        assert_eq!(
+            got,
+            format!("curl -H 'X-Api-Key: {r} more' https://api.example/v1")
+        );
+        qa_443_assert_absent(&got, &["lettersonly"], "qa_443 issue-437 curl");
+        assert_eq!(redact(&got), got, "idempotent curl wrapper");
+
+        // A quoted header value whose first token is all letters and whose
+        // closing quote is a value stop keeps the quote and the trailing word.
+        let quoted = r#"X-Api-Key: "lettersonly more""#;
+        let got = redact(quoted);
+        assert!(
+            !got.contains("lettersonly"),
+            "quoted first token must be masked: {got:?}"
+        );
+        assert!(got.contains(REDACTED), "quoted case masks: {got:?}");
+        assert_eq!(redact(&got), got, "idempotent quoted header");
+    }
+
+    /// #437 counterpart contract: the two standard authorization headers keep
+    /// their leading scheme word (`Bearer`, `Basic`, a custom `token`, a raw
+    /// single token) and mask only the credential. Header names and scheme
+    /// words are matched case-insensitively and their original casing is
+    /// preserved. A lone all-letter value with no following token is the
+    /// credential even on `Authorization` (the scheme skip needs a space and
+    /// a further value). Every case is strict idempotent.
+    #[test]
+    fn qa_443_authorization_headers_preserve_scheme_and_mask_credential() {
+        let r = REDACTED;
+        let cases: &[(&str, String, &[&str])] = &[
+            (
+                "Authorization: Bearer 0123456789abcdef0123",
+                format!("Authorization: Bearer {r}"),
+                &["0123456789abcdef0123"],
+            ),
+            (
+                "Authorization: Basic YWxpY2U6aHVudGVyMg==",
+                format!("Authorization: Basic {r}"),
+                &["YWxpY2U6aHVudGVyMg==", "aHVudGVy"],
+            ),
+            (
+                "Authorization: token 0123456789abcdef0123",
+                format!("Authorization: token {r}"),
+                &["0123456789abcdef0123"],
+            ),
+            (
+                "Proxy-Authorization: Basic dTpw",
+                format!("Proxy-Authorization: Basic {r}"),
+                &["dTpw"],
+            ),
+            // Lowercase header names still resolve to the auth headers.
+            (
+                "authorization: Basic dTpw",
+                format!("authorization: Basic {r}"),
+                &["dTpw"],
+            ),
+            (
+                "proxy-authorization: Basic dTpw",
+                format!("proxy-authorization: Basic {r}"),
+                &["dTpw"],
+            ),
+            // A lowercase scheme word is skipped and preserved as written.
+            (
+                "authorization: basic dTpw",
+                format!("authorization: basic {r}"),
+                &["dTpw"],
+            ),
+            // A single all-letter token with no second value token is a raw
+            // credential, not a scheme.
+            (
+                "Authorization: lettersonly",
+                format!("Authorization: {r}"),
+                &["lettersonly"],
+            ),
+            // A raw mixed-case token with no scheme word.
+            (
+                "Authorization: s3cr3tR4wT0k3n",
+                format!("Authorization: {r}"),
+                &["s3cr3tR4wT0k3n"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, expected, "exact rendering for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_443 authorization header");
+            assert_eq!(redact(&once), once, "strict idempotency for {input:?}");
+        }
+
+        // Real curl wrappers keep quoting and the URL; the scheme word stays.
+        assert_eq!(
+            redact("curl -H 'Authorization: token 0123456789abcdef0123' https://x"),
+            format!("curl -H 'Authorization: token {r}' https://x")
+        );
+        assert_eq!(
+            redact("curl -H 'Proxy-Authorization: Basic dTpw' https://x"),
+            format!("curl -H 'Proxy-Authorization: Basic {r}' https://x")
+        );
+        // The Bearer shape is also covered by the dedicated bearer pass; the
+        // scheme survives and the token body is gone.
+        let bearer = redact("Authorization: Bearer ghp_0123456789abcdefABCDEF0123");
+        assert_eq!(bearer, format!("Authorization: Bearer {r}"));
+        qa_443_assert_absent(
+            &bearer,
+            &["ghp_", "0123456789abcdefABCDEF0123"],
+            "qa_443 bearer+ghp",
+        );
+        assert_eq!(redact(&bearer), bearer);
+    }
+
+    /// A mixed document combining the #437 non-auth headers with the #436
+    /// transcript shapes (a `--password=` flag and a prefixed key) redacts
+    /// every span in one pass and is stable under a second pass.
+    #[test]
+    fn qa_443_mixed_header_and_flag_document_is_fully_redacted_and_idempotent() {
+        let doc = "header probe\n\
+                   X-Api-Key: lettersonly more\n\
+                   Authorization: Bearer 0123456789abcdef0123\n\
+                   deploy --password=qaSecretPass123 now\n\
+                   token ghp_0123456789abcdefABCDEF0123 seen\n";
+        let once = redact(doc);
+        qa_443_assert_absent(
+            &once,
+            &[
+                "lettersonly",
+                "0123456789abcdef0123",
+                "qaSecretPass123",
+                "ghp_0123456789abcdefABCDEF0123",
+                "0123456789abcdefABCDEF0123",
+            ],
+            "qa_443 mixed document",
+        );
+        assert!(once.contains("X-Api-Key: [redacted] more"));
+        assert!(once.contains("Authorization: Bearer [redacted]"));
+        assert!(once.contains("--password=[redacted]"));
+        assert!(once.contains("token [redacted] seen"));
+        // Ordinary prose and line structure survive.
+        assert!(once.contains("header probe\n"));
+        assert!(once.contains("deploy "));
+        assert!(once.contains(" now\n"));
+        assert_eq!(redact(&once), once, "the whole document is idempotent");
+    }
 }
