@@ -332,6 +332,22 @@ fn reject_duplicate_json_keys(body: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// R6 P2-4: scan an entire raw Jev *request* for duplicate object keys at
+/// every level.
+///
+/// `validate_jev_request` previously parsed the request with
+/// `serde_json::from_str::<Value>`, which collapses repeated keys (last value
+/// wins): a request carrying two `model`, two `state`, or two
+/// `questions.needs_human` objects could therefore pass validation with the
+/// conflicting first copy silently discarded. This reuses the streaming
+/// walker from [`reject_duplicate_json_keys`] (which decodes `\uXXXX` escapes
+/// before comparing keys) and runs BEFORE the collapsing `Value` parse. The
+/// criteria-specific ordered-key probe (`parse_criteria_keys_strict`) remains
+/// in place for the exact wire-order contract.
+fn validate_no_duplicate_json_keys(request_json: &str) -> Result<(), String> {
+    reject_duplicate_json_keys(request_json)
+}
+
 /// Root deserialization shape for the duplicate-key walk: the visitor itself
 /// consumes the whole document and returns the unit marker.
 struct JsonDuplicateProbe;
@@ -681,6 +697,8 @@ fn parse_criteria_keys_strict(request_json: &str) -> Result<Vec<String>, String>
 /// Validate the request body produced by `spawn_jev::build_request`.
 ///
 /// Checks, all against the parsed JSON (never a substring scan):
+/// - the raw document has no duplicate object keys at any level (R6 P2-4,
+///   via the streaming walker, before the collapsing `Value` parse);
 /// - `model` is a non-empty trimmed string; the evaluator does not pin the
 ///   model name (model selection stays in `spawn-jev`);
 /// - the entire embedded `state` object equals the exact serialized
@@ -696,6 +714,18 @@ fn validate_jev_request(
     errors: &mut Vec<String>,
 ) -> bool {
     let mut ok = true;
+    // R6 P2-4: reject duplicate keys ANYWHERE in the raw request before the
+    // `Value` parse collapses them (last value wins). This covers repeated
+    // top-level `model`/`state` and nested `questions.needs_human`/... keys
+    // outside the criteria object (the criteria path has its own strict
+    // streaming probe below). The diagnostic phrasing keeps the literal
+    // "duplicate key" substring used by the request contract tests.
+    if let Err(duplicate_error) = validate_no_duplicate_json_keys(request_json) {
+        errors.push(format!(
+            "build_request request rejected: duplicate key in raw JSON ({duplicate_error})"
+        ));
+        return false;
+    }
     let parsed: Value = match serde_json::from_str(request_json) {
         Ok(val) => val,
         Err(err) => {
@@ -753,9 +783,12 @@ fn validate_jev_request(
         ok = false;
     }
 
-    // Navigate to the exact criteria object and validate its ordered keys
-    // inside that object. The crate enables serde_json `preserve_order`, so
-    // parsed object iteration retains the wire insertion order.
+    // Navigate to the exact criteria object and validate its entry types
+    // through the parsed `Value`. Note that without serde_json's
+    // `preserve_order` feature `serde_json::Map` is a BTreeMap and iterates
+    // keys alphabetically, so this `criteria_map` loop must NOT be used for
+    // the wire-order contract; order is enforced against the raw text by the
+    // streaming visitor below.
     let Some(criteria) = parsed.pointer("/questions/semantic_state/criteria") else {
         errors.push("questions.semantic_state.criteria is missing".to_string());
         ok = false;
@@ -862,6 +895,8 @@ fn check_expectations(
 mod tests {
     use std::path::PathBuf;
 
+    use serde::ser::{SerializeMap, SerializeSeq};
+    use serde::{Deserialize, Serialize};
     use serde_json::Value;
     use spawn_core::observation::{Ambiguity, SemanticState, WaitReason};
     use spawn_core::observe::{
@@ -875,7 +910,7 @@ mod tests {
 
     use super::{
         evaluate_case, evaluate_dataset, parse_criteria_keys_strict, reject_duplicate_json_keys,
-        validate_golden_jev_reply, validate_jev_request,
+        validate_golden_jev_reply, validate_jev_request, validate_no_duplicate_json_keys,
     };
 
     fn golden_path() -> PathBuf {
@@ -924,6 +959,262 @@ mod tests {
             .unwrap_or_else(|| panic!("golden case {id} present"))
     }
 
+    /// Order-preserving JSON tree for request-mutation tests.
+    ///
+    /// The production `spawn-eval` crate deliberately does NOT enable
+    /// `serde_json`'s `preserve_order` feature (it would add
+    /// `indexmap`/`hashbrown`/`foldhash`/`equivalent` to `Cargo.lock`, all
+    /// absent from the offline gate cache). Without that feature
+    /// `serde_json::Map` is a `BTreeMap`, so parsing the canonical request into
+    /// a `Value` and re-serializing it alphabetically sorts every object key
+    /// — scrambling the wire-order `questions.semantic_state.criteria` contract
+    /// that the P1-4 test asserts. This test-only tree keeps object entries
+    /// in raw token order and its [`Serialize`] impl writes them back in that
+    /// same order, so a targeted mutation leaves the criteria key order (and
+    /// every other key order) exactly as the canonical request emitted it.
+    #[derive(Debug)]
+    enum OrderedJson {
+        Null,
+        Bool(bool),
+        Number(serde_json::Number),
+        String(String),
+        Array(Vec<OrderedJson>),
+        Object(Vec<(String, OrderedJson)>),
+    }
+
+    impl<'de> Deserialize<'de> for OrderedJson {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(OrderedJsonVisitor)
+        }
+    }
+
+    /// Visitor building an [`OrderedJson`] tree while preserving map order.
+    struct OrderedJsonVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OrderedJsonVisitor {
+        type Value = OrderedJson;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+
+        fn visit_bool<E>(self, value: bool) -> Result<OrderedJson, E> {
+            Ok(OrderedJson::Bool(value))
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<OrderedJson, E> {
+            Ok(OrderedJson::Number(value.into()))
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<OrderedJson, E> {
+            Ok(OrderedJson::Number(value.into()))
+        }
+
+        fn visit_f64<E>(self, value: f64) -> Result<OrderedJson, E>
+        where
+            E: serde::de::Error,
+        {
+            serde_json::Number::from_f64(value)
+                .map(OrderedJson::Number)
+                .ok_or_else(|| E::custom("non-finite JSON number"))
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<OrderedJson, E> {
+            Ok(OrderedJson::String(value.to_owned()))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<OrderedJson, E> {
+            Ok(OrderedJson::String(value))
+        }
+
+        fn visit_unit<E>(self) -> Result<OrderedJson, E> {
+            Ok(OrderedJson::Null)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<OrderedJson, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element::<OrderedJson>()? {
+                items.push(item);
+            }
+            Ok(OrderedJson::Array(items))
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<OrderedJson, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut entries = Vec::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let value = map.next_value::<OrderedJson>()?;
+                entries.push((key, value));
+            }
+            Ok(OrderedJson::Object(entries))
+        }
+    }
+
+    impl Serialize for OrderedJson {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            match self {
+                OrderedJson::Null => serializer.serialize_unit(),
+                OrderedJson::Bool(value) => serializer.serialize_bool(*value),
+                OrderedJson::Number(number) => number.serialize(serializer),
+                OrderedJson::String(value) => serializer.serialize_str(value),
+                OrderedJson::Array(items) => {
+                    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                    for item in items {
+                        seq.serialize_element(item)?;
+                    }
+                    seq.end()
+                }
+                OrderedJson::Object(entries) => {
+                    let mut map = serializer.serialize_map(Some(entries.len()))?;
+                    for (key, value) in entries {
+                        map.serialize_entry(key, value)?;
+                    }
+                    map.end()
+                }
+            }
+        }
+    }
+
+    /// Parse a canonical request into the order-preserving test tree.
+    fn ordered_parse(raw: &str) -> OrderedJson {
+        serde_json::from_str(raw).expect("canonical request is valid JSON")
+    }
+
+    /// Serialize the order-preserving tree back to compact JSON.
+    fn ordered_dump(value: &OrderedJson) -> String {
+        serde_json::to_string(value).expect("ordered test tree always serializes")
+    }
+
+    /// Set the leaf value at an object-key `path` (each segment names an
+    /// existing object key), preserving the insertion order of every object
+    /// along the way.
+    fn set_ordered_value(node: &mut OrderedJson, path: &[&str], value: OrderedJson) {
+        let (key, rest) = path.split_first().expect("mutation path is non-empty");
+        let OrderedJson::Object(entries) = node else {
+            panic!("expected a JSON object at path segment {key:?}");
+        };
+        let slot: &mut OrderedJson = &mut entries
+            .iter_mut()
+            .find(|(entry_key, _)| entry_key == key)
+            .unwrap_or_else(|| panic!("expected existing key {key:?}"))
+            .1;
+        if rest.is_empty() {
+            *slot = value;
+        } else {
+            set_ordered_value(slot, rest, value);
+        }
+    }
+
+    /// Replace a top-level string field (for example `model`) without
+    /// reordering any nested object — in particular the wire-ordered
+    /// `questions.semantic_state.criteria`.
+    fn replace_top_level_json_field(raw: &str, field: &str, new_value: &str) -> String {
+        let mut root = ordered_parse(raw);
+        set_ordered_value(
+            &mut root,
+            &[field],
+            OrderedJson::String(new_value.to_owned()),
+        );
+        ordered_dump(&root)
+    }
+
+    /// Mutate `state.task` to `new_task` while preserving exact wire key order.
+    fn replace_state_task(raw: &str, new_task: &str) -> String {
+        let mut root = ordered_parse(raw);
+        set_ordered_value(
+            &mut root,
+            &["state", "task"],
+            OrderedJson::String(new_task.to_owned()),
+        );
+        ordered_dump(&root)
+    }
+
+    /// Swap the first two raw entries of
+    /// `questions.semantic_state.criteria` and re-serialize in that swapped
+    /// order. Unlike a `serde_json::Map` rebuild (which is a BTreeMap without
+    /// `preserve_order` and would sort the keys back), the ordered tree keeps
+    /// the swapped insertion order on the wire.
+    fn with_reordered_criteria_keys(raw: &str) -> String {
+        let mut root = ordered_parse(raw);
+        let criteria = {
+            let questions = root
+                .object_field_mut("questions")
+                .expect("questions object exists");
+            let semantic_state = questions
+                .object_field_mut("semantic_state")
+                .expect("questions.semantic_state exists");
+            semantic_state
+                .object_field_mut("criteria")
+                .expect("criteria object exists")
+        };
+        let OrderedJson::Object(entries) = criteria else {
+            panic!("criteria must be a JSON object");
+        };
+        assert_eq!(entries.len(), SemanticState::ALL.len());
+        entries.swap(0, 1);
+        ordered_dump(&root)
+    }
+
+    /// Remove `questions.semantic_state.criteria` cleanly, preserving the
+    /// order of all remaining keys.
+    fn without_criteria(raw: &str) -> String {
+        let mut root = ordered_parse(raw);
+        let semantic_state = root
+            .object_field_mut("questions")
+            .expect("questions object exists")
+            .object_field_mut("semantic_state")
+            .expect("questions.semantic_state exists");
+        let OrderedJson::Object(entries) = semantic_state else {
+            panic!("semantic_state must be a JSON object");
+        };
+        entries.retain(|(key, _)| key != "criteria");
+        ordered_dump(&root)
+    }
+
+    /// Replace `questions.semantic_state.criteria` with an empty array (wrong
+    /// value type) while preserving every other key order.
+    fn with_criteria_as_empty_array(raw: &str) -> String {
+        let mut root = ordered_parse(raw);
+        let criteria = root
+            .object_field_mut("questions")
+            .expect("questions object exists")
+            .object_field_mut("semantic_state")
+            .expect("questions.semantic_state exists")
+            .object_field_mut("criteria")
+            .expect("criteria object exists");
+        *criteria = OrderedJson::Array(Vec::new());
+        ordered_dump(&root)
+    }
+
+    impl OrderedJson {
+        /// Return the mutable entry list when this node is an object.
+        fn object_entries_mut(&mut self) -> Option<&mut Vec<(String, OrderedJson)>> {
+            match self {
+                OrderedJson::Object(entries) => Some(entries),
+                _ => None,
+            }
+        }
+
+        /// Return the mutable value of the named object key.
+        fn object_field_mut(&mut self, key: &str) -> Option<&mut OrderedJson> {
+            self.object_entries_mut()?
+                .iter_mut()
+                .find(|(entry_key, _)| entry_key == key)
+                .map(|(_, value)| value)
+        }
+    }
+
     /// P1-1: the request validator accepts any non-empty trimmed model name
     /// (including a custom model and a padded default) and rejects empty or
     /// whitespace-only model strings; it no longer hardcodes `jev-latest`.
@@ -952,17 +1243,15 @@ mod tests {
 
         // Guaranteed-distinct models derived from the real default: one with
         // a suffix and one padded with surrounding whitespace. Both must
-        // mutate the serialized document and still validate.
+        // mutate the serialized document and still validate. The mutation
+        // goes through the order-preserving raw-tree helper so re-serializing
+        // the request does not alphabetically sort (and scramble) the
+        // wire-ordered criteria keys now that `preserve_order` is off.
         let distinct_model = format!("{default_model}-alt");
         let padded_default = format!("  {default_model}  ");
         assert_ne!(distinct_model, default_model);
-        for model in [&distinct_model, &padded_default] {
-            // Mutate the parsed request document instead of searching the raw
-            // serialized text for the default model literal: this stays
-            // correct if `spawn_jev::DEFAULT_MODEL` changes later.
-            let mut value: Value = serde_json::from_str(&request_json).unwrap();
-            value["model"] = Value::String((*model).clone());
-            let mutated = serde_json::to_string(&value).unwrap();
+        for model in [distinct_model.as_str(), padded_default.as_str()] {
+            let mutated = replace_top_level_json_field(&request_json, "model", model);
             assert_ne!(
                 mutated, request_json,
                 "mutation to {model:?} must change the serialized model field"
@@ -979,9 +1268,7 @@ mod tests {
         // differs from the production default; if the default ever equals
         // one of these strings, assigning it is a no-op mutation.
         for model in &["custom-model-9", "gpt-4o"] {
-            let mut value: Value = serde_json::from_str(&request_json).unwrap();
-            value["model"] = Value::String((*model).to_string());
-            let mutated = serde_json::to_string(&value).unwrap();
+            let mutated = replace_top_level_json_field(&request_json, "model", model);
             let mut errors = Vec::new();
             assert!(
                 validate_jev_request(&mutated, &input, &mut errors),
@@ -996,11 +1283,9 @@ mod tests {
         }
 
         for bad in ["", "   ", "\t\n"] {
-            // Mutate through a parsed Value so control characters are escaped
-            // properly instead of corrupting the JSON text.
-            let mut value: Value = serde_json::from_str(&request_json).unwrap();
-            value["model"] = Value::String(bad.to_string());
-            let mutated = serde_json::to_string(&value).unwrap();
+            // The helper escapes control characters properly instead of
+            // corrupting the JSON text, and preserves criteria key order.
+            let mutated = replace_top_level_json_field(&request_json, "model", bad);
             let mut errors = Vec::new();
             assert!(
                 !validate_jev_request(&mutated, &input, &mut errors),
@@ -1025,13 +1310,10 @@ mod tests {
             "canonical request must validate: {errors:?}"
         );
 
-        // A one-field state mutation (task) is caught by the full-state compare.
-        let mut value: Value = serde_json::from_str(&request_json).unwrap();
-        value["state"]
-            .as_object_mut()
-            .unwrap()
-            .insert("task".into(), Value::String("changed task".into()));
-        let mutated = serde_json::to_string(&value).unwrap();
+        // A one-field state mutation (task) is caught by the full-state
+        // compare. The order-preserving helper keeps the canonical criteria
+        // wire order intact, so the ONLY failure here is the state drift.
+        let mutated = replace_state_task(&request_json, "changed task");
         let mut errors = Vec::new();
         assert!(!validate_jev_request(&mutated, &input, &mut errors));
         assert!(
@@ -1043,23 +1325,10 @@ mod tests {
 
         // Reordering the first two criteria keys at the exact path fails the
         // ordered-key check even though the same keys/values are present.
-        let mut value: Value = serde_json::from_str(&request_json).unwrap();
-        let criteria = value
-            .pointer_mut("/questions/semantic_state/criteria")
-            .expect("criteria path exists");
-        let map = criteria.as_object_mut().expect("criteria is an object");
-        let mut entries: Vec<(String, Value)> = map
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        assert_eq!(entries.len(), 5);
-        entries.swap(0, 1);
-        let mut reordered = serde_json::Map::new();
-        for (key, value) in entries {
-            reordered.insert(key, value);
-        }
-        *criteria = Value::Object(reordered);
-        let mutated = serde_json::to_string(&value).unwrap();
+        // `with_reordered_criteria_keys` swaps the raw insertion order via the
+        // order-preserving tree (a plain `Value`/`Map` rebuild would sort the
+        // BTreeMap keys back to alphabetical order without preserve_order).
+        let mutated = with_reordered_criteria_keys(&request_json);
         let mut errors = Vec::new();
         assert!(!validate_jev_request(&mutated, &input, &mut errors));
         assert!(
@@ -1070,14 +1339,7 @@ mod tests {
         );
 
         // Missing criteria path.
-        let mut value: Value = serde_json::from_str(&request_json).unwrap();
-        value
-            .pointer_mut("/questions/semantic_state")
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .remove("criteria");
-        let mutated = serde_json::to_string(&value).unwrap();
+        let mutated = without_criteria(&request_json);
         let mut errors = Vec::new();
         assert!(!validate_jev_request(&mutated, &input, &mut errors));
         assert!(
@@ -1088,11 +1350,7 @@ mod tests {
         );
 
         // Criteria present but not an object.
-        let mut value: Value = serde_json::from_str(&request_json).unwrap();
-        *value
-            .pointer_mut("/questions/semantic_state/criteria")
-            .unwrap() = Value::Array(vec![]);
-        let mutated = serde_json::to_string(&value).unwrap();
+        let mutated = with_criteria_as_empty_array(&request_json);
         let mut errors = Vec::new();
         assert!(!validate_jev_request(&mutated, &input, &mut errors));
         assert!(
@@ -1199,6 +1457,95 @@ mod tests {
                 .iter()
                 .any(|error| error.contains("duplicate key") && error.contains("WORKING")),
             "expected duplicate WORKING error, got {errors:?}"
+        );
+    }
+
+    /// R6 P2-4: the whole-request raw scan rejects duplicate keys anywhere in
+    /// the request — repeated top-level `model` and `state`, a repeated
+    /// `needs_human` at its real `questions` path (and a top-level
+    /// `needs_human`), plus a Unicode-escaped spelling that collides after
+    /// key decoding. The collapsing `serde_json::Value` parse would otherwise
+    /// keep only the last copy and let conflicting requests through.
+    #[test]
+    fn r6_p2_4_duplicate_request_keys_anywhere_are_rejected() {
+        let input = ambiguous_input();
+        let canonical = spawn_jev::build_request(&input);
+        validate_no_duplicate_json_keys(&canonical)
+            .expect("canonical build_request output has unique keys at every level");
+
+        // (raw request JSON, dotted path the walker must name) pairs.
+        let cases: [(&str, &str); 4] = [
+            (
+                r#"{"model":"jev-latest","model":"conflicting-model","state":{}}"#,
+                "model",
+            ),
+            (
+                r#"{"model":"jev-latest","state":{"task":"a"},"state":{"task":"b"}}"#,
+                "state",
+            ),
+            (
+                r#"{"model":"jev-latest","state":{},"questions":{"needs_human":{"type":"noul"},"needs_human":{"type":"noul"}}}"#,
+                "questions.needs_human",
+            ),
+            (
+                r#"{"model":"jev-latest","needs_human":{"type":"noul"},"needs_human":{"type":"noul"}}"#,
+                "needs_human",
+            ),
+        ];
+        for (raw, path_fragment) in cases {
+            let scan_error = validate_no_duplicate_json_keys(raw)
+                .expect_err("streaming scan must detect the repeated key");
+            assert!(
+                scan_error.contains("duplicate JSON key"),
+                "scan error must describe a duplicate key, got {scan_error}"
+            );
+            assert!(
+                scan_error.contains(path_fragment),
+                "scan error must name path {path_fragment}, got {scan_error}"
+            );
+
+            let mut errors = Vec::new();
+            assert!(
+                !validate_jev_request(raw, &input, &mut errors),
+                "request with duplicate {path_fragment} must be rejected: {raw}"
+            );
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("duplicate key") && error.contains(path_fragment)),
+                "validator diagnostic must carry the duplicate path {path_fragment}: {errors:?}"
+            );
+        }
+
+        // A literal `model` key and the same key written with a Unicode escape
+        // for `m` (U+006D) collide after the deserializer decodes the escape.
+        // Build the escape at runtime from ASCII 92 so the fixture source
+        // cannot have the escape decoded by an editing layer.
+        let backslash = char::from(92);
+        let escaped_m = format!("{backslash}u{:04x}", u32::from(b'm'));
+        let escaped_duplicate = format!(r#"{{"model":"first", "{escaped_m}odel":"second"}}"#);
+        assert!(
+            escaped_duplicate.contains(&escaped_m),
+            "fixture must carry the raw escape {escaped_m:?}: {escaped_duplicate}"
+        );
+        let collapsed: Value = serde_json::from_str(&escaped_duplicate)
+            .expect("escaped duplicate fixture is valid JSON");
+        assert_eq!(
+            collapsed["model"].as_str(),
+            Some("second"),
+            "a plain Value parse collapses the duplicate to the last value"
+        );
+
+        let mut errors = Vec::new();
+        assert!(
+            !validate_jev_request(&escaped_duplicate, &input, &mut errors),
+            "Unicode-escaped duplicate model key must be rejected"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("duplicate key") && error.contains("path 'model'")),
+            "escaped duplicate must be reported at path model, got {errors:?}"
         );
     }
 

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -58,75 +59,128 @@ fn exit_code_for_eval_error(err: &EvalError) -> ExitCode {
     }
 }
 
-fn main() -> ExitCode {
-    let mut dataset_path: Option<PathBuf> = None;
+/// The parsed CLI action.
+#[derive(Debug)]
+enum CliCommand {
+    /// Run the golden evaluation.
+    Run {
+        /// Raw `--dataset` path as OS bytes; `None` selects the built-in
+        /// default dataset path. Keeping [`OsString`] preserves valid Unix
+        /// paths containing non-UTF-8 bytes.
+        dataset_path: Option<OsString>,
+        /// Emit the full report as pretty JSON instead of the summary.
+        json_output: bool,
+        /// Aggregate threshold floors.
+        thresholds: EvalThresholds,
+    },
+    /// Print the usage text and exit successfully (`--help`/`-h`).
+    Help,
+}
+
+/// Consume the next argument as a `--min-*` threshold operand.
+///
+/// The operand is an [`OsString`]: a missing operand or one that is not valid
+/// UTF-8 is a usage error (exit `2`) without panicking, and a present
+/// UTF-8 operand is delegated to [`parse_threshold`] for the finite
+/// `[0.0, 1.0]` range check (which already prints the diagnostic).
+fn parse_threshold_arg<I>(args: &mut I, flag: &'static str) -> Result<f64, i32>
+where
+    I: Iterator<Item = OsString>,
+{
+    let Some(raw_arg) = args.next() else {
+        eprintln!("spawn-eval: {flag} requires a float");
+        return Err(2);
+    };
+    let Some(raw) = raw_arg.to_str() else {
+        eprintln!("spawn-eval: {flag} value is not valid UTF-8");
+        return Err(2);
+    };
+    parse_threshold(raw, flag).ok_or(2)
+}
+
+/// Parse the command-line arguments supplied AFTER the program name.
+///
+/// Arguments are read as [`OsString`] (via `std::env::args_os` in `main`) so
+/// a valid Unix `--dataset` path containing non-UTF-8 bytes is accepted and
+/// handed to [`PathBuf`] losslessly. Flag names and threshold operands are
+/// matched as UTF-8; a non-UTF-8 token or a malformed value prints a crisp
+/// stderr diagnostic and returns `Err(2)` (the process usage exit code),
+/// never panicking on `std::env::args`'s UTF-8 requirement.
+fn parse_cli_args<I>(args: I) -> Result<CliCommand, i32>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut dataset_path: Option<OsString> = None;
     let mut json_output = false;
     let mut thresholds = EvalThresholds::default();
 
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        let Some(flag) = arg.to_str() else {
+            eprintln!(
+                "spawn-eval: unknown argument '{}' (non-UTF-8 command-line bytes)",
+                arg.to_string_lossy()
+            );
+            eprintln!("{}", usage());
+            return Err(2);
+        };
+        match flag {
             "--dataset" => {
                 let Some(path) = args.next() else {
                     eprintln!("spawn-eval: --dataset requires a file path");
-                    return ExitCode::from(2);
+                    return Err(2);
                 };
-                dataset_path = Some(PathBuf::from(path));
+                dataset_path = Some(path);
             }
             "--json" => json_output = true,
             "--min-accuracy" => {
-                let Some(raw) = args.next() else {
-                    eprintln!("spawn-eval: --min-accuracy requires a float");
-                    return ExitCode::from(2);
-                };
-                let Some(value) = parse_threshold(&raw, "--min-accuracy") else {
-                    return ExitCode::from(2);
-                };
-                thresholds.min_accuracy = value;
+                thresholds.min_accuracy = parse_threshold_arg(&mut args, "--min-accuracy")?;
             }
             "--min-precision" => {
-                let Some(raw) = args.next() else {
-                    eprintln!("spawn-eval: --min-precision requires a float");
-                    return ExitCode::from(2);
-                };
-                let Some(value) = parse_threshold(&raw, "--min-precision") else {
-                    return ExitCode::from(2);
-                };
-                thresholds.min_precision = value;
+                thresholds.min_precision = parse_threshold_arg(&mut args, "--min-precision")?;
             }
             "--min-recall" => {
-                let Some(raw) = args.next() else {
-                    eprintln!("spawn-eval: --min-recall requires a float");
-                    return ExitCode::from(2);
-                };
-                let Some(value) = parse_threshold(&raw, "--min-recall") else {
-                    return ExitCode::from(2);
-                };
-                thresholds.min_recall = value;
+                thresholds.min_recall = parse_threshold_arg(&mut args, "--min-recall")?;
             }
             "--min-f1" => {
-                let Some(raw) = args.next() else {
-                    eprintln!("spawn-eval: --min-f1 requires a float");
-                    return ExitCode::from(2);
-                };
-                let Some(value) = parse_threshold(&raw, "--min-f1") else {
-                    return ExitCode::from(2);
-                };
-                thresholds.min_f1 = value;
+                thresholds.min_f1 = parse_threshold_arg(&mut args, "--min-f1")?;
             }
-            "--help" | "-h" => {
-                println!("{}", usage());
-                return ExitCode::SUCCESS;
-            }
+            "--help" | "-h" => return Ok(CliCommand::Help),
             other => {
                 eprintln!("spawn-eval: unknown argument '{other}'");
                 eprintln!("{}", usage());
-                return ExitCode::from(2);
+                return Err(2);
             }
         }
     }
 
-    let path = dataset_path.unwrap_or_else(default_dataset_path);
+    Ok(CliCommand::Run {
+        dataset_path,
+        json_output,
+        thresholds,
+    })
+}
+
+fn main() -> ExitCode {
+    let command = match parse_cli_args(std::env::args_os().skip(1)) {
+        Ok(command) => command,
+        Err(code) => {
+            let code = u8::try_from(code).unwrap_or(2);
+            return ExitCode::from(code);
+        }
+    };
+    let CliCommand::Run {
+        dataset_path,
+        json_output,
+        thresholds,
+    } = command
+    else {
+        println!("{}", usage());
+        return ExitCode::SUCCESS;
+    };
+
+    // `PathBuf::from(OsString)` preserves every byte of a non-UTF-8 path.
+    let path = dataset_path.map_or_else(default_dataset_path, PathBuf::from);
     let report = match evaluate_dataset_path(&path) {
         Ok(report) => report,
         Err(err) => {
@@ -166,12 +220,13 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::io::{Error, ErrorKind};
     use std::process::ExitCode;
 
     use spawn_eval::EvalError;
 
-    use super::{exit_code_for_eval_error, parse_threshold};
+    use super::{CliCommand, exit_code_for_eval_error, parse_cli_args, parse_threshold};
 
     fn assert_threshold(raw: &str, flag: &str, expected: f64) {
         let value = parse_threshold(raw, flag).expect("threshold parses");
@@ -220,5 +275,93 @@ mod tests {
 
         let io_error = EvalError::Io(Error::new(ErrorKind::NotFound, "no such dataset file"));
         assert_eq!(exit_code_for_eval_error(&io_error), ExitCode::from(2));
+    }
+
+    /// R6 P2-3: a valid `--dataset` path containing a non-UTF-8 byte (`0xff`)
+    /// parses through `args_os`/`OsString` without panicking and survives into
+    /// the `PathBuf` with the exact original bytes.
+    #[cfg(unix)]
+    #[test]
+    fn r6_p2_3_dataset_path_accepts_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw_bytes: Vec<u8> = b"/tmp/spawn-eval-golden-\xff.json".to_vec();
+        let raw_path = OsString::from_vec(raw_bytes.clone());
+        let args = vec![OsString::from("--dataset"), raw_path.clone()];
+
+        let command = parse_cli_args(args).expect("a non-UTF-8 dataset path is accepted");
+        let CliCommand::Run { dataset_path, .. } = command else {
+            panic!("expected a Run command");
+        };
+        let dataset_os = dataset_path.expect("--dataset value is retained");
+        assert_eq!(dataset_os, raw_path, "OsString is preserved verbatim");
+
+        let path = std::path::PathBuf::from(dataset_os);
+        assert_eq!(path.into_os_string().into_vec(), raw_bytes);
+    }
+
+    /// R6 P2-3: a non-UTF-8 unknown flag is a clean usage error (exit `2`)
+    /// instead of panicking inside `std::env::args`.
+    #[cfg(unix)]
+    #[test]
+    fn r6_p2_3_non_utf8_unknown_flag_returns_usage_error() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_flag = OsString::from_vec(vec![b'-', b'-', 0xff, b'x']);
+        let error =
+            parse_cli_args(vec![bad_flag]).expect_err("a non-UTF-8 flag must be a usage error");
+        assert_eq!(error, 2);
+    }
+
+    /// R6 P2-3: a non-UTF-8 `--min-accuracy` operand is a clean usage error
+    /// (exit `2`) instead of panicking on the UTF-8 conversion.
+    #[cfg(unix)]
+    #[test]
+    fn r6_p2_3_non_utf8_threshold_operand_returns_usage_error() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_value = OsString::from_vec(vec![b'1', 0xff]);
+        let args = vec![OsString::from("--min-accuracy"), bad_value];
+        let error =
+            parse_cli_args(args).expect_err("a non-UTF-8 threshold operand must be a usage error");
+        assert_eq!(error, 2);
+    }
+
+    /// R6 P2-3: ordinary parsing still wires every threshold and the JSON
+    /// flag through the extracted parser (regression for the refactor).
+    #[test]
+    fn parse_cli_args_wires_known_flags() {
+        let args = vec![
+            OsString::from("--json"),
+            OsString::from("--min-accuracy"),
+            OsString::from("0.5"),
+            OsString::from("--min-f1"),
+            OsString::from("0.25"),
+            OsString::from("--dataset"),
+            OsString::from("golden.json"),
+        ];
+        let command = parse_cli_args(args).expect("known flags parse");
+        let CliCommand::Run {
+            dataset_path,
+            json_output,
+            thresholds,
+        } = command
+        else {
+            panic!("expected Run");
+        };
+        assert!(json_output);
+        assert_eq!(dataset_path, Some(OsString::from("golden.json")));
+        assert!((thresholds.min_accuracy - 0.5).abs() < f64::EPSILON);
+        assert!((thresholds.min_f1 - 0.25).abs() < f64::EPSILON);
+        // Unset floors keep the strict `Default` of 1.0.
+        assert!((thresholds.min_precision - 1.0).abs() < f64::EPSILON);
+        assert!((thresholds.min_recall - 1.0).abs() < f64::EPSILON);
+        assert_eq!(thresholds.max_contract_failures, 0);
+
+        let help = parse_cli_args(vec![OsString::from("--help")]).expect("help parses");
+        assert!(matches!(help, CliCommand::Help));
+
+        let unknown = parse_cli_args(vec![OsString::from("--bogus")]);
+        assert_eq!(unknown.err(), Some(2));
     }
 }
