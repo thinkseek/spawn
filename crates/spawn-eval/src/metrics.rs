@@ -170,24 +170,36 @@ pub struct ContractSummary {
 }
 
 /// Pass/fail thresholds enforced by regression gates.
+///
+/// The four aggregate metric thresholds are evaluated independently: a run
+/// may pass `--min-accuracy 0.90` with one state mismatch as long as accuracy
+/// and the `needs_you` precision/recall/F1 floors hold. Structural and
+/// wire-contract failures remain a hard gate via
+/// [`Self::max_contract_failures`] (default `0`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EvalThresholds {
     /// Minimum required semantic-state accuracy in `[0.0, 1.0]`.
     pub min_accuracy: f64,
     /// Minimum required `needs_you` precision in `[0.0, 1.0]`.
-    pub min_needs_you_precision: f64,
+    pub min_precision: f64,
     /// Minimum required `needs_you` recall in `[0.0, 1.0]`.
-    pub min_needs_you_recall: f64,
+    pub min_recall: f64,
+    /// Minimum required `needs_you` F1 in `[0.0, 1.0]`.
+    pub min_f1: f64,
     /// Maximum tolerated `spawn-jev` wire-contract failures.
     pub max_contract_failures: usize,
 }
 
 impl Default for EvalThresholds {
+    /// Strict defaults: every aggregate metric must be perfect and no
+    /// contract failure is tolerated. The scenario gate passes only
+    /// `--min-accuracy 1.0` explicitly, so the P/R/F1 floors stay `1.0`.
     fn default() -> Self {
         Self {
             min_accuracy: 1.0,
-            min_needs_you_precision: 1.0,
-            min_needs_you_recall: 1.0,
+            min_precision: 1.0,
+            min_recall: 1.0,
+            min_f1: 1.0,
             max_contract_failures: 0,
         }
     }
@@ -214,12 +226,16 @@ pub struct EvalReport {
 
 impl EvalReport {
     /// Check whether this report satisfies every threshold in `thresholds`.
+    ///
+    /// Each metric floor is an independent conjunct: one state mismatch no
+    /// longer vetoes the whole run when the caller set a lower accuracy
+    /// floor. The contract-failure budget stays a hard structural gate.
     pub fn meets_thresholds(&self, thresholds: &EvalThresholds) -> bool {
         self.accuracy >= thresholds.min_accuracy
-            && self.needs_you.precision() >= thresholds.min_needs_you_precision
-            && self.needs_you.recall() >= thresholds.min_needs_you_recall
+            && self.needs_you.precision() >= thresholds.min_precision
+            && self.needs_you.recall() >= thresholds.min_recall
+            && self.needs_you.f1() >= thresholds.min_f1
             && self.contract.failures.len() <= thresholds.max_contract_failures
-            && self.passed_cases == self.total_cases
     }
 
     /// Format a compact human-readable report including the 5x5 confusion matrix.
@@ -266,4 +282,163 @@ fn to_ratio(numerator: usize, denominator: usize) -> f64 {
     let num = u32::try_from(numerator).unwrap_or(u32::MAX);
     let den = u32::try_from(denominator).unwrap_or(u32::MAX).max(1);
     f64::from(num) / f64::from(den)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A synthetic 35-case run with exactly one state mismatch: 34 diagonal
+    /// records plus one `expected=WORKING, predicted=WAITING` cell. The
+    /// `needs_you` metrics are empty, whose zero-denominator convention is
+    /// P=R=F1=1.0, and there are no contract failures.
+    fn report_with_one_state_mismatch() -> EvalReport {
+        let mut confusion = ConfusionMatrix::default();
+        for _ in 0..7 {
+            confusion.record(SemanticState::Working, SemanticState::Working);
+        }
+        for _ in 0..7 {
+            confusion.record(SemanticState::Waiting, SemanticState::Waiting);
+        }
+        for _ in 0..7 {
+            confusion.record(SemanticState::Blocked, SemanticState::Blocked);
+        }
+        for _ in 0..7 {
+            confusion.record(SemanticState::Completed, SemanticState::Completed);
+        }
+        for _ in 0..6 {
+            confusion.record(SemanticState::Unknown, SemanticState::Unknown);
+        }
+        confusion.record(SemanticState::Working, SemanticState::Waiting);
+        assert_eq!(confusion.total(), 35);
+        assert!((confusion.accuracy() - 34.0 / 35.0).abs() < 1e-12);
+        EvalReport {
+            total_cases: 35,
+            passed_cases: 34,
+            accuracy: confusion.accuracy(),
+            confusion,
+            needs_you: BinaryMetrics::default(),
+            contract: ContractSummary::default(),
+            outcomes: Vec::new(),
+        }
+    }
+
+    /// P2-3: the mandated synthetic 34/35 run passes `--min-accuracy 0.90`
+    /// (34/35 ≈ 0.971 ≥ 0.90) but fails the default `--min-accuracy 1.0`.
+    #[test]
+    fn p2_3_synthetic_34_of_35_passes_accuracy_0_90_and_fails_1_0() {
+        let report = report_with_one_state_mismatch();
+
+        let lenient = EvalThresholds {
+            min_accuracy: 0.90,
+            ..EvalThresholds::default()
+        };
+        assert!(
+            report.meets_thresholds(&lenient),
+            "34/35 = {:.4} must clear min_accuracy 0.90 with perfect other metrics",
+            report.accuracy
+        );
+
+        let strict = EvalThresholds::default();
+        assert!(
+            !report.meets_thresholds(&strict),
+            "34/35 must not clear min_accuracy 1.0"
+        );
+    }
+
+    /// P2-3: precision, recall and F1 floors are independent conjuncts and
+    /// each can reject a run on its own aggregate metric.
+    #[test]
+    fn p2_3_precision_recall_f1_thresholds_are_independent() {
+        let mut confusion = ConfusionMatrix::default();
+        for state in SemanticState::ALL {
+            confusion.record(state, state);
+        }
+        // tp=1, fp=1, fn=1, tn=1 -> P=R=F1=0.5 exactly (binary fraction).
+        let mut needs_you = BinaryMetrics::default();
+        needs_you.record(true, true);
+        needs_you.record(false, true);
+        needs_you.record(true, false);
+        needs_you.record(false, false);
+        // Exact binary fractions for these counts; compare with an epsilon so
+        // the strict float-comparison lint stays quiet.
+        assert!((needs_you.precision() - 0.5).abs() < f64::EPSILON);
+        assert!((needs_you.recall() - 0.5).abs() < f64::EPSILON);
+        assert!((needs_you.f1() - 0.5).abs() < f64::EPSILON);
+
+        let report = EvalReport {
+            total_cases: 5,
+            passed_cases: 5,
+            accuracy: confusion.accuracy(),
+            confusion,
+            needs_you,
+            contract: ContractSummary::default(),
+            outcomes: Vec::new(),
+        };
+
+        let at_half = EvalThresholds {
+            min_accuracy: 1.0,
+            min_precision: 0.5,
+            min_recall: 0.5,
+            min_f1: 0.5,
+            max_contract_failures: 0,
+        };
+        assert!(report.meets_thresholds(&at_half));
+
+        let f1_too_high = EvalThresholds {
+            min_f1: 0.51,
+            ..at_half
+        };
+        assert!(!report.meets_thresholds(&f1_too_high));
+
+        let precision_too_high = EvalThresholds {
+            min_precision: 0.51,
+            ..at_half
+        };
+        assert!(!report.meets_thresholds(&precision_too_high));
+
+        let recall_too_high = EvalThresholds {
+            min_recall: 0.51,
+            ..at_half
+        };
+        assert!(!report.meets_thresholds(&recall_too_high));
+
+        // A lower accuracy floor does not rescue a failing precision floor.
+        let low_accuracy_but_precision_gate = EvalThresholds {
+            min_accuracy: 0.0,
+            min_precision: 0.51,
+            ..at_half
+        };
+        assert!(!report.meets_thresholds(&low_accuracy_but_precision_gate));
+    }
+
+    /// P2-3: non-metric wire-contract failures stay a hard gate even when all
+    /// four aggregate metrics are perfect; the budget is configurable.
+    #[test]
+    fn p2_3_contract_failures_remain_a_hard_structural_gate() {
+        let mut confusion = ConfusionMatrix::default();
+        for state in SemanticState::ALL {
+            confusion.record(state, state);
+        }
+        let report = EvalReport {
+            total_cases: 5,
+            passed_cases: 4,
+            accuracy: 1.0,
+            confusion,
+            needs_you: BinaryMetrics::default(),
+            contract: ContractSummary {
+                total: 5,
+                passed: 4,
+                failures: vec!["tier2_x: criteria order mismatch".to_string()],
+            },
+            outcomes: Vec::new(),
+        };
+
+        assert!(!report.meets_thresholds(&EvalThresholds::default()));
+        let one_allowed = EvalThresholds {
+            max_contract_failures: 1,
+            ..EvalThresholds::default()
+        };
+        assert!(report.meets_thresholds(&one_allowed));
+    }
 }

@@ -749,6 +749,7 @@
       },
       "expected": {
         "state": "BLOCKED",
+        "wait_reason": "WAITING_FOR_USER_PERMISSION",
         "needs_you": true,
         "attention_reason": "permission"
       }
