@@ -88,6 +88,26 @@ impl Mission {
         contract.digest().expect("a digest")
     }
 
+    /// Task `task`'s first contract like [`Mission::contract`], but naming
+    /// `bundle` as the context bundle the worker was actually delivered
+    /// (its digest kept in the scratch context CAS the drift judgement
+    /// reads). The golden contract's own bundle digest is overridden.
+    pub(crate) fn contract_with_bundle(
+        &self,
+        task: i64,
+        leases: impl IntoIterator<Item = FileLockLease>,
+        bundle: Sha256,
+    ) -> Sha256 {
+        let mut contract = TaskContract::decode(CONTRACT).expect("the golden contract");
+        contract.task = task;
+        contract.mission = self.id;
+        contract.source = Text::new(SOURCE).expect("a source");
+        contract.leases = leases.into_iter().collect();
+        contract.context.bundle = bundle;
+        self.store.task_contract(&contract).expect("contracted");
+        contract.digest().expect("a digest")
+    }
+
     /// A task holding `leases`.
     pub(crate) fn holder(
         &self,

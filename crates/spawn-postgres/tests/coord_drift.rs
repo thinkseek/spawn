@@ -559,6 +559,104 @@ fn the_schema_refills_the_revisions_an_older_fold_took_from_an_empty_row() {
 }
 
 #[test]
+fn the_forward_chain_repair_fixes_a_truncated_backfill_with_no_empty_rows() {
+    // Fix R2 P1 #2: the exact state after an old `main` backfill had
+    // already run its own fill — revision 1 `[d1]` and revision 2
+    // `[d1, d2]` are filled, revision 3 is truncated to `[d3]`, and there
+    // are ZERO empty `valid_digests` rows. The old empty-row-only repair
+    // could not touch revision 3; the single forward-chain recursive CTE
+    // recomputes every chain and repairs it on the next schema apply.
+    let (store, schema) = store("drift_chain_r2_truncated");
+    let m = mission(&store, SOURCE);
+    let task = task(&store, m, "chain-r2");
+    let mut leases = vec![lease("src/a/", Exclusive)];
+    let first = contract(task, m, SOURCE, 1, &leases);
+    store.task_contract(&first).expect("revision 1");
+    let d1 = first.digest().expect("a digest");
+    // A rebase under revision 1, recorded while the chain is whole.
+    let cause = move_main(&store, &schema, 'a', 'b');
+    let drift_event = store
+        .task_drifted(&drift(task, d1, cause, rebase(&["src/a/x.rs"])))
+        .expect("a rebase under revision 1");
+    leases.push(lease("docs/feature-map/registry.json", Shared));
+    let second = contract(task, m, SOURCE, 2, &leases);
+    store.task_contract(&second).expect("revision 2");
+    let d2 = second.digest().expect("a digest");
+    leases.push(lease("docs/upgrading.md", Shared));
+    let third = contract(task, m, SOURCE, 3, &leases);
+    store.task_contract(&third).expect("revision 3");
+    let d3 = third.digest().expect("a digest");
+    let chain = |digests: &[Sha256]| digests.iter().map(ToString::to_string).collect::<Vec<_>>();
+    // Reproduce the post-backfill state by hand: rev1/rev2 already carry
+    // the full prefix, rev3 is truncated to its own digest.
+    set_valid(&schema, task, 1, &chain(&[d1]));
+    set_valid(&schema, task, 2, &chain(&[d1, d2]));
+    set_valid(&schema, task, 3, &chain(&[d3]));
+    let empty_rows: i64 = admin(&schema)
+        .query_one(
+            "select count(*) from coord_contracts \
+              where task = $1 and cardinality(valid_digests) = 0",
+            &[&task],
+        )
+        .expect("count empty rows")
+        .get(0);
+    assert_eq!(empty_rows, 0, "the upgrade state has no empty row");
+    assert_eq!(
+        valid_digests(&schema, task),
+        [(1, chain(&[d1])), (2, chain(&[d1, d2])), (3, chain(&[d3])),]
+    );
+    // The truncated latest row holds only d3, so the drift under d1 is
+    // hidden from pending drifts and the coordinator view.
+    assert!(pending_events(&store).is_empty());
+    // Re-applying schema.sql runs the forward-chain repair.
+    store.migrate().expect("schema re-applied");
+    let repaired = [
+        (1, chain(&[d1])),
+        (2, chain(&[d1, d2])),
+        (3, chain(&[d1, d2, d3])),
+    ];
+    assert_eq!(valid_digests(&schema, task), repaired);
+    let held: Vec<String> = admin(&schema)
+        .query_one("select spawn_coord_held_digests($1, $2)", &[&task, &3_i32])
+        .expect("held digests")
+        .get(0);
+    assert_eq!(held, chain(&[d1, d2, d3]));
+    // The drift under d1 is pending again and the view shows its rebase.
+    assert_eq!(pending_events(&store), [drift_event]);
+    assert_eq!(viewed(&store), json!("rebase"));
+    // A second schema apply must write no coord_contracts row: install an
+    // audit trigger that records every UPDATE the real migration performs,
+    // then apply the schema once more and count the audit rows.
+    admin(&schema)
+        .batch_execute(
+            r"
+            create table coord_contracts_r2_audit (
+                task bigint,
+                revision integer
+            );
+            create function coord_contracts_r2_audit() returns trigger
+                language plpgsql as $$
+            begin
+                insert into coord_contracts_r2_audit(task, revision)
+                values (new.task, new.revision);
+                return new;
+            end $$;
+            create trigger coord_contracts_r2_audit_trg after update on coord_contracts
+                for each row execute function coord_contracts_r2_audit();
+        ",
+        )
+        .expect("the audit trigger");
+    store.migrate().expect("schema applied a second time");
+    let updates: i64 = admin(&schema)
+        .query_one("select count(*) from coord_contracts_r2_audit", &[])
+        .expect("audit count")
+        .get(0);
+    assert_eq!(updates, 0, "the second schema apply repairs no row");
+    assert_eq!(valid_digests(&schema, task), repaired);
+    assert_eq!(pending_events(&store), [drift_event]);
+}
+
+#[test]
 fn drift_targets_handoffs_and_holders_read_back() {
     let (store, schema) = store("drift_reads");
     let m = mission(&store, SOURCE);

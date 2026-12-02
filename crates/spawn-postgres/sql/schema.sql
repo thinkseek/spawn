@@ -2673,19 +2673,37 @@ returns text[] language sql stable as $$
 $$;
 revoke execute on function spawn_coord_held_digests(bigint, integer) from public;
 
--- Rows an older binary folded with no `valid_digests`, and every later
--- revision of their tasks (an older fold took those from the empty row, so
--- the digests before it are missing there too), filled again by the fold's
--- own rule (spawn_coord_valid_digests): one statement, so each walks back
--- through the emptied rows to the last one filled. A refold writes the
--- same. With no empty row (every connect after the first) nothing changes.
-update coord_contracts c set valid_digests = array[]::text[]
-  from (select x.task, min(x.revision) as revision from coord_contracts x
-         where cardinality(x.valid_digests) = 0 group by x.task) e
- where c.task = e.task and c.revision > e.revision and cardinality(c.valid_digests) > 0;
+-- Repair every task's `valid_digests` by the fold's own forward-chain rule
+-- (the same rule spawn_coord_valid_digests applies on read): each chain
+-- starts at a revision with no `revision - 1` predecessor (revision 1, or a
+-- gap), carries the previous expected chain forward when the next contract
+-- only extends it with shared leases (spawn_coord_shared_extension), and
+-- otherwise resets to that revision's digest alone. The update writes only
+-- rows whose stored chain differs from the recomputed one, so it repairs
+-- both the empty rows an older binary folded and the truncated rows an old
+-- main backfill left already filled (e.g. rev1 [d1], rev2 [d1,d2], rev3
+-- [d3]); on every later apply `is distinct from` matches nothing and the
+-- statement updates zero rows.
+with recursive chain (task, revision, digest, contract, expected) as (
+    select c.task, c.revision, c.digest, c.contract, array[c.digest]::text[]
+      from coord_contracts c
+     where not exists (
+               select 1 from coord_contracts p
+                where p.task = c.task and p.revision = c.revision - 1)
+    union all
+    select n.task, n.revision, n.digest, n.contract,
+           case when spawn_coord_shared_extension(ch.contract, n.contract) is true
+                then ch.expected || n.digest
+                else array[n.digest]::text[] end
+      from chain ch
+      join coord_contracts n on n.task = ch.task and n.revision = ch.revision + 1
+)
 update coord_contracts c
-   set valid_digests = spawn_coord_valid_digests(c.task, c.revision, c.digest, c.contract)
- where cardinality(c.valid_digests) = 0;
+   set valid_digests = ch.expected
+  from chain ch
+ where c.task = ch.task
+   and c.revision = ch.revision
+   and c.valid_digests is distinct from ch.expected;
 
 -- Whether lease (`p_kind`, `p_root`) covers `p_path`: the file itself, or
 -- the directory or anything below it, component by component (`src/a`
@@ -13306,6 +13324,18 @@ begin
     execute format('grant select on all tables in schema %I to %I', current_schema(),
                    spawn_login_role('spawn_reader'));
     execute format('grant execute on function spawn_task_stages(bigint) to %I',
+                   spawn_login_role('spawn_reader'));
+    -- The coordinator view (coord_view.rs) folds every open task's contract
+    -- chain through spawn_coord_held_digests; that SECURITY INVOKER function
+    -- and the walk-back helper it calls over an empty legacy row, plus the
+    -- shared-extension predicate the walk uses, must be executable by the
+    -- read-only login too. They only read coord_contracts (which the table
+    -- grant already exposes) and return digests.
+    execute format('grant execute on function spawn_coord_held_digests(bigint, integer) to %I',
+                   spawn_login_role('spawn_reader'));
+    execute format('grant execute on function spawn_coord_valid_digests(bigint, integer, text, jsonb) to %I',
+                   spawn_login_role('spawn_reader'));
+    execute format('grant execute on function spawn_coord_shared_extension(jsonb, jsonb) to %I',
                    spawn_login_role('spawn_reader'));
     foreach v_login in array array[
         'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop

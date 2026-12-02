@@ -86,7 +86,9 @@ fn judge(
 }
 
 /// What the move `delta` (main now at `main_to`) asks of `target`: its
-/// facts are those its bundle names now ([`cited_by`]).
+/// cited facts are those of the bundle its worker was delivered
+/// ([`cited_by`]), judged from the same context store as the trees, with a
+/// fresh fold as the fallback when that delivered bundle is gone.
 pub(super) fn action(
     store: &PostgresStore,
     cas: &CasMerkleStore,
@@ -110,7 +112,7 @@ pub(super) fn action(
         delta,
         &target.held.contract.leases,
         &touched,
-        &cited_by(store, target)?,
+        &cited_by(store, cas, target)?,
         &conflicts,
     ))
 }

@@ -220,7 +220,9 @@ fn rebase(store: &Arc<PostgresStore>, root: &Path, drift: &PendingDrift, lines: 
     }
 }
 
-/// The note of a refresh: the bundle folded again and kept, by digest.
+/// The note of a refresh: it names the stale digests as citations from the
+/// bundle the worker was delivered earlier, and the replacement bundle
+/// folded again and kept, by digest.
 fn note(store: &PostgresStore, root: &Path, drift: &PendingDrift) -> Result<String, String> {
     let DriftAction::RefreshFacts { stale } = &drift.action else {
         return Err("not a refresh".to_string());
@@ -250,9 +252,12 @@ fn note(store: &PostgresStore, root: &Path, drift: &PendingDrift) -> Result<Stri
         String::new()
     };
     Ok(format!(
-        "Spawn: {} changed file(s) that {} fact(s) your context cites were read from ({}{}). \
-         The context bundle is now {bundle} (`spawn context show {bundle}`): check those facts \
-         again before you rely on them.{left_out} Your contract and leases are unchanged.",
+        "Spawn: {} changed the file(s) cited by the {} stale fact(s) in the context bundle \
+         your worker was delivered earlier (stale fact digest(s): {}{}). The replacement \
+         context bundle is {bundle} (`spawn context show {bundle}`), folded again from the \
+         mission as it stands now and kept in the context store: re-read those changed files \
+         and check the cited facts again before you rely on them.{left_out} Your contract and \
+         leases are unchanged.",
         cause_line(&drift.cause),
         stale.len(),
         shown.join(", "),
