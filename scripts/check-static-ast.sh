@@ -97,11 +97,16 @@ fi
 # physically canonicalized; the verified canonical target must be a
 # non-symlink executable regular file whose canonical path AND canonical
 # directory are outside `$_rtu_cand`; the CANONICAL target is printed.
-# Canonicalization bootstraps from an already-trusted `$READLINK_BIN`, then
-# (only when resolving `readlink` itself) the candidate's own `readlink -f`
-# for the absolute fixed seeds, then the absolute `/usr/bin/readlink` /
-# `/bin/readlink` seeds. Any failure skips the candidate and the whole lookup
-# fails closed (rc1) when nothing verifies.
+#
+# Codex High R9 P1-1: the resolver must NEVER execute an unverified candidate
+# to canonicalize itself (the old `readlink -f -- "$readlink_path"`
+# self-bootstrap ran a planted symlink target). Non-symlink entries are
+# physicalized with pure shell parameter expansion + `cd -P` (ZERO external
+# execution); a symlink is resolved ONLY through an already-verified
+# canonicalizer (`$READLINK_BIN` or a fixed system seed that is itself a
+# non-symlink executable with a physical parent outside the candidate root).
+# With no trusted canonicalizer the symlink candidate is skipped and the
+# lookup fails closed (rc1).
 resolve_trusted_utility() {
     _rtu_name=$1
     _rtu_cand=$candidate_root
@@ -113,37 +118,70 @@ resolve_trusted_utility() {
         esac
     }
     # Print the physical canonical path of $1, or return 1 when it cannot be
-    # canonicalized by any trusted readlink available in this bootstrap stage.
+    # canonicalized without executing an unverified candidate (Codex High R9
+    # P1-1). Non-symlink existing entries are physicalized with pure shell
+    # parameter expansion + `cd -P` (ZERO external command execution); a
+    # symlink is resolved ONLY through an already-verified canonicalizer
+    # (`$READLINK_BIN` or a fixed system seed that is itself a non-symlink
+    # executable whose physical parent directory is outside the candidate
+    # root). The symlink candidate itself is NEVER executed to canonicalize
+    # itself; with no trusted canonicalizer the caller skips it.
     _rtu_canonical() {
         _rc_path=$1
-        _rc_out=""
-        if [ -n "${READLINK_BIN:-}" ] && [ -x "$READLINK_BIN" ]; then
-            _rc_out=$("$READLINK_BIN" -f -- "$_rc_path" 2>/dev/null) || _rc_out=""
+        if [ ! -L "$_rc_path" ] && [ -e "$_rc_path" ]; then
+            if [ -d "$_rc_path" ]; then
+                (CDPATH= cd -P -- "$_rc_path" 2>/dev/null && pwd -P)
+                return $?
+            fi
+            # Regular non-symlink file: split parent/basename lexically and
+            # physicalize only the parent directory (no exec of the file).
+            case "$_rc_path" in
+                */*)
+                    _rc_dir=${_rc_path%/*}
+                    [ -z "$_rc_dir" ] && _rc_dir=/
+                    _rc_base=${_rc_path##*/}
+                    ;;
+                *)
+                    _rc_dir=.
+                    _rc_base=$_rc_path
+                    ;;
+            esac
+            if _rc_dir_real=$(CDPATH= cd -P -- "$_rc_dir" 2>/dev/null && pwd -P); then
+                if [ "$_rc_dir_real" = "/" ]; then
+                    printf '/%s\n' "$_rc_base"
+                else
+                    printf '%s/%s\n' "$_rc_dir_real" "$_rc_base"
+                fi
+                return 0
+            fi
+            return 1
         fi
-        if [ -z "$_rc_out" ] && [ "$_rtu_name" = "readlink" ] && [ -x "$_rc_path" ]; then
-            # Self-bootstrap for the readlink lookup itself. This runs only
-            # against absolute fixed-seed candidates in the production gate
-            # (the PATH loop reaches this arm only after the fixed seeds were
-            # absent/skipped); a hostile candidate that cannot emulate
-            # readlink yields empty output and falls through to fail closed.
-            _rc_out=$("$_rc_path" -f -- "$_rc_path" 2>/dev/null) || _rc_out=""
-        fi
-        if [ -z "$_rc_out" ]; then
-            for _rc_rl in /usr/bin/readlink /bin/readlink; do
-                if [ -x "$_rc_rl" ]; then
-                    _rc_out=$("$_rc_rl" -f -- "$_rc_path" 2>/dev/null) || _rc_out=""
-                    [ -n "$_rc_out" ] && break
+        if [ -L "$_rc_path" ]; then
+            if [ -n "${READLINK_BIN:-}" ] && [ -x "$READLINK_BIN" ]; then
+                _rc_out=$("$READLINK_BIN" -f -- "$_rc_path" 2>/dev/null) || _rc_out=""
+                if [ -n "$_rc_out" ]; then
+                    printf '%s\n' "$_rc_out"
+                    return 0
+                fi
+            fi
+            for _rc_seed in /usr/bin/readlink /bin/readlink /usr/bin/realpath /bin/realpath; do
+                [ ! -L "$_rc_seed" ] && [ -f "$_rc_seed" ] && [ -x "$_rc_seed" ] || continue
+                _rc_seed_dir=${_rc_seed%/*}
+                if ! _rc_seed_dir_real=$(CDPATH= cd -P -- "$_rc_seed_dir" 2>/dev/null && pwd -P); then
+                    continue
+                fi
+                if _rtu_path_inside "$_rc_seed_dir_real" "$_rtu_cand"; then
+                    continue
+                fi
+                _rc_out=$("$_rc_seed" -f -- "$_rc_path" 2>/dev/null) || _rc_out=""
+                if [ -n "$_rc_out" ]; then
+                    printf '%s\n' "$_rc_out"
+                    return 0
                 fi
             done
+            return 1
         fi
-        if [ -n "$_rc_out" ]; then
-            printf '%s\n' "$_rc_out"
-            return 0
-        fi
-        if [ -d "$_rc_path" ]; then
-            (CDPATH= cd -P -- "$_rc_path" 2>/dev/null && pwd -P)
-            return $?
-        fi
+        # Missing path (or a non-existent final component): nothing to print.
         return 1
     }
     # Validate one lexical candidate. On success prints the verified canonical
@@ -215,22 +253,55 @@ READLINK_BIN=""
 if _rl_resolved=$(resolve_trusted_utility readlink); then
     READLINK_BIN=$_rl_resolved
 fi
+# Codex High R9 P1-1: the resolved canonicalizer must actually work; a
+# non-functional or hostile seed is discarded so canonical_path fails closed
+# instead of executing a broken/impersonating binary.
+if [ -n "$READLINK_BIN" ] && ! "$READLINK_BIN" -f / >/dev/null 2>&1; then
+    echo "check-static-ast: resolved readlink '$READLINK_BIN' failed '-f /'; ignoring it" >&2
+    READLINK_BIN=""
+fi
 
-# Print the physical canonical path of an existing filesystem entry. The
-# trusted readlink (absolute path) is used when available; otherwise a
-# directory is canonicalized with `cd -P` and other entries are printed
-# lexically (R5 P1-1: no bare `readlink` from raw PATH).
+# Print the physical canonical path of an existing filesystem entry. With a
+# verified trusted readlink its `-f` result is authoritative and any failure
+# returns non-zero (no lexical fallback). Without one, directories and
+# non-symlink regular files are physicalized with pure shell `cd -P` +
+# parameter expansion; an unresolved symlink or missing path returns 1
+# (Codex High R9 P1-1: NEVER print the lexical input as a canonical path).
 canonical_path() {
+    _cp_path=$1
     if [ -n "$READLINK_BIN" ]; then
-        if _cp_out=$("$READLINK_BIN" -f -- "$1" 2>/dev/null); then
+        if _cp_out=$("$READLINK_BIN" -f -- "$_cp_path" 2>/dev/null) && [ -n "$_cp_out" ]; then
             printf '%s\n' "$_cp_out"
             return 0
         fi
+        return 1
     fi
-    if [ -d "$1" ]; then
-        (CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P) && return 0
+    if [ -d "$_cp_path" ]; then
+        _cp_dir_real=$(CDPATH= cd -P -- "$_cp_path" 2>/dev/null && pwd -P) || return 1
+        printf '%s\n' "$_cp_dir_real"
+        return 0
     fi
-    printf '%s\n' "$1"
+    if [ ! -L "$_cp_path" ] && [ -e "$_cp_path" ]; then
+        case "$_cp_path" in
+            */*)
+                _cp_dir=${_cp_path%/*}
+                [ -z "$_cp_dir" ] && _cp_dir=/
+                _cp_base=${_cp_path##*/}
+                ;;
+            *)
+                _cp_dir=.
+                _cp_base=$_cp_path
+                ;;
+        esac
+        _cp_dir_real=$(CDPATH= cd -P -- "$_cp_dir" 2>/dev/null && pwd -P) || return 1
+        if [ "$_cp_dir_real" = "/" ]; then
+            printf '/%s\n' "$_cp_base"
+        else
+            printf '%s/%s\n' "$_cp_dir_real" "$_cp_base"
+        fi
+        return 0
+    fi
+    return 1
 }
 
 # Codex High R5 P1-2: reject a symlinked controller target tree BEFORE any
@@ -270,7 +341,10 @@ path_is_inside() {
 # Returns 1 (without printing) when no trusted executable exists.
 trusted_path_lookup_tool() {
     _tlt_name=$1
-    _tlt_cand_real=$(canonical_path "$candidate_root")
+    if ! _tlt_cand_real=$(canonical_path "$candidate_root"); then
+        echo "check-static-ast: cannot canonicalize candidate root $candidate_root" >&2
+        return 1
+    fi
     _tlt_saved_ifs=$IFS
     _tlt_saved_opts=$-
     set -f
@@ -295,7 +369,12 @@ trusted_path_lookup_tool() {
         if [ ! -f "$_tlt_bin" ] || [ ! -x "$_tlt_bin" ]; then
             continue
         fi
-        _tlt_bin_real=$(canonical_path "$_tlt_bin")
+        if ! _tlt_bin_real=$(canonical_path "$_tlt_bin"); then
+            # A candidate that cannot be canonicalized fail-closes as skipped
+            # here; the final resolver outcome is still non-zero if nothing
+            # trusted is found (Codex High R9 P1-1).
+            continue
+        fi
         if path_is_inside "$_tlt_bin_real" "$_tlt_cand_real"; then
             IFS=$_tlt_saved_ifs
             case "$_tlt_saved_opts" in *f*) set -f ;; *) set +f ;; esac
@@ -327,14 +406,26 @@ validate_controller_bin() {
         echo "check-static-ast: controller target directory $controller_root/target is a symlink" >&2
         exit 2
     fi
-    _vcb_bin_real=$(canonical_path "$_vcb_bin")
-    _vcb_target_real=$(canonical_path "$controller_root/target")
+    if ! _vcb_bin_real=$(canonical_path "$_vcb_bin"); then
+        echo "check-static-ast: cannot canonicalize controller binary $_vcb_bin" >&2
+        return 1
+    fi
+    if ! _vcb_target_real=$(canonical_path "$controller_root/target"); then
+        echo "check-static-ast: cannot canonicalize controller target $controller_root/target" >&2
+        return 1
+    fi
     if ! path_is_inside "$_vcb_bin_real" "$_vcb_target_real"; then
         echo "check-static-ast: controller binary $_vcb_bin resolves outside controller target ($_vcb_target_real)" >&2
         exit 2
     fi
-    _vcb_cand_real=$(canonical_path "$candidate_root")
-    _vcb_ctrl_real=$(canonical_path "$controller_root")
+    if ! _vcb_cand_real=$(canonical_path "$candidate_root"); then
+        echo "check-static-ast: cannot canonicalize candidate root $candidate_root" >&2
+        return 1
+    fi
+    if ! _vcb_ctrl_real=$(canonical_path "$controller_root"); then
+        echo "check-static-ast: cannot canonicalize controller root $controller_root" >&2
+        return 1
+    fi
     if [ "$_vcb_cand_real" != "$_vcb_ctrl_real" ] \
         && path_is_inside "$_vcb_bin_real" "$_vcb_cand_real"; then
         echo "check-static-ast: controller binary $_vcb_bin resolves inside candidate $candidate_root" >&2
@@ -372,8 +463,14 @@ resolve_bin() {
             echo "check-static-ast: SPAWN_CHECK_BIN=$SPAWN_CHECK_BIN is not an existing executable file" >&2
             exit 2
         fi
-        _override_real=$(canonical_path "$SPAWN_CHECK_BIN")
-        _cand_real=$(canonical_path "$candidate_root")
+        if ! _override_real=$(canonical_path "$SPAWN_CHECK_BIN"); then
+            echo "check-static-ast: cannot canonicalize SPAWN_CHECK_BIN=$SPAWN_CHECK_BIN; refusing" >&2
+            exit 2
+        fi
+        if ! _cand_real=$(canonical_path "$candidate_root"); then
+            echo "check-static-ast: cannot canonicalize candidate root $candidate_root" >&2
+            exit 2
+        fi
         if path_is_inside "$_override_real" "$_cand_real"; then
             echo "check-static-ast: refusing SPAWN_CHECK_BIN=$SPAWN_CHECK_BIN (resolves inside candidate $candidate_root)" >&2
             exit 2

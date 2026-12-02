@@ -6173,10 +6173,11 @@ fn r7_p1_3_ordinary_nested_cfg_attr_chain_does_not_poison_route() {
 
 #[test]
 fn r7_p1_3_double_nested_cfg_chain_still_records_composition() {
-    // R7 P1-3 control: when the inner cfg_attr really applies a nested
-    // `cfg(windows)`, the outer composition atom and the inner atom are still
-    // recorded (compose+extend only when nested_atoms is non-empty), and the
-    // contradictory route still rejects a `#[cfg(unix)]` move.
+    // R7 P1-3 control (R9 P1-3 atom semantics): when the inner cfg_attr
+    // really applies a nested `cfg(windows)`, the chain is recorded as the
+    // single fully-wrapped composition atom (the standalone inner atom no
+    // longer leaks), and the contradictory route still rejects a
+    // `#[cfg(unix)]` move.
     let item_src = "#[cfg(unix)]\nfn r7_p1_3_bad() -> u32 { 1 }\n";
     let head = "#[cfg_attr(unix, cfg_attr(debug_assertions, cfg(windows)))]\n\
                 mod r7p13_bad;\n";
@@ -6576,5 +6577,149 @@ fn r7_p2_4_sync_closure_returning_async_block() {
             .count(),
         1,
         "synchronous closure returning an async block still detected: {nested_diags:?}"
+    );
+}
+
+#[test]
+fn r9_p1_4_duplicate_routes_scoped_to_added_files_accepts_preexisting_shared() {
+    // Codex High R9 P1-4 (accept half): two PRE-EXISTING unchanged
+    // `#[path = "shared.rs"] mod left;` / `mod right;` declarations share one
+    // pre-existing `crates/demo/src/shared.rs` in both base and head. Moving an
+    // unrelated function into a NEW singly-wired `r9p14_helper.rs` must be
+    // accepted: the duplicate-route gate is scoped to live ADDED files, and the
+    // two shared routes are matched base->head slots (not new activations).
+    let base = "#[path = \"shared.rs\"]\nmod r9p14_left;\n\n\
+                #[path = \"shared.rs\"]\nmod r9p14_right;\n\n\
+                fn r9_p1_4_moved() -> u32 {\n    4\n}\n";
+    let head = "#[path = \"shared.rs\"]\nmod r9p14_left;\n\n\
+                #[path = \"shared.rs\"]\nmod r9p14_right;\n\n\
+                mod r9p14_helper;\n";
+    let helper_src = "fn r9_p1_4_moved() -> u32 {\n    4\n}\n";
+    let tree = [
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/shared.rs",
+        "crates/demo/src/r9p14_helper.rs",
+    ];
+    let added = [("crates/demo/src/r9p14_helper.rs", helper_src)];
+
+    let report = r5_ctx("crates/demo/src/lib.rs", base, head, &added, &tree);
+    assert!(
+        report.ok,
+        "pre-existing dual routes to an unchanged shared.rs must not block an \
+         unrelated singly-wired move: {report:?}"
+    );
+    assert_eq!(
+        report.moved_items, 1,
+        "only r9_p1_4_moved is moved into the new helper: {report:?}"
+    );
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.message.contains("distinct mod declaration routes")),
+        "the pre-existing shared.rs is not an added file and must be skipped by \
+         the duplicate-route gate: {report:?}"
+    );
+
+    // Reject half: a NEW third declaration `#[path = "shared.rs"] mod extra;`
+    // in the head source activates the pre-existing unreviewed shared.rs via
+    // the new-mod-activation gate (the duplicate-route gate still skips it
+    // because shared.rs is not added).
+    let reject_head = "#[path = \"shared.rs\"]\nmod r9p14_left;\n\n\
+                       #[path = \"shared.rs\"]\nmod r9p14_right;\n\n\
+                       #[path = \"shared.rs\"]\nmod r9p14_extra;\n\n\
+                       mod r9p14_helper;\n";
+    let reject = r5_ctx("crates/demo/src/lib.rs", base, reject_head, &added, &tree);
+    assert!(
+        !reject.ok,
+        "a newly added route activating a pre-existing unreviewed shared.rs \
+         must be rejected: {reject:?}"
+    );
+    let activation = reject
+        .violations
+        .iter()
+        .find(|v| v.message.contains("activates pre-existing unreviewed file"))
+        .expect("the new extra route must raise an activation violation");
+    assert!(
+        activation.message.contains("crates/demo/src/shared.rs"),
+        "the activation violation must name shared.rs: {}",
+        activation.message
+    );
+    assert!(
+        activation.message.contains("`mod r9p14_extra;`"),
+        "the new declaration must be named: {}",
+        activation.message
+    );
+}
+
+#[test]
+fn r9_p1_5_duplicate_identical_macros_multiset_chain_accepted() {
+    // Codex High R9 P1-5 exact scenario: two token-identical
+    // `macro_rules! r9p15_m` definitions followed by `fn r9_p1_5_f`.
+    // Base `lib.rs` top indices: 0 = first m, 1 = second m, 2 = f.
+    // Head keeps the FIRST m in lib.rs; the SECOND m moves into
+    // `r9p15_outer.rs` BEFORE `mod r9p15_child;`; `f` moves into
+    // `r9p15_outer/r9p15_child.rs`.
+    //
+    // Exact 1:1 matching retains base top_index 0 (the head kept slot pairs
+    // with the first identical macro in source order); `base_remaining` is
+    // {top_index 1 (second m), top_index 2 (f)}. The retained-macro rank map
+    // gives f base_retained_rank = 1 (only the first m precedes it as
+    // retained). Chain for f in child.rs: root retained rank contribution
+    // 1 (the kept m in lib before `mod outer`) + cumulative outer macro
+    // rank 1 (the moved second m before `mod child`) + candidate rank 0
+    // (f is first item in child) == base macro rank 2 -> `1 + 1 + 0 = 2`.
+    let base = r"macro_rules! r9p15_m {
+    () => { 1 };
+}
+
+macro_rules! r9p15_m {
+    () => { 1 };
+}
+
+fn r9_p1_5_f() -> u32 {
+    r9p15_m!();
+    2
+}
+";
+    let head = "macro_rules! r9p15_m {\n    () => { 1 };\n}\n\nmod r9p15_outer;\n";
+    let outer_src = r"macro_rules! r9p15_m {
+    () => { 1 };
+}
+
+mod r9p15_child;
+";
+    let child_src = r"fn r9_p1_5_f() -> u32 {
+    r9p15_m!();
+    2
+}
+";
+    let tree = [
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/r9p15_outer.rs",
+        "crates/demo/src/r9p15_outer/r9p15_child.rs",
+    ];
+    let added = [
+        ("crates/demo/src/r9p15_outer.rs", outer_src),
+        ("crates/demo/src/r9p15_outer/r9p15_child.rs", child_src),
+    ];
+
+    let report = r5_ctx("crates/demo/src/lib.rs", base, head, &added, &tree);
+    assert!(
+        report.ok,
+        "duplicate token-identical macros must preserve 1:1 multiplicity and \
+         accept the 1+1+0=2 chain: {report:?}"
+    );
+    assert_eq!(
+        report.moved_items, 2,
+        "the second macro and f are the two moved items (the first m stays \
+         in lib.rs): {report:?}"
+    );
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.message.contains("crossed a `macro_rules!` boundary")),
+        "no macro-boundary rank violation may fire for the multiset chain: {report:?}"
     );
 }

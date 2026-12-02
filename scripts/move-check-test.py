@@ -596,6 +596,174 @@ case("r7_p2_1: a live #[cfg(unix)] edge to the pre-existing file still activates
      R7_P21_MOVED,
      {"src/big/r7p21_dead.rs": R7_P21_DEAD_FILE})
 
+# ---------------------------------------------------------------------------
+# Codex High R9 regression cases (R9 round), driven through the real
+# move-check.py launcher + compiled spawn-check binary in scratch git repos.
+# These mirror the r9_* unit/integration tests in move_check.rs and
+# tests/static_checks.rs and the P1-1 shell tests in
+# move-check-wrapper-test.py.
+# ---------------------------------------------------------------------------
+
+# R9 P1-2: a repository-root package with an explicit `[lib] path =
+# "src/entry.rs"` makes the conventional `src/lib.rs` an ORDINARY module
+# (loaded via `mod lib;` from entry.rs), not a Cargo target root. A
+# `mod moved;` inside `src/lib.rs` must therefore resolve through the stem
+# directory `src/lib/moved.rs`; the old unconditional `src/lib.rs` auto-root
+# used the parent-dir rule and looked for `src/moved.rs`, so the move failed.
+R9_P12_MANIFEST = (
+    "[package]\n"
+    'name = "r9p12-demo"\n'
+    'version = "0.1.0"\n'
+    'edition = "2021"\n'
+    "\n"
+    "[lib]\n"
+    'path = "src/entry.rs"\n'
+)
+R9_P12_ENTRY = "mod lib;\n"
+R9_P12_CHILD = "pub fn r9_p1_2_child() -> u32 { 3 }\n"
+R9_P12_LIB_BASE = "mod child;\n\nfn r9_p1_2_moved() -> u32 { 7 }\n"
+R9_P12_LIB_HEAD = "mod child;\n\nmod moved;\n"
+R9_P12_MOVED = "fn r9_p1_2_moved() -> u32 { 7 }\n"
+case("r9_p1_2: explicit [lib] path demotes default src/lib.rs to a stem module and passes",
+     0,
+     {"src/lib.rs": R9_P12_LIB_HEAD,
+      "src/lib/moved.rs": R9_P12_MOVED},
+     "",
+     R9_P12_LIB_BASE,
+     {"Cargo.toml": R9_P12_MANIFEST,
+      "src/entry.rs": R9_P12_ENTRY,
+      "src/lib/child.rs": R9_P12_CHILD},
+     "src/lib.rs")
+
+# R9 P1-3: a three-level nested cfg_attr chain on the moved item emits exactly
+# ONE fully-wrapped atom. A destination edge carrying only the INNER wrapper
+# has an atom set that is not a superset of the item's full-chain atom -> the
+# cfg-route gate rejects (the old extend() leaked the standalone inner atom and
+# wrongly accepted the over-gated move).
+R9_P13_CHAIN_ITEM = (
+    '#[cfg_attr(feature = "outer", cfg_attr(feature = "inner", '
+    'cfg(feature = "enabled")))]\n'
+    "fn r9_p1_3_chain_item() -> u32 { 1 }\n"
+)
+R9_P13_INNER_EDGE_HEAD = (
+    '#[cfg_attr(feature = "inner", cfg(feature = "enabled"))]\n'
+    "mod r9p13;\n"
+)
+R9_P13_FULL_EDGE_HEAD = (
+    '#[cfg_attr(feature = "outer", cfg_attr(feature = "inner", '
+    'cfg(feature = "enabled")))]\n'
+    "mod r9p13;\n"
+)
+case("r9_p1_3: full nested cfg_attr chain item vs inner-only edge is rejected",
+     1,
+     {SOURCE: R9_P13_INNER_EDGE_HEAD,
+      "src/big/r9p13.rs": R9_P13_CHAIN_ITEM},
+     # The gate renders the observed route sets with `{:?}` (Debug), so the
+     # quoted `feature = "inner"` atom appears with backslash-escaped quotes.
+     r'cfg_attr(feature = \"inner\",cfg(feature = \"enabled\"))',
+     R9_P13_CHAIN_ITEM)
+# Accept control: the destination edge carries the SAME full chain as the
+# moved item, so the route atom set equals the item atom set and the move is a
+# pure move.
+case("r9_p1_3: matching full nested cfg_attr chain on the edge passes",
+     0,
+     {SOURCE: R9_P13_FULL_EDGE_HEAD,
+      "src/big/r9p13.rs": R9_P13_CHAIN_ITEM},
+     "",
+     R9_P13_CHAIN_ITEM)
+
+# R9 P1-4: two PRE-EXISTING unchanged `#[path = "shared.rs"]` routes share a
+# pre-existing `src/shared.rs` (seeded in the alternate base). Moving an
+# unrelated function into a new singly-wired `src/big/r9p14_helper.rs` must
+# pass: the duplicate-route gate is scoped to ADDED files. Note the explicit
+# `#[path]` from `src/big.rs` resolves against the declaring file's parent
+# directory (`src/shared.rs`).
+R9_P14_MOVED = "fn r9_p1_4_moved() -> u32 { 4 }\n"
+R9_P14_SHARED = "pub fn r9p14_shared() -> u32 { 1 }\n"
+R9_P14_DUAL_BASE = (
+    '#[path = "shared.rs"]\n'
+    "mod r9p14_left;\n\n"
+    '#[path = "shared.rs"]\n'
+    "mod r9p14_right;\n\n"
+    + R9_P14_MOVED
+)
+R9_P14_DUAL_HEAD = (
+    '#[path = "shared.rs"]\n'
+    "mod r9p14_left;\n\n"
+    '#[path = "shared.rs"]\n'
+    "mod r9p14_right;\n\n"
+    "mod r9p14_helper;\n"
+)
+case("r9_p1_4: pre-existing dual routes to unchanged shared.rs do not block unrelated move",
+     0,
+     {SOURCE: R9_P14_DUAL_HEAD,
+      "src/big/r9p14_helper.rs": R9_P14_MOVED},
+     "",
+     R9_P14_DUAL_BASE,
+     {"src/shared.rs": R9_P14_SHARED})
+# Reject control: a NEW third route `#[path = "shared.rs"] mod r9p14_extra;`
+# activates the pre-existing unreviewed shared.rs via the activation gate.
+R9_P14_TRIPLE_HEAD = (
+    '#[path = "shared.rs"]\n'
+    "mod r9p14_left;\n\n"
+    '#[path = "shared.rs"]\n'
+    "mod r9p14_right;\n\n"
+    '#[path = "shared.rs"]\n'
+    "mod r9p14_extra;\n\n"
+    "mod r9p14_helper;\n"
+)
+case("r9_p1_4: a new extra route activating pre-existing shared.rs is rejected",
+     1,
+     {SOURCE: R9_P14_TRIPLE_HEAD,
+      "src/big/r9p14_helper.rs": R9_P14_MOVED},
+     "activates pre-existing unreviewed file",
+     R9_P14_DUAL_BASE,
+     {"src/shared.rs": R9_P14_SHARED})
+
+# R9 P1-5: two token-identical `macro_rules! r9p15_m` definitions followed by
+# `fn r9_p1_5_f`. The first macro stays in `src/big.rs`; the second moves into
+# `src/big/r9p15_outer.rs` before `mod r9p15_child;`; the fn moves into
+# `src/big/r9p15_outer/r9p15_child.rs`. Exact 1:1 multiplicity gives the
+# `1 + 1 + 0 = 2` rank chain and the move is accepted (the old token-set
+# collapse counted both identical macros as retained and rejected it).
+R9_P15_BASE = r"""macro_rules! r9p15_m {
+    () => { 1 };
+}
+
+macro_rules! r9p15_m {
+    () => { 1 };
+}
+
+fn r9_p1_5_f() -> u32 {
+    r9p15_m!();
+    2
+}
+"""
+R9_P15_HEAD = r"""macro_rules! r9p15_m {
+    () => { 1 };
+}
+
+mod r9p15_outer;
+"""
+R9_P15_OUTER = r"""macro_rules! r9p15_m {
+    () => { 1 };
+}
+
+mod r9p15_child;
+"""
+R9_P15_CHILD = r"""fn r9_p1_5_f() -> u32 {
+    r9p15_m!();
+    2
+}
+"""
+case("r9_p1_5: duplicate identical macros preserve multiset ranks and the 1+1+0=2 chain passes",
+     0,
+     {SOURCE: R9_P15_HEAD,
+      "src/big/r9p15_outer.rs": R9_P15_OUTER,
+      "src/big/r9p15_outer/r9p15_child.rs": R9_P15_CHILD},
+     "",
+     R9_P15_BASE)
+
 
 def run(argv: list[str], cwd: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False)

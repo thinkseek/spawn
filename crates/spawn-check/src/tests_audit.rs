@@ -8,6 +8,7 @@
 //! never classified as tautological (Codex High R3 P2-8).
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use proc_macro2::TokenStream;
 use quote_free::normalized_tokens;
@@ -328,18 +329,91 @@ struct BodyInspector<'a, 'ast> {
     async_depth: u32,
 }
 
-/// A tracked local closure binding.
-#[derive(Clone, Copy)]
+/// The two lexical binding maps captured at a closure/future creation site
+/// (Codex High R9 P2-4). The maps are shared through `Rc` so a binding and
+/// every future/closure derived from it reuse the same immutable snapshot;
+/// installing a snapshot as the visitor's live maps clones the inner maps
+/// (their values are themselves cheap `Rc` handles).
+#[derive(Clone, Default)]
+struct CapturedEnv<'ast> {
+    closures: Rc<BTreeMap<String, ClosureBinding<'ast>>>,
+    async_bindings: Rc<BTreeMap<String, AsyncBinding<'ast>>>,
+}
+
+impl<'ast> CapturedEnv<'ast> {
+    /// Snapshot the visitor's current live maps at a creation site.
+    fn snapshot(
+        closures: &BTreeMap<String, ClosureBinding<'ast>>,
+        async_bindings: &BTreeMap<String, AsyncBinding<'ast>>,
+    ) -> Self {
+        Self {
+            closures: Rc::new(closures.clone()),
+            async_bindings: Rc::new(async_bindings.clone()),
+        }
+    }
+
+    /// Clone the snapshot maps for installation as the visitor's live maps,
+    /// removing the callee's parameter names: parameters bind inside the
+    /// body and shadow any same-named outer captured bindings.
+    fn swapped_maps(
+        &self,
+        param_names: &[String],
+    ) -> (
+        BTreeMap<String, ClosureBinding<'ast>>,
+        BTreeMap<String, AsyncBinding<'ast>>,
+    ) {
+        let mut closures = (*self.closures).clone();
+        let mut async_bindings = (*self.async_bindings).clone();
+        for name in param_names {
+            closures.remove(name);
+            async_bindings.remove(name);
+        }
+        (closures, async_bindings)
+    }
+
+    /// Return a shared snapshot copy with the given parameter names removed.
+    /// Used when a produced future inherits a callee closure's environment:
+    /// the callee's parameters bind inside the future's body and shadow outer
+    /// names (Codex High R9 P2-4).
+    fn without_param_names(&self, param_names: &[String]) -> Self {
+        let (closures, async_bindings) = self.swapped_maps(param_names);
+        Self {
+            closures: Rc::new(closures),
+            async_bindings: Rc::new(async_bindings),
+        }
+    }
+}
+
+/// A tracked local closure binding. Besides the closure AST, it stores the
+/// lexical environments captured at the closure's CREATION site as shared
+/// immutable snapshots (Codex High R9 P2-4). A later shadowing `let h = ...`
+/// in the same scope must not change which closure an earlier-created closure
+/// or future resolves a captured name to: `let h = || assert!(true); let f =
+/// async || h(); let fut = f(); let h = || assert_eq!(compute(), 1);
+/// fut.await;` must walk the FIRST `h` through `f`'s captured map.
+#[derive(Clone)]
 struct ClosureBinding<'ast> {
     closure: &'ast ExprClosure,
+    env: CapturedEnv<'ast>,
 }
 
 /// A tracked local future binding: the deferred body that runs when the
 /// binding is `.await`ed (Codex High R5 P2-7; R7 P2-4 extends it from
-/// block-only bodies to arbitrary async-closure body expressions).
-#[derive(Clone, Copy)]
+/// block-only bodies to arbitrary async-closure body expressions; R9 P2-4
+/// attaches the creation-site lexical snapshots inherited from the producing
+/// closure or async block).
+#[derive(Clone)]
 struct AsyncBinding<'ast> {
     body: AsyncBodyRef<'ast>,
+    env: CapturedEnv<'ast>,
+}
+
+/// The future produced by a call `callee()`: its deferred body plus the
+/// lexical environment the produced future must run with (the callee closure's
+/// creation-site snapshots, with the callee's parameter names removed).
+struct ProducedFuture<'ast> {
+    body: AsyncBodyRef<'ast>,
+    env: CapturedEnv<'ast>,
 }
 
 impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
@@ -511,8 +585,13 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
                     .first()
                     .map(|segment| segment.ident.to_string())
                     .unwrap_or_default();
-                if let Some(binding) = self.async_bindings.get(&name).copied() {
-                    self.walk_async_body(binding.body);
+                if let Some(binding) = self.async_bindings.get(&name).cloned() {
+                    // R9 P2-4: the stored future runs with the lexical
+                    // snapshots captured at its creation site, not the maps
+                    // live at the `.await`.
+                    self.with_captured_env(&binding.env, &[], |this| {
+                        this.walk_async_body(binding.body);
+                    });
                 } else {
                     visit::visit_expr_await(self, node);
                 }
@@ -593,7 +672,47 @@ fn closure_async_body(closure: &ExprClosure) -> Option<AsyncBodyRef<'_>> {
     }
 }
 
+/// Collect the bound identifier names of a closure's parameters, looking
+/// through the same pattern wrappers as [`pat_bound_idents`]. Parameter names
+/// bind inside the closure body and shadow any same-named outer captured
+/// bindings, so the captured-environment swap must remove them.
+fn closure_param_names(closure: &ExprClosure) -> Vec<String> {
+    let mut names = Vec::new();
+    for pat in &closure.inputs {
+        pat_bound_idents(pat, &mut names);
+    }
+    names
+}
+
+/// A closure call resolved to its AST plus, for a tracked local binding, the
+/// creation-site lexical snapshot and the callee parameter names.
+struct ResolvedClosure<'ast> {
+    closure: &'ast ExprClosure,
+    captures: Option<(CapturedEnv<'ast>, Vec<String>)>,
+}
+
 impl<'ast> BodyInspector<'_, 'ast> {
+    /// Run `walk` with the visitor's binding maps temporarily replaced by the
+    /// lexical snapshots captured at a closure/future creation site (Codex
+    /// High R9 P2-4). The callee's own parameter names are removed from the
+    /// snapshots because parameters bind inside the body and shadow captured
+    /// outer names. The caller's live maps are restored afterwards so sibling
+    /// statements keep the current scope environment.
+    fn with_captured_env<R>(
+        &mut self,
+        env: &CapturedEnv<'ast>,
+        param_names: &[String],
+        walk: impl FnOnce(&mut BodyInspector<'_, 'ast>) -> R,
+    ) -> R {
+        let (swapped_closures, swapped_async) = env.swapped_maps(param_names);
+        let saved_closures = std::mem::replace(&mut self.closure_bindings, swapped_closures);
+        let saved_async = std::mem::replace(&mut self.async_bindings, swapped_async);
+        let result = walk(self);
+        self.closure_bindings = saved_closures;
+        self.async_bindings = saved_async;
+        result
+    }
+
     /// Walk a call whose callee is an inline closure expression or a tracked
     /// local closure binding. Returns `true` when the call was recognized as a
     /// closure invocation and its children were walked; `false` when the callee
@@ -604,10 +723,17 @@ impl<'ast> BodyInspector<'_, 'ast> {
     /// case the produced future is polled and the closure body (including a
     /// nested `async {}` block or an `async || {}` async-closure body) is
     /// live.
+    ///
+    /// R9 P2-4: a call through a tracked binding walks the body under the
+    /// environment captured when that closure was CREATED, so a later
+    /// shadowing `let` cannot redirect the body's free names.
     fn walk_closure_call(&mut self, call: &'ast syn::ExprCall, awaited: bool) -> bool {
         let callee = peel_outer_wrappers(call.func.as_ref());
-        let bound: Option<&'ast ExprClosure> = match callee {
-            Expr::Closure(closure) => Some(closure),
+        let resolved: Option<ResolvedClosure<'ast>> = match callee {
+            Expr::Closure(closure) => Some(ResolvedClosure {
+                closure,
+                captures: None,
+            }),
             Expr::Path(path) if path.path.segments.len() == 1 => {
                 let name = path
                     .path
@@ -615,17 +741,25 @@ impl<'ast> BodyInspector<'_, 'ast> {
                     .first()
                     .map(|segment| segment.ident.to_string())
                     .unwrap_or_default();
-                self.closure_bindings
-                    .get(&name)
-                    .map(|binding| binding.closure)
+                let Some(binding) = self.closure_bindings.get(&name).cloned() else {
+                    return false;
+                };
+                let param_names = closure_param_names(binding.closure);
+                Some(ResolvedClosure {
+                    closure: binding.closure,
+                    captures: Some((binding.env, param_names)),
+                })
             }
-            _ => None,
+            _ => return false,
         };
-        let Some(closure) = bound else {
+        let Some(resolved) = resolved else {
             return false;
         };
+        let closure = resolved.closure;
 
-        // Call arguments are evaluated at invocation time in every case.
+        // Call arguments are evaluated at invocation time in every case, in
+        // the CALLER's lexical environment (the call site), not the closure's
+        // creation environment.
         for arg in &call.args {
             self.visit_expr(arg);
         }
@@ -636,7 +770,14 @@ impl<'ast> BodyInspector<'_, 'ast> {
         let produces_future = closure.asyncness.is_some()
             || matches!(peel_outer_wrappers(closure.body.as_ref()), Expr::Async(_));
         if awaited || !produces_future {
-            self.walk_closure_body(closure);
+            match resolved.captures {
+                None => self.walk_closure_body(closure),
+                Some((env, param_names)) => {
+                    self.with_captured_env(&env, &param_names, |this| {
+                        this.walk_closure_body(closure);
+                    });
+                }
+            }
         }
         // A non-awaited future-producing closure defers its body; assertions
         // there are not live checks of the enclosing test until `.await`.
@@ -685,20 +826,35 @@ impl<'ast> BodyInspector<'_, 'ast> {
     fn register_init_bindings(&mut self, names: &[String], init: &'ast Expr) {
         match peel_outer_wrappers(init) {
             Expr::Closure(closure) => {
+                // R9 P2-4: snapshot the CURRENT lexical environment at the
+                // closure's creation site. The closure's body resolves free
+                // names against these shared snapshots for the rest of the
+                // audit, even if a later `let` shadows the same name in the
+                // enclosing scope.
+                let env = CapturedEnv::snapshot(&self.closure_bindings, &self.async_bindings);
                 for name in names {
-                    self.closure_bindings
-                        .insert(name.clone(), ClosureBinding { closure });
+                    self.closure_bindings.insert(
+                        name.clone(),
+                        ClosureBinding {
+                            closure,
+                            env: env.clone(),
+                        },
+                    );
                     // A closure value is not itself a polled future binding;
                     // `f().await` resolves through the closure map instead.
                     self.async_bindings.remove(name);
                 }
             }
             Expr::Async(async_block) => {
+                // R9 P2-4: an `async { ... }` block captures the environment
+                // at its creation site as well.
+                let env = CapturedEnv::snapshot(&self.closure_bindings, &self.async_bindings);
                 for name in names {
                     self.async_bindings.insert(
                         name.clone(),
                         AsyncBinding {
                             body: AsyncBodyRef::Block(&async_block.block),
+                            env: env.clone(),
                         },
                     );
                     self.closure_bindings.remove(name);
@@ -707,10 +863,15 @@ impl<'ast> BodyInspector<'_, 'ast> {
             Expr::Call(call) => {
                 // `let fut = f();` / `let fut = (|| async { ... })();` where
                 // the callee is an inline or tracked async-producing closure.
-                if let Some(body) = self.async_body_produced_by_call(call) {
+                if let Some(produced) = self.produced_future_from_call(call) {
                     for name in names {
-                        self.async_bindings
-                            .insert(name.clone(), AsyncBinding { body });
+                        self.async_bindings.insert(
+                            name.clone(),
+                            AsyncBinding {
+                                body: produced.body,
+                                env: produced.env.clone(),
+                            },
+                        );
                         self.closure_bindings.remove(name);
                     }
                 } else {
@@ -730,17 +891,32 @@ impl<'ast> BodyInspector<'_, 'ast> {
     }
 
     /// If a call produces a future from an inline closure or a tracked local
-    /// closure binding, return the deferred body reference. Mirrors the callee
+    /// closure binding, return the deferred body reference together with the
+    /// lexical environment the future must run under. Mirrors the callee
     /// resolution in [`Self::walk_closure_call`].
     ///
     /// Codex High R7 P2-4: the returned body is the full [`AsyncBodyRef`]
     /// rather than a block-only reference, so a non-block async-closure body
     /// (`let f = async || assert!(true); let future = f(); future.await;`) is
     /// retained and walked when the future is awaited.
-    fn async_body_produced_by_call(&self, call: &'ast syn::ExprCall) -> Option<AsyncBodyRef<'ast>> {
+    ///
+    /// Codex High R9 P2-4: for a tracked callee the environment is the callee
+    /// closure's OWN creation-site capture (inherited through the binding),
+    /// not the caller's maps at the `f()` call; the callee's parameter names
+    /// are stripped when the snapshot is installed.
+    fn produced_future_from_call(&self, call: &'ast syn::ExprCall) -> Option<ProducedFuture<'ast>> {
         let callee = peel_outer_wrappers(call.func.as_ref());
-        let closure: &'ast ExprClosure = match callee {
-            Expr::Closure(closure) => closure,
+        match callee {
+            Expr::Closure(closure) => {
+                // An inline closure expression is created at this call site,
+                // so the current maps are exactly its creation environment.
+                // Strip the inline closure's own parameters so they cannot
+                // resolve to same-named outer tracked bindings.
+                let body = closure_async_body(closure)?;
+                let env = CapturedEnv::snapshot(&self.closure_bindings, &self.async_bindings)
+                    .without_param_names(&closure_param_names(closure));
+                Some(ProducedFuture { body, env })
+            }
             Expr::Path(path) if path.path.segments.len() == 1 => {
                 let name = path
                     .path
@@ -748,17 +924,19 @@ impl<'ast> BodyInspector<'_, 'ast> {
                     .first()
                     .map(|segment| segment.ident.to_string())
                     .unwrap_or_default();
-                self.closure_bindings
-                    .get(&name)
-                    .map(|binding| binding.closure)?
+                let binding = self.closure_bindings.get(&name)?;
+                let body = closure_async_body(binding.closure)?;
+                // Inherit the callee's creation-site snapshot environment and
+                // filter out the callee's parameter names (brief R9 P2-4):
+                // the produced future's body is the callee's body, where the
+                // parameters shadow any same-named captured outer bindings.
+                let env = binding
+                    .env
+                    .without_param_names(&closure_param_names(binding.closure));
+                Some(ProducedFuture { body, env })
             }
-            _ => return None,
-        };
-        // Supports `let f = || async { ... };` (a synchronous closure returning
-        // an async block), `let f = async || { ... };` (async closure with a
-        // block body), and `let f = async || assert!(true);` (async closure
-        // with a raw expression body).
-        closure_async_body(closure)
+            _ => None,
+        }
     }
 
     /// Walk a stored deferred async body with a recursion-depth guard so a
@@ -1098,4 +1276,137 @@ fn expr_contains_assert_macro(expr: &Expr) -> bool {
     let mut finder = AssertMacroFinder { found: false };
     finder.visit_expr(expr);
     finder.found
+}
+
+#[cfg(test)]
+mod r9_p2_4_lexical_capture_tests {
+    use super::*;
+
+    /// Count only tautological-assertion diagnostics. Every R9 shape also
+    /// yields a `NoAssertions` diagnostic because the sole walked assertion is
+    /// the tautological `assert!(true)` (which does not increment
+    /// `meaningful_checks`); the R8 defect was that the creation-site closure
+    /// was never resolved and the non-tautological shadow body was walked
+    /// instead, producing ZERO tautology diagnostics.
+    fn tautological_count(src: &str) -> usize {
+        audit_rust_tests("crates/spawn-check/tests/r9_p2_4_shapes.rs", src)
+            .into_iter()
+            .filter(|d| d.kind == CheckKind::TautologicalAssertion)
+            .count()
+    }
+
+    /// Shape 1 — Codex R8 exact repro: `fut` is produced by `f()` and only
+    /// awaited AFTER the later shadowing `let h`. The future must inherit
+    /// `f`'s creation-site environment, where `h` is the first closure
+    /// (`|| assert!(true)`).
+    #[test]
+    fn r9_p2_4_shape1_future_before_later_h_shadow() {
+        let src = r"#[test]
+fn r9_p2_4_shape1() {
+    let h = || assert!(true);
+    let f = async || h();
+    let fut = f();
+    let h = || assert_eq!(compute(), 1);
+    fut.await;
+}
+";
+        assert_eq!(tautological_count(src), 1, "source:\n{src}");
+    }
+
+    /// Shape 2: the async closure `f` is called and awaited directly after
+    /// the `h` shadow; the awaited call must swap in `f`'s captured map.
+    #[test]
+    fn r9_p2_4_shape2_awaited_async_closure_after_h_shadow() {
+        let src = r"#[test]
+fn r9_p2_4_shape2() {
+    let h = || assert!(true);
+    let f = async || h();
+    let h = || assert_eq!(compute(), 1);
+    f().await;
+}
+";
+        assert_eq!(tautological_count(src), 1, "source:\n{src}");
+    }
+
+    /// Shape 3: a direct `async { h() }` block captures the first `h` at its
+    /// creation site; awaiting `fut` after the shadow must walk that block
+    /// under the captured map.
+    #[test]
+    fn r9_p2_4_shape3_async_block_before_h_shadow() {
+        let src = r"#[test]
+fn r9_p2_4_shape3() {
+    let h = || assert!(true);
+    let fut = async { h() };
+    let h = || assert_eq!(compute(), 1);
+    fut.await;
+}
+";
+        assert_eq!(tautological_count(src), 1, "source:\n{src}");
+    }
+
+    /// Shape 4: a plain synchronous closure `f` calling `h`; the direct
+    /// `f()` call after the shadow must run `f`'s captured environment.
+    #[test]
+    fn r9_p2_4_shape4_sync_closure_call_after_h_shadow() {
+        let src = r"#[test]
+fn r9_p2_4_shape4() {
+    let h = || assert!(true);
+    let f = || h();
+    let h = || assert_eq!(compute(), 1);
+    f();
+}
+";
+        assert_eq!(tautological_count(src), 1, "source:\n{src}");
+    }
+
+    /// Differential control: when the CREATION-site `h` is the
+    /// non-tautological `assert_eq!(compute(), 1)` and the later shadow `h`
+    /// is the tautological `assert!(true)`, the audit must follow lexical
+    /// capture to the first binding and report ZERO tautologies — it must not
+    /// "upgrade" to whichever shadow happens to contain a tautology.
+    #[test]
+    fn r9_p2_4_reversed_shadow_follows_creation_site_not_tautology() {
+        let src = r"#[test]
+fn r9_p2_4_reversed() {
+    let h = || assert_eq!(compute(), 1);
+    let f = async || h();
+    let fut = f();
+    let h = || assert!(true);
+    fut.await;
+}
+";
+        assert_eq!(tautological_count(src), 0, "source:\n{src}");
+    }
+
+    /// Shadowing at a LIVE call site still resolves the current binding: the
+    /// capture snapshots freeze each closure's free names, but a direct call
+    /// of the newest `h` walks the newest closure body.
+    #[test]
+    fn r9_p2_4_live_call_after_shadow_uses_current_binding() {
+        let src = r"#[test]
+fn r9_p2_4_live_shadow() {
+    let h = || assert!(true);
+    let h = || assert_eq!(1, 1);
+    h();
+}
+";
+        assert_eq!(tautological_count(src), 1, "source:\n{src}");
+    }
+
+    /// `closure_param_names` looks through nested tuple / ident patterns so
+    /// the captured-env swap can strip callee parameters.
+    #[test]
+    fn r9_p2_4_closure_param_names_nested_patterns() {
+        let closure: ExprClosure =
+            syn::parse_str("|a, (b, c), ref d| a + b + c + d").expect("closure parses");
+        assert_eq!(
+            closure_param_names(&closure),
+            vec![
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+                "d".to_string()
+            ]
+        );
+    }
 }
