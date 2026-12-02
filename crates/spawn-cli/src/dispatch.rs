@@ -844,8 +844,17 @@ fn now_ms() -> i64 {
 /// before the task went to a node is not sent. Any other order is
 /// submitted under the locks of the missions whose open tasks its session
 /// holds (`PostgresStore::session_local_submit`): while the session holds a
-/// task delivered to a node, only a stop or a discard reaches it.
-fn submit(store: &PostgresStore, principal: &Principal, order: Order) -> Result<bool, String> {
+/// task delivered to a node, only a stop or a discard reaches it. A task's
+/// delivery is fenced on `expected_remote_gen`, the generation of the
+/// agent's work returned from a node [`reconcile_before`] read
+/// ([`PostgresStore::task_delivery_submit_fenced`]): a return recorded
+/// since sends it to a later pass.
+fn submit(
+    store: &PostgresStore,
+    principal: &Principal,
+    order: Order,
+    expected_remote_gen: Option<i64>,
+) -> Result<bool, String> {
     let task = deliver::delivered_task(&order.key);
     let submission = Submission {
         agent_id: AgentId::new(order.agent_id).map_err(|error| error.to_string())?,
@@ -860,7 +869,7 @@ fn submit(store: &PostgresStore, principal: &Principal, order: Order) -> Result<
         return Ok(submitted.is_some());
     };
     let submitted = store
-        .task_delivery_submit(task, principal, &submission)
+        .task_delivery_submit_fenced(task, principal, &submission, expected_remote_gen)
         .map_err(|error| error.to_string())?;
     Ok(submitted.is_some())
 }
@@ -1325,9 +1334,13 @@ fn run_orders(
         // A task delivered here to an agent that ran work on a node first
         // takes that work into its branch here ([`reconcile_before`]); one
         // that cannot yet waits for a later pass.
+        let mut expected_remote_gen = None;
         if let Some(root) = root {
             match reconcile_before(store, root, &order) {
-                Ok(line) => lines.extend(line),
+                Ok((line, expected)) => {
+                    lines.extend(line);
+                    expected_remote_gen = expected;
+                }
                 Err(held) => {
                     lines.push(held);
                     continue;
@@ -1360,7 +1373,7 @@ fn run_orders(
         {
             lines.push(format!("deliver: {error}"));
         }
-        if submit(store, principal, order)? {
+        if submit(store, principal, order, expected_remote_gen)? {
             lines.push(line);
         } else if delivers {
             lines.push(format!(
@@ -1673,37 +1686,51 @@ pub(crate) fn fork_before_within(
     }
 }
 
+/// What a task's delivery here (a start, a resume or a typed task) was
+/// planned against: the line the reconciliation logged, if any, and the
+/// generation of the agent's work returned from a node it read first
+/// ([`reconcile_before`]), which the delivery's submit is fenced on.
+type Reconciled = (Option<String>, Option<i64>);
+
 /// Before a task is delivered here (a start, a resume or a typed task) to
-/// an agent that ran a task on a node (AR-5C), its branch here, and its
+/// an agent that ran work on a node (AR-5C), its branch here, and its
 /// mounted workspace, take the work collected onto the source's
 /// `spawn/<agent>` ([`crate::main_merge::reconcile_remote_work`]): a local
-/// checkpoint on the older head would fork the collected work. An agent
-/// that never ran one is not asked. A log line when the branch moved; an
-/// error (the log line) when the delivery waits for a later pass.
+/// checkpoint on the older head would fork the collected work. The
+/// generation of the agent's returned work
+/// ([`PostgresStore::agent_remote_return_gen`]) is read first, and the
+/// submit is fenced on it ([`submit`]): a return recorded after this read
+/// sends the delivery to a later pass, which brings the branch up first.
+/// An agent that never had work on a node is not reconciled. An error (the
+/// log line) when the delivery waits for a later pass.
 fn reconcile_before(
     store: &std::sync::Arc<PostgresStore>,
     root: &Path,
     order: &Order,
-) -> Result<Option<String>, String> {
+) -> Result<Reconciled, String> {
     let Some(task) = deliver::delivered_task(&order.key) else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let agent = order.agent_id.as_str();
     let held = |why: &str| format!("deliver: task #{task} waits: {why}; tried again next pass");
-    match store.agent_ran_remote_work(agent) {
-        Ok(true) => {}
-        Ok(false) => return Ok(None),
-        Err(error) => {
-            return Err(held(&format!(
-                "whether {agent} ran work on a node: {error}"
-            )));
-        }
+    let observed = store
+        .agent_remote_return_gen(agent)
+        .map_err(|error| held(&format!("{agent}'s work returned from a node: {error}")))?;
+    let ran = observed > 0
+        || store
+            .agent_ran_remote_work(agent)
+            .map_err(|error| held(&format!("whether {agent} ran work on a node: {error}")))?;
+    if !ran {
+        return Ok((None, Some(observed)));
     }
     match crate::main_merge::reconcile_remote_work(store, root, agent, &order.session_id) {
-        Ok(true) => Ok(Some(format!(
-            "deliver: task #{task}: {agent}'s branch here takes its work collected from a node"
-        ))),
-        Ok(false) => Ok(None),
+        Ok(true) => Ok((
+            Some(format!(
+                "deliver: task #{task}: {agent}'s branch here takes its work collected from a node"
+            )),
+            Some(observed),
+        )),
+        Ok(false) => Ok((None, Some(observed))),
         Err(error) => Err(held(&error)),
     }
 }

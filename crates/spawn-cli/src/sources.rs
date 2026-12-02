@@ -1230,6 +1230,21 @@ impl MissionWorkspaces {
         Ok(())
     }
 
+    /// [`Self::ensure_border`], a missing mirror's clone bounded by
+    /// `timeout` ([`ensure_mirror_within`]).
+    fn ensure_border_within(
+        root: &Path,
+        repo: &Path,
+        source: &str,
+        timeout: Duration,
+    ) -> Result<(), WorkspaceError> {
+        if repo.join("HEAD").is_file() {
+            return Ok(());
+        }
+        ensure_mirror_within(root, Some(source), timeout)?;
+        Ok(())
+    }
+
     /// Write `agent`'s D6 checkpoint into the mission mirror as
     /// `refs/heads/<agent>`, where the pusher reads it.
     fn export_branch(
@@ -1364,7 +1379,8 @@ impl MissionWorkspaces {
         let Some((repo, source)) = routed.mirror.clone() else {
             return Ok(false);
         };
-        Self::ensure_border(&self.root, &repo, &source)?;
+        let timeout = crate::push::REMOTE_RETURN_PROBE_TIMEOUT;
+        Self::ensure_border_within(&self.root, &repo, &source, timeout)?;
         let Some(published) = fetch_published(&repo, &source, agent)? else {
             return Ok(false);
         };
@@ -1434,11 +1450,38 @@ pub(crate) fn ensure_mirror(root: &Path, source: Option<&str>) -> Result<PathBuf
     mission_mirror(root, source).map_err(WorkspaceError::from)
 }
 
+/// [`ensure_mirror`] whose clone of a missing mirror is bounded by `timeout`
+/// ([`mission_mirror_within`]): what a collection and a reconciliation of
+/// work returned from a node (AR-5C) use, so a source that does not answer
+/// never stalls them; a mirror already there is used as it is.
+pub(crate) fn ensure_mirror_within(
+    root: &Path,
+    source: Option<&str>,
+    timeout: Duration,
+) -> Result<PathBuf, WorkspaceError> {
+    let Some(source) = source else {
+        return ensure_mirror(root, None);
+    };
+    mission_mirror_within(root, source, Some(timeout)).map_err(WorkspaceError::from)
+}
+
 /// [`ensure_mirror`] of a mission's `source`, telling a source that answered
 /// without `refs/heads/main` ([`MainUnread::NoMain`]) from any other
 /// failure: a fork refuses the first by name whatever D6 holds, and may
 /// start from D6's main only on the second (P2-4).
 pub(crate) fn mission_mirror(root: &Path, source: &str) -> Result<PathBuf, MainUnread> {
+    mission_mirror_within(root, source, None)
+}
+
+/// [`mission_mirror`], its clone (when the mirror is missing) bounded by
+/// `timeout` when one is given ([`crate::push::git_bounded`]): past it git
+/// and everything it started are killed and reaped, and the clone fails as
+/// any clone does, its partial directory and an emptied `.sources` gone.
+fn mission_mirror_within(
+    root: &Path,
+    source: &str,
+    timeout: Option<Duration>,
+) -> Result<PathBuf, MainUnread> {
     let mirror = mirror_path(root, Some(source)).map_err(MainUnread::Failed)?;
     let directory = root.join(".sources");
     std::fs::create_dir_all(&directory).map_err(|error| {
@@ -1452,16 +1495,18 @@ pub(crate) fn mission_mirror(root: &Path, source: &str) -> Result<PathBuf, MainU
     let source =
         MissionSource::parse(source).map_err(|error| MainUnread::Failed(unavailable(error)))?;
     let source = source.as_str();
-    if !mirror.exists()
-        && let Err(error) = git(&[
-            "clone",
-            "--quiet",
-            "--bare",
-            "--",
-            source,
-            &mirror.to_string_lossy(),
-        ])
-    {
+    let target = mirror.to_string_lossy().to_string();
+    let clone = ["clone", "--quiet", "--bare", "--", source, target.as_str()];
+    let cloned = if mirror.exists() {
+        Ok(())
+    } else if let Some(timeout) = timeout {
+        crate::push::git_bounded(&clone, timeout)
+            .map(|_| ())
+            .map_err(|unanswered| unavailable(unanswered.to_string()))
+    } else {
+        git(&clone).map(|_| ())
+    };
+    if let Err(error) = cloned {
         // A clone that failed leaves the directory it began in; the
         // mirror is then absent, not an empty repository a reader
         // would take for the source. `.sources` itself goes too when
@@ -4897,6 +4942,76 @@ mod tests {
         assert!(!store.list_refs(None).expect("list_refs").is_empty());
 
         let _ = std::fs::remove_dir_all(&tmpfs_dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A missing mirror's clone, bounded (`ensure_mirror_within`, what a
+    /// collection and a reconciliation use), ends within its bound against
+    /// a source that does not answer (here one whose
+    /// `objects/info/alternates` is a FIFO no one writes: a local clone
+    /// blocks reading it, as plain git shows), git killed with it, and
+    /// leaves neither a partial mirror nor an emptied `.sources`; once the
+    /// source answers, the same clone makes the mirror.
+    #[test]
+    fn a_bounded_mirror_clone_of_a_silent_source_leaves_nothing() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-silent-clone-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let git = |arguments: &[&str]| super::test_git(arguments).expect("git");
+        let seed = base.join("seed").to_string_lossy().to_string();
+        git(&["init", "-q", "--initial-branch=main", &seed]);
+        std::fs::write(base.join("seed/README.md"), "base\n").expect("write");
+        git(&["-C", &seed, "add", "-A"]);
+        git(&[
+            "-C",
+            &seed,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "base",
+        ]);
+        let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
+        let source = base.join("source.git").to_string_lossy().to_string();
+        git(&["clone", "-q", "--bare", &seed, &source]);
+        let alternates = Path::new(&source).join("objects/info/alternates");
+        std::fs::create_dir_all(alternates.parent().expect("info")).expect("info");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&alternates)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success(), "a FIFO no one writes");
+        let root = base.join("root");
+
+        let began = std::time::Instant::now();
+        let cloned =
+            super::ensure_mirror_within(&root, Some(&source), std::time::Duration::from_secs(1));
+        let took = began.elapsed();
+        assert!(
+            matches!(&cloned, Err(error) if error.to_string().contains("timed out")),
+            "{cloned:?}"
+        );
+        assert!(
+            took < std::time::Duration::from_millis(4500),
+            "ended in its bound: {took:?}"
+        );
+        assert!(
+            !root.join(".sources").exists(),
+            "no partial mirror, no emptied .sources"
+        );
+
+        std::fs::remove_file(&alternates).expect("the source answers again");
+        let mirror =
+            super::ensure_mirror_within(&root, Some(&source), std::time::Duration::from_secs(30))
+                .expect("cloned");
+        assert_eq!(super::ref_commit(&mirror, "refs/heads/main"), Some(head));
         let _ = std::fs::remove_dir_all(&base);
     }
 

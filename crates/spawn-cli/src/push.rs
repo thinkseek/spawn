@@ -83,23 +83,24 @@ pub(crate) const REMOTE_RETURN_PUSH_TIMEOUT: Duration = Duration::from_mins(1);
 const PIPE_DRAIN: Duration = Duration::from_secs(5);
 
 /// The longest one read of a source by a collector settling a return runs
-/// for (AR-5C: the fetch of `spawn/<agent>`, its `ls-remote`, the fetch of
-/// a bundle's base; [`git_bounded`]): past it git and everything it
+/// for (AR-5C: the clone of a missing mirror, the fetch of `spawn/<agent>`,
+/// its `ls-remote`, the fetch of a bundle's base; [`git_bounded`]): past it git and everything it
 /// started are killed, and the read is an error, tried again on a later
 /// pass, so an unanswering source never stalls a collection.
 pub(crate) const REMOTE_RETURN_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long a collector's reservation of a publication holds every other
 /// collector off (AR-5C, `spawn_remote_return_locks`): the push's bound
-/// and the two reads of the branch after it, each with its pipes' drain,
-/// and a margin past them.
+/// and three reads of the source (the clone of a missing mirror, the two
+/// reads of the branch after the push), each with its pipes' drain, and a
+/// margin past them.
 pub(crate) const REMOTE_RETURN_HOLD: Duration = Duration::from_mins(3);
 
 const _: () = assert!(
     REMOTE_RETURN_HOLD.as_secs()
         >= REMOTE_RETURN_PUSH_TIMEOUT.as_secs()
             + PIPE_DRAIN.as_secs()
-            + 2 * (REMOTE_RETURN_PROBE_TIMEOUT.as_secs() + PIPE_DRAIN.as_secs())
+            + 3 * (REMOTE_RETURN_PROBE_TIMEOUT.as_secs() + PIPE_DRAIN.as_secs())
             + 30
 );
 

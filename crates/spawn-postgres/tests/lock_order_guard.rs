@@ -2503,9 +2503,11 @@ fn mutation_orders_the_session_admission_lock_after_control_and_before_l3() {
     );
 }
 
-/// In `schema.sql` exactly the three functions that admit work into a
-/// session take its admission lock (AR-5C): a delivery to a node, a local
-/// delivery's command, and any other command into it.
+/// In `schema.sql` exactly the functions that admit work into a session,
+/// or record work admitted into it, take its admission lock (AR-5C): a
+/// delivery to a node, a local delivery's command and its record, any
+/// other command into it, and the commit of a node's returned work (whose
+/// checkpoint a local delivery to the agent's session must follow).
 #[test]
 fn only_what_admits_work_into_a_session_takes_its_admission_lock() {
     let mut takers: Vec<&str> = SCHEMA_SQL
@@ -2526,7 +2528,8 @@ fn only_what_admits_work_into_a_session_takes_its_admission_lock() {
             "spawn_session_local_submit",
             "spawn_task_delivered",
             "spawn_task_delivered_remote",
-            "spawn_task_delivery_submit"
+            "spawn_task_delivery_submit",
+            "spawn_task_remote_return_held"
         ]
     );
 }

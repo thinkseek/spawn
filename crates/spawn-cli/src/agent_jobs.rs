@@ -893,7 +893,11 @@ fn settle_reserved(
         // No source: nothing of it was ever pushed.
         return released(store, job, task, ReturnState::Publishing);
     };
-    let mirror = match crate::sources::ensure_mirror(root, Some(source)) {
+    let mirror = match crate::sources::ensure_mirror_within(
+        root,
+        Some(source),
+        crate::push::REMOTE_RETURN_PROBE_TIMEOUT,
+    ) {
         Ok(mirror) => mirror,
         Err(error) => return Some(Collected::Later(error.to_string())),
     };
@@ -1092,8 +1096,12 @@ fn deliver_work(
     returned: &AgentReturn,
     bundle: Option<&Path>,
 ) -> Result<Option<Result<bool, StoreError>>, Stop> {
-    let mirror = crate::sources::ensure_mirror(root, Some(source))
-        .map_err(|error| Stop::Later(error.to_string()))?;
+    let mirror = crate::sources::ensure_mirror_within(
+        root,
+        Some(source),
+        crate::push::REMOTE_RETURN_PROBE_TIMEOUT,
+    )
+    .map_err(|error| Stop::Later(error.to_string()))?;
     let path = mirror.to_string_lossy().to_string();
     if !ensure_base(&path, source, &facts.agent_id, &returned.base) {
         return Err(Stop::Later(format!(

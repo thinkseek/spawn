@@ -3560,6 +3560,188 @@ fn a_typed_delivery_not_yet_recorded_holds_off_its_siblings() {
     );
 }
 
+/// Agent job `job`'s return (completed at epoch 1, for `task`) reserved
+/// and committed by a collector: the agent's `node_returned` checkpoint
+/// recorded and the task reported.
+fn publish_return(store: &PostgresStore, task: i64, job: &str) {
+    let worker = worker_of(store, task);
+    let ours = writer("collector-a");
+    let head = "d".repeat(40);
+    assert_eq!(
+        store
+            .remote_return_reserve(task, job, 1, &head, &ours)
+            .expect("reserved"),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    let published = store
+        .remote_return_commit(NodeReturn {
+            task,
+            agent: &worker.1,
+            session: &worker.2,
+            job_id: job,
+            lease_epoch: 1,
+            artifact: spawn_core::event::ArtifactRef {
+                project: "missions".to_string(),
+                branch: spawn_core::id::BranchName::new(worker.1.as_str()).expect("a branch"),
+                commit: spawn_core::id::CommitId::new(head.as_str()).expect("a commit"),
+            },
+            report: "done",
+            writer: &ours,
+        })
+        .expect("committed");
+    assert!(
+        matches!(published, Publication::Recorded(Ok(true))),
+        "recorded and reported"
+    );
+}
+
+/// Whether an agent ever had work on a node, and the generation of the
+/// work it had returned (`spawn_agent_remote_return_gen`), are read from
+/// what no sweep prunes: once the settled job's ledger row is gone (as
+/// `spawn_gc_sweep` deletes it), the agent still ran remote work and its
+/// returned work's generation stands.
+#[test]
+fn an_agents_work_on_a_node_is_known_after_its_job_is_swept() {
+    let (store, schema) = store("rj_remote_history");
+    let (_, task, job) = completed_remote(&store, &schema, "agent-task-history1");
+    let agent = worker_of(&store, task).1;
+    assert_eq!(store.agent_remote_return_gen(&agent).expect("read"), 0);
+    assert!(
+        store.agent_ran_remote_work(&agent).expect("read"),
+        "delivered to a node"
+    );
+    publish_return(&store, task, &job);
+    let generation = store.agent_remote_return_gen(&agent).expect("read");
+    assert!(generation > 0, "its return recorded");
+    let swept = admin(&schema)
+        .execute("delete from spawn_remote_jobs where job_id = $1", &[&job])
+        .expect("swept");
+    assert_eq!(swept, 1, "the settled job's row");
+    assert!(
+        store.agent_ran_remote_work(&agent).expect("read"),
+        "still known once the ledger forgot the job"
+    );
+    assert_eq!(
+        store.agent_remote_return_gen(&agent).expect("read"),
+        generation,
+        "the generation stands"
+    );
+    assert!(
+        !store
+            .agent_ran_remote_work("agent_never_remote")
+            .expect("read"),
+        "an agent that never had work on a node"
+    );
+}
+
+/// A resident's local delivery is fenced on its work returned from a node
+/// (`spawn_task_delivery_submit`'s `p_expected_remote_gen`): planned before
+/// a sibling's return was recorded (the sibling reported, so no sibling is
+/// delivered any more), it is not submitted, and it is once planned
+/// against the newer generation. Nor is any submitted while a publication
+/// of the agent's returned work is reserved, even for a task cancelled
+/// since, until the reservation goes.
+#[test]
+fn a_local_delivery_is_fenced_on_the_agents_returned_work() {
+    let (store, schema) = store("rj_fenced_return");
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let remote = store
+        .task_assign(mission, "resident", "core", "fix it remotely", "default")
+        .expect("a task");
+    let local = store
+        .task_assign(mission, "resident", "core", "then this", "default")
+        .expect("a task");
+    let mut agent = agent_job("agent-task-fenced01", None);
+    agent.task_id = Some(remote);
+    agent.mission_id = Some(mission);
+    let remote_worker = worker_of(&store, remote);
+    let fence = worker_fence(&remote_worker);
+    assert!(
+        store
+            .task_delivered_remote(remote, &fence, &agent)
+            .expect("delivered")
+    );
+    completed_at(&schema, &agent.job_id, 1);
+    let resident = remote_worker.1.clone();
+    let observed = store.agent_remote_return_gen(&resident).expect("read");
+    assert_eq!(observed, 0);
+    publish_return(&store, remote, &agent.job_id);
+    let local_worker = worker_of(&store, local);
+    let deliver = |expected: Option<i64>| {
+        let action = json!({"type": "input", "text": "then this"});
+        store
+            .task_delivery_submit_fenced(
+                local,
+                &dispatcher(),
+                &command_to(&local_worker, &format!("deliver-{local}-0"), action),
+                expected,
+            )
+            .expect("submitted or refused")
+    };
+    assert_eq!(
+        deliver(Some(observed)),
+        None,
+        "planned before the sibling's return was recorded"
+    );
+    let fresh = store.agent_remote_return_gen(&resident).expect("read");
+    assert!(fresh > observed, "{fresh} > {observed}");
+    assert!(
+        deliver(Some(fresh)).is_some(),
+        "planned against the newer return"
+    );
+
+    // A reservation of the agent's returned work, on a task cancelled since.
+    let cancelled = store
+        .task_assign(mission, "resident", "core", "abandoned", "default")
+        .expect("a task");
+    let later = store
+        .task_assign(mission, "resident", "core", "and this", "default")
+        .expect("a task");
+    store.task_cancel(cancelled).expect("cancelled");
+    store
+        .task_cancel(local)
+        .expect("the first local task cancelled");
+    let mut client = admin(&schema);
+    client
+        .execute(
+            "insert into spawn_remote_return_locks
+                 (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id,
+                  fence_token, deadline_ms)
+             values ($1, 'agent-task-fenced02', 1, $2, 0, 'collector-a', 'fence-a',
+                     spawn_now_ms() + 600000)",
+            &[&cancelled, &"e".repeat(40)],
+        )
+        .expect("a reservation");
+    let later_worker = worker_of(&store, later);
+    let deliver_later = || {
+        let action = json!({"type": "input", "text": "and this"});
+        store
+            .task_delivery_submit_fenced(
+                later,
+                &dispatcher(),
+                &command_to(&later_worker, &format!("deliver-{later}-0"), action),
+                Some(fresh),
+            )
+            .expect("submitted or refused")
+    };
+    assert_eq!(
+        deliver_later(),
+        None,
+        "while a publication of the agent's work is reserved"
+    );
+    client
+        .execute(
+            "delete from spawn_remote_return_locks where task_id = $1",
+            &[&cancelled],
+        )
+        .expect("released");
+    assert!(deliver_later().is_some(), "once it is released");
+}
+
 /// `spawn_remote_return_locks` made by an earlier version is brought up
 /// to date in place by applying the schema again, every reservation it
 /// holds taken for `uncertain` (an earlier collector left a started local

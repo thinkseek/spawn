@@ -79,6 +79,23 @@ const LOCKS_SUBDIR: &str = "locks";
 const MOUNT_SUBDIR: &str = "mount";
 const NEAREST_POINTER_FILE: &str = ".nearest";
 const PENDING_TAG: &str = "pending-merge";
+/// The first field of a fast-forward marker ([`FastForward`]).
+const FAST_FORWARD_TAG: &str = "fast-forward-v1";
+/// What names a file `write_entry_from_cas` writes before renaming it into
+/// place ([`write_temp_path`]).
+const WRITE_TEMP_TAG: &str = "spawn-d6-write";
+
+/// A fast-forward of a mounted branch under way
+/// ([`D6Workspace::fast_forward_branch`]): the head and its tree it was
+/// written over, and the target and its tree, recorded before the
+/// workspace changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FastForward {
+    from_head: Digest,
+    from_tree: Digest,
+    target_head: Digest,
+    target_tree: Digest,
+}
 const COPIES_TAG: &str = "main-copies";
 const CONFLICT_READ_LIMIT: u64 = 64 << 20;
 const FLATTEN_CACHE_CAP: usize = 16;
@@ -976,17 +993,25 @@ impl<L: RefLedger> D6Workspace<L> {
 
     /// Fast-forward `branch` to `target_rev` (a commit this root's ledger
     /// already holds, imported from the source, [`Self::resolve_snapshot`]):
-    /// work collected elsewhere (AR-5C, a node's return
-    /// landed on the source's `spawn/<agent>`) that the branch here lacks.
-    /// Under the branch's lock: `false` when the branch does not exist or
-    /// holds the target already (at it or past it); an error when it has
-    /// diverged from the target (work of its own the target lacks), or when
-    /// the mounted `workspace` holds changes no checkpoint took (they would
-    /// be lost under the target's tree), or a conflicted merge of main
-    /// waits in it. `ready` is asked before anything changes (a refusal is
+    /// work collected elsewhere (AR-5C, a node's return landed on the
+    /// source's `spawn/<agent>`) that the branch here lacks. Under the
+    /// branch's lock: `false` when the branch does not exist or holds the
+    /// target already (at it or past it); an error when it has diverged
+    /// from the target (work of its own the target lacks), or when the
+    /// mounted `workspace` holds changes no checkpoint took (they would be
+    /// lost under the target's tree), or a conflicted merge of main waits
+    /// in it. `ready` is asked before anything changes (a refusal is
     /// [`MERGE_WAITS`]); then the mounted workspace, if any, is brought to
     /// the target's tree and the branch's ref moved to it, compare-and-swap
     /// from the head read under the lock. `true` once moved.
+    ///
+    /// Crash-safe: before the workspace changes, a marker
+    /// (`.fast-forward/<branch>`, [`FastForward`]) records the head and the
+    /// target, synced; it goes once the ref moved (or the head already
+    /// reaches its target). A fast-forward a crash cut short (the workspace
+    /// wholly or partly at the target, the ref still at the head) is taken
+    /// up again when every path of the workspace is the head's or the
+    /// marked target's; anything else in it fails closed as before.
     pub fn fast_forward_branch(
         &self,
         branch: &str,
@@ -1005,11 +1030,17 @@ impl<L: RefLedger> D6Workspace<L> {
         };
         let _lock = self.lock_branch(branch)?;
         self.refuse_stale(branch)?;
+        let marker = self.fast_forward_marker(branch)?;
         let Some(head) = self.branch_snapshot(branch)? else {
             return Ok(false);
         };
         let target = self.resolve_snapshot(target_rev)?;
         if self.is_ancestor(&target.id, &head.id)? {
+            if let Some(marker) = &marker
+                && self.is_ancestor(&marker.target_head, &head.id)?
+            {
+                self.clear_fast_forward(branch);
+            }
             return Ok(false);
         }
         if !self.is_ancestor(&head.id, &target.id)? {
@@ -1023,21 +1054,7 @@ impl<L: RefLedger> D6Workspace<L> {
             message: why,
         })?;
         if let Some(directory) = &directory {
-            if self.pending_merge(branch).is_some() {
-                return Err(WorkspaceError::Unavailable(format!(
-                    "{branch}'s workspace holds a merge of main to resolve: not fast-forwarded \
-                     to {target_rev}"
-                )));
-            }
-            let (work_tree, _) = self.mounted_work_tree(directory, &head.tree)?;
-            if work_tree != head.tree {
-                return Err(WorkspaceError::Unavailable(format!(
-                    "{branch}'s workspace holds changes no checkpoint took: not fast-forwarded \
-                     to {target_rev}"
-                )));
-            }
-            self.invalidate_stat_cache(branch, Some(directory));
-            apply_two_tree_update(&self.store, directory, &head.tree, &target.tree)?;
+            self.fast_forward_workspace(branch, directory, &head, &target, marker.as_ref())?;
         }
         let now_ms = self.commit_now_ms();
         if let Err(err) = self.commit_snapshot_cas(
@@ -1050,12 +1067,110 @@ impl<L: RefLedger> D6Workspace<L> {
             now_ms,
             "d6:fast_forward",
         ) {
-            return Err(match &directory {
-                Some(directory) => self.follow_moved_branch(branch, directory, &target.tree, &err),
-                None => err,
-            });
+            let Some(directory) = &directory else {
+                return Err(err);
+            };
+            let followed = self.follow_moved_branch(branch, directory, &target.tree, &err);
+            // The workspace followed a head that moved past the one the
+            // marker was written over: the marker has nothing left to say.
+            let moved_past = self
+                .branch_snapshot(branch)
+                .ok()
+                .flatten()
+                .is_some_and(|now| {
+                    now.id != head.id && matches!(self.is_ancestor(&head.id, &now.id), Ok(true))
+                });
+            if moved_past && !self.is_stale(branch) {
+                self.clear_fast_forward(branch);
+            }
+            return Err(followed);
         }
+        self.clear_fast_forward(branch);
         Ok(true)
+    }
+
+    /// The mounted `directory` of `branch` brought from `head` to
+    /// `target`'s tree ([`Self::fast_forward_branch`]): refused while a
+    /// conflicted merge of main waits in it, or while it holds changes no
+    /// checkpoint took, unless they are what a fast-forward from `head` a
+    /// crash cut short left (`marker`, [`Self::interrupted_fast_forward`]).
+    /// The marker for this one is written, synced, before anything on disk
+    /// changes, and the update starts from what the workspace holds, so a
+    /// whole or a partial earlier update converges on the target.
+    fn fast_forward_workspace(
+        &self,
+        branch: &str,
+        directory: &Path,
+        head: &LedgerSnapshot,
+        target: &LedgerSnapshot,
+        marker: Option<&FastForward>,
+    ) -> Result<(), WorkspaceError> {
+        if self.pending_merge(branch).is_some() {
+            return Err(WorkspaceError::Unavailable(format!(
+                "{branch}'s workspace holds a merge of main to resolve: not fast-forwarded to {}",
+                target.git_oid
+            )));
+        }
+        let resumed =
+            marker.filter(|marker| marker.from_head == head.id && marker.from_tree == head.tree);
+        if let Some(marker) = resumed {
+            self.sweep_fast_forward_temps(directory, marker)?;
+            self.invalidate_stat_cache(branch, Some(directory));
+        }
+        let (work_tree, _) = self.mounted_work_tree(directory, &head.tree)?;
+        if work_tree != head.tree && !self.interrupted_fast_forward(resumed, &work_tree)? {
+            return Err(WorkspaceError::Unavailable(format!(
+                "{branch}'s workspace holds changes no checkpoint took: not fast-forwarded to {}",
+                target.git_oid
+            )));
+        }
+        self.write_fast_forward(
+            branch,
+            &FastForward {
+                from_head: head.id.clone(),
+                from_tree: head.tree.clone(),
+                target_head: target.id.clone(),
+                target_tree: target.tree.clone(),
+            },
+        )?;
+        self.invalidate_stat_cache(branch, Some(directory));
+        apply_two_tree_update(&self.store, directory, &work_tree, &target.tree)?;
+        Ok(())
+    }
+
+    /// Whether `work_tree`, a mounted workspace's tree that is not its
+    /// head's, is what a fast-forward `marker` written over that head left
+    /// when a crash cut it short: every path is the head's entry or the
+    /// marked target's (an entry written or removed, or not yet). Any
+    /// other change (an edit, an untracked file) is work no checkpoint
+    /// took. No marker for this head: `false`.
+    fn interrupted_fast_forward(
+        &self,
+        marker: Option<&FastForward>,
+        work_tree: &Digest,
+    ) -> Result<bool, WorkspaceError> {
+        let Some(marker) = marker else {
+            return Ok(false);
+        };
+        let from = self
+            .store
+            .flatten_tree(&marker.from_tree)
+            .map_err(map_store_err)?;
+        let to = self
+            .store
+            .flatten_tree(&marker.target_tree)
+            .map_err(map_store_err)?;
+        let work = self.store.flatten_tree(work_tree).map_err(map_store_err)?;
+        Ok(from
+            .keys()
+            .chain(to.keys())
+            .chain(work.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .all(|key| {
+                let now = work.get(key);
+                now == from.get(key) || now == to.get(key)
+            }))
     }
 
     /// Resolve `rev` (40-hex commit OID, `refs/heads/<branch>`, or `<branch>`) to its [`LedgerSnapshot`].
@@ -3889,6 +4004,134 @@ impl<L: RefLedger> D6Workspace<L> {
         }
     }
 
+    // ---- Fast-forward marker ----
+
+    /// Where `branch`'s fast-forward marker lives: `None` for a name that
+    /// is no plain branch name (it never names a path outside the root).
+    fn fast_forward_path(&self, branch: &str) -> Option<PathBuf> {
+        (is_plain_name(branch) && !branch.starts_with('-'))
+            .then(|| self.root.join(".fast-forward").join(branch))
+    }
+
+    /// `branch`'s fast-forward marker ([`Self::fast_forward_branch`]), if
+    /// one was left: one that cannot be read or parsed is an error (failing
+    /// closed), never taken for none.
+    fn fast_forward_marker(&self, branch: &str) -> Result<Option<FastForward>, WorkspaceError> {
+        let Some(path) = self.fast_forward_path(branch) else {
+            return Err(WorkspaceError::Unavailable(format!(
+                "invalid branch name {branch}"
+            )));
+        };
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(WorkspaceError::Unavailable(format!(
+                    "read {}: {err}",
+                    path.display()
+                )));
+            }
+        };
+        let corrupt = || WorkspaceError::Unavailable(format!("{} is corrupt", path.display()));
+        let mut fields = nul_fields(&bytes);
+        if fields.next() != Some(FAST_FORWARD_TAG.as_bytes()) {
+            return Err(corrupt());
+        }
+        let mut digest = || {
+            fields
+                .next()
+                .and_then(|field| std::str::from_utf8(field).ok())
+                .and_then(|text| Digest::parse(text).ok())
+                .ok_or_else(corrupt)
+        };
+        Ok(Some(FastForward {
+            from_head: digest()?,
+            from_tree: digest()?,
+            target_head: digest()?,
+            target_tree: digest()?,
+        }))
+    }
+
+    /// Write `branch`'s fast-forward marker, synced to disk before it is
+    /// renamed into place, before the workspace changes; its temporary file
+    /// is removed when writing it fails.
+    fn write_fast_forward(&self, branch: &str, marker: &FastForward) -> Result<(), WorkspaceError> {
+        let Some(path) = self.fast_forward_path(branch) else {
+            return Err(WorkspaceError::Unavailable(format!(
+                "invalid branch name {branch}"
+            )));
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                WorkspaceError::Unavailable(format!("create {}: {err}", parent.display()))
+            })?;
+        }
+        let payload = format!(
+            "{FAST_FORWARD_TAG}\0{}\0{}\0{}\0{}\0",
+            marker.from_head, marker.from_tree, marker.target_head, marker.target_tree
+        );
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let written = fs::File::create(&tmp).and_then(|mut file| {
+            io::Write::write_all(&mut file, payload.as_bytes())?;
+            file.sync_all()
+        });
+        if let Err(err) = written.and_then(|()| fs::rename(&tmp, &path)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(WorkspaceError::Unavailable(format!(
+                "write {}: {err}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn clear_fast_forward(&self, branch: &str) {
+        if let Some(path) = self.fast_forward_path(branch) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Remove what a write a crash cut short left beside the entries a
+    /// fast-forward `marker` changes ([`write_temp_path`]'s names), so the
+    /// workspace is read for what it holds.
+    fn sweep_fast_forward_temps(
+        &self,
+        directory: &Path,
+        marker: &FastForward,
+    ) -> Result<(), WorkspaceError> {
+        let from = self
+            .store
+            .flatten_tree(&marker.from_tree)
+            .map_err(map_store_err)?;
+        let to = self
+            .store
+            .flatten_tree(&marker.target_tree)
+            .map_err(map_store_err)?;
+        let mut parents = BTreeSet::new();
+        for key in from.keys().chain(to.keys()) {
+            if from.get(key) == to.get(key) {
+                continue;
+            }
+            let path = TreePath::from_bytes(key.clone());
+            if path.is_safe()
+                && let Some(parent) = directory.join(path.as_path()).parent()
+            {
+                parents.insert(parent.to_path_buf());
+            }
+        }
+        for parent in parents {
+            let Ok(entries) = fs::read_dir(&parent) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if is_write_temp(entry.file_name().as_bytes()) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn shortest_markers(
         &self,
         sources: &[Digest],
@@ -5217,21 +5460,27 @@ fn write_entry_from_cas(
             WorkspaceError::Unavailable(format!("mkdir {}: {err}", parent.display()))
         })?;
     }
-    remove_path_nofollow(full)?;
     match entry.kind {
         TreeEntryKind::Gitlink => {
+            remove_path_nofollow(full)?;
             fs::create_dir_all(full)
                 .map_err(|err| WorkspaceError::Unavailable(format!("mkdir {rel}: {err}")))?;
             fs::set_permissions(full, fs::Permissions::from_mode(0o755))
                 .map_err(|err| WorkspaceError::Unavailable(format!("chmod {rel}: {err}")))?;
         }
+        // A link or a file is made under a fresh name beside it and renamed
+        // over what is there: a write a crash cuts short leaves the old
+        // entry or the new one whole, never part of one (a fast-forward
+        // takes the workspace up again on that, [`D6Workspace::fast_forward_branch`]).
         TreeEntryKind::Symlink => {
             let digest = entry.digest().ok_or_else(|| {
                 WorkspaceError::Unavailable(format!("symlink {rel} missing digest"))
             })?;
             let bytes = store.cas().read_blob(&digest).map_err(map_cas_err)?;
-            std::os::unix::fs::symlink(OsStr::from_bytes(&bytes), full)
+            let tmp = write_temp_path(full);
+            std::os::unix::fs::symlink(OsStr::from_bytes(&bytes), &tmp)
                 .map_err(|err| WorkspaceError::Unavailable(format!("symlink {rel}: {err}")))?;
+            rename_over(&tmp, full, rel)?;
         }
         TreeEntryKind::File | TreeEntryKind::Executable => {
             let mode = if entry.kind == TreeEntryKind::Executable {
@@ -5242,23 +5491,84 @@ fn write_entry_from_cas(
             let digest = entry
                 .digest()
                 .ok_or_else(|| WorkspaceError::Unavailable(format!("file {rel} missing digest")))?;
-            let mut out = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(full)
-                .map_err(|err| WorkspaceError::Unavailable(format!("create {rel}: {err}")))?;
-            store
-                .cas()
-                .stream_blob(&digest, &mut out)
-                .map_err(map_cas_err)?;
-            out.set_permissions(fs::Permissions::from_mode(mode))
-                .map_err(|err| WorkspaceError::Unavailable(format!("chmod {rel}: {err}")))?;
+            let tmp = write_temp_path(full);
+            if let Err(err) = write_blob_file(store, &tmp, &digest, mode, rel) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            rename_over(&tmp, full, rel)?;
         }
-        TreeEntryKind::Dir => {}
+        TreeEntryKind::Dir => remove_path_nofollow(full)?,
     }
     Ok(())
+}
+
+/// A fresh name beside `full` for its replacement to be made under before
+/// it is renamed over `full` (`.<name>.spawn-d6-write.<pid>.<n>`).
+fn write_temp_path(full: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut name = std::ffi::OsString::from(".");
+    name.push(full.file_name().unwrap_or_default());
+    name.push(format!(
+        ".{WRITE_TEMP_TAG}.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    full.with_file_name(name)
+}
+
+/// Whether `name` is one [`write_temp_path`] gives.
+fn is_write_temp(name: &[u8]) -> bool {
+    let tag = format!(".{WRITE_TEMP_TAG}.");
+    name.starts_with(b".")
+        && name
+            .windows(tag.len())
+            .any(|window| window == tag.as_bytes())
+}
+
+/// The blob `digest` written to the new file `path` with `mode`, never
+/// through a link.
+fn write_blob_file(
+    store: &CasMerkleStore,
+    path: &Path,
+    digest: &Digest,
+    mode: u32,
+    rel: &TreePath,
+) -> Result<(), WorkspaceError> {
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|err| WorkspaceError::Unavailable(format!("create {rel}: {err}")))?;
+    store
+        .cas()
+        .stream_blob(digest, &mut out)
+        .map_err(map_cas_err)?;
+    out.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|err| WorkspaceError::Unavailable(format!("chmod {rel}: {err}")))
+}
+
+/// `tmp` renamed over `full`: a directory there is removed first (a rename
+/// does not replace one); a file or a link is replaced at once. `tmp` is
+/// removed when that fails.
+fn rename_over(tmp: &Path, full: &Path, rel: &TreePath) -> Result<(), WorkspaceError> {
+    let directory_there = fs::symlink_metadata(full)
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+    let replaced = if directory_there {
+        remove_path_nofollow(full)
+    } else {
+        Ok(())
+    }
+    .and_then(|()| {
+        fs::rename(tmp, full)
+            .map_err(|err| WorkspaceError::Unavailable(format!("rename {rel}: {err}")))
+    });
+    if replaced.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    replaced
 }
 
 fn remove_path_nofollow(path: &Path) -> Result<(), WorkspaceError> {
@@ -5552,6 +5862,207 @@ mod tests {
         )
         .with_clock_ms(Arc::new(move || c.fetch_add(1_000, Ordering::Relaxed)));
         (scratch, cas, ledger, ws, clock_ms)
+    }
+
+    /// A branch `agent_ff` mounted at a checkpoint of its own (C1:
+    /// `README.md`, `gone.txt`, `kept.txt`), and a target descending from it
+    /// (branch `ff_target`, C2: `README.md` edited, `added.txt` added,
+    /// `gone.txt` removed): the workspace, its directory, C1 and C2.
+    fn fast_forward_fixture(
+        store: &D6Workspace<InMemoryRefLedger>,
+    ) -> (WorkspaceId, PathBuf, LedgerSnapshot, LedgerSnapshot) {
+        let branch = BranchName::new("agent_ff").expect("branch");
+        store.ensure_branch(&branch, None).expect("ensure_branch");
+        let ws = store.mount(&branch).expect("mount");
+        let dir = PathBuf::from(ws.path());
+        fs::write(dir.join("README.md"), "C1\n").expect("write");
+        fs::write(dir.join("gone.txt"), "going\n").expect("write");
+        fs::write(dir.join("kept.txt"), "kept\n").expect("write");
+        assert!(matches!(
+            store.checkpoint(&ws, "C1").expect("checkpoint"),
+            Commit::Created(_)
+        ));
+        let head = store
+            .branch_snapshot("agent_ff")
+            .expect("read")
+            .expect("C1");
+        let helper = BranchName::new("ff_target").expect("branch");
+        store
+            .ensure_branch(&helper, Some("agent_ff"))
+            .expect("fork");
+        let hw = store.mount(&helper).expect("mount");
+        let hdir = PathBuf::from(hw.path());
+        fs::write(hdir.join("README.md"), "C2\n").expect("write");
+        fs::write(hdir.join("added.txt"), "added\n").expect("write");
+        fs::remove_file(hdir.join("gone.txt")).expect("remove");
+        assert!(matches!(
+            store.checkpoint(&hw, "C2").expect("checkpoint"),
+            Commit::Created(_)
+        ));
+        let target = store
+            .branch_snapshot("ff_target")
+            .expect("read")
+            .expect("C2");
+        (ws, dir, head, target)
+    }
+
+    /// The marker a fast-forward of `agent_ff` from `head` to `target`
+    /// writes before it changes the workspace.
+    fn fast_forward_marker_of(head: &LedgerSnapshot, target: &LedgerSnapshot) -> FastForward {
+        FastForward {
+            from_head: head.id.clone(),
+            from_tree: head.tree.clone(),
+            target_head: target.id.clone(),
+            target_tree: target.tree.clone(),
+        }
+    }
+
+    /// `agent_ff` and its workspace at the target, its marker gone.
+    fn assert_fast_forwarded(
+        store: &D6Workspace<InMemoryRefLedger>,
+        dir: &Path,
+        target: &LedgerSnapshot,
+    ) {
+        let now = store
+            .branch_snapshot("agent_ff")
+            .expect("read")
+            .expect("head");
+        assert_eq!(now.id, target.id, "the branch at the target");
+        assert_eq!(
+            fs::read_to_string(dir.join("README.md")).expect("README"),
+            "C2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("added.txt")).expect("added"),
+            "added\n"
+        );
+        assert!(!dir.join("gone.txt").exists(), "removed");
+        assert_eq!(
+            fs::read_to_string(dir.join("kept.txt")).expect("kept"),
+            "kept\n"
+        );
+        assert_eq!(
+            store.fast_forward_marker("agent_ff").expect("read"),
+            None,
+            "the marker gone"
+        );
+        let leftovers: Vec<_> = fs::read_dir(dir)
+            .expect("list")
+            .flatten()
+            .filter(|entry| is_write_temp(entry.file_name().as_bytes()))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// A fast-forward a crash cut short after the workspace was brought to
+    /// the target, before the ref moved (its marker left), is taken up
+    /// again: the ref moves, the marker goes.
+    #[test]
+    fn a_fast_forward_cut_short_after_its_update_is_taken_up_again() {
+        let (_scratch, _cas, _ledger, store, _clock) = test_workspace();
+        let (ws, dir, head, target) = fast_forward_fixture(&store);
+        store
+            .write_fast_forward("agent_ff", &fast_forward_marker_of(&head, &target))
+            .expect("marker");
+        apply_two_tree_update(&store.store, &dir, &head.tree, &target.tree).expect("updated");
+        store.invalidate_stat_cache("agent_ff", Some(&dir));
+        assert!(
+            store
+                .fast_forward_branch("agent_ff", "ff_target", Some(&ws), &|| Ok(()))
+                .expect("taken up")
+        );
+        assert_fast_forwarded(&store, &dir, &target);
+    }
+
+    /// A fast-forward a crash cut short in the middle of its update (one
+    /// file written, one removed, one not yet added, a write's temporary
+    /// file left), its marker left, is taken up again and ends at the
+    /// target.
+    #[test]
+    fn a_fast_forward_cut_short_in_its_update_converges_on_the_target() {
+        let (_scratch, _cas, _ledger, store, _clock) = test_workspace();
+        let (ws, dir, head, target) = fast_forward_fixture(&store);
+        store
+            .write_fast_forward("agent_ff", &fast_forward_marker_of(&head, &target))
+            .expect("marker");
+        fs::write(dir.join("README.md"), "C2\n").expect("written");
+        fs::remove_file(dir.join("gone.txt")).expect("removed");
+        fs::write(dir.join(format!(".added.txt.{WRITE_TEMP_TAG}.1.0")), "add")
+            .expect("a write cut short");
+        store.invalidate_stat_cache("agent_ff", Some(&dir));
+        assert!(
+            store
+                .fast_forward_branch("agent_ff", "ff_target", Some(&ws), &|| Ok(()))
+                .expect("taken up")
+        );
+        assert_fast_forwarded(&store, &dir, &target);
+    }
+
+    /// A fast-forward a crash cut short after its ref moved, before its
+    /// marker went, leaves nothing behind: the next one finds the branch at
+    /// the target and removes the marker.
+    #[test]
+    fn a_fast_forward_cut_short_after_its_ref_moved_clears_its_marker() {
+        let (_scratch, _cas, _ledger, store, _clock) = test_workspace();
+        let (ws, dir, head, target) = fast_forward_fixture(&store);
+        assert!(
+            store
+                .fast_forward_branch("agent_ff", "ff_target", Some(&ws), &|| Ok(()))
+                .expect("moved")
+        );
+        store
+            .write_fast_forward("agent_ff", &fast_forward_marker_of(&head, &target))
+            .expect("the marker a crash left");
+        assert!(
+            !store
+                .fast_forward_branch("agent_ff", "ff_target", Some(&ws), &|| Ok(()))
+                .expect("at the target")
+        );
+        assert_fast_forwarded(&store, &dir, &target);
+    }
+
+    /// A marker never excuses work no checkpoint took: an untracked file,
+    /// an edit of a path the fast-forward does not touch, and a touched
+    /// path that is neither the head's nor the target's each fail closed,
+    /// nothing moved; once the workspace holds only what the fast-forward
+    /// wrote, it goes.
+    #[test]
+    fn a_fast_forward_marker_never_excuses_unrelated_changes() {
+        let (_scratch, _cas, _ledger, store, _clock) = test_workspace();
+        let (ws, dir, head, target) = fast_forward_fixture(&store);
+        store
+            .write_fast_forward("agent_ff", &fast_forward_marker_of(&head, &target))
+            .expect("marker");
+        fs::write(dir.join("README.md"), "C2\n").expect("half updated");
+        for (path, body, then) in [
+            ("notes.txt", "mine\n", None),
+            ("kept.txt", "edited\n", Some("kept\n")),
+            ("README.md", "neither\n", Some("C2\n")),
+        ] {
+            fs::write(dir.join(path), body).expect("a change");
+            store.invalidate_stat_cache("agent_ff", Some(&dir));
+            let refused = store.fast_forward_branch("agent_ff", "ff_target", Some(&ws), &|| Ok(()));
+            assert!(
+                matches!(&refused, Err(error) if error.to_string().contains("no checkpoint took")),
+                "{path}: {refused:?}"
+            );
+            let now = store
+                .branch_snapshot("agent_ff")
+                .expect("read")
+                .expect("head");
+            assert_eq!(now.id, head.id, "{path}: nothing moved");
+            match then {
+                Some(restored) => fs::write(dir.join(path), restored).expect("restore"),
+                None => fs::remove_file(dir.join(path)).expect("remove"),
+            }
+        }
+        store.invalidate_stat_cache("agent_ff", Some(&dir));
+        assert!(
+            store
+                .fast_forward_branch("agent_ff", "ff_target", Some(&ws), &|| Ok(()))
+                .expect("taken up")
+        );
+        assert_fast_forwarded(&store, &dir, &target);
     }
 
     #[test]
