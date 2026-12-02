@@ -2324,104 +2324,143 @@ mod tests {
         }
     }
 
-    /// The new predicate gates scheme preservation to the two standard
-    /// authorization headers, case-insensitively; every suffix/cookie
-    /// credential header is outside it.
+    /// R2 classification contract: the header decision site matches one
+    /// closed ADT, [`super::CredentialHeader`], returned by
+    /// [`super::classify_credential_header`]. The two RFC 7235
+    /// authorization headers, in any case, are `SchemeCarrying` (their
+    /// leading all-letter word is a preserved scheme); `Cookie` and every
+    /// `*-token`/`*-key`/`*-secret`/`*-password` name, in any case, are
+    /// `BareValue` (the value is secret from its first token); ordinary
+    /// headers classify as `None`. This rewrites the frozen R1 byte-predicate
+    /// pin (`qa_443_authorization_header_predicate_matches_only_the_two_headers`)
+    /// against the ADT the R2 `headers()` site actually matches on.
     #[test]
-    fn qa_443_authorization_header_predicate_matches_only_the_two_headers() {
+    fn qa_443_r2_classify_credential_header_reports_closed_shapes() {
         for name in [
-            &b"Authorization"[..],
-            &b"authorization"[..],
-            &b"AUTHORIZATION"[..],
+            "Authorization",
+            "authorization",
+            "AUTHORIZATION",
+            "Proxy-Authorization",
+            "proxy-authorization",
+            "PROXY-AUTHORIZATION",
         ] {
             assert!(
-                super::authorization_header(name),
-                "{name:?} is an auth header"
+                matches!(
+                    super::classify_credential_header(name),
+                    Some(super::CredentialHeader::SchemeCarrying)
+                ),
+                "{name:?} must classify SchemeCarrying"
             );
         }
         for name in [
-            &b"Proxy-Authorization"[..],
-            &b"proxy-authorization"[..],
-            &b"PROXY-AUTHORIZATION"[..],
+            "Cookie",
+            "cookie",
+            "COOKIE",
+            "X-Api-Key",
+            "x-api-key",
+            "X-API-KEY",
+            // The suffix matcher is byte-suffix based, so shorter names that
+            // still end in `-key`/`-token` etc. are credential headers too.
+            "Api-Key",
+            "X-Key",
+            "PRIVATE-TOKEN",
+            "private-token",
+            "X-Auth-Token",
+            "X-Foo-Token",
+            "X-Client-Secret",
+            "x-client-secret",
+            "X-Db-Password",
+            "X-Qux-Password",
         ] {
             assert!(
-                super::authorization_header(name),
-                "{name:?} is an auth header"
+                matches!(
+                    super::classify_credential_header(name),
+                    Some(super::CredentialHeader::BareValue)
+                ),
+                "{name:?} must classify BareValue"
             );
         }
         for name in [
-            &b"X-Api-Key"[..],
-            &b"PRIVATE-TOKEN"[..],
-            &b"X-Auth-Token"[..],
-            &b"X-Client-Secret"[..],
-            &b"X-Db-Password"[..],
-            &b"Cookie"[..],
-            &b"x-api-key"[..],
-            &b"Content-Type"[..],
+            "Content-Type",
+            "content-length",
+            "X-Custom-Header",
+            // Not the exact `authorization` name and no credential suffix.
+            "Authorizationish",
+            "Not-Authorization",
+            // Bare words without the required `-` suffix are ordinary names.
+            "Token",
+            "Key",
+            "Secret",
+            "Password",
         ] {
             assert!(
-                !super::authorization_header(name),
-                "{name:?} must not keep a scheme word"
+                super::classify_credential_header(name).is_none(),
+                "{name:?} must classify as an ordinary header (None)"
             );
         }
     }
 
-    /// #437 core contract: non-authorization credential headers shaped
-    /// `Name: <all-letter-token> <more value>` mask the FIRST (all-letter)
-    /// token. At the pinned production head the pre-fix behaviour kept that
-    /// token as a fake scheme and masked only the following word; these
-    /// exact renderings are the regression guard. Every case is also strict
-    /// idempotent.
+    /// #437 + #443 R2 core contract for `CredentialHeader::BareValue`
+    /// headers (everything except `Authorization`/`Proxy-Authorization`):
+    /// the value is secret from its first token. Under the R2 fail-closed
+    /// contract (`acd95438`), when the first value token is ASCII
+    /// all-letter and is followed by a horizontal space and a second value
+    /// token, BOTH tokens collapse into a single `[redacted]` marker so
+    /// the scheme-shaped first word cannot be mistaken for a preserved
+    /// auth scheme and leave the real second token raw (the Mac Fable R1
+    /// P1 leak). Exact renderings are the regression guard; every case is
+    /// also strict idempotent.
     #[test]
     fn qa_443_non_authorization_headers_mask_the_all_letter_first_token() {
         let r = REDACTED;
         // (input, exact expected rendering after the whole redactor pipeline,
-        //  the all-letter secret that must never survive)
-        let cases: &[(&str, String, &str)] = &[
+        //  raw tokens that must never survive as standalone words)
+        let cases: &[(&str, String, &[&str])] = &[
             (
                 "X-Api-Key: lettersonly more",
-                format!("X-Api-Key: {r} more"),
-                "lettersonly",
+                format!("X-Api-Key: {r}"),
+                &["lettersonly", "more"],
             ),
             (
                 "PRIVATE-TOKEN: alpha beta",
-                format!("PRIVATE-TOKEN: {r} beta"),
-                "alpha",
+                format!("PRIVATE-TOKEN: {r}"),
+                &["alpha", "beta"],
             ),
             (
                 "X-Auth-Token: word rest",
-                format!("X-Auth-Token: {r} rest"),
-                "word",
+                format!("X-Auth-Token: {r}"),
+                &["word", "rest"],
             ),
             (
                 "X-Client-Secret: word rest",
-                format!("X-Client-Secret: {r} rest"),
-                "word",
+                format!("X-Client-Secret: {r}"),
+                &["word", "rest"],
             ),
             (
                 "X-Db-Password: word rest",
-                format!("X-Db-Password: {r} rest"),
-                "word",
+                format!("X-Db-Password: {r}"),
+                &["word", "rest"],
             ),
             // A real cookie is `name=value`; the header pass masks the whole
-            // `session=lettersonly` value span (the `=` is not a stop).
+            // `session=lettersonly` value span (the `=` is not a stop and the
+            // first token is not all-letters because of the `=`).
             (
                 "Cookie: session=lettersonly",
                 format!("Cookie: {r}"),
-                "lettersonly",
+                &["lettersonly"],
             ),
             // A multi-pair cookie: the session credential goes; the unrelated
             // tracking pair is ordinary text and stays.
             (
                 "Cookie: session=lettersonly; tracking=zzz",
                 format!("Cookie: {r}; tracking=zzz"),
-                "lettersonly",
+                &["lettersonly"],
             ),
         ];
-        for (input, expected, secret) in cases {
+        for (input, expected, secrets) in cases {
             let once = redact(input);
-            assert_eq!(&once, expected, "exact rendering for {input:?}");
-            qa_443_assert_absent(&once, &[*secret], "qa_443 non-auth header");
+            assert_eq!(&once, expected, "R2 exact rendering for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_443 r2 bare-value header");
             assert!(
                 once.contains(REDACTED),
                 "a marker is expected for {input:?}"
@@ -2430,28 +2469,46 @@ mod tests {
         }
 
         // The literal issue #437 report string, inside a curl `-H` wrapper as
-        // the review encountered it: the all-letter token is the secret, the
-        // second word is value prose, and the header name, quotes and URL
-        // survive.
+        // the review encountered it. R2 collapses `lettersonly more` into one
+        // marker; the wrapping quotes and the URL survive.
         let curl = "curl -H 'X-Api-Key: lettersonly more' https://api.example/v1";
         let got = redact(curl);
         assert_eq!(
             got,
-            format!("curl -H 'X-Api-Key: {r} more' https://api.example/v1")
+            format!("curl -H 'X-Api-Key: {r}' https://api.example/v1")
         );
-        qa_443_assert_absent(&got, &["lettersonly"], "qa_443 issue-437 curl");
+        qa_443_assert_absent(&got, &["lettersonly", "more"], "qa_443 issue-437 curl R2");
         assert_eq!(redact(&got), got, "idempotent curl wrapper");
 
-        // A quoted header value whose first token is all letters and whose
-        // closing quote is a value stop keeps the quote and the trailing word.
-        let quoted = r#"X-Api-Key: "lettersonly more""#;
-        let got = redact(quoted);
-        assert!(
-            !got.contains("lettersonly"),
-            "quoted first token must be masked: {got:?}"
-        );
-        assert!(got.contains(REDACTED), "quoted case masks: {got:?}");
-        assert_eq!(redact(&got), got, "idempotent quoted header");
+        // Quote boundaries: the opening quote is stepped over into the
+        // preserved prefix and the closing quote is a value stop, so a
+        // quoted two-token value collapses to one marker BETWEEN the
+        // preserved quotes (double and single quoting).
+        let quoted_double = r#"X-Api-Key: "lettersonly more""#;
+        let got = redact(quoted_double);
+        assert_eq!(got, format!("X-Api-Key: \"{r}\""), "double-quoted value");
+        qa_443_assert_absent(&got, &["lettersonly", "more"], "qa_443 quoted header");
+        assert_eq!(redact(&got), got, "idempotent double-quoted header");
+
+        let quoted_single = "X-Api-Key: 'lettersonly more'";
+        let got = redact(quoted_single);
+        assert_eq!(got, format!("X-Api-Key: '{r}'"), "single-quoted value");
+        qa_443_assert_absent(&got, &["lettersonly", "more"], "qa_443 single-quoted");
+        assert_eq!(redact(&got), got, "idempotent single-quoted header");
+
+        // A quoted lone all-letter token is the whole secret and masks whole
+        // between its quotes; the unquoted single-token shape does the same.
+        let quoted_lone = r#"X-Api-Key: "lettersonly""#;
+        let got = redact(quoted_lone);
+        assert_eq!(got, format!("X-Api-Key: \"{r}\""), "quoted lone token");
+        assert!(got.contains(REDACTED), "quoted lone masks: {got:?}");
+        assert_eq!(redact(&got), got, "idempotent quoted lone token");
+
+        let lone = "X-Api-Key: lettersonly";
+        let once = redact(lone);
+        assert_eq!(once, format!("X-Api-Key: {r}"), "lone unquoted token");
+        assert_eq!(redact(&once), once, "lone token idempotent");
+        assert_eq!(redact(&redact(lone)), once, "lone token fixed point");
     }
 
     /// #437 counterpart contract: the two standard authorization headers keep
@@ -2566,7 +2623,14 @@ mod tests {
             ],
             "qa_443 mixed document",
         );
-        assert!(once.contains("X-Api-Key: [redacted] more"));
+        assert!(once.contains(
+            "X-Api-Key: [redacted]\n\
+             Authorization: Bearer [redacted]"
+        ));
+        // R2 collapses `lettersonly more` into the single header marker; the
+        // old R1 one-token rendering with a surviving ` more` is gone.
+        assert!(!once.contains("lettersonly"));
+        assert!(!once.contains("X-Api-Key: [redacted] more"));
         assert!(once.contains("Authorization: Bearer [redacted]"));
         assert!(once.contains("--password=[redacted]"));
         assert!(once.contains("token [redacted] seen"));
@@ -2575,5 +2639,256 @@ mod tests {
         assert!(once.contains("deploy "));
         assert!(once.contains(" now\n"));
         assert_eq!(redact(&once), once, "the whole document is idempotent");
+    }
+
+    // --- Independent QA R2 acceptance: Mac Fable Round-1 P1 regressions ---
+    //
+    // The R2 production fix (`acd95438`) unified the header decision onto
+    // `CredentialHeader::{SchemeCarrying, BareValue}` and made a BareValue
+    // header collapse an all-letter first token TOGETHER with the following
+    // token into one marker. The tests below pin the three exact P1 leak
+    // reports the Mac Fable CR found, the boundary edges the R2 contract
+    // names (mixed first token, LF vs TAB, quotes, lone token, three-token
+    // span), and the SchemeCarrying contrast. Every case is pinned to its
+    // exact whole-pipeline rendering and to strict
+    // `redact(redact(s)) == redact(s)` idempotency.
+
+    /// The three Mac Fable R1 P1 cases: a scheme-shaped all-letter first
+    /// token on a NON-authorization credential header must not leave the
+    /// real second token raw — both tokens collapse into one marker.
+    #[test]
+    fn qa_443_r2_mac_fable_p1_three_bare_header_leaks_collapse() {
+        let r = REDACTED;
+        // (input, exact expected rendering, raw fragments that must vanish)
+        let cases: &[(&str, String, &[&str])] = &[
+            (
+                "PRIVATE-TOKEN: Basic dXNlcjpwYXNz",
+                format!("PRIVATE-TOKEN: {r}"),
+                &["Basic", "dXNlcjpwYXNz"],
+            ),
+            (
+                "X-Api-Key: Token 0123456789abcdef0123",
+                format!("X-Api-Key: {r}"),
+                &["Token", "0123456789abcdef0123"],
+            ),
+            (
+                "X-Auth-Token: Bearer abc123",
+                format!("X-Auth-Token: {r}"),
+                &["Bearer", "abc123"],
+            ),
+        ];
+        for case in cases {
+            let input = case.0;
+            let expected = &case.1;
+            let secrets = case.2;
+            let once = redact(input);
+            assert_eq!(&once, expected, "P1 exact rendering for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_443 r2 Mac Fable P1");
+            assert_eq!(redact(&once), once, "P1 idempotency for {input:?}");
+            assert_eq!(
+                redact(&redact(input)),
+                once,
+                "P1 strict fixed point for {input:?}"
+            );
+        }
+
+        // The same three shapes inside real curl `-H` wrappers: the quoting
+        // and the URL survive; the whole two-token value collapses.
+        let curls: &[(&str, String, &[&str])] = &[
+            (
+                "curl -H 'PRIVATE-TOKEN: Basic dXNlcjpwYXNz' https://api.example/v1",
+                format!("curl -H 'PRIVATE-TOKEN: {r}' https://api.example/v1"),
+                &["Basic", "dXNlcjpwYXNz"],
+            ),
+            (
+                "curl -H \"X-Api-Key: Token 0123456789abcdef0123\" https://api.example/v1",
+                format!("curl -H \"X-Api-Key: {r}\" https://api.example/v1"),
+                &["Token", "0123456789abcdef0123"],
+            ),
+            (
+                "curl -H 'X-Auth-Token: Bearer abc123' https://api.example/v1",
+                format!("curl -H 'X-Auth-Token: {r}' https://api.example/v1"),
+                &["Bearer", "abc123"],
+            ),
+        ];
+        for case in curls {
+            let input = case.0;
+            let expected = &case.1;
+            let secrets = case.2;
+            let once = redact(input);
+            assert_eq!(&once, expected, "P1 curl exact rendering for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_443 r2 P1 curl wrapper");
+            assert_eq!(redact(&once), once, "P1 curl idempotency for {input:?}");
+        }
+    }
+
+    /// R2 boundary edges: a MIXED alphanumeric first token fails the
+    /// all-letter gate, so only that first token is masked and the following
+    /// word survives (the R1 one-token span); an LF byte is not a horizontal
+    /// space and stops the extension; TAB is a horizontal space and extends
+    /// it; quote bytes are stops that stay around the marker; a lone token
+    /// masks whole; a three-token value collapses exactly the first two;
+    /// and an already-redacted rendering is a fixed point.
+    #[test]
+    fn qa_443_r2_bare_value_boundaries_quotes_and_fixed_point() {
+        let r = REDACTED;
+
+        // Mixed alphanumeric first token (`abc123xyz`): not all letters, so
+        // the R1 first-token-only span is kept and `more` survives.
+        let mixed = "X-Api-Key: abc123xyz more";
+        let got = redact(mixed);
+        assert_eq!(got, format!("X-Api-Key: {r} more"));
+        qa_443_assert_absent(&got, &["abc123xyz"], "r2 mixed first token");
+        assert!(got.contains(" more"), "second prose token stays: {got:?}");
+        assert_eq!(redact(&got), got, "mixed-case idempotency");
+
+        // Newline boundary: LF is never the horizontal space that extends
+        // the collapse, so only `lettersonly` goes and the next paragraph
+        // (including its newline) survives byte-for-byte.
+        let newline_case = "X-Api-Key: lettersonly\nNext paragraph";
+        let got = redact(newline_case);
+        assert_eq!(got, format!("X-Api-Key: {r}\nNext paragraph"));
+        qa_443_assert_absent(&got, &["lettersonly"], "r2 LF boundary");
+        assert!(
+            got.contains("\nNext paragraph"),
+            "LF paragraph survives: {got:?}"
+        );
+        assert_eq!(redact(&got), got, "LF-boundary idempotency");
+
+        // TAB is a horizontal space (`' '`/`'\t'`): the collapse extends
+        // through the second token even with a tab separator.
+        let tab_case = "X-Api-Key: Token\t0123456789abcdef0123";
+        let got = redact(tab_case);
+        assert_eq!(got, format!("X-Api-Key: {r}"));
+        qa_443_assert_absent(&got, &["Token", "0123456789abcdef0123"], "r2 TAB boundary");
+        assert_eq!(redact(&got), got, "TAB-boundary idempotency");
+
+        // Quote boundaries: quotes are value stops and are preserved around
+        // the single marker; both tokens inside the quotes collapse.
+        let quoted_cases: &[(&str, String)] = &[
+            (
+                r#"X-Api-Key: "lettersonly more""#,
+                format!("X-Api-Key: \"{r}\""),
+            ),
+            ("X-Api-Key: 'lettersonly more'", format!("X-Api-Key: '{r}'")),
+            (r#"X-Api-Key: "lettersonly""#, format!("X-Api-Key: \"{r}\"")),
+            ("X-Api-Key: 'lettersonly'", format!("X-Api-Key: '{r}'")),
+        ];
+        for (input, expected) in quoted_cases {
+            let got = redact(input);
+            assert_eq!(&got, expected, "quote boundary rendering for {input:?}");
+            qa_443_assert_absent(&got, &["lettersonly", "more"], "r2 quote boundary");
+            assert_eq!(redact(&got), got, "quote idempotency for {input:?}");
+        }
+
+        // Lone unquoted all-letter token with no second token masks whole.
+        let lone = "X-Api-Key: lettersonly";
+        let once = redact(lone);
+        assert_eq!(once, format!("X-Api-Key: {r}"));
+        assert_eq!(redact(&once), once, "lone-token idempotency");
+        assert_eq!(redact(&redact(lone)), once, "lone-token fixed point");
+
+        // Three tokens: the R2 extension reaches exactly the SECOND token's
+        // end; a third token remains ordinary value prose (no over-collapse).
+        let three = "X-Api-Key: lettersonly more rest";
+        let got = redact(three);
+        assert_eq!(got, format!("X-Api-Key: {r} rest"));
+        qa_443_assert_absent(&got, &["lettersonly", "more"], "r2 three-token span");
+        assert!(got.contains(" rest"), "third token survives: {got:?}");
+        assert_eq!(redact(&got), got, "three-token idempotency");
+
+        // An already-redacted BareValue rendering with a trailing word is
+        // untouched by another pass (the marker span equals REDACTED).
+        let already = format!("X-Api-Key: {r} rest");
+        assert_eq!(redact(&already), already, "already-redacted stable");
+    }
+
+    /// The ADT split is load-bearing: the SAME `Basic <cred>` /
+    /// `Bearer <token>` shape on `Authorization` / `Proxy-Authorization`
+    /// keeps the scheme word (`SchemeCarrying`), while on a BareValue header
+    /// the scheme-shaped word is the first secret token and collapses with
+    /// the credential. This contrast is exactly why the three P1 strings
+    /// leak on non-auth headers but not on the two standard auth headers.
+    #[test]
+    fn qa_443_r2_scheme_carrying_headers_preserve_scheme_word_contrast() {
+        let r = REDACTED;
+        let scheme_cases: &[(&str, String, &[&str])] = &[
+            (
+                "Authorization: Basic dXNlcjpwYXNz",
+                format!("Authorization: Basic {r}"),
+                &["dXNlcjpwYXNz"],
+            ),
+            (
+                "Proxy-Authorization: Basic dXNlcjpwYXNz",
+                format!("Proxy-Authorization: Basic {r}"),
+                &["dXNlcjpwYXNz"],
+            ),
+            // A long Bearer token is also consumed by the dedicated bearer
+            // pass first; the scheme word still survives either way.
+            (
+                "Authorization: Bearer abc12345",
+                format!("Authorization: Bearer {r}"),
+                &["abc12345"],
+            ),
+            // A short Bearer token (below the bearer pass's 8-char floor) is
+            // masked by the header pass's SchemeCarrying scheme skip.
+            (
+                "Proxy-Authorization: Bearer abc123",
+                format!("Proxy-Authorization: Bearer {r}"),
+                &["abc123"],
+            ),
+            // Case-insensitive header/scheme matching preserves original case.
+            (
+                "authorization: basic dXNlcjpwYXNz",
+                format!("authorization: basic {r}"),
+                &["dXNlcjpwYXNz"],
+            ),
+        ];
+        for case in scheme_cases {
+            let input = case.0;
+            let expected = &case.1;
+            let secrets = case.2;
+            let once = redact(input);
+            assert_eq!(&once, expected, "SchemeCarrying exact for {input:?}");
+            let scheme_word = input
+                .split_once(':')
+                .map(|(_, value)| value.trim_start())
+                .and_then(|value| value.split_whitespace().next())
+                .unwrap_or("");
+            assert!(
+                !scheme_word.is_empty() && once.contains(scheme_word),
+                "scheme word {scheme_word:?} must be preserved in {once:?}"
+            );
+            qa_443_assert_absent(&once, secrets, "qa_443 r2 SchemeCarrying");
+            assert_eq!(redact(&once), once, "SchemeCarrying idempotency");
+        }
+
+        // The identical value shapes on BareValue headers collapse the
+        // scheme-shaped word TOO — the contrast half of the ADT.
+        let bare_contrast: &[(&str, &str)] = &[
+            (
+                "PRIVATE-TOKEN: Basic dXNlcjpwYXNz",
+                "PRIVATE-TOKEN: [redacted]",
+            ),
+            ("X-Auth-Token: Bearer abc123", "X-Auth-Token: [redacted]"),
+        ];
+        for (input, expected) in bare_contrast {
+            let once = redact(input);
+            assert_eq!(once, *expected, "BareValue contrast exact for {input:?}");
+            assert!(
+                !once.contains("Basic") && !once.contains("Bearer"),
+                "the scheme-shaped first token must collapse on a BareValue header: {once:?}"
+            );
+            qa_443_assert_absent(
+                &once,
+                if input.contains("Basic") {
+                    &["Basic", "dXNlcjpwYXNz"]
+                } else {
+                    &["Bearer", "abc123"]
+                },
+                "qa_443 r2 BareValue contrast",
+            );
+            assert_eq!(redact(&once), once, "BareValue contrast idempotency");
+        }
     }
 }
