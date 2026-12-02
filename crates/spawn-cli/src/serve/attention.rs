@@ -536,12 +536,15 @@ fn question(facts: &Facts, observation: &Observation, turn: &Value, said: Option
         .or(facts.observation_at_ms);
     let said = said.filter(|said| said.reply.is_some());
     let (text, source, human) = if let Some(said) = said {
-        let reply = spawn_core::redact::redact(said.reply.as_deref().unwrap_or(""));
+        // The filter above keeps only a `Said` whose `reply` is `Some`, so
+        // map the `Option<&str>` through the redactor directly; there is no
+        // empty-string fallback to reach.
+        let reply = said.reply.as_deref().map(spawn_core::redact::redact);
         let human = said
             .human
             .as_ref()
             .map(|(text, at_ms)| (spawn_core::redact::redact(text), *at_ms));
-        (Some(reply), Some("transcript"), human)
+        (reply, Some("transcript"), human)
     } else {
         let screen = observation
             .evidence
