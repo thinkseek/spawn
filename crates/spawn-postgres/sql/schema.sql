@@ -12769,12 +12769,16 @@ declare
     v_old spawn_remote_jobs;
     v_ckpt spawn_remote_checkpoints;
     v_target spawn_node_state;
-    v_existing_successor text;
+    v_existing spawn_remote_jobs;
     v_origin_node text;
     v_origin_name text := 'control';
+    v_event_name text := 'control';
     v_fenced_epoch bigint;
     v_spec jsonb;
+    v_problem text;
+    v_effective_target text;
     v_excluded text[];
+    v_cand spawn_remote_jobs;
     v_facts jsonb := '[]'::jsonb;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
@@ -12786,6 +12790,10 @@ begin
     -- predicate `spawn_remote_agent_job_problem` applies to `job_id`).
     if coalesce(p_new_job_id, '') !~ '^[a-z0-9][a-z0-9_-]{7,63}$'
        or (p_recovery_spec is not null and jsonb_typeof(p_recovery_spec) is distinct from 'object') then
+        return jsonb_build_object('ok', false, 'error', 'bad_request');
+    end if;
+    -- R3-2: the explicit target parameter, when present, is a non-empty id.
+    if p_target_node_id is not null and p_target_node_id = '' then
         return jsonb_build_object('ok', false, 'error', 'bad_request');
     end if;
 
@@ -12801,11 +12809,13 @@ begin
         return jsonb_build_object('ok', false, 'error', 'already_succeeded');
     end if;
 
-    -- R2-5: single-successor idempotency. The partial unique index
+    -- R2-5/R3-5: single-successor idempotency. The partial unique index
     -- `spawn_remote_jobs_recovered_from_unique` is the hard guarantee; this
-    -- lookup lets a lost-response retry return the first successor and emit
-    -- neither a second job nor a second recovery event.
-    select j.job_id into v_existing_successor
+    -- lookup lets a lost-response retry return the canonical first successor
+    -- and emit neither a second job nor a second recovery event. The full
+    -- row is fetched so the dedup answer carries the successor's canonical
+    -- pin and embedded recovery plan (a retry may name a different target).
+    select j.* into v_existing
       from spawn_remote_jobs j
      where (j.spec ->> 'recovered_from_job_id') = p_job_id
      limit 1;
@@ -12819,9 +12829,11 @@ begin
             'ok', true,
             'dedup', true,
             'old_job_id', p_job_id,
-            'new_job_id', v_existing_successor,
+            'new_job_id', v_existing.job_id,
             'fenced_epoch', v_old.lease_epoch,
-            'checkpoint', to_jsonb(v_ckpt)
+            'checkpoint', to_jsonb(v_ckpt),
+            'target_node_id', v_existing.spec ->> 'target_node_id',
+            'recovery_plan', coalesce(v_existing.spec -> 'recovery_plan', 'null'::jsonb)
         );
     end if;
 
@@ -12841,25 +12853,134 @@ begin
         return jsonb_build_object('ok', false, 'error', 'no_checkpoint');
     end if;
 
-    -- R2-2: validate an explicit pin BEFORE fencing/cancelling `v_old`.
-    -- This is a plain read of the node row (no `for update` row lock), so the
-    -- lock order stays safe against `spawn_node_gw_beat`, which locks the
-    -- node row before the job rows. Every rejection below returns before any
-    -- write to `v_old`; the job row lock taken above is released at commit of
-    -- the implicit read-only transaction, so the old job is untouched.
-    if p_target_node_id is not null then
-        select n.* into v_target from spawn_node_state n where n.node_id = p_target_node_id;
+    -- R3-1: build the merged successor spec and rewrite `inputs.terminal` to
+    -- the NEW job id BEFORE any fencing or other write, then validate the
+    -- complete successor against the same runtime-2 contract the enqueue
+    -- path applies. A malformed recovery spec (`{"inputs":{}}`, non-object
+    -- inputs, bad prompt_mode, ...) returns `bad_request` with the predicate
+    -- reason and leaves `v_old` exactly as it was.
+    v_spec := coalesce(v_old.spec, '{}'::jsonb)
+              || coalesce(p_recovery_spec, '{}'::jsonb)
+              || jsonb_build_object(
+                  'recovered_from_job_id', p_job_id,
+                  'checkpoint', to_jsonb(v_ckpt)
+              );
+    if jsonb_typeof(v_spec -> 'inputs') is distinct from 'object' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', 'inputs');
+    end if;
+    -- `create_if_missing = true` keeps a spec whose inputs object exists
+    -- well-formed; the object guard above is what makes a missing/non-object
+    -- `inputs` fail instead of corrupting the merge.
+    v_spec := jsonb_set(v_spec, '{inputs,terminal}', to_jsonb(p_new_job_id), true);
+    if jsonb_typeof(v_spec -> 'inputs') is distinct from 'object' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', 'inputs');
+    end if;
+    v_problem := spawn_remote_agent_job_problem(jsonb_build_object(
+        'job_id', p_new_job_id,
+        'kind', 'agent',
+        'spec', v_spec,
+        'cost', coalesce(v_old.cost, '{}'::jsonb),
+        'attended_on', v_old.attended_on
+    ));
+    if v_problem is not null then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', v_problem);
+    end if;
+
+    -- R3-2: the pin carried inside `p_recovery_spec` must be a JSON string
+    -- (or JSON null) and non-empty; when the explicit parameter is also
+    -- present the two must name the same node. The effective pin is the
+    -- parameter, else the spec pin; an absent/null pin strips any stale pin
+    -- inherited from the old spec so an unpinned recovery is never trapped
+    -- by a predecessor's target.
+    if p_recovery_spec ? 'target_node_id' then
+        if jsonb_typeof(p_recovery_spec -> 'target_node_id') not in ('null', 'string')
+           or (jsonb_typeof(p_recovery_spec -> 'target_node_id') = 'string'
+               and (p_recovery_spec ->> 'target_node_id') = '') then
+            return jsonb_build_object('ok', false, 'error', 'bad_request');
+        end if;
+        if p_target_node_id is not null
+           and (p_recovery_spec ->> 'target_node_id') is not null
+           and p_target_node_id is distinct from (p_recovery_spec ->> 'target_node_id') then
+            return jsonb_build_object('ok', false, 'error', 'bad_request');
+        end if;
+    end if;
+    v_effective_target := coalesce(p_target_node_id, p_recovery_spec ->> 'target_node_id');
+    if v_effective_target is not null then
+        v_spec := v_spec || jsonb_build_object('target_node_id', v_effective_target);
+    else
+        v_spec := v_spec - 'target_node_id';
+    end if;
+    -- Final contract check on the normalized spec (the pin is a top-level
+    -- key the problem predicate ignores, but the merged inputs are final).
+    v_problem := spawn_remote_agent_job_problem(jsonb_build_object(
+        'job_id', p_new_job_id,
+        'kind', 'agent',
+        'spec', v_spec,
+        'cost', coalesce(v_old.cost, '{}'::jsonb),
+        'attended_on', v_old.attended_on
+    ));
+    if v_problem is not null then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', v_problem);
+    end if;
+
+    -- R3-3: the exclusion set is fixed BEFORE the fence. A recovery onto a
+    -- node the old job already excludes (a prior host fault) is refused
+    -- pre-write; otherwise the origin node is appended when the destination
+    -- differs from it and it is not already excluded.
+    v_excluded := coalesce(v_old.excluded_nodes, '{}');
+    if v_effective_target is not null and v_effective_target = any(v_excluded) then
+        return jsonb_build_object('ok', false, 'error', 'ineligible_target');
+    end if;
+    v_origin_node := v_old.node_id;
+    if v_origin_node is not null
+       and v_effective_target is distinct from v_origin_node
+       and not (v_origin_node = any(v_excluded)) then
+        v_excluded := array_append(v_excluded, v_origin_node);
+    end if;
+
+    -- The synthetic successor row handed to the owner-5A admission
+    -- predicate: new id/spec, the old cost/requires/attendance binding and
+    -- the freshly computed exclusion set.
+    v_cand := v_old;
+    v_cand.job_id := p_new_job_id;
+    v_cand.kind := 'agent';
+    v_cand.spec := v_spec;
+    v_cand.requires := coalesce(v_old.requires, '{}'::jsonb);
+    v_cand.cost := coalesce(v_old.cost, '{}'::jsonb);
+    v_cand.excluded_nodes := v_excluded;
+
+    -- R3-2: pre-write eligibility via PLAIN node reads (no `for update`),
+    -- so the lock order stays safe against `spawn_node_gw_beat`, which locks
+    -- the node row before the job rows. Every rejection below returns before
+    -- the fence UPDATE; the `v_old` row lock is released at commit and the
+    -- old job is untouched.
+    if v_effective_target is not null then
+        select n.* into v_target from spawn_node_state n where n.node_id = v_effective_target;
         if not found
            or v_target.status is distinct from 'active'
            or v_target.drained
            or v_target.degraded
            or v_target.cell_id is distinct from v_old.cell_id
-           or (v_old.attended_on is not null and v_target.name is distinct from v_old.attended_on) then
+           or not spawn_node_admits(v_target.name, v_target.spec, v_cand) then
             return jsonb_build_object('ok', false, 'error', 'ineligible_target');
         end if;
+        v_event_name := v_target.name;
+    elsif v_old.attended_on is not null then
+        -- An unpinned attended recovery can only land on the operator's own
+        -- named node (owner decision 5A); it must not be excluded.
+        select n.* into v_target from spawn_node_state n where n.name = v_old.attended_on;
+        if not found
+           or v_target.status is distinct from 'active'
+           or v_target.drained
+           or v_target.degraded
+           or v_target.cell_id is distinct from v_old.cell_id
+           or (v_target.node_id = any(v_excluded))
+           or not spawn_node_admits(v_target.name, v_target.spec, v_cand) then
+            return jsonb_build_object('ok', false, 'error', 'ineligible_target');
+        end if;
+        v_event_name := v_target.name;
     end if;
 
-    v_origin_node := v_old.node_id;
     v_fenced_epoch := v_old.lease_epoch;
     if v_origin_node is not null then
         select n.name into v_origin_name from spawn_node_state n where n.node_id = v_origin_node;
@@ -12889,29 +13010,6 @@ begin
         ));
     end if;
 
-    v_spec := coalesce(v_old.spec, '{}'::jsonb)
-              || coalesce(p_recovery_spec, '{}'::jsonb)
-              || jsonb_build_object(
-                  'recovered_from_job_id', p_job_id,
-                  'checkpoint', to_jsonb(v_ckpt)
-              );
-    -- R2-1: restore the runtime-2 contract `inputs.terminal == job_id` on the
-    -- successor. The copied inputs still name the OLD job id; without this
-    -- rewrite the successor's model.usage attribution and terminal handshake
-    -- would target the fenced predecessor. `create_if_missing = true` keeps a
-    -- spec whose inputs object exists (validated above) well-formed.
-    v_spec := jsonb_set(v_spec, '{inputs,terminal}', to_jsonb(p_new_job_id), true);
-    if p_target_node_id is not null then
-        v_spec := v_spec || jsonb_build_object('target_node_id', p_target_node_id);
-    end if;
-
-    v_excluded := coalesce(v_old.excluded_nodes, '{}');
-    if v_origin_node is not null
-       and p_target_node_id is distinct from v_origin_node
-       and not (v_origin_node = any(v_excluded)) then
-        v_excluded := array_append(v_excluded, v_origin_node);
-    end if;
-
     insert into spawn_remote_jobs (
         job_id, kind, cell_id, priority, judging_id, mission_id, task_id,
         spec, requires, cost, base_commit, excluded_nodes, max_attempts,
@@ -12923,11 +13021,11 @@ begin
     );
 
     v_facts := v_facts || jsonb_build_array(jsonb_build_object(
-        'name', coalesce((select n.name from spawn_node_state n where n.node_id = p_target_node_id), 'control'),
+        'name', v_event_name,
         'type', 'remote_job.recovery_enqueued',
         'fields', jsonb_build_object(
             'old_job_id', p_job_id, 'new_job_id', p_new_job_id,
-            'target_node_id', p_target_node_id, 'snapshot_digest', v_ckpt.snapshot_digest,
+            'target_node_id', v_effective_target, 'snapshot_digest', v_ckpt.snapshot_digest,
             'turn_seq', v_ckpt.turn_seq
         ),
         'key', 'remote_job:' || p_new_job_id || ':recovery'
@@ -12940,7 +13038,9 @@ begin
         'old_job_id', p_job_id,
         'new_job_id', p_new_job_id,
         'fenced_epoch', v_fenced_epoch,
-        'checkpoint', to_jsonb(v_ckpt)
+        'checkpoint', to_jsonb(v_ckpt),
+        'target_node_id', v_effective_target,
+        'recovery_plan', coalesce(v_spec -> 'recovery_plan', 'null'::jsonb)
     );
 end $$;
 

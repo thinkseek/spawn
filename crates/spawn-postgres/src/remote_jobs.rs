@@ -2616,6 +2616,25 @@ impl PostgresStore {
         )
     }
 
+    /// The canonical recovery successor of `old_job_id`, if one was already
+    /// inserted (the partial unique index
+    /// `spawn_remote_jobs_recovered_from_unique` guarantees at most one). The
+    /// CLI checks this BEFORE planning so a lost-response retry — even one
+    /// naming a different `--target-node` — prints the canonical successor's
+    /// pin and plan instead of driving a second recovery.
+    pub fn remote_job_recovery_successor(
+        &self,
+        old_job_id: &str,
+    ) -> Result<Option<RemoteJob>, StoreError> {
+        self.query_opt_json(
+            "select to_jsonb(j) from spawn_remote_jobs j \
+              where (j.spec ->> 'recovered_from_job_id') = $1 limit 1",
+            &[&old_job_id],
+        )?
+        .map(decode)
+        .transpose()
+    }
+
     /// Recent remote jobs of `kind`, newest first, bounded by `limit`.
     pub fn remote_jobs_recent(
         &self,

@@ -7565,3 +7565,514 @@ fn r2_3_pinned_host_fault_dead_letters_while_unpinned_fails_over() {
     ));
     assert_eq!(gb, vec![(ju.to_string(), 3)]);
 }
+
+// ── PR#400 R3: merged-spec gate, pin normalization and pre-fence target
+//    validation, exclusion sets and canonical dedup (2026-12-02) ─────────
+
+/// A complete valid runtime-2 `inputs` object for the unattended c0 claude
+/// oneshot fixture ([`agent_job`]), with `terminal` set to the proposed
+/// successor id; `spawn_remote_job_recover` rewrites it to the new job id
+/// before the problem gate anyway.
+fn r3_valid_inputs(new_job: &str) -> Value {
+    json!({
+        "engine": "claude",
+        "terminal": new_job,
+        "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+        "prompt_mode": "oneshot",
+    })
+}
+
+/// R3-1/R3-2 (SQL half): the merged successor spec passes the strict
+/// runtime-2 problem gate BEFORE any fence; malformed merged inputs return
+/// the predicate reason (`engine`/`inputs`/`prompt_mode`); an empty or
+/// conflicting pin is a bare `bad_request`; and pin normalization plus the
+/// plain-read eligibility arms reject cross-cell, runtime-1 and
+/// non-sandbox nodes as `ineligible_target`. Every rejection leaves the
+/// single leased + checkpointed J0 untouched at epoch 1.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r3_recover_validates_merged_spec_and_pins_before_fence() {
+    let (owner, schema) = store("rj_r3_spec");
+    let mut client = admin(&schema);
+    let sha = "9".repeat(64);
+    let node_a = enroll_agent_sandbox_node_cell(&owner, "r3s_a", 90, "c0", &sha);
+    let node_b = enroll_agent_sandbox_node_cell(&owner, "r3s_b", 91, "c0", &sha);
+    let node_c1 = enroll_agent_sandbox_node_cell(&owner, "r3s_c1", 92, "c1", &sha);
+    let node_rt = enroll_agent_sandbox_node_cell(&owner, "r3s_rt", 93, "c0", &sha);
+    let node_jail = enroll_agent_sandbox_node_cell(&owner, "r3s_jail", 94, "c0", &sha);
+
+    // One leased + checkpointed unattended J0 on the good c0 node A carries
+    // the whole rejection cluster.
+    let j0 = "agent-r3s-j0-0000";
+    owner
+        .remote_job_enqueue(&agent_job(j0, None))
+        .expect("enqueue j0");
+    let g0 = grants(&beat_once(
+        &owner,
+        &node_a,
+        &boot(1),
+        2,
+        &r2_agent_beat(&sha, 8, &[]),
+    ));
+    assert_eq!(g0, vec![(j0.to_string(), 1)]);
+    r2_checkpoint(&owner, &node_a, j0, 1, 1, "r3s-j0");
+
+    // R3-1: `{"inputs":{}}` merges over the old inputs wholesale; the
+    // terminal rewrite leaves an object without an engine -> 'engine'.
+    let no_engine = owner
+        .remote_job_recover(j0, "agent-r3s-bad-in-01", None, &json!({"inputs": {}}))
+        .unwrap();
+    assert_eq!(no_engine["ok"], false, "{no_engine}");
+    assert_eq!(no_engine["error"], "bad_request");
+    assert_eq!(no_engine["problem"], "engine");
+
+    // A non-object merged inputs is caught by the R3 object guard with the
+    // explicit 'inputs' reason before the predicate runs.
+    let non_object = owner
+        .remote_job_recover(
+            j0,
+            "agent-r3s-bad-typ-02",
+            None,
+            &json!({"inputs": "not-an-object"}),
+        )
+        .unwrap();
+    assert_eq!(non_object["ok"], false, "{non_object}");
+    assert_eq!(non_object["error"], "bad_request");
+    assert_eq!(non_object["problem"], "inputs");
+
+    // A complete inputs object with an unknown prompt mode reaches the
+    // predicate's prompt_mode clause.
+    let bad_mode = owner
+        .remote_job_recover(
+            j0,
+            "agent-r3s-bad-mode-03",
+            None,
+            &json!({"inputs": {
+                "engine": "claude",
+                "terminal": "agent-r3s-bad-mode-03",
+                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                "prompt_mode": "bogus",
+            }}),
+        )
+        .unwrap();
+    assert_eq!(bad_mode["ok"], false, "{bad_mode}");
+    assert_eq!(bad_mode["error"], "bad_request");
+    assert_eq!(bad_mode["problem"], "prompt_mode");
+
+    // R3-2: an empty string pin inside the recovery spec is a bare
+    // bad_request (no problem payload).
+    let empty_pin = owner
+        .remote_job_recover(
+            j0,
+            "agent-r3s-bad-pin-04",
+            None,
+            &json!({"target_node_id": "",
+                     "inputs": r3_valid_inputs("agent-r3s-bad-pin-04")}),
+        )
+        .unwrap();
+    assert_eq!(
+        empty_pin,
+        json!({"ok": false, "error": "bad_request"}),
+        "{empty_pin}"
+    );
+
+    // A non-empty explicit parameter disagreeing with the spec pin is a
+    // bare bad_request.
+    let mismatch = owner
+        .remote_job_recover(
+            j0,
+            "agent-r3s-bad-mis-05",
+            Some(&node_a),
+            &json!({"target_node_id": node_b,
+                     "inputs": r3_valid_inputs("agent-r3s-bad-mis-05")}),
+        )
+        .unwrap();
+    assert_eq!(
+        mismatch,
+        json!({"ok": false, "error": "bad_request"}),
+        "{mismatch}"
+    );
+
+    // An empty explicit target parameter is rejected before the row load.
+    let empty_param = owner
+        .remote_job_recover(j0, "agent-r3s-bad-ptg-06", Some(""), &json!({}))
+        .unwrap();
+    assert_eq!(
+        empty_param,
+        json!({"ok": false, "error": "bad_request"}),
+        "{empty_param}"
+    );
+
+    // R3-2 eligibility arms (plain reads, pre-fence): a spec pin naming a
+    // cross-cell node is ineligible.
+    let cross_cell = owner
+        .remote_job_recover(
+            j0,
+            "agent-r3s-xcell-07",
+            None,
+            &json!({"target_node_id": node_c1,
+                     "inputs": r3_valid_inputs("agent-r3s-xcell-07")}),
+        )
+        .unwrap();
+    assert_eq!(cross_cell["error"], "ineligible_target", "{cross_cell}");
+
+    // A same-cell node advertising agent-runtime 1 fails the runtime-2 gate.
+    let mut weak_rt = agent_spec("r3s_rt");
+    weak_rt["versions"]["agent-runtime"] = json!("1");
+    client
+        .execute(
+            "update spawn_node_state set spec = $1 where node_id = $2",
+            &[&weak_rt, &node_rt],
+        )
+        .unwrap();
+    let weak_runtime = owner
+        .remote_job_recover(
+            j0,
+            "agent-r3s-wrt-08",
+            Some(&node_rt),
+            &json!({"inputs": r3_valid_inputs("agent-r3s-wrt-08")}),
+        )
+        .unwrap();
+    assert_eq!(weak_runtime["error"], "ineligible_target", "{weak_runtime}");
+
+    // A same-cell node without agent-jail and without the
+    // sandbox:namespace label fails the unattended isolation gate.
+    let mut weak_jail = agent_spec("r3s_jail");
+    assert!(
+        weak_jail["versions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("agent-jail")
+            .is_some()
+    );
+    weak_jail["labels"] = json!(["os:linux"]);
+    client
+        .execute(
+            "update spawn_node_state set spec = $1 where node_id = $2",
+            &[&weak_jail, &node_jail],
+        )
+        .unwrap();
+    let weak_isolation = owner
+        .remote_job_recover(
+            j0,
+            "agent-r3s-wjail-09",
+            Some(&node_jail),
+            &json!({"inputs": r3_valid_inputs("agent-r3s-wjail-09")}),
+        )
+        .unwrap();
+    assert_eq!(
+        weak_isolation["error"], "ineligible_target",
+        "{weak_isolation}"
+    );
+
+    // Zero mutation across the whole cluster: J0 is still leased at epoch 1
+    // on A and it is the only job row in the schema.
+    let j0_now = state(&owner, j0);
+    assert_eq!(j0_now.state(), RemoteJobState::Leased);
+    assert_eq!(j0_now.lease_epoch, 1);
+    assert_eq!(j0_now.progress.node_id(), Some(node_a.as_str()));
+    let total: i64 = client
+        .query_one("select count(*) from spawn_remote_jobs", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(total, 1, "all rejection calls wrote no job");
+    let recovery_events: i64 = client
+        .query_one(
+            "select count(*) from spawn_events \
+              where source_event_id like 'remote_job:%:recovery'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(recovery_events, 0);
+}
+
+/// R3-3 + R3-2 (SQL half): a 1-strike host fault dead-letters the pinned
+/// job JP with the faulting node F in `excluded_nodes` and one strike on F;
+/// recovering JP onto the excluded F is refused `ineligible_target` with
+/// zero mutation. An unattended JU that faulted once onto F is requeued with
+/// F excluded; its recovery onto healthy B commits a canonical cross-host
+/// successor (pin B, exclusion [F], valid gate, JU fenced to epoch 3), B
+/// grants the successor at epoch 1, and a retry naming the excluded F returns
+/// the canonical B successor through the dedup branch.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r3_recover_excluded_origin_rejected_and_unattended_failover_succeeds() {
+    let (owner, schema) = store("rj_r3_excl");
+    let mut client = admin(&schema);
+    let sha = "a".repeat(64);
+    let node_f = enroll_agent_sandbox_node_cell(&owner, "r3x_f", 100, "c0", &sha);
+    let node_b = enroll_agent_sandbox_node_cell(&owner, "r3x_b", 101, "c0", &sha);
+
+    // (a) Pinned JP on F: granted epoch 1, checkpointed, completed, then a
+    // 1-strike host fault with explicit dead-letter next. The fault appends
+    // F to excluded_nodes and increments F's strike count to 1.
+    let jp = "agent-r3x-jp-0001";
+    let mut pinned = agent_job(jp, None);
+    pinned.spec["target_node_id"] = json!(node_f);
+    owner
+        .remote_job_enqueue(&pinned)
+        .expect("enqueue pinned jp");
+    let gp = grants(&beat_once(
+        &owner,
+        &node_f,
+        &boot(1),
+        2,
+        &r2_agent_beat(&sha, 8, &[]),
+    ));
+    assert_eq!(gp, vec![(jp.to_string(), 1)]);
+    r2_checkpoint(&owner, &node_f, jp, 1, 1, "r3x-jp");
+    complete(&owner, &node_f, jp, 1);
+    assert!(
+        matches!(
+            owner
+                .remote_job_fault(jp, 1, "host_crash", true, FaultNext::DeadLetter)
+                .expect("jp fault"),
+            FaultOutcome::Applied {
+                next: FaultNext::DeadLetter,
+                ..
+            }
+        ),
+        "the strike dead-letter fault on pinned JP must apply"
+    );
+    let jp_before = state(&owner, jp);
+    assert_eq!(jp_before.state(), RemoteJobState::DeadLetter);
+    assert_eq!(jp_before.excluded_nodes, vec![node_f.clone()]);
+    let strikes_f: i32 = client
+        .query_one(
+            "select host_fault_strikes from spawn_node_state where node_id = $1",
+            &[&node_f],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(strikes_f, 1);
+
+    // Recover JP onto the excluded F: R3-3 refuses before any fence/write.
+    let jp_rec = owner
+        .remote_job_recover(jp, "agent-r3x-jpr-0001", Some(&node_f), &json!({}))
+        .unwrap();
+    assert_eq!(jp_rec["ok"], false, "{jp_rec}");
+    assert_eq!(jp_rec["error"], "ineligible_target");
+    let jp_after = state(&owner, jp);
+    assert_eq!(jp_after.state(), RemoteJobState::DeadLetter);
+    assert_eq!(jp_after.lease_epoch, jp_before.lease_epoch);
+    assert_eq!(jp_after.excluded_nodes, vec![node_f.clone()]);
+    assert!(owner.remote_job("agent-r3x-jpr-0001").unwrap().is_none());
+
+    // (b) Unpinned unattended JU on F: grant epoch 1, checkpoint, complete,
+    // then a non-strike fault requeues it with F excluded (epoch 1 -> 2).
+    let ju = "agent-r3x-ju-0002";
+    owner
+        .remote_job_enqueue(&agent_job(ju, None))
+        .expect("enqueue ju");
+    let gu = grants(&beat_once(
+        &owner,
+        &node_f,
+        &boot(1),
+        3,
+        &r2_agent_beat(&sha, 8, &[]),
+    ));
+    assert_eq!(gu, vec![(ju.to_string(), 1)]);
+    r2_checkpoint(&owner, &node_f, ju, 1, 1, "r3x-ju");
+    complete(&owner, &node_f, ju, 1);
+    assert!(
+        matches!(
+            owner
+                .remote_job_fault(ju, 1, "host_crash", false, FaultNext::Queued)
+                .expect("ju fault"),
+            FaultOutcome::Applied {
+                next: FaultNext::Queued,
+                ..
+            }
+        ),
+        "the non-strike queued fault on JU must apply"
+    );
+    let ju_requeued = state(&owner, ju);
+    assert_eq!(ju_requeued.state(), RemoteJobState::Queued);
+    assert_eq!(ju_requeued.lease_epoch, 2);
+    assert_eq!(ju_requeued.excluded_nodes, vec![node_f.clone()]);
+
+    // Recover JU onto healthy B with a canonical cross-host plan embedded.
+    let ju2 = "agent-r3x-ju2-0003";
+    let cross_plan = json!({
+        "kind": "cross_host_checkpoint_failover",
+        "target": {"node_id": node_b, "name": "r3x_b", "warm_hit": false},
+        "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
+        "tree_digest": format!("sha256:{}", "bb".repeat(32)),
+        "turn_seq": 1,
+        "summary": "R3 exclusion failover"
+    });
+    let rec_ju = owner
+        .remote_job_recover(
+            ju,
+            ju2,
+            Some(&node_b),
+            &json!({"recovery_plan": cross_plan.clone()}),
+        )
+        .unwrap();
+    assert_eq!(rec_ju["ok"], true, "{rec_ju}");
+    assert_eq!(rec_ju["dedup"], false);
+    assert_eq!(rec_ju["new_job_id"], ju2);
+    assert_eq!(rec_ju["target_node_id"], node_b);
+    assert_eq!(
+        rec_ju["recovery_plan"]["kind"],
+        "cross_host_checkpoint_failover"
+    );
+    assert_eq!(rec_ju["recovery_plan"]["target"]["node_id"], node_b);
+
+    let row_ju2 = r2_job_json(&mut client, ju2);
+    assert_eq!(row_ju2["spec"]["inputs"]["terminal"], ju2);
+    assert_eq!(row_ju2["spec"]["target_node_id"], node_b);
+    assert_eq!(row_ju2["spec"]["recovery_plan"], cross_plan);
+    assert_eq!(row_ju2["excluded_nodes"], json!([node_f]));
+    let problem: Option<String> = client
+        .query_one(
+            "select spawn_remote_agent_job_problem(to_jsonb(j)) \
+               from spawn_remote_jobs j where job_id = $1",
+            &[&ju2],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        problem.is_none(),
+        "JU2 must pass the runtime-2 gate: {problem:?}"
+    );
+    let ju_done = state(&owner, ju);
+    assert_eq!(ju_done.state(), RemoteJobState::Cancelled);
+    assert_eq!(ju_done.lease_epoch, 3, "queued epoch-2 lease fences to 3");
+    let ju2_events: i64 = client
+        .query_one(
+            "select count(*) from spawn_events where source_event_id = $1",
+            &[&format!("remote_job:{ju2}:recovery")],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(ju2_events, 1);
+
+    // B's next beat wins the pinned JU2 grant at epoch 1.
+    let gb = grants(&beat_once(
+        &owner,
+        &node_b,
+        &boot(1),
+        2,
+        &r2_agent_beat(&sha, 8, &[]),
+    ));
+    assert_eq!(gb, vec![(ju2.to_string(), 1)]);
+
+    // A retry naming the excluded F hits the dedup branch and returns the
+    // canonical JU2/B successor (the p_target=F is never validated).
+    let retry = owner
+        .remote_job_recover(ju, "agent-r3x-ju2-retry", Some(&node_f), &json!({}))
+        .unwrap();
+    assert_eq!(retry["ok"], true, "{retry}");
+    assert_eq!(retry["dedup"], true);
+    assert_eq!(retry["old_job_id"], ju);
+    assert_eq!(retry["new_job_id"], ju2);
+    assert_eq!(retry["target_node_id"], node_b);
+    assert_eq!(
+        retry["recovery_plan"]["kind"],
+        "cross_host_checkpoint_failover"
+    );
+    let successor_count: i64 = client
+        .query_one(
+            "select count(*) from spawn_remote_jobs \
+              where spec ->> 'recovered_from_job_id' = $1",
+            &[&ju],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(successor_count, 1);
+    let total: i64 = client
+        .query_one("select count(*) from spawn_remote_jobs", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        total, 3,
+        "JP, JU and JU2 only; every rejected/retry id wrote none"
+    );
+}
+
+/// R3-5 (SQL half): the dedup answer carries the FIRST successor's
+/// canonical pin and embedded plan even when the retry names a different
+/// target; the partial unique index keeps exactly one successor row.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r3_recover_dedup_returns_canonical_target_and_plan() {
+    let (owner, schema) = store("rj_r3_dedup");
+    let mut client = admin(&schema);
+    let sha = "7".repeat(64);
+    let node_a = enroll_agent_sandbox_node_cell(&owner, "r3d_a", 110, "c0", &sha);
+    let node_b = enroll_agent_sandbox_node_cell(&owner, "r3d_b", 111, "c0", &sha);
+
+    let jd = "agent-r3d-jd-0001";
+    owner
+        .remote_job_enqueue(&agent_job(jd, None))
+        .expect("enqueue jd");
+    let g = grants(&beat_once(
+        &owner,
+        &node_a,
+        &boot(1),
+        2,
+        &r2_agent_beat(&sha, 8, &[]),
+    ));
+    assert_eq!(g, vec![(jd.to_string(), 1)]);
+    r2_checkpoint(&owner, &node_a, jd, 1, 1, "r3d-jd");
+
+    // First recovery JD -> JD2 pinned to B with the canonical plan embedded.
+    let jd2 = "agent-r3d-jd2-0002";
+    let canonical_plan = json!({
+        "kind": "cross_host_checkpoint_failover",
+        "target": {"node_id": node_b, "name": "r3d_b", "warm_hit": false},
+        "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
+        "tree_digest": format!("sha256:{}", "bb".repeat(32)),
+        "turn_seq": 1,
+        "summary": "canonical R3 dedup plan"
+    });
+    let rec1 = owner
+        .remote_job_recover(
+            jd,
+            jd2,
+            Some(&node_b),
+            &json!({"recovery_plan": canonical_plan.clone()}),
+        )
+        .unwrap();
+    assert_eq!(rec1["ok"], true, "{rec1}");
+    assert_eq!(rec1["dedup"], false);
+    assert_eq!(rec1["new_job_id"], jd2);
+    assert_eq!(rec1["target_node_id"], node_b);
+    assert_eq!(
+        rec1["recovery_plan"]["kind"],
+        "cross_host_checkpoint_failover"
+    );
+    assert_eq!(rec1["recovery_plan"]["target"]["node_id"], node_b);
+    let row2 = r2_job_json(&mut client, jd2);
+    assert_eq!(row2["spec"]["recovery_plan"], canonical_plan);
+    assert_eq!(state(&owner, jd).state(), RemoteJobState::Cancelled);
+    assert_eq!(state(&owner, jd).lease_epoch, 2);
+
+    // Retry with a DIFFERENT target parameter (A): the dedup branch returns
+    // the canonical JD2/B row and its plan, and writes nothing.
+    let retry = owner
+        .remote_job_recover(jd, "agent-r3d-jd-retry", Some(&node_a), &json!({}))
+        .unwrap();
+    assert_eq!(retry["ok"], true, "{retry}");
+    assert_eq!(retry["dedup"], true);
+    assert_eq!(retry["old_job_id"], jd);
+    assert_eq!(retry["new_job_id"], jd2);
+    assert_eq!(retry["target_node_id"], node_b);
+    assert_eq!(retry["recovery_plan"], canonical_plan);
+    let successor_count: i64 = client
+        .query_one(
+            "select count(*) from spawn_remote_jobs \
+              where spec ->> 'recovered_from_job_id' = $1",
+            &[&jd],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(successor_count, 1);
+    let total: i64 = client
+        .query_one("select count(*) from spawn_remote_jobs", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(total, 2, "JD and JD2 only");
+}
