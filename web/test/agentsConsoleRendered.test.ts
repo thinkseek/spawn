@@ -1010,16 +1010,17 @@ async function mountConsole(
 // ---------------------------------------------------------------------------
 
 const DIRECT_KEYBOARD_OFF = "直接键盘已关闭";
-const DIRECT_TUI_TAB = "直接发送";
-const SEND_TEXT = "发送文本";
-const TEXT_DRAFT = "发送给终端的文本";
 const SEND_CHORDS = "发送按键";
 const CHORD_DRAFT = "自定义按键序列";
 const REFRESH = "刷新";
 const INTERRUPT = "中断";
-const QUEUE_TAB = "排队发送";
-const QUEUE_DRAFT = "队列指令文本";
-const QUEUE_DISPATCH = "发送";
+/** The streamlined workbench's single draft and unified send button. */
+const DRAFT_LABEL = "给代理的指令";
+const SEND_BUTTON = "发送";
+/** The unified intent selector's direct TUI text path. */
+const INTENT_DIRECT = "直发";
+/** The collapsible guarded keys / takeover drawer toggle. */
+const KEYS_DRAWER_TOGGLE = "终端按键 / 接管";
 /** The workbench's screen check: deliveries carry the screen's guard. */
 const QUEUE_EXPECTED_GUARD = "仅画面未变时送达";
 const QUEUE_DRAIN = "立即发送下一条";
@@ -1059,6 +1060,29 @@ const chords = (host: TerminalHost, ...keys: string[]) =>
   host.actions.filter(
     (sent) => sent.action.action === "send_keys" && sent.action.keys.join(" ") === keys.join(" "),
   );
+
+/** Open the compact Keys / Take over drawer when its chord body is not
+ * mounted. The default test screen is idle with no choices, so the drawer
+ * starts collapsed; the helper is idempotent for tests that open it twice. */
+async function openKeysDrawer(view: MountedConsole): Promise<void> {
+  const toggle = view.button(KEYS_DRAWER_TOGGLE);
+  if (toggle.getAttribute("aria-expanded") !== "true") {
+    await view.click(toggle);
+  }
+}
+
+/** Switch the unified composer to the direct guarded TUI text path. */
+async function chooseDirectIntent(view: MountedConsole): Promise<void> {
+  await view.click(view.button(INTENT_DIRECT));
+}
+
+/** The unified send button, stable across its `发送中…` submitting label. */
+function sendButton(view: MountedConsole): MiniElement {
+  return view.container.find(
+    "unified composer send button",
+    (element) => element.nodeName === "BUTTON" && element.hasAttribute("data-composer-send"),
+  );
+}
 
 test("a Ctrl+C queued behind a reload reaches nobody once the console's unmount has committed", async () => {
   const host = terminalHost(["t1"]);
@@ -1101,7 +1125,7 @@ test("a Ctrl+C queued behind a reload reaches nobody once the console's unmount 
 test("a composer chord waiting behind a reload is not sent once the console's unmount has committed", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
   host.holdingSnapshots = true;
@@ -1126,7 +1150,7 @@ test("a composer chord waiting behind a reload is not sent once the console's un
 test("a composer chord waiting behind a reload is not sent once the operator has selected another terminal", async () => {
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
   host.holdingSnapshots = true;
@@ -1158,7 +1182,7 @@ test("a composer chord waiting behind a reload is not sent once the operator has
 test("a composer chord waiting behind a reload stays unsent when the operator selects another terminal and comes back", async () => {
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
   host.holdingSnapshots = true;
@@ -1200,7 +1224,7 @@ test("a composer chord waiting behind a reload stays unsent when the operator se
 test("a guarded composer chord waiting behind a reload that fails is not sent on the guard from before the action", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
   // A key moves the guard; the composer's chord waits behind its reload.
@@ -1340,8 +1364,8 @@ test("a guarded Persistent Queue dispatch is never sent on the guard from before
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
   await view.click(view.button(DIRECT_KEYBOARD_OFF));
-  await view.type(view.field(QUEUE_DRAFT), "run the tests");
-  const draft = view.field(QUEUE_DRAFT);
+  await view.type(view.field(DRAFT_LABEL), "run the tests");
+  const draft = view.field(DRAFT_LABEL);
   /** Ctrl+Enter in the draft: the dispatch, whatever its button says. */
   const submitFromDraft = async () => {
     fire(draft, "keydown", { key: "Enter", ctrlKey: true });
@@ -1357,7 +1381,7 @@ test("a guarded Persistent Queue dispatch is never sent on the guard from before
   // "Expected Guard" cannot be chosen now, and says why.
   assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
   assert.ok(disabledAsStale(view.button(QUEUE_EXPECTED_GUARD)));
-  assert.equal(view.button(QUEUE_DISPATCH).hasAttribute("disabled"), false, "an unguarded dispatch is still on offer");
+  assert.equal(view.button(SEND_BUTTON).hasAttribute("disabled"), false, "an unguarded dispatch is still on offer");
 
   // Chosen before the action instead: once the screen reads again, a refresh
   // brings the guard back and the option with it.
@@ -1373,7 +1397,7 @@ test("a guarded Persistent Queue dispatch is never sent on the guard from before
   host.unreadable.add("t1");
   await view.press("b");
   assert.equal(host.guard("t1"), host.guardAfter(2));
-  assert.ok(disabledAsStale(view.button(QUEUE_DISPATCH)));
+  assert.ok(disabledAsStale(view.button(SEND_BUTTON)));
   await submitFromDraft();
   assert.deepEqual(host.deliveries, [], "no dispatch left on the guard from before the key");
   assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
@@ -1383,9 +1407,9 @@ test("a guarded Persistent Queue dispatch is never sent on the guard from before
   host.unreadable.delete("t1");
   await view.click(view.button(REFRESH));
   assert.deepEqual(said(view, "alert"), []);
-  assert.equal(view.button(QUEUE_DISPATCH).hasAttribute("disabled"), false);
-  assert.equal(view.button(QUEUE_DISPATCH).hasAttribute("title"), false);
-  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(view.button(SEND_BUTTON).hasAttribute("disabled"), false);
+  assert.equal(view.button(SEND_BUTTON).hasAttribute("title"), false);
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 1);
   assert.deepEqual(
     { ...host.deliveries[0], body: { ...host.deliveries[0].body, key: undefined, mode: undefined } },
@@ -1405,15 +1429,15 @@ test("a guarded Persistent Queue dispatch is never sent on the guard from before
   host.holdingSnapshots = true;
   await view.press("c");
   assert.equal(host.heldSnapshots, 1);
-  assert.equal(view.button(QUEUE_DISPATCH).hasAttribute("disabled"), false);
-  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(view.button(SEND_BUTTON).hasAttribute("disabled"), false);
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 1, "no dispatch on the guard from before the key");
   assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
   // The reload lands: the alert goes, and the same click now delivers.
   host.releaseSnapshots();
   await settle();
   assert.deepEqual(said(view, "alert"), []);
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 2);
   assert.equal(host.deliveries[1].body.expected_guard, host.guardAfter(4));
   assert.equal(host.deliveries[1].status, 200);
@@ -1484,12 +1508,12 @@ test("a guarded queue drain or promote is never sent on the guard from before an
 test("a queue request that delivers at once outdates the guard like an action: no guarded chord on it once its reload fails", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  await view.type(view.field(QUEUE_DRAFT), "run the tests");
+  await view.type(view.field(DRAFT_LABEL), "run the tests");
 
   // An unguarded dispatch is delivered at once and moves the screen; the
   // reload behind it is answered 503.
   host.unreadable.add("t1");
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 1);
   assert.equal(host.deliveries[0].status, 200);
   assert.equal(host.guard("t1"), host.guardAfter(1));
@@ -1497,7 +1521,7 @@ test("a queue request that delivers at once outdates the guard like an action: n
 
   // The composer's guarded chord would carry the guard from before the
   // delivery: it is disabled, with the reason.
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
   assert.ok(disabledAsStale(view.button("down")));
   assert.deepEqual(host.actions, []);
@@ -1517,13 +1541,12 @@ test("a queue request that delivers at once outdates the guard like an action: n
   // A second delivery, its reload still on its way: the render holds the
   // guard from before it and the chord can be clicked. It is not sent, and
   // the console says why instead of doing nothing.
-  await view.click(view.button(QUEUE_TAB));
-  await view.type(view.field(QUEUE_DRAFT), "and again");
+  await view.type(view.field(DRAFT_LABEL), "and again");
   host.holdingSnapshots = true;
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 2);
   assert.equal(host.guard("t1"), host.guardAfter(3));
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   assert.deepEqual(said(view, "alert"), []);
   await view.click(view.button("down"));
   assert.equal(host.actions.length, 1, "no chord on the guard from before the delivery");
@@ -1545,7 +1568,7 @@ test("a queue request that delivers at once outdates the guard like an action: n
 test("a poll that fails with no action answered since the screen was read withholds nothing", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
   // The screen cannot be read for a while. Nobody acted on it from here, so
@@ -1573,7 +1596,7 @@ test("a poll that fails with no action answered since the screen was read withho
 test("a queue dispatch sent right after coming back to a terminal waits for its screen: the screen of the selection before binds nothing", async () => {
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
-  await view.type(view.field(QUEUE_DRAFT), "run the tests");
+  await view.type(view.field(DRAFT_LABEL), "run the tests");
 
   // t1 -> t2 -> t1 with every screen still on its way: the render has no
   // screen for t1, though one was fetched in the selection that ended.
@@ -1581,14 +1604,14 @@ test("a queue dispatch sent right after coming back to a terminal waits for its 
   await view.click(view.terminal("t2"));
   await view.click(view.terminal("t1"));
   assert.doesNotMatch(view.container.textContent, /guard 0x/, "no screen is on show");
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.deepEqual(host.deliveries, [], "nothing is delivered to a terminal whose screen is not known");
   assert.deepEqual(said(view, "alert"), ["终端快照尚未就绪关闭"]);
 
   // Its screen lands, and the same dispatch goes out.
   host.releaseSnapshots();
   await settle();
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 1);
   assert.equal(host.deliveries[0].status, 200);
   await view.unmount();
@@ -1598,13 +1621,13 @@ test("a screen answered late, after its terminal was left and selected again, la
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
   await view.click(view.button(QUEUE_EXPECTED_GUARD));
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  await view.type(view.field(DRAFT_LABEL), "first prompt");
 
   // A guarded dispatch is delivered at once: guard 0 -> 1. The reload behind
   // it reads the screen the delivery left, and its answer is late.
   host.holdingSnapshots = true;
   host.answeringOnArrival = true;
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 1);
   assert.equal(host.deliveries[0].status, 200);
   assert.equal(host.guard("t1"), host.guardAfter(1));
@@ -1617,7 +1640,7 @@ test("a screen answered late, after its terminal was left and selected again, la
   await view.click(view.terminal("t1"));
   assert.equal(host.guard("t1"), host.guardAfter(2));
   assert.equal(host.heldSnapshots, 2, "the late reload, and this selection's first screen");
-  await view.type(view.field(QUEUE_DRAFT), "second prompt");
+  await view.type(view.field(DRAFT_LABEL), "second prompt");
 
   // The late answer arrives first, with t1 selected: same address, another
   // selection. Its screen is not shown and its guard binds nothing.
@@ -1628,10 +1651,10 @@ test("a screen answered late, after its terminal was left and selected again, la
   assert.ok(!view.container.textContent.includes(host.guardAfter(1)), "the late guard is nowhere on the page");
   assert.notEqual(boundGuard(view), host.guardAfter(1), "nor bound to the workbench");
   // Ctrl+Enter in the draft is the dispatch, whatever its button says.
-  fire(view.field(QUEUE_DRAFT), "keydown", { key: "Enter", ctrlKey: true });
+  fire(view.field(DRAFT_LABEL), "keydown", { key: "Enter", ctrlKey: true });
   await settle();
   assert.equal(host.deliveries.length, 1, "no dispatch leaves on the late guard");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   assert.equal(view.button("down").hasAttribute("disabled"), true, "nor can a guarded chord be clicked");
   assert.deepEqual(host.actions, []);
   assert.equal(host.conflicts(), 0);
@@ -1649,8 +1672,7 @@ test("a screen answered late, after its terminal was left and selected again, la
       status: 200,
     },
   ]);
-  await view.click(view.button(QUEUE_TAB));
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 2);
   assert.equal(host.deliveries[1].body.text, "second prompt");
   assert.equal(host.deliveries[1].body.expected_guard, host.guardAfter(3));
@@ -1662,14 +1684,14 @@ test("a screen answered late, after its terminal was left and selected again, la
 test("a failed reload answered late, after its terminal was left and selected again, says nothing in the new selection", async () => {
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  await view.type(view.field(DRAFT_LABEL), "first prompt");
 
   // A dispatch is delivered at once. The reload behind it finds the screen
   // unreadable, and its 503 is late; the screen reads again right after.
   host.holdingSnapshots = true;
   host.answeringOnArrival = true;
   host.unreadable.add("t1");
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 1);
   assert.equal(host.timeline.filter((entry) => entry === "snapshot of t1 -> 503").length, 1);
   host.unreadable.delete("t1");
@@ -1695,7 +1717,7 @@ test("a failed reload answered late, after its terminal was left and selected ag
   assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(1)}`));
   assert.doesNotMatch(view.container.textContent, /加载中…|terminal host unavailable/);
   assert.deepEqual(said(view, "alert"), []);
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   await view.click(view.button("down"));
   assert.deepEqual(host.actions, [
     {
@@ -1710,7 +1732,7 @@ test("a failed reload answered late, after its terminal was left and selected ag
 test("a poll answered after a later reload has landed does not put its older screen and guard back", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
 
   // A poll reads the screen at guard 0, and its answer is late.
   host.holdingSnapshots = true;
@@ -1753,7 +1775,7 @@ test("a poll answered after a later reload has landed does not put its older scr
 test("an action or a queue dispatch answered after its terminal was left and selected again reports nothing in the new selection", async () => {
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
 
   // A chord is taken (guard 0 -> 1) and its answer is late: t1 -> t2 -> t1
   // meanwhile. The new selection reads the screen the chord left.
@@ -1782,10 +1804,9 @@ test("an action or a queue dispatch answered after its terminal was left and sel
   assert.deepEqual(said(view, "status"), ["已发送按键 · 第 2 轮 · 空闲"], "this selection's own chord is reported");
 
   // The same for a queue dispatch that is delivered at once (guard 2 -> 3).
-  await view.click(view.button(QUEUE_TAB));
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  await view.type(view.field(DRAFT_LABEL), "first prompt");
   host.holdingActions = true;
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 1);
   await view.click(view.terminal("t2"));
   await view.click(view.terminal("t1"));
@@ -1797,7 +1818,7 @@ test("an action or a queue dispatch answered after its terminal was left and sel
 
   // The delivery it tells of is later than the screen this selection read:
   // that screen is reloaded, and a guarded chord goes out on guard 3.
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   await view.click(view.button("down"));
   assert.deepEqual(host.actions[2], {
     address: "t1",
@@ -1817,9 +1838,9 @@ test("a queue list answered late, after its terminal was left and selected again
 
   // A dispatch is answered; the queue reload behind it reads the queue as it
   // is then, one item waiting, and its answer is late.
-  await view.type(view.field(QUEUE_DRAFT), "delivered at once");
+  await view.type(view.field(DRAFT_LABEL), "delivered at once");
   host.holdingQueueLists = true;
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 1);
   assert.equal(host.heldQueueLists, 1, "the reload behind the dispatch");
 
@@ -1846,21 +1867,25 @@ test("a queue list answered late, after its terminal was left and selected again
 test("the composer takes one action at a time while it waits behind a reload: two clicks are one send", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   await view.click(view.button(DIRECT_KEYBOARD_OFF));
-  await view.type(view.field(TEXT_DRAFT), "run the tests");
+  await chooseDirectIntent(view);
+  await view.type(view.field(DRAFT_LABEL), "run the tests");
 
   host.holdingSnapshots = true;
   await view.press("a");
-  assert.equal(view.button(SEND_TEXT).hasAttribute("disabled"), false);
-  await view.click(view.button(SEND_TEXT));
+  assert.equal(sendButton(view).hasAttribute("disabled"), false);
+  await view.click(sendButton(view));
   assert.equal(host.actions.length, 1, "the text waits behind the key's reload");
 
-  // A second click, and a chord, while the first send still waits.
-  for (const label of [SEND_TEXT, "down"]) {
-    assert.equal(view.button(label).hasAttribute("disabled"), true, `${label} is disabled meanwhile`);
-    fire(view.button(label), "click", { button: 0 });
-  }
+  // A second click on the send and a chord while the first send still waits:
+  // both controls are disabled; the raw clicks must not queue another action.
+  const sending = sendButton(view);
+  const downPill = view.button("down");
+  assert.equal(sending.hasAttribute("disabled"), true, "the send is disabled meanwhile");
+  assert.equal(downPill.hasAttribute("disabled"), true, "down is disabled meanwhile");
+  fire(sending, "click", { button: 0 });
+  fire(downPill, "click", { button: 0 });
   await settle();
 
   host.releaseSnapshots();
@@ -1917,7 +1942,7 @@ test("keys typed ahead go with the terminal screen when it leaves the document u
 test("keys typed ahead survive the console re-rendering and leave as one batch on the reloaded guard", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
   host.holdingSnapshots = true;
@@ -1925,7 +1950,7 @@ test("keys typed ahead survive the console re-rendering and leave as one batch o
   await view.press("b");
   // The console renders again while the keys wait (a draft is typed, the
   // list is filtered): the terminal screen stays in the document throughout.
-  await view.type(view.field(TEXT_DRAFT), "a draft");
+  await view.type(view.field(DRAFT_LABEL), "a draft");
   await view.press("Enter");
   await view.type(view.field("筛选发现的全局终端"), "t1");
   assert.equal(host.actions.length, 1, "b and Enter wait behind a's reload");
@@ -1946,7 +1971,7 @@ test("keys typed ahead survive the console re-rendering and leave as one batch o
 test("a guarded composer chord clicked during a Direct Keyboard key's reload carries the reloaded guard", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   await view.click(view.button(DIRECT_KEYBOARD_OFF));
 
   // ArrowUp moves the terminal's guard; its reload is held, so the composer
@@ -1980,12 +2005,12 @@ test("a guarded composer chord clicked during a Direct Keyboard key's reload car
 test("a sent text clears its own draft at once and never a draft typed during the reload", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
-  const draft = view.field(TEXT_DRAFT);
+  await chooseDirectIntent(view);
+  const draft = view.field(DRAFT_LABEL);
 
   await view.type(draft, "first prompt");
   host.holdingSnapshots = true;
-  await view.click(view.button(SEND_TEXT));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.actions.length, 1);
   assert.equal(host.actions[0].action.action, "send_text");
   assert.equal(host.actions[0].status, 200);
@@ -2003,15 +2028,15 @@ test("a sent text clears its own draft at once and never a draft typed during th
 test("a text edited while its send is in flight keeps the edit", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
-  const draft = view.field(TEXT_DRAFT);
+  await chooseDirectIntent(view);
+  const draft = view.field(DRAFT_LABEL);
 
   await view.type(draft, "first prompt");
   // The send waits on the chain behind a Direct Keyboard key's held reload.
   await view.click(view.button(DIRECT_KEYBOARD_OFF));
   host.holdingSnapshots = true;
   await view.press("a");
-  await view.click(view.button(SEND_TEXT));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.actions.length, 1, "the text waits behind the key's reload");
   await view.type(draft, "first prompt, and more");
 
@@ -2026,7 +2051,7 @@ test("a text edited while its send is in flight keeps the edit", async () => {
 test("sent custom chords clear their own input at once and never chords typed during the reload", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await openKeysDrawer(view);
   const chords = view.field(CHORD_DRAFT);
 
   await view.type(chords, "down enter");
@@ -2069,9 +2094,9 @@ test("a queue dispatch answered after its terminal was left and selected again h
   const view = await mountConsole(host, "t1");
 
   // Draft #1 is dispatched under K1 and delivered; its answer is late.
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  await view.type(view.field(DRAFT_LABEL), "first prompt");
   host.holdingActions = true;
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   const [k1] = dispatchKeys(host);
   assert.equal(typeof k1, "string");
   assert.equal(heldKey(view), k1, "the composer holds the key it sent");
@@ -2084,12 +2109,12 @@ test("a queue dispatch answered after its terminal was left and selected again h
   await settle();
   assert.deepEqual(said(view, "status"), [], "no result of the earlier selection's dispatch");
   assert.deepEqual(said(view, "alert"), []);
-  assert.equal(view.field(QUEUE_DRAFT).value, "first prompt", "the draft on show is not the late answer's to clear");
+  assert.equal(view.field(DRAFT_LABEL).value, "first prompt", "the draft on show is not the late answer's to clear");
   assert.notEqual(heldKey(view), k1, "the spent key is no longer held");
 
   // Draft #2, a different one, is its own request: a key of its own, taken.
-  await view.type(view.field(QUEUE_DRAFT), "second prompt");
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.type(view.field(DRAFT_LABEL), "second prompt");
+  await view.click(view.button(SEND_BUTTON));
   assert.deepEqual(
     host.deliveries.map((sent) => [sent.body.text, sent.status]),
     [
@@ -2102,7 +2127,7 @@ test("a queue dispatch answered after its terminal was left and selected again h
   assert.equal(host.conflicts(), 0, "no 409");
   assert.deepEqual(said(view, "alert"), []);
   assert.deepEqual(said(view, "status"), ["#2 已送达关闭"]);
-  assert.equal(view.field(QUEUE_DRAFT).value, "", "its own answer clears its own draft");
+  assert.equal(view.field(DRAFT_LABEL).value, "", "its own answer clears its own draft");
   assert.ok(![k1, k2].includes(heldKey(view)), "and its key is spent in turn");
   await view.unmount();
 });
@@ -2111,17 +2136,17 @@ test("a different draft dispatched before the earlier dispatch is answered does 
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
 
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  await view.type(view.field(DRAFT_LABEL), "first prompt");
   host.holdingActions = true;
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   const [k1] = dispatchKeys(host);
   await view.click(view.terminal("t2"));
   await view.click(view.terminal("t1"));
 
   // No answer for K1 yet: whether the server kept it is not known here. It
   // was sent as draft #1, so draft #2 gets a key of its own as it leaves.
-  await view.type(view.field(QUEUE_DRAFT), "second prompt");
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.type(view.field(DRAFT_LABEL), "second prompt");
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 2);
   const [, k2] = dispatchKeys(host);
   assert.notEqual(k2, k1);
@@ -2136,7 +2161,7 @@ test("a different draft dispatched before the earlier dispatch is answered does 
   assert.equal(host.conflicts(), 0, "no 409");
   assert.deepEqual(said(view, "alert"), []);
   assert.deepEqual(said(view, "status"), ["#2 已送达关闭"]);
-  assert.equal(view.field(QUEUE_DRAFT).value, "");
+  assert.equal(view.field(DRAFT_LABEL).value, "");
   assert.ok(![k1, k2].includes(heldKey(view)));
   await view.unmount();
 });
@@ -2145,16 +2170,16 @@ test("a dispatch sent again unchanged before its answer is the same request unde
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
 
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  await view.type(view.field(DRAFT_LABEL), "first prompt");
   host.holdingActions = true;
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   const [k1] = dispatchKeys(host);
   await view.click(view.terminal("t2"));
   await view.click(view.terminal("t1"));
 
   // The draft is as it was sent and nothing says it arrived: sending it again
   // is the retry an idempotency key is for.
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.deepEqual(dispatchKeys(host), [k1, k1]);
   assert.deepEqual(
     host.timeline.filter((entry) => entry.startsWith("POST t1 queue")),
@@ -2175,12 +2200,12 @@ test("the same words dispatched to another terminal are another request: a key o
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
 
-  await view.type(view.field(QUEUE_DRAFT), "same prompt");
+  await view.type(view.field(DRAFT_LABEL), "same prompt");
   host.holdingActions = true;
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   await view.click(view.terminal("t2"));
-  assert.equal(view.field(QUEUE_DRAFT).value, "same prompt", "the draft goes along to the next terminal");
-  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "the draft goes along to the next terminal");
+  await view.click(view.button(SEND_BUTTON));
 
   const [k1, k2] = dispatchKeys(host);
   assert.notEqual(k2, k1);
@@ -2215,8 +2240,8 @@ test("the operator never types a key: no key field, and the same prompt asked fo
   );
 
   // Draft #1 leaves under a key of the view's own, and is taken.
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.type(view.field(DRAFT_LABEL), "first prompt");
+  await view.click(view.button(SEND_BUTTON));
   const [k1] = dispatchKeys(host);
   assert.match(k1 ?? "", /^webq-/);
   assert.deepEqual(said(view, "status"), ["#1 已送达关闭"]);
@@ -2224,8 +2249,8 @@ test("the operator never types a key: no key field, and the same prompt asked fo
 
   // The same words sent again are the operator asking again: a request of
   // its own, under a fresh key, delivered again.
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.type(view.field(DRAFT_LABEL), "first prompt");
+  await view.click(view.button(SEND_BUTTON));
   const [, k2] = dispatchKeys(host);
   assert.match(k2 ?? "", /^webq-/);
   assert.notEqual(k2, k1, "a taken key is never sent again");
@@ -2245,8 +2270,8 @@ test("a key the server refuses is the server's 409 to say: no other key is sent 
   // The server already holds the key the draft leaves with, for another
   // request: the dispatch is refused, and nothing else is sent.
   host.keyTakenElsewhere = true;
-  await view.type(view.field(QUEUE_DRAFT), "second prompt");
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.type(view.field(DRAFT_LABEL), "second prompt");
+  await view.click(view.button(SEND_BUTTON));
   const [k1] = dispatchKeys(host);
   assert.deepEqual(
     host.deliveries.map((sent) => [sent.body.key, sent.body.text, sent.status]),
@@ -2257,10 +2282,10 @@ test("a key the server refuses is the server's 409 to say: no other key is sent 
   assert.match(refusal, /投递编号已被另一条占用，未发送，也不会自动重试/);
   assert.deepEqual(others, []);
   assert.equal(heldKey(view), k1, "the refused key stays until the operator replaces it");
-  assert.equal(view.field(QUEUE_DRAFT).value, "second prompt", "and the draft with it");
+  assert.equal(view.field(DRAFT_LABEL).value, "second prompt", "and the draft with it");
 
   // Sent again without a new key: the same request, the same refusal.
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.deepEqual(dispatchKeys(host), [k1, k1], "no other key is put in its place");
 
   // A new key, asked for: a key of the view's own, and the draft is delivered.
@@ -2268,7 +2293,7 @@ test("a key the server refuses is the server's 409 to say: no other key is sent 
   assert.deepEqual(said(view, "alert"), []);
   const k2 = heldKey(view);
   assert.notEqual(k2, k1);
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.deepEqual(dispatchKeys(host), [k1, k1, k2]);
   assert.equal(host.deliveries[2].status, 200);
   assert.equal(host.guard("t1"), host.guardAfter(1));
@@ -2278,30 +2303,30 @@ test("a key the server refuses is the server's 409 to say: no other key is sent 
 test("a text sent, its terminal left and selected again, and the same text typed again: the late answer leaves the new draft alone", async () => {
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await chooseDirectIntent(view);
 
-  await view.type(view.field(TEXT_DRAFT), "same prompt");
+  await view.type(view.field(DRAFT_LABEL), "same prompt");
   host.holdingActions = true;
-  await view.click(view.button(SEND_TEXT));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.actions.length, 1);
-  assert.equal(view.field(TEXT_DRAFT).value, "same prompt", "not cleared before the terminal's answer");
+  assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "not cleared before the terminal's answer");
 
   // t1 -> t2 -> t1, and the operator types the same words again: a new draft.
   await view.click(view.terminal("t2"));
   await view.click(view.terminal("t1"));
-  await view.type(view.field(TEXT_DRAFT), "same prompt");
+  await view.type(view.field(DRAFT_LABEL), "same prompt");
 
   host.releaseActions();
   await settle();
-  assert.equal(view.field(TEXT_DRAFT).value, "same prompt", "the earlier send's answer does not clear it");
+  assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "the earlier send's answer does not clear it");
   assert.deepEqual(said(view, "status"), []);
   assert.equal(host.actions.length, 1, "and nothing more was sent");
 
   // Sent from this selection, it is cleared by its own answer.
-  await view.click(view.button(SEND_TEXT));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.actions.length, 2);
   assert.equal(host.actions[1].status, 200);
-  assert.equal(view.field(TEXT_DRAFT).value, "");
+  assert.equal(view.field(DRAFT_LABEL).value, "");
   assert.equal(host.conflicts(), 0);
   await view.unmount();
 });
@@ -2309,17 +2334,18 @@ test("a text sent, its terminal left and selected again, and the same text typed
 test("a draft left as it was is not cleared by an answer that lands in a later selection", async () => {
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
-  await view.click(view.button(DIRECT_TUI_TAB));
+  await chooseDirectIntent(view);
+  await openKeysDrawer(view);
 
   // Text and chords, each sent and answered late, after t1 -> t2 -> t1.
-  await view.type(view.field(TEXT_DRAFT), "same prompt");
+  await view.type(view.field(DRAFT_LABEL), "same prompt");
   host.holdingActions = true;
-  await view.click(view.button(SEND_TEXT));
+  await view.click(view.button(SEND_BUTTON));
   await view.click(view.terminal("t2"));
   await view.click(view.terminal("t1"));
   host.releaseActions();
   await settle();
-  assert.equal(view.field(TEXT_DRAFT).value, "same prompt", "what an action consumed is released in its own selection only");
+  assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "what an action consumed is released in its own selection only");
   assert.deepEqual(said(view, "status"), []);
 
   await view.type(view.field(CHORD_DRAFT), "down enter");
@@ -2341,26 +2367,27 @@ test("the same words typed again while their send is in flight are a new draft: 
   const view = await mountConsole(host, "t1");
 
   // A queue dispatch.
-  await view.type(view.field(QUEUE_DRAFT), "same prompt");
+  await view.type(view.field(DRAFT_LABEL), "same prompt");
   host.holdingActions = true;
-  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.deliveries.length, 1);
-  await view.type(view.field(QUEUE_DRAFT), "same prompt");
+  await view.type(view.field(DRAFT_LABEL), "same prompt");
   host.releaseActions();
   await settle();
   assert.deepEqual(said(view, "status"), ["#1 已送达关闭"], "the dispatch is answered and reported");
-  assert.equal(view.field(QUEUE_DRAFT).value, "same prompt", "and the draft typed since stays");
+  assert.equal(view.field(DRAFT_LABEL).value, "same prompt", "and the draft typed since stays");
 
-  // A sent text: the two composers share the draft.
-  await view.click(view.button(DIRECT_TUI_TAB));
+  // A sent text: the unified composer carries one draft for every path.
+  await chooseDirectIntent(view);
+  await openKeysDrawer(view);
   host.holdingActions = true;
-  await view.click(view.button(SEND_TEXT));
+  await view.click(view.button(SEND_BUTTON));
   assert.equal(host.actions.length, 1);
-  await view.type(view.field(TEXT_DRAFT), "same prompt");
+  await view.type(view.field(DRAFT_LABEL), "same prompt");
   host.releaseActions();
   await settle();
   assert.equal(host.actions[0].status, 200);
-  assert.equal(view.field(TEXT_DRAFT).value, "same prompt");
+  assert.equal(view.field(DRAFT_LABEL).value, "same prompt");
 
   // Custom chords.
   await view.type(view.field(CHORD_DRAFT), "down");

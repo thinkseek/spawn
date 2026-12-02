@@ -22,13 +22,6 @@ export const DIRECT_KEY_NOTICE_MS = 8_000;
 export const EVENTS_POLL_MS = 2_000;
 export const QUEUE_POLL_MS = 2_500;
 
-export const QUEUE_MODES: readonly AgentQueueMode[] = [
-  "auto",
-  "steer",
-  "queue",
-  "interrupt",
-];
-
 export const QUICK_CHORDS = [
   "up",
   "down",
@@ -46,9 +39,98 @@ export const QUICK_CHORDS = [
   "4",
 ] as const;
 
-/** How the workbench delivers what the operator types: through the
- * persistent queue, or straight to the terminal as text and keys. */
-export type WorkbenchMode = "queue" | "direct";
+/**
+ * The single intent selector of the streamlined composer. Three intents map
+ * 1:1 onto the persistent queue dispatch modes; `direct` takes the guarded
+ * TUI text/keys action path instead. The old queue `interrupt` mode is not a
+ * composer intent any more — the dedicated two-click Interrupt button owns
+ * Ctrl+C, and historical queue items still render their mode badge via
+ * {@link queueModeLabel}.
+ */
+export type ComposerIntent = "auto" | "queue" | "steer" | "direct";
+
+export const COMPOSER_INTENTS: readonly ComposerIntent[] = [
+  "auto",
+  "queue",
+  "steer",
+  "direct",
+];
+
+/** Map a queue-backed composer intent to its wire queue mode. */
+export function queueModeForComposerIntent(
+  intent: Exclude<ComposerIntent, "direct">,
+): AgentQueueMode {
+  return intent;
+}
+
+/** Plain words + a one-line explanation for each composer intent. */
+export function composerIntentLabel(
+  intent: ComposerIntent,
+  locale: Locale,
+): { label: string; hint: string } {
+  switch (intent) {
+    case "auto":
+      return {
+        label: tr(locale, "自动", "Auto"),
+        hint: tr(locale, "空闲时立即送达，忙碌时排队", "Deliver now when idle, otherwise queue"),
+      };
+    case "queue":
+      return {
+        label: tr(locale, "排队", "Queue"),
+        hint: tr(locale, "不打扰当前回合，追加到队尾", "Append to the queue without disturbing the turn"),
+      };
+    case "steer":
+      return {
+        label: tr(locale, "插话", "Steer"),
+        hint: tr(locale, "忙碌时打断当前回合并立即送达", "Interrupt a busy turn and deliver now"),
+      };
+    case "direct":
+      return {
+        label: tr(locale, "直发", "Direct"),
+        hint: tr(locale, "直接写入终端，按画面 Guard 防误送", "Write straight to the terminal, guarded by the screen"),
+      };
+  }
+}
+
+/** Fit-to-width terminal font band: never below a readable 9.5px, never
+ * above the native 12px terminal size. Below the floor the viewport keeps
+ * horizontal scrolling rather than tearing box borders. */
+export const FIT_FONT_MIN_PX = 9.5;
+export const FIT_FONT_MAX_PX = 12;
+/** Advance width of one monospace cell as a fraction of font size; the app
+ * mono stack measures close to 0.6em. The panel refines this with a canvas
+ * measure when layout is available. */
+export const MONO_CHAR_ADVANCE_RATIO = 0.6;
+
+/**
+ * Largest half-pixel-stepped monospace font size in
+ * [`FIT_FONT_MIN_PX`, `FIT_FONT_MAX_PX`] whose `cols` cells fit
+ * `availableWidthPx`. Invalid measurements fall back to the native max size;
+ * when even the floor does not fit, the floor is returned and the caller
+ * scrolls horizontally.
+ */
+export function fitScreenFontSize(
+  availableWidthPx: number,
+  cols: number,
+  charAdvanceRatio: number = MONO_CHAR_ADVANCE_RATIO,
+): number {
+  if (
+    !Number.isFinite(availableWidthPx) ||
+    availableWidthPx <= 0 ||
+    !Number.isInteger(cols) ||
+    cols <= 0
+  ) {
+    return FIT_FONT_MAX_PX;
+  }
+  const ratio =
+    Number.isFinite(charAdvanceRatio) && charAdvanceRatio > 0
+      ? charAdvanceRatio
+      : MONO_CHAR_ADVANCE_RATIO;
+  const ideal = availableWidthPx / (cols * ratio);
+  const stepped = Math.round(ideal * 2) / 2;
+  return Math.min(FIT_FONT_MAX_PX, Math.max(FIT_FONT_MIN_PX, stepped));
+}
+
 export type OriginFilter = "all" | "spawn_managed" | "external";
 
 /** The one status pill an agent gets: what an operator needs to know first. */

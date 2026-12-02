@@ -18,6 +18,7 @@ import {
 import {
   buildQueueDispatchRequest,
   buildQueueGuardFields,
+  choiceClickChords,
   defaultSendPolicyMode,
   buildSendKeysAction,
   buildSendTextAction,
@@ -75,6 +76,7 @@ import {
   type SerializedActionPorts,
   type SnapshotLoadState,
   type TuiAction,
+  type TuiChoice,
   type TuiSnapshot,
 } from "../../agentRuntime.ts";
 import {
@@ -116,8 +118,9 @@ import {
   SNAPSHOT_POLL_MS,
   matchesSearch,
   primaryAgentStatus,
+  queueModeForComposerIntent,
+  type ComposerIntent,
   type OriginFilter,
-  type WorkbenchMode,
 } from "./agentConsoleHelpers";
 import { AgentDiscoverySidebar } from "./AgentDiscoverySidebar";
 import {
@@ -253,9 +256,10 @@ export function AgentsConsoleView({
     null,
   );
 
-  // The workbench: how a message is sent, and the queue's delivery options.
-  const [workbenchMode, setWorkbenchMode] = useState<WorkbenchMode>("queue");
-  const [queueMode, setQueueMode] = useState<AgentQueueMode>("auto");
+  // The streamlined composer's single intent: auto/queue/steer map 1:1 onto
+  // the persistent queue dispatch modes; direct takes the guarded TUI text
+  // path. The old Queue/Direct tab split and the queue-mode radio are gone.
+  const [composerIntent, setComposerIntent] = useState<ComposerIntent>("auto");
   // Deliveries from the queue carry the screen's guard while this is on.
   const [screenCheck, setScreenCheck] = useState(false);
   // The idempotency key the next dispatch leaves with. The view makes every
@@ -1265,11 +1269,17 @@ export function AgentsConsoleView({
       (fresh) =>
         buildSendTextAction({
           text,
-          mode: defaultSendPolicyMode(
-            latestSnapshotRef.current?.address === selectedAddress
-              ? latestSnapshotRef.current.snapshot
-              : null,
-          ),
+          // The explicit guard switch forces a screen-bound send; otherwise
+          // the smart table chooses the policy from the screen on show (a
+          // blocked/choices styled screen is a prompt to answer; a live
+          // unblocked screen and plain-text fidelity take the ungated path).
+          mode: screenCheck
+            ? "only_if_guard"
+            : defaultSendPolicyMode(
+                latestSnapshotRef.current?.address === selectedAddress
+                  ? latestSnapshotRef.current.snapshot
+                  : null,
+              ),
           capabilities: fresh,
         }),
       // Only the draft that was sent: one typed since stays, the same words
@@ -1285,6 +1295,27 @@ export function AgentsConsoleView({
       (fresh) => buildSendKeysAction({ keys, useGuard: true, capabilities: fresh }),
       taken,
     );
+  };
+
+  /** One-click TUI choice from the screen panel: the pure helper resolves the
+   * digit hotkey or the Up/Down walk from the highlighted choice plus Enter,
+   * and the chords go through the same guarded serialized chain as pills. */
+  const handleChoiceClick = (choice: TuiChoice) => {
+    if (!selectedAddress || actionSubmitting || isReadOnly) return;
+    const chords = choiceClickChords(activeSnapshot?.choices ?? [], choice);
+    if (chords === null) {
+      setActionState({
+        kind: "failed",
+        address: selectedAddress,
+        message: tr(
+          locale,
+          "无法从当前选中项推算方向键序列，请展开「终端按键 / 接管」抽屉手动发送。",
+          "Cannot derive arrow chords from the current selection; open the Keys / Take over drawer and send them manually.",
+        ),
+      });
+      return;
+    }
+    sendGuardedChords(chords);
   };
 
   const handleSendCustomChords = () => {
@@ -1441,6 +1472,13 @@ export function AgentsConsoleView({
   const handleQueueDispatch = async () => {
     if (!selectedAddress || queueSubmitting || isReadOnly) return;
     const targetAddress = selectedAddress;
+    // The unified Send only reaches the queue handler for a queue-backed
+    // intent; `direct` routes to handleSendText. The ternary keeps the mapping
+    // total at the type boundary.
+    const queueMode: AgentQueueMode =
+      composerIntent === "direct"
+        ? "auto"
+        : queueModeForComposerIntent(composerIntent);
     const identity: QueueRequestIdentity = {
       address: targetAddress,
       mode: queueMode,
@@ -2046,6 +2084,9 @@ export function AgentsConsoleView({
                 viewportRef={attachViewport}
                 onViewportFocusChange={setViewportFocused}
                 onViewportKeyDown={handleViewportKeyDown}
+                capabilities={capabilities}
+                actionSubmitting={actionSubmitting}
+                onChoiceClick={handleChoiceClick}
                 locale={locale}
               />
 
@@ -2060,13 +2101,8 @@ export function AgentsConsoleView({
                 onDismissQueueMutationState={() =>
                   setQueueMutationState({ kind: "idle" })
                 }
-                mode={capabilities.terminalExited ? "queue" : workbenchMode}
-                onModeChange={setWorkbenchMode}
-                queueMode={queueMode}
-                onQueueModeChange={(mode) => {
-                  setQueueMode(mode);
-                  if (mode === "queue") setScreenCheck(false);
-                }}
+                intent={composerIntent}
+                onIntentChange={setComposerIntent}
                 screenCheck={screenCheck}
                 onScreenCheckChange={setScreenCheck}
                 queueKey={heldQueueKey.key}
