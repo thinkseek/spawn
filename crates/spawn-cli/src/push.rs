@@ -25,9 +25,13 @@
 //! source refused.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::sources::MirrorHold;
 
 /// Least time between two pushes of one branch.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(5);
@@ -50,7 +54,12 @@ pub(crate) enum Pushed {
     Done,
     /// The source refused: `spawn/<agent>` is not an ancestor of the head.
     Rejected(String),
-    /// The push could not run or reach the source.
+    /// The receiving side answered and refused the ref (`[remote
+    /// rejected]`: a hook declined it, its lock was held, its pack did not
+    /// unpack): this push is over, and may pass on a retry.
+    RemoteRejected(String),
+    /// The push could not run or reach the source, or ended with no answer
+    /// for the ref (`[remote failure]`).
     Failed(String),
 }
 
@@ -65,6 +74,114 @@ pub(crate) fn push_branch(mirror: &Path, source: &str, branch: &str) -> Pushed {
     push_refspec(mirror, source, &refspec)
 }
 
+/// The longest a node's returned head is pushed for (AR-5C collection,
+/// [`push_commit_bounded`]): past it the push and everything it started are
+/// killed, and its outcome is read from the source's branch.
+pub(crate) const REMOTE_RETURN_PUSH_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// The longest a bounded command's output is read for once the command
+/// ended or was killed ([`output_within`]): a process that left its group
+/// (a detached helper) may hold its pipes open, and is never waited for.
+const PIPE_DRAIN: Duration = Duration::from_secs(5);
+
+/// The longest one read of a source by a collector settling a return runs
+/// for (AR-5C: the clone of a missing mirror, the fetch of `spawn/<agent>`,
+/// its `ls-remote`, the fetch of a bundle's base; [`git_bounded`]): past it git and everything it
+/// started are killed, and the read is an error, tried again on a later
+/// pass, so an unanswering source never stalls a collection.
+pub(crate) const REMOTE_RETURN_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a collector's reservation of a publication holds every other
+/// collector off (AR-5C, `spawn_remote_return_locks`): the push's bound
+/// and three reads of the source (the clone of a missing mirror, the two
+/// reads of the branch after the push), each with its pipes' drain, and a
+/// margin past them.
+pub(crate) const REMOTE_RETURN_HOLD: Duration = Duration::from_mins(3);
+
+const _: () = assert!(
+    REMOTE_RETURN_HOLD.as_secs()
+        >= REMOTE_RETURN_PUSH_TIMEOUT.as_secs()
+            + PIPE_DRAIN.as_secs()
+            + 3 * (REMOTE_RETURN_PROBE_TIMEOUT.as_secs() + PIPE_DRAIN.as_secs())
+            + 30
+);
+
+/// Why [`git_bounded`] gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unanswered {
+    /// It ran past its time: it and everything it started were killed and
+    /// reaped. A source that does not answer one read is not asked again
+    /// in the same pass.
+    TimedOut(String),
+    /// It could not run, or ended without success: what it said.
+    Failed(String),
+}
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::TimedOut(why) | Self::Failed(why)) = self;
+        formatter.write_str(why)
+    }
+}
+
+/// `git` with `arguments`, run as [`crate::sources::git`] runs it
+/// ([`crate::sources::controller_git`]), for at most `timeout`
+/// ([`output_within`]): its stdout, trimmed. Past `timeout` git and
+/// everything it started (a transport helper, a local `upload-pack`) are
+/// killed and reaped ([`Unanswered::TimedOut`]); a git that could not run
+/// or ended without success is [`Unanswered::Failed`].
+pub(crate) fn git_bounded(arguments: &[&str], timeout: Duration) -> Result<String, Unanswered> {
+    let mut command = crate::sources::controller_git();
+    command.args(arguments);
+    let verb = git_verb(arguments);
+    let output =
+        output_within(command, timeout, PIPE_DRAIN).map_err(|unfinished| match unfinished {
+            Unfinished::TimedOut(why) => Unanswered::TimedOut(format!("git {verb}: {why}")),
+            Unfinished::NotRun(why) => Unanswered::Failed(format!("git {verb}: {why}")),
+        })?;
+    if !output.status.success() {
+        return Err(Unanswered::Failed(format!(
+            "git {verb}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The subcommand `arguments` run (`fetch`, `ls-remote`), past a leading
+/// `--git-dir <dir>`, for what a failure says.
+fn git_verb<'a>(arguments: &[&'a str]) -> &'a str {
+    match arguments {
+        ["--git-dir", _, verb, ..] | [verb, ..] => verb,
+        [] => "",
+    }
+}
+
+/// A bounded push that ran past its time ([`push_commit_bounded`]): it and
+/// everything it started on this host were killed and reaped, but a source
+/// elsewhere (ssh, https) may still take what it was sent, so only the
+/// source's branch tells whether it landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimedOut(pub(crate) String);
+
+/// Push `commit` (a full id the mirror holds) from `mirror` to the source's
+/// `spawn/<branch>`, without force, within `timeout`: [`Pushed::Rejected`]
+/// when the branch is not an ancestor of it (AR-5C: a node's returned work
+/// on a branch that moved meanwhile). Past `timeout` git and everything it
+/// started (its process group: a local `receive-pack`, a hook, a transport
+/// helper) are killed and reaped before [`TimedOut`] says so, so nothing of
+/// the push runs on here once this returns.
+pub(crate) fn push_commit_bounded(
+    mirror: &Path,
+    source: &str,
+    commit: &str,
+    branch: &str,
+    timeout: Duration,
+) -> Result<Pushed, TimedOut> {
+    let refspec = format!("{commit}:{}", pushed_ref(branch));
+    push_refspec_within(mirror, source, &refspec, Some(timeout))
+}
+
 /// Force-push a dedicated `refs/spawn/*` reference from `mirror` to `source`.
 /// Refuses any target outside `refs/spawn/` so `refs/heads/*` is never overwritten.
 pub(crate) fn push_ref(mirror: &Path, source: &str, local_ref: &str, remote_ref: &str) -> Pushed {
@@ -75,42 +192,243 @@ pub(crate) fn push_ref(mirror: &Path, source: &str, local_ref: &str, remote_ref:
     push_refspec(mirror, source, &refspec)
 }
 
+/// Push `commit` (a full id the mirror holds) from a mirror its caller
+/// holds (`hold`) to the source's `spawn/<branch>`, without force, as
+/// [`push_commit_bounded`] does, unbounded: the commit its caller read
+/// under that hold is the one pushed, never what the branch moved to since.
+pub(crate) fn push_commit_held(
+    hold: &MirrorHold,
+    mirror: &Path,
+    source: &str,
+    commit: &str,
+    branch: &str,
+) -> Pushed {
+    let refspec = format!("{commit}:{}", pushed_ref(branch));
+    push_refspec_held(hold, mirror, source, &refspec, None)
+        .unwrap_or_else(|TimedOut(why)| Pushed::Failed(why))
+}
+
 fn push_refspec(mirror: &Path, source: &str, refspec: &str) -> Pushed {
+    push_refspec_within(mirror, source, refspec, None)
+        .unwrap_or_else(|TimedOut(why)| Pushed::Failed(why))
+}
+
+/// `git push` of `refspec` from `mirror` to `source`, for at most
+/// `timeout` when one is given ([`output_within`]): [`TimedOut`] past it.
+/// Pushed from only while `mirror` is a mirror of its own, held so no
+/// publication swaps it meanwhile ([`crate::sources::hold_safe_mirror`]):
+/// a link, one inside it, or a lock that cannot be taken fails the push
+/// before git runs. A bounded push waits for that lock within its bound
+/// ([`crate::sources::hold_safe_mirror_within`]), and git has what is
+/// left of it: a lock held past the bound, or one that took all of it, is
+/// [`Pushed::Failed`] (git never ran, so nothing can have landed; the push
+/// is tried again), never a wait past the bound.
+fn push_refspec_within(
+    mirror: &Path,
+    source: &str,
+    refspec: &str,
+    timeout: Option<Duration>,
+) -> Result<Pushed, TimedOut> {
     // Not a source git may be given: no push can ever succeed, so it is not
     // retried.
     if let Err(error) = crate::sources::MissionSource::parse(source) {
-        return Pushed::Rejected(error);
+        return Ok(Pushed::Rejected(error));
     }
-    let output = crate::sources::controller_git()
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let taken = match deadline {
+        Some(deadline) => crate::sources::hold_safe_mirror_within(mirror, deadline),
+        None => crate::sources::hold_safe_mirror(mirror),
+    };
+    let hold = match taken {
+        Ok(hold) => hold,
+        Err(error) => return Ok(Pushed::Failed(error.to_string())),
+    };
+    let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+    if left == Some(Duration::ZERO) {
+        return Ok(Pushed::Failed(
+            "the wait for the mirror's lock took the push's whole bound: not pushed".to_string(),
+        ));
+    }
+    push_refspec_held(&hold, mirror, source, refspec, left)
+}
+
+/// [`push_refspec_within`] from a mirror its caller holds (`_hold`).
+fn push_refspec_held(
+    _hold: &MirrorHold,
+    mirror: &Path,
+    source: &str,
+    refspec: &str,
+    timeout: Option<Duration>,
+) -> Result<Pushed, TimedOut> {
+    if let Err(error) = crate::sources::MissionSource::parse(source) {
+        return Ok(Pushed::Rejected(error));
+    }
+    let mut command = crate::sources::controller_git();
+    command
         .arg("--git-dir")
         .arg(mirror)
-        .args(["push", "--porcelain", "--", source, refspec])
-        .output();
+        .args(["push", "--porcelain", "--", source, refspec]);
+    let output = match timeout {
+        Some(timeout) => output_within(command, timeout, PIPE_DRAIN),
+        None => command
+            .output()
+            .map_err(|error| Unfinished::NotRun(format!("run git: {error}"))),
+    };
     let output = match output {
         Ok(output) => output,
-        Err(error) => return Pushed::Failed(format!("run git: {error}")),
+        Err(Unfinished::NotRun(why)) => return Ok(Pushed::Failed(why)),
+        Err(Unfinished::TimedOut(why)) => return Err(TimedOut(why)),
     };
+    Ok(porcelain(&output))
+}
+
+/// What an ended `git push --porcelain` (its `output`) did.
+fn porcelain(output: &Output) -> Pushed {
     if output.status.success() {
         return Pushed::Done;
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    // `--porcelain` flags a ref that was not pushed with `!`, and its
-    // summary is never translated; git runs in the C locale besides
-    // (`controller_git`), so the stderr quoted with it is git's own English
-    // on any host. `[rejected]` is git's own refusal:
-    // `spawn/<agent>` is not an ancestor of the head (a rewritten branch).
-    // What the receiving side refused or never answered (`[remote
-    // rejected]`, `[remote failure]`: a ref lock another push held, a hook)
-    // may pass on a retry: a failure, retried (issue #8).
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if let Some(line) = stdout.lines().find(|line| line.starts_with('!')) {
-        let line = line.replace('\t', " ").trim().to_string();
-        if line.contains("[rejected]") {
-            return Pushed::Rejected(line);
-        }
-        return Pushed::Failed(format!("{line}: {stderr}"));
+    porcelain_refused(&String::from_utf8_lossy(&output.stdout), &stderr)
+}
+
+/// What a failed `git push --porcelain` said: its stdout and `stderr`.
+/// `--porcelain` flags a ref that was not pushed with `!`, the line's
+/// fields split by tabs (flag, `from:to`, summary), and the summary is
+/// never translated; git runs in the C locale besides (`controller_git`),
+/// so the stderr quoted with it is git's own English on any host. Only the
+/// summary field is read, and only its bracketed word (a ref named like a
+/// summary, or a reason in parentheses, decides nothing): `[rejected]` is
+/// git's own refusal, `spawn/<agent>` not an ancestor of the head (a
+/// rewritten branch); `[remote rejected]` the receiving side's answer
+/// refusing the ref (a hook, a ref lock another push held), which may pass
+/// on a retry (issue #8). Anything else (`[remote failure]`, a ref never
+/// answered, no flagged line) is a failure.
+fn porcelain_refused(stdout: &str, stderr: &str) -> Pushed {
+    let Some(raw) = stdout.lines().find(|line| line.starts_with('!')) else {
+        return Pushed::Failed(stderr.to_string());
+    };
+    let line = raw.replace('\t', " ").trim().to_string();
+    let summary = raw.split('\t').nth(2).unwrap_or("").trim();
+    let says = |word: &str| {
+        summary
+            .strip_prefix(word)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+    if says("[rejected]") {
+        Pushed::Rejected(line)
+    } else if says("[remote rejected]") {
+        Pushed::RemoteRejected(format!("{line}: {stderr}"))
+    } else {
+        Pushed::Failed(format!("{line}: {stderr}"))
     }
-    Pushed::Failed(stderr)
+}
+
+/// Why a bounded command gave no output ([`output_within`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unfinished {
+    /// It could not be started or waited for.
+    NotRun(String),
+    /// It ran past its time and was killed with its process group.
+    TimedOut(String),
+}
+
+/// `command`'s output, run in a process group of its own for at most
+/// `timeout`: past it the whole group is killed and the child reaped before
+/// [`Unfinished::TimedOut`] says so. The group is killed however the
+/// command ends, so nothing it started in it outlives it. The child is
+/// watched without being reaped (`waitid` with `WNOWAIT`) until its group
+/// is killed: its pid, and so its group's id, stays its own meanwhile, so
+/// the kill never reaches a process that took the id over. Its stdout and
+/// stderr are read on threads of their own, so a full pipe never stalls
+/// it, and for at most `drain` once it ended ([`gather`]): a process that
+/// left the group may hold them open.
+fn output_within(
+    mut command: Command,
+    timeout: Duration,
+    drain: Duration,
+) -> Result<Output, Unfinished> {
+    use rustix::process::{WaitId, WaitIdOptions};
+    use std::os::unix::process::CommandExt as _;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| Unfinished::NotRun(format!("run git: {error}")))?;
+    let group = rustix::process::Pid::from_child(&child);
+    let (sender, pipes) = std::sync::mpsc::channel();
+    read_pipe(child.stdout.take(), Stream::Stdout, sender.clone());
+    read_pipe(child.stderr.take(), Stream::Stderr, sender);
+    let deadline = Instant::now() + timeout;
+    let watch = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    let stopped = loop {
+        match rustix::process::waitid(WaitId::Pid(group), watch) {
+            Ok(Some(_)) => break None,
+            Ok(None) if Instant::now() >= deadline => {
+                let why = format!("push timed out after {} s", timeout.as_secs());
+                break Some(Unfinished::TimedOut(why));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => break Some(Unfinished::NotRun(format!("wait for git: {error}"))),
+        }
+    };
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    let _ = child.kill();
+    let status = child.wait();
+    let (stdout, stderr) = gather(&pipes, Instant::now() + drain);
+    if let Some(stopped) = stopped {
+        return Err(stopped);
+    }
+    let status = status.map_err(|error| Unfinished::NotRun(format!("wait for git: {error}")))?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Which of a command's pipes [`read_pipe`] read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// Everything `pipe` gives until it closes, read on a thread of its own and
+/// sent as `stream`'s once it closed.
+fn read_pipe(
+    pipe: Option<impl Read + Send + 'static>,
+    stream: Stream,
+    sender: std::sync::mpsc::Sender<(Stream, Vec<u8>)>,
+) {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = sender.send((stream, bytes));
+    });
+}
+
+/// The stdout and stderr [`read_pipe`] sends on `pipes`, each as much as
+/// came before `deadline`: a pipe still open then (a process that left the
+/// command's group holds it) is given up as empty, its thread left to end
+/// whenever the pipe closes.
+fn gather(
+    pipes: &std::sync::mpsc::Receiver<(Stream, Vec<u8>)>,
+    deadline: Instant,
+) -> (Vec<u8>, Vec<u8>) {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match pipes.recv_timeout(left) {
+            Ok((Stream::Stdout, bytes)) => stdout = bytes,
+            Ok((Stream::Stderr, bytes)) => stderr = bytes,
+            Err(_) => break,
+        }
+    }
+    (stdout, stderr)
 }
 
 type PushFn = dyn Fn(&Path, &str, &str) -> Pushed + Send + Sync;
@@ -182,7 +500,7 @@ impl Shared {
                     );
                 }
             }
-            Pushed::Failed(why) => {
+            Pushed::RemoteRejected(why) | Pushed::Failed(why) => {
                 let failures = entry.failures + 1;
                 let pause = self
                     .retry
@@ -427,7 +745,7 @@ impl Pusher {
         {
             let mut state = self.shared.lock();
             state.pushing.remove(&key);
-            if matches!(pushed, Pushed::Failed(_)) {
+            if matches!(pushed, Pushed::RemoteRejected(_) | Pushed::Failed(_)) {
                 self.start_thread(&mut state);
             }
         }
@@ -461,7 +779,7 @@ impl Pusher {
         for ((mirror, branch), source) in waiting {
             match self.push_now(&mirror, &source, &branch) {
                 Pushed::Done => {}
-                Pushed::Rejected(why) | Pushed::Failed(why) => {
+                Pushed::Rejected(why) | Pushed::RemoteRejected(why) | Pushed::Failed(why) => {
                     failed += 1;
                     eprintln!("sources: push of {branch} to {source}: {why}");
                 }
@@ -692,6 +1010,267 @@ mod tests {
         assert!(others.iter().all(|other| Arc::ptr_eq(&first, other)));
         assert!(!Arc::ptr_eq(&first, &super::shared("/another-source")));
         assert_eq!(first.threads(), 0, "no thread before the first push");
+    }
+
+    /// A bounded push past its time is killed with everything it started
+    /// (here the source's `pre-receive` hook, which would write a file
+    /// after the limit) and reaped before it fails, and the source's branch
+    /// does not move; one within its time lands.
+    #[test]
+    fn a_bounded_push_past_its_time_is_killed_with_its_hook() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("spawn-push-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let git = |arguments: &[&str]| crate::sources::test_git(arguments).expect("git");
+        let seed = dir.join("seed").to_string_lossy().to_string();
+        git(&["init", "-q", "--initial-branch=main", &seed]);
+        std::fs::write(dir.join("seed/a"), "a\n").expect("write");
+        git(&["-C", &seed, "add", "-A"]);
+        git(&[
+            "-C",
+            &seed,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "a",
+        ]);
+        let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
+        let source = dir.join("source.git").to_string_lossy().to_string();
+        git(&["init", "-q", "--bare", &source]);
+        let landed = dir.join("landed");
+        let hook = Path::new(&source).join("hooks").join("pre-receive");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\nsleep 3\ntouch '{}'\n", landed.display()),
+        )
+        .expect("a hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mirror = dir.join("seed").join(".git");
+        let started = Instant::now();
+        let pushed =
+            super::push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(1));
+        assert!(
+            matches!(&pushed, Err(super::TimedOut(why)) if why.contains("timed out")),
+            "{pushed:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "ended at its time: {:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!landed.exists(), "the hook died with the push");
+        let branch = "refs/heads/spawn/agent_a";
+        assert_eq!(git(&["ls-remote", &source, branch]), "", "nothing pushed");
+        std::fs::remove_file(&hook).expect("the hook goes");
+        let pushed =
+            super::push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(30));
+        assert_eq!(pushed, Ok(Pushed::Done));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command's pipe held open past its end (by a process that left
+    /// its group) is read for at most the drain bound: a pipe that closed
+    /// is read whole, one still open is given up, and nothing waits for it.
+    #[test]
+    fn a_pipe_held_open_past_its_command_is_read_for_at_most_its_bound() {
+        use std::io::Write as _;
+        let (held, _held_open) = std::io::pipe().expect("a pipe");
+        let (closed, mut writer) = std::io::pipe().expect("a pipe");
+        writer.write_all(b"said").expect("written");
+        drop(writer);
+        let (sender, pipes) = std::sync::mpsc::channel();
+        super::read_pipe(Some(closed), super::Stream::Stderr, sender.clone());
+        super::read_pipe(Some(held), super::Stream::Stdout, sender);
+        let started = Instant::now();
+        let (stdout, stderr) = super::gather(&pipes, started + Duration::from_millis(300));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(stderr, b"said");
+        assert!(stdout.is_empty(), "{stdout:?}");
+    }
+
+    /// A bounded command whose helper left its process group and holds its
+    /// stdout open ends at its own exit, its output read for at most the
+    /// drain bound, never until the helper ends.
+    #[test]
+    fn a_bounded_command_ends_though_a_detached_helper_holds_its_pipe() {
+        let mut command = std::process::Command::new("perl");
+        command.args([
+            "-e",
+            "if (fork) { print \"done\\n\"; exit 0 } setpgrp(0, 0); sleep 5",
+        ]);
+        let started = Instant::now();
+        let output =
+            super::output_within(command, Duration::from_secs(10), Duration::from_millis(300))
+                .expect("ended");
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// What a failed push said decides by its flagged line's summary field
+    /// alone: `[rejected]` is git's refusal, `[remote rejected]` the
+    /// receiving side's, and anything else a failure: `[remote failure]`,
+    /// a summary with more after its word, and either word met elsewhere
+    /// (in the ref's name, in the reason in parentheses).
+    #[test]
+    fn only_a_flagged_lines_summary_says_who_refused() {
+        use super::porcelain_refused;
+        let line = |from: &str, summary: &str| {
+            format!("To /s\n!\t{from}:refs/heads/spawn/a\t{summary}\nDone\n")
+        };
+        let rejected = |pushed: &Pushed| matches!(pushed, Pushed::Rejected(_));
+        let remote = |pushed: &Pushed| matches!(pushed, Pushed::RemoteRejected(_));
+        let failed = |pushed: &Pushed| matches!(pushed, Pushed::Failed(_));
+        for (stdout, expected, what) in [
+            (
+                line("refs/heads/a", "[rejected] (non-fast-forward)"),
+                "rejected",
+                "git's refusal",
+            ),
+            (
+                line("refs/heads/a", "[rejected]"),
+                "rejected",
+                "a bare refusal",
+            ),
+            (
+                line(
+                    "refs/heads/a",
+                    "[remote rejected] (pre-receive hook declined)",
+                ),
+                "remote",
+                "the receiving side's",
+            ),
+            (
+                line(
+                    "refs/heads/a",
+                    "[remote failure] (remote failed to report status)",
+                ),
+                "failed",
+                "no answer",
+            ),
+            (
+                line("refs/heads/a", "[rejected]x"),
+                "failed",
+                "more after the word",
+            ),
+            (
+                line("refs/heads/[rejected]", "[remote failure]"),
+                "failed",
+                "the word in the ref's name",
+            ),
+            (
+                line("refs/heads/a", "[remote failure] ([remote rejected])"),
+                "failed",
+                "the word in the reason",
+            ),
+            (
+                line(
+                    "refs/heads/[remote rejected]",
+                    "[remote failure] ([rejected])",
+                ),
+                "failed",
+                "both words elsewhere",
+            ),
+            ("To /s\nDone\n".to_string(), "failed", "no flagged line"),
+        ] {
+            let pushed = porcelain_refused(&stdout, "error: failed to push some refs");
+            let says = match expected {
+                "rejected" => rejected(&pushed),
+                "remote" => remote(&pushed),
+                _ => failed(&pushed),
+            };
+            assert!(says, "{what}: {pushed:?}");
+        }
+    }
+
+    /// A push a source's `pre-receive` hook declines is the receiving
+    /// side's refusal ([`Pushed::RemoteRejected`]), within its bound, and
+    /// nothing lands.
+    #[test]
+    fn a_push_a_hook_declines_is_the_receiving_sides_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("spawn-push-declined-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let git = |arguments: &[&str]| crate::sources::test_git(arguments).expect("git");
+        let seed = dir.join("seed").to_string_lossy().to_string();
+        git(&["init", "-q", "--initial-branch=main", &seed]);
+        std::fs::write(dir.join("seed/a"), "a\n").expect("write");
+        git(&["-C", &seed, "add", "-A"]);
+        git(&[
+            "-C",
+            &seed,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "a",
+        ]);
+        let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
+        let source = dir.join("source.git").to_string_lossy().to_string();
+        git(&["init", "-q", "--bare", &source]);
+        let hook = Path::new(&source).join("hooks").join("pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\necho declined >&2\nexit 1\n").expect("a hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mirror = dir.join("seed").join(".git");
+        let pushed =
+            super::push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(30));
+        assert!(
+            matches!(&pushed, Ok(Pushed::RemoteRejected(why)) if why.contains("[remote rejected]")),
+            "{pushed:?}"
+        );
+        let branch = "refs/heads/spawn/agent_a";
+        assert_eq!(git(&["ls-remote", &source, branch]), "", "nothing landed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A push the receiving side refused is retried as a failure is, with
+    /// its pause (issue #8), and its branch waits meanwhile, never dropped.
+    #[test]
+    fn a_push_the_receiving_side_refused_is_retried() {
+        let (pusher, count) = counting(
+            |n| {
+                if n < 2 {
+                    Pushed::RemoteRejected("! [remote rejected] (failed to lock)".to_string())
+                } else {
+                    Pushed::Done
+                }
+            },
+            Duration::from_millis(1),
+        );
+        pusher.mark(Path::new("/m"), "/s", "agent_a");
+        wait_for(&count, 3);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(count.load(Ordering::SeqCst), 3, "two refusals, then done");
+
+        let (pusher, _) = counting(
+            |_| Pushed::RemoteRejected("! [remote rejected] (hook declined)".to_string()),
+            Duration::from_millis(1),
+        );
+        assert!(matches!(
+            pusher.push_now(Path::new("/m"), "/s", "agent_a"),
+            Pushed::RemoteRejected(_)
+        ));
+        assert!(
+            pusher.waiting(Path::new("/m"), "agent_a"),
+            "its branch waits for a retry"
+        );
     }
 
     #[test]

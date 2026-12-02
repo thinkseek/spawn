@@ -10,24 +10,35 @@ use std::fmt::Write as _;
 
 use spawn_core::coord::{Outcome, WAKE_CAP};
 
-use super::{DECISIONS, MISSIONS, ViewDecision, ViewInputs, ViewMission, ViewTask};
+use super::{DECISIONS, MISSIONS, OWNER_NOTES, ViewDecision, ViewInputs, ViewMission, ViewTask};
 
 /// Most bytes of one line.
 const LINE: usize = 320;
 
 /// The sections' budgets, each heading included.
-const TASKS: usize = 5600;
+const TASKS: usize = 5200;
 const GRAPH: usize = 800;
 const REVIEWS: usize = 800;
 const ESCALATIONS: usize = 500;
 const DECISION_BYTES: usize = 2500;
 const MISSION_BYTES: usize = 1000;
+/// The `Already told the owner` section: the last [`OWNER_NOTES`] lines
+/// the supervisor already told the owner, each cut to [`LINE`].
+const OWNER_NOTE_BYTES: usize = 800;
 
 /// What the header and the line of left-out counts may take.
 const FRAME: usize = 600;
 
 const _: () = assert!(
-    TASKS + GRAPH + REVIEWS + ESCALATIONS + DECISION_BYTES + MISSION_BYTES + FRAME <= WAKE_CAP,
+    TASKS
+        + GRAPH
+        + REVIEWS
+        + ESCALATIONS
+        + DECISION_BYTES
+        + MISSION_BYTES
+        + OWNER_NOTE_BYTES
+        + FRAME
+        <= WAKE_CAP,
     "the sections and the frame fit in a wake"
 );
 
@@ -209,6 +220,20 @@ pub(crate) fn render(inputs: &ViewInputs) -> String {
     escalations.sort();
     escalations.dedup();
 
+    // The owner notes arrive newest-first from the attention extraction;
+    // deduplicate in that order (a repeated telling keeps its newest
+    // position, never an alphabetical sort) and keep the last N the
+    // supervisor told. The render-level dedup also makes any JSON input
+    // (a restarted or hand-written fold) obey the same contract.
+    let mut owner_note_lines: Vec<String> = Vec::new();
+    for note in &inputs.owner_notes {
+        if !owner_note_lines.contains(note) {
+            owner_note_lines.push(note.clone());
+        }
+    }
+    let owner_notes_deduped = owner_note_lines.len();
+    owner_note_lines.truncate(OWNER_NOTES);
+
     let task_lines: Vec<String> = tasks.iter().map(|task| task_line(task)).collect();
     let edge_lines = edges(&by_id);
     let review_lines: Vec<String> = by_id
@@ -235,8 +260,17 @@ pub(crate) fn render(inputs: &ViewInputs) -> String {
     let (decision_text, decisions_left) =
         section("Decisions in force", DECISION_BYTES, &decision_lines);
     let (mission_text, missions_left) = section("Missions", MISSION_BYTES, &mission_lines);
+    let (owner_note_text, owner_notes_section_left) = section(
+        "Already told the owner",
+        OWNER_NOTE_BYTES,
+        &owner_note_lines,
+    );
     let decisions_left = decisions_left + decisions.len().saturating_sub(DECISIONS);
     let missions_left = missions_left + missions.len().saturating_sub(MISSIONS);
+    // Left out: among the capped N the byte budget could not show (the
+    // oldest of the newest N), plus every deduped note past the N cap.
+    let owner_notes_left =
+        owner_notes_section_left + owner_notes_deduped.saturating_sub(OWNER_NOTES);
 
     let header = format!(
         "Spawn coordinator view, rebuilt from the log: {} open task(s), {} open mission(s), {} \
@@ -248,7 +282,8 @@ pub(crate) fn render(inputs: &ViewInputs) -> String {
     let footer = format!(
         "Left out: {tasks_left} task(s), {edges_left} edge(s), {reviews_left} review(s), \
          {escalations_left} escalation(s), {decisions_left} decision(s), {missions_left} \
-         mission(s). `spawn mission list` and `spawn fleet` show the rest.\n"
+         mission(s), {owner_notes_left} owner note(s). `spawn mission list` and `spawn fleet` \
+         show the rest.\n"
     );
     let mut out = cut(&header, FRAME / 2 - 1);
     out.push('\n');
@@ -259,6 +294,7 @@ pub(crate) fn render(inputs: &ViewInputs) -> String {
         escalation_text,
         decision_text,
         mission_text,
+        owner_note_text,
     ] {
         out.push_str(&part);
     }

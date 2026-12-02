@@ -374,7 +374,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
           () => [...document.querySelectorAll("section button[aria-pressed]")].find((b) => b.querySelector("span")?.innerText === "n252")?.innerText,
           { what: "n252's card" },
         );
-        assert.match(n252, /211G \/ 512G · 41\.2%/, "n252's memory is not its own reading");
+        assert.match(n252, /211G \/ 512G · 可用 301G · 41\.2%/, "n252's memory is not its own reading");
         const n199 = await card("n199");
         assert.ok(n199 && !/NaN|undefined|Infinity/.test(n199), `n199's card: ${n199}`);
         assert.ok(!/NaN|Infinity/.test(await bodyText(page)), "a NaN shows");
@@ -513,7 +513,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
 
     test("J-UI-07 Feature map: blocker banner shows and clears, view modes and the Coverage tab switch cleanly", async () => {
       await journey("J-UI-07", viewport, "remote-operator", "#/features", async (page) => {
-        await page.waitForText("main is red on check-web");
+        await page.waitForText("主干检查 check-web 失败");
         const pressed = (label) =>
           page.evaluate((want) => [...document.querySelectorAll("button[aria-pressed=true]")].some((b) => b.innerText.trim() === want), label);
         assert.ok(await pressed("依赖"), "Dependencies is not the default view");
@@ -545,7 +545,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.evaluate(() => {
           location.hash = "#/features";
         });
-        await page.waitFor(() => !document.body.innerText.includes("main is red on check-web") && document.querySelector("[data-spine-scroll-shell]") !== null, {
+        await page.waitFor(() => !document.body.innerText.includes("主干检查 check-web 失败") && document.querySelector("[data-spine-scroll-shell]") !== null, {
           what: "the banner to clear",
         });
         await assertNoOverflow(page, "feature map");

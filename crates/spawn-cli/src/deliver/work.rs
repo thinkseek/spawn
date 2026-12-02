@@ -181,9 +181,26 @@ impl Work {
         blocked
     }
 
-    /// Sessions with a task being worked on right now.
+    /// Sessions with a task being worked on here right now: a task
+    /// delivered to a node (AR-5C) is worked on there, never by its
+    /// session here.
     pub(crate) fn in_flight(&self) -> BTreeSet<&str> {
-        self.sessions_in(&[TaskState::Delivered])
+        self.tasks
+            .iter()
+            .filter(|task| task.state == TaskState::Delivered && task.remote_job.is_none())
+            .map(|task| task.session_id.as_str())
+            .collect()
+    }
+
+    /// Whether `session` holds a task delivered to a node (AR-5C): its
+    /// session here runs none of it, so it is neither stopped nor resumed
+    /// for it here.
+    pub(crate) fn serves_a_node(&self, session: &str) -> bool {
+        self.tasks.iter().any(|task| {
+            task.session_id == session
+                && task.state == TaskState::Delivered
+                && task.remote_job.is_some()
+        })
     }
 
     /// Sessions the mission layer manages (they have recent tasks, or are

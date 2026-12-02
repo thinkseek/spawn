@@ -16,7 +16,7 @@ use crate::driver::{
 };
 use crate::event::EventKind;
 use crate::id::WorkspaceId;
-use crate::ingest::{Normalized, tool_summary, utc_ms};
+use crate::ingest::{Normalized, output_preview_of, output_preview_str, tool_summary, utc_ms};
 use crate::message::markers;
 use crate::redact::redact;
 use crate::screen::{ScreenReading, ScreenState, drop_agy_account_lines, strip_ansi};
@@ -638,12 +638,41 @@ fn parse_exec_item_completed(value: &Value, line_key: &str) -> Option<Normalized
             error: clean_error(reason),
         }
     } else {
+        let output_preview = item
+            .get("aggregated_output")
+            .or_else(|| item.get("output"))
+            .or_else(|| item.get("result"))
+            .and_then(output_preview_of)
+            .or_else(|| summarize_item_changes(item.get("changes")));
         EventKind::ToolCompleted {
             tool_use_id: id.to_string(),
             duration_ms: item.get("duration_ms").and_then(Value::as_u64),
+            output_preview,
         }
     };
     Some(keyed(event, format!("{id}:ended")))
+}
+
+fn summarize_item_changes(changes: Option<&Value>) -> Option<String> {
+    let items = changes?.as_array()?;
+    let lines: Vec<String> = items
+        .iter()
+        .filter_map(|c| {
+            let path = c.get("path").and_then(Value::as_str)?.trim();
+            if path.is_empty() {
+                return None;
+            }
+            match c.get("kind").and_then(Value::as_str) {
+                Some(kind) if !kind.trim().is_empty() => Some(format!("{}: {path}", kind.trim())),
+                _ => Some(path.to_string()),
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        output_preview_str(&lines.join("\n"))
+    }
 }
 
 fn parse_exec_turn_completed(value: &Value, line_key: &str, events: &mut Vec<Normalized>) {
@@ -949,6 +978,19 @@ fn decode_args_value(raw: Option<&Value>) -> Option<Value> {
     }
 }
 
+fn extract_apply_patch_path(raw: &str) -> Option<&str> {
+    raw.lines().find_map(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .strip_prefix("*** Update File:")
+            .or_else(|| trimmed.strip_prefix("*** Add File:"))
+            .or_else(|| trimmed.strip_prefix("*** Delete File:"))
+            .or_else(|| trimmed.strip_prefix("*** Move to:"))
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    })
+}
+
 fn extract_call_input(kind: &str, payload: &Value) -> Option<Value> {
     if kind == "local_shell_call"
         && let Some(parts) = payload.pointer("/action/command").and_then(Value::as_array)
@@ -958,7 +1000,24 @@ fn extract_call_input(kind: &str, payload: &Value) -> Option<Value> {
             return Some(json!({ "command": words.join(" ") }));
         }
     }
-    let parsed = decode_args_value(payload.get("arguments").or_else(|| payload.get("input")))?;
+    let raw_args = payload.get("arguments").or_else(|| payload.get("input"));
+    if payload.get("name").and_then(Value::as_str) == Some("apply_patch")
+        && let Some(raw_text) = raw_args.and_then(Value::as_str)
+        && let Some(path) = extract_apply_patch_path(raw_text)
+    {
+        return Some(json!({ "file_path": path }));
+    }
+    let parsed = decode_args_value(raw_args)?;
+    if parsed.get("file_path").is_none()
+        && parsed.get("path").is_none()
+        && let Some(patch_text) = parsed
+            .get("patch")
+            .or_else(|| parsed.get("input"))
+            .and_then(Value::as_str)
+        && let Some(path) = extract_apply_patch_path(patch_text)
+    {
+        return Some(json!({ "file_path": path }));
+    }
     if let Some(cmd) = parsed
         .get("cmd")
         .or_else(|| parsed.get("command"))
@@ -1010,9 +1069,18 @@ fn classify_call_output(call_id: &str, payload: &Value) -> EventKind {
             error: clean_error(raw_err),
         }
     } else {
+        let preview_source = parsed_output
+            .as_ref()
+            .and_then(|o| {
+                o.get("output")
+                    .or_else(|| o.get("content"))
+                    .or_else(|| o.get("result"))
+            })
+            .or(output_val);
         EventKind::ToolCompleted {
             tool_use_id: call_id.to_string(),
             duration_ms: payload.get("duration_ms").and_then(Value::as_u64),
+            output_preview: preview_source.and_then(output_preview_of),
         }
     }
 }

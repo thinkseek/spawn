@@ -96,6 +96,30 @@ fn each_tool_says_its_key_input() {
         Some("docs/protocol.md:120-180")
     );
     assert_eq!(
+        summary(
+            "read_file",
+            &json!({"Path": "docs/protocol.md", "StartLine": 10, "EndLine": 40})
+        )
+        .as_deref(),
+        Some("docs/protocol.md:10-40")
+    );
+    assert_eq!(
+        summary("edit_file", &json!({"Path": "src/lib.rs"})).as_deref(),
+        Some("src/lib.rs")
+    );
+    assert_eq!(
+        summary("list_dir", &json!({"DirectoryPath": "crates/spawn-core"})).as_deref(),
+        Some("crates/spawn-core")
+    );
+    assert_eq!(
+        summary(
+            "grep_search",
+            &json!({"Query": "fn step", "SearchPath": "crates/spawn-cli"})
+        )
+        .as_deref(),
+        Some("\"fn step\" in crates/spawn-cli")
+    );
+    assert_eq!(
         summary("Read", &json!({"file_path": "a.rs", "limit": 40})).as_deref(),
         Some("a.rs:1-40")
     );

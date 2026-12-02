@@ -136,13 +136,25 @@ function StepRow({ step, locale }: { step: StreamStep; locale: Locale }) {
               {step.title}
             </span>
             {step.summary && (
-              <span className="min-w-0 truncate font-mono text-caption text-muted-foreground">
+              <span
+                className="min-w-0 truncate font-mono text-caption text-muted-foreground"
+                title={step.summary}
+              >
                 {step.summary}
               </span>
             )}
           </div>
           {step.body && !expanded && (
-            <p className="mt-0.5 line-clamp-2 break-words text-caption text-faint-foreground">
+            <p
+              className={cx(
+                "mt-0.5 line-clamp-2 break-words text-caption text-faint-foreground",
+                (step.kind === "file_read" ||
+                  step.kind === "file_edit" ||
+                  step.kind === "shell" ||
+                  step.kind === "tool") &&
+                  "font-mono text-micro",
+              )}
+            >
               {step.body}
             </p>
           )}
@@ -197,31 +209,49 @@ function StepRow({ step, locale }: { step: StreamStep; locale: Locale }) {
       {expanded && (
         <div className="border-t border-surface-border/60 bg-inset/60 px-3 py-2.5 text-caption sm:px-4">
           {step.body && (
-            <pre className="mb-2 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded border border-surface-border bg-surface p-2 font-mono text-micro text-foreground">
-              {step.body}
-            </pre>
+            <div className="mb-2">
+              {(step.status === "failed" ||
+                step.kind === "file_read" ||
+                step.kind === "file_edit" ||
+                step.kind === "shell" ||
+                step.kind === "tool") && (
+                <div className="mb-1 text-micro font-medium text-faint-foreground">
+                  {step.status === "failed"
+                    ? tr(locale, "错误详情", "Error")
+                    : tr(locale, "输出预览", "Output preview")}
+                </div>
+              )}
+              <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded border border-surface-border bg-surface p-2 font-mono text-micro text-foreground">
+                {step.body}
+              </pre>
+            </div>
           )}
           <div className="space-y-1.5">
-            {step.events.map((ev) => (
-              <div key={ev.event_id} className="rounded border border-surface-border/70 bg-surface px-2.5 py-1.5">
-                <div className="flex flex-wrap items-center gap-2 text-micro">
-                  <span className="tnum font-mono text-faint-foreground">#{ev.session_seq}</span>
-                  <span className="font-mono font-medium text-foreground">{ev.event_name}</span>
-                  <span className="rounded bg-inset px-1 font-mono text-faint-foreground">{ev.source}</span>
-                  <span className="tnum ml-auto font-mono text-faint-foreground">{clockTime(ev.recorded_at_ms)}</span>
+            {step.events.map((ev) => {
+              const filteredPairs = pairs(ev.detail).filter(
+                ([k, v]) => !(k === "output_preview" && step.body !== null && v === step.body),
+              );
+              return (
+                <div key={ev.event_id} className="rounded border border-surface-border/70 bg-surface px-2.5 py-1.5">
+                  <div className="flex flex-wrap items-center gap-2 text-micro">
+                    <span className="tnum font-mono text-faint-foreground">#{ev.session_seq}</span>
+                    <span className="font-mono font-medium text-foreground">{ev.event_name}</span>
+                    <span className="rounded bg-inset px-1 font-mono text-faint-foreground">{ev.source}</span>
+                    <span className="tnum ml-auto font-mono text-faint-foreground">{clockTime(ev.recorded_at_ms)}</span>
+                  </div>
+                  {filteredPairs.length > 0 && (
+                    <dl className="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 font-mono text-micro">
+                      {filteredPairs.map(([k, v], idx) => (
+                        <div key={`${k}:${idx}`} className="contents">
+                          <dt className="text-faint-foreground">{k || tr(locale, "详情", "detail")}</dt>
+                          <dd className="break-words text-muted-foreground">{v}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  )}
                 </div>
-                {pairs(ev.detail).length > 0 && (
-                  <dl className="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 font-mono text-micro">
-                    {pairs(ev.detail).map(([k, v], idx) => (
-                      <div key={`${k}:${idx}`} className="contents">
-                        <dt className="text-faint-foreground">{k || tr(locale, "详情", "detail")}</dt>
-                        <dd className="break-words text-muted-foreground">{v}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -403,6 +433,12 @@ export function SessionStreamView({
           <strong className="font-semibold text-success">{s.fileEdits}</strong>{" "}
           {tr(locale, "改文件", "edits")}
         </span>
+        {s.fileReads > 0 && (
+          <span className="tnum text-muted-foreground">
+            <strong className="font-semibold text-foreground">{s.fileReads}</strong>{" "}
+            {tr(locale, "读/查", "reads")}
+          </span>
+        )}
         <span className="tnum text-muted-foreground">
           <strong className="font-semibold text-foreground">{s.shellRuns}</strong>{" "}
           {tr(locale, "命令", "shell")}

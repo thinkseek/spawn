@@ -115,6 +115,22 @@ fn the_next_task_waits_for_the_review() {
     assert_eq!(plan[0].task, Some(3), "the revision goes first");
 }
 
+/// AR-5C: a task sent back from a node's work is never delivered here: its
+/// revision goes to a node by `spawn task remote`. Sent back from work
+/// done here, the same task is delivered again.
+#[test]
+fn a_revision_of_a_nodes_work_is_never_delivered_here() {
+    let mut revise = task(4, TaskState::Revise, "resident");
+    revise.revisions = 1;
+    let here = work(vec![revise.clone()]);
+    assert!(super::super::orders::next_up(&here).contains(&4));
+    assert_eq!(orders(&here, &[worker(true, true)])[0].key, "deliver-4-1");
+    revise.remote_job = Some("agent-0123456789ab-k3x9q2ma".to_string());
+    let remote = work(vec![revise]);
+    assert!(super::super::orders::next_up(&remote).is_empty());
+    assert!(orders(&remote, &[worker(true, true)]).is_empty());
+}
+
 #[test]
 fn a_task_sent_back_carries_the_note() {
     let mut revise = task(4, TaskState::Revise, "resident");

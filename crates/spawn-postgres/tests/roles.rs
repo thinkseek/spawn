@@ -690,12 +690,13 @@ const READER_FUNCTIONS: [&str; 9] = [
     "spawn_watched(text,text) EXECUTE",
 ];
 
-/// The one relation the reader does not select: the device tokens' hashes
-/// (schema.sql, `spawn_device_tokens`). The reader verifies a hash through
-/// `spawn_verify_device_token` alone.
-const READER_HIDDEN: &str = "spawn_device_tokens";
+/// The relations the reader does not select: the device tokens' hashes
+/// (schema.sql, `spawn_device_tokens`), which the reader verifies through
+/// `spawn_verify_device_token` alone, and the publications of nodes'
+/// returns under way (`spawn_remote_return_locks`, AR-5C), the owner's.
+const READER_HIDDEN: [&str; 2] = ["spawn_device_tokens", "spawn_remote_return_locks"];
 
-/// Every relation of the schema but [`READER_HIDDEN`], which is one of them.
+/// Every relation of the schema but [`READER_HIDDEN`], each one of them.
 fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {
     let relations = column(
         client,
@@ -705,13 +706,15 @@ fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {
         &[],
     );
     assert!(relations.len() >= 40, "{} relations", relations.len());
-    assert!(
-        relations.iter().any(|relation| relation == READER_HIDDEN),
-        "{READER_HIDDEN} is a relation of the schema"
-    );
+    for hidden in READER_HIDDEN {
+        assert!(
+            relations.iter().any(|relation| relation == hidden),
+            "{hidden} is a relation of the schema"
+        );
+    }
     relations
         .into_iter()
-        .filter(|relation| relation != READER_HIDDEN)
+        .filter(|relation| !READER_HIDDEN.contains(&relation.as_str()))
         .collect()
 }
 
@@ -935,7 +938,8 @@ fn assert_public_executes_no_device_function(client: &mut Client) {
 /// over the schema, in a database of its own so its logins are this
 /// case's alone. The human login calls its `spawn_human_*` functions
 /// and selects nothing; the reader selects every relation but the device
-/// tokens ([`READER_HIDDEN`]), calls its read functions and writes nothing;
+/// tokens and the publications under way ([`READER_HIDDEN`]), calls its
+/// read functions and writes nothing;
 /// the supervisor calls the mission
 /// functions it decides with and selects their tables. None is a member of
 /// another role, and none writes a relation but by public's gateway insert
@@ -979,7 +983,7 @@ fn each_login_holds_exactly_its_grants_and_no_more() {
     assert_eq!(
         held_reader.selects,
         relations_shown_to_the_reader(&mut client),
-        "the reader selects every relation but {READER_HIDDEN}"
+        "the reader selects every relation but {READER_HIDDEN:?}"
     );
     assert_eq!(held_reader.writes, gateway);
 

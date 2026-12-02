@@ -174,6 +174,11 @@ pub enum CheckpointReason {
     /// ([`crate::port::WorkspaceStore::set_aside`]). The work stays in its
     /// parent.
     SetAside,
+    /// An agent's work a node returned (AR-5C): the commits of a remote
+    /// agent job's bundle, fetched by the integrator and pushed without
+    /// force to the agent's branch, recorded under the job's execution
+    /// (key `node-return:<job>:<epoch>`, so it is recorded once).
+    NodeReturned,
 }
 
 /// How an execution ended.
@@ -478,6 +483,10 @@ pub enum EventKind {
         tool_use_id: String,
         /// Reported duration.
         duration_ms: Option<u64>,
+        /// Bounded, redacted preview of the tool's output when collected by the
+        /// transcript reader ([`crate::ingest::MAX_OUTPUT_PREVIEW_CHARS`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_preview: Option<String>,
     },
     /// A tool call failed.
     #[serde(rename = "tool.failed")]
@@ -1137,6 +1146,7 @@ mod tests {
             EventKind::ToolCompleted {
                 tool_use_id: "tool_1".to_string(),
                 duration_ms: Some(5),
+                output_preview: Some("ok".to_string()),
             },
             EventKind::ToolFailed {
                 tool_use_id: "tool_1".to_string(),

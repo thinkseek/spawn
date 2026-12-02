@@ -36,7 +36,12 @@
 //!   the key's base64 rows beside it; and, anywhere, a row only a key
 //!   explains: 60 or more base64 characters of both cases. A row may sit
 //!   behind a terminal's gutter: spaces, `│ ┃ ║ |` and `⎿` around it, and
-//!   line numbers followed by `→`, `:` or one of those.
+//!   line numbers followed by `→`, `:` or one of those. A removed line of a
+//!   unified diff (`git diff`/`git show`/`git log -p`) carries one `-`
+//!   gutter glued to each base64 row; that single dash is counted as a
+//!   gutter too. After a lone `BEGIN`, the armor headers (`Version:`,
+//!   `Comment:`, `Proc-Type:`, `DEK-Info:`) and the blank line ending them
+//!   are stepped over to the body, and go with it (#362).
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -74,6 +79,10 @@ pub fn redact_event(kind: &mut EventKind) {
         | EventKind::ExecutionEndStalled { error, .. }
         | EventKind::CommandFinished {
             error: Some(error), ..
+        }
+        | EventKind::ToolCompleted {
+            output_preview: Some(error),
+            ..
         } => clean(error),
         EventKind::ScreenObserved { evidence, .. } => clean(evidence),
         EventKind::ToolStarted {
@@ -210,11 +219,14 @@ const STRAY_KEY_ROW: usize = 60;
 /// ([`beside_marker`]); other text there stays, and past it the rows go only
 /// [`KEY_RUN`] or more together, in a cut of their own. Each text is redacted
 /// on its own, so the middle of a key read in three parts has no marker: a
-/// row only a key explains ([`stray_rows`]) goes wherever it is. Unlike the
-/// node's rule: on a lone marker's own line the key's tokens go and other
-/// text stays, past which the rows go only two or more together, and an
-/// OpenPGP checksum line does not stop the rows above a `PRIVATE KEY BLOCK`'s
-/// `END`.
+/// row only a key explains ([`stray_rows`]) goes wherever it is. A unified
+/// diff's removed rows keep one glued `-` gutter, which [`unnumbered`] counts
+/// like any other gutter; and a lone `BEGIN` steps over an armor header block
+/// plus its blank line ([`armor_body_start`]) so the rows behind it are not
+/// stranded. Unlike the node's rule: on a lone marker's own line the key's
+/// tokens go and other text stays, past which the rows go only two or more
+/// together, and an OpenPGP checksum line does not stop the rows above a
+/// `PRIVATE KEY BLOCK`'s `END`.
 /// Limit: a terminal narrower than its gutter plus a key row splits rows (#359).
 fn private_keys(text: &str) -> Cow<'_, str> {
     let mut out = String::new();
@@ -298,30 +310,48 @@ fn pem_marker(text: &str, from: usize, words: &[&str]) -> Option<(usize, usize, 
 /// What a `BEGIN` without an `END` takes after its dashes: the key tokens on
 /// its line ([`beside_marker`]), then, unless the key ends there, the rows
 /// below, each with the newline before it: full rows and a last row that may
-/// be short. Past gutter alone the rows join the marker's cut, the rest of the
+/// be short. A well-formed armor prelude between the marker and the body —
+/// [`armor_header`] lines (`Version:`, `Proc-Type:`, `DEK-Info:`, …) and the
+/// one blank line that closes them, or a bare blank line — is stepped over
+/// ([`armor_body_start`]) and joins the rows' cut: the block is key-shaped
+/// and the headers are armor metadata, so failing closed takes them with the
+/// body. Past gutter alone the rows join the marker's cut, the rest of the
 /// line too; past other text, which stays, they go only [`KEY_RUN`] or more
-/// together, in their own cut (the range).
+/// together, in their own cut (the range, which starts at the prelude's
+/// first line when one was stepped over).
 fn rows_below(below: &str) -> (usize, Range<usize>) {
-    let mut rows = below.split('\n');
-    let line = rows.next().unwrap_or_default();
+    let mut lines = below.split('\n');
+    let line = lines.next().unwrap_or_default();
     let (inline, beyond) = beside_marker(line, false);
     if matches!(beyond, Beyond::End) {
         return (inline, 0..0);
     }
-    let (mut taken, mut count) = (0, 0);
-    for row in rows {
+    // The body starts after the armor prelude when there is one; otherwise on
+    // the first line after the marker's own line, as before.
+    let body_start =
+        armor_body_start(below, line.len()).unwrap_or_else(|| (line.len() + 1).min(below.len()));
+    let mut pos = body_start;
+    let mut count = 0;
+    let mut last_end = body_start;
+    for row in below.get(body_start..).unwrap_or("").split('\n') {
+        let end = pos + row.len();
         let length = key_row(row).map_or(0, str::len);
         if length >= KEY_LAST_ROW {
-            taken += 1 + row.len();
             count += 1;
+            last_end = end;
         }
         if length < KEY_ROW {
             break;
         }
+        pos = end + 1;
     }
+    let prelude = body_start > line.len() + 1;
     match beyond {
-        Beyond::Gutter if taken > 0 => (line.len() + taken, 0..0),
-        Beyond::Text if count >= KEY_RUN => (inline, line.len() + 1..line.len() + taken),
+        Beyond::Gutter if count > 0 => (last_end, 0..0),
+        Beyond::Text if count >= KEY_RUN => {
+            let start = if prelude { line.len() + 1 } else { body_start };
+            (inline, start..last_end)
+        }
         _ => (inline, 0..0),
     }
 }
@@ -466,7 +496,12 @@ fn base64_digit(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"+/".contains(&byte)
 }
 
-/// `row` without the gutter at its start, line numbers and all.
+/// `row` without the gutter at its start, line numbers and all, and without
+/// the one `-` gutter a unified-diff removed line carries. That dash is glued
+/// to the content (`-MII…`), whereas a Markdown bullet is `- ` with a space;
+/// the base64 check then rejects the space, so only the diff shape is peeled.
+/// Exactly one dash comes off: `--flag` and `- prose` keep their leading
+/// dash and fail the base64 row test.
 fn unnumbered(row: &str) -> &str {
     let mut token = row.trim_start_matches(gutter);
     while let Some(rest) = token
@@ -476,7 +511,48 @@ fn unnumbered(row: &str) -> &str {
     {
         token = rest.trim_start_matches(gutter);
     }
-    token
+    token.strip_prefix('-').unwrap_or(token)
+}
+
+/// Whether `line` is an armor header of a PEM/OpenPGP block: `Name: value`
+/// with an RFC-style header name — a letter first, then letters, digits or
+/// `-`. OpenPGP armor uses `Version:` and `Comment:` (RFC 4880); legacy
+/// encrypted PEM uses `Proc-Type:` and `DEK-Info:` (RFC 1421). A terminal
+/// gutter, a line number or a diff `-` around the line comes off first
+/// ([`unnumbered`]). The value is not inspected: a header block is stepped
+/// over only when a blank line closes it and key rows follow.
+fn armor_header(line: &str) -> bool {
+    let line = unnumbered(line.trim_end_matches(gutter));
+    let Some((name, _)) = line.split_once(':') else {
+        return false;
+    };
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// The offset in `below` where the base64 body starts after the armor prelude
+/// immediately following a lone `BEGIN` marker's own line, whose remainder
+/// is `line_len` bytes of `below`: zero or more [`armor_header`] lines
+/// followed by exactly one blank line. A blank line with no headers is the
+/// bare blank-line case (#362 gap 2). Returns `None` when the first line is
+/// a key row or other text (the caller scans from `line_len + 1` as before),
+/// or when header lines are not closed by a blank line: a malformed prelude is
+/// not stepped over, so the old stop-at-the-first-header behavior holds.
+fn armor_body_start(below: &str, line_len: usize) -> Option<usize> {
+    let mut offset = line_len + 1;
+    for line in below.get(offset..)?.split('\n') {
+        let start = offset;
+        let end = start + line.len();
+        if armor_header(line) {
+            offset = end + 1;
+            continue;
+        }
+        if unnumbered(line).trim_matches(gutter).is_empty() {
+            return Some((end + 1).min(below.len()));
+        }
+        return None;
+    }
+    None
 }
 
 /// A gutter character: white space but VT and U+0085 (as in the node's rule),
@@ -1923,5 +1999,186 @@ mod tests {
             "a literal of a literal"
         );
         assert_eq!(super::safe_key(&key), literal);
+    }
+
+    /// #362 gap 1: a removed key in `git diff`/`git show`/`git log -p` keeps
+    /// one glued `-` gutter on every row and marker line. The dash is peeled
+    /// as a gutter so `-<base64>` is a row; a Markdown bullet (`- `) and
+    /// `--flag` are not. All key material is the deterministic hash-derived
+    /// `fake_rows`, never a real key.
+    #[test]
+    fn issue_362_diff_removed_pem_rows_are_redacted_with_or_without_markers() {
+        let r = REDACTED;
+        // The issue's 2048-bit RSA shape: 24 full 64-char rows and one
+        // 52-char padded last row.
+        let rows = fake_rows(1190, 64);
+        assert_eq!(rows.len(), 25);
+        assert!(rows[..24].iter().all(|row| row.len() == 64));
+        assert_eq!(rows[24].len(), 52);
+        // The markerless middle below relies on the both-cases stray rule;
+        // the fixed hash stream gives every full row both cases.
+        assert!(rows[..24].iter().all(|row| {
+            row.bytes().any(|byte| byte.is_ascii_uppercase())
+                && row.bytes().any(|byte| byte.is_ascii_lowercase())
+        }));
+        let (begin, end) = markers("RSA PRIVATE KEY");
+        let removed: Vec<String> = rows.iter().map(|row| format!("-{row}")).collect();
+
+        // END shown alone with BEGIN scrolled away: the short last row and
+        // the END line's own diff dash fold into one cut over the fragment.
+        let mut end_lines = removed.clone();
+        end_lines.push(format!("-{end}"));
+        let end_alone = end_lines.join("\n");
+        assert_eq!(redact(&end_alone), r);
+
+        // The same END-alone view behind every terminal gutter the rule knows.
+        let end_refs: Vec<&str> = end_lines.iter().map(String::as_str).collect();
+        for (name, gutter) in GUTTERS {
+            let shown = screen(gutter, 98, &end_refs).join("\n");
+            let out = redact(&shown);
+            for row in &rows {
+                assert!(!out.contains(row), "END-alone diff behind {name}: {out:?}");
+            }
+            assert!(out.contains(r), "END-alone diff behind {name}: {out:?}");
+            assert!(!out.contains("END RSA PRIVATE KEY"), "{name}: {out:?}");
+        }
+
+        // Inside a real diff hunk with its headers and a following shell
+        // line: the hunk text survives and the whole key fragment is one cut.
+        let header = "diff --git a/key.pem b/key.pem\n--- a/key.pem\n+++ b/key.pem\n\
+                       @@ -1,25 +0,0 @@";
+        let with_hunk = format!("{header}\n{end_alone}\n$ git status");
+        assert_eq!(redact(&with_hunk), format!("{header}\n{r}\n$ git status"));
+
+        // BEGIN shown alone with the removed rows below: the BEGIN line's one
+        // diff dash is its gutter and stays glued before the redaction.
+        let mut begin_lines = vec![format!("-{begin}")];
+        begin_lines.extend(removed.iter().cloned());
+        let begin_alone = format!("{}\n$ next", begin_lines.join("\n"));
+        let out = redact(&begin_alone);
+        for row in &rows {
+            assert!(!out.contains(row), "BEGIN-alone diff: {out:?}");
+        }
+        assert_eq!(out, format!("-{r}\n$ next"));
+
+        // A markerless middle read of 24 full removed rows goes through the
+        // long-row rule once the glued diff dash is peeled.
+        let middle = format!("@@ -10,24 +10,0 @@\n{}", removed[..24].join("\n"));
+        assert_eq!(
+            redact(&middle),
+            format!("@@ -10,24 +10,0 @@\n{}", vec![r; 24].join("\n"))
+        );
+    }
+
+    /// #362 gaps 2 and 3: a lone `BEGIN` whose read stops before `END`, with
+    /// OpenPGP armor headers (`Version:`/`Comment:`) or legacy encrypted PEM
+    /// headers (`Proc-Type:`/`DEK-Info:`) and the blank line closing them.
+    /// The prelude is stepped over and folds into the body's cut, so the
+    /// short last row no longer leaks. Rows are hash-derived fakes only.
+    #[test]
+    fn issue_362_lone_begin_armor_prelude_is_stepped_over_to_the_body() {
+        let r = REDACTED;
+        // 121 bytes: rows of 64, 64 and a 36-char padded last row.
+        let rows = fake_rows(121, 64);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].len(), 36);
+        let body = rows.join("\n");
+        let pgp_begin = markers("PGP PRIVATE KEY BLOCK").0;
+        let rsa_begin = markers("RSA PRIVATE KEY").0;
+        let pgp_headers = "Version: OpenPGP.js v4.10.10\nComment: synthetic hash-derived probe";
+        let rsa_headers =
+            "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF";
+
+        // Gap 2: OpenPGP headers plus the blank; a bare blank line alone;
+        // Gap 3: legacy encrypted RSA headers plus the blank.
+        let cases = [
+            format!("{pgp_begin}\n{pgp_headers}\n\n{body}"),
+            format!("{pgp_begin}\n\n{body}"),
+            format!("{rsa_begin}\n{rsa_headers}\n\n{body}"),
+        ];
+        for text in &cases {
+            assert_eq!(redact(text.as_str()), r, "armor prelude case: {text:?}");
+            for row in &rows {
+                assert!(!redact(text.as_str()).contains(row), "row leaked: {text:?}");
+            }
+        }
+
+        // The encrypted RSA shape behind every known terminal gutter too.
+        let encrypted = &cases[2];
+        let lines: Vec<&str> = encrypted.split('\n').collect();
+        for (name, gutter) in GUTTERS {
+            let shown = screen(gutter, 98, &lines).join("\n");
+            let out = redact(&shown);
+            for row in &rows {
+                assert!(
+                    !out.contains(row),
+                    "encrypted prelude behind {name}: {out:?}"
+                );
+            }
+            assert!(out.contains(r), "encrypted prelude behind {name}: {out:?}");
+            assert!(!out.contains("Proc-Type"), "{name}: {out:?}");
+            assert!(!out.contains("DEK-Info"), "{name}: {out:?}");
+        }
+    }
+
+    /// #362 negative bounds: peeling one glued diff dash must not turn ordinary
+    /// Markdown bullets, ordinary diff prose, short dash tokens or header
+    /// prose into keys; and a header block without its closing blank is not a
+    /// stepped-over prelude.
+    #[test]
+    fn issue_362_ordinary_dash_lines_and_non_key_prose_are_not_redacted() {
+        // A Markdown bullet list: each dash is followed by a space, so it is
+        // not a glued diff gutter and no line is key-shaped.
+        let markdown = "# Release notes\n- fix the typo in the README\n- update the parser tests\n- ship it on Friday\n- see https://example.com/docs";
+        assert_eq!(redact(markdown), markdown);
+
+        // An ordinary unified-diff hunk of prose: removed and added lines
+        // carry words rather than base64 rows, and the hunk headers are short.
+        let diff_prose = "--- a/README.md\n+++ b/README.md\n@@ -12,4 +12,5 @@\n# Spawn\n-old wording that is ordinary prose\n+new wording that is ordinary prose\n a context line with words";
+        assert_eq!(redact(diff_prose), diff_prose);
+
+        // Short glued dash tokens, a git command and a long option are not
+        // base64 key rows.
+        for line in ["-abc123", "-hello-world", "git log -p -3", "--dry-run"] {
+            assert_eq!(redact(line), line, "ordinary dash line: {line:?}");
+        }
+
+        // Armor-header-shaped prose with no BEGIN marker is untouched: the
+        // prelude walker runs only after a real marker.
+        let headers_only = "Version: 1.2.3\nComment: release notes\n\nNothing key-like here.";
+        assert_eq!(redact(headers_only), headers_only);
+
+        // A lone BEGIN followed by header-like lines but no blank separator is
+        // a malformed prelude: only the marker goes, the prose stays.
+        let (begin, _) = markers("RSA PRIVATE KEY");
+        let malformed = format!("{begin}\nVersion: not an armor block\njust prose");
+        assert_eq!(
+            redact(&malformed),
+            format!("{REDACTED}\nVersion: not an armor block\njust prose")
+        );
+    }
+
+    #[test]
+    fn a_completed_tools_output_preview_is_redacted() {
+        let mut completed = EventKind::ToolCompleted {
+            tool_use_id: "tool_1".to_string(),
+            duration_ms: Some(12),
+            output_preview: Some(
+                "Authorization: Bearer topsecret_token_123456\nPGPASSWORD=s3cret_pw\nsk-0123456789abcdefghij"
+                    .to_string(),
+            ),
+        };
+        redact_event(&mut completed);
+        let EventKind::ToolCompleted {
+            output_preview: Some(preview),
+            ..
+        } = completed
+        else {
+            panic!("still ToolCompleted");
+        };
+        assert!(!preview.contains("topsecret_token_123456"), "{preview}");
+        assert!(!preview.contains("s3cret_pw"), "{preview}");
+        assert!(!preview.contains("sk-0123456789abcdefghij"), "{preview}");
+        assert!(preview.contains(REDACTED), "{preview}");
     }
 }

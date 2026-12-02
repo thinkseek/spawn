@@ -5,7 +5,7 @@
 use serde_json::Value;
 
 use super::jobs::{job_ends, tool_jobs};
-use super::normalized::{Normalized, block_type, keyed, text_of, whole_text};
+use super::normalized::{Normalized, block_type, keyed, output_preview_of, text_of, whole_text};
 use super::summary::{tool_summary, tool_summary_whole};
 use super::utc::utc_ms;
 use crate::event::EventKind;
@@ -31,6 +31,7 @@ fn tool_results(blocks: &[Value]) -> Vec<Normalized> {
                         EventKind::ToolCompleted {
                             tool_use_id: id.to_string(),
                             duration_ms: None,
+                            output_preview: block.get("content").and_then(output_preview_of),
                         },
                         format!("{id}:completed"),
                     )
