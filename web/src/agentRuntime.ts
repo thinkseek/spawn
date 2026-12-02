@@ -4473,9 +4473,12 @@ export function choiceFooterRange(lines: readonly string[]): ChoiceFooterRange |
   if (direct !== null) return direct;
   if (nonEmpty.length >= 2) {
     const hint = last;
+    // Rust's `choice_footer` checks `hint.len() <= 80`, and `str::len` is
+    // UTF-8 BYTE length; JS `string.length` counts UTF-16 units and would
+    // admit a multibyte hint far over the byte budget.
     if (
       hint.includes(CHOICE_CANCEL_HINT) &&
-      hint.length <= CHOICE_CANCEL_HINT_MAX_LEN
+      UTF8_ENCODER.encode(hint).length <= CHOICE_CANCEL_HINT_MAX_LEN
     ) {
       const above = parseChoiceFooterRange(nonEmpty[nonEmpty.length - 2]);
       if (above !== null) return above;
@@ -4503,14 +4506,19 @@ export function choiceFooterRange(lines: readonly string[]): ChoiceFooterRange |
  *    choices. Unnumbered rows are glyph-only selection rows the parser emits
  *    without a number; arrow-walking them by index is unsound, so they are
  *    rejected.
- * 4. Case A — an explicit digit+Enter footer with a `[<lo>-<hi>]` range and
- *    the target inside it: return `[String(index), "enter"]`. On prompts like
- *    Claude Code's question/permission menus the digit only moves the
- *    highlight; Enter submits.
- * 5. Case B — otherwise, when the numbered choices form a contiguous `1..=N`
- *    block (`N >= 2`) with exactly one `selected` anchor in the block, walk
- *    Up/Down the menu line order by the positional delta from the anchor and
- *    confirm with Enter.
+ * 4. Case A — an explicit digit+Enter footer with a `[<lo>-<hi>]` range is
+ *    authoritative for the whole pane: a target inside it returns
+ *    `[String(index), "enter"]`; a target outside it (for example a stray
+ *    `3.` transcript row above a live `[1-2]` footer) returns `null` at once
+ *    and never falls through to the arrow heuristic.
+ * 5. Case B — otherwise, when the choices are ONE clean contiguous menu in
+ *    line (parse) order: every choice is numbered (no mixed glyph-only
+ *    rows), the indices are exactly `1..=N` in ascending `line_index` order
+ *    (pane-wide numbering such as `[3,1,2]` fails closed), adjacent rows
+ *    are within three line rows of each other (wrapped description lines
+ *    allowed; a transcript/menu gap rejected), and exactly one
+ *    `selected` anchor exists. Walk Up/Down by the positional delta in
+ *    that line order and confirm with Enter.
  * 6. Otherwise `null` (a disabled/unavailable choice; the tooltip guides the
  *    operator to the Keys / Take over drawer).
  */
@@ -4545,13 +4553,17 @@ export function choiceClickChords(
     return null;
   }
 
-  // Case A: the footer's explicit digit range says digit-then-Enter submits.
+  // Case A: the footer's explicit range governs the pane. A non-null footer
+  // is a complete answer grammar, so an out-of-range target fails closed
+  // instead of being re-interpreted by the arrow-walk heuristic.
   const footer = choiceFooterRange(snapshot.plain_lines);
-  if (footer !== null && targetIndex >= footer.lo && targetIndex <= footer.hi) {
-    return [String(targetIndex), "enter"];
+  if (footer !== null) {
+    return targetIndex >= footer.lo && targetIndex <= footer.hi
+      ? [String(targetIndex), "enter"]
+      : null;
   }
 
-  // Case B: a contiguous numbered menu with one highlighted anchor.
+  // Case B: a single clean contiguous numbered menu in line order.
   const numbered = snapshot.choices.filter(
     (choice): choice is TuiChoice & { index: number } =>
       typeof choice.index === "number" &&
@@ -4559,26 +4571,38 @@ export function choiceClickChords(
       choice.index >= 1 &&
       choice.index <= 9,
   );
-  if (numbered.length >= 2) {
-    const sortedIndices = numbered.map((choice) => choice.index).sort((a, b) => a - b);
-    const contiguousOneToN =
-      new Set(sortedIndices).size === sortedIndices.length &&
-      sortedIndices.every((value, position) => value === position + 1);
-    if (contiguousOneToN) {
-      const anchors = numbered.filter((choice) => choice.selected);
-      if (anchors.length === 1) {
-        const anchor = anchors[0];
-        const targetPos = snapshot.choices.indexOf(resolved);
-        const anchorPos = snapshot.choices.indexOf(anchor);
-        const delta = targetPos - anchorPos;
-        if (delta === 0) return ["enter"];
-        const stepKey = delta > 0 ? "down" : "up";
-        return [...Array.from({ length: Math.abs(delta) }, () => stepKey), "enter"];
-      }
-    }
+  if (numbered.length < 2 || numbered.length !== snapshot.choices.length) {
+    // Fewer than two hotkeys, or unnumbered glyph-only rows mixed in: the
+    // row walk would cross rows the numbering does not describe.
+    return null;
   }
-
-  return null;
+  // Order by the snapshot's parse order (line_index), never by the numeric
+  // index: pane-wide numbering can arrive as [3, 1, 2] in screen order.
+  const ordered = [...numbered].sort((a, b) => a.line_index - b.line_index);
+  const oneToNInLineOrder = ordered.every((choice, pos) => choice.index === pos + 1);
+  const contiguousLineBlock = ordered.every(
+    (choice, pos) =>
+      pos === 0 ||
+      (choice.line_index > ordered[pos - 1].line_index &&
+        choice.line_index - ordered[pos - 1].line_index <= 3),
+  );
+  if (!oneToNInLineOrder || !contiguousLineBlock) {
+    return null;
+  }
+  const anchors = ordered.filter((choice) => choice.selected);
+  if (anchors.length !== 1) {
+    return null;
+  }
+  const anchor = anchors[0];
+  // Identity findIndex: `resolved`/`anchor` are the exact objects from the
+  // filtered arrays, and avoids the `index: number | null` vs `number`
+  // mismatch that `Array.indexOf`'s parameter type would reject.
+  const resolvedPos = ordered.findIndex((choice) => choice === resolved);
+  const anchorPos = ordered.findIndex((choice) => choice === anchor);
+  const delta = resolvedPos - anchorPos;
+  if (delta === 0) return ["enter"];
+  const stepKey = delta > 0 ? "down" : "up";
+  return [...Array.from({ length: Math.abs(delta) }, () => stepKey), "enter"];
 }
 
 /**

@@ -860,6 +860,123 @@ test("choiceClickChords returns null for every unsound or stale target (R2)", ()
   assert.equal(choiceClickChords(gappedSnap, gapped[1]), null);
 });
 
+test("R3 choiceClickChords: a live footer is authoritative (no Case B fallthrough); Case B needs one clean line-ordered 1..=N block", () => {
+  // R3 P1-1a: a stray transcript `3. Run diagnostics` above a live [1-2]
+  // footer. The footer governs the whole pane: in-range digits answer, the
+  // out-of-range stray fails closed instead of falling through to the walk.
+  const stray: TuiChoice[] = [
+    { index: 3, label: "Run diagnostics", selected: false, line_index: 0 },
+    { index: 1, label: "Option 1", selected: true, line_index: 2 },
+    { index: 2, label: "Option 2", selected: false, line_index: 3 },
+  ];
+  const straySnap = choiceSnapshot({
+    choices: stray,
+    plainLines: [
+      "3. Run diagnostics",
+      "Which action do you want?",
+      "❯ 1. Option 1",
+      "  2. Option 2",
+      "",
+      "Select with numbers [1-2]. Then Enter to submit or Escape to cancel:",
+    ],
+  });
+  assert.deepEqual(choiceClickChords(straySnap, stray[1]), ["1", "enter"]);
+  assert.deepEqual(choiceClickChords(straySnap, stray[2]), ["2", "enter"]);
+  assert.equal(
+    choiceClickChords(straySnap, stray[0]),
+    null,
+    "the stray index 3 is outside the live [1-2] footer and must not fall through to Case B",
+  );
+
+  // R3 P1-1b: pane-wide numbering [3,1,2] in screen/line order is not a
+  // 1..=N block, even though the index set is exactly {1,2,3}.
+  const paneWide: TuiChoice[] = [
+    { index: 3, label: "Three", selected: true, line_index: 1 },
+    { index: 1, label: "One", selected: false, line_index: 2 },
+    { index: 2, label: "Two", selected: false, line_index: 3 },
+  ];
+  const paneWideSnap = choiceSnapshot({
+    choices: paneWide,
+    plainLines: ["menu", "3. Three", "1. One", "2. Two"],
+  });
+  for (const choice of paneWide) {
+    assert.equal(
+      choiceClickChords(paneWideSnap, choice),
+      null,
+      `pane-wide [3,1,2] numbering rejects ${choice.label}`,
+    );
+  }
+
+  // R3 P1-1c: indices 1..=2 but the rows are a transcript line and a menu
+  // row separated by a large vertical gap: not one contiguous menu block.
+  const farApart: TuiChoice[] = [
+    { index: 1, label: "Transcript one", selected: true, line_index: 1 },
+    { index: 2, label: "Menu two", selected: false, line_index: 12 },
+  ];
+  const gapSnap = choiceSnapshot({
+    choices: farApart,
+    plainLines: [
+      "old transcript",
+      "1. Transcript one",
+      ...Array.from({ length: 9 }, (_, i) => `history line ${i}`),
+      "menu header",
+      "2. Menu two",
+    ],
+  });
+  assert.equal(
+    choiceClickChords(gapSnap, farApart[1]),
+    null,
+    "a line gap greater than 3 rows rejects the arrow walk",
+  );
+
+  // R3 P1-1d: a mixed unnumbered glyph-only row means the numbered rows are
+  // not the whole menu; even a numbered target fails closed in Case B.
+  const mixed: TuiChoice[] = [
+    { index: 1, label: "Alpha", selected: true, line_index: 1 },
+    { index: 2, label: "Beta", selected: false, line_index: 2 },
+    { index: null, label: "glyph row", selected: false, line_index: 3 },
+  ];
+  const mixedSnap = choiceSnapshot({
+    choices: mixed,
+    plainLines: ["menu", "❯ 1. Alpha", "  2. Beta", "  ◆ glyph"],
+  });
+  assert.equal(
+    choiceClickChords(mixedSnap, mixed[1]),
+    null,
+    "a mixed glyph row disables Case B for numbered targets too",
+  );
+
+  // The adjacent-row gap allowance (<= 3 line rows) keeps menus whose items
+  // wrap a description line or two walkable.
+  const wrapped: TuiChoice[] = [
+    { index: 1, label: "Alpha", selected: true, line_index: 1 },
+    { index: 2, label: "Beta", selected: false, line_index: 4 },
+  ];
+  const wrappedSnap = choiceSnapshot({
+    choices: wrapped,
+    plainLines: ["menu", "❯ 1. Alpha", "wrap line a", "wrap line b", "  2. Beta"],
+  });
+  assert.deepEqual(
+    choiceClickChords(wrappedSnap, wrapped[1]),
+    ["down", "enter"],
+    "a 3-row gap from wrapped description lines still walks",
+  );
+});
+
+test("R3 choiceFooterRange counts the cancel hint in UTF-8 bytes, matching Rust screen.rs", () => {
+  // 30 CJK chars: 44 UTF-16 code units (the old JS .length check accepted
+  // it) but 104 UTF-8 bytes, over Rust's 80-byte `hint.len()` limit.
+  const multibyteHint = `Esc to cancel ${"取".repeat(30)}`;
+  assert.equal(multibyteHint.length, 44, "the fixture is short in JS string length");
+  assert.equal(new TextEncoder().encode(multibyteHint).length, 104, "but over the 80-byte Rust limit");
+  assert.equal(choiceFooterRange(["question", FOOTER_LINE, multibyteHint]), null);
+
+  // 20 CJK chars: 74 UTF-8 bytes total — still inside the byte budget.
+  const fitHint = `Esc to cancel ${"取".repeat(20)}`;
+  assert.equal(new TextEncoder().encode(fitHint).length, 74);
+  assert.deepEqual(choiceFooterRange(["question", FOOTER_LINE, fitHint]), { lo: 1, hi: 3 });
+});
+
 test("pinnedGuardRefusal accepts the clicked guard and refuses every moved/withheld guard (R2)", () => {
   const clicked = "0x000000000000000a";
   const current = capsFor(styledSnapshotFixture("t1", clicked));
