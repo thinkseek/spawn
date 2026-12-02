@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use spawn_node_gateway::http::Timeouts;
-use spawn_node_gateway::{Connector, Gateway, Settings, spawn_with};
+use spawn_node_gateway::{Connector, Gateway, Settings, StagingLimits, spawn_with};
 use spawn_node_proto::response::{RefusalBody, RequestId, verify_response};
 use spawn_node_proto::{Method, NodeSigner, PublicKey, Refusal, SigningKey};
 
@@ -129,6 +129,30 @@ impl Harness {
         timeouts: Timeouts,
         workers: usize,
     ) -> Self {
+        Self::start_inner(
+            name,
+            connector,
+            prefix,
+            timeouts,
+            workers,
+            StagingLimits::default(),
+        )
+    }
+
+    /// Starts a harness with injected CAS staging caps/TTL (the PR#399
+    /// budget regression tests lower the 256 MiB/4 GiB/10 min defaults).
+    pub fn start_with_staging(name: &str, connector: Connector, staging: StagingLimits) -> Self {
+        Self::start_inner(name, connector, "", Timeouts::default(), 4, staging)
+    }
+
+    fn start_inner(
+        name: &str,
+        connector: Connector,
+        prefix: &str,
+        timeouts: Timeouts,
+        workers: usize,
+        staging_limits: StagingLimits,
+    ) -> Self {
         let root = scratch(name);
         let artifacts = root.join("artifacts");
         let results = root.join("results");
@@ -146,6 +170,7 @@ impl Harness {
                 artifacts: artifacts.clone(),
                 results: results.clone(),
                 cas_dir: Some(cas_dir.clone()),
+                staging_limits,
                 clock: Arc::new(move || match ticking.load(Ordering::SeqCst) {
                     0 => now_ms(),
                     fixed => fixed,

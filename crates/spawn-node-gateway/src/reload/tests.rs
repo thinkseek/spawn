@@ -52,6 +52,7 @@ fn gateway() -> Gateway {
         artifacts: "/data/artifacts".into(),
         results,
         cas_dir: None,
+        staging_limits: crate::cas_sync::StagingLimits::default(),
         clock: system_clock(),
         connector,
     })
