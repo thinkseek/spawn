@@ -312,13 +312,19 @@ function IntentSelector({
   onIntentChange,
 }: Pick<AgentComposerPanelProps, "locale" | "capabilities" | "intent" | "onIntentChange">) {
   const radioRefs = useRef<Partial<Record<ComposerIntent, HTMLButtonElement | null>>>({});
+  // With the terminal gone only the durable plain "queue" intent can still
+  // accept a message; auto/steer/direct need the live PTY.
+  const isDisabled = (value: ComposerIntent): boolean =>
+    capabilities.terminalExited && value !== "queue";
+  // R3 P1-2: roving tabindex normally parks on the active radio, but when the
+  // active intent is itself disabled (an exited terminal still showing the
+  // default auto), parking tabIndex 0 on it would make the whole group
+  // unreachable by Tab. Park the tab stop on the first enabled radio instead.
+  const tabStopValue: ComposerIntent = isDisabled(intent)
+    ? (COMPOSER_INTENTS.find((value) => !isDisabled(value)) ?? intent)
+    : intent;
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const next = nextRadioValue(
-      COMPOSER_INTENTS,
-      intent,
-      event.key,
-      (value) => capabilities.terminalExited && value !== "queue",
-    );
+    const next = nextRadioValue(COMPOSER_INTENTS, intent, event.key, isDisabled);
     if (next === null) return;
     event.preventDefault();
     onIntentChange(next);
@@ -333,9 +339,7 @@ function IntentSelector({
     >
       {COMPOSER_INTENTS.map((value) => {
         const meta = composerIntentLabel(value, locale);
-        // With the terminal gone only the durable queue's plain "queue" intent
-        // can still accept a message; auto/steer/direct need the live PTY.
-        const disabled = capabilities.terminalExited && value !== "queue";
+        const disabled = isDisabled(value);
         const active = intent === value;
         return (
           <button
@@ -347,7 +351,7 @@ function IntentSelector({
             role="radio"
             data-radio-value={value}
             aria-checked={active}
-            tabIndex={active ? 0 : -1}
+            tabIndex={value === tabStopValue ? 0 : -1}
             disabled={disabled}
             onClick={() => onIntentChange(value)}
             title={

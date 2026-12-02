@@ -541,10 +541,44 @@ function footerMenuSnapshot(address: string, turn: number, count = 3): TuiSnapsh
   };
 }
 
-/** A contiguous arrow-navigated numbered menu 1..=3 plus one unnumbered
- * glyph-only row the Rust parser emits with `index: null` (R2 Case B + the
- * unsound-row rejection). No digit footer. */
+/** A clean contiguous arrow-navigated numbered menu 1..=3 in line order
+ * with exactly one selected anchor and no digit footer (R3 Case B happy
+ * path: the R2 fixture additionally carried a mixed glyph row, which the R3
+ * strict contract now rejects — see `mixedGlyphMenuSnapshot`). */
 function arrowMenuSnapshot(address: string, turn: number): TuiSnapshot {
+  const choices: TuiChoice[] = [
+    { index: 1, label: "Alpha", selected: true, line_index: 1 },
+    { index: 2, label: "Beta", selected: false, line_index: 2 },
+    { index: 3, label: "Gamma", selected: false, line_index: 3 },
+  ];
+  const lines = ["Pick a backend:", "❯ 1. Alpha", "  2. Beta", "  3. Gamma"];
+  return {
+    address,
+    cols: 100,
+    rows: 30,
+    live_state: { state: "live", pid: 4242 },
+    title: "menu",
+    fidelity: {
+      fidelity: "styled_vt",
+      cursor: { row: 0, col: 0 },
+      alt_screen: true,
+      styled_lines: lines,
+    },
+    plain_lines: lines,
+    agent: "claude",
+    agent_status: "blocked",
+    rule: "question_menu",
+    blocker_visible: true,
+    choices,
+    guard: guardOfTurn(turn),
+  };
+}
+
+/** The R2 wire shape: a 1..=3 arrow menu PLUS one unnumbered glyph-only
+ * row the Rust parser emits with `index: null`. Under the R3 strict Case B
+ * contract the whole menu fails closed (every choice disabled with the
+ * drawer-guidance tooltip). */
+function mixedGlyphMenuSnapshot(address: string, turn: number): TuiSnapshot {
   const choices: TuiChoice[] = [
     { index: 1, label: "Alpha", selected: true, line_index: 1 },
     { index: 2, label: "Beta", selected: false, line_index: 2 },
@@ -564,6 +598,45 @@ function arrowMenuSnapshot(address: string, turn: number): TuiSnapshot {
     rows: 30,
     live_state: { state: "live", pid: 4242 },
     title: "menu",
+    fidelity: {
+      fidelity: "styled_vt",
+      cursor: { row: 0, col: 0 },
+      alt_screen: true,
+      styled_lines: lines,
+    },
+    plain_lines: lines,
+    agent: "claude",
+    agent_status: "blocked",
+    rule: "question_menu",
+    blocker_visible: true,
+    choices,
+    guard: guardOfTurn(turn),
+  };
+}
+
+/** A live `[1-2]` footer with a stray transcript row `3. Run diagnostics`
+ * above the question. R3 P1-1a: the footer is authoritative; the stray row
+ * is rendered disabled and its click must never fall through to Case B. */
+function strayFooterSnapshot(address: string, turn: number): TuiSnapshot {
+  const choices: TuiChoice[] = [
+    { index: 3, label: "Run diagnostics", selected: false, line_index: 0 },
+    { index: 1, label: "Option 1", selected: true, line_index: 2 },
+    { index: 2, label: "Option 2", selected: false, line_index: 3 },
+  ];
+  const lines = [
+    "3. Run diagnostics",
+    "Which action do you want?",
+    "❯ 1. Option 1",
+    "  2. Option 2",
+    "",
+    "Select with numbers [1-2]. Then Enter to submit or Escape to cancel:",
+  ];
+  return {
+    address,
+    cols: 100,
+    rows: 30,
+    live_state: { state: "live", pid: 4242 },
+    title: "question",
     fidelity: {
       fidelity: "styled_vt",
       cursor: { row: 0, col: 0 },
@@ -2991,28 +3064,29 @@ test("R2 rendered: a footer-numbered choice clicks as the digit plus Enter, guar
   await view.unmount();
 });
 
-test("R2 rendered: an arrow-menu choice walks from the anchor; the unnumbered glyph row is disabled with guidance", async () => {
+test("R3 rendered: a clean line-ordered 1..=3 arrow menu walks Gamma two Down steps from the anchor", async () => {
   const host = terminalHost(["t1"]);
   host.snapshotFor = (address, turn) => arrowMenuSnapshot(address, turn);
   const view = await mountConsole(host, "t1");
 
+  const alpha = choiceButton(view, "Alpha");
+  assert.equal(alpha.hasAttribute("disabled"), false, "the selected anchor is clickable (delta 0 -> Enter)");
   const gamma = choiceButton(view, "Gamma");
   assert.equal(gamma.hasAttribute("disabled"), false, "Gamma is reachable by the contiguous arrow walk");
+  assert.equal(gamma.getAttribute("data-choice-index"), "3");
   await view.click(gamma);
   assert.deepEqual(
-    host.actions.map((sent) => sent.action),
-    [{ action: "send_keys", keys: ["down", "down", "enter"], expected_guard: host.guardAfter(0) }],
+    host.actions.map((sent) => ({ address: sent.address, action: sent.action, status: sent.status })),
+    [
+      {
+        address: "t1",
+        action: { action: "send_keys", keys: ["down", "down", "enter"], expected_guard: host.guardAfter(0) },
+        status: 200,
+      },
+    ],
     "Case B: Gamma is two Down steps from the selected Alpha anchor, then Enter",
   );
   assert.equal(host.conflicts(), 0);
-  await settle();
-
-  const glyph = choiceButton(view, "glyph-only row");
-  assert.equal(glyph.hasAttribute("disabled"), true, "an index:null row cannot be chord-resolved");
-  assert.equal(glyph.getAttribute("data-choice-index"), "");
-  const title = glyph.getAttribute("title") ?? "";
-  assert.match(title, /无法从当前选中项推算方向键序列/);
-  assert.match(title, /终端按键 \/ 接管/, "the tooltip points at the Keys / Takeover drawer");
   await view.unmount();
 });
 
@@ -3237,5 +3311,104 @@ test("R2 rendered: a manual Keys-drawer close resets on terminal switch and the 
   await settle();
   assert.equal(toggle().getAttribute("aria-expanded"), "true", "returning to the prompted terminal auto-opens");
   assert.equal(chordFields().length, 1);
+  await view.unmount();
+});
+
+// ---------------------------------------------------------------------------
+// R3 surgical fixes (Codex High CR R2): footer authority over Case B, the
+// strict single clean line-ordered menu block, and the exited-terminal
+// roving-tab stop.
+// ---------------------------------------------------------------------------
+
+test("R3 rendered: a stray transcript `3.` above a live [1-2] footer is disabled with guidance; in-footer digits still send", async () => {
+  const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => strayFooterSnapshot(address, turn);
+  const view = await mountConsole(host, "t1");
+
+  const stray = choiceButton(view, "Run diagnostics");
+  assert.equal(stray.hasAttribute("disabled"), true, "the out-of-footer stray row fails closed");
+  assert.equal(stray.getAttribute("data-choice-index"), "3");
+  const strayTitle = stray.getAttribute("title") ?? "";
+  assert.match(strayTitle, /无法从当前选中项推算方向键序列/);
+  assert.match(strayTitle, /终端按键 \/ 接管/, "the tooltip points at the Keys / Takeover drawer");
+
+  const option2 = choiceButton(view, "Option 2");
+  assert.equal(option2.hasAttribute("disabled"), false, "Option 2 is inside the live [1-2] footer");
+  assert.equal(option2.getAttribute("data-choice-index"), "2");
+  await view.click(option2);
+
+  assert.deepEqual(
+    host.actions.map((sent) => ({ address: sent.address, action: sent.action, status: sent.status })),
+    [
+      {
+        address: "t1",
+        action: { action: "send_keys", keys: ["2", "enter"], expected_guard: host.guardAfter(0) },
+        status: 200,
+      },
+    ],
+    "the footer is authoritative: Option 2 sends [2, Enter] on G0 and the stray 3 never falls through to a walk",
+  );
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("R3 rendered: a mixed unnumbered glyph row makes the whole arrow menu fail closed with guidance and no POST", async () => {
+  const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => mixedGlyphMenuSnapshot(address, turn);
+  const view = await mountConsole(host, "t1");
+
+  for (const label of ["Alpha", "Beta", "Gamma"]) {
+    const button = choiceButton(view, label);
+    assert.equal(button.hasAttribute("disabled"), true, `${label} is disabled when a glyph-only row is mixed in`);
+    assert.match(button.getAttribute("title") ?? "", /无法从当前选中项推算方向键序列/);
+  }
+  const glyph = choiceButton(view, "glyph-only row");
+  assert.equal(glyph.hasAttribute("disabled"), true, "the unnumbered glyph row itself is disabled");
+  assert.equal(glyph.getAttribute("data-choice-index"), "");
+  assert.match(glyph.getAttribute("title") ?? "", /终端按键 \/ 接管/);
+  assert.equal(host.actions.length, 0, "no choice chord is sent for a non-canonical menu");
+  assert.equal(host.deliveries.length, 0);
+  await view.unmount();
+});
+
+test("R3 rendered: on an exited terminal the disabled active auto parks the tab stop on queue, which clicks through to a durable dispatch", async () => {
+  const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => ({
+    ...snapshotOf(address, turn),
+    live_state: { state: "exited", cause: { kind: "code", code: 0 } },
+  });
+  const view = await mountConsole(host, "t1");
+  const group = radioGroup(view, "发送方式");
+  const auto = radioByValue(group, "auto");
+  const queue = radioByValue(group, "queue");
+
+  assert.equal(auto.getAttribute("aria-checked"), "true", "the default intent is still auto");
+  assert.equal(auto.hasAttribute("disabled"), true, "auto needs the live PTY and is disabled after exit");
+  assert.equal(tabIndexOf(auto), -1, "the disabled active radio no longer owns the roving tab stop");
+  assert.equal(queue.hasAttribute("disabled"), false, "queue stays enabled on an exited terminal");
+  assert.equal(tabIndexOf(queue), 0, "Tab reaches the enabled queue radio (R3 P1-2)");
+
+  queue.focus();
+  assert.equal(document.activeElement, queue, "the parked tab stop is focusable");
+  await view.click(queue);
+  assert.equal(queue.getAttribute("aria-checked"), "true");
+  assert.equal(auto.getAttribute("aria-checked"), "false");
+  assert.equal(tabIndexOf(queue), 0, "queue remains the tab stop once selected");
+
+  await view.type(draftField(view), "durable after exit");
+  await view.click(sendButton(view));
+  await settle();
+  await settle();
+
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.deliveries[0].status, 200);
+  assert.equal(host.deliveries[0].body.mode, "queue");
+  assert.equal(
+    host.deliveries[0].body.expected_guard,
+    undefined,
+    "a plain queue dispatch carries no screen guard even though the exited snapshot has one",
+  );
+  assert.equal(draftField(view).value, "", "the queue draft is released after dispatch");
+  assert.equal(host.conflicts(), 0);
   await view.unmount();
 });
