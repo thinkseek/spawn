@@ -261,6 +261,17 @@ json_string_array() {
   fi
 }
 
+# Return 0 iff a physical unit line ends with an odd number of literal '\'
+# characters (an unescaped systemd line continuation per systemd conf-parser.c).
+has_unescaped_trailing_backslash() {
+  local s=$1 bs=0
+  while [[ $s == *\\ ]]; do
+    s=${s%\\}
+    bs=$((bs + 1))
+  done
+  [ $((bs % 2)) -eq 1 ]
+}
+
 audit_service_directive() {
   local dir_line=$1 dir_line_no=$2 dir_path=$3
   local rhs cred_id env_path proxy_rel
@@ -302,9 +313,24 @@ audit_service_directive() {
   fi
 }
 
+process_unit_logical_line() {
+  local line=$1 line_no=$2 path=$3
+  line=$(trim "$line")
+  [ -z "$line" ] && return 0
+  if [[ $line == \[?*\] ]]; then
+    if [ "$line" = "[Service]" ]; then
+      in_service=1
+    else
+      in_service=0
+    fi
+    return 0
+  fi
+  [ "$in_service" -eq 1 ] && audit_service_directive "$line" "$line_no" "$path"
+}
+
 audit_keep_migration() {
   local audit_dir="" u path drop line status ef has_sensitive
-  local raw t in_service phys_line logical logical_start continuing
+  local raw t in_service phys_line logical logical_start continuing utf8_bom
   local unit_type restart_statuses restart_guard_ready has_78 has_243 st_tok
   local total=0 n_keep=0 n_none=0 n_pending=0
   local go_checked=false go_ok=true
@@ -331,6 +357,7 @@ audit_keep_migration() {
     audit_dir=$unit_dir
   fi
   [ -d "$audit_dir" ] || { say "audit directory not found: $audit_dir"; exit 2; }
+  utf8_bom=$(printf '\357\273\277')
 
   mapfile -t unit_names < <(
     for path in "$audit_dir"/spawn-*.service; do
@@ -358,51 +385,35 @@ audit_keep_migration() {
       while IFS= read -r raw || [ -n "$raw" ]; do
         phys_line=$((phys_line + 1))
         raw=${raw%$'\r'}
+        [ "$phys_line" -eq 1 ] && raw=${raw#"$utf8_bom"}
         t=$(trim "$raw")
         # In systemd.syntax(7), #/; comments are ignored even mid-continuation.
         case $t in "#"* | ";"*) continue ;; esac
         if [ "$continuing" -eq 0 ]; then
           [ -z "$t" ] && continue
-          if [[ $t == \[?*\] ]]; then
-            if [ "$t" = "[Service]" ]; then
-              in_service=1
-            else
-              in_service=0
-            fi
+          logical_start=$phys_line
+          if has_unescaped_trailing_backslash "$raw"; then
+            logical="${raw%\\} "
+            continuing=1
             continue
           fi
-          logical_start=$phys_line
-          case $raw in
-            *\\)
-              logical="${raw%\\} "
-              continuing=1
-              continue
-              ;;
-          esac
           logical=$raw
         else
           if [ -z "$t" ]; then
             continuing=0
+          elif has_unescaped_trailing_backslash "$raw"; then
+            logical+="${raw%\\} "
+            continue
           else
-            case $raw in
-              *\\)
-                logical+="${raw%\\} "
-                continue
-                ;;
-              *)
-                logical+=$raw
-                continuing=0
-                ;;
-            esac
+            logical+=$raw
+            continuing=0
           fi
         fi
-        line=$(trim "$logical")
+        process_unit_logical_line "$logical" "$logical_start" "$path"
         logical=""
-        [ "$in_service" -eq 1 ] && [ -n "$line" ] && audit_service_directive "$line" "$logical_start" "$path"
       done <"$path"
-      if [ "$continuing" -eq 1 ] && [ -n "$logical" ] && [ "$in_service" -eq 1 ]; then
-        line=$(trim "$logical")
-        [ -n "$line" ] && audit_service_directive "$line" "$logical_start" "$path"
+      if [ "$continuing" -eq 1 ] && [ -n "$logical" ]; then
+        process_unit_logical_line "$logical" "$logical_start" "$path"
       fi
     done
 
