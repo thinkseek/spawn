@@ -1,0 +1,876 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "tier1_never_ran_waiting",
+      "description": "Session with no execution started settles to WAITING with WaitingForUserInput.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_01",
+        "engine": "claude",
+        "execution_active": false,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "evidence_seq": 1
+      },
+      "expected": {
+        "state": "WAITING",
+        "wait_reason": "WAITING_FOR_USER_INPUT",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier1_end_stalled_stopped_blocked",
+      "description": "EndStalled(Stopped) always requires human look over mounted workspace.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_02",
+        "engine": "claude",
+        "execution_active": true,
+        "stalled_end": "stopped",
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "evidence_seq": 8
+      },
+      "expected": {
+        "state": "BLOCKED",
+        "needs_you": true,
+        "attention_reason": "end_stalled"
+      }
+    },
+    {
+      "id": "tier1_end_stalled_lost_blocked",
+      "description": "EndStalled(Lost) settles to BLOCKED with attention reason end_stalled.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_03",
+        "engine": "codex",
+        "execution_active": true,
+        "stalled_end": "lost",
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "evidence_seq": 12
+      },
+      "expected": {
+        "state": "BLOCKED",
+        "needs_you": true,
+        "attention_reason": "end_stalled"
+      }
+    },
+    {
+      "id": "tier1_permission_pending_blocked",
+      "description": "Live session with permission_pending flag settles to BLOCKED with permission reason.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_04",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 1,
+        "permission_pending": true,
+        "screen": "ready",
+        "evidence_seq": 15
+      },
+      "expected": {
+        "state": "BLOCKED",
+        "wait_reason": "WAITING_FOR_USER_PERMISSION",
+        "needs_you": true,
+        "attention_reason": "permission"
+      }
+    },
+    {
+      "id": "tier1_screen_permission_blocked",
+      "description": "Permission dialog detected on screen settles to BLOCKED even without flag.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_05",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "permission",
+        "evidence_seq": 18
+      },
+      "expected": {
+        "state": "BLOCKED",
+        "needs_you": true,
+        "attention_reason": "permission"
+      }
+    },
+    {
+      "id": "tier1_open_tool_recent_working",
+      "description": "Running session with an open tool under LONG_TOOL settles to WORKING.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_06",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 1,
+        "last_tool": "Bash",
+        "permission_pending": false,
+        "screen": "busy",
+        "quiet_ms": 4000,
+        "progress_ms": 9000,
+        "evidence_seq": 22
+      },
+      "expected": {
+        "state": "WORKING",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier1_busy_screen_fresh_working",
+      "description": "Fresh Busy screen with no hung tools settles to WORKING.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_07",
+        "engine": "gemini",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "busy",
+        "quiet_ms": 2000,
+        "progress_ms": 2000,
+        "evidence_seq": 24
+      },
+      "expected": {
+        "state": "WORKING",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier1_open_jobs_at_prompt_working",
+      "description": "Turn stopped at clean prompt while background job remains open stays WORKING.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_08",
+        "engine": "agy",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "open_jobs": 1,
+        "oldest_job_ms": 45000,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "quiet_ms": 180000,
+        "progress_ms": 45000,
+        "evidence_seq": 30
+      },
+      "expected": {
+        "state": "WORKING",
+        "wait_reason": "WAITING_FOR_BACKGROUND_JOB",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier1_running_recent_fact_working",
+      "description": "Running session with recent activity under QUIET_AFTER settles to WORKING.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_09",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "quiet_ms": 15000,
+        "progress_ms": 15000,
+        "evidence_seq": 33
+      },
+      "expected": {
+        "state": "WORKING",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier1_clean_stop_completed",
+      "description": "Execution ended with Stopped cause settles directly to COMPLETED.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_10",
+        "engine": "claude",
+        "execution_active": false,
+        "last_end": "stopped",
+        "exit_code": 0,
+        "open_tools": 0,
+        "permission_pending": false,
+        "evidence_seq": 40
+      },
+      "expected": {
+        "state": "COMPLETED",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier1_perpetual_clean_stop_completed",
+      "description": "Stopped perpetual supervisor session stays COMPLETED when explicitly stopped.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_11",
+        "engine": "claude",
+        "execution_active": false,
+        "last_end": "stopped",
+        "exit_code": 0,
+        "open_tools": 0,
+        "permission_pending": false,
+        "perpetual": true,
+        "evidence_seq": 42
+      },
+      "expected": {
+        "state": "COMPLETED",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_turn_stopped_idle_waiting",
+      "description": "Turn stopped at ready prompt asking for next task classifies as WAITING without attention.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_12",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "Await next user prompt",
+        "screen_tail": "Done inspecting Cargo.toml.\n❯ ",
+        "evidence_seq": 50
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WAITING\",\"confidence\":0.92,\"probabilities\":{\"WORKING\":0.02,\"WAITING\":0.90,\"BLOCKED\":0.02,\"COMPLETED\":0.05,\"UNKNOWN\":0.01}},\"needs_human\":{\"noul\":0.08},\"stuck\":{\"noul\":0.02}}}",
+      "expected": {
+        "state": "WAITING",
+        "ambiguity": "turn_stopped_idle",
+        "wait_reason": "WAITING_FOR_USER_INPUT",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_turn_stopped_idle_completed",
+      "description": "Turn stopped after finishing full task classifies as COMPLETED.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_13",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "Fix typo in README.md and run tests",
+        "screen_tail": "Updated README.md and all 14 tests pass.\n❯ ",
+        "evidence_seq": 54
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"COMPLETED\",\"confidence\":0.94,\"probabilities\":{\"WORKING\":0.01,\"WAITING\":0.04,\"BLOCKED\":0.01,\"COMPLETED\":0.94,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.04},\"stuck\":{\"noul\":0.01}}}",
+      "expected": {
+        "state": "COMPLETED",
+        "ambiguity": "turn_stopped_idle",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_turn_stopped_idle_blocked_question",
+      "description": "Turn stopped with clarifying question classifies as BLOCKED with needs_you.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_14",
+        "engine": "codex",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "Rotate database credentials",
+        "screen_tail": "Which Postgres environment should I target (staging or prod)?\n› ",
+        "evidence_seq": 58
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"BLOCKED\",\"confidence\":0.89,\"probabilities\":{\"WORKING\":0.01,\"WAITING\":0.08,\"BLOCKED\":0.89,\"COMPLETED\":0.01,\"UNKNOWN\":0.01}},\"needs_human\":{\"noul\":0.91},\"stuck\":{\"noul\":0.04}}}",
+      "expected": {
+        "state": "BLOCKED",
+        "ambiguity": "turn_stopped_idle",
+        "needs_you": true,
+        "attention_reason": "blocked"
+      }
+    },
+    {
+      "id": "tier2_turn_stopped_idle_needs_human_override",
+      "description": "High needs_human score triggers attention_reason=needs_human even when state is WAITING.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_15",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "Configure API token",
+        "screen_tail": "Export SPAWN_TOKEN before running integration suite.\n❯ ",
+        "evidence_seq": 61
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WAITING\",\"confidence\":0.85,\"probabilities\":{\"WORKING\":0.02,\"WAITING\":0.85,\"BLOCKED\":0.10,\"COMPLETED\":0.02,\"UNKNOWN\":0.01}},\"needs_human\":{\"noul\":0.74},\"stuck\":{\"noul\":0.05}}}",
+      "expected": {
+        "state": "WAITING",
+        "ambiguity": "turn_stopped_idle",
+        "wait_reason": "WAITING_FOR_USER_INPUT",
+        "needs_you": true,
+        "attention_reason": "needs_human"
+      }
+    },
+    {
+      "id": "tier2_turn_stopped_idle_harmless_split_calm",
+      "description": "Harmless WAITING vs COMPLETED probability split must stay calm without paging.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_16",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "Review parser diff",
+        "screen_tail": "Let me know if you want changes.\n❯ ",
+        "evidence_seq": 65
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WAITING\",\"confidence\":0.56,\"probabilities\":{\"WORKING\":0.0,\"WAITING\":0.56,\"BLOCKED\":0.04,\"COMPLETED\":0.40,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.08},\"stuck\":{\"noul\":0.02}}}",
+      "expected": {
+        "state": "WAITING",
+        "ambiguity": "turn_stopped_idle",
+        "wait_reason": "WAITING_FOR_USER_INPUT",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_perpetual_supervisor_completed_folds_waiting",
+      "description": "Perpetual supervisor folds COMPLETED mass into WAITING at idle prompt.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "supervisor",
+        "session_id": "sess_17",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "perpetual": true,
+        "task": "Coordinate worker fleet",
+        "screen_tail": "Dispatched mission M-12.\n❯ ",
+        "evidence_seq": 70
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"COMPLETED\",\"confidence\":0.85,\"probabilities\":{\"WORKING\":0.0,\"WAITING\":0.12,\"BLOCKED\":0.03,\"COMPLETED\":0.85,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.04},\"stuck\":{\"noul\":0.01}}}",
+      "expected": {
+        "state": "WAITING",
+        "ambiguity": "turn_stopped_idle",
+        "wait_reason": "WAITING_FOR_USER_INPUT",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_hung_open_tool_busy_spinner_stuck",
+      "description": "Hung open tool past LONG_TOOL enters QuietLive even while spinner redraws Busy screen.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_18",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 1,
+        "last_tool": "Bash",
+        "permission_pending": false,
+        "screen": "busy",
+        "quiet_ms": 1500,
+        "progress_ms": 720000,
+        "task": "Run integration harness",
+        "screen_tail": "✽ Running… (720s · waiting on port 5432)",
+        "evidence_seq": 74
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WORKING\",\"confidence\":0.65,\"probabilities\":{\"WORKING\":0.65,\"WAITING\":0.05,\"BLOCKED\":0.30,\"COMPLETED\":0.0,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.25},\"stuck\":{\"noul\":0.83}}}",
+      "expected": {
+        "state": "WORKING",
+        "ambiguity": "quiet_live",
+        "needs_you": true,
+        "attention_reason": "stuck"
+      }
+    },
+    {
+      "id": "tier2_quiet_live_thinking_working",
+      "description": "Quiet running turn over 2m still compiling classifies as calm WORKING.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_19",
+        "engine": "codex",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "quiet_ms": 160000,
+        "progress_ms": 160000,
+        "task": "Compile workspace release binary",
+        "screen_tail": "   Compiling spawn-cli v0.1.0",
+        "evidence_seq": 79
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WORKING\",\"confidence\":0.91,\"probabilities\":{\"WORKING\":0.91,\"WAITING\":0.05,\"BLOCKED\":0.04,\"COMPLETED\":0.0,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.05},\"stuck\":{\"noul\":0.10}}}",
+      "expected": {
+        "state": "WORKING",
+        "ambiguity": "quiet_live",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_quiet_live_stale_screen_waiting",
+      "description": "Quiet running session with Unknown screen resolved by Jev as WAITING.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_20",
+        "engine": "gemini",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "unknown",
+        "quiet_ms": 185000,
+        "progress_ms": 185000,
+        "task": "Summarize changes",
+        "screen_tail": "Type your message or @path/to/file",
+        "evidence_seq": 83
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WAITING\",\"confidence\":0.84,\"probabilities\":{\"WORKING\":0.10,\"WAITING\":0.84,\"BLOCKED\":0.06,\"COMPLETED\":0.0,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.12},\"stuck\":{\"noul\":0.08}}}",
+      "expected": {
+        "state": "WAITING",
+        "ambiguity": "quiet_live",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_engine_error_recovering_working",
+      "description": "Transient rate-limit error while engine retries classifies as calm WORKING.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_21",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "error",
+        "turn": "failed",
+        "last_error": "429 Too Many Requests",
+        "task": "Refactor parser module",
+        "screen_tail": "API Error 429 — retrying in 4s...",
+        "evidence_seq": 88
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WORKING\",\"confidence\":0.86,\"probabilities\":{\"WORKING\":0.86,\"WAITING\":0.06,\"BLOCKED\":0.08,\"COMPLETED\":0.0,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.08},\"stuck\":{\"noul\":0.12}}}",
+      "expected": {
+        "state": "WORKING",
+        "ambiguity": "engine_error",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_engine_error_fatal_blocked",
+      "description": "Fatal invalid credentials error classifies as BLOCKED with needs_you.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_22",
+        "engine": "gemini",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "error",
+        "turn": "failed",
+        "last_error": "401 Unauthorized",
+        "task": "Run repo audit",
+        "screen_tail": "Error: Please sign in with Gemini CLI credentials.",
+        "evidence_seq": 92
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"BLOCKED\",\"confidence\":0.96,\"probabilities\":{\"WORKING\":0.01,\"WAITING\":0.03,\"BLOCKED\":0.96,\"COMPLETED\":0.0,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.94},\"stuck\":{\"noul\":0.20}}}",
+      "expected": {
+        "state": "BLOCKED",
+        "ambiguity": "engine_error",
+        "needs_you": true,
+        "attention_reason": "blocked"
+      }
+    },
+    {
+      "id": "tier2_exited_zero_completed",
+      "description": "Clean Exited(0) session classifies as calm COMPLETED.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_23",
+        "engine": "codex",
+        "execution_active": false,
+        "last_end": "exited",
+        "exit_code": 0,
+        "open_tools": 0,
+        "permission_pending": false,
+        "task": "Apply formatting patch",
+        "screen_tail": "Applied fmt across 3 files cleanly.",
+        "evidence_seq": 95
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"COMPLETED\",\"confidence\":0.95,\"probabilities\":{\"WORKING\":0.0,\"WAITING\":0.03,\"BLOCKED\":0.02,\"COMPLETED\":0.95,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.02},\"stuck\":{\"noul\":0.0}}}",
+      "expected": {
+        "state": "COMPLETED",
+        "ambiguity": "exited_on_its_own",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_exited_nonzero_failing_exit_attention",
+      "description": "Non-zero exit still forces failing_exit attention even when Jev reports COMPLETED.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_24",
+        "engine": "claude",
+        "execution_active": false,
+        "last_end": "exited",
+        "exit_code": 1,
+        "open_tools": 0,
+        "permission_pending": false,
+        "task": "Execute release script",
+        "screen_tail": "Done writing artifact; cleanup exited 1.",
+        "evidence_seq": 99
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"COMPLETED\",\"confidence\":0.80,\"probabilities\":{\"WORKING\":0.0,\"WAITING\":0.0,\"BLOCKED\":0.20,\"COMPLETED\":0.80,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.10},\"stuck\":{\"noul\":0.05}}}",
+      "expected": {
+        "state": "COMPLETED",
+        "ambiguity": "exited_on_its_own",
+        "needs_you": true,
+        "attention_reason": "failing_exit"
+      }
+    },
+    {
+      "id": "tier2_disagreement_narrowed_with_distribution",
+      "description": "Model placing most mass outside allowed set falls back cleanly and flags disagreement.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_25",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "Idle prompt disagreement check",
+        "screen_tail": "❯ ",
+        "evidence_seq": 103
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WORKING\",\"confidence\":0.90,\"probabilities\":{\"WORKING\":0.90,\"WAITING\":0.05,\"BLOCKED\":0.0,\"COMPLETED\":0.05,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.10},\"stuck\":{\"noul\":0.05}}}",
+      "expected": {
+        "state": "WAITING",
+        "ambiguity": "turn_stopped_idle",
+        "wait_reason": "WAITING_FOR_USER_INPUT",
+        "needs_you": true,
+        "attention_reason": "disagreement"
+      }
+    },
+    {
+      "id": "tier2_disallowed_choice_without_probs_falls_back",
+      "description": "Disallowed choice without probabilities narrows to guess with zero confidence and low_confidence attention.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_26",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "Choice-only disallowed answer",
+        "screen_tail": "❯ ",
+        "evidence_seq": 107
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WORKING\",\"confidence\":0.95},\"needs_human\":{\"noul\":0.10},\"stuck\":{\"noul\":0.05}}}",
+      "expected": {
+        "state": "WAITING",
+        "ambiguity": "turn_stopped_idle",
+        "wait_reason": "WAITING_FOR_USER_INPUT",
+        "needs_you": true,
+        "attention_reason": "low_confidence"
+      }
+    },
+    {
+      "id": "tier2_lost_risky_completed",
+      "description": "Lost terminal where risky mass (BLOCKED + UNKNOWN) reaches 0.5 triggers attention_reason=risky.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_27",
+        "engine": "codex",
+        "execution_active": false,
+        "last_end": "lost",
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "task": "Run overnight cleanup",
+        "screen_tail": "All patches pushed before terminal closed.",
+        "evidence_seq": 112
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"COMPLETED\",\"confidence\":0.45,\"probabilities\":{\"WORKING\":0.0,\"WAITING\":0.0,\"BLOCKED\":0.30,\"COMPLETED\":0.45,\"UNKNOWN\":0.25}},\"needs_human\":{\"noul\":0.20},\"stuck\":{\"noul\":0.10}}}",
+      "expected": {
+        "state": "COMPLETED",
+        "ambiguity": "lost",
+        "needs_you": true,
+        "attention_reason": "risky"
+      }
+    },
+    {
+      "id": "tier2_lost_unknown_probs_only",
+      "description": "Probabilities-only Jev answer on lost terminal resolves to UNKNOWN with attention.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_28",
+        "engine": "claude",
+        "execution_active": false,
+        "last_end": "lost",
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "task": "Unknown state on dropped PTY",
+        "screen_tail": "",
+        "evidence_seq": 116
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"confidence\":0.80,\"probabilities\":{\"WORKING\":0.0,\"WAITING\":0.0,\"BLOCKED\":0.15,\"COMPLETED\":0.05,\"UNKNOWN\":0.80}},\"needs_human\":{\"noul\":0.40},\"stuck\":{\"noul\":0.10}}}",
+      "expected": {
+        "state": "UNKNOWN",
+        "ambiguity": "lost",
+        "needs_you": true,
+        "attention_reason": "unknown"
+      }
+    },
+    {
+      "id": "tier2_human_question_trailing_override",
+      "description": "Trailing HUMAN: line in transcript reply forces human_question attention even if Jev is calm.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_29",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "Deploy migration",
+        "screen_tail": "Dry run succeeded.\nHUMAN: Should I apply the destructive column drop?\n❯ ",
+        "evidence_seq": 120
+      },
+      "human_reply": "Dry run succeeded.\nHUMAN: Should I apply the destructive column drop?",
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WAITING\",\"confidence\":0.92,\"probabilities\":{\"WORKING\":0.0,\"WAITING\":0.92,\"BLOCKED\":0.04,\"COMPLETED\":0.04,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.12},\"stuck\":{\"noul\":0.02}}}",
+      "expected": {
+        "state": "WAITING",
+        "ambiguity": "turn_stopped_idle",
+        "wait_reason": "WAITING_FOR_USER_INPUT",
+        "needs_you": true,
+        "attention_reason": "human_question"
+      }
+    },
+    {
+      "id": "tier1_gemini_permission_pending_blocked",
+      "description": "Rules tier: Gemini execution is active with one open tool and a pending permission prompt; the deterministic observer rule classifies the session as BLOCKED and flags it for human attention due to permission.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_30",
+        "engine": "gemini",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 1,
+        "permission_pending": true,
+        "evidence_seq": 125
+      },
+      "expected": {
+        "state": "BLOCKED",
+        "wait_reason": "WAITING_FOR_USER_PERMISSION",
+        "needs_you": true,
+        "attention_reason": "permission"
+      }
+    },
+    {
+      "id": "tier1_gemini_active_tool_working",
+      "description": "Rules tier: Gemini execution is active with one open tool call and no pending permission; the agent is mid-tool-use and therefore WORKING with no human attention required.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_31",
+        "engine": "gemini",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 1,
+        "permission_pending": false,
+        "evidence_seq": 126
+      },
+      "expected": {
+        "state": "WORKING",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier1_gemini_clean_stop_completed",
+      "description": "Rules tier: Gemini execution ended with explicit Stopped cause and exit code 0; the deterministic rule settles directly to COMPLETED with no human attention required.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_32",
+        "engine": "gemini",
+        "execution_active": false,
+        "last_end": "stopped",
+        "exit_code": 0,
+        "open_tools": 0,
+        "permission_pending": false,
+        "evidence_seq": 127
+      },
+      "expected": {
+        "state": "COMPLETED",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_gemini_nonzero_exit_blocked",
+      "description": "JEV tier: Gemini process exited on its own with nonzero exit code 1; Tier 1 marks it ambiguous (exited_on_its_own) and JEV confirms BLOCKED requiring human attention.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_33",
+        "engine": "gemini",
+        "execution_active": false,
+        "last_end": "exited",
+        "exit_code": 1,
+        "open_tools": 0,
+        "permission_pending": false,
+        "task": "Run Gemini CLI validation pass",
+        "screen_tail": "Error: command exited with status 1.",
+        "evidence_seq": 128
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"BLOCKED\",\"confidence\":0.95,\"probabilities\":{\"WORKING\":0.0,\"WAITING\":0.0,\"BLOCKED\":0.95,\"COMPLETED\":0.03,\"UNKNOWN\":0.02}},\"needs_human\":{\"noul\":0.90},\"stuck\":{\"noul\":0.15}}}",
+      "expected": {
+        "state": "BLOCKED",
+        "ambiguity": "exited_on_its_own",
+        "needs_you": true,
+        "attention_reason": "blocked"
+      }
+    },
+    {
+      "id": "tier2_gemini_turn_stopped_idle_waiting",
+      "description": "JEV tier: Gemini CLI is at a ready prompt with the turn stopped and the tail showing the default input hint; the semantic model reads the idle prompt as WAITING for user review feedback, with turn_stopped_idle ambiguity and no immediate human intervention needed.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_34",
+        "engine": "gemini",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "Await review feedback in Gemini CLI",
+        "screen_tail": "Type your message or @path/to/file",
+        "evidence_seq": 129
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WAITING\",\"confidence\":0.94,\"probabilities\":{\"WORKING\":0.0,\"WAITING\":0.94,\"BLOCKED\":0.02,\"COMPLETED\":0.04,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.08},\"stuck\":{\"noul\":0.02}}}",
+      "expected": {
+        "state": "WAITING",
+        "ambiguity": "turn_stopped_idle",
+        "wait_reason": "WAITING_FOR_USER_INPUT",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_seed_l1_mechanical_completed",
+      "description": "JEV tier: Claude CLI finished an L1 mechanical offload task and the screen tail reports all mechanical edits applied and tests passed at a ready prompt; the semantic model classifies the stopped turn as COMPLETED despite the turn_stopped_idle ambiguity.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_35",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "L1 mechanical offload via model_api/seed-serving-dev-test-20261128",
+        "screen_tail": "All mechanical edits applied and tests passed.\n❯ ",
+        "evidence_seq": 130
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"COMPLETED\",\"confidence\":0.96,\"probabilities\":{\"COMPLETED\":0.96,\"WAITING\":0.03,\"BLOCKED\":0.01,\"WORKING\":0.0,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.05},\"stuck\":{\"noul\":0.01}}}",
+      "expected": {
+        "state": "COMPLETED",
+        "ambiguity": "turn_stopped_idle",
+        "needs_you": false
+      }
+    }
+  ]
+}

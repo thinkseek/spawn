@@ -29,9 +29,12 @@ mod observer;
 pub mod reply;
 mod snapshot;
 
-pub use classify::{RulesVerdict, attention_reason, narrow, rules};
+pub use classify::{RulesVerdict, attention_reason, narrow, rules, wait_reason};
 pub use judge::{ExecutionPhase, JudgeError, JudgeInput, Judgement, StateJudge, TurnFact};
-pub use observer::{NO_JUDGE, ObservationContext, Observer, Shown};
+pub use observer::{
+    CertainVerdict, ModelVerdict, NO_JUDGE, ObservationContext, Observer, Shown, human_question,
+    resolve_certain_verdict, resolve_model_verdict,
+};
 
 /// A live execution with no open tool and no fact for this long is ambiguous.
 pub(crate) const QUIET_AFTER: Duration = Duration::from_mins(2);

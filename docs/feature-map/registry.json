@@ -1787,8 +1787,18 @@
         "crates/spawn-core/tests/observe_tiers.rs",
         "crates/spawn-core/tests/reply.rs",
         "crates/spawn-core/tests/screen_audit.rs",
+        "crates/spawn-eval/Cargo.toml",
+        "crates/spawn-eval/src/dataset.rs",
+        "crates/spawn-eval/src/lib.rs",
+        "crates/spawn-eval/src/main.rs",
+        "crates/spawn-eval/src/metrics.rs",
+        "crates/spawn-eval/src/runner.rs",
+        "crates/spawn-eval/tests/observer_golden.rs",
+        "evals/observer/README.md",
+        "evals/observer/golden_cases.json",
         "rsi/backlog/010.json",
         "rsi/backlog/011.json",
+        "rsi/scenarios/check-observer-eval.sh",
         "rsi/scenarios/nightly/check-j04-observe.sh"
       ],
       "relations": [
