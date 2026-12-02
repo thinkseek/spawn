@@ -12,8 +12,23 @@ use crate::ingest::claude_line;
 use crate::port::READ_LIMIT;
 
 /// Characters of the reply kept: the end of a long reply is where its
-/// question is.
-const REPLY_CHARS: usize = 16 * 1024;
+/// question is. The attention projection redacts the whole latest turn
+/// first and only then caps the redacted text with [`tail_chars`] at this
+/// same bound, so a credential split by the cut cannot survive as a
+/// recognizable fragment.
+pub const REPLY_CHARS: usize = 16 * 1024;
+
+/// The last `max` characters of `text` when it is longer (the end of a
+/// reply is where its question is), otherwise the whole text. The cut is
+/// at a Unicode character boundary.
+pub fn tail_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count > max {
+        text.chars().skip(count - max).collect()
+    } else {
+        text.to_string()
+    }
+}
 
 /// What one transcript line adds to the model's latest reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,9 +100,8 @@ impl Reply {
                         self.text.push('\n');
                     }
                     self.text.push_str(&text);
-                    let count = self.text.chars().count();
-                    if count > REPLY_CHARS {
-                        self.text = self.text.chars().skip(count - REPLY_CHARS).collect();
+                    if self.text.chars().count() > REPLY_CHARS {
+                        self.text = tail_chars(&self.text, REPLY_CHARS);
                     }
                 }
                 None => {}
