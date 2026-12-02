@@ -410,24 +410,29 @@ bind_neg "absolute deliverable path refused by schema" "$root/pre-cov.json" "$ro
 jq -c '.deliverables["cap-a"] = ["../escape.rs"]' "$root/pre-landings.json" > "$root/bind-land-dotdot.json"
 bind_neg "parent-segment deliverable path refused by schema" "$root/pre-cov.json" "$root/bind-land-dotdot.json" "feature-landings.json failed schema validation"
 
-# 10. R3 P1#2 canonical path parity (Codex High CR R2): the Rust producer
-# (feature_landings.rs), the packager jq in fleet-build-manifest.sh and the
-# reader enforce one rule — strip every leading "./" BEFORE the docs/code
-# classification, then require clean "/" segments. The exact CR arrows:
-#   ["./docs/config.json", "src/lib.rs"] -> ["src/lib.rs"]
-#   ["./src/lib.rs"]                      -> ["src/lib.rs"] (matches Git)
-# and the rejected shapes "src/lib.rs/" and "src//lib.rs" must die in BOTH
-# the Rust reader (unit tests in feature_landings.rs) and this script.
-parity_dir="$root/parity-r3"
+# 10. R4 strict canonical path parity (Fix A/B): the Rust reader
+# (feature_landings.rs::is_canonical_relative_path, the runtime binding in
+# serve/feature_map/main_landings.rs and spawn-core's normalize_repo_path),
+# the packager jq in fleet-build-manifest.sh and this harness enforce ONE
+# grammar with NO leading-"./" stripping anywhere:
+#   * every registry files entry is checked exactly as written — "./x" is a
+#     "." segment and is rejected by the registry/consistency gates;
+#   * the doc classifier is the exact jq twin of Rust Path::extension: a
+#     docs/ prefix or a FINAL segment anchored at ^.+\.(md|txt)$ — ".md"
+#     and "dir/.md" are NOT docs (the leading dot is part of the name)
+#     while "..md" and "README.md" are;
+#   * "files": null, control characters, duplicate feature ids and a
+#     non-empty report.consistency.invalid_paths all fail closed.
+parity_dir="$root/parity-r4"
 mkdir -p "$parity_dir"
 parity_head=$(printf 'a%.0s' {1..40})
 parity_commit_b=$(printf 'b%.0s' {1..40})
 parity_commit_c=$(printf 'c%.0s' {1..40})
 cat > "$parity_dir/registry.json" <<'EOF'
 {"schema_version":1,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":["tracked-source","docs"],"exclusions":[]},"features":[
-{"id":"cap-mixed","title":"Mixed dot-docs and code","kind":"capability","parent":null,"summary":"","files":["./docs/config.json","src/lib.rs"],"relations":[],"provenance":{}},
-{"id":"cap-dot","title":"Dot-prefixed code","kind":"capability","parent":null,"summary":"","files":["./src/lib.rs"],"relations":[],"provenance":{}},
-{"id":"cap-docs","title":"Dot-prefixed docs only","kind":"capability","parent":null,"summary":"","files":["./docs/notes.txt"],"relations":[],"provenance":{}}
+{"id":"cap-mixed","title":"Mixed docs and code","kind":"capability","parent":null,"summary":"","files":["docs/config.json","src/lib.rs"],"relations":[],"provenance":{}},
+{"id":"cap-dot","title":"Plain code","kind":"capability","parent":null,"summary":"","files":["src/lib.rs"],"relations":[],"provenance":{}},
+{"id":"cap-docs","title":"Docs only","kind":"capability","parent":null,"summary":"","files":["docs/notes.txt"],"relations":[],"provenance":{}}
 ]}
 EOF
 parity_reg_sha=$(sum "$parity_dir/registry.json")
@@ -438,42 +443,87 @@ cat > "$parity_dir/landings.json" <<EOF
 {"schema_version":1,"head":"$parity_head","registry_sha256":"$parity_reg_sha","deliverables":{"cap-mixed":["src/lib.rs"],"cap-dot":["src/lib.rs"],"cap-docs":["docs/notes.txt"]},"cards":{"cap-mixed":[{"sha":"$parity_commit_b","at_ms":1700000000000,"pr":402}],"cap-dot":[{"sha":"$parity_commit_c","at_ms":1690000000000,"pr":null}],"cap-docs":[]}}
 EOF
 
-# The exact canonical arrows the Rust producer's normalized_deliverables
-# asserts, computed by the same jq expression the consistency gate embeds.
-parity_arrow_mixed=$(printf '%s' '{"files":["./docs/config.json","src/lib.rs"]}' | jq -c '
-  def is_doc: startswith("docs/") or test("\\.(md|txt)$");
-  def canon: sub("^(\\./)+"; "");
-  ([.files[]? | canon] | map(select(length > 0))) as $all
-  | ([$all[] | select(is_doc | not)]) as $code
-  | (if ($code | length) > 0 then $code else $all end)
-  | unique | sort')
-check "R3 jq parity: [./docs/config.json, src/lib.rs] -> [src/lib.rs]" \
-  '[ "$parity_arrow_mixed" = "[\"src/lib.rs\"]" ]'
-parity_arrow_dot=$(printf '%s' '{"files":["./src/lib.rs"]}' | jq -c '
-  def canon: sub("^(\\./)+"; "");
-  ([.files[]? | canon] | map(select(length > 0))) as $all
-  | $all | unique | sort')
-check "R3 jq parity: [./src/lib.rs] -> [src/lib.rs] (the Git path)" \
-  '[ "$parity_arrow_dot" = "[\"src/lib.rs\"]" ]'
-parity_arrow_docs=$(printf '%s' '{"files":["./docs/notes.txt"]}' | jq -c '
-  def is_doc: startswith("docs/") or test("\\.(md|txt)$");
-  def canon: sub("^(\\./)+"; "");
-  ([.files[]? | canon] | map(select(length > 0))) as $all
-  | ([$all[] | select(is_doc | not)]) as $code
-  | (if ($code | length) > 0 then $code else $all end)
-  | unique | sort')
-check "R3 jq parity: a docs-only ./ declaration keeps the normalized document" \
-  '[ "$parity_arrow_docs" = "[\"docs/notes.txt\"]" ]'
+# The exact is_doc arrows the consistency gate embeds, pinned against the
+# Rust Path::extension semantics (the matching Rust arrows live in
+# feature_landings.rs unit tests).
+parity_doc_arrows=$(jq -c '
+  def is_doc: startswith("docs/") or ((split("/") | last) | test("^.+\\.(md|txt)$"));
+  [ (".md" | is_doc), ("dir/.md" | is_doc), ("..md" | is_doc), ("README.md" | is_doc),
+    ("docs/notes.txt" | is_doc), ("docs/config.json" | is_doc), ("src/lib.rs" | is_doc) ]' -n)
+check "R4 jq parity: is_doc arrows [.md, dir/.md, ..md, README.md, docs/notes.txt, docs/config.json, src/lib.rs]" \
+  '[ "$parity_doc_arrows" = "[false,false,true,true,true,true,false]" ]'
 
-# The full prebuilt packaging path accepts the ./ -declaring registry and the
-# matching canonical landings: this is the shell half of finding (ii) (the
-# Rust half is the real-git test that ./src/lib.rs keeps both commits).
-out_parity="$root/out-parity-r3"
+# The full expected-deliverables expression from validate_feature_artifacts_consistent
+# on the dotfile edge cases: a hidden ".md" is a CODE path (not a doc), while
+# "..md" has extension "md" and is a doc, so code-wins drops it.
+parity_arrow_dotfile_mix=$(printf '%s' '{"features":[{"id":"cap-x","files":[".md","src/lib.rs"]}]}' | jq -c '
+  def is_doc: startswith("docs/") or ((split("/") | last) | test("^.+\\.(md|txt)$"));
+  .features | map({key: .id, value: (
+      (if has("files") then .files else [] end) as $all
+      | ([$all[] | select(length > 0)]) as $paths
+      | ([$paths[] | select(is_doc | not)]) as $code
+      | (if ($code | length) > 0 then $code else $paths end)
+      | unique | sort)}) | from_entries | .["cap-x"]')
+check "R4 jq parity: [.md, src/lib.rs] code-wins keeps the hidden dotfile as code" \
+  '[ "$parity_arrow_dotfile_mix" = "[\".md\",\"src/lib.rs\"]" ]'
+parity_arrow_dotdot_mix=$(printf '%s' '{"features":[{"id":"cap-x","files":["..md","src/lib.rs"]}]}' | jq -c '
+  def is_doc: startswith("docs/") or ((split("/") | last) | test("^.+\\.(md|txt)$"));
+  .features | map({key: .id, value: (
+      (if has("files") then .files else [] end) as $all
+      | ([$all[] | select(length > 0)]) as $paths
+      | ([$paths[] | select(is_doc | not)]) as $code
+      | (if ($code | length) > 0 then $code else $paths end)
+      | unique | sort)}) | from_entries | .["cap-x"]')
+check "R4 jq parity: [..md, src/lib.rs] classifies ..md as a doc and keeps only code" \
+  '[ "$parity_arrow_dotdot_mix" = "[\"src/lib.rs\"]" ]'
+
+# The strict grammar predicate itself, identical text to all four validators.
+parity_strict_arrows=$(jq -c '
+  def is_clean_rel_path:
+    type == "string" and length > 0
+    and (test("[[:cntrl:]]") | not)
+    and (startswith("/") | not)
+    and (contains("\\") | not)
+    and (test("^[A-Za-z]:") | not)
+    and (split("/") | all(. != "" and . != "." and . != ".."));
+  [ ("./src/lib.rs" | is_clean_rel_path), ("./docs/config.json" | is_clean_rel_path),
+    ("src/lib.rs" | is_clean_rel_path), ("src/lib.rs/" | is_clean_rel_path),
+    ("src//lib.rs" | is_clean_rel_path), ("src/./lib.rs" | is_clean_rel_path),
+    ("src/../lib.rs" | is_clean_rel_path), ("/src/lib.rs" | is_clean_rel_path),
+    ("src\\lib.rs" | is_clean_rel_path), ("C:/src/lib.rs" | is_clean_rel_path),
+    ("src/a\u0001b.rs" | is_clean_rel_path), (".md" | is_clean_rel_path) ]' -n)
+check "R4 strict grammar arrows: ./ and every non-canonical shape rejected; clean paths accepted" \
+  '[ "$parity_strict_arrows" = "[false,false,true,false,false,false,false,false,false,false,false,true]" ]'
+
+# The registry files-shape clause (omitted vs files:null distinction) used by
+# both validate_feature_registry_json and the consistency pre-gate.
+parity_files_shape_arrows=$(jq -c '
+  def is_clean_rel_path:
+    type == "string" and length > 0
+    and (test("[[:cntrl:]]") | not)
+    and (startswith("/") | not)
+    and (contains("\\") | not)
+    and (test("^[A-Za-z]:") | not)
+    and (split("/") | all(. != "" and . != "." and . != ".."));
+  def files_pred:
+    [.features[] | ((has("files") | not)
+       or (.files | type == "array" and all(.[]; is_clean_rel_path)))] | all;
+  [ ({"features":[{"id":"x","files":null}]} | files_pred),
+    ({"features":[{"id":"x"}]} | files_pred),
+    ({"features":[{"id":"x","files":["src/lib.rs","docs/a.txt"]}]} | files_pred),
+    ({"features":[{"id":"x","files":["./src/lib.rs"]}]} | files_pred) ]' -n)
+check "R4 files-shape arrows: files:null rejected, omitted accepted, clean array accepted, ./ array rejected" \
+  '[ "$parity_files_shape_arrows" = "[false,true,true,false]" ]'
+
+# The full prebuilt packaging path accepts the STRICT registry and its
+# canonical matching landings (rc=0), stages the exact registry bytes and
+# the code-wins deliverable map, and verifies SHA256SUMS.
+out_parity="$root/out-parity-r4"
 run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
   --feature-coverage "$parity_dir/coverage.json" --feature-registry "$parity_dir/registry.json" \
   --feature-landings "$parity_dir/landings.json" --out-dir "$out_parity"
-check "R3 parity packaging: ./ declarations build the triple (rc=0)" '[ "$rc" = 0 ]'
-check "R3 parity packaging: staged registry.json is the ./ -declaring bytes" \
+check "R4 parity packaging: strict canonical triple builds (rc=0)" '[ "$rc" = 0 ]'
+check "R4 parity packaging: staged registry.json is the strict canonical bytes" \
   'cmp -s "$out_parity/registry.json" "$parity_dir/registry.json"'
 if jq -e '.deliverables == {"cap-mixed":["src/lib.rs"],"cap-dot":["src/lib.rs"],"cap-docs":["docs/notes.txt"]}' \
      "$out_parity/feature-landings.json" >/dev/null 2>&1; then
@@ -481,9 +531,9 @@ if jq -e '.deliverables == {"cap-mixed":["src/lib.rs"],"cap-dot":["src/lib.rs"],
 else
   parity_deliv_ok=0
 fi
-check "R3 parity packaging: staged deliverables equal the canonical jq/Rust set" \
+check "R4 parity packaging: staged deliverables equal the canonical jq/Rust set" \
   '[ "$parity_deliv_ok" = 1 ]'
-check "R3 parity packaging: SHA256SUMS verifies cleanly" \
+check "R4 parity packaging: SHA256SUMS verifies cleanly" \
   '(cd "$out_parity" && sha256sum -c SHA256SUMS >/dev/null 2>&1)'
 
 # pbind_neg is bind_neg with a caller-chosen registry (the parity triple has
@@ -495,7 +545,7 @@ pbind_neg() { # <label> <coverage.json> <landings.json> <registry.json> <needle>
   run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
     --feature-coverage "$cov" --feature-registry "$reg" \
     --feature-landings "$land" --out-dir "$dir"
-  check "R3 binding negative: $label (rc=1, nothing published, reason named)" \
+  check "R4 binding negative: $label (rc=1, nothing published, reason named)" \
     '[ "$rc" = 1 ] && [ ! -e "'"$dir"'/SHA256SUMS" ] && [ ! -e "'"$dir"'/feature-coverage.json" ] && [ ! -e "'"$dir"'/feature-landings.json" ] && grep -qF "'"$needle"'" <<<"$out"'
 }
 
@@ -533,6 +583,66 @@ jq -c '.deliverables["cap-mixed"] = ["src//lib.rs"]' \
 pbind_neg "landings repeated-slash path rejected by the strict segment rule" \
   "$parity_dir/coverage.json" "$parity_dir/landings-double.json" "$parity_dir/registry.json" \
   "feature-landings.json failed schema validation"
+
+# R4 Fix A/B new negatives: the old permissive "./"-declaring registry is
+# refused outright (no strip in the packager, the Rust reader or the runtime
+# binding), and the null/control/duplicate/invalid-list shapes fail closed.
+cat > "$parity_dir/registry-dotslash.json" <<'EOF'
+{"schema_version":1,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":["tracked-source","docs"],"exclusions":[]},"features":[
+{"id":"cap-mixed","title":"Mixed dot-docs and code","kind":"capability","parent":null,"summary":"","files":["./docs/config.json","src/lib.rs"],"relations":[],"provenance":{}},
+{"id":"cap-dot","title":"Dot-prefixed code","kind":"capability","parent":null,"summary":"","files":["./src/lib.rs"],"relations":[],"provenance":{}},
+{"id":"cap-docs","title":"Dot-prefixed docs only","kind":"capability","parent":null,"summary":"","files":["./docs/notes.txt"],"relations":[],"provenance":{}}
+]}
+EOF
+pbind_neg "registry leading ./ declarations rejected with no stripping" \
+  "$parity_dir/coverage.json" "$parity_dir/landings.json" "$parity_dir/registry-dotslash.json" \
+  "staged registry.json failed schema validation"
+jq -c '.features[0].files = null' \
+  "$parity_dir/registry.json" > "$parity_dir/registry-nullfiles.json"
+pbind_neg "registry files:null rejected instead of coerced to empty" \
+  "$parity_dir/coverage.json" "$parity_dir/landings.json" "$parity_dir/registry-nullfiles.json" \
+  "staged registry.json failed schema validation"
+jq -c '.features[0].files = ["src/a\u0001b.rs"]' \
+  "$parity_dir/registry.json" > "$parity_dir/registry-ctrl.json"
+pbind_neg "registry control-character path rejected" \
+  "$parity_dir/coverage.json" "$parity_dir/landings.json" "$parity_dir/registry-ctrl.json" \
+  "staged registry.json failed schema validation"
+jq -c '.features += [.features[0]]' \
+  "$parity_dir/registry.json" > "$parity_dir/registry-dupid.json"
+pbind_neg "duplicate registry feature ids rejected" \
+  "$parity_dir/coverage.json" "$parity_dir/landings.json" "$parity_dir/registry-dupid.json" \
+  "staged registry.json failed schema validation"
+jq -c '.features += [.features[0]]' \
+  "$parity_dir/coverage.json" > "$parity_dir/coverage-dupid.json"
+pbind_neg "duplicate coverage feature ids rejected" \
+  "$parity_dir/coverage-dupid.json" "$parity_dir/landings.json" "$parity_dir/registry.json" \
+  "staged feature-coverage.json failed schema"
+jq -c '.report.consistency.invalid_paths = ["docs/bad//x.json"]' \
+  "$parity_dir/coverage.json" > "$parity_dir/coverage-invalidpaths.json"
+pbind_neg "non-empty report.consistency.invalid_paths rejected" \
+  "$parity_dir/coverage-invalidpaths.json" "$parity_dir/landings.json" "$parity_dir/registry.json" \
+  "staged feature-coverage.json failed schema"
+
+# The committed release registry in this checkout must itself pass the R4
+# strict grammar and unique-id gate (the same predicate the packager runs).
+real_registry="$here/../docs/feature-map/registry.json"
+real_registry_ok=0
+if [ -f "$real_registry" ] && jq -e '
+  def is_clean_rel_path:
+    type == "string" and length > 0
+    and (test("[[:cntrl:]]") | not)
+    and (startswith("/") | not)
+    and (contains("\\") | not)
+    and (test("^[A-Za-z]:") | not)
+    and (split("/") | all(. != "" and . != "." and . != ".."));
+  (.features | type == "array")
+  and (([.features[].id] | length) == ([.features[].id] | unique | length))
+  and (.features | all(.[]; ((has("files") | not) or (.files | type == "array" and all(.[]; is_clean_rel_path)))))
+' "$real_registry" >/dev/null 2>&1; then
+  real_registry_ok=1
+fi
+check "R4: committed docs/feature-map/registry.json passes the strict grammar and unique-id gate" \
+  '[ "$real_registry_ok" = 1 ]'
 
 # Native deploy/self-upgrade.sh compatibility check (SHA256SUMS + current/{feature-coverage,registry}.json + unit drop-ins).
 upgrade_sh="$here/../deploy/self-upgrade.sh"

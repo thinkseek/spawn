@@ -237,20 +237,19 @@ validate_feature_registry_json() {
   jq -e '
     def is_str: type == "string";
     def is_nonempty_str: is_str and (gsub("^[[:space:]]+|[[:space:]]+$"; "") | length > 0);
-    # Registry declarations may carry leading "./" (the shape the Rust
-    # producer canonicalizes before the docs rule and git-history matching).
-    # Strip every leading "./" FIRST, then enforce the exact string-segment
-    # rules shared 1:1 with feature_landings.rs::is_canonical_relative_path
-    # and the landings validator below.
-    def canon_rel: sub("^(\\./)+"; "");
+    # Every registry files entry is checked EXACTLY as written against the
+    # strict canonical repository grammar shared 1:1 with
+    # feature_landings.rs::is_canonical_relative_path and
+    # spawn-core::feature_coverage::normalize_repo_path. There is NO
+    # leading-"./" stripping: a "./x" entry fails the "." segment rule, and
+    # control characters (tab, newline, NUL, DEL, …) are refused.
     def is_clean_rel_path:
       type == "string" and length > 0
+      and (test("[[:cntrl:]]") | not)
       and (startswith("/") | not)
       and (contains("\\") | not)
       and (test("^[A-Za-z]:") | not)
       and (split("/") | all(. != "" and . != "." and . != ".."));
-    def is_rel_path:
-      is_nonempty_str and (canon_rel | is_clean_rel_path);
     type == "object"
     and .schema_version == 1
     and (.initiative_id | is_nonempty_str)
@@ -270,7 +269,13 @@ validate_feature_registry_json() {
           and (.title | is_str)
           and (.kind == "domain" or .kind == "capability" or .kind == "initiative" or .kind == "slice" or .kind == "research-initiative" or .kind == "subsystem")
           and (.summary | is_str)
-          and ((.files // []) | type == "array" and all(.[]; is_rel_path))))
+          # #[serde(default)] pub files: Vec<String> — omitted or an array of
+          # strict paths is valid; "files": null is NOT coerced to [] and is
+          # rejected.
+          and ((has("files") | not) or (.files | type == "array" and all(.[]; is_clean_rel_path)))))
+    # Feature ids must be unique (the Rust runtime rejects duplicates too).
+    and ((.features | type == "array")
+          and (([.features[].id] | length) == ([.features[].id] | unique | length)))
   ' "$reg_file" >/dev/null 2>&1
 }
 
@@ -286,10 +291,12 @@ validate_feature_coverage_json() {
     def is_sha256: type == "string" and test("^[0-9a-f]{64}$");
     # Coverage report paths are scanner-canonical Git paths, so they must
     # already satisfy the same strict segment rule the Rust reader and the
-    # landings validator enforce (no empty/leading/trailing "/" segment, no
-    # "."/".." segment, no Windows drive prefix or backslash).
+    # landings validator enforce (no control characters, no empty/leading/
+    # trailing "/" segment, no "."/".." segment, no Windows drive prefix or
+    # backslash).
     def is_clean_rel_path:
       type == "string" and length > 0
+      and (test("[[:cntrl:]]") | not)
       and (startswith("/") | not)
       and (contains("\\") | not)
       and (test("^[A-Za-z]:") | not)
@@ -356,7 +363,9 @@ validate_feature_coverage_json() {
           and (.self_links | is_str_array)
           and (.cycle_errors | is_str_array)
           and (.duplicate_feature_ids | is_str_array)
-          and (.invalid_paths | is_str_array))
+          # Fix A: the scanner-reported invalid-path list must be empty for a
+          # release snapshot; a non-empty array (or wrong type) fails schema.
+          and (.invalid_paths | type == "array" and length == 0))
     and (.features | type == "array" and all(.[];
           type == "object"
           and (.id | is_nonempty_str)
@@ -368,6 +377,9 @@ validate_feature_coverage_json() {
           and (.file_count | is_nonneg_int)
           and ((.relations == null) or (.relations | type == "array" and all(.[]; type == "object" and (.target | is_nonempty_str) and (.kind | is_nonempty_str))))
           and ((.provenance == null) or (.provenance | type == "object"))))
+    # Fix A: coverage feature ids must be unique (the Rust runtime rejects
+    # duplicates too; set equality alone would collapse them).
+    and (([.features[].id] | length) == ([.features[].id] | unique | length))
     # R2 release binding: the snapshot names the release commit and the
     # exact registry bytes; cross-artifact equality is checked by
     # validate_feature_artifacts_consistent.
@@ -389,6 +401,7 @@ validate_feature_landings_json() {
     def is_int: type == "number" and . == floor;
     def is_clean_rel_path:
       type == "string" and length > 0
+      and (test("[[:cntrl:]]") | not)
       and (startswith("/") | not)
       and (contains("\\") | not)
       and (test("^[A-Za-z]:") | not)
@@ -422,8 +435,9 @@ validate_feature_landings_json() {
 # (registry features, coverage features, landings cards, landings
 # deliverables) must be identical; and each card's deliverable list must
 # equal the canonical normalized set of its registry files (non-doc files
-# win; docs only when the card lists no code; leading ./ stripped; sorted
-# and deduplicated).
+# win; docs only when the card lists no code; every path is already strict
+# canonical — leading "./" is rejected, never stripped; sorted and
+# deduplicated).
 validate_feature_artifacts_consistent() {
   local reg_file=$1 cov_file=$2 landings_file=$3
   local reg_sha cov_sha land_sha cov_head land_head
@@ -459,34 +473,42 @@ validate_feature_artifacts_consistent() {
   fi
   local expected_deliverables actual_deliverables
   # The canonical calculation below must apply the SAME strict segment rules
-  # as feature_landings.rs and the schema validators: after stripping every
-  # leading "./" prefix, each declared registry path must be a clean relative
-  # repository path. The registry schema gate rejects these upstream, but the
-  # consistency check stays fail-closed on its own and pins the rule exactly
-  # where the canonical set is computed (R3 P1#2 parity).
+  # as feature_landings.rs and the schema validators: every declared registry
+  # path is checked exactly as written (no leading-"./" stripping) and must
+  # be a clean strict canonical relative repository path, and each feature's
+  # files must be omitted or an array (null is rejected). The registry schema
+  # gate rejects these upstream, but the consistency check stays fail-closed
+  # on its own and pins the rule exactly where the canonical set is computed
+  # (R4 Fix A/B parity).
   if ! jq -e '
-    def canon: sub("^(\\./)+"; "");
     def is_clean_rel_path:
       type == "string" and length > 0
+      and (test("[[:cntrl:]]") | not)
       and (startswith("/") | not)
       and (contains("\\") | not)
       and (test("^[A-Za-z]:") | not)
       and (split("/") | all(. != "" and . != "." and . != ".."));
-    [.features[].files[]? | canon] | all(is_clean_rel_path)
+    [.features[]
+      | ((has("files") | not)
+         or (.files | type == "array" and all(.[]; is_clean_rel_path)))]
+    | all
   ' "$reg_file" >/dev/null 2>&1; then
-    warn "feature binding: registry.json declares a path whose canonical form is not a clean relative repository path (reject empty, leading/trailing '/', repeated '//', '.'/'..' segments, Windows drive prefix and backslash)"
+    warn "feature binding: registry.json feature files must be omitted or an array of strict clean canonical repository-relative paths (reject files:null, control characters, empty, leading/trailing '/', repeated '//', '.'/'..' segments including a leading './', Windows drive prefix and backslash)"
     return 1
   fi
   expected_deliverables=$(jq -c '
-    # Normalize FIRST (repeated leading "./" stripped), then classify docs:
-    # ./docs/config.json is a docs/ path exactly like docs/config.json.
-    def is_doc: startswith("docs/") or test("\\.(md|txt)$");
-    def canon: sub("^(\\./)+"; "");
+    # Exact jq counterpart of Rust is_documentation_path
+    # (Path::extension == "md" or "txt"): a docs/ prefix, or the FINAL path
+    # segment matching an anchored ".md"/".txt" suffix. Rust treats a leading
+    # dot as part of the file name, so ".md" and "dir/.md" are NOT docs while
+    # "..md" and "README.md" are.
+    def is_doc: startswith("docs/") or ((split("/") | last) | test("^.+\\.(md|txt)$"));
     .features
     | map({key: .id, value: (
-        ([.files[]? | canon] | map(select(length > 0))) as $all
-        | ([$all[] | select(is_doc | not)]) as $code
-        | (if ($code | length) > 0 then $code else $all end)
+        (if has("files") then .files else [] end) as $all
+        | ([$all[] | select(length > 0)]) as $paths
+        | ([$paths[] | select(is_doc | not)]) as $code
+        | (if ($code | length) > 0 then $code else $paths end)
         | unique | sort
       )})
     | from_entries

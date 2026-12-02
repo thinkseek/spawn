@@ -137,6 +137,33 @@ fn patch_json(path: &Path, file: &str, mutate: impl FnOnce(&mut Value)) {
     std::fs::write(&full, value.to_string()).expect("rewrite fixture json");
 }
 
+/// Recompute the SHA-256 of the fixture's rewritten `registry.json` and patch
+/// that digest into both binding artifacts (`feature-landings.json` and
+/// `feature-coverage.json`), so a registry-content mutation reaches the
+/// registry grammar/id checks rather than the digest mismatch arm.
+fn rebind_registry_digest(dir: &Path) -> String {
+    let registry_bytes = std::fs::read(dir.join("registry.json")).expect("registry bytes");
+    let sha = sha256_hex(&registry_bytes);
+    patch_json(dir, "feature-landings.json", |value| {
+        value["registry_sha256"] = json!(sha);
+    });
+    patch_json(dir, "feature-coverage.json", |value| {
+        value["registry_sha256"] = json!(sha);
+    });
+    sha
+}
+
+/// Assert `MainLandings::of(source)` is `Unreadable` and return its error.
+fn expect_unreadable(main: &MainLandings, label: &str) -> String {
+    match main {
+        MainLandings::Unreadable { error, .. } => error.clone(),
+        other => panic!(
+            "{label}: expected Unreadable, got state {}",
+            other.json()["state"]
+        ),
+    }
+}
+
 /// A materialized consistent release triple and the paths the gate reads.
 struct ReleaseTriple {
     source: FeatureCoverageSource,
@@ -687,9 +714,10 @@ fn a_triple_without_sibling_registry_is_unreadable_with_zero_main_evidence() {
 }
 
 /// A dangling symlink at the sibling `registry.json` path is a broken
-/// release triple: the lstat sees a symlink (and the read would fail with
-/// NotFound), so the gate fails closed into `Unreadable` instead of treating
-/// the absent target as "no registry binding".
+/// release triple: the R4 `O_NOFOLLOW` open of the final component fails
+/// with ELOOP (the link itself is never followed), so the gate fails closed
+/// into `Unreadable` instead of treating the absent target as "no registry
+/// binding".
 #[cfg(unix)]
 #[test]
 fn a_dangling_symlink_sibling_registry_is_unreadable() {
@@ -717,8 +745,9 @@ fn a_dangling_symlink_sibling_registry_is_unreadable() {
 
 /// Even a symlink to an existing regular registry file is refused: the
 /// release contract stages `registry.json` as a regular 0644 file and the
-/// gate lstats the final component, so a swapped symlink cannot redirect
-/// the bound bytes.
+/// R4 opener opens every sibling through the pinned release directory with
+/// `O_NOFOLLOW`, so a swapped symlink cannot redirect the bound bytes (the
+/// open fails with ELOOP before any read).
 #[cfg(unix)]
 #[test]
 fn a_symlinked_sibling_registry_is_unreadable_even_when_target_exists() {
@@ -738,8 +767,147 @@ fn a_symlinked_sibling_registry_is_unreadable_even_when_target_exists() {
             other.json()["state"]
         ),
     };
-    assert!(error.contains("not a regular file"), "{error}");
+    assert!(error.contains("registry.json"), "{error}");
+    assert!(error.contains("O_NOFOLLOW"), "{error}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// R4 Fix C: duplicate feature ids in `registry.json` are rejected even when
+/// the duplicated cards carry identical deliverables and every digest is
+/// rebound to the rewritten registry bytes.
+#[test]
+fn duplicate_registry_feature_ids_are_unreadable() {
+    let dir = temp_release_dir("r4-dup-registry");
+    let triple = write_consistent_triple(&dir);
+    patch_json(&dir, "registry.json", |value| {
+        let duplicate = value["features"][0].clone();
+        value["features"]
+            .as_array_mut()
+            .expect("features array")
+            .push(duplicate);
+    });
+    rebind_registry_digest(&dir);
+    let main = MainLandings::of(&triple.source);
+    let error = expect_unreadable(&main, "duplicate registry ids");
+    assert!(error.contains("duplicate feature id"), "{error}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// R4 Fix C: duplicate feature ids in `feature-coverage.json` are rejected by
+/// the explicit multiplicity check — a set equality alone would collapse the
+/// duplicates and accept the malformed snapshot.
+#[test]
+fn duplicate_coverage_feature_ids_are_unreadable() {
+    let dir = temp_release_dir("r4-dup-coverage");
+    let triple = write_consistent_triple(&dir);
+    patch_json(&dir, "feature-coverage.json", |value| {
+        let duplicate = value["features"][0].clone();
+        value["features"]
+            .as_array_mut()
+            .expect("features array")
+            .push(duplicate);
+    });
+    let main = MainLandings::of(&triple.source);
+    let error = expect_unreadable(&main, "duplicate coverage ids");
+    assert!(error.contains("duplicate feature id"), "{error}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// R4 Fix A/C: a raw non-canonical path (`docs/sub//note.json`, an empty
+/// segment) on a MIXED card (code beside the bad doc path) fails the runtime
+/// registry validation closed into `Unreadable`; no `//` or `./`
+/// canonicalization is applied on the runtime read path.
+#[test]
+fn invalid_canonical_path_in_mixed_registry_card_is_unreadable() {
+    let dir = temp_release_dir("r4-bad-path");
+    let triple = write_consistent_triple(&dir);
+    patch_json(&dir, "registry.json", |value| {
+        value["features"][0]["files"] = json!(["crates/x/src/lib.rs", "docs/sub//note.json"]);
+    });
+    rebind_registry_digest(&dir);
+    let main = MainLandings::of(&triple.source);
+    let error = expect_unreadable(&main, "invalid registry path");
+    assert!(error.contains("canonical"), "{error}");
+    assert!(error.contains("docs/sub//note.json"), "{error}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// R4 Fix D: a symlinked `feature-coverage.json` inside the pinned release
+/// directory is refused by `O_NOFOLLOW` (ELOOP) → `Unreadable`, even though
+/// the link target is a fully valid snapshot.
+#[cfg(unix)]
+#[test]
+fn symlinked_coverage_snapshot_is_unreadable() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_release_dir("r4-symlink-coverage");
+    let triple = write_consistent_triple(&dir);
+    std::fs::rename(
+        dir.join("feature-coverage.json"),
+        dir.join("feature-coverage-real.json"),
+    )
+    .expect("move the coverage snapshot aside");
+    symlink(
+        dir.join("feature-coverage-real.json"),
+        dir.join("feature-coverage.json"),
+    )
+    .expect("create a coverage symlink");
+    let main = MainLandings::of(&triple.source);
+    assert_eq!(main.json()["state"], "unreadable", "{}", main.json());
+    let error = expect_unreadable(&main, "symlinked coverage");
+    assert!(error.contains("feature-coverage.json"), "{error}");
+    assert!(error.contains("O_NOFOLLOW"), "{error}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// R4 Fix D: a symlinked `feature-landings.json` is refused by `O_NOFOLLOW`
+/// at the first sibling open → `Unreadable`; the `NotInRelease` arm matches
+/// only `ENOENT`, never `ELOOP`.
+#[cfg(unix)]
+#[test]
+fn symlinked_landings_file_is_unreadable() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_release_dir("r4-symlink-landings");
+    let triple = write_consistent_triple(&dir);
+    std::fs::rename(
+        dir.join("feature-landings.json"),
+        dir.join("feature-landings-real.json"),
+    )
+    .expect("move the landings file aside");
+    symlink(
+        dir.join("feature-landings-real.json"),
+        dir.join("feature-landings.json"),
+    )
+    .expect("create a landings symlink");
+    let main = MainLandings::of(&triple.source);
+    assert_eq!(main.json()["state"], "unreadable", "{}", main.json());
+    let error = expect_unreadable(&main, "symlinked landings");
+    assert!(error.contains("feature-landings.json"), "{error}");
+    assert!(error.contains("O_NOFOLLOW"), "{error}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// R4 Fix D: the release DIRECTORY itself may be a symlink — the atomic
+/// upgrade layout `current -> releases/v1`. The directory open follows that
+/// link exactly once and pins the resolved directory inode; the three regular
+/// siblings then open through the pinned descriptor with `O_NOFOLLOW` and the
+/// consistent triple is accepted as `read`.
+#[cfg(unix)]
+#[test]
+fn symlinked_release_directory_is_read_through_the_pinned_inode() {
+    use std::os::unix::fs::symlink;
+    let root = temp_release_dir("r4-symlink-dir");
+    let real = root.join("release-v1");
+    std::fs::create_dir_all(&real).expect("a real release directory");
+    let triple = write_consistent_triple(&real);
+    let current = root.join("current");
+    symlink(&real, &current).expect("current -> release-v1");
+    let source = FeatureCoverageSource::PrecomputedSnapshot {
+        snapshot_path: current.join("feature-coverage.json"),
+    };
+    let main = MainLandings::of(&source);
+    assert_eq!(main.json()["state"], "read", "{}", main.json());
+    assert_eq!(main.json()["head"], triple.head);
+    std::fs::remove_dir_all(&root).ok();
 }
 
 /// The binding-mismatch mutations applied to an otherwise consistent
