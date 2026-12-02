@@ -13,9 +13,13 @@ use spawn_check::{
     Severity, TreeModeEntry, audit_cargo_manifest, audit_core_purity_ratcheted,
     audit_crate_lint_attrs, audit_rust_lints, audit_rust_tests, audit_rust_tests_in_ranges,
     check_explicit_path_endpoint, extract_cargo_target_roots, is_regular_diff_mode,
-    parse_ls_tree_modes, parse_ls_tree_name_only_z, parse_raw_diff_z, tree_mode_map,
-    verify_pure_move_with_context,
+    parse_ls_tree_modes, parse_raw_diff_z, tree_mode_map, verify_pure_move_with_context,
 };
+
+// Codex High R6 P1-1/P2-1: the trust-boundary git resolver moved out of the
+// CLI root into its own module so the env-boundary allowlist names exactly
+// the file that performs the raw inherited-PATH trust scan.
+mod trusted_git;
 
 const USAGE_TEXT: &str = "Usage:\n  spawn-check audit-tests [--touched <s-e,s-e>] <file.rs>...\n  spawn-check audit-lints [--mode root|submodule] [--allow-submodule] <file.rs>...\n  spawn-check audit-core <spawn-core-src-dir>...\n  spawn-check audit-manifests <Cargo.toml>...\n  spawn-check move-check [-C <repo>] [--allow <path>]... <base> <head> <source>";
 
@@ -547,16 +551,36 @@ struct AuditDeclCtx {
     root_abs: PathBuf,
 }
 
+/// One resolved module edge in the R6 P2-4 `(file_key, force_parent)` state
+/// graph. Unlike the old `(target, gated)` pair, the edge carries the force
+/// mode under which the TARGET file's own pathless children must resolve:
+/// an out-of-line declaration with an explicit `#[path]` names a file loaded
+/// via the parent-directory rule (`target_force = true`); a pathless
+/// declaration uses the conventional stem/`mod.rs` layout (`false`). This
+/// mirrors `move_check`'s route BFS and closes the P2-4 hole where
+/// `custom/loader.rs` reached via `#[path = "custom/loader.rs"]` resolved
+/// its `mod shared;` against the nonexistent `custom/loader/` directory.
+#[derive(Debug, Clone)]
+struct AuditEdge {
+    /// Absolute slash key of the resolved target file.
+    target: String,
+    /// Cumulative `cfg(test)` gate along the edge (true => test-tree edge).
+    gated: bool,
+    /// Force-parent mode for expanding the target file's outgoing edges.
+    target_force: bool,
+}
+
 /// Recursively enumerate module edges from one `syn::ItemMod`. Out-of-line
-/// declarations emit resolved candidate keys with their cumulative test gate;
-/// inline blocks recurse into their body with a virtual declaring file and the
-/// accumulated predicate (R5 P2-3).
-fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<(String, bool)>) {
+/// declarations emit resolved candidate keys with their cumulative test gate
+/// and the target's force-parent mode; inline blocks recurse into their body
+/// with a virtual declaring file and the accumulated predicate (R5 P2-3).
+fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<AuditEdge>) {
     let gate = ctx.test_stack || cfg_attrs_require_test(&module.attrs);
     let name = module.ident.to_string();
     let path_attr = path_attr_value(&module.attrs);
     match &module.content {
         None => {
+            let target_force = path_attr.is_some();
             for candidate in resolve_audit_mod_candidates(
                 &ctx.declaring,
                 &name,
@@ -564,7 +588,11 @@ fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<(St
                 ctx.force_parent,
                 &ctx.root_abs,
             ) {
-                edges.push((candidate, gate));
+                edges.push(AuditEdge {
+                    target: candidate,
+                    gated: gate,
+                    target_force,
+                });
             }
         }
         Some((_brace, items)) => {
@@ -612,6 +640,56 @@ fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<(St
     }
 }
 
+/// Enumerate the outgoing module edges of one physical file under a specific
+/// `force_parent` state (R6 P2-4). The state graph is keyed by
+/// `(absolute file key, force_parent)` because the same file reached through an
+/// explicit `#[path]` (parent-directory resolution) and through a pathless
+/// declaration (stem/`mod.rs` resolution) must expand its pathless children
+/// differently — e.g. `custom/loader.rs` via `#[path = "custom/loader.rs"]`
+/// resolves `mod shared;` to `custom/shared.rs`, not `custom/loader/shared.rs`.
+fn collect_audit_state_edges(
+    key: &str,
+    force_parent: bool,
+    parsed: &BTreeMap<String, syn::File>,
+    root_for: &BTreeMap<String, PathBuf>,
+) -> Vec<AuditEdge> {
+    let Some(file) = parsed.get(key) else {
+        return Vec::new();
+    };
+    let declaring = PathBuf::from(key);
+    let root_abs = root_for
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| parent_dir_or_dot(&declaring));
+    let ctx = AuditDeclCtx {
+        declaring,
+        force_parent,
+        test_stack: false,
+        root_abs,
+    };
+    let mut edges = Vec::new();
+    for item in &file.items {
+        if let syn::Item::Mod(module) = item {
+            walk_audit_mod(module, &ctx, &mut edges);
+        }
+    }
+    edges
+}
+
+/// Insert one test-tree seed state into the tree set and the BFS queue.
+fn seed_audit_test_state(
+    tree: &mut BTreeSet<String>,
+    queued: &mut BTreeSet<(String, bool)>,
+    queue: &mut VecDeque<(String, bool)>,
+    key: String,
+    force: bool,
+) {
+    tree.insert(key.clone());
+    if queued.insert((key.clone(), force)) {
+        queue.push_back((key, force));
+    }
+}
+
 /// Compute the set of ABSOLUTE slash keys of collected file paths that belong
 /// to the test tree and must be excluded from the production purity audit
 /// (R4 P2-5; R5 P2-2/P2-3 rewrite).
@@ -633,6 +711,7 @@ fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<(St
 /// `any(test, ...)` are classified per the R5 `cfg_requires_test` contract.
 /// Files without any test marker — including `tests.rs` and `tests/evil.rs`
 /// at the crate root — remain audited.
+#[allow(clippy::too_many_lines)]
 fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<String> {
     let root_abs: Vec<PathBuf> = roots.iter().map(|root| audit_abs_path(root)).collect();
 
@@ -653,82 +732,138 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
     }
     let collected: BTreeSet<String> = keys.iter().cloned().collect();
 
-    // Edge graph: physical file key -> (resolved candidate key, cumulative
-    // test gate). Inline-stack recursion is baked into the emitted gates and
-    // candidates.
-    let mut edges: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
-    let mut test_seeds: BTreeSet<String> = BTreeSet::new();
-    for (key, file) in &parsed {
-        if file_has_inner_cfg_test(file) {
-            test_seeds.insert(key.clone());
-        }
+    // R6 P2-4: the module graph is a STATE graph keyed by
+    // `(file_key, force_parent)`. A physical file can be reached both through a
+    // pathless `mod` (stem/`mod.rs` child resolution, force=false) and through
+    // an explicit `#[path = ".../foo.rs"]` edge (parent-directory resolution,
+    // force=true); its outgoing pathless edges differ between the two states.
+    // Edge emission is lazy via `collect_audit_state_edges`.
+    let mut root_for: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for key in &keys {
         let declaring = PathBuf::from(key);
-        let root_for_file = root_abs
+        let root = root_abs
             .iter()
             .filter(|root| declaring.starts_with(root))
             .max_by_key(|root| root.components().count())
             .cloned()
             .unwrap_or_else(|| parent_dir_or_dot(&declaring));
-        let ctx = AuditDeclCtx {
-            declaring,
-            force_parent: false,
-            test_stack: false,
-            root_abs: root_for_file,
-        };
-        let mut file_edges = Vec::new();
-        for item in &file.items {
-            if let syn::Item::Mod(module) = item {
-                walk_audit_mod(module, &ctx, &mut file_edges);
-            }
-        }
-        for (target, gated) in &file_edges {
-            if collected.contains(target) && *gated {
-                test_seeds.insert(target.clone());
-            }
-        }
-        edges.insert(key.clone(), file_edges);
+        root_for.insert(key.clone(), root);
     }
 
-    // Production reachability from the audited crate roots over non-test
-    // edges. Both `<root>/lib.rs` (root is the `src` dir) and
+    // Production reachability from the audited crate roots over non-test edges.
+    // Both `<root>/lib.rs` (root is the `src` dir) and
     // `<root>/src/lib.rs` (root is the crate dir) are seeded, plus the
-    // `bin/...` target spellings under either base.
+    // `bin/...` target spellings under either base. Queue states carry the
+    // target's force-parent mode so explicitly-`#[path]`-loaded files expand
+    // their children with the correct resolution rule.
     let mut prod_reachable: BTreeSet<String> = BTreeSet::new();
-    let mut prod_queue: VecDeque<String> = VecDeque::new();
+    let mut prod_queued: BTreeSet<(String, bool)> = BTreeSet::new();
+    let mut prod_queue: VecDeque<(String, bool)> = VecDeque::new();
     for root in &root_abs {
         for base in [root.clone(), root.join("src")] {
             for key in &collected {
                 let path = Path::new(key);
                 if let Ok(rel) = path.strip_prefix(&base) {
                     let rel_slash = rel.to_string_lossy().replace('\\', "/");
-                    if audit_is_src_target_root(&rel_slash) && prod_reachable.insert(key.clone()) {
-                        prod_queue.push_back(key.clone());
+                    if audit_is_src_target_root(&rel_slash) {
+                        prod_reachable.insert(key.clone());
+                        if prod_queued.insert((key.clone(), false)) {
+                            prod_queue.push_back((key.clone(), false));
+                        }
                     }
                 }
             }
         }
     }
-    while let Some(from) = prod_queue.pop_front() {
-        for (target, gated) in edges.get(&from).into_iter().flatten() {
-            if !*gated && collected.contains(target) && prod_reachable.insert(target.clone()) {
-                prod_queue.push_back(target.clone());
+    while let Some((from, force)) = prod_queue.pop_front() {
+        let edges = collect_audit_state_edges(&from, force, &parsed, &root_for);
+        for edge in edges {
+            if edge.gated || !collected.contains(&edge.target) {
+                continue;
+            }
+            prod_reachable.insert(edge.target.clone());
+            let state = (edge.target.clone(), edge.target_force);
+            if prod_queued.insert(state) {
+                prod_queue.push_back((edge.target, edge.target_force));
             }
         }
     }
 
-    // Test-tree closure from every test seed over ALL edges (a test-gated
-    // module's entire subtree is test-only).
+    // Test-tree seeds:
+    //  1. files carrying an inner `#![cfg(test)]` marker (standalone test
+    //     entries such as `test_orphan.rs` are excluded even with no edge);
+    //  2. every cumulative-gated out-of-line edge found by scanning each
+    //     parsed file's default (force=false) state — the R5 seed scan, which
+    //     catches `#[cfg(test)] mod ...;` declarations in crate roots and
+    //     ordinary files;
+    //  3. gated edges emitted by force=true states actually reached by the
+    //     production BFS (the P2-4 case: a file loaded via explicit `#[path]`
+    //     whose own gated/pathless edges resolve under parent-directory
+    //     rules).
+    // Seed states remember the edge's target force where known; inner-marker
+    // files are seeded under both modes because their loading context is not
+    // represented by a single edge.
     let mut test_tree: BTreeSet<String> = BTreeSet::new();
-    let mut test_queue: VecDeque<String> = VecDeque::new();
-    for seed in &test_seeds {
-        if test_tree.insert(seed.clone()) {
-            test_queue.push_back(seed.clone());
+    let mut test_queued: BTreeSet<(String, bool)> = BTreeSet::new();
+    let mut test_queue: VecDeque<(String, bool)> = VecDeque::new();
+    for (key, file) in &parsed {
+        if file_has_inner_cfg_test(file) {
+            seed_audit_test_state(
+                &mut test_tree,
+                &mut test_queued,
+                &mut test_queue,
+                key.clone(),
+                false,
+            );
+            seed_audit_test_state(
+                &mut test_tree,
+                &mut test_queued,
+                &mut test_queue,
+                key.clone(),
+                true,
+            );
+        }
+        for edge in collect_audit_state_edges(key, false, &parsed, &root_for) {
+            if edge.gated && collected.contains(&edge.target) {
+                seed_audit_test_state(
+                    &mut test_tree,
+                    &mut test_queued,
+                    &mut test_queue,
+                    edge.target.clone(),
+                    edge.target_force,
+                );
+            }
         }
     }
-    while let Some(from) = test_queue.pop_front() {
-        for (target, _gated) in edges.get(&from).into_iter().flatten() {
-            if collected.contains(target) && test_tree.insert(target.clone()) {
-                test_queue.push_back(target.clone());
+    for (key, force) in &prod_queued {
+        if !*force {
+            continue;
+        }
+        for edge in collect_audit_state_edges(key, *force, &parsed, &root_for) {
+            if edge.gated && collected.contains(&edge.target) {
+                seed_audit_test_state(
+                    &mut test_tree,
+                    &mut test_queued,
+                    &mut test_queue,
+                    edge.target.clone(),
+                    edge.target_force,
+                );
+            }
+        }
+    }
+
+    // Test-tree closure from every seed state over ALL edges (a test-gated
+    // module's entire subtree is test-only), propagating target force modes.
+    while let Some((from, force)) = test_queue.pop_front() {
+        let edges = collect_audit_state_edges(&from, force, &parsed, &root_for);
+        for edge in edges {
+            if !collected.contains(&edge.target) {
+                continue;
+            }
+            test_tree.insert(edge.target.clone());
+            let state = (edge.target.clone(), edge.target_force);
+            if test_queued.insert(state) {
+                test_queue.push_back((edge.target, edge.target_force));
             }
         }
     }
@@ -841,92 +976,6 @@ fn cmd_audit_manifests(args: &[String]) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
-    }
-}
-
-/// Codex High R5 P1-1: resolve a trusted absolute `git` executable.
-///
-/// The move-checker drives git on attacker-influenced repository trees while
-/// inheriting `PATH`; a candidate-controlled `PATH` entry (or a repository
-/// directory prepended to `PATH`) could supply a decoy `git`. We therefore
-/// accept only absolute candidate directories, validate that the final
-/// component is an executable regular file (or a symlink to one), and reject
-/// any binary whose canonical path lies inside the canonicalized repository
-/// root. The fixed system locations `/usr/bin/git` and `/bin/git` are tried
-/// first. Failure is a startup fault (exit 2), never a silent `PATH` lookup.
-// The repository-wide `disallowed-methods` policy routes environment reads
-// through the top-level service config boundary; this standalone gate is that
-// boundary for move-check and R5 P1-1 explicitly requires inspecting the
-// raw inherited `PATH` (as `OsString`) to enforce the trust lookup.
-#[allow(clippy::disallowed_methods)]
-fn resolve_trusted_git(repo_root: &Path) -> Result<PathBuf, String> {
-    let mut candidates: Vec<PathBuf> =
-        vec![PathBuf::from("/usr/bin/git"), PathBuf::from("/bin/git")];
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            // Only absolute PATH entries are trusted as lookup bases; a
-            // relative entry such as `bin` or `.` resolves against the
-            // process CWD and can be planted inside the candidate repo.
-            if dir.is_absolute() {
-                candidates.push(dir.join("git"));
-            }
-        }
-    }
-    resolve_trusted_git_from(repo_root, candidates.into_iter())
-}
-
-/// Testable core of [`resolve_trusted_git`]: evaluate an explicit candidate
-/// iterator in order with the same trust rules.
-fn resolve_trusted_git_from(
-    repo_root: &Path,
-    candidates: impl Iterator<Item = PathBuf>,
-) -> Result<PathBuf, String> {
-    let canonical_repo = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    for candidate in candidates {
-        let Ok(meta) = fs::symlink_metadata(&candidate) else {
-            continue;
-        };
-        let executable = if meta.file_type().is_symlink() {
-            match fs::canonicalize(&candidate) {
-                Ok(target) => fs::symlink_metadata(&target)
-                    .is_ok_and(|target_meta| is_executable_regular_file(&target_meta)),
-                Err(_) => false,
-            }
-        } else {
-            is_executable_regular_file(&meta)
-        };
-        if !executable {
-            continue;
-        }
-        let canonical_bin = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-        // A git binary living inside the audited repository is itself
-        // candidate-controlled content and must never be executed.
-        if canonical_bin.starts_with(&canonical_repo) {
-            continue;
-        }
-        return Ok(candidate);
-    }
-    Err(
-        "no trusted `git` executable found: checked /usr/bin/git, /bin/git and absolute \
-         PATH entries, but none is an executable regular file outside the repository root"
-            .to_string(),
-    )
-}
-
-/// Whether a metadata record denotes a regular file with at least one execute
-/// bit set (Unix). On non-Unix platforms any regular file is accepted.
-fn is_executable_regular_file(meta: &fs::Metadata) -> bool {
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
     }
 }
 
@@ -1166,23 +1215,42 @@ fn explicit_endpoint_violations(
         .collect())
 }
 
-/// List EVERY path in the head commit's recursive tree via
-/// `git ls-tree -r -z --name-only` (Codex High R5 P1-6: the `.rs` filter was
-/// removed). The full path set feeds the P1-6/P1-7 tree gate and the
-/// reachability BFS inside the verifier, so a new `#[path = "preexisting.inc"]
-/// mod x;` activating an unchanged non-`.rs` file is visible. Rust AST parsing
-/// remains `.rs`-only inside the verifier.
+/// Run `git ls-tree -r -z <head>` and keep only regular-file entries
+/// (git modes `100644` and `100755`).
+///
+/// Codex High R6 P2-2: the tree listing must carry modes instead of using
+/// `--name-only`, so symlinks (`120000`) and gitlinks (`160000`) are never
+/// handed to the path gates or `git show` as if they were regular source or
+/// manifest blobs.
+fn head_regular_tree_entries(
+    git_bin: &Path,
+    repo: &str,
+    head_commit: &str,
+) -> Result<Vec<TreeModeEntry>, String> {
+    let bytes = run_git_bytes(git_bin, repo, &["ls-tree", "-r", "-z", head_commit])?;
+    let entries = parse_ls_tree_modes(&bytes)?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| matches!(entry.mode.as_str(), "100644" | "100755"))
+        .collect())
+}
+
+/// List EVERY regular path in the head commit's recursive tree via
+/// `git ls-tree -r -z` with mode filtering (Codex High R5 P1-6 removed the
+/// `.rs` extension filter; R6 P2-2 adds the regular-mode filter). The full
+/// path set feeds the P1-6/P1-7 tree gate and the reachability BFS inside the
+/// verifier, so a new `#[path = "preexisting.inc"] mod x;` activating an
+/// unchanged non-`.rs` file is visible. Rust AST parsing remains `.rs`-only
+/// inside the verifier.
 fn head_tree_all_paths(
     git_bin: &Path,
     repo: &str,
     head_commit: &str,
 ) -> Result<Vec<String>, String> {
-    let bytes = run_git_bytes(
-        git_bin,
-        repo,
-        &["ls-tree", "-r", "-z", "--name-only", head_commit],
-    )?;
-    parse_ls_tree_name_only_z(&bytes)
+    Ok(head_regular_tree_entries(git_bin, repo, head_commit)?
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect())
 }
 
 /// Load every `Cargo.toml` blob in the head commit's recursive tree
@@ -1190,20 +1258,21 @@ fn head_tree_all_paths(
 /// feed [`extract_cargo_target_roots`] so explicit `[lib].path` and
 /// `[[bin]]`/`[[test]]`/`[[example]]`/`[[bench]]` targets participate in
 /// module resolution (R4 P1-3).
+///
+/// Codex High R6 P2-2: the manifest path test is exact
+/// (`Cargo.toml` at the root or a path component suffix `/Cargo.toml`) so a
+/// look-alike such as `NotCargo.toml` is not loaded as a manifest, and only
+/// regular-mode blobs are read.
 fn head_manifest_blobs(
     git_bin: &Path,
     repo: &str,
     head_commit: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    let bytes = run_git_bytes(
-        git_bin,
-        repo,
-        &["ls-tree", "-r", "-z", "--name-only", head_commit],
-    )?;
-    let paths = parse_ls_tree_name_only_z(&bytes)?;
+    let entries = head_regular_tree_entries(git_bin, repo, head_commit)?;
     let mut blobs = Vec::new();
-    for path in paths {
-        if !path.ends_with("Cargo.toml") {
+    for entry in entries {
+        let path = entry.path;
+        if path != "Cargo.toml" && !path.ends_with("/Cargo.toml") {
             continue;
         }
         let text = run_git(git_bin, repo, &["show", &format!("{head_commit}:{path}")])?;
@@ -1254,9 +1323,10 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
     let (repo, allowed) = (opts.repo.as_str(), &opts.allowed);
     let (base, head, source) = (opts.base.as_str(), opts.head.as_str(), opts.source.as_str());
 
-    // Codex High R5 P1-1: resolve the git executable through the trust-boundary
-    // rules BEFORE any git invocation; a missing/decoy git is exit 2.
-    let git_bin = match resolve_trusted_git(Path::new(repo)) {
+    // Codex High R5 P1-1 / R6 P1-1: resolve the git executable through the
+    // trust-boundary rules BEFORE any git invocation; a missing/decoy git is
+    // exit 2. The resolver returns the canonical trusted binary path.
+    let git_bin = match trusted_git::resolve_trusted_git(Path::new(repo)) {
         Ok(bin) => bin,
         Err(err) => {
             eprintln!("move-check: {err}");
@@ -1502,36 +1572,48 @@ mod r5_main_tests {
         // candidate-controlled content must never be executed.
         let inside_repo = make_executable(&repo.join("planted-git"));
 
-        // Candidate 3: executable outside the repo -> accepted as the
-        // LEXICAL candidate path.
+        // Candidate 3: executable outside the repo -> accepted and returned
+        // as its canonical path (R6 P1-1: the resolver canonicalizes).
         let outside = make_executable(&tmp.path().join("trusted-bin/git"));
 
-        let resolved = resolve_trusted_git_from(
+        let resolved = crate::trusted_git::resolve_trusted_git_from(
             &repo,
             vec![non_exec.clone(), inside_repo, outside.clone()].into_iter(),
         )
         .expect("an outside executable git candidate must win");
-        assert_eq!(resolved, outside);
+        assert_eq!(
+            resolved,
+            fs::canonicalize(&outside).unwrap_or(outside.clone())
+        );
 
         // A symlink candidate pointing at an executable outside the repo is
         // accepted (target exec bit + containment validated via canonicalize)
-        // and the lexical symlink path is returned.
+        // but R6 P1-1 requires the CANONICAL TARGET path to be returned, never
+        // the lexical symlink path.
         let real_target = make_executable(&tmp.path().join("real-git"));
         let link = tmp.path().join("link-git");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real_target, &link).expect("symlink git candidate");
-        let resolved_link = resolve_trusted_git_from(&repo, vec![link.clone()].into_iter())
-            .expect("symlink to a trusted executable must be accepted");
-        assert_eq!(resolved_link, link);
+        let resolved_link =
+            crate::trusted_git::resolve_trusted_git_from(&repo, vec![link.clone()].into_iter())
+                .expect("symlink to a trusted executable must be accepted");
+        assert_eq!(
+            resolved_link,
+            fs::canonicalize(&real_target).expect("canonical symlink target"),
+            "R6 P1-1: resolver must return the canonical target, not the lexical symlink {link:?}"
+        );
+        assert_ne!(resolved_link, link);
 
         // Every candidate invalid (missing, non-exec, directory) -> the fixed
         // startup error that the CLI maps to exit 2.
         let missing = tmp.path().join("nope/git");
         let dir_candidate = tmp.path().join("a-directory");
         fs::create_dir_all(&dir_candidate).expect("dir candidate");
-        let err =
-            resolve_trusted_git_from(&repo, vec![missing, non_exec, dir_candidate].into_iter())
-                .unwrap_err();
+        let err = crate::trusted_git::resolve_trusted_git_from(
+            &repo,
+            vec![missing, non_exec, dir_candidate].into_iter(),
+        )
+        .unwrap_err();
         assert!(
             err.contains("no trusted `git` executable found"),
             "unexpected resolver error: {err}"
@@ -1550,7 +1632,8 @@ mod r5_main_tests {
         fs::create_dir_all(repo.join("src")).expect("create src");
         let repo_str = repo.to_string_lossy().into_owned();
 
-        let git_bin = resolve_trusted_git(&repo).expect("the host provides a trusted git");
+        let git_bin = crate::trusted_git::resolve_trusted_git(&repo)
+            .expect("the host provides a trusted git");
         assert!(
             git_bin.is_absolute(),
             "trusted git must be an absolute path"
@@ -1827,6 +1910,259 @@ mod r5_main_tests {
         assert!(
             !excluded.contains(&abs_key(&root.join("lib.rs"))),
             "crate root stays audited: {excluded:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod r6_main_tests {
+    //! Codex High R6 bin-local regression tests (P2-2 ls-tree modes and the
+    //! exact Cargo.toml path filter; later R6 audit state-graph cases).
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static R6_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Unique scratch directory under the system temp root, removed on drop.
+    struct R6MainTempDir {
+        path: PathBuf,
+    }
+
+    impl R6MainTempDir {
+        fn new(label: &str) -> Self {
+            let seq = R6_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pr409-r7-main-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create r6 main scratch dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for R6MainTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Collect every `.rs` file under `root` and compute the R6 exclusion set
+    /// (mirrors the r5 helper so the R6 state-graph cases stay self-contained).
+    fn excluded_keys(root: &Path) -> BTreeSet<String> {
+        let mut files = Vec::new();
+        collect_rust_files_strict(root, &mut files).expect("strict collect");
+        let roots = vec![root.to_path_buf()];
+        cfg_test_excluded_paths(&files, &roots)
+    }
+
+    fn abs_key(path: &Path) -> String {
+        audit_abs_key(path)
+    }
+
+    #[test]
+    fn r6_p2_2_ls_tree_modes_filter_and_exact_manifest_paths() {
+        // R6 P2-2: head_tree_all_paths/head_manifest_blobs must parse ls-tree
+        // mode records, keep only 100644/100755 regular entries, and select
+        // manifests by an exact root-or-`/Cargo.toml` suffix test.
+        let tmp = R6MainTempDir::new("ls-tree-modes");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("crates/foo/src")).expect("foo src");
+        fs::create_dir_all(repo.join("crates/linkmember")).expect("linkmember");
+        fs::create_dir_all(repo.join("scripts")).expect("scripts");
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let git_bin = crate::trusted_git::resolve_trusted_git(&repo)
+            .expect("the host provides a trusted git");
+        let git = |args: &[&str]| {
+            run_git(&git_bin, &repo_str, args)
+                .unwrap_or_else(|err| panic!("git {args:?} failed: {err}"))
+        };
+        git(&["init", "-q"]);
+        git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git(&["config", "user.email", "r6@example.com"]);
+        git(&["config", "user.name", "r6"]);
+
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/foo\"]\n",
+        )
+        .expect("root manifest");
+        fs::write(
+            repo.join("crates/foo/Cargo.toml"),
+            "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("member manifest");
+        // Look-alike path that ends with `Cargo.toml` as a substring but is
+        // not a manifest path under the exact component rule.
+        fs::write(repo.join("crates/NotCargo.toml"), "not a manifest\n").expect("look-alike");
+        // A regular executable script keeps mode 100755 and must be listed.
+        let script = repo.join("scripts/tool.sh");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").expect("tool script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Symlink tree entries (mode 120000) must be excluded.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../../Cargo.toml", repo.join("planted-link"))
+                .expect("planted symlink");
+            std::os::unix::fs::symlink(
+                "../foo/Cargo.toml",
+                repo.join("crates/linkmember/Cargo.toml"),
+            )
+            .expect("symlink manifest");
+        }
+
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let head = resolve_commit(&git_bin, &repo_str, "HEAD").expect("HEAD oid");
+
+        let paths = head_tree_all_paths(&git_bin, &repo_str, &head).expect("all paths");
+        assert!(
+            paths.contains(&"Cargo.toml".to_string()),
+            "root manifest listed: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"crates/foo/Cargo.toml".to_string()),
+            "member manifest listed: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"scripts/tool.sh".to_string()),
+            "mode-100755 regular file kept: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"planted-link".to_string()),
+            "mode-120000 symlink excluded from regular paths: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.ends_with("linkmember/Cargo.toml")),
+            "symlink manifest excluded from tree paths: {paths:?}"
+        );
+
+        let manifests = head_manifest_blobs(&git_bin, &repo_str, &head).expect("manifest blobs");
+        let mut manifest_paths: Vec<String> =
+            manifests.iter().map(|(path, _)| path.clone()).collect();
+        manifest_paths.sort();
+        assert_eq!(
+            manifest_paths,
+            vec![
+                "Cargo.toml".to_string(),
+                "crates/foo/Cargo.toml".to_string()
+            ],
+            "exact root-or-/Cargo.toml filter plus regular-mode filter: {manifest_paths:?}"
+        );
+        assert!(
+            manifests.iter().all(|(path, _)| !path.contains("NotCargo")),
+            "look-alike NotCargo.toml must never be loaded as a manifest"
+        );
+    }
+
+    /// R6 P2-4 (Codex High): the audit exclusion graph must walk module edges
+    /// as a `(file_key, force_parent)` state graph. `lib.rs` loads
+    /// `custom/loader.rs` through an explicit `#[path]`, so the loader's
+    /// pathless `mod shared;` resolves with parent-directory force to
+    /// `custom/shared.rs` (rustc layout), NOT the nonexistent
+    /// `custom/loader/shared.rs`. A separate `#[cfg(test)] #[path]` edge to
+    /// the same `custom/shared.rs` must therefore NOT exclude it: the
+    /// production route marks it reachable and the purity audit still sees
+    /// it. A gated pathless child declared inside the force-loaded loader
+    /// (`mod helper;` -> `custom/helper.rs`) is still discovered as a test
+    /// seed through the `(loader, true)` state and excluded.
+    #[test]
+    fn r6_p2_4_explicit_path_force_parent_state_graph() {
+        let tmp = R6MainTempDir::new("p24-force-state");
+        let root = tmp.path().join("ws/src");
+        fs::create_dir_all(root.join("custom")).expect("custom dir");
+        fs::write(
+            root.join("lib.rs"),
+            "#[path = \"custom/loader.rs\"]\nmod loader;\n\n\
+             #[cfg(test)]\n#[path = \"custom/shared.rs\"]\nmod shared_test;\n",
+        )
+        .expect("lib.rs");
+        fs::write(
+            root.join("custom/loader.rs"),
+            "mod shared;\n\n#[cfg(test)]\nmod helper;\n",
+        )
+        .expect("loader.rs");
+        fs::write(
+            root.join("custom/shared.rs"),
+            "pub fn r6_p2_4_shared() -> u32 { 7 }\n",
+        )
+        .expect("shared.rs");
+        fs::write(
+            root.join("custom/helper.rs"),
+            "pub fn r6_p2_4_helper() {}\n",
+        )
+        .expect("helper.rs");
+
+        let excluded = excluded_keys(&root);
+        let shared_key = abs_key(&root.join("custom/shared.rs"));
+        let helper_key = abs_key(&root.join("custom/helper.rs"));
+        let loader_key = abs_key(&root.join("custom/loader.rs"));
+        let lib_key = abs_key(&root.join("lib.rs"));
+
+        assert!(
+            !excluded.contains(&shared_key),
+            "P2-4: custom/shared.rs has a production route via the #[path]-loaded \
+             loader's force-parent `mod shared;` and must stay audited even \
+             though a #[cfg(test)] edge targets the same file: {excluded:?}"
+        );
+        assert!(
+            excluded.contains(&helper_key),
+            "a #[cfg(test)] pathless child of a force-parent-loaded file must \
+             resolve against the parent dir and be excluded: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&loader_key),
+            "the explicitly #[path]-loaded production loader stays audited: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&lib_key),
+            "crate root stays audited: {excluded:?}"
+        );
+        assert_eq!(
+            excluded,
+            BTreeSet::from([helper_key]),
+            "only the test-only helper twin is excluded in this layout: {excluded:?}"
+        );
+    }
+
+    /// Control for R6 P2-4: a file reached ONLY by a cumulative-gated
+    /// explicit `#[path]` edge is still seeded as a test-tree state (with the
+    /// edge's target force mode) and excluded. The state-graph rework must
+    /// not weaken the R5 test-tree exclusion contract.
+    #[test]
+    fn r6_p2_4_gated_explicit_path_twin_without_production_route_excluded() {
+        let tmp = R6MainTempDir::new("p24-gated-twin");
+        let root = tmp.path().join("ws/src");
+        fs::create_dir_all(root.join("custom")).expect("custom dir");
+        fs::write(
+            root.join("lib.rs"),
+            "#[cfg(test)]\n#[path = \"custom/test_only.rs\"]\nmod test_only;\n",
+        )
+        .expect("lib.rs");
+        fs::write(
+            root.join("custom/test_only.rs"),
+            "pub fn r6_p2_4_test_only() {}\n",
+        )
+        .expect("test_only.rs");
+
+        let excluded = excluded_keys(&root);
+        let twin_key = abs_key(&root.join("custom/test_only.rs"));
+        let lib_key = abs_key(&root.join("lib.rs"));
+        assert!(
+            excluded.contains(&twin_key),
+            "the cfg(test) explicit-path target is a test-tree seed: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&lib_key),
+            "crate root is never excluded: {excluded:?}"
         );
     }
 }

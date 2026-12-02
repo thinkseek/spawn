@@ -162,9 +162,17 @@ fn absolutize_audit_path(path: &str) -> PathBuf {
 
 /// Verify that `dir` is the genuine Spawn workspace root: its `Cargo.toml`
 /// declares a `[workspace].members` list containing both `crates/spawn-core`
-/// and `crates/spawn-check`, and the spawn-core member manifest declares
-/// `[package] name = "spawn-core"`. Any parse/IO failure fails closed to
-/// `false` (no baseline applies to an unverified tree).
+/// and `crates/spawn-check`; every concrete (non-glob) member string names a
+/// directory containing a regular `Cargo.toml`; and the spawn-core and
+/// spawn-check member manifests declare `[package] name = "spawn-core"` /
+/// `"spawn-check"` respectively. Any parse/IO failure fails closed to `false`
+/// (no baseline applies to an unverified tree).
+///
+/// Codex High R6 P2-3: the previous check only read the spawn-core manifest,
+/// so a fixture root declaring `crates/spawn-check` without that member's
+/// manifest (or with a wrong package name) still activated the purity
+/// ratchet. The full member-manifest and spawn-check identity checks make the
+/// attestation match the real 13-member workspace.
 fn verified_spawn_workspace(dir: &StdPath) -> bool {
     let root_manifest = dir.join("Cargo.toml");
     let Ok(root_text) = fs::read_to_string(&root_manifest) else {
@@ -184,6 +192,25 @@ fn verified_spawn_workspace(dir: &StdPath) -> bool {
     if !has_member("crates/spawn-core") || !has_member("crates/spawn-check") {
         return false;
     }
+    // Every concrete member must ship a regular `Cargo.toml`. Glob members
+    // (e.g. `crates/*`) are skipped: their expansion is not statically
+    // enumerable from the manifest alone. A symlinked manifest is rejected
+    // fail-closed (the attestation must rest on real member files).
+    for member in members {
+        let Some(rel) = member.as_str() else {
+            return false;
+        };
+        if rel.contains('*') {
+            continue;
+        }
+        let manifest = dir.join(rel).join("Cargo.toml");
+        let Ok(metadata) = fs::symlink_metadata(&manifest) else {
+            return false;
+        };
+        if !metadata.file_type().is_file() {
+            return false;
+        }
+    }
     let core_manifest = dir.join("crates/spawn-core/Cargo.toml");
     let Ok(core_text) = fs::read_to_string(&core_manifest) else {
         return false;
@@ -191,11 +218,26 @@ fn verified_spawn_workspace(dir: &StdPath) -> bool {
     let Ok(core_value) = toml::from_str::<toml::Value>(&core_text) else {
         return false;
     };
-    core_value
+    if core_value
         .get("package")
         .and_then(|package| package.get("name"))
         .and_then(|name| name.as_str())
-        == Some("spawn-core")
+        != Some("spawn-core")
+    {
+        return false;
+    }
+    let check_manifest = dir.join("crates/spawn-check/Cargo.toml");
+    let Ok(check_text) = fs::read_to_string(&check_manifest) else {
+        return false;
+    };
+    let Ok(check_value) = toml::from_str::<toml::Value>(&check_text) else {
+        return false;
+    };
+    check_value
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(|name| name.as_str())
+        == Some("spawn-check")
 }
 
 /// Resolve the exact baseline entry for an audited file path by walking its
@@ -385,7 +427,17 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         // The alias map was already built by the enclosing scope's prescan;
         // this source-order walk emits the import/glob diagnostics and
         // re-applies the same bindings idempotently.
-        self.register_use_tree(&node.tree, &[], true);
+        if item_use_has_cfg_attr(node) {
+            // Codex High R6 P2-6: a cfg-gated `use` is absent from the
+            // production configuration the purity audit models. It must not
+            // rebind names (a `#[cfg(test)] use crate::x as host;` must not
+            // shadow an unconditional `use std as host;`), but its own
+            // forbidden imports are still audited through the production alias
+            // map.
+            self.register_use_tree(&node.tree, &[], true, false);
+        } else {
+            self.register_use_tree(&node.tree, &[], true, true);
+        }
         visit::visit_item_use(self, node);
     }
 
@@ -418,7 +470,13 @@ impl<'ast> PurityVisitor<'_> {
         for _ in 0..32 {
             let snapshot = self.aliases.clone();
             for use_item in uses {
-                self.register_use_tree(&use_item.tree, &[], false);
+                // Codex High R6 P2-6: cfg-gated imports do not participate in
+                // the production alias fixed-point, so they cannot rebind a
+                // name that an unconditional import in the same scope binds.
+                if item_use_has_cfg_attr(use_item) {
+                    continue;
+                }
+                self.register_use_tree(&use_item.tree, &[], false, true);
             }
             if self.aliases == snapshot {
                 break;
@@ -431,11 +489,19 @@ impl<'ast> PurityVisitor<'_> {
     /// shadows it for the whole scope (items are visible throughout their
     /// enclosing block/module), so path resolution must not keep resolving
     /// that name to the host standard library (Codex High R5 P2-6).
+    ///
+    /// Codex High R6 P2-6: items carrying a `#[cfg(...)]` / `#[cfg_attr(...)]`
+    /// gate are skipped: the shadow only exists in the gated configuration
+    /// (e.g. `#[cfg(test)] mod host {}` inside a test-only block), and the
+    /// audit models the production tree where the outer alias remains live.
     fn prescan_item_shadows<'b, I>(&mut self, items: I)
     where
         I: IntoIterator<Item = &'b syn::Item>,
     {
         for item in items {
+            if item_has_cfg_attrs(item) {
+                continue;
+            }
             if let Some(name) = item_bound_ident(item) {
                 self.aliases.remove(&name);
             }
@@ -448,26 +514,29 @@ impl<'ast> PurityVisitor<'_> {
     /// `emit` is `false` during the order-independent prescan (bindings only;
     /// diagnostics are deferred to the source-order [`Visit::visit_item_use`]
     /// pass so report ordering stays stable) and `true` for the real walk.
-    fn register_use_tree(&mut self, tree: &UseTree, prefix: &[String], emit: bool) {
+    /// `bind` is `false` for cfg-gated uses whose diagnostics are still
+    /// emitted but whose names must not enter the production alias map
+    /// (Codex High R6 P2-6).
+    fn register_use_tree(&mut self, tree: &UseTree, prefix: &[String], emit: bool, bind: bool) {
         match tree {
             UseTree::Path(path) => {
                 let mut next = prefix.to_vec();
                 next.push(path.ident.to_string());
-                self.register_use_tree(&path.tree, &next, emit);
+                self.register_use_tree(&path.tree, &next, emit, bind);
             }
             UseTree::Name(name) => {
                 let mut canonical = prefix.to_vec();
                 canonical.push(name.ident.to_string());
-                self.bind_use_leaf(&canonical, name.ident.to_string(), tree, emit);
+                self.bind_use_leaf(&canonical, name.ident.to_string(), tree, emit, bind);
             }
             UseTree::Rename(rename) => {
                 let mut canonical = prefix.to_vec();
                 canonical.push(rename.ident.to_string());
-                self.bind_use_leaf(&canonical, rename.rename.to_string(), tree, emit);
+                self.bind_use_leaf(&canonical, rename.rename.to_string(), tree, emit, bind);
             }
             UseTree::Group(group) => {
                 for item in &group.items {
-                    self.register_use_tree(item, prefix, emit);
+                    self.register_use_tree(item, prefix, emit, bind);
                 }
             }
             UseTree::Glob(glob) => {
@@ -521,14 +590,17 @@ impl<'ast> PurityVisitor<'_> {
     /// Classify one leaf of a `use` tree. `raw_canonical` is the accumulated
     /// raw segment path (which may start with a locally aliased name such as
     /// `s`); it is canonicalized through the alias map before classification.
-    /// Bindings are always applied (idempotently); import diagnostics are only
-    /// pushed when `emit` is true (the source-order traversal pass).
+    /// Bindings are always applied (idempotently) when `bind` is true; import
+    /// diagnostics are only pushed when `emit` is true (the source-order
+    /// traversal pass). When `bind` is false (cfg-gated use), diagnostics are
+    /// still emitted but the alias map is left untouched (R6 P2-6).
     fn bind_use_leaf(
         &mut self,
         raw_canonical: &[String],
         local_name: String,
         leaf: &UseTree,
         emit: bool,
+        bind: bool,
     ) {
         let canonical = self.canonicalize_segments(raw_canonical);
 
@@ -539,7 +611,9 @@ impl<'ast> PurityVisitor<'_> {
             && canonical[0] == "std"
             && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
         {
-            self.aliases.insert(local_name, canonical);
+            if bind {
+                self.aliases.insert(local_name, canonical);
+            }
             if emit {
                 self.push_import_diag(leaf, &canonical_name);
             }
@@ -554,8 +628,10 @@ impl<'ast> PurityVisitor<'_> {
             && canonical[0] == "std"
             && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
         {
-            self.aliases
-                .insert(canonical[1].clone(), canonical[..2].to_vec());
+            if bind {
+                self.aliases
+                    .insert(canonical[1].clone(), canonical[..2].to_vec());
+            }
             if emit {
                 self.push_import_diag(leaf, &canonical_name);
             }
@@ -576,13 +652,17 @@ impl<'ast> PurityVisitor<'_> {
             {
                 self.push_import_diag(leaf, &canonical_name);
             }
-            self.aliases.insert(local_name, canonical);
-        } else {
+            if bind {
+                self.aliases.insert(local_name, canonical);
+            }
+        } else if bind {
             // Codex High R5 P2-6: a local import that does NOT resolve to a
             // `std` path (e.g. `use crate::time::Instant;`) binds the same
             // local name to a pure crate item and must remove any stale
             // `std` alias inherited from an outer scope, otherwise later
             // `Instant::now()` calls are falsely attributed to the host clock.
+            // A cfg-gated use with `bind == false` leaves the production alias
+            // in place (Codex High R6 P2-6).
             self.aliases.remove(&local_name);
         }
     }
@@ -624,6 +704,41 @@ fn has_cfg_test(attrs: &[Attribute]) -> bool {
         }
         false
     })
+}
+
+/// True when an attribute list contains a `#[cfg(...)]` or
+/// `#[cfg_attr(...)]` gate (Codex High R6 P2-6).
+fn attrs_have_cfg_gate(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+}
+
+/// True when a `use` item carries any cfg/cfg_attr gate.
+fn item_use_has_cfg_attr(use_item: &ItemUse) -> bool {
+    attrs_have_cfg_gate(&use_item.attrs)
+}
+
+/// True when a direct scope item (module, function, struct, use, ...) carries
+/// any cfg/cfg_attr gate, so its shadowing/binding effect is conditional and
+/// must not be applied to the production alias map (Codex High R6 P2-6).
+fn item_has_cfg_attrs(item: &syn::Item) -> bool {
+    let attrs: &[Attribute] = match item {
+        syn::Item::Const(i) => &i.attrs,
+        syn::Item::Enum(i) => &i.attrs,
+        syn::Item::Fn(i) => &i.attrs,
+        syn::Item::Impl(i) => &i.attrs,
+        syn::Item::Macro(i) => &i.attrs,
+        syn::Item::Mod(i) => &i.attrs,
+        syn::Item::Static(i) => &i.attrs,
+        syn::Item::Struct(i) => &i.attrs,
+        syn::Item::Trait(i) => &i.attrs,
+        syn::Item::Type(i) => &i.attrs,
+        syn::Item::Union(i) => &i.attrs,
+        syn::Item::Use(i) => &i.attrs,
+        _ => return false,
+    };
+    attrs_have_cfg_gate(attrs)
 }
 
 /// Return the name bound in the type/value namespace by a direct item

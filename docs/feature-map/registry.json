@@ -2276,6 +2276,7 @@
         "crates/spawn-check/src/main.rs",
         "crates/spawn-check/src/move_check.rs",
         "crates/spawn-check/src/tests_audit.rs",
+        "crates/spawn-check/src/trusted_git.rs",
         "crates/spawn-check/tests/static_checks.rs",
         "crates/spawn-cli/src/gate/bounded.rs",
         "crates/spawn-cli/src/gate/control.rs",

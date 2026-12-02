@@ -744,5 +744,173 @@ class MainContractTests(unittest.TestCase):
         self.assertIn("move-check", result.stdout)
 
 
+CHECK_STATIC_AST_PATH = SCRIPT_DIR / "check-static-ast.sh"
+
+
+def extract_shell_function(source: str, name: str) -> str:
+    """Extract a POSIX-shell function definition (line-anchored closing brace).
+
+    The R6 ``resolve_trusted_utility`` function contains a nested helper whose
+    closing brace is indented; the outer function closes with a column-0 ``}``.
+    """
+    start_marker = f"{name}() {{"
+    lines = source.splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line == start_marker or line.startswith(f"{name}() {{"):
+            start = idx
+            break
+    assert start is not None, f"shell function {name} not found in {CHECK_STATIC_AST_PATH}"
+    end = None
+    for idx in range(start + 1, len(lines)):
+        if lines[idx] == "}":
+            end = idx
+            break
+    assert end is not None, f"closing brace for shell function {name} not found"
+    return "\n".join(lines[start : end + 1]) + "\n"
+
+
+class CheckStaticAstResolverExtractionTests(unittest.TestCase):
+    """Codex High R6 P1-1: exercise the hardened ``resolve_trusted_utility``
+    shell resolver extracted verbatim from ``scripts/check-static-ast.sh``.
+
+    The real gate calls this resolver for ``readlink`` before its later
+    ``path_is_inside`` helper exists, so the R6 hardening uses a self-contained
+    case-prefix containment check and physicalizes every PATH entry.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="pr409-r6-wrapper-rtu-")
+        self.tmp = Path(self._tmp.name)
+        self.shell_src = CHECK_STATIC_AST_PATH.read_text(encoding="utf-8")
+        self.fn_src = extract_shell_function(self.shell_src, "resolve_trusted_utility")
+        self.driver = self.tmp / "rtu-driver.sh"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def run_resolver(self, candidate_root: str, path_env: str, tool: str) -> tuple[int, str]:
+        """Run the extracted function under dash with controlled globals.
+
+        Returns ``(rc, stdout)`` where stdout is the resolver's printed path
+        (empty when the resolver returned 1).
+        """
+        driver_text = (
+            "#!/bin/sh\n"
+            "set -u\n"
+            + self.fn_src
+            + "\n"
+            + f"candidate_root={sh_quote(candidate_root)}\n"
+            + f"PATH={sh_quote(path_env)}\n"
+            + "export PATH\n"
+            + f"if _rtu_out=$(resolve_trusted_utility {sh_quote(tool)}); then\n"
+            + "  printf 'RC=0\\nOUT=%s\\n' \"$_rtu_out\"\n"
+            + "else\n"
+            + "  printf 'RC=1\\n'\n"
+            + "fi\n"
+        )
+        self.driver.write_text(driver_text, encoding="utf-8")
+        result = subprocess.run(
+            ["/bin/sh", str(self.driver)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/tmp")},
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                f"extracted resolver driver crashed rc={result.returncode}\nstderr={result.stderr}"
+            )
+        rc_line = next((ln for ln in result.stdout.splitlines() if ln.startswith("RC=")), "")
+        out_line = next((ln for ln in result.stdout.splitlines() if ln.startswith("OUT=")), "")
+        rc = int(rc_line[3:]) if rc_line else -1
+        out = out_line[4:] if out_line else ""
+        return rc, out
+
+    def test_extracted_function_present_and_uses_containment(self) -> None:
+        self.assertIn("resolve_trusted_utility() {", self.shell_src)
+        # R6 markers: physicalize PATH entries and self-contained prefix check.
+        self.assertIn("cd -P -- \"$_rtu_entry\"", self.fn_src)
+        self.assertIn("_rtu_path_inside", self.fn_src)
+        self.assertIn('"$2" | "$2"/*', self.fn_src)
+
+    @unittest.skipUnless(Path("/usr/bin/readlink").exists(), "Linux FHS host required")
+    def test_fixed_seeds_inside_candidate_root_are_skipped(self) -> None:
+        # candidate_root=/usr makes BOTH fixed seeds containment hits:
+        # /usr/bin/readlink is directly under /usr and /bin/readlink
+        # physicalizes through the /bin -> usr/bin symlink to /usr/bin.
+        outside_bin = self.tmp / "outsidebin"
+        make_executable(outside_bin / "readlink")
+        rc, out = self.run_resolver("/usr", str(outside_bin), "readlink")
+        self.assertEqual(rc, 0, "an outside PATH readlink must be accepted")
+        self.assertEqual(Path(out).resolve(), (outside_bin / "readlink").resolve())
+        self.assertFalse(
+            out.startswith("/usr/") or out.startswith("/bin/"),
+            f"contained fixed seed must not be returned: {out}",
+        )
+
+    def test_in_candidate_path_entry_skipped_outside_entry_accepted(self) -> None:
+        tool = "r6_rtu_probe_unique_tool"
+        repo = self.tmp / "repo"
+        inside_bin = repo / "fakebin"
+        outside_bin = self.tmp / "outsidebin"
+        make_executable(inside_bin / tool)
+        make_executable(outside_bin / tool)
+        # Unique tool name guarantees the hardcoded /usr/bin and /bin seeds
+        # are absent, so the PATH loop is exercised directly.
+        rc, out = self.run_resolver(
+            str(repo), f"{inside_bin}:{outside_bin}", tool
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(Path(out).resolve(), (outside_bin / tool).resolve())
+        self.assertNotIn(str(repo), out)
+
+        # With ONLY the in-candidate entry the resolver fails closed (rc1).
+        rc_only, out_only = self.run_resolver(str(repo), str(inside_bin), tool)
+        self.assertEqual(rc_only, 1)
+        self.assertEqual(out_only, "")
+
+    def test_symlink_bin_inside_candidate_tree_is_rejected(self) -> None:
+        tool = "r6_rtu_probe_symlink_tool"
+        repo = self.tmp / "repo"
+        inside_bin = repo / "fakebin"
+        inside_bin.mkdir(parents=True, exist_ok=True)
+        link = inside_bin / tool
+        target = Path("/usr/bin/readlink") if Path("/usr/bin/readlink").exists() else Path("/bin/sh")
+        link.symlink_to(target)
+        # The symlink itself sits in a candidate-contained directory; the
+        # physicalized entry check must skip it even though -f/-x follow it.
+        rc, out = self.run_resolver(str(repo), str(inside_bin), tool)
+        self.assertEqual(rc, 1, f"in-repo symlink tool must be skipped, got {out!r}")
+        self.assertEqual(out, "")
+
+    def test_relative_path_entry_is_ignored(self) -> None:
+        tool = "r6_rtu_probe_relative_tool"
+        make_executable(self.tmp / "relativebin" / tool)
+        rc, out = self.run_resolver(
+            str(self.tmp / "repo"), "relativebin:./bin", tool
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+
+    @unittest.skipUnless(Path("/usr/bin/readlink").exists(), "Linux FHS host required")
+    def test_real_repo_resolver_prefers_fixed_system_readlink(self) -> None:
+        # Against the real checkout root with a decoy readlink first on PATH,
+        # the fixed /usr/bin/readlink seed (outside the repo) wins and the
+        # decoy is never selected by the resolver.
+        decoy_bin = self.tmp / "decoybin"
+        make_executable(decoy_bin / "readlink", body="#!/bin/sh\nexit 99\n")
+        repo_root = str(SCRIPT_DIR.parent.resolve())
+        rc, out = self.run_resolver(repo_root, f"{decoy_bin}:/usr/bin:/bin", "readlink")
+        self.assertEqual(rc, 0)
+        self.assertEqual(Path(out).resolve(), Path("/usr/bin/readlink").resolve())
+        self.assertNotIn(str(decoy_bin), out)
+
+
+def sh_quote(value: str) -> str:
+    """Quote a string for safe interpolation into a POSIX shell driver."""
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
