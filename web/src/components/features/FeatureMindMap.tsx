@@ -1042,8 +1042,6 @@ const MindMapScene = memo(function MindMapScene({
               key={edge.id}
               edge={edge}
               activeFocusId={activeFocusId}
-              showLabel={visibleLabelIds.has(edge.id)}
-              locale={locale}
             />
           ))}
         </g>
@@ -1066,6 +1064,19 @@ const MindMapScene = memo(function MindMapScene({
           onHoverChange={(hovering) => onHoverNode(hovering ? positioned.id : null)}
         />
       ))}
+
+      {/* Focused Relation Pill Layer (HTML above cards so cross-column pills never clip) */}
+      {relationEdges.map((edge) => {
+        if (!visibleLabelIds.has(edge.id)) return null;
+        return (
+          <RelationPill
+            key={`pill:${edge.id}`}
+            edge={edge}
+            activeFocusId={activeFocusId}
+            locale={locale}
+          />
+        );
+      })}
     </>
   );
 });
@@ -1073,36 +1084,15 @@ const MindMapScene = memo(function MindMapScene({
 function RelationArc({
   edge,
   activeFocusId,
-  showLabel,
-  locale,
 }: {
   edge: MindMapRelationEdge;
   activeFocusId: string | null;
-  showLabel: boolean;
-  locale: FeatureLocale;
 }) {
   const meta = RELATION_META[edge.kind];
   const isOutgoing = activeFocusId !== null && edge.sourceId === activeFocusId;
   const isIncoming = activeFocusId !== null && edge.targetId === activeFocusId;
   const connected = isOutgoing || isIncoming;
-  const kindLabel = relationLabel(
-    edge.kind,
-    locale,
-    isIncoming && !isOutgoing,
-  );
   const dimmed = activeFocusId !== null && !connected;
-  const labelText =
-    edge.bundleCount && edge.bundleCount > 1
-      ? `${kindLabel} ×${edge.bundleCount}`
-      : edge.label
-        ? `${kindLabel}: ${edge.label}`
-        : kindLabel;
-  const shownLabel = labelText.length > 30 ? `${labelText.slice(0, 29)}…` : labelText;
-  let textPx = 0;
-  for (const ch of shownLabel) {
-    textPx += ch.charCodeAt(0) > 0xff ? 11 : 6.4;
-  }
-  const pillWidth = Math.min(220, Math.max(40, Math.ceil(textPx) + 18));
   const dashArray = isIncoming && !isOutgoing ? (meta.dashArray ?? "4 3") : meta.dashArray;
 
   return (
@@ -1115,30 +1105,47 @@ function RelationArc({
         strokeDasharray={dashArray}
         markerEnd={`url(#arrow-${edge.kind})`}
       />
-      {connected && showLabel && (
-        <g transform={`translate(${edge.labelX}, ${edge.labelY})`}>
-          <rect
-            x={-pillWidth / 2}
-            y={-10}
-            width={pillWidth}
-            height={19}
-            rx={6}
-            fill="var(--surface)"
-            stroke={meta.strokeVar}
-            strokeWidth={1}
-          />
-          <text
-            textAnchor="middle"
-            dominantBaseline="central"
-            fill="var(--foreground)"
-            fontSize="10.5"
-            fontFamily="var(--font-sans)"
-          >
-            {shownLabel}
-          </text>
-        </g>
-      )}
     </g>
+  );
+}
+
+function RelationPill({
+  edge,
+  activeFocusId,
+  locale,
+}: {
+  edge: MindMapRelationEdge;
+  activeFocusId: string | null;
+  locale: FeatureLocale;
+}) {
+  const isOutgoing = activeFocusId !== null && edge.sourceId === activeFocusId;
+  const isIncoming = activeFocusId !== null && edge.targetId === activeFocusId;
+  if (!isOutgoing && !isIncoming) return null;
+
+  const meta = RELATION_META[edge.kind];
+  const kindLabel = relationLabel(edge.kind, locale, isIncoming && !isOutgoing);
+  const labelText =
+    edge.bundleCount && edge.bundleCount > 1
+      ? `${kindLabel} ×${edge.bundleCount}`
+      : edge.label
+        ? `${kindLabel}: ${edge.label}`
+        : kindLabel;
+  const shownLabel = labelText.length > 30 ? `${labelText.slice(0, 29)}…` : labelText;
+
+  return (
+    <div
+      data-mindmap-relation-pill={edge.id}
+      aria-hidden="true"
+      className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-md border bg-[var(--surface)] px-2 py-[2px] text-[10.5px] leading-[14px] text-[var(--foreground)] shadow-sm"
+      style={{
+        left: `${edge.labelX}px`,
+        top: `${edge.labelY}px`,
+        borderColor: meta.strokeVar,
+        zIndex: 25,
+      }}
+    >
+      {shownLabel}
+    </div>
   );
 }
 
