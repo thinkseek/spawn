@@ -725,10 +725,6 @@ impl<'ast> PurityVisitor<'_> {
         // conditional canonical prefixes; classify the leaf against EVERY
         // expansion so a forbidden route through any branch is diagnosed.
         let canonicals = self.canonicalize_segments_all(raw_canonical);
-        let canonical = canonicals
-            .first()
-            .cloned()
-            .unwrap_or_else(|| raw_canonical.to_vec());
         // At both top-level call sites `allow_erase` is the use's
         // MUST-activity flag (see [`Self::visit_item_use`] and
         // [`Self::prescan_scope_uses`]).
@@ -740,12 +736,8 @@ impl<'ast> PurityVisitor<'_> {
         // (`use std as host;` -> `host`, `use std::{self as h};` -> `h`); but
         // a `self` leaf inside a group binds the PARENT path segment
         // (`use crate::portable::host::{self};` -> `host`, NOT the literal
-        // `self`). The old erase arm removed `aliases[local_name]` where
-        // `local_name` was the leaf ident `"self"`, so a block-local
-        // `use crate::portable::host::{self};` failed to erase the outer
-        // file-scope `use std as host;` alias; later `host::fs::metadata`
-        // calls were then falsely canonicalized to `std::fs`. The same
-        // parent name must key the forbidden-`std::fs::{self}` binding.
+        // `self`). The erase arm must remove `aliases[bound_name]` so a
+        // block-local grouped `self` import shadows an outer same-named alias.
         let bound_name = match leaf {
             UseTree::Rename(rename) => rename.rename.to_string(),
             _ if raw_canonical
@@ -758,11 +750,35 @@ impl<'ast> PurityVisitor<'_> {
             _ => local_name.to_string(),
         };
 
+        // Codex High R11 F5: normalize EVERY canonical expansion by stripping a
+        // trailing literal `self`. A grouped `self` leaf re-binds the PARENT
+        // prefix: `use std::{self as host};` accumulates raw
+        // `["std", "self"]` but must bind `host -> ["std"]` (the old code
+        // bound `host -> ["std", "self"]`, so `host::fs::metadata`
+        // canonicalized through a phantom `self` segment and escaped the
+        // `std::fs` forbidden-route check). The same normalization covers
+        // `use std::fs::{self};` -> `fs -> ["std","fs"]`,
+        // `use std::fs::{self as myfs};` -> `myfs -> ["std","fs"]`,
+        // `use std::time::{self as t};` -> `t -> ["std","time"]`, and
+        // `use crate::portable::host::{self};` -> `host -> ["crate",
+        // "portable", "host"]` for the outer-alias erase.
+        let effective_canonicals: Vec<Vec<String>> = canonicals
+            .iter()
+            .map(|c| {
+                if c.len() >= 2 && c.last().is_some_and(|segment| segment == "self") {
+                    c[..c.len() - 1].to_vec()
+                } else {
+                    c.clone()
+                }
+            })
+            .collect();
+
         // `use std::fs;` / `use std::fs as sfs;` / `use std::{fs, net};` /
-        // `use s::fs as myfs;` (with `s -> ["std"]`): the leaf itself is the
-        // forbidden standard submodule (an expansion of exactly
-        // `["std", <forbidden-sub>]`).
-        let leaf_forbidden = canonicals.iter().find_map(|c| {
+        // `use s::fs as myfs;` (with `s -> ["std"]`), and a grouped
+        // `self` whose parent is a forbidden submodule
+        // (`use std::fs::{self};`): the effective expansion is exactly
+        // `["std", <forbidden-sub>]`.
+        let leaf_forbidden = effective_canonicals.iter().find_map(|c| {
             if c.len() == 2 && c[0] == "std" {
                 forbidden_std_sub(&c[1])
             } else {
@@ -770,51 +786,29 @@ impl<'ast> PurityVisitor<'_> {
             }
         });
         if let Some(canonical_name) = leaf_forbidden {
-            self.bind_alias_prefixes_all(local_name, canonicals, bind_std, must_active);
+            self.bind_alias_prefixes_all(&bound_name, effective_canonicals, bind_std, must_active);
             if emit {
                 self.push_import_diag(leaf, &canonical_name);
             }
             return;
         }
-        // `use std::fs::{self}`: the `self` leaf re-binds the accumulated
-        // prefix module under its own raw module name (`fs`).
-        if raw_canonical
-            .last()
-            .is_some_and(|segment| segment == "self")
-        {
-            let self_prefixes: Vec<Vec<String>> = canonicals
-                .iter()
-                .filter(|c| c.last().is_some_and(|segment| segment == "self"))
-                .map(|c| c[..c.len() - 1].to_vec())
-                .collect();
-            let self_forbidden = self_prefixes.iter().find_map(|prefix| {
-                if prefix.len() == 2 && prefix[0] == "std" {
-                    forbidden_std_sub(&prefix[1])
-                } else {
-                    None
-                }
-            });
-            if let Some(canonical_name) = self_forbidden {
-                self.bind_alias_prefixes_all(&bound_name, self_prefixes, bind_std, must_active);
-                if emit {
-                    self.push_import_diag(leaf, &canonical_name);
-                }
-                return;
-            }
-        }
-        // Every other import rooted at `std` binds its local name to the full
-        // canonical prefix so later expression paths resolve through it:
+        // Every other import rooted at `std` binds its actual bound name to
+        // the full canonical prefix (with any trailing `self` stripped) so
+        // later expression paths resolve through it:
         // `use std as s;` -> `s = ["std"]`;
+        // `use std::{self as host};` -> `host = ["std"]`;
         // `use std::time as t;` -> `t = ["std","time"]`;
-        // `use std::time::{Instant as Clock}` -> `Clock = ["std","time","Instant"]`;
-        // `use std::fs::read_to_string;` -> `read_to_string = ["std","fs","read_to_string"]`.
-        if canonical.first().is_some_and(|first| first == "std") {
+        // `use std::time::{Instant as Clock}` -> `Clock = ["std","time","Instant"]`.
+        if effective_canonicals
+            .first()
+            .is_some_and(|c| c.first().is_some_and(|first| first == "std"))
+        {
             // Importing a deep member through a forbidden IO submodule is
             // itself a purity violation (e.g. `use std::fs::read_to_string;`).
             // Check every expansion so a conditional multi-prefix chained use
             // cannot hide the forbidden route.
             if emit
-                && let Some(canonical_name) = canonicals.iter().find_map(|c| {
+                && let Some(canonical_name) = effective_canonicals.iter().find_map(|c| {
                     if c.len() >= 3 {
                         forbidden_std_sub(&c[1])
                     } else {
@@ -824,21 +818,18 @@ impl<'ast> PurityVisitor<'_> {
             {
                 self.push_import_diag(leaf, &canonical_name);
             }
-            self.bind_alias_prefixes_all(local_name, canonicals, bind_std, must_active);
+            self.bind_alias_prefixes_all(&bound_name, effective_canonicals, bind_std, must_active);
         } else if allow_erase {
             // Codex High R5 P2-6: a local import that does NOT resolve to a
-            // `std` path (e.g. `use crate::time::Instant;`) binds the same
-            // local name to a pure crate item and must remove any stale
-            // `std` alias inherited from an outer scope, otherwise later
-            // `Instant::now()` calls are falsely attributed to the host clock.
+            // `std` path (e.g. `use crate::time::Instant;` or a block-local
+            // `use crate::portable::host::{self};`) binds the same local name
+            // to a pure crate item and must remove any stale `std` alias
+            // inherited from an outer scope, otherwise later calls are falsely
+            // attributed to the host standard library.
             // Codex High R9 P2-3: this erase is only permitted for a
             // MUST-active use; a `#[cfg(test)]` gate (may-inactive) or an
             // unknown/conditional `cfg_attr` composition (may-active but not
-            // must-active) must leave the definite outer `std` alias in place.
-            // Codex High R11 (Finding 5): erase under the leaf's ACTUAL bound
-            // name. For a grouped `self` leaf that is the parent segment
-            // (`host`), so a block-local `use crate::portable::host::{self};`
-            // shadows/removes an outer `use std as host;` alias for the block.
+            // must-active) leaves the definite outer `std` alias in place.
             self.aliases.remove(&bound_name);
         }
     }
@@ -1901,6 +1892,109 @@ fn r11_f3_cfg_attr_use() {
             diags[0].message.contains("`std::fs`"),
             "{}",
             diags[0].message
+        );
+    }
+}
+
+#[cfg(test)]
+mod r12_invariants_tests {
+    //! Codex High R12 (PR #409, R11 review) Finding 5 regression tests for
+    //! the unified grouped-`self` bound name + trailing-`self` canonical
+    //! stripping in `bind_use_leaf`.
+    use super::*;
+
+    fn r12_diags(src: &str) -> Vec<Diagnostic> {
+        audit_core_purity("crates/spawn-core/src/r12_f5.rs", src)
+    }
+
+    #[test]
+    fn r12_f5_renamed_grouped_self_host_binds_std_root() {
+        // `use std::{self as host};` must bind `host -> ["std"]` (the raw
+        // expansion `["std", "self"]` has its trailing self stripped), so
+        // `host::fs::metadata(...)` canonicalizes to the forbidden `std::fs`.
+        let src = "use std::{self as host};\n\n\
+                   fn r12_f5_host() {\n    let _ = host::fs::metadata(\"x\");\n}\n";
+        let diags = r12_diags(src);
+        let path_diags: Vec<&Diagnostic> = diags
+            .iter()
+            .filter(|d| d.message.contains("disallowed host IO/clock path"))
+            .collect();
+        assert_eq!(
+            path_diags.len(),
+            1,
+            "exactly one path diagnostic: {diags:?}"
+        );
+        assert_eq!(path_diags[0].kind, CheckKind::ImpureCoreIo);
+        assert!(
+            path_diags[0].message.contains("`std::fs`"),
+            "host::fs must resolve through the stripped std root: {}",
+            path_diags[0].message
+        );
+    }
+
+    #[test]
+    fn r12_f5_renamed_fs_self_myfs_emits_import_and_path() {
+        // `use std::fs::{self as myfs};` binds `myfs -> ["std", "fs"]`; the
+        // forbidden `fs` leaf emits the import diagnostic AND the later
+        // `myfs::metadata` path diagnostic, both ImpureCoreIo.
+        let src = "use std::fs::{self as myfs};\n\n\
+                   fn r12_f5_myfs() {\n    let _ = myfs::metadata(\"x\");\n}\n";
+        let diags = r12_diags(src);
+        assert_eq!(
+            diags.len(),
+            2,
+            "import + path diagnostics expected: {diags:?}"
+        );
+        assert!(
+            diags.iter().all(|d| d.kind == CheckKind::ImpureCoreIo),
+            "every diagnostic is ImpureCoreIo: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d
+                .message
+                .contains("disallowed host IO/clock import `std::fs`")),
+            "the renamed grouped self of std::fs must flag the import: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d
+                .message
+                .contains("disallowed host IO/clock path `std::fs`")),
+            "myfs::metadata must canonicalize to std::fs path: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn r12_f5_renamed_time_self_t_instant_now_caught() {
+        // `use std::time::{self as t};` binds `t -> ["std", "time"]`;
+        // `t::Instant::now()` hits the forbidden deep suffix
+        // `Instant::now` (time is not itself a forbidden submodule, so no
+        // import diagnostic — exactly one path diagnostic).
+        let src = "use std::time::{self as t};\n\n\
+                   fn r12_f5_t() {\n    let _ = t::Instant::now();\n}\n";
+        let diags = r12_diags(src);
+        assert_eq!(diags.len(), 1, "exactly one path diagnostic: {diags:?}");
+        assert_eq!(diags[0].kind, CheckKind::ImpureCoreIo);
+        assert!(
+            diags[0].message.contains("Instant::now"),
+            "t::Instant::now must be caught via the Instant::now suffix: {}",
+            diags[0].message
+        );
+    }
+
+    #[test]
+    fn r12_f5_crate_portable_host_self_erase_no_false_positive() {
+        // `use crate::portable::host::{self};` binds the parent segment
+        // `host` to the non-std canonical `["crate", "portable", "host"]`
+        // and erases any stale alias; `host::fs::metadata` must NOT be
+        // attributed to `std::fs` (the crate's portable host shim is the
+        // allowed abstraction).
+        let src = "use crate::portable::host::{self};\n\n\
+                   fn r12_f5_crate_host() {\n    let _ = host::fs::metadata(\"x\");\n}\n";
+        let diags = r12_diags(src);
+        assert!(
+            diags.is_empty(),
+            "the crate portable host self-import must erase/no-bind std and \
+             produce no purity diagnostic: {diags:?}"
         );
     }
 }
