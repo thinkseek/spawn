@@ -234,35 +234,38 @@ fn ts_codegen_emits_optional_fields_validators_and_null_coalescing() {
         ts.contains("maybe?: string | null;"),
         "optional field must be optional-and-nullable in the union:\n{ts}"
     );
-    // Full per-variant validator with nullable acceptance.
+    // Full per-variant validator with nullable acceptance. R7 P1#2 routes
+    // every string leaf through `wireStringOk` (a `typeof === "string"` guard
+    // plus NUL / lone-surrogate hygiene) and R7 P1#6 reads wire fields via
+    // bracket indexing.
     assert!(
-        ts.contains("typeof rec.maybe === \"string\""),
-        "optional string field still gets a string type check:\n{ts}"
+        ts.contains("wireStringOk(rec[\"maybe\"])"),
+        "optional string field still gets a string/hygiene check:\n{ts}"
     );
     assert!(
         ts.contains(
-            "(rec.maybe === undefined || rec.maybe === null || typeof rec.maybe === \"string\")"
+            "(rec[\"maybe\"] === undefined || rec[\"maybe\"] === null || wireStringOk(rec[\"maybe\"]))"
         ),
         "optional field validator must accept undefined/null:\n{ts}"
     );
     // Nullable source flowing into nullable state gets `?? null`.
     assert!(
-        ts.contains("label: event.maybe ?? null,"),
+        ts.contains("label: event[\"maybe\"] ?? null,"),
         "nullable assignment must coalesce undefined to null:\n{ts}"
     );
     // Enum value-set constant (exported so state-only enums stay used under
     // the web tsconfig `noUnusedLocals`) and includes check.
     assert!(ts.contains("export const MODE_VALUES: readonly string[] = [\"auto\", \"manual\"];"));
-    assert!(ts.contains("MODE_VALUES.includes(rec.mode)"));
+    assert!(ts.contains("MODE_VALUES.includes(rec[\"mode\"])"));
     // Boolean check and full List element validation.
-    assert!(ts.contains("typeof rec.on === \"boolean\""));
+    assert!(ts.contains("typeof rec[\"on\"] === \"boolean\""));
     assert!(ts.contains("tags: Array<string> }"));
     assert!(ts.contains(
-        "Array.isArray(rec.tags) && rec.tags.every((item) => typeof item === \"string\")"
+        "Array.isArray(rec[\"tags\"]) && rec[\"tags\"].every((item) => wireStringOk(item))"
     ));
     // List event field into nullable List state passes through (no coalesce:
     // the source is a required array).
-    assert!(ts.contains("tag_list: event.tags,"));
+    assert!(ts.contains("tag_list: event[\"tags\"],"));
 }
 
 #[test]

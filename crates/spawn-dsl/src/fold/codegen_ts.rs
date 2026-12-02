@@ -11,12 +11,30 @@
 //! * `parse<Proto>EventJson(json)` parses a JSON **text** string with a
 //!   fully function-local strict RFC 8259 recursive-descent parser. Every
 //!   number's exact token is captured in a private `Symbol`-branded wrapper
-//!   and never rounded through `Number`/`JSON.parse` before validation; the
-//!   same exact decimal algorithm as the Rust `dsl_r6_exact_int` and the SQL
-//!   numeric checks accepts only integral tokens inside
-//!   `[-9007199254740991, 9007199254740991]` (so `9007199254740991.0` and
-//!   `100e-2` decode exactly while `1.00000000000000001` and
-//!   `9007199254740992.0` throw). `-0` spellings normalize to `+0`.
+//!   and never rounded through `Number`/`JSON.parse` before validation. The
+//!   R7 boundary runs the exact PG17 `numeric` admission predicate first
+//!   (BigInt exponent/scale/weight mirror of the Rust
+//!   `dsl_r7_pg_number_ok`), then the same exact decimal algorithm as the
+//!   Rust `dsl_r7_exact_int` and the SQL numeric checks accepts only
+//!   integral tokens inside `[-9007199254740991, 9007199254740991]` (so
+//!   `9007199254740991.0` and `100e-2` decode exactly while
+//!   `1.00000000000000001` and `9007199254740992.0` throw); PG-limit tokens
+//!   such as `0e-16384` and `1e131072` throw the shared
+//!   `exceeds the PostgreSQL numeric limits` diagnostic. String parsing
+//!   pairs UTF-16 surrogate escapes and rejects lone surrogates and NUL;
+//!   the structural guard additionally runs module-level allocated
+//!   `wireStringOk`/`wireDocOk` hygiene over already-parsed values.
+//!   Container nesting is depth-capped at 128. `-0` spellings normalize to
+//!   `+0` at parse time and the reducer applies type-directed canon wraps
+//!   through `Option`/`List` shapes (R7 P2a).
+//!
+//! Every generated internal name is allocated through one unbounded
+//! `TsNameAlloc` seeded with the spec's own identifiers and the exported
+//! public names, so a spec declaring e.g. `enum DslNumToken` still emits a
+//! compiling artifact with the parser token type renamed (`DslNumToken_0`).
+//! The wire key `__proto__` is always emitted as a computed property key and
+//! every field read uses bracket indexing, so computed-prototype keys cannot
+//! hijack object prototypes (R7 P1 #6).
 //!
 //! The nullable distinction is three-way and identical on both entry
 //! points:
@@ -28,11 +46,13 @@
 //! * `name: T`           → `name: T` — required and non-null.
 //!
 //! The reducer is a pure state transition with simultaneous object-literal
-//! assignment semantics. Integer assignments through bare `Int`/
-//! `TimestampMs` state fields are wrapped in the module-local `dslCanonInt`
-//! so `-0` never reaches state. Comparisons involving `List<T>` operands use
-//! the generated recursive `dslDeepEq` so array values compare structurally
-//! (matching Rust `Vec` `PartialEq` and SQL `IS NOT DISTINCT FROM`).
+//! assignment semantics. Integer-family assignments through `Int`/
+//! `TimestampMs` state fields — including inside `Option<…>` and `List<…>`
+//! shapes — are wrapped by the allocated module-level canon helper so `-0`
+//! never reaches state (R7 P2a). Comparisons involving `List<T>` operands use
+//! the generated recursive allocated deep-equality helper so array values
+//! compare structurally (matching Rust `Vec` `PartialEq` and SQL
+//! `IS NOT DISTINCT FROM`).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -41,8 +61,199 @@ use crate::fold::ast::{BinOp, EventDecl, Expr, FoldAssign, ProtocolSpec, TypeExp
 use crate::fold::codegen_sql::to_snake;
 use crate::fold::shape::effective_field_shape;
 
+/// Unbounded collision-free allocator for every generated TypeScript name.
+///
+/// The taken set is seeded with every spec-declared module-scope identifier
+/// (protocol/state/enum names, `{ENUM}_VALUES` consts, event and field
+/// spellings) plus every exported public name the emitter writes
+/// (`<Proto>Event`, `default<State>`, `is<Proto>Event`,
+/// `parse<Proto>EventJson`, `apply<Proto>Event`). `alloc(base)` returns
+/// `base` when free and otherwise `base_0`, `base_1`, … with no finite cap,
+/// so a spec such as `enum DslNumToken { … }` forces the parser's local
+/// token type to `DslNumToken_0` while the module enum keeps its name and
+/// the `Named` decoder resolves it (R7 P1 #4).
+struct TsNameAlloc {
+    taken: BTreeSet<String>,
+}
+
+impl TsNameAlloc {
+    fn new(spec: &ProtocolSpec) -> Self {
+        let mut taken = BTreeSet::new();
+        taken.insert(spec.name.clone());
+        taken.insert(format!("{}Event", spec.name));
+        taken.insert(spec.state.name.clone());
+        taken.insert(format!("default{}", spec.state.name));
+        taken.insert(format!("is{}Event", spec.name));
+        taken.insert(format!("parse{}EventJson", spec.name));
+        taken.insert(format!("apply{}Event", spec.name));
+        for en in &spec.enums {
+            taken.insert(en.name.clone());
+            taken.insert(enum_values_const(&en.name));
+            for v in &en.variants {
+                taken.insert(v.clone());
+                taken.insert(to_snake(v));
+            }
+        }
+        for ev in &spec.events {
+            taken.insert(ev.name.clone());
+            for f in &ev.fields {
+                taken.insert(f.name.clone());
+            }
+        }
+        for sf in &spec.state.fields {
+            taken.insert(sf.name.clone());
+        }
+        Self { taken }
+    }
+
+    /// Allocate `base` if it is free, else `base_0`, `base_1`, … .
+    fn alloc(&mut self, base: &str) -> String {
+        if self.taken.insert(base.to_string()) {
+            return base.to_string();
+        }
+        let mut index = 0usize;
+        loop {
+            let candidate = format!("{base}_{index}");
+            if self.taken.insert(candidate.clone()) {
+                return candidate;
+            }
+            index += 1;
+        }
+    }
+}
+
+/// Allocated names for one emitted TypeScript artifact.
+struct TsNames {
+    /// Module-level `unknown`-value string hygiene guard.
+    wire_string_ok: String,
+    /// Module-level recursive document hygiene guard.
+    wire_doc_ok: String,
+    /// Parser `Symbol` brand name.
+    num_sym: String,
+    /// Parser number-token wrapper type name.
+    num_token_ty: String,
+    /// Parser cursor variable.
+    pos: String,
+    /// Parser source variable.
+    src: String,
+    /// Parser container-depth counter.
+    depth: String,
+    /// Parser fatal-error helper.
+    fail: String,
+    /// Parser whitespace skipper.
+    skip_ws: String,
+    /// Parser string literal decoder.
+    parse_string: String,
+    /// PG17 numeric admission predicate (BigInt mirror).
+    pg_ok: String,
+    /// Exact safe-integer proof, emitted only when an int family exists.
+    exact_int: Option<String>,
+    /// Parser number-token scanner.
+    parse_number: String,
+    /// Parser array scanner.
+    parse_array: String,
+    /// Parser object scanner.
+    parse_object: String,
+    /// Parser value dispatcher.
+    parse_value: String,
+    /// Per-shape decoder names indexed by [`TsShapes`] id.
+    decoders: Vec<String>,
+    /// Module-level `-0` canon normalizer, when an int-containing target exists.
+    canon: Option<String>,
+    /// Module-level structural equality helper, when list comparisons exist.
+    deep_eq: Option<String>,
+}
+
+impl TsNames {
+    /// Allocate every internal name against the shared allocator.
+    fn allocate(names: &mut TsNameAlloc, shapes: &TsShapes, spec: &ProtocolSpec) -> Self {
+        let wire_string_ok = names.alloc("wireStringOk");
+        let wire_doc_ok = names.alloc("wireDocOk");
+        let num_sym = names.alloc("dslNumSym");
+        let num_token_ty = names.alloc("DslNumToken");
+        let pos = names.alloc("dslPos");
+        let src = names.alloc("dslSrc");
+        let depth = names.alloc("dslDepth");
+        let fail = names.alloc("dslFail");
+        let skip_ws = names.alloc("dslSkipWs");
+        let parse_string = names.alloc("dslParseString");
+        let pg_ok = names.alloc("dslPgNumberOk");
+        let exact_int = if shapes.contains_int_family() {
+            Some(names.alloc("dslExactInt"))
+        } else {
+            None
+        };
+        let parse_number = names.alloc("dslParseNumber");
+        let parse_array = names.alloc("dslParseArray");
+        let parse_object = names.alloc("dslParseObject");
+        let parse_value = names.alloc("dslParseValue");
+        let decoders = (0..shapes.shapes().len())
+            .map(|id| names.alloc(&format!("dslDecodeT{id}")))
+            .collect::<Vec<_>>();
+        let canon = if spec_needs_canon_int(spec) {
+            Some(names.alloc("dslCanonInt"))
+        } else {
+            None
+        };
+        let deep_eq = if spec_needs_deep_eq(spec) {
+            Some(names.alloc("dslDeepEq"))
+        } else {
+            None
+        };
+        Self {
+            wire_string_ok,
+            wire_doc_ok,
+            num_sym,
+            num_token_ty,
+            pos,
+            src,
+            depth,
+            fail,
+            skip_ws,
+            parse_string,
+            pg_ok,
+            exact_int,
+            parse_number,
+            parse_array,
+            parse_object,
+            parse_value,
+            decoders,
+            canon,
+            deep_eq,
+        }
+    }
+}
+
+/// Render an object-literal property key.
+///
+/// R7 P1 #6: the wire key `__proto__` MUST use a computed key
+/// (`["__proto__"]`). A literal `__proto__:` key in an object literal invokes
+/// the `Object.prototype` setter and changes the new object's prototype
+/// instead of creating an own data property. Every other DSL identifier is a
+/// valid literal property key and is emitted raw. Field READS use bracket
+/// indexing with uniform `{:?}` quoting (see [`ts_expr`]).
+fn ts_literal_key(wire: &str) -> String {
+    if wire == "__proto__" {
+        format!("[{wire:?}]")
+    } else {
+        wire.to_string()
+    }
+}
+
+/// Whether a type contains an integer-family leaf (`Int`/`TimestampMs`) at
+/// any depth through `Option`/`List`; drives the type-directed `-0` canon
+/// wrap (R7 P2a).
+fn type_contains_int(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Int | TypeExpr::TimestampMs => true,
+        TypeExpr::Option(inner) | TypeExpr::List(inner) => type_contains_int(inner),
+        _ => false,
+    }
+}
+
 /// Emit TypeScript enums, discriminated union events, state interface, default
-/// constructor, runtime validator, and pure `apply` reducer.
+/// constructor, runtime validator, strict JSON parser, and pure `apply`
+/// reducer. Every internal name is allocated through one [`TsNameAlloc`].
 pub fn emit_typescript(spec: &ProtocolSpec) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -102,16 +313,21 @@ pub fn emit_typescript(spec: &ProtocolSpec) -> String {
     }
     let _ = writeln!(out, "}}\n");
 
-    emit_ts_default_state(&mut out, spec);
-    emit_ts_validator(&mut out, spec);
-    emit_ts_parse_json(&mut out, spec);
-    if spec_needs_canon_int(spec) {
-        emit_ts_canon_int(&mut out);
+    let mut alloc = TsNameAlloc::new(spec);
+    let shapes = TsShapes::from_spec(spec);
+    let tn = TsNames::allocate(&mut alloc, &shapes, spec);
+
+    emit_ts_default_state(&mut out, spec, &tn);
+    emit_ts_wire_guards(&mut out, &tn);
+    emit_ts_validator(&mut out, spec, &tn);
+    emit_ts_parse_json(&mut out, spec, &tn, &shapes);
+    if let Some(canon) = &tn.canon {
+        emit_ts_canon_int(&mut out, canon);
     }
-    if spec_needs_deep_eq(spec) {
-        emit_ts_deep_eq(&mut out);
+    if let Some(deep_eq) = &tn.deep_eq {
+        emit_ts_deep_eq(&mut out, deep_eq);
     }
-    emit_ts_apply(&mut out, spec);
+    emit_ts_apply(&mut out, spec, &tn);
     out
 }
 
@@ -121,53 +337,104 @@ fn enum_values_const(enum_name: &str) -> String {
 
 /// Recursive structural equality for JSON-ish values (arrays, plain objects,
 /// primitives). Used for `List<T>` comparisons where JavaScript `===` would
-/// compare array references. Exported so generated reducers and tests share
-/// one implementation and `noUnusedLocals` stays satisfied.
-fn emit_ts_deep_eq(out: &mut String) {
-    // `push_str` (not `writeln!`) so the TS braces and double quotes are
-    // emitted verbatim; the raw-string delimiter `"#` never occurs in body.
-    out.push_str(
+/// compare array references. The function is exported under its allocated
+/// name so generated reducers and tests share one implementation and
+/// `noUnusedLocals` stays satisfied; the self-recursive call uses the same
+/// allocated name (R7 P1 #4).
+fn emit_ts_deep_eq(out: &mut String, name: &str) {
+    // `format!` with doubled braces so the TS braces are emitted verbatim;
+    // the raw-string delimiter `"#` never occurs in body.
+    let body = format!(
         r#"/// Structural equality for fold values, including arrays and nested
 /// objects. Mirrors Rust `PartialEq` for `Vec<T>` and SQL
 /// `IS NOT DISTINCT FROM` over JSONB-extracted lists.
-export function dslDeepEq(a: unknown, b: unknown): boolean {
+export function {name}(a: unknown, b: unknown): boolean {{
   if (a === b) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {{
     return false;
-  }
-  if (Array.isArray(a) || Array.isArray(b)) {
+  }}
+  if (Array.isArray(a) || Array.isArray(b)) {{
     return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
-      a.every((item, i) => dslDeepEq(item, (b as unknown[])[i]));
-  }
+      a.every((item, i) => {name}(item, (b as unknown[])[i]));
+  }}
   const ra = a as Record<string, unknown>;
   const rb = b as Record<string, unknown>;
   const keys = Object.keys(ra);
   return keys.length === Object.keys(rb).length &&
-    keys.every((k) => Object.prototype.hasOwnProperty.call(rb, k) && dslDeepEq(ra[k], rb[k]));
-}
-"#,
+    keys.every((k) => Object.prototype.hasOwnProperty.call(rb, k) && {name}(ra[k], rb[k]));
+}}
+"#
     );
+    out.push_str(&body);
     let _ = writeln!(out);
 }
 
-fn emit_ts_default_state(out: &mut String, spec: &ProtocolSpec) {
+/// Emit the module-level whole-wire string/document hygiene guards (R7 P1 #2).
+///
+/// `wireStringOk` rejects NUL bytes and unpaired UTF-16 surrogates in an
+/// already-parsed JS string (the structural guard path; the strict parser
+/// performs the same checks while decoding escapes). `wireDocOk` recurses
+/// through arrays and plain objects and validates every object KEY with
+/// `wireStringOk` as well as every string value. Both are allocated names so
+/// a spec declaring e.g. `wireStringOk` as an identifier cannot collide.
+fn emit_ts_wire_guards(out: &mut String, tn: &TsNames) {
+    let ws = &tn.wire_string_ok;
+    let wd = &tn.wire_doc_ok;
+    let body = format!(
+        r#"/// R7 wire hygiene: a decoded JSON string must contain no NUL and no
+/// unpaired UTF-16 surrogate (lone high D800-DBFF or lone low DC00-DFFF).
+function {ws}(dslV: unknown): dslV is string {{
+  if (typeof dslV !== "string") return false;
+  if (dslV.indexOf("\0") !== -1) return false;
+  for (let dslK = 0; dslK < dslV.length; dslK += 1) {{
+    const dslC = dslV.charCodeAt(dslK);
+    if (dslC >= 0xd800 && dslC <= 0xdbff) {{
+      if (dslK + 1 >= dslV.length) return false;
+      const dslL = dslV.charCodeAt(dslK + 1);
+      if (dslL < 0xdc00 || dslL > 0xdfff) return false;
+      dslK += 1;
+    }} else if (dslC >= 0xdc00 && dslC <= 0xdfff) {{
+      return false;
+    }}
+  }}
+  return true;
+}}
+
+/// R7 whole-document hygiene for an already-parsed wire value: every string
+/// value and every object key passes `{ws}`; arrays/objects recurse.
+function {wd}(dslRaw: unknown): boolean {{
+  if (typeof dslRaw === "string") return {ws}(dslRaw);
+  if (Array.isArray(dslRaw)) {{
+    return dslRaw.every((dslItem) => {wd}(dslItem));
+  }}
+  if (dslRaw !== null && typeof dslRaw === "object") {{
+    const dslRec = dslRaw as Record<string, unknown>;
+    return Object.keys(dslRec).every((dslKey) =>
+      {ws}(dslKey) && {wd}(dslRec[dslKey]));
+  }}
+  return true;
+}}
+"#
+    );
+    out.push_str(&body);
+    let _ = writeln!(out);
+}
+
+fn emit_ts_default_state(out: &mut String, spec: &ProtocolSpec, tn: &TsNames) {
     let state_name = &spec.state.name;
     let _ = writeln!(
         out,
         "export function default{state_name}(): {state_name} {{\n  return {{"
     );
     for sf in &spec.state.fields {
-        let _ = writeln!(
-            out,
-            "    {}: {},",
-            sf.name,
-            ts_expr(&sf.default, spec, None, true)
-        );
+        let key = ts_literal_key(&sf.name);
+        let value = ts_expr(&sf.default, spec, None, true, tn.deep_eq.as_deref());
+        let _ = writeln!(out, "    {key}: {value},");
     }
     let _ = writeln!(out, "  }};\n}}\n");
 }
 
-fn emit_ts_validator(out: &mut String, spec: &ProtocolSpec) {
+fn emit_ts_validator(out: &mut String, spec: &ProtocolSpec, tn: &TsNames) {
     let upper_name = to_snake(&spec.name).to_ascii_uppercase();
     let kinds: Vec<String> = spec
         .events
@@ -186,14 +453,19 @@ fn emit_ts_validator(out: &mut String, spec: &ProtocolSpec) {
     );
     let _ = writeln!(
         out,
-        "  if (typeof raw !== \"object\" || raw === null || Array.isArray(raw)) return false;\n  const rec = raw as Record<string, unknown>;\n  if (typeof rec.kind !== \"string\" || !KNOWN_{upper_name}_KINDS.has(rec.kind)) return false;\n  switch (rec.kind) {{"
+        "  if (!{wire_doc_ok}(raw)) return false;\n  if (typeof raw !== \"object\" || raw === null || Array.isArray(raw)) return false;\n  const rec = raw as Record<string, unknown>;\n  if (typeof rec[\"kind\"] !== \"string\" || !KNOWN_{upper_name}_KINDS.has(rec[\"kind\"])) return false;\n  switch (rec[\"kind\"]) {{",
+        wire_doc_ok = tn.wire_doc_ok
     );
     for ev in &spec.events {
         let _ = writeln!(out, "    case {:?}: {{", ev.name);
         if ev.fields.is_empty() {
             let _ = writeln!(out, "      return true;");
         } else {
-            let checks: Vec<String> = ev.fields.iter().map(ts_field_check).collect();
+            let checks: Vec<String> = ev
+                .fields
+                .iter()
+                .map(|f| ts_field_check(f, &tn.wire_string_ok))
+                .collect();
             let _ = writeln!(out, "      return (");
             for (idx, check) in checks.iter().enumerate() {
                 let suffix = if idx + 1 == checks.len() { "" } else { " &&" };
@@ -211,13 +483,18 @@ fn emit_ts_validator(out: &mut String, spec: &ProtocolSpec) {
 /// Three-way nullable semantics (see module docs): the `optional` keyword
 /// permits an absent key; an explicit `Option<T>` type requires the key to
 /// exist (own property) while allowing `null`.
-fn ts_field_check(f: &crate::fold::ast::FieldDecl) -> String {
-    let value = format!("rec.{}", f.name);
+/// Runtime presence/type check for one event field against `rec["wire"]`.
+///
+/// All reads use bracket indexing with the raw wire key quoted (R7 P1 #6),
+/// and String/CommitId leaves additionally pass the allocated
+/// surrogate/NUL guard (R7 P1 #2).
+fn ts_field_check(f: &crate::fold::ast::FieldDecl, wire_string_ok: &str) -> String {
+    let value = format!("rec[{:?}]", f.name);
     let inner = match &f.ty {
         TypeExpr::Option(inner) => inner.as_ref(),
         other => other,
     };
-    let type_check = ts_type_check(inner, &value);
+    let type_check = ts_type_check(inner, &value, wire_string_ok);
     if f.optional {
         // `name?: T | null`: undefined (key absent or explicit undefined),
         // null, or a valid inner value.
@@ -235,10 +512,10 @@ fn ts_field_check(f: &crate::fold::ast::FieldDecl) -> String {
 }
 
 /// Runtime type predicate expression for a `TypeExpr` at the given value.
-fn ts_type_check(ty: &TypeExpr, value: &str) -> String {
+fn ts_type_check(ty: &TypeExpr, value: &str, wire_string_ok: &str) -> String {
     match ty {
         TypeExpr::String | TypeExpr::CommitId => {
-            format!("typeof {value} === \"string\"")
+            format!("{wire_string_ok}({value})")
         }
         TypeExpr::Int | TypeExpr::TimestampMs => {
             // Shared safe-integer domain ±(2^53-1): JSON numbers outside it
@@ -246,7 +523,7 @@ fn ts_type_check(ty: &TypeExpr, value: &str) -> String {
             // R5 F4 parity: integral float SPELLINGS (`1.0`, `1e2`) parse
             // via JSON.parse to the exact integer JS number (`1`, `100`),
             // so `Number.isInteger` + `Number.isSafeInteger` accept them —
-            // the same normalization the Rust f64-aware visitor and the
+            // the same normalization the Rust exact-token decoder and the
             // SQL numeric-first CASE perform. Fractional tokens (`1.5`) and
             // out-of-domain spellings (`9007199254740992.0` → 2^53) fail.
             format!(
@@ -259,29 +536,30 @@ fn ts_type_check(ty: &TypeExpr, value: &str) -> String {
             format!("typeof {value} === \"string\" && {values}.includes({value})")
         }
         TypeExpr::List(inner) => {
-            let item_check = ts_type_check(inner, "item");
+            let item_check = ts_type_check(inner, "item", wire_string_ok);
             format!("Array.isArray({value}) && {value}.every((item) => {item_check})")
         }
         TypeExpr::Option(inner) => {
             // Nested option: accept null/undefined or the inner type.
-            let inner_check = ts_type_check(inner, value);
+            let inner_check = ts_type_check(inner, value, wire_string_ok);
             format!("({value} === null || {value} === undefined || {inner_check})")
         }
     }
 }
 
-/// Event-only shape interner for the emitted TS strict parser.
+/// Event/state-field shape interner for the emitted TS strict parser.
 ///
-/// Mirrors the Rust `R6EventShapes` post-order structural deduplication;
-/// each id backs a function-local `dslDecodeT<id>` inside
-/// `parse<Proto>EventJson`. The ids are independent of the SQL `tN`
-/// numbering and of the `is<Proto>Event` validator expressions.
-struct TsR6Shapes {
-    /// Distinct event-field shapes in post-order; the index is the decoder id.
+/// Mirrors the Rust `R7Shapes` post-order structural deduplication; each id
+/// backs an allocated `dslDecodeT<id>` module-level function in the emitted
+/// artifact (R7 parser decoders are module-level in the R7 template). The ids
+/// are independent of the SQL `tN` numbering and of the
+/// `is<Proto>Event` validator expressions.
+struct TsShapes {
+    /// Distinct field shapes in post-order; the index is the decoder id.
     shapes: Vec<TypeExpr>,
 }
 
-impl TsR6Shapes {
+impl TsShapes {
     /// Build the table from every event field's effective shape.
     fn from_spec(spec: &ProtocolSpec) -> Self {
         let mut table = Self { shapes: Vec::new() };
@@ -315,388 +593,591 @@ impl TsR6Shapes {
         id
     }
 
-    /// Id of a shape previously interned by [`TsR6Shapes::from_spec`].
+    /// Id of a shape previously interned by [`TsShapes::from_spec`].
     fn id_of(&self, ty: &TypeExpr) -> usize {
         self.shapes
             .iter()
             .position(|t| t == ty)
-            .unwrap_or_else(|| panic!("TsR6Shapes::id_of: shape {ty:?} was not interned"))
+            .unwrap_or_else(|| panic!("TsShapes::id_of: shape {ty:?} was not interned"))
     }
 
     /// All distinct shapes in post-order; the vector index is the decoder id.
     fn shapes(&self) -> &[TypeExpr] {
         &self.shapes
     }
+
+    /// Whether any interned shape contains an integer-family leaf at any
+    /// depth; drives emission of the exact-int decoder (R7 P1 #5).
+    fn contains_int_family(&self) -> bool {
+        self.shapes.iter().any(type_contains_int)
+    }
 }
 
-/// Emit `parse<Proto>EventJson(json)`: a function-local strict RFC 8259
-/// recursive-descent parser plus exact-token safe-integer decoding and the
-/// protocol presence/type dispatch.
-///
-/// The parser never calls `JSON.parse` and never coerces a number before the
-/// exact decimal proof: number leaves are `Symbol`-branded token wrappers,
-/// and every integer-family shape routes the token through the local
-/// `dslExactInt` port of the Rust algorithm. All parser/decoder helpers are
-/// nested function declarations inside the exported parse function, so the
-/// generated module gains no private top-level parser machinery.
-#[allow(clippy::too_many_lines)] // the strict parser skeleton is one contiguous emitted block
-fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec) {
-    let proto = &spec.name;
-    let shapes = TsR6Shapes::from_spec(spec);
-    let _ = writeln!(
-        out,
-        "/// Strict JSON-text parser and exact safe-integer decoder for `{proto}Event`.\n///\n/// Hand-written RFC 8259 recursive-descent parser: number tokens are\n/// captured verbatim in a function-local `Symbol` wrapper and validated by\n/// `dslExactInt` (the TypeScript mirror of the Rust `dsl_r6_exact_int` and\n/// the SQL numeric boundary) before any JS number is produced. Throws\n/// `SyntaxError` for malformed JSON / non-object roots / missing fields and\n/// `RangeError` for numbers outside the safe-integer domain.\nexport function parse{proto}EventJson(json: string): {proto}Event {{"
+/// Emit the module-level PG17 `numeric` admission predicate as a BigInt
+/// mirror of the Rust `dsl_r7_pg_number_ok` (R7 P1 #1). The grammar scan is
+/// the same RFC 8259 number walk; exponent magnitude accumulates with a
+/// saturating cap just above `1_073_741_823`; `dscale = max(0, fracLen - exp)`
+/// must be ≤ 16383; all-zero significands pass after the scale gate; every
+/// other token's most-significant-digit position
+/// `p_msd = exp + intLen - 1 - leadZeros` has Euclidean weight `p_msd / 4`
+/// inside `[-32768, 32767]`. Failures throw `SyntaxError` carrying the shared
+/// substring `exceeds the PostgreSQL numeric limits` with the `(exponent)`,
+/// `(scale)`, or `(weight)` suffix.
+fn emit_ts_pg_check(out: &mut String, pg_name: &str) {
+    let block = r#"/// R7 PG17 numeric admission predicate (BigInt mirror of the Rust
+/// `dsl_r7_pg_number_ok`). Throws SyntaxError with the shared
+/// `exceeds the PostgreSQL numeric limits` diagnostic.
+function @@PG_OK@@(dslToken: string): void {
+  let dslP = 0;
+  if (dslToken.charCodeAt(dslP) === 45) dslP += 1; // '-'
+  const dslIntBegin = dslP;
+  const dslFirst = dslToken[dslP];
+  if (dslFirst === "0") {
+    dslP += 1;
+  } else if (dslFirst >= "1" && dslFirst <= "9") {
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+  } else {
+    throw new SyntaxError("invalid JSON number token: " + dslToken);
+  }
+  const dslIntLen = dslP - dslIntBegin;
+  if (dslIntLen > 1 && dslToken[dslIntBegin] === "0") {
+    throw new SyntaxError("invalid JSON number token: " + dslToken + " (leading zero)");
+  }
+  let dslFracLen = 0;
+  if (dslToken[dslP] === ".") {
+    dslP += 1;
+    const dslFracBegin = dslP;
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+    dslFracLen = dslP - dslFracBegin;
+    if (dslFracLen === 0) {
+      throw new SyntaxError("invalid JSON number token: " + dslToken + " (digits required after '.')");
+    }
+  }
+  let dslExpMag = 0n;
+  let dslExpNeg = false;
+  if (dslToken[dslP] === "e" || dslToken[dslP] === "E") {
+    dslP += 1;
+    if (dslToken[dslP] === "+") {
+      dslP += 1;
+    } else if (dslToken[dslP] === "-") {
+      dslExpNeg = true;
+      dslP += 1;
+    }
+    const dslExpBegin = dslP;
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") {
+      // Saturate just above the admitted exponent cap so a million-digit
+      // exponent cannot drive quadratic BigInt growth; scanning still advances.
+      if (dslExpMag <= 1_073_741_823n) {
+        dslExpMag = dslExpMag * 10n + BigInt(dslToken.charCodeAt(dslP) - 48);
+        if (dslExpMag > 1_073_741_823n) dslExpMag = 1_073_741_824n;
+      }
+      dslP += 1;
+    }
+    if (dslP === dslExpBegin) {
+      throw new SyntaxError("invalid JSON number token: " + dslToken + " (exponent digits required)");
+    }
+  }
+  if (dslP !== dslToken.length) {
+    throw new SyntaxError("invalid JSON number token: " + dslToken + " (trailing characters)");
+  }
+  if (dslExpMag > 1_073_741_823n) {
+    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (exponent)");
+  }
+  const dslExp = dslExpNeg ? -dslExpMag : dslExpMag;
+  const dslFracBig = BigInt(dslFracLen);
+  const dslDscale = dslFracBig - dslExp > 0n ? dslFracBig - dslExp : 0n;
+  if (dslDscale > 16_383n) {
+    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (scale)");
+  }
+  let dslAllZero = true;
+  let dslLeadZeros = 0;
+  let dslSeenNonzero = false;
+  for (let dslIdx = dslIntBegin; dslIdx < dslIntBegin + dslIntLen; dslIdx += 1) {
+    if (dslToken[dslIdx] !== "0") {
+      dslAllZero = false;
+      dslSeenNonzero = true;
+    }
+    if (!dslSeenNonzero) dslLeadZeros += 1;
+  }
+  if (dslFracLen > 0) {
+    const dslDot = dslIntBegin + dslIntLen;
+    for (let dslIdx = dslDot + 1; dslIdx < dslDot + 1 + dslFracLen; dslIdx += 1) {
+      if (dslToken[dslIdx] !== "0") {
+        dslAllZero = false;
+        dslSeenNonzero = true;
+      }
+      if (!dslSeenNonzero) dslLeadZeros += 1;
+    }
+  }
+  if (dslAllZero) return;
+  const dslPMsd = dslExp + BigInt(dslIntLen) - 1n - BigInt(dslLeadZeros);
+  // Euclidean floor division by 4 (matches Rust i128::div_euclid).
+  const dslWeight = dslPMsd >= 0n ? dslPMsd / 4n : -((-dslPMsd + 3n) / 4n);
+  if (dslWeight < -32_768n || dslWeight > 32_767n) {
+    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (weight)");
+  }
+}
+"#;
+    out.push_str(&block.replace("@@PG_OK@@", pg_name));
+    let _ = writeln!(out);
+}
+
+/// Emit the module-level exact safe-integer token proof. Its first action is
+/// the R7 PG admission predicate; the remainder is the proven R6 exact
+/// decimal normalization (integral tokens only inside ±(2^53-1), canonical
+/// `+0` for every zero spelling).
+fn emit_ts_exact_int(out: &mut String, exact_name: &str, pg_name: &str) {
+    let block = r#"/// Exact RFC 8259 decimal proof for integer-family fields: PG17 admission
+/// first, then integral normalization inside the safe-integer domain.
+function @@EXACT_INT@@(dslToken: string): number {
+  @@PG_OK@@(dslToken);
+  let dslP = 0;
+  let dslNegative = false;
+  if (dslToken[dslP] === "-") {
+    dslNegative = true;
+    dslP += 1;
+  }
+  const dslIntBegin = dslP;
+  if (dslToken[dslP] === "0") {
+    dslP += 1;
+  } else if (dslToken[dslP] >= "1" && dslToken[dslP] <= "9") {
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+  } else {
+    throw new TypeError("invalid JSON number token: " + dslToken);
+  }
+  const dslIntLen = dslP - dslIntBegin;
+  let dslFracLen = 0;
+  if (dslToken[dslP] === ".") {
+    dslP += 1;
+    const dslFracBegin = dslP;
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+    dslFracLen = dslP - dslFracBegin;
+    if (dslFracLen === 0) throw new TypeError("invalid JSON number token: " + dslToken);
+  }
+  let dslExp = 0;
+  if (dslToken[dslP] === "e" || dslToken[dslP] === "E") {
+    dslP += 1;
+    let dslExpNegative = false;
+    if (dslToken[dslP] === "+") {
+      dslP += 1;
+    } else if (dslToken[dslP] === "-") {
+      dslExpNegative = true;
+      dslP += 1;
+    }
+    const dslExpBegin = dslP;
+    let dslE = 0;
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") {
+      dslE = dslE * 10 + (dslToken.charCodeAt(dslP) - 48);
+      if (dslE > 1_000_000) dslE = 1_000_000;
+      dslP += 1;
+    }
+    if (dslP === dslExpBegin) throw new TypeError("invalid JSON exponent: " + dslToken);
+    dslExp = dslExpNegative ? -dslE : dslE;
+  }
+  if (dslP !== dslToken.length) {
+    throw new TypeError("trailing characters in number token: " + dslToken);
+  }
+
+  let dslSig = dslToken.slice(dslIntBegin, dslIntBegin + dslIntLen);
+  if (dslFracLen > 0) {
+    const dslDot = dslIntBegin + dslIntLen;
+    dslSig += dslToken.slice(dslDot + 1, dslDot + 1 + dslFracLen);
+  }
+  let dslScale = dslExp - dslFracLen;
+  const dslTrimmed = dslSig.replace(/^0+/, "");
+  if (dslTrimmed === "") return 0;
+  dslSig = dslTrimmed;
+  const dslTrailing = dslSig.length - dslSig.replace(/0+$/, "").length;
+  if (dslTrailing > 0) {
+    dslSig = dslSig.slice(0, dslSig.length - dslTrailing);
+    dslScale += dslTrailing;
+  }
+  const dslRange = "[-9007199254740991, 9007199254740991]";
+  if (dslScale < 0) {
+    throw new RangeError(
+      "number token " + dslToken + " is fractional; safe-integer range is " + dslRange,
     );
+  }
+  if (dslScale > 16 || dslSig.length + dslScale > 16) {
+    throw new RangeError(
+      "number token " + dslToken + " exceeds the safe-integer range " + dslRange,
+    );
+  }
+  let dslDigits = dslSig;
+  for (let dslK = 0; dslK < dslScale; dslK += 1) dslDigits += "0";
+  const dslValue = Number(dslDigits);
+  if (!Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
+    throw new RangeError(
+      "number token " + dslToken + " outside the safe-integer range " + dslRange,
+    );
+  }
+  return dslNegative ? -dslValue : dslValue;
+}
+"#;
     out.push_str(
-        r#"  const dslNumSym: unique symbol = Symbol("dslExactNumber");
-  type DslNumToken = { readonly [dslNumSym]: string };
-
-  let dslI = 0;
-  const dslSrc: string = json;
-
-  function dslFail(dslMessage: string): never {
-    throw new SyntaxError(
-      "FoldSpec JSON parse: " + dslMessage + " (position " + dslI + ")",
+        &block
+            .replace("@@EXACT_INT@@", exact_name)
+            .replace("@@PG_OK@@", pg_name),
     );
-  }
+    let _ = writeln!(out);
+}
 
-  function dslSkipWs(): void {
-    while (dslI < dslSrc.length) {
-      const dslCode = dslSrc.charCodeAt(dslI);
-      if (dslCode === 0x20 || dslCode === 0x09 || dslCode === 0x0a || dslCode === 0x0d) {
-        dslI += 1;
-      } else {
-        break;
-      }
-    }
-  }
-
-  function dslParseString(): string {
-    dslI += 1; // opening quote
-    let dslOut = "";
-    while (dslI < dslSrc.length) {
-      const dslCh = dslSrc[dslI];
-      if (dslCh === '"') {
-        dslI += 1;
-        return dslOut;
-      }
-      if (dslCh === "\\") {
-        dslI += 1;
-        if (dslI >= dslSrc.length) dslFail("unterminated escape");
-        const dslEsc = dslSrc[dslI];
-        if (dslEsc === '"') {
-          dslOut += '"';
-          dslI += 1;
-        } else if (dslEsc === "\\") {
-          dslOut += "\\";
-          dslI += 1;
-        } else if (dslEsc === "/") {
-          dslOut += "/";
-          dslI += 1;
-        } else if (dslEsc === "b") {
-          dslOut += "\b";
-          dslI += 1;
-        } else if (dslEsc === "f") {
-          dslOut += "\f";
-          dslI += 1;
-        } else if (dslEsc === "n") {
-          dslOut += "\n";
-          dslI += 1;
-        } else if (dslEsc === "r") {
-          dslOut += "\r";
-          dslI += 1;
-        } else if (dslEsc === "t") {
-          dslOut += "\t";
-          dslI += 1;
-        } else if (dslEsc === "u") {
-          const dslHex = dslSrc.slice(dslI + 1, dslI + 5);
-          if (!/^[0-9a-fA-F]{4}$/.test(dslHex)) dslFail("bad unicode escape");
-          dslOut += String.fromCharCode(parseInt(dslHex, 16));
-          dslI += 5;
-        } else {
-          dslFail("invalid escape");
-        }
-      } else {
-        if (dslCh.charCodeAt(0) < 0x20) dslFail("unescaped control character");
-        dslOut += dslCh;
-        dslI += 1;
-      }
-    }
-    dslFail("unterminated string");
-  }
-
-  // Exact RFC 8259 decimal normalization; returns a JS number only after
-  // proving the token is an integral value within +/- (2^53 - 1). Zero
-  // spellings (including `-0.0` and `0e999999999`) return the canonical +0.
-  function dslExactInt(dslToken: string): number {
-    let dslP = 0;
-    let dslNegative = false;
-    if (dslToken[dslP] === "-") {
-      dslNegative = true;
-      dslP += 1;
-    }
-    const dslIntBegin = dslP;
-    if (dslToken[dslP] === "0") {
-      dslP += 1;
-    } else if (dslToken[dslP] >= "1" && dslToken[dslP] <= "9") {
-      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
-    } else {
-      throw new TypeError("invalid JSON number token: " + dslToken);
-    }
-    const dslIntLen = dslP - dslIntBegin;
-    let dslFracLen = 0;
-    if (dslToken[dslP] === ".") {
-      dslP += 1;
-      const dslFracBegin = dslP;
-      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
-      dslFracLen = dslP - dslFracBegin;
-      if (dslFracLen === 0) throw new TypeError("invalid JSON number token: " + dslToken);
-    }
-    let dslExp = 0;
-    if (dslToken[dslP] === "e" || dslToken[dslP] === "E") {
-      dslP += 1;
-      let dslExpNegative = false;
-      if (dslToken[dslP] === "+") {
-        dslP += 1;
-      } else if (dslToken[dslP] === "-") {
-        dslExpNegative = true;
-        dslP += 1;
-      }
-      const dslExpBegin = dslP;
-      let dslE = 0;
-      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") {
-        dslE = dslE * 10 + (dslToken.charCodeAt(dslP) - 48);
-        if (dslE > 1_000_000) dslE = 1_000_000;
-        dslP += 1;
-      }
-      if (dslP === dslExpBegin) throw new TypeError("invalid JSON exponent: " + dslToken);
-      dslExp = dslExpNegative ? -dslE : dslE;
-    }
-    if (dslP !== dslToken.length) {
-      throw new TypeError("trailing characters in number token: " + dslToken);
-    }
-
-    let dslSig = dslToken.slice(dslIntBegin, dslIntBegin + dslIntLen);
-    if (dslFracLen > 0) {
-      const dslDot = dslIntBegin + dslIntLen;
-      dslSig += dslToken.slice(dslDot + 1, dslDot + 1 + dslFracLen);
-    }
-    let dslScale = dslExp - dslFracLen;
-    const dslTrimmed = dslSig.replace(/^0+/, "");
-    if (dslTrimmed === "") return 0;
-    dslSig = dslTrimmed;
-    const dslTrailing = dslSig.length - dslSig.replace(/0+$/, "").length;
-    if (dslTrailing > 0) {
-      dslSig = dslSig.slice(0, dslSig.length - dslTrailing);
-      dslScale += dslTrailing;
-    }
-    const dslRange = "[-9007199254740991, 9007199254740991]";
-    if (dslScale < 0) {
-      throw new RangeError(
-        "number token " + dslToken + " is fractional; safe-integer range is " + dslRange,
-      );
-    }
-    if (dslScale > 16 || dslSig.length + dslScale > 16) {
-      throw new RangeError(
-        "number token " + dslToken + " exceeds the safe-integer range " + dslRange,
-      );
-    }
-    let dslDigits = dslSig;
-    for (let dslK = 0; dslK < dslScale; dslK += 1) dslDigits += "0";
-    const dslValue = Number(dslDigits);
-    if (!Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
-      throw new RangeError(
-        "number token " + dslToken + " outside the safe-integer range " + dslRange,
-      );
-    }
-    return dslNegative ? -dslValue : dslValue;
-  }
-
-  function dslParseNumber(): DslNumToken {
-    const dslStart = dslI;
-    if (dslSrc[dslI] === "-") dslI += 1;
-    if (dslSrc[dslI] === "0") {
-      dslI += 1;
-    } else if (dslSrc[dslI] >= "1" && dslSrc[dslI] <= "9") {
-      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
-    } else {
-      dslFail("invalid number start");
-    }
-    if (dslSrc[dslI] === ".") {
-      dslI += 1;
-      const dslFracStart = dslI;
-      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
-      if (dslI === dslFracStart) dslFail("invalid fraction");
-    }
-    if (dslSrc[dslI] === "e" || dslSrc[dslI] === "E") {
-      dslI += 1;
-      if (dslSrc[dslI] === "+" || dslSrc[dslI] === "-") dslI += 1;
-      const dslExpStart = dslI;
-      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
-      if (dslI === dslExpStart) dslFail("invalid exponent");
-    }
-    const dslToken = dslSrc.slice(dslStart, dslI);
-    return { [dslNumSym]: dslToken };
-  }
-
-  function dslParseArray(): unknown[] {
-    dslI += 1;
-    const dslArr: unknown[] = [];
-    dslSkipWs();
-    if (dslSrc[dslI] === "]") {
-      dslI += 1;
-      return dslArr;
-    }
-    for (;;) {
-      dslArr.push(dslParseValue());
-      dslSkipWs();
-      if (dslSrc[dslI] === ",") {
-        dslI += 1;
-      } else if (dslSrc[dslI] === "]") {
-        dslI += 1;
-        return dslArr;
-      } else {
-        dslFail("expected ',' or ']'");
-      }
-    }
-  }
-
-  function dslParseObject(): Record<string, unknown> {
-    dslI += 1;
-    const dslObj = Object.create(null) as Record<string, unknown>;
-    dslSkipWs();
-    if (dslSrc[dslI] === "}") {
-      dslI += 1;
-      return dslObj;
-    }
-    for (;;) {
-      dslSkipWs();
-      if (dslSrc[dslI] !== '"') dslFail("object key must be a string");
-      const dslKey = dslParseString();
-      dslSkipWs();
-      if (dslSrc[dslI] !== ":") dslFail("expected ':' after object key");
-      dslI += 1;
-      dslObj[dslKey] = dslParseValue();
-      dslSkipWs();
-      if (dslSrc[dslI] === ",") {
-        dslI += 1;
-      } else if (dslSrc[dslI] === "}") {
-        dslI += 1;
-        return dslObj;
-      } else {
-        dslFail("expected ',' or '}' in object");
-      }
-    }
-  }
-
-  function dslParseValue(): unknown {
-    dslSkipWs();
-    const dslCh = dslSrc[dslI];
-    if (dslCh === '"') return dslParseString();
-    if (dslCh === "{") return dslParseObject();
-    if (dslCh === "[") return dslParseArray();
-    if (dslCh === "-" || (dslCh >= "0" && dslCh <= "9")) return dslParseNumber();
-    if (dslSrc.startsWith("true", dslI)) {
-      dslI += 4;
-      return true;
-    }
-    if (dslSrc.startsWith("false", dslI)) {
-      dslI += 5;
-      return false;
-    }
-    if (dslSrc.startsWith("null", dslI)) {
-      dslI += 4;
-      return null;
-    }
-    dslFail("unexpected JSON character");
-  }
-
-  dslSkipWs();
-  const dslRoot = dslParseValue();
-  dslSkipWs();
-  if (dslI !== dslSrc.length) dslFail("trailing characters after JSON value");
-  if (typeof dslRoot !== "object" || dslRoot === null || Array.isArray(dslRoot)) {
-    throw new SyntaxError("FoldSpec event JSON root must be a plain object");
-  }
-  const dslRec = dslRoot as Record<string, unknown>;
-"#,
-    );
-
+/// Emit one module-level decoder per interned event-field shape, under the
+/// allocated `tn.decoders[id]` name. Integer shapes route the Symbol-branded
+/// token through the allocated exact-int proof; `Named` shapes resolve the
+/// spec enum's exported `{ENUM}_VALUES` const; `Option`/`List` recurse to
+/// the child decoder id.
+fn emit_ts_shape_decoders(out: &mut String, tn: &TsNames, shapes: &TsShapes) {
     for (id, ty) in shapes.shapes().iter().enumerate() {
+        let dec = &tn.decoders[id];
         match ty {
             TypeExpr::Int | TypeExpr::TimestampMs => {
+                let exact = tn
+                    .exact_int
+                    .as_deref()
+                    .expect("int family implies exact-int emitter");
                 let _ = writeln!(
                     out,
-                    "  function dslDecodeT{id}(dslNode: unknown): number {{\n    if (typeof dslNode !== \"object\" || dslNode === null) {{\n      throw new TypeError(\"expected an exact JSON number token\");\n    }}\n    if (!(dslNumSym in dslNode)) {{\n      throw new TypeError(\"expected an exact JSON number token\");\n    }}\n    return dslExactInt((dslNode as DslNumToken)[dslNumSym]);\n  }}"
+                    "function {dec}(dslNode: unknown): number {{\n  if (typeof dslNode !== \"object\" || dslNode === null) {{\n    throw new TypeError(\"expected an exact JSON number token\");\n  }}\n  if (!({num_sym} in dslNode)) {{\n    throw new TypeError(\"expected an exact JSON number token\");\n  }}\n  return {exact}((dslNode as {num_token_ty})[{num_sym}]);\n}}",
+                    num_sym = tn.num_sym,
+                    num_token_ty = tn.num_token_ty
                 );
             }
             TypeExpr::String | TypeExpr::CommitId => {
                 let _ = writeln!(
                     out,
-                    "  function dslDecodeT{id}(dslNode: unknown): string {{\n    if (typeof dslNode !== \"string\") throw new TypeError(\"expected a JSON string\");\n    return dslNode;\n  }}"
+                    "function {dec}(dslNode: unknown): string {{\n  if (typeof dslNode !== \"string\") throw new TypeError(\"expected a JSON string\");\n  return dslNode;\n}}"
                 );
             }
             TypeExpr::Bool => {
                 let _ = writeln!(
                     out,
-                    "  function dslDecodeT{id}(dslNode: unknown): boolean {{\n    if (typeof dslNode !== \"boolean\") throw new TypeError(\"expected a JSON boolean\");\n    return dslNode;\n  }}"
+                    "function {dec}(dslNode: unknown): boolean {{\n  if (typeof dslNode !== \"boolean\") throw new TypeError(\"expected a JSON boolean\");\n  return dslNode;\n}}"
                 );
             }
             TypeExpr::Named(name) => {
                 let values = enum_values_const(name);
                 let _ = writeln!(
                     out,
-                    "  function dslDecodeT{id}(dslNode: unknown): {name} {{\n    if (typeof dslNode !== \"string\" || !{values}.includes(dslNode)) {{\n      throw new RangeError(\"unknown {name} variant: \" + String(dslNode));\n    }}\n    return dslNode as {name};\n  }}"
+                    "function {dec}(dslNode: unknown): {name} {{\n  if (typeof dslNode !== \"string\" || !{values}.includes(dslNode)) {{\n    throw new RangeError(\"unknown {name} variant: \" + String(dslNode));\n  }}\n  return dslNode as {name};\n}}"
                 );
             }
             TypeExpr::Option(inner) => {
-                let child = shapes.id_of(inner);
+                let child = tn.decoders[shapes.id_of(inner)].clone();
                 let inner_ts = ts_type(inner);
                 let _ = writeln!(
                     out,
-                    "  function dslDecodeT{id}(dslNode: unknown): {inner_ts} | null {{\n    if (dslNode === null) return null;\n    return dslDecodeT{child}(dslNode);\n  }}"
+                    "function {dec}(dslNode: unknown): {inner_ts} | null {{\n  if (dslNode === null) return null;\n  return {child}(dslNode);\n}}"
                 );
             }
             TypeExpr::List(inner) => {
-                let child = shapes.id_of(inner);
+                let child = tn.decoders[shapes.id_of(inner)].clone();
                 let inner_ts = ts_type(inner);
                 let _ = writeln!(
                     out,
-                    "  function dslDecodeT{id}(dslNode: unknown): Array<{inner_ts}> {{\n    if (!Array.isArray(dslNode)) throw new TypeError(\"expected a JSON array\");\n    return dslNode.map((dslItem) => dslDecodeT{child}(dslItem));\n  }}"
+                    "function {dec}(dslNode: unknown): Array<{inner_ts}> {{\n  if (!Array.isArray(dslNode)) throw new TypeError(\"expected a JSON array\");\n  return dslNode.map((dslItem) => {child}(dslItem));\n}}"
                 );
             }
         }
         let _ = writeln!(out);
     }
+}
+
+/// Emit `parse<Proto>EventJson(json)`: a strict RFC 8259 recursive-descent
+/// parser (nested cursor/helper closures with allocated names) plus the
+/// protocol presence/type dispatch to the module-level allocated decoders.
+///
+/// The parser never calls `JSON.parse` and never coerces a number before the
+/// exact decimal proof: number leaves are `Symbol`-branded token wrappers.
+/// The R7 skeleton pairs UTF-16 surrogate escapes, rejects NUL, runs the
+/// BigInt PG predicate on every token, and caps container nesting at 128.
+#[allow(clippy::too_many_lines)] // the strict parser skeleton is one contiguous emitted block
+fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shapes: &TsShapes) {
+    let proto = &spec.name;
+    // Module-level number-token brand and wrapper type (allocated names so a
+    // spec declaring `DslNumToken` cannot collide with the parser token type).
+    let _ = writeln!(
+        out,
+        "const {num_sym}: unique symbol = Symbol(\"dslExactNumber\");\ntype {num_token_ty} = {{ readonly [{num_sym}]: string }};\n",
+        num_sym = tn.num_sym,
+        num_token_ty = tn.num_token_ty
+    );
+    emit_ts_pg_check(out, &tn.pg_ok);
+    if let Some(exact) = &tn.exact_int {
+        emit_ts_exact_int(out, exact, &tn.pg_ok);
+    }
+    emit_ts_shape_decoders(out, tn, shapes);
+    let _ = writeln!(
+        out,
+        "/// Strict JSON-text parser and exact safe-integer decoder for `{proto}Event`.\n///\n/// Hand-written RFC 8259 recursive-descent parser: number tokens are\n/// captured verbatim in a `Symbol` wrapper and validated by the allocated\n/// exact-int proof (PG17 admission first, then the safe-integer decimal\n/// proof mirroring the Rust emitter). Throws `SyntaxError` for malformed JSON\n/// / non-object roots / missing fields / PG-limit or nesting violations and\n/// `RangeError` for numbers outside the safe-integer domain.\nexport function parse{proto}EventJson(json: string): {proto}Event {{"
+    );
+    let skeleton = r#"  let @@POS@@ = 0;
+  const @@SRC@@: string = json;
+  let @@DEPTH@@ = 0;
+
+  function @@FAIL@@(dslMessage: string): never {
+    throw new SyntaxError(
+      "FoldSpec JSON parse: " + dslMessage + " (position " + @@POS@@ + ")",
+    );
+  }
+
+  function @@SKIP_WS@@(): void {
+    while (@@POS@@ < @@SRC@@.length) {
+      const dslCode = @@SRC@@.charCodeAt(@@POS@@);
+      if (dslCode === 0x20 || dslCode === 0x09 || dslCode === 0x0a || dslCode === 0x0d) {
+        @@POS@@ += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  function @@PARSE_STRING@@(): string {
+    @@POS@@ += 1; // opening quote
+    let dslOut = "";
+    while (@@POS@@ < @@SRC@@.length) {
+      const dslCh = @@SRC@@[@@POS@@];
+      if (dslCh === '"') {
+        @@POS@@ += 1;
+        return dslOut;
+      }
+      if (dslCh === "\\") {
+        @@POS@@ += 1;
+        if (@@POS@@ >= @@SRC@@.length) @@FAIL@@("unterminated escape");
+        const dslEsc = @@SRC@@[@@POS@@];
+        if (dslEsc === '"') {
+          dslOut += '"';
+          @@POS@@ += 1;
+        } else if (dslEsc === "\\") {
+          dslOut += "\\";
+          @@POS@@ += 1;
+        } else if (dslEsc === "/") {
+          dslOut += "/";
+          @@POS@@ += 1;
+        } else if (dslEsc === "b") {
+          dslOut += "\b";
+          @@POS@@ += 1;
+        } else if (dslEsc === "f") {
+          dslOut += "\f";
+          @@POS@@ += 1;
+        } else if (dslEsc === "n") {
+          dslOut += "\n";
+          @@POS@@ += 1;
+        } else if (dslEsc === "r") {
+          dslOut += "\r";
+          @@POS@@ += 1;
+        } else if (dslEsc === "t") {
+          dslOut += "\t";
+          @@POS@@ += 1;
+        } else if (dslEsc === "u") {
+          const dslHex = @@SRC@@.slice(@@POS@@ + 1, @@POS@@ + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(dslHex)) @@FAIL@@("bad unicode escape");
+          const dslCode = parseInt(dslHex, 16);
+          if (dslCode >= 0xd800 && dslCode <= 0xdbff) {
+            // R7 P1 #2: a high surrogate escape must be immediately
+            // followed by a paired low surrogate escape \uDC00-\uDFFF.
+            if (@@POS@@ + 11 > @@SRC@@.length) {
+              @@FAIL@@("unpaired high surrogate escape");
+            }
+            if (@@SRC@@[@@POS@@ + 5] !== "\\" || @@SRC@@[@@POS@@ + 6] !== "u") {
+              @@FAIL@@("unpaired high surrogate escape");
+            }
+            const dslLowHex = @@SRC@@.slice(@@POS@@ + 7, @@POS@@ + 11);
+            if (!/^[0-9a-fA-F]{4}$/.test(dslLowHex)) @@FAIL@@("bad unicode escape");
+            const dslLow = parseInt(dslLowHex, 16);
+            if (dslLow < 0xdc00 || dslLow > 0xdfff) {
+              @@FAIL@@("unpaired high surrogate escape");
+            }
+            dslOut += String.fromCharCode(dslCode, dslLow);
+            @@POS@@ += 11;
+          } else if (dslCode >= 0xdc00 && dslCode <= 0xdfff) {
+            @@FAIL@@("unpaired low surrogate escape");
+          } else if (dslCode === 0x0000) {
+            @@FAIL@@("NUL character in JSON string literal");
+          } else {
+            dslOut += String.fromCharCode(dslCode);
+            @@POS@@ += 5;
+          }
+        } else {
+          @@FAIL@@("invalid escape");
+        }
+      } else {
+        if (dslCh.charCodeAt(0) < 0x20) @@FAIL@@("unescaped control character");
+        dslOut += dslCh;
+        @@POS@@ += 1;
+      }
+    }
+    @@FAIL@@("unterminated string");
+  }
+
+  function @@PARSE_NUMBER@@(): @@NUM_TY@@ {
+    const dslStart = @@POS@@;
+    if (@@SRC@@[@@POS@@] === "-") @@POS@@ += 1;
+    if (@@SRC@@[@@POS@@] === "0") {
+      @@POS@@ += 1;
+    } else if (@@SRC@@[@@POS@@] >= "1" && @@SRC@@[@@POS@@] <= "9") {
+      while (@@SRC@@[@@POS@@] >= "0" && @@SRC@@[@@POS@@] <= "9") @@POS@@ += 1;
+    } else {
+      @@FAIL@@("invalid number start");
+    }
+    if (@@SRC@@[@@POS@@] === ".") {
+      @@POS@@ += 1;
+      const dslFracStart = @@POS@@;
+      while (@@SRC@@[@@POS@@] >= "0" && @@SRC@@[@@POS@@] <= "9") @@POS@@ += 1;
+      if (@@POS@@ === dslFracStart) @@FAIL@@("invalid fraction");
+    }
+    if (@@SRC@@[@@POS@@] === "e" || @@SRC@@[@@POS@@] === "E") {
+      @@POS@@ += 1;
+      if (@@SRC@@[@@POS@@] === "+" || @@SRC@@[@@POS@@] === "-") @@POS@@ += 1;
+      const dslExpStart = @@POS@@;
+      while (@@SRC@@[@@POS@@] >= "0" && @@SRC@@[@@POS@@] <= "9") @@POS@@ += 1;
+      if (@@POS@@ === dslExpStart) @@FAIL@@("invalid exponent");
+    }
+    const dslToken = @@SRC@@.slice(dslStart, @@POS@@);
+    // R7 P1 #1: the exact PG17 numeric admission predicate runs on EVERY
+    // number token before any safe-integer proof or JS number production.
+    @@PG_OK@@(dslToken);
+    return { [@@NUM_SYM@@]: dslToken };
+  }
+
+  function @@PARSE_ARRAY@@(): unknown[] {
+    @@POS@@ += 1;
+    @@DEPTH@@ += 1;
+    if (@@DEPTH@@ > 128) {
+      throw new SyntaxError("JSON nesting depth exceeded (max 128) at position " + @@POS@@);
+    }
+    const dslArr: unknown[] = [];
+    @@SKIP_WS@@();
+    if (@@SRC@@[@@POS@@] === "]") {
+      @@POS@@ += 1;
+      @@DEPTH@@ -= 1;
+      return dslArr;
+    }
+    for (;;) {
+      dslArr.push(@@PARSE_VALUE@@());
+      @@SKIP_WS@@();
+      if (@@SRC@@[@@POS@@] === ",") {
+        @@POS@@ += 1;
+      } else if (@@SRC@@[@@POS@@] === "]") {
+        @@POS@@ += 1;
+        @@DEPTH@@ -= 1;
+        return dslArr;
+      } else {
+        @@FAIL@@("expected ',' or ']'");
+      }
+    }
+  }
+
+  function @@PARSE_OBJECT@@(): Record<string, unknown> {
+    @@POS@@ += 1;
+    @@DEPTH@@ += 1;
+    if (@@DEPTH@@ > 128) {
+      throw new SyntaxError("JSON nesting depth exceeded (max 128) at position " + @@POS@@);
+    }
+    const dslObj = Object.create(null) as Record<string, unknown>;
+    @@SKIP_WS@@();
+    if (@@SRC@@[@@POS@@] === "}") {
+      @@POS@@ += 1;
+      @@DEPTH@@ -= 1;
+      return dslObj;
+    }
+    for (;;) {
+      @@SKIP_WS@@();
+      if (@@SRC@@[@@POS@@] !== '"') @@FAIL@@("object key must be a string");
+      const dslKey = @@PARSE_STRING@@();
+      @@SKIP_WS@@();
+      if (@@SRC@@[@@POS@@] !== ":") @@FAIL@@("expected ':' after object key");
+      @@POS@@ += 1;
+      dslObj[dslKey] = @@PARSE_VALUE@@();
+      @@SKIP_WS@@();
+      if (@@SRC@@[@@POS@@] === ",") {
+        @@POS@@ += 1;
+      } else if (@@SRC@@[@@POS@@] === "}") {
+        @@POS@@ += 1;
+        @@DEPTH@@ -= 1;
+        return dslObj;
+      } else {
+        @@FAIL@@("expected ',' or '}' in object");
+      }
+    }
+  }
+
+  function @@PARSE_VALUE@@(): unknown {
+    @@SKIP_WS@@();
+    const dslCh = @@SRC@@[@@POS@@];
+    if (dslCh === '"') return @@PARSE_STRING@@();
+    if (dslCh === "{") return @@PARSE_OBJECT@@();
+    if (dslCh === "[") return @@PARSE_ARRAY@@();
+    if (dslCh === "-" || (dslCh >= "0" && dslCh <= "9")) return @@PARSE_NUMBER@@();
+    if (@@SRC@@.startsWith("true", @@POS@@)) {
+      @@POS@@ += 4;
+      return true;
+    }
+    if (@@SRC@@.startsWith("false", @@POS@@)) {
+      @@POS@@ += 5;
+      return false;
+    }
+    if (@@SRC@@.startsWith("null", @@POS@@)) {
+      @@POS@@ += 4;
+      return null;
+    }
+    @@FAIL@@("unexpected JSON character");
+  }
+
+  @@SKIP_WS@@();
+  const dslRoot = @@PARSE_VALUE@@();
+  @@SKIP_WS@@();
+  if (@@POS@@ !== @@SRC@@.length) @@FAIL@@("trailing characters after JSON value");
+  if (typeof dslRoot !== "object" || dslRoot === null || Array.isArray(dslRoot)) {
+    throw new SyntaxError("FoldSpec event JSON root must be a plain object");
+  }
+  const dslRec = dslRoot as Record<string, unknown>;
+"#
+    .replace("@@POS@@", &tn.pos)
+    .replace("@@SRC@@", &tn.src)
+    .replace("@@DEPTH@@", &tn.depth)
+    .replace("@@FAIL@@", &tn.fail)
+    .replace("@@SKIP_WS@@", &tn.skip_ws)
+    .replace("@@PARSE_STRING@@", &tn.parse_string)
+    .replace("@@PARSE_NUMBER@@", &tn.parse_number)
+    .replace("@@PARSE_ARRAY@@", &tn.parse_array)
+    .replace("@@PARSE_OBJECT@@", &tn.parse_object)
+    .replace("@@PARSE_VALUE@@", &tn.parse_value)
+    .replace("@@NUM_SYM@@", &tn.num_sym)
+    .replace("@@NUM_TY@@", &tn.num_token_ty)
+    .replace("@@PG_OK@@", &tn.pg_ok);
+    out.push_str(&skeleton);
 
     let _ = writeln!(
         out,
-        "  if (!Object.prototype.hasOwnProperty.call(dslRec, \"kind\") || typeof dslRec.kind !== \"string\") {{\n    throw new SyntaxError(\"missing string `kind` field\");\n  }}\n  const dslKind: string = dslRec.kind;\n  switch (dslKind) {{"
+        "  if (!Object.prototype.hasOwnProperty.call(dslRec, \"kind\") || typeof dslRec[\"kind\"] !== \"string\") {{\n    throw new SyntaxError(\"missing string `kind` field\");\n  }}\n  const dslKind: string = dslRec[\"kind\"];\n  switch (dslKind) {{"
     );
     for ev in &spec.events {
         let _ = writeln!(out, "    case {:?}: {{", ev.name);
         for (fi, f) in ev.fields.iter().enumerate() {
             let shape = effective_field_shape(f);
             let sid = shapes.id_of(&shape);
+            let dec = &tn.decoders[sid];
             let wire = &f.name;
             let wire_q = format!("{wire:?}");
             if f.optional {
                 let field_ts = ts_type(&shape);
                 let _ = writeln!(
                     out,
-                    "      const dslF{fi}: {field_ts} | undefined = Object.prototype.hasOwnProperty.call(dslRec, {wire_q})\n        ? dslDecodeT{sid}(dslRec[{wire_q}])\n        : undefined;"
+                    "      const dslF{fi}: {field_ts} | undefined = Object.prototype.hasOwnProperty.call(dslRec, {wire_q})\n        ? {dec}(dslRec[{wire_q}])\n        : undefined;"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "      if (!Object.prototype.hasOwnProperty.call(dslRec, {wire_q})) {{\n        throw new SyntaxError(\"missing field `{wire}`\");\n      }}\n      const dslF{fi} = dslDecodeT{sid}(dslRec[{wire_q}]);"
+                    "      if (!Object.prototype.hasOwnProperty.call(dslRec, {wire_q})) {{\n        throw new SyntaxError(\"missing field `{wire}`\");\n      }}\n      const dslF{fi} = {dec}(dslRec[{wire_q}]);"
                 );
             }
         }
         let _ = writeln!(out, "      return {{");
         let _ = writeln!(out, "        kind: {:?},", ev.name);
         for (fi, f) in ev.fields.iter().enumerate() {
-            let _ = writeln!(out, "        {}: dslF{fi},", f.name);
+            let key = ts_literal_key(&f.name);
+            let _ = writeln!(out, "        {key}: dslF{fi},");
         }
         let _ = writeln!(out, "      }};");
         let _ = writeln!(out, "    }}");
@@ -707,12 +1188,13 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec) {
     );
 }
 
-fn emit_ts_apply(out: &mut String, spec: &ProtocolSpec) {
+fn emit_ts_apply(out: &mut String, spec: &ProtocolSpec, tn: &TsNames) {
     let state_name = &spec.state.name;
     let proto = &spec.name;
     let _ = writeln!(
         out,
-        "export function apply{proto}Event(\n  state: {state_name},\n  event: {proto}Event,\n): {state_name} {{\n  switch (event.kind) {{"
+        "export function apply{proto}Event(\n  state: {state_name},\n  event: {proto}Event,\n): {state_name} {{\n  switch (event[{:?}]) {{",
+        "kind"
     );
 
     let mut handled = BTreeSet::new();
@@ -721,13 +1203,20 @@ fn emit_ts_apply(out: &mut String, spec: &ProtocolSpec) {
         let ev_decl = spec.events.iter().find(|e| e.name == fold.event);
         let _ = writeln!(out, "    case {:?}: {{", fold.event);
         if let Some(guard) = &fold.guard {
-            let cond = ts_expr(guard, spec, ev_decl, true);
+            let cond = ts_expr(guard, spec, ev_decl, true, tn.deep_eq.as_deref());
             let _ = writeln!(out, "      if (!({cond})) return state;");
         }
         let _ = writeln!(out, "      return {{\n        ...state,");
         for assign in &fold.assignments {
-            let rhs = ts_assign_expr(assign, ev_decl, spec);
-            let _ = writeln!(out, "        {}: {},", assign.field, rhs);
+            let rhs = ts_assign_expr(
+                assign,
+                ev_decl,
+                spec,
+                tn.canon.as_deref(),
+                tn.deep_eq.as_deref(),
+            );
+            let key = ts_literal_key(&assign.field);
+            let _ = writeln!(out, "        {key}: {rhs},");
         }
         let _ = writeln!(out, "      }};\n    }}");
     }
@@ -743,14 +1232,43 @@ fn emit_ts_apply(out: &mut String, spec: &ProtocolSpec) {
     let _ = writeln!(out, "  }}\n}}");
 }
 
+/// Type-directed `-0` canon wrap for one assignment RHS against the target
+/// state field type (R7 P2a). Bare integer-family leaves become
+/// `canon(expr)`; `Option<Int…>` becomes a null-safe IIFE; `List<Int…>`
+/// becomes a typed `.map`; wrapping recurses through nested `Option`/`List`.
+/// Non-integer types return `expr` unchanged.
+fn ts_canon_wrap(expr: &str, ty: &TypeExpr, canon: &str) -> String {
+    match ty {
+        TypeExpr::Int | TypeExpr::TimestampMs => format!("{canon}({expr})"),
+        TypeExpr::Option(inner) => {
+            let wrapped = ts_canon_wrap("dslV", inner, canon);
+            let param_ty = format!("{} | null", ts_type(inner));
+            format!("((dslV: {param_ty}) => dslV === null ? null : {wrapped})({expr})")
+        }
+        TypeExpr::List(inner) => {
+            let wrapped = ts_canon_wrap("dslItem", inner, canon);
+            let item_ty = ts_type(inner);
+            format!("({expr}).map((dslItem: {item_ty}) => {wrapped})")
+        }
+        _ => expr.to_string(),
+    }
+}
+
 /// Render an assignment RHS, collapsing a nullable event field to `null`
-/// (`event.field ?? null`) when it flows into a nullable state field so the
-/// generated reducer keeps the `T | null` state type exact. Assignments to a
-/// bare integer-family state field are wrapped in `dslCanonInt` so `-0` is
-/// normalized to `+0` in reducer output (R6 parity with the Rust `i64`
-/// decoder and the SQL bigint path).
-fn ts_assign_expr(assign: &FoldAssign, ev: Option<&EventDecl>, spec: &ProtocolSpec) -> String {
-    let rendered = ts_expr(&assign.value, spec, ev, true);
+/// (`event["field"] ?? null`) when it flows into a nullable state field so
+/// the generated reducer keeps the `T | null` state type exact. Then, for any
+/// integer-family target (including inside `Option`/`List`), the RHS is
+/// wrapped by the allocated canon helper so `-0` is normalized to `+0` in
+/// reducer output (R7 P2a; parity with the Rust `i64` decoder and the SQL
+/// bigint path).
+fn ts_assign_expr(
+    assign: &FoldAssign,
+    ev: Option<&EventDecl>,
+    spec: &ProtocolSpec,
+    canon_name: Option<&str>,
+    deep_name: Option<&str>,
+) -> String {
+    let rendered = ts_expr(&assign.value, spec, ev, true, deep_name);
     let mut expr = rendered;
     if let Expr::Member(root, member) = &assign.value
         && root == "event"
@@ -768,42 +1286,42 @@ fn ts_assign_expr(assign: &FoldAssign, ev: Option<&EventDecl>, spec: &ProtocolSp
             expr = format!("{expr} ?? null");
         }
     }
-    let target_bare_int = spec
-        .state
-        .fields
-        .iter()
-        .find(|sf| sf.name == assign.field)
-        .is_some_and(|sf| matches!(sf.ty, TypeExpr::Int | TypeExpr::TimestampMs));
-    if target_bare_int {
-        expr = format!("dslCanonInt({expr})");
+    if let Some(target_sf) = spec.state.fields.iter().find(|sf| sf.name == assign.field)
+        && type_contains_int(&target_sf.ty)
+        && let Some(canon) = canon_name
+    {
+        expr = ts_canon_wrap(&expr, &target_sf.ty, canon);
     }
     expr
 }
 
-/// Whether any fold assignment writes a bare `Int`/`TimestampMs` state field;
-/// the module-level `dslCanonInt` helper is emitted only in that case so
-/// `noUnusedLocals` stays satisfied.
+/// Whether any fold assignment writes an integer-family state field at any
+/// depth through `Option`/`List`; the module-level canon helper is emitted
+/// only in that case so `noUnusedLocals` stays satisfied (R7 P1 #5/P2a).
 fn spec_needs_canon_int(spec: &ProtocolSpec) -> bool {
     spec.folds.iter().any(|fold| {
         fold.assignments.iter().any(|assign| {
-            spec.state.fields.iter().any(|sf| {
-                sf.name == assign.field && matches!(sf.ty, TypeExpr::Int | TypeExpr::TimestampMs)
-            })
+            spec.state
+                .fields
+                .iter()
+                .any(|sf| sf.name == assign.field && type_contains_int(&sf.ty))
         })
     })
 }
 
-/// Emit the module-level `-0` → `+0` normalizer used by integer assignments.
-fn emit_ts_canon_int(out: &mut String) {
-    out.push_str(
+/// Emit the module-level `-0` → `+0` normalizer under its allocated name,
+/// used by the type-directed integer assignment wraps.
+fn emit_ts_canon_int(out: &mut String, name: &str) {
+    let body = format!(
         r"/// Normalize integer reducer outputs: `n === 0` catches both `+0` and `-0`
 /// and returns the canonical positive zero, so state never carries negative
-/// zero across the Rust/SQL/TypeScript boundary (R6 P1 #2).
-function dslCanonInt(n: number): number {
+/// zero across the Rust/SQL/TypeScript boundary (R7 P2a).
+function {name}(n: number): number {{
   return n === 0 ? 0 : n;
-}
-",
+}}
+"
     );
+    out.push_str(&body);
     let _ = writeln!(out);
 }
 
@@ -895,8 +1413,17 @@ fn spec_needs_deep_eq(spec: &ProtocolSpec) -> bool {
 /// `?? null` so an absent optional field (`undefined`) compares equal to
 /// state `null` — matching the Rust `Option` rendering and SQL NULL-safe
 /// `IS NOT DISTINCT FROM`.
-fn ts_cmp_operand(expr: &Expr, spec: &ProtocolSpec, ev: Option<&EventDecl>) -> String {
-    let rendered = ts_expr(expr, spec, ev, false);
+/// Render one comparison operand, normalizing nullable event reads with
+/// `?? null` so an absent optional field (`undefined`) compares equal to
+/// state `null` — matching the Rust `Option` rendering and SQL NULL-safe
+/// `IS NOT DISTINCT FROM`. Member reads use bracket indexing (R7 P1 #6).
+fn ts_cmp_operand(
+    expr: &Expr,
+    spec: &ProtocolSpec,
+    ev: Option<&EventDecl>,
+    deep_name: Option<&str>,
+) -> String {
+    let rendered = ts_expr(expr, spec, ev, false, deep_name);
     if let Expr::Member(root, member) = expr
         && root == "event"
         && let Some(decl) = ev
@@ -916,6 +1443,7 @@ fn ts_eq_ne(
     spec: &ProtocolSpec,
     ev: Option<&EventDecl>,
     top_level: bool,
+    deep_name: Option<&str>,
 ) -> String {
     let is_eq = matches!(op, BinOp::Eq);
     let deep = comparison_uses_list(
@@ -927,13 +1455,16 @@ fn ts_eq_ne(
         spec,
         ev,
     );
-    let l = ts_cmp_operand(left, spec, ev);
-    let r = ts_cmp_operand(right, spec, ev);
+    let l = ts_cmp_operand(left, spec, ev, deep_name);
+    let r = ts_cmp_operand(right, spec, ev, deep_name);
     let rendered = if deep {
+        // A list comparison implies `spec_needs_deep_eq`, so the allocated
+        // deep-equality helper name is always present.
+        let deep_fn = deep_name.expect("list comparison requires the allocated deep-eq helper");
         if is_eq {
-            format!("dslDeepEq({l}, {r})")
+            format!("{deep_fn}({l}, {r})")
         } else {
-            format!("!dslDeepEq({l}, {r})")
+            format!("!{deep_fn}({l}, {r})")
         }
     } else {
         let sym = if is_eq { "===" } else { "!==" };
@@ -946,21 +1477,35 @@ fn ts_eq_ne(
     }
 }
 
-fn ts_expr(expr: &Expr, spec: &ProtocolSpec, ev: Option<&EventDecl>, top_level: bool) -> String {
+/// Render a Fold expression as TypeScript. `deep_name` is the allocated
+/// module-level structural-equality helper used for `List` comparisons.
+///
+/// Every `event.<wire>` / `state.<wire>` member read is emitted as a bracket
+/// access with Rust-`Debug`-quoted wire key (`event["taskId"]`,
+/// `state["__proto__"]`), so computed-prototype wire keys cannot be confused
+/// with prototype access (R7 P1 #6). Enum member references render the
+/// snake_case wire variant string literal.
+fn ts_expr(
+    expr: &Expr,
+    spec: &ProtocolSpec,
+    ev: Option<&EventDecl>,
+    top_level: bool,
+    deep_name: Option<&str>,
+) -> String {
     match expr {
         Expr::StringLit(s) => format!("{s:?}"),
         Expr::IntLit(n) => n.to_string(),
         Expr::BoolLit(b) => b.to_string(),
         Expr::Null => "null".to_string(),
         Expr::Member(root, member) => match root.as_str() {
-            "event" => format!("event.{member}"),
-            "state" => format!("state.{member}"),
+            "event" => format!("event[{member:?}]"),
+            "state" => format!("state[{member:?}]"),
             _enum_name => format!("{:?}", to_snake(member)),
         },
         Expr::Ident(id) => id.clone(),
         Expr::Binary { op, left, right } => {
             if matches!(op, BinOp::Eq | BinOp::Ne) {
-                return ts_eq_ne(*op, left, right, spec, ev, top_level);
+                return ts_eq_ne(*op, left, right, spec, ev, top_level, deep_name);
             }
             let sym = match op {
                 BinOp::And => "&&",
@@ -969,8 +1514,8 @@ fn ts_expr(expr: &Expr, spec: &ProtocolSpec, ev: Option<&EventDecl>, top_level: 
             };
             let rendered = format!(
                 "{} {sym} {}",
-                ts_expr(left, spec, ev, false),
-                ts_expr(right, spec, ev, false)
+                ts_expr(left, spec, ev, false, deep_name),
+                ts_expr(right, spec, ev, false, deep_name)
             );
             if top_level {
                 rendered

@@ -788,10 +788,13 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     assert!(ts.contains("export function dslDeepEq(a: unknown, b: unknown): boolean"));
     assert!(ts.contains("Object.prototype.hasOwnProperty.call(rec, \"altLabel\")"));
     assert!(ts.contains("Object.prototype.hasOwnProperty.call(rec, \"maybe_nums\")"));
-    assert!(ts.contains("Number.isSafeInteger(rec.taskId)"));
-    assert!(ts.contains("Number.isSafeInteger(rec.maybe_extra)"));
-    assert!(ts.contains("event.note ?? null"));
-    assert!(ts.contains("dslDeepEq(event.tags, state.tag_list)"));
+    // R7 P1 #6: every runtime field read uses bracket indexing on the raw
+    // wire key (dot access would break for `__proto__` and diverge from the
+    // computed-key emission); the safe-integer/deep-equality checks survive.
+    assert!(ts.contains("Number.isSafeInteger(rec[\"taskId\"])"));
+    assert!(ts.contains("Number.isSafeInteger(rec[\"maybe_extra\"])"));
+    assert!(ts.contains("event[\"note\"] ?? null"));
+    assert!(ts.contains("dslDeepEq(event[\"tags\"], state[\"tag_list\"])"));
     // The optional field keeps the `?` marker; required Options do not.
     assert!(ts.contains("altLabel: string | null;"));
     assert!(ts.contains("note?: string | null;"));
@@ -803,11 +806,11 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     );
     // R4 TS recursive guards for the new probes and the fail-closed default.
     assert!(ts.contains("kind: \"keywordProbe\"; self: number; gen: string"));
-    assert!(ts.contains("typeof rec.self === \"number\" && Number.isInteger(rec.self) && Number.isSafeInteger(rec.self)"));
-    assert!(ts.contains("rec.grid.every((item) => Array.isArray(item) && item.every((item) => typeof item === \"number\""));
-    assert!(ts.contains("rec.opt_elems.every((item) => (item === null || item === undefined"));
+    assert!(ts.contains("typeof rec[\"self\"] === \"number\" && Number.isInteger(rec[\"self\"]) && Number.isSafeInteger(rec[\"self\"])"));
+    assert!(ts.contains("rec[\"grid\"].every((item) => Array.isArray(item) && item.every((item) => typeof item === \"number\""));
+    assert!(ts.contains("rec[\"opt_elems\"].every((item) => (item === null || item === undefined"));
     assert!(ts.contains(
-        "rec.phases.every((item) => typeof item === \"string\" && WIRE_PHASE_VALUES.includes(item))"
+        "rec[\"phases\"].every((item) => typeof item === \"string\" && WIRE_PHASE_VALUES.includes(item))"
     ));
     assert!(ts.contains("default:\n      return false;"));
     // F9 literal preserved in the TS default.
@@ -856,7 +859,7 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     // -0 normalization in reducer assignments (n === 0 catches +/- zero).
     assert!(ts.contains("function dslCanonInt(n: number): number {"));
     assert!(ts.contains("return n === 0 ? 0 : n;"));
-    assert!(ts.contains("count: dslCanonInt(event.taskId),"));
+    assert!(ts.contains("count: dslCanonInt(event[\"taskId\"]),"));
     // The strict parser must never call JSON.parse; the only `JSON parse`
     // substring is the error-prefix text.
     assert!(
@@ -878,13 +881,13 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     // any i64/f64 coercion.
     assert!(
         rust.contains(
-            "#[derive(Debug, Clone, PartialEq, Eq, Serialize)]\n#[serde(tag = \"kind\")]\npub enum R1WireEdgeEvent {"
+            "#[derive(Debug, Clone, PartialEq, Eq, ::serde::Serialize)]\n#[serde(tag = \"kind\")]\npub enum R1WireEdgeEvent {"
         ),
-        "event enum is Serialize-only with internal kind tag:\n{rust}"
+        "event enum is Serialize-only (R7 FQ derive path) with internal kind tag:\n{rust}"
     );
     assert!(
-        rust.contains("impl<'de> serde::Deserialize<'de> for R1WireEdgeEvent {"),
-        "hand-written Event Deserialize impl:\n{rust}"
+        rust.contains("impl<'de> ::serde::Deserialize<'de> for R1WireEdgeEvent {"),
+        "hand-written Event Deserialize impl (R7 fully-qualified paths):\n{rust}"
     );
     assert!(rust.contains("struct R1WireEdgeEventVisitor;"));
     assert!(
@@ -892,12 +895,14 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
         "visitor expecting names the object root:\n{rust}"
     );
     assert!(
-        rust.contains("fn visit_map<M>(self, mut dsl_map: M) -> Result<R1WireEdgeEvent, M::Error>"),
-        "visit_map drives the decode:\n{rust}"
+        rust.contains("fn visit_map<M>(self, mut dsl_map: M) -> ::std::result::Result<R1WireEdgeEvent, M::Error>"),
+        "visit_map drives the decode (R7 FQ Result):\n{rust}"
     );
     // Exact decimal algorithm nested as a function-local item inside visit_map.
+    // R7: the kit is the PG17-first `dsl_r7_*` family with fully qualified
+    // return types (zero top-level `use` in the artifact).
     assert!(
-        rust.contains("fn dsl_r6_exact_int(dsl_token: &str) -> Result<i64, String> {"),
+        rust.contains("fn dsl_r7_exact_int(dsl_token: &str) -> ::std::result::Result<i64, ::std::string::String> {"),
         "exact token integer decoder emitted:\n{rust}"
     );
     assert!(
@@ -908,14 +913,14 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     for id in 0..=13u32 {
         assert!(
             rust.contains(&format!(
-                "fn dsl_r6_decode_t{id}(dsl_raw: &serde_json::value::RawValue)"
+                "fn dsl_r7_decode_t{id}(dsl_raw: &::serde_json::value::RawValue)"
             )),
             "shape decoder t{id} emitted:\n{rust}"
         );
     }
-    assert!(rust.contains("dsl_r6_exact_int(dsl_raw.get())"));
+    assert!(rust.contains("dsl_r7_exact_int(dsl_raw.get())"));
     assert!(
-        rust.contains("let mut dsl_fields: BTreeMap<String, Box<serde_json::value::RawValue>> ="),
+        rust.contains("let mut dsl_fields: ::std::collections::BTreeMap<::std::string::String, ::std::boxed::Box<::serde_json::value::RawValue>> ="),
         "fields buffered as RawValue map (duplicate keys last-wins):\n{rust}"
     );
     assert!(
@@ -923,13 +928,13 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
         "kind presence via missing_field:\n{rust}"
     );
     assert!(
-        rust.contains("serde_json::from_str::<String>(dsl_kind_raw.get())"),
+        rust.contains("::serde_json::from_str::<::std::string::String>(dsl_kind_raw.get())"),
         "kind decoded from its exact raw token:\n{rust}"
     );
     // Required/optional binding routes each shape through its decoder with the
     // serde error mapping; the pinned missing-field diagnostics survive.
     assert!(
-        rust.contains("dsl_r6_decode_t0(dsl_raw).map_err(M::Error::custom)?"),
+        rust.contains("dsl_r7_decode_t0(dsl_raw).map_err(M::Error::custom)?"),
         "scalar Int routes through t0 with serde error mapping:\n{rust}"
     );
     assert!(
@@ -1046,6 +1051,56 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     // the snapshot), and no stale `_dsl_prev_ev` snapshot name remains.
     assert!(rust.contains("R1WireEdgeEvent::PrevProbe { prev, task_id } => {"));
     assert!(!rust.contains("_dsl_prev_ev"));
+
+    // ---- R7 Codex R6 closures: marker-level pins for the rewritten kit ----
+    // P1#1: PG17 numeric admission runs first on every number token, with the
+    // three shared limit suffixes (exponent / scale / weight).
+    assert!(
+        rust.contains("fn dsl_r7_pg_number_ok(dsl_token: &str) -> ::std::result::Result<(), ::std::string::String> {"),
+        "R7 Rust PG17 numeric predicate emitted:\n{rust}"
+    );
+    assert!(rust.contains("exceeds the PostgreSQL numeric limits (exponent)"));
+    assert!(rust.contains("exceeds the PostgreSQL numeric limits (scale)"));
+    assert!(rust.contains("exceeds the PostgreSQL numeric limits (weight)"));
+    assert!(
+        ts.contains("function dslPgNumberOk(dslToken: string): void"),
+        "R7 TS PG17 numeric predicate emitted:\n{ts}"
+    );
+    assert!(ts.contains("exceeds the PostgreSQL numeric limits"));
+    // P1#2: whole-wire string hygiene (surrogate/NUL scan) on both targets.
+    assert!(rust.contains("NUL character in JSON object key"));
+    assert!(
+        rust.contains("fn dsl_r7_wire_scan(dsl_text: &str) -> ::std::result::Result<(), ::std::string::String> {"),
+        "R7 escape-aware wire scanner emitted:\n{rust}"
+    );
+    assert!(
+        ts.contains("function wireDocOk(dslRaw: unknown): boolean"),
+        "R7 TS whole-document wire guard emitted:\n{ts}"
+    );
+    // P2b: TS nesting depth guard.
+    assert!(ts.contains("JSON nesting depth exceeded (max 128)"));
+    // P1#3: state structs are Serialize-only with a hand-written Deserialize
+    // visitor (all fields required; explicit null routes through Option).
+    assert!(
+        rust.contains(
+            "#[derive(Debug, Clone, PartialEq, Eq, ::serde::Serialize)]\npub struct WireBoard {"
+        ),
+        "R7 state derive is Serialize-only with FQ path:\n{rust}"
+    );
+    assert!(
+        rust.contains("impl<'de> ::serde::Deserialize<'de> for WireBoard {"),
+        "R7 state keeps a hand-written Deserialize impl:\n{rust}"
+    );
+    assert!(rust.contains("struct WireBoardVisitor;"));
+    assert!(
+        rust.contains("#[allow(clippy::too_many_lines, clippy::similar_names)]"),
+        "R7 state visitor carries the scoped similar_names allow:\n{rust}"
+    );
+    // P1#4: the artifact has ZERO column-0 `use` items (all paths FQ).
+    assert!(
+        !rust.lines().any(|l| l.starts_with("use ")),
+        "R7 artifact must declare no column-0 use items:\n{rust}"
+    );
 }
 
 // ===== R4 F7: keyword mapping through the include!d edition-2024 artifact =====

@@ -11,33 +11,44 @@
 //! non-Copy value is moved out of `&mut self` and no alignment clone is
 //! emitted.
 //!
-//! Wire decoding (R6 P1 #1/#3) uses a hand-written `Deserialize` impl for
-//! every generated `<Proto>Event`. The visitor collects every field value as
-//! a `serde_json::value::RawValue` token (so serde_json performs only RFC
-//! 8259 grammar scanning and never rounds a number through `f64`), then
-//! function-local decoders normalize each number token with an exact
-//! decimal algorithm: the token is validated against the JSON number
-//! grammar, its significand/exponent are reduced to an integer digit string,
-//! and the result is accepted only when it is an integral value inside
-//! `[-9007199254740991, 9007199254740991]` — the same boundary enforced by
-//! the SQL numeric checks and the TypeScript strict parser. Integral float
-//! spellings (`9007199254740991.0`, `100e-2`, `1.5e1`) decode exactly;
-//! fractional tokens (`1.5`, `1.00000000000000001`), out-of-domain tokens
-//! (`9007199254740992.0`, `1e10000`) and extreme exponents are rejected with
-//! a message naming the safe-integer range. Recursive shape decoders route
-//! the exact token through `Option`/`Vec` at every nesting depth
-//! (`Vec<Vec<i64>>`, `Vec<Option<i64>>`, `Option<Vec<i64>>`).
+//! Wire decoding (R7) closes the R6 review findings on three fronts.
 //!
-//! Every generated visitor, decoder and helper is a function-local item
-//! inside the Event `Deserialize::deserialize` body; the artifact declares
-//! no private top-level visitor/helper types or functions, so an
-//! `include!`d generated artifact can never collide (E0428) with visitor
-//! names declared by the consuming module. The public Event enum is
-//! `Serialize`-only (its custom `Deserialize` is emitted separately); the
-//! State struct keeps a plain derived `Serialize`/`Deserialize` because its
-//! JSON only round-trips values produced by the reducer. Keyword fields map
-//! to suffix idents (`self_`/`super_`/`crate_`) or raw idents
-//! (`r#gen`/`r#union`, …) while always keeping
+//! 1. **PostgreSQL numeric limits before the safe-integer proof.** Every
+//!    number token in a buffered wire value is first checked against the
+//!    exact PG17 `numeric` admission predicate: exponent magnitude cap
+//!    `1_073_741_823`, display scale `max(0, fracLen - exp) <= 16383`, and
+//!    the base-10^4 weight window `[-32768, 32767]` for nonzero
+//!    significands. Tokens such as `0e-16384`, `0.0e-16383` and a
+//!    million-zero `1000…e-1000001` are rejected with a message naming the
+//!    PostgreSQL numeric limits, while the boundary zero `0e-16383` is
+//!    accepted as `0`. The identical predicate is encoded in the TypeScript
+//!    parser with exact `BigInt` arithmetic and enforced by the SQL
+//!    generator's `::numeric` cast.
+//! 2. **Whole-document string hygiene.** While buffering a map, every
+//!    value's raw `RawValue` text is scanned escape-aware: each JSON string
+//!    literal is decoded with `serde_json::from_str::<String>` (which
+//!    rejects lone UTF-16 surrogates) and the decoded string is rejected when
+//!    it contains NUL. Map keys receive an explicit NUL check; surrogate
+//!    keys are rejected by `serde_json`'s key decoder. This covers
+//!    declared fields, nested values and ignored (unknown) fields alike.
+//! 3. **Hand-written `Deserialize` for state views too.** The folded state
+//!    structs no longer derive `Deserialize`; each gets a function-local
+//!    visitor running the same whole-document kit and requiring every state
+//!    field (an omitted key is `missing_field`; explicit `null` reaches
+//!    the `Option` decoders).
+//!
+//! The artifact emits **zero top-level `use` items**: every path is fully
+//! qualified (`::std::collections::BTreeMap`, `::std::boxed::Box`,
+//! `::serde::*`, …) and every generated item name is drawn from an
+//! unbounded [`R7NameAlloc`] seeded with every spec identifier and every
+//! public exported name, so a spec declaring e.g. `enum DemoEventVisitor`
+//! alongside `protocol Demo` still compiles (the local visitor is allocated
+//! the CamelCase-legal name `DemoEventVisitor0` and the enum decoder
+//! resolves the module enum).
+//! The exact-int helper is emitted only when a shape table contains an
+//! `Int`/`TimestampMs` leaf; shape decoders are emitted per interned shape.
+//! Keyword fields map to suffix idents (`self_`/`super_`/`crate_`) or raw
+//! idents (`r#gen`/`r#union`, …) while always keeping
 //! `#[serde(rename = "<raw>")]`.
 
 use std::collections::BTreeSet;
@@ -47,29 +58,27 @@ use crate::fold::ast::{BinOp, EnumDecl, EventDecl, Expr, ProtocolSpec, TypeExpr}
 use crate::fold::codegen_sql::to_snake;
 use crate::fold::shape::effective_field_shape;
 
-/// Event-only shape interner for the R6 raw-token decoder.
+/// Generic children-first shape interner for the R7 raw-token decoder kit.
 ///
 /// [`crate::fold::shape::ShapeTable`] numbers every event *and* state shape
-/// for the SQL generators; this table interns only the effective shapes of
-/// event fields (`Option<T>` when the field carries the `optional` keyword,
-/// otherwise the declared type), children-first with structural
-/// deduplication. Each id backs one function-local `dsl_r6_decode_t<id>`
-/// decoder inside the generated Event `Deserialize` impl. The ids are
-/// independent of the SQL `tN` numbering and of state shapes, which keep a
-/// plain derived `Deserialize`.
-struct R6EventShapes {
-    /// Distinct event-field shapes in post-order; the index is the decoder id.
+/// for the SQL generators; this table interns an arbitrary root set (every
+/// event field's effective shape for the Event visitor, or every state
+/// field's declared type for the State visitor), children-first with
+/// structural deduplication. Each id backs one allocated
+/// `dsl_r7_decode_t<id>` decoder nested inside the generated `visit_map`.
+/// The ids are independent of the SQL `tN` numbering and of the other
+/// visitor's table.
+struct R7Shapes {
+    /// Distinct shapes in post-order; the index is the decoder id.
     shapes: Vec<TypeExpr>,
 }
 
-impl R6EventShapes {
-    /// Build the table from every event field's effective shape.
-    fn from_spec(spec: &ProtocolSpec) -> Self {
+impl R7Shapes {
+    /// Build the table from an arbitrary iterator of root shapes.
+    fn from_roots(roots: impl IntoIterator<Item = TypeExpr>) -> Self {
         let mut table = Self { shapes: Vec::new() };
-        for ev in &spec.events {
-            for f in &ev.fields {
-                table.intern(&effective_field_shape(f));
-            }
+        for ty in roots {
+            table.intern(&ty);
         }
         table
     }
@@ -96,37 +105,141 @@ impl R6EventShapes {
         id
     }
 
-    /// Id of a shape previously interned by [`R6EventShapes::from_spec`].
+    /// Id of a shape previously interned by [`R7Shapes::from_roots`].
     fn id_of(&self, ty: &TypeExpr) -> usize {
         self.shapes
             .iter()
             .position(|t| t == ty)
-            .unwrap_or_else(|| panic!("R6EventShapes::id_of: shape {ty:?} was not interned"))
+            .unwrap_or_else(|| panic!("R7Shapes::id_of: shape {ty:?} was not interned"))
     }
 
     /// All distinct shapes in post-order; the vector index is the decoder id.
     fn shapes(&self) -> &[TypeExpr] {
         &self.shapes
     }
+
+    /// Whether any interned shape is an integer-family leaf (`Int` or
+    /// `TimestampMs`) at any depth; gates emission of the exact-int helper.
+    fn contains_int_family(&self) -> bool {
+        self.shapes
+            .iter()
+            .any(|t| matches!(t, TypeExpr::Int | TypeExpr::TimestampMs))
+    }
 }
 
-/// Emit the function-local exact decimal token parser shared by every
-/// integer-family shape decoder.
+/// Unbounded collision-free allocator for every generated item name in an
+/// emitted Rust artifact.
 ///
-/// The emitted algorithm is a line-for-line Rust mirror of the TypeScript
-/// `dslExactInt` and the SQL numeric boundary: it scans the RFC 8259 number
-/// grammar itself (defense in depth — `RawValue` capture already had
-/// serde_json validate the grammar), reduces `significand × 10^scale` to a
-/// digit string, and rejects fractional results, digit counts above 16 and
-/// values above `9007199254740991`. Zero spellings (including
-/// `-0`, `-0.0`, `0e999999999`) normalize to `Ok(0)`.
-/// Emit the function-local exact-decimal proof used by every integer shape
-/// decoder. The emitted helper carries its own targeted lint allows because it
-/// is compiled as part of downstream crates' `include!`d generated artifacts.
-#[allow(clippy::too_many_lines)] // the token grammar proof is one contiguous emitted block
-fn emit_r6_exact_int(out: &mut String) {
-    out.push_str(
-        r#"                #[allow(
+/// The taken set is seeded with every identifier the spec declares at
+/// module scope (protocol/enum/state/event/field raw spellings and their
+/// Rust identifier mappings, enum variants in Pascal/snake/raw forms) plus
+/// the public names the generator emits (`<Proto>Event`, `<State>`, …).
+/// `alloc(base)` returns `base` when free and otherwise `base_0`, `base_1`,
+/// … with no finite cap (for snake_case function/local names);
+/// `alloc_type(base)` uses the CamelCase-legal direct-digit suffix
+/// `base0`, `base1`, … for visitor struct names so the emitted artifact is
+/// `non_camel_case_types`-clean under `rustc -D warnings`. A spec that
+/// shadows a generated type base (e.g. `enum DemoEventVisitor` against the
+/// Event visitor base `DemoEventVisitor`) still produces a compiling
+/// artifact: the local visitor is renamed while the module-scope spec enum
+/// keeps its name and the `Named` decoder resolves it.
+struct R7NameAlloc {
+    taken: BTreeSet<String>,
+}
+
+impl R7NameAlloc {
+    /// Seed the allocator with all spec-declared and generated public names.
+    fn new(spec: &ProtocolSpec) -> Self {
+        let mut taken = BTreeSet::new();
+        taken.insert(spec.name.clone());
+        taken.insert(format!("{}Event", spec.name));
+        taken.insert(spec.state.name.clone());
+        for en in &spec.enums {
+            taken.insert(en.name.clone());
+            for v in &en.variants {
+                taken.insert(v.clone());
+                taken.insert(to_pascal(v));
+                taken.insert(to_snake(v));
+            }
+        }
+        for ev in &spec.events {
+            taken.insert(ev.name.clone());
+            taken.insert(to_pascal(&ev.name));
+            for f in &ev.fields {
+                taken.insert(f.name.clone());
+                taken.insert(rust_field_ident(&f.name));
+            }
+        }
+        for sf in &spec.state.fields {
+            taken.insert(sf.name.clone());
+            taken.insert(rust_field_ident(&sf.name));
+        }
+        Self { taken }
+    }
+
+    /// Allocate `base` if it is free, else `base_0`, `base_1`, … .
+    ///
+    /// This snake-oriented suffix is legal for function/local names. For
+    /// CamelCase type names use [`R7NameAlloc::alloc_type`] so the emitted
+    /// identifier stays `non_camel_case_types`-clean under
+    /// `rustc -D warnings`.
+    fn alloc(&mut self, base: &str) -> String {
+        if self.taken.insert(base.to_string()) {
+            return base.to_string();
+        }
+        let mut index = 0usize;
+        loop {
+            let candidate = format!("{base}_{index}");
+            if self.taken.insert(candidate.clone()) {
+                return candidate;
+            }
+            index += 1;
+        }
+    }
+
+    /// Allocate a CamelCase type name: `base` if free, else `base0`,
+    /// `base1`, … (a direct digit suffix keeps the name upper-camel-case
+    /// and therefore warning-free under `--edition 2024 -D warnings`).
+    fn alloc_type(&mut self, base: &str) -> String {
+        if self.taken.insert(base.to_string()) {
+            return base.to_string();
+        }
+        let mut index = 0usize;
+        loop {
+            let candidate = format!("{base}{index}");
+            if self.taken.insert(candidate.clone()) {
+                return candidate;
+            }
+            index += 1;
+        }
+    }
+}
+
+/// Names of the function-local R7 decode kit for one visitor body.
+struct R7Kit {
+    /// Allocated whole-document string/number scanner name.
+    wire_scan: String,
+    /// Allocated exact safe-integer decoder name, when an int family exists.
+    exact_int: Option<String>,
+    /// Allocated per-shape decoder names indexed by [`R7Shapes`] id.
+    decoders: Vec<String>,
+}
+
+/// Emit the PG17 `numeric` admission predicate as a function-local helper.
+///
+/// The emitted `fn <pg>(dsl_token: &str) -> Result<(), String>` is a Rust
+/// mirror of the boundary verified against PostgreSQL 17.12 `numeric.c`:
+/// strict RFC 8259 grammar scan, exponent magnitude capped at
+/// `PG_INT32_MAX/2 = 1_073_741_823`, display scale
+/// `dscale = max(0, fracLen - exp) <= 16383`, and (for nonzero
+/// significands) the base-10^4 most-significant-digit weight
+/// `floor((exp + intLen - 1 - leadZeros) / 4)` inside `[-32768, 32767]`.
+/// A zero significand is accepted immediately after the dscale gate, so
+/// `0e-16383` (dscale exactly 16383) passes while `0e-16384` and
+/// `0.0e-16383` (dscale 16384) are rejected — matching the live PG oracle.
+#[allow(clippy::too_many_lines)] // the predicate is one contiguous emitted block
+fn emit_r7_pg_check(out: &mut String, pg_name: &str) {
+    let block = r#"                #[allow(
                     clippy::as_conversions,
                     clippy::cast_possible_truncation,
                     clippy::cast_possible_wrap,
@@ -134,7 +247,265 @@ fn emit_r6_exact_int(out: &mut String) {
                     clippy::indexing_slicing,
                     clippy::too_many_lines
                 )]
-                fn dsl_r6_exact_int(dsl_token: &str) -> Result<i64, String> {
+                fn @@PG_OK@@(dsl_token: &str) -> ::std::result::Result<(), ::std::string::String> {
+                    let dsl_b = dsl_token.as_bytes();
+                    let mut dsl_p = 0usize;
+                    if matches!(dsl_b.get(dsl_p), Some(&b'-')) {
+                        dsl_p += 1;
+                    }
+                    let dsl_int_begin = dsl_p;
+                    match dsl_b.get(dsl_p) {
+                        Some(&b'0') => {
+                            dsl_p += 1;
+                        }
+                        Some(dsl_c) if dsl_c.is_ascii_digit() => {
+                            while matches!(dsl_b.get(dsl_p), Some(d) if d.is_ascii_digit()) {
+                                dsl_p += 1;
+                            }
+                        }
+                        _ => {
+                            return Err(::std::format!(
+                                "invalid JSON number token `{dsl_token}`"
+                            ));
+                        }
+                    }
+                    let dsl_int_len = dsl_p - dsl_int_begin;
+                    if dsl_int_len > 1 && dsl_b[dsl_int_begin] == b'0' {
+                        return Err(::std::format!(
+                            "invalid JSON number token `{dsl_token}` (leading zero)"
+                        ));
+                    }
+                    let mut dsl_frac_len = 0usize;
+                    if matches!(dsl_b.get(dsl_p), Some(&b'.')) {
+                        dsl_p += 1;
+                        let dsl_frac_begin = dsl_p;
+                        while matches!(dsl_b.get(dsl_p), Some(d) if d.is_ascii_digit()) {
+                            dsl_p += 1;
+                        }
+                        dsl_frac_len = dsl_p - dsl_frac_begin;
+                        if dsl_frac_len == 0 {
+                            return Err(::std::format!(
+                                "invalid JSON number token `{dsl_token}` (digits required after `.`)"
+                            ));
+                        }
+                    }
+                    let mut dsl_exp_mag: i128 = 0;
+                    let mut dsl_exp_neg = false;
+                    if matches!(dsl_b.get(dsl_p), Some(&b'e' | &b'E')) {
+                        dsl_p += 1;
+                        match dsl_b.get(dsl_p) {
+                            Some(&b'+') => {
+                                dsl_p += 1;
+                            }
+                            Some(&b'-') => {
+                                dsl_exp_neg = true;
+                                dsl_p += 1;
+                            }
+                            _ => {}
+                        }
+                        let dsl_exp_begin = dsl_p;
+                        while matches!(dsl_b.get(dsl_p), Some(d) if d.is_ascii_digit()) {
+                            let dsl_digit = i128::from(dsl_b[dsl_p] - b'0');
+                            dsl_exp_mag = dsl_exp_mag.saturating_mul(10).saturating_add(dsl_digit);
+                            dsl_p += 1;
+                        }
+                        if dsl_p == dsl_exp_begin {
+                            return Err(::std::format!(
+                                "invalid JSON number token `{dsl_token}` (exponent digits required)"
+                            ));
+                        }
+                    }
+                    if dsl_p != dsl_b.len() {
+                        return Err(::std::format!(
+                            "invalid JSON number token `{dsl_token}` (trailing characters)"
+                        ));
+                    }
+                    if dsl_exp_mag > 1_073_741_823 {
+                        return Err(::std::format!(
+                            "number token `{dsl_token}` exceeds the PostgreSQL numeric limits (exponent)"
+                        ));
+                    }
+                    let dsl_exp: i128 = if dsl_exp_neg { -dsl_exp_mag } else { dsl_exp_mag };
+                    let dsl_dscale = if dsl_frac_len as i128 - dsl_exp > 0 {
+                        dsl_frac_len as i128 - dsl_exp
+                    } else {
+                        0
+                    };
+                    if dsl_dscale > 16_383 {
+                        return Err(::std::format!(
+                            "number token `{dsl_token}` exceeds the PostgreSQL numeric limits (scale)"
+                        ));
+                    }
+                    let mut dsl_all_zero = true;
+                    let mut dsl_lead_zeros = 0usize;
+                    let mut dsl_seen_nonzero = false;
+                    for dsl_digit in &dsl_b[dsl_int_begin..dsl_int_begin + dsl_int_len] {
+                        if *dsl_digit != b'0' {
+                            dsl_all_zero = false;
+                            dsl_seen_nonzero = true;
+                        }
+                        if !dsl_seen_nonzero {
+                            dsl_lead_zeros += 1;
+                        }
+                    }
+                    if dsl_frac_len > 0 {
+                        let dsl_dot = dsl_int_begin + dsl_int_len;
+                        for dsl_digit in &dsl_b[dsl_dot + 1..dsl_dot + 1 + dsl_frac_len] {
+                            if *dsl_digit != b'0' {
+                                dsl_all_zero = false;
+                                dsl_seen_nonzero = true;
+                            }
+                            if !dsl_seen_nonzero {
+                                dsl_lead_zeros += 1;
+                            }
+                        }
+                    }
+                    if dsl_all_zero {
+                        return Ok(());
+                    }
+                    let dsl_p_msd =
+                        dsl_exp + dsl_int_len as i128 - 1 - dsl_lead_zeros as i128;
+                    let dsl_weight = dsl_p_msd.div_euclid(4);
+                    if !(-32_768..=32_767).contains(&dsl_weight) {
+                        return Err(::std::format!(
+                            "number token `{dsl_token}` exceeds the PostgreSQL numeric limits (weight)"
+                        ));
+                    }
+                    Ok(())
+                }
+"#;
+    out.push_str(&block.replace("@@PG_OK@@", pg_name));
+}
+
+/// Emit the whole-document wire scanner as a function-local helper.
+///
+/// The scanner walks one buffered value's raw `RawValue` text byte by byte.
+/// Inside JSON string literals it skips escapes escape-aware, extracts the
+/// complete literal slice and decodes it via
+/// `serde_json::from_str::<String>`: lone UTF-16 surrogates make serde_json
+/// fail, and a decoded NUL is rejected explicitly. Outside strings every
+/// number run is handed to the PG predicate, so extreme tokens inside
+/// nested or ignored values are caught even when no typed decoder reads
+/// them.
+#[allow(clippy::too_many_lines)] // the scanner is one contiguous emitted block
+fn emit_r7_wire_scan(out: &mut String, scan_name: &str, pg_name: &str) {
+    let block = r#"                #[allow(
+                    clippy::as_conversions,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap,
+                    clippy::cast_sign_loss,
+                    clippy::indexing_slicing,
+                    clippy::too_many_lines
+                )]
+                fn @@WIRE_SCAN@@(dsl_text: &str) -> ::std::result::Result<(), ::std::string::String> {
+                    let dsl_b = dsl_text.as_bytes();
+                    let mut dsl_i = 0usize;
+                    while dsl_i < dsl_b.len() {
+                        match dsl_b[dsl_i] {
+                            b'"' => {
+                                let dsl_str_begin = dsl_i;
+                                dsl_i += 1;
+                                while dsl_i < dsl_b.len() {
+                                    match dsl_b[dsl_i] {
+                                        b'"' => {
+                                            dsl_i += 1;
+                                            break;
+                                        }
+                                        b'\\' => {
+                                            dsl_i += 1;
+                                            if dsl_i < dsl_b.len() {
+                                                dsl_i += 1;
+                                            }
+                                        }
+                                        _ => {
+                                            dsl_i += 1;
+                                        }
+                                    }
+                                }
+                                let dsl_slice = &dsl_text[dsl_str_begin..dsl_i];
+                                let dsl_decoded =
+                                    ::serde_json::from_str::<::std::string::String>(dsl_slice)
+                                        .map_err(|dsl_err| dsl_err.to_string())?;
+                                if dsl_decoded.contains('\0') {
+                                    return Err(::std::format!(
+                                        "NUL character in JSON string literal `{dsl_slice}`"
+                                    ));
+                                }
+                            }
+                            b'-' | b'0'..=b'9' => {
+                                let dsl_num_begin = dsl_i;
+                                if dsl_b[dsl_i] == b'-' {
+                                    dsl_i += 1;
+                                }
+                                while matches!(dsl_b.get(dsl_i), Some(d) if d.is_ascii_digit()) {
+                                    dsl_i += 1;
+                                }
+                                if matches!(dsl_b.get(dsl_i), Some(&b'.')) {
+                                    dsl_i += 1;
+                                    while matches!(dsl_b.get(dsl_i), Some(d) if d.is_ascii_digit()) {
+                                        dsl_i += 1;
+                                    }
+                                }
+                                if matches!(dsl_b.get(dsl_i), Some(&b'e' | &b'E')) {
+                                    dsl_i += 1;
+                                    if matches!(dsl_b.get(dsl_i), Some(&b'+' | &b'-')) {
+                                        dsl_i += 1;
+                                    }
+                                    while matches!(dsl_b.get(dsl_i), Some(d) if d.is_ascii_digit()) {
+                                        dsl_i += 1;
+                                    }
+                                }
+                                let dsl_token = &dsl_text[dsl_num_begin..dsl_i];
+                                @@PG_OK@@(dsl_token)?;
+                            }
+                            _ => {
+                                dsl_i += 1;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+"#;
+    out.push_str(
+        &block
+            .replace("@@WIRE_SCAN@@", scan_name)
+            .replace("@@PG_OK@@", pg_name),
+    );
+}
+
+/// Emit the function-local exact-decimal proof for integer-family shapes.
+///
+/// The PG predicate runs first (R7 P1 #1); then the R6 safe-integer proof
+/// reduces the token to an integral digit string and accepts only
+/// `[-9007199254740991, 9007199254740991]`. Exponent accumulation uses
+/// `i128` saturating arithmetic so long exponent digit runs cannot overflow
+/// before the PG gate has already rejected them. Zero spellings normalize
+/// to `Ok(0)` after the PG/scale gate.
+#[allow(clippy::too_many_lines)] // the token grammar proof is one contiguous emitted block
+fn emit_r7_exact_int(out: &mut String, exact_name: &str, pg_name: &str) {
+    let block = r#"                #[allow(
+                    clippy::as_conversions,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap,
+                    clippy::cast_sign_loss,
+                    clippy::indexing_slicing,
+                    clippy::too_many_lines
+                )]
+                fn @@EXACT_INT@@(dsl_token: &str) -> ::std::result::Result<i64, ::std::string::String> {
+                    // R7: the exact-token decoder is reached with the RAW text
+                    // of any Int/TimestampMs shape, including JSON `null`,
+                    // `true`, `"str"` or containers inside a List<Int>. The PG
+                    // tokenizer below speaks only number tokens; route every
+                    // non-number JSON kind to a serde-style type error first so
+                    // rejection diagnostics stay `invalid type`/`expected`
+                    // instead of a number-token parse failure.
+                    let dsl_first = dsl_token.as_bytes().first();
+                    if dsl_first != Some(&b'-') && !matches!(dsl_first, Some(d) if d.is_ascii_digit()) {
+                        return Err(::std::format!(
+                            "invalid type: JSON value `{dsl_token}` is not a number; expected a safe integer in [-9007199254740991, 9007199254740991]"
+                        ));
+                    }
+                    @@PG_OK@@(dsl_token)?;
                     let dsl_bytes = dsl_token.as_bytes();
                     let mut dsl_pos = 0usize;
                     let dsl_negative = match dsl_bytes.get(dsl_pos) {
@@ -155,11 +526,7 @@ fn emit_r6_exact_int(out: &mut String) {
                             }
                         }
                         _ => {
-                            // A non-number JSON value (`null`, bool, string,
-                            // …) routed to an integer shape: use the serde
-                            // `invalid type` vocabulary so downstream error
-                            // pins and operators see a familiar diagnostic.
-                            return Err(format!(
+                            return Err(::std::format!(
                                 "invalid type: JSON value `{dsl_token}` is not a number; expected a safe integer in [-9007199254740991, 9007199254740991]"
                             ));
                         }
@@ -174,57 +541,55 @@ fn emit_r6_exact_int(out: &mut String) {
                         }
                         dsl_frac_len = dsl_pos - dsl_frac_begin;
                         if dsl_frac_len == 0 {
-                            return Err(format!(
+                            return Err(::std::format!(
                                 "invalid type: malformed JSON number token `{dsl_token}` (digits required after `.`); expected a safe integer in [-9007199254740991, 9007199254740991]"
                             ));
                         }
                     }
-                    let mut dsl_exp: i64 = 0;
+                    let mut dsl_exp_mag: i128 = 0;
+                    let mut dsl_exp_negative = false;
                     if matches!(dsl_bytes.get(dsl_pos), Some(&b'e' | &b'E')) {
                         dsl_pos += 1;
-                        let dsl_exp_negative = match dsl_bytes.get(dsl_pos) {
+                        match dsl_bytes.get(dsl_pos) {
                             Some(&b'+') => {
                                 dsl_pos += 1;
-                                false
                             }
                             Some(&b'-') => {
+                                dsl_exp_negative = true;
                                 dsl_pos += 1;
-                                true
                             }
-                            _ => false,
-                        };
+                            _ => {}
+                        }
                         let dsl_exp_begin = dsl_pos;
-                        let mut dsl_e: i64 = 0;
                         while matches!(dsl_bytes.get(dsl_pos), Some(d) if d.is_ascii_digit()) {
-                            dsl_e = dsl_e
-                                .saturating_mul(10)
-                                .saturating_add(i64::from(dsl_bytes[dsl_pos] - b'0'));
+                            let dsl_digit = i128::from(dsl_bytes[dsl_pos] - b'0');
+                            dsl_exp_mag = dsl_exp_mag.saturating_mul(10).saturating_add(dsl_digit);
                             dsl_pos += 1;
                         }
                         if dsl_pos == dsl_exp_begin {
-                            return Err(format!(
+                            return Err(::std::format!(
                                 "invalid type: malformed JSON number token `{dsl_token}` (exponent digits required); expected a safe integer in [-9007199254740991, 9007199254740991]"
                             ));
                         }
-                        dsl_exp = if dsl_exp_negative {
-                            dsl_e.checked_neg().unwrap_or(i64::MIN)
-                        } else {
-                            dsl_e
-                        };
                     }
                     if dsl_pos != dsl_bytes.len() {
-                        return Err(format!(
+                        return Err(::std::format!(
                             "invalid type: trailing characters in JSON number token `{dsl_token}`; expected a safe integer in [-9007199254740991, 9007199254740991]"
                         ));
                     }
+                    let dsl_exp: i128 = if dsl_exp_negative {
+                        -dsl_exp_mag
+                    } else {
+                        dsl_exp_mag
+                    };
 
-                    let mut dsl_sig = String::with_capacity(dsl_int_len + dsl_frac_len);
+                    let mut dsl_sig = ::std::string::String::with_capacity(dsl_int_len + dsl_frac_len);
                     dsl_sig.push_str(&dsl_token[dsl_int_begin..dsl_int_begin + dsl_int_len]);
                     if dsl_frac_len > 0 {
                         let dsl_dot = dsl_int_begin + dsl_int_len;
                         dsl_sig.push_str(&dsl_token[dsl_dot + 1..dsl_dot + 1 + dsl_frac_len]);
                     }
-                    let mut dsl_scale = dsl_exp.saturating_sub(dsl_frac_len as i64);
+                    let mut dsl_scale = dsl_exp - dsl_frac_len as i128;
 
                     let dsl_trimmed = dsl_sig.trim_start_matches('0');
                     if dsl_trimmed.is_empty() {
@@ -234,31 +599,31 @@ fn emit_r6_exact_int(out: &mut String) {
                     let dsl_trailing = dsl_sig.len() - dsl_sig.trim_end_matches('0').len();
                     if dsl_trailing > 0 {
                         dsl_sig.truncate(dsl_sig.len() - dsl_trailing);
-                        dsl_scale = dsl_scale.saturating_add(dsl_trailing as i64);
+                        dsl_scale += dsl_trailing as i128;
                     }
                     if dsl_scale < 0 {
-                        return Err(format!(
+                        return Err(::std::format!(
                             "number token `{dsl_token}` is fractional; safe-integer range is [-9007199254740991, 9007199254740991]"
                         ));
                     }
-                    if dsl_scale > 16 || dsl_sig.len() as i64 + dsl_scale > 16 {
-                        return Err(format!(
+                    if dsl_scale > 16 || dsl_sig.len() as i128 + dsl_scale > 16 {
+                        return Err(::std::format!(
                             "number token `{dsl_token}` exceeds the safe-integer range [-9007199254740991, 9007199254740991]"
                         ));
                     }
                     let mut dsl_digits = dsl_sig;
-                    for _ in 0..dsl_scale {
+                    for _ in 0..dsl_scale as usize {
                         dsl_digits.push('0');
                     }
                     let dsl_value = dsl_digits
                         .parse::<u64>()
                         .map_err(|_| {
-                            format!(
+                            ::std::format!(
                                 "number token `{dsl_token}` outside the safe-integer range [-9007199254740991, 9007199254740991]"
                             )
                         })?;
                     if dsl_value > 9_007_199_254_740_991_u64 {
-                        return Err(format!(
+                        return Err(::std::format!(
                             "number token `{dsl_token}` outside the safe-integer range [-9007199254740991, 9007199254740991]"
                         ));
                     }
@@ -268,58 +633,71 @@ fn emit_r6_exact_int(out: &mut String) {
                         dsl_value as i64
                     })
                 }
-"#,
+"#;
+    out.push_str(
+        &block
+            .replace("@@EXACT_INT@@", exact_name)
+            .replace("@@PG_OK@@", pg_name),
     );
 }
 
-/// Emit one function-local `dsl_r6_decode_t<id>` raw-token decoder per
-/// interned event shape. Children-first ids guarantee every recursive call
-/// targets an already-emitted decoder.
-fn emit_r6_shape_decoders(out: &mut String, shapes: &R6EventShapes) {
+/// Emit one allocated per-shape raw-token decoder for every interned shape.
+///
+/// Children-first ids guarantee every recursive call targets an
+/// already-emitted decoder. Every helper name is allocated through the
+/// artifact-wide [`R7NameAlloc`] and every path is fully qualified, so the
+/// emitted artifact has zero top-level `use` items and cannot be shadowed by
+/// a spec identifier (R7 P1 #4).
+fn emit_r7_shape_decoders(out: &mut String, shapes: &R7Shapes, kit: &R7Kit) {
     for (id, ty) in shapes.shapes().iter().enumerate() {
+        let dec_name = &kit.decoders[id];
         let rty = rust_type(ty);
         let _ = writeln!(
             out,
-            "                /// Function-local exact-token decoder for event shape `t{id}` (`{rty}`)."
+            "                /// Function-local exact-token decoder for shape `t{id}` (`{rty}`)."
         );
         let _ = writeln!(
             out,
-            "                fn dsl_r6_decode_t{id}(dsl_raw: &serde_json::value::RawValue) -> Result<{rty}, String> {{"
+            "                fn {dec_name}(dsl_raw: &::serde_json::value::RawValue) -> ::std::result::Result<{rty}, ::std::string::String> {{"
         );
         match ty {
             TypeExpr::Int | TypeExpr::TimestampMs => {
-                let _ = writeln!(out, "                    dsl_r6_exact_int(dsl_raw.get())");
+                let exact = kit
+                    .exact_int
+                    .as_deref()
+                    .expect("exact-int helper is emitted when an int-family shape exists");
+                let _ = writeln!(out, "                    {exact}(dsl_raw.get())");
             }
             TypeExpr::String | TypeExpr::CommitId => {
                 let _ = writeln!(
                     out,
-                    "                    serde_json::from_str::<String>(dsl_raw.get())\n                        .map_err(|dsl_err| dsl_err.to_string())"
+                    "                    ::serde_json::from_str::<::std::string::String>(dsl_raw.get())\n                        .map_err(|dsl_err| dsl_err.to_string())"
                 );
             }
             TypeExpr::Bool => {
                 let _ = writeln!(
                     out,
-                    "                    serde_json::from_str::<bool>(dsl_raw.get())\n                        .map_err(|dsl_err| dsl_err.to_string())"
+                    "                    ::serde_json::from_str::<bool>(dsl_raw.get())\n                        .map_err(|dsl_err| dsl_err.to_string())"
                 );
             }
             TypeExpr::Named(name) => {
                 let _ = writeln!(
                     out,
-                    "                    serde_json::from_str::<{name}>(dsl_raw.get())\n                        .map_err(|dsl_err| dsl_err.to_string())"
+                    "                    ::serde_json::from_str::<{name}>(dsl_raw.get())\n                        .map_err(|dsl_err| dsl_err.to_string())"
                 );
             }
             TypeExpr::Option(inner) => {
-                let child = shapes.id_of(inner);
+                let child = kit.decoders[shapes.id_of(inner)].clone();
                 let _ = writeln!(
                     out,
-                    "                    if dsl_raw.get() == \"null\" {{\n                        Ok(None)\n                    }} else {{\n                        dsl_r6_decode_t{child}(dsl_raw).map(Some)\n                    }}"
+                    "                    if dsl_raw.get() == \"null\" {{\n                        Ok(::std::option::Option::None)\n                    }} else {{\n                        {child}(dsl_raw).map(::std::option::Option::Some)\n                    }}"
                 );
             }
             TypeExpr::List(inner) => {
-                let child = shapes.id_of(inner);
+                let child = kit.decoders[shapes.id_of(inner)].clone();
                 let _ = writeln!(
                     out,
-                    "                    let dsl_elems: Vec<Box<serde_json::value::RawValue>> =\n                        serde_json::from_str(dsl_raw.get()).map_err(|dsl_err| dsl_err.to_string())?;\n                    let mut dsl_out = Vec::with_capacity(dsl_elems.len());\n                    for dsl_elem in &dsl_elems {{\n                        dsl_out.push(dsl_r6_decode_t{child}(dsl_elem)?);\n                    }}\n                    Ok(dsl_out)"
+                    "                    let dsl_elems: ::std::vec::Vec<::std::boxed::Box<::serde_json::value::RawValue>> =\n                        ::serde_json::from_str(dsl_raw.get()).map_err(|dsl_err| dsl_err.to_string())?;\n                    let mut dsl_out = ::std::vec::Vec::with_capacity(dsl_elems.len());\n                    for dsl_elem in &dsl_elems {{\n                        dsl_out.push({child}(dsl_elem)?);\n                    }}\n                    Ok(dsl_out)"
                 );
             }
         }
@@ -327,27 +705,71 @@ fn emit_r6_shape_decoders(out: &mut String, shapes: &R6EventShapes) {
     }
 }
 
-/// Emit the hand-written `Deserialize` impl for `<Proto>Event`.
+/// Allocate the R7 kit names and emit the complete function-local decode kit
+/// (PG predicate, whole-document wire scanner, conditional exact-int proof,
+/// per-shape decoders) inside one `visit_map`/state visitor body.
+fn emit_r7_decode_kit(out: &mut String, names: &mut R7NameAlloc, shapes: &R7Shapes) -> R7Kit {
+    let pg_ok = names.alloc("dsl_r7_pg_number_ok");
+    let wire_scan = names.alloc("dsl_r7_wire_scan");
+    let exact_int = if shapes.contains_int_family() {
+        Some(names.alloc("dsl_r7_exact_int"))
+    } else {
+        None
+    };
+    let decoders = (0..shapes.shapes().len())
+        .map(|id| names.alloc(&format!("dsl_r7_decode_t{id}")))
+        .collect::<Vec<_>>();
+    let kit = R7Kit {
+        wire_scan: wire_scan.clone(),
+        exact_int: exact_int.clone(),
+        decoders,
+    };
+    emit_r7_pg_check(out, &pg_ok);
+    emit_r7_wire_scan(out, &wire_scan, &pg_ok);
+    if let Some(exact) = &exact_int {
+        emit_r7_exact_int(out, exact, &pg_ok);
+    }
+    emit_r7_shape_decoders(out, shapes, &kit);
+    kit
+}
+
+/// Emit the hand-written `Deserialize` impl for `<Proto>Event` (R7).
 ///
 /// The visitor buffers the whole object into a
 /// `BTreeMap<String, Box<RawValue>>` (duplicate keys keep the last value,
-/// matching jsonb and `JSON.parse`), dispatches on the exact `kind` string,
-/// and decodes each field through its function-local shape decoder. Missing
-/// required keys produce the derive-compatible
-/// ``missing field `<wire>` `` error; the `optional` keyword fields treat an
-/// absent key as `None` while an explicit JSON `null` is routed through the
-/// `Option` shape decoder.
-fn emit_rust_event_deserialize(out: &mut String, spec: &ProtocolSpec, shapes: &R6EventShapes) {
+/// matching jsonb and `JSON.parse`). Every buffered value is first scanned by
+/// the function-local wire scanner — the PG numeric admission predicate runs
+/// on every number run (including numbers inside nested or ignored values),
+/// and escape-aware string-literal decoding rejects lone UTF-16 surrogates
+/// and decoded NUL bytes. Map keys are NUL-checked as well. The visitor then
+/// dispatches on the exact `kind` string and decodes each field through its
+/// allocated per-shape decoder. Missing required keys produce the
+/// derive-compatible ``missing field `<wire>` `` error; `optional` keyword
+/// fields treat an absent key as `None` while an explicit JSON `null` is
+/// routed through the `Option` shape decoder.
+///
+/// The visitor struct name is allocated through the artifact-wide
+/// [`R7NameAlloc`]: a spec enum sharing the `<Proto>EventVisitor` base (the
+/// R7 collision proof `protocol Demo { enum DemoEventVisitor { … } }`) must
+/// not be shadowed by the function-local visitor in `Named` decoder paths.
+#[allow(clippy::too_many_lines)] // the full visitor + dispatch is one emitter
+fn emit_rust_event_deserialize(
+    out: &mut String,
+    spec: &ProtocolSpec,
+    names: &mut R7NameAlloc,
+    shapes: &R7Shapes,
+) {
     let proto = &spec.name;
+    let visitor = names.alloc_type(&format!("{proto}EventVisitor"));
     let _ = writeln!(
         out,
-        "impl<'de> serde::Deserialize<'de> for {proto}Event {{\n    #[allow(clippy::too_many_lines)] // function-local visitor + map dispatch live inside this fn\n    fn deserialize<D>(dsl_deserializer: D) -> Result<Self, D::Error>\n    where\n        D: serde::Deserializer<'de>,\n    {{\n        struct {proto}EventVisitor;\n\n        impl<'de> serde::de::Visitor<'de> for {proto}EventVisitor {{\n            type Value = {proto}Event;\n\n            fn expecting(&self, dsl_formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n                dsl_formatter.write_str(\"expected a JSON object\")\n            }}\n\n            #[allow(clippy::too_many_lines)]\n            fn visit_map<M>(self, mut dsl_map: M) -> Result<{proto}Event, M::Error>\n            where\n                M: serde::de::MapAccess<'de>,\n            {{"
+        "impl<'de> ::serde::Deserialize<'de> for {proto}Event {{\n    #[allow(clippy::too_many_lines)]\n    fn deserialize<D>(dsl_deserializer: D) -> ::std::result::Result<Self, D::Error>\n    where\n        D: ::serde::Deserializer<'de>,\n    {{\n        struct {visitor};\n\n        impl<'de> ::serde::de::Visitor<'de> for {visitor} {{\n            type Value = {proto}Event;\n\n            fn expecting(&self, dsl_formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {{\n                dsl_formatter.write_str(\"expected a JSON object\")\n            }}\n\n            #[allow(clippy::too_many_lines)]\n            fn visit_map<M>(self, mut dsl_map: M) -> ::std::result::Result<{proto}Event, M::Error>\n            where\n                M: ::serde::de::MapAccess<'de>,\n            {{\n                use ::serde::de::Error as _;\n"
     );
-    emit_r6_exact_int(out);
-    emit_r6_shape_decoders(out, shapes);
+    let kit = emit_r7_decode_kit(out, names, shapes);
     let _ = writeln!(
         out,
-        "                let mut dsl_fields: BTreeMap<String, Box<serde_json::value::RawValue>> =\n                    BTreeMap::new();\n                while let Some(dsl_key) = dsl_map.next_key::<String>()? {{\n                    let dsl_value: Box<serde_json::value::RawValue> = dsl_map.next_value()?;\n                    dsl_fields.insert(dsl_key, dsl_value);\n                }}\n                let dsl_kind_raw = dsl_fields\n                    .get(\"kind\")\n                    .ok_or_else(|| M::Error::missing_field(\"kind\"))?;\n                let dsl_kind =\n                    serde_json::from_str::<String>(dsl_kind_raw.get()).map_err(M::Error::custom)?;\n                match dsl_kind.as_str() {{"
+        "                let mut dsl_fields: ::std::collections::BTreeMap<::std::string::String, ::std::boxed::Box<::serde_json::value::RawValue>> =\n                    ::std::collections::BTreeMap::new();\n                while let Some(dsl_key) = dsl_map.next_key::<::std::string::String>()? {{\n                    if dsl_key.contains('\\0') {{\n                        return Err(M::Error::custom(\"NUL character in JSON object key\"));\n                    }}\n                    let dsl_value: ::std::boxed::Box<::serde_json::value::RawValue> =\n                        dsl_map.next_value()?;\n                    {scan}(dsl_value.get()).map_err(M::Error::custom)?;\n                    dsl_fields.insert(dsl_key, dsl_value);\n                }}\n                let dsl_kind_raw = dsl_fields\n                    .get(\"kind\")\n                    .ok_or_else(|| M::Error::missing_field(\"kind\"))?;\n                let dsl_kind =\n                    ::serde_json::from_str::<::std::string::String>(dsl_kind_raw.get())\n                        .map_err(M::Error::custom)?;\n                match dsl_kind.as_str() {{",
+        scan = kit.wire_scan
     );
     for ev in &spec.events {
         let variant = to_pascal(&ev.name);
@@ -356,16 +778,17 @@ fn emit_rust_event_deserialize(out: &mut String, spec: &ProtocolSpec, shapes: &R
         for (fi, f) in ev.fields.iter().enumerate() {
             let shape = effective_field_shape(f);
             let sid = shapes.id_of(&shape);
+            let dec = &kit.decoders[sid];
             let wire_field = &f.name;
             if f.optional {
                 let _ = writeln!(
                     out,
-                    "                        let dsl_f{fi} = match dsl_fields.get(\"{wire_field}\") {{\n                            Some(dsl_raw) => dsl_r6_decode_t{sid}(dsl_raw).map_err(M::Error::custom)?,\n                            None => None,\n                        }};"
+                    "                        let dsl_f{fi} = match dsl_fields.get(\"{wire_field}\") {{\n                            Some(dsl_raw) => {dec}(dsl_raw).map_err(M::Error::custom)?,\n                            None => ::std::option::Option::None,\n                        }};"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "                        let dsl_f{fi} = if let Some(dsl_raw) = dsl_fields.get(\"{wire_field}\") {{\n                            dsl_r6_decode_t{sid}(dsl_raw).map_err(M::Error::custom)?\n                        }} else {{\n                            return Err(M::Error::missing_field(\"{wire_field}\"));\n                        }};"
+                    "                        let dsl_f{fi} = if let Some(dsl_raw) = dsl_fields.get(\"{wire_field}\") {{\n                            {dec}(dsl_raw).map_err(M::Error::custom)?\n                        }} else {{\n                            return Err(M::Error::missing_field(\"{wire_field}\"));\n                        }};"
                 );
             }
         }
@@ -383,31 +806,83 @@ fn emit_rust_event_deserialize(out: &mut String, spec: &ProtocolSpec, shapes: &R
     }
     let _ = writeln!(
         out,
-        "                    dsl_other => Err(M::Error::custom(format!(\n                        \"unknown event kind `{{dsl_other}}`\"\n                    ))),\n                }}\n            }}\n        }}\n\n        dsl_deserializer.deserialize_any({proto}EventVisitor)\n    }}\n}}\n"
+        "                    dsl_other => Err(M::Error::custom(::std::format!(\n                        \"unknown event kind `{{dsl_other}}`\"\n                    ))),\n                }}\n            }}\n        }}\n\n        dsl_deserializer.deserialize_any({visitor})\n    }}\n}}\n"
+    );
+}
+
+/// Emit the hand-written `Deserialize` impl for the folded view state
+/// (`WireBoard`, `SessionView`, `LandingView` and any user protocol state).
+///
+/// R7 P1 #3: state structs keep `Serialize`/`Debug`/`Clone`/… and the manual
+/// `Default`, but no longer derive `Deserialize`. State wire input passes
+/// through the SAME R7 kit as events — PG-first numeric admission, whole
+/// document string hygiene (surrogates/NUL), exact safe-integer proofs and
+/// per-shape decoders — so a persisted or externally supplied state snapshot
+/// cannot smuggle an out-of-bound token. Every state field is required in
+/// the object (the generator's own `Serialize` + `Default` always emit all
+/// fields); an absent key yields `missing field`, and an explicit JSON
+/// `null` reaches the `Option` shape decoder.
+#[allow(clippy::too_many_lines)] // the full visitor + field binding is one emitter
+fn emit_rust_state_deserialize(out: &mut String, spec: &ProtocolSpec, names: &mut R7NameAlloc) {
+    let state_name = &spec.state.name;
+    let shapes = R7Shapes::from_roots(spec.state.fields.iter().map(|sf| sf.ty.clone()));
+    let visitor = names.alloc_type(&format!("{state_name}Visitor"));
+    let _ = writeln!(
+        out,
+        "impl<'de> ::serde::Deserialize<'de> for {state_name} {{\n    #[allow(clippy::too_many_lines)]\n    fn deserialize<D>(dsl_deserializer: D) -> ::std::result::Result<Self, D::Error>\n    where\n        D: ::serde::Deserializer<'de>,\n    {{\n        struct {visitor};\n\n        impl<'de> ::serde::de::Visitor<'de> for {visitor} {{\n            type Value = {state_name};\n\n            fn expecting(&self, dsl_formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {{\n                dsl_formatter.write_str(\"expected a JSON object\")\n            }}\n\n            #[allow(clippy::too_many_lines, clippy::similar_names)]\n            fn visit_map<M>(self, mut dsl_map: M) -> ::std::result::Result<{state_name}, M::Error>\n            where\n                M: ::serde::de::MapAccess<'de>,\n            {{\n                use ::serde::de::Error as _;\n"
+    );
+    let kit = emit_r7_decode_kit(out, names, &shapes);
+    let _ = writeln!(
+        out,
+        "                let mut dsl_fields: ::std::collections::BTreeMap<::std::string::String, ::std::boxed::Box<::serde_json::value::RawValue>> =\n                    ::std::collections::BTreeMap::new();\n                while let Some(dsl_key) = dsl_map.next_key::<::std::string::String>()? {{\n                    if dsl_key.contains('\\0') {{\n                        return Err(M::Error::custom(\"NUL character in JSON object key\"));\n                    }}\n                    let dsl_value: ::std::boxed::Box<::serde_json::value::RawValue> =\n                        dsl_map.next_value()?;\n                    {scan}(dsl_value.get()).map_err(M::Error::custom)?;\n                    dsl_fields.insert(dsl_key, dsl_value);\n                }}\n",
+        scan = kit.wire_scan
+    );
+    for (fi, sf) in spec.state.fields.iter().enumerate() {
+        let sid = shapes.id_of(&sf.ty);
+        let dec = &kit.decoders[sid];
+        let wire_field = &sf.name;
+        let _ = writeln!(
+            out,
+            "                let dsl_sf{fi} = match dsl_fields.get(\"{wire_field}\") {{\n                    Some(dsl_raw) => {dec}(dsl_raw).map_err(M::Error::custom)?,\n                    None => return Err(M::Error::missing_field(\"{wire_field}\")),\n                }};"
+        );
+    }
+    let _ = writeln!(out, "                Ok({state_name} {{");
+    for (fi, sf) in spec.state.fields.iter().enumerate() {
+        let ident = rust_field_ident(&sf.name);
+        let _ = writeln!(out, "                    {ident}: dsl_sf{fi},");
+    }
+    let _ = writeln!(
+        out,
+        "                }})\n            }}\n        }}\n\n        dsl_deserializer.deserialize_any({visitor})\n    }}\n}}\n"
     );
 }
 
 /// Emit pure Rust `serde` types (`Event`, `State`, enums) and `apply()` reducer.
+///
+/// R7 P1 #4: the artifact has NO top-level `use` items — every path is fully
+/// qualified and every generated internal name is allocated through one
+/// unbounded [`R7NameAlloc`] seeded with the spec's own identifiers, so a
+/// spec that declares a colliding enum/field/visitor base still compiles.
 pub fn emit_rust(spec: &ProtocolSpec) -> String {
-    let shapes = R6EventShapes::from_spec(spec);
+    let mut names = R7NameAlloc::new(spec);
+    let event_shapes = R7Shapes::from_roots(
+        spec.events
+            .iter()
+            .flat_map(|ev| ev.fields.iter().map(effective_field_shape)),
+    );
     let mut out = String::new();
     let _ = writeln!(
         out,
         "// Generated by spawn-dsl FoldSpec ({} v{})",
         spec.name, spec.version
     );
-    let _ = writeln!(out, "use serde::{{Deserialize, Serialize}};");
-    // Brings `serde::de::Error::custom`/`missing_field` into scope for the
-    // hand-written Event visitor.
-    let _ = writeln!(out, "use serde::de::Error as _;");
-    // The Event visitor buffers raw field tokens in a BTreeMap.
-    let _ = writeln!(out, "use std::collections::BTreeMap;");
     let _ = writeln!(out);
 
     emit_rust_enums(&mut out, spec);
     emit_rust_events(&mut out, spec);
-    emit_rust_event_deserialize(&mut out, spec, &shapes);
+    emit_rust_event_deserialize(&mut out, spec, &mut names, &event_shapes);
     emit_rust_state(&mut out, spec);
+    emit_rust_state_deserialize(&mut out, spec, &mut names);
     emit_rust_apply(&mut out, spec);
     out
 }
@@ -416,7 +891,7 @@ fn emit_rust_enums(out: &mut String, spec: &ProtocolSpec) {
     for en in &spec.enums {
         let _ = writeln!(
             out,
-            "/// Protocol enum `{}`.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]\npub enum {} {{",
+            "/// Protocol enum `{}`.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, ::serde::Serialize, ::serde::Deserialize)]\npub enum {} {{",
             en.name, en.name
         );
         for v in &en.variants {
@@ -479,16 +954,17 @@ const RUST_KEYWORDS: &[&str] = &[
 
 /// Emit the wire event enum.
 ///
-/// The enum is `Serialize`-only: wire *decoding* is the hand-written
-/// exact-token `Deserialize` impl emitted by [`emit_rust_event_deserialize`]
-/// (R6 P1 #1), which captures every number's raw JSON token and enforces the
-/// safe-integer boundary at every nesting depth. Field types are exactly the
-/// effective event shapes decoded by the local `dsl_r6_decode_t<id>` family
-/// (`Option<T>` for the `optional` keyword, otherwise the declared type).
+/// The enum is `Serialize`-only: wire *decoding* is the hand-written R7
+/// exact-token `Deserialize` impl emitted by [`emit_rust_event_deserialize`],
+/// which captures every number's raw JSON token, runs the PG17 numeric
+/// admission predicate first and enforces the safe-integer boundary at every
+/// nesting depth. Field types are exactly the effective event shapes decoded
+/// by the allocated `dsl_r7_decode_t<id>` family (`Option<T>` for the
+/// `optional` keyword, otherwise the declared type).
 fn emit_rust_events(out: &mut String, spec: &ProtocolSpec) {
     let _ = writeln!(
         out,
-        "/// Wire events for the `{}` protocol.\n///\n/// Serialization uses the tagged enum representation; deserialization is\n/// the hand-written exact-token decoder emitted below (see the module docs).\n#[derive(Debug, Clone, PartialEq, Eq, Serialize)]\n#[serde(tag = \"kind\")]\npub enum {}Event {{",
+        "/// Wire events for the `{}` protocol.\n///\n/// Serialization uses the tagged enum representation; deserialization is\n/// the hand-written exact-token decoder emitted below (see the module docs).\n#[derive(Debug, Clone, PartialEq, Eq, ::serde::Serialize)]\n#[serde(tag = \"kind\")]\npub enum {}Event {{",
         spec.name, spec.name
     );
     for ev in &spec.events {
@@ -525,18 +1001,19 @@ fn emit_rust_events(out: &mut String, spec: &ProtocolSpec) {
     let _ = writeln!(out, "}}\n");
 }
 
-/// Emit the folded view state struct with a plain derived `Serialize`/
-/// `Deserialize` and the explicit `Default` built from the DSL defaults.
+/// Emit the folded view state struct with a plain derived `Serialize`, the
+/// explicit `Default` built from the DSL defaults, and the R7 hand-written
+/// `Deserialize` impl emitted by [`emit_rust_state_deserialize`].
 ///
-/// State JSON is only ever produced by this artifact's own `Serialize` path
-/// from already-decoded `i64`/`String`/… values, so the derived decoder is
-/// sufficient; the exact raw-token boundary is enforced on the wire Event
-/// input instead.
+/// R7 P1 #3: the state no longer derives `Deserialize`. State wire input
+/// (including `WireBoard` snapshots persisted or supplied by callers) goes
+/// through the same PG-first / wire-scan / exact-int kit as event input, so
+/// the numeric and string hygiene boundaries are identical on both paths.
 fn emit_rust_state(out: &mut String, spec: &ProtocolSpec) {
     let state_name = &spec.state.name;
     let _ = writeln!(
         out,
-        "/// Folded protocol view state `{state_name}`.\n#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]\npub struct {state_name} {{"
+        "/// Folded protocol view state `{state_name}`.\n#[derive(Debug, Clone, PartialEq, Eq, ::serde::Serialize)]\npub struct {state_name} {{"
     );
     for sf in &spec.state.fields {
         let ident = rust_field_ident(&sf.name);
@@ -803,13 +1280,21 @@ fn type_is_copy(ty: &TypeExpr, enums: &[EnumDecl]) -> bool {
     }
 }
 
+/// Render a DSL type as a fully-qualified Rust type.
+///
+/// R7 P1 #4: generated artifacts contain zero top-level `use` items, so
+/// every prelude path is written with the leading `::` crate-root form
+/// (`::std::string::String`, `::std::option::Option<…>`,
+/// `::std::vec::Vec<…>`). Protocol `Named` types are emitted at the same
+/// module scope as the artifact and stay bare; the artifact-wide
+/// [`R7NameAlloc`] guarantees no generated local name collides with them.
 fn rust_type(ty: &TypeExpr) -> String {
     match ty {
-        TypeExpr::String | TypeExpr::CommitId => "String".to_string(),
+        TypeExpr::String | TypeExpr::CommitId => "::std::string::String".to_string(),
         TypeExpr::Int | TypeExpr::TimestampMs => "i64".to_string(),
         TypeExpr::Bool => "bool".to_string(),
-        TypeExpr::Option(inner) => format!("Option<{}>", rust_type(inner)),
-        TypeExpr::List(inner) => format!("Vec<{}>", rust_type(inner)),
+        TypeExpr::Option(inner) => format!("::std::option::Option<{}>", rust_type(inner)),
+        TypeExpr::List(inner) => format!("::std::vec::Vec<{}>", rust_type(inner)),
         TypeExpr::Named(name) => name.clone(),
     }
 }
@@ -1320,7 +1805,7 @@ mod tests {
     }
 
     #[test]
-    fn emit_rust_uses_function_local_raw_token_decoder() {
+    fn emit_rust_r7_kit_is_fully_qualified_allocated_and_hygienic() {
         let src = r"
 protocol RustBoundaryProbe version 1 {
     enum WirePhase { Idle, Working, Done }
@@ -1341,35 +1826,93 @@ protocol RustBoundaryProbe version 1 {
         let spec = crate::fold::parser::parse_fold_spec(src).expect("probe parses");
         let rust = emit_rust(&spec);
 
-        // R6 scheme: RawValue capture, BTreeMap field buffer, hand-written
-        // map visitor and the exact decimal token parser.
-        assert!(rust.contains("use serde::de::Error as _;"));
-        assert!(rust.contains("use std::collections::BTreeMap;"));
-        assert!(rust.contains("serde_json::value::RawValue"));
-        assert!(rust.contains("fn dsl_r6_exact_int(dsl_token: &str) -> Result<i64, String>"));
-        assert!(rust.contains(
-            "fn dsl_r6_decode_t0(dsl_raw: &serde_json::value::RawValue) -> Result<i64, String>"
-        ));
-        assert!(rust.contains("impl<'de> serde::Deserialize<'de> for RustBoundaryProbeEvent"));
+        // R7 P1 #4: ZERO top-level `use` items — every path is FQ. The only
+        // `use` is the function-local `use ::serde::de::Error as _;` inside
+        // each visitor's visit_map.
+        for line in rust.lines() {
+            assert!(
+                !line.starts_with("use "),
+                "artifact must have no top-level use item: {line}"
+            );
+        }
+        assert!(rust.contains("use ::serde::de::Error as _;"));
+        assert!(rust.contains("impl<'de> ::serde::Deserialize<'de> for RustBoundaryProbeEvent"));
         assert!(rust.contains("struct RustBoundaryProbeEventVisitor;"));
-        assert!(rust.contains("deserializer.deserialize_any(RustBoundaryProbeEventVisitor)"));
-        // The safe-domain message is embedded in the exact-int decoder.
+        assert!(rust.contains("dsl_deserializer.deserialize_any(RustBoundaryProbeEventVisitor)"));
+        assert!(rust.contains("impl<'de> ::serde::Deserialize<'de> for Board"));
+        assert!(rust.contains("struct BoardVisitor;"));
+        assert!(rust.contains("dsl_deserializer.deserialize_any(BoardVisitor)"));
+
+        // FQ derive paths; the state struct is Serialize-only (hand-written
+        // Deserialize impl below), while the protocol enum keeps both.
+        assert!(rust.contains(
+            "#[derive(Debug, Clone, Copy, PartialEq, Eq, ::serde::Serialize, ::serde::Deserialize)]\npub enum WirePhase"
+        ));
+        assert!(rust.contains(
+            "#[derive(Debug, Clone, PartialEq, Eq, ::serde::Serialize)]\npub struct Board {"
+        ));
+        assert!(!rust.contains("::serde::Deserialize)]\npub struct Board"));
+        assert!(rust.contains(
+            "#[derive(Debug, Clone, PartialEq, Eq, ::serde::Serialize)]\n#[serde(tag = \"kind\")]\npub enum RustBoundaryProbeEvent"
+        ));
+
+        // R7 P1 #1: PG17 admission predicate runs first with the stable
+        // diagnostic substring shared with the TS/SQL boundaries.
+        assert!(rust.contains(
+            "fn dsl_r7_pg_number_ok(dsl_token: &str) -> ::std::result::Result<(), ::std::string::String>"
+        ));
+        assert!(rust.contains("exceeds the PostgreSQL numeric limits (exponent)"));
+        assert!(rust.contains("exceeds the PostgreSQL numeric limits (scale)"));
+        assert!(rust.contains("exceeds the PostgreSQL numeric limits (weight)"));
+
+        // R7 P1 #2: whole-document wire scanner with escape-aware string
+        // decode, NUL rejection and number -> PG predicate routing.
+        assert!(rust.contains(
+            "fn dsl_r7_wire_scan(dsl_text: &str) -> ::std::result::Result<(), ::std::string::String>"
+        ));
+        assert!(rust.contains("NUL character in JSON string literal"));
+        assert!(rust.contains("NUL character in JSON object key"));
+        assert!(rust.contains("::serde_json::from_str::<::std::string::String>(dsl_slice)"));
+
+        // R7 exact-int proof is PG-first and FQ.
+        assert!(rust.contains(
+            "fn dsl_r7_exact_int(dsl_token: &str) -> ::std::result::Result<i64, ::std::string::String>"
+        ));
+        assert!(rust.contains("dsl_r7_pg_number_ok(dsl_token)?;"));
         assert!(rust.contains("safe-integer range [-9007199254740991, 9007199254740991]"));
-        // F7 mapped identifiers and raw wire renames survive on the
-        // Serialize-only event enum with plain field types.
+
+        // All shape decoders are allocated/FQ; t0 is the Int leaf.
+        assert!(rust.contains(
+            "fn dsl_r7_decode_t0(dsl_raw: &::serde_json::value::RawValue) -> ::std::result::Result<i64, ::std::string::String>"
+        ));
+        assert!(rust.contains(
+            "::std::collections::BTreeMap<::std::string::String, ::std::boxed::Box<::serde_json::value::RawValue>>"
+        ));
+        assert!(rust.contains("::serde_json::value::RawValue"));
+
+        // FQ field types and F7 mapped identifiers / raw wire renames.
         assert!(rust.contains("self_: i64,"));
         assert!(rust.contains("#[serde(rename = \"self\")]"));
-        assert!(rust.contains("r#gen: String,"));
+        assert!(rust.contains("r#gen: ::std::string::String,"));
         assert!(rust.contains("#[serde(rename = \"gen\")]"));
+        assert!(rust.contains("phases: ::std::vec::Vec<WirePhase>,"));
+        assert!(rust.contains("maybe: ::std::option::Option<i64>,"));
+        assert!(rust.contains("note: ::std::option::Option<::std::string::String>,"));
+
         // Presence rules: required explicit Option keeps the missing-field
         // diagnostic; the `optional` keyword binds absence to None.
         assert!(rust.contains("M::Error::missing_field(\"maybe\")"));
-        assert!(rust.contains("None => None,"));
-        // Recursive shapes route through child decoders.
-        assert!(rust.contains("dsl_r6_decode_t"));
-        // R6 P1 #3: ZERO column-0 helper items — every dsl_/Dsl helper is
-        // nested inside the visitor method. A top-level `fn dsl_`/`struct Dsl`
-        // would collide with user items when the artifact is `include!`d.
+        assert!(rust.contains("None => ::std::option::Option::None,"));
+        // State fields are ALL required by the hand-written state visitor.
+        assert!(rust.contains("M::Error::missing_field(\"n\")"));
+        assert!(rust.contains("M::Error::missing_field(\"grid\")"));
+
+        // Recursive shapes route through allocated child decoders.
+        assert!(rust.contains("dsl_r7_decode_t"));
+
+        // R7 P1 #4: ZERO column-0 helper items — every dsl_ helper is nested
+        // inside a visitor method. A top-level `fn dsl_`/`struct Dsl` would
+        // collide with user items when the artifact is `include!`d.
         for line in rust.lines() {
             let top_level_helper = line.starts_with("fn dsl_")
                 || line.starts_with("struct Dsl")
@@ -1377,7 +1920,8 @@ protocol RustBoundaryProbe version 1 {
                 || line.starts_with("trait Dsl");
             assert!(!top_level_helper, "top-level helper item leaked: {line}");
         }
-        // The old f64-aware wrapper/checker scheme is gone entirely.
+        // The old R6 names and the even older f64-aware scheme are gone.
+        assert!(!rust.contains("dsl_r6_"));
         assert!(!rust.contains("dsl_check_t"));
         assert!(!rust.contains("dsl_deser_t"));
         assert!(!rust.contains("DslListVisitor"));
@@ -1385,5 +1929,106 @@ protocol RustBoundaryProbe version 1 {
         assert!(!rust.contains("visit_f64"));
         assert!(!rust.contains("deserialize_with"));
         assert!(!rust.contains("SerdeHelper"));
+    }
+
+    #[test]
+    fn r7_name_allocator_is_unbounded_and_seeds_spec_identifiers() {
+        let src = r"
+protocol Demo version 1 {
+    enum DemoEventVisitor { Alpha, Beta }
+    event x { f: DemoEventVisitor; }
+    state DemoState { v: DemoEventVisitor = DemoEventVisitor.Alpha; }
+}
+";
+        let spec = crate::fold::parser::parse_fold_spec(src).expect("demo parses");
+        let mut names = R7NameAlloc::new(&spec);
+        // The spec enum owns the bare visitor base → the snake-oriented
+        // allocator suffixes with `_0` (used for function/local names).
+        assert_eq!(names.alloc("DemoEventVisitor"), "DemoEventVisitor_0");
+        assert_eq!(names.alloc("DemoEventVisitor"), "DemoEventVisitor_1");
+        // Type names use the CamelCase-legal direct-digit suffix so the
+        // emitted struct stays `non_camel_case_types`-clean under
+        // `rustc --edition 2024 -D warnings`.
+        let mut type_names = R7NameAlloc::new(&spec);
+        assert_eq!(
+            type_names.alloc_type("DemoEventVisitor"),
+            "DemoEventVisitor0"
+        );
+        assert_eq!(
+            type_names.alloc_type("DemoEventVisitor"),
+            "DemoEventVisitor1"
+        );
+        assert_eq!(
+            type_names.alloc_type("DemoStateVisitor"),
+            "DemoStateVisitor"
+        );
+        // A free internal base keeps its canonical name.
+        assert_eq!(names.alloc("dsl_r7_pg_number_ok"), "dsl_r7_pg_number_ok");
+        // Seeded public protocol/state names are taken too.
+        assert_eq!(names.alloc("Demo"), "Demo_0");
+        assert_eq!(names.alloc("DemoState"), "DemoState_0");
+    }
+
+    #[test]
+    fn emit_rust_demo_collision_renames_local_visitor_but_keeps_spec_enum() {
+        let src = r"
+protocol Demo version 1 {
+    enum DemoEventVisitor { Alpha, Beta }
+    event x { f: DemoEventVisitor; n: Int; }
+    state DemoState { v: DemoEventVisitor = DemoEventVisitor.Alpha; n: Int = 0; }
+}
+";
+        let spec = crate::fold::parser::parse_fold_spec(src).expect("demo parses");
+        let rust = emit_rust(&spec);
+        // The module-scope spec enum is emitted under its declared name with
+        // the FQ derive paths.
+        assert!(rust.contains("pub enum DemoEventVisitor {"));
+        assert!(rust.contains(
+            "#[derive(Debug, Clone, Copy, PartialEq, Eq, ::serde::Serialize, ::serde::Deserialize)]"
+        ));
+        // The function-local Event visitor cannot shadow the enum in the
+        // Named decoder path, so it is allocated the CamelCase-legal `0`
+        // suffix (`DemoEventVisitor0`, never `DemoEventVisitor_0`, which
+        // would trip `non_camel_case_types` under `-D warnings`).
+        assert!(rust.contains("struct DemoEventVisitor0;"));
+        assert!(rust.contains("deserialize_any(DemoEventVisitor0)"));
+        assert!(!rust.contains("DemoEventVisitor_0"));
+        // The Named field decoder still resolves the module enum by its bare
+        // spec name (no local item of that name remains in scope).
+        assert!(rust.contains("::serde_json::from_str::<DemoEventVisitor>(dsl_raw.get())"));
+        // No top-level use items anywhere.
+        for line in rust.lines() {
+            assert!(!line.starts_with("use "), "top-level use leaked: {line}");
+        }
+    }
+
+    #[test]
+    fn emit_rust_heartbeat_omits_exact_int_kit_when_no_int_family() {
+        let src = r"
+protocol Heartbeat version 1 {
+    state Alive { ok: Bool = false; }
+    event ping {}
+    fold on ping {
+        set ok = true;
+    }
+}
+";
+        let spec = crate::fold::parser::parse_fold_spec(src).expect("heartbeat parses");
+        let rust = emit_rust(&spec);
+        // P1 #5: the exact safe-integer proof is conditional on an Int /
+        // TimestampMs shape at any depth; a Bool-only protocol emits none of
+        // the exact-int name or marker.
+        assert!(!rust.contains("dsl_r7_exact_int"));
+        // The PG predicate + wire scanner remain (kind/string hygiene and the
+        // shared kit shape), and the Bool decoder is present.
+        assert!(rust.contains("fn dsl_r7_pg_number_ok("));
+        assert!(rust.contains("fn dsl_r7_wire_scan("));
+        assert!(rust.contains("::serde_json::from_str::<bool>(dsl_raw.get())"));
+        // The fold reducer still flips the Bool state.
+        assert!(rust.contains("self.ok = true;"));
+        // Zero top-level use items.
+        for line in rust.lines() {
+            assert!(!line.starts_with("use "), "top-level use leaked: {line}");
+        }
     }
 }

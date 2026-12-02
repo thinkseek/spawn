@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 
 import {
@@ -12,6 +17,16 @@ import {
 // R6 Codex R5 P1 #2: the TypeScript boundary must capture each number's
 // exact RFC 8259 token and run the same decimal proof as the Rust
 // `dsl_r6_exact_int` / SQL numeric checker before producing a JS number.
+//
+// R7 Codex R6 closures added below:
+//  P1#1 PG17 numeric admission predicate is the FIRST stage on every number
+//       token (whole-document scan, including ignored/nested values);
+//  P1#2 whole-wire string hygiene (paired surrogates, NUL, key scan);
+//  P1#4 generator name-allocation collisions proven via CLI + strict tsc;
+//  P1#5 conditional exact-int kit on a no-Int Heartbeat spec;
+//  P1#6 computed `__proto__` keys on every emitted literal/read;
+//  P2a  type-directed -0 canon wraps through Option/List;
+//  P2b  128-deep JSON nesting guard.
 
 const BAD_TOKENS = [
   "1.00000000000000001", // 17 fractional digits: non-integral exact value
@@ -275,4 +290,492 @@ test("r6 TS is*Event accepts a well-formed boundary payload object", () => {
     isR1WireEdgeEvent({ kind: "workStarted", taskId: "not-an-int", workLabel: "w", altLabel: null, tags: [] }),
     false,
   );
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// R7 Codex R6 closures (PR #449 R7)
+// ───────────────────────────────────────────────────────────────────────────
+
+const WEB_TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = join(WEB_TEST_DIR, "..", "..");
+
+function assertPgLimitError(fn: () => unknown, token: string, suffix: RegExp): void {
+  assert.throws(
+    fn,
+    (err: unknown) =>
+      err instanceof SyntaxError &&
+      /exceeds the PostgreSQL numeric limits/.test((err as Error).message) &&
+      suffix.test((err as Error).message),
+    `token ${token} must fail the PG17 numeric admission predicate with ${suffix}`,
+  );
+}
+
+test("r7 TS P1#1 PG17 numeric limits reject out-of-range tokens with shared suffixes", () => {
+  assertPgLimitError(() => parse(workStartedJson("0e-16384")), "0e-16384", /\(scale\)/);
+  assertPgLimitError(() => parse(workStartedJson("0.0e-16383")), "0.0e-16383", /\(scale\)/);
+  assertPgLimitError(() => parse(workStartedJson("1e131072")), "1e131072", /\(weight\)/);
+
+  // Million-digit significand with a huge negative exponent: the saturating
+  // exponent accumulator keeps this linear; the scale gate rejects it.
+  const big1m = `1${"0".repeat(1_000_000)}e-1000001`;
+  assertPgLimitError(() => parse(workStartedJson(big1m)), "big1m", /PostgreSQL numeric limits/);
+
+  // Million-digit exponent magnitude with nonzero digits trips the
+  // saturated exponent cap (suffix `(exponent)`).
+  const bigExp = `1e${"1".repeat(1_000_000)}`;
+  assertPgLimitError(() => parse(workStartedJson(bigExp)), "bigExp", /\(exponent\)/);
+});
+
+test("r7 TS P1#1 PG boundary zero is accepted; PG-admissible tokens still reach safe-int", () => {
+  const boundary = parse(workStartedJson("0e-16383"));
+  assert.equal(boundary.kind, "workStarted");
+  if (boundary.kind !== "workStarted") throw new Error("narrowing");
+  assert.equal(boundary.taskId, 0);
+  assert.ok(Object.is(boundary.taskId, 0), "0e-16383 must decode to canonical +0");
+
+  // 1e131071 has PG weight 32767 (the admitted maximum) so it passes the
+  // PG predicate and must die at the second-stage safe-integer proof.
+  assert.throws(
+    () => parse(workStartedJson("1e131071")),
+    (err: unknown) =>
+      err instanceof RangeError &&
+      /safe-integer range/.test((err as Error).message) &&
+      !/PostgreSQL numeric limits/.test((err as Error).message),
+    "1e131071 must reach the safe-integer stage",
+  );
+
+  // The four R6 BAD_TOKENS are PG-admissible and remain safe-range failures.
+  for (const token of BAD_TOKENS) {
+    assert.throws(
+      () => parse(workStartedJson(token)),
+      (err: unknown) =>
+        err instanceof RangeError &&
+        /safe-integer range/.test((err as Error).message) &&
+        !/PostgreSQL numeric limits/.test((err as Error).message),
+      `R6 BAD_TOKEN ${token} must pass PG and fail safe-integer`,
+    );
+  }
+});
+
+test("r7 TS P1#1 PG scan covers ignored and nested number positions", () => {
+  // An extreme number in an unknown/ignored field of a fieldless event is
+  // still tokenized and PG-checked by the whole-document parser.
+  assertPgLimitError(
+    () => parse('{"kind":"clearLabel","ignored":0e-16384}'),
+    "ignored scale",
+    /\(scale\)/,
+  );
+  // A number inside a List<String> slot is scanned before string decoding.
+  assertPgLimitError(
+    () => parse('{"kind":"workStarted","taskId":1,"workLabel":"w","altLabel":null,"tags":["x",1e-16384]}'),
+    "tags number",
+    /\(scale\)/,
+  );
+  // Extreme weight inside a nested unknown object value.
+  assertPgLimitError(
+    () => parse('{"kind":"clearLabel","nested":{"x":1e131072}}'),
+    "nested weight",
+    /\(weight\)/,
+  );
+});
+
+test("r7 TS P1#2 strict parser rejects lone surrogates and NUL escapes", () => {
+  const relabelJson = (rawStringEscape: string): string =>
+    `{"kind":"relabel","newLabel":"${rawStringEscape}"}`;
+  // The arguments below contain doubled backslashes so the JSON TEXT fed to
+  // the parser carries the raw `\uXXXX` escape sequence.
+  assert.throws(() => parse(relabelJson("\\ud800")), /unpaired high surrogate/);
+  assert.throws(() => parse(relabelJson("\\udc00")), /unpaired low surrogate/);
+  assert.throws(() => parse(relabelJson("\\ud83d\\ud800")), /unpaired high surrogate/);
+  assert.throws(() => parse(relabelJson("a\\u0000b")), /NUL character/);
+  // A literal NUL byte in the JSON text hits the <0x20 control check.
+  assert.throws(
+    () => parse('{"kind":"relabel","newLabel":"a\0b"}'),
+    /control character|NUL/,
+  );
+  // Escaped NUL in an object key goes through the same string-literal kit.
+  assert.throws(() => parse('{"kind":"clearLabel","a\\u0000b":1}'), /NUL character/);
+
+  // A properly paired surrogate (U+1F600 😀) is accepted and decoded.
+  const emoji = parse(relabelJson("\\ud83d\\ude00"));
+  assert.equal(emoji.kind, "relabel");
+  if (emoji.kind !== "relabel") throw new Error("narrowing");
+  assert.equal(emoji.newLabel, "😀");
+  assert.equal(emoji.newLabel.length, 2);
+  assert.equal(emoji.newLabel.charCodeAt(0), 0xd83d);
+  assert.equal(emoji.newLabel.charCodeAt(1), 0xde00);
+});
+
+test("r7 TS P1#2 is*Event whole-document guard rejects hygiene violations", () => {
+  assert.equal(isR1WireEdgeEvent({ kind: "relabel", newLabel: "\ud800" }), false);
+  assert.equal(isR1WireEdgeEvent({ kind: "relabel", newLabel: "\udc00" }), false);
+  assert.equal(isR1WireEdgeEvent({ kind: "relabel", newLabel: "a\0b" }), false);
+
+  // JSON.parse turns the escapes into actual bad chars in keys/values; the
+  // wireDocOk key+value scan must reject them before any kind decoder.
+  const nulKeyDoc = JSON.parse('{"kind":"clearLabel","bad\\u0000key":1}') as unknown;
+  assert.equal(isR1WireEdgeEvent(nulKeyDoc), false);
+  const loneKeyDoc = JSON.parse('{"kind":"clearLabel","bad\\ud800key":1}') as unknown;
+  assert.equal(isR1WireEdgeEvent(loneKeyDoc), false);
+  const loneValueDoc = JSON.parse('{"kind":"relabel","newLabel":"bad\\ud800value"}') as unknown;
+  assert.equal(isR1WireEdgeEvent(loneValueDoc), false);
+
+  // Paired emoji in values and tags passes the guard.
+  assert.equal(isR1WireEdgeEvent({ kind: "relabel", newLabel: "😀" }), true);
+  assert.equal(
+    isR1WireEdgeEvent({
+      kind: "workStarted",
+      taskId: 1,
+      workLabel: "w😀",
+      altLabel: null,
+      tags: ["t😀"],
+    }),
+    true,
+  );
+});
+
+test("r7 TS P2a type-directed -0 canon wraps List<Int> and Option<Int> paths", () => {
+  // RAW `-0` token text is required: JSON.stringify({ x: -0 }) serializes
+  // as `"0"` and would never reach the -0-preserving decoder/wrap paths.
+  const rawIntList =
+    '{"kind":"intListProbe","nums":[-0,1],"when_ms":-0,"maybe_ms":-0,' +
+    '"maybe_count":-0,"maybe_extra":1,"stamps":[-0]}';
+
+  // Parse-stage exact decoder canonicalizes every integer-family token.
+  const parsed = parse(rawIntList);
+  assert.equal(parsed.kind, "intListProbe");
+  if (parsed.kind !== "intListProbe") throw new Error("narrowing");
+  assert.ok(Object.is(parsed.nums[0], 0), "parse nums[0] is canonical +0");
+  assert.ok(!Object.is(parsed.nums[0], -0));
+  assert.ok(Object.is(parsed.when_ms, 0), "parse when_ms +0");
+  assert.ok(Object.is(parsed.maybe_ms, 0), "parse maybe_ms +0");
+  assert.ok(Object.is(parsed.maybe_count, 0), "parse maybe_count +0");
+  assert.ok(Object.is(parsed.stamps[0], 0), "parse stamps[0] +0");
+
+  // Guard + apply path: JSON.parse preserves JS -0 in the live values, and
+  // the emitted type-directed IIFE/.map canon wraps must normalize targets.
+  const live = JSON.parse(rawIntList) as unknown;
+  assert.equal(isR1WireEdgeEvent(live), true);
+  const liveEvent = live as R1WireEdgeEvent;
+  if (liveEvent.kind !== "intListProbe") throw new Error("narrowing");
+  assert.ok(Object.is(liveEvent.nums[0], -0), "fixture must preserve raw -0");
+  const next = applyR1WireEdgeEvent(defaultWireBoard(), liveEvent);
+  assert.ok(Object.is(next.num_list?.[0], 0), "state.num_list[0] canonical +0");
+  assert.ok(!Object.is(next.num_list?.[0], -0));
+  assert.ok(Object.is(next.last_ms, 0), "state.last_ms +0");
+  assert.ok(Object.is(next.maybe_ms_state, 0), "state.maybe_ms_state +0");
+  assert.ok(Object.is(next.opt_count, 0), "state.opt_count +0");
+  assert.ok(Object.is(next.stamp_list?.[0], 0), "state.stamp_list[0] +0");
+
+  // Option<List<Int>> probe: raw -0 inside maybe_nums on both paths.
+  const rawOptList = '{"kind":"optListProbe","maybe_nums":[-0]}';
+  const optParsed = parse(rawOptList);
+  assert.equal(optParsed.kind, "optListProbe");
+  if (optParsed.kind !== "optListProbe") throw new Error("narrowing");
+  assert.ok(Object.is(optParsed.maybe_nums?.[0], 0), "parse maybe_nums[0] +0");
+  const optLive = JSON.parse(rawOptList) as unknown;
+  assert.equal(isR1WireEdgeEvent(optLive), true);
+  const optNext = applyR1WireEdgeEvent(defaultWireBoard(), optLive as R1WireEdgeEvent);
+  assert.ok(Object.is(optNext.num_list?.[0], 0), "optList -> num_list[0] +0");
+  assert.ok(!Object.is(optNext.num_list?.[0], -0));
+
+  // Explicit null Options and empty Lists stay null/empty through the wraps.
+  const nullOpt = applyR1WireEdgeEvent(defaultWireBoard(), parse(intListJson("null", "")));
+  assert.equal(nullOpt.opt_count, null);
+  assert.equal(nullOpt.maybe_ms_state, null);
+  assert.deepEqual(nullOpt.num_list, []);
+  assert.deepEqual(nullOpt.stamp_list, []);
+});
+
+test("r7 TS P2b nesting depth guard rejects more than 128 levels", () => {
+  const tooDeep = "[".repeat(5000) + "]".repeat(5000);
+  assert.throws(() => parse(tooDeep), /JSON nesting depth exceeded/);
+  const depth129 = "[".repeat(129) + "0" + "]".repeat(129);
+  assert.throws(() => parse(depth129), /JSON nesting depth exceeded/);
+  // Exactly 128 nested arrays pass the depth counter; the event wrapper then
+  // rejects the array root (root must be a plain object), not the guard.
+  const depth128 = "[".repeat(128) + "0" + "]".repeat(128);
+  assert.throws(
+    () => parse(depth128),
+    (err: unknown) =>
+      err instanceof SyntaxError &&
+      /root must be a plain object/.test((err as Error).message) &&
+      !/JSON nesting depth exceeded/.test((err as Error).message),
+    "depth 128 is admitted by the depth counter and fails only as root",
+  );
+});
+
+// ── Generator-level synthetic proofs (CLI generate -> strict tsc -> runtime) ──
+
+const R7_PROTO_KEY_SPEC = `protocol R7ProtoKey version 1 {
+    // R7 P1 #6: a wire field literally named \`__proto__\` must be emitted as
+    // a COMPUTED property key on every target so prototype pollution cannot
+    // hijack the parse/apply/default object literals.
+    event protoProbe {
+        __proto__: String;
+        label: String;
+    }
+
+    state ProtoBoard {
+        __proto__: String = "base";
+        label: String = "init";
+    }
+
+    fold on protoProbe {
+        set __proto__ = event.__proto__;
+        set label = event.label;
+    }
+}
+`;
+
+const R7_NAME_COLLISION_SPEC = `protocol R7Collide version 1 {
+    // R7 P1 #4: spec-declared identifiers deliberately collide with the
+    // generator's allocated internal names:
+    //  - \`DslNumToken\` is the TS number-token wrapper TYPE base name; the
+    //    allocator must rename the internal type to \`DslNumToken_0\` while
+    //    keeping the spec enum export \`DslNumToken\`.
+    //  - \`R7CollideEventVisitor\` is the Rust hand-written event visitor
+    //    struct base name; the Rust allocator uses the CamelCase direct-digit
+    //    suffix \`R7CollideEventVisitor0\` (proven in the Rust integration
+    //    test under bare rustc -D warnings).
+    enum DslNumToken { Alpha, Beta }
+
+    enum R7CollideEventVisitor { One, Two }
+
+    event collideProbe {
+        n: Int;
+        tok: DslNumToken;
+    }
+
+    state CollideBoard {
+        count: Int = 0;
+        phase: R7CollideEventVisitor = R7CollideEventVisitor.One;
+    }
+
+    fold on collideProbe {
+        set count = event.n;
+    }
+}
+`;
+
+const R7_HEARTBEAT_SPEC = `protocol R7Heartbeat version 1 {
+    // R7 P1 #5: a spec with NO Int/TimestampMs anywhere must omit the
+    // conditional exact-int kit (\`dslExactInt\`) and the canon helper
+    // (\`dslCanonInt\`), yet still pass strict tsc and behave at runtime
+    // (ping flips ok to true).
+    state Alive {
+        ok: Bool = false;
+    }
+
+    event ping {
+    }
+
+    fold on ping {
+        set ok = true;
+    }
+}
+`;
+
+function resolveSpawnDslBin(): string | null {
+  const candidates: Array<string | undefined> = [
+    process.env.SPAWN_DSL_BIN,
+    process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, "debug", "spawn-dsl") : undefined,
+    join(REPO_ROOT, "target", "debug", "spawn-dsl"),
+    join(REPO_ROOT, "..", "target-w2-dsl", "debug", "spawn-dsl"),
+    join(REPO_ROOT, "..", "target", "debug", "spawn-dsl"),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function runFoldCompile(specPath: string, outDir: string): void {
+  const args = ["fold", "compile", specPath, "--out-dir", outDir];
+  const bin = resolveSpawnDslBin();
+  if (bin) {
+    execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    return;
+  }
+  // Portable fallback: build/run the generator through cargo from the repo.
+  execFileSync(
+    "cargo",
+    ["run", "--offline", "--locked", "-q", "-p", "spawn-dsl", "--", ...args],
+    { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  );
+}
+
+function runStrictTscProof(tsPath: string): void {
+  const tscJs = join(REPO_ROOT, "web", "node_modules", "typescript", "bin", "tsc");
+  try {
+    execFileSync(
+      process.execPath,
+      [
+        tscJs,
+        "--noEmit",
+        "--strict",
+        "--noUnusedLocals",
+        "--noUnusedParameters",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+        "--moduleResolution",
+        "bundler",
+        "--isolatedModules",
+        "--skipLibCheck",
+        tsPath,
+      ],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+  } catch (error) {
+    const e = error as { stdout?: unknown; stderr?: unknown; message?: string };
+    const detail = [e.stdout, e.stderr]
+      .map((chunk) => (typeof chunk === "string" ? chunk : ""))
+      .filter((chunk) => chunk.length > 0)
+      .join("\n");
+    const fallback = e.message ?? String(error);
+    throw new Error(`strict tsc proof failed for generated artifact ${tsPath}:\n${detail || fallback}`);
+  }
+}
+
+interface SyntheticTsArtifact {
+  dir: string;
+  tsPath: string;
+  source: string;
+  mod: Record<string, any>;
+}
+
+async function compileSyntheticTs(specSource: string, stem: string): Promise<SyntheticTsArtifact> {
+  const dir = mkdtempSync(join(tmpdir(), `r7-web-${stem}-`));
+  const specPath = join(dir, `${stem}.fold`);
+  const outDir = join(dir, "out");
+  writeFileSync(specPath, specSource, "utf8");
+  try {
+    runFoldCompile(specPath, outDir);
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    const e = error as { stderr?: unknown; message?: string };
+    const stderr = typeof e.stderr === "string" ? e.stderr : "";
+    throw new Error(
+      `synthetic fold compile failed for ${stem}: ${e.message ?? String(error)}\n${stderr}`,
+    );
+  }
+  const tsPath = join(outDir, `${stem}.ts`);
+  if (!existsSync(tsPath)) {
+    rmSync(dir, { recursive: true, force: true });
+    throw new Error(`expected generated TypeScript at ${tsPath}`);
+  }
+  const source = readFileSync(tsPath, "utf8");
+  runStrictTscProof(tsPath);
+  const mod = (await import(pathToFileURL(tsPath).href)) as Record<string, any>;
+  return { dir, tsPath, source, mod };
+}
+
+test("r7 synthetic P1#6 strict-tsc proof: computed __proto__ keys never pollute", async () => {
+  const art = await compileSyntheticTs(R7_PROTO_KEY_SPEC, "r7_proto_key");
+  try {
+    // All three runtime literal sites use the computed form.
+    assert.match(art.source, /\["__proto__"\]: "base"/);
+    assert.match(art.source, /\["__proto__"\]: dslF0/);
+    assert.match(art.source, /\["__proto__"\]: event\["__proto__"\]/);
+
+    const m = art.mod;
+    const guardDoc = JSON.parse('{"kind":"protoProbe","__proto__":"value","label":"L"}') as unknown;
+    assert.equal(m.isR7ProtoKeyEvent(guardDoc), true);
+    assert.ok(Object.hasOwn(guardDoc as object, "__proto__"));
+    assert.equal((guardDoc as Record<string, string>)["__proto__"], "value");
+    assert.equal(Object.getPrototypeOf(guardDoc), Object.prototype);
+
+    const parsed = m.parseR7ProtoKeyEventJson(
+      '{"kind":"protoProbe","__proto__":"value","label":"L"}',
+    );
+    assert.ok(Object.hasOwn(parsed, "__proto__"));
+    assert.equal(parsed["__proto__"], "value");
+    assert.equal(parsed.label, "L");
+    assert.equal(Object.getPrototypeOf(parsed), Object.prototype);
+
+    const board = m.defaultProtoBoard();
+    assert.ok(Object.hasOwn(board, "__proto__"));
+    assert.equal(board["__proto__"], "base");
+    assert.equal(board.label, "init");
+    assert.equal(Object.getPrototypeOf(board), Object.prototype);
+
+    const injected = m.parseR7ProtoKeyEventJson(
+      '{"kind":"protoProbe","__proto__":"injected","label":"M"}',
+    );
+    const next = m.applyR7ProtoKeyEvent(m.defaultProtoBoard(), injected);
+    assert.ok(Object.hasOwn(next, "__proto__"));
+    assert.equal(next["__proto__"], "injected");
+    assert.equal(next.label, "M");
+    assert.equal(Object.getPrototypeOf(next), Object.prototype);
+    assert.equal((Object.prototype as Record<string, unknown>).polluted, undefined);
+  } finally {
+    rmSync(art.dir, { recursive: true, force: true });
+  }
+});
+
+test("r7 synthetic P1#4 strict-tsc proof: allocator collision keeps spec export", async () => {
+  const art = await compileSyntheticTs(R7_NAME_COLLISION_SPEC, "r7_name_collision");
+  try {
+    // The spec enum export keeps the declared name; the internal number-token
+    // wrapper type is allocated the `_0` suffix.
+    assert.match(art.source, /export type DslNumToken = "alpha" \| "beta";/);
+    assert.match(art.source, /type DslNumToken_0 = \{ readonly \[dslNumSym\]: string \};/);
+    assert.doesNotMatch(
+      art.source,
+      /(?:^|\n)type DslNumToken = \{ readonly \[dslNumSym\]: string \};/,
+    );
+
+    const m = art.mod;
+    const ev = m.parseR7CollideEventJson(
+      '{"kind":"collideProbe","n":9007199254740991.0,"tok":"alpha"}',
+    );
+    assert.equal(ev.kind, "collideProbe");
+    assert.equal(ev.n, 9_007_199_254_740_991);
+    assert.equal(ev.tok, "alpha");
+    assert.equal(m.isR7CollideEvent({ kind: "collideProbe", n: 1, tok: "beta" }), true);
+    assert.equal(m.isR7CollideEvent({ kind: "collideProbe", n: 1, tok: "nope" }), false);
+    const next = m.applyR7CollideEvent(m.defaultCollideBoard(), ev);
+    assert.equal(next.count, 9_007_199_254_740_991);
+    assert.equal(next.phase, "one");
+
+    const negZero = m.parseR7CollideEventJson('{"kind":"collideProbe","n":-0,"tok":"beta"}');
+    assert.ok(Object.is(negZero.n, 0));
+    assert.throws(
+      () => m.parseR7CollideEventJson('{"kind":"collideProbe","n":1e131072,"tok":"alpha"}'),
+      /PostgreSQL numeric limits \(weight\)/,
+    );
+  } finally {
+    rmSync(art.dir, { recursive: true, force: true });
+  }
+});
+
+test("r7 synthetic P1#5 strict-tsc proof: Heartbeat omits conditional int kit", async () => {
+  const art = await compileSyntheticTs(R7_HEARTBEAT_SPEC, "r7_heartbeat");
+  try {
+    // No Int/TimestampMs anywhere: the exact-int decoder and canon wrapper
+    // must not be emitted, while the PG admission predicate stays in the
+    // generic number parser.
+    assert.doesNotMatch(art.source, /dslExactInt/);
+    assert.doesNotMatch(art.source, /dslCanonInt/);
+    assert.match(art.source, /function dslPgNumberOk/);
+
+    const m = art.mod;
+    const state0 = m.defaultAlive();
+    assert.equal(state0.ok, false);
+    assert.equal(m.isR7HeartbeatEvent({ kind: "ping" }), true);
+    assert.equal(m.isR7HeartbeatEvent({ kind: "ping", extra: 1 }), true);
+    const ev = m.parseR7HeartbeatEventJson('{"kind":"ping"}');
+    assert.equal(ev.kind, "ping");
+    const state1 = m.applyR7HeartbeatEvent(state0, ev);
+    assert.equal(state1.ok, true);
+    assert.equal(state0.ok, false, "apply must be pure");
+    assert.throws(
+      () => m.parseR7HeartbeatEventJson('{"kind":"nope"}'),
+      /unknown event kind: nope/,
+    );
+  } finally {
+    rmSync(art.dir, { recursive: true, force: true });
+  }
 });
