@@ -3412,3 +3412,446 @@ test("R3 rendered: on an exited terminal the disabled active auto parks the tab 
   assert.equal(host.conflicts(), 0);
   await view.unmount();
 });
+
+// ===========================================================================
+// Independent Seed QA — PR #454 Round 3 acceptance suite (qa454-r3-seed).
+// Adversarial rendered probes for the R3 matrix: click-time guard pinning,
+// exited keyboard/Queue vs screenCheck, the IME 50 ms boundary, real 2 s
+// poll-driven drawer behaviour, and the presentation-only Fit/1:1 contract.
+// ===========================================================================
+
+/** Real wall-clock wait (the console's own polls run on unref'd timers). */
+function qa454Sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+test("QA454-R3-seed-render-A: a choice pinned across a held guard-moving reload is refused with ZERO choice POST; the reopened drawer's next pill binds the fresh guard", async () => {
+  const host = terminalHost(["t1"]);
+  // G0 is a live [1-2] footer menu at click time; every later turn falls back
+  // to the cleared idle screen (G1, then G2).
+  host.snapshotFor = (address, turn) =>
+    turn === 0 ? footerMenuSnapshot(address, 0, 2) : null;
+  const view = await mountConsole(host, "t1");
+  await openKeysDrawer(view);
+
+  // Link 0: a drawer Down pill POSTs on G0 (turn -> 1) but its post-action
+  // snapshot reload is held, so the shown screen stays the G0 menu.
+  host.holdingSnapshots = true;
+  await view.click(view.button("down"));
+  assert.equal(host.actions.length, 1);
+  assert.equal(host.actions[0].action.action, "send_keys");
+  assert.equal(host.actions[0].action.expected_guard, host.guardAfter(0));
+  assert.equal(host.heldSnapshots, 1);
+
+  // The Option 2 choice is clicked against the still-shown G0 footer; its
+  // serialized link queues behind link 0's held reload.
+  const option2 = choiceButton(view, "Option 2");
+  assert.equal(option2.hasAttribute("disabled"), false, "the G0 footer choice is clickable");
+  await view.click(option2);
+  assert.equal(host.actions.length, 1, "the pinned choice waits its chain turn");
+  assert.equal(chords(host, "2", "enter").length, 0, "the [2, Enter] chord has not POSTed");
+
+  // Release: link 0 lands the G1 idle screen; the queued choice re-binds to
+  // G1 while its click pin is G0 -> client-side refusal, zero extra POST.
+  host.releaseSnapshots();
+  await settle();
+  await settle();
+  await settle();
+  assert.equal(host.actions.length, 1, "only link 0 ever reached the host");
+  assert.equal(chords(host, "2", "enter").length, 0, "the pinned choice never sends its chord");
+  assert.equal(host.conflicts(), 0, "the mismatch is refused client-side, not a 409");
+  assert.match(
+    said(view, "alert").join("\n"),
+    /点击时的选项画面已变化/,
+    "the choice-specific changed-screen banner is shown",
+  );
+
+  // The prompt cleared (G1 idle) so the drawer auto-collapsed. Reopen it and
+  // send a fresh shortcut pill: it must bind the NEW guard G1 and POST 200.
+  await openKeysDrawer(view);
+  const freshDown = view.button("down");
+  assert.equal(freshDown.hasAttribute("disabled"), false, "the fresh-guard pill is enabled on G1");
+  await view.click(freshDown);
+  await settle();
+  await settle();
+  assert.equal(host.actions.length, 2, "the reopened drawer's pill is a new action");
+  assert.deepEqual(host.actions[1].action, {
+    action: "send_keys",
+    keys: ["down"],
+    expected_guard: host.guardAfter(1),
+  });
+  assert.equal(host.actions[1].status, 200);
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("QA454-R3-seed-render-B: a styled direct send pinned across a held guard-moving reload is refused with zero send_text and keeps the draft; resend binds G1", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1"); // live styled idle G0
+  await openKeysDrawer(view);
+  await chooseDirectIntent(view);
+  const draft = draftField(view);
+  await view.type(draft, "qa direct pinned text");
+
+  // Link 0: an Enter shortcut pill on the G0 screen POSTs (turn -> 1) and its
+  // reload is held so the screen on show remains G0.
+  host.holdingSnapshots = true;
+  await view.click(view.button("enter"));
+  assert.equal(host.actions.length, 1);
+  assert.equal(host.actions[0].action.action, "send_keys");
+  assert.equal(host.actions[0].action.expected_guard, host.guardAfter(0));
+  assert.equal(host.heldSnapshots, 1);
+
+  // The direct Send is clicked against G0 and queues behind the held reload.
+  await view.click(sendButton(view));
+  assert.equal(host.actions.length, 1, "the direct text waits its chain turn");
+  assert.equal(
+    host.actions.some((sent) => sent.action.action === "send_text"),
+    false,
+    "no send_text POST while the pin is unresolved",
+  );
+
+  // The held reload lands G1; the click-time G0 pin mismatches -> clean
+  // changed-screen refusal with no POST and the draft retained verbatim.
+  host.releaseSnapshots();
+  await settle();
+  await settle();
+  await settle();
+  assert.equal(host.actions.length, 1, "the pinned text adds no POST");
+  assert.equal(host.actions[0].action.action, "send_keys");
+  assert.equal(host.conflicts(), 0);
+  assert.match(
+    said(view, "alert").join("\n"),
+    /点击发送时的屏幕版本已变化，文本未发送/,
+    "the direct-send changed-screen banner is shown",
+  );
+  assert.equal(draft.value, "qa direct pinned text", "the refused draft is preserved, not released");
+
+  // Re-send the preserved draft on the landed G1 screen: the new click pins
+  // G1 and the guarded send leaves.
+  await view.click(sendButton(view));
+  await settle();
+  await settle();
+  assert.equal(host.actions.length, 2);
+  assert.equal(host.actions[1].action.action, "send_text");
+  assert.equal(host.actions[1].status, 200);
+  const policy = (host.actions[1].action as TuiAction & { policy: { kind: string; expected_guard?: string } }).policy;
+  assert.equal(policy.kind, "only_if");
+  assert.equal(policy.expected_guard, host.guardAfter(1));
+  assert.equal(draftField(view).value, "", "the accepted draft is released");
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("QA454-R3-seed-render-C1: on an exited terminal the tab stop parks on queue; the screen-check switch is disabled/checked-false and the queue body has no expected_guard key", async () => {
+  const host = terminalHost(["t1"]);
+  host.snapshotFor = (address, turn) => ({
+    ...snapshotOf(address, turn),
+    live_state: { state: "exited", cause: { kind: "code", code: 0 } },
+  });
+  const view = await mountConsole(host, "t1");
+  const group = radioGroup(view, "发送方式");
+  const auto = radioByValue(group, "auto");
+  const queue = radioByValue(group, "queue");
+  const steer = radioByValue(group, "steer");
+  const direct = radioByValue(group, "direct");
+
+  assert.equal(auto.getAttribute("aria-checked"), "true", "the default intent is still auto");
+  for (const radio of [auto, steer, direct]) {
+    assert.equal(radio.hasAttribute("disabled"), true, "auto/steer/direct need the live PTY after exit");
+    assert.equal(tabIndexOf(radio), -1, "disabled radios own no roving tab stop");
+  }
+  assert.equal(queue.hasAttribute("disabled"), false, "queue stays enabled after exit");
+  assert.equal(tabIndexOf(queue), 0, "Tab reaches the parked queue radio");
+  queue.focus();
+  assert.equal(document.activeElement, queue, "the parked stop is focusable");
+
+  // The guard switch is unavailable on an exited screen (no live guard) and
+  // reports the effective off state even though the raw preference is false.
+  const switchBefore = view.button(QUEUE_EXPECTED_GUARD);
+  assert.equal(switchBefore.getAttribute("role"), "switch");
+  assert.equal(switchBefore.getAttribute("aria-checked"), "false");
+  assert.equal(switchBefore.hasAttribute("disabled"), true);
+
+  await view.click(queue);
+  assert.equal(queue.getAttribute("aria-checked"), "true");
+  assert.equal(auto.getAttribute("aria-checked"), "false");
+  assert.equal(tabIndexOf(queue), 0, "queue keeps the tab stop once selected");
+  const switchAfter = view.button(QUEUE_EXPECTED_GUARD);
+  assert.equal(switchAfter.hasAttribute("disabled"), true, "queue intent locks the screen check");
+  assert.equal(switchAfter.getAttribute("aria-checked"), "false");
+  assert.match(switchAfter.getAttribute("title") ?? "", /排队模式走持久队列投递/);
+
+  await view.type(draftField(view), "qa exited queue only");
+  await view.click(sendButton(view));
+  await settle();
+  await settle();
+  assert.equal(host.deliveries.length, 1);
+  const delivery = host.deliveries[0];
+  assert.equal(delivery.status, 200);
+  assert.equal(delivery.body.mode, "queue");
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(delivery.body, "expected_guard"),
+    false,
+    "the plain queue wire body omits expected_guard entirely (Rust forbids it in mode=queue)",
+  );
+  assert.equal(draftField(view).value, "");
+  assert.equal(host.conflicts(), 0);
+  assert.equal(host.actions.length, 0, "no guarded TUI action is attempted on the exited terminal");
+  await view.unmount();
+});
+
+test("QA454-R3-seed-render-C2: the screen-check preference survives a queue detour and restores a CURRENT guard on auto and steer", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1"); // live styled idle G0
+  const group = radioGroup(view, "发送方式");
+  const guardSwitch = () => view.button(QUEUE_EXPECTED_GUARD);
+
+  // Turn the stored preference on while on the default auto intent.
+  assert.equal(guardSwitch().getAttribute("aria-checked"), "false");
+  await view.click(guardSwitch());
+  assert.equal(guardSwitch().getAttribute("aria-checked"), "true");
+  assert.equal(guardSwitch().hasAttribute("disabled"), false);
+
+  // Detour through plain queue: the effective switch locks off and the
+  // delivery carries no guard. The queue delivery rotates the host turn G0->G1.
+  await view.click(radioByValue(group, "queue"));
+  assert.equal(guardSwitch().hasAttribute("disabled"), true);
+  assert.equal(guardSwitch().getAttribute("aria-checked"), "false");
+  await view.type(draftField(view), "qa queue detour");
+  await view.click(sendButton(view));
+  await settle();
+  await settle();
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.deliveries[0].status, 200);
+  assert.equal(host.deliveries[0].body.mode, "queue");
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(host.deliveries[0].body, "expected_guard"),
+    false,
+  );
+  await settle();
+  await settle(); // the post-dispatch force-refresh lands the G1 screen
+
+  // Back to auto: the stored preference is restored (enabled + checked) and
+  // the next guarded dispatch binds the CURRENT guard G1, not the stale G0.
+  await view.click(radioByValue(group, "auto"));
+  assert.equal(guardSwitch().hasAttribute("disabled"), false);
+  assert.equal(guardSwitch().getAttribute("aria-checked"), "true");
+  const guardAuto = boundGuard(view);
+  assert.ok(guardAuto, "the workbench names its live bound guard after the refresh");
+  assert.equal(guardAuto, host.guardAfter(1), "the bound guard rotated with the queue delivery");
+  await view.type(draftField(view), "qa auto restored");
+  await view.click(sendButton(view));
+  await settle();
+  await settle();
+  assert.equal(host.deliveries.length, 2);
+  assert.equal(host.deliveries[1].status, 200);
+  assert.equal(host.deliveries[1].body.mode, "auto");
+  assert.equal(host.deliveries[1].body.expected_guard, guardAuto);
+  assert.equal(host.conflicts(), 0);
+  await settle();
+  await settle(); // the auto delivery rotates G1->G2 and its refresh lands
+
+  // Steer restores the same preference and binds the newest guard G2.
+  await view.click(radioByValue(group, "steer"));
+  assert.equal(guardSwitch().hasAttribute("disabled"), false);
+  assert.equal(guardSwitch().getAttribute("aria-checked"), "true");
+  const guardSteer = boundGuard(view);
+  assert.ok(guardSteer);
+  assert.equal(guardSteer, host.guardAfter(2));
+  await view.type(draftField(view), "qa steer restored");
+  await view.click(sendButton(view));
+  await settle();
+  await settle();
+  assert.equal(host.deliveries.length, 3);
+  assert.equal(host.deliveries[2].status, 200);
+  assert.equal(host.deliveries[2].body.mode, "steer");
+  assert.equal(host.deliveries[2].body.expected_guard, guardSteer);
+  assert.equal(host.conflicts(), 0);
+  assert.equal(draftField(view).value, "");
+  await view.unmount();
+});
+
+test("QA454-R3-seed-render-D: the IME commit window is a strict 50ms boundary; Process/229/repeat/disabled Enter are swallowed; Shift+Enter is free; the preserved draft sends after the window", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  const draft = draftField(view);
+
+  // Empty draft -> send disabled, but plain Enter is preventDefaulted first so
+  // it cannot insert a newline or bump the draft store.
+  const emptyEnter = fire(draft, "keydown", { key: "Enter" });
+  assert.equal(emptyEnter.defaultPrevented, true);
+  assert.equal(host.deliveries.length, 0);
+
+  await view.type(draft, "qa ime boundary");
+
+  // A held repeat with text is swallowed before the send gate; draft preserved.
+  const repeatEnter = fire(draft, "keydown", { key: "Enter", repeat: true });
+  assert.equal(repeatEnter.defaultPrevented, true);
+  assert.equal(host.deliveries.length, 0);
+  assert.equal(draft.value, "qa ime boundary");
+
+  // Shift+Enter is the native newline: the handler leaves it untouched.
+  const shiftEnter = fire(draft, "keydown", { key: "Enter", shiftKey: true });
+  assert.equal(shiftEnter.defaultPrevented, false);
+  assert.equal(host.deliveries.length, 0);
+
+  // WebKit/IME key signals are never treated as send.
+  fire(draft, "compositionstart");
+  const composingEnter = fire(draft, "keydown", { key: "Enter", isComposing: true });
+  assert.equal(composingEnter.defaultPrevented, false);
+  fire(draft, "compositionend");
+  const processKey = fire(draft, "keydown", { key: "Process" });
+  assert.equal(processKey.defaultPrevented, false);
+  const keyCode229 = fire(draft, "keydown", { key: "Enter", keyCode: 229 });
+  assert.equal(keyCode229.defaultPrevented, false);
+
+  // ~20 ms after compositionend: inside the 50 ms guard window the confirming
+  // Enter belongs to the IME — not prevented, no send, draft untouched.
+  await qa454Sleep(20);
+  const insideWindow = fire(draft, "keydown", { key: "Enter" });
+  assert.equal(insideWindow.defaultPrevented, false, "Enter inside the 50ms post-composition window is suppressed");
+  assert.equal(host.deliveries.length, 0);
+  assert.equal(draft.value, "qa ime boundary");
+
+  // ~65+ ms after compositionend: outside the window the plain Enter is ours:
+  // preventDefault and submit the preserved draft.
+  await qa454Sleep(45);
+  const outsideWindow = fire(draft, "keydown", { key: "Enter" });
+  assert.equal(outsideWindow.defaultPrevented, true, "Enter past the 50ms window submits");
+  await settle();
+  await settle();
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.deliveries[0].status, 200);
+  assert.equal(host.deliveries[0].body.mode, "auto");
+  assert.equal(host.deliveries[0].body.text, "qa ime boundary");
+  assert.equal(draftField(view).value, "", "the preserved draft is released after the boundary send");
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("QA454-R3-seed-render-E: a manual drawer close survives REAL 2s snapshot polls; poll-driven prompt transitions auto-open and auto-collapse it", async () => {
+  const host = terminalHost(["t1"]);
+  let menuMode: "menu" | "idle" = "menu";
+  host.snapshotFor = (address, turn) =>
+    menuMode === "menu" ? footerMenuSnapshot(address, turn, 2) : null;
+  const view = await mountConsole(host, "t1");
+  const chordFields = () =>
+    view.container.findAll((element) => element.getAttribute("aria-label") === CHORD_DRAFT);
+  const toggle = () => view.button(KEYS_DRAWER_TOGGLE);
+  const snapshotReads = () =>
+    host.timeline.filter((entry) => entry === "snapshot of t1 read").length;
+
+  // The blocked menu auto-opens the drawer on the first screen.
+  assert.equal(toggle().getAttribute("aria-expanded"), "true");
+  assert.equal(chordFields().length, 1);
+  const readsAtStart = snapshotReads();
+  assert.ok(readsAtStart >= 1, "the initial snapshot was read");
+
+  // Operator manually closes the drawer.
+  await view.click(toggle());
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  assert.equal(chordFields().length, 0);
+
+  // Let a genuine SNAPSHOT_POLL_MS (2000ms) interval fire — no Refresh click.
+  // The same menu is re-read; the manual override must survive the poll.
+  await qa454Sleep(2400);
+  await settle();
+  assert.ok(snapshotReads() > readsAtStart, "a 2s interval poll re-read the snapshot");
+  assert.equal(toggle().getAttribute("aria-expanded"), "false", "the manual close survives the 2s poll");
+  assert.equal(chordFields().length, 0);
+
+  // The next poll lands the cleared idle screen: the prompt transition clears
+  // the override and the drawer remains collapsed.
+  menuMode = "idle";
+  const readsBeforeIdlePoll = snapshotReads();
+  await qa454Sleep(2400);
+  await settle();
+  assert.ok(snapshotReads() > readsBeforeIdlePoll, "the idle screen arrived via a poll");
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  assert.equal(chordFields().length, 0);
+
+  // The menu returns via a poll: with no manual override the drawer AUTO-OPENS
+  // without any toggle click.
+  menuMode = "menu";
+  const readsBeforeMenuPoll = snapshotReads();
+  await qa454Sleep(2400);
+  await settle();
+  assert.ok(snapshotReads() > readsBeforeMenuPoll, "the returning menu arrived via a poll");
+  assert.equal(toggle().getAttribute("aria-expanded"), "true", "the poll-driven prompt auto-opens the drawer");
+  assert.equal(chordFields().length, 1);
+
+  // The prompt clears again via a poll: the auto-opened drawer collapses.
+  menuMode = "idle";
+  const readsBeforeClearPoll = snapshotReads();
+  await qa454Sleep(2400);
+  await settle();
+  assert.ok(snapshotReads() > readsBeforeClearPoll, "the cleared screen arrived via a poll");
+  assert.equal(toggle().getAttribute("aria-expanded"), "false", "the auto-opened drawer collapses when the prompt clears");
+  assert.equal(chordFields().length, 0);
+
+  assert.equal(host.actions.length, 0, "polls and drawer toggles send no actions");
+  assert.equal(host.deliveries.length, 0);
+  await view.unmount();
+});
+
+test("QA454-R3-seed-render-F: Fit/1:1 is a presentation-only roving radio with zero wire mutations; the font math is the half-floor clamp contract", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  const widthGroup = radioGroup(view, "屏幕宽度模式");
+  const fit = radioByValue(widthGroup, "fit");
+  const oneToOne = radioByValue(widthGroup, "one-to-one");
+
+  assert.equal(fit.getAttribute("aria-checked"), "true", "Fit is the default width mode");
+  assert.equal(oneToOne.getAttribute("aria-checked"), "false");
+  assert.equal(tabIndexOf(fit), 0, "the active Fit radio owns the roving tab stop");
+  assert.equal(tabIndexOf(oneToOne), -1);
+
+  await view.click(oneToOne);
+  assert.equal(oneToOne.getAttribute("aria-checked"), "true");
+  assert.equal(fit.getAttribute("aria-checked"), "false");
+  assert.equal(tabIndexOf(oneToOne), 0, "the tab stop moves to 1:1");
+  assert.equal(tabIndexOf(fit), -1);
+
+  await view.click(fit);
+  assert.equal(fit.getAttribute("aria-checked"), "true");
+  assert.equal(oneToOne.getAttribute("aria-checked"), "false");
+  assert.equal(tabIndexOf(fit), 0);
+
+  // Width toggling never touches the wire: no action, no queue delivery and
+  // therefore no PTY resize / SIGWINCH.
+  assert.equal(host.actions.length, 0);
+  assert.equal(host.deliveries.length, 0);
+
+  // The pure Fit contract: largest HALF-PIXEL-FLOORED size in [9.5, 12].
+  const fitFont = consoleHelpers.fitScreenFontSize;
+  assert.equal(fitFont(720, 120, 0.6), 10, "exact 10px band");
+  assert.equal(fitFont(760, 120, 0.6), 10.5, "ideal 10.555 floors to the 10.5 half step");
+  assert.equal(fitFont(700, 200, 0.6), 9.5, "an over-wide 200-col line clamps to the 9.5px floor (scroll fallback)");
+  assert.equal(fitFont(1440, 80, 0.6), 12, "a narrow column count clamps to the 12px native ceiling");
+  assert.equal(fitFont(Number.NaN, 80), 12, "an invalid measurement falls back to 12px");
+  assert.equal(fitFont(800, 0), 12, "an invalid column count falls back to 12px");
+
+  // Source contract: the radios only call local setState; the font is inline
+  // style on the whitespace-pre screen; the panel has no PTY-resize path.
+  const panelSource = readFileSync(
+    new URL("../src/components/agents/AgentScreenPanel.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(panelSource, /onClick=\{\(\) => setWidthMode\("one-to-one"\)\}/);
+  assert.match(panelSource, /onClick=\{\(\) => setWidthMode\("fit"\)\}/);
+  assert.match(
+    panelSource,
+    /className="whitespace-pre font-\[inherit\]"\s+style=\{\{ fontSize: fitFontSize \}\}/,
+    "the scaled font is applied as presentation inline style on the pre",
+  );
+  assert.ok(
+    !/SIGWINCH|sigwinch|resizePty|ptyResize|resizeTerminal|resize_terminal|postTerminalResize/.test(panelSource),
+    "the screen panel emits no PTY resize / SIGWINCH on width changes",
+  );
+  assert.ok(
+    !/agentActionUrl|postAgentAction|postGlobalAgentAction/.test(panelSource),
+    "width toggles never post an agent action",
+  );
+  await view.unmount();
+});

@@ -5158,3 +5158,240 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
   assert.ok(panel.includes('directKeyboardSupport === "stale_guard"'));
   assert.ok(panel.includes("only Ctrl+C (interrupt) works"));
 });
+
+// ===========================================================================
+// Independent Seed QA — PR #454 Round 3 acceptance suite (qa454-r3-seed).
+// These probes are independently constructed boundary/ambiguity cases for the
+// R3 contract; they only exercise the exported pure resolvers.
+// ===========================================================================
+
+/** QA454 local snapshot builder (independent construction over the shared
+ * styled fixture; same shape the rendered harness uses). */
+function qa454Snap(choices: TuiChoice[], plainLines: string[]): TuiSnapshot {
+  const base = styledSnapshotFixture("qa454", "0x000000000000454a");
+  return {
+    ...base,
+    plain_lines: plainLines,
+    choices,
+    agent_status: "blocked",
+    blocker_visible: true,
+  };
+}
+
+test("QA454-R3-seed-pure-1: a non-1-based authoritative footer [2-3] admits only 2/3 and refuses 1; a stray transcript 3 under [1-2] never falls through", () => {
+  const footer23 =
+    "Select with numbers [2-3]. Then Enter to submit or Escape to cancel:";
+  assert.deepEqual(parseChoiceFooterRange(footer23), { lo: 2, hi: 3 });
+  assert.deepEqual(choiceFooterRange(["Which action?", footer23]), { lo: 2, hi: 3 });
+
+  // Three rendered rows carry hotkeys 1..=3, but the authoritative footer only
+  // grants digits 2 and 3. The out-of-range row must resolve to null (the DOM
+  // then disables the button) instead of being arrow-walked.
+  const bounded: TuiChoice[] = [
+    { index: 1, label: "First", selected: true, line_index: 1 },
+    { index: 2, label: "Second", selected: false, line_index: 2 },
+    { index: 3, label: "Third", selected: false, line_index: 3 },
+  ];
+  const boundedSnap = qa454Snap(bounded, [
+    "Which action?",
+    "❯ 1. First",
+    "  2. Second",
+    "  3. Third",
+    "",
+    footer23,
+  ]);
+  assert.equal(
+    choiceClickChords(boundedSnap, bounded[0]),
+    null,
+    "digit 1 is below the non-1-based footer lo=2 -> disabled/refused",
+  );
+  assert.deepEqual(choiceClickChords(boundedSnap, bounded[1]), ["2", "enter"]);
+  assert.deepEqual(choiceClickChords(boundedSnap, bounded[2]), ["3", "enter"]);
+
+  // The exact matrix shape: a stray transcript `3.` above a live [1-2] footer.
+  const stray: TuiChoice[] = [
+    { index: 3, label: "Run diagnostics", selected: false, line_index: 0 },
+    { index: 1, label: "Option 1", selected: true, line_index: 2 },
+    { index: 2, label: "Option 2", selected: false, line_index: 3 },
+  ];
+  const straySnap = qa454Snap(stray, [
+    "3. Run diagnostics",
+    "Which action do you want?",
+    "❯ 1. Option 1",
+    "  2. Option 2",
+    "",
+    "Select with numbers [1-2]. Then Enter to submit or Escape to cancel:",
+  ]);
+  assert.equal(choiceClickChords(straySnap, stray[0]), null, "stray 3 outside [1-2] -> null");
+  assert.deepEqual(choiceClickChords(straySnap, stray[1]), ["1", "enter"]);
+  assert.deepEqual(choiceClickChords(straySnap, stray[2]), ["2", "enter"]);
+
+  // Sharp no-fallthrough control: the SAME clean 1..=3 block is a valid
+  // Case B arrow walk without a footer (target 3 = two Downs + Enter), but a
+  // live [1-2] footer short-circuits and refuses that target outright.
+  const cleanBlock: TuiChoice[] = [
+    { index: 1, label: "One", selected: true, line_index: 1 },
+    { index: 2, label: "Two", selected: false, line_index: 2 },
+    { index: 3, label: "Three", selected: false, line_index: 3 },
+  ];
+  const foot12 =
+    "Select with numbers [1-2]. Then Enter to submit or Escape to cancel:";
+  const withFooter = qa454Snap(cleanBlock, [
+    "menu",
+    "❯ 1. One",
+    "  2. Two",
+    "  3. Three",
+    foot12,
+  ]);
+  assert.equal(
+    choiceClickChords(withFooter, cleanBlock[2]),
+    null,
+    "authoritative [1-2] footer blocks the index-3 row; no Case B fallthrough",
+  );
+  const withoutFooter = qa454Snap(cleanBlock, [
+    "menu",
+    "❯ 1. One",
+    "  2. Two",
+    "  3. Three",
+  ]);
+  assert.deepEqual(
+    choiceClickChords(withoutFooter, cleanBlock[2]),
+    ["down", "down", "enter"],
+    "control: the identical block without a footer walks cleanly",
+  );
+});
+
+test("QA454-R3-seed-pure-2: the cancel-hint cap is an exact UTF-8 byte boundary at 80 accepted / 81 rejected, for ASCII and CJK", () => {
+  const footer =
+    "Select with numbers [1-2]. Then Enter to submit or Escape to cancel:";
+  const encoder = new TextEncoder();
+
+  // ASCII padding around the fixed 13-byte "Esc to cancel" prefix.
+  const hint80 = `Esc to cancel${"x".repeat(67)}`;
+  const hint81 = `Esc to cancel${"x".repeat(68)}`;
+  assert.equal(encoder.encode(hint80).length, 80);
+  assert.equal(encoder.encode(hint81).length, 81);
+  assert.deepEqual(choiceFooterRange(["question", footer, hint80]), { lo: 1, hi: 2 });
+  assert.equal(
+    choiceFooterRange(["question", footer, hint81]),
+    null,
+    "81 UTF-8 bytes exceeds Rust hint.len() <= 80 -> the two-line footer is not recognized",
+  );
+
+  // Multibyte boundary: 14 ASCII bytes ("Esc to cancel " incl. separator) plus
+  // 22 CJK ideographs at 3 bytes each = exactly 80 bytes while JS .length is
+  // only 36. One more ideograph makes 83 bytes / JS length 37 and must fail.
+  const cjk80 = `Esc to cancel ${"取".repeat(22)}`;
+  const cjk83 = `Esc to cancel ${"取".repeat(23)}`;
+  assert.equal(cjk80.length, 36);
+  assert.equal(encoder.encode(cjk80).length, 80);
+  assert.equal(cjk83.length, 37);
+  assert.equal(encoder.encode(cjk83).length, 83);
+  assert.deepEqual(choiceFooterRange(["question", footer, cjk80]), { lo: 1, hi: 2 });
+  assert.equal(choiceFooterRange(["question", footer, cjk83]), null);
+
+  // A hint that omits the required cancel phrase is never a footer hint even
+  // when short enough (mirrors the Rust `contains("Esc to cancel")` guard).
+  assert.equal(choiceFooterRange(["question", footer, "press any key"]), null);
+});
+
+test("QA454-R3-seed-pure-3: strict Case B contiguity boundaries, reversal, duplicate identity, middle-anchor wrapped walk, glyph anchor", () => {
+  // Adjacent-row allowance is inclusive at a 3-line gap: diff === 3 walks.
+  const gap3: TuiChoice[] = [
+    { index: 1, label: "Transcript one", selected: true, line_index: 1 },
+    { index: 2, label: "Menu two", selected: false, line_index: 4 },
+  ];
+  const gap3Snap = qa454Snap(gap3, [
+    "1. Transcript one",
+    "wrap line a",
+    "wrap line b",
+    "2. Menu two",
+  ]);
+  assert.deepEqual(choiceClickChords(gap3Snap, gap3[1]), ["down", "enter"]);
+
+  // The matrix's ">3" boundary: diff === 4 is one row too far and fails closed.
+  const gap4: TuiChoice[] = [
+    { index: 1, label: "Transcript one", selected: true, line_index: 1 },
+    { index: 2, label: "Menu two", selected: false, line_index: 5 },
+  ];
+  const gap4Snap = qa454Snap(gap4, [
+    "1. Transcript one",
+    "history 1",
+    "history 2",
+    "history 3",
+    "2. Menu two",
+  ]);
+  assert.equal(
+    choiceClickChords(gap4Snap, gap4[1]),
+    null,
+    "a line_index gap of 4 (>3) rejects the block",
+  );
+
+  // Minimal pane-wide reversal [2,1] in screen/line order is not 1..=N.
+  const reversed: TuiChoice[] = [
+    { index: 2, label: "Two shown first", selected: true, line_index: 1 },
+    { index: 1, label: "One shown second", selected: false, line_index: 2 },
+  ];
+  const reversedSnap = qa454Snap(reversed, ["2. Two shown first", "1. One shown second"]);
+  for (const choice of reversed) {
+    assert.equal(
+      choiceClickChords(reversedSnap, choice),
+      null,
+      `reversed [2,1] numbering rejects ${choice.label}`,
+    );
+  }
+
+  // An exact duplicate (line_index, index, label) triple matches two snapshot
+  // rows: identity resolution must refuse rather than pick one.
+  const twin: TuiChoice = { index: 1, label: "Twin", selected: true, line_index: 7 };
+  const twins: TuiChoice[] = [twin, { ...twin }];
+  const twinSnap = qa454Snap(twins, ["7. Twin", "7. Twin"]);
+  assert.equal(choiceClickChords(twinSnap, twins[0]), null, "duplicate triple #1 ambiguous");
+  assert.equal(choiceClickChords(twinSnap, twins[1]), null, "duplicate triple #2 ambiguous");
+
+  // A wrapped three-item menu with the single anchor in the MIDDLE: each
+  // target gets the correct positional arrow walk (Up/Enter, Enter, Down/Enter).
+  const wrappedMiddle: TuiChoice[] = [
+    { index: 1, label: "Alpha", selected: false, line_index: 1 },
+    { index: 2, label: "Beta", selected: true, line_index: 3 },
+    { index: 3, label: "Gamma", selected: false, line_index: 5 },
+  ];
+  const wrappedSnap = qa454Snap(wrappedMiddle, [
+    "Pick a backend:",
+    "  1. Alpha",
+    "    alpha description wraps one line",
+    "❯ 2. Beta",
+    "    beta description wraps one line",
+    "  3. Gamma",
+    "    gamma description wraps one line",
+  ]);
+  assert.deepEqual(choiceClickChords(wrappedSnap, wrappedMiddle[0]), ["up", "enter"]);
+  assert.deepEqual(choiceClickChords(wrappedSnap, wrappedMiddle[1]), ["enter"]);
+  assert.deepEqual(choiceClickChords(wrappedSnap, wrappedMiddle[2]), ["down", "enter"]);
+
+  // A mixed unnumbered glyph row that itself carries the only selected anchor
+  // poisons the whole block; numbered targets and the glyph target both fail.
+  const glyphAnchor: TuiChoice[] = [
+    { index: 1, label: "Alpha", selected: false, line_index: 1 },
+    { index: 2, label: "Beta", selected: false, line_index: 2 },
+    { index: null, label: "Glyph only", selected: true, line_index: 3 },
+  ];
+  const glyphSnap = qa454Snap(glyphAnchor, [
+    "menu",
+    "1. Alpha",
+    "2. Beta",
+    "❯ ◆ Glyph only",
+  ]);
+  assert.equal(choiceClickChords(glyphSnap, glyphAnchor[0]), null);
+  assert.equal(choiceClickChords(glyphSnap, glyphAnchor[1]), null);
+  assert.equal(choiceClickChords(glyphSnap, glyphAnchor[2]), null);
+
+  // Zero anchors (no selected row) is not a walkable menu even when numbering
+  // and contiguity are otherwise perfect.
+  const noAnchor: TuiChoice[] = [
+    { index: 1, label: "One", selected: false, line_index: 1 },
+    { index: 2, label: "Two", selected: false, line_index: 2 },
+  ];
+  const noAnchorSnap = qa454Snap(noAnchor, ["1. One", "2. Two"]);
+  assert.equal(choiceClickChords(noAnchorSnap, noAnchor[1]), null, "no selected anchor -> null");
+});
