@@ -63,8 +63,8 @@ Usage: cargo run --release -p spawn-host --example storage_benchmark -- [options
   --keep                        Keep the scratch root after a successful run\n\
   --help                        Show this help\n\
 \n\
-SPAWN_BENCH_DATABASE_URL optionally enables PostgreSQL writes (and is required for\n\
---backend d6). It must name a dedicated benchmark database, never the live store.\n";
+SPAWN_BENCH_DATABASE_URL is required: the benchmark is D6-only (the git backend was\n\
+retired in Purge-1). It must name a dedicated benchmark database, never the live store.\n";
 
 const LAND_DELTA_SLO_BYTES: u64 = 50 * 1024 * 1024;
 const DEFAULT_LAND_PAYLOAD_BYTES: usize = 128 * 1024;

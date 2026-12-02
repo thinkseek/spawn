@@ -2,7 +2,7 @@
 
 [English](./README.md) · 简体中文
 
-Spawn 在隔离的工作区中运行编码 agent（Claude Code，可选 agy），并把它们的全部行为记录到一个 PostgreSQL 事件日志。日志是唯一的状态：每个进程都从日志重建视图，进程崩溃不丢任何东西。
+Spawn 在隔离的工作区中运行编码 agent，并把它们的全部行为记录到一个 PostgreSQL 事件日志。引擎注册表包含三个已注册驱动：`claude`（Claude Code，默认）、`agy`（Antigravity CLI）与 `codex`（OpenAI Codex CLI —— `crates/spawn-core/src/driver_codex.rs`；`command.rs` 接受 `agy`/`codex`，`driver.rs` 登记全部三个驱动）。出厂默认启用的引擎是 `claude` 与 `agy`，即 `SPAWN_ENGINES=claude,agy`；`codex` 是已注册的备选驱动，可通过 `SPAWN_ENGINES` 选择（例如 `SPAWN_ENGINES=claude,agy,codex`）。日志是唯一的状态：每个进程都从日志重建视图，进程崩溃不丢任何东西。
 
 ## Spawn 生态
 
@@ -25,7 +25,7 @@ Spawn 在隔离的工作区中运行编码 agent（Claude Code，可选 agy）�
 
 | 领域 | Spawn 提供什么 |
 | --- | --- |
-| 引擎 | `claude`（默认）与 `agy`，用 `SPAWN_ENGINES=claude,agy` 启用；由 start 动作或 `spawn task assign --engine` 选择 |
+| 引擎 | `claude`（默认）与 `agy`，用 `SPAWN_ENGINES=claude,agy` 启用（出厂默认快速开始配置）；`codex` 是第三个已注册引擎（`crates/spawn-core/src/driver_codex.rs`），把它加入 `SPAWN_ENGINES` 即可选用；由 start 动作或 `spawn task assign --engine` 选择 |
 | 沙箱 | 自身没有拒绝规则的引擎（agy）只在 `bwrap` 文件系统视图中运行（`SPAWN_ENGINE_VIEW=required`，默认）；`SPAWN_CLAUDE_SANDBOX=1` 让 Claude Code 也进入该视图 |
 | 工作区 | 纯 Rust `d6`（`D6Workspace`：CAS Merkle 树、PG `RefLedger`、可选有界 `tmpfs` L1，见[存储后端](#存储后端)） |
 | Mission 与落地 | supervisor 规划并分派任务；`spawn integrate` 用 `scripts/rsi/gate.sh` 判定每个候选，以 compare-and-swap 推送落地 |
@@ -79,7 +79,7 @@ spawn say agent_demo "please also add a test"                  # 向运行中的
 | `SPAWN_DATABASE_URL` | 必填 | PostgreSQL 连接串 |
 | `SPAWN_GIT_REPO` | 必填 | 不属于任何 mission 的 agent 用的裸仓库 |
 | `SPAWN_WORKSPACE_ROOT` | 必填 | 工作区根目录（`--root` 覆盖） |
-| `SPAWN_ENGINES` | `claude` | 启用的引擎：`claude`、`agy` |
+| `SPAWN_ENGINES` | `claude` | 默认启用的引擎：`claude`、`agy`；已注册驱动还包括 `codex`（`crates/spawn-core/src/driver_codex.rs`），可经此变量选择 |
 | `SPAWN_AGY_MODEL` | 不设 | agy 的模型；不设时拒绝启动 agy |
 | `SPAWN_ENGINE_VIEW` | `required` | 沙箱策略：`required`、`container` 或 `off` |
 | `SPAWN_WORKSPACE_BACKEND` | `d6` | 仅接受 `d6`（或未设/空串）；已退役值（`git`、`auto`、`cow`、`overlay`、`d6-shadow`）fail-closed 拒绝 |
@@ -142,6 +142,22 @@ spawn features check --deps enforce
 | [docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md) | 远程 agent 作业与 `RemoteRequired` 门禁：第一阶段契约（英文） |
 | [deploy/systemd/README.md](./deploy/systemd/README.md) | user unit、socket 激活、排空与重载、部署（英文） |
 | [docs/rsi.md](./docs/rsi.md)、[docs/upgrading.md](./docs/upgrading.md)、[docs/glossary.md](./docs/glossary.md) | 自我迭代循环、升级与共享词汇（后两者英文） |
+
+## 文档索引
+
+上表收录核心契约文档；本索引补充 Web 控制台与视图层、存储与基准、observe3 在场、加密端到端通道以及 Feature Map 的专题指南。所有链接均为相对链接，两个语言版本的链接集合完全一致。
+
+| 文档 | 内容 |
+| --- | --- |
+| [docs/ui-blueprint.md](./docs/ui-blueprint.md) | Web 控制台蓝图：信息架构、每个 UI 变更都要对照的四层约定，以及八个无头 Chromium 浏览器旅程（`J-UI-01`–`J-UI-08`） |
+| [docs/view-architecture.md](./docs/view-architecture.md) | 视图层（读模型）设计（中文）：SQL 读视图的 L0–L4 分层、粒度、主键、排序键与新鲜度 |
+| [docs/storage-benchmark.md](./docs/storage-benchmark.md) | 存储基准：端到端 checkpoint/CAS 主机适配器演练，以及大规模真实 agent 舰队黄金基准 |
+| [docs/recoverable-storage-keys.md](./docs/recoverable-storage-keys.md) | `fm-cas/v1` 可恢复内容寻址存储与确定性键规范，经 `spawn backup cas` 暴露 |
+| [docs/always-on-benchmark.md](./docs/always-on-benchmark.md) | Always-On 生产基准套件与 Go/No-Go 记分卡：在 1 CPU / 1 GiB / PostgreSQL 16 的受限包络下运行 |
+| [docs/observe3-agent-presence.md](./docs/observe3-agent-presence.md) | observe3 agent 在场导出器：从本地页面服务生成脱敏的舰队在场文档，供只读查看器使用 |
+| [docs/observe3-presence-upload.md](./docs/observe3-presence-upload.md) | observe3 在场上报：仅出站 HTTPS 投递在场文档，默认关闭并带严格的配置与令牌门槛 |
+| [docs/spawn-e2e-v2.md](./docs/spawn-e2e-v2.md) | `spawn-e2e-v2` 端到端加密浏览器/节点通道与 PKCS#8 Ed25519 密钥格式矩阵（Phase 0 冻结契约） |
+| [docs/feature-map-mindmap.md](./docs/feature-map-mindmap.md) | Feature Map 思维导图：交互式能力图谱、纯图/布局引擎与 React 画布分层 |
 
 ## 许可证
 

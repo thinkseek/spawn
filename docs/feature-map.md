@@ -13,7 +13,7 @@ capability identities to provenance sources, and it holds no status.
 
 | Object | Where | Purpose |
 | --- | --- | --- |
-| API | `crates/spawn-cli/src/serve/feature_map.rs`, `GET /api/features` | Derives the map from the records below |
+| API | `crates/spawn-cli/src/serve/feature_map/mod.rs` (handler `feature_map/answer.rs`), `GET /api/features` | Derives the map from the records below |
 | UI | `web/src/components/features/FeatureMapView.tsx`, `#/features` | Four columns, evidence and gaps |
 | Read model | `web/src/features.ts`, `web/test/features.test.ts` | Normalization and words only; never derives a state |
 | Store reads | `crates/spawn-postgres/src/features.rs` | `deploy_facts`, `live_deploy_fact`, `mission_blockers` |
@@ -129,8 +129,8 @@ as in a plain map; `sources` is the plain map's field, not the registry's).
 
 | `provenance` list | Entry | Source |
 | --- | --- | --- |
-| `objectives` | `"4/001"` (this mission) | native `objective:4/001`: **decides the state** |
-| `objectives` | anything else (`"t559u"`, `"5/003"`) | `external-objective:<entry>` link |
+| `objectives` | `"001"` or `"4/001"` (this mission, or single-mission registry rebound to the host's mission id) | native `objective:<mission>/001`: **decides the state** |
+| `objectives` | anything else (`"t559u"`, or `"5/003"` in a multi-mission registry) | `external-objective:<entry>` link |
 | `tasks` | a whole number | native `task:<n>` |
 | `tasks` | a name (`"slice-a"`) | `external-task:<entry>` link |
 | `deploys` | a whole number | native `deploy:<event>` |
@@ -266,7 +266,7 @@ live.
 
 | What | Where |
 | --- | --- |
-| The four states never collapse; an accepted task is not implemented; a pass is not live; a live capability may be unverified; a deploy before the landing is not live | `crates/spawn-cli/src/serve/feature_map.rs` tests |
+| The four states never collapse; an accepted task is not implemented; a pass is not live; a live capability may be unverified; a deploy before the landing is not live | `crates/spawn-cli/src/serve/feature_map/tests/` — 14 files (`mod.rs`, `states.rs`, `mapping.rs`, `graph.rs`, `registry.rs`, `translate.rs`, `deploys.rs`, `verifications.rs`, `records.rs`, `rollup.rs`, `control_plane.rs`, `owner_landings.rs`, `truth.rs`, `first_parent.rs`) — plus inline `#[cfg(test)]` modules in `feature_map/mod.rs` and its submodules |
 | A capability is only as far as its least advanced objective (a never-landed one holds it at planned); a pre-landing pass verifies nothing; the newest verification decides | same |
 | The live anchor is the newest success in the whole log, through the route's own store read (one success, then sixty failures); a backlog that cannot be read is named in the answer | same |
 | A mission no deploy ships is not live (the gap says so) and its evidence has no deploy; only `/missions/spawn.git` counts as shipped; a capability with no objective is planned | same |

@@ -1,6 +1,7 @@
 #!/bin/sh
-# Routine cleanup of what Spawn itself writes, run daily by
-# spawn-maintenance.timer (deploy/systemd). Nothing Spawn did not create is
+# Routine cleanup of what Spawn itself writes, run hourly by
+# spawn-maintenance.timer (deploy/systemd; OnCalendar=hourly +
+# RandomizedDelaySec=5min). Nothing Spawn did not create is
 # touched:
 #
 #   1. scratch  the gate's scratch directories, `$TMPDIR/spawn-gate.XXXXXX`

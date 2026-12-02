@@ -1516,6 +1516,101 @@ fn v1_beat_memory_bytes_project_into_node_v1_and_nodes_v1() {
 }
 
 #[test]
+fn v1_beat_disks_and_ram_budget_project_into_node_v1_and_nodes_v1() {
+    let (store, schema) = store("rj_beat_disks");
+    let n1 = enroll(&store, "ndisk1", 72, &json!({}));
+    let b1 = boot(1);
+
+    assert_eq!(
+        beat_once(&store, &n1, &b1, 1, &beat(&[], &[], 2, 1024))["ok"],
+        true
+    );
+    let row = store.node_v1("ndisk1").expect("node_v1").expect("row");
+    assert_eq!(row.ephemeral_ram_budget_bytes, None);
+    assert!(row.disks.is_empty());
+
+    let mut with_disks = beat(&[], &[], 2, 1024);
+    let total_mem: u64 = 2_163_903_508_480;
+    let avail_mem: u64 = 2_136_529_235_968;
+    let budget: u64 = 1_595_553_357_824;
+    with_disks["mem_total_bytes"] = json!(total_mem);
+    with_disks["mem_avail_bytes"] = json!(avail_mem);
+    with_disks["ephemeral_ram_budget_bytes"] = json!(budget);
+    with_disks["disks"] = json!([
+        {
+            "mount_point": "/",
+            "fs_type": "ext4",
+            "role": "root",
+            "total_bytes": 106_300_440_576_u64,
+            "avail_bytes": 48_318_382_080_u64,
+            "used_pct": 55
+        },
+        {
+            "mount_point": "/data00",
+            "fs_type": "xfs",
+            "role": "data",
+            "total_bytes": 3_840_774_504_448_u64,
+            "avail_bytes": 1_649_267_441_664_u64,
+            "used_pct": 57
+        },
+        {
+            "mount_point": "/data01",
+            "fs_type": "xfs",
+            "role": "data",
+            "total_bytes": 3_840_774_504_448_u64,
+            "avail_bytes": 3_298_534_883_328_u64,
+            "used_pct": 14
+        },
+        {
+            "mount_point": "/dev/shm",
+            "fs_type": "tmpfs",
+            "role": "memory",
+            "total_bytes": 1_081_951_754_240_u64,
+            "avail_bytes": 1_081_951_754_240_u64,
+            "used_pct": 0
+        }
+    ]);
+    assert_eq!(beat_once(&store, &n1, &b1, 2, &with_disks)["ok"], true);
+    let row = store.node_v1("ndisk1").expect("node_v1").expect("row");
+    assert_eq!(row.ephemeral_ram_budget_bytes, Some(budget));
+    assert_eq!(row.disks.len(), 4);
+    assert_eq!(row.disks[0].mount_point, "/");
+    assert_eq!(row.disks[1].mount_point, "/data00");
+    assert_eq!(row.disks[2].mount_point, "/data01");
+    assert_eq!(row.disks[3].role, spawn_postgres::NodeDiskRole::Memory);
+    let listed = store.nodes_v1().expect("nodes_v1");
+    let one = listed.iter().find(|n| n.name == "ndisk1").expect("ndisk1");
+    assert_eq!(one.disks, row.disks);
+
+    // Malformed entries written around the gateway are dropped cleanly without crashing SQL casts.
+    let mut client = admin(&schema);
+    client
+        .execute(
+            "update spawn_node_state
+                set beat = beat || jsonb_build_object(
+                    'ephemeral_ram_budget_bytes', '\"bad\"'::jsonb,
+                    'disks', $1::jsonb
+                )
+              where name = 'ndisk1'",
+            &[&json!([
+                "not-an-object",
+                {"mount_point": "relative", "fs_type": "ext4", "role": "root", "total_bytes": 100, "avail_bytes": 50, "used_pct": 50},
+                {"mount_point": "/badrole", "fs_type": "ext4", "role": "nvme", "total_bytes": 100, "avail_bytes": 50, "used_pct": 50},
+                {"mount_point": "/overflow", "fs_type": "ext4", "role": "data", "total_bytes": 100, "avail_bytes": 101, "used_pct": 50},
+                {"mount_point": "/pct", "fs_type": "ext4", "role": "data", "total_bytes": 100, "avail_bytes": 50, "used_pct": 101},
+                {"mount_point": "/nan", "fs_type": "ext4", "role": "data", "total_bytes": "bad", "avail_bytes": 50, "used_pct": 10},
+                {"mount_point": "/valid", "fs_type": "xfs", "role": "data", "read_only": true, "total_bytes": 1000, "avail_bytes": 400, "used_pct": 60}
+            ])],
+        )
+        .expect("write malformed disks");
+    let row = store.node_v1("ndisk1").expect("node_v1").expect("row");
+    assert_eq!(row.ephemeral_ram_budget_bytes, None);
+    assert_eq!(row.disks.len(), 1);
+    assert_eq!(row.disks[0].mount_point, "/valid");
+    assert!(row.disks[0].read_only);
+}
+
+#[test]
 #[allow(clippy::too_many_lines)] // every beat shape, read through both readers
 fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
     let (store, schema) = store("rj_beat_readiness");

@@ -556,6 +556,13 @@ val_noarg_out=$(bash "$check" --validate-manifest 2>&1); st=$?
 
 # --- --audit-keep-migration (real deploy/systemd + synthetic sandbox + canary secret isolation) ---
 rm -f "$scratch/alerts"
+# The real-tree counts track the pinned deploy/systemd classification at
+# 66cfaab (ledger L6-009): 28 non-recursive spawn-*.service units =
+# 2 keep_managed + 4 no_secrets + 22 pending_migration. The older
+# 27/2/5/20 baseline was the 2026-11-27 snapshot at 372f31a5, before the
+# spawn-shadow-observe removal (PR #303; no_secrets 5 -> 4) and the
+# spawn-gc (PR #298) + spawn-upgrade-watchdog (PR #247) additions
+# (pending_migration 20 -> 22).
 real_audit_json=$(CH_DEPLOY_SYSTEMD_DIR="" CH_UNIT_DIR="" CH_FAKE_ALERTS="$scratch/alerts" \
   SPAWN_DATABASE_URL="" bash "$check" --audit-keep-migration --json)
 st=$?
@@ -565,8 +572,8 @@ st=$?
   (.go_units_pg_isolation.violations | length == 0) and
   (.counts.total == .counts.keep_managed + .counts.no_secrets + .counts.pending_migration) and
   (.counts.keep_managed >= 2) and
-  (.counts.no_secrets == 5) and
-  (.counts.pending_migration == 20) and
+  (.counts.no_secrets == 4) and
+  (.counts.pending_migration == 22) and
   (.units | map(select(.unit == "spawn-jev-relay.service" and .status == "keep_managed" and (.load_credentials | index("typesafe.api-key")) != null)) | length == 1) and
   (.units | map(select(.unit == "spawn-node-out.service" and .status == "keep_managed" and (.load_credentials | index("typesafe.api-key")) != null)) | length == 1) and
   (.units | map(select(.unit == "spawn-agent-presence.service" and .status == "no_secrets")) | length == 1) and
@@ -715,6 +722,289 @@ jq -e '
   grep -q 'summary_k4: core_daemon_units=1/3(restart_guard_ready=2)' <<<"$k4_syn_human" &&
   [ ! -e "$scratch/alerts" ] &&
   pass "Wave K4 --audit-keep-migration tracks core_daemon_units readiness across synthetic states" || fail "Wave K4 synthetic ($k4_syn_json)"
+
+# --- CODE-1 (L6-003): active-directive proxy guard for the dead 127.0.0.1:10801 literal ---
+# The lint lives in --audit-keep-migration only: active Environment= lines carrying the
+# literal are violations (JSON proxy_topology + human summary_proxy) and make the audit
+# exit non-zero; comment/blank/";" lines (including historical 10801 notes) are exempt.
+proxy_audit=$scratch/proxy-audit
+mkdir -p "$proxy_audit"
+
+# Case 1: a clean unit with NO active 10801 directive; comment-only mentions (a history
+# note and a commented-out proxy directive) must be allowed -> audit ok, rc=0.
+cat >"$proxy_audit/spawn-proxy-clean.service" <<'EOF'
+[Unit]
+Description=CODE-1 proxy lint clean fixture
+[Service]
+# Historical note: the old dead proxy was http://127.0.0.1:10801 and was removed.
+Environment=PATH=/usr/bin:/bin
+# Environment=http_proxy=http://127.0.0.1:10801 (commented out; must not be flagged)
+ExecStart=/bin/true
+EOF
+proxy_clean_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_audit" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_clean_st=$?
+if [ "$proxy_clean_st" -eq 0 ] &&
+   jq -e '.proxy_topology.ok == true and (.proxy_topology.violations | length == 0) and (.proxy_topology.records | length == 0)' \
+     <<<"$proxy_clean_out" >/dev/null; then
+  pass "CODE-1 proxy lint case 1: clean unit with comment-only 10801 passes audit (rc=0)"
+else
+  fail "CODE-1 proxy lint case 1 clean (rc=$proxy_clean_st): $proxy_clean_out"
+fi
+
+# Case 2: a unit with an active Environment= line carrying the dead literal -> violation
+# JSON naming the unit/file/line/literal (no raw directive text) and a non-zero audit exit.
+cat >"$proxy_audit/spawn-proxy-bad.service" <<'EOF'
+[Unit]
+Description=CODE-1 proxy lint violating fixture
+[Service]
+Environment=http_proxy=http://127.0.0.1:10801 https_proxy=http://127.0.0.1:10801 HTTP_PROXY=http://127.0.0.1:10801 HTTPS_PROXY=http://127.0.0.1:10801
+Environment=no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
+ExecStart=/bin/true
+EOF
+proxy_bad_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_audit" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_bad_st=$?
+if [ "$proxy_bad_st" -ne 0 ] &&
+   jq -e '
+     .proxy_topology.ok == false and
+     (.proxy_topology.violations == ["spawn-proxy-bad.service"]) and
+     (.proxy_topology.records | length == 1) and
+     .proxy_topology.records[0].unit == "spawn-proxy-bad.service" and
+     .proxy_topology.records[0].file == "spawn-proxy-bad.service" and
+     .proxy_topology.records[0].line == 4 and
+     .proxy_topology.records[0].dead_proxy_literal == "127.0.0.1:10801" and
+     (.proxy_topology.records[0] | has("directive") | not)
+   ' <<<"$proxy_bad_out" >/dev/null; then
+  pass "CODE-1 proxy lint case 2: active Environment 10801 -> proxy violation JSON and non-zero exit"
+else
+  fail "CODE-1 proxy lint case 2 bad (rc=$proxy_bad_st): $proxy_bad_out"
+fi
+
+# The same guard scans drop-ins: an active 10801 directive in spawn-proxy-bad.service.d/
+# is flagged in the human output with relative file:line (without echoing raw Environment=)
+# and still exits non-zero.
+mkdir -p "$proxy_audit/spawn-proxy-bad.service.d"
+cat >"$proxy_audit/spawn-proxy-bad.service.d/override.conf" <<'EOF'
+[Service]
+Environment=HTTP_PROXY=http://127.0.0.1:10801
+EOF
+proxy_drop_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_audit" bash "$check" --audit-keep-migration 2>&1)
+proxy_drop_st=$?
+if [ "$proxy_drop_st" -ne 0 ] &&
+   grep -qF 'summary_proxy: dead_proxy=127.0.0.1:10801 violation violations=spawn-proxy-bad.service' \
+     <<<"$proxy_drop_out" &&
+   grep -qF 'PROXY-LINT active 127.0.0.1:10801 in spawn-proxy-bad.service (spawn-proxy-bad.service.d/override.conf:2)' \
+     <<<"$proxy_drop_out" &&
+   ! grep -qF 'HTTP_PROXY=' <<<"$proxy_drop_out"; then
+  pass "CODE-1 proxy lint: active 10801 in a unit drop-in is flagged by file:line without directive echo"
+else
+  fail "CODE-1 proxy lint drop-in (rc=$proxy_drop_st): $proxy_drop_out"
+fi
+
+# Regression case A (canary inline secret): dead proxy + API_TOKEN on one Environment= line
+# must never leak the inline credential in JSON or human output.
+proxy_canary_dir=$scratch/proxy-canary
+mkdir -p "$proxy_canary_dir"
+cat >"$proxy_canary_dir/spawn-proxy-canary.service" <<'EOF'
+[Service]
+Environment=API_TOKEN=canary-inline-proxy-secret-7741 HTTP_PROXY=http://127.0.0.1:10801
+EOF
+proxy_canary_json=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_canary_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_canary_json_st=$?
+proxy_canary_human=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_canary_dir" bash "$check" --audit-keep-migration 2>&1)
+proxy_canary_human_st=$?
+if [ "$proxy_canary_json_st" -ne 0 ] && [ "$proxy_canary_human_st" -ne 0 ] &&
+   jq -e '
+     .proxy_topology.ok == false and
+     (.proxy_topology.records | length == 1) and
+     .proxy_topology.records[0].unit == "spawn-proxy-canary.service" and
+     .proxy_topology.records[0].file == "spawn-proxy-canary.service" and
+     .proxy_topology.records[0].line == 2 and
+     .proxy_topology.records[0].dead_proxy_literal == "127.0.0.1:10801"
+   ' <<<"$proxy_canary_json" >/dev/null &&
+   grep -qF 'PROXY-LINT active 127.0.0.1:10801 in spawn-proxy-canary.service (spawn-proxy-canary.service:2)' \
+     <<<"$proxy_canary_human" &&
+   ! grep -qF 'canary-inline-proxy-secret-7741' <<<"$proxy_canary_json$proxy_canary_human"; then
+  pass "CODE-1 proxy lint canary: never echoes inline secrets on violating Environment= lines"
+else
+  fail "CODE-1 proxy lint canary (rc=$proxy_canary_json_st/$proxy_canary_human_st): $proxy_canary_json"
+fi
+
+# Regression case B (continued Environment= with mid-continuation comment under [Service]):
+# must catch the continued literal and report the directive's starting line number.
+proxy_cont_dir=$scratch/proxy-continuation
+mkdir -p "$proxy_cont_dir"
+cat >"$proxy_cont_dir/spawn-proxy-cont.service" <<'EOF'
+[Service]
+Environment=PATH=/usr/bin \
+# comment mid-continuation
+  HTTP_PROXY=http://127.0.0.1:10801
+ExecStart=/bin/true
+EOF
+proxy_cont_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_cont_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_cont_st=$?
+if [ "$proxy_cont_st" -ne 0 ] &&
+   jq -e '
+     .proxy_topology.ok == false and
+     (.proxy_topology.violations == ["spawn-proxy-cont.service"]) and
+     (.proxy_topology.records | length == 1) and
+     .proxy_topology.records[0].line == 2
+   ' <<<"$proxy_cont_out" >/dev/null; then
+  pass "CODE-1 proxy lint continuation: catches continued [Service] Environment= at start line"
+else
+  fail "CODE-1 proxy lint continuation (rc=$proxy_cont_st): $proxy_cont_out"
+fi
+
+# Regression case C (non-[Service] section + continued ExecStart= argument):
+# [Unit] Environment= and Environment= inside a continued ExecStart= must not fail.
+proxy_scope_dir=$scratch/proxy-scope
+mkdir -p "$proxy_scope_dir"
+cat >"$proxy_scope_dir/spawn-proxy-scope.service" <<'EOF'
+[Unit]
+Description=Non-service Environment and continued ExecStart fixture
+Environment=HTTP_PROXY=http://127.0.0.1:10801
+[Service]
+ExecStart=/usr/bin/env \
+  Environment=HTTP_PROXY=http://127.0.0.1:10801 \
+  /bin/true
+EOF
+proxy_scope_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_scope_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_scope_st=$?
+if [ "$proxy_scope_st" -eq 0 ] &&
+   jq -e '
+     .proxy_topology.ok == true and
+     (.proxy_topology.violations | length == 0) and
+     (.proxy_topology.records | length == 0)
+   ' <<<"$proxy_scope_out" >/dev/null; then
+  pass "CODE-1 proxy lint scoping: ignores [Unit] entries and continued ExecStart= args (rc=0)"
+else
+  fail "CODE-1 proxy lint scoping (rc=$proxy_scope_st): $proxy_scope_out"
+fi
+
+# Regression case D1 (escaped trailing \\): ExecStart ending in an even number of
+# backslashes does NOT continue onto the following Environment= line (both standalone
+# and after an earlier continued physical line).
+proxy_esc_bs_dir=$scratch/proxy-esc-backslash
+mkdir -p "$proxy_esc_bs_dir/spawn-proxy-esc-bs.service.d"
+cat >"$proxy_esc_bs_dir/spawn-proxy-esc-bs.service" <<'EOF'
+[Service]
+ExecStart=/bin/echo C:\\
+Environment=HTTP_PROXY=http://127.0.0.1:10801
+EOF
+cat >"$proxy_esc_bs_dir/spawn-proxy-esc-bs.service.d/override.conf" <<'EOF'
+[Service]
+ExecStart=/bin/echo \
+  C:\\
+Environment=HTTP_PROXY=http://127.0.0.1:10801
+EOF
+proxy_esc_bs_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_esc_bs_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_esc_bs_st=$?
+if [ "$proxy_esc_bs_st" -ne 0 ] &&
+   jq -e '
+     .proxy_topology.ok == false and
+     (.proxy_topology.violations == ["spawn-proxy-esc-bs.service"]) and
+     (.proxy_topology.records | length == 2) and
+     .proxy_topology.records[0].file == "spawn-proxy-esc-bs.service" and
+     .proxy_topology.records[0].line == 3 and
+     .proxy_topology.records[1].file == "spawn-proxy-esc-bs.service.d/override.conf" and
+     .proxy_topology.records[1].line == 4
+   ' <<<"$proxy_esc_bs_out" >/dev/null; then
+  pass "CODE-1 proxy lint escaped backslash: even trailing backslashes do not swallow Environment="
+else
+  fail "CODE-1 proxy lint escaped backslash (rc=$proxy_esc_bs_st): $proxy_esc_bs_out"
+fi
+
+# Regression case D2 (odd trailing \\\): three trailing backslashes remain an
+# unescaped continuation onto the following indented ExecStart= argument.
+proxy_triple_bs_dir=$scratch/proxy-triple-backslash
+mkdir -p "$proxy_triple_bs_dir"
+cat >"$proxy_triple_bs_dir/spawn-proxy-triple-bs.service" <<'EOF'
+[Service]
+ExecStart=/bin/echo C:\\\
+  Environment=HTTP_PROXY=http://127.0.0.1:10801
+EOF
+proxy_triple_bs_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_triple_bs_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_triple_bs_st=$?
+if [ "$proxy_triple_bs_st" -eq 0 ] &&
+   jq -e '
+     .proxy_topology.ok == true and
+     (.proxy_topology.violations | length == 0) and
+     (.proxy_topology.records | length == 0)
+   ' <<<"$proxy_triple_bs_out" >/dev/null; then
+  pass "CODE-1 proxy lint triple backslash: odd trailing backslashes continue ExecStart= (rc=0)"
+else
+  fail "CODE-1 proxy lint triple backslash (rc=$proxy_triple_bs_st): $proxy_triple_bs_out"
+fi
+
+# Regression case E (continued section header [Install]\ + blank line):
+# recognizing section headers after logical-line assembly switches out of [Service].
+proxy_cont_sec_dir=$scratch/proxy-continued-section
+mkdir -p "$proxy_cont_sec_dir"
+cat >"$proxy_cont_sec_dir/spawn-proxy-cont-sec.service" <<'EOF'
+[Service]
+ExecStart=/bin/true
+[Install]\
+
+Environment=HTTP_PROXY=http://127.0.0.1:10801
+EOF
+proxy_cont_sec_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_cont_sec_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_cont_sec_st=$?
+if [ "$proxy_cont_sec_st" -eq 0 ] &&
+   jq -e '
+     .proxy_topology.ok == true and
+     (.proxy_topology.violations | length == 0) and
+     (.proxy_topology.records | length == 0)
+   ' <<<"$proxy_cont_sec_out" >/dev/null; then
+  pass "CODE-1 proxy lint continued section: [Install]\\ + blank line exits [Service] (rc=0)"
+else
+  fail "CODE-1 proxy lint continued section (rc=$proxy_cont_sec_st): $proxy_cont_sec_out"
+fi
+
+# Regression case F (UTF-8 BOM before [Service] and continued [Service]\):
+# stripping the UTF-8 BOM before logical-line recognition matches both [Service] headers.
+proxy_bom_dir=$scratch/proxy-utf8-bom
+mkdir -p "$proxy_bom_dir"
+printf '\357\273\277[Service]\nEnvironment=HTTP_PROXY=http://127.0.0.1:10801\n' \
+  >"$proxy_bom_dir/spawn-proxy-bom-plain.service"
+printf '\357\273\277[Service]\\\n\nEnvironment=HTTP_PROXY=http://127.0.0.1:10801\n' \
+  >"$proxy_bom_dir/spawn-proxy-bom-cont.service"
+proxy_bom_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_bom_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_bom_st=$?
+if [ "$proxy_bom_st" -ne 0 ] &&
+   jq -e '
+     .proxy_topology.ok == false and
+     (.proxy_topology.violations == ["spawn-proxy-bom-cont.service", "spawn-proxy-bom-plain.service"]) and
+     (.proxy_topology.records | length == 2) and
+     .proxy_topology.records[0].unit == "spawn-proxy-bom-cont.service" and
+     .proxy_topology.records[0].line == 3 and
+     .proxy_topology.records[1].unit == "spawn-proxy-bom-plain.service" and
+     .proxy_topology.records[1].line == 2
+   ' <<<"$proxy_bom_out" >/dev/null; then
+  pass "CODE-1 proxy lint UTF-8 BOM: strips BOM on plain and continued [Service] headers"
+else
+  fail "CODE-1 proxy lint UTF-8 BOM (rc=$proxy_bom_st): $proxy_bom_out"
+fi
+
+# Case 3: the committed deploy/systemd tree at the post-fix pin has zero ACTIVE 10801
+# directives (the CODE-1 unit edit removed spawn-integrate.service's line; the
+# spawn-jev-relay.service / spawn-loop.service 10801 mentions are comments and stay allowed).
+proxy_real_json=$(CH_DEPLOY_SYSTEMD_DIR="$repo_root/deploy/systemd" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_real_st=$?
+if [ "$proxy_real_st" -eq 0 ] &&
+   jq -e '.proxy_topology.ok == true and (.proxy_topology.violations | length == 0) and (.proxy_topology.records | length == 0)' \
+     <<<"$proxy_real_json" >/dev/null; then
+  pass "CODE-1 proxy lint case 3: real deploy/systemd tree post-fix has zero proxy violations (rc=0)"
+else
+  fail "CODE-1 proxy lint case 3 real tree (rc=$proxy_real_st): $proxy_real_json"
+fi
+proxy_real_human=$(CH_UNIT_DIR="$repo_root/deploy/systemd" bash "$check" --audit-keep-migration 2>&1)
+proxy_real_h_st=$?
+if [ "$proxy_real_h_st" -eq 0 ] &&
+   grep -qF 'summary_proxy: dead_proxy=127.0.0.1:10801 ok violations=-' <<<"$proxy_real_human" &&
+   grep -qF 'go_units_pg_isolation=ok' <<<"$proxy_real_human"; then
+  pass "CODE-1 proxy lint case 3: CH_UNIT_DIR real-tree human audit reports proxy ok and exits 0"
+else
+  fail "CODE-1 proxy lint case 3 human (rc=$proxy_real_h_st): $proxy_real_human"
+fi
 
 echo "$fails failed"
 [ "$fails" -eq 0 ]

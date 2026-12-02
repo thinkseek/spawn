@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::serve::{BAD_REQUEST, now_ms, objective_missions, open_store, parameter};
 
 use super::ControlPlaneFallback;
-use super::evidence::blocker_of;
+use super::evidence::blocker_for_mission;
 use super::model::Facts;
 use super::owner_landings::{GatedFileLanding, MAX_OWNER_PUSHES_READ, owner_file_landings_of};
 use super::rollup::{graph_summary, roll_up_domains};
@@ -229,7 +229,12 @@ fn mission_row(
         .filter_map(|objective| {
             let number = u32::try_from(objective["id"].as_u64()?).ok()?;
             (!covered.contains(&number)).then(|| {
-                json!({"objective": number, "title": objective["title"], "status": objective["status"]})
+                json!({
+                    "id": number,
+                    "objective": number,
+                    "title": objective["title"],
+                    "status": objective["status"],
+                })
             })
         })
         .collect();
@@ -237,7 +242,7 @@ fn mission_row(
         .blockers
         .iter()
         .find(|blocker| blocker["id"].as_i64() == Some(id))
-        .and_then(blocker_of);
+        .and_then(|blocker| blocker_for_mission(blocker, mission, facts));
     let cp_registry_fallback_active = mapping["fallback"].as_bool() == Some(true)
         && mapping["error"].is_null()
         && !features.is_empty();

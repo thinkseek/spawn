@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::model::{Facts, Landing};
+use super::shipped::shipped_by_deploy;
 use super::values::cut;
 
 /// Tasks a capability sends as evidence (the newest first).
@@ -14,6 +15,8 @@ const MAX_TASKS: usize = 20;
 const MAX_VERIFICATIONS: usize = 20;
 /// Gate verdicts a task sends (the newest).
 const MAX_GATES: usize = 3;
+/// Failing test names attached to a `main_red` mission blocker.
+const MAX_MAIN_RED_FAILURES: usize = 5;
 
 pub(super) fn task_key(task: &Value) -> (i64, i64) {
     (
@@ -22,11 +25,14 @@ pub(super) fn task_key(task: &Value) -> (i64, i64) {
     )
 }
 
-/// What holds a capability back, if anything: the mission's own blocker
-/// first, then the newest task's last outcome when nothing is in flight.
+/// What holds a capability back, if anything: the mission's own active blocker
+/// first (a halt, an owner's pause, or a current `main_red` on the baseline),
+/// then the newest task's last outcome when nothing is in flight. A stale
+/// `main_red` from an earlier main commit still surfaces as a mission-level
+/// notice ([`blocker_for_mission`]) without marking every capability blocked.
 pub(super) fn blocked_of(
     state: &str,
-    mission_id: i64,
+    mission: &Value,
     gated: bool,
     newest_in_flight: Option<&Value>,
     newest_task: Option<&Value>,
@@ -35,11 +41,15 @@ pub(super) fn blocked_of(
     if state == "live" {
         return Value::Null;
     }
+    let mission_id = mission["id"].as_i64().unwrap_or_default();
     if let Some(blocker) = facts
         .blockers
         .iter()
         .find(|blocker| blocker["id"].as_i64() == Some(mission_id))
-        .and_then(blocker_of)
+        .and_then(|blocker| blocker_for_mission(blocker, mission, facts))
+        .filter(|blocker| {
+            !(blocker["kind"] == "main_red" && blocker["stale"].as_bool() == Some(true))
+        })
     {
         return blocker;
     }
@@ -76,8 +86,38 @@ pub(super) fn blocked_of(
     })
 }
 
-/// The mission's blocker as one object, or null.
-pub(super) fn blocker_of(blocker: &Value) -> Option<Value> {
+fn non_empty_trimmed(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn main_red_failures(value: &Value) -> (usize, Vec<String>) {
+    let Some(items) = value.as_array() else {
+        return (0, Vec::new());
+    };
+    let total = items.len();
+    let mut names = Vec::with_capacity(total.min(MAX_MAIN_RED_FAILURES));
+    for item in items {
+        let label = non_empty_trimmed(item).or_else(|| non_empty_trimmed(&item["test"]));
+        let Some(name) = label else {
+            continue;
+        };
+        if !names.iter().any(|seen| seen == name) {
+            names.push(name.to_string());
+            if names.len() >= MAX_MAIN_RED_FAILURES {
+                break;
+            }
+        }
+    }
+    (total, names)
+}
+
+/// The mission's blocker as one object, or null, enriched with baseline commit,
+/// failure summary, and whether newer progress has left a `main_red` stale.
+pub(super) fn blocker_for_mission(
+    blocker: &Value,
+    mission: &Value,
+    facts: &Facts,
+) -> Option<Value> {
     if blocker["halt"].is_object() {
         return Some(json!({
             "kind": "mission_halted",
@@ -95,11 +135,45 @@ pub(super) fn blocker_of(blocker: &Value) -> Option<Value> {
         }));
     }
     if blocker["main_red"].is_object() {
+        let red = &blocker["main_red"];
+        let red_main = non_empty_trimmed(&red["main"]);
+        let red_ms = red["red_ms"].as_i64();
+        let mission_baseline = non_empty_trimmed(&mission["baseline"]);
+        let deployed_head = if shipped_by_deploy(mission) {
+            facts.anchor.and_then(|anchor| {
+                let head = non_empty_trimmed(&anchor["head"])?;
+                match (anchor["at_ms"].as_i64(), red_ms) {
+                    (Some(deployed_ms), Some(recorded_ms)) if deployed_ms > recorded_ms => {
+                        Some(head)
+                    }
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+        let deploy_moved = red_main.is_some_and(|rm| deployed_head.is_some_and(|dh| dh != rm));
+        let baseline_moved = red_main.is_some_and(|rm| mission_baseline.is_some_and(|mb| mb != rm));
+        let stale = deploy_moved || baseline_moved;
+        let current_main = if deploy_moved {
+            deployed_head
+        } else if baseline_moved {
+            mission_baseline
+        } else {
+            mission_baseline.or(deployed_head)
+        };
+        let (failure_count, failures) = main_red_failures(&red["failures"]);
         return Some(json!({
             "kind": "main_red",
-            "scenario": blocker["main_red"]["scenario"],
-            "since_ms": blocker["main_red"]["since_ms"],
-            "red_ms": blocker["main_red"]["red_ms"],
+            "scenario": red["scenario"],
+            "main": red_main.map_or(Value::Null, |m| json!(m)),
+            "current_main": current_main.map_or(Value::Null, |m| json!(m)),
+            "stale": stale,
+            "since_ms": red["since_ms"],
+            "red_ms": red["red_ms"],
+            "probed_ms": red["probed_ms"],
+            "failure_count": failure_count,
+            "failures": failures,
         }));
     }
     None
