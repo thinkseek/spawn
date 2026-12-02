@@ -105,30 +105,77 @@ class ResolveRunnerTests(unittest.TestCase):
             wrapper, "build_analyzer", return_value=["BUILT-FROM-FALLBACK"]
         ) as build_mock:
             self.assertEqual(wrapper.resolve_runner(), ["BUILT-FROM-FALLBACK"])
-            build_mock.assert_called_once_with()
+            build_mock.assert_called_once_with(None)
         self.assertTrue(ctd_bin.exists())
 
     def test_relative_env_override_normalized_to_absolute(self) -> None:
         # `Path("./spawn-check")` stringifies to `"spawn-check"`; the R2 fix
         # routes path-bearing overrides through os.path.abspath so the exact
-        # named file is launched (Codex High R2 P1-2).
+        # named file is launched (Codex High R2 P1-2). R4 P1-1 additionally
+        # requires the override to stay outside the candidate repository, so
+        # the `-C` candidate here is a sibling directory that does not contain
+        # the cwd-relative fake.
         fake = make_executable(self.tmp / "spawn-check")
+        candidate_repo = self.tmp / "candidate-outside"
+        candidate_repo.mkdir()
         old_cwd = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, old_cwd)
         os.environ["SPAWN_MOVE_CHECK_BIN"] = "./spawn-check"
-        runner = wrapper.resolve_runner()
+        runner = wrapper.resolve_runner(candidate_repo)
         self.assertEqual(runner, [os.path.abspath("./spawn-check")])
         self.assertTrue(Path(runner[0]).is_absolute())
         self.assertEqual(Path(runner[0]), fake)
 
-    def test_bare_name_env_override_uses_path_lookup(self) -> None:
-        on_path_bin = make_executable(self.tmp / "bin" / "spawn-check")
+    def test_path_override_inside_candidate_directly_raises(self) -> None:
+        # R4 P1-1: an absolute SPAWN_MOVE_CHECK_BIN inside the candidate tree
+        # is a candidate-planted analyzer and must fail closed.
+        candidate_repo = self.tmp / "cand-direct"
+        planted = make_executable(
+            candidate_repo / "target" / "debug" / "spawn-check",
+            body="#!/bin/sh\necho PLANTED >&2\nexit 77\n",
+        )
+        os.environ["SPAWN_MOVE_CHECK_BIN"] = str(planted)
+        with self.assertRaises(wrapper.RunnerStartupError):
+            wrapper.resolve_runner(candidate_repo)
+
+    def test_path_override_symlink_into_candidate_raises(self) -> None:
+        # R4 P1-1: the override path itself lives outside the candidate but is
+        # a symlink whose realpath lands inside it; realpath containment must
+        # reject it.
+        candidate_repo = self.tmp / "cand-symlink"
+        real_bin = make_executable(candidate_repo / "planted" / "spawn-check")
+        outside_link_dir = self.tmp / "override-bin"
+        outside_link_dir.mkdir(parents=True, exist_ok=True)
+        link = outside_link_dir / "spawn-check"
+        link.symlink_to(real_bin)
+        os.environ["SPAWN_MOVE_CHECK_BIN"] = str(link)
+        with self.assertRaises(wrapper.RunnerStartupError):
+            wrapper.resolve_runner(candidate_repo)
+
+    def test_bare_name_env_override_uses_trusted_path_lookup(self) -> None:
+        # Codex High R4 P1-1: a bare SPAWN_MOVE_CHECK_BIN name is resolved via
+        # the candidate-excluding absolute-PATH scan, NOT unrestricted
+        # shutil.which. The fake lives in the hermetic PATH entry outside the
+        # explicit candidate repository.
+        on_path_bin = make_executable(self.path_dir / "spawn-check")
+        candidate_repo = self.tmp / "candidate-repo"
+        candidate_repo.mkdir()
         os.environ["SPAWN_MOVE_CHECK_BIN"] = "spawn-check"
-        with mock.patch.object(
-            wrapper.shutil, "which", return_value=str(on_path_bin)
-        ):
-            self.assertEqual(wrapper.resolve_runner(), [str(on_path_bin)])
+        self.assertEqual(
+            wrapper.resolve_runner(candidate_repo), [str(on_path_bin)]
+        )
+
+    def test_bare_name_env_override_candidate_only_path_raises(self) -> None:
+        # R4 P1-1: a bare override name whose only PATH resolution is inside
+        # the candidate tree must fail closed (RunnerStartupError -> exit 2).
+        candidate_repo = self.tmp / "cand-bare"
+        decoy_dir = candidate_repo / "pathbin"
+        make_executable(decoy_dir / "spawn-check", body="#!/bin/sh\nexit 77\n")
+        os.environ["PATH"] = str(decoy_dir)
+        os.environ["SPAWN_MOVE_CHECK_BIN"] = "spawn-check"
+        with self.assertRaises(wrapper.RunnerStartupError):
+            wrapper.resolve_runner(candidate_repo)
 
     def test_fallback_build_pins_cwd_target_dir_and_clean_env(self) -> None:
         # Hostile isolation probe (Codex High R2 P1-2): the wrapper is launched
@@ -154,6 +201,10 @@ class ResolveRunnerTests(unittest.TestCase):
             f'[build]\ntarget-dir = "{hostile_target}"\n'
         )
         os.environ["CARGO_TARGET_DIR"] = str(hostile_target)
+        # R4 P1-1: build_analyzer resolves cargo via the candidate-excluding
+        # PATH scan. Place a trusted fake cargo in the hermetic absolute PATH
+        # entry (self.path_dir is a sibling of candidate-repo, hence outside).
+        trusted_cargo = make_executable(self.path_dir / "cargo")
         old_cwd = os.getcwd()
         os.chdir(candidate_repo)
         self.addCleanup(os.chdir, old_cwd)
@@ -171,12 +222,14 @@ class ResolveRunnerTests(unittest.TestCase):
             return _Completed()
 
         with mock.patch.object(wrapper.subprocess, "run", side_effect=fake_run):
-            result = wrapper.build_analyzer()
+            result = wrapper.build_analyzer(candidate_repo)
 
         self.assertEqual(result, [str(trusted_built)])
         self.assertNotEqual(result, [str(hostile_bin)])
         cmd = captured["cmd"]
         assert isinstance(cmd, list)
+        # The trusted cargo resolved from the absolute PATH entry is argv[0].
+        self.assertEqual(cmd[0], str(trusted_cargo))
         self.assertIn("--target-dir", cmd)
         target_idx = cmd.index("--target-dir") + 1
         self.assertEqual(Path(cmd[target_idx]), root / "target")
@@ -185,6 +238,7 @@ class ResolveRunnerTests(unittest.TestCase):
         assert isinstance(child_env, dict)
         self.assertNotIn("CARGO_TARGET_DIR", child_env)
         self.assertNotIn("CARGO_BUILD_TARGET_DIR", child_env)
+        self.assertNotIn("CARGO_BUILD_BUILD_DIR", child_env)
         # The rest of the environment (e.g. PATH, CARGO_HOME) is preserved.
         self.assertEqual(child_env.get("PATH"), os.environ.get("PATH"))
 
@@ -230,7 +284,7 @@ class ResolveRunnerTests(unittest.TestCase):
             self.assertEqual(
                 wrapper.resolve_runner(candidate), ["BUILT-FROM-FALLBACK"]
             )
-            build_mock.assert_called_once_with()
+            build_mock.assert_called_once_with(candidate)
 
     def test_trusted_path_lookup_skips_relative_target_release_entry(self) -> None:
         # `PATH=target/release` is relative and must be skipped even when the
@@ -313,7 +367,7 @@ class ResolveRunnerTests(unittest.TestCase):
             wrapper, "build_analyzer", return_value=built
         ) as build_mock:
             self.assertEqual(wrapper.resolve_runner(), built)
-            build_mock.assert_called_once_with()
+            build_mock.assert_called_once_with(None)
 
     def test_build_failure_propagates_as_startup_error(self) -> None:
         with mock.patch.object(
@@ -343,6 +397,145 @@ class ResolveRunnerTests(unittest.TestCase):
                 ["-C", str(candidate_repo), "base", "head", "src/lib.rs"]
             )
         self.assertEqual(rc, wrapper.EXIT_STARTUP_ERROR)
+
+    # ------------------------------------------------------------------
+    # Codex High R4 P1-1: controller-target symlink containment and the
+    # build_analyzer cargo / no-shutil-which hardening.
+    # ------------------------------------------------------------------
+
+    def test_validated_controller_binary_accepts_contained(self) -> None:
+        root = self.tmp / "ctrl"
+        bin_path = make_executable(root / "target" / "debug" / "spawn-check")
+        candidate = self.tmp / "cand"
+        candidate.mkdir()
+        accepted = wrapper.validated_controller_binary(bin_path, root, candidate)
+        self.assertEqual(accepted, str(bin_path))
+
+    def test_validated_controller_binary_missing_returns_none(self) -> None:
+        root = self.tmp / "ctrl-missing"
+        missing = root / "target" / "debug" / "spawn-check"
+        self.assertIsNone(
+            wrapper.validated_controller_binary(missing, root, self.tmp / "cand")
+        )
+
+    def test_validated_controller_binary_rejects_symlinked_target_dir(self) -> None:
+        root = self.tmp / "ctrl-target-link"
+        real_target = self.tmp / "real-target"
+        make_executable(real_target / "debug" / "spawn-check")
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "target").symlink_to(real_target)
+        bin_path = root / "target" / "debug" / "spawn-check"
+        with self.assertRaises(wrapper.RunnerStartupError):
+            wrapper.validated_controller_binary(bin_path, root, self.tmp / "cand")
+
+    def test_controller_release_symlink_into_candidate_raises(self) -> None:
+        # R4 P1-1: <controller>/target/release/spawn-check is a symlink whose
+        # realpath lands inside the candidate repo -> resolve_runner must fail
+        # closed with RunnerStartupError (mapped to exit 2 by main).
+        root = self.tmp / "controller"
+        candidate = self.tmp / "candidate"
+        real_in_candidate = make_executable(
+            candidate / "planted" / "spawn-check",
+            body="#!/bin/sh\necho CANDIDATE-LINK-RAN >&2\nexit 77\n",
+        )
+        release_dir = root / "target" / "release"
+        release_dir.mkdir(parents=True, exist_ok=True)
+        link = release_dir / "spawn-check"
+        link.symlink_to(real_in_candidate)
+        os.environ.pop("SPAWN_MOVE_CHECK_BIN", None)
+        with self.assertRaises(wrapper.RunnerStartupError):
+            wrapper.resolve_runner(candidate)
+
+    def test_controller_release_symlink_escaping_target_raises(self) -> None:
+        # R4 P1-1: a controller target binary symlink pointing OUTSIDE the
+        # controller target/ directory (but not into the candidate) is also an
+        # escape and must fail closed.
+        root = self.tmp / "controller-escape"
+        outside = make_executable(
+            self.tmp / "outside" / "spawn-check",
+            body="#!/bin/sh\necho OUTSIDE-LINK-RAN >&2\nexit 77\n",
+        )
+        release_dir = root / "target" / "release"
+        release_dir.mkdir(parents=True, exist_ok=True)
+        link = release_dir / "spawn-check"
+        link.symlink_to(outside)
+        candidate = self.tmp / "candidate-escape"
+        candidate.mkdir()
+        os.environ.pop("SPAWN_MOVE_CHECK_BIN", None)
+        with self.assertRaises(wrapper.RunnerStartupError):
+            wrapper.resolve_runner(candidate)
+
+    def test_build_analyzer_has_no_shutil_which_fallback(self) -> None:
+        # R4 P1-1: when cargo build reports success but the expected output
+        # binary is absent, build_analyzer must raise even if
+        # shutil.which("spawn-check") would return an on-PATH binary.
+        root = self.tmp
+        (root / "Cargo.toml").write_text(
+            '[package]\nname = "spawn-check"\nversion = "0.1.0"\n'
+        )
+        make_executable(self.path_dir / "cargo")
+
+        class _Completed:
+            returncode = 0
+
+        with mock.patch.object(wrapper.subprocess, "run", return_value=_Completed()), \
+                mock.patch.object(
+                    wrapper.shutil, "which", return_value=str(self.path_dir / "spawn-check")
+                ) as which_mock:
+            with self.assertRaises(wrapper.RunnerStartupError):
+                wrapper.build_analyzer(self.tmp / "candidate")
+        # The unrestricted PATH lookup must never be used for the analyzer.
+        which_calls = [
+            call for call in which_mock.call_args_list if call.args and call.args[0] == "spawn-check"
+        ]
+        self.assertEqual(which_calls, [])
+
+    def test_build_analyzer_rejects_candidate_cargo_and_uses_later_trusted(self) -> None:
+        # R4 P1-1: a candidate-planted `cargo` on the FIRST absolute PATH
+        # entry is skipped via realpath containment; the later trusted cargo in
+        # self.path_dir wins and is used as argv[0].
+        candidate = self.tmp / "cand-cargo"
+        planted_cargo_dir = candidate / "fake-bin"
+        planted_cargo = make_executable(
+            planted_cargo_dir / "cargo",
+            body="#!/bin/sh\necho PLANTED-CARGO >&2\nexit 77\n",
+        )
+        trusted_cargo = make_executable(self.path_dir / "cargo")
+        os.environ["PATH"] = str(planted_cargo_dir) + os.pathsep + str(self.path_dir)
+        (root := self.tmp) / "Cargo.toml"
+        (root / "Cargo.toml").write_text(
+            '[package]\nname = "spawn-check"\nversion = "0.1.0"\n'
+        )
+        trusted_built = make_executable(root / "target" / "debug" / "spawn-check")
+        captured: dict[str, object] = {}
+
+        class _Completed:
+            returncode = 0
+
+        def fake_run(cmd, check=False, cwd=None, env=None):  # noqa: ANN001
+            captured["cmd"] = cmd
+            return _Completed()
+
+        with mock.patch.object(wrapper.subprocess, "run", side_effect=fake_run):
+            result = wrapper.build_analyzer(candidate)
+        self.assertEqual(result, [str(trusted_built)])
+        cmd = captured["cmd"]
+        assert isinstance(cmd, list)
+        self.assertEqual(cmd[0], str(trusted_cargo))
+        self.assertNotEqual(cmd[0], str(planted_cargo))
+
+    def test_build_analyzer_raises_when_only_candidate_cargo_on_path(self) -> None:
+        # R4 P1-1: if every PATH cargo resolves inside the candidate, there is
+        # no trusted cargo and build_analyzer fails closed (exit 2).
+        candidate = self.tmp / "cand-only-cargo"
+        planted_cargo_dir = candidate / "fake-bin"
+        make_executable(planted_cargo_dir / "cargo")
+        os.environ["PATH"] = str(planted_cargo_dir)
+        (self.tmp / "Cargo.toml").write_text(
+            '[package]\nname = "spawn-check"\nversion = "0.1.0"\n'
+        )
+        with self.assertRaises(wrapper.RunnerStartupError):
+            wrapper.build_analyzer(candidate)
 
 
 class MainContractTests(unittest.TestCase):

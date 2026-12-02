@@ -3,18 +3,21 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use spawn_check::{
-    Diagnostic, ExplicitPathRole, LintAuditMode, MoveCheckReport, RawDiffRecord, Severity,
-    TreeModeEntry, audit_cargo_manifest, audit_core_purity, audit_crate_lint_attrs,
-    audit_rust_lints, audit_rust_tests, audit_rust_tests_in_ranges, check_explicit_path_endpoint,
-    is_regular_diff_mode, parse_ls_tree_modes, parse_ls_tree_name_only_z, parse_raw_diff_z,
-    tree_mode_map, verify_pure_move_with_head_tree,
+    CheckKind, Diagnostic, ExplicitPathRole, LintAuditMode, MoveCheckReport, RawDiffRecord,
+    Severity, TreeModeEntry, audit_cargo_manifest, audit_core_purity_ratcheted,
+    audit_crate_lint_attrs, audit_rust_lints, audit_rust_tests, audit_rust_tests_in_ranges,
+    check_explicit_path_endpoint, extract_cargo_target_roots, is_regular_diff_mode,
+    parse_ls_tree_modes, parse_ls_tree_name_only_z, parse_raw_diff_z, resolve_mod_candidates,
+    tree_mode_map, verify_pure_move_with_context,
 };
+
+const USAGE_TEXT: &str = "Usage:\n  spawn-check audit-tests [--touched <s-e,s-e>] <file.rs>...\n  spawn-check audit-lints [--mode root|submodule] [--allow-submodule] <file.rs>...\n  spawn-check audit-core <spawn-core-src-dir>...\n  spawn-check audit-manifests <Cargo.toml>...\n  spawn-check move-check [-C <repo>] [--allow <path>]... <base> <head> <source>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,21 +27,28 @@ fn main() -> ExitCode {
         Some("audit-core") => cmd_audit_core(&args[1..]),
         Some("audit-manifests") => cmd_audit_manifests(&args[1..]),
         Some("move-check") => cmd_move_check(&args[1..]),
-        Some("--version") => {
+        // R4 P2-8: informational flags print to stdout and succeed.
+        Some("--help" | "-h") => {
+            println!("{USAGE_TEXT}");
+            ExitCode::SUCCESS
+        }
+        Some("--version" | "-V") => {
             println!("spawn-check {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        _ => {
-            print_usage();
-            ExitCode::SUCCESS
+        // R4 P2-8: a missing subcommand or an unknown command is a usage
+        // error: diagnostic + usage on stderr and exit code 2 (never success).
+        None => {
+            eprintln!("spawn-check: missing subcommand");
+            eprintln!("{USAGE_TEXT}");
+            ExitCode::from(2)
+        }
+        Some(other) => {
+            eprintln!("spawn-check: unknown subcommand `{other}`");
+            eprintln!("{USAGE_TEXT}");
+            ExitCode::from(2)
         }
     }
-}
-
-fn print_usage() {
-    println!(
-        "Usage:\n  spawn-check audit-tests [--touched <s-e,s-e>] <file.rs>...\n  spawn-check audit-lints [--mode root|submodule] [--allow-submodule] <file.rs>...\n  spawn-check audit-core <spawn-core-src-dir>...\n  spawn-check audit-manifests <Cargo.toml>...\n  spawn-check move-check [-C <repo>] [--allow <path>]... <base> <head> <source>"
-    );
 }
 
 fn parse_ranges(spec: &str) -> Result<Vec<(usize, usize)>, String> {
@@ -191,28 +201,227 @@ fn cmd_audit_lints(args: &[String]) -> ExitCode {
     }
 }
 
-fn collect_rust_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    if path.is_file() {
-        if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path.to_path_buf());
+/// Collect every `.rs` file under `root` without following symlinks (R4 P2-5).
+///
+/// Unlike the old heuristic this recurses into every directory (including
+/// `tests/` and any `tests.rs` file) and fails closed with an error (exit 2)
+/// when ANY component is a symlink or a directory entry cannot be read.
+fn collect_rust_files_strict(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let meta =
+        fs::symlink_metadata(root).map_err(|err| format!("stat {}: {err}", root.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink `{}` is forbidden in audit-core input",
+            root.display()
+        ));
+    }
+    if meta.is_file() {
+        if root.extension().is_some_and(|ext| ext == "rs") {
+            out.push(root.to_path_buf());
         }
         return Ok(());
     }
+    if !meta.is_dir() {
+        return Err(format!(
+            "not a regular file or directory: {}",
+            root.display()
+        ));
+    }
     let entries =
-        fs::read_dir(path).map_err(|err| format!("read_dir {}: {err}", path.display()))?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if p.is_dir() {
-            if name_str != "tests" {
-                collect_rust_files(&p, out)?;
-            }
-        } else if name_str.ends_with(".rs") && name_str != "tests.rs" {
-            out.push(p);
+        fs::read_dir(root).map_err(|err| format!("read_dir {}: {err}", root.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("read_dir entry under {}: {err}", root.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("file_type {}: {err}", path.display()))?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "symlink `{}` is forbidden in audit-core input",
+                path.display()
+            ));
+        }
+        if file_type.is_dir() {
+            collect_rust_files_strict(&path, out)?;
+        } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
         }
     }
     Ok(())
+}
+
+/// Extract an explicit `#[path = "..."]` value from a module's attributes.
+fn path_attr_value(attrs: &[syn::Attribute]) -> Option<String> {
+    for attr in attrs {
+        if !attr.path().is_ident("path") {
+            continue;
+        }
+        if let syn::Meta::NameValue(nv) = &attr.meta
+            && let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(lit),
+                ..
+            }) = &nv.value
+        {
+            return Some(lit.value());
+        }
+    }
+    None
+}
+
+/// True when a module declaration is gated by the test configuration, either
+/// directly (`#[cfg(test)]`, `#[cfg(all(test, ...))]`, ...) or through a
+/// `#[cfg_attr(test, ...)]` redirect/apply (R4 P2-5).
+fn mod_edge_is_test_gated(attrs: &[syn::Attribute]) -> bool {
+    for attr in attrs {
+        let syn::Meta::List(list) = &attr.meta else {
+            continue;
+        };
+        let compact: String = list
+            .tokens
+            .to_string()
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        if attr.path().is_ident("cfg") {
+            if compact == "test"
+                || compact == "not(test)"
+                || compact.starts_with("all(test,")
+                || compact.starts_with("any(test,")
+                || compact.contains(",test,")
+                || compact.ends_with(",test)")
+            {
+                return true;
+            }
+        } else if attr.path().is_ident("cfg_attr")
+            && (compact == "test" || compact.starts_with("test,"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True for a file-level inner `#![cfg(test)]` attribute.
+fn file_has_inner_cfg_test(file: &syn::File) -> bool {
+    file.attrs.iter().any(|attr| {
+        matches!(attr.style, syn::AttrStyle::Inner(_))
+            && attr.path().is_ident("cfg")
+            && matches!(&attr.meta, syn::Meta::List(list)
+                if list
+                    .tokens
+                    .to_string()
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect::<String>()
+                    == "test")
+    })
+}
+
+/// Compute the set of collected file path strings that belong to the test
+/// tree and must be excluded from the production purity audit (R4 P2-5).
+///
+/// Exclusion is AST-driven:
+/// 1. files carrying `#![cfg(test)]`;
+/// 2. files resolved from a `#[cfg(test)]`/`cfg_attr(test, ...)`-gated
+///    top-level `mod` edge that has NO unconditional production edge pointing
+///    at the same candidate;
+/// 3. every file reachable through `mod` edges from an already-excluded file
+///    (the whole subtree of a test-gated module).
+///
+/// Files without any test marker — including `tests.rs` and `tests/evil.rs`
+/// at the crate root — remain audited.
+fn cfg_test_excluded_paths(files: &[PathBuf]) -> BTreeSet<String> {
+    let path_strings: Vec<String> = files
+        .iter()
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .collect();
+    let collected: BTreeSet<&str> = path_strings.iter().map(String::as_str).collect();
+
+    let mut parsed: BTreeMap<String, syn::File> = BTreeMap::new();
+    let mut excluded: BTreeSet<String> = BTreeSet::new();
+    for (path, path_str) in files.iter().zip(path_strings.iter()) {
+        let Ok(src) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(file) = syn::parse_file(&src) else {
+            // Unparseable files are left to audit_core_purity's parse
+            // diagnostic; never exclude them here.
+            continue;
+        };
+        if file_has_inner_cfg_test(&file) {
+            excluded.insert(path_str.clone());
+        }
+        parsed.insert(path_str.clone(), file);
+    }
+
+    // Collect unconditional (production) edge targets and test-gated edge
+    // targets across every parsed file.
+    let mut production_targets: BTreeSet<String> = BTreeSet::new();
+    let mut gated_targets: Vec<String> = Vec::new();
+    for (from, file) in &parsed {
+        for item in &file.items {
+            let syn::Item::Mod(module) = item else {
+                continue;
+            };
+            if module.content.is_some() {
+                // Inline `mod name { ... }` blocks are textual within this
+                // file; only out-of-line declarations open new files.
+                continue;
+            }
+            let name = module.ident.to_string();
+            let path_attr = path_attr_value(&module.attrs);
+            let Ok(candidates) = resolve_mod_candidates(from, &name, path_attr.as_deref()) else {
+                continue;
+            };
+            let existing: Vec<String> = candidates
+                .into_iter()
+                .filter(|candidate| collected.contains(candidate.as_str()))
+                .collect();
+            if mod_edge_is_test_gated(&module.attrs) {
+                gated_targets.extend(existing);
+            } else {
+                production_targets.extend(existing);
+            }
+        }
+    }
+
+    for target in gated_targets {
+        if !production_targets.contains(&target) {
+            excluded.insert(target);
+        }
+    }
+
+    // Fixed-point propagation: everything reachable from an excluded file is
+    // part of the test tree.
+    let mut queue: Vec<String> = excluded.iter().cloned().collect();
+    let mut queued: BTreeSet<String> = excluded.clone();
+    while let Some(from) = queue.pop() {
+        let Some(file) = parsed.get(&from) else {
+            continue;
+        };
+        for item in &file.items {
+            let syn::Item::Mod(module) = item else {
+                continue;
+            };
+            if module.content.is_some() {
+                continue;
+            }
+            let name = module.ident.to_string();
+            let path_attr = path_attr_value(&module.attrs);
+            let Ok(candidates) = resolve_mod_candidates(&from, &name, path_attr.as_deref()) else {
+                continue;
+            };
+            for candidate in candidates {
+                if collected.contains(candidate.as_str()) && queued.insert(candidate.clone()) {
+                    excluded.insert(candidate.clone());
+                    queue.push(candidate);
+                }
+            }
+        }
+    }
+
+    excluded
 }
 
 fn cmd_audit_core(args: &[String]) -> ExitCode {
@@ -222,22 +431,40 @@ fn cmd_audit_core(args: &[String]) -> ExitCode {
     }
     let mut files = Vec::new();
     for raw in args {
-        if let Err(err) = collect_rust_files(Path::new(raw), &mut files) {
+        if let Err(err) = collect_rust_files_strict(Path::new(raw), &mut files) {
             eprintln!("spawn-check audit-core: {err}");
             return ExitCode::from(2);
         }
     }
     files.sort();
+    let excluded = cfg_test_excluded_paths(&files);
     let mut failed = false;
-    for path in files {
-        let path_str = path.to_string_lossy();
-        let Ok(src) = fs::read_to_string(&path) else {
-            eprintln!("cannot read {path_str}");
+    let mut baselined_total = 0usize;
+    for path in &files {
+        let path_str = path.to_string_lossy().replace('\\', "/");
+        if excluded.contains(&path_str) {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(path) else {
+            eprintln!("cannot read {}", path.display());
             return ExitCode::from(2);
         };
-        if print_diagnostics(&audit_core_purity(&path_str, &src)) {
+        // R4 P2-5 reconciliation: the strict walker/cfg exclusion is the fix;
+        // the eight pre-existing sanctioned host-boundary sites in spawn-core
+        // are pinned by the exact CORE_PURITY_BASELINE ratchet (same philosophy
+        // as dependency_guard's Phase-2d allowlist). Every other impurity —
+        // including any new kind in a baselined file — still fails.
+        let (diags, suppressed) = audit_core_purity_ratcheted(&path_str, &src);
+        baselined_total += suppressed;
+        if print_diagnostics(&diags) {
             failed = true;
         }
+    }
+    if baselined_total > 0 {
+        eprintln!(
+            "spawn-check audit-core: {baselined_total} pre-existing accepted core-boundary \
+             finding(s) pinned by CORE_PURITY_BASELINE"
+        );
     }
     if failed {
         ExitCode::from(1)
@@ -257,7 +484,37 @@ fn cmd_audit_manifests(args: &[String]) -> ExitCode {
             eprintln!("cannot read {path}");
             return ExitCode::from(2);
         };
-        if print_diagnostics(&audit_cargo_manifest(path, &src, true)) {
+        let mut diags = audit_cargo_manifest(path, &src, true);
+
+        // R4 P2-3: a `build.rs` sitting next to the manifest is an implicit
+        // custom-build target. Cargo only suppresses it when `package.build`
+        // is explicitly `false`; `package.build = true` or a script path is
+        // already flagged by `audit_cargo_manifest`/`check_package_build`.
+        let manifest_parent = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
+        let build_rs = manifest_parent.join("build.rs");
+        if fs::symlink_metadata(&build_rs).is_ok() {
+            let build_disabled = match toml::from_str::<toml::Value>(&src) {
+                Ok(value) => value
+                    .get("package")
+                    .and_then(|package| package.get("build"))
+                    .is_some_and(|build| matches!(build, toml::Value::Boolean(false))),
+                // A malformed manifest already produces a parse diagnostic;
+                // fail closed on the build-script question too.
+                Err(_) => false,
+            };
+            if !build_disabled {
+                diags.push(Diagnostic::new(
+                    path,
+                    0,
+                    0,
+                    Severity::Error,
+                    CheckKind::BuildTimeConfig,
+                    "crate contains implicit `build.rs` without `package.build = false`",
+                ));
+            }
+        }
+
+        if print_diagnostics(&diags) {
             failed = true;
         }
     }
@@ -518,6 +775,25 @@ fn head_rust_tree_paths(repo: &str, head_commit: &str) -> Result<Vec<String>, St
         .collect())
 }
 
+/// Load every `Cargo.toml` blob in the head commit's recursive tree
+/// (repository root manifest plus every workspace member manifest). The blobs
+/// feed [`extract_cargo_target_roots`] so explicit `[lib].path` and
+/// `[[bin]]`/`[[test]]`/`[[example]]`/`[[bench]]` targets participate in
+/// module resolution (R4 P1-3).
+fn head_manifest_blobs(repo: &str, head_commit: &str) -> Result<Vec<(String, String)>, String> {
+    let bytes = run_git_bytes(repo, &["ls-tree", "-r", "-z", "--name-only", head_commit])?;
+    let paths = parse_ls_tree_name_only_z(&bytes)?;
+    let mut blobs = Vec::new();
+    for path in paths {
+        if !path.ends_with("Cargo.toml") {
+            continue;
+        }
+        let text = run_git(repo, &["show", &format!("{head_commit}:{path}")])?;
+        blobs.push((path, text));
+    }
+    Ok(blobs)
+}
+
 /// Blob contents loaded for the declared source on both endpoints and for
 /// every added Rust file at the head endpoint.
 struct MoveSources {
@@ -629,12 +905,29 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
         }
     };
 
-    let report = verify_pure_move_with_head_tree(
+    // P1-3: parse every head manifest to collect explicit/custom Cargo
+    // target roots (`[lib].path`, `[[bin]].path`, ...) alongside the standard
+    // autodiscovered roots already present in the Rust tree.
+    let manifest_blobs = match head_manifest_blobs(repo, &head_commit) {
+        Ok(blobs) => blobs,
+        Err(err) => {
+            eprintln!("move-check: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let manifest_refs: Vec<(&str, &str)> = manifest_blobs
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let target_roots = extract_cargo_target_roots(&manifest_refs, &head_rust_paths);
+
+    let report = verify_pure_move_with_context(
         source,
         &sources.base_src,
         &sources.head_src,
         &added_refs,
         Some(&head_rust_paths),
+        Some(&target_roots),
     );
     emit_move_report(&report, source, added_refs.len())
 }

@@ -40,6 +40,41 @@ pub struct MoveViolation {
     pub message: String,
 }
 
+/// Strict visibility class used by the R4 P2-2 matching rule.
+///
+/// Only a private (inherited) item may be promoted to a restricted visibility
+/// (`pub(crate)` / `pub(super)` / `pub(in ...)` / `pub(self)`) when the rest
+/// of its tokens are identical. Every other visibility delta — demotions,
+/// restricted-to-restricted changes, or promotion to fully public — is a hard
+/// mismatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisibilityKind {
+    /// No visibility modifier (`fn f`, `struct S`).
+    Private,
+    /// `pub(crate)`, `pub(super)`, `pub(self)`, `pub(in path)`.
+    Restricted,
+    /// `pub`.
+    Public,
+}
+
+impl VisibilityKind {
+    /// Classify a syn visibility node.
+    fn from_syn(vis: &syn::Visibility) -> Self {
+        match vis {
+            syn::Visibility::Public(_) => VisibilityKind::Public,
+            syn::Visibility::Restricted(_) => VisibilityKind::Restricted,
+            syn::Visibility::Inherited => VisibilityKind::Private,
+        }
+    }
+}
+
+/// Repository-relative parent directory of a repo-relative path (`""` at root).
+fn path_parent_dir(path: &str) -> String {
+    path.replace('\\', "/")
+        .rsplit_once('/')
+        .map_or_else(String::new, |(dir, _)| dir.to_string())
+}
+
 /// Outcome of verifying a pure-move refactor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveCheckReport {
@@ -228,25 +263,103 @@ pub fn parse_ls_tree_name_only_z(output: &[u8]) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Whether `normalized` (a `/`-separated repo-relative Rust path) is one of
+/// Cargo's standard autodiscovered target-root spellings (Codex High R4 P1-3).
+///
+/// A workspace crate prefix is any directory prefix before a `src/` segment;
+/// the prefix itself must not contain another `/src/` segment and must not
+/// start with `src/` (the whole-repo-root case is handled by testing the full
+/// path as the relative spelling). For the relative spelling after the crate
+/// directory, exactly these are target roots:
+/// - `src/lib.rs` / `src/main.rs`;
+/// - `src/bin/<name>.rs` (one component) or `src/bin/<tool>/main.rs`;
+/// - `tests|examples|benches/<name>.rs` or `.../<name>/main.rs`.
+///
+/// In particular `src/sub/main.rs` and `crates/demo/src/sub/main.rs` are
+/// ordinary module files named `main` inside the `sub` module tree, NOT crate
+/// target roots.
+pub fn is_standard_cargo_target_root(normalized: &str) -> bool {
+    let p = normalized.replace('\\', "/");
+    // Candidate relative spellings: the full path (crate at repository root)
+    // and the suffix beginning at every `/src/` segment (workspace crate).
+    let mut rel_candidates: Vec<&str> = vec![p.as_str()];
+    rel_candidates.extend(p.match_indices("/src/").map(|(idx, _)| &p[idx + 1..]));
+    for rel in rel_candidates {
+        // A root-level `lib.rs`/`main.rs` is a target root when the crate
+        // directory is the repository root (or an explicit manifest path);
+        // the baseline module-directory rule always treated these spellings
+        // as roots with an empty module directory.
+        if rel == "lib.rs" || rel == "main.rs" {
+            return true;
+        }
+        if rel == "src/lib.rs" || rel == "src/main.rs" {
+            return true;
+        }
+        if let Some(rest) = rel.strip_prefix("src/bin/") {
+            let comps: Vec<&str> = rest.split('/').collect();
+            if comps.len() == 1 && has_rs_extension(comps[0]) && !comps[0].is_empty() {
+                // `src/bin/main.rs` is a valid autodetected bin target root
+                // (binary named `main`); it must NOT be treated as an ordinary
+                // module file `src/bin/main`.
+                return true;
+            }
+            if comps.len() == 2 && comps[1] == "main.rs" && !comps[0].is_empty() {
+                return true;
+            }
+        }
+        for kind in ["tests", "examples", "benches"] {
+            let prefix = format!("{kind}/");
+            if let Some(rest) = rel.strip_prefix(&prefix) {
+                let comps: Vec<&str> = rest.split('/').collect();
+                if comps.len() == 1 && has_rs_extension(comps[0]) && !comps[0].is_empty() {
+                    return true;
+                }
+                if comps.len() == 2 && comps[1] == "main.rs" && !comps[0].is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Case-sensitive Rust source extension test used by module-layout gates.
+///
+/// The move-checker reasons about repository paths where the canonical
+/// extension is lowercase `.rs`; unlike a case-insensitive extension match,
+/// `Foo.RS` is not treated as a Rust source file.
+fn has_rs_extension(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext == "rs")
+}
+
 /// Directory in which a declaring file's child modules live, following rustc
-/// module resolution for every Cargo target kind (Codex High R3 P1-5).
+/// module resolution for every Cargo target kind (Codex High R3 P1-5 / R4 P1-3).
 ///
-/// Only the exact Cargo target-root spellings resolve `mod foo;` relative to
-/// the declaring file's OWN parent directory:
-/// - `"lib.rs"` / `"main.rs"` at the repository root -> `""`;
-/// - `"src/lib.rs"` / `"src/main.rs"` -> `"src"`;
-/// - `"src/bin/<stem>.rs"` -> `"src/bin"`;
-/// - `"tests/<stem>.rs"`, `"examples/<stem>.rs"`, `"benches/<stem>.rs"` ->
-///   their containing target directory;
-/// - any `mod.rs` -> its own parent (`"src/foo/mod.rs"` -> `"src/foo"`).
-///
-/// Every other `dir/<stem>.rs` is an ordinary module file NAMED `<stem>`, so
-/// its child modules live in `dir/<stem>/`. In particular a nested
-/// `"src/sub/main.rs"` or `"src/sub/lib.rs"` is NOT a crate target root: it
-/// maps to `"src/sub/main"` / `"src/sub/lib"` (the R3 correction of the
-/// earlier "any `main.rs`/`lib.rs` is a root" heuristic).
+/// This is the `target_roots = None` entry point: it applies the standard
+/// Cargo target-root spelling rules only. Callers that have parsed the head
+/// manifests should use [`module_directory_with_roots`] with the extracted
+/// explicit/custom target roots.
 pub fn module_directory(declaring_path: &str) -> String {
-    let normalized = declaring_path.replace('\\', "/");
+    module_directory_with_roots(declaring_path, None)
+}
+
+/// Roots-aware variant of [`module_directory`].
+///
+/// `target_roots` is the set of repository-relative Cargo target source paths
+/// extracted from the head manifests (explicit `[lib].path` /
+/// `[[bin]].path` / ... plus standard autodiscovered roots). A path listed in
+/// `roots` is a target root and its child modules live in its parent
+/// directory. The standard spelling rules from
+/// [`is_standard_cargo_target_root`] are ALWAYS applied as a fallback so base
+///-side paths (which may not appear in the head tree list) resolve correctly.
+pub fn module_directory_with_roots(
+    declaring_path: &str,
+    target_roots: Option<&BTreeSet<String>>,
+) -> String {
+    let raw = declaring_path.replace('\\', "/");
+    let normalized = normalize_repo_relative(&raw).unwrap_or(raw.clone());
     let (parent, file_name) = match normalized.rsplit_once('/') {
         Some((dir, name)) => (dir, name),
         None => ("", normalized.as_str()),
@@ -254,18 +367,98 @@ pub fn module_directory(declaring_path: &str) -> String {
     if file_name == "mod.rs" {
         return parent.to_string();
     }
+    if target_roots.is_some_and(|roots| roots.contains(&normalized)) {
+        return parent.to_string();
+    }
+    if is_standard_cargo_target_root(&normalized) {
+        return parent.to_string();
+    }
     let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
-    let is_cargo_target_root = matches!(
-        (parent, file_name),
-        ("" | "src", "lib.rs" | "main.rs") | ("src/bin" | "tests" | "examples" | "benches", _)
-    );
-    if is_cargo_target_root {
-        parent.to_string()
-    } else if parent.is_empty() {
+    if parent.is_empty() {
         stem.to_string()
     } else {
         format!("{parent}/{stem}")
     }
+}
+
+/// Extract the complete set of Cargo target source roots from head manifests
+/// and the head Rust tree (Codex High R4 P1-3).
+///
+/// `manifests` is `(repository-relative Cargo.toml path, TOML source)` for
+/// every manifest in the head tree. Explicit `[lib].path` and
+/// `[[bin]]`/`[[test]]`/`[[example]]`/`[[bench]]` `path` values are normalized
+/// against the manifest's package directory; when `[lib]` is present without a
+/// `path`, the default `<pkg_prefix>src/lib.rs` is used. Standard
+/// autodiscovered roots that actually occur in `head_rust_paths` are added as
+/// well, including `src/bin/<tool>/main.rs` and
+/// `tests/<name>/main.rs` layouts.
+pub fn extract_cargo_target_roots(
+    manifests: &[(&str, &str)],
+    head_rust_paths: &[String],
+) -> BTreeSet<String> {
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    let tree: BTreeSet<&str> = head_rust_paths.iter().map(String::as_str).collect();
+
+    // Every standard-layout Rust path in the head tree is a candidate root
+    // under the spelling rules (this also covers manifests we could not parse).
+    for path in head_rust_paths {
+        if is_standard_cargo_target_root(path) {
+            roots.insert(path.clone());
+        }
+    }
+
+    for (manifest_path, toml_source) in manifests {
+        let manifest_norm = manifest_path.replace('\\', "/");
+        let pkg_prefix = match manifest_norm.rsplit_once('/') {
+            Some((dir, _)) if !dir.is_empty() => format!("{dir}/"),
+            _ => String::new(),
+        };
+        let add_relative = |roots: &mut BTreeSet<String>, rel: &str| {
+            let joined = format!("{pkg_prefix}{rel}");
+            if let Ok(normalized) = normalize_repo_relative(&joined) {
+                roots.insert(normalized);
+            }
+        };
+
+        // Default autodiscovered roots for this package when present in tree.
+        for default_rel in ["src/lib.rs", "src/main.rs"] {
+            let candidate = format!("{pkg_prefix}{default_rel}");
+            if tree.contains(candidate.as_str()) {
+                roots.insert(candidate);
+            }
+        }
+
+        let Ok(value) = toml::from_str::<toml::Value>(toml_source) else {
+            continue;
+        };
+        let Some(table) = value.as_table() else {
+            continue;
+        };
+
+        // `[lib]` is a top-level table (NOT under `[package]`).
+        if let Some(lib) = table.get("lib").and_then(toml::Value::as_table) {
+            match lib.get("path").and_then(toml::Value::as_str) {
+                Some(path) => add_relative(&mut roots, path),
+                None => add_relative(&mut roots, "src/lib.rs"),
+            }
+        }
+        // `[[bin]]`, `[[test]]`, `[[example]]`, `[[bench]]` are top-level
+        // arrays of tables.
+        for key in ["bin", "test", "example", "bench"] {
+            if let Some(targets) = table.get(key).and_then(toml::Value::as_array) {
+                for target in targets {
+                    if let Some(path) = target
+                        .as_table()
+                        .and_then(|t| t.get("path"))
+                        .and_then(toml::Value::as_str)
+                    {
+                        add_relative(&mut roots, path);
+                    }
+                }
+            }
+        }
+    }
+    roots
 }
 
 /// Lexically normalize a repo-relative path, rejecting any `..` component that
@@ -351,15 +544,22 @@ pub fn resolve_mod_candidates(
     mod_name: &str,
     path_attr: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    resolve_mod_candidates_with_roots(declaring_path, mod_name, path_attr, None)
+}
+
+/// Roots-aware variant of [`resolve_mod_candidates`] (Codex High R4 P1-3).
+pub fn resolve_mod_candidates_with_roots(
+    declaring_path: &str,
+    mod_name: &str,
+    path_attr: Option<&str>,
+    target_roots: Option<&BTreeSet<String>>,
+) -> Result<Vec<String>, String> {
     if mod_name.is_empty() || mod_name.contains('/') || mod_name.contains("..") {
         return Err(format!("invalid module name `{mod_name}`"));
     }
     if let Some(attr_path) = path_attr {
         let attr_path = validate_explicit_path(attr_path)?;
-        let file_parent = declaring_path
-            .replace('\\', "/")
-            .rsplit_once('/')
-            .map_or_else(String::new, |(dir, _)| dir.to_string());
+        let file_parent = path_parent_dir(declaring_path);
         let joined = if file_parent.is_empty() {
             attr_path
         } else {
@@ -368,7 +568,7 @@ pub fn resolve_mod_candidates(
         let normalized = normalize_repo_relative(&joined)?;
         return Ok(vec![normalized]);
     }
-    let module_dir = module_directory(declaring_path);
+    let module_dir = module_directory_with_roots(declaring_path, target_roots);
     Ok(vec![
         if module_dir.is_empty() {
             format!("{mod_name}.rs")
@@ -393,8 +593,28 @@ pub fn resolve_mod_candidates(
 /// would erase the distinction.
 pub(crate) fn render_tokens_normalized(stream: &TokenStream) -> String {
     let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
-    let rendered: Vec<String> = trees.iter().map(render_token_tree).collect();
-    rendered.join(" ")
+    let mut out = String::new();
+    for (idx, tree) in trees.iter().enumerate() {
+        let rendered = render_token_tree(tree);
+        if idx == 0 {
+            out.push_str(&rendered);
+            continue;
+        }
+        // Codex High R4 P1-7: preserve punctuation spacing. A `Joint` punct
+        // immediately followed by another punct is a multi-character operator
+        // (`=>`, `->`, `::`, `..=`) and must be rendered without the space
+        // that would erase the distinction from the spaced spelling (`= >`).
+        // A joint punct followed by a group/ident/literal still gets a space
+        // (e.g. `#` before `[...]` is `Alone` anyway; `&'a` keeps its shape).
+        let join_directly = matches!(&trees[idx - 1], TokenTree::Punct(prev)
+            if prev.spacing() == proc_macro2::Spacing::Joint)
+            && matches!(tree, TokenTree::Punct(_));
+        if !join_directly {
+            out.push(' ');
+        }
+        out.push_str(&rendered);
+    }
+    out
 }
 
 /// Render one token tree without inserting whitespace inside it.
@@ -561,6 +781,131 @@ fn meta_contains_path(meta: &Meta) -> bool {
     }
 }
 
+/// Codex High R4 P1-5: true when the attribute list contains a `#[cfg(...)]`
+/// whose predicate is provably false under the restricted evaluator below
+/// (`false`, `not(true)`, `all(..., false, ...)`, `any(<all false>)`, ...).
+///
+/// Only the `cfg` attribute itself is inspected; a `#[cfg_attr(cond, ...)]`
+/// with a false condition attaches nothing but does not gate the item, so it
+/// is deliberately not treated as a disabled declaration here.
+pub fn cfg_is_provably_false(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && matches!(&attr.meta, Meta::List(list) if cfg_predicate_is_false(&list.tokens))
+    })
+}
+
+/// Codex High R4 P1-5: true when the item carries any `#[cfg(...)]` or
+/// `#[cfg_attr(...)]` attribute. Used to build the conservative
+/// "unconditionally reachable" set: a declaration with any conditional
+/// attribute is excluded from that set even if the predicate cannot be
+/// evaluated.
+pub fn has_any_cfg_attr(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+}
+
+/// Evaluate a restricted `cfg` predicate token stream.
+///
+/// Returns `Some(true/false)` when the predicate's truth value is provable
+/// from literal booleans and the combinators `not`/`all`/`any`; `None` for
+/// unknown cfg keys (e.g. `unix`, `feature = "x"`) which must never be assumed
+/// false.
+fn cfg_predicate_value(tokens: &TokenStream) -> Option<bool> {
+    let expr = syn::parse2::<Expr>(tokens.clone()).ok()?;
+    eval_cfg_expr(&expr)
+}
+
+fn cfg_predicate_is_false(tokens: &TokenStream) -> bool {
+    cfg_predicate_value(tokens) == Some(false)
+}
+
+fn eval_cfg_expr(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Lit(lit) => match &lit.lit {
+            syn::Lit::Bool(b) => Some(b.value),
+            _ => None,
+        },
+        Expr::Paren(paren) => eval_cfg_expr(&paren.expr),
+        Expr::Group(group) => eval_cfg_expr(&group.expr),
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Not(_)) => {
+            eval_cfg_expr(&unary.expr).map(|value| !value)
+        }
+        Expr::Path(path) => {
+            let ident = path.path.segments.last()?.ident.to_string();
+            match ident.as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            }
+        }
+        Expr::Call(call) => {
+            let Expr::Path(callee_path) = &*call.func else {
+                return None;
+            };
+            let name = callee_path.path.segments.last()?.ident.to_string();
+            let args: Vec<&Expr> = call.args.iter().collect();
+            match name.as_str() {
+                "not" if args.len() == 1 => eval_cfg_expr(args[0]).map(|v| !v),
+                "all" => {
+                    let result = true;
+                    for arg in args {
+                        match eval_cfg_expr(arg) {
+                            Some(false) => return Some(false),
+                            Some(true) => {}
+                            None => return None,
+                        }
+                    }
+                    Some(result)
+                }
+                "any" => {
+                    let result = false;
+                    for arg in args {
+                        match eval_cfg_expr(arg) {
+                            Some(true) => return Some(true),
+                            Some(false) => {}
+                            None => return None,
+                        }
+                    }
+                    Some(result)
+                }
+                _ => None,
+            }
+        }
+        // `feature = "x"` parses as an assignment, and every other
+        // unrecognized expression form is an unknown configuration key.
+        _ => None,
+    }
+}
+
+/// Codex High R4 P1-8: return the static family name of a source-relative
+/// include macro invoked anywhere inside `item` (`include!`,
+/// `include_str!`, `include_bytes!`). `macro_rules!` definitions are not
+/// matched because their path's last segment is `macro_rules`.
+fn find_source_relative_include(item: &Item) -> Option<&'static str> {
+    struct IncludeVisitor<'a>(&'a mut Option<&'static str>);
+    impl<'ast> Visit<'ast> for IncludeVisitor<'_> {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if self.0.is_none()
+                && let Some(last) = mac.path.segments.last()
+            {
+                match last.ident.to_string().as_str() {
+                    "include" => *self.0 = Some("include"),
+                    "include_str" => *self.0 = Some("include_str"),
+                    "include_bytes" => *self.0 = Some("include_bytes"),
+                    _ => {}
+                }
+            }
+            visit::visit_macro(self, mac);
+        }
+    }
+    let mut found = None;
+    let mut visitor = IncludeVisitor(&mut found);
+    visitor.visit_item(item);
+    found
+}
+
 /// Head-side `mod <name>;` declaration information used for exact matching.
 ///
 /// Declarations are kept in insertion order as a list (not a name-keyed map)
@@ -578,6 +923,15 @@ struct HeadModDecl {
     path_attr: Option<String>,
     /// Canonical outer header signature (non-doc attrs + visibility + mod name).
     header_sig: Vec<String>,
+    /// Number of `macro_rules!` definitions preceding this declaration in the
+    /// head source's top-level sequence (Codex High R4 P1-6).
+    macro_rank: usize,
+    /// True when the declaration carries a `#[cfg(...)]` predicate that is
+    /// provably false for every target (R4 P1-5).
+    cfg_provably_false: bool,
+    /// True when the declaration carries any `#[cfg(...)]` / `#[cfg_attr(...)]`
+    /// attribute (R4 P1-5 unconditional reachability).
+    has_cfg_attr: bool,
 }
 
 /// An out-of-line `mod child;` declaration contained in an inline module body.
@@ -591,6 +945,30 @@ struct ChildModDecl {
     path_attr: Option<String>,
     /// Whitespace-normalized full item token vector (attrs + declaration).
     raw_tokens: Vec<String>,
+    /// Number of `macro_rules!` definitions preceding this child declaration
+    /// within the enclosing inline body sequence (R4 P1-6).
+    macro_rank: usize,
+}
+
+/// Structured recursive view of an inline `mod name { ... }` block (R4 P1-4).
+///
+/// The root externalized inline module is represented by
+/// [`ItemKind::InlineMod`]; nested inline modules inside it are carried here so
+/// their child-module resolution can be checked recursively.
+#[derive(Debug, Clone)]
+struct InlineTree {
+    /// Module name.
+    name: String,
+    /// Canonical outer header signature (attrs + visibility + `mod name`).
+    outer_header: Vec<String>,
+    /// Explicit `#[path = "..."]` on the inline block itself, if any.
+    path_attr: Option<String>,
+    /// Out-of-line child `mod child;` declarations directly in this block.
+    child_mods: Vec<ChildModDecl>,
+    /// Nested inline modules directly in this block.
+    nested_inlines: Vec<InlineTree>,
+    /// Macro-boundary rank of this inline block among its sibling items.
+    macro_rank: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -613,10 +991,19 @@ enum ItemKind {
         inner_attrs: Vec<String>,
         /// Out-of-line child `mod child;` declarations contained in the block.
         child_mods: Vec<ChildModDecl>,
+        /// Explicit `#[path = "..."]` on the inline block itself (R4 P1-4).
+        path_attr: Option<String>,
+        /// Nested inline modules, checked recursively (R4 P1-4).
+        nested_inlines: Vec<InlineTree>,
     },
     MovedBody {
         tokens: Vec<String>,
+        /// Tokens with the leading visibility modifier removed (all forms).
         visibility_stripped: Vec<String>,
+        /// Strict visibility class of the base item (R4 P2-2).
+        vis: VisibilityKind,
+        /// True when this item is itself a `macro_rules!` definition (R4 P1-6).
+        is_macro_rules: bool,
     },
 }
 
@@ -627,6 +1014,25 @@ struct ParsedItem {
     raw_tokens: Vec<String>,
     is_glob_use: bool,
     non_test_attrs: Vec<String>,
+    /// Macro-boundary rank in the item's own top-level sequence (R4 P1-6).
+    macro_rank: usize,
+    /// Whether the item carries any `#[cfg]`/`#[cfg_attr]` attribute (R4 P1-5).
+    has_cfg_attr: bool,
+    /// Whether the item carries a provably-false `#[cfg(...)]` (R4 P1-5).
+    cfg_provably_false: bool,
+    /// Source-relative include-family macro invoked by this item, if any (R4 P1-8).
+    source_include: Option<&'static str>,
+}
+
+impl ItemKind {
+    /// Outer header signature for module kinds (inline block or out-of-line decl).
+    fn outer_header(&self) -> &[String] {
+        match self {
+            ItemKind::InlineMod { outer_header, .. } => outer_header,
+            ItemKind::HeaderModDecl { header_sig, .. } => header_sig,
+            _ => &[],
+        }
+    }
 }
 
 /// Verify that `(head_source, added_files)` is a pure token-preserving split of `base_source`.
@@ -643,7 +1049,14 @@ pub fn verify_pure_move(
     head_source: &str,
     added_files: &[(&str, &str)],
 ) -> MoveCheckReport {
-    verify_pure_move_with_head_tree(source_path, base_source, head_source, added_files, None)
+    verify_pure_move_with_context(
+        source_path,
+        base_source,
+        head_source,
+        added_files,
+        None,
+        None,
+    )
 }
 
 /// Verify a pure move with the head commit's complete Rust file tree.
@@ -660,6 +1073,30 @@ pub fn verify_pure_move_with_head_tree(
     head_source: &str,
     added_files: &[(&str, &str)],
     head_rust_paths: Option<&[String]>,
+) -> MoveCheckReport {
+    verify_pure_move_with_context(
+        source_path,
+        base_source,
+        head_source,
+        added_files,
+        head_rust_paths,
+        None,
+    )
+}
+
+/// Full roots-aware verification entry (Codex High R4 P1-3).
+///
+/// `target_roots` is the set of Cargo target source roots extracted from the
+/// head manifests (see [`extract_cargo_target_roots`]); `None` applies the
+/// standard Cargo spelling rules only.
+#[allow(clippy::too_many_lines)]
+pub fn verify_pure_move_with_context(
+    source_path: &str,
+    base_source: &str,
+    head_source: &str,
+    added_files: &[(&str, &str)],
+    head_rust_paths: Option<&[String]>,
+    target_roots: Option<&BTreeSet<String>>,
 ) -> MoveCheckReport {
     let mut violations = Vec::new();
     let mut flags = Vec::new();
@@ -722,7 +1159,7 @@ pub fn verify_pure_move_with_head_tree(
     }
 
     let head = collect_head_items(&base_items, &head_items, &mut flags);
-    let base_remaining = match_head_against_base(
+    let (base_remaining, matched_head_mod_slots) = match_head_against_base(
         &base_items,
         &head.kept_items,
         &head.use_tokens,
@@ -731,12 +1168,36 @@ pub fn verify_pure_move_with_head_tree(
         &mut violations,
     );
     let added_body_items = flatten_added_items(&added_map, &mut flags);
+
+    // R4 P1-5/P1-6: compute dual reachability and root-rank propagation from
+    // the head tree BEFORE matching so the moved-body rank and unconditional
+    // gates can consult it.
+    let tree_set: Option<BTreeSet<String>> =
+        head_rust_paths.map(|paths| paths.iter().cloned().collect());
+    let reach = tree_set.as_ref().map(|tree| {
+        compute_reachable_rust_files(
+            &source_path,
+            &head.mod_decls,
+            &added_map,
+            tree,
+            target_roots,
+        )
+    });
+
     let mut claimed_targets: BTreeSet<String> = BTreeSet::new();
+    let mut claimed_head_mod_slots: BTreeSet<usize> = BTreeSet::new();
+    let mut inline_claims: Vec<(String, bool)> = Vec::new();
+    let mut rank_pairs: Vec<RankPair> = Vec::new();
     let outcome = {
         let mut accum = MatchAccum {
             claimed_targets: &mut claimed_targets,
+            claimed_head_mod_slots: &mut claimed_head_mod_slots,
+            inline_claims: &mut inline_claims,
             flags: &mut flags,
             violations: &mut violations,
+            source_path: &source_path,
+            target_roots,
+            rank_pairs: &mut rank_pairs,
         };
         match_removed_base_items(
             &source_path,
@@ -751,18 +1212,33 @@ pub fn verify_pure_move_with_head_tree(
 
     violations.extend(added_inner_attr_violations(&added_map, &claimed_targets));
 
-    // Codex High R3 P1-5/P1-8: with the head tree available, reject ambiguous
-    // module layouts and require every consumed added file to be reachable
-    // from the head source's module declarations.
-    if let Some(head_rust_paths) = head_rust_paths {
+    // R4 P1-6: macro-boundary rank preservation for ordinary moved bodies.
+    violations.extend(check_moved_body_macro_ranks(&rank_pairs, reach.as_ref()));
+
+    // R4 P1-5: unconditional base items must land in unconditionally reachable
+    // files; unconditional extracted inline modules likewise.
+    violations.extend(check_unconditional_reachability(
+        &rank_pairs,
+        &inline_claims,
+        reach.as_ref(),
+    ));
+
+    // Codex High R3 P1-5/P1-8 + R4 P2-1/P1-5: with the head tree available,
+    // run declaration-scoped ambiguity, reachability, and the new-mod-activates
+    // pre-existing-file gates.
+    if let (Some(tree), Some(reach)) = (tree_set.as_ref(), reach.as_ref()) {
         violations.extend(head_tree_gate_violations(
             &source_path,
             &head.mod_decls,
+            &matched_head_mod_slots,
+            &claimed_head_mod_slots,
             &added_map,
             &added_body_items,
             &outcome.matched_added,
             &claimed_targets,
-            head_rust_paths,
+            tree,
+            reach,
+            target_roots,
         ));
     }
 
@@ -799,22 +1275,214 @@ fn added_inner_attr_violations(
     violations
 }
 
-/// Codex High R3 P1-5/P1-8 tree gates: reject ambiguous module layouts and
-/// require every consumed (matched or claimed) added file to be reachable
-/// from the head source's `mod` declarations through the exact layout
-/// candidates.
+/// R4 P1-5/P1-6: dual module reachability from the head source tree plus
+/// macro-rank propagation from the head source's top-level `mod` roots.
+struct Reachability {
+    /// Files reachable through declarations that are not provably false.
+    live: BTreeSet<String>,
+    /// Files reachable through declarations carrying no cfg attribute at all.
+    unconditional: BTreeSet<String>,
+    /// For each reachable file, the set of macro-boundary ranks of the head
+    /// source `mod` root declaration(s) that reach it.
+    root_ranks: BTreeMap<String, BTreeSet<usize>>,
+}
+
+/// Resolve one `mod` declaration's candidates with roots awareness and keep
+/// only those present in the head Rust tree. Resolution errors yield no
+/// candidates; the matching gates surface resolution failures separately.
+fn reachable_tree_candidates(
+    declaring: &str,
+    name: &str,
+    path_attr: Option<&str>,
+    tree: &BTreeSet<String>,
+    target_roots: Option<&BTreeSet<String>>,
+) -> Vec<String> {
+    match resolve_mod_candidates_with_roots(declaring, name, path_attr, target_roots) {
+        Ok(candidates) => candidates
+            .into_iter()
+            .filter(|candidate| tree.contains(candidate))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Compute the live and unconditional reachable file sets and propagate the
+/// head top-level macro-rank of every seed `mod` declaration along edges
+/// (Codex High R4 P1-5/P1-6).
+///
+/// Live traversal skips declarations whose `#[cfg(...)]` predicate is
+/// provably false. Unconditional traversal follows ONLY declarations with no
+/// `#[cfg]`/`#[cfg_attr]` attribute. BFS recurses through the contents of
+/// added files (the only file contents the verifier receives); pre-existing
+/// tree files are recorded as reachable seeds/edges but cannot be recursed
+/// into here.
+fn compute_reachable_rust_files(
+    source_path: &str,
+    head_mod_decls: &[HeadModDecl],
+    added_map: &[AddedFile<'_>],
+    tree: &BTreeSet<String>,
+    target_roots: Option<&BTreeSet<String>>,
+) -> Reachability {
+    let mut live: BTreeSet<String> = BTreeSet::new();
+    let mut unconditional: BTreeSet<String> = BTreeSet::new();
+    let mut root_ranks: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+
+    // Live BFS with `(path, root_rank)` propagation.
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut queued_pairs: BTreeSet<(String, usize)> = BTreeSet::new();
+    for decl in head_mod_decls {
+        if decl.cfg_provably_false {
+            continue;
+        }
+        for candidate in reachable_tree_candidates(
+            source_path,
+            &decl.name,
+            decl.path_attr.as_deref(),
+            tree,
+            target_roots,
+        ) {
+            live.insert(candidate.clone());
+            root_ranks
+                .entry(candidate.clone())
+                .or_default()
+                .insert(decl.macro_rank);
+            if queued_pairs.insert((candidate.clone(), decl.macro_rank)) {
+                queue.push_back((candidate, decl.macro_rank));
+            }
+        }
+    }
+    while let Some((path, rank)) = queue.pop_front() {
+        let Some(added) = added_map.iter().find(|added| added.path == path) else {
+            continue;
+        };
+        for item in &added.items {
+            let ItemKind::HeaderModDecl {
+                name, path_attr, ..
+            } = &item.kind
+            else {
+                continue;
+            };
+            if item.cfg_provably_false {
+                continue;
+            }
+            for candidate in
+                reachable_tree_candidates(&path, name, path_attr.as_deref(), tree, target_roots)
+            {
+                live.insert(candidate.clone());
+                root_ranks
+                    .entry(candidate.clone())
+                    .or_default()
+                    .insert(rank);
+                if queued_pairs.insert((candidate.clone(), rank)) {
+                    queue.push_back((candidate, rank));
+                }
+            }
+        }
+    }
+
+    // Unconditional BFS: cfg-free edges only.
+    let mut uqueue: VecDeque<String> = VecDeque::new();
+    let mut uqueued: BTreeSet<String> = BTreeSet::new();
+    for decl in head_mod_decls {
+        if decl.has_cfg_attr {
+            continue;
+        }
+        for candidate in reachable_tree_candidates(
+            source_path,
+            &decl.name,
+            decl.path_attr.as_deref(),
+            tree,
+            target_roots,
+        ) {
+            if unconditional.insert(candidate.clone()) && uqueued.insert(candidate.clone()) {
+                uqueue.push_back(candidate);
+            }
+        }
+    }
+    while let Some(path) = uqueue.pop_front() {
+        let Some(added) = added_map.iter().find(|added| added.path == path) else {
+            continue;
+        };
+        for item in &added.items {
+            let ItemKind::HeaderModDecl {
+                name, path_attr, ..
+            } = &item.kind
+            else {
+                continue;
+            };
+            if item.has_cfg_attr {
+                continue;
+            }
+            for candidate in
+                reachable_tree_candidates(&path, name, path_attr.as_deref(), tree, target_roots)
+            {
+                if unconditional.insert(candidate.clone()) && uqueued.insert(candidate.clone()) {
+                    uqueue.push_back(candidate);
+                }
+            }
+        }
+    }
+
+    Reachability {
+        live,
+        unconditional,
+        root_ranks,
+    }
+}
+
+/// Format a rank set for diagnostics, e.g. `[0, 2]`.
+fn format_rank_set(ranks: &BTreeSet<usize>) -> String {
+    ranks
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Codex High R3 P1-8 + R4 P2-1/P1-5 tree gates: declaration-scoped ambiguous
+/// layout, new-mod-activation of unreviewed files, and reachability of every
+/// consumed added file in the live tree.
+#[allow(clippy::too_many_arguments)]
 fn head_tree_gate_violations(
     source_path: &str,
     head_mod_decls: &[HeadModDecl],
+    matched_head_mod_slots: &BTreeSet<usize>,
+    claimed_head_mod_slots: &BTreeSet<usize>,
     added_map: &[AddedFile<'_>],
     added_body_items: &[(&str, &ParsedItem)],
     matched_added: &[bool],
     claimed_targets: &BTreeSet<String>,
-    head_rust_paths: &[String],
+    tree: &BTreeSet<String>,
+    reach: &Reachability,
+    target_roots: Option<&BTreeSet<String>>,
 ) -> Vec<MoveViolation> {
-    let mut violations = ambiguous_layout_violations(head_rust_paths);
-    let tree_set: BTreeSet<String> = head_rust_paths.iter().cloned().collect();
-    let reachable = compute_reachable_rust_files(source_path, head_mod_decls, added_map, &tree_set);
+    let mut violations = Vec::new();
+
+    // R4 P2-1: ambiguity is only diagnosed for pathless declarations whose
+    // contents the verifier has (the head source and added files).
+    violations.extend(declaration_scoped_ambiguity(
+        source_path,
+        head_mod_decls,
+        added_map,
+        tree,
+        target_roots,
+    ));
+
+    // R4 P1-5: new `mod` declarations must not activate pre-existing files the
+    // verifier never reviewed.
+    violations.extend(new_mod_activation_violations(
+        source_path,
+        head_mod_decls,
+        matched_head_mod_slots,
+        claimed_head_mod_slots,
+        added_map,
+        claimed_targets,
+        tree,
+        target_roots,
+    ));
+
+    // R3 P1-8: every consumed (matched or claimed) added file must be live
+    // reachable from the head source's module declarations.
     let mut consumed_paths: BTreeSet<&str> = BTreeSet::new();
     for (idx, used) in matched_added.iter().enumerate() {
         if *used {
@@ -825,7 +1493,7 @@ fn head_tree_gate_violations(
         consumed_paths.insert(path.as_str());
     }
     for path in consumed_paths {
-        if !reachable.contains(path) {
+        if !reach.live.contains(path) {
             violations.push(MoveViolation {
                 location: path.to_string(),
                 message: format!(
@@ -833,6 +1501,266 @@ fn head_tree_gate_violations(
                      no `mod` declaration in `{source_path}` or a reachable added file resolves \
                      to it via the exact module-layout candidates; an orphaned added file cannot \
                      be a pure move target"
+                ),
+            });
+        }
+    }
+
+    violations
+}
+
+/// R4 P2-1: declaration-scoped ambiguous-layout detection.
+///
+/// For every pathless (`#[path]`-free) `mod name;` in the head source
+/// (declaring file = `source_path`) and every such declaration in an added
+/// file (declaring file = `added.path`), compute the module directory and flag
+/// when BOTH `<dir>/<name>.rs` and `<dir>/<name>/mod.rs` exist in the head
+/// tree. Unrelated sibling pairs elsewhere in the repository no longer fail.
+fn declaration_scoped_ambiguity(
+    source_path: &str,
+    head_mod_decls: &[HeadModDecl],
+    added_map: &[AddedFile<'_>],
+    tree: &BTreeSet<String>,
+    target_roots: Option<&BTreeSet<String>>,
+) -> Vec<MoveViolation> {
+    let mut violations = Vec::new();
+    let mut check_declaration = |declaring: &str, name: &str| {
+        let dir = module_directory_with_roots(declaring, target_roots);
+        let flat = if dir.is_empty() {
+            format!("{name}.rs")
+        } else {
+            format!("{dir}/{name}.rs")
+        };
+        let nested = if dir.is_empty() {
+            format!("{name}/mod.rs")
+        } else {
+            format!("{dir}/{name}/mod.rs")
+        };
+        if tree.contains(&flat) && tree.contains(&nested) {
+            violations.push(MoveViolation {
+                location: flat.clone(),
+                message: format!(
+                    "ambiguous module layout for `mod {name};` declared in `{declaring}`: both \
+                     `{flat}` and `{nested}` exist in the head tree; rustc cannot uniquely \
+                     resolve this declaration"
+                ),
+            });
+        }
+    };
+    for decl in head_mod_decls {
+        if decl.path_attr.is_none() {
+            check_declaration(source_path, &decl.name);
+        }
+    }
+    for added in added_map {
+        for item in &added.items {
+            if let ItemKind::HeaderModDecl {
+                name, path_attr, ..
+            } = &item.kind
+                && path_attr.is_none()
+            {
+                check_declaration(added.path, name);
+            }
+        }
+    }
+    violations
+}
+
+/// R4 P1-5: forbid a newly added `mod` declaration from activating a
+/// pre-existing, unreviewed Rust file.
+///
+/// Exemptions: head slots matched 1-to-1 against unchanged base
+/// `HeaderModDecl`s, head slots claimed as the stub of an extracted inline
+/// module (its children are checked by [`check_inline_child_mods`]), and
+/// declarations whose resolved candidates are all added files under review
+/// (the legitimate wiring of a move target). `HeaderModDecl`s inside claimed
+/// inline-extraction targets are owned by the recursive child-mod checker;
+/// only declarations in non-claimed added files are scanned here.
+#[allow(clippy::too_many_arguments)]
+fn new_mod_activation_violations(
+    source_path: &str,
+    head_mod_decls: &[HeadModDecl],
+    matched_head_mod_slots: &BTreeSet<usize>,
+    claimed_head_mod_slots: &BTreeSet<usize>,
+    added_map: &[AddedFile<'_>],
+    claimed_targets: &BTreeSet<String>,
+    tree: &BTreeSet<String>,
+    target_roots: Option<&BTreeSet<String>>,
+) -> Vec<MoveViolation> {
+    let added_path_set: BTreeSet<&str> = added_map.iter().map(|added| added.path).collect();
+    let mut violations = Vec::new();
+
+    let mut check_declaration =
+        |declaring: &str, name: &str, path_attr: Option<&str>, context: &str| {
+            let Ok(candidates) =
+                resolve_mod_candidates_with_roots(declaring, name, path_attr, target_roots)
+            else {
+                return;
+            };
+            for candidate in candidates {
+                if !tree.contains(&candidate) || added_path_set.contains(candidate.as_str()) {
+                    continue;
+                }
+                violations.push(MoveViolation {
+                    location: candidate.clone(),
+                    message: format!(
+                        "new `mod {name};` declaration{context} activates pre-existing unreviewed \
+                     file `{candidate}` (resolved from `{declaring}`); a pure move may only wire \
+                     declarations to the added files under review or to declarations that already \
+                     existed in the base"
+                    ),
+                });
+            }
+        };
+
+    for (idx, decl) in head_mod_decls.iter().enumerate() {
+        if matched_head_mod_slots.contains(&idx) || claimed_head_mod_slots.contains(&idx) {
+            continue;
+        }
+        check_declaration(
+            source_path,
+            &decl.name,
+            decl.path_attr.as_deref(),
+            " in the head source",
+        );
+    }
+    for added in added_map {
+        // Children of a claimed inline-extraction target are matched and
+        // rank/resolved checked by check_inline_child_mods.
+        if claimed_targets.contains(added.path) {
+            continue;
+        }
+        for item in &added.items {
+            if let ItemKind::HeaderModDecl {
+                name, path_attr, ..
+            } = &item.kind
+            {
+                check_declaration(
+                    added.path,
+                    name,
+                    path_attr.as_deref(),
+                    &format!(" in added file `{}`", added.path),
+                );
+            }
+        }
+    }
+    violations
+}
+
+/// R4 P1-6: macro-boundary rank preservation for matched ordinary moved
+/// bodies.
+///
+/// For a target file that does NOT itself receive a co-moved
+/// `macro_rules!` definition, every pair's base rank must equal the rank set
+/// of the head `mod` root declaration(s) reaching that target. When macro
+/// rules are co-moved into the same target, the group instead must preserve
+/// the relative rank structure: the `cand_rank - base_rank` delta must be
+/// constant across the whole group (the constant accounts for boundary rules
+/// that stayed in the source or were absent at the target root).
+fn check_moved_body_macro_ranks(
+    pairs: &[RankPair],
+    reach: Option<&Reachability>,
+) -> Vec<MoveViolation> {
+    let Some(reach) = reach else {
+        return Vec::new();
+    };
+    let mut violations = Vec::new();
+    let mut by_target: BTreeMap<&str, Vec<&RankPair>> = BTreeMap::new();
+    for pair in pairs {
+        by_target
+            .entry(pair.target_path.as_str())
+            .or_default()
+            .push(pair);
+    }
+    for (target, group) in &by_target {
+        let has_co_moved_rules = group
+            .iter()
+            .any(|pair| pair.base_is_rules || pair.cand_is_rules);
+        if has_co_moved_rules {
+            let group_delta = group[0].cand_rank.cast_signed() - group[0].base_rank.cast_signed();
+            for pair in group.iter().skip(1) {
+                let delta = pair.cand_rank.cast_signed() - pair.base_rank.cast_signed();
+                if delta != group_delta {
+                    violations.push(MoveViolation {
+                        location: pair.target_path.clone(),
+                        message: format!(
+                            "moved item `{}` crossed a `macro_rules!` boundary inside `{target}`: \
+                             base rank {} maps to target rank {} (delta {delta}), while the \
+                             co-moved group preserves delta {group_delta}; the interleaving of \
+                             items with `macro_rules!` definitions changed",
+                            pair.label, pair.base_rank, pair.cand_rank,
+                        ),
+                    });
+                }
+            }
+            continue;
+        }
+        for pair in group {
+            let Some(ranks) = reach.root_ranks.get(*target) else {
+                violations.push(MoveViolation {
+                    location: pair.target_path.clone(),
+                    message: format!(
+                        "moved item `{}` crossed a `macro_rules!` boundary (base rank {}, head \
+                         module rank(s) empty); `{target}` is not reached by any live head `mod` \
+                         declaration",
+                        pair.label, pair.base_rank,
+                    ),
+                });
+                continue;
+            };
+            let expected: BTreeSet<usize> = [pair.base_rank].into_iter().collect();
+            if ranks != &expected {
+                violations.push(MoveViolation {
+                    location: pair.target_path.clone(),
+                    message: format!(
+                        "moved item `{}` crossed a `macro_rules!` boundary (base rank {}, head \
+                         module rank(s) [{}]); the `mod` declaration reaching `{target}` sits at \
+                         a different textual macro scope than the item occupied in the base source",
+                        pair.label,
+                        pair.base_rank,
+                        format_rank_set(ranks),
+                    ),
+                });
+            }
+        }
+    }
+    violations
+}
+
+/// R4 P1-5: an item/module that was unconditional in the base must land in a
+/// file reachable through unconditional (cfg-free) module edges in the head
+/// tree.
+fn check_unconditional_reachability(
+    pairs: &[RankPair],
+    inline_claims: &[(String, bool)],
+    reach: Option<&Reachability>,
+) -> Vec<MoveViolation> {
+    let Some(reach) = reach else {
+        return Vec::new();
+    };
+    let mut violations = Vec::new();
+    for pair in pairs {
+        if !pair.base_has_cfg && !reach.unconditional.contains(&pair.target_path) {
+            violations.push(MoveViolation {
+                location: pair.target_path.clone(),
+                message: format!(
+                    "unconditionally compiled moved item `{}` lands in `{}`, which is reachable \
+                     only through a `#[cfg(...)]`-gated `mod` declaration in the head tree; the \
+                     item carried no cfg attribute in the base source, so this move changes its \
+                     compilation reachability",
+                    pair.label, pair.target_path,
+                ),
+            });
+        }
+    }
+    for (path, base_has_cfg) in inline_claims {
+        if !base_has_cfg && !reach.unconditional.contains(path) {
+            violations.push(MoveViolation {
+                location: path.clone(),
+                message: format!(
+                    "unconditionally compiled extracted inline module lands in `{path}`, which is \
+                     reachable only through a `#[cfg(...)]`-gated `mod` declaration in the head \
+                     tree; the inline module carried no cfg attribute in the base source"
                 ),
             });
         }
@@ -944,6 +1872,9 @@ fn collect_head_items(
                     raw_tokens: item.raw_tokens.clone(),
                     path_attr: path_attr.clone(),
                     header_sig: header_sig.clone(),
+                    macro_rank: item.macro_rank,
+                    cfg_provably_false: item.cfg_provably_false,
+                    has_cfg_attr: item.has_cfg_attr,
                 });
                 if is_new_header {
                     for attr in &item.non_test_attrs {
@@ -973,13 +1904,15 @@ fn match_head_against_base<'a>(
     head_mod_decls: &[HeadModDecl],
     flags: &mut Vec<MoveFlag>,
     violations: &mut Vec<MoveViolation>,
-) -> Vec<&'a ParsedItem> {
+) -> (Vec<&'a ParsedItem>, BTreeSet<usize>) {
     let mut base_remaining = Vec::new();
     let mut used_head = vec![false; head_kept.len()];
     // Codex High R3 P2-4: each head `mod` declaration slot is consumed at most
     // once, so two identical base declarations against one head declaration
     // report the disappearance instead of both matching the same slot.
     let mut used_head_mod_decls = vec![false; head_mod_decls.len()];
+    // R4 P1-5: indices of head mod slots consumed by a base HeaderModDecl.
+    let mut matched_head_mod_slots: BTreeSet<usize> = BTreeSet::new();
     for b_item in base_items {
         if let Some(pos) = head_kept
             .iter()
@@ -1010,6 +1943,7 @@ fn match_head_against_base<'a>(
                 });
                 if let Some(idx) = matched_slot {
                     used_head_mod_decls[idx] = true;
+                    matched_head_mod_slots.insert(idx);
                     continue;
                 }
                 violations.push(MoveViolation {
@@ -1036,7 +1970,7 @@ fn match_head_against_base<'a>(
             });
         }
     }
-    base_remaining
+    (base_remaining, matched_head_mod_slots)
 }
 
 fn flatten_added_items<'a>(
@@ -1071,14 +2005,42 @@ fn flatten_added_items<'a>(
     added_body_items
 }
 
+/// One matched ordinary moved-body pair recorded for the R4 P1-6/P1-5 gates.
+struct RankPair {
+    /// Human-readable item label for diagnostics.
+    label: String,
+    /// Added file receiving the item.
+    target_path: String,
+    /// Base item's macro-boundary rank in the declared source.
+    base_rank: usize,
+    /// Candidate item's macro-boundary rank inside the target file.
+    cand_rank: usize,
+    /// Whether the base item is itself a `macro_rules!` definition.
+    base_is_rules: bool,
+    /// Whether the candidate is itself a `macro_rules!` definition.
+    cand_is_rules: bool,
+    /// Whether the base item carried any cfg attribute.
+    base_has_cfg: bool,
+}
+
 /// Mutable per-run accumulators shared by the base-item matchers.
 struct MatchAccum<'a> {
     /// Added-file paths claimed as exact inline-module extraction targets.
     claimed_targets: &'a mut BTreeSet<String>,
+    /// Head mod-declaration slots claimed as inline-extraction stubs (R4 P1-5).
+    claimed_head_mod_slots: &'a mut BTreeSet<usize>,
+    /// `(claimed target path, base inline item has any cfg attr)` records.
+    inline_claims: &'a mut Vec<(String, bool)>,
     /// Advisory review flags.
     flags: &'a mut Vec<MoveFlag>,
     /// Hard violations.
     violations: &'a mut Vec<MoveViolation>,
+    /// Repository-relative path of the declared source file.
+    source_path: &'a str,
+    /// Cargo target roots for module resolution (R4 P1-3).
+    target_roots: Option<&'a BTreeSet<String>>,
+    /// Matched ordinary body pairs for post-match rank/cfg gates.
+    rank_pairs: &'a mut Vec<RankPair>,
 }
 
 /// Result of the two-phase base-removal matching.
@@ -1114,6 +2076,9 @@ fn match_removed_base_items(
             added_body_items,
             matched_added: &mut matched_added,
             claimed_targets: &mut *accum.claimed_targets,
+            claimed_head_mod_slots: &mut *accum.claimed_head_mod_slots,
+            inline_claims: &mut *accum.inline_claims,
+            target_roots: accum.target_roots,
         };
         if match_inline_mod(&mut ctx, base_item, &mut *accum.violations) {
             moved_items += 1;
@@ -1131,6 +2096,8 @@ fn match_removed_base_items(
             added_body_items,
             &mut matched_added,
             &*accum.claimed_targets,
+            accum.source_path,
+            &mut *accum.rank_pairs,
             &mut *accum.flags,
             &mut *accum.violations,
         ) {
@@ -1168,6 +2135,12 @@ struct InlineModCtx<'a> {
     matched_added: &'a mut [bool],
     /// Added-file paths claimed as exact inline-module targets.
     claimed_targets: &'a mut BTreeSet<String>,
+    /// Head mod-declaration slots claimed as inline-extraction stubs.
+    claimed_head_mod_slots: &'a mut BTreeSet<usize>,
+    /// `(claimed target path, base inline item has any cfg attr)` records.
+    inline_claims: &'a mut Vec<(String, bool)>,
+    /// Cargo target roots for module resolution (R4 P1-3).
+    target_roots: Option<&'a BTreeSet<String>>,
 }
 
 fn match_inline_mod(
@@ -1178,32 +2151,43 @@ fn match_inline_mod(
     let ItemKind::InlineMod {
         name,
         body_tokens,
-        outer_header,
+        outer_header: _,
         inner_attrs,
         child_mods,
+        path_attr: base_inline_path,
+        nested_inlines,
     } = &base.kind
     else {
         return false;
     };
-    let Some(head_decl) =
-        find_matching_head_mod(name, outer_header, ctx.head_mod_decls, violations)
-    else {
+    let Some(head_slot) = find_matching_head_mod(
+        name,
+        base.kind.outer_header(),
+        ctx.head_mod_decls,
+        violations,
+    ) else {
         return false;
     };
+    ctx.claimed_head_mod_slots.insert(head_slot);
+    let head_decl = &ctx.head_mod_decls[head_slot];
 
     // P1-3/P1-4: resolve the EXACT repo-relative file path(s) rustc would use
     // for this declaration, honoring validated `#[path]` and layout roots.
-    let candidates =
-        match resolve_mod_candidates(ctx.source_path, name, head_decl.path_attr.as_deref()) {
-            Ok(candidates) => candidates,
-            Err(message) => {
-                violations.push(MoveViolation {
-                    location: "head".to_string(),
-                    message,
-                });
-                return false;
-            }
-        };
+    let candidates = match resolve_mod_candidates_with_roots(
+        ctx.source_path,
+        name,
+        head_decl.path_attr.as_deref(),
+        ctx.target_roots,
+    ) {
+        Ok(candidates) => candidates,
+        Err(message) => {
+            violations.push(MoveViolation {
+                location: "head".to_string(),
+                message,
+            });
+            return false;
+        }
+    };
     let Some(target) = ctx
         .added_map
         .iter()
@@ -1245,11 +2229,27 @@ fn match_inline_mod(
         return false;
     }
 
+    // R4 P1-8: a source-relative include family macro inside the extracted
+    // inline module resolves relative to the physical declaring file; moving
+    // the block across parent directories changes where the included file is
+    // found.
+    if let Some(mac_name) = base.source_include {
+        check_include_parent_shift(mac_name, ctx.source_path, target_path.as_str(), violations);
+    }
+
     // Every preservation layer is checked independently so all drift classes
     // are reported in one pass.
     let inner_ok = check_inline_inner_attrs(name, target, inner_attrs, violations);
-    let children_ok =
-        check_inline_child_mods(ctx.source_path, name, target, child_mods, violations);
+    let children_ok = check_inline_child_mods(
+        ctx.source_path,
+        name,
+        base_inline_path.as_deref(),
+        child_mods,
+        nested_inlines,
+        target,
+        ctx.target_roots,
+        violations,
+    );
     let body_ok = check_inline_body_tokens(name, target, body_tokens, violations);
     let ok = inner_ok && children_ok && body_ok;
 
@@ -1259,23 +2259,50 @@ fn match_inline_mod(
                 ctx.matched_added[idx] = true;
             }
         }
-        ctx.claimed_targets.insert(target_path);
+        ctx.claimed_targets.insert(target_path.clone());
+        ctx.inline_claims.push((target_path, base.has_cfg_attr));
     }
     ok
 }
 
-/// Select the head-side `mod <name>;` declaration whose outer header signature
-/// exactly matches the base inline module. Same-named declarations under
-/// mutually exclusive cfg predicates are considered in source order (P2-1).
-fn find_matching_head_mod<'a>(
+/// R4 P1-8: emit a hard violation when an include-family macro's declaring
+/// file and the move target live in different parent directories.
+fn check_include_parent_shift(
+    mac_name: &str,
+    source_path: &str,
+    target_path: &str,
+    violations: &mut Vec<MoveViolation>,
+) {
+    let src_parent = path_parent_dir(source_path);
+    let dst_parent = path_parent_dir(target_path);
+    if src_parent != dst_parent {
+        violations.push(MoveViolation {
+            location: target_path.to_string(),
+            message: format!(
+                "moved item/module invokes source-relative `{mac_name}!` across different \
+                 parent directories (`{src_parent}` -> `{dst_parent}`); the included file \
+                 resolves relative to the containing source file, so this move changes its \
+                 target"
+            ),
+        });
+    }
+}
+
+/// Select the head-side `mod <name>;` declaration slot whose outer header
+/// signature exactly matches the base inline module. Same-named declarations
+/// under mutually exclusive cfg predicates are considered in source order
+/// (P2-1). Returns the slot index into `head_mod_decls` (R4 P1-5).
+fn find_matching_head_mod(
     name: &str,
     outer_header: &[String],
-    head_mod_decls: &'a [HeadModDecl],
+    head_mod_decls: &[HeadModDecl],
     violations: &mut Vec<MoveViolation>,
-) -> Option<&'a HeadModDecl> {
-    let same_name: Vec<&'a HeadModDecl> = head_mod_decls
+) -> Option<usize> {
+    let same_name: Vec<usize> = head_mod_decls
         .iter()
-        .filter(|decl| decl.name.as_str() == name)
+        .enumerate()
+        .filter(|(_, decl)| decl.name.as_str() == name)
+        .map(|(idx, _)| idx)
         .collect();
     if same_name.is_empty() {
         violations.push(MoveViolation {
@@ -1284,10 +2311,10 @@ fn find_matching_head_mod<'a>(
         });
         return None;
     }
-    let Some(head_decl) = same_name
+    let Some(idx) = same_name
         .iter()
         .copied()
-        .find(|decl| decl.header_sig.as_slice() == outer_header)
+        .find(|&idx| head_mod_decls[idx].header_sig.as_slice() == outer_header)
     else {
         violations.push(MoveViolation {
             location: "head".to_string(),
@@ -1295,12 +2322,15 @@ fn find_matching_head_mod<'a>(
                 "externalized inline `mod {name}` outer header changed: base {outer_header:?} \
                  but head `mod {name};` declaration(s) have {:?}; dropped or changed \
                  `#[cfg(test)]`/allow/visibility attributes are not a pure move",
-                same_name.iter().map(|d| &d.header_sig).collect::<Vec<_>>()
+                same_name
+                    .iter()
+                    .map(|&i| &head_mod_decls[i].header_sig)
+                    .collect::<Vec<_>>()
             ),
         });
         return None;
     };
-    Some(head_decl)
+    Some(idx)
 }
 
 /// P1-6: the inline module's non-doc inner attributes must equal the target
@@ -1325,111 +2355,315 @@ fn check_inline_inner_attrs(
     false
 }
 
-/// P1-6: the base inline module's out-of-line child `mod child;` declarations
-/// must form a strict 1-to-1 multiset with the target file's top-level
-/// out-of-line `mod` declarations (same normalized tokens, attrs included; no
-/// missing AND no extra children). Additionally each matched child's resolved
-/// repository candidate paths must be identical on the base virtual layout
-/// (`<module_dir(source_path)>/<inline_name>.rs` as the declaring file) and
-/// the target layout (`target.path`), so moving `mod foo { mod bar; }` to an
-/// unrelated directory cannot silently change where `bar` is loaded from.
+/// Compute the virtual declaring file whose parent directory rustc uses to
+/// resolve out-of-line children of an inline `mod <name> { ... }` block that
+/// is textually contained in `containing_file` (R4 P1-4).
+///
+/// For the ordinary case the inline block behaves like the virtual file
+/// `<module_directory(containing_file)>/<name>/mod.rs`, so BOTH plain
+/// `mod child;` and `#[path = "child.rs"] mod child;` resolve relative to
+/// `<module_directory(containing_file)>/<name>/`. An explicit `#[path = P]`
+/// on the inline block relocates that virtual location: a `.rs` spelling names
+/// the module file itself; any other spelling names a directory whose
+/// `mod.rs` is the virtual declaring file.
+fn inline_virtual_declaring(
+    containing_file: &str,
+    name: &str,
+    path_attr: Option<&str>,
+    target_roots: Option<&BTreeSet<String>>,
+) -> String {
+    let default_base = {
+        let dir = module_directory_with_roots(containing_file, target_roots);
+        if dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir}/{name}")
+        }
+    };
+    let Some(p) = path_attr else {
+        return format!("{default_base}/mod.rs");
+    };
+    let Ok(validated) = validate_explicit_path(p) else {
+        return format!("{default_base}/mod.rs");
+    };
+    let parent = path_parent_dir(containing_file);
+    let joined = if parent.is_empty() {
+        validated
+    } else {
+        format!("{parent}/{validated}")
+    };
+    let Ok(normalized) = normalize_repo_relative(&joined) else {
+        return format!("{default_base}/mod.rs");
+    };
+    if has_rs_extension(&normalized) {
+        normalized
+    } else {
+        format!("{normalized}/mod.rs")
+    }
+}
+
+/// P1-4/P1-6: check the out-of-line child `mod child;` declarations of an
+/// externalized inline module.
+///
+/// The base inline block lives textually in `source_path`; its children are
+/// resolved from the virtual declaring file
+/// [`inline_virtual_declaring`] (R4 P1-4 correction: the default is
+/// `<module_dir(source_path)>/<inline_name>/mod.rs`, NOT
+/// `<module_dir(source_path)>/<inline_name>.rs`, so a child `#[path]` is
+/// resolved relative to the inline module's own directory). The target file
+/// `target.path` physically contains the extracted body, so its direct
+/// children declare relative to `target.path`.
+///
+/// Matching is a strict 1-to-1 multiset of normalized declaration tokens; each
+/// matched pair must additionally have equal macro-boundary ranks (R4 P1-6)
+/// and identical resolved repository candidate paths on both layouts. Nested
+/// inline modules are checked recursively.
+#[allow(clippy::too_many_arguments)]
 fn check_inline_child_mods(
     source_path: &str,
     inline_name: &str,
-    target: &AddedFile<'_>,
+    inline_path_attr: Option<&str>,
     child_mods: &[ChildModDecl],
+    nested_inlines: &[InlineTree],
+    target: &AddedFile<'_>,
+    target_roots: Option<&BTreeSet<String>>,
     violations: &mut Vec<MoveViolation>,
 ) -> bool {
-    let target_child_decls: Vec<&ParsedItem> = target
-        .items
-        .iter()
-        .filter(|item| matches!(item.kind, ItemKind::HeaderModDecl { .. }))
-        .collect();
-    let mut child_used = vec![false; target_child_decls.len()];
+    // Target root-level out-of-line declarations viewed as ChildModDecl.
+    let mut target_children: Vec<ChildModDecl> = Vec::new();
+    let mut target_nested: Vec<InlineTree> = Vec::new();
+    for item in &target.items {
+        match &item.kind {
+            ItemKind::HeaderModDecl {
+                name, path_attr, ..
+            } => {
+                target_children.push(ChildModDecl {
+                    label: format!("mod {name};"),
+                    name: name.clone(),
+                    path_attr: path_attr.clone(),
+                    raw_tokens: item.raw_tokens.clone(),
+                    macro_rank: item.macro_rank,
+                });
+            }
+            ItemKind::InlineMod {
+                name,
+                outer_header,
+                child_mods: kids,
+                path_attr,
+                nested_inlines: deeper,
+                ..
+            } => {
+                target_nested.push(InlineTree {
+                    name: name.clone(),
+                    outer_header: outer_header.clone(),
+                    path_attr: path_attr.clone(),
+                    child_mods: kids.clone(),
+                    nested_inlines: deeper.clone(),
+                    macro_rank: item.macro_rank,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let base_declaring =
+        inline_virtual_declaring(source_path, inline_name, inline_path_attr, target_roots);
+    check_inline_tree_level(
+        &format!("mod {inline_name}"),
+        child_mods,
+        nested_inlines,
+        &base_declaring,
+        &target_children,
+        &target_nested,
+        target.path,
+        target_roots,
+        violations,
+    )
+}
+
+/// Recursive one-level checker shared by the externalized root and every
+/// nested inline module (R4 P1-4).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn check_inline_tree_level(
+    level_label: &str,
+    base_children: &[ChildModDecl],
+    base_nested: &[InlineTree],
+    base_declaring: &str,
+    target_children: &[ChildModDecl],
+    target_nested: &[InlineTree],
+    target_declaring: &str,
+    target_roots: Option<&BTreeSet<String>>,
+    violations: &mut Vec<MoveViolation>,
+) -> bool {
     let mut all_match = true;
+    let mut child_used = vec![false; target_children.len()];
 
-    // The inline block `mod inline_name { ... }` in `source_path` occupies the
-    // virtual declaring file `<module_directory(source_path)>/<inline_name>.rs`
-    // (or `<inline_name>.rs` at a root layout).
-    let base_module_dir = module_directory(source_path);
-    let base_virtual_declaring = if base_module_dir.is_empty() {
-        format!("{inline_name}.rs")
-    } else {
-        format!("{base_module_dir}/{inline_name}.rs")
-    };
-
-    for child in child_mods {
-        let found = target_child_decls
-            .iter()
-            .enumerate()
-            .find_map(|(idx, decl)| {
-                (!child_used[idx] && decl.raw_tokens == child.raw_tokens).then_some(idx)
-            });
+    for child in base_children {
+        let found = target_children.iter().enumerate().find_map(|(idx, decl)| {
+            (!child_used[idx] && decl.raw_tokens == child.raw_tokens).then_some(idx)
+        });
         let Some(idx) = found else {
             all_match = false;
             violations.push(MoveViolation {
-                location: target.path.to_string(),
+                location: target_declaring.to_string(),
                 message: format!(
-                    "out-of-line child module declaration `{}` from inline `mod {inline_name}` is \
-                     missing or changed in target file {}",
-                    child.label, target.path
+                    "out-of-line child module declaration `{}` from inline {level_label} is \
+                     missing or changed in the extracted target `{target_declaring}`",
+                    child.label
                 ),
             });
             continue;
         };
         child_used[idx] = true;
-        let target_path_attr = match &target_child_decls[idx].kind {
-            ItemKind::HeaderModDecl { path_attr, .. } => path_attr.clone(),
-            _ => None,
-        };
+        let target_child = &target_children[idx];
 
-        let base_candidates = resolve_mod_candidates(
-            &base_virtual_declaring,
+        // R4 P1-6: the child must occupy the same macro_rules textual-scoping
+        // rank within the enclosing body on both sides.
+        if child.macro_rank != target_child.macro_rank {
+            all_match = false;
+            violations.push(MoveViolation {
+                location: target_declaring.to_string(),
+                message: format!(
+                    "child module `{}` crossed a `macro_rules!` boundary while extracting \
+                     {level_label} (base rank {}, target rank {}); the interleaving of child \
+                     declarations with macro definitions is not preserved by a multiset match",
+                    child.name, child.macro_rank, target_child.macro_rank
+                ),
+            });
+        }
+
+        let base_candidates = resolve_mod_candidates_with_roots(
+            base_declaring,
             &child.name,
             child.path_attr.as_deref(),
+            target_roots,
         );
-        let target_candidates =
-            resolve_mod_candidates(target.path, &child.name, target_path_attr.as_deref());
+        let target_candidates = resolve_mod_candidates_with_roots(
+            target_declaring,
+            &child.name,
+            target_child.path_attr.as_deref(),
+            target_roots,
+        );
         match (base_candidates, target_candidates) {
             (Ok(base_c), Ok(target_c)) if base_c == target_c => {}
             (Ok(base_c), Ok(target_c)) => {
                 all_match = false;
                 violations.push(MoveViolation {
-                    location: target.path.to_string(),
+                    location: target_declaring.to_string(),
                     message: format!(
-                        "child module `{}` resolution changed when inline `mod {inline_name}` \
-                         moved: base candidates {base_c:?} (declared inside \
-                         `{base_virtual_declaring}`) vs target candidates {target_c:?} \
-                         (from `{}`); the child file must resolve to the same repository path",
-                        child.name, target.path
+                        "child module `{}` resolution changed when inline `{level_label}` moved: \
+                         base candidates {base_c:?} (declared inside `{base_declaring}`) vs \
+                         target candidates {target_c:?} (from `{target_declaring}`); the child \
+                         file must resolve to the same repository path",
+                        child.name
                     ),
                 });
             }
             (Err(err), _) | (_, Err(err)) => {
                 all_match = false;
                 violations.push(MoveViolation {
-                    location: target.path.to_string(),
+                    location: target_declaring.to_string(),
                     message: err,
                 });
             }
         }
     }
 
-    // P1-6: no EXTRA child declarations may appear in the target.
-    for (idx, decl) in target_child_decls.iter().enumerate() {
+    // No EXTRA child declarations may appear on the target side.
+    for (idx, decl) in target_children.iter().enumerate() {
         if !child_used[idx] {
             all_match = false;
             violations.push(MoveViolation {
-                location: target.path.to_string(),
+                location: target_declaring.to_string(),
                 message: format!(
-                    "extra out-of-line child module declaration `{}` in target file {} has no \
-                     matching child in the base inline `mod {inline_name}`; the child-mod \
-                     multiset must be exactly 1-to-1",
-                    decl.label, target.path
+                    "extra out-of-line child module declaration `{}` in target `{target_declaring}` \
+                     has no matching child in base {level_label}; the child-mod multiset must be \
+                     exactly 1-to-1",
+                    decl.label
                 ),
             });
         }
     }
+
+    // Recurse into nested inline modules, paired by name + outer header.
+    let mut nested_used = vec![false; target_nested.len()];
+    for base_node in base_nested {
+        let found = target_nested.iter().enumerate().find_map(|(idx, node)| {
+            (!nested_used[idx]
+                && node.name == base_node.name
+                && node.outer_header == base_node.outer_header)
+                .then_some(idx)
+        });
+        let Some(idx) = found else {
+            all_match = false;
+            violations.push(MoveViolation {
+                location: target_declaring.to_string(),
+                message: format!(
+                    "nested inline module `mod {}` inside {level_label} is missing or its outer \
+                     header changed in target `{target_declaring}`",
+                    base_node.name
+                ),
+            });
+            continue;
+        };
+        nested_used[idx] = true;
+        let target_node = &target_nested[idx];
+
+        // R4 P1-6: a nested inline module must sit at the same macro_rules
+        // boundary rank among its sibling items on both sides.
+        if base_node.macro_rank != target_node.macro_rank {
+            all_match = false;
+            violations.push(MoveViolation {
+                location: target_declaring.to_string(),
+                message: format!(
+                    "nested inline module `mod {}` inside {level_label} crossed a \
+                     `macro_rules!` boundary (base rank {}, target rank {}); the interleaving \
+                     of nested modules with macro definitions is not preserved",
+                    base_node.name, base_node.macro_rank, target_node.macro_rank
+                ),
+            });
+        }
+
+        let base_next = inline_virtual_declaring(
+            base_declaring,
+            &base_node.name,
+            base_node.path_attr.as_deref(),
+            target_roots,
+        );
+        let target_next = inline_virtual_declaring(
+            target_declaring,
+            &target_node.name,
+            target_node.path_attr.as_deref(),
+            target_roots,
+        );
+        if !check_inline_tree_level(
+            &format!("mod {} (nested in {level_label})", base_node.name),
+            &base_node.child_mods,
+            &base_node.nested_inlines,
+            &base_next,
+            &target_node.child_mods,
+            &target_node.nested_inlines,
+            &target_next,
+            target_roots,
+            violations,
+        ) {
+            all_match = false;
+        }
+    }
+    for (idx, node) in target_nested.iter().enumerate() {
+        if !nested_used[idx] {
+            all_match = false;
+            violations.push(MoveViolation {
+                location: target_declaring.to_string(),
+                message: format!(
+                    "extra nested inline module `mod {}` in target `{target_declaring}` has no \
+                     matching nested module in base {level_label}",
+                    node.name
+                ),
+            });
+        }
+    }
+
     all_match
 }
 
@@ -1460,17 +2694,22 @@ fn check_inline_body_tokens(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_moved_body(
     base_item: &ParsedItem,
     added_body_items: &[(&str, &ParsedItem)],
     matched_added: &mut [bool],
     claimed_targets: &BTreeSet<String>,
+    source_path: &str,
+    rank_pairs: &mut Vec<RankPair>,
     flags: &mut Vec<MoveFlag>,
     violations: &mut Vec<MoveViolation>,
 ) -> bool {
     let ItemKind::MovedBody {
         tokens,
         visibility_stripped,
+        vis: base_vis,
+        is_macro_rules: base_is_rules,
     } = &base_item.kind
     else {
         return false;
@@ -1486,32 +2725,66 @@ fn match_moved_body(
             if cand.raw_tokens == *tokens {
                 return true;
             }
-            matches!(
-                &cand.kind,
-                ItemKind::MovedBody {
-                    visibility_stripped: cand_stripped,
-                    ..
-                } if cand_stripped == visibility_stripped
-            )
+            // R4 P2-2: the ONLY permitted visibility delta is a private
+            // (inherited) base item promoted to a restricted visibility on the
+            // candidate, with every other token identical after stripping the
+            // leading visibility. Exact raw equality above covers unchanged
+            // visibility (including identical `pub(crate)` spellings).
+            if let ItemKind::MovedBody {
+                visibility_stripped: cand_stripped,
+                vis: cand_vis,
+                ..
+            } = &cand.kind
+                && *base_vis == VisibilityKind::Private
+                && *cand_vis == VisibilityKind::Restricted
+                && cand_stripped == visibility_stripped
+            {
+                return true;
+            }
+            false
         });
-    if let Some(idx) = found {
-        matched_added[idx] = true;
-        if tokens.iter().any(|t| t == "super" || t == "self") {
-            flags.push(MoveFlag {
-                location: added_body_items[idx].0.to_string(),
-                message: format!(
-                    "moved item `{label}` contains `super::` or `self::`; verify module depth"
-                ),
-            });
-        }
-        true
-    } else {
+    let Some(idx) = found else {
         violations.push(MoveViolation {
             location: "base".to_string(),
             message: format!("removed item `{label}` not found verbatim in any added file"),
         });
-        false
+        return false;
+    };
+    matched_added[idx] = true;
+    let (target_path, cand) = added_body_items[idx];
+
+    // R4 P1-8: source-relative include! family macros must not cross parent
+    // directories when their containing item moves.
+    if let Some(mac_name) = base_item.source_include {
+        check_include_parent_shift(mac_name, source_path, target_path, violations);
     }
+
+    // Record the pair for the R4 P1-6 macro-rank gate and R4 P1-5 cfg gate.
+    if let ItemKind::MovedBody {
+        is_macro_rules: cand_is_rules,
+        ..
+    } = &cand.kind
+    {
+        rank_pairs.push(RankPair {
+            label: label.clone(),
+            target_path: target_path.to_string(),
+            base_rank: base_item.macro_rank,
+            cand_rank: cand.macro_rank,
+            base_is_rules: *base_is_rules,
+            cand_is_rules: *cand_is_rules,
+            base_has_cfg: base_item.has_cfg_attr,
+        });
+    }
+
+    if tokens.iter().any(|t| t == "super" || t == "self") {
+        flags.push(MoveFlag {
+            location: target_path.to_string(),
+            message: format!(
+                "moved item `{label}` contains `super::` or `self::`; verify module depth"
+            ),
+        });
+    }
+    true
 }
 
 fn extract_items(location: &str, source: &str) -> Result<Vec<ParsedItem>, MoveViolation> {
@@ -1519,11 +2792,290 @@ fn extract_items(location: &str, source: &str) -> Result<Vec<ParsedItem>, MoveVi
         location: location.to_string(),
         message: format!("parse error: {err}"),
     })?;
+    // Assign each top-level item its macro_rules boundary rank in this file.
+    let ranks = macro_boundary_ranks(&file.items);
     let mut items = Vec::with_capacity(file.items.len());
-    for item in file.items {
-        items.push(classify_item(source, item));
+    for (item, macro_rank) in file.items.into_iter().zip(ranks) {
+        let mut parsed = classify_item(source, item);
+        parsed.macro_rank = macro_rank;
+        items.push(parsed);
     }
     Ok(items)
+}
+
+/// Return the macro-boundary rank (number of preceding top-level
+/// `macro_rules!` definitions) for every top-level item, in source order.
+fn macro_boundary_ranks(items: &[Item]) -> Vec<usize> {
+    let mut boundary_count = 0usize;
+    items
+        .iter()
+        .map(|item| {
+            let rank = boundary_count;
+            if matches!(item, Item::Macro(macro_item) if macro_item.ident.is_some()) {
+                boundary_count += 1;
+            }
+            rank
+        })
+        .collect()
+}
+
+/// Strip a leading visibility modifier (and any leading outer attributes are
+/// left untouched by the caller's token layout) from a normalized token vector.
+///
+/// Unlike the R3 helper this handles every [`syn::Visibility`] spelling,
+/// including `pub(self)` and `pub(in path::to::module)`, so the R4 P2-2
+/// Private -> Restricted promotion comparison sees identical remainder tokens.
+fn strip_visibility_tokens(tokens: &[String]) -> Vec<String> {
+    let mut idx = 0usize;
+    while idx + 1 < tokens.len() && tokens[idx] == "#" && tokens[idx + 1] == "[" {
+        idx += 2;
+        let mut depth = 1usize;
+        while idx < tokens.len() && depth > 0 {
+            if tokens[idx] == "[" {
+                depth += 1;
+            } else if tokens[idx] == "]" {
+                depth -= 1;
+            }
+            idx += 1;
+        }
+    }
+    if idx < tokens.len() && tokens[idx] == "pub" {
+        idx += 1;
+        // `pub(...)` restricted visibility: consume the parenthesized group as
+        // represented by the flattened token vector (`(`, ..., `)`).
+        if idx < tokens.len() && tokens[idx] == "(" {
+            let mut depth = 0usize;
+            while idx < tokens.len() {
+                if tokens[idx] == "(" {
+                    depth += 1;
+                } else if tokens[idx] == ")" {
+                    depth -= 1;
+                    if depth == 0 {
+                        idx += 1;
+                        break;
+                    }
+                }
+                idx += 1;
+            }
+        }
+        // Preserve any leading outer attribute tokens before the visibility.
+        let attr_end = {
+            let mut a = 0usize;
+            while a + 1 < tokens.len() && tokens[a] == "#" && tokens[a + 1] == "[" {
+                a += 2;
+                let mut depth = 1usize;
+                while a < tokens.len() && depth > 0 {
+                    if tokens[a] == "[" {
+                        depth += 1;
+                    } else if tokens[a] == "]" {
+                        depth -= 1;
+                    }
+                    a += 1;
+                }
+            }
+            a
+        };
+        let mut out = Vec::with_capacity(tokens.len() - (idx - attr_end));
+        out.extend_from_slice(&tokens[..attr_end]);
+        out.extend_from_slice(&tokens[idx..]);
+        return out;
+    }
+    tokens.to_vec()
+}
+
+/// Classify the direct children of an inline module body into out-of-line
+/// child declarations (with intra-body macro ranks) and nested inline trees
+/// (R4 P1-4/P1-6), while the caller separately accumulates body tokens.
+fn classify_inline_children(
+    source: &str,
+    content: &[Item],
+) -> (Vec<ChildModDecl>, Vec<InlineTree>) {
+    let mut child_mods = Vec::new();
+    let mut nested_inlines = Vec::new();
+    let mut boundary_count = 0usize;
+    for sub in content {
+        let rank = boundary_count;
+        if matches!(sub, Item::Macro(m) if m.ident.is_some()) {
+            boundary_count += 1;
+        }
+        if let Item::Mod(sub_mod) = sub {
+            if sub_mod.content.is_none() {
+                child_mods.push(ChildModDecl {
+                    label: format!("mod {};", sub_mod.ident),
+                    name: sub_mod.ident.to_string(),
+                    path_attr: extract_path_attr(&sub_mod.attrs),
+                    raw_tokens: normalize_item_tokens(source, sub),
+                    macro_rank: rank,
+                });
+            } else {
+                let (grandchildren, great_nested) = sub_mod
+                    .content
+                    .as_ref()
+                    .map_or((Vec::new(), Vec::new()), |(_, c)| {
+                        classify_inline_children(source, c)
+                    });
+                nested_inlines.push(InlineTree {
+                    name: sub_mod.ident.to_string(),
+                    outer_header: mod_outer_header_signature(
+                        source,
+                        &sub_mod.attrs,
+                        &sub_mod.vis,
+                        &sub_mod.ident,
+                    ),
+                    path_attr: extract_path_attr(&sub_mod.attrs),
+                    child_mods: grandchildren,
+                    nested_inlines: great_nested,
+                    macro_rank: rank,
+                });
+            }
+        }
+    }
+    (child_mods, nested_inlines)
+}
+
+fn classify_item(source: &str, item: Item) -> ParsedItem {
+    let raw_tokens = normalize_item_tokens(source, &item);
+    let item_has_cfg = has_any_cfg_attr(item_attrs(&item));
+    let item_cfg_false = cfg_is_provably_false(item_attrs(&item));
+    let source_include = find_source_relative_include(&item);
+    let is_macro_rules = matches!(&item, Item::Macro(macro_item) if macro_item.ident.is_some());
+    match item {
+        Item::Use(item_use) => {
+            let is_glob = item_use_has_glob(&item_use.tree);
+            let non_test_attrs = collect_non_test_attrs(source, &item_use.attrs);
+            let label = item_use_summary(source, &item_use);
+            ParsedItem {
+                label,
+                kind: ItemKind::HeaderUse,
+                raw_tokens,
+                is_glob_use: is_glob,
+                non_test_attrs,
+                macro_rank: 0,
+                has_cfg_attr: item_has_cfg,
+                cfg_provably_false: item_cfg_false,
+                source_include,
+            }
+        }
+        Item::Mod(item_mod) => {
+            let name = item_mod.ident.to_string();
+            let non_test_attrs = collect_non_test_attrs(source, &item_mod.attrs);
+            let header_sig =
+                mod_outer_header_signature(source, &item_mod.attrs, &item_mod.vis, &item_mod.ident);
+            if let Some((_, content)) = item_mod.content {
+                let mut body_tokens = Vec::new();
+                for sub in &content {
+                    // P1-6: an out-of-line `mod child;` is a child module
+                    // declaration matched 1-to-1 against the extraction target
+                    // (with resolved-candidate equality); it is not part of the
+                    // inline body token stream. Every other item — including
+                    // `use` declarations and nested inline modules — is
+                    // preserved verbatim in `body_tokens`, so mutating an
+                    // inline `use super::*;` can no longer slip through.
+                    if let Item::Mod(sub_mod) = sub
+                        && sub_mod.content.is_none()
+                    {
+                        continue;
+                    }
+                    body_tokens.extend(normalize_item_tokens(source, sub));
+                }
+                let (child_mods, nested_inlines) = classify_inline_children(source, &content);
+                let inner_attrs = mod_inner_attr_signature(source, &item_mod.attrs);
+                let inline_path = extract_path_attr(&item_mod.attrs);
+                ParsedItem {
+                    label: format!("mod {name}"),
+                    kind: ItemKind::InlineMod {
+                        name,
+                        body_tokens,
+                        outer_header: header_sig,
+                        inner_attrs,
+                        child_mods,
+                        path_attr: inline_path,
+                        nested_inlines,
+                    },
+                    raw_tokens,
+                    is_glob_use: false,
+                    non_test_attrs,
+                    macro_rank: 0,
+                    has_cfg_attr: item_has_cfg,
+                    cfg_provably_false: item_cfg_false,
+                    source_include,
+                }
+            } else {
+                let path_attr = extract_path_attr(&item_mod.attrs);
+                ParsedItem {
+                    label: format!("mod {name};"),
+                    kind: ItemKind::HeaderModDecl {
+                        name,
+                        path_attr,
+                        header_sig,
+                    },
+                    raw_tokens,
+                    is_glob_use: false,
+                    non_test_attrs,
+                    macro_rank: 0,
+                    has_cfg_attr: item_has_cfg,
+                    cfg_provably_false: item_cfg_false,
+                    source_include,
+                }
+            }
+        }
+        other => {
+            let label = item_label(&other);
+            let vis = item_visibility_kind(&other);
+            let stripped = strip_visibility_tokens(&raw_tokens);
+            ParsedItem {
+                label,
+                kind: ItemKind::MovedBody {
+                    tokens: raw_tokens.clone(),
+                    visibility_stripped: stripped,
+                    vis,
+                    is_macro_rules,
+                },
+                raw_tokens,
+                is_glob_use: false,
+                non_test_attrs: Vec::new(),
+                macro_rank: 0,
+                has_cfg_attr: item_has_cfg,
+                cfg_provably_false: item_cfg_false,
+                source_include,
+            }
+        }
+    }
+}
+
+/// Borrow the attribute list of any top-level item variant that carries one.
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Const(i) => &i.attrs,
+        Item::Enum(i) => &i.attrs,
+        Item::Fn(i) => &i.attrs,
+        Item::Impl(i) => &i.attrs,
+        Item::Macro(i) => &i.attrs,
+        Item::Mod(i) => &i.attrs,
+        Item::Static(i) => &i.attrs,
+        Item::Struct(i) => &i.attrs,
+        Item::Trait(i) => &i.attrs,
+        Item::Type(i) => &i.attrs,
+        Item::Union(i) => &i.attrs,
+        Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+/// Extract the strict visibility class of a non-`mod` top-level item.
+fn item_visibility_kind(item: &Item) -> VisibilityKind {
+    let vis = match item {
+        Item::Const(i) => &i.vis,
+        Item::Enum(i) => &i.vis,
+        Item::Fn(i) => &i.vis,
+        Item::Static(i) => &i.vis,
+        Item::Struct(i) => &i.vis,
+        Item::Trait(i) => &i.vis,
+        Item::Type(i) => &i.vis,
+        Item::Union(i) => &i.vis,
+        _ => return VisibilityKind::Private,
+    };
+    VisibilityKind::from_syn(vis)
 }
 
 /// Module identity carried by a boundary sequence entry for pairing base
@@ -1685,225 +3237,6 @@ fn macro_boundary_order_violations(base_source: &str, head_source: &str) -> Vec<
     violations
 }
 
-/// Codex High R3 P1-5: reject head trees containing an ambiguous module
-/// layout where both `<dir>/<name>.rs` and `<dir>/<name>/mod.rs` exist.
-///
-/// Every non-`mod.rs` tree path `dir/name.rs` is checked for the sibling
-/// `dir/name/mod.rs`; the `mod.rs` side of a pair is detected when its
-/// `dir/name.rs` sibling is iterated.
-fn ambiguous_layout_violations(head_rust_paths: &[String]) -> Vec<MoveViolation> {
-    let tree: BTreeSet<&str> = head_rust_paths.iter().map(String::as_str).collect();
-    let mut violations = Vec::new();
-    for path in head_rust_paths {
-        let Some(stem) = path.strip_suffix(".rs") else {
-            continue;
-        };
-        if stem == "mod" || stem.ends_with("/mod") {
-            continue;
-        }
-        let mod_rs_path = format!("{stem}/mod.rs");
-        if tree.contains(mod_rs_path.as_str()) {
-            violations.push(MoveViolation {
-                location: path.clone(),
-                message: format!(
-                    "ambiguous module layout in head: both `{path}` and `{mod_rs_path}` exist; \
-                     rustc cannot uniquely resolve `mod {stem_name};` for this directory",
-                    stem_name = stem.rsplit('/').next().unwrap_or(stem)
-                ),
-            });
-        }
-    }
-    violations
-}
-
-/// Codex High R3 P1-8: compute the transitive set of repository-relative Rust
-/// paths reachable from the head source's `mod` declarations.
-///
-/// Seeds come from [`resolve_mod_candidates`] for every head `mod` declaration
-/// intersected with the actual head tree. BFS recurses through `mod`
-/// declarations inside reachable ADDED files (the only file contents the pure
-/// verifier receives); pre-existing tree files are already represented by the
-/// tree intersection at seed time.
-fn compute_reachable_rust_files(
-    source_path: &str,
-    head_mod_decls: &[HeadModDecl],
-    added_map: &[AddedFile<'_>],
-    head_rust_paths: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut reachable: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    for decl in head_mod_decls {
-        push_reachable_candidates(
-            source_path,
-            &decl.name,
-            decl.path_attr.as_deref(),
-            head_rust_paths,
-            &mut reachable,
-            &mut queue,
-        );
-    }
-    while let Some(path) = queue.pop_front() {
-        let Some(added) = added_map.iter().find(|added| added.path == path) else {
-            continue;
-        };
-        for item in &added.items {
-            if let ItemKind::HeaderModDecl {
-                name, path_attr, ..
-            } = &item.kind
-            {
-                push_reachable_candidates(
-                    &path,
-                    name,
-                    path_attr.as_deref(),
-                    head_rust_paths,
-                    &mut reachable,
-                    &mut queue,
-                );
-            }
-        }
-    }
-    reachable
-}
-
-/// Resolve one `mod` declaration's candidates and enqueue those present in the
-/// head tree, recording them in the reachable set.
-fn push_reachable_candidates(
-    declaring: &str,
-    name: &str,
-    path_attr: Option<&str>,
-    head_rust_paths: &BTreeSet<String>,
-    reachable: &mut BTreeSet<String>,
-    queue: &mut VecDeque<String>,
-) {
-    let Ok(candidates) = resolve_mod_candidates(declaring, name, path_attr) else {
-        return;
-    };
-    for candidate in candidates {
-        if head_rust_paths.contains(&candidate) && reachable.insert(candidate.clone()) {
-            queue.push_back(candidate);
-        }
-    }
-}
-
-fn classify_item(source: &str, item: Item) -> ParsedItem {
-    let raw_tokens = normalize_item_tokens(source, &item);
-    match item {
-        Item::Use(item_use) => {
-            let is_glob = item_use_has_glob(&item_use.tree);
-            let non_test_attrs = collect_non_test_attrs(source, &item_use.attrs);
-            let label = item_use_summary(source, &item_use);
-            ParsedItem {
-                label,
-                kind: ItemKind::HeaderUse,
-                raw_tokens,
-                is_glob_use: is_glob,
-                non_test_attrs,
-            }
-        }
-        Item::Mod(item_mod) => {
-            let name = item_mod.ident.to_string();
-            let non_test_attrs = collect_non_test_attrs(source, &item_mod.attrs);
-            let header_sig =
-                mod_outer_header_signature(source, &item_mod.attrs, &item_mod.vis, &item_mod.ident);
-            if let Some((_, content)) = item_mod.content {
-                let mut body_tokens = Vec::new();
-                let mut child_mods = Vec::new();
-                for sub in content {
-                    // P1-6: an out-of-line `mod child;` is a child module
-                    // declaration matched 1-to-1 against the extraction target
-                    // (with resolved-candidate equality); it is not part of the
-                    // inline body token stream. Every other item — including
-                    // `use` declarations and nested inline modules — is
-                    // preserved verbatim in `body_tokens`, so mutating an
-                    // inline `use super::*;` can no longer slip through.
-                    if let Item::Mod(ref sub_mod) = sub
-                        && sub_mod.content.is_none()
-                    {
-                        child_mods.push(ChildModDecl {
-                            label: format!("mod {};", sub_mod.ident),
-                            name: sub_mod.ident.to_string(),
-                            path_attr: extract_path_attr(&sub_mod.attrs),
-                            raw_tokens: normalize_item_tokens(source, &sub),
-                        });
-                        continue;
-                    }
-                    body_tokens.extend(normalize_item_tokens(source, &sub));
-                }
-                let inner_attrs = mod_inner_attr_signature(source, &item_mod.attrs);
-                ParsedItem {
-                    label: format!("mod {name}"),
-                    kind: ItemKind::InlineMod {
-                        name,
-                        body_tokens,
-                        outer_header: header_sig,
-                        inner_attrs,
-                        child_mods,
-                    },
-                    raw_tokens,
-                    is_glob_use: false,
-                    non_test_attrs,
-                }
-            } else {
-                let path_attr = extract_path_attr(&item_mod.attrs);
-                ParsedItem {
-                    label: format!("mod {name};"),
-                    kind: ItemKind::HeaderModDecl {
-                        name,
-                        path_attr,
-                        header_sig,
-                    },
-                    raw_tokens,
-                    is_glob_use: false,
-                    non_test_attrs,
-                }
-            }
-        }
-        other => {
-            let label = item_label(&other);
-            let stripped = strip_promoted_visibility_tokens(&raw_tokens);
-            ParsedItem {
-                label,
-                kind: ItemKind::MovedBody {
-                    tokens: raw_tokens.clone(),
-                    visibility_stripped: stripped,
-                },
-                raw_tokens,
-                is_glob_use: false,
-                non_test_attrs: Vec::new(),
-            }
-        }
-    }
-}
-
-fn strip_promoted_visibility_tokens(tokens: &[String]) -> Vec<String> {
-    // Skip any leading outer attributes `# [ ... ]` before checking for `pub(super)` / `pub(crate)`.
-    let mut idx = 0usize;
-    while idx + 1 < tokens.len() && tokens[idx] == "#" && tokens[idx + 1] == "[" {
-        idx += 2;
-        let mut depth = 1usize;
-        while idx < tokens.len() && depth > 0 {
-            if tokens[idx] == "[" {
-                depth += 1;
-            } else if tokens[idx] == "]" {
-                depth -= 1;
-            }
-            idx += 1;
-        }
-    }
-    if idx + 3 < tokens.len()
-        && tokens[idx] == "pub"
-        && tokens[idx + 1] == "("
-        && (tokens[idx + 2] == "super" || tokens[idx + 2] == "crate")
-        && tokens[idx + 3] == ")"
-    {
-        let mut out = Vec::with_capacity(tokens.len() - 4);
-        out.extend_from_slice(&tokens[..idx]);
-        out.extend_from_slice(&tokens[idx + 4..]);
-        return out;
-    }
-    tokens.to_vec()
-}
-
 fn item_use_has_glob(tree: &syn::UseTree) -> bool {
     match tree {
         syn::UseTree::Glob(_) => true,
@@ -2032,6 +3365,20 @@ impl<'ast> Visit<'ast> for MacroOffsetCollector<'_> {
             self.opens.insert(open);
         }
         visit::visit_macro(self, mac);
+    }
+
+    /// Codex High R4 P1-7: route attribute meta payload delimiters (the
+    /// `(...)` of `#[cfg(...)]`, `#[allow(...)]`, ...) through the injective
+    /// raw-macro encoder so Joint/Alone punctuation spacing inside attribute
+    /// payloads (`=>` vs `= >`) survives normalization.
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        if let Meta::List(list) = &attr.meta
+            && let Some((open, _)) =
+                crate::span_byte_range(self.source, list.delimiter.span().open())
+        {
+            self.opens.insert(open);
+        }
+        visit::visit_attribute(self, attr);
     }
 }
 
