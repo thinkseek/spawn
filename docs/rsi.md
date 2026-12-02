@@ -80,7 +80,7 @@ output=$("$SPAWN_BIN" version) || exit 1
 | 连续中止（门禁基础设施失败、超时、超预算） | 3 | 停机 |
 | 场景数低于下限 | 1 | 停机 |
 | 源的 `main` 不在上次落地留下的位置 | 1 | 停机 |
-| 门禁墙钟 | 45 分钟 | 中止 |
+| 门禁墙钟 | 120 分钟（默认；`SPAWN_GATE_WALL_CLOCK_MINUTES` 可覆盖，`crates/spawn-cli/src/integrate.rs` 的 `DEFAULT_MINUTES: u64 = 120`，`scripts/rsi/gate.sh` 同一默认） | 中止 |
 | 单任务墙钟、工具调用 | 任务的预算（RSI 任务：45 分钟、60 次） | 中止 |
 | 补丁大小 | 1 MiB | 拒绝 |
 
@@ -106,4 +106,4 @@ output=$("$SPAWN_BIN" version) || exit 1
 - **不做并行种群。** 门禁是 pass/fail，选不出更好的那个；一个目标任务一次只有一个任务在做。
 - **不让 agent 改 backlog、场景或门禁脚本。**
 - **不在 agent 的工作区里判定。** 门禁把基线与候选导出到自己的临时目录里构建和运行。
-- **不假设 Claude 权限标志存在。** `claude_arguments`（`crates/spawn-core/src/bridge.rs`）带 `--allow-dangerously-skip-permissions`，该标志的语义由 `claude --help` 确认过："Recommended only for sandboxes with no internet access"。
+- **不假设 Claude 权限标志存在。** `claude_arguments`（`crates/spawn-core/src/bridge/claude.rs:227`，`--allow-dangerously-skip-permissions` 在同文件 `:232`；该函数经 `crates/spawn-core/src/bridge/mod.rs` 再导出）带 `--allow-dangerously-skip-permissions`，该标志的语义由 `claude --help` 确认过："Recommended only for sandboxes with no internet access"。

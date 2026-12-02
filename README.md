@@ -2,7 +2,7 @@
 
 English · [简体中文](./README.zh-CN.md)
 
-Spawn runs coding agents (Claude Code, and optionally agy) in isolated workspaces and records everything they do in one PostgreSQL event log. The log is the only state: every process rebuilds its view from it, so a crash loses nothing.
+Spawn runs coding agents in isolated workspaces and records everything they do in one PostgreSQL event log. The engine registry ships three registered drivers: `claude` (Claude Code, the default), `agy` (the Antigravity CLI) and `codex` (the OpenAI Codex CLI — `crates/spawn-core/src/driver_codex.rs`; `command.rs` accepts `agy`/`codex`, and `driver.rs` registers all three). The shipped default enabled engines are `claude` and `agy`, i.e. `SPAWN_ENGINES=claude,agy`; `codex` is a registered alternative that is selectable via `SPAWN_ENGINES` (for example `SPAWN_ENGINES=claude,agy,codex`). The log is the only state: every process rebuilds its view from it, so a crash loses nothing.
 
 ## The Spawn ecosystem
 
@@ -25,7 +25,7 @@ Spawn runs coding agents (Claude Code, and optionally agy) in isolated workspace
 
 | Area | What Spawn provides |
 | --- | --- |
-| Engines | `claude` (default) and `agy`, enabled with `SPAWN_ENGINES=claude,agy`; a start action or `spawn task assign --engine` picks one |
+| Engines | `claude` (default) and `agy`, enabled with `SPAWN_ENGINES=claude,agy` (the shipped default quickstart); `codex` is a third registered engine (`crates/spawn-core/src/driver_codex.rs`) and can be selected by naming it in `SPAWN_ENGINES`; a start action or `spawn task assign --engine` picks one |
 | Sandbox | Engines without their own deny rules (agy) run only inside a `bwrap` filesystem view (`SPAWN_ENGINE_VIEW=required`, the default); `SPAWN_CLAUDE_SANDBOX=1` puts Claude Code in it too |
 | Workspaces | Pure-Rust `d6` (`D6Workspace`: CAS Merkle trees, PG `RefLedger`, optional bounded `tmpfs` L1; see [Storage](#storage-backends)) |
 | Missions & landing | Supervisor plans and assigns tasks; `spawn integrate` judges each candidate with `scripts/rsi/gate.sh` and lands it with a compare-and-swap push |
@@ -79,7 +79,7 @@ Configuration is environment first. A `spawn.toml` can supply the same settings:
 | `SPAWN_DATABASE_URL` | required | PostgreSQL connection string |
 | `SPAWN_GIT_REPO` | required | Bare repository for agents no mission owns |
 | `SPAWN_WORKSPACE_ROOT` | required | Root for workspaces (`--root` overrides) |
-| `SPAWN_ENGINES` | `claude` | Enabled engines: `claude`, `agy` |
+| `SPAWN_ENGINES` | `claude` | Default enabled engines: `claude`, `agy`; registered drivers also include `codex` (`crates/spawn-core/src/driver_codex.rs`) |
 | `SPAWN_AGY_MODEL` | unset | Model for agy; a start of agy is refused without it |
 | `SPAWN_ENGINE_VIEW` | `required` | Sandbox policy: `required`, `container` or `off` |
 | `SPAWN_WORKSPACE_BACKEND` | `d6` | `d6` (or unset/empty) only; retired values (`git`, `auto`, `cow`, `overlay`, `d6-shadow`) fail closed |
@@ -142,6 +142,22 @@ The landing gate runs every check on one tree: `scripts/rsi/gate.sh $PWD/.git HE
 | [docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md) | Remote agent jobs and `RemoteRequired` gates: the stage-1 contract |
 | [deploy/systemd/README.md](./deploy/systemd/README.md) | User units, socket activation, drain and reload, deploys |
 | [docs/rsi.md](./docs/rsi.md), [docs/upgrading.md](./docs/upgrading.md), [docs/glossary.md](./docs/glossary.md) | Self-improvement loop (Chinese), upgrades, shared vocabulary |
+
+## Documentation map
+
+The table above indexes the core contracts. This map adds the specialized public guides for the web console and view layer, storage and benchmarks, observe3 presence, the encrypted end-to-end channel and the feature map. Every link is relative.
+
+| Document | Content |
+| --- | --- |
+| [docs/ui-blueprint.md](./docs/ui-blueprint.md) | Web console blueprint: information architecture, the four layers every UI change is checked against, and the eight headless-Chromium browser journeys (`J-UI-01`–`J-UI-08`) |
+| [docs/view-architecture.md](./docs/view-architecture.md) | View-layer read-model design (written in Chinese): the L0–L4 layers, granularity, primary keys, sort keys and freshness of the SQL read views |
+| [docs/storage-benchmark.md](./docs/storage-benchmark.md) | Storage benchmark: end-to-end checkpoint/CAS host-adapter exercises plus the large real-agent fleet golden benchmark |
+| [docs/recoverable-storage-keys.md](./docs/recoverable-storage-keys.md) | `fm-cas/v1` specification for recoverable content-addressed storage and deterministic keys, exposed through `spawn backup cas` |
+| [docs/always-on-benchmark.md](./docs/always-on-benchmark.md) | Always-On production benchmark suite and go/no-go scorecard under a constrained 1 CPU / 1 GiB / PostgreSQL 16 envelope |
+| [docs/observe3-agent-presence.md](./docs/observe3-agent-presence.md) | observe3 agent-presence exporter: a sanitized fleet-presence document built from the local page service for the read-only viewer |
+| [docs/observe3-presence-upload.md](./docs/observe3-presence-upload.md) | observe3 presence upload: outbound-only HTTPS delivery of the presence document, off by default with strict configuration and token gates |
+| [docs/spawn-e2e-v2.md](./docs/spawn-e2e-v2.md) | `spawn-e2e-v2` end-to-end encrypted browser/node channel and the PKCS#8 Ed25519 key-format matrix (Phase 0 frozen contract) |
+| [docs/feature-map-mindmap.md](./docs/feature-map-mindmap.md) | Feature Map mind map: the interactive capability graph, its pure graph/layout engine and the React canvas seams |
 
 ## License
 

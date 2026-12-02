@@ -53,13 +53,15 @@ else `claude` with `label_only: true`, its labels then for people only.
 stays pure: grade, then cost rank, then id. It never reads whether a host
 can run the engine.
 
-Delivery (`crates/spawn-cli/src/deliver.rs`) starts a task's worker on that
+Delivery (`crates/spawn-cli/src/deliver/mod.rs`) starts a task's worker on that
 engine. For an engine told its model at launch (agy), the start carries the
 preset's `model_label` (`CommandAction::Start.model_label`, agy's
 `--model`); a Claude Code start carries none and is byte for byte what it
 was. An ephemeral worker that ran on another engine, or on agy with
 another model label than its task's preset names, is stopped
-(`switch-engine-<task>-<revision>`), then started afresh on the task's; a
+(`switch-engine-<task>-<revision>`; the key is built at
+`crates/spawn-cli/src/deliver/orders.rs:121` and parsed as a stop marker in
+`crates/spawn-cli/src/dispatch/stops.rs:47`), then started afresh on the task's; a
 resident keeps the one engine it ran on. A resume (a revision, a restart)
 runs the model label its session's last execution was launched on, as its
 `execution.started` records it (the launch summary's `model`), so a
@@ -171,10 +173,15 @@ phase 1 only a review did.
 ## Storage (`crates/spawn-postgres/sql/schema.sql`)
 
 - `grading_presets`: the catalog, the fold of `grading.recorded` events of
-  the control session (agent `agent_control`, source `control`; defined beside
-  the 67-variant `ControlRecord` ADT as statically typed `GradingRecord` ADTs in
-  `crates/spawn-core/src/control.rs` with `ControlRecordError` strict
-  validation), the convention of the nodes' `node.recorded`. Every change is
+  the control session (agent `agent_control`, source `control`). The
+  `ControlRecord` ADT lives in `crates/spawn-core/src/control/record.rs`
+  with **71** serde-renamed variants at the audit pin (the pre-split
+  `crates/spawn-core/src/control.rs` path no longer exists); the statically
+  typed grading ADTs are `GradingRecordKind` (**5** variants,
+  `crates/spawn-core/src/control/grading.rs:122`) and `GradingRecord`
+  (`crates/spawn-core/src/control/grading.rs:166`), with strict parse
+  validation via `ControlRecordError` (`crates/spawn-core/src/control/error.rs:8`)
+  — the same convention as the nodes' `node.recorded`. Every change is
   appended and
   folded in one transaction by the owner-only `spawn_grading_record`, which
   checks the record against the catalog first: its shape, its

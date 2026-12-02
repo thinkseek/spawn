@@ -4,6 +4,8 @@
 - **Cross-references**: `t559u-slice-a-mindmap`, `t559u-slice-c-storage-keys`, `t567u-multi-machine-distributed`
 - **Decision**: **Establish clean internal library seams inside `spawn-core` now; do NOT prematurely split or publish an external repository/crate/package before consumers stabilize.**
 
+> **Arbitration annotation — 2026-12-02 (doc-audit-r1, ticket `spawn-doc-4`, finding H-L7-011):** the `crates/feature-map-core` name used in §2/§5 is a **conditional future extraction proposal**, not a missing current path. At the 2026-12-02 audit pin (`spawn` `66cfaab5`) the workspace has 12 crates and no `crates/feature-map-core`; the §5 trigger criteria (a full release cycle of stabilization, a second independent consumer, two distinct IO adapters) remain unmet. The current feature-map implementation is the split module directory `crates/spawn-cli/src/serve/feature_map/` (`mod.rs` + submodules + `tests/`), with the zero-IO pure coverage core at `crates/spawn-core/src/feature_coverage.rs` and the filesystem/CLI/HTTP adapter at `crates/spawn-cli/src/feature_inventory.rs` — precisely the Option B internal seam this document's Stage decision selects. The Stage decision body and integration record below are preserved unchanged as the historical analysis record.
+
 ## 1. Question Under Evaluation
 
 As Spawn's feature map expands from a mission status dashboard (`#/features`) into a full-project structural graph with:
