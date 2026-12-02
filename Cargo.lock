@@ -950,6 +950,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "spawn-dsl"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "spawn-eval"
 version = "0.1.0"
 dependencies = [

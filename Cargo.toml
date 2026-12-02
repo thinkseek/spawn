@@ -15,6 +15,7 @@ members = [
     "crates/spawn-hc",
     "crates/spawn-check",
     "crates/spawn-sandbox",
+    "crates/spawn-dsl",
     "crates/spawn-eval",
     "crates/spawn-sim",
 ]
@@ -37,6 +38,7 @@ spawn-codegraph = { path = "crates/spawn-codegraph" }
 spawn-node-proto = { path = "crates/spawn-node-proto" }
 spawn-check = { path = "crates/spawn-check" }
 spawn-sandbox = { path = "crates/spawn-sandbox" }
+spawn-dsl = { path = "crates/spawn-dsl" }
 spawn-eval = { path = "crates/spawn-eval" }
 spawn-sim = { path = "crates/spawn-sim" }
 # Isolated in `crates/spawn-hc` (`spawn` invokes it out-of-process, keeping `spawn` free of async/CLI crates).
