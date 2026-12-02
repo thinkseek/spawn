@@ -4,10 +4,42 @@
 #![warn(missing_docs)]
 
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use spawn_eval::{EvalError, EvalThresholds, evaluate_dataset_path};
+
+/// Write `text` to standard output without panicking.
+///
+/// R9 P2-3: the standard stdout/stderr printing macros panic when the
+/// underlying write fails (for example stdout redirected to `/dev/full`,
+/// which returns `ENOSPC`), turning a successful golden run into exit `101`.
+/// These helpers lock the stream and explicitly ignore write/flush errors so
+/// the process always reaches its intended `ExitCode`; the gate probes
+/// `/dev/full` and requires the real verdict code (`0`/`1`/`2`), never
+/// `101`.
+fn write_stdout(text: &str) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
+/// Write `text` followed by a newline to standard output, ignoring I/O errors.
+fn write_stdout_line(text: &str) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
+/// Write `text` followed by a newline to standard error, ignoring I/O errors.
+fn write_stderr_line(text: &str) {
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(text.as_bytes());
+    let _ = err.write_all(b"\n");
+    let _ = err.flush();
+}
 
 fn default_dataset_path() -> PathBuf {
     let local = PathBuf::from("evals/observer/golden_cases.json");
@@ -27,11 +59,15 @@ fn parse_threshold(raw: &str, flag: &str) -> Option<f64> {
     match raw.parse::<f64>() {
         Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => Some(value),
         Ok(value) => {
-            eprintln!("spawn-eval: {flag} must be a finite number in [0.0, 1.0], got {value}");
+            write_stderr_line(&format!(
+                "spawn-eval: {flag} must be a finite number in [0.0, 1.0], got {value}"
+            ));
             None
         }
         Err(_) => {
-            eprintln!("spawn-eval: invalid {flag} '{raw}' (expected a float in [0.0, 1.0])");
+            write_stderr_line(&format!(
+                "spawn-eval: invalid {flag} '{raw}' (expected a float in [0.0, 1.0])"
+            ));
             None
         }
     }
@@ -88,11 +124,11 @@ where
     I: Iterator<Item = OsString>,
 {
     let Some(raw_arg) = args.next() else {
-        eprintln!("spawn-eval: {flag} requires a float");
+        write_stderr_line(&format!("spawn-eval: {flag} requires a float"));
         return Err(2);
     };
     let Some(raw) = raw_arg.to_str() else {
-        eprintln!("spawn-eval: {flag} value is not valid UTF-8");
+        write_stderr_line(&format!("spawn-eval: {flag} value is not valid UTF-8"));
         return Err(2);
     };
     parse_threshold(raw, flag).ok_or(2)
@@ -117,17 +153,17 @@ where
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let Some(flag) = arg.to_str() else {
-            eprintln!(
+            write_stderr_line(&format!(
                 "spawn-eval: unknown argument '{}' (non-UTF-8 command-line bytes)",
                 arg.to_string_lossy()
-            );
-            eprintln!("{}", usage());
+            ));
+            write_stderr_line(usage());
             return Err(2);
         };
         match flag {
             "--dataset" => {
                 let Some(path) = args.next() else {
-                    eprintln!("spawn-eval: --dataset requires a file path");
+                    write_stderr_line("spawn-eval: --dataset requires a file path");
                     return Err(2);
                 };
                 dataset_path = Some(path);
@@ -147,8 +183,8 @@ where
             }
             "--help" | "-h" => return Ok(CliCommand::Help),
             other => {
-                eprintln!("spawn-eval: unknown argument '{other}'");
-                eprintln!("{}", usage());
+                write_stderr_line(&format!("spawn-eval: unknown argument '{other}'"));
+                write_stderr_line(usage());
                 return Err(2);
             }
         }
@@ -175,7 +211,7 @@ fn main() -> ExitCode {
         thresholds,
     } = command
     else {
-        println!("{}", usage());
+        write_stdout_line(usage());
         return ExitCode::SUCCESS;
     };
 
@@ -184,27 +220,27 @@ fn main() -> ExitCode {
     let report = match evaluate_dataset_path(&path) {
         Ok(report) => report,
         Err(err) => {
-            eprintln!("spawn-eval: {err}");
+            write_stderr_line(&format!("spawn-eval: {err}"));
             return exit_code_for_eval_error(&err);
         }
     };
 
     if json_output {
         match serde_json::to_string_pretty(&report) {
-            Ok(rendered) => println!("{rendered}"),
+            Ok(rendered) => write_stdout_line(&rendered),
             Err(err) => {
-                eprintln!("spawn-eval: failed to serialize report: {err}");
+                write_stderr_line(&format!("spawn-eval: failed to serialize report: {err}"));
                 return ExitCode::from(2);
             }
         }
     } else {
-        print!("{}", report.render_summary());
+        write_stdout(&report.render_summary());
     }
 
     if report.meets_thresholds(&thresholds) {
         ExitCode::SUCCESS
     } else {
-        eprintln!(
+        write_stderr_line(&format!(
             "spawn-eval: thresholds not met (accuracy={:.4}, precision={:.4}, recall={:.4}, \
              f1={:.4}, structural_failures={}, contract_failures={})",
             report.accuracy,
@@ -213,7 +249,7 @@ fn main() -> ExitCode {
             report.needs_you.f1(),
             report.structural_failures,
             report.contract.failures.len(),
-        );
+        ));
         ExitCode::from(1)
     }
 }
