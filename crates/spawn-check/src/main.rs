@@ -609,8 +609,20 @@ fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<Aud
                 Some(attr_path) => {
                     let attr_slash = attr_path.replace('\\', "/");
                     let attr = Path::new(&attr_slash);
-                    let safe = !attr.is_absolute()
-                        && !attr.components().any(|c| matches!(c, Component::ParentDir));
+                    // Codex High R12 Finding 4: relative explicit paths may
+                    // contain lexical `..` segments (e.g.
+                    // `#[path = "../custom"] mod inner { ... }`); join them
+                    // with the declaring file's parent and lexically normalize
+                    // via `audit_abs_path`, exactly as
+                    // `resolve_audit_mod_candidates` does for out-of-line
+                    // edges. The old ParentDir rejection substituted the
+                    // conventional `src/<mod>/mod.rs` directory, so the
+                    // inline block's descendants were classified against the
+                    // wrong directory (a `src/inner/helper.rs` decoy could be
+                    // excluded while the real `custom/helper.rs` was missed).
+                    // Only absolute spellings fall back to the conventional
+                    // layout (the out-of-line resolver rejects them too).
+                    let safe = !attr.is_absolute();
                     if safe {
                         let parent = parent_dir_or_dot(&ctx.declaring);
                         let joined = audit_abs_path(&parent.join(attr));
@@ -916,24 +928,30 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         .filter(|key| !prod_reachable.contains(*key) && !test_tree.contains(*key))
         .cloned()
         .collect();
-    // Codex High R11 (Finding 4): discover the incoming force-parent modes of
-    // phase-2 orphans with a STATE WORKLIST that propagates upgraded
-    // `target_force=true` states across MULTI-HOP explicit-`#[path]` chains.
-    // The R10 single-pass scan only evaluated every orphan under
-    // `force=false` and recorded direct explicit-true edges; a chain
-    // `orphan.rs --#[path=custom/loader.rs]--> loader.rs --inline mod inner {
-    // #[path="leaf.rs"] }--> custom/inner/leaf.rs` never re-scanned the
-    // loader under `force=true`, so the nested explicit leaf resolved against
-    // the wrong stem directory (`custom/loader/inner/leaf.rs`, absent) and
-    // the inner-`#![cfg(test)]` leaf was seeded under `force=false`, which
-    // expanded its pathless `mod helper;` to the stem decoy
-    // `custom/inner/leaf/helper.rs` while missing the real
-    // `custom/inner/helper.rs`.
-    let force_resolution = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
-    let incoming_explicit = &force_resolution.incoming;
-    let active_modes = &force_resolution.active_modes;
+    // Codex High R11 (Finding 4) / Codex High R12 (Finding 5): discover the
+    // incoming force-parent modes of phase-2 orphans with a STATE WORKLIST
+    // that propagates upgraded `target_force=true` states across MULTI-HOP
+    // explicit-`#[path]` chains. The R10 single-pass scan only evaluated
+    // every orphan under `force=false` and recorded direct explicit-true
+    // edges; a chain `orphan.rs --#[path=custom/loader.rs]--> loader.rs
+    // --inline mod inner { #[path="leaf.rs"] }--> custom/inner/leaf.rs`
+    // never re-scanned the loader under `force=true`, so the nested explicit
+    // leaf resolved against the wrong stem directory
+    // (`custom/loader/inner/leaf.rs`, absent) and the inner-`#![cfg(test)]`
+    // leaf was seeded under `force=false`, which expanded its pathless
+    // `mod helper;` to the stem decoy `custom/inner/leaf/helper.rs` while
+    // missing the real `custom/inner/helper.rs`.
+    //
+    // Codex High R12 Finding 5: the resolver returns ONE unified map used by
+    // BOTH Phase-2 seeding passes below. The old split `incoming` (used for
+    // inner-`#![cfg(test)]` key seeding) vs `active_modes` (used for gated
+    // edge scans) maps could diverge on an oscillating cyclic graph, so the
+    // two passes resolved the same orphan's children against different
+    // directories.
+    let active_modes = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
     // (a) Inner-`#![cfg(test)]` orphan keys enter the test tree as their own
-    // seed state under a single resolved force mode.
+    // seed state under the resolved force mode(s) from the SAME unified map
+    // that pass (b) scans.
     for key in &phase2 {
         let Some(file) = parsed.get(key) else {
             continue;
@@ -941,10 +959,10 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         if !file_has_inner_cfg_test(file) {
             continue;
         }
-        let seed_modes: Vec<bool> = match incoming_explicit.get(key) {
-            Some(modes) => modes.iter().copied().collect(),
-            None => vec![false],
-        };
+        let seed_modes = active_modes
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| BTreeSet::from([false]));
         for force in seed_modes {
             seed_audit_test_state(
                 &mut test_tree,
@@ -956,10 +974,10 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         }
     }
     // (b) Gated edges from orphan files seed their edge targets. Evaluated
-    // over the CONVERGED active modes only (Codex High R11 F4): phantom
-    // `(loader, false)` states discarded by the fixed point never scan edges
-    // and never seed a stem-relative decoy helper.
-    for (key, seed_modes) in active_modes {
+    // over the EXACT SAME converged/resolved `active_modes` map as (a)
+    // (Codex High R12 Finding 5); phantom states discarded by the fixed
+    // point never scan edges and never seed a stem-relative decoy helper.
+    for (key, seed_modes) in &active_modes {
         for force in seed_modes.iter().copied() {
             for edge in collect_audit_state_edges(key, force, &parsed, &root_for) {
                 if edge.gated && collected.contains(&edge.target) {
@@ -990,39 +1008,42 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         .collect()
 }
 
-/// Converged Phase-2 force resolution (Codex High R11 Finding 4).
-struct Phase2ForceResolution {
-    /// Converged active force modes for every phase-2 key (each key has at
-    /// least the R5 default `{false}` root state).
-    active_modes: BTreeMap<String, BTreeSet<bool>>,
-    /// Incoming edge force modes recomputed from scratch over the converged
-    /// `active_modes` only.
-    incoming: BTreeMap<String, BTreeSet<bool>>,
-}
-
-/// Resolve the force-parent modes under which phase-2 orphan files are active
-/// via a CONVERGENT FIXED-POINT over `(file -> active force modes)`
-/// (Codex High R11 Finding 4).
+/// Resolve the unified force-parent mode map for phase-2 orphan files via a
+/// CONVERGENT FIXED-POINT over `(file -> active force modes)` (Codex High R11
+/// Finding 4; Codex High R12 Finding 5 unifies the two previously split
+/// maps).
+///
+/// Returns ONE `BTreeMap<String, BTreeSet<bool>>` (`active_modes`) containing
+/// EVERY key in `phase2`: each key maps to the force modes under which it is
+/// scanned for BOTH Phase-2 seeding passes (inner-`#![cfg(test)]` key
+/// seeding and gated-edge emission). A key with no incoming Phase-2 edge
+/// keeps the R5 default `{false}` stem/`mod.rs` scan.
 ///
 /// The previous accumulating worklist seeded `(key, false)` for every orphan
 /// and recorded incoming modes from EVERY processed state forever. For an
 /// explicitly loaded orphan chain this kept a phantom `(loader, false)` edge
 /// alive even after the real explicit `(loader, true)` state was discovered:
 /// the phantom false edge resolved a pathless child against the stem directory
-/// and could pull a stem-relative decoy helper into the test tree.
+/// and could pull a stem-relative decoy helper into the test tree. The R11
+/// rewrite recomputed `incoming` from scratch over the current active pairs,
+/// but returned BOTH the converged `active_modes` and the last `incoming` map;
+/// on an oscillating cyclic graph those two maps described different states,
+/// and the two Phase-2 passes consumed different maps (R12 Finding 5). This
+/// version returns the single complete map that both passes read.
 ///
-/// This solver starts every phase-2 key at `{false}`, then each iteration
-/// recomputes `incoming` from scratch over ONLY the current active pairs and
-/// derives the next mode map (non-empty incoming set, else the default
-/// `{false}` root). Iteration stops at the fixed point; a visited-state set
-/// gives a clean conservative termination for contrived cyclic graphs. The
-/// returned `incoming` therefore contains no modes that disappeared during
-/// convergence.
+/// The solver starts every phase-2 key at `{false}`, then each iteration
+/// recomputes incoming edges from scratch over ONLY the current active pairs
+/// and derives the next mode map (non-empty incoming target forces, else the
+/// default `{false}` root). Iteration stops at the fixed point; a visited-state
+/// set gives a clean deterministic termination for contrived cyclic graphs
+/// that oscillate: the freshly derived complete `next_modes` (the map
+/// justified by the last fully evaluated incoming edges) is returned, and
+/// both seeding passes use that exact map.
 fn discover_phase2_incoming_forces(
     phase2: &BTreeSet<String>,
     parsed: &BTreeMap<String, syn::File>,
     root_for: &BTreeMap<String, PathBuf>,
-) -> Phase2ForceResolution {
+) -> BTreeMap<String, BTreeSet<bool>> {
     let mut active_modes: BTreeMap<String, BTreeSet<bool>> = phase2
         .iter()
         .map(|key| (key.clone(), BTreeSet::from([false])))
@@ -1030,13 +1051,11 @@ fn discover_phase2_incoming_forces(
     let mut visited_states: BTreeSet<BTreeMap<String, BTreeSet<bool>>> = BTreeSet::new();
     visited_states.insert(active_modes.clone());
 
-    // Assigned at the top of every fixed-point iteration before any break.
-    let mut incoming: BTreeMap<String, BTreeSet<bool>>;
     loop {
         // Recompute incoming edges from scratch over the current active
         // `(from, force)` pairs. Modes absent from `active_modes` emit no
         // edges here, so stale phantom states cannot survive.
-        incoming = BTreeMap::new();
+        let mut incoming: BTreeMap<String, BTreeSet<bool>> = BTreeMap::new();
         for (from, modes) in &active_modes {
             for force in modes.iter().copied() {
                 for edge in collect_audit_state_edges(from, force, parsed, root_for) {
@@ -1051,34 +1070,30 @@ fn discover_phase2_incoming_forces(
             }
         }
 
-        let mut next_modes: BTreeMap<String, BTreeSet<bool>> = BTreeMap::new();
-        for key in phase2 {
-            match incoming.get(key) {
-                Some(modes) if !modes.is_empty() => {
-                    next_modes.insert(key.clone(), modes.clone());
-                }
-                _ => {
-                    // No incoming Phase-2 edge: a true Phase-2 root keeps the
-                    // default stem/mod.rs scan.
-                    next_modes.insert(key.clone(), BTreeSet::from([false]));
-                }
-            }
-        }
+        // Derive the next COMPLETE map: every phase-2 key gets its incoming
+        // target-force set, or the R5 default `{false}` root scan.
+        let next_modes: BTreeMap<String, BTreeSet<bool>> = phase2
+            .iter()
+            .map(|key| {
+                let modes = incoming
+                    .get(key)
+                    .filter(|modes| !modes.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| BTreeSet::from([false]));
+                (key.clone(), modes)
+            })
+            .collect();
 
         if next_modes == active_modes {
-            break; // fixed point
+            return active_modes; // fixed point
         }
         if !visited_states.insert(next_modes.clone()) {
             // Contrived cyclic graph oscillates between mode maps; terminate
-            // with the last fully evaluated conservative state.
-            break;
+            // with the freshly derived complete map so the caller's two
+            // seeding passes share ONE consistent mode map.
+            return next_modes;
         }
         active_modes = next_modes;
-    }
-
-    Phase2ForceResolution {
-        active_modes,
-        incoming,
     }
 }
 
@@ -3279,6 +3294,304 @@ mod r12_main_tests {
                 && d.message.contains("disallowed host IO/clock path")
                 && d.message.contains("`std::fs`")),
             "the stem decoy must still report ImpureCoreIo / `std::fs`: {diags:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod r13_main_tests {
+    //! Codex High R13 (PR #409, R12 review) regression tests for the two
+    //! `main.rs`-side R12 findings:
+    //! - F4: an inline `#[path = "../custom"] mod inner { ... }` block (path
+    //!   attribute on an INLINE block) must join `..` spellings with the
+    //!   declaring parent and lexically normalize, so its gated child resolves
+    //!   to the real `custom/helper.rs` rather than a conventional
+    //!   `src/inner/helper.rs` decoy;
+    //! - F5: the phase-2 incoming-force solver returns ONE complete unified
+    //!   `BTreeMap<String, BTreeSet<bool>>`; a self-oscillating cyclic graph
+    //!   terminates on the freshly derived consistent map (all `{false}` for
+    //!   the minimal gadget), and an explicit edge converges to `{true}`.
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static R13_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct R13MainTempDir {
+        path: PathBuf,
+    }
+
+    impl R13MainTempDir {
+        fn new(label: &str) -> Self {
+            let seq = R13_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pr409-r13-main-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create r13 main scratch dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for R13MainTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn r13_collected_files(root: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        collect_rust_files_strict(root, &mut files).expect("strict collect");
+        files
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 4: inline `#[path = "../custom"]` with lexical `..` climb.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r13_f4_inline_parent_path_climbs_to_custom_helper() {
+        let tmp = R13MainTempDir::new("inline-parent-path");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("src/inner")).expect("create ws/src/inner");
+        fs::create_dir_all(ws.join("custom")).expect("create ws/custom");
+
+        // The path attribute sits on the INLINE block `mod inner { ... }`
+        // (not on an out-of-line `mod inner;`). Its `../custom` spelling must
+        // be joined against `src/` and normalized to `ws/custom`.
+        fs::write(
+            ws.join("src/lib.rs"),
+            "#[path = \"../custom\"]\n\
+             mod inner {\n\
+             #[cfg(test)]\n\
+             mod helper;\n\
+             }\n",
+        )
+        .expect("ws/src/lib.rs");
+
+        // The REAL helper reached through the normalized inline path
+        // (`ws/custom/mod.rs` virtual declaring -> pathless `mod helper;`
+        // resolves to `ws/custom/helper.rs` because `mod.rs`'s directory is
+        // the parent).
+        let real_helper = ws.join("custom/helper.rs");
+        fs::write(&real_helper, "pub fn r13_f4_real_custom_helper() {}\n")
+            .expect("ws/custom/helper.rs");
+
+        // The DECOY at the conventional `src/inner/helper.rs` location. The
+        // pre-fix code rejected the inline `..` path and substituted
+        // `src/inner/mod.rs` as the virtual declaring file, so the gated
+        // `mod helper;` resolved to THIS decoy and excluded it while the real
+        // custom helper was missed. The decoy carries a host-IO call so the
+        // purity checker can prove it stays audited.
+        let decoy_helper = ws.join("src/inner/helper.rs");
+        fs::write(
+            &decoy_helper,
+            "pub fn r13_f4_src_inner_decoy() -> u32 {\n\
+             let _ = std::fs::read_to_string(\"x\");\n\
+             9\n\
+             }\n",
+        )
+        .expect("ws/src/inner/helper.rs decoy");
+
+        let files = r13_collected_files(&ws);
+        let real_key = audit_abs_key(&real_helper);
+        let decoy_key = audit_abs_key(&decoy_helper);
+        let lib_key = audit_abs_key(&ws.join("src/lib.rs"));
+
+        // Both audited-root spellings must yield the SAME exact singleton
+        // exclusion: the real custom helper only.
+        for roots in [vec![ws.join("src")], vec![ws.clone()]] {
+            let excluded = cfg_test_excluded_paths(&files, &roots);
+            assert_eq!(
+                excluded,
+                BTreeSet::from([real_key.clone()]),
+                "inline `#[path=\"../custom\"]` must resolve the gated helper \
+                 to ws/custom/helper.rs for roots={roots:?}: {excluded:?}"
+            );
+            assert!(
+                !excluded.contains(&decoy_key),
+                "the conventional src/inner/helper.rs decoy must stay audited \
+                 for roots={roots:?}: {excluded:?}"
+            );
+            assert!(
+                !excluded.contains(&lib_key),
+                "the production lib.rs stays production-reachable: {excluded:?}"
+            );
+        }
+
+        // The decoy remains subject to the production purity audit and still
+        // emits the canonical host-IO diagnostic.
+        let decoy_src = fs::read_to_string(&decoy_helper).expect("read decoy");
+        let diags = spawn_check::invariants::audit_core_purity(
+            "crates/spawn-core/src/r13_f4_src_inner_decoy.rs",
+            &decoy_src,
+        );
+        assert!(
+            diags.iter().any(|d| d.kind == CheckKind::ImpureCoreIo
+                && d.message.contains("disallowed host IO/clock path")
+                && d.message.contains("`std::fs`")),
+            "the src/inner decoy must still report ImpureCoreIo / `std::fs`: {diags:?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 5: unified phase-2 force map and oscillation termination.
+    // ------------------------------------------------------------------
+
+    /// Minimal self-oscillating gadget (verified against the Python oracle
+    /// before encoding):
+    ///
+    /// ```text
+    /// A = /r13_f5_osc/a.rs   root = /r13_f5_osc
+    ///   mod g { #[path = "../../a.rs"] mod e; }   // g is pathless inline
+    /// B = /r13_f5_osc/b.rs   root = /r13_f5_osc   // plain file, no edges
+    /// ```
+    ///
+    /// Scanning A under force=false gives the inline block the virtual
+    /// declaring `/r13_f5_osc/a/g/mod.rs`; the nested explicit
+    /// `../../a.rs` normalizes to A itself with `target_force=true`, so the
+    /// next map promotes A to `{true}`. Scanning A under force=true moves the
+    /// virtual declaring to `/r13_f5_osc/g/mod.rs`; the same `../../a.rs`
+    /// normalizes to `/a.rs`, which is outside the phase-2 key set, so the
+    /// next map collapses back to `{false}`. The maps alternate S0<->S1 and
+    /// the solver returns the freshly derived repeated S0 map.
+    #[test]
+    fn r13_f5_oscillating_two_node_graph_returns_unified_map() {
+        let a_key = "/r13_f5_osc/a.rs".to_string();
+        let b_key = "/r13_f5_osc/b.rs".to_string();
+        let root = PathBuf::from("/r13_f5_osc");
+
+        let mut parsed: BTreeMap<String, syn::File> = BTreeMap::new();
+        parsed.insert(
+            a_key.clone(),
+            syn::parse_file("mod g {\n    #[path = \"../../a.rs\"]\n    mod e;\n}\n")
+                .expect("oscillation gadget A parses"),
+        );
+        parsed.insert(
+            b_key.clone(),
+            syn::parse_file("pub fn r13_f5_b() {}\n").expect("oscillation gadget B parses"),
+        );
+        let root_for: BTreeMap<String, PathBuf> =
+            BTreeMap::from([(a_key.clone(), root.clone()), (b_key.clone(), root)]);
+        let phase2: BTreeSet<String> = BTreeSet::from([a_key.clone(), b_key.clone()]);
+
+        // The two scan states of A are the documented oscillation edges.
+        let a_false = collect_audit_state_edges(&a_key, false, &parsed, &root_for);
+        assert_eq!(
+            a_false.len(),
+            1,
+            "A/false emits exactly the nested edge: {a_false:?}"
+        );
+        assert_eq!(
+            a_false[0].target, a_key,
+            "A/false nested path normalizes to A"
+        );
+        assert!(
+            a_false[0].target_force,
+            "the explicit nested edge carries force=true"
+        );
+        assert!(!a_false[0].gated, "the gadget edge is not test-gated");
+
+        let a_true = collect_audit_state_edges(&a_key, true, &parsed, &root_for);
+        assert!(
+            a_true.iter().any(|e| e.target == "/a.rs"),
+            "A/true nested path climbs past the root to the phantom /a.rs: {a_true:?}"
+        );
+        assert!(
+            !a_true.iter().any(|e| e.target == a_key),
+            "A/true must not self-reference A: {a_true:?}"
+        );
+
+        // The solver must return ONE complete map equal to the repeated S0
+        // state: every key scanned only under {false}.
+        let modes = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
+        assert_eq!(modes.len(), 2, "the unified map covers every phase-2 key");
+        assert_eq!(
+            modes.get(&a_key),
+            Some(&BTreeSet::from([false])),
+            "oscillation termination returns the consistent S0 map for A: {modes:?}"
+        );
+        assert_eq!(
+            modes.get(&b_key),
+            Some(&BTreeSet::from([false])),
+            "B has no incoming edges and keeps the default {{false}}: {modes:?}"
+        );
+
+        // Replay BOTH Phase-2 consumption passes over the returned unified
+        // map exactly as `cfg_test_excluded_paths` does: no scan of A under
+        // the phantom `true` state may occur, and the A/false self-edge is
+        // the only A edge replayed.
+        let mut replay_forces: Vec<(String, bool)> = Vec::new();
+        let mut replay_edges: Vec<(String, bool, String, bool)> = Vec::new();
+        for (key, seed_modes) in &modes {
+            for force in seed_modes.iter().copied() {
+                replay_forces.push((key.clone(), force));
+                for edge in collect_audit_state_edges(key, force, &parsed, &root_for) {
+                    replay_edges.push((key.clone(), force, edge.target, edge.target_force));
+                }
+            }
+        }
+        assert!(
+            replay_forces
+                .iter()
+                .any(|(k, f)| k.as_str() == a_key && !*f),
+            "the unified map scans A under false: {replay_forces:?}"
+        );
+        assert!(
+            !replay_forces.iter().any(|(k, f)| k.as_str() == a_key && *f),
+            "the phantom A/true state must never be consumed by either pass: {replay_forces:?}"
+        );
+        assert!(
+            replay_edges
+                .iter()
+                .any(|(from, force, target, target_force)| {
+                    from.as_str() == a_key && !*force && target.as_str() == a_key && *target_force
+                }),
+            "the replayed A/false pass carries the unified self-edge: {replay_edges:?}"
+        );
+        assert!(
+            !replay_edges.iter().any(|(from, force, target, _)| {
+                from.as_str() == a_key && *force && target == "/a.rs"
+            }),
+            "the phantom /a.rs edge must not be replayed from the unified map: {replay_edges:?}"
+        );
+    }
+
+    #[test]
+    fn r13_f5_explicit_edge_converges_to_true_mode() {
+        // Fixed-point guard: a top-level explicit `#[path = "b.rs"] mod b;`
+        // edge is force-independent in its target_force=true, so the solver
+        // converges (not oscillates) to B={true} while A stays {false}.
+        let a_key = "/r13_f5_fix/a.rs".to_string();
+        let b_key = "/r13_f5_fix/b.rs".to_string();
+        let root = PathBuf::from("/r13_f5_fix");
+
+        let mut parsed: BTreeMap<String, syn::File> = BTreeMap::new();
+        parsed.insert(
+            a_key.clone(),
+            syn::parse_file("#[path = \"b.rs\"]\nmod b;\n").expect("fixed-point gadget A parses"),
+        );
+        parsed.insert(
+            b_key.clone(),
+            syn::parse_file("pub fn r13_f5_fix_b() {}\n").expect("fixed-point gadget B parses"),
+        );
+        let root_for: BTreeMap<String, PathBuf> =
+            BTreeMap::from([(a_key.clone(), root.clone()), (b_key.clone(), root)]);
+        let phase2: BTreeSet<String> = BTreeSet::from([a_key.clone(), b_key.clone()]);
+
+        let modes = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
+        assert_eq!(
+            modes.get(&a_key),
+            Some(&BTreeSet::from([false])),
+            "the explicit-edge source keeps its default scan mode: {modes:?}"
+        );
+        assert_eq!(
+            modes.get(&b_key),
+            Some(&BTreeSet::from([true])),
+            "the explicit #[path] target converges to force=true: {modes:?}"
         );
     }
 }
