@@ -58,6 +58,19 @@ Two consequences worth stating:
   live sibling. If one landed objective is unverified (or failed), a live
   sibling does not make the capability verified. The gaps name the objective
   that is behind.
+- **A capability that names no objective lands by its files.** Its
+  deliverable files are its code, configuration and scripts; its
+  documentation counts only when documentation is all it lists. It is
+  implemented once a change to one of them reached main: a gated owner
+  landing of its mission (`spawn mission push`), or a first-parent commit of
+  main that the release lists in `feature-landings.json` (§5), a GitHub merge
+  with its pull request. The newer of the two is its landing, and the deploy
+  rule above decides live. No objective verifies it, so it is never verified.
+- **A domain is only as far as its direct capabilities.** Every domain
+  takes the lowest state among its direct deliverable children (research
+  initiatives and sub-domains aside) and, when it names objectives, its own
+  objectives; one planned child holds it at planned. The answer names the
+  children it rolled up (`rollup`).
 
 ## 3. The mapping (identity only)
 
@@ -167,7 +180,7 @@ The map never shows a percentage. It names what is missing:
 | `not_deployed` | landed after the newest successful deploy |
 | `no_deploy_record` | the mission is shipped by a deploy and none has been recorded |
 | `live_not_observable` | no deploy ships this mission's source |
-| `no_task` | planned, and no task has ever been assigned |
+| `no_task` | planned, no task has ever been assigned, and the provenance names none |
 | `accepted_without_landing` | an accepted task of a mission with no gate: it never lands |
 | `objective_missing` | the mapping names an objective the backlog does not hold |
 | `no_objective` | the mapping names no objective at all |
@@ -189,6 +202,8 @@ default 10) answers:
   "generated_at_ms": 1795...,
   "deploy": {"event": 17, "at_ms": ..., "ok": false, "head": "eee...", "by": "owner", "reason": "..."} | null,
   "live_anchor": {"event": 8, "at_ms": ..., "ok": true, "head": "bbb...", "by": "landing", "reason": ""} | null,
+  "main_landings": {"state": "read", "path": "/.../current/feature-landings.json", "head": "fff...", "cards": 50}
+                 | {"state": "not_in_release" | "unreadable" | "no_release", ...},
   "missions": [{
     "id": 4, "text": "...", "state": "active", "halted": null, "baseline": "...",
     "sources": ["/.../missions/spawn.git"], "gate": "/...", "accept": "gate",
@@ -230,11 +245,79 @@ negation) are separate evidence. `state` is the furthest one every named
 objective supports; it does not rewrite the others. `deploy` is the newest
 deploy of any outcome (read within a bounded window for display);
 `live_anchor` is the newest successful deploy over the whole log, so a run of
-failures never hides the one that shipped the source. `backlog_error` names a
+failures never hides the one that shipped the source. `main_landings` says
+what the files-only landings stand on: the release's `feature-landings.json`
+beside the coverage snapshot the host serves (`read`, with the commit it was
+built from), none in that release (`not_in_release`), a file that failed its
+checks (`unreadable`, with the error), or a host serving a source tree
+(`no_release`). The release build writes it (`spawn features landings`, from a
+full clone, in `scripts/fleet-build-manifest.sh`); it speaks only for the
+missions tracking Spawn's own repository, and only for capabilities that name
+no objective. A merge's evidence row is `{"kind": "main_commit", "commit",
+"pr", "commits", "at_ms"}`. `backlog_error` names a
 backlog that could not be read — a directory that was moved or deleted is an
 error, not an empty backlog: the mission has no backlog objectives then, a
 readable mapping may still supply its capabilities, and the page says why
 rather than rendering four empty columns.
+
+### 5.1 The release triple is bound to one commit and one registry digest
+
+A release that carries the feature map stages three artifacts beside each
+other: `registry.json` (the curated registry whose bytes were scanned),
+`feature-coverage.json` (the `spawn features scan --snapshot` report the
+coverage tab serves), and `feature-landings.json` (`spawn features landings`,
+each card's first-parent commits of main). The three are not independent
+files: they are bound to the same source commit and the same exact registry
+bytes, and the map refuses to inherit main history from a triple that does
+not agree.
+
+- `feature-coverage.json` carries `snapshot_head` (the lowercase 40- or
+  64-hex commit id `git rev-parse HEAD` of the scanned root; absent only for
+  a non-git scratch root, where the scan cannot name a commit) and
+  `registry_sha256` (the lowercase 64-hex SHA-256 of the exact
+  `registry.json` bytes the scan read). The interactive coverage API payload
+  keeps its previous byte shape and omits these two fields; only the staged
+  snapshot carries the binding.
+- `feature-landings.json` is a strict object (unknown fields refused) with
+  exactly `schema_version`, `head`, `registry_sha256`, `cards` and
+  `deliverables`. `head` is the release commit the first-parent log was read
+  from; `registry_sha256` is the same registry digest; `cards` maps each card
+  id to its `{sha, at_ms, pr}` commit list; `deliverables` maps the same
+  card ids 1:1 to the canonical normalized deliverable list.
+- Canonical deliverables are the card's `files` after stripping repeated
+  leading `./`, dropping empty entries, sorting and deduplicating. Code,
+  configuration and script paths (anything not under `docs/` and not ending
+  `.md`/`.txt`) win: documentation paths are kept only when the card lists
+  no non-doc file. Every entry must be a clean relative path — non-empty,
+  no leading `/`, no backslash, no `..` or `.` segment — and each list must
+  already be strictly sorted and unique. A file-less card binds an empty
+  list.
+
+`scripts/fleet-build-manifest.sh` enforces the contract while staging,
+before the temporary files become finals or enter `SHA256SUMS`: the coverage
+and landings schemas validate the commit/digest formats and the path lists,
+and `validate_feature_artifacts_consistent` compares all three
+`registry_sha256` values against the real SHA-256 of the staged
+`registry.json`, the coverage `snapshot_head` against the landings `head`,
+the four card id sets (registry `features[].id`, coverage `features[].id`,
+landings `cards` keys, landings `deliverables` keys), and each card's
+`deliverables` against the canonical normalization of its registry `files`.
+Any mismatch aborts the build with rc 1 and publishes neither the JSONs nor
+the checksum index. The same checks are reproduced by
+`scripts/test-fleet-build-manifest.sh`, including negative fixtures for a
+head mismatch, a digest mismatch in either artifact, a card-set mismatch, a
+tampered deliverable set, and unsorted/absolute/`..` path refusals.
+
+At runtime `MainLandings::of` reads the landings file, then the coverage
+snapshot beside it and the sibling `registry.json`; it validates the field
+formats and repeats the head, digest and sibling-bytes comparisons. Any
+failure makes `main_landings` report `{"state": "unreadable", ...}` with the
+reason, and `MainFacts` builds no mission main history at all — a mismatched
+triple never exposes a commit. Separately, a local mission card may inherit
+the release's main commits only when its own active files normalize to
+exactly the bound `deliverables[card_id]`: a reused card id whose files
+differ (or which has no files) gets no main history, so a card cannot borrow
+another card's landing by id alone.
 
 ## 6. The page
 
@@ -280,3 +363,5 @@ live.
 | Deploys newest first and bounded; the live anchor found outside the newest 50; halt/pause/red main blockers; `objectives.features` is an absolute path that clears | `crates/spawn-postgres/tests/features.rs` |
 | Normalization, four columns, live-without-verified, an Implemented card never says "verified by", a Planned card says another objective has not landed, the deploy row shows only the evidence's anchor, the backlog banner's wording, gaps, source labels and a backlog error | `web/test/features.test.ts` |
 | The web build serves the view | `rsi/scenarios/check-web.sh` (as for every view) |
+| The release triple is bound to one commit and one registry SHA-256 at staging and runtime: head/digest mismatches, unequal card sets, tampered or non-canonical deliverables and sibling-registry drift make `main_landings` unreadable with zero main evidence; a reused card id with different or zero files inherits no main history; the shell harness runs 106 checks with eight dedicated binding negatives | `crates/spawn-cli/src/serve/feature_map/tests/main_landings.rs` (including the PG `read_map` e2e), `crates/spawn-cli/src/feature_landings.rs` and `crates/spawn-cli/src/feature_inventory.rs` unit tests, `crates/spawn-cli/tests/features_sync.rs`, `scripts/test-fleet-build-manifest.sh` |
+| The truth banner and report are keyed by mission id: switching to an uncached mission clears the previous mission's read on the switch frame while the new read loads; the pure keyed helpers and the view's keyed wiring are asserted, with the #378 peek hydration and abort handling preserved | `web/test/featureTruth.test.ts` (`KeyedTruthRead` / `keyedTruthForMission` / `visibleTruthRead` / `keyedTruthSettled` plus a `FeatureMapView.tsx` source-shape regression) |

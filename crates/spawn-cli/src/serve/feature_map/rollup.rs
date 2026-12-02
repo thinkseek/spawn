@@ -6,17 +6,20 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use super::model::Spec;
-use super::owner_landings::is_documentation_only_path;
+use crate::feature_landings::deliverable_files;
 
-/// A domain that names no objective is as far as all of its direct
-/// deliverable children: implemented, verified, live and complete only when
-/// every one of them is. `features` holds each spec's derived row, in
-/// `specs` order; a domain that names objectives keeps its own derivation,
-/// and one with no deliverable child stays planned.
+use super::model::Spec;
+
+/// A domain is as far as the least advanced of its direct deliverable
+/// children and, when it names objectives, of its own objectives: it is
+/// implemented, verified, live and complete only when every one of them is
+/// (the minimum, flag by flag). A domain that names no objective has no
+/// evidence of its own, so its children alone decide. `features` holds each
+/// spec's derived row, in `specs` order; a domain with no deliverable child
+/// keeps its own derivation.
 pub(super) fn roll_up_domains(specs: &[Spec], features: &mut [Value]) {
     for (index, domain) in specs.iter().enumerate() {
-        if domain.kind != "domain" || !domain.objectives.is_empty() {
+        if domain.kind != "domain" {
             continue;
         }
         let children: Vec<&Value> = specs
@@ -30,7 +33,13 @@ pub(super) fn roll_up_domains(specs: &[Spec], features: &mut [Value]) {
         if children.is_empty() {
             continue;
         }
-        let all = |field: &str| children.iter().all(|row| row[field] == true);
+        let names_objectives = !domain.objectives.is_empty();
+        let held: Vec<&Value> = children
+            .iter()
+            .copied()
+            .chain(names_objectives.then(|| &features[index]))
+            .collect();
+        let all = |field: &str| held.iter().all(|row| row[field] == true);
         let (implemented, verified, live, complete) = (
             all("implemented"),
             all("verified"),
@@ -42,7 +51,7 @@ pub(super) fn roll_up_domains(specs: &[Spec], features: &mut [Value]) {
             .filter(|row| row["live"] != true || row["verified"] != true)
             .map(|row| json!({"id": row["id"], "state": row["state"]}))
             .collect();
-        let newest_landing = children
+        let newest_landing = held
             .iter()
             .filter_map(|row| row["evidence"]["newest_landing_at_ms"].as_i64())
             .max();
@@ -65,14 +74,19 @@ pub(super) fn roll_up_domains(specs: &[Spec], features: &mut [Value]) {
             .cloned()
             .collect();
         if !behind.is_empty() {
+            let detail = format!(
+                "{} of its {} direct capabilities are not yet live and verified",
+                behind.len(),
+                ids.len()
+            );
             gaps.push(json!({
                 "kind": "children_behind",
                 "features": behind,
-                "detail": format!(
-                    "the domain names no objective; {} of its {} direct capabilities are not yet live and verified",
-                    behind.len(),
-                    ids.len()
-                ),
+                "detail": if names_objectives {
+                    detail
+                } else {
+                    format!("the domain names no objective; {detail}")
+                },
             }));
         }
         let owned = row["owner"].is_object();
@@ -91,7 +105,14 @@ pub(super) fn roll_up_domains(specs: &[Spec], features: &mut [Value]) {
             fields.insert("gaps".to_string(), Value::Array(gaps));
             fields.insert(
                 "rollup".to_string(),
-                json!({"kind": "direct_children", "children": ids}),
+                json!({
+                    "kind": if names_objectives {
+                        "objectives_and_direct_children"
+                    } else {
+                        "direct_children"
+                    },
+                    "children": ids,
+                }),
             );
             if let Some(evidence) = fields.get_mut("evidence").and_then(Value::as_object_mut) {
                 evidence.insert("newest_landing_at_ms".to_string(), json!(newest_landing));
@@ -101,15 +122,11 @@ pub(super) fn roll_up_domains(specs: &[Spec], features: &mut [Value]) {
 }
 
 /// A child a domain rolls up: a non-domain, non-research capability that
-/// names an objective or a deliverable (non-documentation) file.
+/// names an objective or delivers a file ([`deliverable_files`]).
 fn deliverable_child(spec: &Spec) -> bool {
     spec.kind != "domain"
         && spec.kind != "research-initiative"
-        && (!spec.objectives.is_empty()
-            || spec
-                .files
-                .iter()
-                .any(|path| !is_documentation_only_path(path)))
+        && (!spec.objectives.is_empty() || !deliverable_files(&spec.files).is_empty())
 }
 
 /// Mission-level graph summary over the capabilities' hierarchy, typed links,
