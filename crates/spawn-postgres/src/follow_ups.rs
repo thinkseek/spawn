@@ -20,6 +20,8 @@
 //! which own the lock order, the caller-role checks, the idempotency and the
 //! control-log append; this module adds no second business rule.
 
+use std::collections::BTreeMap;
+
 use postgres::Row;
 use spawn_core::follow_up::{
     FollowUpId, FollowUpKey, FollowUpNote, MAX_NOTE_BYTES, NoteError, OpenFollowUp, Resolution,
@@ -62,6 +64,20 @@ const SET_SQL: &str = "select spawn_follow_up_set($1, $2, $3, $4)";
 const CANCEL_SQL: &str = "select spawn_follow_up_cancel($1)";
 const TOLD_SQL: &str = "select spawn_follow_up_told($1, $2)";
 const NOW_SQL: &str = "select spawn_now_ms()";
+
+/// Tags filed by succeeded `spawn-dispatch` digest commands for one session,
+/// each with the earliest command id that filed it — the phase-two binding
+/// `follow_up_told` needs. Mirrors the all-time tag aggregate in
+/// [`crate::fleet::DISPATCH_FACTS`], narrowed to the matched tags.
+const DELIVERED_DISPATCH_COMMANDS_SQL: &str = "select tag, min(c.id) as cmd_id \
+                                               from spawn_commands c, \
+                                                    jsonb_array_elements_text(c.action -> 'tags') tag \
+                                              where c.session_id = $1 \
+                                                and c.principal = 'spawn-dispatch' \
+                                                and c.succeeded \
+                                                and jsonb_typeof(c.action -> 'tags') = 'array' \
+                                                and tag = any($2) \
+                                              group by tag";
 
 /// Columns of [`LIST_ROWS_SQL`], in [`decode_follow_up_row`]'s order.
 const LIST_ROWS_SQL: &str = "select id, session_id, key, due_ms, note, set_by, set_at_ms, \
@@ -341,6 +357,40 @@ impl PostgresStore {
             listed.push(decode_follow_up_row(row)?);
         }
         Ok((Timestamp(now), listed))
+    }
+
+    /// The earliest succeeded dispatcher command that filed each of `tags`
+    /// on its digest action, for the supervisor session `session_id`. This
+    /// is the same all-time tag aggregate [`crate::fleet::DISPATCH_FACTS`]
+    /// reads into the supervisor's `told` set (and [`crate::fleet::TOLD_AT`]
+    /// dates), narrowed to the tags the follow-up reconciliation matched:
+    /// the min command id is the command [`PostgresStore::follow_up_told`]
+    /// binds the ledger row to. Read-only; an empty `tags` list costs no
+    /// query.
+    pub fn delivered_dispatch_commands(
+        &self,
+        session_id: &str,
+        tags: &[String],
+    ) -> Result<BTreeMap<String, CommandId>, StoreError> {
+        if tags.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut client = self.lock();
+        let rows = client
+            .query(DELIVERED_DISPATCH_COMMANDS_SQL, &[&session_id, &tags])
+            .map_err(|error| crate::backend(&error))?;
+        let mut map = BTreeMap::new();
+        for row in &rows {
+            let tag: String = row.try_get("tag").map_err(corrupt)?;
+            let raw: i64 = row.try_get("cmd_id").map_err(corrupt)?;
+            let command_id = u64::try_from(raw)
+                .ok()
+                .filter(|&value| value > 0)
+                .map(CommandId)
+                .ok_or_else(|| corrupt("delivered dispatch command id is not a positive bigint"))?;
+            map.insert(tag, command_id);
+        }
+        Ok(map)
     }
 }
 

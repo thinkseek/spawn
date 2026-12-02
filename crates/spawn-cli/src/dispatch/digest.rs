@@ -96,6 +96,7 @@ pub(crate) fn heading(why: Why) -> &'static str {
             "main or a sibling moved under a task and conflicts with it (replan: write its next \
              contract revision, or cancel it)"
         }
+        Why::FollowUp => "scheduled follow-up",
     }
 }
 
@@ -126,6 +127,10 @@ fn lines(pending: &[Escalation]) -> Vec<(Line<'_>, Vec<String>)> {
                 && item.why != Why::ObjectiveOrder
                 && item.why != Why::ModelFinal
                 && item.why != Why::MainAdvanced
+                // Each follow-up is its own ledger row with its own note and
+                // its own once-only tag; coalescing two for one session into a
+                // `(N of them, the latest)` line would drop the other note.
+                && item.why != Why::FollowUp
                 && line.first.session_id == item.session_id
                 && line.first.why == item.why
         }) {

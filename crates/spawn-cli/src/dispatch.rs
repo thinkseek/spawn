@@ -107,8 +107,10 @@ use std::path::Path;
 use serde::Deserialize;
 use spawn_core::command::{CommandAction, Submission};
 use spawn_core::event::ModelProfile;
+use spawn_core::follow_up;
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
 use spawn_core::observation::{Ambiguity, Observation, SemanticState};
+use spawn_core::time::Timestamp;
 use spawn_postgres::PostgresStore;
 
 use crate::deliver::{self, Work};
@@ -577,6 +579,13 @@ pub(crate) enum Why {
     /// revision or cancels it. A condition while the drift is the task's
     /// latest under its contract.
     Drift,
+    /// A scheduled one-shot follow-up ledger row (`spawn_follow_ups`,
+    /// issue #418) reached its due instant on the database clock. The row
+    /// itself is the once-only state: the digest tag
+    /// `<session> follow-up-<id>` blocks a second tell, and after the digest
+    /// command succeeds `reconcile_told_follow_ups` marks the row `told`.
+    /// News, see [`Why::is_news`].
+    FollowUp,
 }
 
 impl Why {
@@ -587,8 +596,10 @@ impl Why {
     /// their own), an objective closed solved on the base (nothing is
     /// assigned for it again) and an expired drain (its gates run again
     /// under the next integrator) are news, as is a final model record (the
-    /// recovery decided; the supervisor acts on it or not) or an external
-    /// `main` advancement notice. Every other item is a
+    /// recovery decided; the supervisor acts on it or not), an external
+    /// `main` advancement notice, and a due follow-up (its ledger row is
+    /// closed `told` by reconciliation, so no persistent condition remains in
+    /// [`Plan::told`]). Every other item is a
     /// condition that holds while its facts do (a worker's state, a stall,
     /// a path still low on disk, a gate still without room): told, it stays
     /// in [`Plan::told`] until its facts change.
@@ -609,6 +620,7 @@ impl Why {
                 | Self::DrainExpired
                 | Self::ModelFinal
                 | Self::MainAdvanced
+                | Self::FollowUp
         )
     }
 }
@@ -1049,6 +1061,34 @@ pub(crate) fn read_plan(
         }
     };
     host.extend(drift::escalations(&drifts));
+    // Wake-on-record follow-ups (#418): the ledger rows own the records and
+    // their due instants own the times. One read yields both the due items
+    // for this pass's digest and the next future due for the loop's wake
+    // timer, so an idle loop issues no extra poll statements. A read failure
+    // costs this pass its follow-up items only, exactly like the stall and
+    // drift reads; `read_plan` stays read-only for `GET /api/attention`.
+    match store.open_follow_ups() {
+        Ok((db_now, open)) => {
+            for row in follow_up::due(&open, db_now) {
+                host.push(Escalation {
+                    session_id: row.session_id().as_str().to_string(),
+                    id: row.id().escalation_id(),
+                    why: Why::FollowUp,
+                    line: row.note().as_str().to_string(),
+                    since_ms: Some(row.due_at().0),
+                });
+            }
+            if let Some(at) = follow_up::next_due(&open, db_now) {
+                // The ledger clock is the database's; map its instant onto
+                // this host's clock with the same offset the stall timers use.
+                let on_follow_up_host =
+                    |at: Timestamp| now.saturating_add(at.0.saturating_sub(db_now.0));
+                soon(on_follow_up_host(at));
+            }
+        }
+        Err(spawn_core::port::StoreError::Rejected(_)) => {}
+        Err(error) => lines.push(format!("dispatch: follow-ups: {error}")),
+    }
     let mut plan = decide_with(&rows, &work, &host, supervised, now, spawn);
     // An order no task can meet is said in the log once per tag, the
     // first pass that has it untold.
@@ -1181,6 +1221,78 @@ fn apply_delivered_and_reissues(
     Ok(())
 }
 
+/// Close follow-up ledger rows whose once-only digest has already been
+/// delivered. The supervisor facts' `told` set is the all-time set of tags
+/// on succeeded `spawn-dispatch` digest commands, so a tag present there
+/// means the supervisor was told; the min command id that filed the tag is
+/// bound to the row by [`PostgresStore::follow_up_told`].
+///
+/// This is the second phase of a crash-safe two-phase tell: the digest
+/// command succeeding is phase one (its tag blocks any duplicate digest via
+/// [`digest::told`]); this mark is phase two and frees the per-session
+/// 32-open cap. A crash between the phases is repaired on the next pass, and
+/// a failed digest command (`succeeded = false`) never enters the told set
+/// and is retried. Every failure here is a logged warning: reconciliation
+/// never returns an error and never aborts the pass.
+fn reconcile_told_follow_ups(store: &PostgresStore, rows: &[Facts], lines: &mut Vec<String>) {
+    let Some(supervisor) = rows
+        .iter()
+        .find(|facts| facts.session_id == SUPERVISOR_SESSION)
+    else {
+        return;
+    };
+    let told_tags = digest::told(Some(supervisor));
+    if told_tags.is_empty() {
+        return;
+    }
+    let open = match store.open_follow_ups() {
+        Ok((_db_now, open)) => open,
+        Err(spawn_core::port::StoreError::Rejected(_)) => return,
+        Err(error) => {
+            lines.push(format!("dispatch: follow-ups: {error}"));
+            return;
+        }
+    };
+    let mut matched: Vec<(String, &spawn_core::follow_up::OpenFollowUp)> = Vec::new();
+    for row in &open {
+        let tag = format!("{} {}", row.session_id().as_str(), row.id().escalation_id());
+        if told_tags.contains(&tag) {
+            matched.push((tag, row));
+        }
+    }
+    if matched.is_empty() {
+        return;
+    }
+    let tags: Vec<String> = matched.iter().map(|(tag, _)| tag.clone()).collect();
+    let commands = match store.delivered_dispatch_commands(SUPERVISOR_SESSION, &tags) {
+        Ok(commands) => commands,
+        Err(error) => {
+            lines.push(format!("dispatch: follow-up delivered commands: {error}"));
+            return;
+        }
+    };
+    for (tag, row) in matched {
+        let Some(command_id) = commands.get(&tag).copied() else {
+            // The told set and this map read the same succeeded-command
+            // aggregate; a missing min id is a read inconsistency, and the
+            // next pass reconciles again.
+            continue;
+        };
+        let id = row.id();
+        match store.follow_up_told(id, command_id) {
+            Ok(()) => lines.push(format!(
+                "dispatch: follow-up #{} marked told (command {})",
+                id.as_i64(),
+                command_id.0
+            )),
+            Err(error) => lines.push(format!(
+                "dispatch: follow-up #{} told mark: {error}",
+                id.as_i64()
+            )),
+        }
+    }
+}
+
 /// Run one dispatcher step against the store: collect reports from idle
 /// workers under `root` (a draft is not taken: its worker is told instead,
 /// [`deliver::collect_reports`]), then submit the plan ([`read_plan`]), with the
@@ -1237,6 +1349,10 @@ pub(crate) fn step(
             }
         }
     }
+    // Reconcile follow-ups whose digest already succeeded before read_plan
+    // reads the open ledger: closed rows are gone before the due items and
+    // the next wake are computed, and the open cap is freed.
+    reconcile_told_follow_ups(store, &rows, &mut lines);
     let Reading {
         rows,
         work,
