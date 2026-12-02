@@ -1129,9 +1129,27 @@ impl MissionWorkspaces {
             refreshed.insert(mirror.to_path_buf(), now);
         }
         // A workspace still starts from the last copy of main.
-        if let Err(error) = refresh(mirror, source) {
+        if let Err(error) = self.refresh_locked(mirror, source) {
             eprintln!("sources: {error}");
         }
+    }
+
+    /// [`refresh`] under a shared hold of `<root>/.sources-mirror.lock`
+    /// (opened never through a link, [`spawn_host::open_lock_nofollow`]),
+    /// the lock [`publish_mirror`] swaps a mirror in under exclusively: the
+    /// mirror checked and fetched into is the one there throughout. A lock
+    /// that cannot be taken fails it before git runs.
+    fn refresh_locked(&self, mirror: &Path, source: &str) -> Result<(), MainUnread> {
+        let lock_path = self.root.join(".sources-mirror.lock");
+        let _held = spawn_host::open_lock_nofollow(&lock_path)
+            .and_then(|lock| lock.lock_shared().map(|()| lock))
+            .map_err(|error| {
+                MainUnread::Failed(unavailable(format!(
+                    "lock {}: {error}",
+                    lock_path.display()
+                )))
+            })?;
+        refresh(mirror, source)
     }
 
     /// The store for one agent's workspace.
@@ -1676,17 +1694,43 @@ fn mirror_ready(mirror: &Path) -> bool {
     mirror_layout_safe(mirror) && ref_commit(mirror, "refs/heads/main").is_some()
 }
 
-/// Whether `mirror` is a directory of its own holding a `HEAD` file of its
-/// own, neither a link: git run on it writes into it, never into a
-/// repository elsewhere a link leads to (no mirror of this root's).
+/// Whether `mirror` is laid out as a bare repository of its own: a
+/// directory holding a `HEAD` file and `objects` and `refs` directories,
+/// no `objects/info/alternates` (objects borrowed from elsewhere), and no
+/// link anywhere in it ([`holds_no_link`]): git run on it reads and writes
+/// only it, never a repository elsewhere a link leads to (no mirror of
+/// this root's).
 fn mirror_layout_safe(mirror: &Path) -> bool {
     let unlinked = |path: &Path| {
         std::fs::symlink_metadata(path)
             .ok()
             .filter(|meta| !meta.file_type().is_symlink())
     };
-    unlinked(mirror).is_some_and(|meta| meta.is_dir())
+    let directory = |path: &Path| unlinked(path).is_some_and(|meta| meta.is_dir());
+    directory(mirror)
         && unlinked(&mirror.join("HEAD")).is_some_and(|meta| meta.is_file())
+        && directory(&mirror.join("objects"))
+        && directory(&mirror.join("refs"))
+        && matches!(
+            std::fs::symlink_metadata(mirror.join("objects/info/alternates")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+        && holds_no_link(mirror)
+}
+
+/// Whether nothing under the directory `directory`, read without following
+/// a link, is one; an entry that cannot be read counts as one.
+fn holds_no_link(directory: &Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    entries.all(|entry| {
+        entry.is_ok_and(|found| {
+            found.file_type().is_ok_and(|kind| {
+                !kind.is_symlink() && (!kind.is_dir() || holds_no_link(&found.path()))
+            })
+        })
+    })
 }
 
 /// A staging directory of this call's own beside `mirror`
@@ -1850,9 +1894,11 @@ pub(crate) fn push_recorded(
 /// integrator may not judge or halt by it. A source that answered without
 /// `refs/heads/main` is [`MainUnread::NoMain`], told apart here, once: a
 /// second probe could find the source gone and lose it (P2-4). Something
-/// at `mirror` that is not laid out as a mirror of its own (a link, or a
-/// `HEAD` that is one: [`mirror_layout_safe`]) is refused before git runs,
-/// so nothing is fetched into a repository a link leads to.
+/// at `mirror` that is not laid out as a mirror of its own (a link, or one
+/// inside it, or borrowed objects: [`mirror_layout_safe`]) is refused
+/// before git runs, so nothing is fetched into a repository a link leads
+/// to. A caller that may race a publication of the mirror holds its lock
+/// shared ([`MissionWorkspaces::refresh_locked`]).
 pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), MainUnread> {
     let path = mirror.to_string_lossy();
     MissionSource::parse(source).map_err(|error| {
@@ -1860,7 +1906,8 @@ pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), MainUnread> {
     })?;
     if std::fs::symlink_metadata(mirror).is_ok() && !mirror_layout_safe(mirror) {
         return Err(MainUnread::Failed(unavailable(format!(
-            "not refreshing {path}: not a mirror of its own (a link, or no HEAD file of its own)"
+            "not refreshing {path}: not a mirror of its own (a link, or one in it, or no HEAD file, \
+             objects or refs of its own)"
         ))));
     }
     if let Err(error) = git(&[
@@ -2319,7 +2366,7 @@ impl WorkspaceStore for MissionWorkspaces {
             // an unreachable source never fails a fork D6 can serve.
             match mission_mirror(&self.root, &source) {
                 Ok(repo) => {
-                    match refresh(&repo, &source) {
+                    match self.refresh_locked(&repo, &source) {
                         Ok(()) => {}
                         Err(unread @ MainUnread::NoMain(_)) => return Err(unread.into()),
                         Err(unread) => eprintln!("sources: {unread}"),
@@ -5537,6 +5584,69 @@ mod tests {
             name,
         ]);
         git(&["-C", &seed, "rev-parse", "HEAD"])
+    }
+
+    /// A mirror whose `refs` or `objects` is a link to another
+    /// repository's, inside a directory of its own with a `HEAD` file of its
+    /// own, is no mirror: never ready, and a refresh is refused before git
+    /// runs though the source's main moved on, so nothing (no ref, no
+    /// object) is written into the repository the link leads to. The border
+    /// is cloned over it, and that repository is left as it was.
+    #[test]
+    fn a_mirror_with_a_link_inside_is_never_used_or_fetched_through() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-link-inside-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let (source, _) = seeded_source(&base);
+        let elsewhere = base.join("elsewhere.git");
+        let path = elsewhere.to_string_lossy().to_string();
+        super::test_git(&["clone", "-q", "--bare", &source, &path]).expect("clone");
+        let before = super::ref_commit(&elsewhere, "refs/heads/main");
+        assert!(before.is_some(), "a repository with a main");
+        let seed = base.join("seed").to_string_lossy().to_string();
+        let root = base.join("root");
+        let timeout = std::time::Duration::from_secs(30);
+        for inside in ["refs", "objects"] {
+            let mirror =
+                super::ensure_mirror_within(&root, Some(&source), timeout).expect("a mirror");
+            assert!(
+                super::mirror_ready(&mirror),
+                "{inside}: a clone is a mirror"
+            );
+            let moved = seed_commit(&base, &format!("{inside}.txt"));
+            super::test_git(&["-C", &seed, "push", "-q", &source, "main"]).expect("push");
+            std::fs::remove_dir_all(mirror.join(inside)).expect("remove");
+            std::os::unix::fs::symlink(elsewhere.join(inside), mirror.join(inside))
+                .expect("a link inside");
+            assert!(!super::mirror_ready(&mirror), "{inside}");
+
+            let refused = super::refresh(&mirror, &source);
+            assert!(
+                matches!(&refused, Err(super::MainUnread::Failed(error))
+                    if error.to_string().contains("not a mirror of its own")),
+                "{inside}: {refused:?}"
+            );
+            let untouched = || {
+                assert_eq!(super::ref_commit(&elsewhere, "refs/heads/main"), before);
+                assert!(
+                    super::test_git(&["--git-dir", &path, "cat-file", "-e", &moved]).is_err(),
+                    "{inside}: no object fetched into it"
+                );
+            };
+            untouched();
+            super::MissionWorkspaces::ensure_border(&root, &mirror, &source).expect("cloned over");
+            assert!(super::mirror_ready(&mirror), "{inside}: a mirror again");
+            assert_eq!(
+                super::ref_commit(&mirror, "refs/heads/main"),
+                Some(moved.clone())
+            );
+            untouched();
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A mission on a [`seeded_source`] under `base`, and the agent whose

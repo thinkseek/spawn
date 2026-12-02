@@ -1450,8 +1450,11 @@ impl CasMerkleStore {
                 });
             }
             if !in_base
-                && let Some(rule) =
-                    matcher.check_with_ancestors_on_disk(workspace_dir, rel_bytes)?
+                && let Some(rule) = matcher.check_with_ancestors_on_disk(
+                    workspace_dir,
+                    rel_bytes,
+                    &[&base_map, &pending_map],
+                )?
             {
                 return Err(D6StoreError::IgnoredLeak {
                     path: rel_str,
@@ -2157,7 +2160,8 @@ impl WorkspaceScanner<'_> {
         let pushed = if parent_ignored {
             false
         } else {
-            self.matcher.push_dir_gitignore(dir, rel_dir)?
+            self.matcher
+                .push_dir_gitignore(dir, rel_dir, &[self.base_map, self.pending_map])?
         };
 
         let mut dir_entries = Vec::new();
@@ -2178,25 +2182,14 @@ impl WorkspaceScanner<'_> {
             let ftype = meta.file_type();
 
             if ftype.is_dir() {
-                // A gitlink's directory is the gitlink, unless in recovery a
-                // tracked tree has files there and the directory holds
-                // some (a fast-forward replacing the gitlink with them cut
-                // short): then what is in it is read like any directory.
-                if let Some(TreeEntry {
-                    kind: TreeEntryKind::Gitlink,
-                    ..
-                }) = self.base_map.get(&rel_path)
-                    && !(self.recovery
-                        && has_descendant(self.pending_map, &rel_path)
-                        && fs::read_dir(entry.path())?.next().is_some())
-                {
-                    let base_entry = &self.base_map[&rel_path];
-                    if let Some(oid) = base_entry.gitlink_oid() {
-                        self.entries.push(ScannedEntry {
-                            path: TreePath::from_bytes(rel_path),
-                            kind: ScannedKind::Gitlink { oid: oid.to_vec() },
-                        });
-                    }
+                // A gitlink's directory is the gitlink ([`Self::gitlink_at`]);
+                // any other is read like any directory, so what is in it
+                // is seen.
+                if let Some(oid) = self.gitlink_at(&rel_path, &entry.path())? {
+                    self.entries.push(ScannedEntry {
+                        path: TreePath::from_bytes(rel_path),
+                        kind: ScannedKind::Gitlink { oid },
+                    });
                     continue;
                 }
 
@@ -2255,6 +2248,32 @@ impl WorkspaceScanner<'_> {
             self.matcher.pop();
         }
         Ok(())
+    }
+
+    /// The oid of the gitlink whose directory `path` (`rel_path`) is, if
+    /// it is one: the base's gitlink there, unless in recovery a tracked
+    /// tree has files below it and `path` holds some (a fast-forward
+    /// replacing the gitlink with them cut short); or, in recovery, a
+    /// gitlink only a tracked tree has, while `path` is empty (a
+    /// fast-forward cut short after it made the new gitlink's directory).
+    /// A new gitlink's directory holding anything is no gitlink's yet: read
+    /// like any directory, what is in it is seen (and refused).
+    fn gitlink_at(&self, rel_path: &[u8], path: &Path) -> Result<Option<Vec<u8>>, D6StoreError> {
+        let holds_any = || -> io::Result<bool> { Ok(fs::read_dir(path)?.next().is_some()) };
+        if let Some(oid) = self.base_map.get(rel_path).and_then(TreeEntry::gitlink_oid) {
+            let converted =
+                self.recovery && has_descendant(self.pending_map, rel_path) && holds_any()?;
+            return Ok((!converted).then(|| oid.to_vec()));
+        }
+        let Some(oid) = self
+            .pending_map
+            .get(rel_path)
+            .filter(|_| self.recovery)
+            .and_then(TreeEntry::gitlink_oid)
+        else {
+            return Ok(None);
+        };
+        Ok((!holds_any()?).then(|| oid.to_vec()))
     }
 
     /// Whether `rel_path` (`in_base`: tracked by the base or a pending
@@ -2357,8 +2376,26 @@ impl IgnoreMatcher {
         Ok(Self { layers })
     }
 
-    fn push_dir_gitignore(&mut self, dir: &Path, rel_dir: &[u8]) -> Result<bool, D6StoreError> {
+    /// Load the rules of `dir`'s `.gitignore` (`rel_dir` in the tree):
+    /// whether there were any. A `.gitignore` that is a link a `tracked`
+    /// tree tracks as one is no rule file (git reads none through a link,
+    /// and stores the link as it is): passed over. A link no tree tracks
+    /// there still refuses ([`load_optional_ignore_file`]).
+    fn push_dir_gitignore(
+        &mut self,
+        dir: &Path,
+        rel_dir: &[u8],
+        tracked: &[&BTreeMap<Vec<u8>, TreeEntry>],
+    ) -> Result<bool, D6StoreError> {
         let path = dir.join(".gitignore");
+        let rel = join_rel(rel_dir, b".gitignore");
+        let tracked_link = tracked.iter().any(|map| {
+            map.get(&rel)
+                .is_some_and(|entry| entry.kind == TreeEntryKind::Symlink)
+        });
+        if tracked_link && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink()) {
+            return Ok(false);
+        }
         if let Some(layer) = load_optional_ignore_file(&path, rel_dir)? {
             self.layers.push(layer);
             Ok(true)
@@ -2399,6 +2436,7 @@ impl IgnoreMatcher {
         &self,
         workspace_dir: &Path,
         rel_path: &[u8],
+        tracked: &[&BTreeMap<Vec<u8>, TreeEntry>],
     ) -> Result<Option<String>, D6StoreError> {
         // Load all nested `.gitignore` layers along the path's directory prefixes.
         let components = split_path(rel_path);
@@ -2407,7 +2445,7 @@ impl IgnoreMatcher {
         };
         let mut cur_dir = workspace_dir.to_path_buf();
         let mut cur_rel = Vec::new();
-        local.push_dir_gitignore(&cur_dir, b"")?;
+        local.push_dir_gitignore(&cur_dir, b"", tracked)?;
         for idx in 0..components.len() {
             let is_leaf = idx + 1 == components.len();
             let prefix = join_rel(&cur_rel, &components[idx]);
@@ -2418,7 +2456,7 @@ impl IgnoreMatcher {
                 cur_dir = cur_dir.join(OsStr::from_bytes(&components[idx]));
                 cur_rel = prefix;
                 if fs::symlink_metadata(&cur_dir).is_ok_and(|m| m.is_dir()) {
-                    local.push_dir_gitignore(&cur_dir, &cur_rel)?;
+                    local.push_dir_gitignore(&cur_dir, &cur_rel, tracked)?;
                 }
             } else if let Some(rule) = local.is_ignored(&prefix, false) {
                 return Ok(Some(rule));
