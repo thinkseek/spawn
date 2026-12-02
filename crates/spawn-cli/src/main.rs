@@ -14,6 +14,8 @@
 //! - `mission`, `task`, `resident` manage the mission layer; `objective`
 //!   retires an objective; `verify` records an objective's verification
 //!   after its landing and lists what is landed and not verified.
+//! - `follow-up` sets, lists and cancels the dispatcher's scheduled
+//!   one-shot reminders (issue #418).
 //! - `integrate` lands gated missions' work and assigns objectives (RSI).
 //! - `serve` serves the dashboard and the HTTP API: reads, and a person's
 //!   writes (docs/api.md lists every route).
@@ -82,6 +84,7 @@ mod disk;
 mod dispatch;
 mod drift;
 mod feature_inventory;
+mod follow_up_cli;
 mod gate;
 mod gc;
 mod grading;
@@ -180,7 +183,10 @@ const MORE_USAGE: &str = concat!(
      spawn auth login <agy|claude|codex> [--profile <name>] [--config <path>]\n       \
      spawn auth check [--config <path>] [--json]\n       \
      spawn gc [--dry-run | --apply] [--json] [--db-only | --disk-only] [--rsi-dir <dir>] [--keep-releases <N>] [--queue-retention-days <N>] [--jobs-retention-days <N>] [--artifact-retention-days <N>]\n       \
-     spawn gc (--host | --all) [--dry-run | --apply] [--json] [--ram-root <dir>] [--ram-ttl-minutes <N>] [--tmp-root <dir>] [--tmp-ttl-hours <N>] [--worktree-root <dir>] [--target-ttl-days <N>]\n",
+     spawn gc (--host | --all) [--dry-run | --apply] [--json] [--ram-root <dir>] [--ram-ttl-minutes <N>] [--tmp-root <dir>] [--tmp-ttl-hours <N>] [--worktree-root <dir>] [--target-ttl-days <N>]\n       \
+     spawn follow-up set --session <session_id> --key <key> (--in <ms> | --at <epoch_ms>) --note <note> [--json]\n       \
+     spawn follow-up list [--session <session_id>] [--all] [--json]\n       \
+     spawn follow-up cancel --id <id> [--json]\n",
     agent_cmd::agent_usage_body!("       "),
 );
 
@@ -385,6 +391,12 @@ const COMMANDS: &[Command] = &[
         aliases: &[],
         usage: &[objectives::RETIRE_USAGE],
         run: objectives::command,
+    },
+    Command {
+        name: "follow-up",
+        aliases: &[],
+        usage: &[follow_up_cli::USAGE],
+        run: follow_up_cli::command,
     },
     Command {
         name: "commit-map",
@@ -1014,7 +1026,7 @@ mod tests {
                 "{removed} stays an unknown command"
             );
         }
-        assert_eq!(COMMANDS.len(), 40, "the commands: {words:?}");
+        assert_eq!(COMMANDS.len(), 41, "the commands: {words:?}");
     }
 
     #[test]
