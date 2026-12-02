@@ -13,6 +13,11 @@ EnvironmentFile=%h/.local/share/spawn-rsi/spawn.env
 Environment=PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 # The deployed UI build (deploy/deploy.sh installs it), not the checkout's.
 Environment=SPAWN_WEB_DIR=%h/.local/share/spawn-rsi/web
+# The workspace root whose .transcripts archive backs /api/scorecard's cost
+# dimension (the same root the loop and the backup units use). On a control
+# plane with no archive yet the API degrades to an empty window instead of
+# failing; the variable still names the real root once transcripts land.
+Environment=SPAWN_WORKSPACE_ROOT=%h/.local/share/spawn-rsi/ws
 # The feature map's tree (/api/features, docs/feature-map/registry.json):
 # the controller, the deployed commit's, not the working directory.
 Environment=SPAWN_FEATURE_ROOT=%h/.local/share/spawn-rsi/controllers/spawn

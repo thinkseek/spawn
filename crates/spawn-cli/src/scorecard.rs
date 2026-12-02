@@ -132,7 +132,44 @@ fn mission_of(text: &str) -> Result<i64, Failure> {
 
 /// The scorecard a query asks for, read from `store` and the transcript
 /// archive of the workspace root `root` (`<root>/.transcripts`).
+///
+/// The CLI contract is strict: [`command`] resolves `--root` then
+/// `SPAWN_WORKSPACE_ROOT` and calls this with the result, so a missing root
+/// is a `Record` failure naming the archive the cost dimension reads. The
+/// HTTP API uses [`measure_api`], which degrades to an empty archive instead.
 pub(crate) fn measure(
+    store: &PostgresStore,
+    root: Option<&Path>,
+    query: &Query,
+) -> Result<Value, Failure> {
+    let root = root.ok_or_else(|| {
+        Failure::Record(
+            "no transcript archive to read the cost from: SPAWN_WORKSPACE_ROOT is not set \
+             (or pass --root)"
+                .to_string(),
+        )
+    })?;
+    measure_archive(store, Some(root), query)
+}
+
+/// The `/api/scorecard` measure: the same card as [`measure`], but a control
+/// plane whose `SPAWN_WORKSPACE_ROOT` is unset (or names a root with no
+/// `.transcripts` archive) reads an empty archive and answers HTTP 200 with
+/// `tokens_short: "window"` and null cost, exactly as a present but empty
+/// archive already did. Every Postgres-backed dimension still computes.
+pub(crate) fn measure_api(
+    store: &PostgresStore,
+    root: Option<&Path>,
+    query: &Query,
+) -> Result<Value, Failure> {
+    measure_archive(store, root, query)
+}
+
+/// The shared measure after the root contract has been decided: with
+/// `Some(root)` the transcript archive is read from `<root>/.transcripts`;
+/// with `None` the archive is empty (no progress, no messages, reach
+/// `From(None)`), the same triple a missing archive directory yields.
+fn measure_archive(
     store: &PostgresStore,
     root: Option<&Path>,
     query: &Query,
@@ -148,13 +185,6 @@ pub(crate) fn measure(
         .as_deref()
         .map(|text| when("until", text))
         .transpose()?;
-    let root = root.ok_or_else(|| {
-        Failure::Record(
-            "no transcript archive to read the cost from: SPAWN_WORKSPACE_ROOT is not set \
-             (or pass --root)"
-                .to_string(),
-        )
-    })?;
     let now = match (since, until) {
         (Some(When::At(_)), Some(When::At(_))) => 0,
         _ => store
@@ -178,14 +208,20 @@ pub(crate) fn measure(
             .map_err(|error| Failure::Record(format!("the missions no deploy ships: {error}")))?,
     );
     let previous_since = window.since - (window.until - window.since);
-    let archive = root.join(spawn_host::TRANSCRIPT_DIRECTORY);
-    // Where the archive stands is read before the archive: a copy recorded
-    // as made is in what is read after it.
-    let progress = spawn_host::LocalTranscriptArchive::new(&archive)
-        .progress()
-        .map_err(|error| Failure::Record(error.to_string()))?;
-    let (messages, reach) =
-        transcripts::read_archive(&archive, previous_since).map_err(Failure::Record)?;
+    let (progress, messages, reach) = match root {
+        Some(root) => {
+            let archive = root.join(spawn_host::TRANSCRIPT_DIRECTORY);
+            // Where the archive stands is read before the archive: a copy
+            // recorded as made is in what is read after it.
+            let progress = spawn_host::LocalTranscriptArchive::new(&archive)
+                .progress()
+                .map_err(|error| Failure::Record(error.to_string()))?;
+            let (messages, reach) =
+                transcripts::read_archive(&archive, previous_since).map_err(Failure::Record)?;
+            (progress, messages, reach)
+        }
+        None => (Vec::new(), Vec::new(), transcripts::Reach::From(None)),
+    };
     let mut history = History::from_record(&facts, &messages);
     // The owner's posts in the queue, when the ranges file names it
     // (objective 158), over the previous window and this one, so the
