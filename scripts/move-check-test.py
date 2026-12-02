@@ -183,7 +183,9 @@ def tree(files: dict[str, str]) -> dict[str, str]:
 # (written into the per-case "another base" commit). Those paths are absent
 # from the base..head diff and therefore model pre-existing, unreviewed tree
 # files that an added loader may activate (R6 P1-3 force-parent activation).
-CASES: list[tuple[str, int, dict[str, str], str, str, dict[str, str]]] = []
+# The seventh tuple element is the source file handed to the verifier
+# (default ``src/big.rs``); R7 P1-2 cases anchor a custom ``[lib] path``.
+CASES: list[tuple[str, int, dict[str, str], str, str, dict[str, str], str]] = []
 
 
 def case(
@@ -193,8 +195,9 @@ def case(
     says: str = "",
     base: str = BASE,
     base_files: dict[str, str] | None = None,
+    source: str = SOURCE,
 ) -> None:
-    CASES.append((name, expect, files, says, base, base_files or {}))
+    CASES.append((name, expect, files, says, base, base_files or {}, source))
 
 
 # Passes.
@@ -457,6 +460,142 @@ case("r6_p1_7: raw-identifier r#include_str! across parent dirs is caught", 1,
      "source-relative `include_str!`",
      R6_P17_ITEM)
 
+# ---------------------------------------------------------------------------
+# Codex High R7 regression cases (R8 round), driven through the real
+# move-check.py launcher + compiled spawn-check binary in scratch git repos.
+# These mirror the r7_* integration tests in
+# crates/spawn-check/tests/static_checks.rs and the r7 unit tests.
+# ---------------------------------------------------------------------------
+
+# R7 P1-2: a repository-root package declares `[lib] path = "misc/lib.rs"`.
+# The old repo-global root scan classified `misc/tests/demo.rs` as an
+# integration-test target (the `tests` segment without a preceding `src`);
+# the nearest-owning-package grammar treats the whole `misc/tests/` tree as
+# ordinary modules reached via `misc/tests.rs`. The move therefore passes
+# end-to-end through the custom lib anchor (per-case `source`).
+R7_P12_ITEM = "fn r7_p1_2_moved() -> u32 { 42 }\n"
+R7_P12_MANIFEST = (
+    "[package]\nname = \"misc-demo\"\nversion = \"0.1.0\"\n\n"
+    "[lib]\npath = \"misc/lib.rs\"\n"
+)
+case("r7_p1_2: custom [lib] path makes misc/tests subtree ordinary modules and passes",
+     0,
+     {"misc/lib.rs": "mod tests;\n",
+      "misc/tests.rs": "mod demo;\n",
+      "misc/tests/demo.rs": R7_P12_ITEM},
+     "",
+     "mod tests;\n\n" + R7_P12_ITEM,
+     # The manifest pre-exists at the base endpoint (unchanged by the move
+     # diff, so the launcher's changed-path allowlist accepts the case); the
+     # CLI still loads it from the head tree and applies the package grammar.
+     {"Cargo.toml": R7_P12_MANIFEST},
+     "misc/lib.rs")
+
+# R7 P1-4: TWO head declarations load the SAME header-only added router via
+# explicit #[path]; the router only declares `mod r7p14_body;` and carries no
+# moved body, so the old consumed-paths-only duplicate check missed it. The
+# live-file route scan now fails anchoring on router.rs. The single-route
+# control with the same wiring passes.
+R7_P14_ITEM = "fn r7_p1_4_body() -> u32 { 9 }\n"
+R7_P14_ROUTER = "mod r7p14_body;\n"
+R7_P14_DUAL_HEAD = (
+    '#[path = "router.rs"]\nmod r7p14_left;\n\n'
+    '#[path = "router.rs"]\nmod r7p14_right;\n'
+)
+R7_P14_SINGLE_HEAD = '#[path = "router.rs"]\nmod r7p14_left;\n'
+R7_P14_FILES = {
+    SOURCE: R7_P14_DUAL_HEAD,
+    "src/router.rs": R7_P14_ROUTER,
+    "src/r7p14_body.rs": R7_P14_ITEM,
+}
+case("r7_p1_4: header-only router reached by two #[path] routes fails", 1,
+     R7_P14_FILES,
+     "2 distinct mod declaration routes",
+     R7_P14_ITEM)
+case("r7_p1_4: single route through the same header router passes", 0,
+     {**R7_P14_FILES, SOURCE: R7_P14_SINGLE_HEAD},
+     "",
+     R7_P14_ITEM)
+
+# R7 P1-5: `macro_rules! r7p15_m` moves into the intermediate added
+# outer.rs; `fn r7_p1_5_f` moves ALONE (no co-moved macro in its group) into
+# outer/r7p15_child.rs. Base ranks: f base_rank=1, base_retained_rank=0.
+# PASS order (m before `mod child;`) gives cum offset 1 and equation
+# 0+1+0==1; FAIL order (child edge before m) gives offset 0 and the chain
+# equation violation. This exercises the corrected !has_co_moved_rules
+# retained-rank branch through the real CLI.
+R7_P15_BASE = r"""macro_rules! r7p15_m {
+    () => { 1 };
+}
+
+fn r7_p1_5_f() -> u32 {
+    r7p15_m!();
+    2
+}
+"""
+R7_P15_HEAD = "mod r7p15_outer;\n"
+R7_P15_CHILD = r"""fn r7_p1_5_f() -> u32 {
+    r7p15_m!();
+    2
+}
+"""
+R7_P15_OUTER_PASS = r"""macro_rules! r7p15_m {
+    () => { 1 };
+}
+
+mod r7p15_child;
+"""
+R7_P15_OUTER_FAIL = r"""mod r7p15_child;
+
+macro_rules! r7p15_m {
+    () => { 1 };
+}
+"""
+case("r7_p1_5: no-co-moved child after intermediate macro passes via retained rank + equation",
+     0,
+     {SOURCE: R7_P15_HEAD,
+      "src/big/r7p15_outer.rs": R7_P15_OUTER_PASS,
+      "src/big/r7p15_outer/r7p15_child.rs": R7_P15_CHILD},
+     "",
+     R7_P15_BASE)
+case("r7_p1_5: child edge before the co-moved intermediate macro fails the chain equation",
+     1,
+     {SOURCE: R7_P15_HEAD,
+      "src/big/r7p15_outer.rs": R7_P15_OUTER_FAIL,
+      "src/big/r7p15_outer/r7p15_child.rs": R7_P15_CHILD},
+     "macro-scope chain across intermediate modules",
+     R7_P15_BASE)
+
+# R7 P2-1: provably-false `#[cfg(any())]` / `#[cfg(all(unix, any()))]` mod
+# decls name a PRE-EXISTING unreviewed tree file (seeded via base_files) that
+# is never compiled; the activation scans must skip them and the move passes.
+# A live `#[cfg(unix)]` edge to the same pre-existing file still fails the
+# activation gate and names the declaration.
+R7_P21_MOVED = "fn r7_p2_1_moved() -> u32 { 1 }\n"
+R7_P21_DEAD_FILE = "fn r7_p2_1_dead() -> u32 { 2 }\n"
+R7_P21_LIVE_FILE = R7_P21_MOVED
+case("r7_p2_1: #[cfg(any())] dead mod to a pre-existing file is skipped and passes",
+     0,
+     {SOURCE: "mod r7p21_live;\n\n#[cfg(any())]\nmod r7p21_dead;\n",
+      "src/big/r7p21_live.rs": R7_P21_LIVE_FILE},
+     "",
+     R7_P21_MOVED,
+     {"src/big/r7p21_dead.rs": R7_P21_DEAD_FILE})
+case("r7_p2_1: #[cfg(all(unix, any()))] compound dead mod is provably false and skipped",
+     0,
+     {SOURCE: "mod r7p21_live;\n\n#[cfg(all(unix, any()))]\nmod r7p21_dead;\n",
+      "src/big/r7p21_live.rs": R7_P21_LIVE_FILE},
+     "",
+     R7_P21_MOVED,
+     {"src/big/r7p21_dead.rs": R7_P21_DEAD_FILE})
+case("r7_p2_1: a live #[cfg(unix)] edge to the pre-existing file still activates and fails",
+     1,
+     {SOURCE: "mod r7p21_live;\n\n#[cfg(unix)]\nmod r7p21_dead;\n",
+      "src/big/r7p21_live.rs": R7_P21_LIVE_FILE},
+     "activates pre-existing unreviewed file",
+     R7_P21_MOVED,
+     {"src/big/r7p21_dead.rs": R7_P21_DEAD_FILE})
+
 
 def run(argv: list[str], cwd: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False)
@@ -489,12 +628,14 @@ def main() -> int:
                 out.write(text)
         run(["git", "add", "-A"], repo, env)
         run(["git", "commit", "-q", "-m", "base"], repo, env)
-        for name, expect, files, says, base, base_files in CASES:
+        for name, expect, files, says, base, base_files, source in CASES:
             run(["git", "checkout", "-q", "--detach", "main"], repo, env)
             run(["git", "clean", "-qfd"], repo, env)
             if base != BASE or base_files:
                 if base != BASE:
-                    with open(os.path.join(repo, SOURCE), "w") as out:
+                    base_source_path = os.path.join(repo, source)
+                    os.makedirs(os.path.dirname(base_source_path), exist_ok=True)
+                    with open(base_source_path, "w") as out:
                         out.write(base)
                 for path, text in base_files.items():
                     target = os.path.join(repo, path)
@@ -510,7 +651,7 @@ def main() -> int:
                     out.write(text)
             run(["git", "add", "-A"], repo, env)
             run(["git", "commit", "-q", "-m", name], repo, env)
-            done = run([sys.executable, "-I", CHECK, "-C", repo, start, "HEAD", SOURCE], repo, env)
+            done = run([sys.executable, "-I", CHECK, "-C", repo, start, "HEAD", source], repo, env)
             output = done.stdout + done.stderr
             ok = done.returncode == expect and says in output
             failed += not ok

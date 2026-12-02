@@ -427,16 +427,23 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         // The alias map was already built by the enclosing scope's prescan;
         // this source-order walk emits the import/glob diagnostics and
         // re-applies the same bindings idempotently.
-        if item_use_has_cfg_attr(node) {
-            // Codex High R6 P2-6: a cfg-gated `use` is absent from the
-            // production configuration the purity audit models. It must not
-            // rebind names (a `#[cfg(test)] use crate::x as host;` must not
-            // shadow an unconditional `use std as host;`), but its own
-            // forbidden imports are still audited through the production alias
-            // map.
-            self.register_use_tree(&node.tree, &[], true, false);
-        } else {
+        if use_attrs_active_in_production(&node.attrs) {
+            // Active in production: unconditional uses, `#[cfg(not(test))]`
+            // (the negated test gate IS the production configuration), unknown
+            // predicates (conservative: bind and audit), and `#[cfg_attr(...)]`
+            // (a cfg_attr only conditionally applies its PAYLOAD — e.g.
+            // `allow(unused_imports)` — and never gates the `use` itself).
             self.register_use_tree(&node.tree, &[], true, true);
+        } else {
+            // Codex High R7 P2-3: only a DIRECT `#[cfg]` that is test-required
+            // (`cfg(test)`, `cfg(all(test, ...))`, `cfg(any(test, ...))` per
+            // the all/any recursion) or provably false (`cfg(any())`,
+            // `cfg(all(unix, any()))`, `cfg(false)`) removes the `use` from
+            // the production model. Such an import must not rebind names (a
+            // `#[cfg(test)] use crate::x as host;` must not shadow an
+            // unconditional `use std as host;`), but its own forbidden imports
+            // are still audited through the production alias map.
+            self.register_use_tree(&node.tree, &[], true, false);
         }
         visit::visit_item_use(self, node);
     }
@@ -470,10 +477,11 @@ impl<'ast> PurityVisitor<'_> {
         for _ in 0..32 {
             let snapshot = self.aliases.clone();
             for use_item in uses {
-                // Codex High R6 P2-6: cfg-gated imports do not participate in
-                // the production alias fixed-point, so they cannot rebind a
-                // name that an unconditional import in the same scope binds.
-                if item_use_has_cfg_attr(use_item) {
+                // Codex High R7 P2-3: only production-inactive direct cfg
+                // gates (test-required or provably false) exclude the import
+                // from the alias fixed-point. `#[cfg(not(test))]`, unknown
+                // predicates, and every `#[cfg_attr(...)]` use still bind.
+                if !use_attrs_active_in_production(&use_item.attrs) {
                     continue;
                 }
                 self.register_use_tree(&use_item.tree, &[], false, true);
@@ -714,9 +722,76 @@ fn attrs_have_cfg_gate(attrs: &[Attribute]) -> bool {
         .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
 }
 
-/// True when a `use` item carries any cfg/cfg_attr gate.
-fn item_use_has_cfg_attr(use_item: &ItemUse) -> bool {
-    attrs_have_cfg_gate(&use_item.attrs)
+/// Codex High R7 P2-3: whether a `use` item's attributes leave the import
+/// active in the production configuration modeled by the purity audit.
+///
+/// - A non-`cfg` attribute (including `#[cfg_attr(...)]`) never gates the
+///   `use` itself: `#[cfg_attr(test, allow(unused_imports))] use std as host;`
+///   is a production import and must bind `host` to `std`.
+/// - A direct `#[cfg(P)]` disables the use in production only when `P` is
+///   test-required (`test`, `all(test, ...)`, `any(test, ...)` with every arm
+///   test-required — the same recursion as `main.rs::cfg_requires_test`) or
+///   provably false under the restricted evaluator (`any()`,
+///   `all(unix, any())`, `false`, ...).
+/// - `#[cfg(not(test))]` is the production configuration and stays active;
+///   unknown predicates are conservatively treated as active so forbidden
+///   paths are still audited.
+fn use_attrs_active_in_production(attrs: &[Attribute]) -> bool {
+    attrs.iter().all(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return true;
+        }
+        if crate::move_check::cfg_is_provably_false(std::slice::from_ref(attr)) {
+            return false;
+        }
+        !cfg_predicate_requires_test(&cfg_predicate_unwrapped(attr))
+    })
+}
+
+/// Unwrap the outer `cfg(...)` list of a `#[cfg(P)]` attribute to the
+/// predicate `P` as a [`syn::Meta`]. In syn 3 `attr.meta` is the outer
+/// `cfg(...)` list whose tokens are `P`; a parse failure falls back to the
+/// outer meta itself (which the classifier treats conservatively).
+fn cfg_predicate_unwrapped(attr: &Attribute) -> syn::Meta {
+    match &attr.meta {
+        syn::Meta::List(outer)
+            if outer
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "cfg") =>
+        {
+            syn::parse2::<syn::Meta>(outer.tokens.clone()).unwrap_or_else(|_| attr.meta.clone())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Whether a cfg predicate requires the test configuration. Mirrors the
+/// contract of `main.rs::cfg_requires_test`: bare `test`; `all(...)` with ANY
+/// test-requiring arm; `any(...)` non-empty with ALL arms test-requiring;
+/// `not(...)`, name-values, and unknown combinators are `false` (conservative
+/// production-active).
+fn cfg_predicate_requires_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::NameValue(_) => false,
+        syn::Meta::List(list) => {
+            let name = list
+                .path
+                .segments
+                .last()
+                .map(|segment| segment.ident.to_string());
+            match name.as_deref() {
+                Some("all") => crate::lints::parse_meta_entries(&list.tokens)
+                    .is_ok_and(|arms| arms.iter().any(cfg_predicate_requires_test)),
+                Some("any") => crate::lints::parse_meta_entries(&list.tokens).is_ok_and(|arms| {
+                    !arms.is_empty() && arms.iter().all(cfg_predicate_requires_test)
+                }),
+                _ => false,
+            }
+        }
+    }
 }
 
 /// True when a direct scope item (module, function, struct, use, ...) carries

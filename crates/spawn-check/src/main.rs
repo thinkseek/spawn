@@ -789,17 +789,33 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         }
     }
 
+    // R7 P2-2: the force modes under which each parsed file is actually
+    // reached by the PRODUCTION BFS. A file loaded only through an explicit
+    // `#[path]` edge exists in `prod_queued` solely as `(key, true)`; its
+    // pathless child edges must therefore be seeded only under the
+    // force-parent state. Scanning the default `force=false` state for every
+    // file used to resolve such a file's `#[cfg(test)] mod helper;` against
+    // the stem directory (`custom/loader/helper.rs`) and falsely excluded an
+    // unrelated production file at that stem path. Files absent from
+    // `prod_queued` (orphans / test-only entries) keep the R5 default
+    // `force=false` seed scan.
+    let mut reached_forces_for_file: BTreeMap<String, BTreeSet<bool>> = BTreeMap::new();
+    for (key, force) in &prod_queued {
+        reached_forces_for_file
+            .entry(key.clone())
+            .or_default()
+            .insert(*force);
+    }
+
     // Test-tree seeds:
     //  1. files carrying an inner `#![cfg(test)]` marker (standalone test
     //     entries such as `test_orphan.rs` are excluded even with no edge);
-    //  2. every cumulative-gated out-of-line edge found by scanning each
-    //     parsed file's default (force=false) state — the R5 seed scan, which
-    //     catches `#[cfg(test)] mod ...;` declarations in crate roots and
-    //     ordinary files;
-    //  3. gated edges emitted by force=true states actually reached by the
-    //     production BFS (the P2-4 case: a file loaded via explicit `#[path]`
-    //     whose own gated/pathless edges resolve under parent-directory
-    //     rules).
+    //  2. every cumulative-gated out-of-line edge found by scanning the
+    //     file's REACHED production force state(s) (R7 P2-2; the R5
+    //     force=false default for unreached/orphan files). This catches
+    //     `#[cfg(test)] mod ...;` declarations in crate roots and ordinary
+    //     files as well as the force-parent resolution of `#[path]`-loaded
+    //     files.
     // Seed states remember the edge's target force where known; inner-marker
     // files are seeded under both modes because their loading context is not
     // represented by a single edge.
@@ -823,31 +839,21 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
                 true,
             );
         }
-        for edge in collect_audit_state_edges(key, false, &parsed, &root_for) {
-            if edge.gated && collected.contains(&edge.target) {
-                seed_audit_test_state(
-                    &mut test_tree,
-                    &mut test_queued,
-                    &mut test_queue,
-                    edge.target.clone(),
-                    edge.target_force,
-                );
-            }
-        }
-    }
-    for (key, force) in &prod_queued {
-        if !*force {
-            continue;
-        }
-        for edge in collect_audit_state_edges(key, *force, &parsed, &root_for) {
-            if edge.gated && collected.contains(&edge.target) {
-                seed_audit_test_state(
-                    &mut test_tree,
-                    &mut test_queued,
-                    &mut test_queue,
-                    edge.target.clone(),
-                    edge.target_force,
-                );
+        let seed_modes: Vec<bool> = match reached_forces_for_file.get(key) {
+            Some(modes) => modes.iter().copied().collect(),
+            None => vec![false],
+        };
+        for force in seed_modes {
+            for edge in collect_audit_state_edges(key, force, &parsed, &root_for) {
+                if edge.gated && collected.contains(&edge.target) {
+                    seed_audit_test_state(
+                        &mut test_tree,
+                        &mut test_queued,
+                        &mut test_queue,
+                        edge.target.clone(),
+                        edge.target_force,
+                    );
+                }
             }
         }
     }
@@ -2163,6 +2169,165 @@ mod r6_main_tests {
         assert!(
             !excluded.contains(&lib_key),
             "crate root is never excluded: {excluded:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod r7_main_tests {
+    //! Codex High R7 bin-local regression tests (finding P2-2: the test-tree
+    //! seed scan must use only the force-parent modes actually reached by the
+    //! production BFS for each file).
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static R7_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct R7MainTempDir {
+        path: PathBuf,
+    }
+
+    impl R7MainTempDir {
+        fn new(label: &str) -> Self {
+            let seq = R7_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pr409-r8-main-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create r7 main scratch dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for R7MainTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn excluded_keys(root: &Path) -> BTreeSet<String> {
+        let mut files = Vec::new();
+        collect_rust_files_strict(root, &mut files).expect("strict collect");
+        let roots = vec![root.to_path_buf()];
+        cfg_test_excluded_paths(&files, &roots)
+    }
+
+    fn abs_key(path: &Path) -> String {
+        audit_abs_key(path)
+    }
+
+    /// R7 P2-2 (the exact Codex layout proof): the crate root loads a file
+    /// ONLY through an explicit `#[path = "custom/loader.rs"]` edge, so
+    /// `loader.rs` is reached by the production BFS solely in the
+    /// force-parent state (`(loader, true)`). Its `#[cfg(test)] mod helper;`
+    /// must resolve pathless children against the declaring file's PARENT
+    /// directory (`custom/helper.rs`) and exclude that twin. The unrelated
+    /// stem-directory look-alike `custom/loader/helper.rs` (which carries real
+    /// host IO and must stay audited) must NOT be excluded. The pre-R7 code
+    /// additionally scanned every file under the default `force=false` state,
+    /// which resolved the test child to the stem dir and falsely excluded the
+    /// decoy.
+    #[test]
+    fn r7_p2_2_explicit_path_only_loader_seeds_force_parent_test_child() {
+        let tmp = R7MainTempDir::new("p22-force-only");
+        let root = tmp.path().join("ws/src");
+        fs::create_dir_all(root.join("custom/loader")).expect("custom/loader dir");
+
+        // The ONLY module edge from the crate root is the explicit #[path].
+        fs::write(
+            root.join("lib.rs"),
+            "#[path = \"custom/loader.rs\"]\nmod loader;\n",
+        )
+        .expect("lib.rs");
+        fs::write(
+            root.join("custom/loader.rs"),
+            "// Explicitly #[path]-loaded: pathless children resolve against\n\
+             // custom/ (the declaring file's parent), not custom/loader/.\n\
+             #[cfg(test)]\nmod helper;\n",
+        )
+        .expect("loader.rs");
+        // Correct force-parent resolution target: test-only twin, excluded.
+        fs::write(
+            root.join("custom/helper.rs"),
+            "pub fn r7_p2_2_force_parent_helper() {}\n",
+        )
+        .expect("custom/helper.rs");
+        // Stem-directory decoy: an ordinary production file that happens to
+        // live at the force=false resolution path. It contains host clock IO
+        // so the end-to-end audit must name it (covered by the R8 probe).
+        fs::write(
+            root.join("custom/loader/helper.rs"),
+            "use std::time::SystemTime;\n\
+             pub fn r7_p2_2_stem_decoy_now() -> u64 {\n\
+                 SystemTime::now()\n\
+                     .duration_since(std::time::UNIX_EPOCH)\n\
+                     .map(|d| d.as_secs())\n\
+                     .unwrap_or(0)\n\
+             }\n",
+        )
+        .expect("custom/loader/helper.rs");
+
+        let excluded = excluded_keys(&root);
+        let force_parent_helper = abs_key(&root.join("custom/helper.rs"));
+        let stem_decoy = abs_key(&root.join("custom/loader/helper.rs"));
+        let loader_key = abs_key(&root.join("custom/loader.rs"));
+        let lib_key = abs_key(&root.join("lib.rs"));
+
+        assert!(
+            excluded.contains(&force_parent_helper),
+            "the #[cfg(test)] child of a force-parent-only file resolves to \
+             custom/helper.rs and is excluded: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&stem_decoy),
+            "the unrelated stem-dir file custom/loader/helper.rs has no test \
+             route and must stay audited (R7 P2-2 regression): {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&loader_key),
+            "the explicitly path-loaded production loader stays audited: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&lib_key),
+            "crate root stays audited: {excluded:?}"
+        );
+        assert_eq!(
+            excluded,
+            BTreeSet::from([force_parent_helper]),
+            "exactly the force-parent test twin is excluded: {excluded:?}"
+        );
+    }
+
+    /// Control: a file with NO production route (an orphan test entry) keeps
+    /// the R5 default `force=false` seed scan, so a `#[cfg(test)] mod helper;`
+    /// inside it resolves against its stem directory and excludes that twin.
+    /// The R7 map-driven seed must not drop the default for unreached files.
+    #[test]
+    fn r7_p2_2_orphan_file_keeps_default_force_false_seed() {
+        let tmp = R7MainTempDir::new("p22-orphan-default");
+        let root = tmp.path().join("ws/src");
+        fs::create_dir_all(root.join("orphan_entry")).expect("orphan stem dir");
+        // Crate root with no edge to orphan_entry at all.
+        fs::write(root.join("lib.rs"), "pub fn r7_p2_2_lib() {}\n").expect("lib.rs");
+        fs::write(root.join("orphan_entry.rs"), "#[cfg(test)]\nmod helper;\n")
+            .expect("orphan_entry.rs");
+        // force=false pathless resolution uses the stem directory.
+        fs::write(
+            root.join("orphan_entry/helper.rs"),
+            "pub fn r7_p2_2_orphan_helper() {}\n",
+        )
+        .expect("orphan_entry/helper.rs");
+
+        let excluded = excluded_keys(&root);
+        let orphan_helper = abs_key(&root.join("orphan_entry/helper.rs"));
+        assert!(
+            excluded.contains(&orphan_helper),
+            "an unreached file keeps the force=false stem-dir seed and its \
+             cfg(test) child is excluded: {excluded:?}"
         );
     }
 }

@@ -906,6 +906,109 @@ class CheckStaticAstResolverExtractionTests(unittest.TestCase):
         self.assertEqual(Path(out).resolve(), Path("/usr/bin/readlink").resolve())
         self.assertNotIn(str(decoy_bin), out)
 
+    # ---- Codex High R7 P1-1: full canonicalization + returned target ----
+
+    def test_r7_p1_1_canonical_accept_markers_present(self) -> None:
+        # The R7 rewrite must canonicalize, validate the physical target,
+        # and print the canonical path rather than the lexical candidate.
+        self.assertIn("_rtu_canonical() {", self.fn_src)
+        self.assertIn("_rtu_accept() {", self.fn_src)
+        self.assertIn('printf \'%s\\n\' "$_ra_canon"', self.fn_src)
+        self.assertIn('[ ! -L "$_ra_canon" ] || return 1', self.fn_src)
+        self.assertIn('Codex High R7 P1-1', self.shell_src)
+
+    @unittest.skipUnless(Path("/usr/bin/readlink").exists(), "Linux FHS host required")
+    def test_r7_p1_1_outside_symlink_to_outside_target_returns_canonical(self) -> None:
+        # The Codex R7 positive shape for the PATH loop with a unique tool
+        # name (so the hardcoded /usr/bin/<tool> seeds are absent): a symlink
+        # in an outside PATH directory points at a real executable regular
+        # file in ANOTHER outside directory. The resolver must accept it and
+        # print the verified canonical target, never the symlink pathname.
+        tool = "r7_rtu_canon_outside_tool"
+        link_bin = self.tmp / "extbin"
+        target_bin = self.tmp / "realbin"
+        target = make_executable(target_bin / tool, body="#!/bin/sh\nexit 0\n")
+        link_bin.mkdir(parents=True, exist_ok=True)
+        link = link_bin / tool
+        link.symlink_to(target)
+        repo = self.tmp / "candidate-repo"
+        repo.mkdir()
+
+        rc, out = self.run_resolver(str(repo), str(link_bin), tool)
+        self.assertEqual(rc, 0, f"outside symlink to outside target must verify: {out!r}")
+        self.assertTrue(out, "resolver must print the canonical target")
+        self.assertEqual(
+            Path(out).resolve(), target.resolve(),
+            f"printed path must be the physical target {target}, got {out!r}",
+        )
+        self.assertNotEqual(out, str(link), "the symlink pathname must not be returned")
+        self.assertFalse(Path(out).is_symlink(), "the printed target must itself be non-symlink")
+
+    @unittest.skipUnless(Path("/usr/bin/readlink").exists(), "Linux FHS host required")
+    def test_r7_p1_1_outside_symlink_into_candidate_target_rejected(self) -> None:
+        # The exact Codex R7 attack: `/tmp/extbin/<tool> ->
+        # $candidate_root/evil_<tool>`. The LINK directory is outside the
+        # candidate root (so the entry-dir check passes) but the canonical
+        # TARGET is candidate-controlled; the resolver must skip it and fail
+        # closed (rc1, empty output) instead of printing the planted path.
+        tool = "r7_rtu_evil_in_repo_tool"
+        repo = self.tmp / "candidate-repo"
+        repo.mkdir()
+        evil = make_executable(repo / f"evil_{tool}", body="#!/bin/sh\nexit 13\n")
+        link_bin = self.tmp / "extbin"
+        link_bin.mkdir(parents=True, exist_ok=True)
+        link = link_bin / tool
+        link.symlink_to(evil)
+
+        rc, out = self.run_resolver(str(repo), str(link_bin), tool)
+        self.assertEqual(rc, 1, f"symlink targeting the candidate root must be rejected: {out!r}")
+        self.assertEqual(out, "")
+
+        # The same planting shape for the literal `readlink` name against a
+        # candidate_root=/usr (which also containment-hits the fixed seeds):
+        # the planted outside readlink symlink into the candidate root must
+        # not be returned; the resolver falls through to rc1 because every
+        # seed is either contained or the hostile link.
+        rl_repo = self.tmp / "usr-like-root"
+        rl_repo.mkdir()
+        evil_rl = make_executable(rl_repo / "evil_readlink", body="#!/bin/sh\nexit 13\n")
+        rl_link_bin = self.tmp / "rl-extbin"
+        rl_link_bin.mkdir(parents=True, exist_ok=True)
+        rl_link = rl_link_bin / "readlink"
+        rl_link.symlink_to(evil_rl)
+        rc_rl, out_rl = self.run_resolver(str(rl_repo), str(rl_link_bin), "readlink")
+        # Fixed /usr/bin/readlink is outside this scratch candidate root and
+        # is a valid seed, so the resolver legitimately returns the SYSTEM
+        # readlink rather than the planted one; the planted link must never
+        # appear in the output.
+        self.assertEqual(rc_rl, 0)
+        self.assertEqual(Path(out_rl).resolve(), Path("/usr/bin/readlink").resolve())
+        self.assertNotIn(str(rl_link_bin), out_rl)
+        self.assertNotIn(str(rl_repo), out_rl)
+
+    def test_r7_p1_1_broken_symlink_and_non_executable_target_skipped(self) -> None:
+        tool = "r7_rtu_broken_tool"
+        repo = self.tmp / "candidate-repo"
+        repo.mkdir()
+        link_bin = self.tmp / "extbin"
+        link_bin.mkdir(parents=True, exist_ok=True)
+        (link_bin / tool).symlink_to(self.tmp / "does-not-exist-target")
+        rc, out = self.run_resolver(str(repo), str(link_bin), tool)
+        self.assertEqual(rc, 1, "a broken symlink candidate must fail closed")
+        self.assertEqual(out, "")
+
+        # A symlink to an existing but non-executable regular file is not an
+        # accepted utility.
+        tool2 = "r7_rtu_noexec_tool"
+        target = self.tmp / "plain-target"
+        target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        target.chmod(0o644)
+        link2 = link_bin / tool2
+        link2.symlink_to(target)
+        rc2, out2 = self.run_resolver(str(repo), str(link_bin), tool2)
+        self.assertEqual(rc2, 1, "a non-executable canonical target must be rejected")
+        self.assertEqual(out2, "")
+
 
 def sh_quote(value: str) -> str:
     """Quote a string for safe interpolation into a POSIX shell driver."""

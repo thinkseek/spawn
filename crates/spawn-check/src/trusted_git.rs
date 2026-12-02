@@ -58,41 +58,48 @@ pub(super) fn resolve_trusted_git_from(
     repo_root: &Path,
     candidates: impl Iterator<Item = PathBuf>,
 ) -> Result<PathBuf, String> {
-    let canonical_repo = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    // Codex High R7 P1-1: the repository root MUST be physically canonical.
+    // A lexical fallback (`repo_root` as given) would let a caller-supplied
+    // symlinked/relative root defeat the prefix containment checks below.
+    let canonical_repo = fs::canonicalize(repo_root).map_err(|err| {
+        format!(
+            "trusted git resolver: cannot canonicalize repository root {}: {err}",
+            repo_root.display()
+        )
+    })?;
     for candidate in candidates {
-        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+        // R7 P1-1: every candidate must physically resolve. A broken symlink
+        // or a missing path is skipped, never accepted via a lexical path.
+        let Ok(canonical_bin) = fs::canonicalize(&candidate) else {
             continue;
         };
-        let executable = if meta.file_type().is_symlink() {
-            match fs::canonicalize(&candidate) {
-                Ok(target) => fs::symlink_metadata(&target)
-                    .is_ok_and(|target_meta| is_executable_regular_file(&target_meta)),
-                Err(_) => false,
-            }
-        } else {
-            is_executable_regular_file(&meta)
-        };
-        if !executable {
+        // The candidate's lookup directory must also physically resolve so
+        // its containment is judged on the real directory (through symlinked
+        // ancestor directories), not the candidate's lexical parent.
+        let Some(candidate_parent) = candidate.parent() else {
             continue;
-        }
-        let canonical_bin = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        };
+        let Ok(canonical_parent) = fs::canonicalize(candidate_parent) else {
+            continue;
+        };
         // A git binary whose canonical target lives inside the audited
         // repository is itself candidate-controlled content and must never be
-        // executed.
-        if path_is_within(&canonical_repo, &canonical_bin) {
+        // executed. The same containment applies to the canonical lookup
+        // directory: `repo/fakebin/git -> /usr/bin/git` has a trusted target
+        // but a planted in-repo lookup path, and is rejected here.
+        if path_is_within(&canonical_repo, &canonical_bin)
+            || path_is_within(&canonical_repo, &canonical_parent)
+        {
             continue;
         }
-        // R6 P1-1: the candidate's own lookup directory must be outside the
-        // repository too. Without this check `repo/fakebin/git ->
-        // /usr/bin/git` passes the target check (the canonical target is the
-        // system binary) even though the path we would execute is a planted
-        // in-repo symlink. Canonicalizing the parent also sees through
-        // symlinked ancestor directories.
-        let candidate_parent = candidate
-            .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let canonical_parent = fs::canonicalize(&candidate_parent).unwrap_or(candidate_parent);
-        if path_is_within(&canonical_repo, &canonical_parent) {
+        // Defense in depth on the fully canonical path: it must itself be a
+        // non-symlink executable regular file. `canonicalize` already resolves
+        // every symlink, but re-checking via `symlink_metadata` makes the
+        // non-symlink requirement explicit and fails closed on any odd FS.
+        let Ok(bin_meta) = fs::symlink_metadata(&canonical_bin) else {
+            continue;
+        };
+        if bin_meta.file_type().is_symlink() || !is_executable_regular_file(&bin_meta) {
             continue;
         }
         // Return the canonical path so the runner executes the resolved real
@@ -325,5 +332,147 @@ mod r6_trusted_git_tests {
                 panic!("host must provide a trusted system git: {err}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod r7_trusted_git_tests {
+    //! Codex High R7 P1-1 regression tests: mandatory canonical repo root,
+    //! hard-fail on unresolvable candidates/parents, broken-symlink skip,
+    //! and canonical system-binary return.
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static R7_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct R7TempDir {
+        path: PathBuf,
+    }
+
+    impl R7TempDir {
+        fn new(label: &str) -> Self {
+            let seq = R7_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pr409-r7-finding-trusted-git-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create r7 scratch dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for R7TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn make_executable(path: &Path) -> PathBuf {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(path, "#!/bin/sh\nexit 0\n").expect("write executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(path).expect("stat executable").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).expect("chmod executable");
+        }
+        path.to_path_buf()
+    }
+
+    #[cfg(unix)]
+    fn symlink(link: &Path, target: &Path) {
+        if let Some(parent) = link.parent() {
+            fs::create_dir_all(parent).expect("create symlink parent");
+        }
+        std::os::unix::fs::symlink(target, link).expect("create symlink");
+    }
+
+    #[test]
+    fn r7_p1_1_missing_repo_root_is_hard_error_without_lexical_fallback() {
+        // R7 P1-1: canonicalize(repo_root) is mandatory. A nonexistent root
+        // must produce an Err mentioning canonicalization, NOT fall back to the
+        // lexical path and then possibly accept a candidate.
+        let tmp = R7TempDir::new("missing-repo");
+        let missing_repo = tmp.path().join("does-not-exist-repo");
+        let outside = make_executable(&tmp.path().join("trusted-git"));
+
+        let err = resolve_trusted_git_from(&missing_repo, vec![outside].into_iter()).unwrap_err();
+        assert!(
+            err.contains("cannot canonicalize repository root"),
+            "missing repo root must be a hard canonicalization error: {err}"
+        );
+    }
+
+    #[test]
+    fn r7_p1_1_broken_symlink_candidate_is_skipped_and_next_candidate_wins() {
+        // A broken symlink candidate fails canonicalize and is skipped; the
+        // following real outside executable is returned canonically.
+        let tmp = R7TempDir::new("broken-symlink");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        let broken = repo.join("fakebin/broken-git");
+        #[cfg(unix)]
+        symlink(&broken, &tmp.path().join("nonexistent-target"));
+        let real = make_executable(&tmp.path().join("real-git"));
+
+        let resolved = resolve_trusted_git_from(&repo, vec![broken, real.clone()].into_iter())
+            .expect("the valid second candidate must win after the broken link is skipped");
+        assert_eq!(
+            resolved,
+            fs::canonicalize(&real).expect("canonical real git")
+        );
+    }
+
+    #[test]
+    fn r7_p1_1_canonical_system_git_candidate_returned() {
+        // Explicit fixed-seed candidate `/usr/bin/git` (when present on the
+        // host) must be accepted and returned as its canonical path, with the
+        // canonical repo outside it.
+        let system_git = PathBuf::from("/usr/bin/git");
+        if !system_git.exists() {
+            eprintln!("skip r7_p1_1_canonical_system_git_candidate_returned: no /usr/bin/git");
+            return;
+        }
+        let tmp = R7TempDir::new("system-git");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+
+        let resolved = resolve_trusted_git_from(&repo, vec![system_git.clone()].into_iter())
+            .expect("/usr/bin/git must resolve as a trusted candidate");
+        let expected = fs::canonicalize(&system_git).expect("canonicalize /usr/bin/git");
+        assert_eq!(resolved, expected);
+        assert!(!resolved.is_symlink());
+        assert!(
+            !path_is_within(&fs::canonicalize(&repo).unwrap(), &resolved),
+            "system git must be outside the scratch repo"
+        );
+    }
+
+    #[test]
+    fn r7_p1_1_candidate_with_unresolvable_parent_is_skipped() {
+        // A candidate whose parent directory cannot be canonicalized (here the
+        // candidate sits under a dangling symlinked ancestor) is skipped
+        // rather than accepted on a lexical parent.
+        let tmp = R7TempDir::new("bad-parent");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        let dangling_ancestor = tmp.path().join("dangling-dir-link");
+        #[cfg(unix)]
+        symlink(&dangling_ancestor, &tmp.path().join("no-such-dir"));
+        let candidate = dangling_ancestor.join("git");
+        // The candidate itself cannot canonicalize either; the point is the
+        // iterator must fail closed and reach the valid fallback.
+        let real = make_executable(&tmp.path().join("fallback-git"));
+
+        let resolved = resolve_trusted_git_from(&repo, vec![candidate, real.clone()].into_iter())
+            .expect("valid fallback candidate must be returned");
+        assert_eq!(resolved, fs::canonicalize(&real).unwrap());
     }
 }

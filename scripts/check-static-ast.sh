@@ -78,8 +78,7 @@ fi
 
 # Resolve a small system utility (readlink) from the fixed system locations
 # first and then from ABSOLUTE-only PATH entries. Never execute a bare tool
-# name through the unvalidated inherited PATH (R5 P1-1). The lookup uses only
-# `[ -f ]`/`[ -x ]` (which follow symlinks) and no external helper.
+# name through the unvalidated inherited PATH (R5 P1-1).
 #
 # Codex High R6 P1-1: every candidate is containment-checked against the
 # physical candidate root (`candidate_root=$(pwd -P)` above). The fixed
@@ -90,6 +89,19 @@ fi
 # entries equal to or below the candidate root (including symlink bins planted
 # inside it) are skipped. The path-prefix test is self-contained here because
 # this resolver is invoked before the later `path_is_inside` helper is defined.
+#
+# Codex High R7 P1-1: a lexical `[ -f ] && [ -x ]` test FOLLOWS symlinks and
+# the old resolver printed the candidate pathname, so a planted
+# `/tmp/extbin/readlink -> $candidate_root/evil_readlink` was returned and
+# later executed through the planted path. Every accepted candidate is now
+# physically canonicalized; the verified canonical target must be a
+# non-symlink executable regular file whose canonical path AND canonical
+# directory are outside `$_rtu_cand`; the CANONICAL target is printed.
+# Canonicalization bootstraps from an already-trusted `$READLINK_BIN`, then
+# (only when resolving `readlink` itself) the candidate's own `readlink -f`
+# for the absolute fixed seeds, then the absolute `/usr/bin/readlink` /
+# `/bin/readlink` seeds. Any failure skips the candidate and the whole lookup
+# fails closed (rc1) when nothing verifies.
 resolve_trusted_utility() {
     _rtu_name=$1
     _rtu_cand=$candidate_root
@@ -100,6 +112,63 @@ resolve_trusted_utility() {
             *) return 1 ;;
         esac
     }
+    # Print the physical canonical path of $1, or return 1 when it cannot be
+    # canonicalized by any trusted readlink available in this bootstrap stage.
+    _rtu_canonical() {
+        _rc_path=$1
+        _rc_out=""
+        if [ -n "${READLINK_BIN:-}" ] && [ -x "$READLINK_BIN" ]; then
+            _rc_out=$("$READLINK_BIN" -f -- "$_rc_path" 2>/dev/null) || _rc_out=""
+        fi
+        if [ -z "$_rc_out" ] && [ "$_rtu_name" = "readlink" ] && [ -x "$_rc_path" ]; then
+            # Self-bootstrap for the readlink lookup itself. This runs only
+            # against absolute fixed-seed candidates in the production gate
+            # (the PATH loop reaches this arm only after the fixed seeds were
+            # absent/skipped); a hostile candidate that cannot emulate
+            # readlink yields empty output and falls through to fail closed.
+            _rc_out=$("$_rc_path" -f -- "$_rc_path" 2>/dev/null) || _rc_out=""
+        fi
+        if [ -z "$_rc_out" ]; then
+            for _rc_rl in /usr/bin/readlink /bin/readlink; do
+                if [ -x "$_rc_rl" ]; then
+                    _rc_out=$("$_rc_rl" -f -- "$_rc_path" 2>/dev/null) || _rc_out=""
+                    [ -n "$_rc_out" ] && break
+                fi
+            done
+        fi
+        if [ -n "$_rc_out" ]; then
+            printf '%s\n' "$_rc_out"
+            return 0
+        fi
+        if [ -d "$_rc_path" ]; then
+            (CDPATH= cd -P -- "$_rc_path" 2>/dev/null && pwd -P)
+            return $?
+        fi
+        return 1
+    }
+    # Validate one lexical candidate. On success prints the verified canonical
+    # target (never the candidate's symlink/lexical path) and returns 0.
+    _rtu_accept() {
+        _ra_bin=$1
+        [ -f "$_ra_bin" ] && [ -x "$_ra_bin" ] || return 1
+        _ra_canon=$(_rtu_canonical "$_ra_bin") || return 1
+        [ -n "$_ra_canon" ] || return 1
+        # The physical target must itself be a real (non-symlink) executable
+        # regular file.
+        [ ! -L "$_ra_canon" ] || return 1
+        [ -f "$_ra_canon" ] && [ -x "$_ra_canon" ] || return 1
+        _ra_canon_dir=${_ra_canon%/*}
+        # Neither the canonical binary nor its canonical directory may be
+        # candidate-controlled content inside the candidate root.
+        if _rtu_path_inside "$_ra_canon" "$_rtu_cand"; then
+            return 1
+        fi
+        if _rtu_path_inside "$_ra_canon_dir" "$_rtu_cand"; then
+            return 1
+        fi
+        printf '%s\n' "$_ra_canon"
+        return 0
+    }
     for _rtu_fixed in "/usr/bin/$_rtu_name" "/bin/$_rtu_name"; do
         if [ -f "$_rtu_fixed" ] && [ -x "$_rtu_fixed" ]; then
             _rtu_fixed_dir=${_rtu_fixed%/*}
@@ -108,8 +177,10 @@ resolve_trusted_utility() {
                     continue
                 fi
             fi
-            printf '%s\n' "$_rtu_fixed"
-            return 0
+            if _rtu_out=$(_rtu_accept "$_rtu_fixed"); then
+                printf '%s\n' "$_rtu_out"
+                return 0
+            fi
         fi
     done
     _rtu_saved_ifs=$IFS
@@ -130,9 +201,9 @@ resolve_trusted_utility() {
             continue
         fi
         _rtu_bin="$_rtu_dir/$_rtu_name"
-        if [ -f "$_rtu_bin" ] && [ -x "$_rtu_bin" ]; then
+        if _rtu_out=$(_rtu_accept "$_rtu_bin"); then
             IFS=$_rtu_saved_ifs
-            printf '%s\n' "$_rtu_bin"
+            printf '%s\n' "$_rtu_out"
             return 0
         fi
     done

@@ -334,11 +334,12 @@ struct ClosureBinding<'ast> {
     closure: &'ast ExprClosure,
 }
 
-/// A tracked local future binding: the async block whose statements run when
-/// the binding is `.await`ed (Codex High R5 P2-7).
+/// A tracked local future binding: the deferred body that runs when the
+/// binding is `.await`ed (Codex High R5 P2-7; R7 P2-4 extends it from
+/// block-only bodies to arbitrary async-closure body expressions).
 #[derive(Clone, Copy)]
 struct AsyncBinding<'ast> {
-    block: &'ast syn::Block,
+    body: AsyncBodyRef<'ast>,
 }
 
 impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
@@ -511,7 +512,7 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
                     .map(|segment| segment.ident.to_string())
                     .unwrap_or_default();
                 if let Some(binding) = self.async_bindings.get(&name).copied() {
-                    self.walk_async_block(binding.block);
+                    self.walk_async_body(binding.body);
                 } else {
                     visit::visit_expr_await(self, node);
                 }
@@ -567,6 +568,7 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
 /// when the future returned by calling the closure is polled. The older shape
 /// is a synchronous closure whose body is an `async { ... }` block
 /// (`|| async { ... }`).
+#[derive(Clone, Copy)]
 enum AsyncBodyRef<'a> {
     /// An `async { ... }` block (the body of a synchronous closure returning a
     /// future), or the block body of an `async || { ... }` closure after the
@@ -696,7 +698,7 @@ impl<'ast> BodyInspector<'_, 'ast> {
                     self.async_bindings.insert(
                         name.clone(),
                         AsyncBinding {
-                            block: &async_block.block,
+                            body: AsyncBodyRef::Block(&async_block.block),
                         },
                     );
                     self.closure_bindings.remove(name);
@@ -705,10 +707,10 @@ impl<'ast> BodyInspector<'_, 'ast> {
             Expr::Call(call) => {
                 // `let fut = f();` / `let fut = (|| async { ... })();` where
                 // the callee is an inline or tracked async-producing closure.
-                if let Some(block) = self.async_block_produced_by_call(call) {
+                if let Some(body) = self.async_body_produced_by_call(call) {
                     for name in names {
                         self.async_bindings
-                            .insert(name.clone(), AsyncBinding { block });
+                            .insert(name.clone(), AsyncBinding { body });
                         self.closure_bindings.remove(name);
                     }
                 } else {
@@ -728,9 +730,14 @@ impl<'ast> BodyInspector<'_, 'ast> {
     }
 
     /// If a call produces a future from an inline closure or a tracked local
-    /// closure binding whose body is an `async { ... }` block, return that
-    /// block. Mirrors the callee resolution in [`Self::walk_closure_call`].
-    fn async_block_produced_by_call(&self, call: &'ast syn::ExprCall) -> Option<&'ast syn::Block> {
+    /// closure binding, return the deferred body reference. Mirrors the callee
+    /// resolution in [`Self::walk_closure_call`].
+    ///
+    /// Codex High R7 P2-4: the returned body is the full [`AsyncBodyRef`]
+    /// rather than a block-only reference, so a non-block async-closure body
+    /// (`let f = async || assert!(true); let future = f(); future.await;`) is
+    /// retained and walked when the future is awaited.
+    fn async_body_produced_by_call(&self, call: &'ast syn::ExprCall) -> Option<AsyncBodyRef<'ast>> {
         let callee = peel_outer_wrappers(call.func.as_ref());
         let closure: &'ast ExprClosure = match callee {
             Expr::Closure(closure) => closure,
@@ -747,27 +754,35 @@ impl<'ast> BodyInspector<'_, 'ast> {
             }
             _ => return None,
         };
-        // Codex High R6 P2-7: support both `let f = || async { ... };`
-        // (a synchronous closure returning an async block) and the Rust 2024
-        // `let f = async || { ... };` async closure whose body is a block.
-        match closure_async_body(closure) {
-            Some(AsyncBodyRef::Block(block)) => Some(block),
-            Some(AsyncBodyRef::Expr(body)) => match peel_outer_wrappers(body) {
-                Expr::Block(expr_block) => Some(&expr_block.block),
-                _ => None,
-            },
-            None => None,
-        }
+        // Supports `let f = || async { ... };` (a synchronous closure returning
+        // an async block), `let f = async || { ... };` (async closure with a
+        // block body), and `let f = async || assert!(true);` (async closure
+        // with a raw expression body).
+        closure_async_body(closure)
     }
 
-    /// Walk a stored async block with a recursion-depth guard so a
-    /// self-referential await cycle cannot loop the visitor forever.
-    fn walk_async_block(&mut self, block: &'ast syn::Block) {
+    /// Walk a stored deferred async body with a recursion-depth guard so a
+    /// self-referential await cycle cannot loop the visitor forever. Block
+    /// bodies go through [`Visit::visit_block`]; raw expression bodies of
+    /// expression-bodied async closures are peeled once for an outer block and
+    /// otherwise traversed as expressions (so assertion macros inside them
+    /// are audited).
+    fn walk_async_body(&mut self, body: AsyncBodyRef<'ast>) {
         if self.async_depth >= 32 {
             return;
         }
         self.async_depth += 1;
-        self.visit_block(block);
+        match body {
+            AsyncBodyRef::Block(block) => {
+                self.visit_block(block);
+            }
+            AsyncBodyRef::Expr(expr) => match peel_outer_wrappers(expr) {
+                Expr::Block(expr_block) => self.visit_block(&expr_block.block),
+                _ => {
+                    visit::visit_expr(self, expr);
+                }
+            },
+        }
         self.async_depth -= 1;
     }
 }

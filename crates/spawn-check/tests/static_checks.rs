@@ -2971,14 +2971,30 @@ fn r4_p1_6_root_rank_gate_for_ordinary_moved_body() {
         None,
     );
     assert!(!crossed.ok, "crossed root rank must fail: {crossed:?}");
+    // Codex High R7 P1-5: the no-co-moved branch now compares the head root
+    // rank set against the item's RETAINED rank (macros that stayed in the
+    // base source) rather than the full base rank. Here `boundary` stays in
+    // the root source (retained rank 1) while the crossed head places
+    // `mod moved;` at root rank [0], so the retained-containment violation
+    // fires; the cumulative chain equation fires as well.
     let rank_violation = crossed
         .violations
         .iter()
-        .find(|v| v.message.contains("base rank 1, head module rank(s) [0]"))
-        .expect("root-rank violation");
+        .find(|v| {
+            v.message.contains("retained rank 1")
+                && v.message
+                    .contains("head `mod` root rank(s) reaching `crates/demo/src/moved.rs` are [0]")
+        })
+        .expect("retained-rank root containment violation");
     assert!(
         rank_violation.message.contains("fn moved"),
         "the moved item must be labeled: {rank_violation:?}"
+    );
+    assert!(
+        crossed.violations.iter().any(|v| v
+            .message
+            .contains("macro-scope chain across intermediate modules")),
+        "the cumulative rank equation must also reject the crossed order: {crossed:?}"
     );
 
     let ordered_head = format!("{rule}\nmod moved;\n");
@@ -6026,5 +6042,539 @@ macro_rules! r6p16_m1 {
     assert!(
         !joined.contains("`macro r6p16_m1`"),
         "m1's own pair satisfies 0+0+0==0 at the outer root and must not be flagged: {joined}"
+    );
+}
+
+// ===========================================================================
+// Codex High R7 regression tests (PR #409 round R8), findings P1-2..P2-4.
+// P1-1 (canonical utility resolution) is covered by
+// `src/trusted_git.rs::r7_trusted_git_tests` and
+// `scripts/move-check-wrapper-test.py`; P2-2 (audit-core force-mode seeding)
+// by `src/main.rs::r7_main_tests` and the R8 scratch probe group 3.
+// ===========================================================================
+
+#[test]
+fn r7_p1_2_custom_lib_path_misc_tests_subtree_is_ordinary_module() {
+    // R7 P1-2 exact planting: a repository-root package declares
+    // `[lib] path = "misc/lib.rs"` (empty package prefix). The old repo-global
+    // scan classified `misc/tests/demo.rs` as an integration-test target root
+    // because the `tests` segment had no preceding `src`; the nearest-owning
+    // package grammar instead treats `misc/tests/demo.rs` as an ordinary
+    // submodule reached via `misc/tests.rs`.
+    let manifests: [(&str, &str); 1] = [(
+        "Cargo.toml",
+        "[package]\nname = \"misc-demo\"\nversion = \"0.1.0\"\n\n\
+         [lib]\npath = \"misc/lib.rs\"\n",
+    )];
+    let paths: Vec<String> = [
+        "Cargo.toml",
+        "misc/lib.rs",
+        "misc/tests.rs",
+        "misc/tests/demo.rs",
+        "misc/tests/demo/helper.rs",
+    ]
+    .iter()
+    .map(std::string::ToString::to_string)
+    .collect();
+    let roots = extract_cargo_target_roots(&manifests, &paths);
+    assert!(
+        roots.contains("misc/lib.rs"),
+        "the explicit [lib] path is always a root: {roots:?}"
+    );
+    assert!(
+        !roots.contains("misc/tests/demo.rs"),
+        "misc/tests/demo.rs is an ordinary module, not a Cargo target root: {roots:?}"
+    );
+    assert!(
+        !roots.contains("misc/tests.rs"),
+        "misc/tests.rs is a module declaration file: {roots:?}"
+    );
+
+    // Downstream resolution contract: the non-root file's children use the
+    // stem directory `misc/tests/demo/`, while the custom lib root itself
+    // resolves `mod tests;` beside `misc/lib.rs` -> `misc/tests.rs`.
+    assert_eq!(
+        module_directory_with_roots("misc/tests/demo.rs", Some(&roots)),
+        "misc/tests/demo"
+    );
+    let demo_candidates =
+        resolve_mod_candidates_with_roots("misc/tests/demo.rs", "helper", None, Some(&roots))
+            .expect("ordinary submodule candidates resolve");
+    assert!(
+        demo_candidates.contains(&"misc/tests/demo/helper.rs".to_string()),
+        "pathless child resolves under the stem directory: {demo_candidates:?}"
+    );
+    assert_eq!(
+        module_directory_with_roots("misc/lib.rs", Some(&roots)),
+        "misc"
+    );
+    let tests_candidates =
+        resolve_mod_candidates_with_roots("misc/lib.rs", "tests", None, Some(&roots))
+            .expect("custom lib `mod tests;` candidates resolve");
+    assert!(
+        tests_candidates.contains(&"misc/tests.rs".to_string()),
+        "`mod tests;` from the custom lib root resolves to misc/tests.rs: {tests_candidates:?}"
+    );
+
+    // End-to-end roots-aware pure move through the ordinary misc/tests tree:
+    // the moved fn lands in misc/tests/demo.rs behind `mod tests;` (lib) and
+    // `mod demo;` (misc/tests.rs). With the corrected roots this is a clean
+    // one-item move; the old global classification made demo.rs a target root
+    // and changed its child-resolution semantics.
+    let base = "mod tests;\n\nfn r7_p1_2_moved() -> u32 { 42 }\n";
+    let head = "mod tests;\n";
+    let added = [
+        ("misc/tests.rs", "mod demo;\n"),
+        ("misc/tests/demo.rs", "fn r7_p1_2_moved() -> u32 { 42 }\n"),
+    ];
+    let report = verify_pure_move_with_context(
+        "misc/lib.rs",
+        base,
+        head,
+        &added,
+        Some(&paths),
+        Some(&roots),
+    );
+    assert!(
+        report.ok,
+        "pure move through the ordinary custom-lib test subtree must pass: {report:?}"
+    );
+    assert_eq!(
+        report.moved_items, 1,
+        "only the relocated fn is a moved item: {report:?}"
+    );
+}
+
+#[test]
+fn r7_p1_3_ordinary_nested_cfg_attr_chain_does_not_poison_route() {
+    // R7 P1-3 positive: `#[cfg_attr(unix, cfg_attr(debug_assertions,
+    // allow(dead_code)))]` applies only ordinary payloads at every nesting
+    // level, so the edge contributes ZERO cfg atoms. Moving a
+    // `#[cfg(unix)]` item behind that edge must therefore be accepted (the
+    // route set is empty and the item's own cfg is the only constraint).
+    let item_src = "#[cfg(unix)]\nfn r7_p1_3_moved() -> u32 { 1 }\n";
+    let head = "#[cfg_attr(unix, cfg_attr(debug_assertions, allow(dead_code)))]\n\
+                mod r7p13_edge;\n";
+    let added = [("crates/demo/src/r7p13_edge.rs", item_src)];
+    let tree = ["crates/demo/src/lib.rs", "crates/demo/src/r7p13_edge.rs"];
+
+    let report = r5_ctx("crates/demo/src/lib.rs", item_src, head, &added, &tree);
+    assert!(
+        report.ok,
+        "ordinary nested cfg_attr payloads must not emit a route atom and \
+         must not block the #[cfg(unix)] move: {report:?}"
+    );
+    assert_eq!(report.moved_items, 1);
+    assert!(
+        !r4_has_message(&report, "no live module route"),
+        "no cfg route incompatibility expected: {report:?}"
+    );
+}
+
+#[test]
+fn r7_p1_3_double_nested_cfg_chain_still_records_composition() {
+    // R7 P1-3 control: when the inner cfg_attr really applies a nested
+    // `cfg(windows)`, the outer composition atom and the inner atom are still
+    // recorded (compose+extend only when nested_atoms is non-empty), and the
+    // contradictory route still rejects a `#[cfg(unix)]` move.
+    let item_src = "#[cfg(unix)]\nfn r7_p1_3_bad() -> u32 { 1 }\n";
+    let head = "#[cfg_attr(unix, cfg_attr(debug_assertions, cfg(windows)))]\n\
+                mod r7p13_bad;\n";
+    let added = [("crates/demo/src/r7p13_bad.rs", item_src)];
+    let tree = ["crates/demo/src/lib.rs", "crates/demo/src/r7p13_bad.rs"];
+
+    let report = r5_ctx("crates/demo/src/lib.rs", item_src, head, &added, &tree);
+    assert!(
+        !report.ok,
+        "the double-nested contradictory cfg chain must still fail: {report:?}"
+    );
+    let cfg_violation = report
+        .violations
+        .iter()
+        .find(|v| v.message.contains("no live module route"))
+        .expect("expected cfg route compatibility violation");
+    assert!(
+        cfg_violation
+            .message
+            .contains("cfg_attr(unix,cfg_attr(debug_assertions"),
+        "the outer composition atom must be observed: {}",
+        cfg_violation.message
+    );
+    assert!(
+        cfg_violation.message.contains("cfg(windows)"),
+        "the nested cfg(windows) atom must be observed: {}",
+        cfg_violation.message
+    );
+}
+
+#[test]
+fn r7_p1_4_header_only_router_reached_by_two_routes_fails() {
+    // R7 P1-4 exact layout: two head declarations load the SAME header-only
+    // added intermediate `router.rs` via explicit #[path]; router.rs contains
+    // `mod r7p14_body;` and carries no moved body itself, so the old
+    // consumed-paths-only duplicate check never inspected its route count.
+    let item = "fn r7_p1_4_body() -> u32 { 9 }\n";
+    let dual_head = "#[path = \"router.rs\"]\nmod r7p14_left;\n\n\
+                     #[path = \"router.rs\"]\nmod r7p14_right;\n";
+    let router_src = "mod r7p14_body;\n";
+    let tree = [
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/router.rs",
+        "crates/demo/src/r7p14_body.rs",
+    ];
+    let added = [
+        ("crates/demo/src/router.rs", router_src),
+        ("crates/demo/src/r7p14_body.rs", item),
+    ];
+
+    let report = r5_ctx("crates/demo/src/lib.rs", item, dual_head, &added, &tree);
+    assert!(
+        !report.ok,
+        "a header-only router under two routes must fail: {report:?}"
+    );
+    let dup = report
+        .violations
+        .iter()
+        .find(|v| v.message.contains("distinct mod declaration routes"))
+        .expect("P1-4 duplicate-route violation over the live router file");
+    assert_eq!(
+        dup.location, "crates/demo/src/router.rs",
+        "the violation must anchor on the header-only router: {dup:?}"
+    );
+    assert!(
+        dup.message
+            .contains("same added file `crates/demo/src/router.rs` is compiled under 2 distinct"),
+        "{}",
+        dup.message
+    );
+    assert!(
+        dup.message
+            .contains("`mod r7p14_left #[path = \"router.rs\"]`"),
+        "{}",
+        dup.message
+    );
+    assert!(
+        dup.message
+            .contains("`mod r7p14_right #[path = \"router.rs\"]`"),
+        "{}",
+        dup.message
+    );
+    assert!(
+        dup.message.contains("declared in `crates/demo/src/lib.rs`"),
+        "{}",
+        dup.message
+    );
+
+    // Control: exactly one route through the same reviewed router wiring is a
+    // legitimate pure move and passes.
+    let single_head = "#[path = \"router.rs\"]\nmod r7p14_left;\n";
+    let control = r5_ctx("crates/demo/src/lib.rs", item, single_head, &added, &tree);
+    assert!(
+        control.ok,
+        "single-route header router wiring must pass: {control:?}"
+    );
+    assert_eq!(control.moved_items, 1);
+}
+
+#[test]
+fn r7_p1_5_no_co_moved_child_uses_retained_rank_and_equation() {
+    // R7 P1-5 exact chain: `macro_rules! r7p15_m` stays in the base sequence
+    // before `fn r7_p1_5_f`; the move co-locates m into the intermediate
+    // added `r7p15_outer.rs` and moves f ALONE into
+    // `r7p15_outer/r7p15_child.rs` (no co-moved macro in the child).
+    //   f: base_rank = 1 (m precedes it), base_retained_rank = 0 (m moved).
+    // PASS order (m before `mod child;`): root 0 + cum offset 1 + cand 0 == 1.
+    // FAIL order (`mod child;` before m): offset 0 -> equation 0 != 1.
+    let base = r"macro_rules! r7p15_m {
+    () => { 1 };
+}
+
+fn r7_p1_5_f() -> u32 {
+    r7p15_m!();
+    2
+}
+";
+    let head = "mod r7p15_outer;\n";
+    let child_src = r"fn r7_p1_5_f() -> u32 {
+    r7p15_m!();
+    2
+}
+";
+    let pass_outer = r"macro_rules! r7p15_m {
+    () => { 1 };
+}
+
+mod r7p15_child;
+";
+    let fail_outer = r"mod r7p15_child;
+
+macro_rules! r7p15_m {
+    () => { 1 };
+}
+";
+    let tree = [
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/r7p15_outer.rs",
+        "crates/demo/src/r7p15_outer/r7p15_child.rs",
+    ];
+
+    let pass_added = [
+        ("crates/demo/src/r7p15_outer.rs", pass_outer),
+        ("crates/demo/src/r7p15_outer/r7p15_child.rs", child_src),
+    ];
+    let pass = r5_ctx("crates/demo/src/lib.rs", base, head, &pass_added, &tree);
+    assert!(
+        pass.ok,
+        "m before the child edge with f moved alone must pass (R7 P1-5): {pass:?}"
+    );
+    assert_eq!(
+        pass.moved_items, 2,
+        "m and f are the two moved items: {pass:?}"
+    );
+    assert!(
+        !pass
+            .violations
+            .iter()
+            .any(|v| v.message.contains("crossed a `macro_rules!` boundary")),
+        "retained-rank containment must accept retained rank 0: {pass:?}"
+    );
+
+    let fail_added = [
+        ("crates/demo/src/r7p15_outer.rs", fail_outer),
+        ("crates/demo/src/r7p15_outer/r7p15_child.rs", child_src),
+    ];
+    let fail = r5_ctx("crates/demo/src/lib.rs", base, head, &fail_added, &tree);
+    assert!(
+        !fail.ok,
+        "the child edge before the co-moved m breaks the cumulative equation: {fail:?}"
+    );
+    let chain: Vec<_> = fail
+        .violations
+        .iter()
+        .filter(|v| {
+            v.message
+                .contains("macro-scope chain across intermediate modules")
+        })
+        .collect();
+    assert_eq!(
+        chain.len(),
+        1,
+        "only f's no-co-moved pair breaks the equation: {fail:?}"
+    );
+    let msg = chain[0].message.as_str();
+    assert!(msg.contains("`fn r7_p1_5_f`"), "{msg}");
+    assert!(msg.contains("base rank 1"), "{msg}");
+    assert!(msg.contains("observed chain offsets [0]"), "{msg}");
+    assert!(
+        !fail
+            .violations
+            .iter()
+            .any(|v| v.message.contains("crossed a `macro_rules!` boundary")),
+        "the retained-rank containment (retained rank 0 in root ranks [0]) \
+         must stay quiet even in FAIL order: {fail:?}"
+    );
+}
+
+#[test]
+fn r7_p2_1_provably_false_dead_mod_decl_skipped_in_activation() {
+    // R7 P2-1: a `#[cfg(any())]` (and the now-decidable compound
+    // `#[cfg(all(unix, any()))]`) `mod` declaration names a tree file that is
+    // never compiled; the activation scans must skip provably-false decls so
+    // they do not falsely report the unreviewed file as activated. A live
+    // unknown cfg on the same shape still activates.
+    let moved = "fn r7_p2_1_moved() -> u32 { 1 }\n";
+    let tree = [
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/r7p21_live.rs",
+        "crates/demo/src/r7p21_dead.rs",
+    ];
+    let added = [("crates/demo/src/r7p21_live.rs", moved)];
+
+    let dead_head = "mod r7p21_live;\n\n#[cfg(any())]\nmod r7p21_dead;\n";
+    let dead = r5_ctx("crates/demo/src/lib.rs", moved, dead_head, &added, &tree);
+    assert!(
+        dead.ok,
+        "a provably-false dead mod must not activate the unreviewed file: {dead:?}"
+    );
+    assert!(
+        !r4_has_message(&dead, "r7p21_dead.rs"),
+        "the dead edge must produce no activation diagnostic: {dead:?}"
+    );
+
+    let compound_head = "mod r7p21_live;\n\n#[cfg(all(unix, any()))]\nmod r7p21_dead;\n";
+    let compound = r5_ctx(
+        "crates/demo/src/lib.rs",
+        moved,
+        compound_head,
+        &added,
+        &tree,
+    );
+    assert!(
+        compound.ok,
+        "`all(unix, any())` is provably false after the all/any evaluator fix: {compound:?}"
+    );
+    assert!(
+        !r4_has_message(&compound, "r7p21_dead.rs"),
+        "the compound dead edge must be skipped: {compound:?}"
+    );
+
+    let live_head = "mod r7p21_live;\n\n#[cfg(unix)]\nmod r7p21_dead;\n";
+    let live = r5_ctx("crates/demo/src/lib.rs", moved, live_head, &added, &tree);
+    assert!(
+        !live.ok,
+        "a live cfg edge to an unreviewed tree file must still fail: {live:?}"
+    );
+    let act = live
+        .violations
+        .iter()
+        .find(|v| {
+            v.message.contains("activates pre-existing unreviewed file")
+                && v.message.contains("crates/demo/src/r7p21_dead.rs")
+        })
+        .expect("live cfg edge must emit the activation violation");
+    assert!(
+        act.message.contains("`mod r7p21_dead;`"),
+        "the dead-looking but live declaration must be named: {}",
+        act.message
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r7_p2_3_production_active_conditional_std_aliases_are_bound() {
+    // R7 P2-3: the production purity model must bind `std` aliases carried by
+    // `#[cfg(not(test))]` and by `#[cfg_attr(...)]` (which never gates the
+    // use itself), while test-required / provably-false direct cfg gates stay
+    // inactive and a test-only rebind cannot erase the production alias.
+    let host_io = "fn r7_p2_3_use_host() {\n    let _ = host::fs::metadata(\"x\");\n}\n";
+    let host_path_diags = |src: &str| -> Vec<spawn_check::Diagnostic> {
+        audit_core_purity("crates/spawn-core/src/r7_p23_alias.rs", src)
+            .into_iter()
+            .filter(|d| d.message.contains("disallowed host IO/clock path"))
+            .collect()
+    };
+
+    // (1) `#[cfg(not(test))]` IS the production configuration.
+    let not_test = format!("#[cfg(not(test))]\nuse std as host;\n\n{host_io}");
+    let d1 = host_path_diags(&not_test);
+    assert_eq!(d1.len(), 1, "cfg(not(test)) std alias must bind: {d1:?}");
+    assert!(d1[0].message.contains("`std::fs`"), "{}", d1[0].message);
+
+    // (2) cfg_attr only conditionally applies its payload (allow lint); the
+    // `use` itself is unconditional in production.
+    let cfg_attr =
+        format!("#[cfg_attr(test, allow(unused_imports))]\nuse std as host;\n\n{host_io}");
+    let d2 = host_path_diags(&cfg_attr);
+    assert_eq!(
+        d2.len(),
+        1,
+        "cfg_attr-gated use std alias must bind: {d2:?}"
+    );
+    assert!(d2[0].message.contains("`std::fs`"), "{}", d2[0].message);
+
+    // (3) a `#[cfg(test)] use crate::mock as host;` must not erase the
+    // unconditional production `use std as host;`.
+    let both = "use std as host;\n\n#[cfg(test)]\nuse crate::mock as host;\n\n\
+                fn r7_p2_3_both() {\n    let _ = host::fs::metadata(\"x\");\n}\n";
+    let d3 = host_path_diags(both);
+    assert_eq!(
+        d3.len(),
+        1,
+        "the test-only crate rebind must not remove the std alias: {d3:?}"
+    );
+    assert!(d3[0].message.contains("`std::fs`"), "{}", d3[0].message);
+
+    // (4) compound test-required predicate is inactive.
+    let test_all = format!("#[cfg(all(test, unix))]\nuse std as host;\n\n{host_io}");
+    let d4 = host_path_diags(&test_all);
+    assert!(
+        d4.is_empty(),
+        "cfg(all(test, unix)) alias is test-only and must not bind: {d4:?}"
+    );
+
+    // (5) provably-false predicate is inactive.
+    let dead = format!("#[cfg(any())]\nuse std as host;\n\n{host_io}");
+    let d5 = host_path_diags(&dead);
+    assert!(
+        d5.is_empty(),
+        "cfg(any()) alias is dead and must not bind: {d5:?}"
+    );
+
+    // (6) unknown predicate stays conservative-active (bind + audit).
+    let unknown = format!("#[cfg(some_custom_flag)]\nuse std as host;\n\n{host_io}");
+    let d6 = host_path_diags(&unknown);
+    assert_eq!(
+        d6.len(),
+        1,
+        "unknown cfg predicate is conservatively active: {d6:?}"
+    );
+    assert!(d6[0].message.contains("`std::fs`"), "{}", d6[0].message);
+}
+
+#[test]
+fn r7_p2_4_expression_bodied_async_closure_chain_tautology_detected() {
+    // R7 P2-4 exact Codex shape: an expression-bodied async closure
+    // (`async || assert!(true)` — body is an Expr::Macro, not a Block) is
+    // bound to `f`, invoked into `future`, and polled by `.await`. The stored
+    // AsyncBodyRef::Expr must be walked so the tautology is diagnosed.
+    let src = r"
+#[test]
+fn r7_p2_4_async_expr_body() {
+    let f = async || assert!(true);
+    let future = f();
+    future.await;
+}
+";
+    let diags = audit_rust_tests("crates/spawn-check/tests/r7_async_expr.rs", src);
+    let taut: Vec<&spawn_check::Diagnostic> = diags
+        .iter()
+        .filter(|d| d.kind == CheckKind::TautologicalAssertion)
+        .collect();
+    assert_eq!(
+        taut.len(),
+        1,
+        "the expression-bodied async closure tautology must be detected: {diags:?}"
+    );
+    assert!(
+        taut[0].message.contains("r7_p2_4_async_expr_body"),
+        "diagnostic must name the enclosing test: {}",
+        taut[0].message
+    );
+
+    // Regression controls for the previously-supported block-body shapes.
+    let block_src = r"
+#[test]
+fn r7_p2_4_async_block_body() {
+    let f = async || { assert!(true); };
+    let future = f();
+    future.await;
+}
+";
+    let block_diags = audit_rust_tests("crates/spawn-check/tests/r7_async_block.rs", block_src);
+    assert_eq!(
+        block_diags
+            .iter()
+            .filter(|d| d.kind == CheckKind::TautologicalAssertion)
+            .count(),
+        1,
+        "block-bodied async closure chain still detected: {block_diags:?}"
+    );
+
+    let nested_src = r"
+#[test]
+fn r7_p2_4_sync_closure_returning_async_block() {
+    let f = || async { assert!(true); };
+    let future = f();
+    future.await;
+}
+";
+    let nested_diags = audit_rust_tests("crates/spawn-check/tests/r7_async_nested.rs", nested_src);
+    assert_eq!(
+        nested_diags
+            .iter()
+            .filter(|d| d.kind == CheckKind::TautologicalAssertion)
+            .count(),
+        1,
+        "synchronous closure returning an async block still detected: {nested_diags:?}"
     );
 }
