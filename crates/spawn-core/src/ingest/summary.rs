@@ -77,7 +77,10 @@ fn line_range_suffix(input: &Value) -> String {
     let limit = input.get("limit").and_then(Value::as_u64);
     match (offset, limit) {
         (Some(offset), Some(limit)) => {
-            format!(":{offset}-{}", offset.saturating_add(limit).saturating_sub(1))
+            format!(
+                ":{offset}-{}",
+                offset.saturating_add(limit).saturating_sub(1)
+            )
         }
         (Some(offset), None) => format!(":{offset}-"),
         (None, Some(limit)) => format!(":1-{limit}"),
@@ -217,7 +220,14 @@ fn summary_text(tool: &str, input: &Value) -> Option<(String, bool)> {
             let pattern = first_input_text(input, &["Query", "query", "Pattern", "pattern"])?;
             let place = first_string_or_array_item(
                 input,
-                &["SearchPath", "search_path", "path", "Path", "Includes", "includes"],
+                &[
+                    "SearchPath",
+                    "search_path",
+                    "path",
+                    "Path",
+                    "Includes",
+                    "includes",
+                ],
             );
             let (shown, _) = grep_summary(pattern, place);
             (shown, false)
@@ -236,7 +246,13 @@ fn summary_text(tool: &str, input: &Value) -> Option<(String, bool)> {
             let pattern = first_input_text(input, &["Pattern", "pattern"]).map(plain_path);
             let dir = first_input_text(
                 input,
-                &["SearchDirectory", "search_directory", "DirectoryPath", "path", "Path"],
+                &[
+                    "SearchDirectory",
+                    "search_directory",
+                    "DirectoryPath",
+                    "path",
+                    "Path",
+                ],
             )
             .map(plain_path);
             match (pattern, dir) {
@@ -260,9 +276,10 @@ fn summary_text(tool: &str, input: &Value) -> Option<(String, bool)> {
             let host = web_fetch_host(first_input_text(input, &["url", "Url"])?)?;
             (host, false)
         }
-        "WebSearch" | "search_web" | "web_search" => {
-            plain_words(first_input_text(input, &["query", "Query"])?, 2 * COMMAND_WORDS)
-        }
+        "WebSearch" | "search_web" | "web_search" => plain_words(
+            first_input_text(input, &["query", "Query"])?,
+            2 * COMMAND_WORDS,
+        ),
         "TodoWrite" => {
             let items = input.get("todos").and_then(Value::as_array)?.len();
             (

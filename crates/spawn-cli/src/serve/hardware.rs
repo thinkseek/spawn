@@ -258,7 +258,9 @@ fn local_host_disks() -> Vec<NodeDisk> {
                 crate::disk::MountRole::Memory => NodeDiskRole::Memory,
                 crate::disk::MountRole::Other => NodeDiskRole::Other,
             };
-            let used_pct = u8::try_from(disk.figures.used_pct()).unwrap_or(100).min(100);
+            let used_pct = u8::try_from(disk.figures.used_pct())
+                .unwrap_or(100)
+                .min(100);
             NodeDisk {
                 mount_point: disk.mount_point.to_string_lossy().into_owned(),
                 fs_type: disk.fs_type.unwrap_or_else(|| "unknown".to_string()),
@@ -1278,7 +1280,10 @@ fn compute_summary(
     let total_cores: u64 = visible_cards.iter().filter_map(|c| c.cores).sum();
     let total_mem_bytes: u64 = visible_cards.iter().filter_map(|c| c.mem_total_bytes).sum();
     let used_mem_bytes: u64 = visible_cards.iter().filter_map(|c| c.mem_used_bytes).sum();
-    let total_disk_bytes: u64 = visible_cards.iter().filter_map(|c| c.disk_total_bytes).sum();
+    let total_disk_bytes: u64 = visible_cards
+        .iter()
+        .filter_map(|c| c.disk_total_bytes)
+        .sum();
     let free_disk_bytes: u64 = visible_cards.iter().filter_map(|c| c.disk_free_bytes).sum();
     let current_mem_pct = if total_mem_bytes > 0 {
         Some(round_1dp(
