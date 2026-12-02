@@ -4,7 +4,7 @@ use super::{
     AgyBrain, AgyDataDir, AgyWorkerHome, BwrapView, EnginePaths, EngineViews, ViewConfig,
     ViewEngine, lookup,
 };
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 #[test]
@@ -974,6 +974,300 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
     );
     eprintln!(
         "R5_HOST_P1_1_REAL_BWRAP_PIN_PROOF_OK nonce={nonce} fd={}",
+        fd_token.to_string_lossy()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Codex R6 P2-6: when `canonical_workspace` is None the exit-file path must
+// still reach the bwrap argv VERBATIM as `--setenv SPAWN_EXIT_FILE <host
+// path>` (the old code emitted it only inside the canonical-workspace branch
+// and `prepare_launch`'s env_clear then left the engine without an exit
+// marker). The real-exec test proves the variable reaches the workload and
+// the host observes the written marker file.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn r6_p2_6_exit_file_verbatim_when_canonical_none() {
+    // Codex R6 P2-6 (word/argv contract through the public prepare path):
+    // with no canonical-workspace projection, the launch exit_file is emitted
+    // as an exact verbatim `--setenv SPAWN_EXIT_FILE <path>` window in the
+    // PreparedLaunch command args, and none of the canonical-workspace env
+    // words (SPAWN_WORKSPACE / SPAWN_SANDBOX_CANONICAL_WORKSPACE) appear.
+    use spawn_core::port::ViewedLaunch;
+
+    let Some(bwrap) = r5_host_resolve_bwrap() else {
+        eprintln!("R6_P2_6_VERBATIM_SKIP: no executable bwrap found");
+        return;
+    };
+    let scratch = crate::Scratch::new("spawn-view-r6-p2-6-exit-verbatim");
+    let (mut view, workspace, codex_home) = codex_fixture(&scratch, None, None);
+    view.program = bwrap.clone();
+
+    let exit_file = workspace.join(format!(
+        "r6-p2-6-exit-verbatim-{}.marker",
+        r5_host_nonce("efv")
+    ));
+    let exit_str = exit_file.display().to_string();
+    let launch = ViewedLaunch {
+        engine: "codex",
+        workspace: &workspace.display().to_string(),
+        engine_home: &codex_home.display().to_string(),
+        worker_id: None,
+        exit_file: Some(&exit_str),
+    };
+
+    let prepared = view
+        .prepare_launch(&launch)
+        .expect("prepare_launch with canonical_workspace=None and an exit file");
+    let args: Vec<OsString> = prepared.command.get_args().map(OsStr::to_owned).collect();
+
+    let window = args
+        .windows(3)
+        .find(|w| {
+            w[0] == OsStr::new("--setenv")
+                && w[1] == OsStr::new("SPAWN_EXIT_FILE")
+                && w[2] == exit_file.as_os_str()
+        })
+        .expect(
+            "prepared argv must carry the verbatim [--setenv, SPAWN_EXIT_FILE, <exit_file>] window",
+        );
+    assert_eq!(
+        window[2],
+        exit_file.as_os_str(),
+        "the exit path is used verbatim"
+    );
+
+    assert!(
+        !args
+            .windows(2)
+            .any(|w| w[0] == OsStr::new("--setenv") && w[1] == OsStr::new("SPAWN_WORKSPACE")),
+        "canonical_workspace=None must not emit SPAWN_WORKSPACE: {args:?}"
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|a| a == OsStr::new("SPAWN_SANDBOX_CANONICAL_WORKSPACE")),
+        "canonical_workspace=None must not emit the canonical workspace marker: {args:?}"
+    );
+    assert!(
+        !args
+            .windows(2)
+            .any(|w| w[0] == OsStr::new("--setenv") && w[1] == OsStr::new("PWD")),
+        "the canonical branch also owns the PWD setenv; None must not emit it: {args:?}"
+    );
+    eprintln!(
+        "R6_P2_6_EXIT_VERBATIM_OK exit_file={} bwrap={}",
+        exit_file.display(),
+        bwrap.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)] // real host BwrapView launch: env word -> workload write -> host file proof
+fn r6_p2_6_exit_file_reaches_workload_real_exec() {
+    // Codex R6 P2-6 end-to-end: through the REAL host `BwrapView::
+    // prepare_launch` -> real bwrap chain with a cleared launcher environment,
+    // the verbatim `SPAWN_EXIT_FILE` --setenv reaches the workload; the
+    // workload writes its marker there and the HOST sees the exact content at
+    // the verbatim workspace path after the sandbox exits.
+    use spawn_core::port::ViewedLaunch;
+    use std::process::Stdio;
+
+    let Some(bwrap) = r5_host_resolve_bwrap() else {
+        eprintln!("R6_P2_6_REAL_SKIP: no executable bwrap found");
+        return;
+    };
+    eprintln!("R6_P2_6_REAL_BWRAP={}", bwrap.display());
+
+    let scratch = crate::Scratch::new("spawn-view-r6-p2-6-exit-real");
+    let (mut view, workspace, codex_home) = codex_fixture(&scratch, None, None);
+    view.program = bwrap.clone();
+
+    let nonce = r5_host_nonce("efreal");
+    let exit_file = workspace.join(format!("r6-p2-6-exit-{nonce}.txt"));
+    let exit_str = exit_file.display().to_string();
+    let expected_content = format!("R6-P2-6-EXIT-CONTENT-{nonce}\n");
+    let launch = ViewedLaunch {
+        engine: "codex",
+        workspace: &workspace.display().to_string(),
+        engine_home: &codex_home.display().to_string(),
+        worker_id: Some("w-r6-p2-6-exit"),
+        exit_file: Some(&exit_str),
+    };
+
+    let prepared = view
+        .prepare_launch(&launch)
+        .expect("BwrapView::prepare_launch builds the exit-file launch");
+    let (mut command, _pin_files) = prepared.into_parts();
+
+    // The native argv already ends with the bwrap `--` separator; append the
+    // workload as the bwrap command. All helper paths are absolute because the
+    // PreparedLaunch command runs with env_clear (every variable is an argv
+    // --setenv word).
+    let workload = format!(
+        "echo R6_P2_6_EXIT_NONCE={nonce}; \
+         printf '{expected_content}' > \"$SPAWN_EXIT_FILE\"; \
+         echo EXIT_WRITE_RC=$?; \
+         echo EXIT_FILE_CAT_BEGIN; /bin/cat \"$SPAWN_EXIT_FILE\"; echo EXIT_FILE_CAT_END"
+    );
+    command.arg("/bin/sh").arg("-c").arg(workload);
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    let output = command
+        .output()
+        .expect("spawn the host exit-file real bwrap workload");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    eprintln!("R6_P2_6_EXIT_STDOUT_BEGIN\n{stdout}R6_P2_6_EXIT_STDOUT_END");
+    eprintln!("R6_P2_6_EXIT_STDERR_BEGIN\n{stderr}R6_P2_6_EXIT_STDERR_END");
+
+    assert!(
+        output.status.success(),
+        "exit-file workload must succeed; status={} stderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains(&format!("R6_P2_6_EXIT_NONCE={nonce}")),
+        "the workload ran inside the host view sandbox: {stdout}"
+    );
+    assert!(
+        stdout.contains("EXIT_WRITE_RC=0"),
+        "the workload must successfully write $SPAWN_EXIT_FILE: {stdout}"
+    );
+    assert!(
+        stdout.contains(expected_content.trim_end()),
+        "the workload must read back the marker it wrote: {stdout}"
+    );
+
+    // The host-visible exit file at the VERBATIM path carries exactly the
+    // workload's content (the workspace is bound writable at its own path
+    // when canonical_workspace is None).
+    let host_content = std::fs::read_to_string(&exit_file).unwrap_or_else(|error| {
+        panic!("host exit file {} must exist: {error}", exit_file.display())
+    });
+    assert_eq!(
+        host_content, expected_content,
+        "the host must observe the exact exit marker written through the sandbox"
+    );
+    eprintln!(
+        "R6_P2_6_EXIT_FILE_REAL_EXEC_PROOF_OK nonce={nonce} exit={}",
+        exit_file.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)] // full native-plan -> projected prepare -> FD token index-shift proof
+fn r6_p1_1_host_pin_argv_index_shifts_off_program_word() {
+    // Codex R6 P1-1 host half: `emit_mask_words` records each MaskFile pin's
+    // argv_index against the FULL native argv whose word 0 is the bwrap
+    // program. `execution_plan_from_native` removes that program word and
+    // subtracts one from every pin index so the unified
+    // `ExecutionPlan::prepare_launch` splices the exact slot in the projected
+    // argv. This test locks the shift arithmetic and the FD-token alignment
+    // through the public `BwrapView::prepare_launch` path (no spawn needed).
+    use spawn_core::port::ViewedLaunch;
+    use spawn_sandbox::PinnedMountKind;
+    use std::os::fd::AsRawFd;
+
+    let Some(bwrap) = r5_host_resolve_bwrap() else {
+        eprintln!("R6_P1_1_HOST_SHIFT_SKIP: no executable bwrap found");
+        return;
+    };
+    let scratch = crate::Scratch::new("spawn-view-r6-p1-1-host-shift");
+    let secret = scratch.join("home").join("r6-p1-1-host-shift-secret");
+    let (mut view, workspace, codex_home) = codex_fixture(&scratch, None, Some(&secret));
+    view.program = bwrap.clone();
+    let secret_canonical = std::fs::canonicalize(&secret).expect("the secret fixture exists");
+
+    let launch = ViewedLaunch {
+        engine: "codex",
+        workspace: &workspace.display().to_string(),
+        engine_home: &codex_home.display().to_string(),
+        worker_id: Some("w-r6-p1-1-shift"),
+        exit_file: None,
+    };
+
+    // Native plan contract: word 0 is the program; the pin index names the
+    // `--ro-bind <shared-empty> <canonical-secret>` triple in that full vector.
+    let native = view
+        .plan_native(&launch)
+        .expect("native plan with the secret MaskFile pin");
+    assert_eq!(native.argv[0], view.program.as_os_str());
+    let pin = native
+        .pinned_mounts
+        .iter()
+        .find(|p| p.kind == PinnedMountKind::MaskFile && p.dst == secret_canonical)
+        .expect("one MaskFile pin at the canonical secret destination");
+    let native_index = pin
+        .argv_index
+        .expect("host-emitted pins carry an argv_index against the native argv");
+    assert_eq!(
+        native.argv[native_index],
+        OsStr::new("--ro-bind"),
+        "the recorded native index must point at the MaskFile --ro-bind token"
+    );
+    assert_eq!(native.argv[native_index + 1], pin.src.as_os_str());
+    assert_eq!(native.argv[native_index + 2], pin.dst.as_os_str());
+    let pair_position = native
+        .argv
+        .windows(3)
+        .position(|w| {
+            w[0] == OsStr::new("--ro-bind")
+                && w[1] == pin.src.as_os_str()
+                && w[2] == pin.dst.as_os_str()
+        })
+        .expect("the native mask triple is present");
+    assert_eq!(pair_position, native_index);
+
+    // Public prepare path: projected argv drops the program word, the index
+    // shifts down by one, and the indexed splice installs the FD window.
+    let prepared = view
+        .prepare_launch(&launch)
+        .expect("prepare_launch splices the shifted host pin slot");
+    let args: Vec<OsString> = prepared.command.get_args().map(OsStr::to_owned).collect();
+    let window_start = args
+        .windows(5)
+        .position(|w| {
+            w[0] == OsStr::new("--perms")
+                && w[1] == OsStr::new("0444")
+                && w[2] == OsStr::new("--ro-bind-data")
+                && w[4] == secret_canonical.as_os_str()
+        })
+        .expect("the spliced host --perms 0444 --ro-bind-data <fd> <dst> window");
+    assert_eq!(
+        window_start,
+        native_index - 1,
+        "removing the native program word shifts the pin slot by exactly one"
+    );
+    let window = &args[window_start..window_start + 5];
+    let fd_token = window[3].clone();
+
+    let (_command, files) = prepared.into_parts();
+    assert_eq!(
+        files.len(),
+        1,
+        "the single secret pin keeps one File descriptor"
+    );
+    assert_eq!(
+        fd_token.to_string_lossy().as_ref(),
+        files[0].as_raw_fd().to_string(),
+        "the spliced FD token must name the retained pin File"
+    );
+    assert!(
+        !args.windows(3).any(|w| {
+            w[0] == OsStr::new("--ro-bind")
+                && w[1] == pin.src.as_os_str()
+                && w[2] == pin.dst.as_os_str()
+        }),
+        "the indexed MaskFile path triple must have been replaced by the FD window"
+    );
+    eprintln!(
+        "R6_P1_1_HOST_PIN_INDEX_SHIFT_OK native_index={native_index} projected_start={window_start} fd={}",
         fd_token.to_string_lossy()
     );
 }

@@ -78,6 +78,15 @@ pub struct PinnedMount {
     pub uid: u32,
     /// `st_mode` of the source inode (full mode bits).
     pub mode: u32,
+    /// Exact 0-based index of the `--ro-bind` token of this pin's path-bind
+    /// triple inside [`ExecutionPlan::argv`] (Codex R6 P1-1).
+    ///
+    /// Recorded at emit time against the raw bwrap argument vector and then
+    /// shifted by the systemd wrapper prefix when a cgroup scope wraps the
+    /// stream. `None` only for pins deserialized from pre-R6 plans; launch
+    /// rewriting then falls back to a rightmost `(src, dst)` window search.
+    #[serde(default)]
+    pub argv_index: Option<usize>,
 }
 
 /// Classification of a generic bind source captured while planning an
@@ -124,13 +133,48 @@ pub enum AuditedSourceKind {
         /// `st_ino` of the followed target directory.
         target_ino: u64,
     },
+    /// A symlink pointing at a regular file (Codex R6 P1-4).
+    ///
+    /// The link itself is re-lstat'd at launch and its exact `read_link`
+    /// spelling compared; the followed regular file keeps the recorded
+    /// `(target_dev, target_ino)` identity.
+    SymlinkToFile {
+        /// Raw symlink target string as returned by `read_link`.
+        link_target: PathBuf,
+        /// `st_dev` of the followed regular file.
+        target_dev: u64,
+        /// `st_ino` of the followed regular file.
+        target_ino: u64,
+    },
+    /// A symlink whose target does not exist at plan time (Codex R6 P1-4).
+    ///
+    /// Launch verification requires the link to still be a symlink with the
+    /// same target spelling and the target to still be absent.
+    DanglingSymlink {
+        /// Raw symlink target string as returned by `read_link`.
+        link_target: PathBuf,
+    },
+    /// A non-socket special node (FIFO, character/block device) or a symlink
+    /// to one (Codex R6 P1-4). `category` is the stable classification token
+    /// (`fifo`, `char_device`, `block_device`, `symlink_to_fifo`, ...).
+    SpecialNode {
+        /// Stable file-type category token.
+        category: String,
+    },
+    /// A directory record serialized by pre-R6 code: the JSON carries
+    /// top-level `dev`/`ino` and no `kind` field (Codex R6 P2-2).
+    ///
+    /// Verification compares against [`AuditedDir::dev`]/[`AuditedDir::ino`]
+    /// rather than the zero identity of the old default variant.
+    LegacyDirectory,
 }
 
 impl Default for AuditedSourceKind {
-    /// Older serialized records (pre-R5) only described directory trees;
-    /// their identity lives in the top-level [`AuditedDir::dev`]/[`AuditedDir::ino`].
+    /// Missing `kind` in a serialized record means a pre-R6 directory audit
+    /// whose identity lives in the top-level [`AuditedDir::dev`]/
+    /// [`AuditedDir::ino`] fields (Codex R6 P2-2).
     fn default() -> Self {
-        Self::Directory { dev: 0, ino: 0 }
+        Self::LegacyDirectory
     }
 }
 
@@ -180,6 +224,24 @@ pub struct AuditedDir {
     /// escapes into protected roots (Codex R5 P2-4).
     #[serde(default)]
     pub approved_root: Option<PathBuf>,
+    /// Whether launch verification must re-walk the tree for Unix sockets
+    /// (Codex R6 P1-4). Defaults to `true` for records serialized before R6;
+    /// gate profiles planned with `mask_host_sockets = false` record `false`
+    /// because no socket audit ran at plan time.
+    #[serde(default = "default_true")]
+    pub check_sockets: bool,
+    /// Whether the `.cargo/bin` PATH-separator carve-out may apply to this
+    /// bind's credential/source audit (Codex R6 P1-5). `true` only for
+    /// read-only `RoBind`/`RoBindTry` sources; writable `RwBind` records and
+    /// workspace validation always carry `false`.
+    #[serde(default)]
+    pub allow_cargo_exception: bool,
+}
+
+/// Serde default for [`AuditedDir::check_sockets`]: older records always ran
+/// the socket walk.
+fn default_true() -> bool {
+    true
 }
 
 /// Deterministic, shell-free execution plan produced by a [`SandboxBackend`].
@@ -387,13 +449,18 @@ fn open_pinned_mask_fd(pin: &PinnedMount) -> Result<std::fs::File, SandboxError>
 }
 
 /// Rewrite one MaskFile path-bind argv triple into the descriptor-passing
-/// five-token form (Codex R5 P1-1).
+/// five-token form (Codex R5 P1-1; R6 P1-1 rightmost fallback).
 ///
 /// The exact `(src, dst)` pair is matched as a contiguous
 /// `--ro-bind <src> <dst>` window; the window is replaced with
 /// `--perms 0444 --ro-bind-data <fd> <dst>`. Matching by the full pair (rather
 /// than by source alone) lets two pins that share a source but bind to
 /// distinct destinations each rewrite their own slot with their own FD.
+///
+/// The RIGHTMOST match is chosen for legacy pins without a recorded
+/// [`PinnedMount::argv_index`]: when a generic `RoBind { src: S, dst: D }`
+/// precedes a `MaskFile { empty_file: S, dst: D }` (same pair), the MaskFile
+/// triple is the later window and must be the one rewritten (Codex R6 P1-1).
 #[cfg(unix)]
 fn rewrite_mask_slot_to_fd(
     argv: &mut Vec<OsString>,
@@ -403,7 +470,7 @@ fn rewrite_mask_slot_to_fd(
 ) -> Result<(), SandboxError> {
     let src_os: &OsStr = src.as_os_str();
     let dst_os: &OsStr = dst.as_os_str();
-    let position = argv.windows(3).position(|window| {
+    let position = argv.windows(3).rposition(|window| {
         window[0] == OsStr::new("--ro-bind")
             && window[1].as_os_str() == src_os
             && window[2].as_os_str() == dst_os
@@ -416,6 +483,43 @@ fn rewrite_mask_slot_to_fd(
             dst.display()
         )));
     };
+    splice_mask_fd_tokens(argv, index, dst, raw_fd);
+    Ok(())
+}
+
+/// Replace the three tokens at `index..index + 3` (strictly verified to be
+/// the `--ro-bind <src> <dst>` triple of this pin) with the five
+/// descriptor-passing tokens (Codex R6 P1-1).
+#[cfg(unix)]
+fn splice_mask_slot_at_index(
+    argv: &mut Vec<OsString>,
+    index: usize,
+    src: &Path,
+    dst: &Path,
+    raw_fd: i32,
+) -> Result<(), SandboxError> {
+    let aligned = argv.get(index..index + 3).is_some_and(|window| {
+        window[0] == OsStr::new("--ro-bind")
+            && window[1].as_os_str() == src.as_os_str()
+            && window[2].as_os_str() == dst.as_os_str()
+    });
+    if !aligned {
+        return Err(SandboxError::BackendValidation(format!(
+            "pinned mask `{}` -> `{}` recorded argv index {index} but the window there is \
+             not the expected `--ro-bind <src> <dst>` triple; refusing to rewrite the wrong \
+             mount slot",
+            src.display(),
+            dst.display()
+        )));
+    }
+    splice_mask_fd_tokens(argv, index, dst, raw_fd);
+    Ok(())
+}
+
+/// Splice the five `--perms 0444 --ro-bind-data <fd> <dst>` tokens over the
+/// three-token window starting at `index`.
+#[cfg(unix)]
+fn splice_mask_fd_tokens(argv: &mut Vec<OsString>, index: usize, dst: &Path, raw_fd: i32) {
     argv.splice(
         index..index + 3,
         [
@@ -426,7 +530,42 @@ fn rewrite_mask_slot_to_fd(
             dst.as_os_str().to_owned(),
         ],
     );
-    Ok(())
+}
+
+/// Rewrite the separate-word `--unit <name>` value in a cloned argv to a fresh
+/// per-launch scope name (Codex R6 P2-3).
+///
+/// The compiled [`crate::limits::CgroupV2Plan::scope_name`] stays stable for
+/// plan assertions; every [`ExecutionPlan::prepare_launch`] /
+/// [`ExecutionPlan::build_command`] clone mints a new unit so two launches of
+/// the SAME [`ExecutionPlan`] never request the same transient systemd scope.
+/// The `--unit` word only ever appears in the systemd prefix as two separate
+/// tokens (the `--slice=`/`--property=` options use `=` forms).
+fn remint_cgroup_unit(argv: &mut [OsString]) {
+    let Some(position) = argv
+        .windows(2)
+        .position(|window| window[0] == OsStr::new("--unit"))
+    else {
+        return;
+    };
+    let Some(value) = argv.get_mut(position + 1) else {
+        return;
+    };
+    let compiled = value.to_string_lossy().into_owned();
+    *value = OsString::from(crate::limits::remint_scope_unit(&compiled));
+}
+
+/// One opened MaskFile descriptor awaiting its argv slot rewrite.
+#[cfg(unix)]
+struct MaskSlot {
+    /// Recorded index of the pin's `--ro-bind` token in the plan argv.
+    argv_index: Option<usize>,
+    /// Mask source path (must equal the triple's source word).
+    src: PathBuf,
+    /// Sandbox destination (must equal the triple's destination word).
+    dst: PathBuf,
+    /// Raw open FD number embedded in the rewritten argv.
+    raw_fd: i32,
 }
 
 impl ExecutionPlan {
@@ -478,10 +617,11 @@ impl ExecutionPlan {
     pub fn prepare_launch(&self) -> Result<PreparedLaunch, SandboxError> {
         self.verify_pinned_mounts()?;
         let mut pinned_files = Vec::with_capacity(self.pinned_mounts.len());
-        // Unix descriptor-pinning tokens: (slot source, slot destination, raw
-        // FD number embedded in the rewritten argv).
+        // Unix descriptor-pinning slots: each MaskFile pin's recorded argv
+        // index (when known), its exact `(src, dst)` triple, and the raw FD
+        // number embedded in the rewritten argv.
         #[cfg(unix)]
-        let mut fd_slots: Vec<(PathBuf, PathBuf, i32)> = Vec::new();
+        let mut mask_slots: Vec<MaskSlot> = Vec::new();
         for pin in &self.pinned_mounts {
             if pin.kind != PinnedMountKind::MaskFile {
                 continue;
@@ -498,7 +638,12 @@ impl ExecutionPlan {
                         pin.src.display()
                     ))
                 })?;
-                fd_slots.push((pin.src.clone(), pin.dst.clone(), raw_fd));
+                mask_slots.push(MaskSlot {
+                    argv_index: pin.argv_index,
+                    src: pin.src.clone(),
+                    dst: pin.dst.clone(),
+                    raw_fd,
+                });
                 pinned_files.push(file);
             }
             #[cfg(not(unix))]
@@ -514,9 +659,29 @@ impl ExecutionPlan {
             }
         }
         let mut argv = self.argv.clone();
+        // Codex R6 P2-3: mint a fresh per-launch systemd scope unit even when
+        // this same ExecutionPlan is prepared more than once.
+        remint_cgroup_unit(&mut argv);
         #[cfg(unix)]
-        for (src, dst, raw_fd) in &fd_slots {
-            rewrite_mask_slot_to_fd(&mut argv, src, dst, *raw_fd)?;
+        {
+            // Indexed slots and legacy index-less pins are partitioned first.
+            let (indexed, legacy): (Vec<MaskSlot>, Vec<MaskSlot>) = mask_slots
+                .into_iter()
+                .partition(|slot| slot.argv_index.is_some());
+            // Indexed slots are spliced in DESCENDING argv-index order so
+            // replacing 3 tokens with 5 at a higher index never shifts the
+            // window of a lower-index pin (Codex R6 P1-1).
+            let mut indexed = indexed;
+            indexed.sort_by_key(|slot| std::cmp::Reverse(slot.argv_index.unwrap_or(0)));
+            for slot in indexed {
+                let index = slot.argv_index.unwrap_or(0);
+                splice_mask_slot_at_index(&mut argv, index, &slot.src, &slot.dst, slot.raw_fd)?;
+            }
+            // Pre-R6 serialized pins without an index fall back to the
+            // rightmost exact `(src, dst)` window search.
+            for slot in legacy {
+                rewrite_mask_slot_to_fd(&mut argv, &slot.src, &slot.dst, slot.raw_fd)?;
+            }
         }
         let mut command = std::process::Command::new(&self.program);
         command.args(&argv);
@@ -526,7 +691,7 @@ impl ExecutionPlan {
         // embedded in argv; the kernel keeps them open across execve and
         // bwrap consumes them via `--ro-bind-data`. Rust 1.95 removed
         // `CommandExt::close_fds`; the default spawn path preserves
-        // non-CLOEXEC descriptors (proven by the R5 real-bwrap pin test).
+        // non-CLOEXEC descriptors (proven by the R5/R6 real-bwrap pin tests).
         Ok(PreparedLaunch {
             command,
             pinned_files,
@@ -544,8 +709,12 @@ impl ExecutionPlan {
     /// should use [`ExecutionPlan::prepare_launch`] instead.
     pub fn build_command(&self) -> Result<std::process::Command, SandboxError> {
         self.verify_pinned_mounts()?;
+        // Codex R6 P2-3: each command build mints a fresh `--unit` value so
+        // repeated launches of one plan never reuse a transient scope name.
+        let mut argv = self.argv.clone();
+        remint_cgroup_unit(&mut argv);
         let mut command = std::process::Command::new(&self.program);
-        command.args(&self.argv);
+        command.args(&argv);
         command.env_clear();
         command.envs(&self.env);
         Ok(command)

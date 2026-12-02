@@ -24,8 +24,8 @@ pub use isolation::{
     UserNamespacePolicy,
 };
 pub use limits::{
-    CgroupV2Plan, ResourceLimits, format_cpu_quota_percent_exact, unique_scope_name,
-    validate_cpu_bandwidth,
+    CgroupV2Plan, ResourceLimits, format_cpu_quota_percent_exact, remint_scope_unit,
+    unique_scope_name, validate_cpu_bandwidth,
 };
 pub use microvm::{
     FirecrackerConfigBundle, MicroVmBackend, MicroVmConfig, RootfsMode, VmHypervisor,
