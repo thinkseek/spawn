@@ -218,7 +218,8 @@ pub enum NativeSession<'a> {
     /// A new session the engine names itself (agy, Codex) or, for an
     /// engine the Bridge names, none named yet.
     Unnamed,
-    /// A new session with the id the Bridge assigned ([`AgentDriver::new_session_id`]).
+    /// A new session with the id the Bridge assigned via [`AgentDriver`]'s
+    /// `new_session_id` helper.
     New(&'a str),
     /// The earlier session with this id, resumed.
     Resume(&'a str),

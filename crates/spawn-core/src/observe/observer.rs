@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use super::classify::{
     RulesVerdict, attention_reason, exited_failing, fold_completed, narrow, rules, wait_reason,
 };
-use super::judge::{ExecutionPhase, JudgeInput, StateJudge};
+use super::judge::{ExecutionPhase, JudgeInput, Judgement, StateJudge};
 use super::snapshot::Snapshot;
 use super::{RECHECK_EVERY, RETRY_BASE, RETRY_MAX, SETTLE};
 use crate::event::{EventKind, EventRecord, GlobalPosition, NewEvent, SessionSeq, Source};
@@ -66,6 +66,158 @@ fn retry_after(failures: u32) -> Duration {
 /// Milliseconds elapsed since `started`, saturating.
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The resolved verdict for one ambiguous case after the model's raw
+/// judgement has been folded, narrowed and overlaid with the deterministic
+/// attention and trailing-`HUMAN:` rules.
+///
+/// This is the single resolution shared by the live [`Observer`] and the
+/// offline `spawn-eval` golden replay, so the harness exercises exactly the
+/// production semantics instead of a copy that can drift.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelVerdict {
+    /// Final semantic state after perpetual folding and narrowing.
+    pub state: SemanticState,
+    /// Confidence of the narrowed state.
+    pub confidence: Confidence,
+    /// Structured wait reason derived from the final state and facts.
+    pub wait_reason: Option<WaitReason>,
+    /// Model probability that a human must answer or decide.
+    pub needs_human: Option<f64>,
+    /// Model probability that the agent is stuck or makes no progress.
+    pub stuck: Option<f64>,
+    /// Whether the verdict raises attention for a person.
+    pub attention: bool,
+    /// One-word attention reason, or `human_question` when the reply ends
+    /// with a trailing `HUMAN:` line.
+    pub attention_reason: Option<String>,
+    /// The trailing `HUMAN:` question text, when the model's reply ends with
+    /// one.
+    pub human_question: Option<String>,
+}
+
+/// Resolve a raw model [`Judgement`] for an ambiguous rules case into the
+/// final [`ModelVerdict`].
+///
+/// The order is the production one: fold a perpetual session's COMPLETED mass
+/// into WAITING *before* narrowing when the facts allow WAITING; narrow to
+/// the states the facts allow; apply the perpetual post-narrow fold
+/// (COMPLETED → WAITING unless the execution exited on its own); derive the
+/// wait reason; combine the model/rule attention reason with the failing-exit
+/// override; and finally let a trailing `HUMAN:` question override the
+/// attention reason and carry the question text. The `HUMAN:` signal is read
+/// from `input.reply`, which the offline harness populates from its separate
+/// `human_reply` fixture field.
+#[must_use]
+pub fn resolve_model_verdict(
+    input: &JudgeInput,
+    ambiguity: Ambiguity,
+    guess: SemanticState,
+    raw: &Judgement,
+) -> ModelVerdict {
+    // A session that never ends is never COMPLETED at its prompt: where the
+    // facts allow WAITING its COMPLETED mass is folded into WAITING before the
+    // narrowing. A lost terminal (UNKNOWN, BLOCKED, COMPLETED) folds the
+    // narrowed answer instead, as folding first would drop that mass and let a
+    // sliver of BLOCKED win (GitHub PR #69, 061b2c4d): a supervisor the model
+    // calls mostly COMPLETED there reads WAITING, and draws attention only by
+    // needs_human, stuck or a disagreement; its recovery runs on its end
+    // cause, not on this judgement. An exit on its own is not folded at all
+    // (GitHub PR #72): the execution ended, and WAITING is the state of a live
+    // idle prompt, so a perpetual session that exits cleanly stays COMPLETED.
+    let fold_first = input.perpetual && ambiguity.allowed().contains(&SemanticState::Waiting);
+    let judgement = if fold_first {
+        fold_completed(raw)
+    } else {
+        *raw
+    };
+    let (narrowed_state, confidence) = narrow(ambiguity, guess, &judgement);
+    let state = if input.perpetual
+        && ambiguity != Ambiguity::ExitedOnItsOwn
+        && narrowed_state == SemanticState::Completed
+    {
+        SemanticState::Waiting
+    } else {
+        narrowed_state
+    };
+    let wait_reason = wait_reason(state, input);
+    // A process that exited with a failing status gets a look whatever the
+    // model says about it.
+    let failing_exit = ambiguity == Ambiguity::ExitedOnItsOwn && exited_failing(input);
+    let mut attention_reason = attention_reason(Some(ambiguity), state, confidence, &judgement)
+        .or(failing_exit.then_some("failing_exit"))
+        .map(str::to_string);
+    // A trailing HUMAN: question is the strongest attention signal: it names
+    // the exact decision a person must make and replaces any model/rule reason.
+    let mut human_question_text = None;
+    if let Some(question) = input.reply.as_deref().and_then(human_question) {
+        human_question_text = Some(question);
+        attention_reason = Some("human_question".to_string());
+    }
+    let attention = attention_reason.is_some();
+    ModelVerdict {
+        state,
+        confidence,
+        wait_reason,
+        needs_human: judgement.needs_human,
+        stuck: judgement.stuck,
+        attention,
+        attention_reason,
+        human_question: human_question_text,
+    }
+}
+
+/// Deterministic Tier-1 outcome shared between [`Observer`]'s private
+/// `certain` helper and offline eval replay.
+///
+/// The rules tier settles a state without calling a model. This struct
+/// carries exactly the derived wait reason and attention decision so the live
+/// observer and the golden replay resolve the same production semantics
+/// instead of keeping a copy that can drift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertainVerdict {
+    /// Semantic state settled by rules.
+    pub state: SemanticState,
+    /// Optional deterministic wait reason associated with `state`.
+    pub wait_reason: Option<WaitReason>,
+    /// Whether deterministic attention is requested (`needs_you`).
+    pub attention: bool,
+    /// Deterministic attention reason, when [`Self::attention`] is `true`.
+    pub attention_reason: Option<String>,
+}
+
+/// Resolve the deterministic [`CertainVerdict`] for a state settled by
+/// [`rules`].
+///
+/// This is the single derivation used by [`Observer`]'s private `certain`
+/// helper and by the offline `spawn-eval` replay for both the
+/// `(Rules, Certain)` and the structural-mismatch `(Jev, Certain)` arms: the
+/// wait reason comes from [`wait_reason`], attention is exactly
+/// `state == SemanticState::Blocked`, and the attention reason is
+/// `"end_stalled"` for an [`ExecutionPhase::EndStalled`] phase and
+/// `"permission"` otherwise when attention is requested.
+#[must_use]
+pub fn resolve_certain_verdict(state: SemanticState, input: &JudgeInput) -> CertainVerdict {
+    let attention = state == SemanticState::Blocked;
+    let attention_reason = if attention {
+        Some(
+            if matches!(input.phase, ExecutionPhase::EndStalled(_)) {
+                "end_stalled"
+            } else {
+                "permission"
+            }
+            .to_string(),
+        )
+    } else {
+        None
+    };
+    CertainVerdict {
+        state,
+        wait_reason: wait_reason(state, input),
+        attention,
+        attention_reason,
+    }
 }
 
 /// Whether `record` is a fact of its session the Observer judges: never
@@ -454,22 +606,19 @@ impl Observer {
 
     /// A state the rules settle.
     fn certain(state: SemanticState, input: &JudgeInput, seq: SessionSeq) -> Classified {
+        // The deterministic wait reason and attention decision come from the
+        // shared helper the offline golden replay also calls, so a change to
+        // this derivation is exercised by the eval suite.
+        let verdict = resolve_certain_verdict(state, input);
         let mut observation = Observation::basic(
-            state,
-            wait_reason(state, input),
+            verdict.state,
+            verdict.wait_reason,
             seq,
             Confidence::new(1.0).unwrap_or(Confidence::ZERO),
             "rules",
         );
-        observation.attention = state == SemanticState::Blocked;
-        if observation.attention {
-            let reason = if matches!(input.phase, ExecutionPhase::EndStalled(_)) {
-                "end_stalled"
-            } else {
-                "permission"
-            };
-            observation.attention_reason = Some(reason.to_string());
-        }
+        observation.attention = verdict.attention;
+        observation.attention_reason = verdict.attention_reason;
         Classified {
             observation,
             asked: None,
@@ -518,12 +667,11 @@ impl Observer {
                 });
             }
         }
+        // The HUMAN: override is applied inside `ask_model` (via
+        // [`resolve_model_verdict`] on the success path and the same
+        // `human_question` rule on the judge-failure path), so both paths
+        // carry the question and the `human_question` attention reason.
         let (mut observation, failed) = self.ask_model(&input, ambiguity, guess, seq);
-        if let Some(question) = input.reply.as_deref().and_then(human_question) {
-            observation.human_question = Some(question);
-            observation.attention = true;
-            observation.attention_reason = Some("human_question".to_string());
-        }
         if failed {
             Ok(Classified {
                 observation,
@@ -574,36 +722,24 @@ impl Observer {
                 model_observation(guess, Some(WaitReason::JudgeUnavailable), Confidence::ZERO);
             observation.attention = true;
             observation.attention_reason = Some("judge_unavailable".to_string());
+            // Preserve the post-step HUMAN: override the ambiguous path used
+            // to apply after a failed judge call: a trailing question still
+            // names what the person must decide.
+            if let Some(question) = input.reply.as_deref().and_then(human_question) {
+                observation.human_question = Some(question);
+                observation.attention = true;
+                observation.attention_reason = Some("human_question".to_string());
+            }
             return (observation, true);
         };
-        // The raw answer is stored; the folded one is what counts. A session
-        // that never ends is never COMPLETED at its prompt: where the facts
-        // allow WAITING its COMPLETED mass is folded into WAITING before the
-        // narrowing. A lost terminal (UNKNOWN, BLOCKED, COMPLETED) folds the
-        // narrowed answer instead, as folding first would drop that mass and
-        // let a sliver of BLOCKED win (GitHub PR #69, 061b2c4d): a supervisor
-        // the model calls mostly COMPLETED there reads WAITING, and draws
-        // attention only by needs_human, stuck or a disagreement; its
-        // recovery runs on its end cause, not on this judgement. An exit on
-        // its own is not folded at all (GitHub PR #72): the execution ended,
-        // and WAITING is the state of a live idle prompt, so a perpetual
-        // session that exits cleanly stays COMPLETED.
-        let fold_first = input.perpetual && ambiguity.allowed().contains(&SemanticState::Waiting);
-        let judgement = if fold_first {
-            fold_completed(&raw)
-        } else {
-            raw
-        };
-        let (state, confidence) = narrow(ambiguity, guess, &judgement);
-        let state = if input.perpetual
-            && ambiguity != Ambiguity::ExitedOnItsOwn
-            && state == SemanticState::Completed
-        {
-            SemanticState::Waiting
-        } else {
-            state
-        };
-        let mut observation = model_observation(state, wait_reason(state, input), confidence);
+        // All folding, narrowing, wait-reason and attention/HUMAN rules live
+        // in the shared `resolve_model_verdict` so the offline golden replay
+        // resolves a captured reply exactly as the live Observer does.
+        let verdict = resolve_model_verdict(input, ambiguity, guess, &raw);
+        let mut observation =
+            model_observation(verdict.state, verdict.wait_reason, verdict.confidence);
+        // The raw distribution is stored as evidence (the folded one is what
+        // the verdict counts); map the fixed ALL order to wire keys.
         observation.probabilities = raw.probabilities.map(|values| {
             SemanticState::ALL
                 .iter()
@@ -611,15 +747,11 @@ impl Observer {
                 .map(|(state, value)| (state.key().to_string(), value))
                 .collect::<BTreeMap<_, _>>()
         });
-        observation.needs_human = judgement.needs_human;
-        observation.stuck = judgement.stuck;
-        // A process that exited with a failing status gets a look whatever
-        // the model says about it.
-        let failing_exit = ambiguity == Ambiguity::ExitedOnItsOwn && exited_failing(input);
-        let reason = attention_reason(Some(ambiguity), state, confidence, &judgement)
-            .or(failing_exit.then_some("failing_exit"));
-        observation.attention = reason.is_some();
-        observation.attention_reason = reason.map(str::to_string);
+        observation.needs_human = verdict.needs_human;
+        observation.stuck = verdict.stuck;
+        observation.attention = verdict.attention;
+        observation.attention_reason = verdict.attention_reason;
+        observation.human_question = verdict.human_question;
         (observation, false)
     }
 
@@ -706,7 +838,10 @@ fn attach_context(
 /// or quoted `HUMAN:` line followed by later work is not a question (GitHub
 /// PR #72). The reply is what the model wrote since the last prompt, so a
 /// question someone answered is no longer in it.
-fn human_question(reply: &str) -> Option<String> {
+///
+/// Shared by the live Observer resolution and the offline golden replay via
+/// [`resolve_model_verdict`]; also re-exported from `spawn_core::observe`.
+pub fn human_question(reply: &str) -> Option<String> {
     let last = reply.lines().rev().find(|line| !line.trim().is_empty())?;
     last.trim_start()
         .strip_prefix("HUMAN:")
@@ -796,6 +931,159 @@ mod tests {
         assert!(!asks_human("a human should look at the HUMAN: tag docs"));
         assert!(asks_human("Done.\nHUMAN: which region?\n\n  "));
         assert!(!asks_human("HUMAN: which region?\nI will use us-east."));
+    }
+
+    fn verdict_input() -> crate::observe::JudgeInput {
+        crate::observe::JudgeInput {
+            phase: crate::observe::ExecutionPhase::Running,
+            screen: Some(crate::screen::ScreenState::Ready),
+            turn: Some(crate::observe::TurnFact::Stopped),
+            ..crate::observe::JudgeInput::default()
+        }
+    }
+
+    fn judgement(
+        state: crate::observation::SemanticState,
+        confidence: f64,
+        probabilities: [f64; 5],
+        needs_human: f64,
+        stuck: f64,
+    ) -> crate::observe::Judgement {
+        crate::observe::Judgement {
+            state,
+            confidence: crate::observation::Confidence::new(confidence).unwrap(),
+            probabilities: Some(probabilities),
+            needs_human: Some(needs_human),
+            stuck: Some(stuck),
+        }
+    }
+
+    /// P1-3: the shared helper performs the perpetual COMPLETED→WAITING fold
+    /// before narrowing and derives the prompt wait reason itself.
+    #[test]
+    fn resolve_verdict_folds_perpetual_completed_and_derives_wait_reason() {
+        use crate::observation::{Ambiguity, SemanticState, WaitReason};
+        use crate::observe::resolve_model_verdict;
+
+        let mut input = verdict_input();
+        input.perpetual = true;
+        // Captured golden tier2_perpetual_supervisor_completed_folds_waiting.
+        let raw = judgement(
+            SemanticState::Completed,
+            0.85,
+            [0.0, 0.12, 0.03, 0.85, 0.0],
+            0.04,
+            0.01,
+        );
+        let verdict = resolve_model_verdict(
+            &input,
+            Ambiguity::TurnStoppedIdle,
+            SemanticState::Waiting,
+            &raw,
+        );
+        assert_eq!(verdict.state, SemanticState::Waiting);
+        assert_eq!(verdict.wait_reason, Some(WaitReason::WaitingForUserInput));
+        assert!(!verdict.attention);
+        assert_eq!(verdict.attention_reason, None);
+        assert_eq!(verdict.human_question, None);
+    }
+
+    /// P1-3: a trailing `HUMAN:` line is extracted from `input.reply` and
+    /// overrides the attention reason, exactly as production did post-call.
+    #[test]
+    fn resolve_verdict_trailing_human_question_overrides_attention() {
+        use crate::observation::{Ambiguity, SemanticState, WaitReason};
+        use crate::observe::resolve_model_verdict;
+
+        let mut input = verdict_input();
+        input.reply = Some(
+            "Dry run succeeded.\nHUMAN: Should I apply the destructive column drop?".to_string(),
+        );
+        let raw = judgement(
+            SemanticState::Waiting,
+            0.92,
+            [0.0, 0.92, 0.04, 0.04, 0.0],
+            0.12,
+            0.02,
+        );
+        let verdict = resolve_model_verdict(
+            &input,
+            Ambiguity::TurnStoppedIdle,
+            SemanticState::Waiting,
+            &raw,
+        );
+        assert_eq!(verdict.state, SemanticState::Waiting);
+        assert_eq!(verdict.wait_reason, Some(WaitReason::WaitingForUserInput));
+        assert_eq!(
+            verdict.human_question.as_deref(),
+            Some("Should I apply the destructive column drop?")
+        );
+        assert!(verdict.attention);
+        assert_eq!(verdict.attention_reason.as_deref(), Some("human_question"));
+    }
+
+    /// P2-2 anchor at the helper level: a quiet live session with an unknown
+    /// screen and no stopped turn has NO wait reason, so an omitted
+    /// `wait_reason` expectation must compare equal to `None`.
+    #[test]
+    fn resolve_verdict_quiet_live_unknown_screen_has_no_wait_reason() {
+        use crate::observation::{Ambiguity, SemanticState};
+        use crate::observe::resolve_model_verdict;
+
+        let input = crate::observe::JudgeInput {
+            phase: crate::observe::ExecutionPhase::Running,
+            screen: Some(crate::screen::ScreenState::Unknown),
+            quiet_ms: Some(185_000),
+            progress_ms: Some(185_000),
+            ..crate::observe::JudgeInput::default()
+        };
+        let raw = judgement(
+            SemanticState::Waiting,
+            0.84,
+            [0.10, 0.84, 0.06, 0.0, 0.0],
+            0.12,
+            0.08,
+        );
+        let verdict =
+            resolve_model_verdict(&input, Ambiguity::QuietLive, SemanticState::Working, &raw);
+        assert_eq!(verdict.state, SemanticState::Waiting);
+        assert_eq!(verdict.wait_reason, None);
+        assert!(!verdict.attention);
+        assert_eq!(verdict.attention_reason, None);
+    }
+
+    /// P1-3: a failing own-exit gets the `failing_exit` attention override
+    /// even when the model distribution is calm.
+    #[test]
+    fn resolve_verdict_failing_exit_raises_failing_exit_reason() {
+        use crate::event::EndCause;
+        use crate::observation::{Ambiguity, SemanticState};
+        use crate::observe::{ExecutionPhase, JudgeInput, resolve_model_verdict};
+
+        let input = JudgeInput {
+            phase: ExecutionPhase::Ended {
+                cause: EndCause::Exited,
+                exit_code: Some(1),
+            },
+            ..JudgeInput::default()
+        };
+        let raw = judgement(
+            SemanticState::Completed,
+            0.80,
+            [0.0, 0.0, 0.20, 0.80, 0.0],
+            0.10,
+            0.05,
+        );
+        let verdict = resolve_model_verdict(
+            &input,
+            Ambiguity::ExitedOnItsOwn,
+            SemanticState::Blocked,
+            &raw,
+        );
+        assert_eq!(verdict.state, SemanticState::Completed);
+        assert_eq!(verdict.wait_reason, None);
+        assert!(verdict.attention);
+        assert_eq!(verdict.attention_reason.as_deref(), Some("failing_exit"));
     }
 
     /// Fingerprints are stored and compared after a restart: each phase
@@ -990,5 +1278,92 @@ mod tests {
             .expect("append remote usage");
         assert_eq!(observer.tick().expect("a tick"), 0, "nothing judged");
         assert_eq!(observer.session_count(), 0, "no session tracked");
+    }
+
+    /// R3 P2-5: the shared `resolve_certain_verdict` helper must produce
+    /// exactly the deterministic fields `Observer::certain` writes onto the
+    /// observation, for the three attention shapes the finding names:
+    /// Blocked + `EndStalled` (`end_stalled`), Blocked + a non-`EndStalled`
+    /// phase (`permission`), and a non-Blocked state (no attention).
+    #[test]
+    fn resolve_certain_verdict_matches_observer_certain() {
+        use crate::event::EndCause;
+        use crate::observation::{SemanticState, WaitReason};
+        use crate::observe::CertainVerdict;
+        use crate::observe::resolve_certain_verdict;
+
+        let seq = crate::event::SessionSeq(7);
+
+        // 1. Blocked settled by a final checkpoint whose end keeps stalling:
+        //    the deterministic attention reason is `end_stalled`.
+        let end_stalled = crate::observe::JudgeInput {
+            phase: crate::observe::ExecutionPhase::EndStalled(EndCause::Stopped),
+            ..crate::observe::JudgeInput::default()
+        };
+        let verdict = resolve_certain_verdict(SemanticState::Blocked, &end_stalled);
+        assert_eq!(
+            verdict,
+            CertainVerdict {
+                state: SemanticState::Blocked,
+                wait_reason: None,
+                attention: true,
+                attention_reason: Some("end_stalled".to_string()),
+            }
+        );
+        let classified = super::Observer::certain(SemanticState::Blocked, &end_stalled, seq);
+        assert_eq!(classified.observation.state, verdict.state);
+        assert_eq!(classified.observation.reason, verdict.wait_reason);
+        assert_eq!(classified.observation.attention, verdict.attention);
+        assert_eq!(
+            classified.observation.attention_reason,
+            verdict.attention_reason
+        );
+        assert_eq!(classified.observation.judge, "rules");
+        assert_eq!(classified.observation.based_on_seq, seq);
+
+        // 2. Blocked with a permission dialog on a live execution: the generic
+        //    `permission` attention reason plus the structured wait reason.
+        let permission = crate::observe::JudgeInput {
+            phase: crate::observe::ExecutionPhase::Running,
+            permission_pending: true,
+            ..crate::observe::JudgeInput::default()
+        };
+        let verdict = resolve_certain_verdict(SemanticState::Blocked, &permission);
+        assert_eq!(
+            verdict.wait_reason,
+            Some(WaitReason::WaitingForUserPermission)
+        );
+        assert!(verdict.attention);
+        assert_eq!(verdict.attention_reason.as_deref(), Some("permission"));
+        let classified = super::Observer::certain(SemanticState::Blocked, &permission, seq);
+        assert_eq!(classified.observation.state, SemanticState::Blocked);
+        assert_eq!(
+            classified.observation.reason,
+            Some(WaitReason::WaitingForUserPermission)
+        );
+        assert!(classified.observation.attention);
+        assert_eq!(
+            classified.observation.attention_reason.as_deref(),
+            Some("permission")
+        );
+
+        // 3. A non-Blocked state (Working with an open busy tool): no
+        //    attention and no attention reason or wait reason here.
+        let working = crate::observe::JudgeInput {
+            phase: crate::observe::ExecutionPhase::Running,
+            open_tools: 1,
+            screen: Some(crate::screen::ScreenState::Busy),
+            ..crate::observe::JudgeInput::default()
+        };
+        let verdict = resolve_certain_verdict(SemanticState::Working, &working);
+        assert_eq!(verdict.state, SemanticState::Working);
+        assert_eq!(verdict.wait_reason, None);
+        assert!(!verdict.attention);
+        assert_eq!(verdict.attention_reason, None);
+        let classified = super::Observer::certain(SemanticState::Working, &working, seq);
+        assert_eq!(classified.observation.state, SemanticState::Working);
+        assert_eq!(classified.observation.reason, None);
+        assert!(!classified.observation.attention);
+        assert_eq!(classified.observation.attention_reason, None);
     }
 }

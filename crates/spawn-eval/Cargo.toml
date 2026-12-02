@@ -1,0 +1,24 @@
+[package]
+name = "spawn-eval"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Offline golden replay evaluation harness for Observer rules and Jev System One prompts."
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+# Do NOT enable serde_json's `preserve_order`: it pulls `indexmap` (and its
+# `hashbrown`/`foldhash`/`equivalent` chain) into Cargo.lock, and those four
+# registry crates are absent from the offline resolution cache that
+# scripts/rsi/gate.sh uses, so offline gate resolution rejects this PR. The
+# wire order of `questions.semantic_state.criteria` is enforced against the
+# RAW request text by the streaming `parse_criteria_keys_strict` visitor
+# (which returns keys in token order and rejects duplicates); the default
+# BTreeMap-backed `serde_json::Map` is therefore sufficient for value checks.
+serde_json = { workspace = true }
+spawn-core = { workspace = true }
+spawn-jev = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
