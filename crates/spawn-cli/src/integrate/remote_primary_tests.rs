@@ -1733,16 +1733,20 @@ fn an_urgent_landing_discards_a_judging_waiting_for_a_node() {
     assert_eq!(world.gate_jobs()[0].1, "fallback_local");
 }
 
-/// A red main: its gate runs the red check on the base first
-/// (`SPAWN_GATE_BASE_CHECK`), which no grant can carry, so a probe of a red
-/// main with the primary path on queues no job: the gate runs here, given
-/// the check, and its pass on the base records `source.main_green`.
+/// A red main: a probe of a candidate on that same still-red main is judged
+/// under RED_UNSOLVED diff semantics (`SPAWN_GATE_RED_UNSOLVED=1` and no
+/// `SPAWN_GATE_BASE_CHECK` — the base pre-check would stop at the red before
+/// building the candidate, the issue #373 dead end). On a route that judges
+/// here the gate runs on this host with that flag; its verdict naming
+/// `base_check` records `source.main_green` and clears the row. The same flag
+/// on the node-required path is covered by
+/// `node_required_sends_a_red_mains_red_unsolved_probe_to_a_node_and_finds_it_green`.
 #[test]
 fn a_gate_on_a_red_main_is_judged_here_and_finds_it_green() {
-    let gate = "echo \"base_check=${SPAWN_GATE_BASE_CHECK-}\" >>\"$(dirname \"$0\")/runs\"\n\
+    let gate = "echo \"base_check=${SPAWN_GATE_BASE_CHECK-} red_unsolved=${SPAWN_GATE_RED_UNSOLVED-}\" >>\"$(dirname \"$0\")/runs\"\n\
                 printf '{\"verdict\":\"accepted\",\"base_check\":\"check-tests.sh\"}\\n' \
                 >\"$SPAWN_GATE_VERDICT\"\n";
-    let mut world = World::new("red_main", gate, Some((false, Duration::from_secs(30))));
+    let mut world = World::new("red_main", gate, None);
     let main =
         crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
             .expect("main")
@@ -1761,30 +1765,16 @@ fn a_gate_on_a_red_main_is_judged_here_and_finds_it_green() {
     // The probe is due at once.
     world.integrator.red_probe_ms = 1;
     std::thread::sleep(Duration::from_millis(5));
-    // A node that would take any job is beating beside the pass.
-    let mut node = world.node("n1");
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stopped = Arc::clone(&stop);
-    let beating = std::thread::spawn(move || {
-        let mut granted = Vec::new();
-        while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
-            granted.extend(node.beat());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        granted
-    });
     world.pass();
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(
-        beating.join().expect("the node").is_empty(),
-        "nothing granted"
+        world.gate_jobs().is_empty(),
+        "a here route queues no gate job"
     );
-    assert!(world.gate_jobs().is_empty(), "no gate job queued");
     let runs = std::fs::read_to_string(world.dir.0.join("runs")).unwrap_or_default();
     assert_eq!(
         runs.lines().collect::<Vec<_>>(),
-        ["base_check=check-tests.sh"],
-        "the local gate, given the red check"
+        ["base_check= red_unsolved=1"],
+        "the local gate is given the red-unsolved flag and no base check"
     );
     let greens = world.ledger.records("source.main_green");
     assert_eq!(greens.len(), 1, "{greens:?}");
@@ -2161,12 +2151,12 @@ fn node_required_with_an_unknown_mode_or_m3a_judges_nothing_here() {
     }
 }
 
-/// AR-5C §3.1 item 1: under `node-required` a red main's gate is queued
-/// for a node with its base check (`SPAWN_GATE_BASE_CHECK` in the grant);
-/// the node's pass on the base finds main green again, and nothing runs
-/// here.
+/// AR-5C §3.1 item 1 and issue #373: under `node-required` a red main's
+/// matching-main probe is queued for a node with `SPAWN_GATE_RED_UNSOLVED=1`
+/// in the grant and no `SPAWN_GATE_BASE_CHECK`; the node's verdict naming the
+/// base check finds main green again, and nothing runs here.
 #[test]
-fn node_required_sends_a_red_mains_base_check_to_a_node_and_finds_it_green() {
+fn node_required_sends_a_red_mains_red_unsolved_probe_to_a_node_and_finds_it_green() {
     let mut world = required_world("required_red", Duration::from_secs(30));
     let main =
         crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
@@ -2206,8 +2196,13 @@ fn node_required_sends_a_red_mains_base_check_to_a_node_and_finds_it_green() {
     world.pass();
     let grant = ran.join().expect("the node");
     assert_eq!(
-        grant["spec"]["env"]["SPAWN_GATE_BASE_CHECK"],
-        "check-tests.sh"
+        grant["spec"]["env"]["SPAWN_GATE_RED_UNSOLVED"], "1",
+        "a matching-main probe is judged under red-unsolved semantics"
+    );
+    assert!(
+        grant["spec"]["env"].get("SPAWN_GATE_BASE_CHECK").is_none(),
+        "the matching-main probe carries no base check: {:?}",
+        grant["spec"]["env"]
     );
     assert_eq!(world.local_runs(), 0, "no gate on this host");
     assert_eq!(world.tripped(), 0, "no build on this host");
@@ -2333,8 +2328,13 @@ fn node_required_keeps_a_base_check_passed_before_a_run_without_a_verdict() {
     world.pass();
     let grant = ran.join().expect("the node");
     assert_eq!(
-        grant["spec"]["env"]["SPAWN_GATE_BASE_CHECK"],
-        "check-tests.sh"
+        grant["spec"]["env"]["SPAWN_GATE_RED_UNSOLVED"], "1",
+        "a matching-main probe is judged under red-unsolved semantics"
+    );
+    assert!(
+        grant["spec"]["env"].get("SPAWN_GATE_BASE_CHECK").is_none(),
+        "the matching-main probe carries no base check: {:?}",
+        grant["spec"]["env"]
     );
     let greens = world.ledger.records("source.main_green");
     assert_eq!(greens.len(), 1, "{greens:?}");

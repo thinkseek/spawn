@@ -1288,7 +1288,8 @@ select jsonb_build_object(
 /// the integrator may judge, land, or hold to its budget, with the brief and
 /// the report a landing's message is written from. Each names `hold`, the
 /// active owner's hold on its source (or null), `red` its source's red main
-/// (`mission_source_reds`: main, scenario, since_ms, latest_ms, probed_ms; or
+/// (`mission_source_reds`: main, scenario, since_ms, latest_ms, probed_ms,
+/// probed_candidates — the candidate SHAs already probed on this red main; or
 /// null), and each task `held_by`. The mission's baseline and each task's
 /// base and candidate are read through the commit map (objective 173): the
 /// commits they are now, after a history rewrite (null for a dropped one),
@@ -1310,7 +1311,8 @@ from (
          (select h.hold from mission_source_holds h where h.source = m.sources ->> 0) as hold,
          (select jsonb_build_object('main', coalesce(rm.now, r.main), 'scenario', r.scenario,
                                     'since_ms', r.since_ms, 'latest_ms', r.red_ms,
-                                    'probed_ms', r.probed_ms)
+                                    'probed_ms', r.probed_ms,
+                                    'probed_candidates', coalesce(r.probed_candidates, '[]'::jsonb))
             from mission_source_reds r
            cross join lateral spawn_commit_now_rows(r.main) rm
            where r.source = m.sources ->> 0) as red,
