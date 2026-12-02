@@ -4399,55 +4399,216 @@ export function isGuardedPolicyMode(mode: SendPolicyMode): boolean {
 }
 
 /**
- * Default delivery policy for ordinary freeform composer text.
+ * Default delivery policy for ordinary freeform composer text on the explicit
+ * `直发`/direct path (and the policy the displayed-screen preflight uses).
  *
- * A styled screen that is blocked or currently presents TUI choices is a
- * prompt the operator is answering: the text must be bound to the screen
- * guard so a stale screen cannot be answered blindly. On a live, unblocked
- * screen with no menu (including the spinner/timer ticks where `agent_status`
- * flips to `working`), `when_unblocked` is the right default — guarding every
- * keystroke against a guard that rotates on every snapshot tick produced
- * false `409 guard_mismatch` refusals. Plain-text-only snapshots cannot carry
- * a guard at all, so they take the ungated policy too.
+ * Every snapshot rendered through the styled terminal path (`styled_vt`)
+ * carries a screen guard, so direct text is bound to the screen on show with
+ * `only_if_guard`. The view pins the guard captured at click time and refuses
+ * inside the serialized action chain if the screen moved before the action's
+ * turn; the guard rotation of live spinner ticks is therefore handled by the
+ * default `自动`/auto queue intent (which sends no guard unless the switch is
+ * on), not by weakening the direct path. Plain-text-only snapshots cannot
+ * carry a guard at all, so they take the ungated `when_unblocked` policy.
  */
 export function defaultSendPolicyMode(snapshot: TuiSnapshot | null): SendPolicyMode {
-  if (
-    snapshot !== null &&
-    snapshot.fidelity.fidelity === "styled_vt" &&
-    (snapshot.agent_status === "blocked" || snapshot.choices.length > 0)
-  ) {
+  if (snapshot !== null && snapshot.fidelity.fidelity === "styled_vt") {
     return "only_if_guard";
   }
   return "when_unblocked";
 }
 
+// ---------------------------------------------------------------------------
+// One-click TUI choices: the chord sequence that activates a rendered choice
+// ---------------------------------------------------------------------------
+
+/**
+ * The choice footer grammar emitted by `crates/spawn-core/src/screen.rs`
+ * (`choice_footer`):
+ *   `Select with numbers [<lo>-<hi>]. Then Enter to submit or Escape to cancel:`
+ * optionally followed by a short (`<= 80` chars) line containing
+ * `Esc to cancel`. The web parser mirrors the Rust grammar exactly so the
+ * click chords match what the TUI actually expects.
+ */
+export const CHOICE_FOOTER_PREFIX = "Select with numbers [";
+export const CHOICE_FOOTER_SUFFIX = "]. Then Enter to submit or Escape to cancel:";
+export const CHOICE_CANCEL_HINT = "Esc to cancel";
+export const CHOICE_CANCEL_HINT_MAX_LEN = 80;
+
+export interface ChoiceFooterRange {
+  lo: number;
+  hi: number;
+}
+
+/** Parse the numeric range out of one footer line. Returns null unless the
+ * line matches the fixed footer grammar with a valid `lo-hi` range and no
+ * trailing text other than an optional cancel hint. */
+export function parseChoiceFooterRange(line: string): ChoiceFooterRange | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith(CHOICE_FOOTER_PREFIX)) return null;
+  const rest = trimmed.slice(CHOICE_FOOTER_PREFIX.length);
+  const end = rest.indexOf(CHOICE_FOOTER_SUFFIX);
+  if (end < 0) return null;
+  const rangeText = rest.slice(0, end).trim();
+  const after = rest.slice(end + CHOICE_FOOTER_SUFFIX.length).trim();
+  if (after.length > 0 && !after.includes(CHOICE_CANCEL_HINT)) return null;
+  const match = /^(\d+)\s*-\s*(\d+)$/.exec(rangeText);
+  if (match === null) return null;
+  const lo = Number(match[1]);
+  const hi = Number(match[2]);
+  if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo < 1 || hi < lo) {
+    return null;
+  }
+  return { lo, hi };
+}
+
+/** Find the active choice footer range in the snapshot's trailing non-empty
+ * plain lines, including the two-line form where a short `Esc to cancel`
+ * hint sits below the footer. Mirrors `choice_footer` in screen.rs. */
+export function choiceFooterRange(lines: readonly string[]): ChoiceFooterRange | null {
+  const nonEmpty = lines.map((line) => line.trim()).filter((line) => line.length > 0);
+  if (nonEmpty.length === 0) return null;
+  const last = nonEmpty[nonEmpty.length - 1];
+  const direct = parseChoiceFooterRange(last);
+  if (direct !== null) return direct;
+  if (nonEmpty.length >= 2) {
+    const hint = last;
+    if (
+      hint.includes(CHOICE_CANCEL_HINT) &&
+      hint.length <= CHOICE_CANCEL_HINT_MAX_LEN
+    ) {
+      const above = parseChoiceFooterRange(nonEmpty[nonEmpty.length - 2]);
+      if (above !== null) return above;
+    }
+  }
+  return null;
+}
+
 /**
  * The guarded key chord sequence that activates one rendered TUI choice when
- * the operator clicks it.
+ * the operator clicks it, resolved against the exact snapshot on show.
  *
- * A clean numeric hotkey (`index` 1..=9 — the only numeric indices the Rust
- * TUI parser emits) is a single digit chord and needs no menu navigation.
- * Otherwise the click is resolved deterministically from the currently
- * highlighted choice: walk Up/Down the menu line order by the positional
- * delta, then confirm with Enter. Returns `null` when the target is not an
- * element of the presented menu or no selected anchor exists to walk from;
- * the caller then surfaces a message instead of sending a blind sequence.
+ * The result is `null` whenever a click-derived sequence would be unsound;
+ * the caller then disables the choice or surfaces guidance to the Keys /
+ * Take over drawer. The rules, in order:
+ *
+ * 1. An active prompt is required (`agent_status === "blocked"` or
+ *    `blocker_visible`); a menu-shaped snapshot that is not a prompt must not
+ *    be answered by a click.
+ * 2. The target must resolve to exactly one snapshot choice by the exact
+ *    `(line_index, index, label)` identity triple — zero or several matches
+ *    means the click belongs to a stale or ambiguous menu.
+ * 3. The target's numeric index must be an integer in `1..=9` (the only
+ *    numeric hotkeys the Rust parser emits) and unique among the snapshot's
+ *    choices. Unnumbered rows are glyph-only selection rows the parser emits
+ *    without a number; arrow-walking them by index is unsound, so they are
+ *    rejected.
+ * 4. Case A — an explicit digit+Enter footer with a `[<lo>-<hi>]` range and
+ *    the target inside it: return `[String(index), "enter"]`. On prompts like
+ *    Claude Code's question/permission menus the digit only moves the
+ *    highlight; Enter submits.
+ * 5. Case B — otherwise, when the numbered choices form a contiguous `1..=N`
+ *    block (`N >= 2`) with exactly one `selected` anchor in the block, walk
+ *    Up/Down the menu line order by the positional delta from the anchor and
+ *    confirm with Enter.
+ * 6. Otherwise `null` (a disabled/unavailable choice; the tooltip guides the
+ *    operator to the Keys / Take over drawer).
  */
 export function choiceClickChords(
-  choices: readonly TuiChoice[],
+  snapshot: TuiSnapshot,
   target: TuiChoice,
 ): string[] | null {
-  const { index } = target;
-  if (typeof index === "number" && Number.isInteger(index) && index >= 1 && index <= 9) {
-    return [String(index)];
+  if (snapshot.agent_status !== "blocked" && !snapshot.blocker_visible) {
+    return null;
   }
-  const targetPos = choices.indexOf(target);
-  const selectedPos = choices.findIndex((choice) => choice.selected);
-  if (targetPos < 0 || selectedPos < 0) return null;
-  const delta = targetPos - selectedPos;
-  if (delta === 0) return ["enter"];
-  const stepKey = delta > 0 ? "down" : "up";
-  return [...Array.from({ length: Math.abs(delta) }, () => stepKey), "enter"];
+
+  const matches = snapshot.choices.filter(
+    (choice) =>
+      choice.line_index === target.line_index &&
+      choice.index === target.index &&
+      choice.label === target.label,
+  );
+  if (matches.length !== 1) return null;
+  const resolved = matches[0];
+
+  const targetIndex = resolved.index;
+  if (
+    targetIndex === null ||
+    !Number.isInteger(targetIndex) ||
+    targetIndex < 1 ||
+    targetIndex > 9
+  ) {
+    return null;
+  }
+  // A duplicated hotkey number makes the digit ambiguous; never guess.
+  if (snapshot.choices.filter((choice) => choice.index === targetIndex).length !== 1) {
+    return null;
+  }
+
+  // Case A: the footer's explicit digit range says digit-then-Enter submits.
+  const footer = choiceFooterRange(snapshot.plain_lines);
+  if (footer !== null && targetIndex >= footer.lo && targetIndex <= footer.hi) {
+    return [String(targetIndex), "enter"];
+  }
+
+  // Case B: a contiguous numbered menu with one highlighted anchor.
+  const numbered = snapshot.choices.filter(
+    (choice): choice is TuiChoice & { index: number } =>
+      typeof choice.index === "number" &&
+      Number.isInteger(choice.index) &&
+      choice.index >= 1 &&
+      choice.index <= 9,
+  );
+  if (numbered.length >= 2) {
+    const sortedIndices = numbered.map((choice) => choice.index).sort((a, b) => a - b);
+    const contiguousOneToN =
+      new Set(sortedIndices).size === sortedIndices.length &&
+      sortedIndices.every((value, position) => value === position + 1);
+    if (contiguousOneToN) {
+      const anchors = numbered.filter((choice) => choice.selected);
+      if (anchors.length === 1) {
+        const anchor = anchors[0];
+        const targetPos = snapshot.choices.indexOf(resolved);
+        const anchorPos = snapshot.choices.indexOf(anchor);
+        const delta = targetPos - anchorPos;
+        if (delta === 0) return ["enter"];
+        const stepKey = delta > 0 ? "down" : "up";
+        return [...Array.from({ length: Math.abs(delta) }, () => stepKey), "enter"];
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Click-time guard pin for a screen-bound action. The handler captures the
+ * guard of the snapshot on show (`clickedGuard`) before the serialized action
+ * chain reaches its turn; the builder calls this with the capabilities bound
+ * to the newest snapshot at link time. Returns a {@link BuildRefusal} when the
+ * action must not leave (guard missing, withheld as stale, or changed to a
+ * later screen), or `null` when the pinned guard is still the live one. The
+ * stale-after-action refusal keeps its `staleGuard` marker so the view shows
+ * the standard stale-guard banner; every other mismatch is a plain failed
+ * action with the caller's "screen changed" message — never a downgrade to an
+ * ungated send.
+ */
+export function pinnedGuardRefusal(
+  capabilities: ActionCapabilities,
+  clickedGuard: string | null,
+  changedMessage: string,
+): BuildRefusal | null {
+  if (
+    clickedGuard !== null &&
+    capabilities.guarded.allowed &&
+    capabilities.guarded.guard === clickedGuard
+  ) {
+    return null;
+  }
+  if (!capabilities.guarded.allowed && capabilities.guarded.reason === "stale_after_action") {
+    return guardRefusal(capabilities.guarded);
+  }
+  return { ok: false, message: changedMessage };
 }
 
 export function buildSendTextAction(params: {

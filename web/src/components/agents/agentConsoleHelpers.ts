@@ -105,9 +105,11 @@ export const MONO_CHAR_ADVANCE_RATIO = 0.6;
 /**
  * Largest half-pixel-stepped monospace font size in
  * [`FIT_FONT_MIN_PX`, `FIT_FONT_MAX_PX`] whose `cols` cells fit
- * `availableWidthPx`. Invalid measurements fall back to the native max size;
- * when even the floor does not fit, the floor is returned and the caller
- * scrolls horizontally.
+ * `availableWidthPx`. The half step is rounded DOWN: rounding to nearest can
+ * step the font half a pixel wider than the measured viewport and let the
+ * widest line tear into horizontal scroll on the Fit mode's own promise.
+ * Invalid measurements fall back to the native max size; when even the floor
+ * does not fit, the floor is returned and the caller scrolls horizontally.
  */
 export function fitScreenFontSize(
   availableWidthPx: number,
@@ -127,8 +129,37 @@ export function fitScreenFontSize(
       ? charAdvanceRatio
       : MONO_CHAR_ADVANCE_RATIO;
   const ideal = availableWidthPx / (cols * ratio);
-  const stepped = Math.round(ideal * 2) / 2;
+  const stepped = Math.floor(ideal * 2) / 2;
   return Math.min(FIT_FONT_MAX_PX, Math.max(FIT_FONT_MIN_PX, stepped));
+}
+
+/**
+ * WAI-ARIA roving-tabindex keyboard movement for a `role="radiogroup"`:
+ * ArrowRight/ArrowDown move one value forward, ArrowLeft/ArrowUp one back,
+ * wrapping at the ends and skipping disabled values. Returns the next value
+ * to select, or `null` when the key is not a radio arrow or every value is
+ * disabled. The caller calls `preventDefault`, changes the selection and
+ * moves focus to the matching radio button.
+ */
+export function nextRadioValue<T extends string>(
+  values: readonly T[],
+  current: T,
+  key: string,
+  isDisabled: (value: T) => boolean = () => false,
+): T | null {
+  const forward = key === "ArrowRight" || key === "ArrowDown";
+  const backward = key === "ArrowLeft" || key === "ArrowUp";
+  if (!forward && !backward) return null;
+  const count = values.length;
+  const start = values.indexOf(current);
+  if (start < 0 || count === 0) return null;
+  for (let step = 1; step <= count; step += 1) {
+    const raw = start + (forward ? step : -step);
+    const index = ((raw % count) + count) % count;
+    const value = values[index];
+    if (!isDisabled(value)) return value;
+  }
+  return null;
 }
 
 export type OriginFilter = "all" | "spawn_managed" | "external";
