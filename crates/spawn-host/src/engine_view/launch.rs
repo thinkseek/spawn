@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use spawn_core::port::{EngineView, ViewedLaunch};
-use spawn_sandbox::MountSpec;
+use spawn_sandbox::{ExecutionPlan, MountSpec, PreparedLaunch};
 
 use super::bwrap::{BwrapView, Mask, NativePlan, Plan};
 use super::contexts::{BindContext, EngineDataPlan, PlannedBinds};
@@ -15,6 +15,21 @@ use super::files::{engine_tmpdir, ensure_dir_0700, make_engine_home};
 use super::paths::{canonical_directory, prospective_canonical};
 use super::program::is_executable;
 use super::targets::prune_nested;
+
+impl Plan {
+    /// Re-verify every identity pin carried by this legacy `Vec<String>`
+    /// plan immediately before the words are handed to the launcher
+    /// (Codex R5 P1-1).
+    ///
+    /// This is the String-path gate: it re-stats the shared `0444` empty
+    /// mask file(s) and socket pins and compares `(dev, ino, uid, mode)`
+    /// against the identity captured while emitting the words. It does NOT
+    /// open live descriptors; callers that need the FD-pinned
+    /// `--ro-bind-data` launch use [`BwrapView::prepare_launch`].
+    pub fn verify_pinned_mounts(&self) -> Result<(), spawn_sandbox::SandboxError> {
+        spawn_sandbox::verify_pinned_mounts_list(&self.pinned_mounts)
+    }
+}
 
 impl BwrapView {
     fn resolve_engine_home_for_plan(
@@ -223,6 +238,66 @@ impl BwrapView {
             command,
         })
     }
+
+    /// Project a native view plan onto the unified
+    /// [`spawn_sandbox::ExecutionPlan`] shape used by
+    /// [`spawn_sandbox::ExecutionPlan::prepare_launch`].
+    ///
+    /// `NativePlan.argv[0]` is the `bwrap` program word (the same
+    /// `self.program` used to construct the view); the remaining words are
+    /// the bwrap arguments, ending in the literal `--` separator. The engine
+    /// view emits its mounts directly through [`super::words`] rather than
+    /// through [`spawn_sandbox::BwrapBackend::plan`], so the unified plan
+    /// carries the identity pins but no [`spawn_sandbox::AuditedDir`]
+    /// records (the view's directory masks are empty tmpfs mounts, not
+    /// audited source trees). The launcher environment is empty on the
+    /// [`std::process::Command`] because every workload environment variable
+    /// is emitted as a bwrap `--setenv` word inside `argv`.
+    fn execution_plan_from_native(&self, mut native: NativePlan) -> ExecutionPlan {
+        let program_word = if native.argv.is_empty() {
+            self.program.as_os_str().to_owned()
+        } else {
+            native.argv.remove(0)
+        };
+        ExecutionPlan {
+            program: PathBuf::from(program_word),
+            argv: native.argv,
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: native.pinned_mounts,
+            audited_dirs: Vec::new(),
+        }
+    }
+
+    /// Plan one engine launch and return a [`PreparedLaunch`] whose MaskFile
+    /// pins are backed by live open descriptors (Codex R5 P1-1).
+    ///
+    /// For every mask pin the unified planner opens the shared `0444` empty
+    /// mask source with `O_RDONLY|O_NOFOLLOW`, re-verifies its identity and
+    /// empty-file contract, clears `FD_CLOEXEC`, and rewrites the matching
+    /// argv slot from `--ro-bind <src> <dst>` to
+    /// `--perms 0444 --ro-bind-data <fd> <dst>`. Each pin keeps its own
+    /// [`std::fs::File`] inside the returned [`PreparedLaunch`]; the caller
+    /// must keep the value alive until `prepared.command` has been spawned.
+    /// After this call returns, unlinking or replacing the host mask path
+    /// cannot change the empty `0444` file bwrap mounts.
+    ///
+    /// The native argv already ends with `--`; append the workload
+    /// (`/bin/sh -c ...` or the engine runner) to `prepared.command` before
+    /// spawning. The legacy string Bridge/pty launch path continues to use
+    /// [`EngineView::wrap`](spawn_core::port::EngineView::wrap), which
+    /// validates the pins but cannot carry live descriptors through the
+    /// string-based [`spawn_core::port::Launch`] descriptor.
+    pub fn prepare_launch(&self, launch: &ViewedLaunch<'_>) -> Result<PreparedLaunch, String> {
+        if !is_executable(&self.program) {
+            return Err(format!("{} is gone", self.program.display()));
+        }
+        let native = self.plan_native(launch)?;
+        let plan = self.execution_plan_from_native(native);
+        plan.prepare_launch().map_err(|error| error.to_string())
+    }
 }
 
 /// Walk native `BwrapView` OsString words (program skipped, `--` stops the
@@ -368,11 +443,22 @@ impl EngineView for BwrapView {
 
     /// [`BwrapView::plan`]'s words; each skipped target said on the
     /// loop's standard error, one line for the launch.
+    ///
+    /// Codex R5 P1-1: before returning the legacy `Vec<String>` words this
+    /// re-runs [`Plan::verify_pinned_mounts`] (the full identity check of
+    /// every mask/socket pin captured while emitting the words), so a swapped
+    /// or tampered shared mask file fails the launch instead of being bound.
+    /// This String path validates pins pre-launch but does NOT pin live
+    /// descriptors; callers that need the FD-backed
+    /// `--ro-bind-data` guarantee (surviving an unlink/replace of the host
+    /// mask path after planning) use [`BwrapView::prepare_launch`].
     fn wrap(&self, launch: &ViewedLaunch<'_>) -> Result<Vec<String>, String> {
         if !is_executable(&self.program) {
             return Err(format!("{} is gone", self.program.display()));
         }
         let plan = self.plan(launch)?;
+        plan.verify_pinned_mounts()
+            .map_err(|error| error.to_string())?;
         if !plan.skipped.is_empty() {
             let said: Vec<String> = plan
                 .skipped

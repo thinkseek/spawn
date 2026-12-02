@@ -245,6 +245,84 @@ pub fn is_generic_token_env(key: &str) -> bool {
     key.to_ascii_uppercase().contains("TOKEN")
 }
 
+/// Append `entry` to `entries` unless an identical path is already present
+/// (order-preserving deduplication by native [`OsStr`] bytes).
+fn append_path_entry(entries: &mut Vec<OsString>, entry: PathBuf) {
+    let entry_os = entry.into_os_string();
+    if !entries
+        .iter()
+        .any(|existing| existing.as_os_str() == entry_os.as_os_str())
+    {
+        entries.push(entry_os);
+    }
+}
+
+/// Build the deterministic `PATH` value for a [`SandboxProfile::gate_build`]
+/// profile (Codex R5 P2-5).
+///
+/// For every approved toolchain path it adds:
+/// - the path itself when its file name is exactly `bin` (an approved
+///   `.cargo/bin` or toolchain `bin` directory);
+/// - its parent directory when the approved path is an exact executable
+///   inside a `bin` directory (for example approving
+///   `.../.cargo/bin/cargo` exposes `.../.cargo/bin`);
+/// - `<path>/bin` when the approved path is an existing directory containing
+///   a `bin` subdirectory (`<dir>/bin`).
+///
+/// It then adds the pinned `rustup_home/bin` shim directory and every
+/// existing `rustup_home/toolchains/*/bin` directory (sorted for
+/// determinism), and finally the fixed system fallback
+/// `/usr/local/bin:/usr/bin:/bin`. Missing directories are skipped so
+/// synthetic fixture paths never produce nonexistent entries; duplicates are
+/// removed while preserving first-seen order. Non-UTF-8 path bytes survive
+/// via [`OsString`] joining with `:`.
+pub(crate) fn gate_build_path(approved: &[PathBuf], rustup_home: &Path) -> OsString {
+    let mut entries: Vec<OsString> = Vec::new();
+    for path in approved {
+        if path.file_name().is_some_and(|name| name == "bin") {
+            append_path_entry(&mut entries, path.clone());
+        }
+        if let Some(parent) = path.parent()
+            && parent.file_name().is_some_and(|name| name == "bin")
+        {
+            append_path_entry(&mut entries, parent.to_path_buf());
+        }
+        if path.is_dir() {
+            let nested_bin = path.join("bin");
+            if nested_bin.is_dir() {
+                append_path_entry(&mut entries, nested_bin);
+            }
+        }
+    }
+    let rustup_bin = rustup_home.join("bin");
+    if rustup_bin.is_dir() {
+        append_path_entry(&mut entries, rustup_bin);
+    }
+    let toolchains_dir = rustup_home.join("toolchains");
+    if let Ok(read_dir) = std::fs::read_dir(&toolchains_dir) {
+        let mut toolchain_bins: Vec<PathBuf> = read_dir
+            .flatten()
+            .map(|entry| entry.path().join("bin"))
+            .filter(|bin| bin.is_dir())
+            .collect();
+        toolchain_bins.sort();
+        for bin in toolchain_bins {
+            append_path_entry(&mut entries, bin);
+        }
+    }
+    for fallback in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        append_path_entry(&mut entries, PathBuf::from(fallback));
+    }
+    let mut path_value = OsString::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            path_value.push(":");
+        }
+        path_value.push(entry);
+    }
+    path_value
+}
+
 /// Complete declarative sandbox profile compiled by any [`SandboxBackend`](crate::SandboxBackend).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxProfile {
@@ -326,6 +404,13 @@ impl SandboxProfile {
             rustup_home.clone().into_os_string(),
         );
         vars.insert("LANG".to_string(), OsString::from("C.UTF-8"));
+        // Codex R5 P2-5: `EnvPolicy::clear_env` below removes the inherited
+        // PATH, so without an explicit deterministic PATH the bare `cargo`
+        // invoked by gate commands cannot resolve on rustup-only hosts (where
+        // cargo lives in `~/.cargo/bin` or a rustup toolchain `bin`). Build
+        // PATH from the approved toolchain directories plus the pinned rustup
+        // home and the fixed system fallback, deduplicated in order.
+        vars.insert("PATH".to_string(), gate_build_path(&approved, &rustup_home));
 
         let mut mounts = fhs_read_only_mounts();
         mounts.push(MountSpec::Dev);
@@ -791,7 +876,7 @@ fn invalid_path(path: &Path, reason: impl std::fmt::Display) -> SandboxError {
     }
 }
 
-/// Scan state for the explicit `.cargo` exception inside [`secret_entry_hit`].
+/// Scan state for the explicit `.cargo` exception inside [`secret_entry_hit_with_cargo`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CargoScan {
     /// The `.cargo` component was the most recent normal component; the next
@@ -800,25 +885,30 @@ enum CargoScan {
     /// The path is below `.cargo/registry`; ordinary component name checks
     /// still apply to every deeper component.
     InsideRegistry,
+    /// The path is below `.cargo/bin` (the approved Cargo/Rust toolchain
+    /// shim directory, Codex R5 P2-5); ordinary component name checks still
+    /// apply to every deeper component, so `.cargo/bin/credentials` is denied.
+    InsideBin,
 }
 
 /// Return the denied credential entry name found as any normal path component.
 ///
 /// Besides the static secret-store/file component lists, `.cargo` gets an
 /// explicit state machine: the `.cargo` directory itself and every direct
-/// child other than `registry` (notably `credentials`, `credentials.toml`,
-/// `bin`, and `env`) are denied, while the `registry` cache tree is allowed
-/// and its components are still matched against the credential file names
-/// (so a `registry/.../credentials` leaf is still caught).
+/// child other than `registry` and `bin` (notably `credentials`,
+/// `credentials.toml`, `config.toml`, and `env`) are denied, while the
+/// `registry` cache tree and the `bin` shim directory are allowed and their
+/// components are still matched against the credential file names (so a
+/// `registry/.../credentials` or `bin/credentials` leaf is still caught).
 fn secret_entry_hit(path: &Path) -> Option<&'static str> {
     secret_entry_hit_with_cargo(path, true)
 }
 
 /// As [`secret_entry_hit`], but `allow_cargo_registry == false` treats the
-/// `.cargo/registry` carve-out as unavailable (every `.cargo` tree is
-/// credential-bearing). The gate preset toolchain binds audit with the
-/// carve-out enabled; audits of caller-mutated mount lists may use the
-/// stricter mode.
+/// `.cargo/registry` and `.cargo/bin` carve-outs as unavailable (every
+/// `.cargo` tree is credential-bearing). The gate preset toolchain binds
+/// audit with the carve-out enabled; audits of caller-mutated mount lists may
+/// use the stricter mode.
 fn secret_entry_hit_with_cargo(path: &Path, allow_cargo_registry: bool) -> Option<&'static str> {
     let mut cargo: Option<CargoScan> = None;
     for component in path.components() {
@@ -829,6 +919,12 @@ fn secret_entry_hit_with_cargo(path: &Path, allow_cargo_registry: bool) -> Optio
         if cargo == Some(CargoScan::AtRoot) {
             if name.as_ref() == "registry" && allow_cargo_registry {
                 cargo = Some(CargoScan::InsideRegistry);
+                continue;
+            }
+            // R5 P2-5: `.cargo/bin` holds the cargo/rustc shims the gate PATH
+            // exposes; it is a toolchain directory, not a credential store.
+            if name.as_ref() == "bin" && allow_cargo_registry {
+                cargo = Some(CargoScan::InsideBin);
                 continue;
             }
             return Some(".cargo/<non-registry>");
@@ -850,6 +946,14 @@ fn secret_entry_hit_with_cargo(path: &Path, allow_cargo_registry: bool) -> Optio
         return Some(".cargo");
     }
     None
+}
+
+/// R5 P1-4 launch re-check for a regular-file gate bind: return the matched
+/// credential entry name when the pinned file's own path is a credential
+/// leaf (for example a `.pgpass` or `id_rsa` file). The `.cargo` toolchain
+/// carve-outs are enabled, matching the gate audit.
+pub(crate) fn gate_credential_name_hit(path: &Path) -> Option<&'static str> {
+    secret_entry_hit_with_cargo(path, true)
 }
 
 /// `candidate` is the shield root itself or an ancestor of `host_home`
@@ -1066,10 +1170,21 @@ fn protected_roots(host_home: &Path, canonical_home: &Path) -> Vec<PathBuf> {
 /// or above any protected root supplied by the caller (the operator home in
 /// lexical/canonical form and every runtime socket shield in both spellings,
 /// plus any explicit mount shield).
+///
+/// Codex R5 P2-4: `approved_root` is the canonical root of the approved bind
+/// tree being scanned. A symlink whose ABSOLUTE resolved form stays
+/// component-wise inside `canonicalize_lenient(approved_root)` is an internal
+/// link (for example `ws/link -> ws/subdir` where the workspace itself lives
+/// under the protected `/tmp` root) and the protected-root overlap rejection is
+/// skipped for that candidate. The credential-name checks run for every
+/// candidate regardless, so an internal link to `ws/.ssh/id_rsa` or
+/// `ws/.cargo/credentials` is still rejected; a target that escapes the
+/// approved root into a protected/shielded root is still rejected.
 fn check_symlink_target_safe_roots(
     link: &Path,
     roots: &[PathBuf],
     allow_cargo_registry: bool,
+    approved_root: Option<&Path>,
 ) -> Result<(), SandboxError> {
     let target = std::fs::read_link(link).map_err(|error| {
         invalid_path(
@@ -1081,6 +1196,12 @@ fn check_symlink_target_safe_roots(
     let kernel = resolve_symlink_target_kernel_order(link, &target)?;
     let canonical = canonicalize_lenient(&lexical).unwrap_or_else(|| lexical.clone());
     let kernel_canonical = canonicalize_lenient(&kernel).unwrap_or_else(|| kernel.clone());
+    // The canonical approved root is computed once; callers normally pass an
+    // already-canonical root, but lenient canonicalization makes the bypass
+    // robust to symlinked temp parents (e.g. `/tmp -> /private/tmp`).
+    let approved_canonical = approved_root
+        .and_then(canonicalize_lenient)
+        .or_else(|| approved_root.map(Path::to_path_buf));
     // The raw target is checked too so a credential component spelled in a
     // relative target is caught even when an intermediate component is
     // missing; the absolute resolved forms carry the containment checks.
@@ -1103,8 +1224,20 @@ fn check_symlink_target_safe_roots(
                 ),
             ));
         }
+        // R5 P2-4: an absolute candidate whose lenient-canonical form is
+        // inside the approved bind root is an internal symlink; do not apply
+        // the protected-root overlap rule to it. Relative candidates never
+        // carry an absolute containment answer and keep the lexical check.
+        let inside_approved = match &approved_canonical {
+            Some(approved) if candidate.is_absolute() => {
+                let resolved =
+                    canonicalize_lenient(candidate).unwrap_or_else(|| candidate.to_path_buf());
+                resolved == *approved || resolved.starts_with(approved)
+            }
+            _ => false,
+        };
         for root in roots {
-            if paths_overlap(candidate, root) {
+            if paths_overlap(candidate, root) && !inside_approved {
                 return Err(invalid_path(
                     link,
                     format!(
@@ -1133,10 +1266,15 @@ fn check_symlink_target_safe_roots(
 /// any depth (for example `toolchain/root/.ssh/id_rsa` or
 /// `tree/nested/.pgpass`) is caught. Any unreadable directory or entry fails
 /// closed. Returns the offending entry path when one is found.
+///
+/// `approved_root` is threaded to the symlink validator (Codex R5 P2-4); pass
+/// `None` when the scan has no single approved bind root (the strict legacy
+/// behavior).
 fn scan_tree_for_secret_entries(
     dir: &Path,
     roots: &[PathBuf],
     allow_cargo_registry: bool,
+    approved_root: Option<&Path>,
 ) -> Result<Option<PathBuf>, SandboxError> {
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -1164,7 +1302,7 @@ fn scan_tree_for_secret_entries(
                 )
             })?;
             if file_type.is_symlink() {
-                check_symlink_target_safe_roots(&path, roots, allow_cargo_registry)?;
+                check_symlink_target_safe_roots(&path, roots, allow_cargo_registry, approved_root)?;
                 continue;
             }
             if file_type.is_dir() {
@@ -1268,8 +1406,12 @@ fn validate_host_mapped_path(
             ));
         }
         if std::fs::metadata(&candidate_resolved).is_ok_and(|metadata| metadata.is_dir())
-            && let Some(secret_entry) =
-                scan_tree_for_secret_entries(&candidate_resolved, &protected, true)?
+            && let Some(secret_entry) = scan_tree_for_secret_entries(
+                &candidate_resolved,
+                &protected,
+                true,
+                Some(&candidate_resolved),
+            )?
         {
             return Err(invalid_path(
                 &normalized,
@@ -1395,6 +1537,7 @@ fn credential_tree_error(root: &Path, hit: &Path) -> SandboxError {
 /// `shields` are the normalized non-root Tmpfs destinations already present
 /// in the mount stream. `check_cargo_exception` enables the
 /// `.cargo/registry` cache carve-out for the preset toolchain binds.
+#[allow(clippy::too_many_lines)] // one gate bind's ordered source/credential/shield checks
 pub(crate) fn audit_gate_bind_source(
     src: &Path,
     dst: &Path,
@@ -1405,6 +1548,10 @@ pub(crate) fn audit_gate_bind_source(
     let dst_norm = normalize_abs_path(dst)?;
     let roots = gate_audit_protected_roots(shields);
     let src_canon = canonicalize_lenient(&src_norm).unwrap_or_else(|| src_norm.clone());
+    // R5 P2-4: the canonical bind source is the approved root for internal
+    // symlink containment; for a symlink-to-directory this follows the link
+    // to the same `target_resolved` used for the tree scan below.
+    let approved_root = src_canon.clone();
 
     for form in [&src_norm, &src_canon] {
         if let Some(denied) = secret_entry_hit_with_cargo(form, check_cargo_exception) {
@@ -1462,7 +1609,12 @@ pub(crate) fn audit_gate_bind_source(
                 }
             }
             if metadata.file_type().is_symlink() {
-                check_symlink_target_safe_roots(&src_norm, &roots, check_cargo_exception)?;
+                check_symlink_target_safe_roots(
+                    &src_norm,
+                    &roots,
+                    check_cargo_exception,
+                    Some(&approved_root),
+                )?;
                 // Classify the link target without descending the link itself.
                 match std::fs::metadata(&src_norm) {
                     Ok(target_meta) if target_meta.is_dir() => {
@@ -1472,6 +1624,7 @@ pub(crate) fn audit_gate_bind_source(
                             &target_resolved,
                             &roots,
                             check_cargo_exception,
+                            Some(&target_resolved),
                         )? {
                             return Err(credential_tree_error(&src_norm, &hit));
                         }
@@ -1488,8 +1641,12 @@ pub(crate) fn audit_gate_bind_source(
                     }
                 }
             } else if metadata.file_type().is_dir()
-                && let Some(hit) =
-                    scan_tree_for_secret_entries(&src_norm, &roots, check_cargo_exception)?
+                && let Some(hit) = scan_tree_for_secret_entries(
+                    &src_norm,
+                    &roots,
+                    check_cargo_exception,
+                    Some(&approved_root),
+                )?
             {
                 return Err(credential_tree_error(&src_norm, &hit));
             }
@@ -1516,9 +1673,19 @@ pub(crate) fn audit_gate_bind_source(
 /// audited mount tree between [`SandboxBackend::plan`] and
 /// [`crate::backend::ExecutionPlan::prepare_launch`] must refuse the launch
 /// rather than carry the secret into the sandbox.
-pub(crate) fn rescan_directory_credentials(src: &Path) -> Result<(), SandboxError> {
-    let roots = gate_audit_protected_roots(&[]);
-    if let Some(hit) = scan_tree_for_secret_entries(src, &roots, true)? {
+///
+/// Codex R5 P1-4/P2-4: `shield_roots` are the order-aware earlier Tmpfs
+/// destinations recorded on the [`crate::backend::AuditedDir`] (the R4
+/// implementation dropped them and rebuilt an empty shield set), and
+/// `approved_root` preserves the internal-symlink containment carve-out used
+/// at plan time.
+pub(crate) fn rescan_directory_credentials(
+    src: &Path,
+    shield_roots: &[PathBuf],
+    approved_root: Option<&Path>,
+) -> Result<(), SandboxError> {
+    let roots = gate_audit_protected_roots(shield_roots);
+    if let Some(hit) = scan_tree_for_secret_entries(src, &roots, true, approved_root)? {
         return Err(invalid_path(
             src,
             format!(

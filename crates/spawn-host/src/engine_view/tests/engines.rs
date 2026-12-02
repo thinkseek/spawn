@@ -595,6 +595,13 @@ fn r4_p1_4_host_plan_carries_and_verifies_mask_pins() {
     // the codex engine home that is itself directory-masked/pruned).
     let secret = scratch.join("home").join(".r4-p1-4-pin-secret");
     let (view, workspace, codex_home) = codex_fixture(&scratch, None, Some(&secret));
+    // Codex R5 P2-6: `targets_for` resolves extra-file targets through
+    // `paths::resolve` (canonicalizing existing paths), so `p.dst` and the
+    // emitted mask word use the canonical spelling. The expectation must be
+    // canonicalized too — otherwise hosts whose temp directory has a symlink
+    // parent (e.g. macOS `/var -> /private/var`, `TMPDIR=/var/folders/...`)
+    // fail the raw-string comparison even though the plan is correct.
+    let secret_expected = std::fs::canonicalize(&secret).unwrap_or_else(|_| secret.clone());
     let launch = ViewedLaunch {
         engine: "codex",
         workspace: &workspace.display().to_string(),
@@ -613,8 +620,8 @@ fn r4_p1_4_host_plan_carries_and_verifies_mask_pins() {
     let pin = native
         .pinned_mounts
         .iter()
-        .find(|p| p.dst == secret)
-        .expect("a MaskFile pin for the secret destination");
+        .find(|p| p.dst == secret_expected)
+        .expect("a MaskFile pin for the canonical secret destination");
     assert_eq!(pin.kind, PinnedMountKind::MaskFile);
 
     let empty = view.empty_file().expect("shared 0444 empty mask file");
@@ -633,7 +640,7 @@ fn r4_p1_4_host_plan_carries_and_verifies_mask_pins() {
         .expect("strict plan re-verifies the pinned mask identity");
     assert_eq!(plan.pinned_mounts, native.pinned_mounts);
     let empty_word = empty.display().to_string();
-    let secret_word = secret.display().to_string();
+    let secret_word = secret_expected.display().to_string();
     assert!(
         plan.words
             .windows(3)
@@ -698,4 +705,275 @@ fn r4_p2_3_parse_bwrap_os_args_preserves_raw_env_bytes() {
     let err = super::super::launch::parse_bwrap_os_args(&bad_unset, &[], Path::new("/unused"))
         .expect_err("non-UTF-8 unsetenv key must be rejected");
     assert!(err.contains("non-UTF-8"), "{err}");
+}
+
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods)] // test-only capability/override resolution
+fn r5_host_resolve_bwrap() -> Option<PathBuf> {
+    fn executable(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    if let Ok(custom) = std::env::var("SPAWN_R5_BWRAP") {
+        let candidate = PathBuf::from(custom);
+        if executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let codex_bwrap = PathBuf::from("/home/tiger/.local/bin/bwrap");
+    if executable(&codex_bwrap) {
+        return Some(codex_bwrap);
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in path_env.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let candidate = PathBuf::from(dir).join("bwrap");
+            if executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Unique nonce for one host R5 execution run (marker strings must not
+/// collide across parallel test threads or repeated runs).
+#[cfg(unix)]
+fn r5_host_nonce(label: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "{label}-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p2_6_symlinked_parent_pin_dst_is_canonical() {
+    // Codex R5 P2-6: when the secret path traverses a symlinked parent (the
+    // Linux analogue of macOS `TMPDIR=/var/folders/...` with `/var ->
+    // /private/var`), the host planner resolves extra-file targets through
+    // `paths::resolve` and the MaskFile pin destination MUST be the canonical
+    // spelling while the raw spelling differs. The strict plan path must
+    // verify the pins and emit the canonical mask triple.
+    use spawn_core::port::ViewedLaunch;
+    use spawn_sandbox::PinnedMountKind;
+
+    let scratch = crate::Scratch::new("spawn-view-r5-p2-6-symlink-parent");
+    let real_parent = scratch.join("real-parent");
+    std::fs::create_dir_all(&real_parent).expect("real parent dir");
+    let sym_parent = scratch.join("sym-parent");
+    std::os::unix::fs::symlink(&real_parent, &sym_parent).expect("symlinked parent");
+    let secret = sym_parent.join("r5-p2-6-secret");
+
+    let (view, workspace, codex_home) = codex_fixture(&scratch, None, Some(&secret));
+    let canonical_secret = std::fs::canonicalize(&secret).expect("canonicalize the secret");
+    assert_ne!(
+        secret, canonical_secret,
+        "the fixture secret must actually traverse the symlinked parent"
+    );
+    let launch = ViewedLaunch {
+        engine: "codex",
+        workspace: &workspace.display().to_string(),
+        engine_home: &codex_home.display().to_string(),
+        worker_id: None,
+        exit_file: None,
+    };
+
+    let native = view
+        .plan_native(&launch)
+        .expect("native plan with a symlinked-parent secret");
+    let pin = native
+        .pinned_mounts
+        .iter()
+        .find(|p| p.kind == PinnedMountKind::MaskFile && p.dst == canonical_secret)
+        .expect("a MaskFile pin whose dst is the canonical secret path");
+    assert!(
+        native.pinned_mounts.iter().all(|p| p.dst != secret),
+        "no pin may carry the un-canonicalized symlink spelling: {:?}",
+        native.pinned_mounts
+    );
+
+    let plan = view
+        .plan(&launch)
+        .expect("the strict plan re-verifies the canonical pins");
+    let empty_word = pin.src.display().to_string();
+    let secret_word = canonical_secret.display().to_string();
+    assert!(
+        plan.words
+            .windows(3)
+            .any(|w| { w[0] == "--ro-bind" && w[1] == empty_word && w[2] == secret_word }),
+        "strict words must carry the canonical mask triple: {:?}",
+        plan.words
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)] // host BwrapView prepare_launch FD-pin real-exec proof with tamper/verify
+fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
+    // Codex R5 P1-1 host half: `BwrapView::prepare_launch` (the spawn-host
+    // API that keeps live mask descriptors) must return a PreparedLaunch
+    // whose MaskFile slot is rewritten to
+    // `--perms 0444 --ro-bind-data <fd> <canonical-secret-dst>` and whose
+    // retained File is exactly that FD token. AFTER prepare_launch returns we
+    // unlink/replace the shared host mask source; the post-replace identity
+    // re-check fails closed, and the REAL nested bwrap still mounts the
+    // original empty 0444 inode at the engine-view secret destination and
+    // never sees the replacement marker.
+    use spawn_core::port::ViewedLaunch;
+    use spawn_sandbox::PinnedMountKind;
+    use std::ffi::OsString;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+
+    let Some(bwrap) = r5_host_resolve_bwrap() else {
+        eprintln!("R5_HOST_P1_1_SKIP: no executable bwrap found");
+        return;
+    };
+    eprintln!("R5_HOST_P1_1_REAL_BWRAP={}", bwrap.display());
+
+    let scratch = crate::Scratch::new("spawn-view-r5-p1-1-fd-pin");
+    let secret = scratch.join("home").join(".r5-p1-1-fd-pin-secret");
+    let (mut view, workspace, codex_home) = codex_fixture(&scratch, None, Some(&secret));
+    view.program = bwrap.clone();
+    let secret_canonical = std::fs::canonicalize(&secret).expect("secret exists after fixture");
+    let nonce = r5_host_nonce("hp11");
+    let marker = format!("R5-HOST-SECRET-REPLACEMENT-{nonce}\n");
+
+    let launch = ViewedLaunch {
+        engine: "codex",
+        workspace: &workspace.display().to_string(),
+        engine_home: &codex_home.display().to_string(),
+        worker_id: Some("w-r5-host-p1-1"),
+        exit_file: None,
+    };
+
+    let prepared = view
+        .prepare_launch(&launch)
+        .expect("BwrapView::prepare_launch builds the FD-pinned command");
+
+    let args: Vec<OsString> = prepared.command.get_args().map(OsStr::to_owned).collect();
+    let window = args
+        .windows(5)
+        .find(|w| {
+            w[0] == OsStr::new("--perms")
+                && w[1] == OsStr::new("0444")
+                && w[2] == OsStr::new("--ro-bind-data")
+                && w[4] == secret_canonical.as_os_str()
+        })
+        .expect("host argv must carry --perms 0444 --ro-bind-data <fd> <canonical secret dst>");
+    let fd_token = window[3].clone();
+    eprintln!(
+        "R5_HOST_P1_1_RO_BIND_DATA_FD={}",
+        fd_token.to_string_lossy()
+    );
+
+    // Read the pin identity/source through a fresh native plan before
+    // tampering; `empty_file()` is idempotent when the shared mask is sound.
+    let native = view
+        .plan_native(&launch)
+        .expect("re-plan to read the pin identity");
+    let pin = native
+        .pinned_mounts
+        .iter()
+        .find(|p| p.kind == PinnedMountKind::MaskFile && p.dst == secret_canonical)
+        .expect("the host secret produces one MaskFile pin");
+    let mask_src = pin.src.clone();
+    assert_eq!(pin.mode & 0o7777, 0o444);
+
+    // Tamper the shared host mask source only after the descriptor pin exists.
+    std::fs::remove_file(&mask_src).expect("unlink the shared host empty mask");
+    std::fs::write(&mask_src, &marker).expect("replace the host mask path with a marker");
+    assert_eq!(
+        std::fs::read_to_string(&mask_src).expect("replacement readable"),
+        marker,
+        "the host mask path really carries the replacement marker"
+    );
+    let recheck = spawn_sandbox::verify_pinned_mounts_list(&native.pinned_mounts);
+    assert!(
+        recheck.is_err(),
+        "post-replace host pin identity re-verification must fail closed: {recheck:?}"
+    );
+
+    // Split the prepared launch: the retained pinned File must own exactly the
+    // raw FD number embedded in the rewritten argv.
+    let (mut command, files) = prepared.into_parts();
+    assert_eq!(
+        files.len(),
+        1,
+        "the single secret mask keeps exactly one pinned File"
+    );
+    assert_eq!(
+        fd_token.to_string_lossy().as_ref(),
+        files[0].as_raw_fd().to_string(),
+        "the argv FD token must name the retained pinned descriptor"
+    );
+
+    // Append the workload after the native argv's trailing `--`. All probe
+    // binaries are absolute because PreparedLaunch clears the launcher env.
+    let dst = secret_canonical.display().to_string();
+    let workload = format!(
+        "echo R5_HOST_PIN_NONCE={nonce}; \
+         /usr/bin/stat -c 'mode=%a size=%s type=%F' '{dst}'; \
+         echo BYTES:; /bin/cat '{dst}' | /usr/bin/wc -c; \
+         if echo write-probe > '{dst}' 2>/dev/null; then echo WRITE=OK_BAD; else echo WRITE=DENIED; fi"
+    );
+    command.arg("/bin/sh").arg("-c").arg(workload);
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    let output = command
+        .output()
+        .expect("spawn the host PreparedLaunch real bwrap workload");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    eprintln!("R5_HOST_P1_1_STDOUT_BEGIN\n{stdout}R5_HOST_P1_1_STDOUT_END");
+    eprintln!("R5_HOST_P1_1_STDERR_BEGIN\n{stderr}R5_HOST_P1_1_STDERR_END");
+    assert!(
+        output.status.success(),
+        "host FD-pinned bwrap workload must succeed; status={} stderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains(&format!("R5_HOST_PIN_NONCE={nonce}")),
+        "the workload ran inside the host-pinned sandbox: {stdout}"
+    );
+    assert!(
+        stdout.contains("mode=444"),
+        "host-pinned mask mode must be 444: {stdout}"
+    );
+    assert!(
+        stdout.contains("size=0"),
+        "host-pinned mask size must be 0: {stdout}"
+    );
+    assert!(
+        stdout.contains("regular empty file"),
+        "host-pinned mask type must be regular empty file: {stdout}"
+    );
+    assert!(
+        stdout.contains("BYTES:\n0"),
+        "host-pinned mask must report 0 bytes: {stdout}"
+    );
+    assert!(
+        stdout.contains("WRITE=DENIED"),
+        "the host-pinned mask must be read-only inside the sandbox: {stdout}"
+    );
+    assert!(
+        !stdout.contains("R5-HOST-SECRET-REPLACEMENT"),
+        "the replaced host marker must NOT reach the sandboxed mask: {stdout}"
+    );
+    eprintln!(
+        "R5_HOST_P1_1_REAL_BWRAP_PIN_PROOF_OK nonce={nonce} fd={}",
+        fd_token.to_string_lossy()
+    );
 }
