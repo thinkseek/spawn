@@ -550,7 +550,8 @@ impl HerdrGlobalClient {
 
     /// Returns incremental fused events strictly newer than `after_key` (or newest
     /// `limit` events with `cursor_reset = true` when `after_key` is absent/unknown),
-    /// alongside structured `/proc` telemetry and [`AgentObservabilitySummary`].
+    /// alongside structured `/proc` telemetry and the `AgentObservabilitySummary`
+    /// record.
     pub fn events_scoped_since(
         &self,
         address: &str,

@@ -30,8 +30,9 @@ pub struct TerminalHostEnv {
 }
 
 impl TerminalHostEnv {
-    /// Filter `keys` down to those matching [`scrub`] rules so spawned
-    /// terminal daemons never inherit controller secrets, `SPAWN_*`, `HERDR_*`, or `HC_*`.
+    /// Filter `keys` down to those matching the private `scrub` rules so
+    /// spawned terminal daemons never inherit controller secrets, `SPAWN_*`,
+    /// `HERDR_*`, or `HC_*`.
     #[must_use]
     pub fn collect_scrubbed_keys(keys: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         let mut out: Vec<OsString> = keys.into_iter().filter(|name| scrub(name)).collect();

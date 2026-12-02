@@ -14,6 +14,7 @@ members = [
     "crates/ghostty-vt",
     "crates/spawn-hc",
     "crates/spawn-check",
+    "crates/spawn-sandbox",
 ]
 
 [workspace.package]
@@ -33,6 +34,7 @@ spawn-kdf = { path = "crates/spawn-kdf" }
 spawn-codegraph = { path = "crates/spawn-codegraph" }
 spawn-node-proto = { path = "crates/spawn-node-proto" }
 spawn-check = { path = "crates/spawn-check" }
+spawn-sandbox = { path = "crates/spawn-sandbox" }
 # Isolated in `crates/spawn-hc` (`spawn` invokes it out-of-process, keeping `spawn` free of async/CLI crates).
 herdr-core = { git = "https://github.com/herdrdev/herdr-core", rev = "329cb66ebce5eca3d917fcf7364a099046979b49" }
 serde = { version = "1", features = ["derive"] }

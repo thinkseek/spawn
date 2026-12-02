@@ -107,7 +107,7 @@ mod words;
 #[cfg(test)]
 mod tests;
 
-pub use bwrap::{BwrapView, Mask, Plan};
+pub use bwrap::{BwrapView, Mask, NativePlan, Plan};
 pub use config::ViewConfig;
 pub use container::ContainerView;
 pub use engines::{AgyBrain, AgyDataDir, AgyWorkerHome, EnginePaths, EngineViews, ViewEngine};
