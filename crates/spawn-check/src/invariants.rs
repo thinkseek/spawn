@@ -5,9 +5,11 @@
 //! - [`audit_commit_map_usage`]: flags direct raw commit comparisons when
 //!   commit-map resolution is expected (issues #173 / #177 / #178 / #385).
 
+use std::collections::HashMap;
+
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Attribute, BinOp, Expr, ExprBinary, ExprCall, ExprPath, ItemFn, ItemMod, Path};
+use syn::{Attribute, BinOp, Expr, ExprBinary, ExprCall, ExprPath, ItemFn, ItemMod, Path, UseTree};
 
 use crate::{CheckKind, Diagnostic, Severity};
 
@@ -33,6 +35,7 @@ pub fn audit_core_purity(path: &str, source: &str) -> Vec<Diagnostic> {
     let mut visitor = PurityVisitor {
         path,
         diagnostics: Vec::new(),
+        aliases: HashMap::new(),
     };
     visitor.visit_file(&parsed);
     visitor.diagnostics
@@ -41,6 +44,10 @@ pub fn audit_core_purity(path: &str, source: &str) -> Vec<Diagnostic> {
 struct PurityVisitor<'a> {
     path: &'a str,
     diagnostics: Vec<Diagnostic>,
+    /// File-wide map from a locally bound module name to its canonical
+    /// `std::<fs|process|net|env>` path. Covers `use std::fs;`,
+    /// `use std::fs as sfs;`, `use std::{fs, net};` and `use std::fs::{self}`.
+    aliases: HashMap<String, String>,
 }
 
 impl<'ast> Visit<'ast> for PurityVisitor<'_> {
@@ -58,23 +65,13 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         visit::visit_item_fn(self, node);
     }
 
-    fn visit_use_tree(&mut self, node: &'ast syn::UseTree) {
-        if let Some(forbidden) = forbidden_use_prefix(node) {
-            let start = node.span().start();
-            self.diagnostics.push(Diagnostic::new(
-                self.path,
-                start.line,
-                start.column + 1,
-                Severity::Error,
-                CheckKind::ImpureCoreIo,
-                format!("disallowed host IO/clock import `{forbidden}` in pure core module"),
-            ));
-        }
-        visit::visit_use_tree(self, node);
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        self.register_use_tree(&node.tree, &[]);
+        visit::visit_item_use(self, node);
     }
 
     fn visit_expr_path(&mut self, node: &'ast ExprPath) {
-        if let Some(forbidden) = forbidden_path(&node.path) {
+        if let Some(forbidden) = self.resolve_forbidden_path(&node.path) {
             let start = node.path.span().start();
             self.diagnostics.push(Diagnostic::new(
                 self.path,
@@ -86,6 +83,102 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             ));
         }
         visit::visit_expr_path(self, node);
+    }
+}
+
+impl PurityVisitor<'_> {
+    /// Walk a `use` tree, accumulating canonical path segments from the root
+    /// and binding module aliases / emitting import diagnostics at leaves.
+    fn register_use_tree(&mut self, tree: &UseTree, prefix: &[String]) {
+        match tree {
+            UseTree::Path(path) => {
+                let mut next = prefix.to_vec();
+                next.push(path.ident.to_string());
+                self.register_use_tree(&path.tree, &next);
+            }
+            UseTree::Name(name) => {
+                let mut canonical = prefix.to_vec();
+                canonical.push(name.ident.to_string());
+                self.bind_use_leaf(&canonical, name.ident.to_string(), tree);
+            }
+            UseTree::Rename(rename) => {
+                let mut canonical = prefix.to_vec();
+                canonical.push(rename.ident.to_string());
+                self.bind_use_leaf(&canonical, rename.rename.to_string(), tree);
+            }
+            UseTree::Group(group) => {
+                for item in &group.items {
+                    self.register_use_tree(item, prefix);
+                }
+            }
+            UseTree::Glob(_) => {}
+        }
+    }
+
+    /// Classify one leaf of a `use` tree.
+    fn bind_use_leaf(&mut self, canonical: &[String], local_name: String, leaf: &UseTree) {
+        // `use std::fs;` / `use std::fs as sfs;` / `use std::{fs, net};`:
+        // the leaf itself is the forbidden standard submodule (canonical len 2).
+        if canonical.len() == 2
+            && canonical[0] == "std"
+            && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
+        {
+            self.aliases.insert(local_name, canonical_name.clone());
+            self.push_import_diag(leaf, &canonical_name);
+            return;
+        }
+        // `use std::fs::{self}`: the `self` leaf re-binds the accumulated
+        // prefix module under its own name (`fs`).
+        if canonical.last().is_some_and(|segment| segment == "self")
+            && canonical.len() == 3
+            && canonical[0] == "std"
+            && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
+        {
+            self.aliases
+                .insert(canonical[1].clone(), canonical_name.clone());
+            self.push_import_diag(leaf, &canonical_name);
+            return;
+        }
+        // Deep member imports such as `use std::fs::read_to_string;` are not
+        // module aliases, but importing through a forbidden submodule is itself
+        // a purity violation.
+        if canonical.len() >= 3
+            && canonical[0] == "std"
+            && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
+        {
+            self.push_import_diag(leaf, &canonical_name);
+        }
+    }
+
+    fn push_import_diag(&mut self, leaf: &UseTree, canonical_name: &str) {
+        let start = leaf.span().start();
+        self.diagnostics.push(Diagnostic::new(
+            self.path,
+            start.line,
+            start.column + 1,
+            Severity::Error,
+            CheckKind::ImpureCoreIo,
+            format!("disallowed host IO/clock import `{canonical_name}` in pure core module"),
+        ));
+    }
+
+    /// Resolve an expression path, rewriting a file-wide alias first so that
+    /// `sfs::write(..)` after `use std::fs as sfs;` is caught as `std::fs`.
+    fn resolve_forbidden_path(&self, path: &Path) -> Option<String> {
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        if let Some(canonical) = segments.first().and_then(|first| self.aliases.get(first)) {
+            let mut canonical_segments: Vec<String> =
+                canonical.split("::").map(str::to_string).collect();
+            canonical_segments.extend(segments.iter().skip(1).cloned());
+            if let Some(found) = forbidden_path_segments(&canonical_segments) {
+                return Some(found);
+            }
+        }
+        forbidden_path(path)
     }
 }
 
@@ -104,31 +197,26 @@ fn forbidden_std_sub(ident: &str) -> Option<String> {
     matches!(ident, "fs" | "process" | "net" | "env").then(|| format!("std::{ident}"))
 }
 
-fn forbidden_use_prefix(tree: &syn::UseTree) -> Option<String> {
-    let syn::UseTree::Path(first) = tree else {
-        return None;
-    };
-    if first.ident != "std" {
-        return None;
-    }
-    let syn::UseTree::Path(second) = first.tree.as_ref() else {
-        return None;
-    };
-    forbidden_std_sub(&second.ident.to_string())
+fn forbidden_path(path: &Path) -> Option<String> {
+    let segments: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    forbidden_path_segments(&segments)
 }
 
-fn forbidden_path(path: &Path) -> Option<String> {
-    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-    if segs.len() >= 2
-        && segs[0] == "std"
-        && let Some(found) = forbidden_std_sub(&segs[1])
+fn forbidden_path_segments(segments: &[String]) -> Option<String> {
+    if segments.len() >= 2
+        && segments[0] == "std"
+        && let Some(found) = forbidden_std_sub(&segments[1])
     {
         return Some(found);
     }
-    if segs.ends_with(&["SystemTime".to_string(), "now".to_string()]) {
+    if segments.ends_with(&["SystemTime".to_string(), "now".to_string()]) {
         return Some("SystemTime::now".to_string());
     }
-    if segs.ends_with(&["Instant".to_string(), "now".to_string()]) {
+    if segments.ends_with(&["Instant".to_string(), "now".to_string()]) {
         return Some("Instant::now".to_string());
     }
     None

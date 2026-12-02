@@ -257,7 +257,7 @@ struct BodyInspector<'a> {
 
 impl<'ast> Visit<'ast> for BodyInspector<'_> {
     fn visit_local(&mut self, node: &'ast syn::Local) {
-        if matches!(node.pat, Pat::Wild(_))
+        if pat_is_wild(&node.pat)
             && let Some(init) = &node.init
         {
             if let Some(desc) = suspicious_swallowed_expr(&init.expr) {
@@ -376,6 +376,7 @@ fn suspicious_swallowed_expr(expr: &Expr) -> Option<String> {
                     || name.starts_with("verify_")
                     || name.starts_with("expect_")
                     || name.starts_with("ensure_")
+                    || name == "verify"
                     || name.starts_with("parse")
                 {
                     return Some(name);
@@ -432,6 +433,13 @@ fn check_single_assert(source: &str, tokens: &TokenStream) -> Option<String> {
             lit: Lit::Bool(b), ..
         }) if b.value => Some("true".to_string()),
         Expr::Binary(bin) if matches!(bin.op, BinOp::Eq(_) | BinOp::Le(_) | BinOp::Ge(_)) => {
+            // Only a syntactically identical pair of PURE operands is a
+            // tautology. Side-effecting operands (`counter() == counter()`,
+            // `iter.next() == iter.next()`) may evaluate differently and must
+            // not be flagged.
+            if !expr_is_pure(&bin.left) || !expr_is_pure(&bin.right) {
+                return None;
+            }
             let lhs_stream = crate::tokenize_span(source, bin.left.span())?;
             let rhs_stream = crate::tokenize_span(source, bin.right.span())?;
             let lhs = normalized_tokens(&lhs_stream);
@@ -447,6 +455,14 @@ fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String>
     if args.len() < 2 {
         return None;
     }
+    // Purity gate: raw token equality alone is insufficient —
+    // `assert_ne!(iter.next(), iter.next())` compares two distinct side
+    // effects and is a meaningful assertion, not a tautology.
+    let lhs_expr: Expr = syn::parse2(args[0].clone()).ok()?;
+    let rhs_expr: Expr = syn::parse2(args[1].clone()).ok()?;
+    if !expr_is_pure(&lhs_expr) || !expr_is_pure(&rhs_expr) {
+        return None;
+    }
     let lhs = normalized_tokens(&args[0]);
     let rhs = normalized_tokens(&args[1]);
     if !lhs.is_empty() && lhs == rhs {
@@ -458,4 +474,34 @@ fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String>
         return Some(format!("{lhs} {op} {rhs}"));
     }
     None
+}
+
+/// Match a wildcard binding `_` through type ascriptions and parentheses /
+/// references, e.g. `let _: Result<(), Error> = verify();`.
+fn pat_is_wild(pat: &Pat) -> bool {
+    match pat {
+        Pat::Wild(_) => true,
+        Pat::Type(typed) => pat_is_wild(&typed.pat),
+        Pat::Paren(paren) => pat_is_wild(&paren.pat),
+        Pat::Reference(reference) => pat_is_wild(&reference.pat),
+        _ => false,
+    }
+}
+
+/// Heuristic purity for assertion operands: only leaf paths, literals and
+/// compositions of pure expressions are considered deterministic. Calls,
+/// method calls, macros, blocks, assignments and struct literals are impure.
+fn expr_is_pure(expr: &Expr) -> bool {
+    match expr {
+        Expr::Path(_) | Expr::Lit(_) => true,
+        Expr::Field(field) => expr_is_pure(&field.base),
+        Expr::Unary(unary) => expr_is_pure(&unary.expr),
+        Expr::Binary(binary) => expr_is_pure(&binary.left) && expr_is_pure(&binary.right),
+        Expr::Paren(paren) => expr_is_pure(&paren.expr),
+        Expr::Reference(reference) => expr_is_pure(&reference.expr),
+        Expr::Array(array) => array.elems.iter().all(expr_is_pure),
+        Expr::Tuple(tuple) => tuple.elems.iter().all(expr_is_pure),
+        Expr::Index(index) => expr_is_pure(&index.expr) && expr_is_pure(&index.index),
+        _ => false,
+    }
 }

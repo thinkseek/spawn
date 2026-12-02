@@ -13,6 +13,9 @@ serde.workspace = true
 serde_json.workspace = true
 syn = { version = "3", default-features = false, features = ["full", "parsing", "printing", "visit"] }
 thiserror.workspace = true
+# Structural Cargo.toml audit (dotted keys / inline tables / exact spans);
+# already in the workspace lock as a transitive dependency.
+toml = "1"
 
 [lints]
 workspace = true
