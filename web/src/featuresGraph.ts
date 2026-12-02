@@ -239,7 +239,7 @@ const NODE_DIMENSIONS: Record<MindMapNodeKind, { width: number; height: number }
 };
 
 const COL_GAP = 92;
-const LEAF_COL_GAP = 24;
+const LEAF_COL_GAP = 64;
 const ROW_GAP = 16;
 const PADDING = 48;
 
@@ -1332,6 +1332,7 @@ export function layoutMindMap(
 
   if (options.relationIndex) {
     const pairCount = new Map<string, number>();
+    const rawLaneTracker = createSameColumnLaneTracker();
     for (const [sourceId, rels] of Object.entries(options.relationIndex.outgoing)) {
       for (const rel of rels) {
         if (!activeKinds.has(rel.kind)) continue;
@@ -1346,7 +1347,7 @@ export function layoutMindMap(
         const parallelIdx = pairCount.get(pairKey) ?? 0;
         pairCount.set(pairKey, parallelIdx + 1);
 
-        const curve = buildRelationCurve(src, dst, parallelIdx, positioned);
+        const curve = buildRelationCurve(src, dst, parallelIdx, positioned, rawLaneTracker);
         maxArcX = Math.max(maxArcX, curve.maxX);
         relationEdges.push({
           id: `rel:${sourceId}:${rel.kind}:${rel.target}`,
@@ -1375,11 +1376,56 @@ export function layoutMindMap(
   };
 }
 
+type SameColumnLaneTracker = {
+  allocate(gutterKey: string, y1: number, y2: number, maxLanes?: number): number;
+};
+
+/** Allocates non-overlapping Y-interval lanes for same-column arcs sharing a gutter. */
+function createSameColumnLaneTracker(): SameColumnLaneTracker {
+  const lanesByGutter = new Map<string, Array<Array<[number, number]>>>();
+  return {
+    allocate(gutterKey, y1, y2, maxLanes = 8) {
+      const lo = Math.min(y1, y2) - 4;
+      const hi = Math.max(y1, y2) + 4;
+      let lanes = lanesByGutter.get(gutterKey);
+      if (!lanes) {
+        lanes = [];
+        lanesByGutter.set(gutterKey, lanes);
+      }
+      for (let i = 0; i < lanes.length; i += 1) {
+        if (!lanes[i].some(([a, b]) => lo < b && hi > a)) {
+          lanes[i].push([lo, hi]);
+          return i;
+        }
+      }
+      if (lanes.length < maxLanes) {
+        lanes.push([[lo, hi]]);
+        return lanes.length - 1;
+      }
+      let bestIdx = 0;
+      let bestOverlap = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < lanes.length; i += 1) {
+        let overlaps = 0;
+        for (const [a, b] of lanes[i]) {
+          if (lo < b && hi > a) overlaps += 1;
+        }
+        if (overlaps < bestOverlap) {
+          bestOverlap = overlaps;
+          bestIdx = i;
+        }
+      }
+      lanes[bestIdx].push([lo, hi]);
+      return bestIdx;
+    },
+  };
+}
+
 function buildRelationCurve(
   src: PositionedMindMapNode,
   dst: PositionedMindMapNode,
   parallelIdx: number,
   allNodes: readonly PositionedMindMapNode[],
+  laneTracker?: SameColumnLaneTracker,
 ): { path: string; labelX: number; labelY: number; maxX: number } {
   const srcMidY = src.y + src.height / 2;
   const dstMidY = dst.y + dst.height / 2;
@@ -1401,14 +1447,29 @@ function buildRelationCurve(
       }
     }
 
+    const gutterKey = Number.isFinite(nextRightCardLeft)
+      ? `${Math.round(baseRight)}:${Math.round(nextRightCardLeft)}`
+      : `${Math.round(baseRight)}:open`;
+    const laneIdx = laneTracker ? laneTracker.allocate(gutterKey, y1, y2, 8) : parallelIdx;
+
     if (Number.isFinite(nextRightCardLeft)) {
       // Route a rounded orthogonal U-channel strictly inside the empty inter-column
-      // gutter so the arc never slashes across intervening expanded child cards.
+      // gutter so overlapping arcs step across disjoint lanes without card crossings.
       const avail = Math.max(8, nextRightCardLeft - baseRight);
-      const offset =
-        avail >= 40
-          ? 14 + (parallelIdx % 4) * 5
-          : Math.min(avail - 4, 5 + (parallelIdx % 3) * 3);
+      const laneMod = laneIdx % 8;
+      let offset: number;
+      if (avail >= 40) {
+        const minOff = 10;
+        const maxOff = avail - 8;
+        const step = (maxOff - minOff) / 7;
+        offset = Math.round(minOff + laneMod * step);
+      } else {
+        const minOff = 5;
+        const maxOff = Math.max(minOff, avail - 4);
+        const stepCount = Math.max(1, Math.min(5, Math.floor((maxOff - minOff) / 3)));
+        const step = (maxOff - minOff) / stepCount;
+        offset = Math.round(minOff + (laneIdx % (stepCount + 1)) * step);
+      }
       const channelX = baseRight + offset;
       const dir = y2 >= y1 ? 1 : -1;
       const r = Math.max(2, Math.min(8, dy / 2, Math.max(2, channelX - baseRight - 1)));
@@ -1424,7 +1485,7 @@ function buildRelationCurve(
       };
     }
 
-    const cx = baseRight + Math.min(130, 38 + dy * 0.14 + parallelIdx * 18);
+    const cx = baseRight + Math.min(180, 34 + dy * 0.12 + laneIdx * 16);
     const dir = y2 >= y1 ? 1 : -1;
     const r = Math.max(2, Math.min(12, dy / 2, (cx - baseRight) / 2));
     const path =
@@ -1440,7 +1501,7 @@ function buildRelationCurve(
   const x2 = leftToRight ? dst.x : dst.x + dst.width;
   const y2 = dstMidY;
   const dx = Math.abs(x2 - x1);
-  const spread = Math.max(40, dx * 0.34);
+  const spread = dx < 80 ? Math.max(16, dx * 0.42) : Math.max(40, dx * 0.34);
   const archSign = parallelIdx % 2 === 0 ? -1 : 1;
   const archOffset = archSign * (26 + Math.floor(parallelIdx / 2) * 20);
   const c1x = leftToRight ? x1 + spread : x1 - spread;
@@ -1464,6 +1525,23 @@ function topBranchOf(tree: FeatureMindMapTree, nodeId: string): string {
     parent = tree.nodes[current]?.parentId ?? null;
   }
   return current;
+}
+
+const ALL_LINKS_KIND_RANK: Readonly<Record<string, number>> = {
+  blocks: 0,
+  verifies: 1,
+  implements: 2,
+  extends: 3,
+  depends_on: 4,
+  supersedes: 5,
+  documented_by: 6,
+  relates_to: 7,
+};
+
+const ALL_LINKS_CAP = 22;
+
+function relationKindRank(kind: MindMapRelationEdge["kind"]): number {
+  return ALL_LINKS_KIND_RANK[kind] ?? 99;
 }
 
 /** Aggregate high-degree hub focus (`> 8` edges) and dense `all-links`
@@ -1494,6 +1572,7 @@ export function prepareVisibleRelationEdges(
 
     const result: MindMapRelationEdge[] = [];
     const pairCount = new Map<string, number>();
+    const laneTracker = createSameColumnLaneTracker();
     for (const group of groups.values()) {
       if (group.length === 1) {
         result.push(group[0]);
@@ -1518,7 +1597,7 @@ export function prepareVisibleRelationEdges(
       const pairKey = [sourceId, targetId].sort().join("|");
       const parallelIdx = pairCount.get(pairKey) ?? 0;
       pairCount.set(pairKey, parallelIdx + 1);
-      const curve = buildRelationCurve(srcPos, dstPos, parallelIdx, layout.nodes);
+      const curve = buildRelationCurve(srcPos, dstPos, parallelIdx, layout.nodes, laneTracker);
       result.push({
         id: `bundle:${sourceId}:${sample.kind}:${targetId}`,
         sourceId,
@@ -1535,38 +1614,79 @@ export function prepareVisibleRelationEdges(
   }
 
   if (showAllRelations && activeFocusId === null && raw.length > 24) {
-    const groups = new Map<string, MindMapRelationEdge[]>();
+    const groups = new Map<string, { sourceId: string; targetId: string; edges: MindMapRelationEdge[] }>();
     for (const edge of raw) {
       const srcBranch = topBranchOf(tree, edge.sourceId);
       const dstBranch = topBranchOf(tree, edge.targetId);
       if (srcBranch === dstBranch) continue;
       if (!layout.nodeMap[srcBranch] || !layout.nodeMap[dstBranch]) continue;
-      const key = `${srcBranch}:${edge.kind}:${dstBranch}`;
-      const list = groups.get(key) ?? [];
-      list.push(edge);
-      groups.set(key, list);
+      const key = `${srcBranch}->${dstBranch}`;
+      const existing = groups.get(key);
+      if (existing) {
+        existing.edges.push(edge);
+      } else {
+        groups.set(key, { sourceId: srcBranch, targetId: dstBranch, edges: [edge] });
+      }
     }
+
+    const candidates = Array.from(groups.values()).map(({ sourceId, targetId, edges }) => {
+      let bestEdge = edges[0];
+      let bestRank = relationKindRank(bestEdge.kind);
+      for (let i = 1; i < edges.length; i += 1) {
+        const rank = relationKindRank(edges[i].kind);
+        if (rank < bestRank) {
+          bestRank = rank;
+          bestEdge = edges[i];
+        }
+      }
+      return {
+        sourceId,
+        targetId,
+        kind: bestEdge.kind,
+        kindRank: bestRank,
+        label: edges.length === 1 ? bestEdge.label : null,
+        bundleCount: edges.length,
+      };
+    });
+
+    let selected = candidates;
+    if (selected.length > ALL_LINKS_CAP) {
+      const filtered = selected.filter(
+        (item) =>
+          !(item.bundleCount === 1 && (item.kind === "relates_to" || item.kind === "documented_by")),
+      );
+      selected = filtered.length > 0 ? filtered : selected;
+    }
+
+    selected.sort((a, b) => {
+      const aBlocks = a.kind === "blocks" ? 0 : 1;
+      const bBlocks = b.kind === "blocks" ? 0 : 1;
+      if (aBlocks !== bBlocks) return aBlocks - bBlocks;
+      if (b.bundleCount !== a.bundleCount) return b.bundleCount - a.bundleCount;
+      if (a.kindRank !== b.kindRank) return a.kindRank - b.kindRank;
+      const srcCmp = a.sourceId.localeCompare(b.sourceId);
+      return srcCmp !== 0 ? srcCmp : a.targetId.localeCompare(b.targetId);
+    });
+    selected = selected.slice(0, ALL_LINKS_CAP);
 
     const result: MindMapRelationEdge[] = [];
     const pairCount = new Map<string, number>();
-    for (const group of groups.values()) {
-      const sample = group[0];
-      const sourceId = topBranchOf(tree, sample.sourceId);
-      const targetId = topBranchOf(tree, sample.targetId);
-      const srcPos = layout.nodeMap[sourceId];
-      const dstPos = layout.nodeMap[targetId];
+    const laneTracker = createSameColumnLaneTracker();
+    for (const item of selected) {
+      const srcPos = layout.nodeMap[item.sourceId];
+      const dstPos = layout.nodeMap[item.targetId];
       if (!srcPos || !dstPos) continue;
-      const pairKey = [sourceId, targetId].sort().join("|");
+      const pairKey = [item.sourceId, item.targetId].sort().join("|");
       const parallelIdx = pairCount.get(pairKey) ?? 0;
       pairCount.set(pairKey, parallelIdx + 1);
-      const curve = buildRelationCurve(srcPos, dstPos, parallelIdx, layout.nodes);
+      const curve = buildRelationCurve(srcPos, dstPos, parallelIdx, layout.nodes, laneTracker);
       result.push({
-        id: `domain-bundle:${sourceId}:${sample.kind}:${targetId}`,
-        sourceId,
-        targetId,
-        kind: sample.kind,
-        label: group.length === 1 ? sample.label : null,
-        bundleCount: group.length,
+        id: `domain-bundle:${item.sourceId}:${item.kind}:${item.targetId}`,
+        sourceId: item.sourceId,
+        targetId: item.targetId,
+        kind: item.kind,
+        label: item.label,
+        bundleCount: item.bundleCount,
         path: curve.path,
         labelX: curve.labelX,
         labelY: curve.labelY,
