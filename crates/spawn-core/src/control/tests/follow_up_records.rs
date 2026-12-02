@@ -307,6 +307,29 @@ fn blank_actor_strings_are_strict_invariant_errors() {
 }
 
 #[test]
+fn zero_command_id_is_a_strict_invariant_error_but_positive_passes() {
+    // `CommandId` is a transparent u64, so JSON `0` deserializes; the strict
+    // validator (mirroring the SQL `command_id > 0` CHECK and function) must
+    // reject the zero sentinel as an invariant error.
+    let zero_command = json!({"type": "follow_up.told", "id": 1, "command_id": 0});
+    assert!(matches!(
+        ControlRecord::from_value_strict(&zero_command),
+        Err(ControlRecordError::Invariant { kind, message })
+            if kind == "follow_up.told"
+                && message.contains("command_id")
+                && message.contains("> 0")
+    ));
+
+    let positive_command = json!({"type": "follow_up.told", "id": 1, "command_id": 42});
+    let record = ControlRecord::from_value_strict(&positive_command)
+        .expect("a positive command id passes strict validation");
+    match record {
+        ControlRecord::FollowUpTold(told) => assert_eq!(told.command_id.0, 42),
+        other => panic!("expected FollowUpTold record, got {other:?}"),
+    }
+}
+
+#[test]
 fn set_record_redacts_credentials_through_the_note_newtype() {
     let value = parse_wire(
         r#"{"type":"follow_up.set","id":1,"session_id":"session_1",

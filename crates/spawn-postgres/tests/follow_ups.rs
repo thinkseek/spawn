@@ -8,11 +8,16 @@
 //! A real server is required (`SPAWN_TEST_DATABASE_URL`); every case runs in
 //! a schema of its own via [`common::store`].
 
+use std::fmt::Write as _;
+use std::time::Duration;
+
 use postgres::Client;
 use postgres::error::SqlState;
 use serde_json::Value;
 use spawn_core::control::ControlRecord;
-use spawn_core::follow_up::{Request, Resolution, ValidatedRequest, When, due, next_due};
+use spawn_core::follow_up::{
+    MAX_NOTE_BYTES, Request, Resolution, ValidatedRequest, When, due, next_due,
+};
 use spawn_core::id::{CommandId, SessionId};
 use spawn_core::port::StoreError;
 use spawn_core::time::Timestamp;
@@ -28,6 +33,21 @@ const SESSION_CHECK: &str = "session_check";
 const SESSION_REFOLD: &str = "session_fu417_refold";
 const SESSION_WORKER: &str = "session_worker_fu417";
 const SESSION_SUPERVISOR: &str = "session_supervisor";
+// R2 review-fix fixtures (distinct schemas per test, but fixed session ids
+// keep the SQL probes readable and match the `session_<body>` shape).
+const SESSION_R2_UNI: &str = "session_fu417_r2uni";
+const SESSION_R2_LEDGER: &str = "session_fu417_r2ledger";
+const SESSION_R2_WINDOW: &str = "session_fu417_r2window";
+const SESSION_R2_REPEAT: &str = "session_fu417_r2repeat";
+
+/// The exact 25 Unicode White_Space code points Rust's `char::is_whitespace`
+/// reports, pinned as integer codepoints so the schema escape parity test
+/// cannot drift through editor encoding.
+const WHITESPACE_CPS: [u32; 25] = [
+    0x0020, 0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x0085, 0x00A0, 0x1680, 0x2000, 0x2001, 0x2002,
+    0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F,
+    0x3000,
+];
 
 /// Wrap a fixture session id through the validated newtype.
 fn session(raw: &str) -> SessionId {
@@ -43,7 +63,10 @@ fn db_now(client: &mut Client) -> i64 {
 }
 
 /// Build a request validated against `now` with an absolute due `lead_ms`
-/// ahead; the pure ADT accepts every lead the SQL window accepts.
+/// ahead. The pure ADT accepts leads of `60_000..=7_776_000_000` ms; the SQL
+/// writer additionally allows a 5 s validation-to-commit transit grace on
+/// the lower bound (`55_000` ms), so an exact `When::In(60_000)` validated
+/// against the database clock still passes the function after the round trip.
 fn validated(key: &str, note: &str, now: i64, lead_ms: i64) -> ValidatedRequest {
     Request {
         when: When::At(Timestamp(now + lead_ms)),
@@ -109,6 +132,26 @@ fn insert_state(
          (id, session_id, key, due_ms, note, set_by, set_at_ms, status) \
          values ($1, $2, $3, $4, 'probe note', 'probe', $5, 'open')",
         &[&id, &session_id, &key, &due_ms, &now_ms],
+    ))
+}
+
+/// A raw insert with caller-chosen key AND note, used to probe the table
+/// CHECKs (Unicode trim set and the `[[:cntrl:]]` control-character ban)
+/// directly, bypassing the writer function's own validation.
+fn insert_kv_state(
+    client: &mut Client,
+    id: i64,
+    session_id: &str,
+    key: &str,
+    note: &str,
+    due_ms: i64,
+    now_ms: i64,
+) -> Option<SqlState> {
+    sql_state(client.query(
+        "insert into spawn_follow_ups \
+         (id, session_id, key, due_ms, note, set_by, set_at_ms, status) \
+         values ($1, $2, $3, $4, $5, 'probe', $6, 'open')",
+        &[&id, &session_id, &key, &due_ms, &note, &now_ms],
     ))
 }
 
@@ -980,5 +1023,544 @@ fn role_matrix_holds_on_first_and_second_schema_apply() {
     // The owner connection used for the clock stays valid and the schema
     // guard owns cleanup.
     assert!(db_now(&mut admin) >= now);
+    assert!(schema.starts_with("spawn_test_"));
+}
+
+/// Build the canonical 25-point trim set as the exact E-string literal the
+/// schema must carry, constructing the backslash from a char so the test
+/// source itself contains no escape sequences that an editor could encode
+/// differently.
+fn canonical_ws_literal() -> String {
+    // The leading space after `E'` is the U+0020 member of the set; every
+    // other codepoint is emitted as an explicit `\uXXXX` escape.
+    let mut literal = String::from("E' ");
+    for &cp in &WHITESPACE_CPS {
+        if cp == 0x0020 {
+            continue;
+        }
+        literal.push(char::from(92));
+        let _ = write!(literal, "u{cp:04x}");
+    }
+    literal.push('\'');
+    literal
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r2_unicode_whitespace_parity_matches_rust_and_schema_literals() {
+    // Rust's own White_Space report must be exactly the pinned 25 points.
+    // `Iterator::filter` hands the predicate `&char`, so the method reference
+    // `char::is_whitespace` (which takes `char` by value) needs a closure.
+    // The range yields codepoint-ascending order (the C0 controls precede
+    // U+0020), while the pinned list follows the SQL literal's space-first
+    // order; compare the two as sorted sets.
+    let mut rust_whitespace: Vec<char> = (char::MIN..=char::MAX)
+        .filter(|c| c.is_whitespace())
+        .collect();
+    rust_whitespace.sort_unstable();
+    let mut pinned: Vec<char> = WHITESPACE_CPS
+        .iter()
+        .map(|&cp| char::from_u32(cp).expect("a valid Unicode scalar"))
+        .collect();
+    pinned.sort_unstable();
+    assert_eq!(
+        rust_whitespace, pinned,
+        "char::is_whitespace is the pinned 25 as a set"
+    );
+    assert_eq!(rust_whitespace.len(), 25);
+
+    // The schema text must carry every explicit escape and the canonical
+    // literal at all four trim sites (two table CHECKs + key/note function
+    // validation). This test file lives in `tests/`, so the schema is one
+    // directory up (`../sql/schema.sql`).
+    let schema_sql = include_str!("../sql/schema.sql");
+    let backslash = char::from(92);
+    for &cp in &WHITESPACE_CPS {
+        if cp == 0x0020 {
+            assert!(
+                schema_sql.contains("btrim(key, E' "),
+                "U+0020 is the literal leading space in the key trim set"
+            );
+            assert!(
+                schema_sql.contains("btrim(note, E' "),
+                "U+0020 is the literal leading space in the note trim set"
+            );
+        } else {
+            let escape = format!("{backslash}u{cp:04x}");
+            assert!(
+                schema_sql.contains(&escape),
+                "schema.sql must carry the explicit {escape} escape for U+{cp:04X}"
+            );
+        }
+    }
+    let canonical = canonical_ws_literal();
+    assert_eq!(
+        schema_sql.matches(canonical.as_str()).count(),
+        4,
+        "key/note table CHECKs and key/note function checks each carry the parity set"
+    );
+
+    let (store, schema) = store("follow_ups_r2_unicode");
+    let mut admin = admin(&schema);
+    let now = db_now(&mut admin);
+    let due = now + 120_000;
+
+    // The single ASCII letter `v` must survive the trim set: if the schema
+    // ever wrote `\v` as a PG E-string escape, PostgreSQL would decode it as
+    // the literal letter `v` and this key/note would be trimmed to blank.
+    assert_eq!(
+        set_state(&mut admin, SESSION_R2_UNI, "v", due, "v"),
+        None,
+        "the single-letter v key and note are accepted"
+    );
+    let v_id: i64 = admin
+        .query_one(
+            "select id from spawn_follow_ups where session_id = $1 and key = 'v'",
+            &[&SESSION_R2_UNI],
+        )
+        .expect("the v row exists")
+        .get(0);
+    assert!(v_id > 0);
+
+    // Every one of the 25 Rust whitespace points as a KEY is rejected by the
+    // writer with 22023 (the btrim set trims it to blank).
+    for &cp in &WHITESPACE_CPS {
+        let key = char::from_u32(cp).expect("valid scalar").to_string();
+        assert_eq!(
+            set_state(
+                &mut admin,
+                SESSION_R2_UNI,
+                &key,
+                due,
+                "unicode parity probe"
+            ),
+            Some(SqlState::INVALID_PARAMETER_VALUE),
+            "whitespace key U+{cp:04X} must be rejected by the function"
+        );
+    }
+
+    // Direct table CHECK probes (owner insert bypasses the function): the
+    // Unicode trim set and the control-char regex both fire with 23514.
+    assert_eq!(
+        insert_kv_state(
+            &mut admin,
+            9_201,
+            SESSION_R2_UNI,
+            "\u{00a0}",
+            "nbsp key probe",
+            due,
+            now
+        ),
+        Some(SqlState::CHECK_VIOLATION),
+        "U+00A0 key violates the table blank CHECK"
+    );
+    assert_eq!(
+        insert_kv_state(
+            &mut admin,
+            9_202,
+            SESSION_R2_UNI,
+            "ideographic-note",
+            "\u{3000}",
+            due,
+            now
+        ),
+        Some(SqlState::CHECK_VIOLATION),
+        "U+3000 note violates the table blank CHECK"
+    );
+    assert_eq!(
+        insert_kv_state(
+            &mut admin,
+            9_203,
+            SESSION_R2_UNI,
+            "k\tcontrol",
+            "control key probe",
+            due,
+            now
+        ),
+        Some(SqlState::CHECK_VIOLATION),
+        "a tab inside the key violates the cntrl CHECK"
+    );
+    assert_eq!(
+        insert_kv_state(
+            &mut admin,
+            9_204,
+            SESSION_R2_UNI,
+            "control-note",
+            "line\nbreak",
+            due,
+            now
+        ),
+        Some(SqlState::CHECK_VIOLATION),
+        "a newline inside the note violates the cntrl CHECK"
+    );
+
+    // The store is part of the fixture contract even though these probes
+    // drive SQL directly; the schema guard owns cleanup.
+    let (_, rows) = store
+        .list_follow_ups(Some(&session(SESSION_R2_UNI)))
+        .expect("list unicode session");
+    assert_eq!(rows.len(), 1, "only the accepted `v` row was inserted");
+    assert!(schema.starts_with("spawn_test_"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r2_supervisor_scram_unicode_probes_and_direct_note_recovery() {
+    let (store, schema) = store("follow_ups_r2_resilient");
+    let mut admin = admin(&schema);
+    let now = db_now(&mut admin);
+    let due = now + 120_000;
+
+    // Real SCRAM login as the restricted supervisor, targeting its own
+    // session. The scope check passes first; the Unicode/control validation
+    // then rejects with 22023 through the function.
+    let mut supervisor = as_login(&schema, "spawn_supervisor");
+    assert_eq!(
+        set_state(
+            &mut supervisor,
+            SESSION_SUPERVISOR,
+            "\u{00a0}",
+            due,
+            "nbsp key probe"
+        ),
+        Some(SqlState::INVALID_PARAMETER_VALUE),
+        "supervisor U+00A0 key is a 22023 function rejection"
+    );
+    assert_eq!(
+        set_state(
+            &mut supervisor,
+            SESSION_SUPERVISOR,
+            "r2-ideographic-note",
+            due,
+            "\u{3000}"
+        ),
+        Some(SqlState::INVALID_PARAMETER_VALUE),
+        "supervisor U+3000 note is a 22023 function rejection"
+    );
+    assert_eq!(
+        set_state(
+            &mut supervisor,
+            SESSION_SUPERVISOR,
+            "a\tb",
+            due,
+            "tab key probe"
+        ),
+        Some(SqlState::INVALID_PARAMETER_VALUE),
+        "supervisor control-char key is a 22023 function rejection"
+    );
+    assert_eq!(
+        set_state(
+            &mut supervisor,
+            SESSION_SUPERVISOR,
+            "r2-control-note",
+            due,
+            "a\tb"
+        ),
+        Some(SqlState::INVALID_PARAMETER_VALUE),
+        "supervisor control-char note is a 22023 function rejection"
+    );
+
+    // A healthy owner row in a worker session: its plain note must decode
+    // byte-for-byte and keep every scan healthy.
+    let ledger_session = session(SESSION_R2_LEDGER);
+    let healthy_id = store
+        .follow_up_set(
+            &ledger_session,
+            &validated("healthy-key", "healthy plain note", now, 120_000),
+        )
+        .expect("the healthy owner row");
+
+    // The supervisor calls the definer directly, bypassing the Rust
+    // redactor. The 1013-byte bomb passes the SQL byte CHECK but expands
+    // past the note cap under single-pass redaction; the credential note is
+    // stored raw.
+    let mut bomb = "--password=a ".repeat(77);
+    bomb.push_str("--password=a");
+    assert_eq!(bomb.len(), 1_013);
+    assert_eq!(
+        set_state(
+            &mut supervisor,
+            SESSION_SUPERVISOR,
+            "r2-bomb-key",
+            due,
+            &bomb
+        ),
+        None,
+        "the SQL writer accepts the 1013-byte expansion bomb"
+    );
+    assert_eq!(
+        set_state(
+            &mut supervisor,
+            SESSION_SUPERVISOR,
+            "r2-cred-key",
+            due,
+            "--password=secret_tok"
+        ),
+        None,
+        "the supervisor writes the raw credential note"
+    );
+
+    // Both read paths must succeed for every session: pre-R2 the bomb row
+    // made decode return Corrupt and broke the whole ledger scan.
+    let (open_now, open) = store
+        .open_follow_ups()
+        .expect("open scan survives the bomb rows");
+    assert!(open_now.0 >= now);
+    let (_, rows) = store
+        .list_follow_ups(None)
+        .expect("list scan survives the bomb rows");
+    assert_eq!(rows.len(), 3, "healthy + bomb + credential rows");
+
+    let healthy = rows
+        .iter()
+        .find(|row| row.id == healthy_id)
+        .expect("the healthy row is listed");
+    assert_eq!(
+        healthy.note.as_str(),
+        "healthy plain note",
+        "normal rows decode byte-for-byte"
+    );
+
+    let bomb_row = rows
+        .iter()
+        .find(|row| row.key.as_str() == "r2-bomb-key")
+        .expect("the bomb row is listed");
+    assert!(
+        bomb_row.note.as_str().contains("[redacted]"),
+        "the bomb note is redacted on read: {}",
+        bomb_row.note.as_str()
+    );
+    assert!(
+        bomb_row.note.as_str().len() <= MAX_NOTE_BYTES,
+        "the bomb note is bounded to {MAX_NOTE_BYTES}: {}",
+        bomb_row.note.as_str().len()
+    );
+    assert!(
+        !bomb_row.note.as_str().contains("--password=a"),
+        "no raw short credential value survives: {}",
+        bomb_row.note.as_str()
+    );
+
+    let cred_row = rows
+        .iter()
+        .find(|row| row.key.as_str() == "r2-cred-key")
+        .expect("the credential row is listed");
+    assert!(
+        !cred_row.note.as_str().contains("secret_tok"),
+        "the raw credential is redacted on read: {}",
+        cred_row.note.as_str()
+    );
+    assert!(cred_row.note.as_str().contains("[redacted]"));
+    assert!(cred_row.note.as_str().len() <= MAX_NOTE_BYTES);
+
+    let open_bomb = open
+        .iter()
+        .find(|item| item.id() == bomb_row.id)
+        .expect("the bomb row is still open");
+    assert!(open_bomb.note().as_str().contains("[redacted]"));
+    assert!(open_bomb.note().as_str().len() <= MAX_NOTE_BYTES);
+
+    // Refold replays the raw notes from the control log through the same
+    // table CHECKs; the read recovery must hold after the rebuild.
+    admin
+        .batch_execute("select spawn_control_refold()")
+        .expect("refold completes with the supervisor bomb rows");
+    let (_, rows_after) = store.list_follow_ups(None).expect("list scan after refold");
+    assert_eq!(rows_after.len(), 3, "refold rebuilds the same three rows");
+    let bomb_after = rows_after
+        .iter()
+        .find(|row| row.key.as_str() == "r2-bomb-key")
+        .expect("the bomb row survives refold");
+    assert!(bomb_after.note.as_str().contains("[redacted]"));
+    assert!(bomb_after.note.as_str().len() <= MAX_NOTE_BYTES);
+    let cred_after = rows_after
+        .iter()
+        .find(|row| row.key.as_str() == "r2-cred-key")
+        .expect("the credential row survives refold");
+    assert!(!cred_after.note.as_str().contains("secret_tok"));
+    assert!(cred_after.note.as_str().contains("[redacted]"));
+    store
+        .open_follow_ups()
+        .expect("the open scan stays healthy after refold");
+
+    assert!(schema.starts_with("spawn_test_"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r2_exact_sixty_second_grace_and_idempotency_precedes_window() {
+    let (store, schema) = store("follow_ups_r2_window");
+    let mut admin = admin(&schema);
+    let now = db_now(&mut admin);
+    let window_session = session(SESSION_R2_WINDOW);
+
+    // An exact When::In(60_000) validated against the DB clock resolves to
+    // now+60_000; the store call lands a few milliseconds later and the SQL
+    // 5 s transit grace (lower bound 55_000) accepts the slightly short lead.
+    let exact_request = Request {
+        when: When::In(60_000),
+        note: "exact sixty second lead".to_owned(),
+        key: "exact-60s".to_owned(),
+    }
+    .validate(Timestamp(now), 0)
+    .expect("When::In(60_000) validates at the 60 s boundary");
+    let exact_id = store
+        .follow_up_set(&window_session, &exact_request)
+        .expect("the exact 60 s lead survives validation-to-commit transit");
+    assert!(exact_id.as_i64() > 0);
+
+    // A SQL set at now+55_600 is inside the 55_000 lower grace bound. After
+    // sleeping 800 ms the same due is roughly 54_800 ms ahead — below the
+    // window — but the idempotency lookup runs first and returns the id.
+    let near_due = now + 55_600;
+    assert_eq!(
+        set_state(
+            &mut admin,
+            SESSION_R2_WINDOW,
+            "near-window",
+            near_due,
+            "near edge"
+        ),
+        None,
+        "the first near-window set is inside the 55 s grace"
+    );
+    let near_id: i64 = admin
+        .query_one(
+            "select id from spawn_follow_ups where session_id = $1 and key = 'near-window'",
+            &[&SESSION_R2_WINDOW],
+        )
+        .expect("the near-window row id")
+        .get(0);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        set_state(
+            &mut admin,
+            SESSION_R2_WINDOW,
+            "near-window",
+            near_due,
+            "near edge"
+        ),
+        None,
+        "the aged identical repeat returns the existing id before the window check"
+    );
+    let near_id_repeat: i64 = admin
+        .query_one(
+            "select id from spawn_follow_ups where session_id = $1 and key = 'near-window'",
+            &[&SESSION_R2_WINDOW],
+        )
+        .expect("the near-window row id after the repeat")
+        .get(0);
+    assert_eq!(near_id, near_id_repeat, "the repeat keeps the same id");
+    let near_count: i64 = admin
+        .query_one(
+            "select count(*) from spawn_follow_ups where session_id = $1 and key = 'near-window'",
+            &[&SESSION_R2_WINDOW],
+        )
+        .expect("the near-window row count")
+        .get(0);
+    assert_eq!(
+        near_count, 1,
+        "the idempotent repeat inserts no duplicate row"
+    );
+
+    assert!(schema.starts_with("spawn_test_"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r2_cancelled_key_refused_told_repeat_returns_id_and_overflow_rejected() {
+    let (store, schema) = store("follow_ups_r2_repeat");
+    let mut admin = admin(&schema);
+    let now = db_now(&mut admin);
+    let repeat_session = session(SESSION_R2_REPEAT);
+
+    // Set -> cancel -> identical typed re-set is a 23505 refusal and the
+    // session has zero open rows afterwards.
+    let cancel_req = validated("cancel-repeat", "cancel repeat note", now, 120_000);
+    let cancel_id = store
+        .follow_up_set(&repeat_session, &cancel_req)
+        .expect("set the cancel-repeat row");
+    store
+        .follow_up_cancel(cancel_id)
+        .expect("cancel the cancel-repeat row");
+    let cancel_repeat_error = store
+        .follow_up_set(&repeat_session, &cancel_req)
+        .expect_err("a cancelled key blocks an identical re-set");
+    match cancel_repeat_error {
+        StoreError::Backend(message) => {
+            assert!(
+                message.contains("23505"),
+                "the cancelled repeat must surface 23505, got: {message}"
+            );
+            assert!(
+                message.contains("already cancelled"),
+                "the cancelled-specific message must name the cancellation, got: {message}"
+            );
+        }
+        other => panic!("expected a Backend(23505) refusal, got {other:?}"),
+    }
+    let open_count: i64 = admin
+        .query_one(
+            "select count(*) from spawn_follow_ups \
+             where session_id = $1 and status = 'open'",
+            &[&SESSION_R2_REPEAT],
+        )
+        .expect("the open count")
+        .get(0);
+    assert_eq!(
+        open_count, 0,
+        "no replacement open row exists after the refusal"
+    );
+
+    // The raw SQL path reports the same cancelled-specific 23505.
+    assert_eq!(
+        set_state(
+            &mut admin,
+            SESSION_R2_REPEAT,
+            "cancel-repeat",
+            now + 120_000,
+            "cancel repeat note"
+        ),
+        Some(SqlState::UNIQUE_VIOLATION),
+        "a direct SQL repeat of a cancelled key is 23505"
+    );
+
+    // Set -> told -> identical re-set returns the existing id: `told` is in
+    // the idempotent match arm when due and note are exact.
+    let told_req = validated("told-repeat", "told repeat note", now, 120_000);
+    let told_id = store
+        .follow_up_set(&repeat_session, &told_req)
+        .expect("set the told-repeat row");
+    store
+        .follow_up_told(told_id, CommandId(9_090))
+        .expect("mark the told-repeat row told with command 9090");
+    let told_repeat_id = store
+        .follow_up_set(&repeat_session, &told_req)
+        .expect("an identical repeat after told returns the existing id");
+    assert_eq!(told_repeat_id, told_id);
+
+    // A u64 command above i64::MAX cannot bind the bigint column; the store
+    // rejects it as Rejected before touching SQL.
+    let overflow_error = store
+        .follow_up_told(told_id, CommandId(u64::MAX))
+        .expect_err("a u64::MAX command id is rejected");
+    assert!(
+        matches!(overflow_error, StoreError::Rejected(_)),
+        "expected StoreError::Rejected, got {overflow_error:?}"
+    );
+
+    // The overflow call never wrote: the row still carries command 9090.
+    let (_, rows) = store
+        .list_follow_ups(Some(&repeat_session))
+        .expect("list the repeat session");
+    let told_row = rows
+        .iter()
+        .find(|row| row.id == told_id)
+        .expect("the told-repeat row is listed");
+    match told_row.resolution {
+        Resolution::Told { command_id, .. } => assert_eq!(command_id, CommandId(9_090)),
+        other => panic!("expected the told resolution with command 9090, got {other:?}"),
+    }
+
     assert!(schema.starts_with("spawn_test_"));
 }
