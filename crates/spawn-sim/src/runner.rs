@@ -623,6 +623,29 @@ fn recover_unlogged_landing(
     fault_log: &mut Vec<FaultEvent>,
     landing: CasLanding,
 ) -> String {
+    // Ownership guard FIRST, before any bug branch: a pending slot belongs
+    // to exactly one task window. If the active projection has already moved
+    // to another task (a stale slot surviving a lost transition), recovery —
+    // including the deliberate `DropLandedRecovery` injection — must not
+    // mutate the active task's landed flag or id, must not log
+    // `TaskSuperseded`/`TaskLanded` under the stale id, and must not call
+    // `start_next_task` (which would advance the active window again).
+    // Restore the slot as evidence; the LatestState invariant checker
+    // rejects the cross-window contradiction after this step.
+    if landing.task_id != world.task.task_id {
+        let stale_task_id = landing.task_id;
+        let active_task_id = world.task.task_id;
+        world.unlogged_cas_landing = Some(landing);
+        fault_log.push(FaultEvent {
+            step,
+            detail: format!(
+                "recovery: stale unlogged CAS landing for task {stale_task_id} while active task is {active_task_id}; active projection untouched"
+            ),
+        });
+        return format!(
+            "recovery: stale pending landing for task {stale_task_id} ignored while active task is {active_task_id}; evidence retained"
+        );
+    }
     if config.bug_injection == Some(InjectedBug::DropLandedRecovery) {
         world.dropped_landings += 1;
         world.forgotten_cas_landings.push(landing.clone());
@@ -636,26 +659,6 @@ fn recover_unlogged_landing(
         return format!(
             "bug: dropped unlogged CAS landing `{}` for task {tid}; task superseded",
             landing.commit
-        );
-    }
-    // A pending slot belongs to exactly one task window. If the active
-    // projection has already moved to another task (a stale slot surviving a
-    // lost transition), recovery must not mutate the active task's landed flag
-    // or advance its id: that would mark task 2 landed while reconciling task
-    // 1's landing. Retain the slot as evidence; the LatestState invariant
-    // checker rejects the cross-window contradiction after this step.
-    if landing.task_id != world.task.task_id {
-        let stale_task_id = landing.task_id;
-        let active_task_id = world.task.task_id;
-        world.unlogged_cas_landing = Some(landing);
-        fault_log.push(FaultEvent {
-            step,
-            detail: format!(
-                "recovery: stale unlogged CAS landing for task {stale_task_id} while active task is {active_task_id}; active projection untouched"
-            ),
-        });
-        return format!(
-            "recovery: stale pending landing for task {stale_task_id} ignored while active task is {active_task_id}; evidence retained"
         );
     }
     if world.git.is_ancestor(&landing.commit, &world.git.main_sha) {
@@ -992,5 +995,78 @@ mod tests {
         );
         assert_eq!(world.unlogged_cas_landing, None);
         assert_eq!(check_all_invariants(0, &world), None);
+    }
+
+    /// R3 P1 finding 2: the cross-task ownership guard in
+    /// `recover_unlogged_landing` must run BEFORE the
+    /// `DropLandedRecovery` injection branch. With the bug enabled and a
+    /// stale task-1 pending landing while the active projection is task 2,
+    /// the buggy branch must not fire: task 2 stays at `task_id == 2`, no
+    /// `TaskSuperseded`/`TaskLanded` is appended for task 1, the task-1
+    /// pending slot is restored as evidence, and the invariant checker flags
+    /// `LatestStateIsNotEvidence`.
+    #[test]
+    fn drop_landed_recovery_stale_landing_ownership_guard_precedes_bug() {
+        let mut world = WorldState::default();
+        let c1 = world.git.mint_commit("c0");
+        assert!(world.git.cas_push("c0", &c1));
+        // Task 1's checkpoint commit is on main ancestry with no TaskLanded.
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1.clone(),
+        });
+        // The active projection has already moved to task 2.
+        world.task.task_id = 2;
+        let landing = CasLanding {
+            task_id: 1,
+            revision: 1,
+            commit: c1,
+        };
+        let config = SimConfig {
+            seed: 3,
+            max_steps: 1,
+            faults: FaultConfig::default(),
+            bug_injection: Some(InjectedBug::DropLandedRecovery),
+        };
+        let mut fault_log = Vec::new();
+
+        let summary =
+            recover_unlogged_landing(7, &config, &mut world, &mut fault_log, landing.clone());
+
+        assert!(
+            summary.contains("stale"),
+            "ownership guard must report the stale landing, got: {summary}"
+        );
+        // The active task-2 projection is untouched by the buggy recovery.
+        assert_eq!(world.task.task_id, 2);
+        assert!(!world.task.landed);
+        assert_eq!(world.dropped_landings, 0);
+        assert!(world.forgotten_cas_landings.is_empty());
+        assert_eq!(world.landings_completed, 0);
+        assert_eq!(world.crash_recoveries, 0);
+        // The DropLandedRecovery branch must not have logged a terminal
+        // record for the stale task-1 landing (nor any TaskLanded).
+        assert!(
+            !world.log.iter().any(|e| matches!(
+                e,
+                SimEvent::TaskSuperseded { task_id: 1, .. } | SimEvent::TaskLanded { .. }
+            )),
+            "ownership guard must precede the bug branch: no \
+             TaskSuperseded/TaskLanded may be appended for the stale landing"
+        );
+        // The stale task-1 pending slot is preserved as checker evidence.
+        assert_eq!(world.unlogged_cas_landing.as_ref(), Some(&landing));
+        assert_eq!(fault_log.len(), 1);
+        assert!(
+            fault_log[0].detail.contains("stale unlogged CAS landing"),
+            "expected the stale-recovery fault note, got: {}",
+            fault_log[0].detail
+        );
+        // The retained cross-window contradiction is caught as LatestState.
+        assert_eq!(
+            check_all_invariants(7, &world).map(|v| v.invariant),
+            Some(InvariantId::LatestStateIsNotEvidence)
+        );
     }
 }
