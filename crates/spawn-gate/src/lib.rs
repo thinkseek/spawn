@@ -25,9 +25,10 @@ pub use protected::{
     ProtectedError, ProtectedRules, ProtectedViolation, check_protected_and_build,
 };
 pub use runner::{
-    BaseCacheResult, GateOutcome, GateRequest, ProcessExecutor, RunOutcome, RunTree,
-    ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec, StartupAck,
-    build_scenario_profile, run_gate, validate_scenario_basename,
+    BaseCacheResult, CacheFingerprints, GateOutcome, GateRequest, ProcessExecutor, RunOutcome,
+    RunTree, STARTUP_ACK_DEADLINE, ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec,
+    StartupAck, build_scenario_profile, gate_base_cache_key, run_acked_prepared_launch, run_gate,
+    validate_scenario_basename,
 };
 pub use static_checks::{
     StaticCheckInput, StaticCheckStage, StaticRejection, TouchedEntry, audit_touched_entries,

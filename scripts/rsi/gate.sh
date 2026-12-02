@@ -583,17 +583,12 @@ gate_root=$(cd "$(dirname "$0")/../.." && pwd) || {
     echo "gate: cannot resolve the directory of $0" >&2
     exit 3
 }
-# Resolve the spawn-gate binary that runs the static stages. The strict
-# trust chain (absolute + regular + non-symlink + executable on every
-# source; immutable-controller precedence; build-first provenance for dev
-# checkouts; fail-closed errors) lives in scripts/rsi/gate-bin.sh, shared
-# with scripts/rsi/test-gate.sh and its regression suite
-# test-gate-bin.sh (Codex R2 finding 4). There is deliberately NO
-# `command -v spawn-gate` fallback: the parity strings and stage contract
-# live in this checkout's crate, and an ambient binary from another checkout
-# could reject or accept differently.
-# shellcheck source=scripts/rsi/gate-bin.sh
-. "$(dirname "$0")/gate-bin.sh"
+# NOTE: scripts/rsi/gate-bin.sh is sourced MUCH later (just before the
+# spawn-gate binary resolution below), AFTER the masked-root/TMPDIR refusals
+# and the --base-only/--base-keys CLI checks. A runnable fixture may copy only
+# gate.sh (the masked-root regression fixtures in test-gate.sh deliberately do
+# not copy gate-bin.sh) and must reach the early root diagnostic instead of
+# failing on a missing sourced library (Codex R3 P1 #1).
 masked_root() {
     printf 'gate: refusing to run from %s: %s; the gate could not read its own scripts there (scripts/pg-url.sh) inside the sandbox, so its toolchain block would say "server: unreadable" and every base key it computed would be one no other host matches\n' "$gate_root" "$1" >&2
     exit 3
@@ -2849,6 +2844,12 @@ run_static_check() {
 # `spawn-gate static-check` (`crates/spawn-gate/src/static_checks.rs`).
 git -c core.quotePath=false --git-dir="$repo" diff --no-renames --no-ext-diff --name-only -z \
     "$base_commit" "$candidate_commit" >"$work/changed.nul"
+# The strict binary trust chain lives in scripts/rsi/gate-bin.sh, shared with
+# scripts/rsi/test-gate.sh and test-gate-bin.sh. It is sourced only now, after
+# the early masked-root/TMPDIR and CLI checks above, so a fixture that copies
+# only gate.sh still reaches those diagnostics (Codex R3 P1 #1).
+# shellcheck source=scripts/rsi/gate-bin.sh
+. "$(dirname "$0")/gate-bin.sh"
 # Resolve the static-check binary once in this process and export it: the
 # run_static_check captures below and the cache-key block later then take the
 # strict explicit-source branch of gate_rust_bin() and hash the very same
@@ -2858,7 +2859,17 @@ gate_resolved_bin=$(gate_rust_bin) || {
     echo "gate: spawn-gate binary is required for static checks (set SPAWN_GATE_BIN or build from $gate_root)" >&2
     exit 3
 }
-export SPAWN_GATE_BIN="$gate_resolved_bin"
+# Snapshot the resolved binary into this invocation's private 0700 scratch
+# directory as a read-only (0500) copy and point SPAWN_GATE_BIN at the pin.
+# Every static stage re-resolves through the strict SPAWN_GATE_BIN branch and
+# the cache-key SHA-256 hashes this same immutable file, so a concurrent
+# rebuild or a later mutation of the source output cannot change the bytes the
+# stages execute or the key hashes mid-invocation (Codex R3 P1 #4).
+gate_pinned_bin=$(gate_pin_binary "$gate_resolved_bin" "$work/gate-bin-pin") || {
+    echo "gate: cannot pin the resolved spawn-gate binary: $gate_resolved_bin" >&2
+    exit 3
+}
+export SPAWN_GATE_BIN="$gate_pinned_bin"
 run_static_check --stage paths --changed-nul "$work/changed.nul" --protected "$scenarios/protected"
 tr '\000' '\n' <"$work/changed.nul" >"$work/changed"
 changed=$(cat "$work/changed")

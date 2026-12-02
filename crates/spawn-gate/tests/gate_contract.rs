@@ -851,3 +851,120 @@ fn cli_audit_rust_crate_root_discovers_lib_bin_and_custom_targets() {
         String::from_utf8_lossy(&ok.stderr)
     );
 }
+
+#[test]
+fn cli_audit_rust_pathless_package_named_bin_autobins_false_modes() {
+    // Codex R3 P1 #7 CLI matrix: `autobins = false` plus a path-less
+    // `[[bin]] name = "<pkg>"` must resolve `src/main.rs` in BOTH the
+    // `--crate-root` directory mode and the positional explicit-file mode,
+    // with and without `src/lib.rs`. The violating main root makes a
+    // successful root audit observable on stderr (the MissingForbidUnsafe
+    // diagnostic names the file and the `forbid(unsafe_code)` policy).
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let manifest = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\
+                     autobins = false\n\n[[bin]]\nname = \"demo\"\n";
+    let violating_main = b"#![allow(clippy::all)]\n\nfn main() {}\n";
+    let clean_lib = b"#![forbid(unsafe_code)]\n//! demo lib\n\npub fn x() {}\n";
+
+    for with_lib in [true, false] {
+        let tmp = TempDir::new(if with_lib {
+            "p7-cli-with-lib"
+        } else {
+            "p7-cli-no-lib"
+        });
+        let crate_dir = tmp.path().join("demo");
+        write_file(&crate_dir, "Cargo.toml", manifest);
+        write_file(&crate_dir, "src/main.rs", violating_main);
+        if with_lib {
+            write_file(&crate_dir, "src/lib.rs", clean_lib);
+        }
+        let main_path = crate_dir.join("src/main.rs");
+
+        // Directory mode: --crate-root discovery must include the pathless
+        // package-named bin's src/main.rs.
+        let dir_run = Command::new(bin)
+            .args([
+                "audit-rust",
+                "--crate-root",
+                crate_dir.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("run audit-rust --crate-root");
+        assert_eq!(
+            dir_run.status.code(),
+            Some(1),
+            "with_lib={with_lib} directory mode must audit the violating src/main.rs: {}",
+            String::from_utf8_lossy(&dir_run.stderr)
+        );
+        let dir_err = String::from_utf8_lossy(&dir_run.stderr);
+        assert!(
+            dir_err.contains("src/main.rs"),
+            "directory stderr must name src/main.rs: {dir_err}"
+        );
+        assert!(
+            dir_err.contains("forbid(unsafe_code)"),
+            "directory mode must audit src/main.rs as a crate root: {dir_err}"
+        );
+
+        // Explicit-file mode: the positional src/main.rs is classified as a
+        // crate root through the same fallible resolver against the nearest
+        // Cargo.toml (the P1#7 propagation path).
+        let file_run = Command::new(bin)
+            .args(["audit-rust", main_path.to_str().expect("utf8")])
+            .output()
+            .expect("run audit-rust positional file");
+        assert_eq!(
+            file_run.status.code(),
+            Some(1),
+            "with_lib={with_lib} file mode must audit src/main.rs as root: {}",
+            String::from_utf8_lossy(&file_run.stderr)
+        );
+        let file_err = String::from_utf8_lossy(&file_run.stderr);
+        assert!(
+            file_err.contains("src/main.rs"),
+            "file stderr must name src/main.rs: {file_err}"
+        );
+        assert!(
+            file_err.contains("forbid(unsafe_code)"),
+            "file mode must classify src/main.rs as a crate root: {file_err}"
+        );
+    }
+
+    // A fully clean main root exits 0 in both modes, proving the resolved
+    // root is audited (and passes) rather than silently skipped.
+    let clean = TempDir::new("p7-cli-clean");
+    let clean_dir = clean.path().join("demo");
+    write_file(&clean_dir, "Cargo.toml", manifest);
+    write_file(
+        &clean_dir,
+        "src/main.rs",
+        b"#![forbid(unsafe_code)]\n\nfn main() {}\n",
+    );
+    let ok_dir = Command::new(bin)
+        .args([
+            "audit-rust",
+            "--crate-root",
+            clean_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run clean directory audit");
+    assert_eq!(
+        ok_dir.status.code(),
+        Some(0),
+        "clean directory mode must pass: {}",
+        String::from_utf8_lossy(&ok_dir.stderr)
+    );
+    let ok_file = Command::new(bin)
+        .args([
+            "audit-rust",
+            clean_dir.join("src/main.rs").to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run clean file audit");
+    assert_eq!(
+        ok_file.status.code(),
+        Some(0),
+        "clean file mode must pass: {}",
+        String::from_utf8_lossy(&ok_file.stderr)
+    );
+}

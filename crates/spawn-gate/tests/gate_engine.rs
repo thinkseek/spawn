@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use spawn_gate::{
-    BaseCacheKey, BaseCacheKeyInputs, BaseCacheResult, EXIT_BASE_DISAGREES, EXIT_HOST_FAULT,
-    EXIT_NO_ROOM, EXIT_OK, GateFact, GateOutcome, GateRequest, ProtectedRules, RunOutcome, RunTree,
-    ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec, VerdictKind,
-    check_protected_and_build, extract_metric_line, run_gate,
+    BaseCacheKey, BaseCacheKeyInputs, BaseCacheResult, CacheFingerprints, EXIT_BASE_DISAGREES,
+    EXIT_HOST_FAULT, EXIT_NO_ROOM, EXIT_OK, GateFact, GateOutcome, GateRequest, ProtectedRules,
+    RunOutcome, RunTree, ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec, VerdictKind,
+    check_protected_and_build, extract_metric_line, gate_base_cache_key, run_gate,
 };
 
 /// Scripted executor: each `(tree, scenario)` key gets FIFO code/stdout
@@ -126,15 +126,30 @@ fn base_req() -> GateRequest {
                 quarantined: false,
             },
         ],
-        base_cached: BTreeMap::new(),
-        base_cache_keys: BTreeMap::new(),
+        base_cache: BTreeMap::new(),
+        cache_fingerprints: CacheFingerprints::default(),
         base_check: None,
     }
 }
 
-/// Fixed full v2 cache key for the single `001.sh` scenario used by
-/// [`single_scenario_req`]. Tests that need a stale/different key compute
-/// their own [`BaseCacheKey`] with changed inputs.
+/// Canonical evaluation fingerprints for the single `001.sh` scenario used by
+/// [`single_scenario_req`]: the raw scenario bytes `#!/bin/sh\nexit 0\n`
+/// and four fixed environment fingerprints. [`fixed_test_cache_key`] hashes
+/// exactly these dimensions against `base_req`'s base commit.
+fn fixed_test_fingerprints() -> CacheFingerprints {
+    CacheFingerprints {
+        gate_key: "test-gate-key".to_string(),
+        toolchain_key: "test-toolchain".to_string(),
+        scenarios_key: "test-scenarios".to_string(),
+        binds_key: "test-binds".to_string(),
+        scenario_bytes: BTreeMap::from([("001.sh".to_string(), b"#!/bin/sh\nexit 0\n".to_vec())]),
+        runs_alone: BTreeMap::new(),
+        depends_on: BTreeMap::new(),
+    }
+}
+
+/// Fixed full v2 cache key (hex string) for the canonical single `001.sh`
+/// request built by [`single_scenario_req`].
 fn fixed_test_cache_key() -> String {
     let deps: &[(&str, &[u8])] = &[];
     let inputs = BaseCacheKeyInputs {
@@ -160,8 +175,11 @@ fn task_only_req(base_check: Option<&str>) -> GateRequest {
 }
 
 /// Request with exactly one regression scenario of the given kind and an
-/// optional cached base classification. A cached result is bound to the
-/// scenario's full v2 key via `base_cache_keys` (Codex R2 finding 12).
+/// optional cached base classification. The request carries the canonical
+/// [`fixed_test_fingerprints`]; when a cached result is supplied it is
+/// inserted under the TYPED key derived from those current inputs
+/// ([`gate_base_cache_key`]), exactly as the production caller's store would
+/// be populated (Codex R3 P1 #10).
 fn single_scenario_req(
     kind: ScenarioKind,
     cached: Option<BaseCacheResult>,
@@ -175,11 +193,11 @@ fn single_scenario_req(
         header: ScenarioHeader::default(),
         quarantined: false,
     }];
+    req.cache_fingerprints = fixed_test_fingerprints();
     if let Some(result) = cached {
-        let key = fixed_test_cache_key();
-        req.base_cache_keys
-            .insert("001.sh".to_string(), key.clone());
-        req.base_cached.insert(key, result);
+        let key = gate_base_cache_key(&req, "001.sh");
+        assert_eq!(key.as_str(), fixed_test_cache_key());
+        req.base_cache.insert(key, result);
     }
     req.base_check = base_check.map(str::to_string);
     req
@@ -295,7 +313,7 @@ fn gate_accepts_red_before_green_3_of_3_with_metric_and_flake_retry() {
 }
 
 #[test]
-fn gate_classifies_base_disagrees_regression_and_validator_defect() {
+fn gate_classifies_base_disagrees_regression_and_check_main_red() {
     // 1. Base disagrees (1 then 0 -> exit 4).
     let req = base_req();
     let mut exec = ScriptedExec::new();
@@ -330,21 +348,54 @@ fn gate_classifies_base_disagrees_regression_and_validator_defect() {
         Some("regression: check-tests.sh fails on the candidate")
     );
 
-    // 3. Fails twice on candidate AND fails on base -> HostFault (validator_defect, exit 6).
+    // 3. Check fails twice on the candidate with overlapping failing test
+    //    names, then fails twice on the base with the SAME failing test
+    //    name -> `main_red` HostFault (`on:"main"`, runs `1,1,1,1`,
+    //    structured failures), the Codex R3 P1 #9 double-base parity with
+    //    gate.sh:4258-4261 + `main_red` (:910-944).
     let mut exec3 = ScriptedExec::new();
     exec3.push(RunTree::Base, "180.sh", 1, "");
     exec3.push(RunTree::Base, "180.sh", 1, "");
     exec3.push(RunTree::Candidate, "180.sh", 0, "");
     exec3.push(RunTree::Candidate, "180.sh", 0, "");
     exec3.push(RunTree::Candidate, "180.sh", 0, "");
-    exec3.push(RunTree::Candidate, "check-tests.sh", 1, "");
-    exec3.push(RunTree::Candidate, "check-tests.sh", 1, "");
-    exec3.push(RunTree::Base, "check-tests.sh", 1, "");
+    exec3.push(
+        RunTree::Candidate,
+        "check-tests.sh",
+        1,
+        "FAILED shared_candidate_test: candidate run one\nFAILED other_candidate_test: extra\n",
+    );
+    exec3.push(
+        RunTree::Candidate,
+        "check-tests.sh",
+        1,
+        "FAILED shared_candidate_test: candidate run two\n",
+    );
+    exec3.push(
+        RunTree::Base,
+        "check-tests.sh",
+        1,
+        "FAILED main_red_test: base run three failure\n",
+    );
+    exec3.push(
+        RunTree::Base,
+        "check-tests.sh",
+        1,
+        "FAILED main_red_test: base run four failure\n",
+    );
     let fault = run_gate(&req, &mut exec3);
     assert_eq!(fault.exit_code, EXIT_HOST_FAULT);
     let hf = host_fault_of(fault);
-    assert_eq!(hf.evidence.as_deref(), Some("validator_defect"));
-    assert_eq!(hf.validator_defects, vec!["check-tests.sh"]);
+    assert_eq!(hf.on, "main");
+    assert_eq!(hf.runs, "1,1,1,1");
+    assert_eq!(hf.evidence, None);
+    assert!(hf.validator_defects.is_empty());
+    assert!(hf.main_red_scenarios.is_empty());
+    assert_eq!(hf.failures.len(), 1);
+    assert_eq!(hf.failures[0].test, "main_red_test");
+    assert_eq!(hf.failures[0].message, "base run three failure");
+    assert_eq!(exec3.call_count(RunTree::Candidate, "check-tests.sh"), 2);
+    assert_eq!(exec3.call_count(RunTree::Base, "check-tests.sh"), 2);
 }
 
 #[test]
@@ -640,8 +691,20 @@ fn check_candidate_1_0_is_flake_passed_without_base_confirm() {
 fn check_pair_1_1_base_0_rejects_exact_sentinel() {
     let req = single_scenario_req(ScenarioKind::Check, None, None);
     let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Candidate, "001.sh", 1, "");
-    exec.push(RunTree::Candidate, "001.sh", 1, "");
+    // Overlapping failing test names keep the pair out of the disjoint flake
+    // branch; the base passing is the exact regression rejection.
+    exec.push(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "FAILED shared_test: candidate first run\n",
+    );
+    exec.push(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "FAILED shared_test: candidate second run\n",
+    );
     exec.push(RunTree::Base, "001.sh", 0, "");
     let out = run_gate(&req, &mut exec);
     assert_eq!(out.exit_code, EXIT_OK);
@@ -651,21 +714,171 @@ fn check_pair_1_1_base_0_rejects_exact_sentinel() {
         v.reason.as_deref(),
         Some("regression: 001.sh fails on the candidate")
     );
+    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 1);
 }
 
 #[test]
-fn check_pair_1_1_base_1_is_validator_defect() {
+fn check_pair_1_1_disjoint_failed_names_is_flake_passed_without_base() {
+    // Codex R3 P1 #9 pin 1: both candidate runs exit 1 and name FAILED
+    // tests, but the two name sets are disjoint (each failing test passed in
+    // the other run). gate.sh:4203-4206 classifies this as the test-by-test
+    // flake rule: the check is recorded as a flake and PASSES the gate
+    // (Accepted verdict with `flakes`), and NO base confirmation runs. This
+    // is the shell-faithful representation of the task's "flake, no
+    // rejection" pin; a CannotJudge fact would diverge from gate.sh.
     let req = single_scenario_req(ScenarioKind::Check, None, None);
     let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Candidate, "001.sh", 1, "");
-    exec.push(RunTree::Candidate, "001.sh", 1, "");
-    exec.push(RunTree::Base, "001.sh", 1, "");
+    exec.push(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "FAILED alpha_test: alpha assertion failed\nFAILED alpha_other: also alpha\n",
+    );
+    exec.push(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "FAILED beta_test: beta assertion failed\n",
+    );
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_OK);
+    assert!(log_has(&out, "no test failed in both runs"));
+    assert!(log_has(&out, "alpha_test alpha_other; then beta_test"));
+    let v = verdict_of(out);
+    assert_eq!(v.verdict, VerdictKind::Accepted);
+    assert_eq!(v.flakes, vec!["001.sh"]);
+    assert_eq!(v.passed, vec!["001.sh"]);
+    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 0);
+}
+
+#[test]
+fn check_pair_1_1_crashed_marker_forces_base_confirmation() {
+    // A run that ends with a `CRASHED <target>:` marker names no failing
+    // test, so the disjoint-name comparison is refused (gate.sh:4199):
+    // the pair goes to the base matrix instead of the flake branch.
+    let req = single_scenario_req(ScenarioKind::Check, None, None);
+    let mut exec = ScriptedExec::new();
+    exec.push(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "FAILED alpha_test: real failure\nCRASHED test-binary: signal 11\n",
+    );
+    exec.push(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "FAILED beta_test: other failure\n",
+    );
+    exec.push(RunTree::Base, "001.sh", 0, "");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_OK);
+    let v = verdict_of(out);
+    assert_eq!(v.verdict, VerdictKind::Rejected);
+    assert_eq!(
+        v.reason.as_deref(),
+        Some("regression: 001.sh fails on the candidate")
+    );
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 1);
+}
+
+#[test]
+fn check_pair_1_1_base_1_1_shared_failures_is_main_red() {
+    // Codex R3 P1 #9 pin 3a: overlapping candidate names (so the candidate
+    // pair is not the disjoint flake), base runs 3 and 4 both exit 1 and
+    // share a failing test name -> main_red HostFault, on="main", the
+    // shared lines as structured failures (first-run messages), runs
+    // `1,1,1,1`, exactly two base calls.
+    let req = single_scenario_req(ScenarioKind::Check, None, Some("check-tests.sh"));
+    let mut exec = ScriptedExec::new();
+    exec.push(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "FAILED cand_shared: candidate failure\n",
+    );
+    exec.push(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "FAILED cand_shared: candidate failure again\n",
+    );
+    exec.push(
+        RunTree::Base,
+        "001.sh",
+        1,
+        "FAILED main_red_test: crates/x.rs:1: base run three\nFAILED only_three: t3\n",
+    );
+    exec.push(
+        RunTree::Base,
+        "001.sh",
+        1,
+        "FAILED main_red_test: crates/x.rs:2: base run four\nFAILED only_four: t4\n",
+    );
     let out = run_gate(&req, &mut exec);
     assert_eq!(out.exit_code, EXIT_HOST_FAULT);
+    let json_line = out.fact.as_ref().unwrap().to_json_line();
     let hf = host_fault_of(out);
-    assert_eq!(hf.evidence.as_deref(), Some("validator_defect"));
-    assert_eq!(hf.validator_defects, vec!["001.sh"]);
-    assert_eq!(hf.runs, "1,1,1");
+    assert_eq!(hf.on, "main");
+    assert_eq!(hf.runs, "1,1,1,1");
+    assert_eq!(hf.scenario, "001.sh");
+    assert_eq!(hf.base_check.as_deref(), Some("check-tests.sh"));
+    assert_eq!(hf.evidence, None);
+    assert!(hf.validator_defects.is_empty());
+    // Only the shared name is carried, deduped, in first-run order; the
+    // message comes from base run 3's line (the awk `print` of out.3).
+    assert_eq!(hf.failures.len(), 1);
+    assert_eq!(hf.failures[0].test, "main_red_test");
+    assert_eq!(hf.failures[0].message, "crates/x.rs:1: base run three");
+    assert!(hf.reason.contains("main is red on it"));
+    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 2);
+    // The fact JSON is the v1 single-line main_red shape the CLI parses.
+    assert!(json_line.starts_with("{\"v\":1,\"host_fault\":true"));
+    assert!(json_line.contains("\"on\":\"main\""));
+    assert!(json_line.contains("\"failures\":[{\"test\":\"main_red_test\""));
+    assert!(!json_line.contains("validator_defect"));
+}
+
+#[test]
+fn check_pair_1_1_base_1_0_is_unstable_cannot_judge() {
+    // Codex R3 P1 #9 pin 3b: base run 3 exits 1 but the second base
+    // confirmation exits 0 (the base disagrees with itself) -> unstable
+    // base -> CannotJudge with the pinned chronological row `1,1,1,0`,
+    // never a candidate rejection or a main_red fact.
+    let req = single_scenario_req(ScenarioKind::Check, None, None);
+    let mut exec = ScriptedExec::new();
+    exec.push(RunTree::Candidate, "001.sh", 1, "FAILED cand_a: x\n");
+    exec.push(RunTree::Candidate, "001.sh", 1, "FAILED cand_a: x\n");
+    exec.push(RunTree::Base, "001.sh", 1, "FAILED base_only: red once\n");
+    exec.push(RunTree::Base, "001.sh", 0, "");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
+    assert!(log_has(&out, "do not share the same failing tests"));
+    let cj = cannot_judge_of(out);
+    assert_eq!(cj.scenario, "001.sh");
+    assert_eq!(cj.runs, "1,1,1,0");
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 2);
+}
+
+#[test]
+fn check_pair_1_1_base_1_1_disjoint_base_names_is_unstable_cannot_judge() {
+    // Both base runs exit 1 but name disjoint failing tests: the two base
+    // runs do not agree on WHAT is red, so this is an unstable/host base,
+    // not main_red -> CannotJudge (codes row is still `1,1,1,1`).
+    let req = single_scenario_req(ScenarioKind::Check, None, None);
+    let mut exec = ScriptedExec::new();
+    exec.push(RunTree::Candidate, "001.sh", 1, "FAILED cand_a: x\n");
+    exec.push(RunTree::Candidate, "001.sh", 1, "FAILED cand_a: x\n");
+    exec.push(RunTree::Base, "001.sh", 1, "FAILED base_alpha: alpha\n");
+    exec.push(RunTree::Base, "001.sh", 1, "FAILED base_beta: beta\n");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
+    let cj = cannot_judge_of(out);
+    assert_eq!(cj.runs, "1,1,1,1");
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 2);
 }
 
 #[test]
@@ -1148,91 +1361,142 @@ fn base_cache_full_key_hit_skips_base_phase() {
 }
 
 #[test]
-fn base_cache_changed_fingerprint_misses_stale_key() {
-    let old_inputs = BaseCacheKeyInputs {
+fn base_cache_matching_inputs_key_is_found_by_derived_lookup() {
+    // Codex R3 P1 #10 (a): a store entry keyed by the explicit v2 envelope
+    // over the canonical evaluation inputs is found through
+    // `gate_base_cache_key`'s internal derivation — the engine never takes a
+    // caller-supplied key string, yet matching inputs produce the same typed
+    // `BaseCacheKey` and the cached Unsolved disposition short-circuits.
+    let mut req = single_scenario_req(ScenarioKind::Objective, None, None);
+    let deps: &[(&str, &[u8])] = &[];
+    let explicit = BaseCacheKey::compute_v2(&BaseCacheKeyInputs {
         base_commit: "1111111111111111111111111111111111111111",
         scenario_name: "001.sh",
-        scenario_bytes: b"old-content",
+        scenario_bytes: b"#!/bin/sh\nexit 0\n",
         gate_key: "test-gate-key",
         toolchain_key: "test-toolchain",
         scenarios_key: "test-scenarios",
         binds_key: "test-binds",
         runs_alone: false,
-        depends_on: &[],
-    };
-    let old_key = BaseCacheKey::compute_v2(&old_inputs).as_str().to_string();
-    let new_key = fixed_test_cache_key();
-    assert_ne!(old_key, new_key);
-
-    let mut req = base_req();
-    req.task_scenario = None;
-    req.regression_scenarios = vec![ScenarioSpec {
-        name: "001.sh".into(),
-        kind: ScenarioKind::Objective,
-        header: ScenarioHeader::default(),
-        quarantined: false,
-    }];
-    // The request's current identity is the NEW key; the cached disposition
-    // sits under the OLD key and must not be found.
-    req.base_cache_keys.insert("001.sh".into(), new_key);
-    req.base_cached.insert(old_key, BaseCacheResult::Solved);
+        depends_on: deps,
+    });
+    assert_eq!(gate_base_cache_key(&req, "001.sh"), explicit);
+    req.base_cache.insert(explicit, BaseCacheResult::Unsolved);
 
     let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, "001.sh", 0, ""); // uncached classification
-    exec.push(RunTree::Candidate, "001.sh", 0, "");
-    let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_OK);
-    let v = verdict_of(out);
-    assert_eq!(v.passed, vec!["001.sh"]);
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 1);
-}
-
-#[test]
-fn base_cache_legacy_name_keyed_entry_is_ignored() {
-    let mut req = base_req();
-    req.task_scenario = None;
-    req.regression_scenarios = vec![ScenarioSpec {
-        name: "001.sh".into(),
-        kind: ScenarioKind::Objective,
-        header: ScenarioHeader::default(),
-        quarantined: false,
-    }];
-    // Legacy name-keyed entry with no base_cache_keys binding: must be ignored.
-    req.base_cached
-        .insert("001.sh".into(), BaseCacheResult::Unsolved);
-
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, "001.sh", 1, "");
-    exec.push(RunTree::Base, "001.sh", 1, "");
     let out = run_gate(&req, &mut exec);
     assert_eq!(out.exit_code, EXIT_OK);
     let v = verdict_of(out);
     assert_eq!(v.reused, vec!["001.sh"]);
-    assert_eq!(
-        exec.calls,
-        vec![(false, "001.sh".to_string()), (false, "001.sh".to_string()),]
+    assert!(
+        exec.calls.is_empty(),
+        "matching key must hit with zero calls"
     );
 }
 
-#[test]
-fn base_cache_zero_hex_key_is_honored_as_full_key() {
-    let zero_key = "0".repeat(64);
-    let mut req = base_req();
-    req.task_scenario = None;
-    req.regression_scenarios = vec![ScenarioSpec {
-        name: "001.sh".into(),
-        kind: ScenarioKind::Objective,
-        header: ScenarioHeader::default(),
-        quarantined: false,
-    }];
-    req.base_cache_keys
-        .insert("001.sh".into(), zero_key.clone());
-    req.base_cached.insert(zero_key, BaseCacheResult::Unsolved);
+/// One mutation applied to the canonical cache-matrix request.
+type CacheMutation = Box<dyn Fn(&mut GateRequest)>;
 
-    let mut exec = ScriptedExec::new();
-    let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_OK);
-    let v = verdict_of(out);
-    assert_eq!(v.reused, vec!["001.sh"]);
-    assert!(exec.calls.is_empty(), "a full-key hit must make zero calls");
+#[test]
+fn base_cache_mutating_any_input_misses_stale_typed_entry() {
+    // Codex R3 P1 #10 (b): for EVERY evaluation dimension, a store entry
+    // keyed under the canonical baseline key is stale once the current
+    // inputs mutate that dimension. The internally derived key changes, the
+    // typed lookup misses even though the store still holds the old entry,
+    // and the gate re-runs the uncached base classification (one Base call)
+    // instead of reusing the stale Solved disposition.
+    let mutations: Vec<(&str, CacheMutation)> = vec![
+        (
+            "scenario_bytes",
+            Box::new(|req| {
+                req.cache_fingerprints.scenario_bytes.insert(
+                    "001.sh".to_string(),
+                    b"#!/bin/sh\nexit 1\n# mutated bytes".to_vec(),
+                );
+            }),
+        ),
+        (
+            "base_commit",
+            Box::new(|req| {
+                req.base_commit = "3333333333333333333333333333333333333333".to_string();
+            }),
+        ),
+        (
+            "gate_key",
+            Box::new(|req| req.cache_fingerprints.gate_key = "mutated-gate-key".to_string()),
+        ),
+        (
+            "toolchain_key",
+            Box::new(|req| {
+                req.cache_fingerprints.toolchain_key = "mutated-toolchain-key".to_string();
+            }),
+        ),
+        (
+            "scenarios_key",
+            Box::new(|req| {
+                req.cache_fingerprints.scenarios_key = "mutated-scenarios-key".to_string();
+            }),
+        ),
+        (
+            "binds_key",
+            Box::new(|req| req.cache_fingerprints.binds_key = "mutated-binds-key".to_string()),
+        ),
+        (
+            "runs_alone",
+            Box::new(|req| {
+                req.cache_fingerprints
+                    .runs_alone
+                    .insert("001.sh".to_string(), true);
+            }),
+        ),
+        (
+            "depends_on",
+            Box::new(|req| {
+                req.cache_fingerprints.depends_on.insert(
+                    "001.sh".to_string(),
+                    vec![("controller/helper.sh".to_string(), b"echo dep".to_vec())],
+                );
+            }),
+        ),
+    ];
+
+    for (dimension, mutate) in mutations {
+        let mut req = single_scenario_req(ScenarioKind::Objective, None, None);
+        let baseline_key = gate_base_cache_key(&req, "001.sh");
+        assert_eq!(baseline_key.as_str(), fixed_test_cache_key());
+        // Stale disposition recorded under the canonical baseline identity.
+        req.base_cache
+            .insert(baseline_key.clone(), BaseCacheResult::Solved);
+
+        mutate(&mut req);
+        let current_key = gate_base_cache_key(&req, "001.sh");
+        assert_ne!(
+            current_key, baseline_key,
+            "dimension `{dimension}` must change the derived key"
+        );
+        assert!(
+            !req.base_cache.contains_key(&current_key),
+            "stale store must not contain the mutated current key (`{dimension}`)"
+        );
+
+        let mut exec = ScriptedExec::new();
+        // Cache miss -> uncached objective base classification: first base
+        // run exits 0 = Solved; the candidate then runs once and passes.
+        exec.push(RunTree::Base, "001.sh", 0, "");
+        exec.push(RunTree::Candidate, "001.sh", 0, "");
+        let out = run_gate(&req, &mut exec);
+        assert_eq!(out.exit_code, EXIT_OK, "dimension `{dimension}`");
+        let v = verdict_of(out);
+        assert_eq!(v.passed, vec!["001.sh"], "dimension `{dimension}`");
+        assert_eq!(
+            exec.call_count(RunTree::Base, "001.sh"),
+            1,
+            "dimension `{dimension}`: stale cache must miss and reclassify"
+        );
+        assert_eq!(
+            exec.call_count(RunTree::Candidate, "001.sh"),
+            1,
+            "dimension `{dimension}`"
+        );
+    }
 }

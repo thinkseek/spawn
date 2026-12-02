@@ -1623,7 +1623,10 @@ expect "and misses: the sandbox's environment is in the key" "$(cat "$work/gate.
 listing_gate_copy=$work/gate-copy-listing
 mkdir -p "$listing_gate_copy/rsi" "$work/gate-copy-listing-tmp"
 cp "$(dirname "$gate")"/../*.sh "$listing_gate_copy/"
-cp "$gate" "$(dirname "$gate")/gate-pg.sh" "$listing_gate_copy/rsi/"
+# gate-bin.sh is sourced by the copied gate.sh just before binary resolution;
+# without it the copied fixture exits on the missing library before the cache
+# assertion (Codex R3 P1 #1).
+cp "$gate" "$(dirname "$gate")/gate-pg.sh" "$(dirname "$gate")/gate-bin.sh" "$listing_gate_copy/rsi/"
 chmod -R u+w "$listing_gate_copy"
 printf '# changed\n' >>"$listing_gate_copy/rsi/gate.sh"
 expect "a gate whose gate.sh differs by one comment line lands" \
@@ -2231,7 +2234,9 @@ saved_tmpdir=${TMPDIR-}
 TMPDIR=$gate_tmp
 export TMPDIR
 cp "$(dirname "$gate")"/../*.sh "$gate_copy/"
-cp "$gate" "$(dirname "$gate")/gate-pg.sh" "$gate_copy/rsi/"
+# Copy gate-bin.sh beside the copied gate.sh too: the copied gate sources it
+# before resolving the binary and pinning it (Codex R3 P1 #1).
+cp "$gate" "$(dirname "$gate")/gate-pg.sh" "$(dirname "$gate")/gate-bin.sh" "$gate_copy/rsi/"
 # The suite runs from a deployed controller too, a read-only tree whose
 # modes cp carries over: the copy is the suite's own, so it is made writable.
 chmod -R u+w "$gate_copy"

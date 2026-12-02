@@ -3,36 +3,64 @@
 # the gate, its scenarios, the objective backlog and the maintenance script.
 # Never the owner's checkout: an owner edit is live only after its deploy.
 #
-#   deploy/controller.sh build  <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]
-#   deploy/controller.sh switch <name> <commit>
-#   deploy/controller.sh update <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]
-#   deploy/controller.sh deps   <name> <git-dir> <commit>
+#   deploy/controller.sh build    <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]
+#   deploy/controller.sh activate <name> <built-directory>
+#   deploy/controller.sh switch   <name> <commit>
+#   deploy/controller.sh update   <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]
+#   deploy/controller.sh list     <name>
+#   deploy/controller.sh verify   <name>
+#   deploy/controller.sh gc       <name>
+#   deploy/controller.sh deps     <name> <git-dir> <commit>
 #   deploy/controller.sh deps-prune <name>
-#   deploy/controller.sh path   <name>
+#   deploy/controller.sh path     <name>
 #
 # Layout, in $SPAWN_LIVE/controllers (default ~/.local/share/spawn-rsi):
 #
-#   <name>-<commit>/    one directory per commit: `git archive <commit>`,
-#                       read-only (every file and directory but the
-#                       node_modules below), with .controller naming the
-#                       commit, written last;
-#   <name>              symlink to the current one: what everything live names
-#                       (the integrator's SPAWN_GATE, the missions' --gate and
-#                       --backlog, spawn-maintenance's ExecStart);
-#   <name>.prev         symlink to the one before it.
+#   <name>-<commit>/               the primary generation of a commit:
+#                                  `git archive <commit>`, read-only (every
+#                                  file and directory but the node_modules
+#                                  below), with .controller naming the commit,
+#                                  written last;
+#   <name>-<commit>-<gate8>/       a same-commit gate generation: a rebuild of
+#                                  the SAME commit carrying a gate the primary
+#                                  does not already carry strictly (missing,
+#                                  non-executable, symlink or different
+#                                  bytes). It is named by the first 8 hex
+#                                  chars of the supplied gate's SHA-256. The
+#                                  primary is NEVER renamed, removed or
+#                                  mutated by such a rebuild: it stays a
+#                                  complete read-only tree for every reader
+#                                  still on it (Codex R3 P1 #2);
+#   <name>-<commit>-<gate8>.g<N>/  collision/tamper fallback when the
+#                                  content-addressed name is already taken by
+#                                  a generation whose installed gate does not
+#                                  match the supplied one;
+#   <name>                         symlink to the current generation: what
+#                                  everything live names (the integrator's
+#                                  SPAWN_GATE, the missions' --gate and
+#                                  --backlog, spawn-maintenance's ExecStart);
+#   <name>.prev                    symlink to the generation before it.
 #
-# build makes <name>-<commit> unless it is already there (in a temporary
-# directory, then one rename: a half-built tree never has the final name).
-# switch makes it current: the new symlink is made beside the old one and
-# renamed over it (rename(2) is atomic; `ln -sfn` is unlink + symlink, and a
-# reader in between would find nothing). update is both.
+# build publishes one generation from a temporary directory with a single
+# rename: a half-built tree never has a final name. A same-commit build whose
+# supplied gate already matches an existing generation (the primary or a
+# <gate8> generation) prints that directory and changes nothing (idempotent).
+# When the primary exists but its gate is missing or mismatches, build
+# publishes a NEW <gate8> generation instead of touching the primary.
+# activate points <name> at any built generation with one atomic symlink swap
+# (the generation it replaces becomes <name>.prev); switch is activate of the
+# primary <name>-<commit>; update builds and activates the printed directory.
+# list enumerates a name's generations with their role and gate hash; verify
+# checks the active generation's .controller and strict bin/spawn-gate; gc
+# runs the reference/holder/judging-aware pruning that switch/activate run.
 #
 # What holds the previous controller keeps it. A reader resolves the symlink
 # once and then reads the directory, not the link: the integrator pins its
 # gate and scenarios with canonicalize for each step, a running sh keeps its
-# script open, and the gate pins the controller it found. After a switch, a
-# controller that is neither <name> nor <name>.prev is removed, unless a
-# process still has its working directory, its root or an open file in it
+# script open, and the gate pins the controller it found. After a switch or
+# activate, a generation directory that is neither the current nor the
+# previous target is removed, unless a process still has its working
+# directory, its root or an open file in it
 # (/proc/*/cwd, root, fd): that one goes at a later switch. /proc names the
 # physical path, every symlink resolved, so the directory is compared by its
 # physical path too: with $SPAWN_LIVE under a symlink (/home -> /data00/home)
@@ -106,7 +134,7 @@ tree=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 dir=$live/controllers
 deps=$live/deps
 
-usage() { die "usage: deploy/controller.sh build|update <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>] | switch <name> <commit> | deps <name> <git-dir> <commit> | deps-prune <name> | path <name>"; }
+usage() { die "usage: deploy/controller.sh build|update <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>] | activate <name> <built-directory> | switch <name> <commit> | list <name> | verify <name> | gc <name> | deps <name> <git-dir> <commit> | deps-prune <name> | path <name>"; }
 
 valid_name() {
   [[ $1 =~ ^[a-z][a-z0-9-]*$ ]] || die "a controller name is lowercase letters, digits and dashes, not $1"
@@ -355,6 +383,41 @@ installed_gate_matches() {
   [ -n "$want" ] && [ "$want" = "$have" ]
 }
 
+# generation_target <name> <commit> <gate-bin>: the absolute directory a
+# same-commit gate rebuild publishes. The name is content-addressed by the
+# supplied gate's SHA-256 prefix (<name>-<commit>-<gate8>), so re-calling
+# build with the same commit and gate lands on the same generation and the
+# caller's strict match reuses it. When that name is already occupied by a
+# generation whose installed gate does not match (a hash-prefix collision or
+# a tampered/partial tree), allocate a free <gate8>.g<N> name instead; a
+# matching occupant is returned for idempotent reuse.
+generation_target() {
+  local name=$1 commit=$2 gate_bin=$3 gate8 base cand n
+  gate8=$(gate_sha "$gate_bin") || die "cannot hash gate binary $gate_bin"
+  gate8=${gate8:0:8}
+  base=$dir/$name-$commit-$gate8
+  if [ ! -e "$base" ]; then
+    printf '%s\n' "$base"
+    return
+  fi
+  if [ -f "$base/.controller" ] && installed_gate_matches "$base" "$gate_bin"; then
+    printf '%s\n' "$base"
+    return
+  fi
+  for n in 2 3 4 5 6 7 8 9 10 11 12; do
+    cand=$base.g$n
+    if [ ! -e "$cand" ]; then
+      printf '%s\n' "$cand"
+      return
+    fi
+    if [ -f "$cand/.controller" ] && installed_gate_matches "$cand" "$gate_bin"; then
+      printf '%s\n' "$cand"
+      return
+    fi
+  done
+  die "cannot allocate a free generation name for $name-$commit with gate $gate8 under $dir"
+}
+
 # build <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]: prints the directory.
 build() {
   local name=$1 git_dir=$2 commit=$3 modules=${4-} gate_bin=${5-}
@@ -371,7 +434,13 @@ build() {
     die "no commit $3 in $git_dir"
   local final=$dir/$name-$commit
   lock "$name"
-  local rebuild_existing=0
+  # The primary is the plain <name>-<commit> generation. A same-commit build
+  # that supplies a gate the primary does not carry strictly publishes a
+  # content-addressed <name>-<commit>-<gate8> generation (or a .g<N>
+  # fallback) and NEVER renames or mutates the primary: readers still on the
+  # live pointer keep using the intact old tree for the whole rebuild (Codex
+  # R3 P1 #2).
+  local target=""
   if [ -f "$final/.controller" ] && [ "$(cat "$final/.controller")" = "$commit" ]; then
     if [ -z "$gate_bin" ]; then
       say "$name-$commit is already built"
@@ -381,18 +450,23 @@ build() {
     # A same-commit build that now supplies <gate-bin> must not take the
     # plain "already built" return: a first 4-arg build (or an older deploy)
     # has no bin/spawn-gate, and a rebuilt binary for the same commit may
-    # differ. Reuse only when the installed gate is the strict regular
-    # non-symlink file with the exact supplied SHA-256; otherwise rebuild
-    # the whole revision into a fresh stage and swap it atomically below.
+    # differ. Reuse the primary only when its installed gate is the strict
+    # regular non-symlink executable with the exact supplied SHA-256.
     if installed_gate_matches "$final" "$gate_bin"; then
       say "$name-$commit is already built with the supplied bin/spawn-gate"
       printf '%s\n' "$final"
       return
     fi
-    say "$name-$commit exists but its bin/spawn-gate is missing, not a regular non-symlink executable, or differs from the supplied gate: rebuilding it atomically"
-    rebuild_existing=1
+    target=$(generation_target "$name" "$commit" "$gate_bin")
+    if [ -f "$target/.controller" ] && installed_gate_matches "$target" "$gate_bin"; then
+      say "$(basename "$target") is already built with the supplied bin/spawn-gate"
+      printf '%s\n' "$target"
+      return
+    fi
+    say "$name-$commit exists but its bin/spawn-gate is missing, not a regular non-symlink executable, or differs from the supplied gate: publishing fresh generation $(basename "$target") while keeping $name-$commit intact"
   else
     [ ! -e "$final" ] || die "$final exists but is not a complete controller (no .controller naming $commit): look at it and remove it"
+    target=$final
   fi
   local sha
   sha=$(deps_sha "$git_dir" "$commit")
@@ -428,48 +502,48 @@ build() {
   if [ -n "$sha" ]; then printf '%s\n' "$sha" >"$tmp/.deps"; fi
   set_mode "$tmp" a-w
   chmod u+w "$tmp" # the rename below needs only the parent; this keeps rm simple
-  if [ "$rebuild_existing" = 1 ]; then
-    # Atomic replacement of the complete same-commit tree. The old tree is
-    # renamed aside to a unique rebuild-temp name (which switch's cleanup
-    # also reaps if this process is killed mid-swap), the fresh stage takes
-    # the final name, and the old tree is removed. A failed install rolls the
-    # old tree back; the EXIT trap still removes only the unfinished stage.
-    local backup
-    backup=$(mktemp -d "$dir/.$name-$commit.rebuild.tmp.XXXXXX") && rmdir "$backup" ||
-      die "cannot allocate a rebuild backup name under $dir"
-    mv -T "$final" "$backup" || die "cannot move the existing controller aside: $final"
-    if ! mv -T "$tmp" "$final"; then
-      if mv -T "$backup" "$final" 2>/dev/null; then
-        die "cannot install the rebuilt controller at $final; the previous tree was restored"
-      fi
-      die "cannot install the rebuilt controller at $final and rollback failed; the previous tree is kept at $backup"
-    fi
-    trap - EXIT
-    chmod a-w "$final"
-    remove_tree "$backup"
-    say "rebuilt $name-$commit with the supplied bin/spawn-gate"
-  else
-    mv -T "$tmp" "$final"
-    chmod a-w "$final"
-    trap - EXIT
+  # One rename publishes the complete generation at its final name. The
+  # target is guaranteed absent (the primary for a first build, or a fresh
+  # generation name from generation_target); no live directory is ever
+  # renamed or removed here, so a killed build leaves only the EXIT-trapped
+  # stage and the generations readers are already using.
+  mv -T "$tmp" "$target"
+  chmod a-w "$target"
+  trap - EXIT
+  if [ "$target" = "$final" ]; then
     say "built $name-$commit"
+  else
+    say "built generation $(basename "$target") for $name-$commit"
   fi
-  printf '%s\n' "$final"
+  printf '%s\n' "$target"
 }
 
-# switch <name> <commit>: <name> -> <name>-<commit>, atomically; the one it
-# replaces becomes <name>.prev; then the cleanup.
-switch() {
-  local name=$1 commit=$2
+# activate <name> <built-directory>: point <name> at a generation `build`
+# printed (an absolute path or a basename inside $dir). The pointer switch is
+# one atomic symlink rename (the new link is made beside the old and
+# `mv -T` renamed over it; `ln -sfn` alone is unlink + symlink and would
+# leave a dangling window); the generation it replaces becomes <name>.prev.
+# Then the generation-aware cleanup and the deps pointer/prune run.
+activate() {
+  local name=$1 built=$2 target
   valid_name "$name"
-  [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "switch takes a full commit id, not $commit"
-  local target=$name-$commit
+  case "$built" in
+    /*) target=${built##*/} ;;
+    *) target=$built ;;
+  esac
+  # A generation basename is <name>-<commit> with optional gate suffixes.
+  case "$target" in
+    "$name-"*) ;;
+    *) die "activate target '$built' is not a generation of controller $name" ;;
+  esac
   lock "$name"
-  [ -f "$dir/$target/.controller" ] && [ "$(cat "$dir/$target/.controller")" = "$commit" ] ||
-    die "$dir/$target is not built: deploy/controller.sh build first"
+  [ -f "$dir/$target/.controller" ] && [ -n "$(cat "$dir/$target/.controller")" ] ||
+    die "$dir/$target is not a built controller generation (no .controller): deploy/controller.sh build first"
   local current=""
   [ -L "$dir/$name" ] && current=$(readlink "$dir/$name")
-  [ -L "$dir/$name" ] || [ ! -e "$dir/$name" ] || die "$dir/$name exists and is not a symlink"
+  if [ -e "$dir/$name" ] && [ ! -L "$dir/$name" ]; then
+    die "$dir/$name exists and is not a symlink"
+  fi
   if [ "$current" = "$target" ]; then
     say "$name is already $target"
   else
@@ -488,6 +562,14 @@ switch() {
   deps_prune "$name"
 }
 
+# switch <name> <commit>: activate the primary generation <name>-<commit>.
+switch() {
+  local name=$1 commit=$2
+  valid_name "$name"
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "switch takes a full commit id, not $commit"
+  activate "$name" "$name-$commit"
+}
+
 cleanup() {
   local name=$1 keep_current keep_prev="" entry base
   keep_current=$(readlink "$dir/$name")
@@ -496,7 +578,11 @@ cleanup() {
     [ -e "$entry" ] || continue
     base=${entry##*/}
     case $base in
-    "$name-"[0-9a-f]*) [[ ${base#"$name-"} =~ ^[0-9a-f]{40}$ ]] || continue ;;
+    "$name-"[0-9a-f]*)
+      # Primary <name>-<40hex>, or a same-commit gate generation
+      # <name>-<40hex>-<8hex> with an optional collision .g<N>.
+      [[ ${base#"$name-"} =~ ^[0-9a-f]{40}(-[0-9a-f]{8}(\.g[0-9]+)?)?$ ]] || continue
+      ;;
     ".$name-"*.tmp.*) ;;
     *) continue ;;
     esac
@@ -514,6 +600,74 @@ cleanup() {
   done
 }
 
+# list <name>: print every built generation of <name> as
+# "<role>\t<basename>\tcommit=<sha>\tgate=<sha16|-|symlink>". The commit is
+# read from .controller (written last by build); the 40-hex prefix of the
+# directory name is the fallback. Roles mark the current and previous links.
+list_generations() {
+  local name=$1 current="" prev="" entry base commit gate role found=0
+  valid_name "$name"
+  [ -L "$dir/$name" ] && current=$(readlink "$dir/$name")
+  [ -L "$dir/$name.prev" ] && prev=$(readlink "$dir/$name.prev")
+  for entry in "$dir/$name"-*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base=${entry##*/}
+    [[ ${base#"$name-"} =~ ^[0-9a-f]{40}(-[0-9a-f]{8}(\.g[0-9]+)?)?$ ]] || continue
+    found=1
+    if [ -f "$entry/.controller" ]; then
+      commit=$(cat "$entry/.controller")
+    else
+      commit=${base#"$name-"}
+      commit=${commit:0:40}
+    fi
+    role=generation
+    [ "$base" = "$current" ] && role=current
+    [ "$base" = "$prev" ] && role="$role,prev"
+    gate=-
+    if [ -L "$entry/bin/spawn-gate" ]; then
+      gate=symlink
+    elif [ -f "$entry/bin/spawn-gate" ]; then
+      gate=$(gate_sha "$entry/bin/spawn-gate" 2>/dev/null | cut -c1-16) || gate=unreadable
+    fi
+    printf '%s\t%s\tcommit=%s\tgate=%s\n' "$role" "$base" "$commit" "$gate"
+  done
+  [ "$found" = 1 ] || say "no generations for $name under $dir"
+}
+
+# verify <name>: fail unless the active symlink resolves to a complete built
+# generation whose .controller names a full commit and whose bin/spawn-gate,
+# when the generation carries one, is the strict non-symlink regular
+# executable the installer creates. The 4-arg build form (no gate) is valid.
+verify() {
+  local name=$1 target commit installed want
+  valid_name "$name"
+  [ -L "$dir/$name" ] || die "$dir/$name is not a symlink: no active controller for $name"
+  target=$(readlink "$dir/$name")
+  [ -f "$dir/$target/.controller" ] || die "active generation $target has no .controller"
+  commit=$(cat "$dir/$target/.controller")
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "active generation $target has a bad .controller: $commit"
+  installed=$dir/$target/bin/spawn-gate
+  if [ -e "$installed" ] || [ -L "$installed" ]; then
+    [ ! -L "$installed" ] && [ -f "$installed" ] && [ -x "$installed" ] ||
+      die "active generation $target: bin/spawn-gate is not a regular non-symlink executable"
+    want=$(gate_sha "$installed") || die "cannot hash $installed"
+    printf 'verify %s -> %s commit=%s gate-sha256=%s\n' "$name" "$target" "$commit" "$want"
+  else
+    printf 'verify %s -> %s commit=%s (no bin/spawn-gate: 4-arg build form)\n' \
+      "$name" "$target" "$commit"
+  fi
+}
+
+# gc <name>: prune generations neither the current nor the previous target
+# names, honoring the same /proc holder and judging pins as the automatic
+# cleanup after activate/switch.
+gc() {
+  local name=$1
+  valid_name "$name"
+  lock "$name"
+  cleanup "$name"
+}
+
 [ $# -ge 1 ] || usage
 verb=$1
 shift
@@ -521,6 +675,10 @@ case $verb in
 build)
   if [ $# -lt 3 ] || [ $# -gt 5 ]; then usage; fi
   build "$@"
+  ;;
+activate)
+  [ $# -eq 2 ] || usage
+  activate "$@"
   ;;
 switch)
   [ $# -eq 2 ] || usage
@@ -536,8 +694,22 @@ update)
   if [ -n "$sha" ] && [ ! -f "$deps/$1/$sha/.deps" ]; then
     deps "$1" "$2" "$3" >/dev/null
   fi
+  # build prints the absolute directory it published or reused, which may be
+  # a <commit>-<gate8> generation; activate takes that path directly.
   built=$(build "$@")
-  switch "$1" "${built##*-}"
+  activate "$1" "$built"
+  ;;
+list)
+  [ $# -eq 1 ] || usage
+  list_generations "$1"
+  ;;
+verify)
+  [ $# -eq 1 ] || usage
+  verify "$1"
+  ;;
+gc)
+  [ $# -eq 1 ] || usage
+  gc "$1"
   ;;
 deps)
   [ $# -eq 3 ] || usage

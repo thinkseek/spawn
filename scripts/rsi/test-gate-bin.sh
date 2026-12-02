@@ -1,14 +1,19 @@
 #!/bin/sh
-# Regression suite for scripts/rsi/gate-bin.sh (Codex R2 finding 4):
+# Regression suite for scripts/rsi/gate-bin.sh (Codex R2 finding 4, R3 P1 #4):
 #   - gate_bin_strict truth table (symlinks and relative paths rejected);
 #   - SPAWN_GATE_BIN validation (symlink / relative / missing fail closed);
 #   - an immutable controller's packaged bin/spawn-gate beats
 #     CARGO_TARGET_DIR and a symlinked packaged gate fails closed;
-#   - a dev checkout with a SHARED CARGO_TARGET_DIR proves provenance by
-#     running the offline locked build first (fake cargo, deterministic);
+#   - a dev checkout with Cargo.toml builds into a CHECKOUT-ISOLATED target
+#     dir (`spawn-gate-checkout-<hash>`) with the offline locked build first
+#     (fake cargo, deterministic); the shared debug/spawn-gate is untouched;
 #   - a failed provenance build never falls back to a stale target binary;
+#   - a manifest checkout with NO cargo fails closed with status 3 even when
+#     a strict valid binary sits in the shared CARGO_TARGET_DIR;
 #   - a manifest-less scratch copy scans strict conventional candidates;
 #   - gate_binary_sha256 emits a 64-hex digest;
+#   - gate_pin_binary snapshots the resolved binary into a private 0500 copy
+#     that stays byte-identical after the source is mutated/rebuilt;
 #   - when run inside the real checkout, the production resolver resolves
 #     and the resolved spawn-gate answers --version.
 #
@@ -61,6 +66,13 @@ probe_resolver() {
         gate_root=$1
         gate_rust_bin
     ) >"$2" 2>"$3"
+}
+# checkout_target_for <gate-root> <base-target>: mirror gate-bin.sh's
+# gate_checkout_target_dir hash layout so assertions name the isolated dir.
+checkout_target_for() {
+    ct_canonical=$(cd "$1" && pwd)
+    ct_hash=$(printf '%s' "$ct_canonical" | sha256sum | awk '{ print substr($1, 1, 12) }')
+    printf '%s/spawn-gate-checkout-%s\n' "$2" "$ct_hash"
 }
 
 # ---------------------------------------------------------------------------
@@ -278,27 +290,51 @@ export PATH="$fakebin${PATH:+:$PATH}"
 export CARGO_TARGET_DIR="$shared_dev"
 unset SPAWN_GATE_BIN
 
+isolated_dev=$(checkout_target_for "$dev" "$shared_dev")
+expected_dev_bin="$isolated_dev/debug/spawn-gate"
 status=0
 probe_resolver "$dev" "$probe_out" "$probe_err" || status=$?
-assert_status "dev resolver runs provenance build and accepts fresh output" 0 "$status"
+assert_status "dev resolver runs provenance build into the checkout-isolated target and accepts fresh output" 0 "$status"
 resolved_dev=$(cat "$probe_out" 2>/dev/null || true)
-if [ "$resolved_dev" = "$shared_dev/debug/spawn-gate" ]; then
-    ok "dev resolver returns the shared-target debug binary path"
+if [ "$resolved_dev" = "$expected_dev_bin" ]; then
+    ok "dev resolver returns the checkout-isolated debug binary path"
 else
-    bad "dev resolver returned '$resolved_dev'; stderr: $(cat "$probe_err")"
+    bad "dev resolver returned '$resolved_dev', expected '$expected_dev_bin'; stderr: $(cat "$probe_err")"
 fi
 expected_fresh=$work/expected-fresh-bytes
 printf 'FRESH-PROVENANCE-BUILD-BYTES\n' >"$expected_fresh"
-if cmp -s "$shared_dev/debug/spawn-gate" "$expected_fresh"; then
-    ok "the trusted output is the build's fresh bytes, not the planted stale binary"
+if cmp -s "$expected_dev_bin" "$expected_fresh"; then
+    ok "the isolated output is the build's fresh bytes, not the planted stale binary"
 else
-    bad "the target binary still holds stale/unexpected bytes"
+    bad "the isolated binary holds unexpected bytes: $(cat "$expected_dev_bin" 2>/dev/null)"
+fi
+stale_expected=$work/expected-stale-bytes
+printf 'STALE-SHARED-TARGET-BYTES\n' >"$stale_expected"
+if cmp -s "$shared_dev/debug/spawn-gate" "$stale_expected"; then
+    ok "the shared CARGO_TARGET_DIR/debug/spawn-gate planted stale binary is never touched by the isolated build"
+else
+    bad "the shared debug binary was clobbered by the checkout-isolated build"
 fi
 if grep -Fq 'build --offline --locked' "$FAKE_CARGO_LOG" &&
    grep -Fq -- '-p spawn-gate' "$FAKE_CARGO_LOG"; then
     ok "the provenance build used the mandated offline locked spawn-gate invocation"
 else
     bad "fake cargo did not record the expected build invocation: $(cat "$FAKE_CARGO_LOG")"
+fi
+# A second resolution computes the same hash-scoped generation directory.
+: >"$FAKE_CARGO_LOG"
+status=0
+probe_resolver "$dev" "$probe_out" "$probe_err" || status=$?
+assert_status "second dev resolution still succeeds" 0 "$status"
+if [ "$(cat "$probe_out" 2>/dev/null || true)" = "$expected_dev_bin" ]; then
+    ok "the per-checkout hash directory is stable across resolutions (idempotent generation)"
+else
+    bad "second resolution returned '$(cat "$probe_out")' instead of '$expected_dev_bin'"
+fi
+if [ -s "$FAKE_CARGO_LOG" ]; then
+    ok "each manifest resolution runs the build-first provenance step"
+else
+    bad "the second resolution did not invoke the build"
 fi
 
 # ---------------------------------------------------------------------------
@@ -337,6 +373,44 @@ if [ -n "$saved_cargo_target_dir" ]; then
 else
     unset CARGO_TARGET_DIR
 fi
+
+# ---------------------------------------------------------------------------
+# 5b. Manifest checkout with NO cargo on PATH: fail closed with status 3 even
+#     when a strict valid spawn-gate sits in the shared CARGO_TARGET_DIR.
+#     The resolver must never scan a shared target for a Cargo.toml root
+#     (Codex R3 P1 #4 regression a).
+# ---------------------------------------------------------------------------
+no_cargo_bin=$work/no-cargo-bin
+mkdir -p -- "$no_cargo_bin"
+# The shared target still holds an executable candidate from case 5.
+if ! gate_bin_strict "$shared_dev/debug/spawn-gate"; then
+    mk_exec "$shared_dev/debug/spawn-gate" "SHARED-VALID-BUT-UNTRUSTED-BYTES"
+fi
+status=0
+PATH="$no_cargo_bin" CARGO_TARGET_DIR="$shared_dev" SPAWN_GATE_BIN='' \
+    probe_resolver "$dev" "$probe_out" "$probe_err" || status=$?
+assert_status "manifest checkout without cargo fails closed with status 3" 3 "$status"
+if grep -Fq 'cargo was not found on PATH' "$probe_err"; then
+    ok "missing-cargo error names the mandatory cargo requirement"
+else
+    bad "missing-cargo error unexpected: $(cat "$probe_err")"
+fi
+if [ -s "$probe_out" ]; then
+    bad "missing-cargo resolution printed a path: $(cat "$probe_out")"
+else
+    ok "missing-cargo resolution prints no resolved path"
+fi
+if grep -Fq "$shared_dev/debug/spawn-gate" "$probe_out"; then
+    bad "the planted shared-target binary was returned despite missing cargo"
+else
+    ok "the planted shared CARGO_TARGET_DIR binary is never returned for a manifest root"
+fi
+# The empty-PATH probe must not have mutated the restored environment: the
+# caller's PATH is unchanged in this shell (the prefix was scoped to the call).
+case "$PATH" in
+"$saved_path"*) ok "the missing-cargo PATH override was scoped to the probe" ;;
+*) bad "PATH leaked out of the missing-cargo probe: $PATH" ;;
+esac
 
 # ---------------------------------------------------------------------------
 # 6. Manifest-less scratch copy: strict candidate scan.
@@ -427,6 +501,75 @@ if [ -f "$real_root/Cargo.toml" ]; then
     fi
 else
     echo "ok - real-tree smoke skipped (no Cargo.toml at $real_root; copied suite topology)"
+fi
+
+# ---------------------------------------------------------------------------
+# 9. gate_pin_binary: invocation-private 0500 snapshot whose bytes survive a
+#    later mutation/rebuild of the source output (Codex R3 P1 #4 regression b).
+# ---------------------------------------------------------------------------
+pin_src=$work/pin-source/spawn-gate
+mk_exec "$pin_src" "PIN-SOURCE-ORIGINAL-BYTES"
+pin_orig_expected=$work/pin-orig.expected
+printf 'PIN-SOURCE-ORIGINAL-BYTES\n' >"$pin_orig_expected"
+pin_dir=$work/pin-dir
+pin_path=$(gate_pin_binary "$pin_src" "$pin_dir") || pin_path=""
+if [ "$pin_path" = "$pin_dir/spawn-gate" ]; then
+    ok "gate_pin_binary prints <pin-dir>/spawn-gate"
+else
+    bad "gate_pin_binary returned unexpected path: '$pin_path'"
+fi
+if [ -n "$pin_path" ] && gate_bin_strict "$pin_path"; then
+    ok "the pinned copy is an absolute regular non-symlink executable"
+else
+    bad "the pinned copy fails the strict executable predicate"
+fi
+pin_mode=$(stat -c '%a' -- "$pin_path" 2>/dev/null || true)
+if [ "$pin_mode" = "500" ]; then
+    ok "the pinned file is mode 0500 (read-only for the owner)"
+else
+    bad "pinned file mode expected 500, got '${pin_mode:-unknown}'"
+fi
+pin_dir_mode=$(stat -c '%a' -- "$pin_dir" 2>/dev/null || true)
+if [ "$pin_dir_mode" = "700" ]; then
+    ok "the pin directory is mode 0700 (invocation-private)"
+else
+    bad "pin directory mode expected 700, got '${pin_dir_mode:-unknown}'"
+fi
+if cmp -s "$pin_path" "$pin_orig_expected"; then
+    ok "the pinned bytes are an exact snapshot of the resolved binary"
+else
+    bad "the pinned bytes differ from the source snapshot"
+fi
+# Simulate the original build output being overwritten after pinning (a
+# concurrent rebuild or a later cargo build in the same target).
+printf 'PIN-SOURCE-MUTATED-AFTER-PIN-BYTES\n' >"$pin_src"
+chmod 0755 -- "$pin_src"
+pin_mut_expected=$work/pin-mut.expected
+printf 'PIN-SOURCE-MUTATED-AFTER-PIN-BYTES\n' >"$pin_mut_expected"
+if cmp -s "$pin_path" "$pin_orig_expected"; then
+    ok "mutating the source after pinning leaves the private copy unchanged"
+else
+    bad "the pinned copy changed after the source was mutated"
+fi
+if grep -Fq 'PIN-SOURCE-MUTATED' "$pin_path" 2>/dev/null; then
+    bad "the pinned copy contains the mutated source bytes"
+else
+    ok "the stages/hash would keep using the original pinned bytes"
+fi
+# Re-pinning the same directory replaces the read-only 0500 destination.
+pin_path2=$(gate_pin_binary "$pin_src" "$pin_dir") || pin_path2=""
+if [ "$pin_path2" = "$pin_dir/spawn-gate" ] && cmp -s "$pin_path2" "$pin_mut_expected"; then
+    ok "a re-pin refreshes the snapshot over the existing 0500 file"
+else
+    bad "re-pin failed or did not refresh bytes: '$pin_path2'"
+fi
+# A non-strict source is rejected rather than pinned.
+pin_bad_status=0
+gate_pin_binary "$t1/regular-nonexec" "$work/pin-bad-dir" >/dev/null 2>&1 || pin_bad_status=$?
+if [ "$pin_bad_status" -ne 0 ] && [ ! -e "$work/pin-bad-dir/spawn-gate" ]; then
+    ok "gate_pin_binary rejects a non-executable source"
+else
+    bad "gate_pin_binary accepted a non-strict source (status=$pin_bad_status)"
 fi
 
 if [ "$fail_count" -ne 0 ]; then

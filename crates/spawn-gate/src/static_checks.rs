@@ -425,22 +425,31 @@ fn check_lints_stage(
     // package in the candidate.
     let mut lint_free: Vec<String> = Vec::new();
     for (rel, cand_cfg) in &cand_manifests {
-        let transitioned_to_package = base_manifests
-            .get(rel)
-            .is_some_and(|base_cfg| !base_cfg.has_package)
-            && cand_cfg.has_package;
-        if let Some(base_cfg) = base_manifests.get(rel)
-            && !transitioned_to_package
-        {
-            if base_cfg.lints != cand_cfg.lints
+        let base_cfg = base_manifests.get(rel);
+        let transitioned_to_package =
+            base_cfg.is_some_and(|base| !base.has_package) && cand_cfg.has_package;
+        if let Some(base_cfg) = base_cfg {
+            if transitioned_to_package {
+                // Codex R3 P1 #5: the `[workspace.lints]` projection is
+                // independent of the transitioning package's own root
+                // `[lints]` inheritance marker. Adding `[package]` (and
+                // `[lints] workspace = true`) must NOT remove, weaken or
+                // otherwise change the shared workspace lint table; compare
+                // it structurally on its own.
+                if base_cfg.workspace_lints != cand_cfg.workspace_lints {
+                    return Ok(Some(lint_config_rejection()));
+                }
+            } else if base_cfg.lints != cand_cfg.lints
                 || base_cfg.workspace_lints != cand_cfg.workspace_lints
             {
                 return Ok(Some(lint_config_rejection()));
+            } else {
+                continue;
             }
-            continue;
         }
 
-        // New manifest or virtual→package transition: a package manifest
+        // New manifest or virtual→package transition (the transition's
+        // workspace_lints equality was enforced above). A package manifest
         // must carry the root `[lints] workspace = true` inheritance (or a
         // complete root lint projection). A virtual/workspace-only manifest
         // (`[workspace]` without `[package]`) carries no crate obligation.
@@ -450,7 +459,10 @@ fn check_lints_stage(
         if is_pure_workspace_inheritance(cand_cfg) {
             continue;
         }
-        if cand_cfg.lints.is_none() && cand_cfg.workspace_lints.is_none() {
+        if cand_cfg.lints.is_none() {
+            // No root `[lints]` at all: the new/transitioned crate does not
+            // inherit the workspace lints even when `[workspace.lints]` is
+            // preserved beside the new `[package]` table.
             lint_free.push(rel.clone());
         } else {
             // Any other root lint projection on a new/transitioned package
@@ -681,13 +693,17 @@ fn normalized_lints_projection(table: &toml::Table) -> Option<toml::Value> {
 /// the canonical single-key projection `lints = { workspace = true }`, in
 /// any TOML spelling (`[lints]` table + `workspace = true`, dotted
 /// `lints.workspace = true`, or inline table).
+///
+/// The presence of a `[workspace.lints]` table is intentionally NOT checked
+/// here: a virtual-to-package transition (and the canonical workspace-root
+/// crate) keeps that shared table beside the new package's inheritance
+/// marker. Its preservation/equality is enforced independently by the caller
+/// for same-path transitions (Codex R3 P1 #5).
 fn is_pure_workspace_inheritance(cfg: &ManifestLintConfig) -> bool {
     let Some(toml::Value::Table(lints)) = &cfg.lints else {
         return false;
     };
-    lints.len() == 1
-        && lints.get("workspace") == Some(&toml::Value::Boolean(true))
-        && cfg.workspace_lints.is_none()
+    lints.len() == 1 && lints.get("workspace") == Some(&toml::Value::Boolean(true))
 }
 
 fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
@@ -885,14 +901,60 @@ fn extract_scoped_inner_attrs(content: &str) -> Vec<(String, String)> {
     found
 }
 
-/// Skip ASCII whitespace and Rust comments (line and nested block) starting
-/// at `pos`. Returns the first index that is neither trivia nor inside a
-/// comment.
+/// Byte length of one Rust Reference WHITESPACE character at `pos`, or 0
+/// when `pos` does not start whitespace. Covers all 11 Rust whitespace
+/// scalars: ASCII `\t \n \u{000B} \u{000C} \r ' '` and the UTF-8 encoded
+/// `U+0085` (NEL, `C2 85`), `U+200E`/`U+200F` (marks, `E2 80 8E/8F`) and
+/// `U+2028`/`U+2029` (separators, `E2 80 A8/A9`) (Codex R3 P1 #6).
+fn rust_whitespace_byte_len(bytes: &[u8], pos: usize) -> usize {
+    let Some(&b) = bytes.get(pos) else {
+        return 0;
+    };
+    match b {
+        b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ' => 1,
+        0xC2 if bytes.get(pos + 1) == Some(&0x85) => 2,
+        0xE2 if bytes.get(pos + 1) == Some(&0x80) => match bytes.get(pos + 2).copied() {
+            Some(0x8E | 0x8F | 0xA8 | 0xA9) => 3,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Decode one UTF-8 scalar at `pos`, returning the char and its encoded byte
+/// length. The scanner only ever walks valid UTF-8 source (`read_to_string`
+/// and attribute slices of `str`), but the manual lead-byte decode keeps
+/// this O(1) instead of validating the whole remaining slice.
+fn char_at(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
+    let b = *bytes.get(pos)?;
+    let len = if b < 0x80 {
+        1
+    } else if b >> 5 == 0b110 {
+        2
+    } else if b >> 4 == 0b1110 {
+        3
+    } else if b >> 3 == 0b11110 {
+        4
+    } else {
+        return None;
+    };
+    let slice = bytes.get(pos..pos + len)?;
+    let ch = std::str::from_utf8(slice).ok()?.chars().next()?;
+    Some((ch, len))
+}
+
+/// Skip Rust whitespace (all 11 Reference scalars) and Rust comments (line
+/// and nested block) starting at `pos`. Returns the first index that is
+/// neither trivia nor inside a comment.
 fn skip_trivia(bytes: &[u8], mut pos: usize) -> usize {
     let n = bytes.len();
     loop {
-        while pos < n && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | 0x0c) {
-            pos += 1;
+        while pos < n {
+            let ws_len = rust_whitespace_byte_len(bytes, pos);
+            if ws_len == 0 {
+                break;
+            }
+            pos += ws_len;
         }
         if pos + 1 < n && bytes[pos] == b'/' && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
             pos = skip_lexed_token(bytes, pos).unwrap_or(n);
@@ -930,15 +992,30 @@ fn keyword_matches_at(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
 /// Parse a `mod` path after the keyword: one or more identifier segments
 /// joined by `::`. Returns the joined path and the index of the next
 /// significant token (the opening `{` of a module body or the `;` of a
-/// declaration).
+/// declaration). Raw identifiers (`r#type`, `r#match`) keep their `r#`
+/// spelling in the joined label so distinct raw-named modules get distinct
+/// scope keys; Unicode identifiers are decoded by char
+/// (`char::is_alphanumeric` or `_`) (Codex R3 P1 #6).
 fn parse_mod_path(bytes: &[u8], start: usize) -> Option<(String, usize)> {
     let n = bytes.len();
     let mut pos = skip_trivia(bytes, start);
     let mut segments: Vec<String> = Vec::new();
     loop {
         let seg_start = pos;
-        while pos < n && is_ident_continue_byte(bytes[pos]) {
-            pos += 1;
+        // Raw identifier prefix `r#` followed by an identifier start.
+        let is_raw = pos + 2 < n
+            && bytes[pos] == b'r'
+            && bytes[pos + 1] == b'#'
+            && char_at(bytes, pos + 2).is_some_and(|(ch, _)| ch == '_' || ch.is_alphanumeric());
+        if is_raw {
+            pos += 2;
+        }
+        while let Some((ch, len)) = char_at(bytes, pos) {
+            if ch == '_' || ch.is_alphanumeric() {
+                pos += len;
+            } else {
+                break;
+            }
         }
         if pos == seg_start {
             return None;
@@ -982,8 +1059,12 @@ fn compact_attr_text(text: &str) -> String {
             pos = skip_lexed_token(bytes, pos).unwrap_or(n);
             continue;
         }
-        if matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
-            pos += 1;
+        let ws_len = rust_whitespace_byte_len(bytes, pos);
+        if ws_len > 0 {
+            // Drop every Rust Reference whitespace scalar, including the
+            // UTF-8 U+0085/U+200E/U+200F/U+2028/U+2029 separators and the
+            // ASCII vertical tab/form feed (Codex R3 P1 #6).
+            pos += ws_len;
             continue;
         }
         out.push(bytes[pos]);
@@ -1655,10 +1736,21 @@ fn normal_relative_components(rel: &str) -> Result<Vec<String>, String> {
     Ok(parts)
 }
 
-/// Open `rel` beneath `root` through a component-wise walk that never follows
-/// a symbolic link at any level, and return the opened handle after verifying
-/// it is a regular file. The caller reads source bytes from this exact `File`
-/// so the path is never re-resolved (Codex R2 finding 8).
+/// Open `rel` beneath `root` through a component-wise no-follow walk and
+/// return the opened handle after verifying it is a regular file. The caller
+/// reads source bytes from this exact `File` so the path is never re-resolved
+/// for reading (Codex R2 finding 8).
+///
+/// The strong, race-resistant confinement is the Linux implementation
+/// `open_confined_linux`: every component is opened relative to an already
+/// verified parent directory descriptor via `/proc/self/fd/<fd>/<component>`
+/// with `O_NOFOLLOW`/`O_DIRECTORY`, so a concurrent swap of a path component
+/// cannot redirect the walk. The non-Linux fallback `open_confined_portable`
+/// is a best-effort lstat walk plus a leaf `O_NOFOLLOW` open and an
+/// `fstat`-vs-`lstat` dev/ino identity check; it does **not** provide the
+/// Linux fd-relative TOCTOU resistance for intermediate components. The
+/// production gate runs on Linux (the N252 verification host), so the strong
+/// path is the one exercised in CI.
 fn open_confined_regular_file(root: &Path, rel: &str) -> Result<File, String> {
     let parts = normal_relative_components(rel)?;
     #[cfg(target_os = "linux")]
@@ -1750,10 +1842,23 @@ fn fd_of(file: &File) -> std::os::unix::io::RawFd {
     file.as_raw_fd()
 }
 
-/// Non-Linux Unix / portable fallback: lstat every prefix component and reject
-/// any symlink or non-directory intermediate; open the leaf with `O_NOFOLLOW`
-/// where available and verify the handle is a regular file whose `dev`/`ino`
-/// matches the lstat of the lexical leaf.
+/// Non-Linux Unix / portable fallback (also used by non-Unix targets in a
+/// degraded form). It lstat-walks every prefix component and rejects any
+/// symlink or non-directory intermediate, then opens the lexical leaf with
+/// `O_NOFOLLOW` where the platform exposes it and verifies the opened handle
+/// is a regular file whose `dev`/`ino` matches a fresh `lstat` of the lexical
+/// leaf.
+///
+/// Confinement strength is deliberately weaker than `open_confined_linux`:
+/// the lstat walk and the subsequent path-based `open` are separate syscalls,
+/// so a local actor able to mutate the tree concurrently could swap an
+/// intermediate component after the walk. `O_NOFOLLOW` only blocks a symlink
+/// as the *final* component (and is absent on some platforms), and the
+/// dev/ino comparison binds the opened leaf to the lstat result but does not
+/// make intermediate resolution fd-relative. This fallback exists for
+/// portability and defense-in-depth on macOS/other Unix; the security-critical
+/// gate execution path is Linux-only in deployment and uses the fd-relative
+/// opener.
 #[cfg(not(target_os = "linux"))]
 fn open_confined_portable(root: &Path, parts: &[String], rel: &str) -> Result<File, String> {
     let mut prefix = PathBuf::from(root);
@@ -1779,10 +1884,13 @@ fn open_confined_portable(root: &Path, parts: &[String], rel: &str) -> Result<Fi
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // macOS has no O_DIRECTORY; O_NOFOLLOW (0x100) and O_CLOEXEC
-        // (0x0100_0000) are the Darwin values. Other Unix targets use the
-        // generic values via the same cfg chain where known; the lstat walk
-        // above is the primary confinement guarantee.
+        // Open the lexical leaf with O_NOFOLLOW so a symlink at the final
+        // component is rejected by the kernel. macOS has no O_DIRECTORY;
+        // O_NOFOLLOW (0x100) and O_CLOEXEC (0x0100_0000) are the Darwin
+        // values. Other Unix targets use the generic octal values. Note this
+        // only protects the leaf: intermediate components were checked by the
+        // lstat walk above and are not re-bound through a parent descriptor
+        // (see the function docs for the residual TOCTOU window).
         #[cfg(target_os = "macos")]
         let flags = 0x0000_0100 | 0x0100_0000; // O_NOFOLLOW | O_CLOEXEC
         #[cfg(not(target_os = "macos"))]
@@ -2200,6 +2308,91 @@ mod lexer_tests {
         let mut same = BTreeSet::new();
         extract_crate_lints_into("src/lib.rs", base_mod_a, &mut same);
         assert!(base == same);
+    }
+
+    #[test]
+    fn rust_reference_whitespace_scalars_are_skipped_in_trivia() {
+        // Codex R3 P1 #6: the trivia scanner and the attribute compactor must
+        // decode and skip ALL 11 Rust Reference WHITESPACE scalars, including
+        // the UTF-8 separators/marks and ASCII vertical tab (0x0B) that the
+        // old ASCII-only match missed.
+        let ws_chars = [
+            '\t', '\n', '\u{000B}', '\u{000C}', '\r', ' ', '\u{0085}', '\u{200E}', '\u{200F}',
+            '\u{2028}', '\u{2029}',
+        ];
+        for ws in ws_chars {
+            let src = format!("#{ws}!{ws}[allow(dead_code)]");
+            let scoped = extract_scoped_inner_attrs(&src);
+            assert_eq!(
+                scoped,
+                vec![("<crate>".to_string(), "#![allow(dead_code)]".to_string())],
+                "whitespace scalar U+{:04X} between #/!/[ must normalize",
+                ws as u32
+            );
+        }
+
+        // The exact regression input from the finding: VT between `#` and `!`,
+        // form feed between `!` and `[`.
+        let exact = "#\u{000B}!\u{000C}[allow(dead_code)]";
+        assert_eq!(
+            extract_inner_attrs(exact),
+            vec!["#![allow(dead_code)]".to_string()],
+            "VT/FF trivia must compact to the canonical inner attribute"
+        );
+    }
+
+    #[test]
+    fn raw_identifier_modules_get_distinct_scope_keys() {
+        // Codex R3 P1 #6: `mod r#type` and `mod r#match` must parse as distinct
+        // module scope labels (the old parser stopped at `#` and collapsed both
+        // to `mod r`), and moving an inner lint between them must be detected.
+        let type_src = "mod r#type {\n#![allow(dead_code)]\n}\n";
+        let match_src = "mod r#match {\n#![allow(dead_code)]\n}\n";
+        assert_eq!(
+            extract_scoped_inner_attrs(type_src),
+            vec![("mod r#type".to_string(), "#![allow(dead_code)]".to_string())],
+            "raw r#type scope label"
+        );
+        assert_eq!(
+            extract_scoped_inner_attrs(match_src),
+            vec![(
+                "mod r#match".to_string(),
+                "#![allow(dead_code)]".to_string()
+            )],
+            "raw r#match scope label"
+        );
+
+        let mut base = BTreeSet::new();
+        extract_crate_lints_into("src/lib.rs", type_src, &mut base);
+        let mut cand = BTreeSet::new();
+        extract_crate_lints_into("src/lib.rs", match_src, &mut cand);
+        assert_ne!(base, cand, "the raw-module move must change the lint keys");
+        let new_key = cand.difference(&base).next().expect("candidate-only key");
+        let (rel, scope, attr) = parse_lint_key(new_key).expect("3-part key");
+        assert_eq!(rel, "src/lib.rs");
+        assert_eq!(scope, "mod r#match");
+        assert_eq!(attr, "#![allow(dead_code)]");
+        let gone_key = base.difference(&cand).next().expect("base-only key");
+        let (_, old_scope, _) = parse_lint_key(gone_key).expect("3-part key");
+        assert_eq!(old_scope, "mod r#type");
+
+        // Unicode identifiers are decoded by char classification as well.
+        let unicode_src = "mod tést {\n#![allow(dead_code)]\n}\n";
+        assert_eq!(
+            extract_scoped_inner_attrs(unicode_src),
+            vec![("mod tést".to_string(), "#![allow(dead_code)]".to_string())],
+            "Unicode module path must keep its characters"
+        );
+
+        // A raw identifier in a nested path composes with `::`.
+        let nested = "mod outer {\nmod r#type {\n#![allow(dead_code)]\n}\n}\n";
+        assert_eq!(
+            extract_scoped_inner_attrs(nested),
+            vec![(
+                "mod outer::r#type".to_string(),
+                "#![allow(dead_code)]".to_string()
+            )]
+        );
     }
 
     #[test]
@@ -3019,10 +3212,13 @@ mod diff_audit_tests {
         )
         .unwrap();
 
-        // Candidate gains [package] but no root lints: reject as new crate.
+        // Candidate gains [package] but no root [lints] inheritance marker,
+        // while PRESERVING the base's [workspace.lints] table: the transition
+        // must still be rejected as a new crate lacking root
+        // `[lints] workspace = true` (Codex R3 P1 #5 negative b).
         fs::write(
             cand_bad.join("Cargo.toml"),
-            "[workspace]\nmembers = []\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
         fs::write(cand_bad.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
@@ -3047,11 +3243,16 @@ mod diff_audit_tests {
             rej.reason
         );
 
-        // Same transition but with a proper root [lints] workspace=true:
-        // accepted (the inheritance projection matches the obligation).
+        // Same transition but with a proper root [lints] workspace=true AND
+        // the unchanged [workspace.lints] table preserved: accepted (the
+        // independent workspace-lints projection matches and the root
+        // inheritance marker satisfies the new-crate obligation). This is
+        // the Codex R3 P1 #5 fixed positive fixture (the old fixture silently
+        // dropped [workspace.lints], which the transition comparison now
+        // rejects).
         fs::write(
             cand_ok.join("Cargo.toml"),
-            "[workspace]\nmembers = []\n\n[lints]\nworkspace = true\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n\n[lints]\nworkspace = true\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
         fs::write(cand_ok.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
@@ -3063,7 +3264,69 @@ mod diff_audit_tests {
         assert_eq!(
             run_static_checks(StaticCheckStage::LintsAndTests, &ok_input).unwrap(),
             None,
-            "virtual->package with root workspace lints must pass"
+            "virtual->package with preserved workspace.lints and root workspace lints must pass"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn virtual_to_package_transition_rejects_removed_or_weakened_workspace_lints() {
+        // Codex R3 P1 #5 negative a: during a virtual->package transition the
+        // [workspace.lints] projection is compared independently; removing
+        // it or weakening a lint is a lint-configuration rejection even when
+        // the candidate adds the required root [lints] workspace=true.
+        let root = scratch("virtual-package-ws-lints");
+        let base = root.join("base");
+        let removed = root.join("cand-removed");
+        let weakened = root.join("cand-weakened");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(removed.join("src")).unwrap();
+        fs::create_dir_all(weakened.join("src")).unwrap();
+        fs::write(
+            base.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n",
+        )
+        .unwrap();
+
+        // (a1) The transition adds [package] + root inheritance but DROPS
+        // [workspace.lints] entirely.
+        fs::write(
+            removed.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[lints]\nworkspace = true\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(removed.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        let removed_input = StaticCheckInput {
+            base_dir: Some(&base),
+            candidate_dir: Some(&removed),
+            ..StaticCheckInput::default()
+        };
+        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &removed_input)
+            .unwrap()
+            .expect("dropping [workspace.lints] during transition rejects");
+        assert_eq!(
+            rej.reason, "candidate changes lint configuration",
+            "removal must be the generic lint-config rejection: {rej:?}"
+        );
+
+        // (a2) The transition preserves the table but weakens `all` deny -> warn.
+        fs::write(
+            weakened.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"warn\"\n\n[lints]\nworkspace = true\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(weakened.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        let weakened_input = StaticCheckInput {
+            base_dir: Some(&base),
+            candidate_dir: Some(&weakened),
+            ..StaticCheckInput::default()
+        };
+        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &weakened_input)
+            .unwrap()
+            .expect("weakening [workspace.lints] during transition rejects");
+        assert_eq!(
+            rej.reason, "candidate changes lint configuration",
+            "weakening must be the generic lint-config rejection: {rej:?}"
         );
         fs::remove_dir_all(&root).unwrap();
     }

@@ -50,7 +50,10 @@ pub struct BaseCacheKeyInputs<'a> {
 
 /// SHA-256 digest keying one `(base commit, scenario, environment)` baseline
 /// result. The inner string is the 64-character lowercase hex digest.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// `Ord`/`PartialOrd` order the hex strings lexicographically so the key can
+/// be the typed key of a `BTreeMap` cache store (Codex R3 P1 #10).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BaseCacheKey(String);
 
 impl BaseCacheKey {

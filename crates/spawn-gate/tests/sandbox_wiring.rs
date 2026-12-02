@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use spawn_gate::{
     ProcessExecutor, RunTree, ScenarioExecutor, StartupAck, build_scenario_profile,
-    validate_scenario_basename,
+    run_acked_prepared_launch, validate_scenario_basename,
 };
 use spawn_sandbox::{BwrapBackend, MountSpec, SandboxBackend, SandboxError, SandboxProfile};
 
@@ -339,6 +339,128 @@ impl Drop for PermRestore {
 }
 
 #[test]
+#[ignore = "runs a real nested bwrap; run with -- --ignored under the r4 runner"]
+fn process_executor_wrapper_preserves_zero_propagates_exit_and_streams() {
+    let tmp = TempDir::new("live-zero");
+    let (mut executor, _tree, scenarios) = live_executor(&tmp);
+    let scenario_path = scenarios.join("zero-probe.sh");
+    // The scenario is SOURCED from FD 3 by the wrapper's inner
+    // `sh -c '. /proc/self/fd/3' "$0" ...`; it must observe `$0` as the
+    // absolute scenario path, zero forwarded args in the executor path, the
+    // exact exit code 7, and uncorrupted separated stdout/stderr.
+    write_file(
+        &scenarios,
+        "zero-probe.sh",
+        b"#!/bin/sh\n\
+          printf 'P8_ZERO=%s\\n' \"$0\"\n\
+          printf 'P8_ARGC=%s\\n' \"$#\"\n\
+          printf 'P8_MARKER=fd3-exec-ok\\n'\n\
+          printf 'P8_STDERR_LINE=stream-separation-ok\\n' >&2\n\
+          exit 7\n",
+    );
+
+    let outcome = executor
+        .run(RunTree::Candidate, "zero-probe.sh")
+        .expect("acked FD-3 scenario run returns an outcome even with exit 7");
+    assert_eq!(outcome.exit_code, 7, "scenario exit N must propagate");
+    assert!(
+        outcome
+            .stdout
+            .contains(&format!("P8_ZERO={}", scenario_path.display())),
+        "the sourced scenario must see $0 == the absolute scenario path; stdout: {}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("P8_ARGC=0"),
+        "executor path forwards no extra scenario args; stdout: {}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("P8_MARKER=fd3-exec-ok"),
+        "FD-3 sourced scenario stdout missing: {}",
+        outcome.stdout
+    );
+    assert!(
+        outcome
+            .stderr
+            .contains("P8_STDERR_LINE=stream-separation-ok"),
+        "stderr must be captured separately and uncorrupted: {}",
+        outcome.stderr
+    );
+    assert!(
+        !outcome.stdout.contains("P8_STDERR_LINE"),
+        "stderr bytes must not leak into stdout: {}",
+        outcome.stdout
+    );
+    eprintln!(
+        "SANDBOX_WIRING_ZERO_OK exit={} zero={} stdout_len={} stderr_len={}",
+        outcome.exit_code,
+        scenario_path.display(),
+        outcome.stdout.len(),
+        outcome.stderr.len()
+    );
+}
+
+#[test]
+#[ignore = "runs a real nested bwrap; run with -- --ignored under the r4 runner"]
+fn run_acked_launch_non_acking_wrapper_is_killed_at_inflight_deadline() {
+    let tmp = TempDir::new("live-deadline");
+    let (executor, tree, _scenarios) = live_executor(&tmp);
+
+    // A wrapper that performs the coordinate capture but NEVER opens the
+    // scenario FD / writes the ack and instead sleeps. Under the old
+    // post-output ack wait this hung the whole gate for the child's lifetime;
+    // the in-flight deadline must kill the direct child and return promptly.
+    let ack = StartupAck::start().expect("ack channel starts");
+    let hang_wrapper = "set -u\n\
+                        spawn_gate_scenario=$1\n\
+                        spawn_gate_ack_fifo=$2\n\
+                        spawn_gate_ack_token=$3\n\
+                        shift 3\n\
+                        sleep 5\n";
+    let profile = SandboxProfile::gate_scenario(
+        &tree,
+        &executor.host_home,
+        &executor.approved_toolchain_paths,
+        executor.pg_socket.as_deref(),
+        None,
+        vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            hang_wrapper.to_string(),
+            "spawn-gate-start".to_string(),
+            tmp.path().join("hang.sh").to_string_lossy().into_owned(),
+            ack.fifo_path().to_string_lossy().into_owned(),
+            ack.token().to_string(),
+        ],
+    )
+    .expect("custom hang profile builds");
+    let plan = executor
+        .backend
+        .plan(&profile)
+        .expect("hang profile plans under the hide-overlay runner");
+    let prepared = plan.prepare_launch().expect("hang launch prepares");
+
+    let started = std::time::Instant::now();
+    let err = run_acked_prepared_launch(prepared, &ack, Duration::from_secs(1), "hang.sh")
+        .expect_err("a non-acking wrapper must fail with sandbox_never_started");
+    let elapsed = started.elapsed();
+    assert!(
+        err.contains("sandbox_never_started"),
+        "deadline failure must carry the sentinel: {err}"
+    );
+    assert!(
+        err.contains("deadline"),
+        "error must name the in-flight deadline: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "deadline kill must be prompt (deadline 1s), took {elapsed:?}: {err}"
+    );
+    eprintln!("SANDBOX_WIRING_DEADLINE_OK elapsed={elapsed:?} err={err}");
+}
+
+#[test]
 fn scenario_basename_validator_accepts_plain_names() {
     for name in ["001.sh", "check-tests.sh", "probe", "a-b_c.1.sh"] {
         validate_scenario_basename(name)
@@ -485,21 +607,34 @@ fn build_scenario_profile_with_ack_carries_fifo_token_and_last_rwbind() {
     assert_eq!(profile.command[0], "sh");
     assert_eq!(profile.command[1], "-c");
     let wrapper = &profile.command[2];
+    // Codex R3 P1 #8: the three handshake coordinates are shifted off so any
+    // trailing argv words forward to the scenario as its "$@".
     assert!(
-        wrapper.contains("exec 3<\"$spawn_gate_scenario\""),
-        "wrapper must open the scenario on FD 3 before ack: {wrapper}"
+        wrapper.contains("spawn_gate_ack_token=$3\nshift 3"),
+        "wrapper must capture $1/$2/$3 and shift the handshake coordinates: {wrapper}"
     );
     assert!(
-        wrapper.contains("exec 4>\"$spawn_gate_ack_fifo\""),
-        "wrapper must open the ack FIFO write end: {wrapper}"
+        wrapper.contains("exec 3<\"$spawn_gate_scenario\" || exit 126"),
+        "wrapper must open the scenario on FD 3 (fail 126) before the ack: {wrapper}"
     );
     assert!(
-        wrapper.contains("printf '%s\\n' \"$spawn_gate_ack_token\" >&4"),
-        "wrapper must write the exact token to the FIFO: {wrapper}"
+        wrapper.contains(
+            "printf '%s\\n' \"$spawn_gate_ack_token\" >\"$spawn_gate_ack_fifo\" || exit 126"
+        ),
+        "wrapper must write the exact token to the FIFO (no FD 4 reopen): {wrapper}"
     );
     assert!(
-        wrapper.contains("exec sh \"$spawn_gate_scenario\""),
-        "wrapper must exec the scenario after ack: {wrapper}"
+        wrapper.contains("exec sh -c '. /proc/self/fd/3' \"$spawn_gate_scenario\" \"$@\""),
+        "wrapper must execute the already-open FD 3 with the scenario as $0 and forwarded args: {wrapper}"
+    );
+    // The old pathname-reopen / FD-4 forms must be gone.
+    assert!(
+        !wrapper.contains("exec 4>"),
+        "wrapper must not open a separate ack FD 4: {wrapper}"
+    );
+    assert!(
+        !wrapper.contains("exec sh \"$spawn_gate_scenario\""),
+        "wrapper must not re-exec the scenario by pathname after the handshake: {wrapper}"
     );
     assert_eq!(profile.command[3], "spawn-gate-start");
     assert_eq!(
