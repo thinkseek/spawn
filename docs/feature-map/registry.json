@@ -1994,6 +1994,7 @@
         "crates/spawn-cli/src/drift/sibling.rs",
         "crates/spawn-cli/src/drift/tests.rs",
         "crates/spawn-cli/src/follow_up_cli.rs",
+        "crates/spawn-cli/src/follow_up_files.rs",
         "crates/spawn-cli/src/gate/bounded.rs",
         "crates/spawn-cli/src/gate/control.rs",
         "crates/spawn-cli/src/gate/cpu.rs",
