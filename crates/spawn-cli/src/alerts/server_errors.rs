@@ -399,9 +399,9 @@ pub(super) fn read_spool_appended(
         Err(error) => return Err(error.to_string()),
     };
     let active_meta = active.metadata().map_err(|error| error.to_string())?;
-    let active_dev = active_meta.dev();
-    let active_ino = active_meta.ino();
-    let active_len = active_meta.len();
+    let mut active_dev = active_meta.dev();
+    let mut active_ino = active_meta.ino();
+    let mut active_len = active_meta.len();
 
     let mut chunks: Vec<Vec<u8>> = Vec::new();
     let mut truncated = false;
@@ -413,25 +413,67 @@ pub(super) fn read_spool_appended(
         // in `<path>.1`. Drain that backup from offset 0 FIRST so its
         // records enter the fold in generation order; the startup seed
         // watermarks reconcile records PostgreSQL has already recorded.
-        // The seat below adopts the active identity, so the identity-gated
-        // rotation drain further down (keyed on the old cursor identity)
-        // cannot read the same `.1` generation a second time.
+        //
+        // R4 P1#1: the active open above and the backup open here can
+        // straddle a writer rotation — the active fd may already name the
+        // generation the rename just moved to `<path>.1`, so both paths
+        // stat the SAME `(dev, ino)`. Folding `.1` from zero and then the
+        // active tail would count one generation twice. Snapshot the pair
+        // with bounded re-opens until the identities differ (the common
+        // race then drains the old generation from `.1` and seats on the
+        // new active); if they stay aliased (persistent hardlink/same
+        // file), skip the backup and fold the active generation only.
         let backup = server_error::backup_path(path);
-        if let Ok(backup_file) = File::open(&backup) {
+        let mut cold_backup: Option<Vec<u8>> = None;
+        for attempt in 0..3u32 {
+            let backup_file = match File::open(&backup) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.to_string()),
+            };
             let backup_meta = backup_file.metadata().map_err(|error| error.to_string())?;
-            let old_len = backup_meta.len();
-            let backup_reader = backup_file;
+            let backup_dev = backup_meta.dev();
+            let backup_ino = backup_meta.ino();
+            let backup_len = backup_meta.len();
             let mut cold = Vec::new();
-            backup_reader
+            backup_file
                 .take(SPOOL_READ_LIMIT)
                 .read_to_end(&mut cold)
                 .map_err(|error| error.to_string())?;
-            if (cold.len() as u64) < old_len {
+            if (cold.len() as u64) < backup_len {
                 truncated = true;
             }
-            if !cold.is_empty() {
-                chunks.push(cold);
+            if (backup_dev, backup_ino) != (active_dev, active_ino) {
+                // Distinct generations: `.1` is the previous generation.
+                cold_backup = Some(cold);
+                break;
             }
+            if attempt == 2 {
+                // Persistent alias: one generation must never be folded twice.
+                break;
+            }
+            // Aliased snapshot: our active fd predates the rotation. Re-open
+            // the active path to adopt the current generation and retry.
+            match File::open(path) {
+                Ok(new_active) => {
+                    let new_meta = new_active.metadata().map_err(|error| error.to_string())?;
+                    active_dev = new_meta.dev();
+                    active_ino = new_meta.ino();
+                    active_len = new_meta.len();
+                    active = new_active;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // The active path vanished between opens; keep the fd
+                    // opened at the top of the function and let the bounded
+                    // snapshot loop take its next attempt.
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        if let Some(cold) = cold_backup
+            && !cold.is_empty()
+        {
+            chunks.push(cold);
         }
         watch.dev = active_dev;
         watch.ino = active_ino;
@@ -585,7 +627,8 @@ impl Monitor {
     }
 
     /// Fold one record into the episode state machine: startup watermark
-    /// dedup, quiet-gap episode split, and the per-service shape cap.
+    /// dedup, quiet-gap episode split, and the per-service/global shape
+    /// caps with insertion-time bound enforcement (R4 P1#2/P1#3).
     fn fold_server_record(&mut self, record: &ServerErrorRecord, reconcile: bool) {
         let slug = record.service.slug().to_owned();
         let fingerprint = record.fingerprint.clone();
@@ -603,36 +646,69 @@ impl Monitor {
 
         // Resolve the episode this record joins. A shape with an unbroken
         // quiet continuity joins its current episode; a new shape is
-        // admitted up to the cap, beyond which it routes to the overflow
-        // bucket (which itself continues across records).
+        // admitted up to the per-service cap (256) and the global mapping
+        // cap (1024), beyond which it routes to the overflow bucket
+        // (which itself continues across records).
         let shape_known = self.server_shape_current.contains_key(&shape);
         let mut routed = shape.clone();
         let mut join_key = self.current_continuing_key(&shape, record.at_ms);
-        if join_key.is_none()
-            && fingerprint != OVERFLOW_FINGERPRINT
+        let mut routed_to_overflow = fingerprint == OVERFLOW_FINGERPRINT;
+        let per_service_cap_full = fingerprint != OVERFLOW_FINGERPRINT
             && !shape_known
-            && self.retained_normal_shape_count(&slug) >= MAX_SHAPES_PER_SERVICE
-        {
-            // R3 P1#4: the cap counts ALL retained shape mappings, not only
-            // shapes whose newest record is inside the quiet window. An old
-            // backlog replayed at a large `now` must not bypass the cap and
-            // grow the maps without bound. A shape already mapped keeps its
-            // own fingerprint lineage (its quiet split creates a fresh
-            // episode key via the insert below); only genuinely new shapes
-            // are admitted or routed to overflow.
+            && self.retained_normal_shape_count(&slug) >= MAX_SHAPES_PER_SERVICE;
+        let shape_map_cap_full = fingerprint != OVERFLOW_FINGERPRINT
+            && !shape_known
+            && self.server_shape_current.len() >= MAX_RETAINED_SHAPE_CURRENT;
+        if join_key.is_none() && (per_service_cap_full || shape_map_cap_full) {
+            // R3 P1#4: the per-service count is age-independent so an old
+            // backlog cannot bypass the 256-shape cap. R4 P1#3 adds the
+            // global 1024-mapping ceiling (multiple services / oversized
+            // seeds). A shape already mapped keeps its own lineage; only
+            // genuinely new shapes are routed here.
             routed = (slug.clone(), OVERFLOW_FINGERPRINT.to_owned());
             join_key = self.current_continuing_key(&routed, record.at_ms);
+            routed_to_overflow = true;
         }
+
+        // R4 P1#2: records whose original fingerprint was absorbed into the
+        // overflow bucket before the restart (or that already carry the
+        // overflow fingerprint) must also reconcile against the seeded
+        // OVERFLOW watermark. Without this, replaying the overflow source
+        // records grows an open overflow episode (count 44 -> 88) or,
+        // after a cleared overflow seed (cleared rows insert no mapping),
+        // re-creates every absorbed shape as an individual fresh episode.
+        // The timestamp guard preserves genuinely new recurrences whose
+        // capture time is after the seeded overflow watermark.
+        if reconcile
+            && (routed_to_overflow || !shape_known)
+            && let Some(overflow_watermark) = self
+                .server_seed_watermarks
+                .get(&(slug.clone(), OVERFLOW_FINGERPRINT.to_owned()))
+            && record.at_ms <= *overflow_watermark
+        {
+            return;
+        }
+
+        let new_mapping = !self.server_shape_current.contains_key(&routed);
+        let episode_cap_full = self.server_episodes.len() >= MAX_RETAINED_EPISODES;
+        let shape_cap_full =
+            new_mapping && self.server_shape_current.len() >= MAX_RETAINED_SHAPE_CURRENT;
 
         let key = if let Some(key) = join_key {
             key
+        } else if episode_cap_full || shape_cap_full {
+            // R4 P1#3: enforce the hard bounds at insertion time. The
+            // tick-start prune only reclaims terminal episodes and cannot
+            // help during a sustained DB write failure where every
+            // episode stays Dirty (17 quiet-gap waves of 256 shapes reach
+            // 4 352 episodes). Coalesce into a retained episode instead
+            // of inserting the 4097th episode or the 1025th mapping.
+            match self.coalesce_retained_episode(&routed) {
+                Some(key) => key,
+                None => self.insert_new_episode(record, &routed),
+            }
         } else {
-            let key = episode_key(record.service, &routed.1, record.at_ms);
-            let episode =
-                ServerEpisode::new(record.service, routed.1.clone(), key.clone(), record.at_ms);
-            self.server_episodes.insert(key.clone(), episode);
-            self.server_shape_current.insert(routed, key.clone());
-            key
+            self.insert_new_episode(record, &routed)
         };
 
         let Some(episode) = self.server_episodes.get_mut(&key) else {
@@ -640,6 +716,47 @@ impl Monitor {
         };
         episode.merge(record);
         episode.sync = EpisodeSync::Dirty;
+    }
+
+    /// Insert a fresh episode for `routed` and map its shape to the key.
+    /// Callers have established that neither hard cap is saturated (or
+    /// that no coalesce target exists).
+    fn insert_new_episode(
+        &mut self,
+        record: &ServerErrorRecord,
+        routed: &(String, String),
+    ) -> String {
+        let key = episode_key(record.service, &routed.1, record.at_ms);
+        let episode =
+            ServerEpisode::new(record.service, routed.1.clone(), key.clone(), record.at_ms);
+        self.server_episodes.insert(key.clone(), episode);
+        self.server_shape_current
+            .insert(routed.clone(), key.clone());
+        key
+    }
+
+    /// Pick a retained episode to merge a bound-pressure record into: the
+    /// routed shape's current mapping (its latest episode, including a
+    /// quiet-split predecessor), then this service's overflow bucket, then
+    /// the newest episode of the same service. Returns `None` only when no
+    /// episode is retained for the service.
+    fn coalesce_retained_episode(&self, routed: &(String, String)) -> Option<String> {
+        if let Some(key) = self.server_shape_current.get(routed)
+            && self.server_episodes.contains_key(key)
+        {
+            return Some(key.clone());
+        }
+        let overflow_shape = (routed.0.clone(), OVERFLOW_FINGERPRINT.to_owned());
+        if let Some(key) = self.server_shape_current.get(&overflow_shape)
+            && self.server_episodes.contains_key(key)
+        {
+            return Some(key.clone());
+        }
+        self.server_episodes
+            .iter()
+            .filter(|(_, episode)| episode.service.slug() == routed.0.as_str())
+            .max_by_key(|(_, episode)| episode.last_at_ms)
+            .map(|(key, _)| key.clone())
     }
 
     /// The current episode key for `shape` when its quiet continuity is
@@ -864,5 +981,517 @@ impl Monitor {
             // Cleared/judged rows contribute only the watermark: a later
             // recurrence has no current episode and creates a fresh key.
         }
+    }
+}
+
+// ── R4 Surgical Author Round 4 edge regressions ────────────────────────────
+//
+// These tests live inline in this production file on purpose: the R4 review
+// mandate restricts the commit to `server_errors.rs` and
+// `spawn-core/src/server_error.rs`, so the R3 external harness
+// (`alerts/tests/server_errors.rs`) stays untouched and its 23 tests keep
+// running against the modified production code. The helpers below are
+// self-contained mirrors of that harness's TempSpool/Monitor construction.
+#[cfg(test)]
+mod r4_edge_tests {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use serde_json::{Value, json};
+    use spawn_core::server_error::{ServerErrorRecord, Service, Spool};
+
+    use crate::alerts::Settings;
+    use crate::alerts::state::{Event, Monitor};
+
+    use super::{
+        MAX_RETAINED_EPISODES, MAX_RETAINED_SHAPE_CURRENT, MAX_SHAPES_PER_SERVICE,
+        OVERFLOW_FINGERPRINT, SpoolWatch, episode_key, read_spool_appended,
+    };
+
+    /// Unique spool path under the process temp directory; removes the
+    /// active file, the `.1` rotation generation and the `.lock` sidecar.
+    struct R4Spool {
+        path: PathBuf,
+    }
+
+    impl R4Spool {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "server-error-r4-{tag}-{}-{nanos}.jsonl",
+                std::process::id()
+            ));
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn backup(&self) -> PathBuf {
+            PathBuf::from(format!("{}.1", self.path.display()))
+        }
+
+        fn lock(&self) -> PathBuf {
+            PathBuf::from(format!("{}.lock", self.path.display()))
+        }
+    }
+
+    impl Drop for R4Spool {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_file(self.backup());
+            let _ = fs::remove_file(self.lock());
+        }
+    }
+
+    /// Canonical alert settings with the server-error spool pointed at
+    /// `log`; every other field mirrors `alerts::tests::settings()`
+    /// (quiet window 1 800 000 ms).
+    fn test_settings(log: Option<PathBuf>) -> Settings {
+        Settings {
+            check_ms: 30_000,
+            undelivered_ms: 300_000,
+            admission_ms: 600_000,
+            judge_down_ms: 900_000,
+            message_taken_ms: 120_000,
+            dump_max_age_ms: 7_200_000,
+            bundle_max_age_ms: 93_600_000,
+            memory_low_mb: 4096,
+            memory_ok_mb: 8192,
+            tmpfs_path: PathBuf::from("/tmp"),
+            tmpfs_high_mb: 8000,
+            tmpfs_ok_mb: 6000,
+            disk_root: None,
+            disk_low_gb: 0,
+            disk_ok_gb: 45,
+            quiet_ms: 900_000,
+            integrator_down_ms: 300_000,
+            controller_behind_ms: 1_800_000,
+            mission_idle_ms: 900_000,
+            owner_request_ms: 3_600_000,
+            unverified_ms: 86_400_000,
+            window_ms: 86_400_000,
+            test_log: None,
+            live_log: None,
+            database_ms: 600_000,
+            database_floor_mb: 1024,
+            database_ratio: 10,
+            test_databases: Vec::new(),
+            guardrail_ms: 300_000,
+            guardrail_raise_ms: 7_200_000,
+            guardrail_clear_ms: 3_600_000,
+            stuck_idle_dwell_ms: 60_000,
+            stuck_quiet_dwell_ms: 180_000,
+            task_stalled_ms: 1_200_000,
+            server_error_quiet_ms: 1_800_000,
+            server_error_log: log,
+        }
+    }
+
+    fn monitor_for(path: &Path) -> Monitor {
+        Monitor::with(test_settings(Some(path.to_path_buf())))
+    }
+
+    fn record(service: Service, fingerprint: &str, at_ms: i64) -> ServerErrorRecord {
+        ServerErrorRecord {
+            service,
+            route: "/r4".to_owned(),
+            status: 500,
+            fingerprint: fingerprint.to_owned(),
+            summary: format!("r4 {fingerprint} at {at_ms}"),
+            at_ms,
+            build_sha: None,
+        }
+    }
+
+    fn write_records(path: &Path, records: &[ServerErrorRecord]) {
+        let spool = Spool::new(path.to_path_buf());
+        for record in records {
+            spool.append(record).unwrap();
+        }
+    }
+
+    /// One reading pass; the R4 fixtures must never produce loop lines.
+    fn read(monitor: &mut Monitor, now: i64) -> Vec<Event> {
+        let mut out = Vec::new();
+        let mut lines = Vec::new();
+        monitor.read_server_errors(now, &mut out, &mut lines);
+        assert!(lines.is_empty(), "unexpected loop lines: {lines:?}");
+        out
+    }
+
+    fn fire_keys(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Fire { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn hex_fp(index: usize) -> String {
+        format!("{index:016x}")
+    }
+
+    /// One `server_error` alert row in the shape `Monitor::seed_rows` reads.
+    fn seed_row(
+        key: &str,
+        service: &str,
+        fingerprint: &str,
+        state: &str,
+        count: u64,
+        last_at_ms: i64,
+    ) -> Value {
+        json!({
+            "key": key,
+            "kind": "server_error",
+            "subject": service,
+            "state": state,
+            "fired_event_id": 1,
+            "fired_at_ms": 0,
+            "evidence": {
+                "service": service,
+                "fingerprint": fingerprint,
+                "count": count,
+                "first_at_ms": last_at_ms,
+                "last_at_ms": last_at_ms,
+                "route": "/r4",
+                "status": 500,
+                "sample": "r4 seed sample",
+                "build_sha": null,
+                "reading_ms": last_at_ms,
+            },
+        })
+    }
+
+    /// R4 Fix #1: a cold start whose active path and `<spool>.1` alias the
+    /// SAME `(dev, ino)` generation (the rotate-between-opens race, here
+    /// reproduced with a hard link) must fold that generation exactly once.
+    /// The bounded identity retry gives up after three snapshots and skips
+    /// the aliased backup rather than counting `.1` from zero and the active
+    /// tail again.
+    #[test]
+    fn r4_cold_start_identical_inode_backup_is_folded_once() {
+        let tmp = R4Spool::new("inode-alias");
+        let path = tmp.path().to_path_buf();
+        let line = r#"{"service":"serve","route":"/r4","status":500,"fingerprint":"0123456789abcdef","summary":"alias generation","at_ms":1000,"build_sha":null}"#;
+        fs::write(&path, format!("{line}\n")).unwrap();
+        fs::hard_link(&path, tmp.backup()).unwrap();
+
+        let mut watch = SpoolWatch::new();
+        let first = read_spool_appended(&path, &mut watch)
+            .unwrap()
+            .expect("the aliased generation is read once");
+        assert_eq!(
+            first.lines.len(),
+            1,
+            "the aliased .1 must not add a second copy: {first:?}"
+        );
+        assert!(
+            first.lines[0].contains("alias generation"),
+            "{}",
+            first.lines[0]
+        );
+
+        let again = read_spool_appended(&path, &mut watch).unwrap();
+        assert!(again.is_none(), "the seated EOF pass is silent: {again:?}");
+
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(watch.dev, meta.dev());
+        assert_eq!(watch.ino, meta.ino());
+    }
+
+    /// R4 Fix #2 (cleared-overflow variant): a cleared `overflow` seed row
+    /// contributes only the `("serve", "overflow")` watermark. Replayed
+    /// records for the 44 shapes that were absorbed into overflow (indices
+    /// 256..299, all at 1 000 ms <= the 2 800 000 ms watermark) must be
+    /// deduped even though their own shape watermarks do not exist and no
+    /// current mappings remain; a brand-new shape stamped AFTER the
+    /// overflow watermark still fires as its own episode.
+    #[test]
+    fn r4_overflow_watermark_dedupes_cleared_sources_and_keeps_new_shape() {
+        let tmp = R4Spool::new("ov-wm-cleared");
+        let overflow_key = episode_key(Service::SpawnServe, OVERFLOW_FINGERPRINT, 2_800_000);
+        let rows = json!([seed_row(
+            &overflow_key,
+            "serve",
+            OVERFLOW_FINGERPRINT,
+            "cleared",
+            44,
+            2_800_000
+        )]);
+        let mut monitor = monitor_for(tmp.path());
+        monitor.seed_rows(&rows);
+        assert_eq!(
+            monitor.server_seed_watermarks[&("serve".to_owned(), OVERFLOW_FINGERPRINT.to_owned())],
+            2_800_000
+        );
+        assert!(!monitor.server_episodes.contains_key(&overflow_key));
+
+        let mut records = Vec::new();
+        for index in 256..300usize {
+            records.push(record(Service::SpawnServe, &hex_fp(index), 1_000));
+        }
+        let new_fp = "0000000000009999";
+        let new_at = 3_000_000;
+        records.push(record(Service::SpawnServe, new_fp, new_at));
+        write_records(tmp.path(), &records);
+
+        let events = read(&mut monitor, new_at);
+        let new_key = episode_key(Service::SpawnServe, new_fp, new_at);
+        assert_eq!(fire_keys(&events), vec![new_key.clone()], "{events:?}");
+        assert_eq!(monitor.server_episodes.len(), 1);
+        assert_eq!(monitor.server_shape_current.len(), 1);
+        assert!(monitor.server_episodes.contains_key(&new_key));
+        assert!(
+            !monitor
+                .server_shape_current
+                .contains_key(&("serve".to_owned(), OVERFLOW_FINGERPRINT.to_owned())),
+            "a cleared overflow seed inserts no mapping"
+        );
+        for index in 256..300usize {
+            assert!(
+                !monitor.server_episodes.contains_key(&episode_key(
+                    Service::SpawnServe,
+                    &hex_fp(index),
+                    1_000
+                )),
+                "overflow source shape {index} must not be re-created"
+            );
+        }
+    }
+
+    /// R4 Fix #2 (open-overflow variant): 256 open normal seed rows plus one
+    /// open overflow row carrying count 44. Replaying the 256 admitted
+    /// shapes and the 44 overflow-source shapes at the seeded timestamp must
+    /// reconcile EVERYTHING away: the overflow bucket stays at count 44 and
+    /// the maps stay at 257 entries (the R3 code grew 44 -> 88 and added
+    /// 44 source episodes because the overflow watermark was never checked
+    /// on the routed replay path).
+    #[test]
+    fn r4_open_overflow_seed_replay_does_not_grow_bucket() {
+        let tmp = R4Spool::new("ov-wm-open");
+        let mut rows = Vec::new();
+        for index in 0..MAX_SHAPES_PER_SERVICE {
+            let fingerprint = hex_fp(index);
+            let key = episode_key(Service::SpawnServe, &fingerprint, 1_000);
+            rows.push(seed_row(&key, "serve", &fingerprint, "open", 1, 1_000));
+        }
+        let overflow_key = episode_key(Service::SpawnServe, OVERFLOW_FINGERPRINT, 1_000);
+        rows.push(seed_row(
+            &overflow_key,
+            "serve",
+            OVERFLOW_FINGERPRINT,
+            "open",
+            44,
+            1_000,
+        ));
+        let mut monitor = monitor_for(tmp.path());
+        monitor.seed_rows(&Value::Array(rows));
+        assert_eq!(monitor.server_episodes.len(), MAX_SHAPES_PER_SERVICE + 1);
+        assert_eq!(
+            monitor.server_shape_current.len(),
+            MAX_SHAPES_PER_SERVICE + 1
+        );
+
+        let records: Vec<ServerErrorRecord> = (0..300usize)
+            .map(|index| record(Service::SpawnServe, &hex_fp(index), 1_000))
+            .collect();
+        write_records(tmp.path(), &records);
+
+        let events = read(&mut monitor, 1_000);
+        assert!(
+            events.is_empty(),
+            "every replay record reconciles away: {events:?}"
+        );
+        assert_eq!(monitor.server_episodes.len(), MAX_SHAPES_PER_SERVICE + 1);
+        assert_eq!(
+            monitor.server_shape_current.len(),
+            MAX_SHAPES_PER_SERVICE + 1
+        );
+        assert_eq!(monitor.server_episodes[&overflow_key].count, 44);
+        for index in MAX_SHAPES_PER_SERVICE..300usize {
+            assert!(
+                !monitor.server_episodes.contains_key(&episode_key(
+                    Service::SpawnServe,
+                    &hex_fp(index),
+                    1_000
+                )),
+                "replayed overflow source {index} must not insert an episode"
+            );
+        }
+    }
+
+    /// R4 Fix #3 (episode cap): 256 shapes x 16 quiet-gap waves = 4 096 open
+    /// seeded episodes (the exact `MAX_RETAINED_EPISODES` ceiling; the shape
+    /// map holds only the 256 newest-wave keys). A 17th wave record for
+    /// shape 0 crosses the quiet split AND the episode cap; insertion-time
+    /// enforcement must coalesce it into the shape's retained newest episode
+    /// (wave 15) instead of inserting the 4 097th episode. The coalesced
+    /// episode grows count 1 -> 2 and its last time advances; the read
+    /// derives exactly one Update (older waves derive quiet Clears).
+    #[test]
+    #[allow(clippy::too_many_lines)] // 4096-row seed matrix plus cap/coalesce assertions
+    fn r4_episode_cap_coalesces_quiet_wave_instead_of_4097th() {
+        let tmp = R4Spool::new("ep-cap");
+        let mut rows = Vec::with_capacity(MAX_SHAPES_PER_SERVICE * 16);
+        for shape_index in 0..MAX_SHAPES_PER_SERVICE {
+            let fingerprint = hex_fp(shape_index);
+            for wave in 0..16_i64 {
+                let first_at = 1_000 + wave * 2_000_000;
+                let key = episode_key(Service::SpawnServe, &fingerprint, first_at);
+                rows.push(seed_row(&key, "serve", &fingerprint, "open", 1, first_at));
+            }
+        }
+        let mut monitor = monitor_for(tmp.path());
+        monitor.seed_rows(&Value::Array(rows));
+        assert_eq!(monitor.server_episodes.len(), MAX_RETAINED_EPISODES);
+        assert_eq!(monitor.server_shape_current.len(), MAX_SHAPES_PER_SERVICE);
+
+        let newest_wave_at = 1_000 + 15 * 2_000_000; // 30_001_000
+        let coalesced_key = episode_key(Service::SpawnServe, &hex_fp(0), newest_wave_at);
+        assert_eq!(
+            monitor.server_shape_current[&("serve".to_owned(), hex_fp(0))],
+            coalesced_key
+        );
+
+        let next_at = 1_000 + 16 * 2_000_000; // 32_001_000
+        write_records(
+            tmp.path(),
+            &[record(Service::SpawnServe, &hex_fp(0), next_at)],
+        );
+        // Reading clock 999 s after the wave-15 stamp keeps the coalesced
+        // episode inside the quiet window for event derivation (its merged
+        // last time is `next_at`, so the age saturates to zero).
+        let events = read(&mut monitor, newest_wave_at + 999_000);
+
+        assert_eq!(monitor.server_episodes.len(), MAX_RETAINED_EPISODES);
+        assert_eq!(monitor.server_shape_current.len(), MAX_SHAPES_PER_SERVICE);
+        let coalesced = &monitor.server_episodes[&coalesced_key];
+        assert_eq!(coalesced.count, 2, "wave-16 record merges into wave 15");
+        assert_eq!(coalesced.last_at_ms, next_at);
+        let would_be_key = episode_key(Service::SpawnServe, &hex_fp(0), next_at);
+        assert!(
+            !monitor.server_episodes.contains_key(&would_be_key),
+            "the 4097th episode must never be inserted"
+        );
+
+        let updates: Vec<&Event> = events
+            .iter()
+            .filter(|event| matches!(event, Event::Update { .. }))
+            .collect();
+        assert_eq!(
+            updates.len(),
+            1,
+            "only the coalesced episode updates: {events:?}"
+        );
+        assert!(
+            matches!(&updates[0], Event::Update { key, evidence, .. }
+                if key == &coalesced_key
+                    && evidence["count"] == 2
+                    && evidence["last_at_ms"] == next_at),
+            "{events:?}"
+        );
+    }
+
+    /// R4 Fix #3 (global shape-map cap): 1 024 distinct open seeded mappings
+    /// (768 serve + 256 node-gateway) saturate `MAX_RETAINED_SHAPE_CURRENT`.
+    /// A new serve shape is first rejected by the 256/service admission cap
+    /// and routed to the serve overflow bucket, but the overflow mapping is
+    /// itself new and the map cap is full, so insertion-time coalescing
+    /// merges the record into a retained same-service episode. Neither map
+    /// grows past 1 024, no `("serve", "overflow")` mapping appears, and no
+    /// episode carries the new fingerprint; exactly one episode (the merge
+    /// target) has count 2 / last 2 000 and emits the sole Update.
+    #[test]
+    fn r4_shape_map_cap_coalesces_new_mapping_at_1024() {
+        let tmp = R4Spool::new("shape-cap");
+        let mut rows = Vec::new();
+        for index in 0..768usize {
+            let fingerprint = hex_fp(index);
+            let key = episode_key(Service::SpawnServe, &fingerprint, 1_000);
+            rows.push(seed_row(&key, "serve", &fingerprint, "open", 1, 1_000));
+        }
+        for index in 0..256usize {
+            let fingerprint = hex_fp(index);
+            let key = episode_key(Service::SpawnNodeGateway, &fingerprint, 1_000);
+            rows.push(seed_row(
+                &key,
+                "node-gateway",
+                &fingerprint,
+                "open",
+                1,
+                1_000,
+            ));
+        }
+        let mut monitor = monitor_for(tmp.path());
+        monitor.seed_rows(&Value::Array(rows));
+        assert_eq!(monitor.server_episodes.len(), MAX_RETAINED_SHAPE_CURRENT);
+        assert_eq!(
+            monitor.server_shape_current.len(),
+            MAX_RETAINED_SHAPE_CURRENT
+        );
+
+        let new_fp = "ffffffffff000001";
+        write_records(tmp.path(), &[record(Service::SpawnServe, new_fp, 2_000)]);
+        let events = read(&mut monitor, 2_000);
+
+        assert_eq!(monitor.server_episodes.len(), MAX_RETAINED_SHAPE_CURRENT);
+        assert_eq!(
+            monitor.server_shape_current.len(),
+            MAX_RETAINED_SHAPE_CURRENT
+        );
+        assert!(
+            !monitor
+                .server_shape_current
+                .contains_key(&("serve".to_owned(), OVERFLOW_FINGERPRINT.to_owned())),
+            "the overflow mapping must not be inserted at the map cap"
+        );
+        assert!(
+            !monitor
+                .server_episodes
+                .values()
+                .any(|episode| episode.fingerprint == new_fp),
+            "the new fingerprint must not get its own episode"
+        );
+
+        let grown: Vec<_> = monitor
+            .server_episodes
+            .values()
+            .filter(|episode| episode.count == 2)
+            .collect();
+        assert_eq!(
+            grown.len(),
+            1,
+            "exactly one coalesce target grew: {events:?}"
+        );
+        let target = grown[0];
+        assert_eq!(target.last_at_ms, 2_000);
+        assert_eq!(target.service, Service::SpawnServe);
+        assert_ne!(target.fingerprint, OVERFLOW_FINGERPRINT);
+        assert!(
+            target.fingerprint.starts_with("0000000000000"),
+            "coalesce target is one of the 768 seeded serve shapes: {}",
+            target.fingerprint
+        );
+
+        assert_eq!(
+            events.len(),
+            1,
+            "the coalesced target emits one Update: {events:?}"
+        );
+        assert!(
+            matches!(&events[0], Event::Update { key, evidence, .. }
+                if key == &target.key
+                    && evidence["count"] == 2
+                    && evidence["last_at_ms"] == 2_000),
+            "{events:?}"
+        );
     }
 }

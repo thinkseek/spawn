@@ -270,11 +270,14 @@ pub fn sanitize_route(raw_url: &str) -> String {
 /// 1. safety-bound pathological raw input at
 ///    [`MAX_RAW_SUMMARY_SAFETY_BYTES`] on a char boundary — this only guards
 ///    CPU/memory and is far larger than any real summary;
-/// 2. [`scrub_inline_secrets`] for the glued header/cookie/query/DSN shapes
+/// 2. [`scrub_truncated_authority_tail`] fail-closed masking when that safety
+///    cut lands inside an unresolved `scheme://user:PASSWORD…` authority
+///    before its `@` (R4 P1#4);
+/// 3. [`scrub_inline_secrets`] for the glued header/cookie/query/DSN shapes
 ///    the broad redactor misses (including all-digit DSN passwords that the
 ///    shared redactor's port heuristic misclassifies);
-/// 3. [`crate::redact::redact`] for the full credential vocabulary;
-/// 4. cut the REDACTED text at [`MAX_REDACTED_SUMMARY_BYTES`] on a char
+/// 4. [`crate::redact::redact`] for the full credential vocabulary;
+/// 5. cut the REDACTED text at [`MAX_REDACTED_SUMMARY_BYTES`] on a char
 ///    boundary, then at [`MAX_SUMMARY_CHARS`] characters.
 ///
 /// Because the 1 KiB cut happens after redaction, a long DSN/credential
@@ -282,11 +285,50 @@ pub fn sanitize_route(raw_url: &str) -> String {
 /// leave a raw prefix in the spool or the caught-panic journald line.
 #[must_use]
 pub fn redact_summary(raw: &str) -> String {
+    let safety_capped = raw.len() > MAX_RAW_SUMMARY_SAFETY_BYTES;
     let safety = truncate_bytes_at_char_boundary(raw, MAX_RAW_SUMMARY_SAFETY_BYTES);
-    let scrubbed = scrub_inline_secrets(safety);
+    let safety = scrub_truncated_authority_tail(safety, safety_capped);
+    let scrubbed = scrub_inline_secrets(&safety);
     let redacted = redact(&scrubbed);
     let byte_bounded = truncate_bytes_at_char_boundary(&redacted, MAX_REDACTED_SUMMARY_BYTES);
     truncate_chars(byte_bounded, MAX_SUMMARY_CHARS)
+}
+
+/// Fail-closed mask for an authority tail severed by the 64 KiB safety cut.
+///
+/// Only acts when the raw input actually exceeded
+/// [`MAX_RAW_SUMMARY_SAFETY_BYTES`]. If the truncated text's last `://` is
+/// followed by an unresolved authority — no `/` or ASCII whitespace up to
+/// EOF — and that tail contains a `:`, the cut most likely split an opening
+/// `scheme://user:PASSWORD…` credential before its `@`; the userinfo
+/// scanners all require `@` and would otherwise leave the password prefix
+/// in the output. The span after the colon to EOF is replaced with
+/// [`REDACTED`]. Inputs at or below the cap bypass this entirely, so an
+/// ordinary short `http://host:5432` summary is never mangled. Linear in
+/// the text length and ASCII-only byte inspection (the `://`/`:` markers
+/// are ASCII and the cut is on a char boundary).
+fn scrub_truncated_authority_tail(text: &str, capped_by_safety: bool) -> String {
+    if !capped_by_safety {
+        return text.to_owned();
+    }
+    let Some(marker) = text.rfind("://") else {
+        return text.to_owned();
+    };
+    let authority_start = marker + 3;
+    let tail = &text[authority_start..];
+    let unresolved = tail
+        .bytes()
+        .all(|byte| !byte.is_ascii_whitespace() && byte != b'/');
+    if !unresolved {
+        return text.to_owned();
+    }
+    let Some(colon) = tail.find(':') else {
+        return text.to_owned();
+    };
+    let mut out = String::with_capacity(authority_start + colon + 1 + REDACTED.len());
+    out.push_str(&text[..=(authority_start + colon)]);
+    out.push_str(REDACTED);
+    out
 }
 
 /// Pre-redaction scrub for credential shapes that appear glued inside
@@ -1997,5 +2039,62 @@ mod tests {
         assert_eq!(current_route().as_deref(), Some("/api/x"));
         set_current_route(None);
         assert_eq!(current_route(), None);
+    }
+
+    /// R4 P1#4: a raw summary that crosses the 64 KiB safety cap can be cut
+    /// INSIDE an opening `scheme://user:PASSWORD…` authority before its `@`
+    /// is reached. Every userinfo scanner keys off `@`, so without the
+    /// fail-closed tail guard the severed password prefix (here 70 000
+    /// digits) would survive into the redacted/1 KiB-capped summary. The
+    /// guard masks from the authority colon to EOF before the other
+    /// scrubbers and the shared redactor run.
+    #[test]
+    fn r4_truncated_authority_tail_masks_severed_dsn_password() {
+        let password = "7".repeat(70_000);
+        let raw = format!("postgres://app:{password}@db.example/app");
+        assert!(
+            raw.len() > MAX_RAW_SUMMARY_SAFETY_BYTES,
+            "fixture must actually cross the safety cap: {}",
+            raw.len()
+        );
+        let redacted = redact_summary(&raw);
+        assert!(
+            redacted.contains(REDACTED),
+            "the unresolved authority tail must be masked: {:?}",
+            redacted.chars().take(160).collect::<String>()
+        );
+        assert!(
+            !redacted.bytes().any(|byte| byte.is_ascii_digit()),
+            "no digit from the severed 70k-char password may survive: {:?}",
+            redacted.chars().take(200).collect::<String>()
+        );
+        assert!(
+            redacted.len() <= MAX_REDACTED_SUMMARY_BYTES,
+            "post-redaction byte cap holds: {}",
+            redacted.len()
+        );
+        assert!(
+            redacted.starts_with("postgres://app:"),
+            "the scheme/user prefix before the colon is retained: {:?}",
+            redacted.chars().take(80).collect::<String>()
+        );
+    }
+
+    /// R4 P1#4 scope guard: inputs at or below the 64 KiB safety cap bypass
+    /// the truncated-tail guard entirely. An ordinary short URL carrying a
+    /// numeric port (`http://host:5432`) must pass through the normal
+    /// pipeline unchanged and never be mistaken for a severed credential.
+    #[test]
+    fn r4_short_authority_with_port_is_not_tail_masked() {
+        let raw = "dial tcp http://host:5432 now";
+        let redacted = redact_summary(raw);
+        assert!(
+            redacted.contains("host:5432"),
+            "port authority preserved: {redacted}"
+        );
+        assert!(
+            !redacted.contains(REDACTED),
+            "no masking expected: {redacted}"
+        );
     }
 }
