@@ -2008,6 +2008,39 @@ fn push_again(store: &PostgresStore, mirror: &Path, source: &str, task: &Task, c
     }
 }
 
+/// One issue-#8 lost-push recovery round for a stale candidate: re-push the
+/// agent's latest recorded checkpoint from this host's mirror through the
+/// guarded [`push_again`] (the rewrite refusal and
+/// [`sources::push_recorded`]'s head-equality guard run inside it), then
+/// re-fetch the agent's `spawn/<agent>` branch into the mirror and run the
+/// shared [`validate_pushed_freshness`] chain again.
+///
+/// The selection-time red-probe decision runs this once before recording a
+/// stale skip (Codex High CR R4 P1): when the pusher died after recording
+/// checkpoint B while `spawn/<agent>` still points at older ancestor A, the
+/// guarded re-push republishes B synchronously and the probe can spend B in
+/// the same pass instead of recording `stale` forever and stranding the
+/// repair while main stays red. [`Judge::pushed_candidate`]'s wait loop runs
+/// the same round for its one recovery attempt, so the selection and judge
+/// paths share one recovery truth and cannot drift.
+fn recover_stale_candidate(
+    store: &PostgresStore,
+    mirror: &Path,
+    source: &str,
+    task: &Task,
+) -> Result<Freshness, String> {
+    let agent = task.agent_id.as_str();
+    let checkpoint = store
+        .latest_checkpoint(agent)
+        .map_err(|error| error.to_string())?;
+    if let Some(checkpoint) = checkpoint.as_deref() {
+        push_again(store, mirror, source, task, checkpoint);
+    }
+    let pushed = sources::fetch_pushed_into(mirror, source, agent, &integrator_ref(agent))
+        .map_err(|error| error.to_string())?;
+    validate_pushed_freshness(store, mirror, task, pushed.as_deref())
+}
+
 /// The mirror's own copy of an agent's pushed branch: never
 /// `refs/heads/<agent>`, which on the Bridge's host is the Bridge's.
 fn integrator_ref(agent: &str) -> String {
@@ -3816,11 +3849,14 @@ impl Integrator {
     /// pinned branch). The R2 pin path skipped `pushed_candidate` entirely,
     /// so a task reporting newer commit B while the remote branch still
     /// pointed at older A could spend A, judge A and land A under B's
-    /// report. A stale/mismatched push is recorded exactly as the judge's
-    /// stale arm does and the task is skipped; a missing branch or a read
-    /// failure falls back to no candidate, i.e. the legacy interval-only
-    /// probe whose unpinned judge path owns the `PUSH_WAIT` retry and full
-    /// validation.
+    /// report. A stale/mismatched push first gets the same guarded issue-#8
+    /// recovery [`recover_stale_candidate`] the judge's unpinned path runs:
+    /// if the recorded checkpoint B is republished and re-validates Fresh,
+    /// B is the pin and probe candidate; only an unrecoverable stale head
+    /// is recorded exactly as the judge's stale arm does and the task is
+    /// skipped. A missing branch or a read failure falls back to no
+    /// candidate, i.e. the legacy interval-only probe whose unpinned judge
+    /// path owns the `PUSH_WAIT` retry and full validation.
     fn red_probe_decision(
         &self,
         store: &PostgresStore,
@@ -3840,16 +3876,41 @@ impl Integrator {
                 Ok(Some(sha)) => {
                     match validate_pushed_freshness(store, mirror, task, Some(&sha)) {
                         Ok(Freshness::Fresh(validated)) => Some(validated),
-                        Ok(Freshness::Stale(reason)) => {
-                            if let Err(error) = record_stale_push(store, main, task, &reason) {
-                                eprintln!(
-                                    "integrate: mission {}: record task {} stale push: {error}",
-                                    mission.id, task.id
-                                );
+                        Ok(Freshness::Stale(_reason)) => {
+                            // Codex High CR R4 P1: the stale head may be the
+                            // issue-#8 lost push of the agent's recorded
+                            // checkpoint (the pusher died after recording B
+                            // while the branch stays at older A). Run the
+                            // exact guarded recovery the judge's unpinned
+                            // path uses; a recovered Fresh B is spent and
+                            // pinned in this same pass.
+                            match recover_stale_candidate(store, mirror, source, task) {
+                                Ok(Freshness::Fresh(validated)) => Some(validated),
+                                Ok(Freshness::Stale(reason)) => {
+                                    if let Err(error) =
+                                        record_stale_push(store, main, task, &reason)
+                                    {
+                                        eprintln!(
+                                            "integrate: mission {}: record task {} stale push: {error}",
+                                            mission.id, task.id
+                                        );
+                                    }
+                                    // Skip this task: no source.main_probe
+                                    // record, no ledger append, no gate, no
+                                    // landing on the unrecovered stale A.
+                                    return Err(());
+                                }
+                                // The post-recovery re-fetch started from a
+                                // Some(sha) branch; Nothing is defensive.
+                                Ok(Freshness::Nothing) => Some(sha),
+                                Err(error) => {
+                                    eprintln!(
+                                        "integrate: mission {}: recover task {} stale push: {error}",
+                                        mission.id, task.id
+                                    );
+                                    return Err(());
+                                }
                             }
-                            // Skip this task: no source.main_probe record,
-                            // no ledger append, no gate, no landing.
-                            return Err(());
                         }
                         // `Some(sha)` input cannot yield Nothing; keep the
                         // fetched SHA on the defensive arm.
@@ -5218,7 +5279,9 @@ impl Judge {
     /// the checkpoint the task's report names and the agent's latest
     /// checkpoint ([`validate_pushed_freshness`] / [`report_freshness`]). A
     /// lagging push is fetched again for up to [`PUSH_WAIT`] before it
-    /// counts as stale.
+    /// counts as stale; the one issue-#8 lost-checkpoint re-push runs the
+    /// shared [`recover_stale_candidate`] round - the same guarded recovery
+    /// the selection-time red-probe decision runs (Codex High CR R4).
     fn pushed_candidate(
         store: &PostgresStore,
         mirror: &Path,
@@ -5226,11 +5289,8 @@ impl Judge {
         task: &Task,
     ) -> Result<Freshness, String> {
         let agent = task.agent_id.as_str();
-        let checkpoint = store
-            .latest_checkpoint(agent)
-            .map_err(|error| error.to_string())?;
         let deadline = std::time::Instant::now() + PUSH_WAIT;
-        let mut pushed_again = false;
+        let mut recovered = false;
         loop {
             let pushed = sources::fetch_pushed_into(mirror, source, agent, &integrator_ref(agent))
                 .map_err(|error| error.to_string())?;
@@ -5238,11 +5298,17 @@ impl Judge {
             if !matches!(verdict, Freshness::Stale(_)) || std::time::Instant::now() >= deadline {
                 return Ok(verdict);
             }
-            // A recorded checkpoint whose push was lost (issue #8) is pushed
-            // again from this host's mirror, once a pass.
-            if !pushed_again && let Some(checkpoint) = checkpoint.as_deref() {
-                pushed_again = true;
-                push_again(store, mirror, source, task, checkpoint);
+            // A recorded checkpoint whose push was lost (issue #8) is
+            // pushed again from this host's mirror, once per resolution:
+            // the shared guarded round re-pushes and immediately re-checks.
+            // A Fresh recheck is the answer; otherwise keep polling until
+            // the deadline for a still-alive pusher.
+            if !recovered {
+                recovered = true;
+                let rechecked = recover_stale_candidate(store, mirror, source, task)?;
+                if !matches!(rechecked, Freshness::Stale(_)) {
+                    return Ok(rechecked);
+                }
             }
             std::thread::sleep(PUSH_POLL);
         }
