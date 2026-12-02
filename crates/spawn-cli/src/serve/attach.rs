@@ -77,8 +77,8 @@ use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
 use super::device_auth::{self, DeviceLookup};
 use super::transport::{UpgradeOutcome, UpgradeRefused};
 use super::{
-    Shared, json_response, not_allowed, request_has_lazy_body, respond_terminal_json,
-    respond_terminal_raw,
+    Shared, json_response, not_allowed, request_connection_upgrade, request_has_lazy_body,
+    respond_terminal_json, respond_terminal_raw,
 };
 
 /// The only WebSocket subprotocol this server selects. The ticket rides as a
@@ -772,6 +772,10 @@ fn route_early_json(
     if let Some(client) = client
         && request_has_lazy_body(&request)
     {
+        // R6 P2-5: this raw terminal path bypasses `json_response`'s #444
+        // capture, so route server-error statuses through the shared entry
+        // (the gate inside ignores 4xx).
+        super::capture_server_error(status, message);
         let body = serde_json::to_vec(&json!({ "error": message }))
             .map_err(|error| format!("encode early refusal JSON: {error}"))?;
         return respond_terminal_raw(
@@ -845,6 +849,17 @@ fn read_ticket_body_from(reader: &mut dyn io::Read) -> Result<Vec<u8>, TicketBod
         return Err(TicketBodyError::TooLarge);
     }
     Ok(body)
+}
+
+/// R6 P1-2: exact Content-Length parity for a read ticket body. The ticket
+/// route engages no chunked decoder and tiny_http's `Request::body_length()`
+/// is the parsed first CL as `Option<usize>`; its CL reader delivers the
+/// declared number of bytes, so the handler must accept ONLY an exact match
+/// (the relay framing guard uses the same `body.len() != declared` contract
+/// over its `u64` routing value). Fewer bytes is a truncated sender; more
+/// is a reader/framing desync — both are a terminal 400.
+fn ticket_body_length_matches(declared: usize, actual: usize) -> bool {
+    declared == actual
 }
 
 /// Resolve the owning herdr client, apply the visibility gate, and open the
@@ -938,6 +953,23 @@ fn handle_ticket(
         return respond_json_error(request, 403, "attach connection is no longer registered");
     };
     let abort = &transport_client.abort;
+    // R6 P1-2 (Codex R5 P1): the ticket route mints a one-time attach ticket
+    // for a plain POST and never performs a WebSocket upgrade itself. A
+    // `Connection: upgrade` request makes tiny_http select the raw source
+    // reader (request.rs:175-189) and the relay latch its bridge-will-close
+    // predicate; accepting it here would leave an unread upgrade-shaped body
+    // and a protocol mismatch with the attach stream. Refuse with a terminal
+    // raw 400 BEFORE any body read, exactly like the TE contract below.
+    if request_connection_upgrade(&request) {
+        return respond_terminal_json(
+            request,
+            abort,
+            400,
+            "Bad Request",
+            "ticket request does not accept Connection: upgrade",
+            TICKET_BODY_REFUSE_DEADLINE,
+        );
+    }
     // R5 P1-6 contract change: the ticket route accepts Content-Length bodies
     // only. ANY Transfer-Encoding header is rejected fail-closed with a
     // terminal 411 (no chunked decoder is engaged on this route); the
@@ -1003,16 +1035,18 @@ fn handle_ticket(
                 );
             }
         };
-        if body_length.is_some_and(|declared| body.len() < declared) {
-            // The declared Content-Length promised more bytes than arrived:
-            // the sender truncated the body. Refuse terminally rather than
-            // minting a ticket for a malformed request.
+        if body_length.is_some_and(|declared| !ticket_body_length_matches(declared, body.len())) {
+            // R6 P1-2: the bytes actually read must match the declared
+            // Content-Length EXACTLY. Fewer means a truncated sender; more
+            // means the reader/framing disagreed with the declaration (a
+            // desync/smuggle shape). Either way refuse terminally rather
+            // than minting a ticket for a malformed request.
             return respond_terminal_json(
                 request,
                 abort,
                 400,
                 "Bad Request",
-                "ticket request body ended early",
+                "ticket request body length does not match Content-Length",
                 TICKET_BODY_REFUSE_DEADLINE,
             );
         }
@@ -2186,6 +2220,89 @@ fn note_write_progress(written: usize, pending: usize, since: &mut Option<Instan
     }
 }
 
+/// R6 P2-2/P2-3: compute the `poll` interest masks for one session
+/// iteration as a pure function so the mask matrix is table-tested without
+/// sockets.
+///
+/// * The CLIENT fd always stays in the fd set. Its `IN` interest is dropped
+///   once the client has half-closed its write side (`client_read_eof`; a
+///   FIN after which no more request bytes can arrive), while `OUT` is
+///   requested whenever the browser-facing WS queue has pending bytes.
+/// * The HERDR fd is only pushed when it has at least one interest. Its `IN`
+///   (pull more terminal frames) is gated on the same conditions as the pull
+///   block — no close in flight, the herdr stream not at EOF, and the
+///   browser queue below [`OUTPUT_HIGH_WATER`] (backpressure) — and its
+///   `OUT` is requested whenever a close/credit frame is queued for the
+///   herdr socket. A dead herdr is never polled.
+///
+/// `client_out_bytes` is `WsOut::pending_bytes()` and drives both the
+/// client `OUT` arm (`> 0`) and the herdr `IN` backpressure arm
+/// (`< OUTPUT_HIGH_WATER`).
+/// Inputs to [`session_poll_interest`], grouped so the pure mask matrix stays
+/// table-testable without a long bool parameter list. The five bools are the
+/// independent R6 P2-2/P2-3 session states (FIN, close sent, herdr EOF/dead,
+/// herdr outbound pending); each maps one-to-one to a mask arm in the table
+/// test, so collapsing them into enums would obscure the parity coverage.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, Default)]
+struct SessionPollState {
+    /// The client's write side reached EOF (TCP FIN seen).
+    client_read_eof: bool,
+    /// [`WsOut::pending_bytes`] at the top of the iteration.
+    client_out_bytes: usize,
+    /// A WS close has been sent (our own or an echoed client close).
+    close_sent: bool,
+    /// The herdr attach stream observed clean EOF.
+    herdr_eof: bool,
+    /// The herdr outbound socket failed and the side is detached.
+    herdr_dead: bool,
+    /// A CLOSE/credit frame is queued for the herdr socket.
+    herdr_outbound_pending: bool,
+}
+
+/// Compute the poll interest masks for one session iteration (R6 P2-2/P2-3).
+///
+/// Returns `(client_events, herdr_events, push_herdr)`:
+///
+/// * the client fd always carries `IN` unless the client already half-closed
+///   its write side, and carries `OUT` whenever the browser queue has pending
+///   bytes (the echo/Close tail must keep draining after a FIN);
+/// * the herdr fd carries `IN` only while no close is in flight, the stream
+///   is not at EOF, and the browser queue is below [`OUTPUT_HIGH_WATER`]
+///   (backpressure) — and its `OUT` is requested whenever a close/credit
+///   frame is queued for the herdr socket. A dead herdr is never polled.
+fn session_poll_interest(state: SessionPollState) -> (PollFlags, PollFlags, bool) {
+    let SessionPollState {
+        client_read_eof,
+        client_out_bytes,
+        close_sent,
+        herdr_eof,
+        herdr_dead,
+        herdr_outbound_pending,
+    } = state;
+    let client_events = (if client_read_eof {
+        PollFlags::empty()
+    } else {
+        PollFlags::IN
+    }) | if client_out_bytes > 0 {
+        PollFlags::OUT
+    } else {
+        PollFlags::empty()
+    };
+    let herdr_in = !close_sent && !herdr_eof && client_out_bytes < OUTPUT_HIGH_WATER;
+    let herdr_events = (if herdr_in {
+        PollFlags::IN
+    } else {
+        PollFlags::empty()
+    }) | if herdr_outbound_pending {
+        PollFlags::OUT
+    } else {
+        PollFlags::empty()
+    };
+    let push_herdr = !herdr_dead && !herdr_events.is_empty();
+    (client_events, herdr_events, push_herdr)
+}
+
 /// Run one observe session until the client or herdr side ends it.
 #[allow(clippy::too_many_lines)]
 fn run_session(
@@ -2216,7 +2333,10 @@ fn run_session(
     let mut close_sent = false;
     let mut client_echoed_close = false;
     let mut drain_started = false;
-    let mut client_eof = false;
+    // R6 P2-3: the real client half-closed its WRITE side (TCP FIN toward
+    // the relay/session). The client may still read our echo/Close, so the
+    // session drains the browser-facing tail instead of returning at once.
+    let mut client_read_eof = false;
     // Stall watchdogs (P1-3): anchors for the two 30 s no-progress windows.
     let mut ack_stall_since: Option<Instant> = None;
     let mut write_stall_since: Option<Instant> = None;
@@ -2344,26 +2464,24 @@ fn run_session(
             }
         }
 
-        let client_events = PollFlags::IN
-            | if out.pending_bytes() > 0 {
-                PollFlags::OUT
-            } else {
-                PollFlags::empty()
-            };
-        let herdr_events = PollFlags::IN
-            | if herdr.outbound_pending() {
-                PollFlags::OUT
-            } else {
-                PollFlags::empty()
-            };
+        // R6 P2-2/P2-3: interest masks come from the pure table-tested
+        // helper. The client fd is always polled; the herdr fd is omitted
+        // entirely when dead or when it has no interest (a closing/EOF/
+        // backpressured herdr with no outbound frame would otherwise wake
+        // every 200 ms tick with a meaningless IN).
+        let (client_events, herdr_events, push_herdr) = session_poll_interest(SessionPollState {
+            client_read_eof,
+            client_out_bytes: out.pending_bytes(),
+            close_sent,
+            herdr_eof: herdr.eof(),
+            herdr_dead,
+            herdr_outbound_pending: herdr.outbound_pending(),
+        });
 
         // Scope the PollFd borrows so the streams can be read mutably after.
-        // R5 P2-2: once herdr is dead its fd is omitted entirely (a dead
-        // socket would otherwise report HUP/ERR every wake and spin the
-        // loop while the ordered close drains).
         let revents = {
             let mut fds = vec![PollFd::new(&client, client_events)];
-            if !herdr_dead {
+            if push_herdr {
                 fds.push(PollFd::new(herdr, herdr_events));
             }
             let timeout = poll_timeout(deadline, closing.as_ref(), now);
@@ -2419,15 +2537,34 @@ fn run_session(
         }
 
         // Read every available client byte, pausing at the decoder buffer cap
-        // so the event loop can consume complete frames first.
-        if client_rev.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+        // so the event loop can consume complete frames first. R6 P2-3: once
+        // the client's write side has reached EOF there is nothing more to
+        // read (the poll mask also drops IN); keep the gate explicit so a
+        // stale HUP/ERR revents cannot re-enter the read loop.
+        if !client_read_eof
+            && client_rev.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+        {
             loop {
                 if decoder.buffer_len() >= MAX_CLIENT_BUF {
                     break;
                 }
                 match client.read(&mut read_chunk) {
                     Ok(0) => {
-                        client_eof = true;
+                        // First FIN: mark the half-close, detach the herdr
+                        // direction with a queued CLOSE and best-effort flush
+                        // it now. We do NOT return here: the decoder event
+                        // loop below still runs over bytes read in this same
+                        // batch (a WS Close frame may be piggy-backed on the
+                        // FIN), and the drain block after it flushes the
+                        // echo/tail before exit.
+                        client_read_eof = true;
+                        herdr.queue_close();
+                        if !herdr_dead && herdr.flush_outbound().is_err() {
+                            eprintln!(
+                                "serve-attach: herdr outbound flush on client half-close failed"
+                            );
+                            herdr_dead = true;
+                        }
                         break;
                     }
                     Ok(read) => {
@@ -2537,12 +2674,38 @@ fn run_session(
             );
         }
 
-        if client_eof {
-            herdr.queue_close();
-            // The Drop fallback only writes when no CLOSE was queued, so flush
-            // the queued detach here before the session returns.
-            let _ = herdr.flush_outbound();
-            return;
+        if client_read_eof {
+            // R6 P2-3: the client half-closed its write side. The herdr
+            // close was queued/flushed from the read arm, and the decoder
+            // event loop above has already processed any WS Close frame that
+            // arrived in the same read (pushing its echo and arming
+            // `wait_echo = false`). Do NOT strand the browser-facing tail or
+            // the Close echo: if the WS output is already fully flushed we
+            // can exit cleanly; otherwise make sure a CloseDown exists with
+            // `wait_echo = false` (no echo can arrive after a FIN) and
+            // continue the loop so the loop-top flush writes the queued
+            // bytes. Exit then happens via the flushed/closing check at the
+            // top of the next iteration, an EPIPE flush error, the 2 s
+            // CLOSE_GRACE backstop, or the session deadline.
+            if out.is_flushed() {
+                return;
+            }
+            if let Some(down) = closing.as_mut() {
+                down.wait_echo = false;
+            } else {
+                begin_close(
+                    &mut out,
+                    &mut close_sent,
+                    &mut closing,
+                    CLOSE_NORMAL,
+                    b"client closed read side",
+                    Instant::now(),
+                );
+                if let Some(down) = closing.as_mut() {
+                    down.wait_echo = false;
+                }
+            }
+            continue;
         }
 
         // Pull herdr frames unless herdr is dead (R5 P2-2), we are closing,
@@ -3339,6 +3502,454 @@ mod tests {
         assert!(!first_connection_is_upgrade(&[""]));
         assert!(!first_connection_is_upgrade(&[" , "]));
         assert!(!first_connection_is_upgrade(&["keep-alive, ,"]));
+    }
+
+    #[test]
+    fn r6_ticket_body_length_matches_table() {
+        // R6 P1-2: the ticket handler accepts an exactly-declared body and
+        // terminal-400s every mismatch (truncated sender or framing desync).
+        for (declared, actual, expected) in [
+            (0usize, 0usize, true),
+            (1, 1, true),
+            (4096, 4096, true),
+            (4096, 4095, false),
+            (4096, 4097, false),
+            (10, 0, false),
+            (0, 1, false),
+            (usize::MAX, usize::MAX, true),
+            (usize::MAX, usize::MAX - 1, false),
+        ] {
+            assert_eq!(
+                ticket_body_length_matches(declared, actual),
+                expected,
+                "declared={declared} actual={actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn r6_session_poll_interest_mask_table() {
+        use rustix::event::PollFlags;
+
+        const IN: PollFlags = PollFlags::IN;
+        const OUT: PollFlags = PollFlags::OUT;
+        const EMPTY: PollFlags = PollFlags::empty();
+        const HW: usize = OUTPUT_HIGH_WATER;
+
+        // Default live session: client wants IN (read) only; herdr wants IN
+        // (terminal output) because no close is sent, the stream is live and
+        // the browser queue is below the high-water mark; herdr fd is pushed.
+        let (client_events, herdr_events, push_herdr) =
+            session_poll_interest(SessionPollState::default());
+        assert_eq!(client_events, IN);
+        assert_eq!(herdr_events, IN);
+        assert!(push_herdr);
+
+        // Client half-close (FIN seen): client IN is dropped; the read gate
+        // is additionally masked by client_read_eof in run_session.
+        let (client_events, _, _) = session_poll_interest(SessionPollState {
+            client_read_eof: true,
+            ..SessionPollState::default()
+        });
+        assert_eq!(client_events, EMPTY);
+
+        // Pending browser output adds client OUT even with read EOF (tail
+        // flush of the echo/Close must keep draining).
+        let (client_events, _, _) = session_poll_interest(SessionPollState {
+            client_read_eof: true,
+            client_out_bytes: 1,
+            ..SessionPollState::default()
+        });
+        assert_eq!(client_events, OUT);
+        let (client_events, _, _) = session_poll_interest(SessionPollState {
+            client_out_bytes: 128,
+            ..SessionPollState::default()
+        });
+        assert_eq!(client_events, IN | OUT);
+
+        // Herdr IN backpressure arm: boundary at OUTPUT_HIGH_WATER.
+        let (_, herdr_events, _) = session_poll_interest(SessionPollState {
+            client_out_bytes: HW - 1,
+            ..SessionPollState::default()
+        });
+        assert_eq!(herdr_events, IN);
+        let (_, herdr_events, _) = session_poll_interest(SessionPollState {
+            client_out_bytes: HW,
+            ..SessionPollState::default()
+        });
+        assert_eq!(herdr_events, EMPTY);
+        let (_, herdr_events, _) = session_poll_interest(SessionPollState {
+            client_out_bytes: HW + 1,
+            ..SessionPollState::default()
+        });
+        assert_eq!(herdr_events, EMPTY);
+
+        // close_sent / herdr EOF independently suppress herdr IN.
+        let (_, herdr_events, push) = session_poll_interest(SessionPollState {
+            close_sent: true,
+            ..SessionPollState::default()
+        });
+        assert_eq!(herdr_events, EMPTY);
+        assert!(!push);
+        let (_, herdr_events, push) = session_poll_interest(SessionPollState {
+            herdr_eof: true,
+            ..SessionPollState::default()
+        });
+        assert_eq!(herdr_events, EMPTY);
+        assert!(!push);
+
+        // Queued herdr outbound (CLOSE/credit) requests OUT even when IN is
+        // suppressed, and the fd is still pushed.
+        let (_, herdr_events, push) = session_poll_interest(SessionPollState {
+            client_out_bytes: HW,
+            close_sent: true,
+            herdr_eof: true,
+            herdr_outbound_pending: true,
+            ..SessionPollState::default()
+        });
+        assert_eq!(herdr_events, OUT);
+        assert!(push);
+        let (_, herdr_events, push) = session_poll_interest(SessionPollState {
+            herdr_outbound_pending: true,
+            ..SessionPollState::default()
+        });
+        assert_eq!(herdr_events, IN | OUT);
+        assert!(push);
+
+        // A dead herdr is never polled even if the helper would otherwise
+        // compute interest (defense in depth at the call site).
+        let (_, herdr_events, push) = session_poll_interest(SessionPollState {
+            herdr_dead: true,
+            herdr_outbound_pending: true,
+            ..SessionPollState::default()
+        });
+        assert_eq!(herdr_events, IN | OUT);
+        assert!(!push);
+        let (_, herdr_events, push) = session_poll_interest(SessionPollState {
+            herdr_dead: true,
+            ..SessionPollState::default()
+        });
+        assert_eq!(herdr_events, IN);
+        assert!(!push);
+
+        // Combined P2-3 half-close state: client read EOF with tail output
+        // pending (client OUT), herdr close queued and flushing (herdr OUT),
+        // no herdr IN because close_sent is true.
+        let (client_events, herdr_events, push) = session_poll_interest(SessionPollState {
+            client_read_eof: true,
+            client_out_bytes: 64,
+            close_sent: true,
+            herdr_outbound_pending: true,
+            ..SessionPollState::default()
+        });
+        assert_eq!(client_events, OUT);
+        assert_eq!(herdr_events, OUT);
+        assert!(push);
+    }
+
+    /// R6 P2-3/P2-2 behavioral harness: a minimal mock herdr core speaking
+    /// the framed hello + `terminal.attach` handshake and the 9-byte wire
+    /// protocol. The helper performs the handshake, answers the attach on
+    /// channel 0 with negotiated channel 7, and sends the initial RESIZE
+    /// (80x24) before invoking `after_reply` on the mock thread. Every wire
+    /// frame the session sends is recorded as `(channel, kind, payload)`.
+    static R6_MOCK_SOCKET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn r6_mock_wire_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(9 + payload.len());
+        frame.extend_from_slice(&channel.to_le_bytes());
+        frame.push(kind);
+        frame.extend_from_slice(
+            &(u32::try_from(payload.len()).expect("mock payload fits u32")).to_le_bytes(),
+        );
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn r6_contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    /// Recorded mock-herdr wire frames: `(channel, kind, payload)`.
+    type R6MockFrames = Arc<Mutex<Vec<(u32, u8, Vec<u8>)>>>;
+
+    fn spawn_r6_mock_herdr<F>(
+        after_reply: F,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        R6MockFrames,
+        std::thread::JoinHandle<()>,
+    )
+    where
+        F: FnOnce(&mut std::os::unix::net::UnixStream, &R6MockFrames) + Send + 'static,
+    {
+        use std::os::unix::net::UnixListener;
+
+        let seq = R6_MOCK_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("pr460-r6-herdr-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create mock herdr dir");
+        let sock_path = dir.join("herdr.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock herdr socket");
+        let frames: R6MockFrames = Arc::new(Mutex::new(Vec::new()));
+        let frames_for_thread = Arc::clone(&frames);
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("mock herdr accept");
+
+            // Framed hello line.
+            let mut hello_line = Vec::new();
+            let mut byte = [0_u8; 1];
+            loop {
+                conn.read_exact(&mut byte).expect("read hello byte");
+                if byte[0] == b'\n' {
+                    break;
+                }
+                hello_line.push(byte[0]);
+            }
+            let hello: Value = serde_json::from_slice(&hello_line).expect("hello json");
+            assert_eq!(hello["method"], "hello");
+            assert_eq!(hello["params"]["generation"], 1);
+            assert_eq!(hello["params"]["framed"], true);
+            conn.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"generation\":1,\"framed\":true}}\n",
+            )
+            .expect("write hello reply");
+
+            // Channel-0 DATA frame carrying terminal.attach JSON.
+            let mut header = [0_u8; 9];
+            conn.read_exact(&mut header)
+                .expect("read attach wire header");
+            assert_eq!(u32::from_le_bytes(header[0..4].try_into().unwrap()), 0);
+            assert_eq!(header[4], 0, "attach request is WIRE_DATA");
+            let payload_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+            let mut attach_payload = vec![0_u8; payload_len];
+            conn.read_exact(&mut attach_payload)
+                .expect("read attach payload");
+            let attach: Value = serde_json::from_slice(&attach_payload).expect("attach json");
+            assert_eq!(attach["method"], "terminal.attach");
+            assert_eq!(attach["params"]["observe"], true);
+            assert_eq!(attach["params"]["resize_notifications"], true);
+
+            // Attach reply: negotiated channel 7 with resize notifications.
+            let reply =
+                br#"{"jsonrpc":"2.0","id":1,"result":{"channel":7,"resize_notifications":true}}"#;
+            conn.write_all(&r6_mock_wire_frame(0, 0, reply))
+                .expect("write attach channel reply");
+            // Initial RESIZE on channel 7: cols=80 (u16LE), rows=24 (u16LE).
+            conn.write_all(&r6_mock_wire_frame(7, 3, &[80_u8, 0, 24, 0]))
+                .expect("write initial resize");
+            conn.flush().expect("flush mock handshake frames");
+
+            after_reply(&mut conn, &frames_for_thread);
+        });
+        (sock_path, dir, frames, handle)
+    }
+
+    /// Read and record complete wire frames from the mock core until a
+    /// WIRE_CLOSE (kind 2) on the negotiated channel is observed.
+    fn r6_mock_read_until_close(conn: &mut std::os::unix::net::UnixStream, frames: &R6MockFrames) {
+        let mut pending = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            match conn.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    pending.extend_from_slice(&buf[..read]);
+                    loop {
+                        if pending.len() < 9 {
+                            break;
+                        }
+                        let frame_len =
+                            u32::from_le_bytes(pending[5..9].try_into().unwrap()) as usize;
+                        if pending.len() < 9 + frame_len {
+                            break;
+                        }
+                        let channel = u32::from_le_bytes(pending[0..4].try_into().unwrap());
+                        let kind = pending[4];
+                        let payload = pending[9..9 + frame_len].to_vec();
+                        pending.drain(..9 + frame_len);
+                        frames.lock().unwrap().push((channel, kind, payload));
+                        if kind == 2 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r6_run_session_tcp_half_close_piggyback_close_flushes_echo_before_return() {
+        use std::net::{Shutdown, TcpListener};
+
+        // Mock core records the session's CLOSE wire frame and holds its end
+        // until the half-close path has flushed it.
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(r6_mock_read_until_close);
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "t1", 80, 24)
+            .expect("HerdrAttachStream::open against mock core");
+
+        // Real TCP loopback pair: `client` is the non-blocking session socket
+        // (as leased by the relay); `browser` is the test's WebSocket peer.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let mut browser = std::net::TcpStream::connect(peer_addr).expect("connect browser peer");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+
+        // A masked client WS Close (code 1000) piggy-backed on the TCP FIN:
+        // both bytes and half-close are queued before the session starts.
+        let close_frame = masked_frame(OP_CLOSE, true, &[0x03, 0xE8], [0x11, 0x22, 0x33, 0x44]);
+        browser
+            .write_all(&close_frame)
+            .expect("write masked WS close");
+        browser
+            .shutdown(Shutdown::Write)
+            .expect("half-close browser write side");
+
+        // The session must drain the Close echo and return promptly (no 2 s
+        // grace wait: a client-initiated close arms wait_echo=false).
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "t1",
+            StreamDeadline::Unbounded,
+        );
+
+        // The session dropped its client end on return; read the browser tail
+        // to EOF and assert the unmasked server Close echo 1000 was flushed.
+        browser
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set browser read timeout");
+        let mut seen = Vec::new();
+        browser
+            .read_to_end(&mut seen)
+            .expect("read browser tail to EOF");
+        assert!(
+            r6_contains(&seen, &[0x88, 0x02, 0x03, 0xE8]),
+            "expected server Close echo 1000 (88 02 03 e8) in {seen:?}"
+        );
+        // The echo must be the LAST frame the browser received (the session
+        // exits immediately after flushing it).
+        assert_eq!(
+            &seen[seen.len() - 4..],
+            &[0x88, 0x02, 0x03, 0xE8],
+            "Close echo must be the final flushed bytes: {seen:?}"
+        );
+
+        // The mock core observed the channel-7 WIRE_CLOSE queued by the
+        // half-close arm (idempotent with the WS Close event's queue).
+        let recorded = mock_frames.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, payload)| *channel == 7 && *kind == 2 && payload.is_empty()),
+            "expected channel-7 WIRE_CLOSE, recorded={recorded:?}"
+        );
+        drop(recorded);
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r6_run_session_mock_herdr_eof_emits_ready_and_close_then_returns() {
+        use std::net::TcpListener;
+
+        // Coordinate the mock EOF with the browser-observed ready frame so the
+        // RESIZE→ready is flushed in its own loop iteration BEFORE the core
+        // closes (a same-batch RESIZE+EOF would have begin_close truncate the
+        // never-flushed queue by the R4 teardown contract).
+        let ready_seen = Arc::new(AtomicBool::new(false));
+        let ready_seen_mock = Arc::clone(&ready_seen);
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(move |_conn, _frames| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready_seen_mock.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Returning drops the mock UnixStream -> FIN/EOF to the session.
+        });
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "t1", 80, 24)
+            .expect("HerdrAttachStream::open against EOF mock core");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let mut browser = std::net::TcpStream::connect(peer_addr).expect("connect browser peer");
+        browser
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("set browser read timeout");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+
+        // Concurrent browser reader records the tail and signals once the
+        // `ready` frame has actually reached the browser.
+        let ready_seen_reader = Arc::clone(&ready_seen);
+        let reader = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match browser.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        seen.extend_from_slice(&chunk[..read]);
+                        if r6_contains(&seen, b"\"type\":\"ready\"") {
+                            ready_seen_reader.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+            seen
+        });
+
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "t1",
+            StreamDeadline::Unbounded,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1500),
+            "EOF close should ride the CLOSE_GRACE backstop (~2s), elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "session must return after the grace backstop, elapsed={elapsed:?}"
+        );
+
+        let seen = reader.join().expect("browser reader thread joined");
+        // The initial RESIZE is translated into the observe `ready` JSON and
+        // flushed before the coordinated EOF close.
+        assert!(
+            r6_contains(&seen, b"\"type\":\"ready\"")
+                && r6_contains(&seen, b"\"mode\":\"observe\""),
+            "expected ready frame in {seen:?}"
+        );
+        // Herdr EOF drives an ordered server Close 1000 with the EOF reason.
+        assert!(
+            r6_contains(&seen, b"terminal connection closed"),
+            "expected EOF close reason in {seen:?}"
+        );
+        assert!(
+            r6_contains(&seen, &[0x88, 0x1C, 0x03, 0xE8]),
+            "expected Close 1000 + 26-byte reason frame (88 1c 03 e8 ...) in {seen:?}"
+        );
+
+        drop(mock_frames);
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A reader that always fails, for the ticket body error classification.

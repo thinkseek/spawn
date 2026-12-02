@@ -1309,10 +1309,32 @@ impl BusyQueue {
     }
 }
 
+/// R6 P1-2: mirror tiny_http 0.12 `new_request`'s `connection_upgrade`
+/// predicate exactly (`tiny_http-0.12.0/src/request.rs:175-184`): the FIRST
+/// `Connection` header (the iterator's `find`) whose value,
+/// ASCII-lowercased, contains the substring `upgrade`. When this is true
+/// tiny_http selects the raw source reader (`Box::new(source_data)`) instead
+/// of a CL/TE body reader, so any declared body is left unread and a stalled
+/// body/upgrade handshake can pin the connection.
+pub(super) fn request_connection_upgrade(request: &Request) -> bool {
+    request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv("Connection"))
+        .is_some_and(|header| {
+            header
+                .value
+                .as_str()
+                .to_ascii_lowercase()
+                .contains("upgrade")
+        })
+}
+
 /// Whether tiny_http 0.12 has NOT already buffered this request's body when
 /// the handler runs, i.e. the body reader is lazy and a stalled body read can
 /// pin the connection. Mirrors the reader selection in
-/// `tiny_http-0.12.0/src/request.rs` (`new_request`): any
+/// `tiny_http-0.12.0/src/request.rs` (`new_request`): a `Connection: upgrade`
+/// header selects the raw source reader first (R6 P1-2); any
 /// `Transfer-Encoding` header selects the always-applied chunked decoder;
 /// `body_length()` is the parsed first `Content-Length` (forced to `None`
 /// when TE is present); `Some(1..=1024)` is eagerly read into a `Cursor`
@@ -1324,6 +1346,9 @@ impl BusyQueue {
 /// the raw terminal-close path (which also arms the relay deadline and the
 /// sentinel FSM) instead of an ordinary keep-alive `Response`.
 pub(super) fn request_has_lazy_body(request: &Request) -> bool {
+    if request_connection_upgrade(request) {
+        return true;
+    }
     let has_transfer_encoding = request
         .headers()
         .iter()
@@ -4810,6 +4835,25 @@ pub(super) fn no_referrer() -> Header {
     Header::from_bytes("Referrer-Policy", "no-referrer").expect("static header is valid")
 }
 
+/// R6 P2-5: the single #444 server-error capture entry point for error
+/// responses produced inside a request boundary — both the JSON
+/// [`json_response`] path and the raw early-JSON path in
+/// [`crate::serve::attach::route_early_json`]. It gates on `status >= 500`
+/// (4xx client errors are not server errors), attributes the record to the
+/// thread-local route set by the RAII `RequestScope` at the boundary and
+/// refined inside `handle` (falling back to `/`), and hands the summary to
+/// the core helper which redacts it and computes the stable fingerprint.
+/// The receive-thread admission overload path deliberately does NOT use
+/// this: it calls [`capture_overload`] with the static `/overload` shape so
+/// an overload episode key can never embed a caller-supplied path/query.
+pub(super) fn capture_server_error(status: u16, summary: &str) {
+    if status < 500 {
+        return;
+    }
+    let route = server_error::current_route().unwrap_or_else(|| "/".to_owned());
+    server_error::capture_http(ServerErrorService::SpawnServe, &route, status, summary);
+}
+
 fn json_response(status: u16, body: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
     // Issue #444: every JSON error at status >= 500 produced inside a
     // request boundary is a server error worth aggregating. The route is
@@ -4823,8 +4867,7 @@ fn json_response(status: u16, body: &Value) -> Response<std::io::Cursor<Vec<u8>>
             .get("error")
             .and_then(Value::as_str)
             .map_or_else(|| body.to_string(), str::to_owned);
-        let route = server_error::current_route().unwrap_or_else(|| "/".to_owned());
-        server_error::capture_http(ServerErrorService::SpawnServe, &route, status, &summary);
+        capture_server_error(status, &summary);
     }
     json_response_plain(status, body)
 }
@@ -11886,6 +11929,96 @@ mod tests {
         }
     }
 
+    /// R6 P1-2 (Codex R5 P1): a ticket POST carrying `Connection: upgrade`
+    /// (the shape that makes tiny_http select its raw source reader,
+    /// request.rs:175-189) is refused with a terminal raw 400 BEFORE any body
+    /// read — the ticket route never upgrades. Driven through the real
+    /// front-door relay like the R5 TE→411 contract test, including a
+    /// pipelined second request whose answer must be suppressed by the
+    /// sentinel teardown.
+    #[test]
+    fn ticket_r6_connection_upgrade_gets_terminal_400_and_closes_wire() {
+        use std::io::Write as _;
+        const UPGRADE_MESSAGE: &str = "ticket request does not accept Connection: upgrade";
+        let expected_body = serde_json::to_vec(&serde_json::json!({ "error": UPGRADE_MESSAGE }))
+            .expect("encode expected 400 JSON body");
+        let (port, _past) = serving_past(Some("secret"), Slots::new(4), Slots::new(4));
+        for round in 0..8u32 {
+            let mut client = std::net::TcpStream::connect(("127.0.0.1", port))
+                .unwrap_or_else(|error| panic!("round {round}: connect: {error}"));
+            let origin = format!("http://127.0.0.1:{port}");
+            let mut buf = format!(
+                "POST /api/agents/t1/attach-ticket HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: {origin}\r\n\
+                 Authorization: Bearer secret\r\n\
+                 Connection: upgrade\r\n\
+                 Upgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Content-Length: 0\r\n\
+                 \r\n"
+            )
+            .into_bytes();
+            // A body that must NEVER be read by the ticket route (the guard
+            // fires first); it is valid CL:0 anyway, but the pipelined
+            // request below proves the relay/handler ordering.
+            buf.extend_from_slice(
+                format!(
+                    "GET /api/overview HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\
+                     Authorization: Bearer secret\r\n\
+                     Connection: close\r\n\
+                     \r\n"
+                )
+                .as_bytes(),
+            );
+            let _ = client.write_all(&buf);
+            let bytes = read_to_eof_within(&mut client, Duration::from_secs(15));
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                text.starts_with("HTTP/1.1 400 Bad Request"),
+                "round {round}: unexpected wire start: {}",
+                text.chars().take(300).collect::<String>()
+            );
+            let sep = bytes
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap_or_else(|| panic!("round {round}: no head/body separator: {text}"));
+            let head_lower = String::from_utf8_lossy(&bytes[..sep]).to_ascii_lowercase();
+            assert!(
+                head_lower.contains("connection: close"),
+                "round {round}: missing literal close header: {head_lower}"
+            );
+            assert!(
+                head_lower.contains("content-type: application/json; charset=utf-8"),
+                "round {round}: missing JSON content type: {head_lower}"
+            );
+            let body = &bytes[sep + 4..];
+            assert_eq!(
+                body,
+                expected_body.as_slice(),
+                "round {round}: 400 body mismatch: {}",
+                String::from_utf8_lossy(body)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(body).expect("400 body is JSON");
+            assert_eq!(parsed["error"].as_str(), Some(UPGRADE_MESSAGE));
+            assert!(
+                !bytes.contains(&0u8),
+                "round {round}: close sentinel NUL leaked to the client"
+            );
+            assert!(
+                !text.contains("spawn-close:"),
+                "round {round}: close sentinel marker leaked to the client"
+            );
+            assert_eq!(
+                text.matches("HTTP/1.1 ").count(),
+                1,
+                "round {round}: a pipelined second response reached the wire: {text}"
+            );
+        }
+    }
+
     /// R5 P1-5: [`super::request_has_lazy_body`] must mirror tiny_http 0.12's
     /// reader selection (`Request::new_request`) because the raw terminal
     /// close path (literal `Connection: close` + sentinel FSM) is only safe
@@ -11947,6 +12080,21 @@ mod tests {
                 label: "any Transfer-Encoding selects the chunked decoder",
                 raw: b"POST /t HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\nx\r\n0\r\n\r\n",
                 lazy: true,
+            },
+            Case {
+                label: "R6 Connection: upgrade selects the raw reader before Content-Length: 0",
+                raw: b"GET /t HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\n",
+                lazy: true,
+            },
+            Case {
+                label: "R6 first Connection carrying an upgrade token with a small CL stays lazy",
+                raw: b"POST /t HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nContent-Length: 1\r\n\r\nx",
+                lazy: true,
+            },
+            Case {
+                label: "R6 a non-upgrade Connection with a small buffered CL is not lazy",
+                raw: b"POST /t HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx",
+                lazy: false,
             },
         ];
         for case in cases {
@@ -17847,6 +17995,81 @@ mod tests {
                 .iter()
                 .all(|record| record.route != "/__pr444_400__"),
             "a 400 response is not captured: {records:?}"
+        );
+    }
+
+    // R6 P2-5: the extracted `super::capture_server_error` is the single
+    // >=500 capture gate shared by `json_response` and the attach route's
+    // raw early-JSON branch (`route_early_json`). It must (a) record a 503
+    // with `Service::SpawnServe` and the `/` fallback route when no
+    // thread-local route is set, (b) attribute an explicit canonical route
+    // (query stripped by the core recorder), and (c) gate every status below
+    // 500. The static `/overload` shape intentionally keeps using
+    // `super::capture_overload` and does not pass through this gate.
+    #[test]
+    fn r6_capture_server_error_gate_records_5xx_and_skips_4xx() {
+        use spawn_core::server_error::{self, Service, Spool};
+
+        let _lock = PR444_SERVE_SERVER_ERROR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = Pr444ServeSpool::new("r6capture");
+        server_error::install(Spool::new(tmp.path().to_path_buf()));
+
+        // No thread-local route: the helper falls back to the canonical "/".
+        server_error::set_current_route(None);
+        super::capture_server_error(503, "r6-capture-503-root-marker");
+
+        // Explicit route attribution with query canonicalization.
+        server_error::set_current_route(Some("/__r6_capture_500__?token=plaintext-query"));
+        super::capture_server_error(500, "r6-capture-500-route-marker");
+
+        // 4xx (including 499) must never reach the spool.
+        server_error::set_current_route(Some("/__r6_capture_400__"));
+        super::capture_server_error(400, "r6-capture-400-marker");
+        super::capture_server_error(499, "r6-capture-499-marker");
+
+        server_error::flush_sink();
+        let records = server_error::read_records(tmp.path()).expect("r6 spool records readable");
+
+        let root_record = records
+            .iter()
+            .find(|record| record.summary.contains("r6-capture-503-root-marker"))
+            .expect("the 503 on the / fallback route was captured");
+        assert_eq!(root_record.service, Service::SpawnServe);
+        assert_eq!(root_record.route, "/");
+        assert_eq!(root_record.status, 503);
+        assert_eq!(root_record.fingerprint.len(), 16);
+
+        let route_record = records
+            .iter()
+            .find(|record| record.route == "/__r6_capture_500__")
+            .expect("the explicit-route 500 was captured under the canonical route");
+        assert_eq!(route_record.service, Service::SpawnServe);
+        assert_eq!(route_record.status, 500);
+        assert!(
+            route_record.summary.contains("r6-capture-500-route-marker"),
+            "summary passed through: {}",
+            route_record.summary
+        );
+        assert!(
+            !route_record.route.contains("token="),
+            "the query string is stripped: {}",
+            route_record.route
+        );
+
+        assert!(
+            records
+                .iter()
+                .all(|record| record.route != "/__r6_capture_400__"),
+            "a 4xx status must be gated before capture: {records:?}"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| !record.summary.contains("r6-capture-400-marker")
+                    && !record.summary.contains("r6-capture-499-marker")),
+            "4xx summaries must not reach the spool: {records:?}"
         );
     }
 }
