@@ -3629,6 +3629,79 @@ fn a_sweep_capped_by_its_pages_resumes_where_it_stopped() {
     assert_eq!(fake.take_calls(), ["GET /internal/v1/results"]);
 }
 
+/// A cursor the listing fails from, no page read, is kept with its count
+/// of failed passes; at the third in a row it is dropped, and the next
+/// pass lists from the first name, reaching the settled results before it.
+/// A pass that read a page before its listing failed counts none.
+#[test]
+fn a_cursor_the_listing_keeps_failing_from_is_dropped_after_three_passes() {
+    let ledger = Ledger::new("agent_sweep_failures");
+    let dir = Scratch::new("agent-sweep-failures");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let token = token_file(&dir.0, ADMIN_TOKEN)
+        .to_string_lossy()
+        .to_string();
+    let url = fake.url.clone();
+    let lookup = move |name: &str| match name {
+        remote::ADMIN_URL_ENV => Some(url.clone()),
+        remote::ADMIN_TOKEN_FILE_ENV => Some(token.clone()),
+        _ => None,
+    };
+    let root = dir.0.join("host");
+    let results = super::AgentResults::configured(&root, &lookup)
+        .expect("the settings")
+        .expect("a spool");
+    let settled = "agent-0123456789ab-aaaaaaaa";
+    ledger
+        .store
+        .remote_job_enqueue(&attended_agent_job(settled))
+        .expect("queued");
+    ledger
+        .admin()
+        .execute(
+            "update spawn_remote_jobs set lease_epoch = 5 where job_id = $1",
+            &[&settled],
+        )
+        .expect("its epoch");
+    let early = fake.results.join(format!("{settled}.1"));
+    std::fs::create_dir_all(&early).expect("a stored result");
+    fake.state.lock().unwrap().refuse_later_pages = true;
+    let cursor = root.join(".remote-agent").join("sweep.cursor");
+    std::fs::create_dir_all(cursor.parent().expect("its directory")).expect("the directory");
+    let past = "agent-0123456789ab-mmmmmmmm.1";
+    std::fs::write(&cursor, format!("{past}\n")).expect("a cursor of one line");
+    for failures in 1..=2 {
+        crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 4);
+        assert_eq!(
+            std::fs::read_to_string(&cursor).ok(),
+            Some(format!("{past}\n{failures}\n")),
+            "kept, counted"
+        );
+        assert!(early.exists(), "never reached from the cursor");
+    }
+    crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 4);
+    assert!(!cursor.exists(), "dropped at the third failed pass");
+    assert!(early.exists());
+    crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 4);
+    assert!(!early.exists(), "swept from the first name");
+    assert!(!cursor.exists(), "the end reached");
+
+    // A page read, then the listing failed: the cursor kept, no failure.
+    let names = [
+        "agent-0123456789ab-bbbbbbbb.1",
+        "agent-0123456789ab-cccccccc.1",
+    ];
+    for name in names {
+        std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
+    }
+    fake.state.lock().unwrap().page_limit = Some(1);
+    crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 4);
+    assert_eq!(
+        std::fs::read_to_string(&cursor).ok(),
+        Some(format!("{}\n", names[0]))
+    );
+}
+
 /// A listing page is believed only whole: result names, strictly
 /// ascending, past the cursor, and a next name that is exactly its last
 /// (none on an empty page, none past a name it did not list).

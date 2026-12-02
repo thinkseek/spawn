@@ -5042,6 +5042,44 @@ begin
     return v_id;
 end $$;
 
+-- A command the dispatcher or the recovery sends a session of this host
+-- that delivers no task (a nudge, a restart's resume, a pause's stop or
+-- resume, a revival, a notice), owner only (AR-5C): under the lock of
+-- every mission whose open task the session holds (in mission order, the
+-- lock spawn_task_delivered_remote takes), so a plan made before one of
+-- them went to a node is judged after. While the session holds a task
+-- delivered to a node, nothing but a `stop` or a `discard` is sent: the
+-- session here runs none of that task. The command's id (spawn_submit's),
+-- or null when nothing was submitted.
+create or replace function spawn_session_local_submit(p_principal text, p_key text,
+                                                      p_agent text, p_session text,
+                                                      p_action jsonb)
+returns bigint language plpgsql security definer as $$
+declare
+    v_lock_mission bigint;
+    v_id bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not send commands to sessions', session_user using errcode = '42501';
+    end if;
+    for v_lock_mission in
+        select distinct k.mission_id from mission_tasks k
+         where k.session_id = p_session and k.state in ('assigned', 'revise', 'delivered')
+         order by k.mission_id
+    loop
+        perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    end loop;
+    if coalesce(p_action ->> 'type', '') not in ('stop', 'discard')
+       and exists (select 1 from mission_tasks k
+                    where k.session_id = p_session and k.state = 'delivered'
+                      and spawn_task_remote_job(k.id) is not null) then
+        return null;
+    end if;
+    select s.out_id into v_id from spawn_submit(p_principal, p_key, p_agent, p_session, p_action) s;
+    return v_id;
+end $$;
+
 -- The agent job task `p_task`'s latest `task.delivered` names (AR-5C), or
 -- null when it was never delivered to a node or its latest delivery was
 -- to its session here.
@@ -5166,6 +5204,24 @@ begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record reports', session_user using errcode = '42501';
     end if;
+end $$;
+
+-- Whether a node's return of agent job `p_job` may be published for task
+-- `p_task` (AR-5C collection), owner only: under the mission's lock every
+-- delivery and report takes (spawn_task_report_lock), held by the caller's
+-- transaction while it pushes the returned head and records the return and
+-- the report, the task is still delivered as that job and may be reported.
+-- A cancel, a reassign or another delivery then waits for the publication,
+-- or came first and nothing is published.
+create or replace function spawn_task_remote_return_lock(p_task bigint, p_job text)
+returns boolean language plpgsql security definer as $$
+begin
+    perform spawn_lock_migrate_shared();
+    perform spawn_task_report_lock(p_task);
+    return p_job is not null
+       and exists (select 1 from mission_tasks where id = p_task and state = 'delivered')
+       and spawn_task_remote_job(p_task) is not distinct from p_job
+       and spawn_task_may_move(p_task, 'reported');
 end $$;
 
 -- The report of task `p_task` checked and recorded, as spawn_task_reported
@@ -12677,9 +12733,11 @@ begin
         'spawn_task_local_delivery_claimed(bigint)',
         'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb)',
         'spawn_task_remote_job(bigint)',
+        'spawn_session_local_submit(text, text, text, text, jsonb)',
         'spawn_remote_job_dead_unalerted(text, text, text, bigint)',
         'spawn_task_reported_remote(bigint, text, text, text)',
         'spawn_task_report_lock(bigint)',
+        'spawn_task_remote_return_lock(bigint, text)',
         'spawn_task_report_record(bigint, text, text, jsonb, text, text)',
         'spawn_task_reported(bigint, text)',
         'spawn_task_reported(bigint, text, text, jsonb, text)',

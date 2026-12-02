@@ -302,9 +302,9 @@ pub(crate) fn orders(work: &Work, rows: &[Facts], now_ms: i64) -> Vec<Order> {
             // A finished ephemeral worker is stopped, once: a stop that
             // fails is pursued from then on ([`crate::dispatch`]). A
             // reassigned task's worker is stopped under the reassign's key,
-            // so the recovery records its end `reassigned`.
-            _ if task.is_finished()
-                && task.kind == "ephemeral"
+            // so the recovery records its end `reassigned`. One delivered to
+            // a node had no worker here (AR-5C).
+            _ if task.retires_its_worker_here()
                 && found.is_some_and(|facts| facts.live_and_free() && !facts.stopping()) =>
             {
                 let key = match task.reassigned_as {

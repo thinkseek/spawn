@@ -126,11 +126,12 @@ from (
                and e.kind -> 'detail' -> 'record' ->> 'task' = k.id::text
              order by e.session_seq desc limit 1)
          end as restart,
-         -- A delivered task's agent job when its latest `task.delivered`
-         -- went to a node (AR-5C; `spawn_task_remote_job`, inlined for a
-         -- reader without its grant): its session here does not do its
-         -- work, and no report is collected here for it.
-         case when k.state = 'delivered' then
+         -- A task's agent job when its latest `task.delivered` went to a
+         -- node (AR-5C; `spawn_task_remote_job`, inlined for a reader
+         -- without its grant), whatever its state since: its session here
+         -- does none of its work, so no report is collected, and nothing is
+         -- stopped or retired here for it.
+         case when k.delivered_at_ms is not null then
            (select e.kind -> 'detail' -> 'record' ->> 'remote_job'
               from spawn_events e
              where e.session_id = 'session_control' and e.event_name = 'control.recorded'
@@ -474,6 +475,16 @@ from (
          and e.kind -> 'detail' -> 'record' ->> 'type' like 'task.%'
        order by e.session_seq desc limit 1) last on true
    where first.id is not null
+     -- Its latest delivery went to a node (AR-5C): the resident's session
+     -- here ran none of it, so nothing is stopped, set aside or told. Read
+     -- after `latest` chose the resident's latest delivery, so an older
+     -- cancelled task is never found instead.
+     and (select e.kind -> 'detail' -> 'record' ->> 'remote_job'
+            from spawn_events e
+           where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+             and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+             and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+           order by e.id desc limit 1) is null
 ) t";
 
 /// What the dispatcher measures stalls from (`dispatch/stall.rs`,
@@ -3021,6 +3032,33 @@ impl PostgresStore {
             "select spawn_task_delivery_submit($1, $2, $3, $4, $5, $6)",
             &[
                 &task,
+                &principal.as_str(),
+                &submission.idempotency_key.as_str(),
+                &submission.agent_id.as_str(),
+                &submission.session_id.as_str(),
+                &action,
+            ],
+        )?;
+        let id: Option<i64> = row.get(0);
+        Ok(id.map(|id| spawn_core::id::CommandId(id.unsigned_abs())))
+    }
+
+    /// Submit a command to a session of this host that delivers no task
+    /// (a nudge, a restart's resume, a pause's stop or resume, a revival,
+    /// a notice), under the lock of every mission whose open task the
+    /// session holds (`spawn_session_local_submit`, AR-5C): while it holds
+    /// a task delivered to a node, only a `stop` or a `discard` is sent.
+    /// The command, or `None` when nothing was submitted.
+    pub fn session_local_submit(
+        &self,
+        principal: &spawn_core::id::Principal,
+        submission: &spawn_core::command::Submission,
+    ) -> Result<Option<spawn_core::id::CommandId>, StoreError> {
+        let action = serde_json::to_value(&submission.action)
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let row = self.query_one(
+            "select spawn_session_local_submit($1, $2, $3, $4, $5)",
+            &[
                 &principal.as_str(),
                 &submission.idempotency_key.as_str(),
                 &submission.agent_id.as_str(),
