@@ -44,7 +44,14 @@ class ResolveRunnerTests(unittest.TestCase):
         self._env_patch = mock.patch.dict(os.environ, {}, clear=False)
         self._env_patch.start()
         # Remove every variable the resolver reads so tests are hermetic.
-        for key in ("SPAWN_MOVE_CHECK_BIN", "CARGO_TARGET_DIR"):
+        # Codex High R14 P1-6: CARGO_HOME/RUSTUP_HOME are validated by the
+        # sanitized build path, so the ambient homes must not leak in.
+        for key in (
+            "SPAWN_MOVE_CHECK_BIN",
+            "CARGO_TARGET_DIR",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+        ):
             os.environ.pop(key, None)
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
@@ -180,13 +187,15 @@ class ResolveRunnerTests(unittest.TestCase):
             wrapper.resolve_runner(candidate_repo)
 
     def test_fallback_build_pins_cwd_target_dir_and_clean_env(self) -> None:
-        # Hostile isolation probe (Codex High R2 P1-2): the wrapper is launched
-        # from a `-C` candidate tree carrying a malicious `.cargo/config.toml`
-        # that redirects target-dir to a hostile directory, and the caller
-        # environment exports CARGO_TARGET_DIR there too. The fallback build
-        # must run with cwd = the trusted script repo, an explicit
-        # `--target-dir <script_repo>/target`, and a child env without
-        # CARGO_TARGET_DIR; the returned runner is the trusted built binary.
+        # Hostile isolation probe (Codex High R2 P1-2 / R14 P1-6): the wrapper
+        # is launched from a `-C` candidate tree carrying a malicious
+        # `.cargo/config.toml` that redirects target-dir and a rustc wrapper,
+        # and the caller environment exports the full family of redirect /
+        # instrumentation knobs. The fallback build must run with cwd = the
+        # trusted script repo, an explicit `--target-dir <script_repo>/target`,
+        # a sanitized child env (blocklist + prefixes removed, wrappers empty,
+        # PATH/CARGO/RUSTC pinned), and the returned runner is the trusted
+        # built binary.
         root = self.tmp
         (root / "Cargo.toml").write_text(
             '[package]\nname = "spawn-check"\nversion = "0.1.0"\n'
@@ -199,14 +208,57 @@ class ResolveRunnerTests(unittest.TestCase):
         candidate_repo = self.tmp / "candidate-repo"
         cargo_cfg_dir = candidate_repo / ".cargo"
         cargo_cfg_dir.mkdir(parents=True, exist_ok=True)
+        evil_wrapper = self.tmp / "evil-wrapper.sh"
         (cargo_cfg_dir / "config.toml").write_text(
             f'[build]\ntarget-dir = "{hostile_target}"\n'
+            f'rustc-wrapper = "{evil_wrapper}"\n'
         )
-        os.environ["CARGO_TARGET_DIR"] = str(hostile_target)
         # R4 P1-1: build_analyzer resolves cargo via the candidate-excluding
-        # PATH scan. Place a trusted fake cargo in the hermetic absolute PATH
-        # entry (self.path_dir is a sibling of candidate-repo, hence outside).
+        # PATH scan. Place a trusted fake cargo AND a trusted fake rustc in the
+        # hermetic absolute PATH entry (self.path_dir is a sibling of
+        # candidate-repo, hence outside). R14 P1-6 pins RUSTC beside cargo.
         trusted_cargo = make_executable(self.path_dir / "cargo")
+        trusted_rustc = make_executable(self.path_dir / "rustc")
+        # R14 P1-6: trusted cargo/rustup homes as siblings of the candidate
+        # (outside it) are preserved through sanitization.
+        cargo_home = self.tmp / "trusted-cargo-home"
+        rustup_home = self.tmp / "trusted-rustup-home"
+        cargo_home.mkdir()
+        rustup_home.mkdir()
+        hostile_env = {
+            "CARGO_TARGET_DIR": str(hostile_target),
+            "CARGO_BUILD_TARGET_DIR": str(hostile_target),
+            "CARGO_BUILD_BUILD_DIR": str(hostile_target),
+            "RUSTFLAGS": "--cfg r14-hostile",
+            "CARGO_BUILD_RUSTFLAGS": "--cfg r14-hostile-build",
+            "CARGO_ENCODED_RUSTFLAGS": "--cfg\x1fr14-hostile-encoded",
+            "RUSTDOCFLAGS": "--cfg r14-hostile-doc",
+            "CC": str(self.tmp / "hostile-cc"),
+            "CXX": str(self.tmp / "hostile-cxx"),
+            "AR": str(self.tmp / "hostile-ar"),
+            "LD_PRELOAD": str(self.tmp / "hostile-preload.so"),
+            "LD_LIBRARY_PATH": str(self.tmp / "hostile-libs"),
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": str(
+                self.tmp / "hostile-linker"
+            ),
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "--cfg r14-triple",
+            "CARGO_UNSTABLE_BUILD_STD": "true",
+            "CARGO_ENV_R14_EVIL": "r14-evil",
+            "CC_x86_64_unknown_linux_gnu": "hostile-triple-cc",
+            "RUSTC_WRAPPER": str(evil_wrapper),
+            "RUSTC_WORKSPACE_WRAPPER": str(self.tmp / "evil-ws-wrapper.sh"),
+            "CARGO_BUILD_RUSTC_WRAPPER": str(self.tmp / "evil-cb-wrapper.sh"),
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER": str(
+                self.tmp / "evil-cb-ws-wrapper.sh"
+            ),
+            "CARGO_HOME": str(cargo_home),
+            "RUSTUP_HOME": str(rustup_home),
+            # A benign unrelated variable must survive sanitization.
+            "R14_BENIGN_KEEP": "benign-value",
+        }
+        for key, value in hostile_env.items():
+            os.environ[key] = value
+            self.addCleanup(os.environ.pop, key, None)
         old_cwd = os.getcwd()
         os.chdir(candidate_repo)
         self.addCleanup(os.chdir, old_cwd)
@@ -238,11 +290,37 @@ class ResolveRunnerTests(unittest.TestCase):
         self.assertEqual(captured["cwd"], str(root))
         child_env = captured["env"]
         assert isinstance(child_env, dict)
-        self.assertNotIn("CARGO_TARGET_DIR", child_env)
-        self.assertNotIn("CARGO_BUILD_TARGET_DIR", child_env)
-        self.assertNotIn("CARGO_BUILD_BUILD_DIR", child_env)
-        # The rest of the environment (e.g. PATH, CARGO_HOME) is preserved.
-        self.assertEqual(child_env.get("PATH"), os.environ.get("PATH"))
+        # R14 P1-6: the sanitized PATH is exactly the trust-filtered rebuild
+        # anchored at the pinned cargo's lexical directory.
+        expected_path = wrapper.build_trusted_path(
+            os.path.realpath(candidate_repo), str(trusted_cargo)
+        )
+        self.assertEqual(child_env["PATH"], expected_path)
+        self.assertEqual(child_env["PATH"], str(self.path_dir))
+        # The trusted cargo/rustc are pinned explicitly.
+        self.assertEqual(child_env["CARGO"], str(trusted_cargo))
+        self.assertEqual(child_env["RUSTC"], str(trusted_rustc))
+        self.assertEqual(child_env["CARGO_BUILD_RUSTC"], str(trusted_rustc))
+        # Every wrapper knob is present but empty (env precedence neutralizes
+        # the candidate/inherited .cargo/config.toml rustc-wrapper).
+        for wrapper_name in wrapper._EMPTY_WRAPPER_ENV:
+            self.assertEqual(child_env.get(wrapper_name), "", wrapper_name)
+        # Every exact blocklisted name is gone.
+        for blocked_name in wrapper._STRIPPED_BUILD_ENV:
+            self.assertNotIn(blocked_name, child_env)
+        # Every prefix family is gone.
+        for prefix in wrapper._STRIPPED_BUILD_ENV_PREFIXES:
+            self.assertFalse(
+                any(key.startswith(prefix) for key in child_env),
+                f"blocked prefix {prefix!r} leaked into child env",
+            )
+        # Trusted homes and benign variables are preserved.
+        self.assertEqual(child_env["CARGO_HOME"], str(cargo_home))
+        self.assertEqual(child_env["RUSTUP_HOME"], str(rustup_home))
+        self.assertEqual(child_env.get("R14_BENIGN_KEEP"), "benign-value")
+        # No child-env value may reference the hostile candidate tree.
+        for value in child_env.values():
+            self.assertNotIn(str(candidate_repo), value)
 
     def test_path_lookup_used_when_no_local_binary(self) -> None:
         # Codex High R3 P1-2: the PATH fallback is the manual absolute-entry
@@ -476,6 +554,10 @@ class ResolveRunnerTests(unittest.TestCase):
             '[package]\nname = "spawn-check"\nversion = "0.1.0"\n'
         )
         make_executable(self.path_dir / "cargo")
+        # R14 P1-6: the sanitized build chain also requires a trusted rustc;
+        # plant the sibling so the test reaches the mocked successful build
+        # and its missing-output-binary assertion.
+        make_executable(self.path_dir / "rustc")
 
         class _Completed:
             returncode = 0
@@ -503,6 +585,8 @@ class ResolveRunnerTests(unittest.TestCase):
             body="#!/bin/sh\necho PLANTED-CARGO >&2\nexit 77\n",
         )
         trusted_cargo = make_executable(self.path_dir / "cargo")
+        # R14 P1-6: the pinned build requires a trusted sibling rustc.
+        trusted_rustc = make_executable(self.path_dir / "rustc")
         os.environ["PATH"] = str(planted_cargo_dir) + os.pathsep + str(self.path_dir)
         (root := self.tmp) / "Cargo.toml"
         (root / "Cargo.toml").write_text(
@@ -516,6 +600,7 @@ class ResolveRunnerTests(unittest.TestCase):
 
         def fake_run(cmd, check=False, cwd=None, env=None):  # noqa: ANN001
             captured["cmd"] = cmd
+            captured["env"] = env
             return _Completed()
 
         with mock.patch.object(wrapper.subprocess, "run", side_effect=fake_run):
@@ -525,6 +610,12 @@ class ResolveRunnerTests(unittest.TestCase):
         assert isinstance(cmd, list)
         self.assertEqual(cmd[0], str(trusted_cargo))
         self.assertNotEqual(cmd[0], str(planted_cargo))
+        # R14 P1-6: the decoy directory is absent from the sanitized PATH and
+        # the trusted sibling rustc is pinned.
+        child_env = captured["env"]
+        assert isinstance(child_env, dict)
+        self.assertEqual(child_env["RUSTC"], str(trusted_rustc))
+        self.assertNotIn(str(planted_cargo_dir), child_env["PATH"])
 
     def test_build_analyzer_raises_when_only_candidate_cargo_on_path(self) -> None:
         # R4 P1-1: if every PATH cargo resolves inside the candidate, there is
@@ -660,6 +751,112 @@ class ResolveRunnerTests(unittest.TestCase):
         )
         found = wrapper.trusted_path_lookup(candidate, name="spawn-check")
         self.assertEqual(found, str(trusted))
+
+    # ------------------------------------------------------------------
+    # Codex High R14 P1-6: launcher build-environment hardening
+    # (candidate PATH decoys, trusted rustc pinning, tool-home rejection).
+    # ------------------------------------------------------------------
+
+    def test_r14_p1_6_candidate_path_decoy_rustc_stripped_and_pinned(self) -> None:
+        # A candidate-contained PATH directory carrying decoy `cargo`/`rustc`
+        # is filtered out of the sanitized PATH; the trusted cargo's sibling
+        # rustc is pinned via RUSTC/CARGO_BUILD_RUSTC and no child-env value
+        # mentions the decoy directory or binaries.
+        candidate = self.tmp / "cand-r14-decoy"
+        decoy_bin_dir = candidate / "fake-bin"
+        decoy_cargo = make_executable(
+            decoy_bin_dir / "cargo", body="#!/bin/sh\nexit 77\n"
+        )
+        decoy_rustc = make_executable(
+            decoy_bin_dir / "rustc", body="#!/bin/sh\nexit 77\n"
+        )
+        trusted_cargo = make_executable(self.path_dir / "cargo")
+        trusted_rustc = make_executable(self.path_dir / "rustc")
+        os.environ["PATH"] = str(decoy_bin_dir) + os.pathsep + str(self.path_dir)
+        (self.tmp / "Cargo.toml").write_text(
+            '[package]\nname = "spawn-check"\nversion = "0.1.0"\n'
+        )
+        trusted_built = make_executable(root := self.tmp / "target" / "debug" / "spawn-check")
+        captured: dict[str, object] = {}
+
+        class _Completed:
+            returncode = 0
+
+        def fake_run(cmd, check=False, cwd=None, env=None):  # noqa: ANN001
+            captured["cmd"] = cmd
+            captured["env"] = env
+            return _Completed()
+
+        with mock.patch.object(wrapper.subprocess, "run", side_effect=fake_run):
+            result = wrapper.build_analyzer(candidate)
+        self.assertEqual(result, [str(trusted_built)])
+        child_env = captured["env"]
+        assert isinstance(child_env, dict)
+        self.assertEqual(child_env["CARGO"], str(trusted_cargo))
+        self.assertEqual(child_env["RUSTC"], str(trusted_rustc))
+        self.assertEqual(child_env["CARGO_BUILD_RUSTC"], str(trusted_rustc))
+        path_value = child_env["PATH"]
+        self.assertNotIn(str(decoy_bin_dir), path_value)
+        self.assertNotIn(os.path.realpath(decoy_bin_dir), path_value)
+        self.assertEqual(path_value, str(self.path_dir))
+        for value in child_env.values():
+            self.assertNotIn(str(decoy_bin_dir), value)
+            self.assertNotIn(str(decoy_rustc), value)
+            self.assertNotIn(str(decoy_cargo), value)
+
+    def test_r14_p1_6_missing_trusted_rustc_fails_closed(self) -> None:
+        # A trusted cargo with no executable sibling/PATH rustc must abort with
+        # a RunnerStartupError naming rustc BEFORE any subprocess.run call.
+        candidate = self.tmp / "cand-no-rustc"
+        candidate.mkdir()
+        make_executable(self.path_dir / "cargo")
+        (self.tmp / "Cargo.toml").write_text(
+            '[package]\nname = "spawn-check"\nversion = "0.1.0"\n'
+        )
+
+        def forbidden_run(*args, **kwargs):  # noqa: ANN002, ANN003
+            raise AssertionError("subprocess.run must not run without a trusted rustc")
+
+        with mock.patch.object(wrapper.subprocess, "run", side_effect=forbidden_run):
+            with self.assertRaises(wrapper.RunnerStartupError) as ctx:
+                wrapper.build_analyzer(candidate)
+        self.assertIn("rustc", str(ctx.exception))
+
+    def test_r14_p1_6_candidate_inside_cargo_home_rejected(self) -> None:
+        # CARGO_HOME / RUSTUP_HOME pointing inside the candidate tree are
+        # rejected fail-closed with the variable named; main() maps the fault
+        # to exit 2 and reports it on stderr.
+        candidate = self.tmp / "cand-home"
+        candidate.mkdir()
+        (self.tmp / "Cargo.toml").write_text(
+            '[package]\nname = "spawn-check"\nversion = "0.1.0"\n'
+        )
+        bad_cargo_home = candidate / "cargo-home"
+        bad_cargo_home.mkdir()
+        os.environ["CARGO_HOME"] = str(bad_cargo_home)
+        self.addCleanup(os.environ.pop, "CARGO_HOME", None)
+        with self.assertRaises(wrapper.RunnerStartupError) as ctx:
+            wrapper.build_analyzer(candidate)
+        self.assertIn("CARGO_HOME", str(ctx.exception))
+
+        good_cargo_home = self.tmp / "trusted-cargo-home"
+        good_cargo_home.mkdir()
+        bad_rustup_home = candidate / "rustup-home"
+        bad_rustup_home.mkdir()
+        os.environ["CARGO_HOME"] = str(good_cargo_home)
+        os.environ["RUSTUP_HOME"] = str(bad_rustup_home)
+        self.addCleanup(os.environ.pop, "RUSTUP_HOME", None)
+        with self.assertRaises(wrapper.RunnerStartupError) as ctx2:
+            wrapper.build_analyzer(candidate)
+        self.assertIn("RUSTUP_HOME", str(ctx2.exception))
+
+        os.environ["CARGO_HOME"] = str(bad_cargo_home)
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            rc = wrapper.main(["-C", str(candidate), "base", "head", "src/lib.rs"])
+        self.assertEqual(rc, wrapper.EXIT_STARTUP_ERROR)
+        self.assertEqual(rc, 2)
+        self.assertIn("CARGO_HOME", buf.getvalue())
 
 
 class MainContractTests(unittest.TestCase):
@@ -1496,6 +1693,234 @@ class CheckStaticAstResolverExtractionTests(unittest.TestCase):
         self.assertNotIn('"$_ra_canon" -f / >/dev/null 2>&1', self.shell_src)
         self.assertIn('_rl_top_probe=$("$READLINK_BIN" -f -- / 2>/dev/null)', self.shell_src)
         self.assertIn('[ "$_rl_top_probe" != "/" ]', self.shell_src)
+
+
+class CheckStaticAstR14EnvExtractionTests(unittest.TestCase):
+    """Codex High R14 P1-6: exercise the new shell env-hardening helpers
+    extracted verbatim from ``scripts/check-static-ast.sh`` under dash.
+
+    The helpers depend on the earlier ``canonical_path`` / ``path_is_inside``
+    functions; the drivers leave ``READLINK_BIN`` unset so canonicalization
+    uses the pure-shell ``cd -P`` path (hermetic ``/usr/bin:/bin`` env).
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="pr409-r14-shell-env-")
+        self.tmp = Path(self._tmp.name)
+        self.shell_src = CHECK_STATIC_AST_PATH.read_text(encoding="utf-8")
+        self.deps_src = "\n".join(
+            extract_shell_function(self.shell_src, name)
+            for name in ("canonical_path", "path_is_inside", "r14_list_contains")
+        )
+        self.path_fn = extract_shell_function(self.shell_src, "r14_build_trusted_path")
+        self.rustc_fn = extract_shell_function(self.shell_src, "r14_resolve_trusted_rustc")
+        self.homes_fn = extract_shell_function(
+            self.shell_src, "r14_validate_trusted_tool_homes"
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def run_sh(self, driver_text: str) -> subprocess.CompletedProcess[str]:
+        driver = self.tmp / f"r14-driver-{os.getpid()}-{len(driver_text)}.sh"
+        driver.write_text(driver_text, encoding="utf-8")
+        result = subprocess.run(
+            ["/bin/sh", str(driver)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/tmp")},
+        )
+        if result.returncode != 0 and "RC=" not in result.stdout:
+            raise AssertionError(
+                f"r14 shell driver crashed rc={result.returncode}\nstderr={result.stderr}"
+            )
+        return result
+
+    # Drivers run under `set -u`; canonical_path references $READLINK_BIN, so
+    # pin it set-but-empty to select the pure-shell `cd -P` canonicalization.
+    DRIVER_PREAMBLE = "#!/bin/sh\nset -u\nREADLINK_BIN=\nexport READLINK_BIN\n"
+
+    @staticmethod
+    def parse_rc_out(result: subprocess.CompletedProcess[str]) -> tuple[int, str]:
+        rc_line = next((ln for ln in result.stdout.splitlines() if ln.startswith("RC=")), "")
+        out_line = next((ln for ln in result.stdout.splitlines() if ln.startswith("OUT=")), "")
+        rc = int(rc_line[3:]) if rc_line else -1
+        out = out_line[4:] if out_line else ""
+        return rc, out
+
+    def test_r14_shell_build_trusted_path_filters_decoys_and_dedups(self) -> None:
+        candidate = self.tmp / "candidate"
+        candidate.mkdir()
+        decoy = candidate / "fakebin"
+        decoy.mkdir()
+        trusted = self.tmp / "trusted-bin"
+        trusted.mkdir()
+        other = self.tmp / "other-bin"
+        other.mkdir()
+        alias = self.tmp / "alias-bin"
+        alias.symlink_to(trusted)
+        cargo = make_executable(trusted / "cargo")
+        path_env = os.pathsep.join(
+            [str(decoy), str(trusted), str(alias), str(other)]
+        )
+        driver = (
+            self.DRIVER_PREAMBLE
+            + self.deps_src
+            + "\n"
+            + self.path_fn
+            + "\n"
+            + f"cand={sh_quote(os.path.realpath(candidate))}\n"
+            + f"cargo={sh_quote(str(cargo))}\n"
+            + f"PATH={sh_quote(path_env)}\nexport PATH\n"
+            + "if out=$(r14_build_trusted_path \"$cand\" \"$cargo\"); then\n"
+            + "  printf 'RC=0\\nOUT=%s\\n' \"$out\"\n"
+            + "else\n"
+            + "  printf 'RC=%s\\n' \"$?\"\n"
+            + "fi\n"
+        )
+        result = self.run_sh(driver)
+        rc, out = self.parse_rc_out(result)
+        self.assertEqual(rc, 0, result.stderr)
+        # Cargo lexical dir first; candidate decoy dropped; symlink alias
+        # deduped by canonical realpath; the other trusted entry retained.
+        self.assertEqual(out, f"{trusted}:{other}")
+        self.assertNotIn(str(decoy), out)
+        self.assertNotIn(os.path.realpath(decoy), out)
+
+    def test_r14_shell_resolve_trusted_rustc_pins_sibling_and_rejects_decoy(self) -> None:
+        candidate = self.tmp / "cand-rustc"
+        candidate.mkdir()
+        decoy = candidate / "fakebin"
+        decoy.mkdir()
+        decoy_rustc = make_executable(
+            decoy / "rustc", body="#!/bin/sh\necho DECOY-RUSTC >&2\nexit 77\n"
+        )
+        trusted = self.tmp / "trusted-rust"
+        trusted.mkdir()
+        make_executable(trusted / "cargo")
+        trusted_rustc = make_executable(trusted / "rustc")
+        path_env = os.pathsep.join([str(decoy), str(trusted)])
+        driver = (
+            self.DRIVER_PREAMBLE
+            + self.deps_src
+            + "\n"
+            + self.rustc_fn
+            + "\n"
+            + f"cand={sh_quote(os.path.realpath(candidate))}\n"
+            + f"cargo={sh_quote(str(trusted / 'cargo'))}\n"
+            + f"path={sh_quote(path_env)}\n"
+            + "if out=$(r14_resolve_trusted_rustc \"$cargo\" \"$path\" \"$cand\"); then\n"
+            + "  printf 'RC=0\\nOUT=%s\\n' \"$out\"\n"
+            + "else\n"
+            + "  printf 'RC=1\\n'\n"
+            + "fi\n"
+        )
+        result = self.run_sh(driver)
+        rc, out = self.parse_rc_out(result)
+        self.assertEqual(rc, 0, result.stderr)
+        # The lexical sibling spelling is printed (rustup proxy argv[0] rule).
+        self.assertEqual(out, str(trusted_rustc))
+
+        # Fail-closed: only a candidate-inside decoy rustc exists.
+        empty_cargo_dir = self.tmp / "empty-cargo-dir"
+        empty_cargo_dir.mkdir()
+        make_executable(empty_cargo_dir / "cargo")
+        decoy_only = candidate / "decoy-rustc-only"
+        decoy_only.mkdir()
+        make_executable(decoy_only / "rustc")
+        driver2 = (
+            self.DRIVER_PREAMBLE
+            + self.deps_src
+            + "\n"
+            + self.rustc_fn
+            + "\n"
+            + f"cand={sh_quote(os.path.realpath(candidate))}\n"
+            + f"cargo={sh_quote(str(empty_cargo_dir / 'cargo'))}\n"
+            + f"path={sh_quote(str(decoy_only))}\n"
+            + "if out=$(r14_resolve_trusted_rustc \"$cargo\" \"$path\" \"$cand\"); then\n"
+            + "  printf 'RC=0\\nOUT=%s\\n' \"$out\"\n"
+            + "else\n"
+            + "  printf 'RC=1\\n'\n"
+            + "fi\n"
+        )
+        result2 = self.run_sh(driver2)
+        rc2, out2 = self.parse_rc_out(result2)
+        self.assertEqual(rc2, 1)
+        self.assertEqual(out2, "")
+        self.assertIn("rustc", result2.stderr)
+        self.assertNotIn(str(decoy_rustc), out2)
+
+    def test_r14_shell_validate_tool_homes(self) -> None:
+        candidate = self.tmp / "cand-homes"
+        candidate.mkdir()
+        cand_real = os.path.realpath(candidate)
+        good_home = self.tmp / "good-cargo-home"
+        good_home.mkdir()
+        bad_cargo = candidate / "cargo-home"
+        bad_cargo.mkdir()
+        bad_rustup = candidate / "rustup-home"
+        bad_rustup.mkdir()
+
+        def homes_driver(cargo_home: str | None, rustup_home: str | None) -> str:
+            lines = [self.DRIVER_PREAMBLE, self.deps_src, "\n", self.homes_fn, "\n"]
+            if cargo_home is not None:
+                lines.append(f"CARGO_HOME={sh_quote(cargo_home)}; export CARGO_HOME")
+            if rustup_home is not None:
+                lines.append(f"RUSTUP_HOME={sh_quote(rustup_home)}; export RUSTUP_HOME")
+            lines.append(
+                f"if r14_validate_trusted_tool_homes {sh_quote(cand_real)}; then "
+                "printf 'RC=0\\n'; else printf 'RC=%s\\n' \"$?\"; fi"
+            )
+            return "\n".join(lines) + "\n"
+
+        # Candidate-inside CARGO_HOME rejected and named.
+        r1 = self.run_sh(homes_driver(str(bad_cargo), None))
+        self.assertIn("RC=2", r1.stdout)
+        self.assertIn("CARGO_HOME", r1.stderr)
+        self.assertIn(str(bad_cargo), r1.stderr)
+
+        # Relative CARGO_HOME rejected (must be absolute).
+        r2 = self.run_sh(homes_driver("relative-cargo-home", None))
+        self.assertIn("RC=2", r2.stdout)
+        self.assertIn("CARGO_HOME", r2.stderr)
+        self.assertIn("absolute", r2.stderr)
+
+        # Trusted absolute homes outside the candidate pass.
+        r3 = self.run_sh(homes_driver(str(good_home), None))
+        self.assertIn("RC=0", r3.stdout, r3.stderr)
+
+        # Candidate-inside RUSTUP_HOME rejected and named when CARGO_HOME is good.
+        r4 = self.run_sh(homes_driver(str(good_home), str(bad_rustup)))
+        self.assertIn("RC=2", r4.stdout)
+        self.assertIn("RUSTUP_HOME", r4.stderr)
+
+    def test_r14_shell_main_flow_wiring_static_guard(self) -> None:
+        # Ratchet the R14 P1-6 wiring in the shipped script: helper defs,
+        # trusted rustc resolution, env pins, empty wrappers, and the
+        # in-Python metadata env policy must all be present.
+        src = self.shell_src
+        for needle in (
+            "r14_list_contains() {",
+            "r14_build_trusted_path() {",
+            "r14_resolve_trusted_rustc() {",
+            "r14_validate_trusted_tool_homes() {",
+            'TRUSTED_PATH=$(r14_build_trusted_path "$CANDIDATE_ROOT_REAL" "$CARGO_BIN")',
+            'RUSTC_BIN=$(r14_resolve_trusted_rustc "$CARGO_BIN" "$TRUSTED_PATH" "$CANDIDATE_ROOT_REAL")',
+            'r14_validate_trusted_tool_homes "$CANDIDATE_ROOT_REAL"',
+            'export PATH="$TRUSTED_PATH"',
+            'export CARGO="$CARGO_BIN"',
+            'export RUSTC="$RUSTC_BIN"',
+            'export CARGO_BUILD_RUSTC="$RUSTC_BIN"',
+            "RUSTC_WRAPPER=",
+            "RUSTC_WORKSPACE_WRAPPER=",
+            "CARGO_BUILD_RUSTC_WRAPPER=",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=",
+            "def sanitized_cargo_env()",
+            "METADATA_ENV = sanitized_cargo_env()",
+            "env=METADATA_ENV,",
+        ):
+            self.assertIn(needle, src, f"missing R14 P1-6 wiring: {needle!r}")
 
 
 def sh_quote(value: str) -> str:

@@ -214,6 +214,106 @@ pub fn tree_mode_map(entries: &[TreeModeEntry]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Codex High R14 P1-5: find a non-regular head tree entry that a resolved
+/// module candidate would pass through.
+///
+/// A candidate can match directly (`src/dormant.rs` is itself a `120000`
+/// symlink to a file) or through an ancestor directory that is a symlink or
+/// gitlink (`src/dormant/mod.rs` resolves through the recursive ls-tree entry
+/// `src/dormant` with mode `120000` — a symlinked directory — or `160000`
+/// for a submodule). `git ls-tree -r` lists a symlink-to-directory as a single
+/// `120000` leaf and never recurses into its target, so ancestor-prefix matching
+/// is the only way to see the activation. Returns the matched
+/// `(tree path, git mode)` pair.
+pub fn matching_nonregular_entry<'a>(
+    candidate: &str,
+    nonregular: &'a BTreeMap<String, String>,
+) -> Option<(&'a str, &'a str)> {
+    if let Some((path, mode)) = nonregular.get_key_value(candidate) {
+        return Some((path.as_str(), mode.as_str()));
+    }
+    let mut prefix = String::new();
+    for component in candidate.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(component);
+        if prefix == candidate {
+            break;
+        }
+        if let Some((path, mode)) = nonregular.get_key_value(&prefix) {
+            return Some((path.as_str(), mode.as_str()));
+        }
+    }
+    None
+}
+
+/// Human-readable kind label for a non-regular git mode.
+fn nonregular_mode_kind(mode: &str) -> &'static str {
+    match mode {
+        "120000" => "symlink",
+        "160000" => "gitlink/submodule",
+        _ => "non-regular tree entry",
+    }
+}
+
+/// Build the R14 P1-5 violation for a module candidate that resolves through
+/// an unchanged non-regular head tree entry. The diagnostic names both the
+/// resolved candidate and the offending tree path plus its git mode so the CLI
+/// and tests can pin the exact activation.
+fn nonregular_activation_violation(
+    candidate: &str,
+    matched_path: &str,
+    mode: &str,
+    declaration: &str,
+    declaring: &str,
+    context: &str,
+) -> MoveViolation {
+    MoveViolation {
+        location: candidate.to_string(),
+        message: format!(
+            "module declaration `{declaration}`{context} declared in `{declaring}` resolves to \
+             `{candidate}`, which passes through the unchanged head tree entry `{matched_path}` \
+             with git mode `{mode}` ({kind}); the regular-only tree listing drops this entry, so \
+             a new `mod` could activate a symlink or gitlink whose target contents are never \
+             reviewed as regular Rust source. A pure move may only wire declarations to regular \
+             files under review or to declarations that already existed in the base",
+            kind = nonregular_mode_kind(mode),
+        ),
+    }
+}
+
+/// Check one resolved candidate against the non-regular head mode map and push
+/// the R14 P1-5 violation on a match. Returns `true` when a match was found
+/// (callers should skip the ordinary regular-tree activation logic for it).
+fn push_nonregular_candidate_violation(
+    candidate: &str,
+    nonregular: Option<&BTreeMap<String, String>>,
+    declaration: &str,
+    declaring: &str,
+    context: &str,
+    violations: &mut Vec<MoveViolation>,
+) -> bool {
+    let Some(nonregular) = nonregular else {
+        return false;
+    };
+    let Some((matched_path, mode)) = matching_nonregular_entry(candidate, nonregular) else {
+        return false;
+    };
+    violations.push(nonregular_activation_violation(
+        candidate,
+        matched_path,
+        mode,
+        declaration,
+        declaring,
+        context,
+    ));
+    true
+}
+
 /// Check one explicit path's presence and git mode at the base and head
 /// endpoints according to its [`ExplicitPathRole`].
 ///
@@ -1794,6 +1894,10 @@ pub fn verify_pure_move_with_head_tree(
 /// `target_roots` is the set of Cargo target source roots extracted from the
 /// head manifests (see [`extract_cargo_target_roots`]); `None` applies the
 /// standard Cargo spelling rules only.
+///
+/// This legacy entry supplies no non-regular head tree mode map, so the R14
+/// P1-5 symlink/gitlink activation gate is inert; the CLI calls
+/// [`verify_pure_move_with_tree_modes`] with the complete `ls-tree` mode split.
 #[allow(clippy::too_many_lines)]
 pub fn verify_pure_move_with_context(
     source_path: &str,
@@ -1802,6 +1906,35 @@ pub fn verify_pure_move_with_context(
     added_files: &[(&str, &str)],
     head_rust_paths: Option<&[String]>,
     target_roots: Option<&BTreeSet<String>>,
+) -> MoveCheckReport {
+    verify_pure_move_with_tree_modes(
+        source_path,
+        base_source,
+        head_source,
+        added_files,
+        head_rust_paths,
+        target_roots,
+        None,
+    )
+}
+
+/// Codex High R14 P1-5 entry: identical to [`verify_pure_move_with_context`]
+/// but additionally receives the head tree's NON-regular entries as a
+/// `repository-relative path -> git mode` map (symlinks `120000`, gitlinks
+/// `160000`, and any other non-regular mode). Every resolved module candidate
+/// that exactly matches such an entry or passes through one via an ancestor
+/// directory is rejected with a path+mode violation before any blob is read
+/// as Rust source. `None` disables the gate for legacy callers and unit tests
+/// that only construct the regular path set.
+#[allow(clippy::too_many_lines)]
+pub fn verify_pure_move_with_tree_modes(
+    source_path: &str,
+    base_source: &str,
+    head_source: &str,
+    added_files: &[(&str, &str)],
+    head_rust_paths: Option<&[String]>,
+    target_roots: Option<&BTreeSet<String>>,
+    head_nonregular_modes: Option<&BTreeMap<String, String>>,
 ) -> MoveCheckReport {
     // Candidate-independent structural violations (inner-attr signature,
     // parse failures, cfg-path redirects, macro boundary order, added-file
@@ -1913,6 +2046,7 @@ pub fn verify_pure_move_with_context(
         tree_set.as_ref(),
         reach.as_ref(),
         target_roots,
+        head_nonregular_modes,
         &head_flags,
         None,
     );
@@ -1970,6 +2104,7 @@ pub fn verify_pure_move_with_context(
             tree_set.as_ref(),
             reach.as_ref(),
             target_roots,
+            head_nonregular_modes,
             &head_flags,
             Some(&greedy_candidate),
         );
@@ -1991,6 +2126,7 @@ pub fn verify_pure_move_with_context(
                     tree_set.as_ref(),
                     reach.as_ref(),
                     target_roots,
+                    head_nonregular_modes,
                     &head_flags,
                     Some(&candidate),
                 );
@@ -2023,6 +2159,7 @@ fn run_move_match_pipeline<'a>(
     tree_set: Option<&BTreeSet<String>>,
     reach: Option<&Reachability>,
     target_roots: Option<&BTreeSet<String>>,
+    head_nonregular_modes: Option<&BTreeMap<String, String>>,
     seed_flags: &[MoveFlag],
     retention: Option<&MacroRetentionCandidate>,
 ) -> MoveCheckReport {
@@ -2094,6 +2231,7 @@ fn run_move_match_pipeline<'a>(
             violations: &mut violations,
             source_path,
             target_roots,
+            head_nonregular_modes,
             rank_pairs: &mut rank_pairs,
             base_retained_before: &base_retained_before,
         };
@@ -2147,6 +2285,7 @@ fn run_move_match_pipeline<'a>(
             tree,
             reach,
             target_roots,
+            head_nonregular_modes,
         ));
     }
 
@@ -3312,6 +3451,7 @@ fn head_tree_gate_violations(
     tree: &BTreeSet<String>,
     reach: &Reachability,
     target_roots: Option<&BTreeSet<String>>,
+    head_nonregular_modes: Option<&BTreeMap<String, String>>,
 ) -> Vec<MoveViolation> {
     let mut violations = Vec::new();
 
@@ -3325,10 +3465,12 @@ fn head_tree_gate_violations(
         reach,
         tree,
         target_roots,
+        head_nonregular_modes,
     ));
 
     // R4 P1-5: new `mod` declarations must not activate pre-existing files the
-    // verifier never reviewed.
+    // verifier never reviewed. R14 P1-5 extends this to unchanged symlinks
+    // and gitlinks that the regular-only tree listing drops.
     violations.extend(new_mod_activation_violations(
         source_path,
         head_mod_decls,
@@ -3339,6 +3481,7 @@ fn head_tree_gate_violations(
         tree,
         target_roots,
         Some(reach),
+        head_nonregular_modes,
     ));
 
     // R3 P1-8: every consumed (matched or claimed) added file must be live
@@ -3410,6 +3553,7 @@ fn declaration_scoped_ambiguity(
     reach: &Reachability,
     tree: &BTreeSet<String>,
     target_roots: Option<&BTreeSet<String>>,
+    head_nonregular_modes: Option<&BTreeMap<String, String>>,
 ) -> Vec<MoveViolation> {
     let mut violations = Vec::new();
     scan_ambiguity_file(
@@ -3418,6 +3562,7 @@ fn declaration_scoped_ambiguity(
         false,
         tree,
         target_roots,
+        head_nonregular_modes,
         &mut violations,
     );
     for added in added_map {
@@ -3431,6 +3576,7 @@ fn declaration_scoped_ambiguity(
             force_parent,
             tree,
             target_roots,
+            head_nonregular_modes,
             &mut violations,
         );
     }
@@ -3445,6 +3591,7 @@ fn scan_ambiguity_file(
     force_parent: bool,
     tree: &BTreeSet<String>,
     target_roots: Option<&BTreeSet<String>>,
+    head_nonregular_modes: Option<&BTreeMap<String, String>>,
     violations: &mut Vec<MoveViolation>,
 ) {
     for item in items {
@@ -3467,6 +3614,7 @@ fn scan_ambiguity_file(
                     force_parent,
                     tree,
                     target_roots,
+                    head_nonregular_modes,
                     violations,
                 );
             }
@@ -3492,6 +3640,7 @@ fn scan_ambiguity_file(
                     nested_inlines,
                     tree,
                     target_roots,
+                    head_nonregular_modes,
                     violations,
                 );
             }
@@ -3502,6 +3651,7 @@ fn scan_ambiguity_file(
 
 /// Recurse through one inline-module level's classified child declarations and
 /// nested inline trees.
+#[allow(clippy::too_many_arguments)]
 fn scan_ambiguity_tree_level(
     declaring: &str,
     force_parent: bool,
@@ -3509,6 +3659,7 @@ fn scan_ambiguity_tree_level(
     nested: &[InlineTree],
     tree: &BTreeSet<String>,
     target_roots: Option<&BTreeSet<String>>,
+    head_nonregular_modes: Option<&BTreeMap<String, String>>,
     violations: &mut Vec<MoveViolation>,
 ) {
     for child in children {
@@ -3525,6 +3676,7 @@ fn scan_ambiguity_tree_level(
                 force_parent,
                 tree,
                 target_roots,
+                head_nonregular_modes,
                 violations,
             );
         }
@@ -3550,6 +3702,7 @@ fn scan_ambiguity_tree_level(
             &node.nested_inlines,
             tree,
             target_roots,
+            head_nonregular_modes,
             violations,
         );
     }
@@ -3557,6 +3710,12 @@ fn scan_ambiguity_tree_level(
 
 /// Flag a pathless `mod name;` when BOTH `<dir>/<name>.rs` and
 /// `<dir>/<name>/mod.rs` exist in the head tree.
+///
+/// Codex High R14 P1-5: independently of the regular-tree ambiguity rule,
+/// every resolved candidate is checked against the non-regular head mode map
+/// so a `120000` symlink file or symlinked directory / `160000` gitlink reached
+/// by the declaration is rejected with its path and mode.
+#[allow(clippy::too_many_arguments)]
 fn check_ambiguous_pair(
     declaring: &str,
     name: &str,
@@ -3564,6 +3723,7 @@ fn check_ambiguous_pair(
     force_parent: bool,
     tree: &BTreeSet<String>,
     target_roots: Option<&BTreeSet<String>>,
+    head_nonregular_modes: Option<&BTreeMap<String, String>>,
     violations: &mut Vec<MoveViolation>,
 ) {
     let candidates = if force_parent {
@@ -3574,6 +3734,16 @@ fn check_ambiguous_pair(
     let Ok(candidates) = candidates else {
         return;
     };
+    for candidate in &candidates {
+        push_nonregular_candidate_violation(
+            candidate,
+            head_nonregular_modes,
+            &format!("mod {name};"),
+            declaring,
+            "",
+            violations,
+        );
+    }
     if candidates.len() == 2 && tree.contains(&candidates[0]) && tree.contains(&candidates[1]) {
         violations.push(MoveViolation {
             location: candidates[0].clone(),
@@ -3622,6 +3792,7 @@ fn new_mod_activation_violations(
     tree: &BTreeSet<String>,
     target_roots: Option<&BTreeSet<String>>,
     reach: Option<&Reachability>,
+    head_nonregular_modes: Option<&BTreeMap<String, String>>,
 ) -> Vec<MoveViolation> {
     let added_path_set: BTreeSet<&str> = added_map.iter().map(|added| added.path).collect();
     let mut violations = Vec::new();
@@ -3637,6 +3808,20 @@ fn new_mod_activation_violations(
             return;
         };
         for candidate in candidates {
+            // Codex High R14 P1-5: a candidate that exactly matches or passes
+            // through an unchanged symlink/gitlink head entry is rejected with
+            // its path+mode BEFORE the regular-tree membership/activation logic
+            // (the regular tree deliberately omits non-regular modes).
+            if push_nonregular_candidate_violation(
+                &candidate,
+                head_nonregular_modes,
+                &format!("mod {name};"),
+                declaring,
+                context,
+                &mut violations,
+            ) {
+                continue;
+            }
             if !tree.contains(&candidate) || added_path_set.contains(candidate.as_str()) {
                 continue;
             }
@@ -4418,6 +4603,8 @@ struct MatchAccum<'a> {
     source_path: &'a str,
     /// Cargo target roots for module resolution (R4 P1-3).
     target_roots: Option<&'a BTreeSet<String>>,
+    /// R14 P1-5: non-regular head tree entries (`path -> mode`).
+    head_nonregular_modes: Option<&'a BTreeMap<String, String>>,
     /// Matched ordinary body pairs for post-match rank/cfg gates.
     rank_pairs: &'a mut Vec<RankPair>,
     /// For every base source top-level index, the number of retained
@@ -4461,6 +4648,7 @@ fn match_removed_base_items(
             claimed_head_mod_slots: &mut *accum.claimed_head_mod_slots,
             inline_claims: &mut *accum.inline_claims,
             target_roots: accum.target_roots,
+            head_nonregular_modes: accum.head_nonregular_modes,
         };
         if match_inline_mod(&mut ctx, base_item, &mut *accum.violations) {
             moved_items += 1;
@@ -4524,6 +4712,8 @@ struct InlineModCtx<'a> {
     inline_claims: &'a mut Vec<InlineClaim>,
     /// Cargo target roots for module resolution (R4 P1-3).
     target_roots: Option<&'a BTreeSet<String>>,
+    /// R14 P1-5: non-regular head tree entries (`path -> mode`).
+    head_nonregular_modes: Option<&'a BTreeMap<String, String>>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4633,6 +4823,7 @@ fn match_inline_mod(
         target,
         ctx.target_roots,
         head_decl.path_attr.is_some(),
+        ctx.head_nonregular_modes,
         violations,
     );
     let body_ok = check_inline_body_tokens(name, target, body_tokens, violations);
@@ -4798,11 +4989,19 @@ fn inline_virtual_declaring(
     let Ok(normalized) = normalize_repo_relative(&joined) else {
         return format!("{default_base}/mod.rs");
     };
-    if has_rs_extension(&normalized) {
-        normalized
-    } else {
-        format!("{normalized}/mod.rs")
-    }
+    // Codex High R14 P2-2: this helper is only ever called for INLINE modules
+    // with a body (`ItemKind::InlineMod`). For an inline block the `#[path]`
+    // value names the DIRECTORY in which the block's pathless children are
+    // resolved, regardless of whether the spelling ends in `.rs`. Empirically
+    // rustc resolves
+    // `#[path = "fixtures.rs"] mod inner { mod helper; }` to
+    // `fixtures.rs/helper.rs` (the `fixtures.rs` component is a directory
+    // name). The previous `has_rs_extension` branch returned `fixtures.rs` as
+    // a virtual explicit file with force-parent resolution, so `helper` was
+    // mis-resolved to the decoy `src/helper.rs`. Genuine out-of-line loads
+    // (`#[path = "x.rs"] mod x;`) name a file and are handled by the module
+    // candidate resolvers with `force_parent = true`.
+    format!("{normalized}/mod.rs")
 }
 
 /// P1-4/P1-6: check the out-of-line child `mod child;` declarations of an
@@ -4834,6 +5033,9 @@ fn check_inline_child_mods(
     // `#[path]` (non-`mod.rs` spelling), so its root-level pathless children
     // resolve against the target's parent directory.
     target_explicit_loaded: bool,
+    // R14 P1-5: non-regular head tree entries used to reject child
+    // declarations resolving through symlinks/gitlinks.
+    head_nonregular_modes: Option<&BTreeMap<String, String>>,
     violations: &mut Vec<MoveViolation>,
 ) -> bool {
     // Target root-level out-of-line declarations viewed as ChildModDecl.
@@ -4899,6 +5101,7 @@ fn check_inline_child_mods(
         target.path,
         target_explicit_loaded,
         target_roots,
+        head_nonregular_modes,
         violations,
     )
 }
@@ -4917,6 +5120,7 @@ fn check_inline_tree_level(
     target_declaring: &str,
     target_force_parent: bool,
     target_roots: Option<&BTreeSet<String>>,
+    head_nonregular_modes: Option<&BTreeMap<String, String>>,
     violations: &mut Vec<MoveViolation>,
 ) -> bool {
     let mut all_match = true;
@@ -4970,6 +5174,24 @@ fn check_inline_tree_level(
             target_roots,
             target_force_parent,
         );
+        // Codex High R14 P1-5: a child declaration in the extracted target must
+        // not resolve through an unchanged symlink/gitlink head entry. The
+        // paired base/target candidate equality below guarantees the same path
+        // on the base layout; the head mode map is the authoritative gate.
+        if let Ok(target_c) = &target_candidates {
+            for candidate in target_c {
+                if push_nonregular_candidate_violation(
+                    candidate,
+                    head_nonregular_modes,
+                    &format!("mod {};", child.name),
+                    target_declaring,
+                    &format!(" in extracted inline `{level_label}`"),
+                    violations,
+                ) {
+                    all_match = false;
+                }
+            }
+        }
         match (base_candidates, target_candidates) {
             (Ok(base_c), Ok(target_c)) if base_c == target_c => {}
             (Ok(base_c), Ok(target_c)) => {
@@ -5077,6 +5299,7 @@ fn check_inline_tree_level(
             &target_next,
             target_next_force,
             target_roots,
+            head_nonregular_modes,
             violations,
         ) {
             all_match = false;
@@ -5241,14 +5464,19 @@ fn extract_items(location: &str, source: &str) -> Result<Vec<ParsedItem>, MoveVi
 }
 
 /// Return the macro-boundary rank (number of preceding top-level
-/// `macro_rules!` definitions) for every top-level item, in source order.
+/// `macro_rules!` definitions and `#[macro_use]` modules) for every
+/// top-level item, in source order (Codex High R14 P1-3).
 fn macro_boundary_ranks(items: &[Item]) -> Vec<usize> {
     let mut boundary_count = 0usize;
     items
         .iter()
         .map(|item| {
             let rank = boundary_count;
-            if matches!(item, Item::Macro(macro_item) if macro_item.ident.is_some()) {
+            let is_macro_rules =
+                matches!(item, Item::Macro(macro_item) if macro_item.ident.is_some());
+            let is_macro_use_mod =
+                matches!(item, Item::Mod(module) if has_macro_use_attr(&module.attrs).0);
+            if is_macro_rules || is_macro_use_mod {
                 boundary_count += 1;
             }
             rank
@@ -5550,42 +5778,280 @@ struct BoundaryModInfo {
     is_out_of_line: bool,
 }
 
-/// One top-level item's position relative to `macro_rules!` boundaries.
+/// Kind of a top-level macro-scoping boundary slot (Codex High R14 P1-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundaryKind {
+    /// A top-level `macro_rules! name { ... }` definition.
+    MacroRules,
+    /// A top-level `#[macro_use] mod name { ... }` inline module whose rules
+    /// are (partially) published into the enclosing scope.
+    MacroUseInlineMod,
+    /// A top-level `#[macro_use] mod name;` out-of-line declaration; the
+    /// contents of the child file are opaque to the root-source checker.
+    MacroUseOutOfLineMod,
+    /// A plain (non-`#[macro_use]`) module declaration/block.
+    PlainMod,
+    /// Any other top-level item.
+    Other,
+}
+
+impl BoundaryKind {
+    fn is_macro_boundary(self) -> bool {
+        matches!(
+            self,
+            BoundaryKind::MacroRules
+                | BoundaryKind::MacroUseInlineMod
+                | BoundaryKind::MacroUseOutOfLineMod
+        )
+    }
+
+    fn is_macro_use(self) -> bool {
+        matches!(
+            self,
+            BoundaryKind::MacroUseInlineMod | BoundaryKind::MacroUseOutOfLineMod
+        )
+    }
+}
+
+/// One macro name published by a `#[macro_use]` inline module, together with
+/// whether the publication is unconditional and provably live.
+#[derive(Debug, Clone)]
+struct PublishedMacro {
+    /// Normalized macro name (raw `r#` prefix stripped).
+    name: String,
+    /// True iff the module, every intermediate `#[macro_use]` module and the
+    /// rule itself carry no configuration gate and are not provably dead.
+    definite: bool,
+}
+
+/// One top-level item's position relative to macro-scoping boundaries.
 struct BoundaryEntry {
     /// Normalized item token vector (identity for shared-item matching).
     tokens: Vec<String>,
     /// Human-readable item label.
     label: String,
-    /// Number of `macro_rules!` definitions preceding this item.
+    /// Number of macro-boundary slots preceding this item.
     rank: usize,
-    /// Whether this entry is itself a `macro_rules!` definition.
-    is_macro_rules: bool,
-    /// Rule name for a `macro_rules! name { ... }` entry (Codex High R11
-    /// Finding 2 invocation-identity resolution); `None` otherwise.
+    /// Boundary classification (Codex High R14 P1-3).
+    kind: BoundaryKind,
+    /// Rule name for a `macro_rules! name { ... }` entry (normalized; Codex
+    /// High R11 Finding 2 invocation-identity resolution); `None` otherwise.
     macro_name: Option<String>,
     /// Module pairing info when this entry is a `mod` item.
     mod_info: Option<BoundaryModInfo>,
+    /// Macro names provided by this boundary (one entry for `macro_rules!`;
+    /// recursively collected names for inline `#[macro_use]` modules).
+    published: Vec<PublishedMacro>,
+    /// The item carries a provably-false configuration gate
+    /// (`#[cfg(any())]` etc.): it is absent from the compiled source and is
+    /// skipped by provider walks.
+    cfg_dead: bool,
+    /// The item carries any configuration-introducing attribute (conditional
+    /// but not provably dead).
+    conditional: bool,
+    /// An inline `#[macro_use]` module contains a non-dead out-of-line
+    /// `#[macro_use] mod child;` (or an out-of-line macro-use grandchild),
+    /// so its published name set is not fully known.
+    has_opaque_child: bool,
 }
 
-/// Build the boundary-rank sequence for a parsed source's top-level items.
-fn macro_boundary_sequence(source: &str, items: &[Item]) -> Vec<BoundaryEntry> {
-    let mut boundary_count = 0usize;
-    let mut sequence = Vec::with_capacity(items.len());
-    for item in items {
-        // `ItemMacro.ident` is `Some(rule_name)` for `macro_rules! name { ... }`
-        // and `None` for ordinary macro invocations at item position.
-        let (is_macro_rules, macro_name) = match item {
-            Item::Macro(macro_item) if macro_item.ident.is_some() => {
-                (true, macro_item.ident.as_ref().map(ToString::to_string))
-            }
-            _ => (false, None),
-        };
-        let rank = boundary_count;
-        if is_macro_rules {
-            boundary_count += 1;
+impl BoundaryEntry {
+    /// True for slots that participate in macro textual scoping.
+    fn is_macro_boundary_slot(&self) -> bool {
+        self.kind.is_macro_boundary()
+    }
+
+    /// True when the entry is an opaque macro provider: an out-of-line
+    /// `#[macro_use] mod;` or an inline macro-use module with an out-of-line
+    /// macro-use child whose rules cannot be enumerated from the root source.
+    fn is_opaque_macro_provider(&self) -> bool {
+        match self.kind {
+            BoundaryKind::MacroUseOutOfLineMod => !self.cfg_dead,
+            BoundaryKind::MacroUseInlineMod => !self.cfg_dead && self.has_opaque_child,
+            _ => false,
         }
-        let mod_info = match item {
-            Item::Mod(module) => Some(BoundaryModInfo {
+    }
+
+    /// Whether this entry provides macro `name` at the enclosing textual
+    /// scope. Returns `Some(definite)` for a known matching provider
+    /// (`definite == false` for a conditional publication), or `None` when the
+    /// entry does not provide the name / is an opaque provider that may.
+    fn provides_name(&self, name: &str) -> Option<bool> {
+        if self.cfg_dead {
+            return None;
+        }
+        match self.kind {
+            BoundaryKind::MacroRules => {
+                (self.macro_name.as_deref() == Some(name)).then_some(!self.conditional)
+            }
+            BoundaryKind::MacroUseInlineMod => {
+                if let Some(pm) = self.published.iter().find(|pm| pm.name == name) {
+                    return Some(pm.definite);
+                }
+                // A known inline module with an opaque out-of-line macro-use
+                // child may also publish `name` from that child file.
+                self.has_opaque_child.then_some(false)
+            }
+            BoundaryKind::MacroUseOutOfLineMod => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// Strip the raw-identifier prefix from a macro name spelling. `r#stringify!`
+/// refers to the same `macro_rules! stringify` binding as `stringify!`
+/// (Codex High R14 P1-2).
+fn normalize_macro_ident(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
+/// Normalize a `proc_macro2::Ident` macro/rule name (the `Display` spelling of
+/// a raw identifier retains the `r#` prefix on both the token and syn paths).
+fn macro_ident_name(ident: &proc_macro2::Ident) -> String {
+    normalize_macro_ident(&ident.to_string()).to_string()
+}
+
+/// Recognize `#[macro_use]` directly and through `#[cfg_attr(pred, macro_use)]`
+/// payloads (recursively through nested cfg_attr chains). Returns
+/// `(present, conditional)`; `conditional` is true when the macro_use is
+/// reached through a configuration attribute or the item itself carries a
+/// direct `#[cfg(...)]` gate (Codex High R14 P1-3).
+fn has_macro_use_attr(attrs: &[Attribute]) -> (bool, bool) {
+    let mut present = false;
+    let mut conditional = false;
+    for attr in attrs {
+        if attr.path().is_ident("macro_use") {
+            present = true;
+        } else if attr.path().is_ident("cfg_attr") {
+            if meta_contains_macro_use(&attr.meta) {
+                present = true;
+                conditional = true;
+            }
+        } else if attr.path().is_ident("cfg") {
+            conditional = true;
+        }
+    }
+    (present, conditional)
+}
+
+/// Recursive meta walk looking for a `macro_use` attribute inside a
+/// `cfg_attr` payload chain.
+fn meta_contains_macro_use(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => path.is_ident("macro_use"),
+        Meta::List(list) => {
+            if list.path.is_ident("macro_use") {
+                return true;
+            }
+            if list.path.is_ident("cfg_attr") {
+                match crate::lints::parse_meta_entries(&list.tokens) {
+                    Ok(entries) => entries[1..].iter().any(meta_contains_macro_use),
+                    // Malformed meta: fall back to the raw spelling so a
+                    // `macro_use` payload is never silently missed.
+                    Err(_) => list.tokens.to_string().contains("macro_use"),
+                }
+            } else {
+                false
+            }
+        }
+        Meta::NameValue(_) => false,
+    }
+}
+
+/// Recursively collect the macro names published by an inline
+/// `#[macro_use] mod` body.
+///
+/// `chain_definite` is the definiteness of the enclosing module/macro_use
+/// chain (all gates unconditional and non-dead). Direct `macro_rules!` items
+/// and rules inside nested unconditional `#[macro_use]` inline modules are
+/// collected; rules inside plain nested modules are private and not published.
+/// `has_opaque_child` is set when a non-dead out-of-line `#[macro_use] mod
+/// child;` is encountered at any depth.
+fn collect_macro_use_published(
+    module: &syn::ItemMod,
+    chain_definite: bool,
+) -> (Vec<PublishedMacro>, bool) {
+    let mut by_name: BTreeMap<String, bool> = BTreeMap::new();
+    let mut opaque_child = false;
+    let Some((_, items)) = &module.content else {
+        // An out-of-line module declaration is opaque to the root source.
+        return (Vec::new(), true);
+    };
+    for item in items {
+        match item {
+            Item::Macro(macro_item) if macro_item.ident.is_some() => {
+                let name = macro_ident_name(macro_item.ident.as_ref().expect("guarded"));
+                let definite = chain_definite
+                    && !has_any_cfg_attr(&macro_item.attrs)
+                    && !cfg_is_provably_false(&macro_item.attrs);
+                by_name
+                    .entry(name)
+                    .and_modify(|d| *d |= definite)
+                    .or_insert(definite);
+            }
+            Item::Mod(child) => {
+                let (mu_present, mu_conditional) = has_macro_use_attr(&child.attrs);
+                let child_dead = cfg_is_provably_false(&child.attrs);
+                if child.content.is_none() {
+                    if mu_present && !child_dead {
+                        opaque_child = true;
+                    }
+                } else if mu_present {
+                    let child_chain = chain_definite
+                        && !mu_conditional
+                        && !has_any_cfg_attr(&child.attrs)
+                        && !child_dead;
+                    let (mut child_published, child_opaque) =
+                        collect_macro_use_published(child, child_chain);
+                    for pm in child_published.drain(..) {
+                        by_name
+                            .entry(pm.name)
+                            .and_modify(|d| *d |= pm.definite)
+                            .or_insert(pm.definite);
+                    }
+                    if child_opaque {
+                        opaque_child = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let published = by_name
+        .into_iter()
+        .map(|(name, definite)| PublishedMacro { name, definite })
+        .collect();
+    (published, opaque_child)
+}
+
+/// Build one [`BoundaryEntry`] for a top-level item at the given pre-item
+/// boundary rank.
+fn boundary_entry_for_item(source: &str, item: &Item, rank: usize) -> BoundaryEntry {
+    let tokens = normalize_item_tokens(source, item);
+    let label = item_label(item);
+    match item {
+        Item::Macro(macro_item) if macro_item.ident.is_some() => {
+            let name = macro_ident_name(macro_item.ident.as_ref().expect("guarded"));
+            let dead = cfg_is_provably_false(&macro_item.attrs);
+            let conditional = has_any_cfg_attr(&macro_item.attrs);
+            BoundaryEntry {
+                tokens,
+                label,
+                rank,
+                kind: BoundaryKind::MacroRules,
+                macro_name: Some(name.clone()),
+                mod_info: None,
+                published: vec![PublishedMacro {
+                    name,
+                    definite: !conditional && !dead,
+                }],
+                cfg_dead: dead,
+                conditional,
+                has_opaque_child: false,
+            }
+        }
+        Item::Mod(module) => {
+            let mod_info = Some(BoundaryModInfo {
                 name: module.ident.to_string(),
                 header_sig: mod_outer_header_signature(
                     source,
@@ -5594,17 +6060,70 @@ fn macro_boundary_sequence(source: &str, items: &[Item]) -> Vec<BoundaryEntry> {
                     &module.ident,
                 ),
                 is_out_of_line: module.content.is_none(),
-            }),
-            _ => None,
-        };
-        sequence.push(BoundaryEntry {
-            tokens: normalize_item_tokens(source, item),
-            label: item_label(item),
+            });
+            let (mu_present, mu_conditional) = has_macro_use_attr(&module.attrs);
+            if !mu_present {
+                return BoundaryEntry {
+                    tokens,
+                    label,
+                    rank,
+                    kind: BoundaryKind::PlainMod,
+                    macro_name: None,
+                    mod_info,
+                    published: Vec::new(),
+                    cfg_dead: false,
+                    conditional: false,
+                    has_opaque_child: false,
+                };
+            }
+            let dead = cfg_is_provably_false(&module.attrs);
+            let conditional = mu_conditional || has_any_cfg_attr(&module.attrs);
+            let (published, has_opaque_child) =
+                collect_macro_use_published(module, !conditional && !dead);
+            let kind = if module.content.is_none() {
+                BoundaryKind::MacroUseOutOfLineMod
+            } else {
+                BoundaryKind::MacroUseInlineMod
+            };
+            BoundaryEntry {
+                tokens,
+                label,
+                rank,
+                kind,
+                macro_name: None,
+                mod_info,
+                published,
+                cfg_dead: dead,
+                conditional,
+                has_opaque_child,
+            }
+        }
+        _ => BoundaryEntry {
+            tokens,
+            label,
             rank,
-            is_macro_rules,
-            macro_name,
-            mod_info,
-        });
+            kind: BoundaryKind::Other,
+            macro_name: None,
+            mod_info: None,
+            published: Vec::new(),
+            cfg_dead: false,
+            conditional: false,
+            has_opaque_child: false,
+        },
+    }
+}
+
+/// Build the boundary-rank sequence for a parsed source's top-level items.
+fn macro_boundary_sequence(source: &str, items: &[Item]) -> Vec<BoundaryEntry> {
+    let mut boundary_count = 0usize;
+    let mut sequence = Vec::with_capacity(items.len());
+    for item in items {
+        let rank = boundary_count;
+        let entry = boundary_entry_for_item(source, item, rank);
+        if entry.is_macro_boundary_slot() {
+            boundary_count += 1;
+        }
+        sequence.push(entry);
     }
     sequence
 }
@@ -5671,28 +6190,24 @@ fn macro_boundary_inline_mod_violations(
 
 /// Collect the names of ordinary macro invocations (`name!()` / `name!{}` /
 /// `name![]`) anywhere inside one top-level item. `macro_rules!` definitions
-/// themselves are excluded (their rule bodies are opaque token templates, not
-/// invocations at the enclosing scope).
+/// are modeled as lexical shadow frames and their arm RHS transcribers are
+/// scanned for indirect invocations (Codex High R14 P1-4a).
 ///
-/// Resolution modeling (Codex High R11 F3; Codex High R13 R12 Findings 1+2):
+/// Resolution modeling (Codex High R11 F3; R12 Findings 1+2; R14 P1-2/P2-1):
 /// - Only UNQUALIFIED single-segment paths are collected. `other::m!()`,
 ///   `crate::m!()` and leading-colon `::m!()` do not textually refer to a
-///   bare top-level `macro_rules! m` in the enclosing module, so reducing the
-///   last segment to `m` would falsely attribute the call to a same-named
-///   top-level binding that the move may relocate.
-/// - A lexical stack of `macro_rules!` name frames models textual shadowing:
-///   a `macro_rules! m` inside a function/block or a non-`#[macro_use]` inline
-///   module shadows the top-level `m` for the remainder of that scope; calls
-///   before the definition or after the scope exits still resolve to the
-///   outer binding and are collected. `#[macro_use]` inline modules publish
-///   their rules into the enclosing frame.
+///   bare top-level `macro_rules! m` in the enclosing module.
+/// - Raw identifiers (`r#stringify!`) normalize to their underlying name; the
+///   keyword denylist is applied to the RAW spelling so `if !(cond)` is
+///   skipped while the genuine raw-keyword macro `r#if!()` records `if`.
+/// - A lexical stack of `macro_rules!` name frames models textual shadowing.
 /// - A `macro_rules!` / `#[macro_use] mod` carrying ANY configuration gate
-///   (`#[cfg(...)]` or a cfg-introducing `#[cfg_attr(...)]`) does NOT create
-///   a definite shadow: when the predicate is false the item is absent and
-///   the outer binding remains live (Codex High R12 Finding 1).
-/// - Macro argument token streams are opaque to `syn`'s visitor, so nested
-///   calls such as `assert_eq!(m!(), 1)` and `outer!(inner!(m!()))` are
-///   scanned recursively (Codex High R12 Finding 2).
+///   does NOT create a definite shadow; provably-dead rules are skipped.
+/// - Macro argument token streams are parsed with four strategies (comma
+///   expression list, statement block, file item list, flat token fallback)
+///   so block-local `macro_rules!` shadows inside macro arguments are modeled
+///   (Codex High R14 P2-1); nested calls such as `assert_eq!(m!(), 1)` and
+///   `outer!(inner!(m!()))` are reached.
 struct MacroInvocationNameCollector {
     names: Vec<String>,
     scopes: Vec<BTreeSet<String>>,
@@ -5713,6 +6228,9 @@ const MACRO_TOKEN_SYNTAX_KEYWORDS: &[&str] = &[
     "else",
 ];
 
+/// Maximum recursion depth for the flat token-tree fallback walk.
+const MACRO_ARG_SCAN_MAX_DEPTH: u32 = 64;
+
 impl MacroInvocationNameCollector {
     fn new() -> Self {
         Self {
@@ -5725,34 +6243,70 @@ impl MacroInvocationNameCollector {
         self.scopes.iter().any(|frame| frame.contains(name))
     }
 
-    /// Record one unqualified invocation name at the current lexical scope,
-    /// honoring the shadow stack and deduplicating repeated mentions.
-    fn record_name(&mut self, name: &str) {
-        if MACRO_TOKEN_SYNTAX_KEYWORDS.contains(&name) {
+    /// Record one invocation whose head spelling is the raw `Ident` display
+    /// (possibly carrying an `r#` prefix). Keyword filtering uses the raw
+    /// spelling first; a raw-keyword genuine macro (`r#if!`) bypasses the
+    /// keyword denylist after normalization (Codex High R14 P1-2).
+    fn record_invocation_raw(&mut self, raw_name: &str) {
+        let is_raw_ident = raw_name.starts_with("r#");
+        let normalized = normalize_macro_ident(raw_name);
+        if !is_raw_ident && MACRO_TOKEN_SYNTAX_KEYWORDS.contains(&normalized) {
             return;
         }
-        if !self.name_is_shadowed(name) && !self.names.iter().any(|existing| existing == name) {
-            self.names.push(name.to_string());
+        if self.name_is_shadowed(normalized) {
+            return;
+        }
+        if !self.names.iter().any(|existing| existing == normalized) {
+            self.names.push(normalized.to_string());
         }
     }
 
-    /// Recursively scan an opaque macro argument token stream for nested
-    /// macro invocations (Codex High R12 Finding 2).
-    ///
-    /// The flat token walk recognizes three shapes at each index:
-    /// 1. a nested `macro_rules! <ident> <Group>` template — its rule body is
-    ///    a template and is skipped entirely (never walked, never inserted
-    ///    into a scope);
-    /// 2. a macro invocation `Ident ! Alone Group` (all of `m!(...)`,
-    ///    `m![...]`, `m!{...}` tokenize this way), excluding control-flow
-    ///    keyword forms such as `if !(cond)`;
-    /// 3. qualification via an immediately preceding `::` pair
-    ///    (`other::m!()`, `crate::m!()`, `::m!()`), which is not a bare
-    ///    reference to an enclosing top-level binding.
-    ///
-    /// Every `Group` stream is recursed into in order so calls nested inside
-    /// macro arguments are reached.
-    fn collect_token_stream_macro_invocations(&mut self, stream: TokenStream) {
+    /// Parse-and-visit one opaque macro argument token stream using the
+    /// prescribed four strategies (Codex High R14 P2-1).
+    fn collect_macro_arg_invocations(&mut self, stream: TokenStream, depth: u32) {
+        if depth > MACRO_ARG_SCAN_MAX_DEPTH {
+            return;
+        }
+        // Strategy 1: comma-separated expressions (`assert_eq!(a, b)`,
+        // `assert_eq!({ ... }, 2)`). syn 3 no longer implements `Parse` for
+        // `Punctuated` directly; `parse_terminated` is the equivalent entry.
+        let comma_exprs = syn::parse::Parser::parse2(
+            |input: syn::parse::ParseStream| {
+                syn::punctuated::Punctuated::<Expr, syn::token::Comma>::parse_terminated(input)
+            },
+            stream.clone(),
+        );
+        if let Ok(exprs) = comma_exprs {
+            for expr in &exprs {
+                visit::visit_expr(self, expr);
+            }
+            return;
+        }
+        // Strategy 2: a statement sequence (block-within).
+        if let Ok(stmts) = syn::parse::Parser::parse2(syn::Block::parse_within, stream.clone()) {
+            self.scopes.push(BTreeSet::new());
+            for stmt in &stmts {
+                visit::visit_stmt(self, stmt);
+            }
+            self.scopes.pop();
+            return;
+        }
+        // Strategy 3: a full item sequence (file).
+        if let Ok(file) = syn::parse2::<syn::File>(stream.clone()) {
+            self.scopes.push(BTreeSet::new());
+            for item in &file.items {
+                visit::visit_item(self, item);
+            }
+            self.scopes.pop();
+            return;
+        }
+        // Strategy 4: flat token-tree fallback with block-aware brace groups.
+        self.collect_token_stream_flat(stream, depth);
+    }
+
+    /// Flat recursive token walk for streams that are not valid Rust AST
+    /// (macro templates with metavariables, `$x!()` calls, ...).
+    fn collect_token_stream_flat(&mut self, stream: TokenStream, depth: u32) {
         let trees: Vec<TokenTree> = stream.into_iter().collect();
         let mut i = 0usize;
         while i < trees.len() {
@@ -5762,16 +6316,37 @@ impl MacroInvocationNameCollector {
                 i += 4;
                 continue;
             }
-            if let Some(name) = Self::macro_invocation_ident_at(&trees, i) {
+            if let Some(raw_name) = Self::macro_invocation_raw_name_at(&trees, i) {
+                // A metavariable call `$x!()` has a `$` punct immediately
+                // before the head ident and is not a real invocation.
+                let is_metavar =
+                    i >= 1 && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == '$');
+                // Qualification via an immediately preceding `::` pair
+                // (`other::m!()`, `crate::m!()`, `::m!()`).
                 let qualified = i >= 2
                     && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == ':' && p.spacing() == proc_macro2::Spacing::Joint)
                     && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == ':' && p.spacing() == proc_macro2::Spacing::Alone);
-                if !qualified {
-                    self.record_name(&name.to_string());
+                if !is_metavar && !qualified {
+                    self.record_invocation_raw(&raw_name);
                 }
             }
             if let TokenTree::Group(group) = &trees[i] {
-                self.collect_token_stream_macro_invocations(group.stream());
+                match group.delimiter() {
+                    Delimiter::Brace => {
+                        // Model a brace group as a block so block-local
+                        // `macro_rules!` shadows are registered (P2-1).
+                        let block_stream = TokenStream::from(TokenTree::Group(group.clone()));
+                        if let Ok(block) = syn::parse2::<syn::Block>(block_stream) {
+                            self.visit_block(&block);
+                        } else {
+                            self.collect_macro_arg_invocations(group.stream(), depth + 1);
+                        }
+                    }
+                    Delimiter::Parenthesis | Delimiter::Bracket => {
+                        self.collect_macro_arg_invocations(group.stream(), depth + 1);
+                    }
+                    Delimiter::None => {}
+                }
             }
             i += 1;
         }
@@ -5796,9 +6371,9 @@ impl MacroInvocationNameCollector {
             && matches!(trees.get(i + 3), Some(TokenTree::Group(_)))
     }
 
-    /// Return the invocation name when `trees[i]` starts an
+    /// Return the raw head spelling when `trees[i]` starts an
     /// `Ident ! Alone Group` macro invocation at this stream level.
-    fn macro_invocation_ident_at(trees: &[TokenTree], i: usize) -> Option<proc_macro2::Ident> {
+    fn macro_invocation_raw_name_at(trees: &[TokenTree], i: usize) -> Option<String> {
         let TokenTree::Ident(ident) = trees.get(i)? else {
             return None;
         };
@@ -5808,7 +6383,7 @@ impl MacroInvocationNameCollector {
         if bang.as_char() != '!' || bang.spacing() != proc_macro2::Spacing::Alone {
             return None;
         }
-        matches!(trees.get(i + 2), Some(TokenTree::Group(_))).then(|| ident.clone())
+        matches!(trees.get(i + 2), Some(TokenTree::Group(_))).then(|| ident.to_string())
     }
 }
 
@@ -5823,21 +6398,18 @@ impl<'ast> Visit<'ast> for MacroInvocationNameCollector {
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         // `#[macro_use] mod m { macro_rules! x { ... } }` publishes the
-        // rules into the enclosing scope: let definitions land in the
-        // current top frame instead of a private module frame. A cfg gate
-        // on the module (direct `#[cfg(...)]` or a cfg-introducing
-        // `#[cfg_attr(...)]`) makes the publication conditional: when the
-        // gate is false the module and its rules are absent, so it must not
-        // shadow the outer binding (Codex High R12 Finding 1). A gated
-        // `#[cfg(any())] #[macro_use] mod inner { ... }` therefore gets a
-        // private frame that is popped after the body is visited and cannot
-        // leak or shadow `m` at the enclosing call site.
-        let publish_macro_use = node
-            .attrs
-            .iter()
-            .any(|attr| attr.path().is_ident("macro_use"))
-            && !has_any_cfg_attr(&node.attrs);
-        if publish_macro_use {
+        // rules into the enclosing scope: definitions land in the current
+        // top frame instead of a private module frame. A cfg gate on the
+        // module (direct `#[cfg(...)]`, a cfg-introducing `#[cfg_attr(...)]`,
+        // or a `#[cfg_attr(pred, macro_use)]` wrapper) makes the publication
+        // conditional/opaque: use a private frame that is popped after the
+        // body so the module's rules cannot definitively shadow the enclosing
+        // call site (Codex High R12 Finding 1; R14 P1-3).
+        let (macro_use_present, macro_use_conditional) = has_macro_use_attr(&node.attrs);
+        let dead = cfg_is_provably_false(&node.attrs);
+        let publish_definite =
+            macro_use_present && !macro_use_conditional && !has_any_cfg_attr(&node.attrs) && !dead;
+        if publish_definite {
             visit::visit_item_mod(self, node);
         } else {
             self.scopes.push(BTreeSet::new());
@@ -5848,34 +6420,51 @@ impl<'ast> Visit<'ast> for MacroInvocationNameCollector {
 
     fn visit_item_macro(&mut self, item_mac: &'ast syn::ItemMacro) {
         // A `macro_rules! name { ... }` item DEFINES a rule in the active
-        // lexical frame; its token body is a template and must not be walked
-        // as enclosing-scope invocations.
+        // lexical frame. Its arm RHS transcribers are scanned for indirect
+        // invocations (Codex High R14 P1-4a); the LHS matchers are templates.
         if !item_mac.mac.path.is_ident("macro_rules") {
             visit::visit_item_macro(self, item_mac);
             return;
         }
-        // A configuration-gated local definition is not a definite shadow:
-        // if the cfg predicate is false the outer binding stays live (Codex
-        // High R12 Finding 1). Only an ungated rule inserts its name into the
-        // active frame.
-        if has_any_cfg_attr(&item_mac.attrs) {
+        // A provably-dead definition is absent from the compiled source: no
+        // shadow and no RHS calls.
+        if cfg_is_provably_false(&item_mac.attrs) {
             return;
         }
-        if let (Some(ident), Some(frame)) = (&item_mac.ident, self.scopes.last_mut()) {
-            frame.insert(ident.to_string());
+        let gated = has_any_cfg_attr(&item_mac.attrs);
+        let own_name = item_mac.ident.as_ref().map(macro_ident_name);
+        // An ungated rule inserts its normalized name into the active frame
+        // (persists for later sibling calls in this scope). A conditional
+        // rule shadows only while its own RHS is scanned (self-recursion).
+        let mut inserted_for_rhs_only = false;
+        if let (Some(name), Some(frame)) = (own_name.as_ref(), self.scopes.last_mut()) {
+            if gated {
+                frame.insert(name.clone());
+                inserted_for_rhs_only = true;
+            } else {
+                frame.insert(name.clone());
+            }
+        }
+        for rhs in macro_rules_rhs_streams(item_mac.mac.tokens.clone()) {
+            self.collect_macro_arg_invocations(rhs, 0);
+        }
+        if inserted_for_rhs_only
+            && let (Some(name), Some(frame)) = (own_name.as_ref(), self.scopes.last_mut())
+        {
+            frame.remove(name);
         }
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         let unqualified = mac.path.leading_colon.is_none() && mac.path.segments.len() == 1;
         if unqualified {
-            let name = mac.path.segments[0].ident.to_string();
-            self.record_name(&name);
+            let raw_name = mac.path.segments[0].ident.to_string();
+            self.record_invocation_raw(&raw_name);
         }
-        // Codex High R12 Finding 2: syn does not visit macro token streams,
-        // so recursively scan the arguments for nested invocations before
-        // delegating (the default visitor only walks the path).
-        self.collect_token_stream_macro_invocations(mac.tokens.clone());
+        // Codex High R12 Finding 2 / R14 P2-1: syn does not visit macro
+        // token streams, so parse/scan the arguments for nested invocations
+        // before delegating (the default visitor only walks the path).
+        self.collect_macro_arg_invocations(mac.tokens.clone(), 0);
         visit::visit_macro(self, mac);
     }
 }
@@ -5886,47 +6475,244 @@ fn macro_invocation_names(item: &Item) -> Vec<String> {
     collector.names
 }
 
-/// Nearest preceding top-level `macro_rules!` occurrence named `name` before
-/// sequence position `before_pos` (textual shadowing resolution order).
-fn nearest_preceding_macro_binding(
+/// Extract every arm RHS transcriber token stream from a `macro_rules!`
+/// body: each top-level Group immediately following the `=>` arrow
+/// (`Punct('=', Joint)` + `Punct('>', Alone)`). LHS matcher groups are never
+/// returned, so metavariable patterns are not scanned as call sites.
+fn macro_rules_rhs_streams(body: TokenStream) -> Vec<TokenStream> {
+    let trees: Vec<TokenTree> = body.into_iter().collect();
+    let mut rhs_streams = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < trees.len() {
+        let is_arrow = matches!(&trees[i], TokenTree::Punct(p) if p.as_char() == '=' && p.spacing() == proc_macro2::Spacing::Joint)
+            && matches!(&trees[i + 1], TokenTree::Punct(p) if p.as_char() == '>' && p.spacing() == proc_macro2::Spacing::Alone);
+        if is_arrow {
+            if let TokenTree::Group(group) = &trees[i + 2] {
+                rhs_streams.push(group.stream());
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    rhs_streams
+}
+
+/// Collect the invocation names inside a retained top-level `macro_rules!`
+/// rule's arm RHS transcribers, with the rule's own normalized name placed in
+/// the shadow frame so direct self-recursion (`wrap!($x)` in `wrap`'s RHS)
+/// is not reported as an external binding (Codex High R14 P1-4a).
+fn macro_rules_rhs_invocation_names(rule: &syn::ItemMacro, own_name: &str) -> Vec<String> {
+    let mut collector = MacroInvocationNameCollector::new();
+    if let Some(frame) = collector.scopes.last_mut() {
+        frame.insert(normalize_macro_ident(own_name).to_string());
+    }
+    for rhs in macro_rules_rhs_streams(rule.mac.tokens.clone()) {
+        collector.collect_macro_arg_invocations(rhs, 0);
+    }
+    collector.names
+}
+
+/// All preceding providers of macro `name` before sequence position
+/// `before_pos`, in ascending source order, plus whether the walk reached an
+/// unconditional definite provider that stops the backward resolution
+/// (Codex High R14 P1-1).
+struct PrecedingBindings {
+    /// Base/head sequence positions of every matching provider encountered
+    /// (conditional non-dead providers and opaque macro-use modules are
+    /// included; the nearest unconditional definite provider is included and
+    /// stops the walk).
+    providers: Vec<usize>,
+    /// True when an unconditional, provably-live definite provider was found.
+    has_unconditional: bool,
+}
+
+/// Walk backward from `before_pos` collecting every possible textual provider
+/// of `name`. Provably-dead entries are skipped; conditional non-dead
+/// `macro_rules!` and opaque/conditional `#[macro_use]` modules are recorded
+/// and the walk continues to earlier providers; only an unconditional
+/// definite provider stops it.
+fn possible_preceding_macro_bindings(
     sequence: &[BoundaryEntry],
     before_pos: usize,
     name: &str,
-) -> Option<usize> {
-    sequence
-        .iter()
-        .enumerate()
-        .take(before_pos)
-        .filter(|(_, entry)| entry.is_macro_rules && entry.macro_name.as_deref() == Some(name))
-        .map(|(pos, _)| pos)
-        .next_back()
+) -> PrecedingBindings {
+    let mut providers_desc = Vec::new();
+    let mut has_unconditional = false;
+    for pos in (0..before_pos).rev() {
+        let entry = &sequence[pos];
+        if entry.cfg_dead {
+            continue;
+        }
+        let Some(definite) = entry.provides_name(name) else {
+            continue;
+        };
+        providers_desc.push(pos);
+        if definite {
+            has_unconditional = true;
+            break;
+        }
+    }
+    providers_desc.reverse();
+    PrecedingBindings {
+        providers: providers_desc,
+        has_unconditional,
+    }
+}
+
+/// True when a kept item is an opaque macro consumer whose unchanged contents
+/// may depend on macros provided earlier in the root source (Codex High R14
+/// P1-4b): a non-dead out-of-line `mod;`, an inline module recursively
+/// containing a non-dead out-of-line child module at any depth, or any item
+/// whose collected unshadowed invocations include `include!`.
+fn item_has_opaque_macro_consumer(item: &Item) -> bool {
+    match item {
+        Item::Mod(module) => {
+            if module.content.is_none() {
+                !cfg_is_provably_false(&module.attrs)
+            } else {
+                mod_contains_nondead_out_of_line_child(module)
+            }
+        }
+        other => macro_invocation_names(other)
+            .iter()
+            .any(|name| name == "include"),
+    }
+}
+
+/// Recursive check for any non-dead out-of-line `mod child;` inside an inline
+/// module tree (any depth).
+fn mod_contains_nondead_out_of_line_child(module: &syn::ItemMod) -> bool {
+    let Some((_, items)) = &module.content else {
+        return false;
+    };
+    items.iter().any(|item| match item {
+        Item::Mod(child) => {
+            if child.content.is_none() {
+                !cfg_is_provably_false(&child.attrs)
+            } else {
+                mod_contains_nondead_out_of_line_child(child)
+            }
+        }
+        _ => false,
+    })
+}
+
+/// Adjudicate one collected invocation name at a paired kept context using the
+/// P1-1 provider-set survival/equality rule. Returns the violations for this
+/// single name/context. `wildcard` marks the conservative opaque-consumer pass
+/// (message lead differs).
+#[allow(clippy::too_many_arguments)]
+fn adjudicate_macro_name_at(
+    base_sequence: &[BoundaryEntry],
+    head_sequence: &[BoundaryEntry],
+    base_to_head_provider: &BTreeMap<usize, usize>,
+    b_idx: usize,
+    h_idx: usize,
+    label: &str,
+    name: &str,
+    wildcard: bool,
+) -> Vec<MoveViolation> {
+    let lead = if wildcard {
+        format!("opaque macro consumer `{label}` may indirectly use macro `{name}`")
+    } else {
+        format!("kept item `{label}` invokes macro `{name}`")
+    };
+    let base_bindings = possible_preceding_macro_bindings(base_sequence, b_idx, name);
+    let head_bindings = possible_preceding_macro_bindings(head_sequence, h_idx, name);
+
+    // Case 1: no preceding provider in base. A newly appearing head provider
+    // is the R13 F3 new-shadow crossing, rejected in every retention mode.
+    if base_bindings.providers.is_empty() {
+        if !head_bindings.providers.is_empty() {
+            return vec![MoveViolation {
+                location: "head".to_string(),
+                message: format!(
+                    "{lead} which had no preceding top-level macro provider in base, but is \
+                     newly shadowed at head provider position(s) {:?}; crossed a `macro_rules!` \
+                     boundary during the move",
+                    head_bindings.providers
+                ),
+            }];
+        }
+        return Vec::new();
+    }
+
+    // Rule 1: every base provider occurrence must survive retention and map to
+    // a head provider slot under this assignment.
+    let mut expected_head = Vec::with_capacity(base_bindings.providers.len());
+    let mut unmapped = Vec::new();
+    for b_pos in &base_bindings.providers {
+        match base_to_head_provider.get(b_pos) {
+            Some(h_pos) => expected_head.push(*h_pos),
+            None => unmapped.push(*b_pos),
+        }
+    }
+    if !unmapped.is_empty() {
+        return vec![MoveViolation {
+            location: "head".to_string(),
+            message: format!(
+                "{lead}; the base binding (macro_rules provider occurrence at top-level \
+                 position(s) {unmapped:?}) is moved out of the retained head source under this \
+                 retention assignment; the invocation would resolve to a different definition \
+                 after the move"
+            ),
+        }];
+    }
+
+    // Rule 2: the verbatim head resolution must be exactly the mapped provider
+    // set with the same unconditional/conditional structure.
+    if head_bindings.providers.is_empty() {
+        return vec![MoveViolation {
+            location: "head".to_string(),
+            message: format!(
+                "{lead} but no preceding macro provider for `{name}` is visible at its head \
+                 position; the retained definition identity does not match the base resolution"
+            ),
+        }];
+    }
+    // An inline `#[macro_use] mod` extracted to a paired out-of-line
+    // `#[macro_use] mod;` is modeled opaque on the head side (the child file is
+    // outside the root source), but the extraction pairing carries the verified
+    // identical header/body identity, so inherit the base provider's
+    // definiteness when comparing the stop-structure flag.
+    let head_effective_unconditional = head_bindings.providers.iter().any(|h_pos| {
+        if head_sequence[*h_pos].provides_name(name) == Some(true) {
+            return true;
+        }
+        base_to_head_provider.iter().any(|(b_pos, mapped_h)| {
+            *mapped_h == *h_pos && base_sequence[*b_pos].provides_name(name) == Some(true)
+        })
+    });
+    if head_bindings.providers != expected_head
+        || head_effective_unconditional != base_bindings.has_unconditional
+    {
+        return vec![MoveViolation {
+            location: "head".to_string(),
+            message: format!(
+                "{lead} that resolves to base provider occurrence(s) {:?} (mapped to head \
+                 position(s) {expected_head:?}) but the verbatim head resolution is provider(s) \
+                 {:?} (unconditional structure base={}, head={}; retention identity mismatch \
+                 across the macro boundary",
+                base_bindings.providers,
+                head_bindings.providers,
+                base_bindings.has_unconditional,
+                head_effective_unconditional
+            ),
+        }];
+    }
+    Vec::new()
 }
 
 /// Phase 1 of the P1-7/P1-9 boundary check, made RETENTION-AWARE inside the
-/// match pipeline (Codex High R11 Finding 2).
-///
-/// The old checker compared every paired kept item's raw base macro rank with
-/// its raw head rank before the retention-subset search knew which token-
-/// identical base `macro_rules!` occurrences stayed in the head and which
-/// moved into added files. In the Codex fixture a kept `g` sits after the
-/// SECOND of two identical macros in base (raw rank 2) but after the single
-/// retained macro in head (rank 1), so the early raw comparison vetoed the
-/// valid suffix-retention assignment before the search could try it.
+/// match pipeline (Codex High R11 Finding 2) and extended with the R14
+/// macro-use provider model, raw-ident normalization, indirect RHS calls and
+/// the opaque-consumer wildcard check (Codex High R14 P1-1..P1-4).
 ///
 /// `retention = None` runs the greedy first-fit mapping and reproduces the
 /// historical raw rank comparison and violation wording exactly (the greedy
 /// failure still carries the `macro_rules!` marker that triggers the subset
-/// search). `Some(candidate)` evaluates one enumerated subset:
-///
-/// 1. each base macro occurrence's retained/removed status comes from the
-///    candidate's forced sets (uncontrolled macros fall back to first-fit);
-/// 2. kept items' compared base rank counts only RETAINED preceding macros;
-/// 3. the invocation-identity rule: for each macro invocation in a paired
-///    kept item whose name has a top-level base binding, the base binding
-///    occurrence must be retained and must map (sorted retained base macro
-///    slots -> sorted head macro slots) to exactly the head occurrence the
-///    verbatim head invocation resolves to. A moved-out binding or a different
-///    retained duplicate rejects this candidate.
+/// search). `Some(candidate)` evaluates one enumerated subset.
 #[allow(clippy::too_many_lines)]
 fn macro_boundary_kept_rank_violations(
     base_source: &str,
@@ -5941,8 +6727,12 @@ fn macro_boundary_kept_rank_violations(
     };
     let base_sequence = macro_boundary_sequence(base_source, &base_file.items);
     let head_sequence = macro_boundary_sequence(head_source, &head_file.items);
-    if !base_sequence.iter().any(|entry| entry.is_macro_rules)
-        && !head_sequence.iter().any(|entry| entry.is_macro_rules)
+    if !base_sequence
+        .iter()
+        .any(BoundaryEntry::is_macro_boundary_slot)
+        && !head_sequence
+            .iter()
+            .any(BoundaryEntry::is_macro_boundary_slot)
     {
         return Vec::new();
     }
@@ -5967,10 +6757,11 @@ fn macro_boundary_kept_rank_violations(
         pair[b_idx] = Some(head_pos);
     }
 
-    // Retention status of every base macro occurrence under this evaluation.
+    // Retention status of every base macro_rules occurrence under this
+    // evaluation.
     let mut base_macro_retained: BTreeMap<usize, bool> = BTreeMap::new();
     for (b_idx, entry) in base_sequence.iter().enumerate() {
-        if !entry.is_macro_rules {
+        if entry.kind != BoundaryKind::MacroRules {
             continue;
         }
         let retained = match retention {
@@ -5988,17 +6779,10 @@ fn macro_boundary_kept_rank_violations(
         base_macro_retained.insert(b_idx, retained);
     }
 
-    // Strict positional identity between the retained base macro sequence and
-    // the head macro sequence, for BOTH retention modes (`None` greedy and
-    // `Some(candidate)` subset evaluation). The first-fit token pairing above
-    // is only a pairing hint: when a retained macro is interleaved with moved
-    // duplicates, sorted retained slots can silently line up against the wrong
-    // head occurrence (or a token-different one). The sorted retained base
-    // macro slots must zip 1-to-1 with the sorted head macro slots and carry
-    // identical normalized tokens; every mismatch is a retained
-    // `macro_rules!` crossing a `macro_rules!` boundary / being reordered
-    // relative to the other retained definitions (Codex High R11 F1).
     let mut violations = Vec::new();
+
+    // Strict positional identity between the retained base macro_rules
+    // sequence and the head macro_rules sequence (R11 F1).
     let retained_base_macros: Vec<usize> = base_macro_retained
         .iter()
         .filter_map(|(b_idx, kept)| (*kept).then_some(*b_idx))
@@ -6006,7 +6790,7 @@ fn macro_boundary_kept_rank_violations(
     let head_macros: Vec<usize> = head_sequence
         .iter()
         .enumerate()
-        .filter_map(|(h_idx, entry)| entry.is_macro_rules.then_some(h_idx))
+        .filter_map(|(h_idx, entry)| (entry.kind == BoundaryKind::MacroRules).then_some(h_idx))
         .collect();
     if retained_base_macros.len() != head_macros.len() {
         violations.push(MoveViolation {
@@ -6021,9 +6805,7 @@ fn macro_boundary_kept_rank_violations(
         });
     }
 
-    // Identity map: base macro occurrence position -> head macro slot position
-    // that the retained definition occupies in this evaluation, built from the
-    // same paired retained sequence used by the slot identity check.
+    // Identity map: base macro_rules position -> head macro slot position.
     let mut base_to_head_macro: BTreeMap<usize, usize> = BTreeMap::new();
     for (slot, (b_idx, h_idx)) in retained_base_macros
         .iter()
@@ -6052,11 +6834,127 @@ fn macro_boundary_kept_rank_violations(
         base_to_head_macro.insert(*b_idx, *h_idx);
     }
 
-    // Rank comparison for paired kept non-macro items. A candidate-forced
-    // removed macro is a moved item and is adjudicated by the moved-body rank
-    // gates; macro entries themselves are covered by the identity map.
+    // P1-3 pairing layer for `#[macro_use]` modules: token-identical pairs
+    // (unchanged inline blocks or out-of-line declarations) plus in-place
+    // extraction pairs base inline `#[macro_use] mod a {…}` <-> head
+    // out-of-line `#[macro_use] mod a;` matched by name and header signature.
+    let mut macro_use_pair: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut used_head_macro_use = vec![false; head_sequence.len()];
+    for (b_idx, h_idx) in pair.iter().enumerate() {
+        if let Some(h) = h_idx
+            && base_sequence[b_idx].kind.is_macro_use()
+            && head_sequence[*h].kind.is_macro_use()
+        {
+            macro_use_pair.insert(b_idx, *h);
+            used_head_macro_use[*h] = true;
+        }
+    }
     for (b_idx, base_entry) in base_sequence.iter().enumerate() {
-        if base_entry.is_macro_rules {
+        if base_entry.kind != BoundaryKind::MacroUseInlineMod || macro_use_pair.contains_key(&b_idx)
+        {
+            continue;
+        }
+        let Some(base_info) = &base_entry.mod_info else {
+            continue;
+        };
+        let Some(h_idx) = head_sequence
+            .iter()
+            .enumerate()
+            .find_map(|(h, head_entry)| {
+                if used_head_macro_use[h] || head_entry.kind != BoundaryKind::MacroUseOutOfLineMod {
+                    return None;
+                }
+                let head_info = head_entry.mod_info.as_ref()?;
+                (head_info.name == base_info.name && head_info.header_sig == base_info.header_sig)
+                    .then_some(h)
+            })
+        else {
+            continue;
+        };
+        used_head_macro_use[h_idx] = true;
+        macro_use_pair.insert(b_idx, h_idx);
+    }
+
+    // Sorted retained macro-use boundaries zip 1-to-1 with sorted head
+    // macro-use boundaries; token identity (or name+header for extraction
+    // pairs) must hold. Swapping two `#[macro_use] mod a`/`b` slots fails.
+    let retained_base_macro_use: Vec<usize> = macro_use_pair.keys().copied().collect();
+    let head_macro_use: Vec<usize> = head_sequence
+        .iter()
+        .enumerate()
+        .filter_map(|(h_idx, entry)| entry.kind.is_macro_use().then_some(h_idx))
+        .collect();
+    if retained_base_macro_use.len() != head_macro_use.len() {
+        violations.push(MoveViolation {
+            location: "head".to_string(),
+            message: format!(
+                "retained `#[macro_use]` module sequence length mismatch: {} retained base \
+                 macro-use slot(s) but {} head macro-use slot(s); a `#[macro_use]` module crossed \
+                 a `macro_rules!` boundary during the move",
+                retained_base_macro_use.len(),
+                head_macro_use.len()
+            ),
+        });
+    }
+    for (slot, (b_idx, h_idx)) in retained_base_macro_use
+        .iter()
+        .zip(head_macro_use.iter())
+        .enumerate()
+    {
+        let base_entry = &base_sequence[*b_idx];
+        let head_entry = &head_sequence[*h_idx];
+        let identity_ok = if base_entry.kind == BoundaryKind::MacroUseInlineMod
+            && head_entry.kind == BoundaryKind::MacroUseOutOfLineMod
+        {
+            match (&base_entry.mod_info, &head_entry.mod_info) {
+                (Some(bm), Some(hm)) => bm.name == hm.name && bm.header_sig == hm.header_sig,
+                _ => false,
+            }
+        } else {
+            base_entry.tokens == head_entry.tokens
+        };
+        if !identity_ok {
+            let base_name = base_entry
+                .mod_info
+                .as_ref()
+                .map_or_else(|| base_entry.label.clone(), |m| m.name.clone());
+            let head_name = head_entry
+                .mod_info
+                .as_ref()
+                .map_or_else(|| head_entry.label.clone(), |m| m.name.clone());
+            violations.push(MoveViolation {
+                location: "head".to_string(),
+                message: format!(
+                    "retained `#[macro_use]` module `{base_name}` crossed a `macro_rules!` \
+                     boundary (macro-use slot {slot}: base position {b_idx} -> head position \
+                     {h_idx}, head module `{head_name}`; module identity/order differs); macro-use \
+                     module order changes textual macro publication"
+                ),
+            });
+        }
+    }
+
+    // Combined provider map for the P1-1 adjudication.
+    let mut base_to_head_provider: BTreeMap<usize, usize> = BTreeMap::new();
+    for (b, h) in &base_to_head_macro {
+        base_to_head_provider.insert(*b, *h);
+    }
+    for (b, h) in &macro_use_pair {
+        base_to_head_provider.insert(*b, *h);
+    }
+
+    // Retention status of every boundary slot for adjusted rank counting.
+    let mut base_boundary_retained: BTreeMap<usize, bool> = BTreeMap::new();
+    for (b, retained) in &base_macro_retained {
+        base_boundary_retained.insert(*b, *retained);
+    }
+    for b in macro_use_pair.keys() {
+        base_boundary_retained.insert(*b, true);
+    }
+
+    // Rank comparison for paired kept non-boundary items.
+    for (b_idx, base_entry) in base_sequence.iter().enumerate() {
+        if base_entry.is_macro_boundary_slot() {
             continue;
         }
         let Some(h_idx) = pair[b_idx] else {
@@ -6070,7 +6968,7 @@ fn macro_boundary_kept_rank_violations(
                 .enumerate()
                 .take(b_idx)
                 .filter(|(p, entry)| {
-                    entry.is_macro_rules && base_macro_retained.get(p) == Some(&true)
+                    entry.is_macro_boundary_slot() && base_boundary_retained.get(p) == Some(&true)
                 })
                 .count(),
         };
@@ -6086,11 +6984,11 @@ fn macro_boundary_kept_rank_violations(
         }
     }
 
-    // Invocation-identity strengthening. Paired items have byte-identical
-    // normalized token vectors on both sides, so the invocation name set is
-    // the same; only the surrounding macro occurrence layout can differ.
+    // Invocation-identity strengthening for paired kept ordinary items. Paired
+    // items have byte-identical normalized token vectors on both sides, so the
+    // invocation name set is the same; only the surrounding layout differs.
     for (b_idx, base_entry) in base_sequence.iter().enumerate() {
-        if base_entry.is_macro_rules {
+        if base_entry.is_macro_boundary_slot() {
             continue;
         }
         let Some(h_idx) = pair[b_idx] else {
@@ -6100,84 +6998,166 @@ fn macro_boundary_kept_rank_violations(
             continue;
         };
         for name in macro_invocation_names(base_item) {
-            // Only adjudicate names bound by a top-level `macro_rules!` in
-            // this source; imported/other-file macros are outside this gate.
-            let Some(base_binding) = nearest_preceding_macro_binding(&base_sequence, b_idx, &name)
-            else {
-                // Codex High R12 Finding 3: the call had NO preceding
-                // top-level `macro_rules! name` in base (the definition sat
-                // later, or only a same-named local/conditional binding
-                // existed). Moving an unrelated EARLIER rule out can preserve
-                // the raw rank while a retained `macro_rules! name` moves
-                // ahead of the call in head and newly shadows its binding.
-                // The retained-slot zip still passes (retained rule order is
-                // preserved), so the old `continue` missed the crossing. When
-                // head now has a preceding binding, reject in BOTH retention
-                // modes (this branch is mode-independent).
-                if let Some(head_binding) =
-                    nearest_preceding_macro_binding(&head_sequence, h_idx, &name)
-                {
-                    violations.push(MoveViolation {
-                        location: "head".to_string(),
-                        message: format!(
-                            "kept item `{}` invokes macro `{name}` which had no preceding top-level \
-                             `macro_rules! {name}` definition in base, but is newly shadowed at head \
-                             position {head_binding}; crossed a `macro_rules!` boundary",
-                            base_entry.label
-                        ),
-                    });
-                }
-                continue;
-            };
-            if base_macro_retained.get(&base_binding) != Some(&true) {
-                violations.push(MoveViolation {
-                    location: "head".to_string(),
-                    message: format!(
-                        "kept item `{}` invokes macro `{name}` whose base binding \
-                         (macro_rules occurrence at top-level position {base_binding}) is moved out \
-                         of the retained head source under this retention assignment; the invocation \
-                         would resolve to a different definition after the move",
-                        base_entry.label
-                    ),
-                });
+            violations.extend(adjudicate_macro_name_at(
+                &base_sequence,
+                &head_sequence,
+                &base_to_head_provider,
+                b_idx,
+                h_idx,
+                &base_entry.label,
+                &name,
+                false,
+            ));
+        }
+    }
+
+    // P1-4a: indirect invocations inside retained top-level macro_rules arm
+    // RHS transcribers, with the rule's own name shadowed for recursion.
+    for (b_idx, h_idx) in &base_to_head_macro {
+        let Some(Item::Macro(mac_item)) = base_file.items.get(*b_idx) else {
+            continue;
+        };
+        let own_name = base_sequence[*b_idx].macro_name.clone().unwrap_or_default();
+        let rhs_names = macro_rules_rhs_invocation_names(mac_item, &own_name);
+        for name in rhs_names {
+            violations.extend(adjudicate_macro_name_at(
+                &base_sequence,
+                &head_sequence,
+                &base_to_head_provider,
+                *b_idx,
+                *h_idx,
+                &base_sequence[*b_idx].label,
+                &name,
+                false,
+            ));
+        }
+    }
+
+    // P1-4a/P1-3: invocations inside retained inline `#[macro_use]` modules
+    // (the collector recursively scans internal macro_rules RHSs and honors
+    // the module's own published shadows).
+    for (b_idx, h_idx) in &macro_use_pair {
+        if base_sequence[*b_idx].kind != BoundaryKind::MacroUseInlineMod {
+            continue;
+        }
+        let Some(base_item) = base_file.items.get(*b_idx) else {
+            continue;
+        };
+        let label = base_sequence[*b_idx].label.clone();
+        for name in macro_invocation_names(base_item) {
+            violations.extend(adjudicate_macro_name_at(
+                &base_sequence,
+                &head_sequence,
+                &base_to_head_provider,
+                *b_idx,
+                *h_idx,
+                &label,
+                &name,
+                false,
+            ));
+        }
+    }
+
+    // P1-4b: conservative wildcard check for unchanged opaque child modules
+    // and `include!` consumers. The child file's macro dependencies are not
+    // visible in the root source, so EVERY macro name provided by any
+    // non-dead MacroRules / inline MacroUseMod before the consumer on either
+    // side must survive the exact provider equality check, and every
+    // preceding opaque MacroUseMod must map identically.
+    for (b_idx, base_entry) in base_sequence.iter().enumerate() {
+        let Some(h_idx) = pair[b_idx] else {
+            continue;
+        };
+        let Some(base_item) = base_file.items.get(b_idx) else {
+            continue;
+        };
+        if !item_has_opaque_macro_consumer(base_item) {
+            continue;
+        }
+        let mut wildcard_names: BTreeSet<String> = BTreeSet::new();
+        for entry in base_sequence.iter().take(b_idx) {
+            if entry.cfg_dead {
                 continue;
             }
-            let Some(&expected_head_binding) = base_to_head_macro.get(&base_binding) else {
-                violations.push(MoveViolation {
-                    location: "head".to_string(),
-                    message: format!(
-                        "kept item `{}` invokes macro `{name}` bound at base occurrence \
-                         {base_binding} which has no matching retained head macro slot under this \
-                         retention assignment",
-                        base_entry.label
-                    ),
-                });
-                continue;
-            };
-            match nearest_preceding_macro_binding(&head_sequence, h_idx, &name) {
-                None => violations.push(MoveViolation {
-                    location: "head".to_string(),
-                    message: format!(
-                        "kept item `{}` invokes macro `{name}` in the head but no preceding \
-                         `macro_rules! {name}` definition is visible at its head position; the \
-                         retained definition identity does not match the base resolution",
-                        base_entry.label
-                    ),
-                }),
-                Some(head_binding) if head_binding != expected_head_binding => {
-                    violations.push(MoveViolation {
-                        location: "head".to_string(),
-                        message: format!(
-                            "kept item `{}` invokes macro `{name}` that resolves to base occurrence \
-                             {base_binding} (mapped to head macro position {expected_head_binding}) \
-                             but the verbatim head invocation resolves to a different retained \
-                             duplicate at head position {head_binding}; retention identity mismatch",
-                            base_entry.label
-                        ),
-                    });
+            match entry.kind {
+                BoundaryKind::MacroRules => {
+                    if let Some(name) = &entry.macro_name {
+                        wildcard_names.insert(name.clone());
+                    }
                 }
-                Some(_) => {}
+                BoundaryKind::MacroUseInlineMod => {
+                    for pm in &entry.published {
+                        wildcard_names.insert(pm.name.clone());
+                    }
+                }
+                _ => {}
             }
+        }
+        for entry in head_sequence.iter().take(h_idx) {
+            if entry.cfg_dead {
+                continue;
+            }
+            match entry.kind {
+                BoundaryKind::MacroRules => {
+                    if let Some(name) = &entry.macro_name {
+                        wildcard_names.insert(name.clone());
+                    }
+                }
+                BoundaryKind::MacroUseInlineMod => {
+                    for pm in &entry.published {
+                        wildcard_names.insert(pm.name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for name in wildcard_names {
+            violations.extend(adjudicate_macro_name_at(
+                &base_sequence,
+                &head_sequence,
+                &base_to_head_provider,
+                b_idx,
+                h_idx,
+                &base_entry.label,
+                &name,
+                true,
+            ));
+        }
+
+        // Every preceding non-dead opaque macro-use provider must be retained
+        // and map to exactly the preceding opaque providers on the head side.
+        let base_opaque_before: Vec<usize> = base_sequence
+            .iter()
+            .enumerate()
+            .take(b_idx)
+            .filter(|(_, entry)| entry.is_opaque_macro_provider())
+            .map(|(p, _)| p)
+            .collect();
+        let head_opaque_before: Vec<usize> = head_sequence
+            .iter()
+            .enumerate()
+            .take(h_idx)
+            .filter(|(_, entry)| entry.is_opaque_macro_provider())
+            .map(|(p, _)| p)
+            .collect();
+        let all_opaque_mapped = base_opaque_before
+            .iter()
+            .all(|p| macro_use_pair.contains_key(p));
+        let mapped_opaque: Vec<usize> = base_opaque_before
+            .iter()
+            .filter_map(|p| macro_use_pair.get(p).copied())
+            .collect();
+        if !all_opaque_mapped || mapped_opaque != head_opaque_before {
+            violations.push(MoveViolation {
+                location: "head".to_string(),
+                message: format!(
+                    "opaque macro consumer `{}` is preceded by `#[macro_use]` module(s) \
+                     {base_opaque_before:?} whose retained mapping {mapped_opaque:?} does not \
+                     match the head preceding opaque layout {head_opaque_before:?}; crossed a \
+                     `macro_rules!` boundary while moving an unchanged child module",
+                    base_entry.label
+                ),
+            });
         }
     }
 
@@ -9009,5 +9989,711 @@ mod r13_move_check_unit_tests {
             elapsed.as_millis() < 5_000,
             "the capped 256-group enumeration must stay near-instant: {elapsed:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod r14_move_check_unit_tests {
+    //! Codex High R14 (PR #409, R13 review) regression tests for the unified
+    //! preceding-provider set (P1-1), raw-identifier normalization (P1-2),
+    //! `#[macro_use]` boundary modeling (P1-3), indirect RHS / opaque
+    //! consumer adjudication (P1-4), and depth-bounded macro-argument parsing
+    //! with block-local shadows (P2-1).
+    use super::*;
+
+    fn r14_names_of_probe(body: &str) -> Vec<String> {
+        let src = format!("fn r14_probe() {{\n{body}\n}}");
+        let file = syn::parse_file(&src).expect("r14 probe parses");
+        let item = file.items.into_iter().next().expect("probe has one item");
+        macro_invocation_names(&item)
+    }
+
+    fn r14_sequence(source: &str) -> Vec<BoundaryEntry> {
+        let file = syn::parse_file(source).expect("r14 source parses");
+        macro_boundary_sequence(source, &file.items)
+    }
+
+    // ------------------------------------------------------------------
+    // P1-1: possible_preceding_macro_bindings provider-set walk.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r14_p1_1_conditional_only_provider_is_recorded_without_unconditional() {
+        let src = "#[cfg(feature = \"extra\")]\nmacro_rules! r14_p1_m {\n    () => { 1 };\n}\n\
+                    pub fn r14_g() -> u32 { r14_p1_m!(); 2 }\n";
+        let seq = r14_sequence(src);
+        assert_eq!(seq.len(), 2);
+        let bindings = possible_preceding_macro_bindings(&seq, 1, "r14_p1_m");
+        assert_eq!(bindings.providers, vec![0]);
+        assert!(!bindings.has_unconditional);
+        assert!(seq[0].conditional);
+        assert!(!seq[0].cfg_dead);
+    }
+
+    #[test]
+    fn r14_p1_1_provably_dead_provider_is_skipped() {
+        let src = "#[cfg(any())]\nmacro_rules! r14_p1_m {\n    () => { 1 };\n}\n\
+                    pub fn r14_g() -> u32 { r14_p1_m!(); 2 }\n";
+        let seq = r14_sequence(src);
+        assert!(seq[0].cfg_dead);
+        let bindings = possible_preceding_macro_bindings(&seq, 1, "r14_p1_m");
+        assert!(bindings.providers.is_empty());
+        assert!(!bindings.has_unconditional);
+    }
+
+    #[test]
+    fn r14_p1_1_conditional_nearer_falls_through_to_unconditional_farther() {
+        let src = "macro_rules! r14_p1_m {\n    () => { 1 };\n}\n\
+                    #[cfg(feature = \"extra\")]\nmacro_rules! r14_p1_m {\n    () => { 2 };\n}\n\
+                    pub fn r14_g() -> u32 { r14_p1_m!(); 3 }\n";
+        let seq = r14_sequence(src);
+        let bindings = possible_preceding_macro_bindings(&seq, 2, "r14_p1_m");
+        // Ascending order: unconditional far slot 0, conditional near slot 1.
+        assert_eq!(bindings.providers, vec![0, 1]);
+        assert!(bindings.has_unconditional);
+    }
+
+    #[test]
+    fn r14_p1_1_nearest_unconditional_stops_walk() {
+        let src = "macro_rules! r14_p1_m {\n    () => { 1 };\n}\n\
+                    macro_rules! r14_p1_m {\n    () => { 2 };\n}\n\
+                    #[cfg(feature = \"extra\")]\nmacro_rules! r14_p1_m {\n    () => { 3 };\n}\n\
+                    pub fn r14_g() -> u32 { r14_p1_m!(); 4 }\n";
+        let seq = r14_sequence(src);
+        let bindings = possible_preceding_macro_bindings(&seq, 3, "r14_p1_m");
+        // Conditional slot 2 (nearest) then unconditional slot 1 stop; slot 0
+        // is definitively shadowed and must not be in the possible set.
+        assert_eq!(bindings.providers, vec![1, 2]);
+        assert!(bindings.has_unconditional);
+    }
+
+    #[test]
+    fn r14_p1_1_identical_base_head_conditional_set_is_checker_clean() {
+        // Base == head: the full provider set (conditional + unconditional)
+        // maps identity and the adjudication must accept.
+        let src = "macro_rules! r14_p1_set {\n    () => { 1 };\n}\n\
+                   #[cfg(feature = \"extra\")]\nmacro_rules! r14_p1_set {\n    () => { 2 };\n}\n\
+                   pub fn r14_p1_g() -> u32 { r14_p1_set!(); 3 }\n";
+        let violations = macro_boundary_kept_rank_violations(src, src, None);
+        assert!(
+            violations.is_empty(),
+            "identical conditional provider layout must be clean: {violations:#?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // P1-2: raw identifiers normalize at every boundary/query site.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r14_p1_2_raw_ident_call_normalizes_to_rule_name() {
+        assert_eq!(
+            r14_names_of_probe("r#stringify!();"),
+            vec!["stringify".to_string()]
+        );
+    }
+
+    #[test]
+    fn r14_p1_2_raw_keyword_macro_is_recorded_after_normalization() {
+        // `r#if!()` is a genuine macro whose normalized name is the keyword
+        // `if`; the keyword denylist applies to the RAW spelling only.
+        assert_eq!(r14_names_of_probe("r#if!();"), vec!["if".to_string()]);
+        assert_eq!(r14_names_of_probe("r#while!();"), vec!["while".to_string()]);
+    }
+
+    #[test]
+    fn r14_p1_2_plain_keyword_negation_is_not_a_macro() {
+        let names = r14_names_of_probe("if !(true) { let _ = 1; }");
+        assert!(
+            names.is_empty(),
+            "`if !(cond)` is syntax, not a macro: {names:?}"
+        );
+    }
+
+    #[test]
+    fn r14_p1_2_raw_call_resolves_to_plain_macro_rules_binding() {
+        let src = "macro_rules! r14_p2_stringify {\n    () => { \"x\" };\n}\n\
+                   pub fn r14_p2_f() -> &'static str {\n    let _ = r14_p2_stringify!();\n    \"y\"\n}\n";
+        // The call uses the raw spelling of the SAME identifier (no r# needed
+        // for a non-keyword name, but exercise the prefix path directly too).
+        let raw_src = src.replace("r14_p2_stringify!()", "r#r14_p2_stringify!()");
+        let violations = macro_boundary_kept_rank_violations(&raw_src, &raw_src, None);
+        assert!(
+            violations.is_empty(),
+            "raw-identifier call must resolve to the normalized macro_rules binding: {violations:#?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // P1-3: #[macro_use] modules are boundary providers.
+    // ------------------------------------------------------------------
+
+    const R14_MU_A: &str = "#[macro_use]\nmod r14_p3_a {\n    macro_rules! r14_p3_m_a {\n        () => { 1 };\n    }\n}\n";
+    const R14_MU_B: &str = "#[macro_use]\nmod r14_p3_b {\n    macro_rules! r14_p3_m_b {\n        () => { 2 };\n    }\n}\n";
+
+    #[test]
+    fn r14_p1_3_has_macro_use_attr_recognizes_cfg_attr_payload() {
+        let file = syn::parse_file(
+            "#[cfg_attr(unix, macro_use)]\nmod r14_x {\n    macro_rules! r14_m { () => { 1 } }\n}\n",
+        )
+        .unwrap();
+        let Item::Mod(m) = &file.items[0] else {
+            panic!("expected mod")
+        };
+        let (present, conditional) = has_macro_use_attr(&m.attrs);
+        assert!(present);
+        assert!(conditional, "cfg_attr-wrapped macro_use is conditional");
+
+        let file2 = syn::parse_file("#[macro_use]\nmod r14_y {}\n").unwrap();
+        let Item::Mod(m2) = &file2.items[0] else {
+            panic!("expected mod")
+        };
+        let (present2, conditional2) = has_macro_use_attr(&m2.attrs);
+        assert!(present2);
+        assert!(!conditional2);
+    }
+
+    #[test]
+    fn r14_p1_3_swapping_macro_use_modules_fails_zip() {
+        let base = format!("{R14_MU_A}{R14_MU_B}pub fn r14_p3_f() {{}}\n");
+        let head = format!("{R14_MU_B}{R14_MU_A}pub fn r14_p3_f() {{}}\n");
+        let violations = macro_boundary_kept_rank_violations(&base, &head, None);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.message.contains("`#[macro_use]` module")
+                    && v.message.contains("crossed a `macro_rules!` boundary")),
+            "swapped macro_use module order must fail the sorted zip: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r14_p1_3_kept_item_crossing_macro_use_rank_rejected() {
+        let base = format!("{R14_MU_A}pub fn r14_p3_f() -> u32 {{ 1 }}\n");
+        let head = format!("pub fn r14_p3_f() -> u32 {{ 1 }}\n{R14_MU_A}");
+        let violations = macro_boundary_kept_rank_violations(&base, &head, None);
+        assert!(
+            violations.iter().any(|v| v.message.contains("r14_p3_f")
+                && v.message.contains("crossed a `macro_rules!` boundary")),
+            "moving a kept item across a macro_use mod must fail rank: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r14_p1_3_removing_macro_use_ahead_of_call_rejected() {
+        let base =
+            format!("{R14_MU_A}pub fn r14_p3_f() -> u32 {{\n    r14_p3_m_a!();\n    2\n}}\n");
+        let head = "pub fn r14_p3_f() -> u32 {\n    r14_p3_m_a!();\n    2\n}\n".to_string();
+        let violations = macro_boundary_kept_rank_violations(&base, &head, None);
+        assert!(
+            violations.iter().any(|v| v.message.contains("r14_p3_m_a")
+                && (v.message.contains("moved out")
+                    || v.message.contains("no preceding macro provider"))),
+            "removing the macro_use provider ahead of a call must reject: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r14_p1_3_inline_macro_use_extracted_to_out_of_line_pairs_clean() {
+        let base =
+            format!("{R14_MU_A}pub fn r14_p3_f() -> u32 {{\n    r14_p3_m_a!();\n    2\n}}\n");
+        let head = "#[macro_use]\nmod r14_p3_a;\n\n\
+                    pub fn r14_p3_f() -> u32 {\n    r14_p3_m_a!();\n    2\n}\n"
+            .to_string();
+        let violations = macro_boundary_kept_rank_violations(&base, &head, None);
+        assert!(
+            violations.is_empty(),
+            "faithful inline->OOL macro_use extraction with a downstream call must pass: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r14_p1_3_dead_macro_use_module_is_not_a_provider() {
+        let src = "#[cfg(any())]\n#[macro_use]\nmod r14_p3_dead {\n    macro_rules! r14_p3_dead_m {\n        () => { 1 };\n    }\n}\n\
+                    pub fn r14_p3_g() { r14_p3_dead_m!(); }\n";
+        let seq = r14_sequence(src);
+        assert!(seq[0].cfg_dead);
+        assert_eq!(seq[0].kind, BoundaryKind::MacroUseInlineMod);
+        let bindings = possible_preceding_macro_bindings(&seq, 1, "r14_p3_dead_m");
+        assert!(bindings.providers.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // P1-4a: indirect invocations through macro_rules RHS transcribers.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r14_p1_4a_rhs_scan_finds_indirect_call_and_shadows_self_recursion() {
+        let src = "macro_rules! r14_wrap {\n    ($x:expr) => { r14_inner!($x) };\n    () => { r14_wrap!() };\n}\n";
+        let file = syn::parse_file(src).unwrap();
+        let Item::Macro(rule) = &file.items[0] else {
+            panic!("expected macro_rules")
+        };
+        let names = macro_rules_rhs_invocation_names(rule, "r14_wrap");
+        assert!(
+            names.contains(&"r14_inner".to_string()),
+            "RHS transcriber indirect call must be collected: {names:?}"
+        );
+        assert!(
+            !names.contains(&"r14_wrap".to_string()),
+            "direct self-recursion must be shadowed by the rule's own name: {names:?}"
+        );
+
+        // A metavariable call `$x!()` is not a real invocation.
+        let meta_src = "macro_rules! r14_meta {\n    ($x:ident) => { $x!() };\n}\n";
+        let meta_file = syn::parse_file(meta_src).unwrap();
+        let Item::Macro(meta_rule) = &meta_file.items[0] else {
+            panic!("expected macro_rules")
+        };
+        let meta_names = macro_rules_rhs_invocation_names(meta_rule, "r14_meta");
+        assert!(
+            meta_names.is_empty(),
+            "metavariable calls must be skipped: {meta_names:?}"
+        );
+    }
+
+    #[test]
+    fn r14_p1_4a_retained_rule_rhs_dependency_on_moved_rule_rejected() {
+        let base = "macro_rules! r14_p4_inner {\n    () => { 1 };\n}\n\
+                    macro_rules! r14_p4_wrap {\n    () => { r14_p4_inner!(); };\n}\n";
+        let head = "macro_rules! r14_p4_wrap {\n    () => { r14_p4_inner!(); };\n}\n";
+        let candidate = MacroRetentionCandidate {
+            forced_retained: BTreeSet::new(),
+            forced_removed: BTreeSet::from([0]),
+        };
+        let violations = macro_boundary_kept_rank_violations(base, head, Some(&candidate));
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.message.contains("r14_p4_inner") && v.message.contains("is moved out")),
+            "RHS indirect dependency on the moved inner rule must reject: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r14_p1_4a_retained_rule_rhs_with_both_rules_kept_clean() {
+        let src = "macro_rules! r14_p4_inner {\n    () => { 1 };\n}\n\
+                   macro_rules! r14_p4_wrap {\n    () => { r14_p4_inner!(); };\n}\n";
+        let violations = macro_boundary_kept_rank_violations(src, src, None);
+        assert!(
+            violations.is_empty(),
+            "both rules retained identically must pass: {violations:#?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // P1-4b: conservative opaque consumer wildcard pass.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r14_p1_4b_opaque_consumer_classification() {
+        let ool = syn::parse_file("mod r14_child;\n").unwrap();
+        assert!(item_has_opaque_macro_consumer(&ool.items[0]));
+
+        let inline_plain = syn::parse_file("mod r14_child {\n    fn inner() {}\n}\n").unwrap();
+        assert!(!item_has_opaque_macro_consumer(&inline_plain.items[0]));
+
+        let inline_with_ool_grandchild =
+            syn::parse_file("mod r14_outer {\n    mod r14_inner;\n}\n").unwrap();
+        assert!(item_has_opaque_macro_consumer(
+            &inline_with_ool_grandchild.items[0]
+        ));
+
+        let include_fn = syn::parse_file("pub fn r14_f() { include!(\"r14_x.rs\"); }\n").unwrap();
+        assert!(item_has_opaque_macro_consumer(&include_fn.items[0]));
+
+        let plain_fn = syn::parse_file("pub fn r14_f() { let _ = 1; }\n").unwrap();
+        assert!(!item_has_opaque_macro_consumer(&plain_fn.items[0]));
+    }
+
+    #[test]
+    fn r14_p1_4b_child_mod_before_any_macro_passes() {
+        let src = "mod r14_p4_child;\n\
+                   macro_rules! r14_p4_m { () => { 1 } }\n\
+                   pub fn r14_p4_f() {}\n";
+        let violations = macro_boundary_kept_rank_violations(src, src, None);
+        assert!(
+            violations.is_empty(),
+            "child mod preceding all macros has no wildcard names: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r14_p1_4b_identical_suffix_duplicate_retained_between_moved_and_child_passes() {
+        // Spec shape: m#1 (slot 0) is moved out; identical m#2 (slot 1) is
+        // retained and sits between the moved occurrence and `mod child;`.
+        let base = "macro_rules! r14_p4_wm {\n    () => { 1 };\n}\n\
+                    macro_rules! r14_p4_wm {\n    () => { 1 };\n}\n\
+                    mod r14_p4_child;\n";
+        let head = "macro_rules! r14_p4_wm {\n    () => { 1 };\n}\n\
+                    mod r14_p4_child;\n";
+        let candidate = MacroRetentionCandidate {
+            forced_retained: BTreeSet::from([1]),
+            forced_removed: BTreeSet::from([0]),
+        };
+        let violations = macro_boundary_kept_rank_violations(base, head, Some(&candidate));
+        assert!(
+            violations.is_empty(),
+            "the retained identical suffix provider keeps the opaque child resolution: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r14_p1_4b_macro_moved_ahead_of_unchanged_child_mod_rejected() {
+        // Spec conservative rejection: `stringify!` provider moved out of the
+        // root while an unchanged out-of-line `mod child;` remains; no
+        // retained unconditional shadow.
+        let base = "macro_rules! r14_p4_stringify {\n    () => { \"x\" };\n}\n\
+                    mod r14_p4_child;\n";
+        let head = "mod r14_p4_child;\n";
+        let candidate = MacroRetentionCandidate {
+            forced_retained: BTreeSet::new(),
+            forced_removed: BTreeSet::from([0]),
+        };
+        let violations = macro_boundary_kept_rank_violations(base, head, Some(&candidate));
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.message.contains("opaque macro consumer")
+                    && v.message.contains("r14_p4_stringify")),
+            "the wildcard pass must conservatively reject the child's lost macro: {violations:#?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // P2-1: macro-argument AST parsing + block-local shadow modeling.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r14_p2_1_live_block_local_rule_shadows_outer_name_in_arg() {
+        let names = r14_names_of_probe(
+            "assert_eq!({ macro_rules! r14_p2_block_m { () => { 2 }; } r14_p2_block_m!() }, 2);",
+        );
+        assert!(
+            !names.contains(&"r14_p2_block_m".to_string()),
+            "the block-local rule must shadow its own call inside the argument: {names:?}"
+        );
+        assert!(
+            names.contains(&"assert_eq".to_string()),
+            "outer assert_eq still collected: {names:?}"
+        );
+    }
+
+    #[test]
+    fn r14_p2_1_dead_block_local_rule_does_not_shadow() {
+        let names = r14_names_of_probe(
+            "assert_eq!({ #[cfg(any())] macro_rules! r14_p2_dead_m { () => { 2 }; } \
+             r14_p2_dead_m!() }, 2);",
+        );
+        assert!(
+            names.contains(&"r14_p2_dead_m".to_string()),
+            "a provably-dead local rule must not create a shadow; the call is collected: {names:?}"
+        );
+    }
+
+    #[test]
+    fn r14_p2_1_dead_inner_shadow_then_outer_moved_rejected() {
+        let base = "macro_rules! r14_p2_outer_m {\n    () => { 9 };\n}\n\
+                    pub fn r14_p2_keep() -> u32 {\n    \
+                    assert_eq!({ #[cfg(any())] macro_rules! r14_p2_outer_m { () => { 2 }; } \
+                    r14_p2_outer_m!() }, 2);\n    1\n}\n";
+        let head = "mod moved;\n\n\
+                    pub fn r14_p2_keep() -> u32 {\n    \
+                    assert_eq!({ #[cfg(any())] macro_rules! r14_p2_outer_m { () => { 2 }; } \
+                    r14_p2_outer_m!() }, 2);\n    1\n}\n";
+        let candidate = MacroRetentionCandidate {
+            forced_retained: BTreeSet::new(),
+            forced_removed: BTreeSet::from([0]),
+        };
+        let violations = macro_boundary_kept_rank_violations(base, head, Some(&candidate));
+        assert!(
+            violations.iter().any(|v| v.message.contains("r14_p2_outer_m")
+                && v.message.contains("is moved out")),
+            "dead inner rule leaves the call bound to the moved outer macro: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r14_p2_1_live_inner_shadow_makes_outer_m_extraction_clean() {
+        let base = "macro_rules! r14_p2_outer_m {\n    () => { 9 };\n}\n\
+                    pub fn r14_p2_keep() -> u32 {\n    \
+                    assert_eq!({ macro_rules! r14_p2_outer_m { () => { 2 }; } \
+                    r14_p2_outer_m!() }, 2);\n    1\n}\n";
+        let head = "mod moved;\n\n\
+                    pub fn r14_p2_keep() -> u32 {\n    \
+                    assert_eq!({ macro_rules! r14_p2_outer_m { () => { 2 }; } \
+                    r14_p2_outer_m!() }, 2);\n    1\n}\n";
+        let candidate = MacroRetentionCandidate {
+            forced_retained: BTreeSet::new(),
+            forced_removed: BTreeSet::from([0]),
+        };
+        let violations = macro_boundary_kept_rank_violations(base, head, Some(&candidate));
+        assert!(
+            violations.is_empty(),
+            "a live block-local shadow means the unused outer macro may move: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r14_p2_1_deeply_nested_groups_terminate() {
+        let mut body = String::from("r14_p2_deep!()");
+        for _ in 0..100 {
+            body = format!("({body})");
+        }
+        body.push(';');
+        let names = r14_names_of_probe(&body);
+        assert!(
+            names.contains(&"r14_p2_deep".to_string()),
+            "deep nesting still reaches the call: {names:?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Codex High R14 P1-5: symlink / gitlink activation through the
+    // non-regular head tree mode map.
+    // ------------------------------------------------------------------
+
+    /// Minimal valid function move used by the P1-5 fixtures: the moved body
+    /// `r14_p1_5_moved_fn` lands in the added `src/moved.rs`; the head keeps
+    /// an unrelated `r14_p1_5_keep` and wires `mod moved;`. When
+    /// `with_dormant_mod` is true the head ALSO declares `mod dormant;`, the
+    /// new activation the R14 P1-5 gate must reject when the head tree maps
+    /// the dormant path to a non-regular mode.
+    fn r14_p1_5_fixture(with_dormant_mod: bool) -> (String, String, String) {
+        let base = "pub fn r14_p1_5_moved_fn() -> u32 {\n    42\n}\n\n\
+                    pub fn r14_p1_5_keep() -> u32 {\n    7\n}\n"
+            .to_string();
+        let mut head = String::from("mod moved;\n");
+        if with_dormant_mod {
+            head.push_str("mod dormant;\n");
+        }
+        head.push_str("\npub fn r14_p1_5_keep() -> u32 {\n    7\n}\n");
+        let moved = "pub fn r14_p1_5_moved_fn() -> u32 {\n    42\n}\n".to_string();
+        (base, head, moved)
+    }
+
+    fn r14_p1_5_run(
+        base: &str,
+        head: &str,
+        moved: &str,
+        modes: Option<&BTreeMap<String, String>>,
+    ) -> MoveCheckReport {
+        let tree_paths: Vec<String> = vec!["src/lib.rs".to_string(), "src/moved.rs".to_string()];
+        let added = [("src/moved.rs", moved)];
+        verify_pure_move_with_tree_modes(
+            "src/lib.rs",
+            base,
+            head,
+            &added,
+            Some(&tree_paths),
+            None,
+            modes,
+        )
+    }
+
+    #[test]
+    fn r14_p1_5_matching_nonregular_entry_exact_and_ancestor() {
+        let mut modes = BTreeMap::new();
+        modes.insert("src/dormant.rs".to_string(), "120000".to_string());
+        modes.insert("src/dormant".to_string(), "120000".to_string());
+        modes.insert("sub/link".to_string(), "160000".to_string());
+
+        // Exact symlink-file candidate.
+        let hit = matching_nonregular_entry("src/dormant.rs", &modes).expect("exact hit");
+        assert_eq!(hit, ("src/dormant.rs", "120000"));
+        // Candidates inside a symlinked directory resolve via the ancestor.
+        let hit = matching_nonregular_entry("src/dormant/mod.rs", &modes)
+            .expect("ancestor hit for mod.rs");
+        assert_eq!(hit, ("src/dormant", "120000"));
+        let hit = matching_nonregular_entry("src/dormant/helper.rs", &modes)
+            .expect("ancestor hit for helper.rs");
+        assert_eq!(hit, ("src/dormant", "120000"));
+        // A gitlink ancestor is reported with its own mode.
+        let hit = matching_nonregular_entry("sub/link/crate.rs", &modes).expect("gitlink hit");
+        assert_eq!(hit, ("sub/link", "160000"));
+        // Unrelated candidates (including prefix look-alikes) miss.
+        assert!(matching_nonregular_entry("src/other.rs", &modes).is_none());
+        assert!(matching_nonregular_entry("src/dormantx.rs", &modes).is_none());
+        assert!(matching_nonregular_entry("sub/linkage.rs", &modes).is_none());
+    }
+
+    #[test]
+    fn r14_p1_5_symlink_file_activation_rejected_with_mode_map() {
+        let (base, head, moved) = r14_p1_5_fixture(true);
+
+        // Legacy entry (no mode map) keeps the historical permissive behavior:
+        // the extraction itself is clean and the omitted symlink is invisible
+        // to the regular-only tree.
+        let tree_paths: Vec<String> = vec!["src/lib.rs".to_string(), "src/moved.rs".to_string()];
+        let added = [("src/moved.rs", moved.as_str())];
+        let legacy = verify_pure_move_with_context(
+            "src/lib.rs",
+            &base,
+            &head,
+            &added,
+            Some(&tree_paths),
+            None,
+        );
+        assert!(
+            legacy.ok,
+            "without the mode map the valid extraction must pass (gate is opt-in): \
+             {:#?}",
+            legacy.violations
+        );
+
+        // An empty map is equivalent to having no non-regular entries.
+        let empty = r14_p1_5_run(&base, &head, &moved, Some(&BTreeMap::new()));
+        assert!(
+            empty.ok,
+            "empty nonregular map must not reject: {:#?}",
+            empty.violations
+        );
+
+        // The unchanged 120000 symlink `src/dormant.rs` activated by the new
+        // `mod dormant;` is rejected with a path+mode violation.
+        let mut modes = BTreeMap::new();
+        modes.insert("src/dormant.rs".to_string(), "120000".to_string());
+        let report = r14_p1_5_run(&base, &head, &moved, Some(&modes));
+        assert!(
+            !report.ok,
+            "symlink-file activation must be rejected: {report:?}"
+        );
+        let violation = report
+            .violations
+            .iter()
+            .find(|v| v.location == "src/dormant.rs" && v.message.contains("120000"))
+            .expect("a P1-5 violation anchored at the symlink candidate");
+        assert!(
+            violation.message.contains("symlink"),
+            "message must classify the mode: {}",
+            violation.message
+        );
+        assert!(
+            violation.message.contains("src/dormant.rs"),
+            "message must name the candidate path: {}",
+            violation.message
+        );
+    }
+
+    #[test]
+    fn r14_p1_5_symlinked_directory_activation_rejected_via_ancestor() {
+        let (base, head, moved) = r14_p1_5_fixture(true);
+        // `src/dormant` is itself a 120000 symlink to a directory (or a
+        // 160000 gitlink); the declaration resolves to `src/dormant/mod.rs`,
+        // which matches through the ancestor prefix.
+        for (mode, kind) in [("120000", "symlink"), ("160000", "gitlink")] {
+            let mut modes = BTreeMap::new();
+            modes.insert("src/dormant".to_string(), mode.to_string());
+            let report = r14_p1_5_run(&base, &head, &moved, Some(&modes));
+            assert!(
+                !report.ok,
+                "{kind} directory activation must be rejected: {report:?}"
+            );
+            let violation = report
+                .violations
+                .iter()
+                .find(|v| {
+                    v.location == "src/dormant/mod.rs"
+                        && v.message.contains("src/dormant")
+                        && v.message.contains(mode)
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected ancestor-prefix {kind} violation: {:#?}",
+                        report.violations
+                    )
+                });
+            assert!(
+                violation.message.contains(kind),
+                "message must classify {kind}: {}",
+                violation.message
+            );
+        }
+    }
+
+    #[test]
+    fn r14_p1_5_symlink_entry_without_activating_mod_is_clean() {
+        // The non-regular map is consulted only at declaration resolution
+        // sites: an unchanged symlink that no head `mod` declaration reaches
+        // must not veto an otherwise valid move.
+        let (base, head_no_dormant, moved) = r14_p1_5_fixture(false);
+        let mut modes = BTreeMap::new();
+        modes.insert("src/dormant.rs".to_string(), "120000".to_string());
+        modes.insert("src/dormant".to_string(), "120000".to_string());
+        let report = r14_p1_5_run(&base, &head_no_dormant, &moved, Some(&modes));
+        assert!(
+            report.ok,
+            "unactivated symlink entries must not reject the move: {:#?}",
+            report.violations
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Codex High R14 P2-2: an INLINE `#[path = "fixtures.rs"]` block uses
+    // the spelling as a child-module DIRECTORY even with a `.rs` suffix.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r14_p2_2_inline_path_rs_suffix_is_directory_base() {
+        // The virtual declaring file for the inline block is always
+        // `<joined>/mod.rs`; the `.rs`-suffixed spelling is a directory
+        // name component, NOT an explicit file.
+        let virtual_decl =
+            inline_virtual_declaring("src/lib.rs", "inner", Some("fixtures.rs"), None, false);
+        assert_eq!(virtual_decl, "src/fixtures.rs/mod.rs");
+        assert!(
+            !virtual_declaring_is_explicit_file(&virtual_decl),
+            "the `<path>/mod.rs` virtual declaring must use ordinary directory \
+             resolution, not the explicit-file parent rule"
+        );
+
+        // The inline block's pathless `mod helper;` resolves inside that
+        // directory: `src/fixtures.rs/helper.rs` (+ the `helper/mod.rs`
+        // alternative). This is the rustc-verified geometry.
+        let candidates = resolve_mod_candidates_with_roots(&virtual_decl, "helper", None, None)
+            .expect("pathless child candidates");
+        assert_eq!(
+            candidates,
+            vec![
+                "src/fixtures.rs/helper.rs".to_string(),
+                "src/fixtures.rs/helper/mod.rs".to_string(),
+            ]
+        );
+
+        // Contrast: the OLD buggy explicit-file branch would have treated
+        // `src/fixtures.rs` as a loaded file with force-parent resolution and
+        // sent `helper` to the decoy `src/helper.rs`. The explicit-loaded
+        // resolver still models that genuine OOL `#[path = "x.rs"] mod x;`
+        // geometry and must keep working.
+        let decoy_geometry =
+            resolve_mod_candidates_explicit_loaded("src/fixtures.rs", "helper", None, None)
+                .expect("explicit-loaded child candidates");
+        assert_eq!(
+            decoy_geometry,
+            vec!["src/helper.rs".to_string(), "src/helper/mod.rs".to_string(),],
+            "the force-parent rule remains correct for a genuine explicit \
+             non-mod.rs OUT-OF-LINE load"
+        );
+
+        // A genuine out-of-line explicit path is a single file candidate and
+        // is NOT routed through inline_virtual_declaring.
+        let ool = resolve_mod_candidates("src/lib.rs", "test_alias", Some("helper.rs"))
+            .expect("OOL explicit candidate");
+        assert_eq!(ool, vec!["src/helper.rs".to_string()]);
+
+        // The classifier itself still recognizes real explicit file spellings
+        // (used by the OOL force state machinery and inline pairing).
+        assert!(virtual_declaring_is_explicit_file("src/custom/loader.rs"));
+        assert!(!virtual_declaring_is_explicit_file("src/inner/mod.rs"));
+        assert!(!virtual_declaring_is_explicit_file("mod.rs"));
+
+        // The move-verifier's explicit-path policy rejects lexical `..`
+        // segments (fail-closed; the audit walker in main.rs has its own
+        // collected-key-filtered normalization), so such a spelling falls back
+        // to the conventional `<module_dir>/<name>/mod.rs` virtual declaring.
+        let climb = inline_virtual_declaring("src/lib.rs", "inner", Some("../custom"), None, false);
+        assert_eq!(climb, "src/inner/mod.rs");
+        let no_attr = inline_virtual_declaring("src/lib.rs", "inner", None, None, false);
+        assert_eq!(no_attr, "src/inner/mod.rs");
     }
 }
