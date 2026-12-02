@@ -5876,6 +5876,7 @@ fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() 
         "turn_seq": 1,
         "snapshot_digest": snap1,
         "tree_digest": tree1,
+        "git_oid": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
         "source_event_id": "evt-001",
         "idempotency_key": "idem-001",
         "reason": "periodic",
@@ -5933,6 +5934,7 @@ fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() 
         "turn_seq": 1,
         "snapshot_digest": format!("sha256:{}", "44".repeat(32)),
         "tree_digest": tree1,
+        "git_oid": "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
         "source_event_id": "evt-002",
         "idempotency_key": "idem-002",
     });
@@ -5985,6 +5987,7 @@ fn gateway_checkpoint_idempotency_conflict_covers_every_metadata_field() {
         "parent_snapshot_digest": parent0,
         "context_bundle_digest": bundle0,
         "transcript_tail_digest": tail0,
+        "git_oid": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
         "native_session_id": "sess-idem-fields-1",
         "source_event_id": "evt-idem-fields-1",
         "idempotency_key": idem_all,
@@ -6069,6 +6072,7 @@ fn gateway_checkpoint_idempotency_conflict_covers_every_metadata_field() {
         "turn_seq": 2,
         "snapshot_digest": digest(0x88),
         "tree_digest": digest(0x99),
+        "git_oid": "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8",
         "source_event_id": "evt-idem-fields-sparse",
         "idempotency_key": idem_sparse,
     });
@@ -6177,6 +6181,7 @@ fn gateway_checkpoint_same_key_across_lease_epoch_is_idempotency_conflict() {
         "turn_seq": 1,
         "snapshot_digest": format!("sha256:{}", "11".repeat(32)),
         "tree_digest": format!("sha256:{}", "22".repeat(32)),
+        "git_oid": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
         "source_event_id": "evt-epoch-drift-1",
         "idempotency_key": "idem-epoch-drift",
         "reason": "periodic",
@@ -6281,6 +6286,7 @@ fn assert_fenced_cas_and_checkpoint(
         "turn_seq": 2,
         "snapshot_digest": format!("sha256:{}", "55".repeat(32)),
         "tree_digest": format!("sha256:{}", "22".repeat(32)),
+        "git_oid": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
         "source_event_id": "evt-003",
         "idempotency_key": "idem-003",
     });
@@ -6297,4 +6303,277 @@ fn assert_fenced_cas_and_checkpoint(
         .expect("fenced auth");
     assert!(!fenced_auth.committed);
     assert_eq!(fenced_auth.answer["error"], "lease_fenced");
+}
+
+/// PR#399 R6 P1-3: the checkpoint function canonicalizes the wire snapshot
+/// through the same three-step rule as `spawn_snapshot_record`, persists the
+/// exact `snapshot_parents` array on the canonical snapshot row and names
+/// the canonical id in the ref row, ref log and the answer's
+/// `ref_snapshot` (while the checkpoint row keeps the wire digest). Malformed
+/// parent arrays are `bad_request`; a shared git_oid with different content
+/// raises 23505, which rolls the whole checkpoint transaction back.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn gateway_checkpoint_r6_canonical_ref_snapshot_parents_and_23505() {
+    let (owner, schema) = store("rj_r6_canonical");
+    let node_a = enroll(&owner, "n_r6_canon", 41, &json!({}));
+    beat_and_ensure_spec(&owner, &node_a, 1);
+    let job_id = "job-r6-canon-01";
+    owner
+        .remote_job_enqueue(&mttr_job(job_id))
+        .expect("enqueue");
+    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch = grants(&granted)[0].1;
+
+    let canonical_id = format!("sha256:{}", "aa".repeat(32));
+    let wire_snapshot = format!("sha256:{}", "cc".repeat(32));
+    let shared_tree = format!("sha256:{}", "bb".repeat(32));
+    let shared_oid = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
+    owner
+        .record_snapshot(
+            &canonical_id,
+            shared_oid,
+            &shared_tree,
+            &[],
+            "_remote_checkpoints",
+            1_700_000_000_000,
+        )
+        .expect("pre-seed canonical snapshot");
+
+    // Turn 1: the wire digest is a different SHA-256 framing of the same
+    // Git commit already recorded under `canonical_id` (same git_oid/tree/
+    // empty parents). Canonicalization must fold the ref ledger onto the
+    // pre-existing row.
+    let payload1 = json!({
+        "turn_seq": 1,
+        "snapshot_digest": wire_snapshot,
+        "tree_digest": shared_tree,
+        "git_oid": shared_oid,
+        "snapshot_parents": [],
+        "source_event_id": "evt-r6-canon-1",
+        "idempotency_key": "idem-r6-canon-1",
+        "reason": "periodic",
+    });
+    let c1 = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &payload1, |v| {
+            v["ok"] == true
+        })
+        .expect("canonicalizing checkpoint");
+    assert!(c1.committed);
+    assert_eq!(c1.answer["dedup"], false);
+    assert_eq!(c1.answer["ref_snapshot"], canonical_id);
+    assert_eq!(c1.answer["git_oid"], shared_oid);
+    assert_eq!(c1.answer["ref_project"], "_remote_checkpoints");
+    assert_eq!(c1.answer["ref_name"], format!("remote-ckpt/{job_id}"));
+
+    let mut client = admin(&schema);
+    let wire_row: String = client
+        .query_one(
+            "select snapshot_digest from spawn_remote_checkpoints \
+             where job_id = $1 and idempotency_key = $2",
+            &[&job_id, &"idem-r6-canon-1"],
+        )
+        .expect("checkpoint row")
+        .get(0);
+    assert_eq!(wire_row, wire_snapshot);
+
+    let ref_name = format!("remote-ckpt/{job_id}");
+    let ref_snap: String = client
+        .query_one(
+            "select snapshot from spawn_refs where project = $1 and name = $2",
+            &[&"_remote_checkpoints", &ref_name],
+        )
+        .expect("ref row")
+        .get(0);
+    assert_eq!(ref_snap, canonical_id);
+
+    let log_new: String = client
+        .query_one(
+            "select new_snapshot from spawn_ref_log \
+             where project = $1 and name = $2 order by seq desc limit 1",
+            &[&"_remote_checkpoints", &ref_name],
+        )
+        .expect("ref log row")
+        .get(0);
+    assert_eq!(log_new, canonical_id);
+
+    // The wire digest was never inserted as a spawn_snapshots row; the
+    // canonical row keeps its empty parent list.
+    assert!(
+        owner
+            .get_snapshot(&wire_snapshot)
+            .expect("get wire snapshot")
+            .is_none()
+    );
+    let canon = owner
+        .get_snapshot(&canonical_id)
+        .expect("get canonical snapshot")
+        .expect("canonical row");
+    assert!(canon.parents.is_empty());
+
+    // Turn 2: a brand-new snapshot carrying one exact parent digest is
+    // recorded under its own wire id and the parent list survives.
+    let parent_digest = format!("sha256:{}", "dd".repeat(32));
+    let snap2 = format!("sha256:{}", "ee".repeat(32));
+    let tree2 = format!("sha256:{}", "ff".repeat(32));
+    let oid2 = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1";
+    let payload2 = json!({
+        "turn_seq": 2,
+        "snapshot_digest": snap2,
+        "tree_digest": tree2,
+        "git_oid": oid2,
+        "snapshot_parents": [parent_digest],
+        "source_event_id": "evt-r6-canon-2",
+        "idempotency_key": "idem-r6-canon-2",
+        "reason": "turn_end",
+    });
+    let c2 = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &payload2, |v| {
+            v["ok"] == true
+        })
+        .expect("parent-list checkpoint");
+    assert!(c2.committed);
+    assert_eq!(c2.answer["ref_snapshot"], snap2);
+    let row2 = owner
+        .get_snapshot(&snap2)
+        .expect("get snap2")
+        .expect("snap2 row");
+    assert_eq!(row2.parents, vec![parent_digest.clone()]);
+
+    // Malformed snapshot_parents shapes are client bad_requests and never
+    // reach the ledger (unique idem keys and advancing turn seqs).
+    let bad_parents: [Value; 4] = [
+        json!("not-an-array"),
+        json!([123]),
+        json!(["sha256:not-hex"]),
+        json!(["nope"]),
+    ];
+    for (i, bad) in bad_parents.iter().enumerate() {
+        let mut p = payload2.clone();
+        p["turn_seq"] = json!(3 + i64::try_from(i).expect("enumerate index fits i64"));
+        p["idempotency_key"] = json!(format!("idem-r6-canon-bad-{i}"));
+        p["source_event_id"] = json!(format!("evt-r6-canon-bad-{i}"));
+        p["snapshot_parents"] = bad.clone();
+        let res = owner
+            .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &p, |v| v["ok"] == true)
+            .expect("malformed parents call");
+        assert!(!res.committed, "bad parents {bad} must not commit");
+        assert_eq!(
+            res.answer["error"], "bad_request",
+            "bad parents {bad} must be bad_request"
+        );
+    }
+
+    // Same git_oid as the pre-seeded canonical row but a different tree:
+    // canonicalization raises 23505; the call's transaction rolls back,
+    // including the checkpoint row inserted just before canonicalization.
+    let conflict = json!({
+        "turn_seq": 7,
+        "snapshot_digest": format!("sha256:{}", "12".repeat(32)),
+        "tree_digest": format!("sha256:{}", "34".repeat(32)),
+        "git_oid": shared_oid,
+        "snapshot_parents": [],
+        "source_event_id": "evt-r6-canon-conflict",
+        "idempotency_key": "idem-r6-canon-conflict",
+        "reason": "manual",
+    });
+    let err = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &conflict, |v| {
+            v["ok"] == true
+        })
+        .expect_err("content collision must raise 23505");
+    assert!(
+        err.to_string().contains("different content"),
+        "unexpected error: {err}"
+    );
+
+    let count: i64 = client
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(
+        count, 2,
+        "the 23505 transaction must roll its checkpoint row back"
+    );
+}
+
+/// PR#399 R6 P1-4: every checkpoint must carry a strictly 40-hex
+/// `git_oid`; the old `substr(snapshot_digest, 8, 40)` fallback that projected
+/// a sha256 prefix is deleted. Missing, JSON null, empty, short, non-hex
+/// and 39-char values are all `bad_request`; a valid OID commits and is
+/// echoed in the answer.
+#[test]
+fn gateway_checkpoint_r6_git_oid_is_mandatory_40_hex() {
+    let (owner, schema) = store("rj_r6_gitoid");
+    let node_a = enroll(&owner, "n_r6_gitoid", 42, &json!({}));
+    beat_and_ensure_spec(&owner, &node_a, 1);
+    let job_id = "job-r6-gitoid-01";
+    owner
+        .remote_job_enqueue(&mttr_job(job_id))
+        .expect("enqueue");
+    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch = grants(&granted)[0].1;
+
+    let base = json!({
+        "turn_seq": 1,
+        "snapshot_digest": format!("sha256:{}", "11".repeat(32)),
+        "tree_digest": format!("sha256:{}", "22".repeat(32)),
+        "source_event_id": "evt-r6-gitoid-1",
+        "idempotency_key": "idem-r6-gitoid-1",
+        "reason": "periodic",
+    });
+    let missing = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &base, |v| v["ok"] == true)
+        .expect("missing git_oid call");
+    assert!(!missing.committed);
+    assert_eq!(missing.answer["error"], "bad_request");
+
+    let bad_values: [Value; 5] = [
+        Value::Null,
+        json!(""),
+        json!("abc123"),
+        json!("g".repeat(40)),
+        json!("0123456789abcdef0123456789abcdef0123456"),
+    ];
+    for (i, bad_oid) in bad_values.iter().enumerate() {
+        let mut p = base.clone();
+        p["git_oid"] = bad_oid.clone();
+        p["turn_seq"] = json!(2 + i64::try_from(i).expect("enumerate index fits i64"));
+        p["idempotency_key"] = json!(format!("idem-r6-gitoid-bad-{i}"));
+        p["source_event_id"] = json!(format!("evt-r6-gitoid-bad-{i}"));
+        let res = owner
+            .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &p, |v| v["ok"] == true)
+            .expect("bad git_oid call");
+        assert!(!res.committed, "git_oid {bad_oid} must be rejected");
+        assert_eq!(
+            res.answer["error"], "bad_request",
+            "git_oid {bad_oid} must be bad_request"
+        );
+    }
+
+    // The valid submission reuses the baseline turn/idempotency key: every
+    // rejected attempt failed validation before any insert.
+    let valid_oid = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1";
+    let mut ok = base.clone();
+    ok["git_oid"] = json!(valid_oid);
+    let committed = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &ok, |v| v["ok"] == true)
+        .expect("valid git_oid checkpoint");
+    assert!(committed.committed);
+    assert_eq!(committed.answer["git_oid"], valid_oid);
+
+    let count: i64 = admin(&schema)
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(
+        count, 1,
+        "only the valid git_oid submission may persist a row"
+    );
 }

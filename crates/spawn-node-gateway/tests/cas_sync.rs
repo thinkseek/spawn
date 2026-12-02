@@ -15,8 +15,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use postgres::{Client, NoTls};
 use serde_json::{Value, json};
 use spawn_cas::{
-    CHUNK_MAX, ChunkIndex, Digest, GitOidCache, NS_BLOB, Snapshot, Store, Tree, TreeEntry,
+    CHUNK_MAX, ChunkIndex, CommitActor, CommitIntent, CommitObject, CommitOrigin, CommitV2, Digest,
+    ExtraGcRoots, GitOid, GitOidCache, NS_BLOB, Snapshot, Store, Tree, TreeEntry,
     project_snapshot_oid, sha256_of,
+};
+use spawn_host::{
+    CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, RefLedger,
+    reconcile_refs_journal,
 };
 use spawn_node_gateway::StagingLimits;
 use spawn_node_proto::agent::{
@@ -30,7 +35,7 @@ use spawn_node_proto::enroll::EnrollToken;
 use spawn_node_proto::heartbeat::Ack;
 use spawn_node_proto::{Method, NodeSigner, Refusal, SigningKey, codec, json as wire_json};
 use spawn_postgres::testing::{TestSchema, test_passfile};
-use spawn_postgres::{ConnectOptions, PostgresStore, RemoteJobKind, RemoteJobSpec};
+use spawn_postgres::{ConnectOptions, PostgresStore, RefKind, RemoteJobKind, RemoteJobSpec};
 
 use common::{Harness, Reply, boot_id, node_id, now_ms, primary_key, signer, v};
 
@@ -3890,4 +3895,548 @@ fn pr399_r5_spec_root_absent_then_out_of_band_chunked_bundle_reexpands() {
     );
     assert_eq!(chunk_reply.body.len(), first_chunk.len as usize);
     assert_eq!(sha256_of(&chunk_reply.body), first_chunk.id);
+}
+
+// --- PR#399 R6 author regression suite: R6 P1-3 canonical V2-seed
+// checkpoint + journal reconcile, and R6 P1-5 dedup-replay retirement. ---
+
+/// Test-local [`RefLedger`] over the per-test PG schema, mirroring the
+/// `PgRefLedger` in `spawn-host/tests/d6_workspace.rs`. The gateway's own
+/// SQL path writes the ref/log rows through the restricted role; this ledger
+/// lets the test replay `refs.journal` against the same schema through the
+/// public `reconcile_refs_journal` entry point.
+struct R6PgLedger {
+    pg: PostgresStore,
+}
+
+fn r6_to_pg_kind(kind: D6RefKind) -> RefKind {
+    match kind {
+        D6RefKind::Main => RefKind::Main,
+        D6RefKind::Branch => RefKind::Branch,
+        D6RefKind::Wip => RefKind::Wip,
+        D6RefKind::Tag => RefKind::Tag,
+    }
+}
+
+fn r6_from_pg_kind(kind: RefKind) -> D6RefKind {
+    match kind {
+        RefKind::Main => D6RefKind::Main,
+        RefKind::Branch => D6RefKind::Branch,
+        RefKind::Wip => D6RefKind::Wip,
+        RefKind::Tag => D6RefKind::Tag,
+    }
+}
+
+impl RefLedger for R6PgLedger {
+    fn record_snapshot(
+        &self,
+        id: &Digest,
+        git_oid: &GitOid,
+        tree: &Digest,
+        parents: &[Digest],
+        project: &str,
+        created_at_ms: i64,
+    ) -> Result<Digest, D6StoreError> {
+        let parent_strs: Vec<String> = parents.iter().map(Digest::to_string).collect();
+        let out = self
+            .pg
+            .record_snapshot(
+                &id.to_string(),
+                &git_oid.to_hex(),
+                &tree.to_string(),
+                &parent_strs,
+                project,
+                created_at_ms,
+            )
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        Ok(Digest::parse(&out)?)
+    }
+
+    fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        let row = self
+            .pg
+            .get_snapshot(&id.to_string())
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        row.map(|r| {
+            let parents = r
+                .parents
+                .iter()
+                .map(|p| Digest::parse(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(LedgerSnapshot {
+                id: Digest::parse(&r.id)?,
+                git_oid: GitOid::parse_hex(&r.git_oid)?,
+                tree: Digest::parse(&r.tree)?,
+                parents,
+                project: r.project,
+                created_at_ms: r.created_at_ms,
+            })
+        })
+        .transpose()
+    }
+
+    fn get_snapshot_by_oid(
+        &self,
+        git_oid: &GitOid,
+    ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        let row = self
+            .pg
+            .get_snapshot_by_oid(&git_oid.to_hex())
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        row.map(|r| {
+            let parents = r
+                .parents
+                .iter()
+                .map(|p| Digest::parse(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(LedgerSnapshot {
+                id: Digest::parse(&r.id)?,
+                git_oid: GitOid::parse_hex(&r.git_oid)?,
+                tree: Digest::parse(&r.tree)?,
+                parents,
+                project: r.project,
+                created_at_ms: r.created_at_ms,
+            })
+        })
+        .transpose()
+    }
+
+    fn cas_ref(
+        &self,
+        project: &str,
+        name: &str,
+        kind: D6RefKind,
+        expected: Option<&Digest>,
+        new_snapshot: &Digest,
+        reason: &str,
+    ) -> Result<u64, D6StoreError> {
+        let exp_str = expected.map(Digest::to_string);
+        let new_str = new_snapshot.to_string();
+        let seq = self
+            .pg
+            .cas_ref(
+                project,
+                name,
+                r6_to_pg_kind(kind),
+                exp_str.as_deref(),
+                &new_str,
+                reason,
+            )
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        u64::try_from(seq).map_err(|_| D6StoreError::Ledger("negative seq".to_string()))
+    }
+
+    fn land_main_ref(
+        &self,
+        project: &str,
+        name: &str,
+        expected_base: Option<&Digest>,
+        new_snapshot: &Digest,
+        task_id: Option<i64>,
+        reason: &str,
+    ) -> Result<u64, D6StoreError> {
+        let exp_str = expected_base.map(Digest::to_string);
+        let new_str = new_snapshot.to_string();
+        let seq = self
+            .pg
+            .land_main_ref(project, name, exp_str.as_deref(), &new_str, task_id, reason)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        u64::try_from(seq).map_err(|_| D6StoreError::Ledger("negative seq".to_string()))
+    }
+
+    fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
+        let rows = self
+            .pg
+            .list_refs(project)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(LedgerRef {
+                    project: r.project,
+                    name: r.name,
+                    kind: r6_from_pg_kind(r.kind),
+                    snapshot: Digest::parse(&r.snapshot)?,
+                    updated_at_ms: r.updated_at_ms,
+                })
+            })
+            .collect()
+    }
+
+    fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
+        let strings = self
+            .pg
+            .list_remote_checkpoint_gc_roots()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        strings
+            .into_iter()
+            .map(|text| Ok(Digest::parse(&text)?))
+            .collect()
+    }
+
+    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
+        self.pg
+            .list_remote_checkpoint_gc_roots_typed()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
+    }
+
+    fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
+        let count = self
+            .pg
+            .retire_project_refs(project, reason)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        usize::try_from(count)
+            .map_err(|_| D6StoreError::Ledger(format!("negative retired ref count: {count}")))
+    }
+}
+
+/// A self-contained one-hop workspace: one file blob, its tree and a
+/// parentless V1 snapshot, plus the exact three publish objects.
+struct R6OneHop {
+    plan: Vec<PublishObject>,
+    tree_d: Digest,
+    snap_d: Digest,
+    snapshot: Snapshot,
+}
+
+fn build_r6_one_hop(tag: &str) -> R6OneHop {
+    let (_scratch, local) = Scratch::open_store(&format!("r6-{tag}-one-hop"));
+    let payload = format!("r6-{tag} one-hop payload\n").into_bytes();
+    let blob_d = sha256_of(&payload);
+    let tree = Tree::from_entries(vec![TreeEntry::file(
+        format!("{tag}.txt").into_bytes(),
+        &blob_d,
+        payload.len() as u64,
+    )])
+    .expect("r6 one-hop tree");
+    let tree_bytes = tree.encode().expect("encode r6 tree");
+    let tree_d = local.put_tree(&tree).expect("put r6 tree");
+    let snapshot = Snapshot {
+        tree: tree_d.clone(),
+        parents: Vec::new(),
+        commit_body: format!("r6-{tag} snapshot body\n").into_bytes(),
+    };
+    let snap_bytes = snapshot.encode().expect("encode r6 snapshot");
+    let snap_d = local
+        .put_merkle_snapshot(&snapshot)
+        .expect("put r6 snapshot");
+    let plan = vec![
+        (blob_d, CasObjectKind::Blob, payload),
+        (tree_d.clone(), CasObjectKind::Tree, tree_bytes),
+        (snap_d.clone(), CasObjectKind::Snapshot, snap_bytes),
+    ];
+    R6OneHop {
+        plan,
+        tree_d,
+        snap_d,
+        snapshot,
+    }
+}
+
+/// R6 P1-3 E2E: a host-landed CommitV2 row records the SAME Git content
+/// (same projected git_oid/tree/empty parents) under a different digest
+/// `c2` before the node's V1 snapshot `s1` is checkpointed through the
+/// gateway. The SQL canonical three-step folds the checkpoint's ref row,
+/// ref log and the gateway's refs.journal entry onto `c2` while the
+/// checkpoint row keeps the wire `s1`. Replaying the journal through a
+/// test-local PG [`RefLedger`] then reports the single entry as
+/// `already_applied` (the gateway's own SQL already advanced the ref), with
+/// zero replays and no OID mismatch.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r6_canonical_v2_seed_checkpoint_journal_reconcile_already_applied() {
+    const PROJECT: &str = "spawn";
+    let (schema, owner, h) = setup("pr399_r6_canon_v2");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let node = signer();
+    let (spec_sha, mut seq) = enroll_and_beat_agent(
+        &owner,
+        &h,
+        &node,
+        &v("node_pubkey_b64u"),
+        "node-r6-canon-v2",
+    );
+    let job_id = "agent-r6-canon-v2-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let hop = build_r6_one_hop("6-3-canon");
+    publish_golden_plan(&mut client, &hop.plan);
+
+    // Open the gateway's own CAS directory for test-side projection and the
+    // out-of-band host V2 land (same pattern as the R5 poison test).
+    let merkle = CasMerkleStore::from_store(Store::open(h.cas_dir.clone()).expect("open gw cas"));
+    let gw_cas = merkle.cas();
+    let g = project_snapshot_oid(gw_cas, &hop.snapshot, &[], &mut GitOidCache::new())
+        .expect("project the V1 one-hop Git OID");
+    let g_hex = g.to_hex();
+
+    // Host-side V2 commit with the compat body equal to the V1 snapshot's
+    // commit body: a distinct SHA-256 envelope digest `c2`, but an identical
+    // projected Git OID/tree/parents.
+    let v2 = CommitV2 {
+        tree: hop.tree_d.clone(),
+        parents: Vec::new(),
+        at_ms: 1_700_000_000_000,
+        actor: CommitActor::System {
+            id: "r6-3-host-land".to_string(),
+        },
+        intent: CommitIntent {
+            origin: CommitOrigin::Import,
+            task_id: None,
+            transcript_ref: None,
+            message: "r6-3 host V2 seed".to_string(),
+        },
+        git_compat_body: Some(hop.snapshot.commit_body.clone()),
+    };
+    let c2_d = gw_cas
+        .put_commit_v2(&v2)
+        .expect("put matching host V2 commit");
+    assert_ne!(
+        c2_d, hop.snap_d,
+        "V2 framing must hash to a different digest than the V1 snapshot envelope"
+    );
+    assert_eq!(
+        merkle
+            .project_commit_object_oid(&CommitObject::V2(v2.clone()), &[])
+            .expect("project V2 OID"),
+        g,
+        "V2 compat-body projection must equal the V1 projection"
+    );
+
+    let ref_name = format!("remote-ckpt/{job_id}");
+    owner
+        .record_snapshot(
+            &c2_d.to_string(),
+            &g_hex,
+            &hop.tree_d.to_string(),
+            &[],
+            PROJECT,
+            1_700_000_000_000,
+        )
+        .expect("pre-seed canonical host V2 snapshot row");
+
+    // The node checkpoints its V1 wire snapshot through the authenticated
+    // HTTP path (minimal body; the handler resolves tree/OID/parents).
+    let (ck_seq, reply) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": hop.snap_d.to_string(),
+        "source_event_id": "evt-r6-3-canon-1",
+        "idempotency_key": "idem-r6-3-canon-1",
+    }));
+    assert_eq!(
+        reply.status,
+        200,
+        "canonical V2-seed checkpoint: {}",
+        reply.json()
+    );
+    reply.verify(&node_id(), &boot_id(), ck_seq);
+    let ck: CheckpointResponse =
+        serde_json::from_slice(&reply.body).expect("parse checkpoint response");
+    assert!(!ck.dedup, "first checkpoint must commit");
+    assert_eq!(ck.snapshot, hop.snap_d.to_string());
+    assert_eq!(ck.tree_digest, hop.tree_d.to_string());
+
+    // SQL persisted the WIRE digest on the checkpoint row but folded the ref
+    // ledger onto the pre-seeded canonical c2 row.
+    let mut admin = admin_client(&schema);
+    let ck_snap: String = admin
+        .query_one(
+            "select snapshot_digest from spawn_remote_checkpoints \
+             where job_id = $1 and idempotency_key = $2",
+            &[&job_id, &"idem-r6-3-canon-1"],
+        )
+        .expect("checkpoint row")
+        .get(0);
+    assert_eq!(ck_snap, hop.snap_d.to_string());
+
+    let ref_snap: String = admin
+        .query_one(
+            "select snapshot from spawn_refs where project = $1 and name = $2",
+            &[&"spawn", &ref_name],
+        )
+        .expect("ref row")
+        .get(0);
+    assert_eq!(
+        ref_snap,
+        c2_d.to_string(),
+        "spawn_refs must name canonical c2"
+    );
+
+    let log_new: String = admin
+        .query_one(
+            "select new_snapshot from spawn_ref_log \
+             where project = $1 and name = $2 order by seq desc limit 1",
+            &[&"spawn", &ref_name],
+        )
+        .expect("ref log row")
+        .get(0);
+    assert_eq!(log_new, c2_d.to_string(), "ref log must name canonical c2");
+
+    assert!(
+        owner
+            .get_snapshot(&hop.snap_d.to_string())
+            .expect("query wire snapshot")
+            .is_none(),
+        "the wire V1 digest must not get its own spawn_snapshots row"
+    );
+    let c2_row = owner
+        .get_snapshot(&c2_d.to_string())
+        .expect("query c2")
+        .expect("canonical c2 row");
+    assert_eq!(c2_row.git_oid, g_hex);
+    assert!(c2_row.parents.is_empty());
+
+    // The gateway's journal entry mirrors the canonical ref_snapshot and the
+    // projected OID, so DR reconcile sees an already-applied ref.
+    let journal = gw_cas.read_ref_journal().expect("read refs journal");
+    let entry = journal
+        .iter()
+        .find(|e| e.project == PROJECT && e.name == ref_name)
+        .expect("canonical checkpoint journal entry");
+    assert_eq!(entry.new_snapshot, c2_d);
+    assert_eq!(entry.git_oid.to_hex(), g_hex);
+
+    let ledger = R6PgLedger { pg: schema.store() };
+    let report = reconcile_refs_journal(&merkle, &ledger, 0, "qa-r6-3-canon")
+        .expect("reconcile canonical journal");
+    assert_eq!(report.entries_considered, 1);
+    assert_eq!(report.entries_replayed, 0);
+    assert_eq!(report.already_applied, 1);
+}
+
+/// R6 P1-5 E2E: when the identical checkpoint is committed owner-direct
+/// (bypassing this gateway process) BEFORE the node's authenticated POST,
+/// the gateway POST receives `dedup:true`. The R6 fix moves the upload-set
+/// retirement and staging retire out of the `!dedup` branch, so the dedup
+/// replay still frees the three published objects' charges and the grant's
+/// tracked uploads -- the pre-R6 code left `staging_charged_bytes > 0` and
+/// `cas_uploaded_len == 3` on this path.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r6_dedup_owner_direct_checkpoint_still_retires_uploads_and_staging() {
+    let (_schema, owner, h) = setup("pr399_r6_dedup_retire");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r6-dedup");
+    let job_id = "agent-r6-dedup-retire-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let hop = build_r6_one_hop("6-5-dedup");
+    publish_golden_plan(&mut client, &hop.plan);
+
+    assert!(
+        h.gateway.staging_charged_bytes(job_id) > 0,
+        "three committed PUTs must charge staging"
+    );
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_id, epoch),
+        3,
+        "all three published digests must be tracked as uploaded"
+    );
+
+    // Test-side projection of the canonical Git OID the gateway handler
+    // would compute for the same V1 envelope in the shared CAS directory.
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("open gw cas for OID");
+    let g = project_snapshot_oid(&gw_cas, &hop.snapshot, &[], &mut GitOidCache::new())
+        .expect("project dedup hop OID");
+    let g_hex = g.to_hex();
+
+    let idem = "idem-r6-5-dedup-1";
+    let evt = "evt-r6-5-dedup-1";
+    // Exact mirror of the gateway handler's SQL payload for the minimal HTTP
+    // body below (every nullable metadata column explicit so the SQL
+    // idempotency comparison matches NULL-safe).
+    let owner_payload = json!({
+        "turn_seq": 1,
+        "snapshot_digest": hop.snap_d.to_string(),
+        "tree_digest": hop.tree_d.to_string(),
+        "parent_snapshot_digest": Value::Null,
+        "context_bundle_digest": Value::Null,
+        "transcript_tail_digest": Value::Null,
+        "native_session_id": Value::Null,
+        "source_event_id": evt,
+        "idempotency_key": idem,
+        "reason": "turn_end",
+        "summary": Value::Null,
+        "delta_bytes": Value::Null,
+        "git_oid": g_hex,
+        "snapshot_parents": [],
+    });
+    let owner_ck = owner
+        .node_gw_checkpoint(
+            &node_id(),
+            &boot_id(),
+            job_id,
+            i64::try_from(epoch).expect("grant epoch fits i64"),
+            &owner_payload,
+            |v| v["ok"] == true,
+        )
+        .expect("owner-direct checkpoint");
+    assert!(owner_ck.committed, "owner-direct checkpoint must commit");
+    assert_eq!(owner_ck.answer["dedup"], false);
+
+    // The owner-direct SQL call does not touch this gateway process's
+    // in-memory staging charges or upload set.
+    assert!(
+        h.gateway.staging_charged_bytes(job_id) > 0,
+        "owner-direct commit must not retire the gateway process staging charge"
+    );
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_id, epoch),
+        3,
+        "owner-direct commit must not clear the gateway upload set"
+    );
+
+    // The node retries the identical checkpoint over HTTP; the SQL answers
+    // dedup:true. The R6 unconditional retirement must still run. The HTTP
+    // body omits `reason`, so the handler defaults it to `turn_end`, matching
+    // the owner payload above.
+    let (ck_seq, reply) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": hop.snap_d.to_string(),
+        "source_event_id": evt,
+        "idempotency_key": idem,
+    }));
+    assert_eq!(
+        reply.status,
+        200,
+        "dedup retry checkpoint: {}",
+        reply.json()
+    );
+    reply.verify(&node_id(), &boot_id(), ck_seq);
+    let ck: CheckpointResponse = serde_json::from_slice(&reply.body).expect("parse dedup response");
+    assert!(ck.dedup, "identical retry must be reported as dedup");
+
+    assert_eq!(
+        h.gateway.staging_charged_bytes(job_id),
+        0,
+        "dedup replay must retire the pinned closure from staging (R6 P1-5)"
+    );
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_id, epoch),
+        0,
+        "dedup replay must drop the retired digests from the upload set (R6 P1-5)"
+    );
 }
