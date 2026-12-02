@@ -128,7 +128,7 @@ impl BwrapView {
 
         let mut argv = vec![self.program.as_os_str().to_owned()];
         self.append_root_prefix(&mut argv)?;
-        let masks = self.emit_mask_words(&directories, &files, &mut argv)?;
+        let (masks, pinned_mounts) = self.emit_mask_words(&directories, &files, &mut argv)?;
 
         self.append_binds_and_env(
             &mut argv,
@@ -151,6 +151,7 @@ impl BwrapView {
         Ok(NativePlan {
             argv,
             masks,
+            pinned_mounts,
             tmpdir,
             skipped,
         })
@@ -169,9 +170,17 @@ impl BwrapView {
                     .map_err(|raw| format!("non-UTF-8 bwrap argument: {}", raw.to_string_lossy()))
             })
             .collect::<Result<Vec<String>, String>>()?;
+        // Re-verify the identity pins of the mask files on the legacy path
+        // (Codex R4 P1-4): the shared 0444 empty file must still be the exact
+        // zero-byte 0444 inode fstat'd while emitting the words. This runs
+        // after the UTF-8 projection so the raw-byte rejection keeps its
+        // established error precedence.
+        spawn_sandbox::verify_pinned_mounts_list(&native.pinned_mounts)
+            .map_err(|error| error.to_string())?;
         Ok(Plan {
             words,
             masks: native.masks,
+            pinned_mounts: native.pinned_mounts,
             tmpdir: native.tmpdir,
             skipped: native.skipped,
         })
@@ -183,8 +192,9 @@ impl BwrapView {
     /// [`spawn_sandbox::MicroVmBackend`]) operate over the exact engine view.
     ///
     /// The native OsString argv is parsed directly (no lossy String round
-    /// trip); only environment keys/values, which the unified profile stores
-    /// as `String`, require strict UTF-8.
+    /// trip); environment **values** stay raw OsString bytes in
+    /// [`spawn_sandbox::EnvPolicy::vars`], and only environment keys require
+    /// strict UTF-8 (variable names are ASCII by contract).
     pub fn sandbox_profile(
         &self,
         launch: &ViewedLaunch<'_>,
@@ -220,17 +230,20 @@ impl BwrapView {
 /// its own [`MountSpec`] variant so best-effort `--ro-bind-try`, `--dir`,
 /// and `--remount-ro` are not collapsed into strict binds.
 ///
-/// Path arguments stay [`PathBuf`] (raw OsString bytes); only `--setenv`
-/// keys/values and `--unsetenv` keys are strict UTF-8 because
-/// [`spawn_sandbox::EnvPolicy`] stores strings.
+/// Path arguments stay [`PathBuf`] (raw OsString bytes); `--setenv` values
+/// stay raw [`OsString`] too so non-UTF-8 environment values (e.g. a
+/// `RUSTUP_HOME` or `TMPDIR` containing arbitrary bytes) round-trip through
+/// [`spawn_sandbox::EnvPolicy`], whose `vars` map is OsString-native since
+/// Codex R4 P2-3. Only `--setenv`/`--unsetenv` **keys** remain strict UTF-8
+/// (environment variable names are ASCII by contract).
 type ParsedBwrapArgs = (
     Vec<MountSpec>,
-    BTreeMap<String, String>,
+    BTreeMap<String, OsString>,
     Vec<String>,
     Option<PathBuf>,
 );
 
-fn parse_bwrap_os_args(
+pub(super) fn parse_bwrap_os_args(
     words: &[OsString],
     masks: &[Mask],
     fallback_workdir: &Path,
@@ -322,8 +335,11 @@ fn parse_bwrap_os_args(
                 idx += 2;
             }
             "--setenv" if idx + 2 < words.len() => {
+                // Keys are environment variable names (ASCII by contract) and
+                // stay strict UTF-8; values are arbitrary OsString bytes and
+                // must survive unchanged (Codex R4 P2-3).
                 let key = strict_utf8(words[idx + 1].clone())?;
-                let value = strict_utf8(words[idx + 2].clone())?;
+                let value = words[idx + 2].clone();
                 vars.insert(key, value);
                 idx += 3;
             }

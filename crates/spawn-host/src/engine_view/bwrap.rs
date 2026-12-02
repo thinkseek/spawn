@@ -30,6 +30,12 @@ pub struct Plan {
     pub words: Vec<String>,
     /// The masks, in order.
     pub masks: Vec<Mask>,
+    /// Identity-pinned mask-file sources carried by this plan (Codex R4
+    /// P1-4). The legacy String launch path verifies these with
+    /// [`spawn_sandbox::verify_pinned_mounts_list`] before returning the
+    /// words, so an inode swap of the shared `0o444` empty mask file fails
+    /// the launch instead of being silently bound.
+    pub pinned_mounts: Vec<spawn_sandbox::PinnedMount>,
     /// The `TMPDIR` the engine gets.
     pub tmpdir: PathBuf,
     /// Each target not masked, and why (missing, not a directory nor a
@@ -49,6 +55,9 @@ pub struct NativePlan {
     pub argv: Vec<OsString>,
     /// The masks, in order.
     pub masks: Vec<Mask>,
+    /// Identity-pinned mask-file sources (Codex R4 P1-4), shared with
+    /// [`Plan::pinned_mounts`] after the strict UTF-8 projection.
+    pub pinned_mounts: Vec<spawn_sandbox::PinnedMount>,
     /// The `TMPDIR` the engine gets.
     pub tmpdir: PathBuf,
     /// Each target not masked, and why.
