@@ -540,9 +540,9 @@ fn read_meta(dir: &Path, job: &RemoteAgentCompleted) -> Result<ResultMeta, Stop>
 }
 
 /// The bundle of `returned` in `dir`, checked against its size and SHA-256
-/// ([`read_stored`]); None when it returns no commit (`head == base`, no
-/// bundle).
-fn check_bundle(dir: &Path, returned: &AgentReturn) -> Result<Option<PathBuf>, Stop> {
+/// ([`read_stored`]): its bytes, as verified; None when it returns no
+/// commit (`head == base`, no bundle).
+fn check_bundle(dir: &Path, returned: &AgentReturn) -> Result<Option<Vec<u8>>, Stop> {
     if returned.bundle_bytes == 0 {
         return Ok(None);
     }
@@ -559,7 +559,50 @@ fn check_bundle(dir: &Path, returned: &AgentReturn) -> Result<Option<PathBuf>, S
             ),
         )));
     }
-    Ok(Some(path))
+    Ok(Some(bytes))
+}
+
+/// The integrator's own directory for the remote agents' work under its
+/// root: staged bundles, probe repositories, the sweep's cursor.
+fn remote_agent_dir(root: &Path) -> PathBuf {
+    root.join(".remote-agent")
+}
+
+/// A returned bundle's verified bytes copied to the integrator's own disk
+/// (`<root>/.remote-agent/bundles/<job>.<epoch>.bundle`): git reads this
+/// copy, never the gateway's spool, which may go away meanwhile. Removed
+/// when dropped.
+#[derive(Debug)]
+struct StagedBundle(PathBuf);
+
+impl StagedBundle {
+    /// `bytes` staged for `job` under `root`, a stale copy removed first.
+    /// A local failure is said, for a later pass.
+    fn write(root: &Path, job: &RemoteAgentCompleted, bytes: &[u8]) -> Result<Self, String> {
+        let dir = remote_agent_dir(root).join("bundles");
+        let path = dir.join(format!("{}.{}.bundle", job.job_id, job.lease_epoch));
+        let local = |error: std::io::Error| format!("stage {}: {error}", path.display());
+        std::fs::create_dir_all(&dir).map_err(local)?;
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(local(error));
+        }
+        // Held before the write: a half-written copy goes too.
+        let staged = Self(path.clone());
+        std::fs::write(&path, bytes).map_err(local)?;
+        Ok(staged)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagedBundle {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// What collecting one job came to.
@@ -627,7 +670,7 @@ pub(crate) fn collect(
         say(&job, &outcome);
         collected.push((job.job_id, outcome));
     }
-    sweep(store, results);
+    sweep(store, root, results);
     alert_dead_waiting(store);
     collected
 }
@@ -704,6 +747,14 @@ fn collect_one(
             Err(why) => return Collected::Later(why),
         },
     };
+    // Git reads a copy here, never the spool, which may go away meanwhile.
+    let staged = match bundle
+        .map(|bytes| StagedBundle::write(root, job, &bytes))
+        .transpose()
+    {
+        Ok(staged) => staged,
+        Err(why) => return Collected::Later(why),
+    };
     let base = match store.remote_job(&job.job_id) {
         Ok(Some(row)) => row.base_commit,
         Ok(None) => return Collected::Later(format!("{} is gone from the ledger", job.job_id)),
@@ -740,7 +791,7 @@ fn collect_one(
         &facts,
         source,
         &returned,
-        bundle.as_deref(),
+        staged.as_ref().map(StagedBundle::path),
     ) {
         Ok(()) => {}
         Err(Stop::Fault(failure)) => return fault(store, results, job, failure),
@@ -860,7 +911,16 @@ fn deliver_work(
         )));
     }
     let scratch = match bundle {
-        Some(bundle) => Some(fetch_bundle(&path, bundle, &job.job_id, &returned.head)?),
+        Some(bundle) => Some(fetch_bundle(
+            &Fetch {
+                mirror: &path,
+                bundle,
+                job: &job.job_id,
+                head: &returned.head,
+                base: &returned.base,
+            },
+            &remote_agent_dir(root).join("probe"),
+        )?),
         None => None,
     };
     if let Err(stop) = check_head(&path, &returned.base, &returned.head) {
@@ -1082,15 +1142,31 @@ fn ensure_base(mirror: &str, source: &str, agent: &str, base: &str) -> bool {
     holds(mirror, base)
 }
 
-/// `head` fetched from `bundle` into `mirror` at the job's scratch ref
-/// ([`RETURNS_REF`]): the scratch ref, on success. The bundle's own
-/// defects are the node's: heads git cannot list, no ref at `head`, or a
-/// bundle `git bundle verify` refuses against a mirror that holds its base
-/// ([`ensure_base`] saw to that). A fetch that fails after the bundle
-/// verified, or a scratch ref that cannot be read back, is the mirror's
-/// trouble (its disk, a lock): tried again on a later pass.
-fn fetch_bundle(mirror: &str, bundle: &Path, job: &str, head: &str) -> Result<String, Stop> {
-    let file = bundle.to_string_lossy().to_string();
+/// One returned bundle's fetch into the source's mirror.
+struct Fetch<'a> {
+    /// The mirror's git directory.
+    mirror: &'a str,
+    /// The bundle, staged on the integrator's own disk ([`StagedBundle`]).
+    bundle: &'a Path,
+    /// The job, whose scratch ref ([`RETURNS_REF`]) the fetch writes.
+    job: &'a str,
+    /// The returned head the bundle must hold a ref at.
+    head: &'a str,
+    /// The job's base, the bundle's prerequisite.
+    base: &'a str,
+}
+
+/// `fetch.head` fetched from `fetch.bundle` into `fetch.mirror` at the
+/// job's scratch ref ([`RETURNS_REF`]): the scratch ref, on success. The
+/// bundle's own defects are the node's: heads git cannot list, no ref at
+/// the head, a bundle `git bundle verify` refuses against a mirror that
+/// holds its base ([`ensure_base`] saw to that), or objects a probe
+/// repository cannot take either ([`fetch_refused`], in `probes`). A fetch
+/// the bundle is not to blame for, or a scratch ref that cannot be read
+/// back, is the mirror's trouble (its disk, a lock): a later pass.
+fn fetch_bundle(fetch: &Fetch<'_>, probes: &Path) -> Result<String, Stop> {
+    let (mirror, head) = (fetch.mirror, fetch.head);
+    let file = fetch.bundle.to_string_lossy().to_string();
     let node = |evidence: &str, why: String| Stop::Fault(Failure::node(evidence, why));
     let heads = git(&["--git-dir", mirror, "bundle", "list-heads", &file])
         .map_err(|error| node("bundle_unreadable", error))?;
@@ -1107,7 +1183,7 @@ fn fetch_bundle(mirror: &str, bundle: &Path, job: &str, head: &str) -> Result<St
         })?;
     git(&["--git-dir", mirror, "bundle", "verify", "--quiet", &file])
         .map_err(|error| node("bundle_unreadable", error))?;
-    let scratch = format!("{RETURNS_REF}/{job}");
+    let scratch = format!("{RETURNS_REF}/{}", fetch.job);
     git(&[
         "--git-dir",
         mirror,
@@ -1118,7 +1194,7 @@ fn fetch_bundle(mirror: &str, bundle: &Path, job: &str, head: &str) -> Result<St
         &file,
         &format!("+{name}:{scratch}"),
     ])
-    .map_err(|error| Stop::Later(format!("fetch the bundle into {mirror}: {error}")))?;
+    .map_err(|error| fetch_refused(fetch, &name, probes, &error))?;
     let fetched = git(&["--git-dir", mirror, "rev-parse", "--verify", &scratch])
         .map_err(|error| Stop::Later(format!("read {scratch} in {mirror}: {error}")))?;
     if fetched.trim() != head {
@@ -1129,6 +1205,106 @@ fn fetch_bundle(mirror: &str, bundle: &Path, job: &str, head: &str) -> Result<St
         ));
     }
     Ok(scratch)
+}
+
+/// What a bundle's fetch into the mirror that failed (`error`) comes to.
+/// `bundle verify` reads only the bundle's header: its pack may still be
+/// truncated, or lack the head it names. So the bundle's ref `name` is
+/// fetched again into a fresh probe repository borrowing the mirror's
+/// objects ([`Probe`]): one it takes is the mirror's trouble (a lock, its
+/// disk), a later pass; one it refuses for its own storage's sake too
+/// ([`storage_failure`]); any other refusal is the bundle's own defect,
+/// the node's. A mirror without the base, or a probe that cannot be made,
+/// is a later pass.
+fn fetch_refused(fetch: &Fetch<'_>, name: &str, probes: &Path, error: &str) -> Stop {
+    let later = |why: &str| {
+        Stop::Later(format!(
+            "fetch the bundle into {}: {error}; {why}",
+            fetch.mirror
+        ))
+    };
+    if !holds(fetch.mirror, fetch.base) {
+        return later(&format!("the mirror holds no {}", fetch.base));
+    }
+    let probe = match Probe::new(probes, fetch) {
+        Ok(probe) => probe,
+        Err(why) => return later(&why),
+    };
+    let file = fetch.bundle.to_string_lossy().to_string();
+    let probed = git(&[
+        "--git-dir",
+        &probe.git_dir(),
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--",
+        &file,
+        &format!("+{name}:refs/heads/probe"),
+    ]);
+    match probed {
+        Ok(_) => later("a probe repository took the bundle: the mirror is at fault"),
+        Err(why) if storage_failure(&why) => later(&why),
+        Err(why) => Stop::Fault(Failure::node(
+            "bundle_unreadable",
+            format!("the bundle's objects: {why}"),
+        )),
+    }
+}
+
+/// Whether git's `error` is its host's storage failing (a full or
+/// read-only disk, a quota, a permission, an I/O error), never the data's.
+fn storage_failure(error: &str) -> bool {
+    [
+        "No space left on device",
+        "Disk quota exceeded",
+        "Read-only file system",
+        "Permission denied",
+        "Input/output error",
+    ]
+    .iter()
+    .any(|failure| error.contains(failure))
+}
+
+/// A throwaway bare repository under `probes` that borrows a mirror's
+/// objects (`objects/info/alternates`): a bundle fetched into it is judged
+/// apart from the mirror's own state. Removed when dropped.
+struct Probe(PathBuf);
+
+impl Probe {
+    /// A probe of `fetch.mirror` for `fetch.job`, holding `fetch.base`
+    /// through the mirror; why not, otherwise.
+    fn new(probes: &Path, fetch: &Fetch<'_>) -> Result<Self, String> {
+        let local = |error: std::io::Error| format!("a probe under {}: {error}", probes.display());
+        let path = probes.join(format!("{}.{}", fetch.job, std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(probes).map_err(local)?;
+        // Held before it is made: a half-made probe goes too.
+        let probe = Self(path);
+        git(&["init", "--bare", "--quiet", &probe.git_dir()])?;
+        let objects =
+            std::fs::canonicalize(Path::new(fetch.mirror).join("objects")).map_err(local)?;
+        let info = probe.0.join("objects").join("info");
+        std::fs::create_dir_all(&info).map_err(local)?;
+        std::fs::write(info.join("alternates"), format!("{}\n", objects.display()))
+            .map_err(local)?;
+        if !holds(&probe.git_dir(), fetch.base) {
+            return Err(format!(
+                "a probe of {} holds no {}",
+                fetch.mirror, fetch.base
+            ));
+        }
+        Ok(probe)
+    }
+
+    fn git_dir(&self) -> String {
+        self.0.to_string_lossy().to_string()
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// `job`'s run judged the node's fault (`spawn_remote_job_fault`), its
@@ -1177,26 +1353,51 @@ fn valid(
 }
 
 /// The most pages of the gateway's results listing one sweep reads (each
-/// of up to 1000 names): the rest is swept on a later pass. The results a
-/// sweep cannot remove are those of jobs still running, few; the settled
-/// ones it removes as it goes, so a backlog shrinks on every pass.
+/// of up to 1000 names): the rest is swept on a later pass, which resumes
+/// where this one stopped ([`sweep_cursor`]).
 const SWEEP_PAGES: usize = 64;
+
+/// The judged results the gateway's spool still holds, removed
+/// ([`sweep_up_to`], [`SWEEP_PAGES`] pages a pass).
+fn sweep(store: &PostgresStore, root: &Path, results: &AgentResults) {
+    sweep_up_to(store, root, results, SWEEP_PAGES);
+}
+
+/// Where a sweep that stopped before the end of the listing resumes: the
+/// last name it reached, kept under the integrator's root across passes
+/// (each pass reads the spool anew).
+fn sweep_cursor(root: &Path) -> PathBuf {
+    remote_agent_dir(root).join("sweep.cursor")
+}
 
 /// The judged results the gateway's spool still holds, removed: every
 /// agent result it lists ([`AgentResults::left_page`], either spool) whose
 /// job has moved past its epoch (judged valid or the node's fault, a spill
 /// to L1 included, whatever the ledger kept of the result) or is gone from
-/// the ledger. A page at a time, each page's settled results removed
-/// before the next is asked for, so a page that cannot be read stops the
-/// sweep with the earlier pages' work done. Nothing collects such a result
-/// again. A removal that fails stays listed, and the next pass tries again.
-fn sweep(store: &PostgresStore, results: &AgentResults) {
-    let mut after: Option<String> = None;
-    for _ in 0..SWEEP_PAGES {
+/// the ledger. A page at a time, at most `max_pages`, each page's settled
+/// results removed before the next is asked for; from where the last pass
+/// stopped ([`sweep_cursor`], a name that is no result's ignored), and to
+/// there the next pass resumes when this one stops before the end (the
+/// cursor removed once the end is reached), so results behind many unsettled
+/// ones are reached too. Nothing collects such a result again. A removal
+/// that fails stays listed, and a later pass tries again.
+pub(crate) fn sweep_up_to(
+    store: &PostgresStore,
+    root: &Path,
+    results: &AgentResults,
+    max_pages: usize,
+) {
+    let cursor = sweep_cursor(root);
+    let mut after = std::fs::read_to_string(&cursor)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|name| crate::integrate::is_result_name(name));
+    for _ in 0..max_pages {
         let page = match results.left_page(after.as_deref()) {
             Ok(page) => page,
             Err(error) => {
                 eprintln!("integrate: the remote agents' results left: {error}");
+                keep_cursor(&cursor, after.as_deref());
                 return;
             }
         };
@@ -1217,10 +1418,34 @@ fn sweep(store: &PostgresStore, results: &AgentResults) {
         }
         match page.next_after {
             Some(next) => after = Some(next),
-            None => return,
+            None => {
+                keep_cursor(&cursor, None);
+                return;
+            }
         }
     }
-    eprintln!("integrate: the remote agents' results: {SWEEP_PAGES} pages swept, the rest later");
+    keep_cursor(&cursor, after.as_deref());
+}
+
+/// The sweep's `cursor` set to `after`, or removed when `None`; a failure
+/// is said, and the next pass then starts from the first name.
+fn keep_cursor(cursor: &Path, after: Option<&str>) {
+    let kept = match after {
+        Some(name) => cursor
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(cursor, format!("{name}\n"))),
+        None => match std::fs::remove_file(cursor) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        },
+    };
+    if let Err(error) = kept {
+        eprintln!(
+            "integrate: the sweep's cursor {}: {error}",
+            cursor.display()
+        );
+    }
 }
 
 /// The alert of a remote agent job that will not run again (dead-lettered,

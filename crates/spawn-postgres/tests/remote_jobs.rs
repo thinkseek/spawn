@@ -2514,6 +2514,58 @@ fn an_attended_job_for_a_name_not_yet_enrolled_never_outlives_its_revoke() {
     );
 }
 
+/// A task delivered to a remote agent has no session here to restart:
+/// `spawn_task_restart_as` (and `spawn task restart` through it) refuses
+/// it (55000), and records no `task.restarted`.
+#[test]
+fn a_remotely_delivered_task_is_never_restarted_locally() {
+    let (store, schema) = store("rj_remote_restart");
+    let mut client = admin(&schema);
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
+        .expect("a task");
+    let mut agent = agent_job("agent-task-restart1", None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    let worker = worker_of(&store, task);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker), &agent)
+            .expect("delivered")
+    );
+    let error = store
+        .task_restart(task, Some("stalled"))
+        .expect_err("a remote task is not restarted here");
+    assert!(
+        matches!(&error, StoreError::Backend(message)
+            if message.contains("(55000)") && message.contains("delivered to a remote node")),
+        "{error:?}"
+    );
+    let direct = client
+        .query_one(
+            "select spawn_task_restart_as($1, 'stalled', 'human')",
+            &[&task],
+        )
+        .expect_err("refused");
+    assert_eq!(
+        direct.code().map(|code| code.code()),
+        Some("55000"),
+        "{direct}"
+    );
+    let restarted: i64 = client
+        .query_one(
+            "select count(*) from spawn_events
+              where kind #>> '{detail,record,type}' = 'task.restarted'",
+            &[],
+        )
+        .expect("the records")
+        .get(0);
+    assert_eq!(restarted, 0);
+}
+
 /// A dead-lettered agent job its delivered task still waits on outlives
 /// the sweep until its alert is recorded: a revoke stamps its finish (so a
 /// job queued long ago is not taken as old), and even past the retention
@@ -2541,7 +2593,7 @@ fn a_dead_letter_its_task_waits_on_outlives_gc_until_its_alert() {
             .expect("delivered")
     );
     let long_ago: i64 = client
-        .query_one("select spawn_now_ms() - 40 * 86400000", &[])
+        .query_one("select spawn_now_ms() - 40::bigint * 86400000", &[])
         .expect("now")
         .get(0);
     client

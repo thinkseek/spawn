@@ -505,6 +505,8 @@ mod retained;
 mod verdicts;
 mod warm;
 
+pub(crate) use remote::is_result_name;
+
 /// The lock file in a mounted gateway spool's root ([`remote::SPOOL_LOCK`]),
 /// for the remote agents' tests to mount one.
 #[cfg(test)]

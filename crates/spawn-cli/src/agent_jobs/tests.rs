@@ -355,10 +355,7 @@ fn a_bundle_is_believed_only_at_its_size_and_digest() {
         ("bundle_mismatch", true)
     );
     std::fs::write(dir.0.join(BUNDLE), &bytes).expect("write");
-    assert_eq!(
-        check_bundle(&dir.0, &returned),
-        Ok(Some(dir.0.join(BUNDLE)))
-    );
+    assert_eq!(check_bundle(&dir.0, &returned), Ok(Some(bytes.clone())));
     for other in [
         b"# v2 git bundle\n!".to_vec(),
         b"# v2 git bundlE\n".to_vec(),
@@ -728,7 +725,7 @@ impl World {
 
     /// A delivery worked and its result stored, the job completed: the
     /// job, its epoch and the returned head.
-    fn completed(&self) -> (String, i64, String) {
+    fn complete_delivery(&self) -> (String, i64, String) {
         let (job, epoch, (base, head, bundle)) = self.delivered_and_worked();
         let (meta, log) = meta(
             &job,
@@ -1667,7 +1664,7 @@ fn an_unavailable_shared_spool_leaves_completed_jobs_for_a_later_pass() {
 #[test]
 fn an_empty_mount_point_without_the_spool_lock_leaves_jobs_for_a_later_pass() {
     let world = World::new("mount_dropped", "Fix the parser.");
-    let (job, epoch, head) = world.completed();
+    let (job, epoch, head) = world.complete_delivery();
     let mounted = world.dir.0.join("results-mounted");
     std::fs::rename(world.results(), &mounted).expect("the mount drops");
     std::fs::create_dir(world.results()).expect("its empty mount point");
@@ -1708,7 +1705,7 @@ fn a_stored_file_missing_is_the_nodes_and_one_unreadable_a_later_pass() {
 
     // Through a collection: the job waits, its node not struck.
     let world = World::new("log_unread", "Fix the parser.");
-    let (job, epoch, head) = world.completed();
+    let (job, epoch, head) = world.complete_delivery();
     let stored = world.result_dir(&job, u64::try_from(epoch).expect("an epoch"));
     let log = std::fs::read(stored.join("log")).expect("the log");
     std::fs::remove_file(stored.join("log")).expect("the log goes");
@@ -1745,7 +1742,7 @@ fn a_head_a_broken_mirror_cannot_read_is_a_later_pass_never_the_nodes() {
 #[test]
 fn a_mirror_that_cannot_take_a_good_bundle_leaves_the_job_for_a_later_pass() {
     let world = World::new("mirror_locked", "Fix the parser.");
-    let (job, epoch, head) = world.completed();
+    let (job, epoch, head) = world.complete_delivery();
     let lock = world.mirror().join(RETURNS_REF).join(format!("{job}.lock"));
     std::fs::create_dir_all(lock.parent().expect("its directory")).expect("the refs");
     std::fs::write(&lock, b"").expect("a ref lock left behind");
@@ -1762,16 +1759,133 @@ fn a_mirror_that_cannot_take_a_good_bundle_leaves_the_job_for_a_later_pass() {
 
     // A bundle needing a commit the mirror lacks: the node's.
     let other = World::new("bundle_unverified", "Fix the parser.");
-    let (_, _, (_, other_head, bundle)) = other.delivered_and_worked();
+    let (_, _, (other_base, other_head, bundle)) = other.delivered_and_worked();
     let file = other.dir.0.join("odd.bundle");
     std::fs::write(&file, &bundle).expect("the bundle");
     let empty = other.dir.0.join("empty.git").to_string_lossy().to_string();
     git(&["init", "-q", "--bare", &empty]);
-    let fetched = fetch_bundle(&empty, &file, "agent-x", &other_head);
+    let fetch = Fetch {
+        mirror: &empty,
+        bundle: &file,
+        job: "agent-x",
+        head: &other_head,
+        base: &other_base,
+    };
+    let fetched = fetch_bundle(&fetch, &other.dir.0.join("probe"));
     assert!(
         matches!(&fetched, Err(Stop::Fault(failure)) if failure.evidence == "bundle_unreadable"),
         "{fetched:?}"
     );
+}
+
+/// A pack of no objects, as git writes one: its header (`PACK`, version 2,
+/// no object) and the SHA-1 of it.
+const EMPTY_PACK: [u8; 32] = [
+    0x50, 0x41, 0x43, 0x4b, 0, 0, 0, 2, 0, 0, 0, 0, 0x02, 0x9d, 0x08, 0x82, 0x3b, 0xd8, 0xa8, 0xea,
+    0xb5, 0x10, 0xad, 0x6a, 0xc7, 0x5c, 0x82, 0x3c, 0xfd, 0x3e, 0xd3, 0x1e,
+];
+
+/// Git reads a returned bundle from the integrator's own staged copy,
+/// never the gateway's spool: once staged, the spool going away changes
+/// nothing, and the copy goes when it is dropped.
+#[test]
+fn a_staged_bundle_is_what_git_reads_after_the_spool_goes() {
+    let world = World::new("bundle_staged", "Fix the parser.");
+    let (job, epoch, head) = world.complete_delivery();
+    let completed = world.completed().into_iter().next().expect("the job");
+    let stored = world.result_dir(&job, u64::try_from(epoch).expect("an epoch"));
+    let bytes = std::fs::read(stored.join(BUNDLE)).expect("the bundle");
+    let staged = StagedBundle::write(&world.root(), &completed, &bytes).expect("staged");
+    std::fs::rename(world.results(), world.dir.0.join("results-unmounted"))
+        .expect("the spool goes");
+    let mirror = world.mirror().to_string_lossy().to_string();
+    let base = git(&["--git-dir", &world.source, "rev-parse", "main"]);
+    let fetch = Fetch {
+        mirror: &mirror,
+        bundle: staged.path(),
+        job: &job,
+        head: &head,
+        base: &base,
+    };
+    let scratch = fetch_bundle(&fetch, &world.root().join(".remote-agent").join("probe"))
+        .expect("fetched from the staged copy");
+    assert_eq!(world.mirror_ref(&scratch).as_deref(), Some(head.as_str()));
+    let path = staged.path().to_path_buf();
+    drop(staged);
+    assert!(!path.exists(), "the staged copy goes with it");
+}
+
+/// A spool gone after its result was found but before its bundle was read
+/// (the bundle and the spool's lock gone with the mount) leaves the job
+/// for a later pass: never the node's fault, its epoch kept.
+#[test]
+fn a_spool_gone_before_its_bundle_is_read_leaves_the_job_for_a_later_pass() {
+    let world = World::new("bundle_dropped", "Fix the parser.");
+    let (job, epoch, _) = world.complete_delivery();
+    let completed = world.completed().into_iter().next().expect("the job");
+    let stored = world.result_dir(&job, u64::try_from(epoch).expect("an epoch"));
+    std::fs::remove_file(stored.join(BUNDLE)).expect("the bundle goes");
+    std::fs::remove_file(world.results().join(crate::integrate::REMOTE_SPOOL_LOCK))
+        .expect("the spool's lock goes");
+    let collected = collect_one(
+        &world.store,
+        &world.root(),
+        &world.spool(),
+        &completed,
+        &stored,
+    );
+    assert!(matches!(collected, Collected::Later(_)), "{collected:?}");
+    let row = world.job(&job);
+    assert_eq!(row.state(), RemoteJobState::Completed, "not settled");
+    assert_eq!(row.lease_epoch, epoch, "its epoch kept");
+    assert!(row.fault_nodes.is_empty(), "the node not struck");
+}
+
+/// A bundle whose header lists and verifies (its prerequisite held, its
+/// head named) but whose pack is truncated, or is a whole pack without the
+/// head it names, is the node's (`bundle_unreadable`): a probe repository
+/// refuses it too, so it is never left for a later pass forever.
+#[test]
+fn a_bundle_whose_pack_is_truncated_or_lacks_its_head_is_the_nodes() {
+    for case in ["pack_truncated", "pack_headless"] {
+        let world = World::new(case, "Fix the parser.");
+        let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
+        let end = bundle
+            .windows(2)
+            .position(|pair| pair == b"\n\n")
+            .expect("the header's end")
+            + 2;
+        let (header, pack) = bundle.split_at(end);
+        let odd = if case == "pack_truncated" {
+            [header, &pack[..pack.len() / 2]].concat()
+        } else {
+            [header, EMPTY_PACK.as_slice()].concat()
+        };
+        let (meta, log) = meta(&job, epoch, Some(agent_return(&base, &head, &odd, "done")));
+        world.finish(&meta, &log, &odd);
+        let collected = world.collect();
+        let [(_, Collected::Faulted { failure, next })] = collected.as_slice() else {
+            panic!("{case}: {collected:?}");
+        };
+        assert_eq!(
+            failure.evidence, "bundle_unreadable",
+            "{case}: {}",
+            failure.reason
+        );
+        assert_eq!(
+            (failure.strike, *next),
+            (true, Some(FaultNext::Queued)),
+            "{case}"
+        );
+        assert_eq!(
+            world.mirror_ref(&format!("{RETURNS_REF}/{job}")),
+            None,
+            "{case}"
+        );
+        let probes = world.root().join(".remote-agent").join("probe");
+        let left = std::fs::read_dir(&probes).map_or(0, Iterator::count);
+        assert_eq!(left, 0, "{case}: no probe left behind");
+    }
 }
 
 /// Only the Bridge's whole `MAY_HAVE_TYPED` text holds a failed local
