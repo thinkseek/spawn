@@ -818,14 +818,48 @@ fn glued_credential_colon_ok(
 /// the pre-`@` span, or a `user:password` colon whose password is not a
 /// [`is_port`] shape (a `host:port` colon sitting after a path is rejected).
 /// Returns `None` when `at` is not a `://` separator or the authority is not
-/// real, so the caller keeps the most recent real authority. The single
-/// forward pass makes this O(N) overall; the old per-colon backward scan was
-/// O(N^2) on long `@name:1,` repeats.
+/// real, so the caller keeps the most recent real authority. The bounded
+/// forward scan stops at the first URL delimiter or the next `://`, so the
+/// `[at + 3, url_end)` spans of repeated URLs are pairwise disjoint and the
+/// total work over a whole input is O(N); the old unbounded `value_end`
+/// scanned to EOF from every `://` and was O(N^2) on repeats such as
+/// `"https://u:p@h.test/,".repeat(5_000)`. Balanced bracket pairs inside the
+/// span are consumed rather than treated as stops: an already-redacted
+/// userinfo password is the `[redacted]` marker, whose closing `]` must not
+/// truncate the scan before the `@` (otherwise re-redacting a redacted
+/// authority URL loses the host offset and the glued-colon port exemption).
+/// An unmatched closing bracket still terminates the span.
 fn authority_host_start_at(bytes: &[u8], at: usize) -> Option<usize> {
     if !bytes[at..].starts_with(b"://") {
         return None;
     }
-    let url_end = value_end(bytes, at + 3, b"?#\"'<>`");
+    let mut url_end = at + 3;
+    let mut bracket_depth = 0usize;
+    while url_end < bytes.len() {
+        let byte = bytes[url_end];
+        if matches!(byte, b'[' | b'(' | b'{') {
+            bracket_depth += 1;
+            url_end += 1;
+            continue;
+        }
+        if matches!(byte, b']' | b')' | b'}') && bracket_depth > 0 {
+            // Closing a bracket pair opened inside the span (e.g. the
+            // `[redacted]` marker): consume it and keep scanning.
+            bracket_depth -= 1;
+            url_end += 1;
+            continue;
+        }
+        if byte.is_ascii_whitespace()
+            || matches!(
+                byte,
+                b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b',' | b';' | b'}' | b')' | b']'
+            )
+            || bytes[url_end..].starts_with(b"://")
+        {
+            break;
+        }
+        url_end += 1;
+    }
     let url_part = &bytes[at + 3..url_end];
     let last_at = url_part.iter().rposition(|&b| b == b'@')?;
     let userinfo_is_real = !url_part[..last_at].contains(&b'/')
@@ -1297,56 +1331,54 @@ fn headers(text: &str) -> String {
     text_of(out)
 }
 
-/// Collapse span for a [`CredentialHeader::SchemeCarrying`] header value
-/// (`Basic <credentials>` / `Bearer <token>` / a custom `scheme …`).
+/// Scan the end of one auth parameter (`name=value`) inside a
+/// [`CredentialHeader::SchemeCarrying`] value, starting at the parameter
+/// name `pos`.
 ///
-/// The alphabetic word at `start` is the scheme when it is followed by one
-/// or more horizontal spaces and a non-marker second token; in that case the
-/// returned start advances to the credential token. If the token after the gap
-/// is itself a CLI flag, another header/URL or an adjacent assignment, the
-/// alphabetic word is the lone credential and `start` stays on it so the
-/// boundary pass owns the following marker.
+/// The ordinary end is [`header_value_end`], which stops at the quote that
+/// opens a quoted value. Two quote shapes need the span extended:
 ///
-/// The collapse end is usually [`header_value_end`]; but a SchemeCarrying
-/// credential can itself be a quoted auth parameter (`Custom proof="a b"`),
-/// where the ordinary end stops at the opening quote following a trailing
-/// `=` and would leave the quoted value (and any internal space) raw for the
-/// per-byte copy. The span is then extended through the matching closing
-/// quote (backslash escapes skipped), or to newline/EOF when no closing quote
-/// exists. The header's own opening quote (a JSON/shell value quote) and a
-/// quote followed by whitespace or a separator (a closing wrapper quote)
-/// are deliberately not extended.
-fn scheme_carrying_span(
-    bytes: &[u8],
-    mut start: usize,
-    opening_quote: Option<u8>,
-) -> (usize, usize) {
-    let word = bytes[start..]
-        .iter()
-        .take_while(|byte| byte.is_ascii_alphabetic())
-        .count();
-    if word > 0 {
-        let scheme_end = start + word;
-        let gaps = bytes[scheme_end..]
-            .iter()
-            .take_while(|byte| **byte == b' ' || **byte == b'\t')
-            .count();
-        if gaps > 0 {
-            let cred_start = scheme_end + gaps;
-            if bytes
-                .get(cred_start)
-                .is_some_and(|byte| !byte.is_ascii_whitespace() && !b"\"',;})]".contains(byte))
-            {
-                let cred_end = header_value_end(bytes, cred_start);
-                let cred_tok = &bytes[cred_start..cred_end];
-                if !scheme_credential_is_boundary(bytes, cred_end, cred_tok, opening_quote) {
-                    start = cred_start;
-                }
+/// - **Escaped quote** (literal `name=\"value\"` bytes inside JSON or a
+///   double-quoted shell argument): the stop quote is preceded by `=\`, so
+///   scan past it. A matched escaped closing `\"` consumes both bytes; an
+///   unescaped `"` or a newline stops BEFORE that byte so the outer JSON /
+///   shell wrapper quote is always preserved; EOF ends the span.
+/// - **Unescaped quote** (`name="a b"`): the bounded scan to the matching
+///   quote (backslash escapes skipped), stopping at newline/EOF. The header's
+///   own wrapper quote (`opening_quote`) and a quote followed by whitespace or
+///   a separator are not treated as the parameter's opening quote.
+///
+/// Otherwise the ordinary [`header_value_end`] is returned unchanged.
+fn scan_auth_param_end(bytes: &[u8], pos: usize, opening_quote: Option<u8>) -> usize {
+    let end = header_value_end(bytes, pos);
+    // Escaped quote branch: the token stopped at the `"` of a literal `=\"`.
+    if end >= pos + 2
+        && bytes[end - 2] == b'='
+        && bytes[end - 1] == b'\\'
+        && bytes.get(end) == Some(&b'"')
+    {
+        let mut scan = end + 1;
+        while scan < bytes.len() {
+            let byte = bytes[scan];
+            if byte == b'\n' || byte == b'"' {
+                // Stop before an unescaped quote/newline: the outer wrapper
+                // (JSON value close, shell `-H "..."` close) must survive.
+                return scan;
             }
+            if byte == b'\\' {
+                if bytes.get(scan + 1) == Some(&b'"') {
+                    // Matched escaped closing `\"`: consume the escape pair.
+                    return scan + 2;
+                }
+                scan = (scan + 2).min(bytes.len());
+                continue;
+            }
+            scan += 1;
         }
+        return scan;
     }
-    let mut end = header_value_end(bytes, start);
-    if end > start
+    // Unescaped quote branch (R7 behavior preserved).
+    if end > pos
         && bytes[end - 1] == b'='
         && let Some(&quote) = bytes.get(end)
         && (quote == b'"' || quote == b'\'')
@@ -1374,11 +1406,116 @@ fn scheme_carrying_span(
             }
             scan += 1;
         }
-        end = match closing {
+        return match closing {
             Some(close) => close + 1,
             None => scan,
         };
     }
+    end
+}
+
+/// If `pos` starts an auth-parameter name under the mandated simplified
+/// RFC 7235 prefix grammar `[A-Za-z0-9][A-Za-z0-9_-]*=`, return the offset
+/// of the `=`. A colon after the name (`X-Api-Key:`) or a leading quote
+/// (`"user":`) fails the prefix.
+fn auth_param_eq_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    if !bytes.get(pos).is_some_and(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    let mut i = pos + 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b'=')).then_some(i)
+}
+
+/// Extend a SchemeCarrying collapse span across RFC 7235 comma-separated
+/// auth parameters (`Digest username="Mufasa", realm="test",
+/// response="6629fae4"`). The loop runs only while the current end sits on a
+/// comma and the following segment has a real `name=` prefix with a non-empty
+/// value byte right after `=` (not EOF, whitespace, a structural separator,
+/// or the header's own wrapper quote). A plain single token/base64
+/// credential, a JSON key (`"user":`), or a following header
+/// (`X-Api-Key: secret`) breaks the loop and leaves that segment to its own
+/// pass. Each parameter end is scanned by [`scan_auth_param_end`].
+fn auth_param_list_end(bytes: &[u8], mut end: usize, opening_quote: Option<u8>) -> usize {
+    while bytes.get(end) == Some(&b',') {
+        let mut next_pos = end + 1;
+        while bytes
+            .get(next_pos)
+            .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
+        {
+            next_pos += 1;
+        }
+        let Some(eq_at) = auth_param_eq_at(bytes, next_pos) else {
+            break;
+        };
+        let value_pos = eq_at + 1;
+        let value_is_real = bytes.get(value_pos).is_some_and(|byte| {
+            !byte.is_ascii_whitespace()
+                && !matches!(*byte, b',' | b';' | b'}' | b')' | b']')
+                && Some(*byte) != opening_quote
+        });
+        if !value_is_real {
+            break;
+        }
+        end = scan_auth_param_end(bytes, next_pos, opening_quote);
+    }
+    end
+}
+
+/// Collapse span for a [`CredentialHeader::SchemeCarrying`] header value
+/// (`Basic <credentials>` / `Bearer <token>` / a custom `scheme …`).
+///
+/// The alphabetic word at `start` is the scheme when it is followed by one
+/// or more horizontal spaces and a non-marker second token; in that case the
+/// returned start advances to the credential token and `has_scheme` is set.
+/// If the token after the gap is itself a CLI flag, another header/URL or an
+/// adjacent assignment, the alphabetic word is the lone credential and
+/// `start` stays on it so the boundary pass owns the following marker.
+///
+/// The collapse end is [`scan_auth_param_end`] (the ordinary header-value end
+/// plus escaped/unescaped quoted-param extension); when the scheme word was
+/// actually advanced past, [`auth_param_list_end`] additionally walks RFC
+/// 7235 comma-separated parameters so every `name=value` pair of a `Digest`
+/// challenge collapses into the single marker.
+fn scheme_carrying_span(
+    bytes: &[u8],
+    mut start: usize,
+    opening_quote: Option<u8>,
+) -> (usize, usize) {
+    let mut has_scheme = false;
+    let word = bytes[start..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphabetic())
+        .count();
+    if word > 0 {
+        let scheme_end = start + word;
+        let gaps = bytes[scheme_end..]
+            .iter()
+            .take_while(|byte| **byte == b' ' || **byte == b'\t')
+            .count();
+        if gaps > 0 {
+            let cred_start = scheme_end + gaps;
+            if bytes
+                .get(cred_start)
+                .is_some_and(|byte| !byte.is_ascii_whitespace() && !b"\"',;})]".contains(byte))
+            {
+                let cred_end = header_value_end(bytes, cred_start);
+                let cred_tok = &bytes[cred_start..cred_end];
+                if !scheme_credential_is_boundary(bytes, cred_end, cred_tok, opening_quote) {
+                    start = cred_start;
+                    has_scheme = true;
+                }
+            }
+        }
+    }
+    let end = scan_auth_param_end(bytes, start, opening_quote);
+    let end = if has_scheme {
+        auth_param_list_end(bytes, end, opening_quote)
+    } else {
+        end
+    };
     (start, end)
 }
 
