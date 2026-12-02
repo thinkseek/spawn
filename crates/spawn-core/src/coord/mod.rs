@@ -20,8 +20,9 @@
 //! records ([`TaskContract`], [`HandoffDraft`] and the sealed
 //! [`HandoffPacket`], [`DecisionRecord`], [`ContextBundle`],
 //! [`DriftRecord`]); drift classification ([`classify()`]); the facts a
-//! mission's sealed handoffs established ([`fold_facts`], [`cited`]); and
-//! what a checkpoint does to its task's leases ([`extension`]).
+//! mission's sealed handoffs established, as a bundle names them
+//! ([`fact_digests`]) and as drift reads the files they cite ([`cited`]);
+//! and what a checkpoint does to its task's leases ([`extension`]).
 
 mod bundle;
 mod classify;
@@ -47,7 +48,7 @@ pub use digest::Sha256;
 pub use drift::{DriftAction, DriftCause, DriftRecord, Replan};
 pub use error::CoordError;
 pub use extend::{Extension, extension};
-pub use facts::{cited, fact_digests, fold_facts};
+pub use facts::{cited, fact_digests};
 pub use handoff::{
     Artifact, Blocker, DraftFact, Evidence, EvidenceRef, Fact, Failure, HandoffDraft,
     HandoffPacket, Outcome,

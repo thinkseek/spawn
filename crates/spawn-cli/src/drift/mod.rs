@@ -34,10 +34,9 @@ mod tests;
 pub(crate) use landing::main_moved;
 pub(crate) use sibling::checkpoints;
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use spawn_core::coord::{RepoPath, Sha256, cited};
+use spawn_core::coord::{Canonical, ContextBundle, Fact, RepoPath, Sha256, cited};
 use spawn_host::{CasMerkleStore, MergeOptions, predict_conflicts};
 use spawn_postgres::{DriftTarget, PostgresStore, TaskMerge};
 
@@ -118,30 +117,73 @@ impl<'a> Measured<'a> {
     }
 }
 
-/// The facts each mission's bundle names that cite a file (the same
-/// bounded fold a bundle takes, `coord_cli::bundle::bounded_facts`), folded
-/// once per mission per judgement.
-#[derive(Default)]
-pub(crate) struct Cited(BTreeMap<i64, BTreeMap<Sha256, RepoPath>>);
-
-impl Cited {
-    /// The cited files of mission `mission`'s facts.
-    pub(crate) fn of(
-        &mut self,
-        store: &PostgresStore,
-        mission: i64,
-    ) -> Result<&BTreeMap<Sha256, RepoPath>, String> {
-        match self.0.entry(mission) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let handoffs = store
-                    .mission_handoffs(mission)
-                    .map_err(|error| error.to_string())?;
-                let (facts, _) = crate::coord_cli::bundle::bounded_facts(&handoffs)?;
-                Ok(entry.insert(cited(&facts)))
-            }
-        }
+/// The files the facts of `target`'s **delivered** context bundle cite.
+///
+/// The worker was given the bundle named by its contract
+/// (`target.held.contract.context.bundle`), kept in the same D6 context
+/// store the landing judgement reads its trees from. When that bundle and
+/// every fact digest it names still load and decode through the store's
+/// verified read, the drift is judged against exactly the facts the worker
+/// had: a later fold whose record cap cuts the lists differently (sibling
+/// leases filling the room after the bundle was delivered) must not rewrite
+/// what the worker was told. Only when the delivered bundle or one of its
+/// facts is missing from the context store (an evicted D6 record, or a
+/// synthetic legacy contract whose bundle was never kept) do we fall back
+/// to folding the bundle the mission makes now under the contract's
+/// invariants — the same fold the refresh note names its replacement by.
+pub(crate) fn cited_by(
+    store: &PostgresStore,
+    cas: &CasMerkleStore,
+    target: &DriftTarget,
+) -> Result<BTreeMap<Sha256, RepoPath>, String> {
+    if let Some(cited) = delivered_cited(cas, target)? {
+        return Ok(cited);
     }
+    let folded = crate::coord_cli::bundle::fold(
+        store,
+        target.mission,
+        target.task,
+        target.held.contract.invariants.clone(),
+    )?;
+    Ok(cited(&folded.facts))
+}
+
+/// The citations of the bundle the worker was actually delivered, when that
+/// bundle and every fact it names are still present and canonical in the
+/// context store opened from `cas`'s own root (so a scratch CAS used by
+/// tests is the very store the staged contract's bundle was kept in).
+/// `None` when the delivered bundle or any named fact is absent; a present
+/// but undecodable or digest-inconsistent record is an error, never a
+/// silent fallback.
+fn delivered_cited(
+    cas: &CasMerkleStore,
+    target: &DriftTarget,
+) -> Result<Option<BTreeMap<Sha256, RepoPath>>, String> {
+    let context = crate::coord_cli::cas::ContextCas::open(cas.cas().root())?;
+    let bundle_digest = &target.held.contract.context.bundle;
+    let Some(bytes) = context.get(bundle_digest)? else {
+        return Ok(None);
+    };
+    let bundle = ContextBundle::decode(&bytes)
+        .map_err(|error| format!("decode the delivered context bundle {bundle_digest}: {error}"))?;
+    let mut facts = BTreeMap::new();
+    for fact_digest in &bundle.facts {
+        let Some(bytes) = context.get(fact_digest)? else {
+            return Ok(None);
+        };
+        let fact = Fact::decode(&bytes)
+            .map_err(|error| format!("decode a delivered fact {fact_digest}: {error}"))?;
+        let actual = fact
+            .digest()
+            .map_err(|error| format!("digest a delivered fact {fact_digest}: {error}"))?;
+        if &actual != fact_digest {
+            return Err(format!(
+                "the context store served {fact_digest} but its canonical record is {actual}"
+            ));
+        }
+        facts.insert(*fact_digest, fact);
+    }
+    Ok(Some(cited(&facts)))
 }
 
 /// Whether some path of `delta` nests with one of `touched`: only then can
