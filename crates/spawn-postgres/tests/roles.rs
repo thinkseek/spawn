@@ -716,10 +716,12 @@ fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {
 }
 
 /// The functions granted to a database's supervisor login (schema.sql).
-const SUPERVISOR_FUNCTIONS: [&str; 16] = [
+const SUPERVISOR_FUNCTIONS: [&str; 18] = [
     "spawn_commit_now(text) EXECUTE",
     "spawn_commit_now_rows(text) EXECUTE",
     "spawn_decision_record(text) EXECUTE",
+    "spawn_follow_up_cancel(bigint) EXECUTE",
+    "spawn_follow_up_set(text,text,bigint,text) EXECUTE",
     "spawn_mission_add(text,jsonb,text) EXECUTE",
     "spawn_mission_close(bigint,text,text) EXECUTE",
     "spawn_objective_retire(jsonb) EXECUTE",
@@ -748,7 +750,7 @@ const GATEWAY_FUNCTIONS: [&str; 6] = [
 ];
 
 /// The relations a database's supervisor login selects by a grant of its own.
-const SUPERVISOR_SELECTS: [&str; 21] = [
+const SUPERVISOR_SELECTS: [&str; 22] = [
     "coord_contracts",
     "coord_decisions",
     "coord_leases",
@@ -764,6 +766,7 @@ const SUPERVISOR_SELECTS: [&str; 21] = [
     "spawn_commit_map",
     "spawn_decisions",
     "spawn_escalations",
+    "spawn_follow_ups",
     "spawn_human_intents",
     "spawn_interventions",
     "spawn_outcomes",

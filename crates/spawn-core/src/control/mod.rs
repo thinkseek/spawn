@@ -3,9 +3,11 @@
 //!
 //! SQL (`crates/spawn-postgres/sql/schema.sql`) is the source of truth:
 //! - [`ControlRecord`] covers every `control.recorded` `'type'` folded or
-//!   accepted by `spawn_control_apply` / `spawn_control_record` (71 variants),
+//!   accepted by `spawn_control_apply` / `spawn_control_record` (74 variants),
 //!   the coordination records of [`crate::coord`] among them
-//!   (`task.contracted`, `task.drifted`, `decision.recorded`).
+//!   (`task.contracted`, `task.drifted`, `decision.recorded`), and the
+//!   follow-up ledger records (`follow_up.set`, `follow_up.cancelled`,
+//!   `follow_up.told`, issue #417).
 //! - [`GradingRecord`] covers every `grading.recorded` `'type'` folded by
 //!   `spawn_grading_apply` / `spawn_grading_record` (`preset.*`, 5 variants).
 //! - Spawn's restore drills are emitted under `backup.drilled.*`; there are no
@@ -28,6 +30,7 @@ mod episode_parts;
 mod episode_read;
 mod episode_views;
 mod error;
+mod follow_up_records;
 mod grading;
 mod host_records;
 mod kind;
@@ -68,6 +71,7 @@ pub use episode_views::{
     EpisodeClosedAt, EpisodeClosure, EpisodeDelivery, EpisodeGate, EpisodeLifecycle, EpisodeReport,
 };
 pub use error::ControlRecordError;
+pub use follow_up_records::{FollowUpCancelledRecord, FollowUpSetRecord, FollowUpToldRecord};
 pub use grading::{
     GradingRecord, GradingRecordKind, PresetGradeLockedRecord, PresetOnboardedRecord,
     PresetRegisteredRecord, PresetRegradedRecord, PresetStateChangedRecord,

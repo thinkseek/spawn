@@ -271,7 +271,9 @@ fn the_three_coordination_kinds_are_named_both_ways() {
         assert!(ControlRecordKind::ALL.contains(&kind));
         assert!(ControlRecord::ALL_KINDS.contains(&name));
     }
-    assert_eq!(ControlRecordKind::ALL.len(), 71);
+    // 71 kinds through `legacy.imported`; issue #417 appends the three
+    // follow-up ledger kinds (`follow_up.set/cancelled/told`) at the tail.
+    assert_eq!(ControlRecordKind::ALL.len(), 74);
 }
 
 #[test]
