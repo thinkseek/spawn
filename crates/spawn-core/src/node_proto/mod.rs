@@ -150,8 +150,7 @@ impl Error {
         match self {
             Self::Signature | Self::Key => Refusal::BadSignature,
             Self::TooLarge {
-                limit:
-                    Limit::ResultMeta | Limit::ResultLog | Limit::ResultBundle | Limit::CasObject,
+                limit: Limit::ResultMeta | Limit::ResultLog | Limit::ResultBundle | Limit::CasObject,
                 ..
             } => Refusal::TooLarge,
             _ => Refusal::BadRequest,

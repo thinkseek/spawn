@@ -23,6 +23,10 @@ pub const MAX_SUMMARY_TEXT: usize = 1_024;
 pub const CAS_JOB_MAX_STAGED_BYTES: u64 = 256 * 1024 * 1024;
 /// Cumulative staged upload bytes permitted across the gateway (4 GiB).
 pub const CAS_GLOBAL_MAX_STAGED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Idle lifetime of per-job staging accounting: an entry untouched for this
+/// long is evicted before the next budget check, so a job whose sync died
+/// (failed checkpoint, lost lease, crashed node) cannot hold its cap forever.
+pub const CAS_STAGING_TTL_MS: u64 = 10 * 60 * 1000;
 
 /// Static path for `POST /node/v1/cas/have`.
 pub const CAS_HAVE_PATH: &str = "/node/v1/cas/have";
@@ -39,19 +43,23 @@ pub fn check_sha256_digest(text: &str) -> Result<(), Error> {
     }
 }
 
-/// Validates printable ASCII identifier/cursor token (`1..=256` bytes, trimmed, no control chars).
+/// Validates printable identifier/cursor token (`1..=256` bytes, trimmed,
+/// no Unicode control characters). The control test is on `char` (Unicode
+/// `Cc`, exactly Go's `unicode.IsControl`): a byte-only check would miss the
+/// C1 controls U+0080..=U+009F encoded as two UTF-8 bytes.
 fn check_token(label: &'static str, text: &str) -> Result<(), Error> {
     if text.is_empty()
         || text.len() > MAX_OPTIONAL_TEXT
         || text.trim() != text
-        || text.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || text.chars().any(char::is_control)
     {
         return Err(Error::Body(label));
     }
     Ok(())
 }
 
-/// Validates optional `summary` text (`1..=1_024` bytes, no NUL or control chars other than `\n`/`\t`).
+/// Validates optional `summary` text (`1..=1_024` bytes, no Unicode control
+/// chars other than `\n`/`\t`; C1 controls U+0080..=U+009F are rejected).
 fn check_optional_summary(summary: Option<&str>) -> Result<(), Error> {
     let Some(text) = summary else {
         return Ok(());
@@ -59,8 +67,8 @@ fn check_optional_summary(summary: Option<&str>) -> Result<(), Error> {
     if text.is_empty()
         || text.len() > MAX_SUMMARY_TEXT
         || text
-            .bytes()
-            .any(|b| b == 0 || ((b < 0x20 || b == 0x7f) && b != b'\n' && b != b'\t'))
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
     {
         return Err(Error::Body("checkpoint invalid summary"));
     }

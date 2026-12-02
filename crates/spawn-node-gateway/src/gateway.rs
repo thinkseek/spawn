@@ -84,6 +84,8 @@ pub struct Settings {
     pub results: PathBuf,
     /// Optional D6 CAS root directory for cross-host sync (`SPAWN_NODE_GATEWAY_CAS_DIR`).
     pub cas_dir: Option<PathBuf>,
+    /// Per-job/global staging byte caps and idle TTL for CAS upload accounting.
+    pub staging_limits: crate::cas_sync::StagingLimits,
     /// Monotonic/wall clock source used for timestamps and signatures.
     pub clock: Clock,
     /// Factory opening a synchronous PostgreSQL store connection per worker.
@@ -255,7 +257,7 @@ impl Gateway {
             artifacts: settings.artifacts,
             results: settings.results,
             cas,
-            cas_staging: Arc::new(StagingBudget::default()),
+            cas_staging: Arc::new(StagingBudget::new(settings.staging_limits)),
             clock: settings.clock,
             connector: settings.connector,
             keys: KeyCache::default(),

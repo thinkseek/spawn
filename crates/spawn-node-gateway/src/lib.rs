@@ -21,6 +21,7 @@ pub mod artifacts;
 pub mod cache;
 /// Cross-host D6 CAS incremental sync and checkpoint handlers.
 pub mod cas_sync;
+pub use cas_sync::StagingLimits;
 /// Environment and CLI configuration parsing.
 pub mod config;
 /// Request validation, signature checks, and PostgreSQL gateway handlers.
