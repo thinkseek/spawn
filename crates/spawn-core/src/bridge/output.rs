@@ -211,10 +211,24 @@ impl Bridge {
             active.follow.unread_since = Some(self.clock.now().0);
         }
         let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
+            if bytes.is_empty() {
+                // Nothing past the offset: the watch notification added no
+                // transcript bytes. Because the transcript and the runner's
+                // exit file share one watch key (`watch_key`), that
+                // notification may be a metadata-only change OR the exit
+                // file being written (with no new transcript bytes). Clear
+                // the mark so the transcript is not read again on every
+                // pass until the next write marks it (#361); `advance`
+                // snapshots `watch.dirty` before this call and ORs it into
+                // `looked_at`, so an exit-file change is still checked and
+                // ended on this same pass.
+                active.follow.watch.dirty = false;
+                return Ok(());
+            }
             // A full read without a newline is one line longer than the
             // limit: skip what was read rather than stall on it forever (the
             // rest of it parses as nothing). Anything shorter is a line
-            // still being written: it is read next pass.
+            // still being written: it is read next pass, with the mark kept.
             if bytes.len() >= limit {
                 active.follow.advance(&bytes);
                 active.follow.watch.dirty = false;
