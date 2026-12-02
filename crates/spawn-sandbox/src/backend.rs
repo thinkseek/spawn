@@ -1,6 +1,6 @@
 //! Sandbox backend abstraction, execution plans, and typed validation errors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -290,7 +290,7 @@ pub struct ExecutionPlan {
 
 /// A launch-ready command for an [`ExecutionPlan`].
 ///
-/// # R10 child-side mask descriptors (Codex High R10 F1)
+/// # R11 per-mask descriptor trampoline (Codex High R11 F1)
 ///
 /// A [`PinnedMountKind::MaskFile`] pin is contractually an empty regular file
 /// with mode `0o444`; its content is therefore identical to `/dev/null`. The
@@ -300,17 +300,21 @@ pub struct ExecutionPlan {
 ///    private `open_pinned_mask_fd` helper solely to re-verify its identity,
 ///    type, size and mode, and drops the verification [`std::fs::File`]
 ///    immediately; the parent process retains no mask descriptor.
-/// 2. Every spliced bwrap window uses the SAME deterministic child fd token
-///    `3` via `--perms 0444 --ro-bind-data 3 <dst>` (one shared descriptor,
-///    not `3..3+K-1`). This is sound because every MaskFile pin is
-///    contractually an empty `0o444` regular file, byte-identical to
-///    `/dev/null` content, so all materialized masks are identical zero-byte
-///    mode-444 files.
-/// 3. The shared descriptor is synthesized inside a tiny POSIX `/bin/sh`
-///    trampoline: the generated script opens `3</dev/null` once and then
-///    `exec`s the real program with the spliced argv. The trampoline is the
-///    command stored in [`Self::command`] when `K > 0` on Unix; with no mask
-///    pins (and on non-Unix) the command is the native program directly.
+/// 2. Pin ordinal `m` (emission order) gets its OWN deterministic child fd
+///    `3 + m`; every spliced bwrap window uses
+///    `--perms 0444 --ro-bind-data <3+m> <dst>`. Distinct fds are required
+///    because bubblewrap's `--ro-bind-data` consumes (closes) each passed
+///    descriptor per window, so one shared fd cannot serve K>1 windows on
+///    every bwrap build.
+/// 3. The `3..3+K-1` descriptors are synthesized inside a trusted absolute
+///    Perl (preferred) or Python 3 (`-I -S`) trampoline running the
+///    `PERL_TRAMPOLINE_SCRIPT` / `PYTHON_TRAMPOLINE_SCRIPT` contract:
+///    each fd is opened to `/dev/null`, verified as a character device,
+///    aligned with `dup2`, made inheritable across `exec`, and the escaped
+///    sensitive environment keys are restored before the real program is
+///    exec'd with the spliced argv. The trampoline is the command stored in
+///    [`Self::command`] when `K > 0` on Unix; with no mask pins (and on
+///    non-Unix) the command is the native program directly.
 ///
 /// Because the parent holds zero mask FDs after preparation, unrelated
 /// concurrent spawns can never inherit a pinned mask descriptor, and replacing
@@ -320,114 +324,268 @@ pub struct ExecutionPlan {
 ///
 /// [`Self::target_args`] is the reminted + mask-spliced native argv (the
 /// coordinates tests and host wrappers should index). [`Self::command`] is the
-/// actual spawned command: for a trampoline launch its argument list carries
-/// the `-c <script> _ <program>` prefix followed by the same target args.
+/// actual spawned command: for a trampoline launch its program is a trusted
+/// absolute Perl/Python interpreter and its argument list carries the
+/// `-e <script> <esc_prefix> <k> <program>` prefix (Perl) or the
+/// `-I -S -c <script> <esc_prefix> <k> <program>` prefix (Python), followed
+/// by the same target args.
 #[derive(Debug)]
 pub struct PreparedLaunch {
-    /// The command to spawn: either the native program or the `/bin/sh`
-    /// mask-trampoline wrapper.
+    /// The command to spawn: either the native program or the trusted
+    /// Perl/Python mask-trampoline interpreter.
     command: std::process::Command,
     /// The native program path from the plan (absolute for cgroup-scoped plans).
     program: PathBuf,
     /// The reminted and mask-spliced native argv, in plan-argv coordinates.
     target_args: Vec<OsString>,
-    /// Number of MaskFile pins spliced into the target argv. Every spliced
-    /// window references the SAME deterministic child fd
-    /// [`MASK_TRAMPOLINE_FD`] (opened once to `/dev/null` by the trampoline);
-    /// the count is the number of mask destinations, not the number of fds.
-    /// Always `0` on non-Unix and for pin-free plans.
+    /// Number of MaskFile pins spliced into the target argv. Each spliced
+    /// window references its OWN deterministic child fd `3 + ordinal`
+    /// (i.e. `3..3+K-1`), synthesized by the trampoline; the count is the
+    /// number of mask destinations and the number of trampoline fds. Always
+    /// `0` on non-Unix and for pin-free plans.
     pinned_mask_count: usize,
     /// Whether the caller explicitly configured stdin via [`Self::stdin`].
     /// [`Self::output`] attaches `Stdio::null()` only when this is `false`.
     stdin_configured: bool,
 }
 
-/// Deterministic child fd shared by every spliced `--ro-bind-data` mask
-/// window. The trampoline opens it once as `3</dev/null`; every mask slot
-/// emits the token `"3"`.
+/// Base child fd for the per-mask trusted-interpreter trampoline (Codex R11
+/// F1). Mask ordinal `m` (0-based, in `pinned_mounts` emission order) uses
+/// fd `MASK_TRAMPOLINE_FD_BASE + m`; with K masks the trampoline synthesizes
+/// exactly fds `3 .. 3 + K - 1`, one per spliced `--ro-bind-data` window.
 ///
-/// One shared descriptor is sufficient because every MaskFile pin is
-/// contractually an EMPTY `0o444` regular file (each pin is re-verified and
-/// opened in [`ExecutionPlan::prepare_launch`] before launch), so the
-/// `--perms 0444 --ro-bind-data 3 <dst>` materialization is byte-identical
-/// (zero bytes) at every destination.
-///
-/// Sharing also keeps the trampoline to a SINGLE-DIGIT fd redirection: the
-/// verification host's `/bin/sh` is dash 0.5.10.2, whose tokenizer does not
-/// parse multi-digit fd prefixes — `exec 10</dev/null` fails with
-/// `exec: 10: not found` (rc 127), and `echo x 10</dev/null` treats `10` as
-/// a word while redirecting stdin. Single-digit `3</dev/null` works under
-/// dash and bash, and the Codex bwrap accepts the same fd number repeated
-/// across many `--ro-bind-data` windows (empirically 12 windows all produced
-/// `mode=444 size=0 type=regular empty file` with writes denied).
+/// R10 shared a single fd 3 across all windows. Bubblewrap's
+/// `--ro-bind-data FD DEST` consumes the passed descriptor per window (the
+/// upstream 0.12 behavior closes it after splicing), so reusing one fd for a
+/// second window is not portable across bwrap builds (the second window can
+/// fail with EBADF). Distinct deterministic fds make every window
+/// self-contained. The descriptors are synthesized inside a trusted absolute
+/// Perl/Python interpreter rather than `/bin/sh`: the verification host's
+/// dash 0.5.10 cannot parse multi-digit fd prefixes (`exec 10</dev/null`
+/// fails), an empty `PATH` makes a bare shell word resolve through
+/// `/usr/local/bin`, and Bash 3.2 mutates the shell environment.
 #[cfg(unix)]
-const MASK_TRAMPOLINE_FD: i32 = 3;
+const MASK_TRAMPOLINE_FD_BASE: i32 = 3;
 
-/// Build the POSIX shell trampoline script that opens the shared mask
-/// descriptor ([`MASK_TRAMPOLINE_FD`]) to `/dev/null` once and execs the
-/// real target with the spliced argv (all mask windows reference fd 3).
-///
-/// The script is deliberately POSIX-sh compatible (it runs under dash on the
-/// verification host and bash on macOS/CI):
-///
-/// * The only fd redirection is the single-digit `3</dev/null`, written with
-///   NO `--` between the redirection list and the command — dash 0.5.10
-///   rejects `exec 3</dev/null -- "$@"` with `exec: --: not found` (rc 127),
-///   while bash accepts both forms. The `--` terminator is used only for the
-///   `/usr/bin/env -u SHLVL -- "$@"` invocation, where env parses it.
-/// * Shell-injected environment keys (`PWD`, `OLDPWD`, `_`, `SHLVL`) that
-///   are absent from the cleared plan environment are unset/stripped so the
-///   child sees exactly [`ExecutionPlan::env`]. `SHLVL` is stripped through
-///   `env -u SHLVL` because the interpreter itself increments it; the unset
-///   of `PWD/OLDPWD/_` handles the variables the shell sets at startup.
-/// * A missing `/dev/null` or a non-character device makes the script exit
-///   `126` before touching fd 3.
+/// Which trusted interpreter [`resolve_mask_trampoline`] selected.
 #[cfg(unix)]
-fn mask_trampoline_script(env: &BTreeMap<String, OsString>) -> String {
-    use std::fmt::Write as _;
-    let redir_prefix = format!("{MASK_TRAMPOLINE_FD}</dev/null ");
-    let mut script = String::new();
-    script.push_str("[ -c /dev/null ] || exit 126\n");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrampolineKind {
+    /// An absolute Perl interpreter running [`PERL_TRAMPOLINE_SCRIPT`].
+    Perl,
+    /// An absolute Python 3 interpreter (`-I -S`) running
+    /// [`PYTHON_TRAMPOLINE_SCRIPT`].
+    Python,
+}
 
-    // Keys the POSIX shell injects/rewrites at startup; drop the ones the
-    // plan did not explicitly provide.
-    let mut unset = Vec::new();
-    for key in ["PWD", "OLDPWD", "_"] {
-        if !env.contains_key(key) {
-            unset.push(key);
+/// Prescribed Perl mask trampoline (Codex R11 F1), kept verbatim as the
+/// production contract.
+///
+/// The interpreter argument vector after `-e <script>` is
+/// `<esc_prefix> <k> <prog> <argv...>` (the script shifts the first three
+/// `@ARGV` words). For every fd in `3 .. 3 + k - 1` it opens `/dev/null`,
+/// verifies the opened descriptor is a character device, aligns it to the
+/// deterministic target fd with `dup2`, clears `FD_CLOEXEC` on a kept
+/// `PerlIO` duplicate so the descriptor survives `exec`, restores sensitive
+/// environment keys that were renamed with `esc_prefix` for the interpreter
+/// invocation, and finally execs the real target with the spliced argv.
+/// Any `/dev/null`/fd failure exits `126`; an empty target program exits
+/// `127`.
+#[cfg(unix)]
+const PERL_TRAMPOLINE_SCRIPT: &str = r#"use POSIX ();
+use Fcntl qw(O_RDONLY F_SETFD S_ISCHR);
+my $esc_prefix = shift @ARGV;
+my $k = shift @ARGV;
+my $prog = shift @ARGV;
+(!-l "/dev/null") or POSIX::_exit(126);
+my @keep;
+for my $fd (3 .. 3 + $k - 1) {
+    my $o = POSIX::open("/dev/null", O_RDONLY);
+    defined $o or POSIX::_exit(126);
+    my @st = POSIX::fstat($o);
+    (@st && S_ISCHR($st[2])) or POSIX::_exit(126);
+    if ($o != $fd) {
+        defined POSIX::dup2($o, $fd) or POSIX::_exit(126);
+        POSIX::close($o);
+    }
+    open my $fh, "<&=", $fd or POSIX::_exit(126);
+    fcntl($fh, F_SETFD, 0) or POSIX::_exit(126);
+    push @keep, $fh;
+}
+if (length($esc_prefix)) {
+    my $plen = length($esc_prefix);
+    for my $ek (grep { index($_, $esc_prefix) == 0 } keys %ENV) {
+        my $orig = substr($ek, $plen);
+        $ENV{$orig} = delete $ENV{$ek};
+    }
+}
+length($prog) or POSIX::_exit(127);
+exec { $prog } $prog, @ARGV;
+POSIX::_exit(127);
+"#;
+
+/// Python 3.7-compatible mirror of [`PERL_TRAMPOLINE_SCRIPT`] (Codex R11
+/// F1).
+///
+/// Production invokes it as `python3 -I -S -c <script> <esc_prefix> <k>
+/// <prog> <argv...>`; under `-c`, `sys.argv[0]` is `"-c"`, so the first
+/// script argument is `sys.argv[1]`. The script synthesizes the same
+/// `3 .. 3+k-1` `/dev/null` character-device fds with inheritable flags,
+/// restores the escaped environment byte keys, and `execve`s the target with
+/// the restored environment.
+#[cfg(unix)]
+const PYTHON_TRAMPOLINE_SCRIPT: &str = r#"import os
+import stat
+import sys
+
+esc_prefix = sys.argv[1]
+k = int(sys.argv[2])
+prog = sys.argv[3]
+args = sys.argv[4:]
+
+if os.path.islink("/dev/null"):
+    os._exit(126)
+
+prefix_b = esc_prefix.encode("utf-8", "surrogateescape")
+for fd in range(3, 3 + k):
+    o = os.open("/dev/null", os.O_RDONLY)
+    try:
+        st = os.fstat(o)
+        if not stat.S_ISCHR(st.st_mode):
+            os._exit(126)
+        if o != fd:
+            os.dup2(o, fd)
+            os.close(o)
+        os.set_inheritable(fd, True)
+    except OSError:
+        os._exit(126)
+
+if prefix_b:
+    for key in list(os.environb.keys()):
+        if key.startswith(prefix_b):
+            orig = key[len(prefix_b):]
+            os.environb[orig] = os.environb.pop(key)
+
+if not prog:
+    os._exit(127)
+os.execve(prog, [prog] + args, dict(os.environb))
+os._exit(127)
+"#;
+
+/// Resolve a trusted absolute interpreter for the mask trampoline (Codex R11
+/// F1).
+///
+/// Perl is tried first (the primary prescribed script; Perl 5.28 is present
+/// on the n252 verification host), then Python 3. A candidate qualifies
+/// only when `metadata` says it is a regular file with at least one execute
+/// bit. `PATH` is never consulted: an empty or hostile plan/ambient `PATH`
+/// must not select the trampoline interpreter.
+#[cfg(unix)]
+fn resolve_mask_trampoline() -> Result<(PathBuf, TrampolineKind), SandboxError> {
+    const CANDIDATES: &[(&str, TrampolineKind)] = &[
+        ("/usr/bin/perl", TrampolineKind::Perl),
+        ("/bin/perl", TrampolineKind::Perl),
+        ("/usr/bin/python3", TrampolineKind::Python),
+        ("/bin/python3", TrampolineKind::Python),
+    ];
+    for (path, kind) in CANDIDATES {
+        let candidate = Path::new(path);
+        if let Ok(metadata) = std::fs::metadata(candidate)
+            && metadata.is_file()
+            && metadata.mode() & 0o111 != 0
+        {
+            return Ok((candidate.to_path_buf(), *kind));
         }
     }
-    if !unset.is_empty() {
-        script.push_str("unset ");
-        script.push_str(&unset.join(" "));
-        script.push('\n');
-    }
+    Err(SandboxError::UnsupportedOnHost(
+        "mask descriptor trampoline requires a trusted executable Perl (/usr/bin/perl or \
+         /bin/perl) or Python 3 (/usr/bin/python3 or /bin/python3) interpreter"
+            .to_string(),
+    ))
+}
 
-    // SHLVL is maintained by the shell itself; strip it via env when the plan
-    // did not pin it. Prefer the absolute env binaries (the child environment
-    // is cleared and PATH is the plan's, which may be empty).
-    if !env.contains_key("SHLVL") {
-        script.push_str("if [ -n \"${SHLVL+x}\" ]; then\n");
-        script.push_str("  if [ -x /usr/bin/env ]; then\n");
-        let _ = writeln!(
-            script,
-            "    exec {redir_prefix}/usr/bin/env -u SHLVL -- \"$@\""
-        );
-        script.push_str("  elif [ -x /bin/env ]; then\n");
-        let _ = writeln!(script, "    exec {redir_prefix}/bin/env -u SHLVL -- \"$@\"");
-        script.push_str("  fi\n");
-        script.push_str("fi\n");
-    }
+/// Environment keys that can hijack a Perl/Python interpreter or the
+/// dynamic loader before the trampoline restores the plan environment
+/// (Codex R11 F1). Such keys are renamed with
+/// [`mask_trampoline_esc_prefix`] for the interpreter invocation and
+/// restored by the trampoline script before `exec` of the real target.
+#[cfg(unix)]
+fn mask_trampoline_key_is_sensitive(key: &str) -> bool {
+    const SENSITIVE_PREFIXES: &[&str] = &["PERL", "PYTHON", "LD_", "DYLD_", "MALLOC_", "GLIBC_"];
+    const SENSITIVE_EXACT: &[&str] = &["GCONV_PATH", "LOCPATH", "HOSTALIASES", "RES_OPTIONS"];
+    SENSITIVE_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+        || SENSITIVE_EXACT.contains(&key)
+}
 
-    let _ = writeln!(script, "exec {redir_prefix}\"$@\"");
-    script
+/// Choose the escape prefix `__SPAWN_SANDBOX_ENV_ESC_<n>_` such that no plan
+/// environment key already starts with it (Codex R11 F1).
+///
+/// The bound is pigeonhole: there are `env.len() + 1` candidates
+/// (`n = 0..=env.len()`) and each existing key can collide with at most one
+/// candidate (the prefix includes the trailing underscore after `n`), so at
+/// least one candidate is free.
+#[cfg(unix)]
+fn mask_trampoline_esc_prefix(env: &BTreeMap<String, OsString>) -> String {
+    for n in 0..=env.len() {
+        let candidate = format!("__SPAWN_SANDBOX_ENV_ESC_{n}_");
+        if env.keys().all(|key| !key.starts_with(&candidate)) {
+            return candidate;
+        }
+    }
+    unreachable!("pigeonhole guarantees one of env.len()+1 escape prefixes is free")
+}
+
+/// Build the cleared-environment map for the trampoline Command (Codex R11
+/// F1): sensitive keys are renamed to `<esc_prefix><original>` so the
+/// interpreter itself never sees them; every other key passes through
+/// unchanged. The trampoline script reverses the renaming before exec.
+#[cfg(unix)]
+fn mask_trampoline_env(
+    env: &BTreeMap<String, OsString>,
+    esc_prefix: &str,
+) -> Vec<(OsString, OsString)> {
+    env.iter()
+        .map(|(key, value)| {
+            let command_key = if mask_trampoline_key_is_sensitive(key) {
+                let mut renamed = OsString::from(esc_prefix);
+                renamed.push(key);
+                renamed
+            } else {
+                OsString::from(key)
+            };
+            (command_key, value.clone())
+        })
+        .collect()
+}
+
+/// Assign the deterministic child fd for mask ordinal `ordinal` (0-based in
+/// `pinned_mounts` emission order): `3 + ordinal`, with checked arithmetic
+/// and a typed validation error instead of overflow.
+#[cfg(unix)]
+fn mask_slot_raw_fd(ordinal: usize) -> Result<i32, SandboxError> {
+    let ordinal_i32 = i32::try_from(ordinal).map_err(|_| {
+        SandboxError::BackendValidation(format!(
+            "mask pin ordinal {ordinal} exceeds the supported trampoline fd window"
+        ))
+    })?;
+    MASK_TRAMPOLINE_FD_BASE
+        .checked_add(ordinal_i32)
+        .ok_or_else(|| {
+            SandboxError::BackendValidation(
+                "mask trampoline fd number overflowed the i32 fd range".to_string(),
+            )
+        })
 }
 
 impl PreparedLaunch {
     /// Borrow the underlying spawn command for argv/env/program inspection.
     ///
-    /// For a mask-trampoline launch the command program is `/bin/sh` and its
-    /// arguments begin with `-c <script> _ <program>`; use
+    /// For a mask-trampoline launch the command program is the resolved
+    /// trusted Perl/Python interpreter and its arguments begin with
+    /// `-e <script> <esc_prefix> <k> <program>` (Perl) or
+    /// `-I -S -c <script> <esc_prefix> <k> <program>` (Python); use
     /// [`Self::target_args`] for the spliced native argv coordinates.
     #[must_use]
     pub fn command(&self) -> &std::process::Command {
@@ -457,11 +615,11 @@ impl PreparedLaunch {
     /// Append one argument to the native target argv.
     ///
     /// The argument is appended to BOTH the trampoline command (after the
-    /// native program word, so the trampoline forwards it as part of `"$@"`)
-    /// and [`Self::target_args`], keeping inspection coordinates consistent.
-    /// Callers that append a trailing workload after the plan's own `--`
-    /// (the spawn-host engine view appends `/bin/sh -c <workload>`) rely on
-    /// this dual append.
+    /// trampoline's `<esc_prefix> <k> <program>` words, so the interpreter
+    /// forwards it as part of the target `@ARGV`) and [`Self::target_args`],
+    /// keeping inspection coordinates consistent. Callers that append a
+    /// trailing workload after the plan's own `--` (the spawn-host engine view
+    /// appends `/bin/sh -c <workload>`) rely on this dual append.
     pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Self {
         self.target_args.push(arg.as_ref().to_owned());
         self.command.arg(arg);
@@ -535,29 +693,175 @@ impl PreparedLaunch {
     /// Run the prepared command to completion with the configured stdio and
     /// return its exit status.
     ///
-    /// R10 F4: when the caller configured piped stdout/stderr, both streams
-    /// are drained concurrently on helper threads before [`Child::wait`]. A
-    /// child that writes more than the pipe capacity to one stream while the
-    /// parent waits only on the other would otherwise block forever on a full
-    /// pipe (the classic stdout/stderr deadlock). Drained bytes are discarded
-    /// — callers that need output should use [`Self::output`].
+    /// Codex R11 F2: when the caller configured piped stdout/stderr, a
+    /// scoped drain thread polls the pipe read ends together with a wake
+    /// pipe via `rustix::event::poll` and reads/discards ready bytes in
+    /// non-blocking mode. The main thread waits only on the DIRECT child; as
+    /// soon as that child exits the wake write end is dropped, so the drain
+    /// loop stops promptly even when orphaned background descendants still
+    /// hold the pipe write ends open (the R10 `io::copy`-to-EOF design could
+    /// block for the whole lifetime of such a descendant). The concurrent
+    /// drain also prevents the classic pipe-buffer deadlock for large
+    /// outputs. Drained bytes are discarded — callers that need output
+    /// should use [`Self::output`].
+    ///
+    /// When neither stream is piped there is nothing to drain and this is a
+    /// plain [`Child::wait`].
     pub fn status(self) -> io::Result<ExitStatus> {
         let mut child = self.spawn()?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        std::thread::scope(|scope| {
-            if let Some(mut stdout) = stdout {
-                scope.spawn(move || {
-                    let _ = io::copy(&mut stdout, &mut io::sink());
-                });
+        if stdout.is_none() && stderr.is_none() {
+            return child.wait();
+        }
+        #[cfg(unix)]
+        {
+            status_wake_poll(child, stdout, stderr)
+        }
+        #[cfg(not(unix))]
+        {
+            std::thread::scope(|scope| {
+                if let Some(mut stdout) = stdout {
+                    scope.spawn(move || {
+                        let _ = io::copy(&mut stdout, &mut io::sink());
+                    });
+                }
+                if let Some(mut stderr) = stderr {
+                    scope.spawn(move || {
+                        let _ = io::copy(&mut stderr, &mut io::sink());
+                    });
+                }
+                child.wait()
+            })
+        }
+    }
+}
+
+/// R11 F2: drain piped child streams with a wake-poll loop while the main
+/// thread waits for the direct child. See [`PreparedLaunch::status`].
+#[cfg(unix)]
+fn status_wake_poll(
+    mut child: Child,
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+) -> io::Result<ExitStatus> {
+    use rustix::event::{PollFd, PollFlags};
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::os::unix::io::AsFd;
+
+    // Wake pipe: the main thread closes the write end immediately after
+    // `child.wait()` returns; the drain loop's poll then reports HUP and
+    // exits without waiting for pipe EOF from orphaned descendants.
+    let (wake_read, wake_write) = std::io::pipe()?;
+
+    // Switch the parent-side pipe read ends to non-blocking so the drain
+    // read loop can stop at WouldBlock after consuming the ready bytes.
+    if let Some(stream) = stdout.as_ref() {
+        let flags = fcntl_getfl(stream.as_fd()).map_err(io::Error::from)?;
+        fcntl_setfl(stream.as_fd(), flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
+    }
+    if let Some(stream) = stderr.as_ref() {
+        let flags = fcntl_getfl(stream.as_fd()).map_err(io::Error::from)?;
+        fcntl_setfl(stream.as_fd(), flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
+    }
+
+    std::thread::scope(|scope| {
+        let drain = scope.spawn(move || -> io::Result<()> {
+            let mut out = stdout;
+            let mut err = stderr;
+            loop {
+                // Rebuild the poll set each iteration so removed (EOF)
+                // streams disappear and borrows never cross the reads.
+                let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(3);
+                pfds.push(PollFd::new(&wake_read, PollFlags::IN));
+                let out_slot = if out.is_some() {
+                    Some(pfds.len())
+                } else {
+                    None
+                };
+                if let Some(stream) = out.as_ref() {
+                    pfds.push(PollFd::new(stream, PollFlags::IN));
+                }
+                let err_slot = if err.is_some() {
+                    Some(pfds.len())
+                } else {
+                    None
+                };
+                if let Some(stream) = err.as_ref() {
+                    pfds.push(PollFd::new(stream, PollFlags::IN));
+                }
+                match rustix::event::poll(&mut pfds, None) {
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => return Err(io::Error::from(error)),
+                }
+                let wake_events = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+                let stream_events = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+                let mut wake_ready = false;
+                let mut out_ready = false;
+                let mut err_ready = false;
+                for (index, pfd) in pfds.iter().enumerate() {
+                    let revents = pfd.revents();
+                    if revents.is_empty() {
+                        continue;
+                    }
+                    if index == 0 && revents.intersects(wake_events) {
+                        wake_ready = true;
+                    }
+                    if out_slot == Some(index) && revents.intersects(stream_events) {
+                        out_ready = true;
+                    }
+                    if err_slot == Some(index) && revents.intersects(stream_events) {
+                        err_ready = true;
+                    }
+                }
+                // PollFd borrows the stream fds; drop the poll set before
+                // taking `&mut` reads on the stream Options.
+                drop(pfds);
+                if wake_ready {
+                    break;
+                }
+                if out_ready {
+                    drain_nonblocking_stream(&mut out)?;
+                }
+                if err_ready {
+                    drain_nonblocking_stream(&mut err)?;
+                }
             }
-            if let Some(mut stderr) = stderr {
-                scope.spawn(move || {
-                    let _ = io::copy(&mut stderr, &mut io::sink());
-                });
+            Ok(())
+        });
+
+        let wait_result = child.wait();
+        // Signal the drain loop to stop; closing the last wake write end
+        // makes its blocking poll return POLLHUP.
+        drop(wake_write);
+        match drain.join() {
+            Ok(drain_result) => drain_result?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+        wait_result
+    })
+}
+
+/// Read and discard all currently-available bytes from a non-blocking piped
+/// stream. `Ok(0)` is EOF: the slot is taken so future poll sets omit it.
+#[cfg(unix)]
+fn drain_nonblocking_stream<R: std::io::Read>(stream: &mut Option<R>) -> io::Result<()> {
+    let Some(reader) = stream.as_mut() else {
+        return Ok(());
+    };
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                *stream = None;
+                return Ok(());
             }
-            child.wait()
-        })
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -985,6 +1289,13 @@ fn rewrite_mask_slot_to_fd(
 /// Replace the three tokens at `index..index + 3` (strictly verified to be
 /// the `--ro-bind <src> <dst>` triple of this pin) with the five
 /// descriptor-passing tokens (Codex R6 P1-1).
+///
+/// Codex R11 F4: `index` must first be a recognized bwrap option position in
+/// the arity-aware scan of the (possibly systemd-wrapped) argv — a
+/// deserialized/hand-crafted index that points at a workload token AFTER the
+/// true bwrap `--` (for example a decoy `--ro-bind <mask> <dst>` embedded in
+/// the workload command) is rejected with [`SandboxError::BackendValidation`]
+/// before any window alignment or splice.
 #[cfg(unix)]
 fn splice_mask_slot_at_index(
     argv: &mut Vec<OsString>,
@@ -992,7 +1303,19 @@ fn splice_mask_slot_at_index(
     src: &Path,
     dst: &Path,
     raw_fd: i32,
+    has_cgroup: bool,
 ) -> Result<(), SandboxError> {
+    let scan = bwrap_option_positions(argv, has_cgroup);
+    if !scan
+        .options
+        .iter()
+        .any(|(option_index, _)| *option_index == index)
+    {
+        return Err(SandboxError::BackendValidation(format!(
+            "pinned mask recorded argv index {index} does not point to a recognized bwrap \
+             option position before the workload separator"
+        )));
+    }
     // Codex R10 F8: a deserialized `argv_index` can be `usize::MAX`; the
     // checked window arithmetic must produce a typed validation error instead
     // of a wrapping slice range / debug-overflow panic.
@@ -1083,9 +1406,10 @@ struct MaskSlot {
     src: PathBuf,
     /// Sandbox destination (must equal the triple's destination word).
     dst: PathBuf,
-    /// Child fd number embedded in the rewritten argv. Every slot shares
-    /// [`MASK_TRAMPOLINE_FD`] (3); the trampoline opens it once to
-    /// `/dev/null` and bwrap consumes the same descriptor for every window.
+    /// Child fd number embedded in the rewritten argv. It is the per-pin
+    /// deterministic ordinal fd [`MASK_TRAMPOLINE_FD_BASE`] + ordinal
+    /// (3..3+K-1); the trusted interpreter trampoline synthesizes that exact
+    /// `/dev/null` descriptor and bwrap consumes it for this window.
     raw_fd: i32,
 }
 
@@ -1175,23 +1499,33 @@ impl ExecutionPlan {
     /// fstat/contract check, then dropped) but the parent retains no mask
     /// descriptor. Every matching argv slot is rewritten from the path-bind
     /// triple `--ro-bind <src> <dst>` to the descriptor-passing form
-    /// `--perms 0444 --ro-bind-data 3 <dst>`; all slots share the single
-    /// deterministic child fd 3 that the POSIX trampoline
-    /// (`mask_trampoline_script`) opens once to `/dev/null`. This is valid
-    /// because every MaskFile contract is an empty `0o444` regular file, so
-    /// every materialized mask is the same zero-byte mode-0444 file, and the
-    /// single-digit fd keeps the script parseable by dash 0.5.10 (which
-    /// rejects multi-digit fd prefixes). Indexed slots are spliced in
-    /// descending index order; index-less legacy pins fall back to the
-    /// arity-aware rightmost exact `(src, dst)` search.
+    /// `--perms 0444 --ro-bind-data <fd> <dst>`; pin ordinal `m` (emission
+    /// order) gets the distinct deterministic fd `3 + m`, and the trusted
+    /// Perl/Python trampoline (`PERL_TRAMPOLINE_SCRIPT` /
+    /// `PYTHON_TRAMPOLINE_SCRIPT`) synthesizes every `3..3+K-1` descriptor
+    /// to `/dev/null` before exec'ing the target. This is valid because every
+    /// MaskFile contract is an empty `0o444` regular file, so every
+    /// materialized mask is the same zero-byte mode-0444 file. Codex R11
+    /// F4 additionally rejects recorded `argv_index` values that do not name
+    /// a recognized bwrap option position before the workload separator.
+    /// Indexed slots are spliced in descending index order; index-less
+    /// legacy pins fall back to the arity-aware rightmost exact `(src, dst)`
+    /// search.
     ///
-    /// Because the mask descriptor lives only in the trampoline child and
-    /// points at `/dev/null`, unlinking or replacing the host mask path after
+    /// Codex R11 F3: when the mask-bearing target program is a bare word
+    /// (no `/`), it is resolved through the validated plan `PATH` (exclusive
+    /// when present, else `/bin:/usr/bin`); an unresolved word becomes an
+    /// empty trampoline program argument so the trampoline exits `127`
+    /// instead of probing the ambient `PATH`.
+    ///
+    /// Because the mask descriptors live only in the trampoline child and
+    /// point at `/dev/null`, unlinking or replacing the host mask path after
     /// this call cannot change what the child sees, and unrelated concurrent
     /// spawns in the parent can never inherit a mask fd.
     ///
-    /// The returned command uses a cleared environment plus the plan's cleaned
-    /// env map.
+    /// The returned command uses a cleared environment plus the plan's
+    /// cleaned env map (sensitive interpreter/loader keys are escaped for
+    /// the trampoline and restored by its script).
     pub fn prepare_launch(&self) -> Result<PreparedLaunch, SandboxError> {
         self.verify_pinned_mounts()?;
         let mut argv = self.argv.clone();
@@ -1203,56 +1537,19 @@ impl ExecutionPlan {
             remint_cgroup_unit(&mut argv);
         }
 
+        // Codex R11 F4: every recorded pin index must name a recognized
+        // bwrap option position in the (possibly systemd-wrapped) argv, and
+        // two pins must not share one coordinate. This runs before any splice
+        // so a decoy option embedded in the workload after the true `--` (or
+        // a deserialized garbage index) fails closed.
         #[cfg(unix)]
-        let pinned_mask_count = {
-            // Collect MaskFile pins in emission order. The order only drives
-            // slot splicing; every slot references the shared trampoline fd.
-            let mask_pins: Vec<&PinnedMount> = self
-                .pinned_mounts
-                .iter()
-                .filter(|pin| pin.kind == PinnedMountKind::MaskFile)
-                .collect();
-            let mut mask_slots: Vec<MaskSlot> = Vec::with_capacity(mask_pins.len());
-            for pin in &mask_pins {
-                // Verification only: the File (and its CLOEXEC fd) is dropped
-                // at the end of this iteration. The child's mask descriptor is
-                // the shared trampoline fd opened to /dev/null, not this
-                // verification descriptor.
-                let verification = open_pinned_mask_fd(pin)?;
-                drop(verification);
-                mask_slots.push(MaskSlot {
-                    argv_index: pin.argv_index,
-                    src: pin.src.clone(),
-                    dst: pin.dst.clone(),
-                    raw_fd: MASK_TRAMPOLINE_FD,
-                });
-            }
-            // Indexed slots and legacy index-less pins are partitioned first.
-            let (indexed, legacy): (Vec<MaskSlot>, Vec<MaskSlot>) = mask_slots
-                .into_iter()
-                .partition(|slot| slot.argv_index.is_some());
-            // Indexed slots are spliced in DESCENDING argv-index order so
-            // replacing 3 tokens with 5 at a higher index never shifts the
-            // window of a lower-index pin (Codex R6 P1-1).
-            let mut indexed = indexed;
-            indexed.sort_by_key(|slot| std::cmp::Reverse(slot.argv_index.unwrap_or(0)));
-            for slot in indexed {
-                let index = slot.argv_index.unwrap_or(0);
-                splice_mask_slot_at_index(&mut argv, index, &slot.src, &slot.dst, slot.raw_fd)?;
-            }
-            // Pre-R6 serialized pins without an index fall back to the
-            // arity-aware rightmost exact `(src, dst)` window search.
-            for slot in legacy {
-                rewrite_mask_slot_to_fd(
-                    &mut argv,
-                    &slot.src,
-                    &slot.dst,
-                    slot.raw_fd,
-                    self.cgroup.is_some(),
-                )?;
-            }
-            mask_pins.len()
-        };
+        Self::validate_pinned_mask_indices(&argv, &self.pinned_mounts, self.cgroup.is_some())?;
+
+        // Collect MaskFile pins in emission order; the ordinal determines the
+        // per-slot deterministic child fd, then splice every mask window.
+        #[cfg(unix)]
+        let pinned_mask_count =
+            Self::splice_mask_slots(&mut argv, &self.pinned_mounts, self.cgroup.is_some())?;
         #[cfg(not(unix))]
         let pinned_mask_count = 0usize;
 
@@ -1277,34 +1574,8 @@ impl ExecutionPlan {
             )));
         }
 
-        #[cfg(unix)]
-        let command = if pinned_mask_count > 0 {
-            let script = mask_trampoline_script(&self.env);
-            let mut trampoline = std::process::Command::new("/bin/sh");
-            trampoline
-                .arg("-c")
-                .arg(script)
-                .arg("_")
-                .arg(&self.program)
-                .args(&argv);
-            trampoline.env_clear();
-            trampoline.envs(&self.env);
-            trampoline
-        } else {
-            let mut native = std::process::Command::new(&self.program);
-            native.args(&argv);
-            native.env_clear();
-            native.envs(&self.env);
-            native
-        };
-        #[cfg(not(unix))]
-        let command = {
-            let mut native = std::process::Command::new(&self.program);
-            native.args(&argv);
-            native.env_clear();
-            native.envs(&self.env);
-            native
-        };
+        let command =
+            Self::build_launch_command(&self.program, &self.env, &argv, pinned_mask_count)?;
         Ok(PreparedLaunch {
             command,
             program: self.program.clone(),
@@ -1312,6 +1583,148 @@ impl ExecutionPlan {
             pinned_mask_count,
             stdin_configured: false,
         })
+    }
+
+    /// Codex R11 F4: validate that every recorded MaskFile `argv_index` names
+    /// a recognized bwrap option position before the workload separator and
+    /// that distinct pins record distinct indices. Runs before any splice so a
+    /// decoy option after the true `--` or a garbage deserialized index fails
+    /// closed.
+    #[cfg(unix)]
+    fn validate_pinned_mask_indices(
+        argv: &[OsString],
+        pinned_mounts: &[PinnedMount],
+        has_cgroup: bool,
+    ) -> Result<(), SandboxError> {
+        let scan = bwrap_option_positions(argv, has_cgroup);
+        let valid_positions: BTreeSet<usize> =
+            scan.options.iter().map(|(index, _)| *index).collect();
+        let mut seen_indices: BTreeSet<usize> = BTreeSet::new();
+        for pin in pinned_mounts
+            .iter()
+            .filter(|pin| pin.kind == PinnedMountKind::MaskFile)
+        {
+            if let Some(index) = pin.argv_index {
+                if !valid_positions.contains(&index) {
+                    return Err(SandboxError::BackendValidation(format!(
+                        "pinned mask recorded argv index {index} does not point to a \
+                         recognized bwrap option position before the workload separator"
+                    )));
+                }
+                if !seen_indices.insert(index) {
+                    return Err(SandboxError::BackendValidation(format!(
+                        "duplicate pinned mask argv index {index}; each mask pin must \
+                         record a distinct bwrap option position"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Codex R11 F1/F4: build one [`MaskSlot`] per MaskFile pin in emission
+    /// order (ordinal `m` -> child fd `3 + m`), verify each host mask path,
+    /// then splice indexed slots in descending index order and fall back to
+    /// the arity-aware rightmost `(src, dst)` search for legacy index-less
+    /// pins. Returns the number of mask pins (the trampoline fd count).
+    #[cfg(unix)]
+    fn splice_mask_slots(
+        argv: &mut Vec<OsString>,
+        pinned_mounts: &[PinnedMount],
+        has_cgroup: bool,
+    ) -> Result<usize, SandboxError> {
+        let mask_pins: Vec<&PinnedMount> = pinned_mounts
+            .iter()
+            .filter(|pin| pin.kind == PinnedMountKind::MaskFile)
+            .collect();
+        let mut mask_slots: Vec<MaskSlot> = Vec::with_capacity(mask_pins.len());
+        for (ordinal, pin) in mask_pins.iter().enumerate() {
+            // Verification only: the File (and its CLOEXEC fd) is dropped at
+            // the end of this iteration. The child's mask descriptor is the
+            // ordinal trampoline fd opened to /dev/null, not this descriptor.
+            let verification = open_pinned_mask_fd(pin)?;
+            drop(verification);
+            mask_slots.push(MaskSlot {
+                argv_index: pin.argv_index,
+                src: pin.src.clone(),
+                dst: pin.dst.clone(),
+                raw_fd: mask_slot_raw_fd(ordinal)?,
+            });
+        }
+        // Indexed slots and legacy index-less pins are partitioned first.
+        let (indexed, legacy): (Vec<MaskSlot>, Vec<MaskSlot>) = mask_slots
+            .into_iter()
+            .partition(|slot| slot.argv_index.is_some());
+        // Indexed slots are spliced in DESCENDING argv-index order so
+        // replacing 3 tokens with 5 at a higher index never shifts the window
+        // of a lower-index pin (Codex R6 P1-1).
+        let mut indexed = indexed;
+        indexed.sort_by_key(|slot| std::cmp::Reverse(slot.argv_index.unwrap_or(0)));
+        for slot in indexed {
+            let index = slot.argv_index.unwrap_or(0);
+            splice_mask_slot_at_index(argv, index, &slot.src, &slot.dst, slot.raw_fd, has_cgroup)?;
+        }
+        // Pre-R6 serialized pins without an index fall back to the arity-aware
+        // rightmost exact `(src, dst)` window search.
+        for slot in legacy {
+            rewrite_mask_slot_to_fd(argv, &slot.src, &slot.dst, slot.raw_fd, has_cgroup)?;
+        }
+        Ok(mask_pins.len())
+    }
+
+    /// Build the spawn command for a prepared launch: the R11 per-mask
+    /// trusted-interpreter trampoline when mask pins exist on Unix, otherwise
+    /// the native program with a cleared environment and the plan env map.
+    fn build_launch_command(
+        program: &Path,
+        env: &BTreeMap<String, OsString>,
+        argv: &[OsString],
+        pinned_mask_count: usize,
+    ) -> Result<std::process::Command, SandboxError> {
+        #[cfg(unix)]
+        if pinned_mask_count > 0 {
+            // Codex R11 F1: distinct per-fd trusted-interpreter trampoline.
+            let (trampoline_program, trampoline_kind) = resolve_mask_trampoline()?;
+            let esc_prefix = mask_trampoline_esc_prefix(env);
+            let trampoline_env = mask_trampoline_env(env, &esc_prefix);
+            // Codex R11 F3: resolve the mask target through the validated plan
+            // PATH so the trampoline execs an absolute word. A bare word that
+            // cannot be resolved becomes an EMPTY program argument; the
+            // prescribed script then exits 127 (prepare_launch itself still
+            // returns Ok so inspection/tests can observe the mapping).
+            let trampoline_prog = if program.as_os_str().as_encoded_bytes().contains(&b'/') {
+                program.to_path_buf()
+            } else {
+                crate::bwrap::resolve_program_in_env_path(program, env).unwrap_or_default()
+            };
+            let k = pinned_mask_count.to_string();
+            let mut trampoline = std::process::Command::new(&trampoline_program);
+            match trampoline_kind {
+                TrampolineKind::Perl => {
+                    trampoline.arg("-e").arg(PERL_TRAMPOLINE_SCRIPT);
+                }
+                TrampolineKind::Python => {
+                    trampoline
+                        .arg("-I")
+                        .arg("-S")
+                        .arg("-c")
+                        .arg(PYTHON_TRAMPOLINE_SCRIPT);
+                }
+            }
+            trampoline
+                .arg(&esc_prefix)
+                .arg(&k)
+                .arg(&trampoline_prog)
+                .args(argv);
+            trampoline.env_clear();
+            trampoline.envs(trampoline_env);
+            return Ok(trampoline);
+        }
+        let mut native = std::process::Command::new(program);
+        native.args(argv);
+        native.env_clear();
+        native.envs(env);
+        Ok(native)
     }
 
     /// Build the [`std::process::Command`] that executes this plan with the
@@ -1407,6 +1820,22 @@ mod r7_backend_tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    /// Kill guard for an orphaned background holder: sends SIGKILL on drop so
+    /// the F2 wake-poll test never leaks a `sleep 30` process. The crate's
+    /// `forbid` lint denies raw process-pointer APIs, so the guard shells out
+    /// to the absolute `/bin/kill` instead of constructing a rustix `Pid`.
+    struct KillGuard(i32);
+
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", &self.0.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 
     /// Stringify an argv slice (e.g. [`PreparedLaunch::target_args`]).
@@ -2205,82 +2634,292 @@ mod r7_backend_tests {
         assert_eq!(scan.bwrap_dashdash, None);
     }
 
-    // ---- Codex R10: child-side mask fds, exact bind tokens, absolute
-    // ---- scoped launchers, status draining, portable scratch, indices ----
+    // ---- Codex R11: per-distinct-fd trusted-interpreter trampoline (F1),
+    // ---- environment-key escape, bare-program resolution (F3), wake-poll
+    // ---- status with an orphaned pipe holder (F2), and indexed-pin guard (F4)
 
-    #[test]
-    fn r10_f1_trampoline_script_shape_is_posix_and_dash_compatible() {
-        let empty_env = BTreeMap::new();
-        // The script shape is independent of the mask count: every spliced
-        // window shares the single deterministic fd 3.
-        let script = mask_trampoline_script(&empty_env);
-        assert!(script.starts_with("[ -c /dev/null ] || exit 126\n"));
-        assert!(script.contains("unset PWD OLDPWD _\n"));
-        assert!(script.contains("if [ -n \"${SHLVL+x}\" ]; then"));
-        // Every exec line carries the SAME single-digit redirection; the
-        // dash-incompatible `exec 3</dev/null --` form must not appear.
-        assert!(script.contains("exec 3</dev/null /usr/bin/env -u SHLVL -- \"$@\""));
-        assert!(script.contains("exec 3</dev/null /bin/env -u SHLVL -- \"$@\""));
-        assert!(script.contains("exec 3</dev/null \"$@\""));
-        assert!(!script.contains("exec 3</dev/null --"));
-        // Exactly three exec lines open fd 3 (two env fallbacks + final).
-        assert_eq!(
-            script.matches("3</dev/null").count(),
-            3,
-            "script:\n{script}"
-        );
-        // No multi-digit fd prefix may be emitted: dash 0.5.10 cannot parse
-        // `10</dev/null` (it treats `10` as a command word).
-        for fd in 4..=20 {
-            assert!(
-                !script.contains(&format!("{fd}</dev/null")),
-                "script must not emit multi/single-other fd {fd} redirection:\n{script}"
-            );
+    /// Build a Command with the exact production trampoline argument shape
+    /// for the selected interpreter kind: Perl gets `-e <script>`; Python
+    /// gets `-I -S -c <script>`; both then receive
+    /// `<esc_prefix> <k> <prog>` and the caller appends target argv.
+    fn r11_trampoline_command(
+        interpreter: &Path,
+        kind: TrampolineKind,
+        script: &str,
+        esc_prefix: &str,
+        k: usize,
+        prog: &Path,
+        env: &BTreeMap<String, OsString>,
+    ) -> std::process::Command {
+        let mut cmd = std::process::Command::new(interpreter);
+        match kind {
+            TrampolineKind::Perl => {
+                cmd.arg("-e").arg(script);
+            }
+            TrampolineKind::Python => {
+                cmd.arg("-I").arg("-S").arg("-c").arg(script);
+            }
         }
+        cmd.arg(esc_prefix).arg(k.to_string()).arg(prog);
+        cmd.env_clear().envs(mask_trampoline_env(env, esc_prefix));
+        cmd
+    }
 
-        // All shell-injected keys explicit in the plan env: no unset line and
-        // no SHLVL stripping block; the shared fd 3 redirection is unchanged.
-        let mut full_env = BTreeMap::new();
-        full_env.insert("PWD".to_string(), OsString::from("/work"));
-        full_env.insert("OLDPWD".to_string(), OsString::from("/old"));
-        full_env.insert("_".to_string(), OsString::from("/custom/underscore"));
-        full_env.insert("SHLVL".to_string(), OsString::from("7"));
-        full_env.insert("FOO".to_string(), OsString::from("bar"));
-        let script_full = mask_trampoline_script(&full_env);
-        assert!(!script_full.contains("unset "));
-        assert!(!script_full.contains("SHLVL+x"));
-        assert!(script_full.contains("exec 3</dev/null \"$@\""));
-        assert_eq!(script_full.matches("3</dev/null").count(), 1);
-
-        // SHLVL explicit but PWD/OLDPWD/_ absent: unset still emitted, the
-        // SHLVL block omitted.
-        let mut mixed = BTreeMap::new();
-        mixed.insert("SHLVL".to_string(), OsString::from("3"));
-        let script_mixed = mask_trampoline_script(&mixed);
-        assert!(script_mixed.contains("unset PWD OLDPWD _\n"));
-        assert!(!script_mixed.contains("${SHLVL+x}"));
-        assert!(script_mixed.contains("exec 3</dev/null \"$@\""));
+    /// Python probe run as the trampoline TARGET: fstat/read/close every
+    /// deterministic mask fd `3..14` and emit one marker per fd plus a
+    /// final proof marker.
+    fn r11_fd_probe_script() -> &'static str {
+        r#"import os, stat, sys
+failures = []
+for fd in range(3, 15):
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISCHR(st.st_mode):
+            raise AssertionError("fd %d is not a character device" % fd)
+        if os.read(fd, 1) != b"":
+            raise AssertionError("fd %d read did not return EOF" % fd)
+        os.close(fd)
+        print("R11_F1_FD_%d_OK" % fd)
+    except BaseException as exc:
+        failures.append((fd, repr(exc)))
+        print("R11_F1_FD_%d_FAIL %r" % (fd, exc))
+if failures:
+    sys.exit(1)
+print("R11_F1_12_FD_PROOF_OK tokens=3..14")
+"#
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)] // end-to-end shell contract with three phases
-    fn r10_f1_trampoline_runs_under_dash_with_clean_env_and_shared_fd() {
-        // Exact production invocation shape: `sh -c <script> _ <target>...`.
-        let script = mask_trampoline_script(&BTreeMap::new());
+    fn r11_f1_resolver_picks_trusted_absolute_interpreter() {
+        let (program, kind) = resolve_mask_trampoline().expect("a trusted interpreter exists");
+        assert!(
+            program.is_absolute(),
+            "trampoline interpreter must be absolute"
+        );
+        let meta = std::fs::metadata(&program).expect("interpreter metadata");
+        assert!(meta.is_file());
+        assert!(meta.mode() & 0o111 != 0, "interpreter must be executable");
+        if kind == TrampolineKind::Perl {
+            assert!(
+                program == Path::new("/usr/bin/perl") || program == Path::new("/bin/perl"),
+                "unexpected Perl candidate: {}",
+                program.display()
+            );
+        } else {
+            assert!(
+                program == Path::new("/usr/bin/python3") || program == Path::new("/bin/python3"),
+                "unexpected Python candidate: {}",
+                program.display()
+            );
+        }
+    }
 
-        // (a) Clean-environment semantics: target is `/usr/bin/env` with no
-        //     arguments; the empty plan env plus the script's unset/SHLVL
-        //     stripping must yield an empty environment. This runs the
-        //     generated script under the host `/bin/sh` (dash 0.5.10),
-        //     proving the single-digit fd redirection parses and executes.
-        let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&script)
-            .arg("_")
-            .arg("/usr/bin/env")
+    #[test]
+    fn r11_f1_scripts_carry_per_fd_contract_markers() {
+        // Perl contract markers (the prescribed production script).
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("use POSIX ();"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("use Fcntl qw(O_RDONLY F_SETFD S_ISCHR);"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("my $esc_prefix = shift @ARGV;"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("my $k = shift @ARGV;"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("my $prog = shift @ARGV;"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("for my $fd (3 .. 3 + $k - 1) {"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("POSIX::open(\"/dev/null\", O_RDONLY)"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("S_ISCHR($st[2])"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("POSIX::dup2($o, $fd)"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("fcntl($fh, F_SETFD, 0)"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("index($_, $esc_prefix) == 0"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("length($prog) or POSIX::_exit(127)"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("exec { $prog } $prog, @ARGV;"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("POSIX::_exit(126)"));
+        // The obsolete R10 shared-fd dash script shape must not remain.
+        assert!(!PERL_TRAMPOLINE_SCRIPT.contains("exec 3</dev/null"));
+
+        // Python 3.7-compatible mirror markers.
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("import os"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("import stat"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("esc_prefix = sys.argv[1]"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("k = int(sys.argv[2])"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("prog = sys.argv[3]"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("args = sys.argv[4:]"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("for fd in range(3, 3 + k):"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os.open(\"/dev/null\", os.O_RDONLY)"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("stat.S_ISCHR(st.st_mode)"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os.dup2(o, fd)"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os.set_inheritable(fd, True)"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os.environb"));
+        assert!(
+            PYTHON_TRAMPOLINE_SCRIPT.contains("os.execve(prog, [prog] + args, dict(os.environb))")
+        );
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os._exit(127)"));
+    }
+
+    #[test]
+    fn r11_f1_esc_prefix_pigeonhole_and_sensitive_renaming() {
+        // Empty env → the n=0 candidate is free.
+        let empty = BTreeMap::new();
+        assert_eq!(
+            mask_trampoline_esc_prefix(&empty),
+            "__SPAWN_SANDBOX_ENV_ESC_0_"
+        );
+        assert!(mask_trampoline_env(&empty, "__SPAWN_SANDBOX_ENV_ESC_0_").is_empty());
+
+        // A key colliding with the n=0 prefix forces the n=1 candidate.
+        let mut colliding = BTreeMap::new();
+        colliding.insert(
+            "__SPAWN_SANDBOX_ENV_ESC_0_X".to_string(),
+            OsString::from("collision"),
+        );
+        assert_eq!(
+            mask_trampoline_esc_prefix(&colliding),
+            "__SPAWN_SANDBOX_ENV_ESC_1_"
+        );
+
+        // Every sensitive prefix/exact key is renamed; ordinary keys pass.
+        let sensitive = [
+            "PERL5OPT",
+            "PERL5LIB",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "MALLOC_CHECK_",
+            "GLIBC_TUNABLES",
+            "GCONV_PATH",
+            "LOCPATH",
+            "HOSTALIASES",
+            "RES_OPTIONS",
+        ];
+        let mut env = BTreeMap::new();
+        for key in sensitive {
+            env.insert(key.to_string(), OsString::from("v"));
+        }
+        env.insert("FOO".to_string(), OsString::from("bar"));
+        env.insert("PATH".to_string(), OsString::from("/usr/bin"));
+        let prefix = mask_trampoline_esc_prefix(&env);
+        let mapped = mask_trampoline_env(&env, &prefix);
+        let keys: Vec<String> = mapped
+            .iter()
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        for key in sensitive {
+            assert!(
+                keys.contains(&format!("{prefix}{key}")),
+                "sensitive key {key} must be escaped: {keys:?}"
+            );
+            assert!(
+                !keys.contains(&key.to_string()),
+                "raw sensitive key {key} leaked"
+            );
+        }
+        assert!(keys.contains(&"FOO".to_string()));
+        assert!(keys.contains(&"PATH".to_string()));
+        assert!(env.keys().all(|key| !key.starts_with(&prefix)));
+    }
+
+    #[test]
+    fn r11_f1_perl_trampoline_restores_exact_env_and_blocks_hijack() {
+        let (perl, kind) = resolve_mask_trampoline().expect("a trusted interpreter exists");
+        if kind != TrampolineKind::Perl {
+            eprintln!("R11_F1_PERL_ENV_SKIP: resolver selected Python only");
+            return;
+        }
+        let mut env = BTreeMap::new();
+        env.insert("OLDPWD".to_string(), OsString::from("/old/pwd"));
+        env.insert("PWD".to_string(), OsString::from("/custom"));
+        env.insert("SHLVL".to_string(), OsString::from("9"));
+        env.insert("_".to_string(), OsString::from("/custom"));
+        env.insert("PERL5OPT".to_string(), OsString::from("-e die(\"HIJACK\")"));
+        let prefix = mask_trampoline_esc_prefix(&env);
+
+        // Positive control: the raw sensitive key is consumed by the Perl
+        // startup switch parser (PERL5OPT is not inert); passing it under the
+        // escaped name is what keeps the trampoline interpreter clean.
+        let raw = std::process::Command::new(&perl)
+            .arg("-e")
+            .arg("print \"CONTROL_OK\\n\"")
             .env_clear()
+            .env("PERL5OPT", "-e die(\"HIJACK\")")
             .output()
-            .expect("run trampoline under /bin/sh");
+            .expect("perl positive control");
+        assert!(
+            !raw.status.success(),
+            "raw PERL5OPT must perturb Perl startup"
+        );
+        assert!(
+            String::from_utf8_lossy(&raw.stderr).contains("PERL5OPT"),
+            "positive control should name PERL5OPT: {}",
+            String::from_utf8_lossy(&raw.stderr)
+        );
+
+        // Production-shaped invocation: Perl trampoline, k=1, target
+        // /usr/bin/env with no extra target argv.
+        let mut cmd = r11_trampoline_command(
+            &perl,
+            TrampolineKind::Perl,
+            PERL_TRAMPOLINE_SCRIPT,
+            &prefix,
+            1,
+            Path::new("/usr/bin/env"),
+            &env,
+        );
+        let out = cmd.output().expect("Perl trampoline env run");
+        assert!(
+            out.status.success(),
+            "trampoline must succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for line in [
+            "OLDPWD=/old/pwd",
+            "PWD=/custom",
+            "SHLVL=9",
+            "_=/custom",
+            "PERL5OPT=-e die(\"HIJACK\")",
+        ] {
+            assert!(
+                stdout.lines().any(|actual| actual == line),
+                "missing exact env line `{line}` in:\n{stdout}"
+            );
+        }
+        // env_clear + rename/restore yields exactly the five plan keys.
+        assert_eq!(
+            stdout.lines().count(),
+            5,
+            "restored environment must be exactly the plan env:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("__SPAWN_SANDBOX_ENV_ESC"),
+            "escaped key leaked to target:\n{stdout}"
+        );
+        assert!(
+            !stderr.contains("HIJACK"),
+            "PERL5OPT hijack executed inside the trampoline:\n{stderr}"
+        );
+        assert!(stderr.is_empty(), "unexpected trampoline stderr:\n{stderr}");
+        println!("R11_F1_PERL_ENV_EXACT_OK lines=5");
+    }
+
+    #[test]
+    fn r11_f1_perl_trampoline_empty_env_yields_empty_target_env() {
+        let (perl, kind) = resolve_mask_trampoline().expect("a trusted interpreter exists");
+        if kind != TrampolineKind::Perl {
+            eprintln!("R11_F1_PERL_EMPTY_SKIP: resolver selected Python only");
+            return;
+        }
+        let env = BTreeMap::new();
+        let prefix = mask_trampoline_esc_prefix(&env);
+        let mut cmd = r11_trampoline_command(
+            &perl,
+            TrampolineKind::Perl,
+            PERL_TRAMPOLINE_SCRIPT,
+            &prefix,
+            1,
+            Path::new("/usr/bin/env"),
+            &env,
+        );
+        let out = cmd.output().expect("empty-env Perl trampoline");
         assert!(
             out.status.success(),
             "{}",
@@ -2288,85 +2927,476 @@ mod r7_backend_tests {
         );
         assert!(
             out.stdout.is_empty(),
-            "trampoline leaked shell-injected env: {}",
-            String::from_utf8_lossy(&out.stdout)
+            "empty plan env must reach the target as an empty environment: {:?}",
+            out.stdout
         );
-
-        // (b) Preservation: explicit plan env reaches the target verbatim.
-        //     PWD is set to the real cwd because dash rewrites a mismatched
-        //     PWD to getcwd.
-        let cwd = std::env::current_dir().expect("cwd");
-        let mut preserved = BTreeMap::new();
-        preserved.insert("PWD".to_string(), OsString::from(&cwd));
-        preserved.insert("OLDPWD".to_string(), OsString::from("/old/pwd"));
-        preserved.insert("_".to_string(), OsString::from("/custom/underscore"));
-        preserved.insert("SHLVL".to_string(), OsString::from("7"));
-        preserved.insert("R10_PRESERVE".to_string(), OsString::from("yes"));
-        let script_p = mask_trampoline_script(&preserved);
-        let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&script_p)
-            .arg("_")
-            .arg("/usr/bin/env")
-            .env_clear()
-            .envs(&preserved)
-            .output()
-            .expect("run preservation trampoline");
-        assert!(out.status.success());
-        let env_out = String::from_utf8_lossy(&out.stdout);
-        assert!(env_out.contains("R10_PRESERVE=yes"), "{env_out}");
-        assert!(env_out.contains("OLDPWD=/old/pwd"), "{env_out}");
-        assert!(env_out.contains("_=/custom/underscore"), "{env_out}");
-        assert!(env_out.contains("SHLVL=7"), "{env_out}");
         assert!(
-            env_out.contains(&format!("PWD={}", cwd.display())),
-            "{env_out}"
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
         );
+    }
 
-        // (c) Linux fd table: the target probe inherits the shared fd 3
-        //     pointing at `/dev/null` and reading zero bytes. The same
-        //     script must also work under bash when present. The repeated
-        //     use of fd 3 across 12 bwrap windows is covered by the
-        //     sandbox_plans real-bwrap integration test and the standalone
-        //     shared-fd probe; here we only assert the descriptor contract.
-        #[cfg(target_os = "linux")]
-        {
-            let probe = "link=$(readlink /proc/$$/fd/3 2>/dev/null) || link=MISSING; \
-                         bytes=$(wc -c < /proc/$$/fd/3 2>/dev/null) || bytes=ERR; \
-                         echo \"FD3_LINK=$link\"; echo \"FD3_BYTES=$bytes\"";
-            let run_fd_probe = |interpreter: &str| {
-                let out = std::process::Command::new(interpreter)
-                    .arg("-c")
-                    .arg(&script)
-                    .arg("_")
-                    .arg("/bin/sh")
-                    .arg("-c")
-                    .arg(probe)
-                    .env_clear()
-                    .output()
-                    .unwrap_or_else(|e| panic!("run fd probe under {interpreter}: {e}"));
-                assert!(
-                    out.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                let text = String::from_utf8_lossy(&out.stdout);
-                assert!(
-                    text.contains("FD3_LINK=/dev/null"),
-                    "fd 3 target under {interpreter}: {text}"
-                );
-                assert!(
-                    text.contains("FD3_BYTES=0"),
-                    "fd 3 content under {interpreter}: {text}"
-                );
-            };
-            run_fd_probe("/bin/sh");
-            let bash_executable =
-                std::fs::metadata("/bin/bash").is_ok_and(|meta| meta.mode() & 0o111 != 0);
-            if bash_executable {
-                run_fd_probe("/bin/bash");
+    #[test]
+    fn r11_f1_python_mirror_restores_sensitive_env() {
+        let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| {
+                std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+            })
+        else {
+            eprintln!("R11_F1_PYTHON_ENV_SKIP: no executable python3 candidate");
+            return;
+        };
+        let mut env = BTreeMap::new();
+        env.insert("R11_PY_MARKER".to_string(), OsString::from("yes"));
+        env.insert(
+            "PYTHONPATH".to_string(),
+            OsString::from("/opt/r11-pythonpath"),
+        );
+        env.insert("MALLOC_CHECK_".to_string(), OsString::from("0"));
+        let prefix = mask_trampoline_esc_prefix(&env);
+        let mut cmd = r11_trampoline_command(
+            &python,
+            TrampolineKind::Python,
+            PYTHON_TRAMPOLINE_SCRIPT,
+            &prefix,
+            1,
+            Path::new("/usr/bin/env"),
+            &env,
+        );
+        let out = cmd.output().expect("Python mirror env run");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in [
+            "R11_PY_MARKER=yes",
+            "PYTHONPATH=/opt/r11-pythonpath",
+            "MALLOC_CHECK_=0",
+        ] {
+            assert!(
+                stdout.lines().any(|actual| actual == line),
+                "missing restored env line `{line}` in:\n{stdout}"
+            );
+        }
+        assert!(
+            !stdout.contains("__SPAWN_SANDBOX_ENV_ESC"),
+            "escaped key leaked to target:\n{stdout}"
+        );
+        println!("R11_F1_PYTHON_ENV_OK");
+    }
+
+    #[test]
+    fn r11_f1_perl_trampoline_synthesizes_twelve_distinct_fds() {
+        let (perl, kind) = resolve_mask_trampoline().expect("a trusted interpreter exists");
+        if kind != TrampolineKind::Perl {
+            eprintln!("R11_F1_PERL_12FD_SKIP: resolver selected Python only");
+            return;
+        }
+        let env = BTreeMap::new();
+        let prefix = mask_trampoline_esc_prefix(&env);
+        let probe = r11_fd_probe_script();
+        let mut cmd = r11_trampoline_command(
+            &perl,
+            TrampolineKind::Perl,
+            PERL_TRAMPOLINE_SCRIPT,
+            &prefix,
+            12,
+            Path::new("/usr/bin/python3"),
+            &env,
+        );
+        cmd.args(["-I", "-S", "-c", probe]);
+        let out = cmd.output().expect("Perl 12-fd probe");
+        assert!(
+            out.status.success(),
+            "probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for fd in 3..=14 {
+            assert!(
+                stdout.contains(&format!("R11_F1_FD_{fd}_OK")),
+                "fd {fd} not proven:\n{stdout}"
+            );
+        }
+        assert!(stdout.contains("R11_F1_12_FD_PROOF_OK"), "{stdout}");
+        println!("{stdout}");
+    }
+
+    #[test]
+    fn r11_f1_python_trampoline_synthesizes_twelve_distinct_fds() {
+        let python = Path::new("/usr/bin/python3");
+        if !std::fs::metadata(python).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0) {
+            eprintln!("R11_F1_PYTHON_12FD_SKIP: /usr/bin/python3 absent");
+            return;
+        }
+        let env = BTreeMap::new();
+        let prefix = mask_trampoline_esc_prefix(&env);
+        let probe = r11_fd_probe_script();
+        // The Python trampoline's target is a nested isolated Python running
+        // the same fd probe.
+        let mut cmd = r11_trampoline_command(
+            python,
+            TrampolineKind::Python,
+            PYTHON_TRAMPOLINE_SCRIPT,
+            &prefix,
+            12,
+            python,
+            &env,
+        );
+        cmd.args(["-I", "-S", "-c", probe]);
+        let out = cmd.output().expect("Python trampoline 12-fd probe");
+        assert!(
+            out.status.success(),
+            "probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for fd in 3..=14 {
+            assert!(
+                stdout.contains(&format!("R11_F1_FD_{fd}_OK")),
+                "fd {fd} not proven:\n{stdout}"
+            );
+        }
+        assert!(stdout.contains("R11_F1_12_FD_PROOF_OK"), "{stdout}");
+        println!("R11_F1_PYTHON_12_FD_PROOF_OK");
+    }
+
+    #[test]
+    fn r11_f1_two_masks_get_distinct_ordinal_fds_and_ordered_tokens() {
+        let scratch = r7_scratch("r11-f1-two");
+        let (mask0, identity0) = r7_mask_file(&scratch, "mask-0");
+        let (mask1, identity1) = r7_mask_file(&scratch, "mask-1");
+        let dst0 = PathBuf::from("/r11-two/dst0");
+        let dst1 = PathBuf::from("/r11-two/dst1");
+        // Coordinates: index 0 = first `--ro-bind`; index 3 = second.
+        let argv = os_words(&[
+            "--ro-bind",
+            &mask0.to_string_lossy(),
+            &dst0.to_string_lossy(),
+            "--ro-bind",
+            &mask1.to_string_lossy(),
+            &dst1.to_string_lossy(),
+            "--",
+            "/bin/true",
+        ]);
+        let pins = vec![
+            mask_pin(mask0, dst0.clone(), identity0, Some(0)),
+            mask_pin(mask1, dst1.clone(), identity1, Some(3)),
+        ];
+        let plan = ExecutionPlan {
+            program: PathBuf::from("/bin/true"),
+            argv,
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: pins,
+            audited_dirs: Vec::new(),
+        };
+        let prepared = plan.prepare_launch().expect("two-mask prepare");
+        assert_eq!(prepared.pinned_mask_count(), 2);
+        let target = os_strings(prepared.target_args());
+        // Descending-index splicing yields ordinal fds 3 and 4 in emission
+        // order at the two window fd tokens.
+        assert_eq!(target[3], "3", "first window fd token: {target:?}");
+        assert_eq!(target[8], "4", "second window fd token: {target:?}");
+        assert_eq!(target[0], "--perms");
+        assert_eq!(target[5], "--perms");
+        let cmd_args = arg_strings(prepared.command());
+        assert_eq!(cmd_args[0], "-e");
+        assert_eq!(cmd_args[3], "2", "trampoline k must equal mask count");
+        assert_eq!(
+            cmd_args[4], "/bin/true",
+            "absolute target program is preserved"
+        );
+        let command_tail: Vec<String> = cmd_args.iter().skip(5).cloned().collect();
+        assert_eq!(command_tail, target, "command tail must equal target_args");
+        let status = prepared.status().expect("two-mask trampoline run");
+        assert!(
+            status.success(),
+            "two distinct fds must synthesize and exec"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn r11_f3_bare_bwrap_without_path_resolves_to_empty_prog_and_exits_127() {
+        // Host precondition for the deterministic negative mapping: no bwrap
+        // in the hardcoded defpath (the Codex-bundled bwrap lives only under
+        // the tiger home bin, which is not in the defpath).
+        assert!(
+            crate::bwrap::resolve_program_in_env_path(Path::new("bwrap"), &BTreeMap::new())
+                .is_none(),
+            "this test requires no bwrap in /bin:/usr/bin on the verification host"
+        );
+        let scratch = r7_scratch("r11-f3-empty");
+        let (mask, identity) = r7_mask_file(&scratch, "mask");
+        let dst = PathBuf::from("/r11-f3-empty/dst");
+        let pin = mask_pin(mask.clone(), dst.clone(), identity, Some(0));
+        let argv = os_words(&[
+            "--ro-bind",
+            &mask.to_string_lossy(),
+            &dst.to_string_lossy(),
+            "--",
+            "/bin/true",
+        ]);
+        let plan = ExecutionPlan {
+            program: PathBuf::from("bwrap"),
+            argv,
+            env: BTreeMap::new(), // no PATH key → defpath /bin:/usr/bin → None
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: vec![pin],
+            audited_dirs: Vec::new(),
+        };
+        // prepare_launch stays Ok so inspection can observe the mapping.
+        let prepared = plan
+            .prepare_launch()
+            .expect("unresolved bare program must not fail preparation");
+        assert_eq!(prepared.pinned_mask_count(), 1);
+        assert_eq!(prepared.program(), Path::new("bwrap"));
+        let cmd_args = arg_strings(prepared.command());
+        assert_eq!(cmd_args[0], "-e");
+        assert_eq!(cmd_args[2], "__SPAWN_SANDBOX_ENV_ESC_0_");
+        assert_eq!(cmd_args[3], "1");
+        assert_eq!(
+            cmd_args[4], "",
+            "unresolved bare program becomes the empty trampoline prog: {cmd_args:?}"
+        );
+        // Spliced target coordinates follow the prefix.
+        assert_eq!(cmd_args[5], "--perms");
+        assert_eq!(cmd_args[8], "3");
+        let output = prepared
+            .output()
+            .expect("empty-prog trampoline must spawn and exit 127");
+        assert_eq!(
+            output.status.code(),
+            Some(127),
+            "empty prog → prescribed script exits 127; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+        println!("R11_F3_EMPTY_PROG_127_OK");
+    }
+
+    #[test]
+    fn r11_f3_explicit_path_decoy_resolves_bare_program_and_runs_marker() {
+        let scratch = r7_scratch("r11-f3-decoy");
+        let bin_dir = scratch.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create decoy bin dir");
+        let decoy = bin_dir.join("bwrap");
+        std::fs::write(
+            &decoy,
+            "#!/bin/sh\nprintf 'R11_F3_DECOY_MARKER\\n'\nprintf 'R11_F3_DECOY_ARGC=%s\\n' \"$#\"\n",
+        )
+        .expect("write decoy stub");
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod decoy 0755");
+        let canonical_decoy = std::fs::canonicalize(&decoy).expect("canonical decoy");
+
+        let (mask, identity) = r7_mask_file(&scratch, "mask");
+        let dst = PathBuf::from("/r11-f3-decoy/dst");
+        let pin = mask_pin(mask.clone(), dst.clone(), identity, Some(0));
+        let argv = os_words(&[
+            "--ro-bind",
+            &mask.to_string_lossy(),
+            &dst.to_string_lossy(),
+            "--",
+            "/bin/true",
+        ]);
+        // Explicit PATH is exclusive: the resolver walks ONLY this directory.
+        let env = BTreeMap::from([("PATH".to_string(), OsString::from(&bin_dir))]);
+        let plan = ExecutionPlan {
+            program: PathBuf::from("bwrap"),
+            argv,
+            env,
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: vec![pin],
+            audited_dirs: Vec::new(),
+        };
+        let prepared = plan.prepare_launch().expect("prepare decoy plan");
+        let cmd_args = arg_strings(prepared.command());
+        assert_eq!(
+            cmd_args[4],
+            canonical_decoy.to_string_lossy(),
+            "bare bwrap must resolve through the explicit plan PATH to the decoy"
+        );
+        drop(prepared);
+
+        // Bounded retry around spawn for the n252 host ETXTBSY/EAGAIN
+        // write+exec burst race (see n252-host-etxtbsy lesson); retries are
+        // test-local and never cache a false verdict.
+        let mut output = None;
+        let mut spawn_error = None;
+        for attempt in 0..8u32 {
+            let prepared = plan.prepare_launch().expect("reprepare decoy plan");
+            match prepared.output() {
+                Ok(captured) => {
+                    output = Some(captured);
+                    break;
+                }
+                Err(error) if matches!(error.raw_os_error(), Some(26 | 11)) && attempt < 7 => {
+                    spawn_error = Some(error);
+                    std::thread::sleep(std::time::Duration::from_millis(1 + u64::from(attempt)));
+                }
+                Err(error) => panic!("decoy trampoline run failed: {error}"),
             }
         }
+        let output = output.unwrap_or_else(|| panic!("decoy output unavailable: {spawn_error:?}"));
+        assert!(
+            output.status.success(),
+            "decoy must run: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("R11_F3_DECOY_MARKER"),
+            "decoy marker missing from:\n{stdout}"
+        );
+        println!("R11_F3_EXPLICIT_PATH_DECOY_OK {stdout}");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn r11_f2_orphaned_background_holder_does_not_block_status_wake_poll() {
+        let scratch = r7_scratch("r11-f2-orphan");
+        let pidfile = scratch.join("sleep.pid");
+        let pidfile_arg = pidfile.to_string_lossy().into_owned();
+        // The direct shell exits immediately after backgrounding an absolute
+        // sleep that inherits the piped stdout/stderr write ends.
+        let workload = format!("/bin/sleep 30 & echo $! > {pidfile_arg}; exit 0");
+        let plan = ExecutionPlan {
+            program: PathBuf::from("/bin/sh"),
+            argv: os_words(&["-c", &workload]),
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: Vec::new(),
+        };
+        let mut prepared = plan.prepare_launch().expect("prepare orphan plan");
+        prepared.stdout(Stdio::piped());
+        prepared.stderr(Stdio::piped());
+
+        let started = std::time::Instant::now();
+        let status = prepared
+            .status()
+            .expect("wake-poll status returns after the direct child exits");
+        let elapsed = started.elapsed();
+        assert!(status.success(), "direct shell must exit 0");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "wake-poll status returned after {elapsed:?}; an orphaned pipe holder \
+             must not block the direct-child wait"
+        );
+
+        // Reap the orphan with absolute /bin/kill (the unit crate's forbid
+        // lint denies raw process APIs, so rustix Pid::from_raw is unavailable).
+        let pid_text = std::fs::read_to_string(&pidfile).expect("pidfile written by shell");
+        let pid: i32 = pid_text.trim().parse().expect("sleep pid is an integer");
+        let guard = KillGuard(pid);
+        let term = std::process::Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("send TERM to orphan sleep");
+        assert!(term.success(), "TERM delivery to sleep pid {pid} failed");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&scratch);
+        println!(
+            "R11_F2_ORPHAN_WAKE_POLL_OK elapsed_ms={}",
+            elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn r11_f4_decoy_index_after_workload_separator_and_duplicates_rejected() {
+        let scratch = r7_scratch("r11-f4-decoy");
+        let (mask, identity) = r7_mask_file(&scratch, "mask");
+        let dst = PathBuf::from("/r11-f4/dst");
+        let decoy_src = scratch.join("decoy-src");
+        std::fs::create_dir_all(&decoy_src).expect("decoy src dir");
+
+        // The recorded index 5 points at a decoy `--ro-bind` AFTER the true
+        // workload separator at index 3.
+        let argv = os_words(&[
+            "--ro-bind",
+            &mask.to_string_lossy(),
+            &dst.to_string_lossy(),
+            "--",
+            "/bin/true",
+            "--ro-bind",
+            &decoy_src.to_string_lossy(),
+            "/decoy-dst",
+        ]);
+        let pin = mask_pin(mask.clone(), dst.clone(), identity, Some(5));
+        let plan = ExecutionPlan {
+            program: PathBuf::from("/usr/bin/bwrap"),
+            argv: argv.clone(),
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: vec![pin],
+            audited_dirs: Vec::new(),
+        };
+        let error = plan
+            .prepare_launch()
+            .expect_err("post-separator decoy index must fail closed");
+        assert!(
+            matches!(error, SandboxError::BackendValidation(_)),
+            "expected BackendValidation, got {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("does not point to a recognized bwrap option position"),
+            "error must name the index guard: {error}"
+        );
+        assert_eq!(
+            plan.argv, argv,
+            "failed guard must leave plan argv untouched"
+        );
+
+        // Two pins sharing coordinate 0 are rejected as duplicates.
+        let clean_argv = os_words(&[
+            "--ro-bind",
+            &mask.to_string_lossy(),
+            &dst.to_string_lossy(),
+            "--",
+            "/bin/true",
+        ]);
+        let pin_a = mask_pin(mask.clone(), dst.clone(), identity, Some(0));
+        let pin_b = mask_pin(mask, dst, identity, Some(0));
+        let duplicate = ExecutionPlan {
+            program: PathBuf::from("/usr/bin/bwrap"),
+            argv: clean_argv,
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: vec![pin_a, pin_b],
+            audited_dirs: Vec::new(),
+        };
+        let dup_error = duplicate
+            .prepare_launch()
+            .expect_err("duplicate argv indices must fail");
+        assert!(
+            dup_error
+                .to_string()
+                .contains("duplicate pinned mask argv index"),
+            "duplicate guard message: {dup_error}"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]

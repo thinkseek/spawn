@@ -817,20 +817,118 @@ fn r5_p2_6_symlinked_parent_pin_dst_is_canonical() {
     );
 }
 
+/// Codex R11 F1/F7: assert a mask-bearing host `PreparedLaunch` runs through
+/// the trusted ABSOLUTE Perl/Python per-fd trampoline (never the R10
+/// `/bin/sh` shared-fd shell) and return `(interpreter_basename, script)`.
+///
+/// The argument layouts mirror `spawn_sandbox::backend`'s production
+/// constants: Perl is `<perl> -e <script> <esc_prefix> <k> <prog> <argv...>`
+/// and Python is `<python3> -I -S -c <script> <esc_prefix> <k> <prog>
+/// <argv...>`. The script must synthesize one `/dev/null` character-device fd
+/// per ordinal (`3..3+k-1`), clear CLOEXEC, and exec the resolved bwrap with
+/// the spliced argv; the obsolete `exec 3</dev/null` dash shape is gone.
+#[cfg(unix)]
+fn r11_host_assert_trampoline_shape(prepared: &spawn_sandbox::PreparedLaunch) -> (String, String) {
+    let command = prepared.command();
+    let interpreter = Path::new(command.get_program());
+    assert!(
+        interpreter.is_absolute(),
+        "mask trampoline interpreter must be an absolute trusted path: {interpreter:?}"
+    );
+    let name = interpreter
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("mask trampoline interpreter has a file name")
+        .to_owned();
+    let args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
+    let script = match name.as_str() {
+        "perl" => {
+            assert_eq!(
+                args[0],
+                OsStr::new("-e"),
+                "Perl trampoline uses `-e`: {args:?}"
+            );
+            args[1].to_string_lossy().into_owned()
+        }
+        "python3" => {
+            assert_eq!(
+                args[0],
+                OsStr::new("-I"),
+                "Python trampoline uses `-I`: {args:?}"
+            );
+            assert_eq!(
+                args[1],
+                OsStr::new("-S"),
+                "Python trampoline uses `-S`: {args:?}"
+            );
+            assert_eq!(
+                args[2],
+                OsStr::new("-c"),
+                "Python trampoline uses `-c`: {args:?}"
+            );
+            args[3].to_string_lossy().into_owned()
+        }
+        other => panic!("unexpected mask trampoline interpreter basename: {other}"),
+    };
+    if name == "perl" {
+        assert!(
+            script.contains("for my $fd (3 .. 3 + $k - 1)"),
+            "Perl trampoline synthesizes per-ordinal fds: {script}"
+        );
+        assert!(
+            script.contains("POSIX::open(\"/dev/null\", O_RDONLY)")
+                && script.contains("S_ISCHR($st[2])")
+                && script.contains("POSIX::dup2($o, $fd)")
+                && script.contains("fcntl($fh, F_SETFD, 0)"),
+            "Perl trampoline opens/verifies/aligns/unclexes each fd: {script}"
+        );
+        assert!(
+            script.contains("length($prog) or POSIX::_exit(127)")
+                && script.contains("exec { $prog } $prog, @ARGV"),
+            "Perl trampoline maps empty prog to 127 and execs the target: {script}"
+        );
+    } else {
+        assert!(
+            script.contains("for fd in range(3, 3 + k):"),
+            "Python trampoline synthesizes per-ordinal fds: {script}"
+        );
+        assert!(
+            script.contains("os.fstat(o)")
+                && script.contains("stat.S_ISCHR(st.st_mode)")
+                && script.contains("os.dup2(o, fd)")
+                && script.contains("os.set_inheritable(fd, True)"),
+            "Python trampoline opens/verifies/aligns/inherits each fd: {script}"
+        );
+        assert!(
+            script.contains("if not prog:")
+                && script.contains("os._exit(127)")
+                && script.contains("os.execve(prog, [prog] + args, dict(os.environb))"),
+            "Python trampoline maps empty prog to 127 and execve the target: {script}"
+        );
+    }
+    assert!(
+        !script.contains("exec 3</dev/null"),
+        "the R10 shared-shell `exec 3</dev/null` shape must be gone: {script}"
+    );
+    (name, script)
+}
+
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)] // host BwrapView prepare_launch FD-pin real-exec proof with tamper/verify
 fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
-    // Codex R5 P1-1 host half (updated Codex R10 F1): `BwrapView::prepare_launch`
+    // Codex R5 P1-1 host half (updated Codex R11 F1): `BwrapView::prepare_launch`
     // (the spawn-host API over `spawn_sandbox::PreparedLaunch`) returns a
     // PreparedLaunch whose MaskFile slot is rewritten to
-    // `--perms 0444 --ro-bind-data 3 <canonical-secret-dst>`; every mask
-    // window references the SAME deterministic child fd 3 opened once by the
-    // `/bin/sh` trampoline (`exec 3</dev/null`), and the parent process
-    // retains no mask descriptor (the prepare-time verification File is
-    // dropped). AFTER prepare_launch returns we unlink/replace the shared
-    // host mask source; the post-replace identity re-check fails closed, and
-    // the REAL nested bwrap still materializes the empty 0444 mask at the
+    // `--perms 0444 --ro-bind-data 3 <canonical-secret-dst>`; for the single
+    // mask pin the ordinal-0 deterministic child fd is 3, synthesized inside a
+    // trusted absolute Perl/Python trampoline (the R11 per-ordinal design uses
+    // fds `3..3+K-1`; the R10 `/bin/sh` shared `exec 3</dev/null` shell is
+    // gone because dash 0.5.10 cannot parse multi-digit fd prefixes). The
+    // parent process retains no mask descriptor (the prepare-time verification
+    // File is dropped). AFTER prepare_launch returns we unlink/replace the
+    // shared host mask source; the post-replace identity re-check fails closed,
+    // and the REAL nested bwrap still materializes the empty 0444 mask at the
     // engine-view secret destination (byte-identical to the contracted empty
     // mask) and never sees the replacement marker.
     use spawn_core::port::ViewedLaunch;
@@ -863,26 +961,12 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
         .prepare_launch(&launch)
         .expect("BwrapView::prepare_launch builds the FD-pinned command");
 
-    // R10 F1: inspect the spliced native argv in plan coordinates
-    // (`target_args`); `command()` is the `/bin/sh` trampoline whose args
-    // carry the extra `-c <script> _ <bwrap>` prefix.
+    // Codex R11 F1: inspect the spliced native argv in plan coordinates
+    // (`target_args`); `command()` is the trusted absolute Perl/Python
+    // per-fd trampoline whose args carry the `-e/-c <script> <esc> <k> <prog>`
+    // prefix before the target argv.
     assert_eq!(prepared.pinned_mask_count(), 1);
-    assert_eq!(
-        prepared.command().get_program(),
-        OsStr::new("/bin/sh"),
-        "a mask-bearing host launch runs through the POSIX trampoline"
-    );
-    let trampoline_script = prepared
-        .command()
-        .get_args()
-        .nth(1)
-        .expect("trampoline `-c <script>` argument")
-        .to_string_lossy()
-        .into_owned();
-    assert!(
-        trampoline_script.contains("exec 3</dev/null"),
-        "the host trampoline opens the shared fd 3: {trampoline_script}"
-    );
+    let (trampoline_kind, _trampoline_script) = r11_host_assert_trampoline_shape(&prepared);
     let args: Vec<OsString> = prepared.target_args().to_vec();
     let window = args
         .windows(5)
@@ -897,10 +981,10 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
     assert_eq!(
         fd_token,
         OsStr::new("3"),
-        "R10 F1: the host mask window uses the shared deterministic fd token 3"
+        "R11 F1: the ordinal-0 host mask window uses deterministic fd token 3"
     );
     eprintln!(
-        "R5_HOST_P1_1_RO_BIND_DATA_FD={} (shared trampoline fd)",
+        "R5_HOST_P1_1_RO_BIND_DATA_FD={} trampoline={trampoline_kind} (per-ordinal fd)",
         fd_token.to_string_lossy()
     );
 
@@ -918,10 +1002,11 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
     assert_eq!(pin.mode & 0o7777, 0o444);
 
     // Tamper the shared host mask source after prepare verified the pin.
-    // Under R10 the parent retains no mask descriptor; the child synthesizes
-    // the mask from the trampoline's shared fd 3 -> /dev/null (the MaskFile
-    // contract is an empty 0444 regular file), so the replacement marker
-    // cannot reach the sandbox. The identity re-check still fails closed.
+    // Under R11 the parent retains no mask descriptor; the child synthesizes
+    // the mask from the trampoline's ordinal-0 fd 3 -> /dev/null (the
+    // MaskFile contract is an empty 0444 regular file), so the replacement
+    // marker cannot reach the sandbox. The identity re-check still fails
+    // closed.
     std::fs::remove_file(&mask_src).expect("unlink the shared host empty mask");
     std::fs::write(&mask_src, &marker).expect("replace the host mask path with a marker");
     assert_eq!(
@@ -935,11 +1020,12 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
         "post-replace host pin identity re-verification must fail closed: {recheck:?}"
     );
 
-    // R10 F1: PreparedLaunch no longer exposes retained mask Files — the
+    // Codex R11 F1: PreparedLaunch exposes no retained mask Files — the
     // prepare-time verification descriptor is dropped before return and the
-    // only child mask descriptor is the trampoline's shared fd 3 (asserted
-    // above as the argv token and script shape). The concurrent fd-leak
-    // stress in spawn-sandbox covers the parent-side invariant.
+    // child mask descriptors are the trampoline's per-ordinal fds
+    // (ordinal-0 fd 3 for this single pin, asserted above as the argv token
+    // and script shape). The concurrent fd-leak stress in spawn-sandbox
+    // covers the parent-side invariant.
 
     // Append the workload after the native argv's trailing `--` via the
     // PreparedLaunch builder. `output()` configures stdin null and piped
@@ -1181,16 +1267,16 @@ fn r6_p2_6_exit_file_reaches_workload_real_exec() {
 #[test]
 #[allow(clippy::too_many_lines)] // full native-plan -> projected prepare -> FD token index-shift proof
 fn r6_p1_1_host_pin_argv_index_shifts_off_program_word() {
-    // Codex R6 P1-1 host half (updated Codex R10 F1): `emit_mask_words`
+    // Codex R6 P1-1 host half (updated Codex R11 F1): `emit_mask_words`
     // records each MaskFile pin's argv_index against the FULL native argv
     // whose word 0 is the bwrap program. `execution_plan_from_native`
     // removes that program word and subtracts one from every pin index so
     // the unified `ExecutionPlan::prepare_launch` splices the exact slot in
     // the projected argv. This test locks the shift arithmetic and the
-    // R10 shared-fd-3 token alignment through the public
+    // R11 ordinal-0 fd-3 token alignment through the public
     // `BwrapView::prepare_launch` path (no spawn needed). Coordinate
     // inspection uses `PreparedLaunch::target_args`; the trampoline
-    // `command().get_args()` carries the extra `-c script _ <program>`
+    // `command().get_args()` carries the extra interpreter/script/esc/k/prog
     // prefix and is NOT in plan-argv coordinates.
     use spawn_core::port::ViewedLaunch;
     use spawn_sandbox::PinnedMountKind;
@@ -1246,17 +1332,13 @@ fn r6_p1_1_host_pin_argv_index_shifts_off_program_word() {
     assert_eq!(pair_position, native_index);
 
     // Public prepare path: projected argv drops the program word, the index
-    // shifts down by one, and the indexed splice installs the R10 shared-fd
-    // window. Coordinates are read from target_args (plan-argv space).
+    // shifts down by one, and the indexed splice installs the R11 per-ordinal
+    // fd window. Coordinates are read from target_args (plan-argv space).
     let prepared = view
         .prepare_launch(&launch)
         .expect("prepare_launch splices the shifted host pin slot");
     assert_eq!(prepared.pinned_mask_count(), 1);
-    assert_eq!(
-        prepared.command().get_program(),
-        OsStr::new("/bin/sh"),
-        "the mask-bearing host launch uses the trampoline"
-    );
+    let (trampoline_kind, _trampoline_script) = r11_host_assert_trampoline_shape(&prepared);
     let args: Vec<OsString> = prepared.target_args().to_vec();
     let window_start = args
         .windows(5)
@@ -1277,15 +1359,7 @@ fn r6_p1_1_host_pin_argv_index_shifts_off_program_word() {
     assert_eq!(
         fd_token,
         OsStr::new("3"),
-        "R10 F1: the shifted host slot must use the shared fd token 3"
-    );
-    assert!(
-        prepared
-            .command()
-            .get_args()
-            .nth(1)
-            .is_some_and(|script| script.to_string_lossy().contains("exec 3</dev/null")),
-        "the host trampoline script opens shared fd 3"
+        "R11 F1: the shifted ordinal-0 host slot must use deterministic fd token 3"
     );
     assert!(
         !args.windows(3).any(|w| {
@@ -1296,7 +1370,7 @@ fn r6_p1_1_host_pin_argv_index_shifts_off_program_word() {
         "the indexed MaskFile path triple must have been replaced by the FD window"
     );
     eprintln!(
-        "R6_P1_1_HOST_PIN_INDEX_SHIFT_OK native_index={native_index} projected_start={window_start} fd={}",
+        "R6_P1_1_HOST_PIN_INDEX_SHIFT_OK native_index={native_index} projected_start={window_start} fd={} trampoline={trampoline_kind}",
         fd_token.to_string_lossy()
     );
 }

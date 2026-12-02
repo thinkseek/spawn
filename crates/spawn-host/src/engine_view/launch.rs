@@ -281,37 +281,41 @@ impl BwrapView {
     }
 
     /// Plan one engine launch and return a [`PreparedLaunch`] whose MaskFile
-    /// slots are spliced to the child-side shared mask descriptor (Codex R5
-    /// P1-1, redesigned Codex R10 F1).
+    /// slots are spliced to per-ordinal child descriptor windows (Codex R5
+    /// P1-1, redesigned Codex R10 F1 and Codex R11 F1).
     ///
-    /// For every mask pin the unified planner re-opens the shared `0444`
-    /// empty mask source with `O_RDONLY|O_NOFOLLOW|O_CLOEXEC`, re-verifies
-    /// its identity and empty-file contract, and DROPS that verification
-    /// descriptor before returning: the parent process holds zero mask FDs.
-    /// Each matching argv slot is rewritten from `--ro-bind <src> <dst>` to
-    /// `--perms 0444 --ro-bind-data 3 <dst>`. All slots reference the SAME
-    /// deterministic child fd `3`: the returned command is a `/bin/sh`
-    /// trampoline (`-c <script> _ <bwrap> ...`) whose script opens
-    /// `3</dev/null` once and execs the projected bwrap argv. Sharing one
-    /// single-digit fd is dash-portable (the verification host's dash 0.5.10
-    /// cannot parse multi-digit fd prefixes) and is valid because every
-    /// MaskFile pin is contractually an empty `0o444` regular file, so the
-    /// `--ro-bind-data` materialization is byte-identical at every
-    /// destination; Codex bwrap accepts the same fd repeated across windows
-    /// (proven with 12 windows). Tampering the host mask path after
+    /// For every mask pin the unified planner re-opens the `0444` empty mask
+    /// source with `O_RDONLY|O_NOFOLLOW|O_CLOEXEC`, re-verifies its identity
+    /// and empty-file contract, and DROPS that verification descriptor
+    /// before returning: the parent process holds zero mask FDs. Each
+    /// matching argv slot is rewritten from `--ro-bind <src> <dst>` to
+    /// `--perms 0444 --ro-bind-data <fd> <dst>`; mask ordinal `m` (emission
+    /// order) uses deterministic child fd `3 + m`, so K windows reference
+    /// distinct fds `3..3+K-1` (bwrap consumes a `--ro-bind-data` descriptor
+    /// per window, so one shared fd is not portable across bwrap builds).
+    /// The returned command runs a trusted ABSOLUTE Perl/Python trampoline
+    /// (`/usr/bin/perl` first, then `/bin/perl`, `/usr/bin/python3`,
+    /// `/bin/python3`; `PATH` is never consulted) whose script synthesizes
+    /// each fd from `/dev/null` with character-device verification, `dup2`
+    /// alignment and CLOEXEC cleared, restores escaped interpreter-sensitive
+    /// environment keys, and execs the resolved bwrap with the spliced
+    /// projected argv. The R10 `/bin/sh` shared `exec 3</dev/null` shape is
+    /// gone because the verification host's dash 0.5.10 cannot parse
+    /// multi-digit fd prefixes. Tampering the host mask path after
     /// `prepare_launch` returns therefore cannot change the empty `0444`
     /// file bwrap mounts, and `verify_pinned_mounts` still fails closed on
     /// any later re-check.
     ///
     /// Inspect spliced coordinates through
     /// [`PreparedLaunch::target_args`] (plan-argv space);
-    /// [`PreparedLaunch::command`] is the trampoline `/bin/sh` command whose
-    /// args add the `-c <script> _ <program>` prefix. The native argv already
-    /// ends with `--`; append the workload (`/bin/sh -c ...` or the engine
-    /// runner) with the [`PreparedLaunch::arg`] builder on a `mut` binding
-    /// (it appends to both the target argv and the trampoline command) and
-    /// then call [`PreparedLaunch::output`] (or `spawn`/`status`). The
-    /// legacy string Bridge/pty launch path continues to use
+    /// [`PreparedLaunch::command`] is the trusted interpreter command whose
+    /// args add the `-e/-c <script> <esc-prefix> <k> <program>` prefix. The
+    /// native argv already ends with `--`; append the workload
+    /// (`/bin/sh -c ...` or the engine runner) with the
+    /// [`PreparedLaunch::arg`] builder on a `mut` binding (it appends to both
+    /// the target argv and the trampoline command) and then call
+    /// [`PreparedLaunch::output`] (or `spawn`/`status`). The legacy string
+    /// Bridge/pty launch path continues to use
     /// [`EngineView::wrap`](spawn_core::port::EngineView::wrap), which
     /// validates the pins but cannot carry the spliced descriptor windows
     /// through the string-based [`spawn_core::port::Launch`] descriptor.

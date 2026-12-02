@@ -246,7 +246,7 @@ impl SandboxBackend for BwrapBackend {
             &plan_env,
             bwrap_args,
             &mut pinned_mounts,
-        );
+        )?;
 
         Ok(ExecutionPlan {
             program,
@@ -2807,7 +2807,8 @@ fn append_isolation_args(profile: &SandboxProfile, args: &mut Vec<OsString>) {
 /// only on systemd >= 254; older hosts (for example the n252 verification
 /// host with systemd 241) reject the unknown option and every scoped launch
 /// would fail. The caller decides the boolean via
-/// [`systemd_expand_environment_supported`].
+/// [`probe_systemd_major_version`] and the
+/// [`SYSTEMD_MIN_EXPAND_ENVIRONMENT`] gate.
 ///
 /// The returned vector ends with the literal `--` separator; the caller
 /// appends the `bwrap` program and its argv.
@@ -2907,47 +2908,126 @@ impl ProbeCacheKey {
     }
 }
 
-/// Cache of `systemd-run` capability probes keyed by the program's kernel
-/// identity. Each distinct program inode is probed at most once per process;
-/// probe failures are cached as `false` so a missing/broken launcher does not
-/// add a subprocess to every plan.
-static SYSTEMD_EXPAND_PROBE_CACHE: OnceLock<Mutex<BTreeMap<ProbeCacheKey, bool>>> = OnceLock::new();
+/// Minimum systemd major version supporting the `CPUQuotaPeriodSec=` scope
+/// property (Codex R11 F6 version gate).
+const SYSTEMD_MIN_CPU_QUOTA_PERIOD_SEC: u32 = 242;
+/// Minimum systemd major version supporting the `RuntimeMaxSec=` scope
+/// property (Codex R11 F6 version gate).
+const SYSTEMD_MIN_SCOPE_RUNTIME_MAX_SEC: u32 = 244;
+/// Minimum systemd major version supporting the `--expand-environment=no`
+/// `systemd-run` flag (Codex R5 P1-6).
+const SYSTEMD_MIN_EXPAND_ENVIRONMENT: u32 = 254;
 
-/// Probe whether `program`'s `systemd-run` supports
-/// `--expand-environment=no` (systemd major version >= 254).
+/// Cache of `systemd-run` major-version probes keyed by the program's kernel
+/// identity and the exact probe environment. Each distinct
+/// `(program inode, env)` is probed at most once per process; a failed or
+/// unparseable probe is cached as `None` so a missing/broken launcher does not
+/// add a subprocess to every plan. Codex R11 F6 replaces the old boolean
+/// expand-flag cache with the parsed major version so ALL version gates
+/// (CPUQuotaPeriodSec, RuntimeMaxSec, expand-environment) share one probe.
+static SYSTEMD_VERSION_PROBE_CACHE: OnceLock<Mutex<BTreeMap<ProbeCacheKey, Option<u32>>>> =
+    OnceLock::new();
+
+/// Probe the major version of `program`'s `systemd-run` and return it.
 ///
 /// Runs `<program> --version` with a CLEARED process environment populated
 /// only from the validated `plan_env` map (Codex R7 P2-2: the probe must use
 /// the same allowlisted environment the launcher will receive, so a stub
 /// discovered through a plan-provided `PATH` is exercised deterministically
 /// and the ambient process environment never influences the result).
-/// Parses the first line's leading integer (`systemd 255.4 ...` or
-/// `systemd 241`), and returns `false` on ANY error (missing/non-file program,
-/// spawn failure, non-zero exit, unparseable output, or major < 254).
-/// Results are cached per program identity for the lifetime of the process.
+/// Parses the major version from the first line's second whitespace token
+/// (`systemd 255.4-1` → `255`; `systemd 241 (241)` → `241`; the major is the
+/// digits before the first `.`). Any spawn/exit/parse failure yields `None`.
+/// Results are cached per program identity + env for the lifetime of the
+/// process.
 ///
-/// A program word that cannot be resolved to an existing regular file via
-/// [`ProbeCacheKey::try_for_path`] yields `false` immediately WITHOUT spawning
+/// The uncached probe retries spawn failures with errno 26 (`ETXTBSY`) or
+/// 11 (`EAGAIN`) up to 8 attempts with a `1ms * attempt` backoff (Codex R11
+/// F6): the n252 verification host exhibits a write+immediate-exec burst race
+/// that can make the first `execve` of a freshly written stub fail with
+/// `Text file busy`. The retry happens strictly before the result is cached;
+/// nonzero exits and parse failures are never retried.
+///
+/// A program word that cannot be stat'd as a regular file via
+/// [`ProbeCacheKey::try_for_path`] yields `None` immediately WITHOUT spawning
 /// and WITHOUT inserting a cache entry: a bare unresolved word must never be
 /// probed through the ambient `PATH` under a zero identity key.
-pub(crate) fn systemd_expand_environment_supported(
+pub(crate) fn probe_systemd_major_version(
     program: &Path,
     plan_env: &BTreeMap<String, OsString>,
-) -> bool {
-    let Some(key) = ProbeCacheKey::try_for_path(program, plan_env) else {
-        return false;
-    };
-    let cache = SYSTEMD_EXPAND_PROBE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+) -> Option<u32> {
+    let key = ProbeCacheKey::try_for_path(program, plan_env)?;
+    let cache = SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Ok(known) = cache.lock()
-        && let Some(supported) = known.get(&key)
+        && let Some(major) = known.get(&key)
     {
-        return *supported;
+        return *major;
     }
-    let supported = probe_systemd_expand_environment(program, plan_env);
+    let major = probe_systemd_major_version_uncached(program, plan_env);
     if let Ok(mut known) = cache.lock() {
-        known.insert(key, supported);
+        known.insert(key, major);
     }
-    supported
+    major
+}
+
+/// Parse the systemd major version from `systemd-run --version` output.
+///
+/// The first line normally starts with `systemd` followed by the version
+/// token (`255.4-1`, `241`, `255~rc1`); the major is the leading decimal
+/// run before the first `.` or non-digit. Returns `None` when the line shape
+/// is unexpected or the major is not a valid `u32`.
+fn parse_systemd_major_version(stdout: &[u8]) -> Option<u32> {
+    let text = String::from_utf8_lossy(stdout);
+    let first_line = text.lines().next().unwrap_or("");
+    let mut tokens = first_line.split_whitespace();
+    let _program_name = tokens.next();
+    let version_token = tokens.next()?;
+    let major_str: String = version_token
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if major_str.is_empty() {
+        return None;
+    }
+    major_str.parse::<u32>().ok()
+}
+
+/// Uncached version probe with the bounded ETXTBSY/EAGAIN spawn retry.
+fn probe_systemd_major_version_uncached(
+    program: &Path,
+    plan_env: &BTreeMap<String, OsString>,
+) -> Option<u32> {
+    const MAX_ATTEMPTS: u32 = 8;
+    let mut attempt = 0u32;
+    loop {
+        let spawn_result = std::process::Command::new(program)
+            .arg("--version")
+            .env_clear()
+            .envs(plan_env.iter())
+            .output();
+        match spawn_result {
+            Ok(output) => {
+                // A completed process (any exit status) is authoritative: do
+                // not retry nonzero exits or unparseable output.
+                if !output.status.success() {
+                    return None;
+                }
+                return parse_systemd_major_version(&output.stdout);
+            }
+            Err(error) => {
+                let retryable = matches!(
+                    error.raw_os_error(),
+                    Some(26 /* ETXTBSY */ | 11 /* EAGAIN */)
+                );
+                attempt += 1;
+                if retryable && attempt < MAX_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt)));
+                    continue;
+                }
+                return None;
+            }
+        }
+    }
 }
 
 /// Resolve a bare program word by walking a byte-split `PATH`-style directory
@@ -3086,54 +3166,65 @@ pub(crate) fn resolve_program_in_env_path_with_defpath(
     None
 }
 
-/// Uncached probe implementation for [`systemd_expand_environment_supported`].
-fn probe_systemd_expand_environment(program: &Path, plan_env: &BTreeMap<String, OsString>) -> bool {
-    let Ok(output) = std::process::Command::new(program)
-        .arg("--version")
-        .env_clear()
-        .envs(plan_env.iter())
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
+/// Shift every recorded pin `argv_index` by the systemd prefix offset
+/// (`prefix.len() + 1`: the prefix words plus the appended bwrap program
+/// word), saturating at `usize::MAX`.
+fn shift_pinned_indices(pinned_mounts: &mut [PinnedMount], pin_offset: usize) {
+    for pin in pinned_mounts.iter_mut() {
+        if let Some(index) = pin.argv_index.as_mut() {
+            *index = index.saturating_add(pin_offset);
+        }
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let first_line = text.lines().next().unwrap_or("");
-    // First token is usually "systemd"; the major version is the next
-    // whitespace-delimited token consisting of digits (optionally with a
-    // `.minor` suffix).
-    let mut tokens = first_line.split_whitespace();
-    let _program_name = tokens.next();
-    let Some(version_token) = tokens.next() else {
-        return false;
-    };
-    let major_str = version_token.split('.').next().unwrap_or("");
-    match major_str.parse::<u32>() {
-        Ok(major) => major >= 254,
-        Err(_) => false,
+}
+
+/// Fail-closed version gate for one cgroup property (Codex R11 F6).
+///
+/// `required` is the minimum systemd major that understands the property;
+/// `major` is the probed major (`None` when the launcher could not be
+/// resolved/probed). A missing or too-old version returns
+/// [`SandboxError::UnsupportedOnHost`] naming both the requirement and the
+/// detected version.
+fn ensure_systemd_property_version(
+    property: &str,
+    required: u32,
+    major: Option<u32>,
+) -> Result<(), SandboxError> {
+    if major.is_some_and(|detected| detected >= required) {
+        return Ok(());
     }
+    let detected = match major {
+        Some(detected) => format!("systemd {detected}"),
+        None => "an unprobed or unparseable systemd version".to_string(),
+    };
+    Err(SandboxError::UnsupportedOnHost(format!(
+        "cgroup property `{property}` requires systemd >= {required}, but the resolved \
+         systemd-run reports {detected}; refusing to emit a scope property the host \
+         systemd would reject"
+    )))
 }
 
 /// Wrap a native bwrap argv stream in `systemd-run --user --scope` when a
 /// cgroup plan is active.
 ///
-/// The `--expand-environment=no` prefix flag is emitted only when the
-/// resolved host `systemd-run` is probed to be systemd >= 254 (Codex R5
-/// P1-6); on older systemd the flag is omitted so scoped launches keep
-/// working. The configured launcher name is resolved through the validated
-/// outer `PATH` first (Codex R6 P2-1); the returned program is the resolved
-/// absolute path so the launch `Command` and the capability probe share one
-/// inode.
+/// The resolved host `systemd-run` is probed once for its major version
+/// (Codex R11 F6) and that single value drives three gates:
 ///
-/// Codex R7 P2-2: when the configured word cannot be resolved to an existing
-/// regular file through `plan_env` (a bare `"systemd-run"` with no usable
-/// `PATH`, or a missing explicit path), the function does NOT probe the raw
-/// word through the ambient process environment and does NOT consult the
-/// probe cache. It emits the scope prefix WITHOUT the expand flag and returns
-/// the raw configured word; the subsequent spawn attempt reports the failure
-/// through the normal launch error path.
+/// * `CPUQuotaPeriodSec=` requires systemd >= 242;
+/// * `RuntimeMaxSec=` requires systemd >= 244;
+/// * `--expand-environment=no` is emitted only on systemd >= 254 (Codex R5
+///   P1-6); on older systemd the flag is omitted so scoped launches keep
+///   working.
+///
+/// A gated property on a host whose version is too old or unprobed fails the
+/// whole plan with [`SandboxError::UnsupportedOnHost`] rather than emitting
+/// options the host `systemd-run` would reject at launch. The configured
+/// launcher name is resolved through the validated outer `PATH` first
+/// (Codex R6 P2-1); the returned program is the resolved absolute path so
+/// the launch `Command` and the capability probe share one inode. When the
+/// word cannot be resolved to an existing regular file through `plan_env`,
+/// the raw configured word is returned with `major = None` and NO ambient
+/// `PATH` probe (Codex R7 P2-2); the same property gates still apply
+/// fail-closed.
 ///
 /// Pin `argv_index` values recorded against the inner bwrap vector are
 /// shifted by `prefix.len() + 1` (the prefix words plus the bwrap program
@@ -3145,35 +3236,40 @@ fn wrap_with_systemd(
     plan_env: &BTreeMap<String, OsString>,
     bwrap_args: Vec<OsString>,
     pinned_mounts: &mut [PinnedMount],
-) -> (PathBuf, Vec<OsString>) {
+) -> Result<(PathBuf, Vec<OsString>), SandboxError> {
     let Some(cg) = cgroup else {
-        return (backend.bwrap_program.clone(), bwrap_args);
+        return Ok((backend.bwrap_program.clone(), bwrap_args));
     };
-    let Some(resolved_program) =
-        resolve_program_in_env_path(&backend.systemd_run_program, plan_env)
-    else {
-        let mut wrapped = systemd_scope_prefix(cg, false);
-        let pin_offset = wrapped.len() + 1;
-        for pin in pinned_mounts.iter_mut() {
-            if let Some(index) = pin.argv_index.as_mut() {
-                *index = index.saturating_add(pin_offset);
-            }
+
+    // Resolve the launcher and probe its major version. An unresolved word
+    // keeps the raw configured spelling and a `None` version (never an
+    // ambient-PATH probe under a zero identity).
+    let (program, major) = match resolve_program_in_env_path(&backend.systemd_run_program, plan_env)
+    {
+        Some(resolved_program) => {
+            let major = probe_systemd_major_version(&resolved_program, plan_env);
+            (resolved_program, major)
         }
-        wrapped.push(backend.bwrap_program.as_os_str().to_owned());
-        wrapped.extend(bwrap_args);
-        return (backend.systemd_run_program.clone(), wrapped);
+        None => (backend.systemd_run_program.clone(), None),
     };
-    let expand = systemd_expand_environment_supported(&resolved_program, plan_env);
-    let mut wrapped = systemd_scope_prefix(cg, expand);
-    let pin_offset = wrapped.len() + 1;
-    for pin in pinned_mounts.iter_mut() {
-        if let Some(index) = pin.argv_index.as_mut() {
-            *index = index.saturating_add(pin_offset);
+
+    // Codex R11 F6: version-gated scope properties fail closed BEFORE the
+    // prefix is built.
+    for (key, _value) in &cg.properties {
+        if key == "CPUQuotaPeriodSec" {
+            ensure_systemd_property_version(key, SYSTEMD_MIN_CPU_QUOTA_PERIOD_SEC, major)?;
+        } else if key == "RuntimeMaxSec" {
+            ensure_systemd_property_version(key, SYSTEMD_MIN_SCOPE_RUNTIME_MAX_SEC, major)?;
         }
     }
+
+    let expand = major.is_some_and(|detected| detected >= SYSTEMD_MIN_EXPAND_ENVIRONMENT);
+    let mut wrapped = systemd_scope_prefix(cg, expand);
+    let pin_offset = wrapped.len() + 1;
+    shift_pinned_indices(pinned_mounts, pin_offset);
     wrapped.push(backend.bwrap_program.as_os_str().to_owned());
     wrapped.extend(bwrap_args);
-    (resolved_program, wrapped)
+    Ok((program, wrapped))
 }
 
 #[cfg(all(test, unix))]
@@ -3512,53 +3608,61 @@ mod r4_bwrap_audit_tests {
 
     #[test]
     fn r5_p1_6_expand_probe_parses_major_version_and_caches() {
-        // Codex R5 P1-6: major >= 254 enables the flag; 253/241 and any
-        // spawn/exit/parse failure disable it. Each fake program has a unique
-        // path so the process-wide cache cannot cross cases.
+        // Codex R5 P1-6 / R11 F6: the probe now returns the parsed major
+        // version (`Some(255/254/253/241)`) and `None` for spawn/exit/parse
+        // failures or a missing program. Each fake program has a unique path
+        // so the process-wide cache cannot cross cases.
         let empty_env = BTreeMap::new();
         let v255 = r5_fake_systemd_run("v255", "systemd 255.4-1", 0);
-        assert!(super::systemd_expand_environment_supported(
-            &v255, &empty_env
-        ));
+        assert_eq!(
+            super::probe_systemd_major_version(&v255, &empty_env),
+            Some(255)
+        );
         // Cached result is stable on a second call.
-        assert!(super::systemd_expand_environment_supported(
-            &v255, &empty_env
-        ));
+        assert_eq!(
+            super::probe_systemd_major_version(&v255, &empty_env),
+            Some(255)
+        );
 
         let v254 = r5_fake_systemd_run("v254", "systemd 254", 0);
-        assert!(super::systemd_expand_environment_supported(
-            &v254, &empty_env
-        ));
+        assert_eq!(
+            super::probe_systemd_major_version(&v254, &empty_env),
+            Some(254)
+        );
 
         let v253 = r5_fake_systemd_run("v253", "systemd 253.7", 0);
-        assert!(!super::systemd_expand_environment_supported(
-            &v253, &empty_env
-        ));
+        assert_eq!(
+            super::probe_systemd_major_version(&v253, &empty_env),
+            Some(253)
+        );
 
         let v241 = r5_fake_systemd_run("v241", "systemd 241 (241-1)", 0);
-        assert!(!super::systemd_expand_environment_supported(
-            &v241, &empty_env
-        ));
+        assert_eq!(
+            super::probe_systemd_major_version(&v241, &empty_env),
+            Some(241)
+        );
 
         let bad_output = r5_fake_systemd_run("bad", "not-a-version-line", 0);
-        assert!(!super::systemd_expand_environment_supported(
-            &bad_output,
-            &empty_env
-        ));
+        assert_eq!(
+            super::probe_systemd_major_version(&bad_output, &empty_env),
+            None
+        );
 
         let failing = r5_fake_systemd_run("fail", "systemd 255", 1);
-        assert!(!super::systemd_expand_environment_supported(
-            &failing, &empty_env
-        ));
+        assert_eq!(
+            super::probe_systemd_major_version(&failing, &empty_env),
+            None
+        );
 
         let missing = std::env::temp_dir().join(format!(
             "n252-pr410-r5-no-such-systemd-run-{}-{}",
             std::process::id(),
             R4_INLINE_NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        assert!(!super::systemd_expand_environment_supported(
-            &missing, &empty_env
-        ));
+        assert_eq!(
+            super::probe_systemd_major_version(&missing, &empty_env),
+            None
+        );
 
         for p in [v255, v254, v253, v241, bad_output, failing] {
             let _ = fs::remove_dir_all(p.parent().expect("fake parent"));
@@ -3579,8 +3683,8 @@ mod r6_p2_1_resolution_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        resolve_program_in_env_path, resolve_program_in_env_path_with_defpath,
-        systemd_expand_environment_supported,
+        SYSTEMD_VERSION_PROBE_CACHE, probe_systemd_major_version, resolve_program_in_env_path,
+        resolve_program_in_env_path_with_defpath,
     };
 
     static R6_RESOLVE_NEXT: AtomicU64 = AtomicU64::new(0);
@@ -3814,11 +3918,12 @@ mod r6_p2_1_resolution_tests {
 
     #[test]
     fn r6_p2_1_probe_cache_rekeys_when_same_path_is_replaced() {
-        // Codex R6 P2-1: the capability cache is keyed by (path, dev, ino,
-        // mtime). A v241 stub at a stable path is cached as unsupported;
-        // replacing the very same path with a v255 stub (new inode and a
-        // later mtime) must re-probe and flip the verdict to supported,
-        // instead of serving the stale cached `false`.
+        // Codex R6 P2-1 / R11 F6: the capability cache is keyed by (path,
+        // dev, ino, mtime) and stores the parsed major version
+        // (`Option<u32>`). A v241 stub at a stable path is cached as
+        // `Some(241)`; replacing the very same path with a v255 stub (new
+        // inode and a later mtime) must re-probe and flip the verdict to
+        // `Some(255)`, instead of serving the stale cached value.
         let root = r6_resolve_scratch("rekey");
         let probe_dir = root.join("probe");
         fs::create_dir_all(&probe_dir).expect("probe dir");
@@ -3826,24 +3931,27 @@ mod r6_p2_1_resolution_tests {
 
         r6_write_stub(&program, "systemd 241 (241-1)", 0o755);
         let empty_env = BTreeMap::new();
-        assert!(
-            !systemd_expand_environment_supported(&program, &empty_env),
-            "v241 stub must probe as unsupported"
+        assert_eq!(
+            probe_systemd_major_version(&program, &empty_env),
+            Some(241),
+            "v241 stub must probe as major 241"
         );
         // Second call is served from the identity-keyed cache.
-        assert!(!systemd_expand_environment_supported(&program, &empty_env));
+        assert_eq!(probe_systemd_major_version(&program, &empty_env), Some(241));
 
         // Replace the file at the identical path with a newer capable stub.
         fs::remove_file(&program).expect("remove v241 stub");
         std::thread::sleep(std::time::Duration::from_millis(25));
         r6_write_stub(&program, "systemd 255.4-1", 0o755);
 
-        assert!(
-            systemd_expand_environment_supported(&program, &empty_env),
-            "replaced same-path v255 stub must re-probe and be supported"
+        assert_eq!(
+            probe_systemd_major_version(&program, &empty_env),
+            Some(255),
+            "replaced same-path v255 stub must re-probe and report major 255"
         );
-        assert!(
-            systemd_expand_environment_supported(&program, &empty_env),
+        assert_eq!(
+            probe_systemd_major_version(&program, &empty_env),
+            Some(255),
             "new identity verdict must be cached and stable"
         );
 
@@ -3862,7 +3970,8 @@ mod r6_p2_1_resolution_tests {
         // real systemd-run), producing a cached verdict under a bogus key and
         // an expand flag the planner did not earn from the validated env. The
         // contract now:
-        //   * the probe predicate returns false immediately;
+        //   * the version probe returns `None` immediately (no stat-able
+        //     program, so no cache entry is inserted);
         //   * the process-wide cache gains NO key whose path is the bare word;
         //   * `wrap_with_systemd` returns the raw bare word as program and
         //     emits the scope prefix WITHOUT `--expand-environment=no`.
@@ -3879,13 +3988,14 @@ mod r6_p2_1_resolution_tests {
             slice: None,
         };
         let empty_env = BTreeMap::from([("PATH".to_string(), OsString::new())]);
-        assert!(
-            !systemd_expand_environment_supported(Path::new("systemd-run"), &empty_env),
-            "bare unresolvable word must short-circuit to false"
+        assert_eq!(
+            probe_systemd_major_version(Path::new("systemd-run"), &empty_env),
+            None,
+            "bare unresolvable word must short-circuit to None"
         );
 
-        let cache = super::SYSTEMD_EXPAND_PROBE_CACHE
-            .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+        let cache =
+            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
         let cache_guard = cache.lock().expect("probe cache lock");
         assert!(
             !cache_guard
@@ -3902,7 +4012,8 @@ mod r6_p2_1_resolution_tests {
             &empty_env,
             vec![OsString::from("--version")],
             &mut pins,
-        );
+        )
+        .expect("empty-property scope wrap must succeed");
         assert_eq!(program, PathBuf::from("systemd-run"));
         let words: Vec<String> = wrapped
             .iter()
@@ -3966,9 +4077,10 @@ mod r6_p2_1_resolution_tests {
         let resolved = resolve_program_in_env_path(Path::new("systemd-run"), &env)
             .expect("bare name must resolve through plan PATH");
         assert_eq!(resolved, fs::canonicalize(&stub).expect("canonical stub"));
-        assert!(
-            systemd_expand_environment_supported(&resolved, &env),
-            "plan-env probe of v255 stub must be supported"
+        assert_eq!(
+            probe_systemd_major_version(&resolved, &env),
+            Some(255),
+            "plan-env probe of v255 stub must report major 255"
         );
 
         let mut pins: Vec<super::PinnedMount> = Vec::new();
@@ -3982,7 +4094,8 @@ mod r6_p2_1_resolution_tests {
                 OsString::from("/b"),
             ],
             &mut pins,
-        );
+        )
+        .expect("v255 empty-property scope wrap must succeed");
         assert_eq!(
             program,
             fs::canonicalize(&stub).expect("canonical stub program")
@@ -4067,14 +4180,19 @@ mod r6_p2_1_resolution_tests {
             .lines()
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|token| token.split('.').next())
-            .and_then(|major| major.parse::<u32>().ok())
+            .and_then(|token| {
+                token
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<u32>()
+                    .ok()
+            })
             .expect("parse the systemd major version from --version");
-        let expected_supported = major >= 254;
         assert_eq!(
-            systemd_expand_environment_supported(&resolved, &empty_env),
-            expected_supported,
-            "probe verdict must match the real systemd major {major}"
+            probe_systemd_major_version(&resolved, &empty_env),
+            Some(major),
+            "probe major must match the real systemd major {major}"
         );
     }
 
@@ -4139,10 +4257,11 @@ mod r6_p2_1_resolution_tests {
 
         // The cached capability probe runs the canonical stub (env-cleared;
         // the `#!/bin/sh` shebang is absolute and `printf` is a dash builtin)
-        // and parses major 255 as expand-environment supported.
-        assert!(
-            systemd_expand_environment_supported(&resolved, &omitted_path),
-            "the v255 stub reached via the canonical external target must probe supported"
+        // and parses major 255.
+        assert_eq!(
+            probe_systemd_major_version(&resolved, &omitted_path),
+            Some(255),
+            "the v255 stub reached via the canonical external target must probe major 255"
         );
 
         // Explicit PATH states are exclusive: none may fall back to the
@@ -4196,13 +4315,14 @@ mod r6_p2_1_resolution_tests {
                 None,
                 "explicit PATH={path_value:?} must be the exclusive search list"
             );
-            assert!(
-                !systemd_expand_environment_supported(Path::new("systemd-run"), &env),
-                "bare systemd-run under an exclusive non-usable PATH must short-circuit false"
+            assert_eq!(
+                probe_systemd_major_version(Path::new("systemd-run"), &env),
+                None,
+                "bare systemd-run under an exclusive non-usable PATH must short-circuit None"
             );
         }
-        let cache = super::SYSTEMD_EXPAND_PROBE_CACHE
-            .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+        let cache =
+            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
         let guard = cache.lock().expect("probe cache lock");
         assert!(
             !guard.keys().any(|key| key.path == Path::new("systemd-run")),
@@ -4237,21 +4357,23 @@ mod r6_p2_1_resolution_tests {
             .expect("chmod wrapper executable");
 
         let env_no_helper = r6_path_env(&[&empty_dir]);
-        assert!(
-            !systemd_expand_environment_supported(&wrapper, &env_no_helper),
-            "wrapper without a PATH-found helper must probe false"
+        assert_eq!(
+            probe_systemd_major_version(&wrapper, &env_no_helper),
+            None,
+            "wrapper without a PATH-found helper must probe None (exit nonzero)"
         );
 
         let env_with_helper = r6_path_env(&[&helper_dir]);
-        assert!(
-            systemd_expand_environment_supported(&wrapper, &env_with_helper),
-            "same wrapper with the helper dir on PATH must re-probe true (env is a cache key)"
+        assert_eq!(
+            probe_systemd_major_version(&wrapper, &env_with_helper),
+            Some(255),
+            "same wrapper with the helper dir on PATH must re-probe major 255 (env is a cache key)"
         );
 
         // The cache must hold TWO distinct keys for the identical wrapper
-        // path (one per env map), carrying the two different verdicts.
-        let cache = super::SYSTEMD_EXPAND_PROBE_CACHE
-            .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+        // path (one per env map), carrying the two different version verdicts.
+        let cache =
+            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
         let guard = cache.lock().expect("probe cache lock");
         let wrapper_keys: Vec<&super::ProbeCacheKey> =
             guard.keys().filter(|key| key.path == wrapper).collect();
@@ -4260,13 +4382,13 @@ mod r6_p2_1_resolution_tests {
             2,
             "one cache entry per distinct plan_env for the same wrapper path: {wrapper_keys:?}"
         );
-        let verdicts: Vec<bool> = wrapper_keys
+        let verdicts: Vec<Option<u32>> = wrapper_keys
             .iter()
             .map(|key| guard.get(*key).copied().expect("cached verdict"))
             .collect();
         assert!(
-            verdicts.contains(&false) && verdicts.contains(&true),
-            "the two env keys must carry the false and true verdicts: {verdicts:?}"
+            verdicts.contains(&None) && verdicts.contains(&Some(255)),
+            "the two env keys must carry the None and Some(255) verdicts: {verdicts:?}"
         );
         drop(guard);
 
@@ -4435,6 +4557,451 @@ mod r7_alias_scope_tests {
         assert!(
             resolved.len() <= 2,
             "cycle must not fan out into an explosion of forms: {resolved:?}"
+        );
+    }
+}
+
+/// Codex R11 F6: the unified major-version probe drives the systemd property
+/// gates (`CPUQuotaPeriodSec` >= 242, `RuntimeMaxSec` >= 244) and the
+/// `--expand-environment=no` flag (>= 254). These tests exercise
+/// `wrap_with_systemd` directly against version-stamped stubs plus a
+/// skip-safe check of the real host `systemd-run`.
+#[cfg(all(test, unix))]
+mod r11_systemd_gate_tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{
+        BwrapBackend, PinnedMount, PinnedMountKind, SYSTEMD_VERSION_PROBE_CACHE, SandboxError,
+        shift_pinned_indices, wrap_with_systemd,
+    };
+    use crate::limits::CgroupV2Plan;
+
+    static R11_GATE_NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// RAII scratch tree removed at test end even on panic.
+    struct R11GateScratch {
+        root: PathBuf,
+    }
+
+    impl Drop for R11GateScratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn r11_gate_scratch(label: &str) -> R11GateScratch {
+        let ordinal = R11_GATE_NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "n252-pr410-r11-gate-{label}-{}-{ordinal}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create r11 gate scratch");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            .expect("chmod r11 gate scratch 0700");
+        R11GateScratch { root }
+    }
+
+    /// Write an executable `systemd-run` stub that prints `version_line` as
+    /// its first `--version` line. The production probe's bounded
+    /// ETXTBSY/EAGAIN retry covers the host write+exec burst race.
+    fn r11_version_stub(dir: &Path, version_line: &str) -> PathBuf {
+        fs::create_dir_all(dir).expect("create stub dir");
+        let program = dir.join("systemd-run");
+        let script = format!("#!/bin/sh\nprintf '%s\\n' '{version_line}'\n");
+        fs::write(&program, script).expect("write r11 version stub");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("chmod r11 version stub 0755");
+        program
+    }
+
+    fn r11_cg(scope: &str, properties: &[(&str, &str)]) -> CgroupV2Plan {
+        CgroupV2Plan {
+            scope_name: scope.to_string(),
+            properties: properties
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            delegated: false,
+            slice: None,
+        }
+    }
+
+    fn r11_backend(program: &Path) -> BwrapBackend {
+        BwrapBackend {
+            systemd_run_program: program.to_path_buf(),
+            ..BwrapBackend::default()
+        }
+    }
+
+    fn r11_words(wrapped: &[OsString]) -> Vec<String> {
+        wrapped
+            .iter()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn r11_wrap(
+        backend: &BwrapBackend,
+        cg: &CgroupV2Plan,
+        env: &BTreeMap<String, OsString>,
+        pins: &mut [PinnedMount],
+    ) -> Result<(PathBuf, Vec<OsString>), SandboxError> {
+        wrap_with_systemd(
+            backend,
+            Some(cg),
+            env,
+            vec![OsString::from("--version")],
+            pins,
+        )
+    }
+
+    fn r11_assert_unsupported(err: &SandboxError, property: &str, required: u32, detected: &str) {
+        assert!(
+            matches!(err, SandboxError::UnsupportedOnHost(_)),
+            "expected UnsupportedOnHost, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains(property),
+            "error must name property `{property}`: {message}"
+        );
+        assert!(
+            message.contains(&format!("systemd >= {required}")),
+            "error must name requirement {required}: {message}"
+        );
+        assert!(
+            message.contains(detected),
+            "error must name detected version `{detected}`: {message}"
+        );
+    }
+
+    #[test]
+    fn r11_f6_v241_ungated_properties_wrap_ok_without_expand_flag() {
+        let scratch = r11_gate_scratch("v241-ungated");
+        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 241 (241)");
+        let backend = r11_backend(&stub);
+        let env = BTreeMap::new();
+        let cg = r11_cg(
+            "r11-f6-v241-ungated",
+            &[("MemoryMax", "100M"), ("TasksMax", "10")],
+        );
+        let mut pins = Vec::new();
+        let (program, wrapped) = r11_wrap(&backend, &cg, &env, &mut pins)
+            .expect("ungated properties on systemd 241 must wrap");
+        assert_eq!(program, fs::canonicalize(&stub).expect("canonical stub"));
+        let words = r11_words(&wrapped);
+        assert!(
+            words.contains(&"--property=MemoryMax=100M".to_string()),
+            "{words:?}"
+        );
+        assert!(
+            words.contains(&"--property=TasksMax=10".to_string()),
+            "{words:?}"
+        );
+        assert!(
+            !words.iter().any(|word| word.contains("expand-environment")),
+            "systemd 241 must not receive --expand-environment=no: {words:?}"
+        );
+        let dashdash = words
+            .iter()
+            .position(|word| word == "--")
+            .expect("prefix ends with --");
+        assert_eq!(words[dashdash + 1], "bwrap");
+        assert_eq!(words[dashdash + 2], "--version");
+    }
+
+    #[test]
+    fn r11_f6_v241_cpu_quota_period_rejected_naming_242_and_241() {
+        let scratch = r11_gate_scratch("v241-cpu-period");
+        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 241 (241)");
+        let backend = r11_backend(&stub);
+        let env = BTreeMap::new();
+        let cg = r11_cg(
+            "r11-f6-v241-cpu-period",
+            &[("CPUQuotaPeriodSec", "100000us")],
+        );
+        let mut pins = Vec::new();
+        let err = r11_wrap(&backend, &cg, &env, &mut pins)
+            .expect_err("CPUQuotaPeriodSec on systemd 241 must fail closed");
+        r11_assert_unsupported(&err, "CPUQuotaPeriodSec", 242, "systemd 241");
+    }
+
+    #[test]
+    fn r11_f6_v241_runtime_max_rejected_naming_244_and_241() {
+        let scratch = r11_gate_scratch("v241-wall");
+        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 241 (241)");
+        let backend = r11_backend(&stub);
+        let env = BTreeMap::new();
+        let cg = r11_cg("r11-f6-v241-wall", &[("RuntimeMaxSec", "3600s")]);
+        let mut pins = Vec::new();
+        let err = r11_wrap(&backend, &cg, &env, &mut pins)
+            .expect_err("RuntimeMaxSec on systemd 241 must fail closed");
+        r11_assert_unsupported(&err, "RuntimeMaxSec", 244, "systemd 241");
+    }
+
+    #[test]
+    fn r11_f6_v242_cpu_period_ok_but_runtime_max_rejected() {
+        let scratch = r11_gate_scratch("v242");
+        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 242");
+        let backend = r11_backend(&stub);
+        let env = BTreeMap::new();
+
+        let cpu_cg = r11_cg("r11-f6-v242-cpu", &[("CPUQuotaPeriodSec", "100000us")]);
+        let mut pins = Vec::new();
+        let (_program, wrapped) = r11_wrap(&backend, &cpu_cg, &env, &mut pins)
+            .expect("CPUQuotaPeriodSec on systemd 242 must be accepted");
+        let words = r11_words(&wrapped);
+        assert!(
+            words.contains(&"--property=CPUQuotaPeriodSec=100000us".to_string()),
+            "{words:?}"
+        );
+        assert!(
+            !words.iter().any(|word| word.contains("expand-environment")),
+            "systemd 242 (< 254) must not get the expand flag: {words:?}"
+        );
+
+        let wall_cg = r11_cg("r11-f6-v242-wall", &[("RuntimeMaxSec", "3600s")]);
+        let mut pins = Vec::new();
+        let err = r11_wrap(&backend, &wall_cg, &env, &mut pins)
+            .expect_err("RuntimeMaxSec on systemd 242 must still fail (needs 244)");
+        r11_assert_unsupported(&err, "RuntimeMaxSec", 244, "systemd 242");
+    }
+
+    #[test]
+    fn r11_f6_v243_runtime_max_still_rejected() {
+        let scratch = r11_gate_scratch("v243-wall");
+        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 243.7");
+        let backend = r11_backend(&stub);
+        let env = BTreeMap::new();
+        let cg = r11_cg("r11-f6-v243-wall", &[("RuntimeMaxSec", "3600s")]);
+        let mut pins = Vec::new();
+        let err = r11_wrap(&backend, &cg, &env, &mut pins)
+            .expect_err("RuntimeMaxSec on systemd 243 must fail (needs 244)");
+        r11_assert_unsupported(&err, "RuntimeMaxSec", 244, "systemd 243");
+    }
+
+    #[test]
+    fn r11_f6_v244_both_gated_properties_ok_without_expand_flag() {
+        let scratch = r11_gate_scratch("v244");
+        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 244");
+        let backend = r11_backend(&stub);
+        let env = BTreeMap::new();
+        let cg = r11_cg(
+            "r11-f6-v244-both",
+            &[
+                ("CPUQuotaPeriodSec", "100000us"),
+                ("RuntimeMaxSec", "3600s"),
+            ],
+        );
+        let mut pins = Vec::new();
+        let (_program, wrapped) = r11_wrap(&backend, &cg, &env, &mut pins)
+            .expect("both gated properties on systemd 244 must be accepted");
+        let words = r11_words(&wrapped);
+        assert!(
+            words.contains(&"--property=CPUQuotaPeriodSec=100000us".to_string()),
+            "{words:?}"
+        );
+        assert!(
+            words.contains(&"--property=RuntimeMaxSec=3600s".to_string()),
+            "{words:?}"
+        );
+        assert!(
+            !words.iter().any(|word| word == "--expand-environment=no"),
+            "systemd 244 (< 254) must not emit the expand flag: {words:?}"
+        );
+    }
+
+    #[test]
+    fn r11_f6_v254_both_gated_properties_ok_with_expand_flag() {
+        let scratch = r11_gate_scratch("v254");
+        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 254");
+        let backend = r11_backend(&stub);
+        let env = BTreeMap::new();
+        let cg = r11_cg(
+            "r11-f6-v254-both",
+            &[
+                ("CPUQuotaPeriodSec", "100000us"),
+                ("RuntimeMaxSec", "3600s"),
+            ],
+        );
+        let mut pins = Vec::new();
+        let (_program, wrapped) = r11_wrap(&backend, &cg, &env, &mut pins)
+            .expect("both gated properties on systemd 254 must be accepted");
+        let words = r11_words(&wrapped);
+        assert!(
+            words.contains(&"--expand-environment=no".to_string()),
+            "systemd 254 must emit --expand-environment=no: {words:?}"
+        );
+        assert!(
+            words.contains(&"--property=CPUQuotaPeriodSec=100000us".to_string()),
+            "{words:?}"
+        );
+        assert!(
+            words.contains(&"--property=RuntimeMaxSec=3600s".to_string()),
+            "{words:?}"
+        );
+    }
+
+    #[test]
+    fn r11_f6_missing_absolute_launcher_with_gated_property_fails_closed_and_uncached() {
+        let scratch = r11_gate_scratch("missing-abs");
+        let missing = scratch.root.join("absent-systemd-run");
+        let backend = r11_backend(&missing);
+        let env = BTreeMap::new();
+        let cg = r11_cg("r11-f6-missing", &[("CPUQuotaPeriodSec", "100000us")]);
+        let mut pins = Vec::new();
+        let err = r11_wrap(&backend, &cg, &env, &mut pins)
+            .expect_err("a missing absolute launcher with a gated property must fail");
+        r11_assert_unsupported(&err, "CPUQuotaPeriodSec", 242, "unprobed or unparseable");
+
+        // `try_for_path` short-circuits before cache insertion: no key for
+        // the un-stat-able path may exist.
+        let cache =
+            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+        let guard = cache.lock().expect("probe cache lock");
+        assert!(
+            !guard.keys().any(|key| key.path == missing),
+            "missing launcher must not get a cache entry: {:?}",
+            guard
+                .keys()
+                .filter(|k| k.path == missing)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn r11_f6_unparseable_stub_with_gated_property_fails_closed() {
+        let scratch = r11_gate_scratch("bad-output");
+        let stub = r11_version_stub(&scratch.root.join("bin"), "not-a-version-line");
+        let backend = r11_backend(&stub);
+        let env = BTreeMap::new();
+        let cg = r11_cg("r11-f6-bad-output", &[("RuntimeMaxSec", "3600s")]);
+        let mut pins = Vec::new();
+        let err = r11_wrap(&backend, &cg, &env, &mut pins)
+            .expect_err("an unparseable version with a gated property must fail");
+        r11_assert_unsupported(&err, "RuntimeMaxSec", 244, "unprobed or unparseable");
+
+        // The unparseable verdict is cached as `None` for the stub identity.
+        let cache =
+            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+        let guard = cache.lock().expect("probe cache lock");
+        let cached = guard
+            .iter()
+            .find(|(key, _)| key.path == stub)
+            .map(|(_, value)| *value);
+        assert_eq!(cached, Some(None), "unparseable probe must cache None");
+    }
+
+    #[test]
+    fn r11_f6_wrap_shifts_pinned_argv_indices_by_prefix_offset() {
+        let scratch = r11_gate_scratch("pin-shift");
+        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 241 (241)");
+        let backend = r11_backend(&stub);
+        let env = BTreeMap::new();
+        let cg = r11_cg("r11-f6-pin-shift", &[]);
+        let mut pins = vec![PinnedMount {
+            kind: PinnedMountKind::MaskFile,
+            src: scratch.root.join("mask"),
+            dst: PathBuf::from("/etc/secret"),
+            dev: 1,
+            ino: 2,
+            uid: 0,
+            mode: 0o444,
+            argv_index: Some(7),
+        }];
+        let (_program, wrapped) = r11_wrap(&backend, &cg, &env, &mut pins)
+            .expect("empty-property wrap with a pin must succeed");
+        // bwrap_args is the single `--version` word, so the prefix offset is
+        // `wrapped.len() - 1` (prefix words + the bwrap program word).
+        let offset = wrapped.len() - 1;
+        assert_eq!(
+            pins[0].argv_index,
+            Some(7 + offset),
+            "pin index must shift by the systemd prefix offset {offset}"
+        );
+
+        // The standalone shift helper saturates at usize::MAX.
+        let mut overflow = vec![PinnedMount {
+            kind: PinnedMountKind::MaskFile,
+            src: PathBuf::from("/x"),
+            dst: PathBuf::from("/y"),
+            dev: 0,
+            ino: 0,
+            uid: 0,
+            mode: 0o444,
+            argv_index: Some(usize::MAX),
+        }];
+        shift_pinned_indices(&mut overflow, 8);
+        assert_eq!(overflow[0].argv_index, Some(usize::MAX));
+    }
+
+    #[test]
+    fn r11_f6_real_host_systemd_241_gates_cpu_and_wall_but_allows_ungated() {
+        // Skip-safe: this proof is specific to the n252 host's systemd 241.
+        // On a host with a newer systemd the gate expectations differ, so the
+        // test returns cleanly instead of asserting the 241 verdicts.
+        let real = Path::new("/usr/bin/systemd-run");
+        let output = match std::process::Command::new(real)
+            .arg("--version")
+            .env_clear()
+            .output()
+        {
+            Ok(output) if output.status.success() => output,
+            _ => {
+                eprintln!(
+                    "skipping r11_f6_real_host_systemd_241: /usr/bin/systemd-run unavailable"
+                );
+                return;
+            }
+        };
+        let first = String::from_utf8_lossy(&output.stdout);
+        let major = first
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|token| {
+                token
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<u32>()
+                    .ok()
+            });
+        if major != Some(241) {
+            eprintln!(
+                "skipping r11_f6_real_host_systemd_241: host systemd major is {major:?}, not 241"
+            );
+            return;
+        }
+
+        let backend = r11_backend(real);
+        let env = BTreeMap::new();
+
+        let cpu_cg = r11_cg("r11-f6-real-241-cpu", &[("CPUQuotaPeriodSec", "100000us")]);
+        let mut pins = Vec::new();
+        let err = r11_wrap(&backend, &cpu_cg, &env, &mut pins)
+            .expect_err("real systemd 241 must reject CPUQuotaPeriodSec");
+        r11_assert_unsupported(&err, "CPUQuotaPeriodSec", 242, "systemd 241");
+
+        let wall_cg = r11_cg("r11-f6-real-241-wall", &[("RuntimeMaxSec", "3600s")]);
+        let mut pins = Vec::new();
+        let err = r11_wrap(&backend, &wall_cg, &env, &mut pins)
+            .expect_err("real systemd 241 must reject RuntimeMaxSec");
+        r11_assert_unsupported(&err, "RuntimeMaxSec", 244, "systemd 241");
+
+        let plain_cg = r11_cg("r11-f6-real-241-plain", &[("MemoryMax", "100M")]);
+        let mut pins = Vec::new();
+        let (_program, wrapped) = r11_wrap(&backend, &plain_cg, &env, &mut pins)
+            .expect("real systemd 241 must accept ungated MemoryMax");
+        let words = r11_words(&wrapped);
+        assert!(
+            !words.iter().any(|word| word == "--expand-environment=no"),
+            "real systemd 241 must omit the expand flag: {words:?}"
         );
     }
 }
