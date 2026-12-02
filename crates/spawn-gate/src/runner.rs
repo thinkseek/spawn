@@ -6,9 +6,17 @@
 //! v1 facts (`CannotJudge` exit 6, `NoRoom` exit 5, `HostFault` exit 6).
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
 use spawn_check::{Severity, audit_cargo_manifest, audit_crate_lint_attrs, audit_rust_tests};
 use spawn_sandbox::{BwrapBackend, MountSpec, SandboxBackend, SandboxProfile};
 
@@ -18,11 +26,265 @@ use crate::verdict::{
     HostFaultFact, NoRoomFact, VerdictKind, extract_metric_line,
 };
 
-/// Marker the scenario launcher wrapper prints to stderr immediately before
-/// `exec`-ing the scenario script. A captured run without this marker means
-/// the bwrap command never started (`sandbox_never_started`), which is a
-/// launch fault rather than a scenario exit code.
-pub const SCENARIO_START_MARKER: &str = "spawn-gate-scenario-started-7f3a9c";
+/// Linux `O_NONBLOCK` is `0o4000` on every Linux architecture (the
+/// asm-generic value shared by x86_64 and aarch64).
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4_000;
+/// macOS/BSD `O_NONBLOCK` is `0x0004`.
+#[cfg(not(target_os = "linux"))]
+const O_NONBLOCK: i32 = 0o4;
+
+/// Global sequence for unique ack directory names within one process.
+static ACK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Encode `bytes` as lowercase hex (the ack token is a SHA-256 digest).
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Per-run dedicated startup acknowledgement channel.
+///
+/// A private `0700` directory holds a FIFO; its absolute path and a unique
+/// 64-hex token are passed to the dash wrapper as argv elements `$2`/`$3`
+/// (the scenario path is `$1`). The wrapper preflights the scenario as a
+/// non-symlink readable regular file and opens it on FD 3 BEFORE opening the
+/// FIFO and writing the token, so an ack proves the trusted wrapper reached
+/// and opened the scenario. The token never travels over stdout/stderr. A
+/// reader thread polls the non-blocking read end and forwards the exact
+/// token over an mpsc channel. Dropping the ack signals the reader to stop,
+/// joins it, and removes the private directory (FIFO included).
+pub struct StartupAck {
+    /// Private `0700` directory bind-mounted into the sandbox at the same path.
+    dir: PathBuf,
+    /// FIFO inside [`Self::dir`].
+    fifo: PathBuf,
+    /// Unique token the wrapper must write.
+    token: String,
+    /// Receiver for the reader thread's decoded message.
+    rx: mpsc::Receiver<Result<String, String>>,
+    /// Stop flag polled by the reader loop.
+    stop: Arc<AtomicBool>,
+    /// Reader thread handle joined on drop.
+    reader: Option<JoinHandle<()>>,
+}
+
+impl StartupAck {
+    /// Create the private ack directory, FIFO, token and reader thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable infrastructure error when the private
+    /// directory or FIFO cannot be created/verified or the reader thread
+    /// cannot be spawned.
+    pub fn start() -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            Self::start_unix()
+        }
+        #[cfg(not(unix))]
+        {
+            Err("startup acknowledgement FIFO requires a Unix platform".to_string())
+        }
+    }
+
+    /// The unique token the wrapper must write to the FIFO.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Absolute path of the ack FIFO passed as wrapper `$2`.
+    #[must_use]
+    pub fn fifo_path(&self) -> &Path {
+        &self.fifo
+    }
+
+    /// Wait for the reader thread's ack message with `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reader's decode error, a timeout, or channel disconnect.
+    pub fn wait_for_token(&self, timeout: Duration) -> Result<String, String> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(message) => message,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err("timed out waiting for the startup ack token".to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("startup ack reader channel closed before a token arrived".to_string())
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn start_unix() -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::FileTypeExt;
+
+        let seq = ACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let material = format!("spawn-gate-ack-v1|{now_ns}|{}|{seq}", std::process::id());
+        let mut hasher = Sha256::new();
+        hasher.update(material.as_bytes());
+        let token = hex_lower(&hasher.finalize());
+
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-gate-ack-{}-{seq}-{}",
+            std::process::id(),
+            &token[..16]
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|err| format!("create startup ack dir {}: {err}", dir.display()))?;
+        let fifo = dir.join("ack.fifo");
+        let mkfifo = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map_err(|err| format!("run mkfifo for {}: {err}", fifo.display()))?;
+        if !mkfifo.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!(
+                "mkfifo failed for {}: status {mkfifo}",
+                fifo.display()
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(&fifo)
+            .map_err(|err| format!("stat ack fifo {}: {err}", fifo.display()))?;
+        if !metadata.file_type().is_fifo() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("ack path {} is not a FIFO", fifo.display()));
+        }
+
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_stop = Arc::clone(&stop);
+        let reader_fifo = fifo.clone();
+        let reader = thread::Builder::new()
+            .name("spawn-gate-ack-reader".to_string())
+            .spawn(move || ack_reader_loop(reader_fifo, tx, reader_stop))
+            .map_err(|err| format!("spawn startup ack reader thread: {err}"))?;
+
+        Ok(Self {
+            dir,
+            fifo,
+            token,
+            rx,
+            stop,
+            reader: Some(reader),
+        })
+    }
+}
+
+impl Drop for StartupAck {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Reader loop for the ack FIFO: reads one byte at a time until `\n` or EOF,
+/// enforces a 128-byte cap, and forwards exactly one terminal message.
+///
+/// The handles are owned because the loop runs on a detached `'static`
+/// thread; taking references would require scoped threads and would change
+/// the join/timeout ownership in [`StartupAck::drop`].
+#[cfg(unix)]
+#[allow(clippy::needless_pass_by_value)]
+fn ack_reader_loop(fifo: PathBuf, tx: mpsc::Sender<Result<String, String>>, stop: Arc<AtomicBool>) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(&fifo)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = tx.send(Err(format!("open ack fifo read end: {err}")));
+            return;
+        }
+    };
+    let mut token = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match file.read(&mut byte) {
+            Ok(0) => {
+                if token.is_empty() {
+                    // On some kernels (observed on the N252 5.4 BSK kernel) a
+                    // FIFO opened O_RDONLY|O_NONBLOCK with no writer yet
+                    // returns EOF (0) instead of EAGAIN. The read end stays
+                    // usable once the wrapper opens the write end later (the
+                    // nested bwrap startup can take hundreds of milliseconds),
+                    // so an empty EOF is a transient "no writer yet" condition:
+                    // keep polling until the stop flag or a real token.
+                    thread::sleep(Duration::from_millis(5));
+                } else {
+                    // Bytes (without a trailing newline) followed by writer
+                    // closure: deliver what was accumulated.
+                    let _ = tx.send(Ok(String::from_utf8_lossy(&token).into_owned()));
+                    return;
+                }
+            }
+            Ok(_n) => {
+                // The buffer is exactly one byte, so `_n` is 1 whenever a
+                // byte was read.
+                if byte[0] == b'\n' {
+                    let _ = tx.send(Ok(String::from_utf8_lossy(&token).into_owned()));
+                    return;
+                }
+                token.push(byte[0]);
+                if token.len() > 128 {
+                    let _ = tx.send(Err("startup ack token exceeds 128 bytes".to_string()));
+                    return;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => {
+                let _ = tx.send(Err(format!("read ack fifo: {err}")));
+                return;
+            }
+        }
+    }
+}
+
+/// Dash/POSIX wrapper used when a [`StartupAck`] is attached.
+///
+/// argv coordinates: `$1` = absolute scenario path, `$2` = ack FIFO path,
+/// `$3` = per-run token. The scenario is preflighted as a non-symlink
+/// readable regular file and opened on FD 3 BEFORE the ack FIFO is opened
+/// and the token written; only after the ack is flushed does the wrapper
+/// `exec sh "$1"` the scenario.
+const ACK_WRAPPER: &str = r#"set -u
+spawn_gate_scenario=$1
+spawn_gate_ack_fifo=$2
+spawn_gate_ack_token=$3
+if [ -L "$spawn_gate_scenario" ] || [ ! -f "$spawn_gate_scenario" ] || [ ! -r "$spawn_gate_scenario" ]; then
+    echo "spawn-gate: scenario is not a readable regular file: $spawn_gate_scenario" >&2
+    exit 126
+fi
+exec 3<"$spawn_gate_scenario" || { echo "spawn-gate: cannot open scenario for reading: $spawn_gate_scenario" >&2; exit 126; }
+exec 4>"$spawn_gate_ack_fifo" || { echo "spawn-gate: cannot open startup ack fifo: $spawn_gate_ack_fifo" >&2; exit 126; }
+printf '%s\n' "$spawn_gate_ack_token" >&4
+exec 4>&-
+exec sh "$spawn_gate_scenario"
+"#;
 
 /// Tree being evaluated by a scenario invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,11 +392,6 @@ pub fn validate_scenario_basename(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// True when captured stderr contains the launcher start marker.
-pub fn stderr_has_start_marker(stderr: &str) -> bool {
-    stderr.contains(SCENARIO_START_MARKER)
-}
-
 /// Build the sandbox profile for one scenario invocation.
 ///
 /// The tree (`base_dir` or `candidate_dir`) is the read-write bind and
@@ -142,9 +399,16 @@ pub fn stderr_has_start_marker(stderr: &str) -> bool {
 /// controller `scenarios_dir` is additionally bound read-only at the same
 /// absolute path (appended after the profile's private `/tmp` tmpfs and the
 /// tree bind, so the RoBind stacks over the tmpfs when the scenarios dir
-/// lives under `/tmp`). The command is a marker-printing `sh -c` wrapper
-/// that execs the scenario by its absolute path under `scenarios_dir`; the
-/// candidate tree therefore cannot spoof or replace the scenario script.
+/// lives under `/tmp`). The command is a `sh -c` wrapper that execs the
+/// scenario by its absolute path under `scenarios_dir`; the candidate tree
+/// therefore cannot spoof or replace the scenario script.
+///
+/// When `ack` is `Some`, the wrapper additionally receives the ack FIFO path
+/// and token as `$2`/`$3`, acknowledges only after opening the scenario on
+/// FD 3, and the private ack directory is appended as a read-write bind at
+/// its absolute path (last mount, so it stacks over any `/tmp` tmpfs). When
+/// `ack` is `None` the wrapper is the plain `exec sh "$1"` form used by
+/// profile-level unit tests.
 ///
 /// # Errors
 ///
@@ -157,19 +421,30 @@ pub fn build_scenario_profile(
     approved_toolchain_paths: &[PathBuf],
     pg_socket: Option<&Path>,
     name: &str,
+    ack: Option<&StartupAck>,
 ) -> Result<SandboxProfile, String> {
     validate_scenario_basename(name)?;
     let scenario_path = scenarios_dir.join(name);
-    // The marker is a fixed ASCII constant; the scenario path travels as
-    // `$1` (a distinct argv element), never interpolated into the script.
-    let wrapper = format!("printf '%s\\n' \"{SCENARIO_START_MARKER}\" >&2; exec sh \"$1\"");
-    let command = vec![
+    // The scenario path travels as `$1` (a distinct argv element), never
+    // interpolated into the script; the ack coordinates are `$2`/`$3`.
+    let (wrapper, ack_args): (String, Vec<String>) = match ack {
+        Some(ack) => (
+            ACK_WRAPPER.to_string(),
+            vec![
+                ack.fifo_path().to_string_lossy().into_owned(),
+                ack.token().to_string(),
+            ],
+        ),
+        None => ("exec sh \"$1\"".to_string(), Vec::new()),
+    };
+    let mut command = vec![
         "sh".to_string(),
         "-c".to_string(),
         wrapper,
         "spawn-gate-start".to_string(),
         scenario_path.to_string_lossy().into_owned(),
     ];
+    command.extend(ack_args);
     let mut profile = SandboxProfile::gate_scenario(
         tree,
         host_home,
@@ -183,6 +458,12 @@ pub fn build_scenario_profile(
         src: scenarios_dir.to_path_buf(),
         dst: scenarios_dir.to_path_buf(),
     });
+    if let Some(ack) = ack {
+        profile.mounts.push(MountSpec::RwBind {
+            src: ack.dir.clone(),
+            dst: ack.dir.clone(),
+        });
+    }
     Ok(profile)
 }
 
@@ -213,6 +494,9 @@ impl ScenarioExecutor for ProcessExecutor {
             RunTree::Base => &self.base_dir,
             RunTree::Candidate => &self.candidate_dir,
         };
+        // The dedicated ack channel is created before the profile so its FIFO
+        // path/token can be passed to the wrapper and its directory bound in.
+        let ack = StartupAck::start()?;
         // The profile carries the workdir as the bwrap `--chdir` target and
         // the tree as the read-write bind; the launcher never calls
         // `Command::current_dir`, so the sandbox and the parent cannot drift.
@@ -223,6 +507,7 @@ impl ScenarioExecutor for ProcessExecutor {
             &self.approved_toolchain_paths,
             self.pg_socket.as_deref(),
             scenario,
+            Some(&ack),
         )?;
         let plan = self
             .backend
@@ -237,16 +522,30 @@ impl ScenarioExecutor for ProcessExecutor {
             .map_err(|err| format!("spawn scenario `{scenario}`: {err}"))?;
         let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !stderr_has_start_marker(&stderr) {
-            // The wrapper prints its marker before exec'ing the scenario.
-            // Absence means bwrap never started the command (or the wrapper
-            // itself could not run): a launch fault, never a scenario vote.
-            return Err(format!(
-                "sandbox_never_started: launcher marker `{SCENARIO_START_MARKER}` absent from \
-                 stderr for scenario `{scenario}`; the sandbox command did not start; \
-                 stderr tail: {}",
-                stderr_tail(&stderr)
-            ));
+        // The wrapper writes the exact token only after successfully opening
+        // the scenario on FD 3 and opening the FIFO. The token is forwarded by
+        // the reader thread; by the time the child has exited the message is
+        // normally already buffered, so the timeout only bounds a stalled
+        // reader or a wrapper that never reached the ack.
+        match ack.wait_for_token(Duration::from_secs(5)) {
+            Ok(received) if received == ack.token() => {}
+            Ok(other) => {
+                return Err(format!(
+                    "sandbox_never_started: startup ack token mismatch for scenario `{scenario}` \
+                     (expected {} hex chars, received {} bytes); stderr tail: {}",
+                    ack.token().len(),
+                    other.len(),
+                    stderr_tail(&stderr)
+                ));
+            }
+            Err(reason) => {
+                return Err(format!(
+                    "sandbox_never_started: no valid startup ack for scenario `{scenario}` \
+                     ({reason}); the trusted wrapper did not open the scenario and ack FIFO; \
+                     stderr tail: {}",
+                    stderr_tail(&stderr)
+                ));
+            }
         }
         Ok(RunOutcome {
             exit_code: output.status.code().unwrap_or(128),
@@ -286,8 +585,17 @@ pub struct GateRequest {
     pub task_scenario: Option<ScenarioSpec>,
     /// Ordered regression scenarios (`check-*` and objectives).
     pub regression_scenarios: Vec<ScenarioSpec>,
-    /// Cached baseline outcomes per regression scenario name.
+    /// Cached baseline outcomes keyed by the FULL v2 cache key
+    /// ([`crate::cache::BaseCacheKey::compute_v2`] hex), never by scenario
+    /// name alone. Lookup goes through [`GateRequest::base_cache_keys`]:
+    /// `base_cache_keys[name]` gives the key and `base_cached[key]` the
+    /// disposition, so changed scenario bytes or any fingerprint dimension
+    /// produce a different key and miss the cache (Codex R2 finding 12).
     pub base_cached: BTreeMap<String, BaseCacheResult>,
+    /// Scenario name -> its computed full 64-hex v2 base-cache key. An
+    /// objective name absent from this map has no identity-bound cache hit
+    /// and runs the uncached base classification.
+    pub base_cache_keys: BTreeMap<String, String>,
     /// Optional recovered `SPAWN_GATE_BASE_CHECK` name carried on every fact.
     pub base_check: Option<String>,
 }
@@ -304,14 +612,28 @@ pub struct GateOutcome {
 }
 
 /// Run the full deterministic gate state machine on `req`.
+///
+/// Phase ordering mirrors `scripts/rsi/gate.sh` (`phase_start base` followed
+/// by `phase_start candidate`): every uncached baseline job — the task's
+/// pinned base matrix and each objective's base classification — executes
+/// BEFORE any candidate execution. Check scenarios have no baseline-phase
+/// run in the typed model; their single base confirmation stays inside the
+/// candidate pair flow (the shell runs that base job as candidate run 3/4).
 pub fn run_gate(req: &GateRequest, exec: &mut dyn ScenarioExecutor) -> GateOutcome {
     let mut log_lines = Vec::new();
     if let Err(outcome) = run_static_checks(req, &mut log_lines) {
         return *outcome;
     }
 
+    let baseline = match run_baseline_phase(req, exec, &mut log_lines) {
+        Ok(plan) => plan,
+        Err(outcome) => return *outcome,
+    };
+
+    // The task's candidate 3-of-3 is the first candidate-phase work, exactly
+    // as gate.sh runs the task job before the check/objective candidate jobs.
     let metric = if let Some(task) = &req.task_scenario {
-        match run_task_scenario(req, task, exec, &mut log_lines) {
+        match verify_task_candidate_3_of_3(req, &task.name, exec, &mut log_lines) {
             Ok(metric) => metric,
             Err(outcome) => return *outcome,
         }
@@ -319,7 +641,7 @@ pub fn run_gate(req: &GateRequest, exec: &mut dyn ScenarioExecutor) -> GateOutco
         None
     };
 
-    let summary = match run_regression_suite(req, exec, &mut log_lines) {
+    let summary = match run_candidate_phase(req, &baseline, exec, &mut log_lines) {
         Ok(summary) => summary,
         Err(outcome) => return *outcome,
     };
@@ -333,7 +655,7 @@ pub fn run_gate(req: &GateRequest, exec: &mut dyn ScenarioExecutor) -> GateOutco
         passed: summary.passed,
         reused: summary.reused,
         validator_defects: Vec::new(),
-        quarantined: summary.quarantined,
+        quarantined: baseline.quarantined,
         base_check: req.base_check.clone(),
         main_red_scenarios: Vec::new(),
         base: req.base_commit.clone(),
@@ -456,14 +778,105 @@ fn run_static_checks(
     Ok(())
 }
 
-fn run_task_scenario(
+/// One regression scenario's baseline-phase disposition.
+struct RegressionBaseline {
+    /// The scenario spec in plan order.
+    spec: ScenarioSpec,
+    /// Objective baseline disposition resolved during the baseline phase.
+    /// `None` for Check/Task-kind scenarios, whose base confirmation runs
+    /// inside the candidate pair flow.
+    objective_base: Option<BaseCacheResult>,
+}
+
+/// Ordered baseline-phase plan consumed by the candidate phase.
+struct BaselinePlan {
+    /// Regression entries that survived the ratchet/task-only/quarantine
+    /// filters and carry their objective base disposition.
+    regressions: Vec<RegressionBaseline>,
+    /// Quarantined scenario names collected during the baseline phase.
+    quarantined: Vec<String>,
+}
+
+/// Identity-bound cache lookup (Codex R2 finding 12): `base_cache_keys`
+/// maps the scenario name to its computed full 64-hex v2 key and
+/// `base_cached` is keyed by that hex string. A legacy name-keyed entry
+/// (or a missing key map entry) never matches and forces a fresh base
+/// classification, so changed scenario bytes or any fingerprint dimension
+/// cannot reuse a stale result.
+fn cached_base_result(req: &GateRequest, name: &str) -> Option<BaseCacheResult> {
+    let key = req.base_cache_keys.get(name)?;
+    req.base_cached.get(key).copied()
+}
+
+/// Baseline phase (`gate.sh` base jobs, all before the candidate phase):
+/// the task's pinned base matrix first, then each non-ratchet,
+/// non-task-only, non-quarantined regression in declaration order.
+/// Objectives resolve their full-key cached disposition or run
+/// [`classify_objective_base`]; Check scenarios defer their base
+/// confirmation to the candidate flow.
+fn run_baseline_phase(
     req: &GateRequest,
-    task: &ScenarioSpec,
     exec: &mut dyn ScenarioExecutor,
     log_lines: &mut Vec<String>,
-) -> Result<Option<String>, Box<GateOutcome>> {
-    verify_task_base(req, &task.name, exec, log_lines)?;
-    verify_task_candidate_3_of_3(req, &task.name, exec, log_lines)
+) -> Result<BaselinePlan, Box<GateOutcome>> {
+    if let Some(task) = &req.task_scenario {
+        verify_task_base(req, &task.name, exec, log_lines)?;
+    }
+
+    let mut plan = BaselinePlan {
+        regressions: Vec::with_capacity(req.regression_scenarios.len()),
+        quarantined: Vec::new(),
+    };
+    for spec in &req.regression_scenarios {
+        if spec.header.ratchet || spec.header.task_only {
+            continue;
+        }
+        if spec.quarantined {
+            plan.quarantined.push(spec.name.clone());
+            continue;
+        }
+
+        let objective_base = if spec.kind == ScenarioKind::Objective {
+            let disposition = match cached_base_result(req, &spec.name) {
+                Some(result) => {
+                    let key = req
+                        .base_cache_keys
+                        .get(&spec.name)
+                        .map_or("?", String::as_str);
+                    match result {
+                        BaseCacheResult::Unsolved => log_lines.push(format!(
+                            "| {}: base cache key {key} records it unsolved (red on main): reused, no candidate run",
+                            spec.name
+                        )),
+                        BaseCacheResult::Solved => log_lines.push(format!(
+                            "| {}: base cache key {key} records it solved: candidate regression flow",
+                            spec.name
+                        )),
+                    }
+                    result
+                }
+                None => match classify_objective_base(req, &spec.name, exec, log_lines)? {
+                    BaseClassification::Unsolved => {
+                        log_lines.push(format!(
+                            "| {}: the base exited 1 on two runs that agree: unsolved on the base; not a regression",
+                            spec.name
+                        ));
+                        BaseCacheResult::Unsolved
+                    }
+                    BaseClassification::Solved => BaseCacheResult::Solved,
+                },
+            };
+            Some(disposition)
+        } else {
+            None
+        };
+
+        plan.regressions.push(RegressionBaseline {
+            spec: spec.clone(),
+            objective_base,
+        });
+    }
+    Ok(plan)
 }
 
 /// Task base matrix (`gate.sh` task flow + exit-code contract):
@@ -608,6 +1021,20 @@ fn verify_task_candidate_3_of_3(
         if attempt == 1 {
             metric = extract_metric_line(&cand.stdout);
         }
+        if cand.exit_code == 6 {
+            // gate.sh's candidate printer answers `cannot_judge <task>
+            // "$printed_status"` with the result file's literal status, so
+            // the runs label is exactly "6" on whichever attempt produced
+            // it; the 3-of-3 loop stops at the first non-pass (Codex R2
+            // finding 11).
+            return Err(cannot_judge_outcome(
+                req,
+                name,
+                "6",
+                "the task scenario reported it cannot be judged on a candidate run",
+                std::mem::take(log_lines),
+            ));
+        }
         if cand.exit_code != 0 {
             let runs_str = codes
                 .iter()
@@ -631,7 +1058,6 @@ struct RegressionSummary {
     passed: Vec<String>,
     reused: Vec<String>,
     flakes: Vec<String>,
-    quarantined: Vec<String>,
 }
 
 /// Classification of an uncached objective's base-first runs.
@@ -642,68 +1068,51 @@ enum BaseClassification {
     Unsolved,
 }
 
-fn run_regression_suite(
+/// Candidate phase (`gate.sh` candidate jobs after the whole base phase):
+/// walk the baseline plan in order. Objective entries carry their base
+/// disposition — `Unsolved` is reused with zero candidate calls; `Solved`
+/// enters the objective candidate matrix. Check/Task entries run the
+/// check-style candidate flow with its own single base confirmation.
+fn run_candidate_phase(
     req: &GateRequest,
+    plan: &BaselinePlan,
     exec: &mut dyn ScenarioExecutor,
     log_lines: &mut Vec<String>,
 ) -> Result<RegressionSummary, Box<GateOutcome>> {
     let mut passed = Vec::new();
     let mut reused = Vec::new();
     let mut flakes = Vec::new();
-    let mut quarantined = Vec::new();
 
-    for spec in &req.regression_scenarios {
-        if spec.header.ratchet || spec.header.task_only {
-            continue;
-        }
-        if spec.quarantined {
-            quarantined.push(spec.name.clone());
-            continue;
-        }
-
-        if spec.kind == ScenarioKind::Objective {
-            match req.base_cached.get(&spec.name) {
+    for entry in &plan.regressions {
+        let spec = &entry.spec;
+        match spec.kind {
+            ScenarioKind::Check | ScenarioKind::Task => {
+                run_check_candidate(req, spec, exec, log_lines, &mut passed, &mut flakes)?;
+            }
+            ScenarioKind::Objective => match entry.objective_base {
                 Some(BaseCacheResult::Unsolved) => {
-                    log_lines.push(format!(
-                        "| {}: base cache records it unsolved (red on main): reused, no candidate run",
-                        spec.name
-                    ));
                     reused.push(spec.name.clone());
-                    continue;
                 }
                 Some(BaseCacheResult::Solved) => {
-                    log_lines.push(format!(
-                        "| {}: base cache records it solved: candidate-first regression flow",
-                        spec.name
+                    run_objective_candidate(req, spec, exec, log_lines, &mut passed)?;
+                }
+                None => {
+                    return Err(host_fault_outcome(
+                        req,
+                        &spec.name,
+                        "base",
+                        Some("base"),
+                        "missing",
+                        format!(
+                            "internal gate state error: objective {} reached the candidate phase without a baseline disposition",
+                            spec.name
+                        ),
+                        None,
+                        Vec::new(),
+                        std::mem::take(log_lines),
                     ));
                 }
-                None => match classify_objective_base(req, &spec.name, exec, log_lines)? {
-                    BaseClassification::Unsolved => {
-                        log_lines.push(format!(
-                            "| {}: the base exited 1 on two runs that agree: unsolved on the base; not a regression",
-                            spec.name
-                        ));
-                        reused.push(spec.name.clone());
-                        continue;
-                    }
-                    BaseClassification::Solved => {}
-                },
-            }
-        }
-
-        match spec.kind {
-            ScenarioKind::Check => {
-                run_check_candidate(req, spec, exec, log_lines, &mut passed, &mut flakes)?;
-            }
-            ScenarioKind::Objective => {
-                run_objective_candidate(req, spec, exec, log_lines, &mut passed)?;
-            }
-            ScenarioKind::Task => {
-                // A task spec only belongs in `task_scenario`; if one is
-                // registered as a regression, judge it with the check-style
-                // candidate-first rule rather than silently skipping.
-                run_check_candidate(req, spec, exec, log_lines, &mut passed, &mut flakes)?;
-            }
+            },
         }
     }
 
@@ -711,7 +1120,6 @@ fn run_regression_suite(
         passed,
         reused,
         flakes,
-        quarantined,
     })
 }
 
@@ -942,15 +1350,20 @@ fn run_check_candidate(
 }
 
 /// Numbered objective candidate flow after the base was classified solved
-/// (uncached base-first `0`, or a cached `Solved` entry).
+/// (uncached base-first `0`, or a cached full-key `Solved` entry).
 ///
 /// - first run `0` -> passed;
 /// - first run non-1 code -> exit-code router (never a quiet rejection);
-/// - pair `1,0` -> base confirmation; base `0` unlocks a third candidate
-///   run: `0` -> unstable `CannotJudge` with runs `1,0,0`; `1` -> two-of-three
-///   `Rejected` with the codes in the reason; `5/6/other` -> routed facts;
-///   base `1` -> validator defect; base `5/6/other` -> routed facts;
-/// - pair `1,1` -> shared base confirmation matrix.
+/// - pair `1,0` -> the late double-base matrix ([`objective_late_base`]):
+///   b3 runs the base once; b3 `1` is a validator defect labelled `1,0,1`;
+///   b3 `0` triggers the confirming b4; b4 `1` is the late `0,1` defect
+///   labelled `1,0,0,1` with NO third candidate run; b4 `5/6/other` route
+///   with labels `1,0,0,X`; two base passes unlock the decisive third
+///   candidate run: `0` -> unstable `CannotJudge` runs `1,0,0`; `1` ->
+///   two-of-three `Rejected` `(1,0,1)`; `5/6/other` -> routed facts;
+/// - pair `1,1` -> the same double-base matrix with prefix `1,1`; a final
+///   base pass is the exact two-vote regression rejection, a late base
+///   `0,1` is the defect labelled `1,1,0,1`.
 #[allow(clippy::too_many_lines)]
 fn run_objective_candidate(
     req: &GateRequest,
@@ -1020,122 +1433,18 @@ fn run_objective_candidate(
     )?;
     match second.exit_code {
         0 => {
-            // Candidate codes so far: 1,0. A landed numbered regression gets
-            // a base confirmation and then a decisive third candidate run.
-            let base = scenario_run(
-                exec,
-                RunTree::Base,
-                name,
-                "candidate and base",
-                None,
-                "1,0,err",
-                req,
-                log_lines,
-            )?;
-            match base.exit_code {
-                0 => {
-                    let third = scenario_run(
-                        exec,
-                        RunTree::Candidate,
-                        name,
-                        "sandbox",
-                        Some("candidate"),
-                        "1,0,base0,err",
-                        req,
-                        log_lines,
-                    )?;
-                    match third.exit_code {
-                        0 => Err(cannot_judge_outcome(
-                            req,
-                            name,
-                            "1,0,0",
-                            "unstable on the candidate: it failed one of three runs there and the base passes it (1,0,0)",
-                            std::mem::take(log_lines),
-                        )),
-                        1 => Err(reject_outcome(
-                            req,
-                            format!(
-                                "regression: {name} fails on the candidate: two of three candidate runs failed (1,0,1)"
-                            ),
-                            std::mem::take(log_lines),
-                        )),
-                        5 => Err(no_room_outcome(
-                            req,
-                            name,
-                            "1,0,5",
-                            "the third candidate run reported no room",
-                            std::mem::take(log_lines),
-                        )),
-                        6 => Err(cannot_judge_outcome(
-                            req,
-                            name,
-                            "1,0,6",
-                            "the third candidate run reported it cannot be judged",
-                            std::mem::take(log_lines),
-                        )),
-                        other => Err(host_fault_outcome(
-                            req,
-                            name,
-                            "candidate",
-                            Some("candidate"),
-                            &format!("1,0,{other}"),
-                            format!(
-                                "{name} third candidate run exited {other} after codes 1,0: a host or harness fault, not a verdict on the candidate"
-                            ),
-                            None,
-                            Vec::new(),
-                            std::mem::take(log_lines),
-                        )),
-                    }
-                }
-                1 => Err(validator_defect_outcome(
-                    req,
-                    name,
-                    "1,0,1",
-                    std::mem::take(log_lines),
-                )),
-                5 => Err(no_room_outcome(
-                    req,
-                    name,
-                    "1,0,5",
-                    "the base confirmation run reported no room",
-                    std::mem::take(log_lines),
-                )),
-                6 => Err(cannot_judge_outcome(
-                    req,
-                    name,
-                    "1,0,6",
-                    "the base confirmation run reported it cannot be judged",
-                    std::mem::take(log_lines),
-                )),
-                other => Err(host_fault_outcome(
-                    req,
-                    name,
-                    "candidate and base",
-                    None,
-                    &format!("1,0,{other}"),
-                    format!(
-                        "{name} candidate codes 1,0 and its base confirmation exited {other}: a host or harness fault, not a verdict on the candidate"
-                    ),
-                    None,
-                    Vec::new(),
-                    std::mem::take(log_lines),
-                )),
-            }
+            // Candidate codes so far: 1,0 (`failed == 1` in gate.sh). The
+            // late base matrix runs b3 and, on a pass, the confirming b4;
+            // only two agreeing base passes unlock the decisive third
+            // candidate run. A late base `0,1` is a validator defect with
+            // the full chronological label and NO third candidate run.
+            confirm_objective_10_late_base(req, spec, exec, log_lines)
         }
         1 => {
-            // Candidate pair 1,1: shared base confirmation matrix.
-            let base = scenario_run(
-                exec,
-                RunTree::Base,
-                name,
-                "candidate and base",
-                None,
-                "1,1,err",
-                req,
-                log_lines,
-            )?;
-            confirm_base_after_pair(req, name, "1,1", base.exit_code, log_lines)
+            // Candidate pair 1,1 (`failed == 2`): the same late double-base
+            // matrix, but no third candidate run is ever unlocked; a final
+            // base pass is the two-vote regression rejection.
+            confirm_objective_11_late_base(req, spec, exec, log_lines)
         }
         5 => Err(no_room_outcome(
             req,
@@ -1164,11 +1473,214 @@ fn run_objective_candidate(
     }
 }
 
-/// Route the base confirmation after a candidate pair of two exit-1 votes
-/// (`candidate_runs` is `"1,1"`): base `0` is the regression rejection with
-/// the exact `regression: <name> fails on the candidate` sentinel shape;
-/// base `1` is a validator defect; `5/6/other` route to NoRoom/CannotJudge/
-/// HostFault with the full chronological code sequence.
+/// Late base confirmation matrix shared by numbered-objective candidate
+/// pairs (`gate.sh` `candidate_job` objective block, base runs 3 and 4).
+///
+/// `candidate_prefix` is the compact candidate code sequence already seen
+/// (`"1,0"` or `"1,1"`). The base runs once (`b3`): a non-zero code is
+/// terminal with the full chronological label `<prefix>,<code>` (for
+/// example `1,0,1` or `1,1,5`). A first base pass is confirmed by a second
+/// base run (`b4`); its code extends the label (`<prefix>,0,<b4>`), so a
+/// late `0,1` is the validator defect `1,0,0,1` / `1,1,0,1`. Returns
+/// `Ok(())` only when BOTH late base runs exit 0; every other outcome is
+/// already a terminal `GateOutcome` error.
+fn objective_late_base(
+    req: &GateRequest,
+    name: &str,
+    candidate_prefix: &str,
+    exec: &mut dyn ScenarioExecutor,
+    log_lines: &mut Vec<String>,
+) -> Result<(), Box<GateOutcome>> {
+    let b3 = scenario_run(
+        exec,
+        RunTree::Base,
+        name,
+        "candidate and base",
+        None,
+        &format!("{candidate_prefix},err"),
+        req,
+        log_lines,
+    )?;
+    match b3.exit_code {
+        0 => {
+            let b4 = scenario_run(
+                exec,
+                RunTree::Base,
+                name,
+                "candidate and base",
+                None,
+                &format!("{candidate_prefix},base0,err"),
+                req,
+                log_lines,
+            )?;
+            match b4.exit_code {
+                0 => Ok(()),
+                1 => Err(validator_defect_outcome(
+                    req,
+                    name,
+                    &format!("{candidate_prefix},0,1"),
+                    std::mem::take(log_lines),
+                )),
+                5 => Err(no_room_outcome(
+                    req,
+                    name,
+                    &format!("{candidate_prefix},0,5"),
+                    "the second late base confirmation run reported no room",
+                    std::mem::take(log_lines),
+                )),
+                6 => Err(cannot_judge_outcome(
+                    req,
+                    name,
+                    &format!("{candidate_prefix},0,6"),
+                    "the second late base confirmation run reported it cannot be judged",
+                    std::mem::take(log_lines),
+                )),
+                other => Err(host_fault_outcome(
+                    req,
+                    name,
+                    "candidate and base",
+                    None,
+                    &format!("{candidate_prefix},0,{other}"),
+                    format!(
+                        "{name} candidate codes {candidate_prefix} and its late base runs exited 0 then {other}: a host or harness fault, not a verdict on the candidate"
+                    ),
+                    None,
+                    Vec::new(),
+                    std::mem::take(log_lines),
+                )),
+            }
+        }
+        1 => Err(validator_defect_outcome(
+            req,
+            name,
+            &format!("{candidate_prefix},1"),
+            std::mem::take(log_lines),
+        )),
+        5 => Err(no_room_outcome(
+            req,
+            name,
+            &format!("{candidate_prefix},5"),
+            "the late base confirmation run reported no room",
+            std::mem::take(log_lines),
+        )),
+        6 => Err(cannot_judge_outcome(
+            req,
+            name,
+            &format!("{candidate_prefix},6"),
+            "the late base confirmation run reported it cannot be judged",
+            std::mem::take(log_lines),
+        )),
+        other => Err(host_fault_outcome(
+            req,
+            name,
+            "candidate and base",
+            None,
+            &format!("{candidate_prefix},{other}"),
+            format!(
+                "{name} candidate codes {candidate_prefix} and its late base confirmation exited {other}: a host or harness fault, not a verdict on the candidate"
+            ),
+            None,
+            Vec::new(),
+            std::mem::take(log_lines),
+        )),
+    }
+}
+
+/// Objective candidate pair `1,0`: after both late base runs pass, run the
+/// decisive third candidate run (the second candidate run was a pass, so
+/// gate.sh's `failed == 1` unlocks run 5). Its terminal arms preserve the
+/// established compact labels `1,0,0` / `1,0,1` / `1,0,5` / `1,0,6` /
+/// `1,0,<other>`.
+fn confirm_objective_10_late_base(
+    req: &GateRequest,
+    spec: &ScenarioSpec,
+    exec: &mut dyn ScenarioExecutor,
+    log_lines: &mut Vec<String>,
+) -> Result<(), Box<GateOutcome>> {
+    let name = spec.name.as_str();
+    objective_late_base(req, name, "1,0", exec, log_lines)?;
+
+    let third = scenario_run(
+        exec,
+        RunTree::Candidate,
+        name,
+        "sandbox",
+        Some("candidate"),
+        "1,0,base0,base0,err",
+        req,
+        log_lines,
+    )?;
+    match third.exit_code {
+        0 => Err(cannot_judge_outcome(
+            req,
+            name,
+            "1,0,0",
+            "unstable on the candidate: it failed one of three runs there and the base passes it (1,0,0)",
+            std::mem::take(log_lines),
+        )),
+        1 => Err(reject_outcome(
+            req,
+            format!(
+                "regression: {name} fails on the candidate: two of three candidate runs failed (1,0,1)"
+            ),
+            std::mem::take(log_lines),
+        )),
+        5 => Err(no_room_outcome(
+            req,
+            name,
+            "1,0,5",
+            "the third candidate run reported no room",
+            std::mem::take(log_lines),
+        )),
+        6 => Err(cannot_judge_outcome(
+            req,
+            name,
+            "1,0,6",
+            "the third candidate run reported it cannot be judged",
+            std::mem::take(log_lines),
+        )),
+        other => Err(host_fault_outcome(
+            req,
+            name,
+            "candidate",
+            Some("candidate"),
+            &format!("1,0,{other}"),
+            format!(
+                "{name} third candidate run exited {other} after codes 1,0: a host or harness fault, not a verdict on the candidate"
+            ),
+            None,
+            Vec::new(),
+            std::mem::take(log_lines),
+        )),
+    }
+}
+
+/// Objective candidate pair `1,1`: after the late double-base matrix passes
+/// (b3 and b4 both 0), the two exit-1 candidate votes are a regression with
+/// the exact `regression: <name> fails on the candidate` sentinel; no third
+/// candidate run exists for this pair (`failed == 2`).
+fn confirm_objective_11_late_base(
+    req: &GateRequest,
+    spec: &ScenarioSpec,
+    exec: &mut dyn ScenarioExecutor,
+    log_lines: &mut Vec<String>,
+) -> Result<(), Box<GateOutcome>> {
+    let name = spec.name.as_str();
+    objective_late_base(req, name, "1,1", exec, log_lines)?;
+    Err(reject_outcome(
+        req,
+        format!("regression: {name} fails on the candidate"),
+        std::mem::take(log_lines),
+    ))
+}
+
+/// Route the Check candidate pair `1,1` base confirmation (`candidate_runs`
+/// is `"1,1"`): base `0` is the regression rejection with the exact
+/// `regression: <name> fails on the candidate` sentinel shape; base `1` is
+/// a validator defect; `5/6/other` route to NoRoom/CannotJudge/HostFault
+/// with the full chronological code sequence. This is the Check-only single
+/// base confirmation; numbered objectives use [`objective_late_base`]'s
+/// double-base matrix instead.
 fn confirm_base_after_pair(
     req: &GateRequest,
     name: &str,

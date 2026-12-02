@@ -57,8 +57,10 @@ cargo build --offline --locked --quiet -p spawn-gate
 # and copied with `cp --`, so no target path is interpolated into the
 # single-quoted bwrap body.
 gate_bin=${CARGO_TARGET_DIR:-$PWD/target}/debug/spawn-gate
-if [ ! -x "$gate_bin" ]; then
-    echo "check-test-gate: spawn-gate build output is not executable: $gate_bin" >&2
+# Strict predicate like scripts/rsi/gate-bin.sh: the build output must be a
+# regular, non-symlink executable (`[ -f ]`/`[ -x ]` follow symlinks).
+if [ -L "$gate_bin" ] || [ ! -f "$gate_bin" ] || [ ! -x "$gate_bin" ]; then
+    echo "check-test-gate: spawn-gate build output is not a regular non-symlink executable: $gate_bin" >&2
     exit 3
 fi
 mkdir -p /tmp/test-gate "$HOME/test-gate"

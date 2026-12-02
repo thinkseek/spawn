@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -12,10 +11,21 @@ use std::process::ExitCode;
 use spawn_check::{Severity, audit_crate_lint_attrs, audit_rust_tests};
 use spawn_gate::{
     BaseCacheKey, BaseCacheKeyInputs, ProtectedRules, StaticCheckInput, StaticCheckStage,
-    audit_touched_entries, check_protected_and_build, parse_touched_diff, parse_touched_tsv,
-    run_static_checks,
+    audit_touched_entries, check_protected_and_build, discover_crate_targets,
+    explicit_file_is_crate_root, parse_touched_diff, parse_touched_tsv, run_static_checks,
 };
 use spawn_sandbox::{BwrapBackend, SandboxBackend, SandboxProfile};
+
+const USAGE: &str = "Usage:
+  spawn-gate static-check [--stage all|paths|build-keys|lints-and-tests] [--changed-nul <file>] [--protected <file>] [--base-dir <dir>] [--candidate-dir <dir>] [--touched-rust <tsv>] [--touched-diff <raw-git-diff-U0-file>] [--reason-file <path>]
+  spawn-gate check-protected <protected-file> <changed-path>...
+  spawn-gate check-protected-stdin <protected-file>
+  spawn-gate audit-rust [--crate-root <dir>] <file.rs>...
+  spawn-gate audit-touched <touched-diff-or-tsv-file> <candidate-dir>
+  spawn-gate cache-key --base <sha> --scenario-name <name> --scenario-file <path> [--gate-key <s>] [--toolchain-key <s>] [--scenarios-key <s>] [--binds-key <s>] [--runs-alone] [--depends-on <name>:<path>]...
+  spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir> <host-home> [approved-toolchain-path...]
+
+Run `spawn-gate --help` for this text. Unknown subcommands exit 2.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,15 +37,22 @@ fn main() -> ExitCode {
         Some("audit-touched") => cmd_audit_touched(&args[1..]),
         Some("cache-key") => cmd_cache_key(&args[1..]),
         Some("plan-sandbox") => cmd_plan_sandbox(&args[1..]),
-        Some("--version") => {
+        Some("--version" | "-V") => {
             println!("spawn-gate {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        _ => {
-            println!(
-                "Usage:\n  spawn-gate static-check [--stage all|paths|build-keys|lints-and-tests] [--changed-nul <file>] [--protected <file>] [--base-dir <dir>] [--candidate-dir <dir>] [--touched-rust <tsv>] [--touched-diff <raw-git-diff-U0-file>] [--reason-file <path>]\n  spawn-gate check-protected <protected-file> <changed-path>...\n  spawn-gate check-protected-stdin <protected-file>\n  spawn-gate audit-rust [--crate-root <dir>] <file.rs>...\n  spawn-gate audit-touched <touched-diff-or-tsv-file> <candidate-dir>\n  spawn-gate cache-key --base <sha> --scenario-name <name> --scenario-file <path> [--gate-key <s>] [--toolchain-key <s>] [--scenarios-key <s>] [--binds-key <s>] [--runs-alone] [--depends-on <name>:<path>]...\n  spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir> <host-home> [approved-toolchain-path...]"
-            );
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
             ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("spawn-gate: unknown subcommand `{other}`");
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+        None => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
         }
     }
 }
@@ -206,12 +223,19 @@ fn cmd_audit_rust(args: &[String]) -> ExitCode {
             );
             return ExitCode::from(2);
         }
-        for root_file in discover_crate_roots(root) {
-            let path = root_file.display().to_string();
-            match fs::read_to_string(&root_file) {
+        let crate_targets = match discover_crate_targets(root) {
+            Ok(targets) => targets,
+            Err(err) => {
+                eprintln!("audit-rust: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        for target in crate_targets {
+            let path = target.path.display().to_string();
+            match fs::read_to_string(&target.path) {
                 Ok(src) => targets.push((path, src, true)),
                 Err(err) => {
-                    eprintln!("cannot read {}: {err}", root_file.display());
+                    eprintln!("cannot read {}: {err}", target.path.display());
                     return ExitCode::from(2);
                 }
             }
@@ -223,16 +247,16 @@ fn cmd_audit_rust(args: &[String]) -> ExitCode {
             eprintln!("cannot read {path}");
             return ExitCode::from(2);
         };
-        // A crate root is exactly `src/lib.rs` or `src/main.rs`; match the
-        // path components rather than a suffix so `foo/src/lib.rs.bak` or
-        // `not-src/lib.rs` cannot be mistaken for a root.
-        let root_path = Path::new(path);
-        let is_root = root_path
-            .file_name()
-            .is_some_and(|name| name == "lib.rs" || name == "main.rs")
-            && root_path
-                .parent()
-                .is_some_and(|parent| parent.file_name().is_some_and(|dir| dir == "src"));
+        // Crate-root status comes from Cargo target-set membership against
+        // the nearest Cargo.toml (so src/bin/tool.rs and
+        // src/bin/tool/main.rs are roots while src/module.rs is not).
+        let is_root = match explicit_file_is_crate_root(Path::new(path)) {
+            Ok(is_root) => is_root,
+            Err(err) => {
+                eprintln!("audit-rust: {err}");
+                return ExitCode::from(2);
+            }
+        };
         targets.push((path.clone(), src, is_root));
     }
 
@@ -263,60 +287,6 @@ fn cmd_audit_rust(args: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
-}
-
-/// Discover every Rust crate root under a single crate directory:
-///
-/// - `src/lib.rs` and `src/main.rs` when present;
-/// - every `src/bin/*.rs` binary target;
-/// - explicit `[lib] path = "..."` and `[[bin]] path = "..."` entries in
-///   the nearest `Cargo.toml` (paths relative to the manifest directory).
-///
-/// Results are deduplicated and sorted so audit output is deterministic.
-pub fn discover_crate_roots(root: &Path) -> Vec<PathBuf> {
-    let mut found: BTreeSet<PathBuf> = BTreeSet::new();
-
-    let push_if_file = |candidate: PathBuf, found: &mut BTreeSet<PathBuf>| {
-        if candidate.is_file() {
-            found.insert(candidate);
-        }
-    };
-
-    push_if_file(root.join("src/lib.rs"), &mut found);
-    push_if_file(root.join("src/main.rs"), &mut found);
-
-    let bin_dir = root.join("src/bin");
-    if let Ok(entries) = fs::read_dir(&bin_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-                found.insert(path);
-            }
-        }
-    }
-
-    let manifest = root.join("Cargo.toml");
-    if let Ok(text) = fs::read_to_string(&manifest)
-        && let Ok(value) = toml::from_str::<toml::Value>(&text)
-    {
-        let manifest_dir = manifest.parent().unwrap_or(root);
-        if let Some(lib_path) = value
-            .get("lib")
-            .and_then(|lib| lib.get("path"))
-            .and_then(toml::Value::as_str)
-        {
-            push_if_file(manifest_dir.join(lib_path), &mut found);
-        }
-        if let Some(bins) = value.get("bin").and_then(toml::Value::as_array) {
-            for bin in bins {
-                if let Some(path) = bin.get("path").and_then(toml::Value::as_str) {
-                    push_if_file(manifest_dir.join(path), &mut found);
-                }
-            }
-        }
-    }
-
-    found.into_iter().collect()
 }
 
 /// Parsed `cache-key` flag bundle.
@@ -409,6 +379,22 @@ fn cmd_cache_key(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    // Codex R2 finding 12: the v2 base-cache identity binds four environment
+    // fingerprints. An empty fingerprint would silently collapse distinct
+    // gate/toolchain/scenario/bind environments onto one key, so reject it as
+    // a usage error (exit 2) rather than minting a misleading cache key.
+    for (flag, value) in [
+        ("--gate-key", &opts.gate_key),
+        ("--toolchain-key", &opts.toolchain_key),
+        ("--scenarios-key", &opts.scenarios_key),
+        ("--binds-key", &opts.binds_key),
+    ] {
+        if value.is_empty() {
+            eprintln!("cache-key: {flag} must be a non-empty fingerprint");
+            return ExitCode::from(2);
+        }
+    }
 
     let scenario_bytes = match fs::read(&opts.scenario_file) {
         Ok(bytes) => bytes,
