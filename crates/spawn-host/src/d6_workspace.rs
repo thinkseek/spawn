@@ -1233,9 +1233,11 @@ impl<L: RefLedger> D6Workspace<L> {
     /// ([`verify_raw_entries_tracked`]: read raw, past every ignore rule,
     /// runtime-file rule and size bound, never through a link). Only a
     /// directory that holds nothing else is read as what an earlier
-    /// attempt wrote into it. A directory reached through a link (a later
-    /// target made an ancestor one, [`real_directory_within`]) is not the
-    /// workspace's, and is never read.
+    /// attempt wrote into it. The empty directories an earlier write made
+    /// for files below them that it never wrote are removed first
+    /// ([`prune_written_parents`]). A directory reached through a link (a
+    /// later target made an ancestor one, [`real_directory_within`]) is not
+    /// the workspace's, and is never read or changed.
     fn verify_converted_gitlinks(
         &self,
         directory: &Path,
@@ -1255,6 +1257,7 @@ impl<L: RefLedger> D6Workspace<L> {
             }
             if let Some(full) = real_directory_within(directory, Path::new(OsStr::from_bytes(path)))
             {
+                prune_written_parents(&full, path, &targets)?;
                 verify_raw_entries_tracked(&full, path, &targets)?;
             }
         }
@@ -5962,6 +5965,53 @@ fn verify_raw_entries_tracked(
     Ok(held)
 }
 
+/// Remove, bottom-up, each empty directory under the directory `full`
+/// (`rel` in the tree) that a target has files below and none has a
+/// gitlink at: a parent an earlier write made for files it never wrote (a
+/// crash cut it short). Only `fs::remove_dir`, only of a directory found
+/// empty, and never through a link: a directory no target has anything
+/// below (untracked), an empty nested gitlink's, and `full` itself stay.
+fn prune_written_parents(
+    full: &Path,
+    rel: &[u8],
+    targets: &[BTreeMap<Vec<u8>, TreeEntry>],
+) -> Result<(), WorkspaceError> {
+    let failed = |what: &str, at: &Path, err: io::Error| {
+        WorkspaceError::Unavailable(format!("{what} {}: {err}", at.display()))
+    };
+    let entries = fs::read_dir(full)
+        .and_then(Iterator::collect::<io::Result<Vec<_>>>)
+        .map_err(|err| failed("read", full, err))?;
+    for entry in entries {
+        let is_dir = entry
+            .file_type()
+            .map_err(|err| failed("read", full, err))?
+            .is_dir();
+        let mut child = rel.to_vec();
+        child.push(b'/');
+        child.extend_from_slice(entry.file_name().as_bytes());
+        let written = targets.iter().any(|target| has_descendant(target, &child));
+        let gitlink = targets.iter().any(|target| {
+            target
+                .get(&child)
+                .is_some_and(|tracked| tracked.kind == TreeEntryKind::Gitlink)
+        });
+        if !is_dir || !written || gitlink {
+            continue;
+        }
+        let path = entry.path();
+        prune_written_parents(&path, &child, targets)?;
+        let empty = fs::read_dir(&path)
+            .map_err(|err| failed("read", &path, err))?
+            .next()
+            .is_none();
+        if empty {
+            fs::remove_dir(&path).map_err(|err| failed("remove", &path, err))?;
+        }
+    }
+    Ok(())
+}
+
 /// Remove the empty directory at `path` (`fs::remove_dir`: the kernel
 /// refuses one that is not empty, so nothing in it is ever wiped), or the
 /// link or file there; nothing there is fine.
@@ -7440,9 +7490,12 @@ mod tests {
     }
 
     /// A fast-forward replacing a gitlink with files, cut short with an
-    /// empty directory in it where a target tracks a file below
-    /// (`sub/dir`, the target's `sub/dir/f.txt`), is refused when taken up
-    /// again: an empty directory is only ever a gitlink's.
+    /// empty directory in it that no target has anything below
+    /// (`sub/stray`: no write made it, so it is no one's), is refused when
+    /// taken up again: an empty directory is only ever a gitlink's. An
+    /// empty one a target does have files below (`sub/dir`, the target's
+    /// `sub/dir/f.txt`) is a parent the cut-short write made, and is
+    /// removed first ([`prune_written_parents`]), whatever follows.
     #[test]
     fn a_gitlink_taken_up_again_holding_an_empty_directory_is_refused() {
         let (_scratch, cas, _ledger, store, _clock) = test_workspace();
@@ -7453,19 +7506,187 @@ mod tests {
         let (ws, dir, head, _target) =
             gitlink_replaced_cut_short(&store, &cas, "gs_deep", entries, |sub| {
                 fs::write(sub.join("a.txt"), "a\n").expect("one file written");
-                fs::create_dir(sub.join("dir")).expect("an empty directory");
+                fs::create_dir(sub.join("dir")).expect("the parent the write made");
+                fs::create_dir(sub.join("stray")).expect("an untracked empty directory");
             });
         let refused = store.fast_forward_branch("agent_gs", "gs_deep", Some(&ws), &|| Ok(()));
         assert!(
-            matches!(&refused, Err(WorkspaceError::Unavailable(message)) if message.contains("sub/dir")),
+            matches!(&refused, Err(WorkspaceError::Unavailable(message)) if message.contains("sub/stray")),
             "{refused:?}"
         );
+        assert!(is_real_directory(&dir.join("sub/stray")), "kept");
+        assert!(!dir.join("sub/dir").exists(), "the written parent removed");
         let now = store
             .branch_snapshot("agent_gs")
             .expect("read")
             .expect("head");
         assert_eq!(now.id, head.id);
         assert!(!dir.join("sub/dir/f.txt").exists(), "nothing written");
+    }
+
+    /// A fast-forward replacing a gitlink with a file deep below it
+    /// (`sub/deep/file`), cut short once the write made `sub/deep` and
+    /// before the file, is taken up again toward that target, and toward a
+    /// later one that drops `sub`: the empty parent the cut-short write made
+    /// is removed first ([`prune_written_parents`]), so neither is refused,
+    /// and nothing empty is left behind.
+    #[test]
+    fn a_gitlink_replaced_by_a_deep_file_cut_short_converges_toward_it_or_past_it() {
+        for later in [false, true] {
+            let (_scratch, cas, _ledger, store, _clock) = test_workspace();
+            let entries = vec![upsert(&cas, &["sub", "deep", "file"], b"deep\n")];
+            let (ws, dir, _head, target) =
+                gitlink_replaced_cut_short(&store, &cas, "gs_deep", entries, |sub| {
+                    fs::create_dir(sub.join("deep")).expect("the parent the write made");
+                });
+            let (name, goal) = if later {
+                let tree = cas
+                    .apply_mutations(
+                        &target.tree,
+                        &[
+                            TreeMutation::Remove {
+                                path: vec![b"sub".to_vec()],
+                            },
+                            upsert(&cas, &["c.txt"], b"c\n"),
+                        ],
+                    )
+                    .expect("the later target's tree");
+                let past = branch_at_tree(&store, &cas, "gs_later", tree, vec![target.id.clone()]);
+                ("gs_later", past)
+            } else {
+                ("gs_deep", target)
+            };
+            assert!(
+                store
+                    .fast_forward_branch("agent_gs", name, Some(&ws), &|| Ok(()))
+                    .expect("taken up"),
+                "{name}"
+            );
+            let now = store
+                .branch_snapshot("agent_gs")
+                .expect("read")
+                .expect("head");
+            assert_eq!(now.id, goal.id, "{name}");
+            if later {
+                assert!(fs::symlink_metadata(dir.join("sub")).is_err(), "sub gone");
+                assert_eq!(fs::read_to_string(dir.join("c.txt")).expect("c"), "c\n");
+            } else {
+                assert_eq!(
+                    fs::read_to_string(dir.join("sub/deep/file")).expect("the file"),
+                    "deep\n"
+                );
+            }
+            assert_eq!(store.fast_forward_marker("agent_gs").expect("read"), None);
+        }
+    }
+
+    /// A fast-forward replacing a tracked file `sub` with a gitlink, cut
+    /// short once the gitlink's empty directory was made, is taken up
+    /// again: the head's file there hides nothing of the target's gitlink
+    /// (each tracked tree is read apart), and the directory is that
+    /// gitlink.
+    #[test]
+    fn a_file_replaced_by_a_gitlink_cut_short_converges() {
+        let (_scratch, cas, _ledger, store, _clock) = test_workspace();
+        let seed = BranchName::new("agent_seed").expect("branch");
+        store.ensure_branch(&seed, None).expect("ensure_branch");
+        let main0 = store.main_snapshot().expect("main").expect("present");
+        let tree = cas
+            .apply_mutations(&main0.tree, &[upsert(&cas, &["sub"], b"a file\n")])
+            .expect("the head's tree");
+        let head = branch_at_tree(&store, &cas, "agent_fg", tree, vec![main0.id.clone()]);
+        let ws = store
+            .mount(&BranchName::new("agent_fg").expect("branch"))
+            .expect("mount");
+        let dir = PathBuf::from(ws.path());
+        let gitlink = upsert_as(&cas, &["sub"], TreeEntryKind::Gitlink, &[0xAB_u8; 20]);
+        let tree = cas
+            .apply_mutations(&head.tree, &[gitlink])
+            .expect("the target's tree");
+        let target = branch_at_tree(&store, &cas, "fg_target", tree, vec![head.id.clone()]);
+        store
+            .write_fast_forward(
+                "agent_fg",
+                &FastForward::over(&head, &target, "r1".to_string(), None),
+            )
+            .expect("marker");
+        fs::remove_file(dir.join("sub")).expect("the file went");
+        fs::create_dir(dir.join("sub")).expect("the gitlink's directory made");
+        store.invalidate_stat_cache("agent_fg", Some(&dir));
+
+        assert!(
+            store
+                .fast_forward_branch("agent_fg", "fg_target", Some(&ws), &|| Ok(()))
+                .expect("taken up")
+        );
+        let now = store
+            .branch_snapshot("agent_fg")
+            .expect("read")
+            .expect("head");
+        assert_eq!(now.id, target.id);
+        assert!(is_real_directory(&dir.join("sub")));
+        assert_eq!(store.fast_forward_marker("agent_fg").expect("read"), None);
+    }
+
+    /// A fast-forward replacing a tracked `.gitignore` file with a tracked
+    /// link, cut short once the link was in place, is taken up again: the
+    /// head's file there hides nothing of the target's link (each tracked
+    /// tree is read apart), so the link is no rule file, and the
+    /// fast-forward goes.
+    #[test]
+    fn a_gitignore_file_replaced_by_a_link_cut_short_converges() {
+        let (_scratch, cas, _ledger, store, _clock) = test_workspace();
+        let seed = BranchName::new("agent_seed").expect("branch");
+        store.ensure_branch(&seed, None).expect("ensure_branch");
+        let main0 = store.main_snapshot().expect("main").expect("present");
+        let tree = cas
+            .apply_mutations(
+                &main0.tree,
+                &[
+                    upsert(&cas, &[".gitignore"], b"*.log\n"),
+                    upsert(&cas, &["README.md"], b"base\n"),
+                ],
+            )
+            .expect("the head's tree");
+        let head = branch_at_tree(&store, &cas, "agent_gl", tree, vec![main0.id.clone()]);
+        let ws = store
+            .mount(&BranchName::new("agent_gl").expect("branch"))
+            .expect("mount");
+        let dir = PathBuf::from(ws.path());
+        let link = upsert_as(
+            &cas,
+            &[".gitignore"],
+            TreeEntryKind::Symlink,
+            b"shared-rules",
+        );
+        let tree = cas
+            .apply_mutations(&head.tree, &[link])
+            .expect("the target's tree");
+        let target = branch_at_tree(&store, &cas, "gl_link", tree, vec![head.id.clone()]);
+        store
+            .write_fast_forward(
+                "agent_gl",
+                &FastForward::over(&head, &target, "r1".to_string(), None),
+            )
+            .expect("marker");
+        fs::remove_file(dir.join(".gitignore")).expect("the file went");
+        std::os::unix::fs::symlink("shared-rules", dir.join(".gitignore")).expect("the link made");
+        store.invalidate_stat_cache("agent_gl", Some(&dir));
+
+        assert!(
+            store
+                .fast_forward_branch("agent_gl", "gl_link", Some(&ws), &|| Ok(()))
+                .expect("taken up")
+        );
+        let now = store
+            .branch_snapshot("agent_gl")
+            .expect("read")
+            .expect("head");
+        assert_eq!(now.id, target.id);
+        assert_eq!(
+            fs::read_link(dir.join(".gitignore")).expect("the link"),
+            Path::new("shared-rules")
+        );
     }
 
     /// A fast-forward replacing a gitlink with a file and a nested gitlink
