@@ -148,7 +148,7 @@ knobs plus fail-closed horizontal sharding configuration read once at startup:
 | `SPAWN_BACKSTOPS_PER_PASS` | `8` | `1..=256` | Max idle session screen/transcript backstops per tick |
 | `SPAWN_MAX_CONCURRENT_MOUNTS` | `16` | `1..=256` | Max workspace mounts allowed in flight concurrently |
 | `SPAWN_MAX_CONCURRENT_CHECKPOINTS` | `16` | `1..=256` | Max turn checkpoints allowed in flight concurrently |
-| `SPAWN_LIST_DIRS_LIMIT` | `512` | `1..=16384` | Max session directories scanned via `TerminalHost::list_dirs_up_to` across production hosts (lifts the legacy 64-dir cap) |
+| `SPAWN_LIST_DIRS_LIMIT` | `4096` | `1..=16384` | Max directory entries scanned when discovering reported-binding sessions via `TerminalHost::list_dirs_up_to`; the parse default is `spawn_core::port::DEFAULT_SESSION_SCAN_LIMIT` = `4096` (`crates/spawn-core/src/port.rs:928`; wired at `crates/spawn-cli/src/runtime.rs:320`), lifting the legacy trait constant `LIST_DIRS_LIMIT` = `64` (`port.rs:922`) cap |
 | `SPAWN_BRIDGE_SHARD` | unset (`All`) | `<index>/<total>` (`0 <= index < total <= 65535`) | Horizontal partition (`64`-bit FNV-1a of `session_id`); auto-sets default `SPAWN_WORKER` to `spawn-worker-shard-<index>-of-<total>` when unset |
 | `SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS` | `false` | `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off` | When `false` (`RequireComplete`), sharded `Bridge::work` refuses to run with `total > 1` until all `[0..total)` partition workers hold live registrations |
 

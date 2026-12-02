@@ -36,7 +36,7 @@ Every excluded path must match a named `ExclusionRule { id, pattern, category, r
 | `vcs` | `.git/**` | Git internal object store, worktree `.git` pointers, and repository metadata |
 | `build-cache` | `target/**`, `web/dist/**`, `**/.cache/**`, `**/__pycache__/**` | Derived, rebuildable build and tool caches |
 | `dependency-cache` | `**/node_modules/**`, `**/.pnpm-store/**` | Third-party installed packages and local pnpm store, not authored project files |
-| `runtime-state` | `.spawn/**`, `.claude/**`, `rsi/.gate-owner/**` | Ephemeral agent/engine execution markers, local worktrees, and gitignored gate-owner leases |
+| `runtime-state` | `.spawn/**`, `.claude/**`, `rsi/.gate-owner/**`, `.controller` (`deployed-controller-marker`, bare exact-name root marker) | Ephemeral agent/engine execution markers, local worktrees, and gitignored gate-owner leases; plus the root `.controller` file holding the 41-byte deployed-controller commit id written by `deploy/controller.sh` into a deployed controller tree (runtime state, not an authored project artifact; the same rule is the built-in default at `crates/spawn-core/src/feature_coverage.rs:278-281`) |
 | `secrets` | `**/.env`, `**/.env.*`, `**/*.env`, `**/*.key`, `**/*.pem`, `**/*.gpg`, `**/secrets/**` | Credentials, private keys, and encrypted secrets are never crawled, hashed, or indexed |
 | `editor-temp` | `**/.DS_Store`, `**/*.swp`, `**/*.swo`, `**/*~`, `**/*.rs.bk`, `Cargo.lock.bak` | OS metadata and transient editor/formatter backup files |
 | `transient` | `**/*.log`, `**/*.tmp`, `**/*.part` | Transient diagnostic logs, scratch files, and partial downloads |
@@ -46,6 +46,7 @@ Every excluded path must match a named `ExclusionRule { id, pattern, category, r
 - Excluded paths are **NEVER** counted in `counts.in_scope` or `counts.covered`.
 - Excluded paths are **NEVER** listed in `unassociated_files`.
 - Any directory matching a whole-subtree (`/**`) exclusion rule — including `secrets/`, `rsi/.gate-owner/`, `.git/`, `target/`, `node_modules/`, `.pnpm-store/`, `web/dist/`, `.spawn/`, `.claude/`, `.cache/`, and `__pycache__/` — is collapsed immediately via `match_directory_exclusion` without calling `read_dir` inside it.
+- A bare exact-name pattern without a trailing `/**` (the sole current example is `.controller`, rule `deployed-controller-marker`) matches only that root marker file through `match_exclusion` / `glob_matches`; because its pattern does not end in `/**`, it is not a whole-subtree rule and is not collapsed by `match_directory_exclusion`.
 - Attempting to associate an excluded or secret path via CLI or API is rejected with an error; listing an excluded path in `registry.json` fails `validate_registry` (`consistency.invalid_paths`) and is never counted as covered or stale.
 - The filesystem walker refuses symlinks escaping the project root, never traverses symlinked directories, and never crawls `$HOME` or reads secret file contents.
 

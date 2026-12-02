@@ -806,8 +806,9 @@ state and wedges nothing:
   floor when classifying `disk_full` waits and probing for recovery; typed
   input, stops and digests still go, and the supervisor is still kept alive
   so someone can act.
-- **Routine cleanup**, daily, by `spawn-maintenance.timer`
-  (`scripts/maintenance.sh`, [install](../deploy/systemd/README.md#disk-room)):
+- **Routine cleanup**, hourly, by `spawn-maintenance.timer`
+  (`OnCalendar=hourly`, `RandomizedDelaySec=5min`, `Persistent=true`;
+  `scripts/maintenance.sh`, [install](../deploy/systemd/README.md#disk-room)):
   the gate's scratch directories (exactly
   `spawn-gate.` plus six characters, a directory, owned by this user, whose
   gate is gone: a gate removes its own on exit, and records its pid, start

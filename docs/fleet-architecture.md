@@ -29,9 +29,24 @@ window, or an `until` that is no time, 400) answers the figure over
 `retries`, `per_agent_hour` (null with no agent hours) and `items`, the
 interventions newest first, each with `kind`, `at_ms`, `principal`, `agent`,
 `session`, `line`, `commands` (an intent's ids in order), `attempts` and
-`outcome`, each command's outcome as it stood before `until`. Home shows it
-for 24 h and 7 d with the interventions behind each figure
-(`web/src/interventions.ts`).
+`outcome`, each command's outcome as it stood before `until`. The current
+Home view is assembled solely from `GET /api/home`
+(`web/src/components/home/HomeView.tsx`: system status and its reasons, the
+one Action Required card, the supervisor, mission progress and the agents
+now) and no longer renders these intervention figures: the old Home
+interventions panel and `web/src/interventions.ts` were removed in the Home
+overview / Feature Map declutter `2095ba75` (PR #326, 2026-11-30), and its
+successor `web/src/components/fleet/Interventions.tsx` is gone as well. The
+24 h/7 d intervention and decision figures with the items behind each card
+now live in the Scorecard's "How the fleet decides" panel
+(`web/src/components/scorecard/FleetDecisions.tsx`, mounted by
+`web/src/components/scorecard/ScorecardView.tsx`), fed by
+`web/src/fleetDecisions.ts` from `GET /api/scorecard/fleet` over the
+windows `24h`, `7d`, `30d` and `90d` (`WINDOW_PRESETS` in
+`web/src/scorecard.ts`; the backend window table is
+`crates/spawn-cli/src/scorecard/fleet.rs`). The raw item-list endpoint
+`GET /api/interventions` described above remains one of the canonical
+`ROUTES` in `crates/spawn-cli/src/serve.rs`.
 
 Four ideas carry the design:
 
@@ -864,7 +879,9 @@ it, on the same ladder.
   not revived). Where the recovery has recorded an interruption, the
   liveness rule (`supervise.rs`) starts nothing and the dispatcher's
   one-resume rule revives nothing: they keep their own jobs (the charter,
-  the digest, the mission rows). The code is `crates/spawn-cli/src/recover.rs`;
+  the digest, the mission rows). The code is `crates/spawn-cli/src/recover/mod.rs`
+  (the recovery module split; the former flat `crates/spawn-cli/src/recover.rs`
+  no longer exists);
   the facts `spawn_postgres::RECOVERY_FACTS`, which reads the end's status
   and signal, the transcript's API error lines by event id, the Stops sent
   into the execution, its progress and the interruptions and revivals
@@ -1498,7 +1515,10 @@ probes a relay, and a cheap start fails.
 Bridge starts (the supervisor, the residents, the workers; both profiles;
 through the relay, without one, and on the fallback) gets
 `"crossSessionInbound": "refuse"` in the same inline `--settings`
-(`CROSS_SESSION_INBOUND` in `crates/spawn-core/src/bridge.rs`). All the
+(`CROSS_SESSION_INBOUND` is the constant `refuse` at
+`crates/spawn-core/src/bridge/claude.rs:221`, re-exported through
+`crates/spawn-core/src/bridge/mod.rs`; the former flat
+`crates/spawn-core/src/bridge.rs` was split into the `bridge/` module). All the
 engines and every other Claude Code session of this user share one HOME and
 one runtime directory, so each lists the others from `~/.claude/sessions`
 and can `SendMessage` into one; the engines skip permission prompts, and
@@ -1521,7 +1541,8 @@ The fleet used to be watched by a monitor the supervisor ran by hand: a loop
 in its pane, its state in its process. Nothing of it was recorded, a restart
 re-reported what was still true and forgot what changed, and no view of Spawn
 showed an alert. `spawn loop` now raises its own, from records and readings
-(`crates/spawn-cli/src/alerts.rs`):
+(`crates/spawn-cli/src/alerts/mod.rs`, the split alerts module; the former
+flat `crates/spawn-cli/src/alerts.rs` no longer exists):
 
 - **A record per transition.** Each alert is two control records at most:
   `alert.fired {key, kind, subject, evidence, text}` and `alert.cleared {key,
@@ -2065,7 +2086,25 @@ A screen recorded on H's word is keyed
 Bridge too. A Busy screen recorded again after `screen_refresh` is the same
 reading, so it goes unkeyed, and the log's unique keys never swallow it.
 
-**The Herdr host's agent surface** (`crates/spawn-host/src/herdr.rs`):
+> **Retired surface — the pre-#293 direct external-Herdr client (historical
+> record).** The block below documents `crates/spawn-host/src/herdr.rs`, the
+> host-side client that spoke the Herdr JSON-RPC protocol directly to an
+> external Herdr 0.9.5 server. That file was deleted by the
+> runtime/host/CLI retirement change `b8b2e999` (PR #293, AR-4B2, 2026-11):
+> at the audit pin `66cfaab5b7eb09c96c531abf0afe45700d36fd01` the Spawn host
+> embeds the `herdr-core` daemon as the sibling `spawn-hc` process and reaches
+> it through `crates/spawn-host/src/herdr_core.rs`
+> (`EXPECTED_GENERATION = 1`), alongside `herdr_global.rs` and the second
+> witness `herdr_witness.rs`. The old wire vocabulary (`agent.get` /
+> `agent.explain`, `pane.agent_detected` / `pane.agent_status_changed`,
+> `launch_pending`, the protocol-22 / herdr-0.9.5 ping check and the
+> first-meet `spawn-…` workspace sweep) no longer exists in the tree. The
+> bullets are kept verbatim as the record of the retired client's contract;
+> the live embedded surface is described in the surrounding paragraphs and
+> in [rsi.md](rsi.md) §4.
+
+**The legacy Herdr host's agent surface** (the deleted pre-#293
+`crates/spawn-host/src/herdr.rs`, preserved as the historical contract):
 
 - `agent()` calls `agent.get` on the terminal's pane. It calls
   `agent.explain` (3 to 7 KB an answer) only when the status changed or is
@@ -2381,7 +2420,10 @@ protocol and manifests).
 Claude Code is kept off the host's credentials by the deny rules it is
 handed at launch (`Guard::Settings`). agy has none (`Guard::Sandbox`), so
 **the Bridge starts it only inside a filesystem view**:
-`crates/spawn-host/src/engine_view.rs` (`BwrapView`) behind the port
+`crates/spawn-host/src/engine_view/mod.rs` (the split module; the bwrap
+implementation `BwrapView` lives in
+`crates/spawn-host/src/engine_view/bwrap.rs:41` and is re-exported from
+the module) behind the port
 `EngineView` (`crates/spawn-core/src/port.rs`), handed to the Bridge as
 `BridgeConfig::engine_view` (`crates/spawn-cli/src/runtime.rs`). Claude
 Code never runs in it. The launch script Herdr's pane runs ends in
@@ -2465,9 +2507,23 @@ same kind running `/bin/true`). A host where it cannot be made refuses every
 start of agy, before anything is mounted, with an outcome beginning
 `engine_unavailable:` that says why; a view that cannot be made for one
 launch fails that start the same way and starts no terminal. Claude Code is
-never affected. `off` is the owner's explicit opt-out: agy runs with no
-view, as before H5, said once at the loop's start. Any other value is read
-as `required`, said once. Tested against a real `bwrap` and a real Herdr in
+never affected. `container` is the code-accepted fallback for a host that
+is itself inside a container (`crates/spawn-cli/src/runtime.rs`): with
+`SPAWN_ENGINE_VIEW=container` the policy still builds the bwrap view first,
+and only when bwrap construction fails with a container-namespace-block
+reason does it construct the weaker `ContainerView`, announcing once that
+"bwrap blocked by outer container … falling back to container view (no inner
+mount isolation)". That view runs the engine in the container's own mount
+namespace without bwrap's inner bind masks, so its isolation is weaker than
+`required`; a missing `bwrap` or a `ContainerView` that cannot be made fails
+closed exactly as under `required` — the fallback fires only for the
+namespace-block case (unit tests in `crates/spawn-cli/src/runtime.rs`).
+`off` is the owner's explicit opt-out: agy runs with no
+view, as before H5, said once at the loop's start. The accepted spellings
+are unset/empty, `required` and `container` (all without a warning) and
+`off`; any other value is announced once as
+`SPAWN_ENGINE_VIEW=<value> is neither required, container, nor off: read as
+required` and then behaves as `required`. Tested against a real `bwrap` and a real Herdr in
 `crates/spawn-host/tests/engine_view.rs` (no engine is run there: never
 agy; the Herdr agent is a shell stub named `claude`).
 
@@ -2564,7 +2620,7 @@ The Scorecard's "How the fleet decides" reads it over the page's window;
 | Escalations (top of the board) | What the supervisor asks, in at most three lines (its `HUMAN:` line or its reply's last paragraph; the whole reply on request), and under it the box to type to the supervisor, always there; the dispatcher's escalations not yet told to the supervisor, and those told and unresolved (folded to a count while nothing is pending), each with its heading, line, agent and age (`/api/attention`, computed by the dispatcher's code); below it, the supervisor's "For the owner:" lines with their age, to read, not counted |
 | Always-on agents (below the queue) | The supervisor, then the residents, pinned live or not: liveness, state and for how long, last activity, uptime, the task each holds |
 | Health strip | In this order: liveness (always-on agents up, shortest uptime, liveness restarts in 24 h), resources (free disk per place against its warning and floor; memory available now against a 4 GiB warning line, of the total; each gated mission's waits for gate room: the run's task, how many `no_room` outcomes since when, whether it was escalated; a value the server could not read shows as unread, never guessed), judgements, the decision ladder and human decisions per agent-hour |
-| Human interventions (Home) | The north star (§0) for the last 24 h and 7 days: interventions per agent-hour, how many, the retries left out, and on request the list behind each figure (kind, agent, line, its commands and tries, outcome) |
+| Decisions / interventions (Scorecard) | The north star (§0) over the Scorecard windows `24h`, `7d`, `30d` and `90d` in the "How the fleet decides" panel (`FleetDecisions.tsx`, fed by `GET /api/scorecard/fleet`): interventions per agent-hour, how many, the retries left out, the decision ladder and judgements, and on request the list behind each figure (kind, agent, line, its commands and tries, outcome); the raw item list is also available from `GET /api/interventions` |
 | Fleet board | The rest of the fleet in groups: on a task (escalated first, by the escalations queue, then the quietest), idle, ended (folded, newest end first); each row its state, the mission and task it holds, what it does now, its last event; the sidebar's session list uses the same groups |
 | Agent detail | A box to type to its session, with what was sent there and whether it was typed or waits for the agent's turn; live terminal; the Jev panel (distribution, needs_human, stuck, the judge's attention flag and its reason, evidence, rules-vs-Jev); the commands into it (an input waiting for the turn says so); state timeline; event timeline |
 | Missions | Missions with open tasks first, then idle active ones, then closed ones (folded); each mission's tasks in flight (oldest first), landed or accepted, sent back, cancelled (folded), an objective's retries nested under its latest attempt; grading difficulty/preset/step-up badges in `MissionsView` and `TaskPanel`; residents waiting for a human's approval |
@@ -2573,10 +2629,11 @@ The Scorecard's "How the fleet decides" reads it over the page's window;
 | RSI | Objective missions: the backlog's objectives, tasks, gate verdicts and logs, metrics, the resident's terminal |
 
 Every route the API answers, with its method, what it answers, its CLI twin
-and who reads it, is listed once in [docs/api.md](./api.md): 33 canonical GET route
-patterns and 9 POST routes on `main`, all from one table, `ROUTES` in
+and who reads it, is listed once in [docs/api.md](./api.md): 34 canonical GET route
+patterns and 9 POST routes (43 canonical patterns in total) at the audit pin, all from one table, `ROUTES` in
 `crates/spawn-cli/src/serve.rs`, which the router dispatches on and unit
-tests (`routes_match_docs_api_md` and `crates/spawn-core/tests/spawn_ipc_v1.rs`) hold equal to docs/api.md. In addition, two contract-locked out-of-table read-only `GET|HEAD` routes (`/api/features/truth` and `/api/episodes`, also enforced by `spawn_ipc_v1.rs`) run on `reads_gate` (`reads` pool) as `spawn_reader` and reject non-`GET`/`HEAD` requests with `405 Allow: GET`. Fronted by `spawn-node-edge.service`, the PWA shell serves externalized static assets from `SPAWN_WEB_DIR` (`web/public/{manifest.webmanifest,sw.js,icon.svg}`). The paths name
+tests (`routes_match_docs_api_md` asserts `(gets, posts) == (34, 9)`, and
+`crates/spawn-core/tests/spawn_ipc_v1.rs`) hold equal to docs/api.md. In addition, two contract-locked out-of-table read-only `GET|HEAD` routes (`/api/features/truth` and `/api/episodes`, also enforced by `spawn_ipc_v1.rs`) run on `reads_gate` (`reads` pool) as `spawn_reader` and reject non-`GET`/`HEAD` requests with `405 Allow: GET`. Fronted by `spawn-node-edge.service`, the PWA shell serves externalized static assets from `SPAWN_WEB_DIR`; the single-source PWA assets now live at `web/src/pwa/{manifest.webmanifest,sw.js,icon.svg}` and `web/vite.config.ts`'s `pwaAssets()` plugin emits them at the `web/dist/` root (the old `web/public/` directory no longer exists), which `deploy.sh` installs as the web directory named by `SPAWN_WEB_DIR`. The paths name
 the record's nouns (issue 98): a session's reads and writes are under
 `/api/sessions/<id>`, a task's under `/api/tasks/<n>`, the objective
 missions' under `/api/objectives`, a mission's resume under
@@ -2836,7 +2893,16 @@ code in a bubblewrap sandbox under the same uid (see docs/rsi.md §4).
   transient API error is the recovery's (§3.1): bounded for an engine that
   ended, unbounded for one at its prompt; telling the supervisor after N
   live retries is not built.
-- **Ladder health over long periods.** The UI's figures cover the last 24 h.
+- **Ladder health over long periods.** The Scorecard already covers the
+  decision ladder, judgements and interventions over four windows — `24h`,
+  `7d`, `30d` and `90d` (`GET /api/scorecard/fleet`, rendered by the
+  "How the fleet decides" panel) — so the earlier "the UI's figures cover
+  the last 24 h" limit no longer holds. What remains unbuilt is long-period
+  trend and regression reporting beyond the fixed 90 d presets:
+  window-over-window drift of the tier mix, escalation and
+  human-intervention rates, and correlations with alerts and incidents;
+  the corpus-replay work in the bullets above is the other half of that
+  long-period learning.
 - **The backlog, scenarios and gate versioned with the source**
   (docs/storage.md).
 - **The Review point in code** (§1.1). Review sessions are run by the lead
@@ -2914,9 +2980,14 @@ controller. Missions, tasks, residents and landings are events in
   restricted logins write no events at all: `spawn_append` refuses them.
 - **The tables are a projection.** `spawn_control_apply(record)` is the only
   writer of `mission_*`, and it runs in the same transaction as the append.
-  Every control record variant (67 variants) and grading record variant is
-  modeled as a statically typed ADT (`ControlRecord`, `ControlRecordKind`,
-  `GradingRecord`, `ControlRecordError`) in `crates/spawn-core/src/control.rs`.
+  Every control record variant (71 `#[serde(rename = ...)]` variants on the
+  `ControlRecord` ADT at `crates/spawn-core/src/control/record.rs:43`; the
+  `ControlRecordKind` enum is at `control/kind.rs:11`) and grading record
+  variant is modeled as a statically typed ADT (`ControlRecord`,
+  `ControlRecordKind`, `GradingRecord` in `control/grading.rs`,
+  `ControlRecordError` in `control/error.rs:8`) in the split
+  `crates/spawn-core/src/control/` module (`control/mod.rs`; the former flat
+  `crates/spawn-core/src/control.rs` no longer exists).
   `spawn_control_refold()` rebuilds the tables from the log, and a test
   checks that the rebuilt tables equal the live ones; `spawn mission episodes
   [--mission <id>] [--strict] [--verify-parity] [--json]` replays per-task

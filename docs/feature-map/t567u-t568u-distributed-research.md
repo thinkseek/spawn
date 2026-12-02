@@ -8,10 +8,13 @@
 
 ## Relation to `t559u`
 
-`t567u` / `t568u` is tracked in `docs/feature-map/registry.json` as a separate `research-initiative` node (`t567u-multi-machine-distributed`) linked to:
+`t567u` / `t568u` is tracked in `docs/feature-map/registry.json` as a separate `research-initiative` node (`t567u-multi-machine-distributed`). At the 2026-12-02 audit pin (`spawn` `66cfaab5`), that node carries **four relations, all of kind `relates_to`** — associative cross-references that (unlike `depends_on` edges) do not participate in cycle enforcement:
 - `t559u-feature-map-initiative` (`relates_to`): distinct initiative sharing feature-map visibility.
-- `t559u-slice-b-coverage` (`depends_on`): leverages the pure core/CLI/API library boundary (`spawn-core::feature_coverage`).
-- `t559u-slice-c-storage-keys` (`depends_on`): builds directly on content-derived storage keys and immutable manifests (`fm-cas/v1`) for cross-machine artifact and workspace transfer without coupling bulk bytes into consensus.
+- `t559u-slice-b-coverage` (`relates_to`): associated with the pure core/CLI/API library boundary (`spawn-core::feature_coverage`).
+- `t559u-slice-c-storage-keys` (`relates_to`): associated with content-derived storage keys and immutable manifests (`fm-cas/v1`) as a design reference for cross-machine artifact and workspace transfer without coupling bulk bytes into consensus.
+- `cap-storage-lifecycle` (`relates_to`): associated with the storage-accounting, commit-map and scratch-governance capability.
+
+The two Slice edges were written as `depends_on` when this research note first described the registry links (the `Built` subsection below was added by `d5e9a064`, PR #85, 2026-11-24); registry commit `5a197d8d` (PR #191, 2026-11-27, "feature map passes --deps enforce") flipped both to `relates_to`, and all four edges remain `relates_to` at the audit pin. The `registry.json` / `translations.zh.json` reconciliation itself is tracked as in-flight work (D3) and is deliberately not edited by this documentation fix.
 
 ---
 
@@ -117,6 +120,15 @@ Each PoC answers **one concrete question**, runs strictly in an **isolated sandb
 - **Failure criteria**: Even 1 stale-epoch write succeeds after `epoch = N + 1` is issued.
 
 ---
+
+> **[RETIRED 2026-11-27 — HISTORICAL RECORD ONLY] The "Built" TCP/UDP multi-hop mesh described in this subsection, including its `SPAWN_NODE_TOKEN` HMAC-SHA256 authentication, was deleted wholesale and is NOT present at the 2026-12-02 audit pin (`spawn` `66cfaab5`).**
+>
+> - The Issue #85/#87 Rust sync mesh — the `spawn node serve` / `register` / `coord` / `connect` TCP/UDP transports, ordered multi-hop relays, UDP nonce caches, `/api/nodes` redaction and the shared-fleet-token HMAC auth — was removed by commit `b366b66d` ("refactor(nodes): retire dead Rust sync mesh and tighten std::net ratchet (#113) (#204)", 2026-11-27, Issue #113 Phase 2d). The deletion removes `crates/spawn-cli/src/nodes/auth.rs`, `crypto.rs`, `relay.rs`, `coord.rs`, `ws.rs` and the mesh guts of `nodes/commands.rs` and `nodes/transport.rs`.
+> - The six verbs `add`, `probe`, `serve`, `register`, `coord`, `connect` are now the `RETIRED_VERBS` array at `crates/spawn-cli/src/nodes.rs:24-29`; invoking any of them returns `spawn node <verb> has been retired in favor of Go `spawn-node` (use `spawn node enroll-token` to enroll a v1 node)` (`crates/spawn-cli/src/nodes.rs:180-182`). The earlier P1 SSH track (`spawn node add --ssh`, `spawn node probe`) was retired earlier by ADR-008 Purge-2B.
+> - A repository-wide search at the audit pin finds **zero `SPAWN_NODE_TOKEN` symbols in code in either repository** — the pinned `spawn` tree and the sibling Go `spawn-node` tree (`4e11212b9ea8`); the only remaining mentions are historical documentation (this file and `docs/fleet-architecture.md`).
+> - The current multi-host track is the Go `spawn-node` v1 successor: outbound-only signed-HTTPS node enrollment with a one-time token, coordinated by `spawn-node-gateway` and the `crates/spawn-cli/src/nodes/v1.rs` client; the live `spawn node` verbs are `enroll-token`, `revoke`, `list`, `drain`, `undrain` and `remove` (see `crates/spawn-cli/src/nodes.rs` USAGE).
+>
+> The subsection body below is preserved verbatim as the staged point-in-time build record it was at PR #85 (`d5e9a064`, 2026-11-24) and the PR #87 mesh extension (`d6fab409`, 2026-11-25). Its transports, hop-chain, nonce-cache, 120-second HMAC-window and abuse-bound details are historical design evidence, **not a current operating contract**: do not set `SPAWN_NODE_TOKEN` or run the retired `spawn node serve/register/...` commands expecting the behavior described.
 
 ### Built: Multi-Hop Interconnection over TCP / UDP (issue #85, `cap-node-registry`)
 

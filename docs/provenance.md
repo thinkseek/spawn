@@ -402,11 +402,16 @@ Spawn once had a large-file chunk store, `Spawn-Large`:
   that put them back; landing stayed text-only.
 - `d4e58273` (storage phase 2, the last change to it) kept the head's
   `Spawn-Large` trailer across merges of main into an agent's branch.
-- `198cf5de` (2026-11-05) removed it, the owner's decision (CUTS.md): it
-  was local only (the chunks lived on the disk of the host that made
-  them) and unused live (no `Spawn-Large` commit existed), and a commit
-  whose files were partly outside Git was not a whole workspace by
-  itself. With it went
+- `198cf5de` (2026-11-05) removed it on the owner's Purge-cut decision; the
+  commit message records that decision as the external note `CUTS.md`, and
+  the revert commit `391739b2` cites the same note ("`CUTS.md` removes the
+  chunk store and container mode first"). `CUTS.md` is not tracked in this
+  tree and no file of that name exists at the audit pin
+  `66cfaab5b7eb09c96c531abf0afe45700d36fd01`, so the resolvable reference is
+  the two commit messages rather than an in-repo path: it was local only (the
+  chunks lived on the disk of the host that made them) and unused live (no
+  `Spawn-Large` commit existed), and a commit whose files were partly outside
+  Git was not a whole workspace by itself. With it went
   `spawn_host::chunks`, chunk GC and `spawn chunks gc`, the stat cache, the
   `ChunkStore` port, `SPAWN_CHUNK_STORE` and the blake3, zstd and rustix
   dependencies. A large file is now an ordinary git blob up to

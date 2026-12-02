@@ -16,7 +16,7 @@ Option B2 uses **HTTP/1.1 over a UNIX domain stream socket (`AF_UNIX`, `SOCK_STR
   1. Acquire an exclusive `flock` on a sibling `.lock` file in the socket directory so two restarts never race on the socket path.
   2. Bind a temporary sibling socket path.
   3. Set socket permissions to **`0600`** (`fchmod`/`chmod` before publishing).
-  4. Atomically **`rename`** the temporary socket onto `core.sock`.
+  4. Publish the temporary socket as `core.sock` with a hard link (`link(2)` / `fs::hard_link` in `serve/ipc/mod.rs::bind_uds`; the temp name is `.core.sock.tmp.<pid>.<seq>`), then unlink the temporary name (`let _ = fs::remove_file(&tmp_path)`). The final path appears atomically with mode `0600`; a pre-existing `core.sock` makes the hard link fail with `EEXIST`, which startup maps to the fail-closed error "a socket was bound at {} during this start: not replaced" instead of replacing the live socket. `rename(2)` is not used for the publish (both names live in the same socket directory, so no cross-filesystem issue arises).
 - **Mutual UID Verification (No Bearer Token over UDS)**:
   - **Dialer (Go)**: Calls `Lstat` on `core.sock` before dialing; refuses symlinks, non-sockets, wrong UID, or any group/world permission bits (`mode & 0o077 != 0`).
   - **Listener (Rust Linux)**: Checks `SO_PEERCRED` (`rustix::net::sockopt::socket_peercred`) on accepted connections and verifies `peer_uid == geteuid()`, closing mismatched connections immediately.
@@ -36,21 +36,23 @@ Option B2 uses **HTTP/1.1 over a UNIX domain stream socket (`AF_UNIX`, `SOCK_STR
 | Protocol | HTTP/1.1 over UDS | `400 bad_request` |
 | Transfer encoding on requests | **Forbidden** (`Content-Length` mandatory on all non-empty bodies and all non-GET requests) | `411 length_required` |
 | Max request body size | **`4 MiB` (`4_194_304` bytes)** (`MAX_IPC_BODY_BYTES`) | `413 payload_too_large` |
-| Max NDJSON line size (`/ipc/v1/events`) | **`4 MiB` (`4_194_304` bytes)** (`MAX_NDJSON_LINE_BYTES`) | Close stream with `resync` / `slow_consumer` |
+| Max NDJSON line size (`/ipc/v1/events`) | **`4 MiB` (`4_194_304` bytes)** — the NDJSON line reader reuses `MAX_IPC_BODY_BYTES = 4 * 1024 * 1024` defined in `serve/ipc/http.rs` and applied in `serve/ipc/events.rs` (there is no `MAX_NDJSON_LINE_BYTES` Rust symbol); the golden fixture wire key `max_ndjson_line_bytes: 4194304` and its test lock stay unchanged | Close stream with `resync` / `slow_consumer` |
 | `Idempotency-Key` header | **Mandatory on every non-GET request** (`1..=256` bytes, no control characters; must equal JSON `key` when both are sent) | `400 bad_request` |
 | Go UDS `IdleConnTimeout` | **`30s`** (strictly less than Rust server idle timeout **`60s`** to avoid half-closed keep-alive races) | — |
 | Rust UDS stream write timeout | **`10s`** (`WRITE_TIMEOUT`) + bounded `SyncSender` channel | Drop slow consumer (`slow_consumer`) |
 
-### 4 Isolated Admission Pools (Semaphores & DB Connection Pools)
+### 2.1 Admission Pool Sizes (Semaphores & DB Connection Pools)
 
-To guarantee dashboard read storms or SSE catch-ups never starve node heartbeats or human writes:
+To guarantee dashboard read storms or SSE catch-ups never starve node heartbeats or human writes, the compiled defaults in `crates/spawn-cli/src/serve/ipc/mod.rs` are `READS_POOL_SIZE = 6`, `WRITES_POOL_SIZE = 2`, `NODE_POOL_SIZE = 6`, `EVENTS_POOL_SIZE = 2`:
 
-| Pool | Max Concurrency / Slots | Used By |
+| Pool | Default Max Concurrency / Slots | Used By |
 | --- | --- | --- |
-| `reads` | **`16`** | All 33 canonical `GET /api/*` routes + out-of-table read-only `GET\|HEAD /api/features/truth` and `/api/episodes` + `GET /ipc/v1/hello` (`spawn_reader`) |
-| `writes` | **`4`** | All 9 `POST /api/*` routes (`spawn_human` for 7 SQL writes; `none` for 2 feature-map routes) |
-| `node` | **`16`** | All 7 `POST /ipc/v1/node/*` routes (`spawn_node_gateway`) |
+| `reads` | **`6`** | All 34 canonical `GET /api/*` routes (including the Home aggregate `/api/home`) plus the out-of-table read-only `GET\|HEAD` routes `/api/features/truth`, `/api/episodes` and `/api/hardware`, the agent queue list (`GET /api/agents/<addr>/queue`), and `GET /ipc/v1/hello` (`spawn_reader`) |
+| `writes` | **`2`** | All 9 canonical `POST /api/*` routes plus the agent queue mutations (`/api/agents/<addr>/queue...`, which require the human write pool) and `POST /api/agents/<addr>/events/sync`; `spawn_human` backs the SQL writes (the seven session/mission/message/approval writes and agent queue storage), while PG role `none` backs the two feature-map routes |
+| `node` | **`6`** | All 7 `POST /ipc/v1/node/*` routes (`spawn_node_gateway` for the six ledger bridge endpoints; `/ipc/v1/node/cas` runs with PG role `none`) |
 | `events` | **`2`** | `GET /ipc/v1/events` long-lived NDJSON upstream subscription (`spawn_reader`) |
+
+Each default is overridden at startup by `SPAWN_SERVE_READS_POOL`, `SPAWN_SERVE_WRITES_POOL`, `SPAWN_SERVE_NODE_POOL` and `SPAWN_SERVE_EVENTS_POOL` (env-name constants `ENV_*_POOL` in the same module). Values are parsed by `parse_pool_size` as integers `>= 1`; an unset variable keeps the default, while an empty string, `0`, a negative number or a non-integer fails closed at startup before any socket binds. The startup banner prints the effective values (`serve ipc: unix://… pools reads={} writes={} node={} events={}`). The four serve-side pools total `16` slots (`6 + 2 + 6 + 2`); together with the six `SPAWN_NODE_GATEWAY_WORKERS` synchronous gateway threads (one warm DB connection each) the combined control plane stays at **<= 22 PostgreSQL connections**, safely below a 1C/1G instance configured with `max_connections = 30` — the same budget documented in [config.md](./config.md) §3.
 
 ---
 
@@ -70,14 +72,15 @@ Liveness, schema/protocol version, and event-stream baseline probe:
 }
 ```
 
-### 3.2 `GET|POST /api/*` (42 Canonical Routes)
+### 3.2 `GET|POST /api/*` (43 Canonical Patterns: 34 GET + 9 POST)
 
 Exact HTTP byte passthrough (`docs/api.md` contract preserved 1-to-1; Go `front` forwards via `httputil.ReverseProxy` over `net/http.Transport` UDS dialer):
 
-- **33 Canonical `GET` routes** (same status, `ETag`, `Cache-Control`, JSON bytes).
-- **2 Out-of-Table Read-Only `GET|HEAD` routes** (`/api/features/truth` and `/api/episodes`, intentionally outside `routes.json` / `docs/api.md` while contract-locked in `crates/spawn-core/tests/spawn_ipc_v1.rs`): dispatched on `reads_gate` (`reads` pool) under `spawn_reader`, rejecting any non-`GET`/`HEAD` method with `405 Method Not Allowed` (`Allow: GET`).
-- **9 Canonical `POST` routes** (`/api/sessions/<id>/{input,key,restart,reassign}`, `/api/missions/<id>/resume`, `/api/master/message`, `/api/approvals/<session_id>/act`, `/api/features/{scan,associate}`).
-- Legacy aliases (14 patterns) are handled/retired according to Phase 2a policy and never alter canonical behavior.
+- **34 Canonical `GET` routes** (same status, `ETag`, `Cache-Control`, JSON bytes): the `ROUTES` table in `crates/spawn-cli/src/serve.rs` defines 34 GET patterns and 9 POST patterns; the 34th GET is the Home aggregate **`/api/home`** (added by #397). The contract test `serve::tests::routes_match_docs_api_md` parses `docs/api.md` and asserts `(gets, posts) == (34, 9)`.
+- **3 Out-of-Table Read-Only `GET|HEAD` routes**: `/api/features/truth` and `/api/episodes` (intentionally outside `routes.json` / the `docs/api.md` main tables, contract-locked in `crates/spawn-core/tests/spawn_ipc_v1.rs`) and **`/api/hardware`** (the hardware telemetry aggregate documented in `docs/api.md` and consumed by the live `#/hardware` view; dispatched directly in `serve/ipc/routes.rs::dispatch_buffered`). All three execute on the `reads` pool as `spawn_reader` via `handle_api_get`, rejecting any non-`GET`/`HEAD` method with `405 Method Not Allowed` (`Allow: GET`). The `spawn_ipc_v1.rs` out-of-table lock currently names only truth + episodes, so hardware is covered by the `docs/api.md` route contract and the IPC dispatch/405 tests.
+- **9 Canonical `POST` routes** (`/api/sessions/<id>/{input,key,restart,reassign}`, `/api/missions/<id>/resume`, `/api/master/message`, `/api/approvals/<session_id>/act`, `/api/features/{scan,associate}`), dispatched through `handle_api_post` on the `writes` pool with the framing-level mandatory `Idempotency-Key`.
+- **Agent runtime & queue family (out-of-table, served over UDS)**: `serve::parse_agent_route` classifies `/api/agents` (list), `/api/agents/<addr>/snapshot`, `/api/agents/<addr>/events`, `/api/agents/<addr>/events/sync` (`EventsSync`, POST), `POST /api/agents/<addr>/action`, and the queue family `/api/agents/<addr>/queue` (collection GET/POST and `…/queue/drain`) plus `/api/agents/<addr>/queue/<item>` (GET/PATCH/DELETE and POST actions `reorder`, `promote`, `requeue`); `handle_agent_ipc_route` / `handle_agent_ipc_queue_route` in `serve/ipc/routes.rs` call the same `serve` handlers as the TCP engine. Queue listing uses the `reader` pool; queue storage mutations and `events/sync` require the human write pool (`ipc_agent_queue_pools`, which errors "agent queue storage requires human write role pool" when it is absent). The global agent list/snapshot/events handlers are served from the Herdr discovery/screen path (`HerdrGlobalClient`) and take no PG-pool slot; the action handler likewise drives the Herdr global client directly. The agent handler caps action/sync and non-GET queue bodies at 16 KiB. Principal handling is `ipc_agent_principal`: an `x-spawn-role` value other than `owner`/`admin`, a truthy `x-spawn-viewer`, or an `sv1.` bearer yields `ReadOnlyViewer` (mutation rejected `403`), otherwise the principal is `LocalOwner` — the same authorization semantics documented for the four agent endpoints in `docs/api.md`.
+- **Legacy aliases (14 patterns in `ALIASES`)** are reachable over UDS through the shared `route()` fallback in `serve/ipc/routes.rs`, which uses the same `fit`/rewrite matching as the TCP `serve` engine: a legacy path is answered exactly as its canonical successor, with `Link: <canonical>; rel="successor-version"`; the first use of each spelling is logged. Aliases never alter canonical behavior.
 
 ### 3.3 `POST /ipc/v1/node/*` (Typed Node Ledger Bridge)
 
@@ -120,23 +123,29 @@ This table is locked by compile/unit tests (`crates/spawn-cli/src/serve.rs::ipc_
 
 | Route Pattern(s) | Method | Pool (`Concurrency`) | PG Role | `Idempotency-Key` |
 | --- | --- | --- | --- | --- |
-| `/ipc/v1/hello` | `GET` | `reads` (`16`) | `spawn_reader` | Not required |
-| All 33 canonical `GET /api/*` routes (`docs/api.md`) | `GET` | `reads` (`16`) | `spawn_reader` | Not required |
-| `/api/features/truth`, `/api/episodes` (out-of-table contract) | `GET` \| `HEAD` | `reads` (`16`) | `spawn_reader` | Not required (`405 Allow: GET` otherwise) |
+| `/ipc/v1/hello` | `GET` | `reads` (`6`) | `spawn_reader` | Not required |
+| All 34 canonical `GET /api/*` routes (`docs/api.md` `ROUTES`, incl. `/api/home`) | `GET` | `reads` (`6`) | `spawn_reader` | Not required |
+| `/api/features/truth`, `/api/episodes`, `/api/hardware` (out-of-table contract) | `GET` \| `HEAD` | `reads` (`6`) | `spawn_reader` | Not required (`405 Allow: GET` otherwise) |
+| `/api/agents`, `/api/agents/<addr>/snapshot`, `/api/agents/<addr>/events` (global agent read family) | `GET` \| `HEAD` | handler path (`HerdrGlobalClient` discovery/screen; no PG-pool slot) | – (no PG login) | Not required |
 | `/ipc/v1/events` | `GET` | `events` (`2`) | `spawn_reader` | Not required |
-| `/api/sessions/<id>/input` | `POST` | `writes` (`4`) | `spawn_human` | **Mandatory** |
-| `/api/sessions/<id>/key` | `POST` | `writes` (`4`) | `spawn_human` | **Mandatory** |
-| `/api/sessions/<id>/restart` | `POST` | `writes` (`4`) | `spawn_human` | **Mandatory** |
-| `/api/sessions/<id>/reassign` | `POST` | `writes` (`4`) | `spawn_human` | **Mandatory** |
-| `/api/missions/<id>/resume` | `POST` | `writes` (`4`) | `spawn_human` | **Mandatory** |
-| `/api/master/message` | `POST` | `writes` (`4`) | `spawn_human` | **Mandatory** |
-| `/api/approvals/<session_id>/act` | `POST` | `writes` (`4`) | `spawn_human` | **Mandatory** |
-| `/api/features/scan` | `POST` | `writes` (`4`) | `none` | **Mandatory** |
-| `/api/features/associate` | `POST` | `writes` (`4`) | `none` | **Mandatory** |
-| `/ipc/v1/node/key` | `POST` | `node` (`16`) | `spawn_node_gateway` | **Mandatory** |
-| `/ipc/v1/node/enroll` | `POST` | `node` (`16`) | `spawn_node_gateway` | **Mandatory** |
-| `/ipc/v1/node/beat` | `POST` | `node` (`16`) | `spawn_node_gateway` | **Mandatory** |
-| `/ipc/v1/node/spec` | `POST` | `node` (`16`) | `spawn_node_gateway` | **Mandatory** |
-| `/ipc/v1/node/result` | `POST` | `node` (`16`) | `spawn_node_gateway` | **Mandatory** |
-| `/ipc/v1/node/agent-events` | `POST` | `node` (`16`) | `spawn_node_gateway` | **Mandatory** |
-| `/ipc/v1/node/cas` | `POST` | `node` (`16`) | `none` | **Mandatory** |
+| `/api/sessions/<id>/input` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
+| `/api/sessions/<id>/key` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
+| `/api/sessions/<id>/restart` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
+| `/api/sessions/<id>/reassign` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
+| `/api/missions/<id>/resume` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
+| `/api/master/message` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
+| `/api/approvals/<session_id>/act` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
+| `/api/features/scan` | `POST` | `writes` (`2`) | `none` | **Mandatory** |
+| `/api/features/associate` | `POST` | `writes` (`2`) | `none` | **Mandatory** |
+| `/api/agents/<addr>/action` | `POST` | handler path (Herdr global client; no PG pool) | handler principal (`ipc_agent_principal`) | **Mandatory** (framing rule) |
+| `/api/agents/<addr>/events/sync` | `POST` | `writes` (`2`, human pool) | `spawn_human` (agent event/queue storage) | **Mandatory** (framing rule) |
+| `/api/agents/<addr>/queue` (collection POST, `…/queue/drain`) and `/api/agents/<addr>/queue/<item>` (GET/PATCH/DELETE; item POST `reorder`/`promote`/`requeue`) | `GET` \| `HEAD` \| `POST` \| `PATCH` \| `DELETE` | `reads` (`6`) for GET list; `writes` (`2`, human pool) for mutations | `spawn_reader` for list; `spawn_human` for queue storage | **Mandatory** on every non-GET/HEAD (framing rule) |
+| `/ipc/v1/node/key` | `POST` | `node` (`6`) | `spawn_node_gateway` | **Mandatory** |
+| `/ipc/v1/node/enroll` | `POST` | `node` (`6`) | `spawn_node_gateway` | **Mandatory** |
+| `/ipc/v1/node/beat` | `POST` | `node` (`6`) | `spawn_node_gateway` | **Mandatory** |
+| `/ipc/v1/node/spec` | `POST` | `node` (`6`) | `spawn_node_gateway` | **Mandatory** |
+| `/ipc/v1/node/result` | `POST` | `node` (`6`) | `spawn_node_gateway` | **Mandatory** |
+| `/ipc/v1/node/agent-events` | `POST` | `node` (`6`) | `spawn_node_gateway` | **Mandatory** |
+| `/ipc/v1/node/cas` | `POST` | `node` (`6`) | `none` | **Mandatory** |
+
+Pool numbers are the compiled defaults from `serve/ipc/mod.rs` (§2.1); the four `SPAWN_SERVE_*_POOL` overrides resize the same pools at startup. The canonical `/api/*` and `/ipc/v1/node/*` rows' identities, pool names, PG roles and idempotency flags match the code tables locked by `serve.rs::ipc_route_table_covers_every_canonical_route` and `crates/spawn-core/tests/spawn_ipc_v1.rs` against `crates/spawn-core/testdata/spawn-ipc-v1/routes.json`. The `/api/hardware` read and the agent/queue family are shared `serve` handlers whose response contracts are owned by [`docs/api.md`](./api.md); the IPC dispatcher reaches them through the direct branches and `parse_agent_route` before the `ROUTES`/`ALIASES` fallback.

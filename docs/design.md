@@ -24,7 +24,7 @@ spawn-core
         ↑ 只有 spawn-cli 依赖上述全部同步实现层及 spawn-node-proto
 ```
 
-`spawn-core` 的 24 个模块（`crates/spawn-core/src/`）：`bridge`、`command`、`contract`、`control`、`driver`、`event`、`feature_coverage`、`feature_deps`、`grading`、`id`、`ingest`、`mask`、`memory`、`message`、`mission`、`node_proto`、`observation`、`observe`、`port`、`redact`、`screen`、`shell`、`time`、`transcripts`。
+`spawn-core` 的 29 个模块（以 `crates/spawn-core/src/lib.rs` 的 `pub mod` 清单为权威）：`agent_events`、`agent_queue`、`bridge`、`command`、`contract`、`control`、`coord`、`driver`、`driver_codex`、`event`、`feature_coverage`、`feature_deps`、`grading`、`id`、`ingest`、`mask`、`memory`、`message`、`mission`、`node_proto`、`observation`、`observe`、`port`、`redact`、`screen`、`shell`、`time`、`transcripts`、`tui`。
 
 ## 2. 身份与 ID
 
@@ -135,11 +135,13 @@ Bridge 做四件事：领取命令、启动与恢复执行、投递文本、提�
 | `Discard` | 同 `Stop`，但最后一次 checkpoint 失败也卸载工作区，未提交的内容丢失；只由人或 supervisor 在 `execution.end_stalled` 之后发出 |
 | `Resume{prompt,model}` | 复用最近的原生会话 id，新 Execution，逻辑 Session 不变 |
 
-Claude Code 是唯一的引擎（`ENGINE` = `claude`）。`execution.started` 与 `session.native_started` 仍带 `engine` 字段，供 `agent_executions` 视图展示，代码不按它分支；记录里写着别的引擎名照样能读。`Start` 的 `engine` 可省略，写了就只能是 `claude`，否则命令解析失败。一次启动的参数由 `claude_arguments` 生成：
+引擎注册表有三个驱动（`crates/spawn-core/src/driver.rs` 的 `DRIVERS`）：`claude`（默认，`event::ENGINE` = `"claude"`）、`agy`（Antigravity CLI，`AgyDriver`）与 `codex`（`crates/spawn-core/src/driver_codex.rs` 的 `CodexDriver`）。`Start` 的 `engine` 可省略，省略时取默认 `claude`；命令反序列化器（`command.rs` 里名为 `claude_only` 的函数，名字是历史遗留）接受任何已注册驱动 id（`claude`、`agy`、`codex`；`command.rs` 测试直接反序列化 `engine: "agy"`），只有未知引擎名才解析失败，错误信息列出全部已注册 id。`execution.started` 与 `session.native_started` 仍带 `engine` 字段，供 `agent_executions` 视图展示，代码不按它分支；读旧记录时 `driver_or_default` 把未知引擎名回落到 `claude`，记录照样能读。主机实际启用哪些引擎由 `SPAWN_ENGINES`（`runtime.rs::engines_for`，默认 `claude`，只对未知名字报错）或 `spawn.toml` 的 `[engines]` 决定：TOML 面只建模 `claude` 与 `agy`——`claude` 默认启用，`agy` 需 `[engines.agy] enabled = true`（`spawn init` 探测到 agy 程序或 `~/.gemini/antigravity-cli` 时生成该启用块）；`codex` 经驱动注册表与 `SPAWN_ENGINES` 可用。各引擎的启动参数由各自驱动生成：
 
-| 引擎 | 参数 |
+| 引擎 | 启动参数要点（构造函数见源码） |
 | --- | --- |
-| Claude | `--ax-screen-reader --allow-dangerously-skip-permissions --settings <内联 JSON> (--session-id <uuid> \| --resume <uuid>)` |
+| Claude（`claude`，默认） | `claude_arguments`：`--ax-screen-reader --allow-dangerously-skip-permissions --settings <内联 JSON> (--session-id <uuid> \| --resume <uuid>)` |
+| Agy（`agy`） | `agy_arguments(model, cwd, resume)`：恢复时 `--conversation <id>`；恒带 `--model <model>`、`--dangerously-skip-permissions`、`--settings <内联 JSON>`（`{"trustedWorkspaces":[<cwd>],"toolPermission":"always-proceed"}`） |
+| Codex（`codex`） | `codex_arguments(model, cwd, resume)`：恢复时以 `resume <id>` 开头；可选 `--model <label>`、`--cd <dir>`；恒带 `--dangerously-bypass-approvals-and-sandbox --no-alt-screen --no-daemon`，恢复 id 作为末尾位置参数 |
 
 引擎模型（[fleet-architecture.md §3.3](fleet-architecture.md#33-engine-models)）：`Start`/`Resume` 的可选 `model` 是模型档位，`default` 或 `cheap`；不写就沿用该会话上一次执行的档位（从 `execution.started` 的 `model` 折叠，默认档位不写进记录），从没跑过的会话用 `default`。内联 `--settings` 由 `claude_settings(relay, profile)` 生成：Claude Code 把它合并在用户 settings 之上，键以内联为准，`env` 按名字逐个合并（2.1.318 实测：内联 `env` 只写基址和 haiku 槽位时，主模型和 `ANTHROPIC_AUTH_TOKEN` 仍来自 `~/.claude/settings.json`），所以网关 token 不经过 Spawn。配置了模型中继（`SPAWN_MODEL_RELAY`，跑 `spawn-model-relay` 的主机设为 `http://127.0.0.1:8791`；不设或 `off` 即不用中继，两档都不写 `env`，`cheap` 启动失败）时 `env` 写 `ANTHROPIC_BASE_URL` 指向中继、`ANTHROPIC_DEFAULT_HAIKU_MODEL` 为小模型（`SPAWN_SMALL_MODEL`，默认 `deepseek-flash`）；`cheap` 另把 `ANTHROPIC_MODEL` 与 opus、sonnet 槽位设为 `SPAWN_CHEAP_MODEL`（默认 `deepseek-flash`）。每次启动前 Bridge 先连一下中继：连不上时 `default` 不写 `env`、照 Claude Code 自己的设置跑并在 tick 报告里警告，`cheap` 直接失败。
 
@@ -158,7 +160,7 @@ Claude Code 是唯一的引擎（`ENGINE` = `claude`）。`execution.started` �
 | 距上次抓屏满 `screen_refresh`（30 s）的兜底 | transcript 不动而屏幕变了：对话框、掉回 shell |
 | transcript 里刚读到一轮的结束（`turn.stopped`、`turn.failed`），而屏幕还没回到提示符：之后的 pass 接着读，直到某次读数接受输入（提示符回来了），或距这一轮的结束满 `screen_refresh` | 引擎在结束这一轮的那一行之后才画提示符；那份读数正是投递在等的，不能留给兜底 |
 
-忙碌的屏幕仍每 30 秒重记一次。兜底抓屏一个 pass 最多 `BACKSTOPS_PER_PASS` （2）个，同时到期的屏幕分摊到后面几个 pass：一个 pass 抓完整个舰队会把下一条命令挡在后面。“引擎还在不在”不靠每个执行的 `runner`：有监视时，`TerminalHost::runners` 一个 pass 问一次终端守护进程（`spawn-hc` / `herdr` 单次列表查询整个会话），终端不在或不再托管本主机的 runner 的执行，下一个 pass 就按 `lost` 结束，和以前一样快；没有监视时（`spawn tick`、测试）仍然逐个问。引擎自己退出照旧由退出文件的变化在半秒级发现。因果（§14）：屏幕状态只从抓屏来、一轮的结束只从 transcript 的行来；没抓屏、transcript 没变化都不算状态，transcript 静止只说明什么时候该再看屏幕。
+忙碌的屏幕仍每 30 秒重记一次。兜底抓屏一个 pass 最多 `BACKSTOPS_PER_PASS` （代码默认 `8`，`crates/spawn-core/src/bridge/config.rs`；可用 `SPAWN_BACKSTOPS_PER_PASS` 在 `1..=256` 内覆盖）个，同时到期的屏幕分摊到后面几个 pass：一个 pass 抓完整个舰队会把下一条命令挡在后面。“引擎还在不在”不靠每个执行的 `runner`：有监视时，`TerminalHost::runners` 一个 pass 问一次终端守护进程（`spawn-hc` / `herdr` 单次列表查询整个会话），终端不在或不再托管本主机的 runner 的执行，下一个 pass 就按 `lost` 结束，和以前一样快；没有监视时（`spawn tick`、测试）仍然逐个问。引擎自己退出照旧由退出文件的变化在半秒级发现。因果（§14）：屏幕状态只从抓屏来、一轮的结束只从 transcript 的行来；没抓屏、transcript 没变化都不算状态，transcript 静止只说明什么时候该再看屏幕。
 
 启动参数超过 7 个时按 `Run { engine, native, prompt }` 结构体传引用，保持签名可读。
 
@@ -194,9 +196,9 @@ Claude 以 `--ax-screen-reader` 运行，屏幕是唯一可靠的完成信号来
 
 | 常量 | 值 | 含义 |
 | --- | --- | --- |
-| `TAIL_LINES` | 40 | 判定窗口行数 |
-| `BODY_WINDOW` | 14 | 提示符上方正文窗口 |
-| `PROMPT` | `❯` | 输入提示符 |
+| `TAIL_LINES` | 40 | 屏底保留的判定窗口行数（`screen.rs`） |
+| `ACTIVITY_LINES` | 3 | 状态行上方活动区最多回看行数（`screen.rs`；代码中没有 `BODY_WINDOW` 常量） |
+| `PROMPTS` | `❯`、`$` | 输入提示符标记：盒式布局用 `❯`，屏读布局画 `$` 且标记不一定在末行（`screen.rs`） |
 | spinner 集合 | `✻ ✽ ✳ ✢ ✶ ✷ ✸ ✹` | 运行中的旋转符 |
 | `FINISHED` | `· done` | 本轮结束标记 |
 
