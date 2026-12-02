@@ -189,10 +189,12 @@ pub(super) fn attention() -> Result<Value, String> {
         .find(|facts| facts.session_id == SUPERVISOR_SESSION);
     // Its words, whenever there is a supervisor: its lines for the owner
     // are worth reading while it works, and they decide whether it asks.
-    let (turn, said) = match supervisor.map(|_| store.latest_turn(SUPERVISOR_SESSION)) {
+    let (turn, transcript_said) = match supervisor.map(|_| store.latest_turn(SUPERVISOR_SESSION)) {
         Some(Ok(turn)) => {
-            let said = transcript_tail(&turn).map(|bytes| said(&bytes));
-            (turn, said)
+            // Read the tail while `turn` is still borrowed; the value is
+            // moved into the tuple only after the read.
+            let parsed = transcript_tail(&turn).map(|bytes| said(&bytes));
+            (turn, parsed)
         }
         Some(Err(error)) => {
             warnings.push(format!("attention: the supervisor's turn: {error}"));
@@ -202,13 +204,20 @@ pub(super) fn attention() -> Result<Value, String> {
     };
     // Without its transcript (a control plane on another host than the
     // engine's), the screen tail stored with its judgement stands in for
-    // what it said: its `For the owner:` lines are the lines listed.
-    let read = said
-        .clone()
-        .or_else(|| supervisor.and_then(|facts| screen_said(facts, Some(&turn))));
+    // what it said: its `For the owner:` lines are the lines listed. The
+    // shared selector makes the same `said.or_else(screen)` choice as the
+    // coord-view projection and runs the one redaction pass over every
+    // line, so the `for_owner` JSON below never carries raw transcript
+    // secrets (issue #433).
+    let read = select_supervisor_said(transcript_said.clone(), &turn, supervisor);
+    // The question keeps reading the transcript Said directly (its reply
+    // and `HUMAN:` line), exactly as before: with no readable transcript
+    // `transcript_said` is `None` and `question` falls back to the
+    // judgement's screen tail and Observer question.
     let question = supervisor
         .and_then(|facts| {
-            asks(facts).map(|observation| question(facts, observation, &turn, said.as_ref()))
+            asks(facts)
+                .map(|observation| question(facts, observation, &turn, transcript_said.as_ref()))
         })
         .unwrap_or(Value::Null);
     let for_owner = owner_notes(
@@ -905,11 +914,11 @@ fn screen_said(facts: &Facts, turn: Option<&Value>) -> Option<Said> {
 /// [`crate::coord_view::CoordinatorView::read`] never fails because a
 /// transcript file is missing (the control plane may run on another host
 /// than the engine's). All line parsing stays in [`said`] /
-/// [`screen_said`] and their [`owner_lines`]; this helper only selects
-/// which of the two existing reads stands and projects the words, masking
-/// every projected line with [`spawn_core::redact::redact`] so raw
-/// transcript secrets never enter the context store or
-/// `spawn_commands.action`.
+/// [`screen_said`] and their [`owner_lines`]; the shared
+/// [`select_supervisor_said`] only chooses which of the two existing reads
+/// stands and masks every projected line with
+/// [`spawn_core::redact::redact`], so raw transcript secrets never enter
+/// the context store or `spawn_commands.action`.
 pub(crate) fn supervisor_owner_lines(store: &spawn_postgres::PostgresStore) -> Vec<String> {
     // The supervisor's facts are the same `dispatch_facts` rows the
     // attention pass reads; parsed without the pass's `check` so a row
@@ -942,22 +951,47 @@ fn supervisor_owner_lines_from(turn: &Value, supervisor: Option<&Facts>) -> Vec<
     )
 }
 
-/// Pure selector behind [`supervisor_owner_lines_from`]: chooses the
-/// transcript's [`Said`] when readable, otherwise the judgement's
-/// [`screen_said`], and masks each projected line with
-/// [`spawn_core::redact::redact`] so unredacted secrets cannot reach the
-/// context store or `spawn_commands.action`.
+/// The one selection both the `GET /api/attention` handler ([`attention`])
+/// and the coord-view projection ([`supervisor_owner_lines_select`]) make
+/// for the supervisor's `For the owner:` lines: the transcript tail's
+/// [`Said`] when its bytes can be read here, otherwise the judgement's
+/// screen tail ([`screen_said`]) from its last prompt. Precedence is
+/// `transcript_said.or_else(screen)`: a readable transcript wins even when
+/// it carried no owner line, so its empty list is returned unchanged and
+/// the screen tail is never consulted. Every `for_owner` text is masked
+/// with [`spawn_core::redact::redact`] in this single shared place, so
+/// both `attention`'s `owner_notes`/[`owner_note`] JSON and the
+/// coord-view words receive redacted strings; `at_ms` and `current` are
+/// untouched, and `named_tasks`/[`review_ask`] still read task ids and
+/// short commit prefixes (`task 612`, `deploy ffc9fe7`) because those are
+/// not credential shapes (issue #433).
+fn select_supervisor_said(
+    transcript_said: Option<Said>,
+    turn: &Value,
+    supervisor: Option<&Facts>,
+) -> Option<Said> {
+    let mut selected =
+        transcript_said.or_else(|| supervisor.and_then(|facts| screen_said(facts, Some(turn))));
+    if let Some(said) = selected.as_mut() {
+        for (words, _at_ms) in &mut said.for_owner {
+            *words = spawn_core::redact::redact(words);
+        }
+    }
+    selected
+}
+
+/// Pure projection behind [`supervisor_owner_lines_from`]: the shared
+/// [`select_supervisor_said`] choice, including its one redaction pass,
+/// mapped to the plain words the coordinator view folds into its context.
 fn supervisor_owner_lines_select(
     transcript_said: Option<Said>,
     turn: &Value,
     supervisor: Option<&Facts>,
 ) -> Vec<String> {
-    let read =
-        transcript_said.or_else(|| supervisor.and_then(|facts| screen_said(facts, Some(turn))));
-    read.map_or_else(Vec::new, |said| {
+    select_supervisor_said(transcript_said, turn, supervisor).map_or_else(Vec::new, |said| {
         said.for_owner
             .into_iter()
-            .map(|(words, _at_ms)| spawn_core::redact::redact(&words))
+            .map(|(words, _at_ms)| words)
             .collect()
     })
 }
