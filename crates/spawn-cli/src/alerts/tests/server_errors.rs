@@ -1,29 +1,41 @@
 #![cfg(test)]
-//! Tests for the `server_error` alert condition (issue #444 §3): spool
-//! tailing, aggregation, Fire/Update/Clear transitions, the quiet window,
-//! the newer-build supersede, restart seeding with tail reconciliation,
-//! rotation reset and test-temp hygiene.
+//! Tests for the `server_error` alert condition (issue #444, R2): the
+//! four-part episode keys with recurrence re-fire, immutable seed
+//! watermarks and same-ms counting, the `(dev, ino, offset)` rotation drain
+//! from `<spool>.1`, raw-byte carry with UTF-8 split and the 64 KiB junk
+//! cap, the 256-shape overflow bucket, explicit sync/retry at EOF, the
+//! quiet-only clear (the racy newer-build auto-clear is gone), redaction
+//! evidence and test-temp hygiene.
 
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
+use spawn_core::port::StoreError;
 use spawn_core::server_error::{ServerErrorRecord, Service, Spool, build_record};
 
-use super::super::server_errors::{BuildSeen, ServerErrorAgg};
-use super::super::state::Row;
+use super::super::server_errors::{
+    EpisodeSync, MAX_SHAPES_PER_SERVICE, OVERFLOW_FINGERPRINT, SpoolWatch, episode_key,
+    parse_episode_key, read_spool_appended,
+};
 use super::super::{Event, Monitor, Settings};
 use super::{commit, decided, fires, monitor, settings};
 
 const FP_A: &str = "0123456789abcdef";
 const FP_B: &str = "fedcba9876543210";
-const KEY_A: &str = "server_error:serve:0123456789abcdef";
-const KEY_B: &str = "server_error:node-gateway:fedcba9876543210";
-const KEY_B_SERVE: &str = "server_error:serve:fedcba9876543210";
+/// The four-part key for the FP_A episode whose first record is at 1 000 ms.
+const KEY_A: &str = "server_error:serve:0123456789abcdef:1000";
+/// The four-part key for the gateway FP_B episode whose first record is at
+/// 1 001 ms.
+const KEY_B: &str = "server_error:node-gateway:fedcba9876543210:1001";
+/// The legacy three-part R1 key, accepted for seeded-row alignment.
+const KEY_A_LEGACY: &str = "server_error:serve:0123456789abcdef";
 
 /// A unique spool path under the process temp directory, removed with its
-/// rotation backup when the guard drops.
+/// rotation backup and advisory lock when the guard drops.
 struct TempSpool {
     path: PathBuf,
 }
@@ -34,7 +46,7 @@ impl TempSpool {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
         let path = std::env::temp_dir().join(format!(
-            "server-error-alerts-{tag}-{}-{nanos}.jsonl",
+            "server-error-alerts-r2-{tag}-{}-{nanos}.jsonl",
             std::process::id()
         ));
         Self { path }
@@ -47,12 +59,17 @@ impl TempSpool {
     fn backup(&self) -> PathBuf {
         PathBuf::from(format!("{}.1", self.path.display()))
     }
+
+    fn lock(&self) -> PathBuf {
+        PathBuf::from(format!("{}.lock", self.path.display()))
+    }
 }
 
 impl Drop for TempSpool {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_file(self.backup());
+        let _ = fs::remove_file(self.lock());
     }
 }
 
@@ -108,10 +125,41 @@ fn read_decided(monitor: &mut Monitor, now: i64) -> Vec<Event> {
     decided(monitor, events)
 }
 
-/// One record fires one aggregated alert; later records of the same shape
-/// update the open alert instead of firing again.
+fn raw_line(service: &str, fingerprint: &str, at_ms: i64, marker: &str) -> Vec<u8> {
+    format!(
+        r#"{{"service":"{service}","route":"/r","status":500,"fingerprint":"{fingerprint}","summary":"{marker}","at_ms":{at_ms},"build_sha":null}}"#
+    )
+    .into_bytes()
+}
+
+/// Episode keys are the four-part form and the parser accepts the legacy
+/// three-part shape key for upgrade alignment.
 #[test]
-fn one_shape_fires_once_and_grows_by_update() {
+fn episode_key_round_trips_and_parses_legacy_keys() {
+    let key = episode_key(Service::SpawnServe, FP_A, 1_000);
+    assert_eq!(key, KEY_A);
+    assert_eq!(
+        parse_episode_key(&key),
+        Some((Service::SpawnServe, FP_A.to_owned(), Some(1_000)))
+    );
+    assert_eq!(
+        parse_episode_key(KEY_A_LEGACY),
+        Some((Service::SpawnServe, FP_A.to_owned(), None))
+    );
+    assert_eq!(
+        parse_episode_key("server_error:node-gateway:fedcba9876543210:2000"),
+        Some((Service::SpawnNodeGateway, FP_B.to_owned(), Some(2_000)))
+    );
+    assert!(parse_episode_key("other:serve:abc:1").is_none());
+    assert!(parse_episode_key("server_error:unknown-svc:abc:1").is_none());
+    assert!(parse_episode_key("server_error:serve:abc:not-a-time").is_none());
+    assert!(parse_episode_key("server_error:serve:abc:1:extra").is_none());
+}
+
+/// One episode fires one four-part key; later records of the same shape
+/// inside the quiet window update the open episode instead of firing again.
+#[test]
+fn one_episode_fires_once_and_grows_by_update() {
     let tmp = TempSpool::new("aggregate");
     write_spool(
         tmp.path(),
@@ -143,9 +191,10 @@ fn one_shape_fires_once_and_grows_by_update() {
     assert_eq!(key, KEY_A);
     assert_eq!(*kind, "server_error");
     assert_eq!(subject, "serve");
-    assert!(!notice);
+    assert!(!*notice);
     assert_eq!(evidence["service"], "serve");
     assert_eq!(evidence["fingerprint"], FP_A);
+    assert_eq!(evidence["episode_key"], KEY_A);
     assert_eq!(evidence["count"], 1);
     assert_eq!(evidence["first_at_ms"], 1_000);
     assert_eq!(evidence["last_at_ms"], 1_000);
@@ -154,9 +203,15 @@ fn one_shape_fires_once_and_grows_by_update() {
     assert_eq!(evidence["sample"], "database connection refused");
     assert_eq!(evidence["build_sha"], "sha-one");
     assert_eq!(evidence["reading_ms"], 1_000);
+    assert!(!evidence["overflow"].as_bool().unwrap_or(true));
     assert!(text.contains("serve server error 500 on /api/things"));
     assert!(text.contains("fingerprint 0123456789abcdef"));
     commit(&mut monitor, &events);
+    assert_eq!(
+        monitor.server_episodes[KEY_A].sync,
+        EpisodeSync::Dirty,
+        "the harness commit bypasses the flush hook"
+    );
 
     // Two more occurrences of the same shape in the next read.
     write_spool(
@@ -183,7 +238,11 @@ fn one_shape_fires_once_and_grows_by_update() {
         ],
     );
     let events = read_decided(&mut monitor, 2_001);
-    assert_eq!(events.len(), 1, "one update per touched shape: {events:?}");
+    assert_eq!(
+        events.len(),
+        1,
+        "one update per touched episode: {events:?}"
+    );
     assert!(
         matches!(&events[0], Event::Update { key, evidence, .. }
             if key == KEY_A && evidence["count"] == 3 && evidence["last_at_ms"] == 2_001),
@@ -193,11 +252,12 @@ fn one_shape_fires_once_and_grows_by_update() {
     assert!(monitor.known[KEY_A].open());
     assert_eq!(monitor.known[KEY_A].evidence["count"], 3);
 
-    // A third read with no new lines emits nothing.
+    // A third read with no new lines emits nothing (and still runs the
+    // derivation, proving EOF ticks are harmless).
     assert!(read(&mut monitor, 3_000).is_empty());
 }
 
-/// Different fingerprints and different services are separate keys, emitted
+/// Different fingerprints and services are distinct episode keys, emitted
 /// in sorted key order.
 #[test]
 fn distinct_shapes_and_services_fire_distinct_keys() {
@@ -225,11 +285,13 @@ fn distinct_shapes_and_services_fire_distinct_keys() {
     assert!(monitor.known.contains_key(KEY_B));
 }
 
-/// The quiet window clears an open shape only once its newest record is at
-/// least `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` old.
+/// The quiet window clears an open episode only once its newest record is at
+/// least `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` old; the clear is decided on
+/// a normal EOF reading tick.
 #[test]
 fn quiet_clear_holds_before_the_window_and_clears_at_it() {
     let tmp = TempSpool::new("quiet");
+    let key = episode_key(Service::SpawnServe, FP_A, 1_000_000);
     write_spool(
         tmp.path(),
         &[record(
@@ -244,191 +306,138 @@ fn quiet_clear_holds_before_the_window_and_clears_at_it() {
     );
     let mut monitor = monitor_for(tmp.path());
     let fired = read_decided(&mut monitor, 1_000_000);
+    assert_eq!(fires(&fired), [key.as_str()]);
     commit(&mut monitor, &fired);
 
-    let mut early = Vec::new();
-    monitor.quiet_server_errors(1_000_000 + 1_799_999, &mut early);
-    assert!(early.is_empty(), "inside the quiet window: {early:?}");
+    // Inside the window, even with an EOF read, nothing is decided.
+    assert!(
+        read_decided(&mut monitor, 1_000_000 + 1_799_999).is_empty(),
+        "inside the quiet window"
+    );
 
-    let mut due = Vec::new();
-    monitor.quiet_server_errors(1_000_000 + 1_800_000, &mut due);
-    let cleared = decided(&monitor, due);
+    // At the boundary the EOF tick derives the Clear.
+    let cleared = read_decided(&mut monitor, 1_000_000 + 1_800_000);
     assert_eq!(cleared.len(), 1, "{cleared:?}");
     assert!(
-        matches!(&cleared[0], Event::Clear { key, evidence }
-            if key == KEY_A
+        matches!(&cleared[0], Event::Clear { key: clear_key, evidence }
+            if clear_key == &key
                 && evidence["reason"] == "quiet"
                 && evidence["quiet_secs"] == 1800
                 && evidence["quiet_threshold_secs"] == 1800
-                && evidence["last_at_ms"] == 1_000_000),
+                && evidence["episode_key"] == key
+                && evidence["last_at_ms"] == 1_000_000
+                && evidence["count"] == 1),
         "{cleared:?}"
     );
     commit(&mut monitor, &cleared);
-    assert!(!monitor.known[KEY_A].open());
+    assert!(!monitor.known[&key].open());
 
     // The cleared row is not cleared again.
-    let mut again = Vec::new();
-    monitor.quiet_server_errors(1_000_000 + 1_800_001, &mut again);
-    assert!(again.is_empty());
+    assert!(read(&mut monitor, 1_000_000 + 1_800_001).is_empty());
 }
 
-/// A newer build observed for the service clears an older-build shape whose
-/// last occurrence predates the newer build's record; the newer shape itself
-/// and a same-shape recurrence on the new build stay open.
+/// P1#1: after a quiet clear, a later recurrence is a NEW four-part episode
+/// key and fires a second alert row, including across the in-memory state.
 #[test]
-fn newer_build_supersedes_only_stale_older_shapes() {
-    let tmp = TempSpool::new("build");
+fn recurrence_after_quiet_clear_fires_as_distinct_episode() {
+    let tmp = TempSpool::new("recur");
+    let first_key = episode_key(Service::SpawnServe, FP_A, 1_000_000);
+    let recurrence_key = episode_key(Service::SpawnServe, FP_A, 3_000_000);
     write_spool(
         tmp.path(),
         &[record(
             Service::SpawnServe,
             FP_A,
-            "/old-route",
+            "/q",
             500,
-            "old build failure",
-            1_000,
-            Some("oldbuild"),
+            "first episode",
+            1_000_000,
+            None,
         )],
     );
     let mut monitor = monitor_for(tmp.path());
-    let fired = read_decided(&mut monitor, 1_000);
+    let fired = read_decided(&mut monitor, 1_000_000);
     commit(&mut monitor, &fired);
+    let cleared = read_decided(&mut monitor, 2_800_000);
+    assert_eq!(cleared.len(), 1);
+    commit(&mut monitor, &cleared);
+    assert!(!monitor.known[&first_key].open());
 
-    // A different shape from the new build, later.
+    // The same shape recurs after the quiet gap.
     write_spool(
         tmp.path(),
         &[record(
             Service::SpawnServe,
-            FP_B,
-            "/new-route",
+            FP_A,
+            "/q",
             500,
-            "new build failure",
-            2_000,
-            Some("newbuild"),
+            "recurring episode",
+            3_000_000,
+            None,
         )],
     );
-    let fired_new = read_decided(&mut monitor, 2_000);
-    assert_eq!(fires(&fired_new), [KEY_B_SERVE]);
-    commit(&mut monitor, &fired_new);
+    let events = read_decided(&mut monitor, 3_000_000);
+    assert_eq!(fires(&events), [recurrence_key.as_str()], "{events:?}");
+    commit(&mut monitor, &events);
 
-    let mut clears = Vec::new();
-    monitor.supersede_server_errors(2_000, &mut clears);
-    let cleared = decided(&monitor, clears);
-    assert_eq!(cleared.len(), 1, "{cleared:?}");
-    assert!(
-        matches!(&cleared[0], Event::Clear { key, evidence }
-            if key == KEY_A
-                && evidence["reason"] == "newer_build"
-                && evidence["previous_build_sha"] == "oldbuild"
-                && evidence["build_sha"] == "newbuild"),
-        "{cleared:?}"
+    assert!(monitor.known.contains_key(&first_key));
+    assert!(monitor.known.contains_key(&recurrence_key));
+    assert!(!monitor.known[&first_key].open());
+    assert!(monitor.known[&recurrence_key].open());
+    let first = &monitor.server_episodes[&first_key];
+    let second = &monitor.server_episodes[&recurrence_key];
+    assert_eq!(first.first_at_ms, 1_000_000);
+    assert_eq!(second.first_at_ms, 3_000_000);
+    assert_eq!(second.count, 1);
+    assert_eq!(
+        monitor.server_shape_current[&("serve".to_owned(), FP_A.to_owned())],
+        recurrence_key
     );
-    commit(&mut monitor, &cleared);
-    assert!(!monitor.known[KEY_A].open());
-    assert!(monitor.known[KEY_B_SERVE].open());
+}
 
-    // A recurrence of the old shape's fingerprint on the NEW build updates
-    // it (while open) and is not superseded: its own build is the newest.
-    let tmp2 = TempSpool::new("samebuild");
+/// P2#2: with no seeded watermark, two records sharing a millisecond both
+/// count into the one episode (the startup dedup must not move a cursor).
+#[test]
+fn fresh_monitor_counts_two_same_millisecond_records() {
+    let tmp = TempSpool::new("same-ms");
     write_spool(
-        tmp2.path(),
+        tmp.path(),
         &[
-            record(
-                Service::SpawnServe,
-                FP_A,
-                "/r",
-                500,
-                "same shape",
-                1_000,
-                Some("oldbuild"),
-            ),
-            record(
-                Service::SpawnServe,
-                FP_A,
-                "/r",
-                500,
-                "same shape",
-                2_000,
-                Some("newbuild"),
-            ),
+            record(Service::SpawnServe, FP_A, "/j", 500, "one", 1_000, None),
+            record(Service::SpawnServe, FP_A, "/j", 500, "two", 1_000, None),
         ],
     );
-    let mut monitor2 = monitor_for(tmp2.path());
-    let events = read_decided(&mut monitor2, 2_000);
-    commit(&mut monitor2, &events);
-    let mut clears = Vec::new();
-    monitor2.supersede_server_errors(2_000, &mut clears);
-    assert!(
-        clears.is_empty(),
-        "same-shape new build must not clear: {clears:?}"
-    );
+    let mut monitor = monitor_for(tmp.path());
+    let events = read_decided(&mut monitor, 1_000);
+    assert_eq!(fires(&events), [KEY_A]);
+    let Event::Fire { evidence, .. } = &events[0] else {
+        panic!("one fire: {events:?}");
+    };
+    assert_eq!(evidence["count"], 2);
+    assert_eq!(evidence["first_at_ms"], 1_000);
+    assert_eq!(evidence["last_at_ms"], 1_000);
 }
 
-/// The time guard: a newer SHA whose newest record does not postdate the
-/// shape's last occurrence must not supersede it.
+/// P1#1/P2#2: restart seeding loads open episodes AND every cleared
+/// generation's last time as an immutable per-shape watermark. The first
+/// tail read skips overlap records at or below the watermark; a cleared
+/// shape's later recurrence creates a fresh episode and fires.
 #[test]
-fn supersede_requires_the_newer_record_after_the_shape() {
-    let mut monitor = monitor();
-    monitor.known.insert(
-        KEY_A.to_owned(),
-        Row {
-            kind: "server_error".to_owned(),
-            subject: "serve".to_owned(),
-            state: "open".to_owned(),
-            evidence: json!({"reading_ms": 0}),
-            fired_event_id: 1,
-            fired_at_ms: 0,
-        },
-    );
-    monitor.server_errors.insert(
-        KEY_A.to_owned(),
-        ServerErrorAgg {
-            service: Service::SpawnServe,
-            fingerprint: FP_A.to_owned(),
-            count: 3,
-            first_at_ms: 1_000,
-            last_at_ms: 5_000,
-            route: "/x".to_owned(),
-            status: 500,
-            sample: "old".to_owned(),
-            build_sha: Some("oldbuild".to_owned()),
-        },
-    );
-    monitor.server_builds.insert(
-        "serve".to_owned(),
-        BuildSeen {
-            sha: "newbuild".to_owned(),
-            at_ms: 4_000,
-        },
-    );
-
-    let mut out = Vec::new();
-    monitor.supersede_server_errors(6_000, &mut out);
-    assert!(
-        out.is_empty(),
-        "newer build record predates the shape: {out:?}"
-    );
-
-    monitor.server_builds.get_mut("serve").unwrap().at_ms = 6_000;
-    let mut out = Vec::new();
-    monitor.supersede_server_errors(6_000, &mut out);
-    assert_eq!(out.len(), 1);
-    assert!(matches!(&out[0], Event::Clear { key, .. } if key == KEY_A));
-}
-
-/// A restart seeds the aggregates from the alert rows; the first tail read's
-/// overlap records (at or before the seeded last time) are not counted twice,
-/// while a genuinely newer record grows the aggregate and updates the row.
-#[test]
-fn seed_rebuilds_aggregates_and_reconciles_the_tail_without_double_count() {
+#[allow(clippy::too_many_lines)] // seed rows + overlap/recurrence/event-order assertions
+fn seed_watermarks_dedup_overlap_and_cleared_recurrence_refires() {
+    let open_key = episode_key(Service::SpawnServe, FP_A, 1_000);
+    let cleared_key = episode_key(Service::SpawnNodeGateway, FP_B, 1_000);
+    // The recurrence is newer than the seeded open episode's new record
+    // (6 000 ms), so at the open episode's quiet boundary only it clears.
+    let recurrence_key = episode_key(Service::SpawnNodeGateway, FP_B, 6_100);
     let rows = json!([
-        {"key": KEY_A, "kind": "server_error", "subject": "serve", "state": "open",
+        {"key": open_key, "kind": "server_error", "subject": "serve", "state": "open",
          "fired_event_id": 11, "fired_at_ms": 0,
          "evidence": {"service": "serve", "fingerprint": FP_A, "count": 7,
                       "first_at_ms": 1_000, "last_at_ms": 5_000, "route": "/seed",
                       "status": 500, "sample": "seed sample", "build_sha": "oldbuild",
                       "reading_ms": 5_000}},
-        {"key": KEY_B, "kind": "server_error", "subject": "node-gateway", "state": "cleared",
+        {"key": cleared_key, "kind": "server_error", "subject": "node-gateway", "state": "cleared",
          "fired_event_id": 12, "fired_at_ms": 0,
          "evidence": {"service": "node-gateway", "fingerprint": FP_B, "count": 2,
                       "first_at_ms": 1_000, "last_at_ms": 2_000, "route": "/jobs",
@@ -441,21 +450,28 @@ fn seed_rebuilds_aggregates_and_reconciles_the_tail_without_double_count() {
     let mut monitor = monitor_for(tmp.path());
     monitor.seed_rows(&rows);
 
-    assert_eq!(monitor.server_errors[KEY_A].count, 7);
-    assert_eq!(monitor.server_errors[KEY_A].last_at_ms, 5_000);
-    assert_eq!(monitor.server_builds["serve"].sha, "oldbuild");
-    assert_eq!(monitor.server_builds["serve"].at_ms, 5_000);
-    // The cleared gateway row is seeded too but bounds skip it.
-    let mut clears = Vec::new();
-    monitor.quiet_server_errors(i64::MAX / 2, &mut clears);
+    // The open row rebuilds an episode; the cleared row sets only a watermark.
+    let open_episode = &monitor.server_episodes[&open_key];
+    assert_eq!(open_episode.count, 7);
+    assert_eq!(open_episode.last_at_ms, 5_000);
+    assert_eq!(open_episode.seed_last_at_ms, Some(5_000));
+    assert_eq!(open_episode.sync, EpisodeSync::Synced);
+    assert!(!monitor.server_episodes.contains_key(&cleared_key));
     assert_eq!(
-        clears.len(),
-        1,
-        "only the open server_error clears: {clears:?}"
+        monitor.server_seed_watermarks[&("serve".to_owned(), FP_A.to_owned())],
+        5_000
     );
-    assert!(matches!(&clears[0], Event::Clear { key, .. } if key == KEY_A));
+    assert_eq!(
+        monitor.server_seed_watermarks[&("node-gateway".to_owned(), FP_B.to_owned())],
+        2_000
+    );
+    assert_eq!(
+        monitor.server_shape_current[&("serve".to_owned(), FP_A.to_owned())],
+        open_key
+    );
 
-    // The tail contains the seeded last record (overlap) and one newer one.
+    // Tail: the seeded last record (overlap) plus one genuinely newer record
+    // for the open shape, and an overlap + recurrence for the cleared shape.
     write_spool(
         tmp.path(),
         &[
@@ -477,122 +493,369 @@ fn seed_rebuilds_aggregates_and_reconciles_the_tail_without_double_count() {
                 6_000,
                 Some("oldbuild"),
             ),
+            record(
+                Service::SpawnNodeGateway,
+                FP_B,
+                "/jobs",
+                500,
+                "gateway boom",
+                2_000,
+                None,
+            ),
+            record(
+                Service::SpawnNodeGateway,
+                FP_B,
+                "/jobs",
+                500,
+                "gateway recurrence",
+                6_100,
+                None,
+            ),
         ],
     );
     let events = read_decided(&mut monitor, 6_000);
+    // The open episode updates once (count 8); the cleared shape's
+    // recurrence fires a fresh episode.
+    let fires = fires(&events);
+    assert_eq!(
+        fires,
+        [recurrence_key.as_str()],
+        "fresh recurrence fire: {events:?}"
+    );
+    let updates: Vec<&Event> = events
+        .iter()
+        .filter(|event| matches!(event, Event::Update { .. }))
+        .collect();
+    assert_eq!(
+        updates.len(),
+        1,
+        "one update for the seeded open episode: {events:?}"
+    );
+    assert!(
+        matches!(&updates[0], Event::Update { key, evidence, .. }
+            if key == &open_key && evidence["count"] == 8 && evidence["last_at_ms"] == 6_000),
+        "{events:?}"
+    );
+    assert_eq!(monitor.server_episodes[&recurrence_key].count, 1);
+    commit(&mut monitor, &events);
+
+    // The seeded open episode still clears through the quiet window on a
+    // later EOF tick (no newer-build auto-clear exists anymore).
+    let cleared = read_decided(&mut monitor, 6_000 + 1_800_000);
+    assert_eq!(cleared.len(), 1, "{cleared:?}");
+    assert!(matches!(&cleared[0], Event::Clear { key, .. } if key == &open_key));
+    commit(&mut monitor, &cleared);
+    assert!(!monitor.known[&open_key].open());
+}
+
+/// A legacy three-part R1 seed key keeps aligning with the store: overlap is
+/// deduped and the newer record updates the SAME legacy key.
+#[test]
+fn legacy_three_part_seed_key_keeps_alignment() {
+    let rows = json!([
+        {"key": KEY_A_LEGACY, "kind": "server_error", "subject": "serve", "state": "open",
+         "fired_event_id": 21, "fired_at_ms": 0,
+         "evidence": {"service": "serve", "fingerprint": FP_A, "count": 3,
+                      "first_at_ms": 1_000, "last_at_ms": 4_000, "route": "/old",
+                      "status": 500, "sample": "old", "build_sha": null,
+                      "reading_ms": 4_000}},
+    ]);
+    let tmp = TempSpool::new("legacy-seed");
+    let mut monitor = monitor_for(tmp.path());
+    monitor.seed_rows(&rows);
+    assert_eq!(monitor.server_episodes[KEY_A_LEGACY].key, KEY_A_LEGACY);
+
+    write_spool(
+        tmp.path(),
+        &[
+            record(Service::SpawnServe, FP_A, "/old", 500, "old", 4_000, None),
+            record(Service::SpawnServe, FP_A, "/old", 500, "new", 4_100, None),
+        ],
+    );
+    let events = read_decided(&mut monitor, 4_100);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        matches!(&events[0], Event::Update { key, evidence, .. }
+            if key == KEY_A_LEGACY && evidence["count"] == 4 && evidence["last_at_ms"] == 4_100),
+        "{events:?}"
+    );
+}
+
+/// P1#5: on rotation, the reader drains the saved `[offset..]` tail from
+/// `<spool>.1` when that backup carries the saved `(dev, ino)` identity, in
+/// line order, before reading the new active generation.
+#[test]
+fn rotation_drains_unread_tail_of_matching_backup_before_new_active() {
+    let tmp = TempSpool::new("rot-drain");
+    let path = tmp.path().to_path_buf();
+    let mut first = raw_line("serve", "aaaa", 2, "line-two");
+    let mut second = raw_line("serve", "aaaa", 3, "line-three");
+    let mut all = raw_line("serve", "aaaa", 1, "line-one");
+    all.push(b'\n');
+    first.push(b'\n');
+    second.push(b'\n');
+    fs::write(&path, [all, first, second].concat()).unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let first_newline = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+
+    let mut watch = SpoolWatch::new();
+    watch.seated = true;
+    watch.dev = metadata.dev();
+    watch.ino = metadata.ino();
+    watch.offset = first_newline as u64;
+
+    fs::rename(&path, tmp.backup()).unwrap();
+    let active_line = raw_line("node-gateway", FP_B, 9, "after-rotation");
+    fs::write(&path, [active_line, b"\n".to_vec()].concat()).unwrap();
+
+    let read = read_spool_appended(&path, &mut watch)
+        .unwrap()
+        .expect("a read happened");
+    assert_eq!(read.lines.len(), 3, "backup tail then new active: {read:?}");
+    assert!(read.lines[0].contains("\"at_ms\":2"), "{}", read.lines[0]);
+    assert!(read.lines[1].contains("\"at_ms\":3"), "{}", read.lines[1]);
+    assert!(read.lines[2].contains("\"at_ms\":9"), "{}", read.lines[2]);
+    assert_eq!(watch.ino, fs::metadata(&path).unwrap().ino());
+    assert_eq!(watch.dev, fs::metadata(&path).unwrap().dev());
+}
+
+/// P1#5: a sibling `.1` whose identity does not match the cursor is a stale
+/// generation and must not be drained; only the new active file is read.
+#[test]
+fn rotation_skips_backup_when_identity_does_not_match_cursor() {
+    let tmp = TempSpool::new("rot-stale");
+    let path = tmp.path().to_path_buf();
+    let old = raw_line("serve", FP_A, 1, "old");
+    fs::write(&path, [old, b"\n".to_vec()].concat()).unwrap();
+
+    let mut watch = SpoolWatch::new();
+    watch.seated = true;
+    watch.dev = 0;
+    watch.ino = 0;
+    watch.offset = 0;
+
+    fs::rename(&path, tmp.backup()).unwrap();
+    let new = raw_line("serve", FP_A, 9, "new-active");
+    fs::write(&path, [new, b"\n".to_vec()].concat()).unwrap();
+
+    let read = read_spool_appended(&path, &mut watch)
+        .unwrap()
+        .expect("a read happened");
+    assert_eq!(read.lines.len(), 1);
+    assert!(read.lines[0].contains("\"at_ms\":9"), "{}", read.lines[0]);
+}
+
+/// P2#3: partial UTF-8 is kept as raw bytes across reads and decoded only
+/// once the newline completes the line; a newline-free carry over 64 KiB is
+/// discarded as oversized junk and resynchronizes at the next newline.
+#[test]
+fn byte_carry_keeps_split_utf8_and_caps_oversized_junk() {
+    let tmp = TempSpool::new("carry");
+    let path = tmp.path().to_path_buf();
+    // `é` is U+00E9 = 0xC3 0xA9; split the two bytes across reads.
+    fs::write(&path, b"hello-\xc3").unwrap();
+    let mut watch = SpoolWatch::new();
+    let first = read_spool_appended(&path, &mut watch)
+        .unwrap()
+        .expect("read");
+    assert!(first.lines.is_empty());
+    assert_eq!(&watch.carry[..], b"hello-\xc3");
+
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(b"\xa9\nworld\n").unwrap();
+    drop(file);
+    let second = read_spool_appended(&path, &mut watch)
+        .unwrap()
+        .expect("read");
+    assert_eq!(second.lines, vec!["hello-é".to_owned(), "world".to_owned()]);
+
+    let capped = TempSpool::new("carry-cap");
+    let capped_path = capped.path().to_path_buf();
+    fs::write(&capped_path, vec![b'x'; 64 * 1024 + 10]).unwrap();
+    let mut capped_watch = SpoolWatch::new();
+    let junk_read = read_spool_appended(&capped_path, &mut capped_watch)
+        .unwrap()
+        .expect("read");
+    assert!(junk_read.lines.is_empty());
+    assert!(
+        capped_watch.carry.is_empty(),
+        "oversized carry is discarded"
+    );
+
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&capped_path)
+        .unwrap();
+    file.write_all(b"after\n").unwrap();
+    drop(file);
+    let after = read_spool_appended(&capped_path, &mut capped_watch)
+        .unwrap()
+        .expect("read");
+    assert_eq!(after.lines, vec!["after".to_owned()]);
+}
+
+/// P1#8: at most 256 distinct normal shapes per service get episodes; the
+/// 257th and later excess shapes fold into one bounded `overflow` episode,
+/// which keeps growing on subsequent batches.
+#[test]
+fn shape_cap_routes_excess_into_one_overflow_episode() {
+    assert_eq!(MAX_SHAPES_PER_SERVICE, 256);
+    let tmp = TempSpool::new("cap");
+    let mut records = Vec::new();
+    // Indices 0..=255 are the 256 admitted normal shapes; index 256 is the
+    // 257th distinct shape and folds into the overflow bucket.
+    for index in 0..=MAX_SHAPES_PER_SERVICE {
+        let fingerprint = format!("{index:016x}");
+        records.push(record(
+            Service::SpawnServe,
+            &fingerprint,
+            &format!("/shape/{index}"),
+            500,
+            &format!("shape {index}"),
+            1_000,
+            None,
+        ));
+    }
+    write_spool(tmp.path(), &records);
+    let mut monitor = monitor_for(tmp.path());
+    let events = read_decided(&mut monitor, 1_000);
+
+    let fire_keys = fires(&events);
+    let overflow_key = episode_key(Service::SpawnServe, OVERFLOW_FINGERPRINT, 1_000);
+    assert_eq!(fire_keys.len(), MAX_SHAPES_PER_SERVICE + 1);
+    assert!(
+        fire_keys.contains(&overflow_key.as_str()),
+        "the excess bucket fires: {fire_keys:?}"
+    );
+    let normal_fires = fire_keys
+        .iter()
+        .filter(|key| !key.contains(&format!(":{OVERFLOW_FINGERPRINT}:")))
+        .count();
+    assert_eq!(normal_fires, MAX_SHAPES_PER_SERVICE);
+    let overflow = &monitor.server_episodes[&overflow_key];
+    assert!(overflow.overflow);
+    assert_eq!(overflow.count, 1);
+    assert_eq!(
+        monitor.server_episodes.len(),
+        MAX_SHAPES_PER_SERVICE + 1,
+        "one episode per normal shape plus the single overflow bucket"
+    );
+    commit(&mut monitor, &events);
+
+    // Three more brand-new shapes in a later batch all join the SAME
+    // overflow episode and produce exactly one Update.
+    let mut later = Vec::new();
+    for index in (MAX_SHAPES_PER_SERVICE + 1)..(MAX_SHAPES_PER_SERVICE + 4) {
+        let fingerprint = format!("{index:016x}");
+        later.push(record(
+            Service::SpawnServe,
+            &fingerprint,
+            &format!("/shape/{index}"),
+            500,
+            &format!("shape {index}"),
+            2_000,
+            None,
+        ));
+    }
+    write_spool(tmp.path(), &later);
+    let events = read_decided(&mut monitor, 2_000);
     assert_eq!(
         events.len(),
         1,
-        "the grown open shape updates once: {events:?}"
+        "only the overflow bucket updates: {events:?}"
     );
     assert!(
         matches!(&events[0], Event::Update { key, evidence, .. }
-            if key == KEY_A && evidence["count"] == 8 && evidence["last_at_ms"] == 6_000),
-        "overlap must not double count: {events:?}"
+            if key == &overflow_key && evidence["count"] == 4 && evidence["overflow"] == true),
+        "{events:?}"
     );
+    assert_eq!(monitor.server_episodes[&overflow_key].count, 4);
+    // The cap still bounds normal episodes at 256.
+    let normal = monitor
+        .server_episodes
+        .values()
+        .filter(|episode| !episode.overflow)
+        .count();
+    assert_eq!(normal, MAX_SHAPES_PER_SERVICE);
 }
 
-/// A missing spool is silent (no events, no loop lines); once it appears the
-/// next read tails it. A rotation/rename to `<file>.1` resets the cursor and
-/// reads the new active file from its start.
+/// P1#6: a transient store failure leaves the episode Dirty and the event is
+/// regenerated on the next tick even at spool EOF; a later Ok moves the
+/// marker to Synced. The same retry applies to the quiet Clear.
 #[test]
-fn missing_then_rotated_spool_is_handled_silently() {
-    let tmp = TempSpool::new("rotate");
-    let missing = TempSpool::new("never-created");
-    let mut monitor = monitor_for(missing.path());
-    let mut out = Vec::new();
-    let mut lines = Vec::new();
-    monitor.read_server_errors(1_000, &mut out, &mut lines);
-    assert!(
-        out.is_empty() && lines.is_empty(),
-        "missing spool is normal"
-    );
-
-    // The real spool: a full batch of records, read and seated at its end.
-    // The batch is deliberately much larger than the post-rotation file so
-    // the watch's byte offset exceeds the new file's length and the
-    // rotation/truncation reset branch is deterministic.
-    let before: Vec<_> = (0..20)
-        .map(|index| {
-            record(
-                Service::SpawnServe,
-                FP_A,
-                "/r",
-                500,
-                &format!("before rotation shape {index}"),
-                1_000 + index,
-                None,
-            )
-        })
-        .collect();
-    write_spool(tmp.path(), &before);
-    let mut monitor = monitor_for(tmp.path());
-    let events = read_decided(&mut monitor, 2_000);
-    commit(&mut monitor, &events);
-    assert_eq!(fires(&events), [KEY_A]);
-
-    // Rotate: the active file is renamed to .1 and a fresh active appears.
-    fs::rename(tmp.path(), tmp.backup()).unwrap();
+fn unsynced_events_retry_at_eof_until_store_accepts() {
+    let tmp = TempSpool::new("retry");
+    let key = episode_key(Service::SpawnServe, FP_A, 1_000_000);
     write_spool(
         tmp.path(),
         &[record(
-            Service::SpawnNodeGateway,
-            FP_B,
-            "/v1/jobs",
+            Service::SpawnServe,
+            FP_A,
+            "/r",
             500,
-            "after rotation",
-            2_000,
+            "retry boom",
+            1_000_000,
             None,
         )],
     );
-    let events = read_decided(&mut monitor, 2_000);
-    assert_eq!(fires(&events), [KEY_B]);
-    // The rotated-away generation is not tailed as new content.
-    assert!(
-        !tmp.backup().exists()
-            || fs::read_to_string(tmp.backup())
-                .unwrap()
-                .contains("before rotation")
-    );
-}
-
-/// With no configured spool path the condition reads nothing (the canonical
-/// test settings and any environment without the variable resolve to `None`
-/// only when the settings literal says so).
-#[test]
-fn no_spool_path_means_no_read() {
-    let mut monitor = monitor();
-    let mut out = Vec::new();
-    let mut lines = Vec::new();
-    monitor.read_server_errors(1_000, &mut out, &mut lines);
-    assert!(out.is_empty() && lines.is_empty());
-}
-
-/// The evidence sample is the already-redacted spool summary: a DSN password
-/// captured by the core helper never reaches the alert evidence.
-#[test]
-fn alert_evidence_carries_only_redacted_sample() {
-    let tmp = TempSpool::new("redact");
-    let raw = build_record(
-        Service::SpawnServe,
-        "/api/secret?token=plaintext-token",
-        500,
-        "connect postgres://spawn:hunter2secret@db:5432/spawn failed",
-        1_000,
-        Some("sha".to_owned()),
-    );
-    write_spool(tmp.path(), &[raw]);
     let mut monitor = monitor_for(tmp.path());
-    let events = read_decided(&mut monitor, 1_000);
-    let Event::Fire { evidence, .. } = &events[0] else {
-        panic!("a fire: {events:?}");
-    };
-    let sample = evidence["sample"].as_str().unwrap();
-    assert!(sample.contains("[redacted]"), "{sample}");
-    assert!(!sample.contains("hunter2secret"), "{sample}");
-    assert_eq!(evidence["route"], "/api/secret");
-    let rendered = evidence.to_string();
-    assert!(!rendered.contains("hunter2secret"));
+
+    let mut events = Vec::new();
+    let mut read_lines = Vec::new();
+    monitor.read_server_errors(1_000_000, &mut events, &mut read_lines);
+    assert!(read_lines.is_empty());
+    assert_eq!(fires(&events), [key.as_str()]);
+    assert_eq!(monitor.server_episodes[&key].sync, EpisodeSync::Dirty);
+
+    let mut flush_lines = Vec::new();
+    monitor.flush_with(1_000_000, &events, &mut flush_lines, |_record| {
+        Err(StoreError::Unreachable("connection reset".to_owned()))
+    });
+    assert!(
+        !monitor.known.contains_key(&key),
+        "failed Fire is not known"
+    );
+    assert_eq!(monitor.server_episodes[&key].sync, EpisodeSync::Dirty);
+    assert!(
+        flush_lines
+            .iter()
+            .any(|line| line.contains("connection reset"))
+    );
+
+    // EOF tick with no new spool bytes regenerates the Fire.
+    let retry = read(&mut monitor, 1_000_000);
+    assert_eq!(fires(&retry), [key.as_str()], "Fire retried at EOF");
+    let mut flush_lines = Vec::new();
+    monitor.flush_with(1_000_000, &retry, &mut flush_lines, |_record| Ok(7));
+    assert!(monitor.known[&key].open());
+    assert_eq!(monitor.known[&key].fired_event_id, 7);
+    assert_eq!(monitor.server_episodes[&key].sync, EpisodeSync::Synced);
+
+    // Quiet Clear: first flush fails transiently, the next EOF tick
+    // regenerates it, then Ok records it and marks Synced.
+    let clears = read(&mut monitor, 2_800_000);
+    assert_eq!(clears.len(), 1, "{clears:?}");
+    assert!(matches!(&clears[0], Event::Clear { key: ck, .. } if ck == &key));
+    assert_eq!(monitor.server_episodes[&key].sync, EpisodeSync::Dirty);
+    let mut flush_lines = Vec::new();
+    monitor.flush_with(2_800_000, &clears, &mut flush_lines, |_record| {
+        Err(StoreError::Backend("disk on fire".to_owned()))
+    });
+    assert!(monitor.known[&key].open(), "failed Clear stays open");
+    assert_eq!(monitor.server_episodes[&key].sync, EpisodeSync::Dirty);
+
+    let retry_clear = read(&mut monitor, 2_800_000);
+    assert_eq!(
+        retry_clear.len(),
+        1,
+        "Clear retried at EOF: {retry_clear:?}"
+    );
+    let mut flush_lines = Vec::new();
+    monitor.flush_with(2_800_000, &retry_clear, &mut flush_lines, |_record| Ok(8));
+    assert_eq!(monitor.known[&key].state, "cleared");
+    assert_eq!(monitor.server_episodes[&key].sync, EpisodeSync::Synced);
+    assert!(flush_lines.iter().any(|line| line.contains("cleared")));
 }
 
 /// The mock-writer flush seam records the Fire and then the quiet Clear
@@ -600,6 +863,7 @@ fn alert_evidence_carries_only_redacted_sample() {
 #[test]
 fn flush_with_mock_writer_records_fire_then_quiet_clear() {
     let tmp = TempSpool::new("flush");
+    let key = episode_key(Service::SpawnServe, FP_A, 1_000_000);
     write_spool(
         tmp.path(),
         &[record(
@@ -617,16 +881,126 @@ fn flush_with_mock_writer_records_fire_then_quiet_clear() {
     let mut lines = Vec::new();
     monitor.read_server_errors(1_000_000, &mut events, &mut lines);
     monitor.flush_with(1_000_000, &events, &mut lines, |_record| Ok(1));
-    assert!(monitor.known[KEY_A].open());
-    assert_eq!(monitor.known[KEY_A].fired_event_id, 1);
+    assert!(monitor.known[&key].open());
+    assert_eq!(monitor.known[&key].fired_event_id, 1);
+    assert_eq!(monitor.server_episodes[&key].sync, EpisodeSync::Synced);
 
-    let mut clears = Vec::new();
-    monitor.quiet_server_errors(1_000_000 + 1_800_000, &mut clears);
+    let clears = read(&mut monitor, 1_000_000 + 1_800_000);
+    assert_eq!(clears.len(), 1);
     monitor.flush_with(2_800_000, &clears, &mut lines, |_record| Ok(1));
-    assert_eq!(monitor.known[KEY_A].state, "cleared");
+    assert_eq!(monitor.known[&key].state, "cleared");
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("cleared") && line.contains(KEY_A))
+            .any(|line| line.contains("cleared") && line.contains(&key))
     );
+}
+
+/// A missing spool is silent (no events, no loop lines); once it appears the
+/// next read tails it. A test-driven rotation/rename to `<file>.1` resets
+/// the cursor and reads the new active file from its start.
+#[test]
+fn missing_then_rotated_spool_is_handled_silently() {
+    let missing = TempSpool::new("never-created");
+    let mut monitor = monitor_for(missing.path());
+    let mut out = Vec::new();
+    let mut lines = Vec::new();
+    monitor.read_server_errors(1_000, &mut out, &mut lines);
+    assert!(
+        out.is_empty() && lines.is_empty(),
+        "missing spool is normal"
+    );
+
+    let tmp = TempSpool::new("rotate");
+    let before: Vec<_> = (0..20)
+        .map(|index| {
+            record(
+                Service::SpawnServe,
+                FP_A,
+                "/r",
+                500,
+                &format!("before rotation shape {index}"),
+                1_000 + index,
+                None,
+            )
+        })
+        .collect();
+    write_spool(tmp.path(), &before);
+    let mut monitor = monitor_for(tmp.path());
+    let events = read_decided(&mut monitor, 2_000);
+    let first_key = episode_key(Service::SpawnServe, FP_A, 1_000);
+    assert_eq!(fires(&events), [first_key.as_str()]);
+    commit(&mut monitor, &events);
+
+    // Rotate: the active file is renamed to .1 and a fresh active appears.
+    fs::rename(tmp.path(), tmp.backup()).unwrap();
+    write_spool(
+        tmp.path(),
+        &[record(
+            Service::SpawnNodeGateway,
+            FP_B,
+            "/v1/jobs",
+            500,
+            "after rotation",
+            2_000,
+            None,
+        )],
+    );
+    let events = read_decided(&mut monitor, 2_000);
+    let after_key = episode_key(Service::SpawnNodeGateway, FP_B, 2_000);
+    assert_eq!(fires(&events), [after_key.as_str()]);
+    // The rotated-away generation's content remains in .1 for the identity
+    // drain path; it is not re-emitted as new episodes here because the
+    // cursor had reached EOF before the rename.
+    assert!(tmp.backup().exists());
+    assert!(
+        fs::read_to_string(tmp.backup())
+            .unwrap()
+            .contains("before rotation")
+    );
+}
+
+/// With no configured spool path the condition reads nothing; derivation
+/// over an empty episode map stays silent.
+#[test]
+fn no_spool_path_means_no_read() {
+    let mut monitor = monitor();
+    let mut out = Vec::new();
+    let mut lines = Vec::new();
+    monitor.read_server_errors(1_000, &mut out, &mut lines);
+    assert!(out.is_empty() && lines.is_empty());
+}
+
+/// The evidence sample is the already-redacted spool summary: a DSN password
+/// and glued credential shapes captured by the core helpers never reach the
+/// alert evidence or the rendered JSON.
+#[test]
+fn alert_evidence_carries_only_redacted_sample() {
+    let tmp = TempSpool::new("redact");
+    let raw = build_record(
+        Service::SpawnServe,
+        "/api/secret?token=plaintext-token#fragment",
+        500,
+        "connect postgres://spawn:hunter2secret@db:5432/spawn failed; \
+         Authorization:Basic dXNlcjpwYXNz; Cookie: session=abc123",
+        1_000,
+        Some("sha".to_owned()),
+    );
+    write_spool(tmp.path(), &[raw]);
+    let mut monitor = monitor_for(tmp.path());
+    let events = read_decided(&mut monitor, 1_000);
+    let Event::Fire { evidence, .. } = &events[0] else {
+        panic!("a fire: {events:?}");
+    };
+    let sample = evidence["sample"].as_str().unwrap();
+    assert!(sample.contains("[redacted]"), "{sample}");
+    assert!(!sample.contains("hunter2secret"), "{sample}");
+    assert!(!sample.contains("dXNlcjpwYXNz"), "{sample}");
+    assert!(!sample.contains("abc123"), "{sample}");
+    assert_eq!(evidence["route"], "/api/secret");
+    let rendered = evidence.to_string();
+    assert!(!rendered.contains("hunter2secret"));
+    assert!(!rendered.contains("dXNlcjpwYXNz"));
+    assert!(!rendered.contains("plaintext-token"));
+    assert!(!rendered.contains("fragment"));
 }

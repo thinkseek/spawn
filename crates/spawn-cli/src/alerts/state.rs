@@ -300,14 +300,17 @@ pub(crate) struct Monitor {
     /// Earliest timestamp when a currently silent delivered task crosses
     /// `settings.task_stalled_ms`.
     pub(super) delivered_silence_due_ms: Option<i64>,
-    /// Aggregated `server_error` shapes from the redacted JSONL spool, by
-    /// alert key (`server_error:<service>:<fingerprint>`).
-    pub(super) server_errors: BTreeMap<String, server_errors::ServerErrorAgg>,
+    /// `server_error` episodes folded from the redacted JSONL spool, by
+    /// episode key (`server_error:<service>:<fingerprint>:<first_at_ms>`).
+    pub(super) server_episodes: BTreeMap<String, server_errors::ServerEpisode>,
     /// The JSONL tail cursor for [`Settings::server_error_log`].
     pub(super) server_error_watch: server_errors::SpoolWatch,
-    /// The newest build SHA each service's spool records name, by service
-    /// slug, used by the newer-build clear.
-    pub(super) server_builds: BTreeMap<String, server_errors::BuildSeen>,
+    /// Current episode key per `(service slug, fingerprint)` shape, used
+    /// for quiet-gap continuity and the per-service shape cap.
+    pub(super) server_shape_current: BTreeMap<(String, String), String>,
+    /// Immutable startup overlap watermark (newest seeded `last_at_ms`)
+    /// per `(service slug, fingerprint)` shape.
+    pub(super) server_seed_watermarks: BTreeMap<(String, String), i64>,
 }
 
 /// What the supervisor has to dispatch, as one read of the attention view
@@ -424,9 +427,10 @@ impl Monitor {
             archives_due: true,
             archive_occurrences: BTreeMap::new(),
             delivered_silence_due_ms: None,
-            server_errors: BTreeMap::new(),
+            server_episodes: BTreeMap::new(),
             server_error_watch,
-            server_builds: BTreeMap::new(),
+            server_shape_current: BTreeMap::new(),
+            server_seed_watermarks: BTreeMap::new(),
         }
     }
 }

@@ -516,12 +516,15 @@ where
 
 fn write_overload_503(mut stream: TcpStream) {
     const BODY: &[u8] = b"{\"error\":\"service unavailable\"}";
-    // Issue #444: the backlog is full before any request head is read, so
-    // there is no route to attribute; the root route and a stable summary
-    // still fold every overload rejection into one alert shape.
+    // Issue #444/R2 P1#8: the backlog is full before any request head is
+    // read, so there is no caller route to attribute. The static
+    // `/overload` route and a stable summary fold every queue-full
+    // rejection (in both serving binaries) into one bounded alert shape;
+    // `capture_http` only enqueues onto the bounded async sink and never
+    // blocks this write path (R2 P1#4).
     spawn_core::server_error::capture_http(
         spawn_core::server_error::Service::SpawnNodeGateway,
-        "/",
+        "/overload",
         503,
         "busy: gateway worker backlog full",
     );
@@ -696,25 +699,40 @@ fn connection<H: Handler>(
         // handler is caught, recorded as a redacted 500 `server_error` and
         // answered with a safe JSON 500 so the connection worker survives;
         // ordinary >=500 responses are captured from their error body.
+        //
+        // R2 P1#3/P2#6: the RAII scope attributes the raw target to the
+        // chained panic hook and sets `IN_CAPTURED_REQUEST` for the
+        // catch_unwind. While the flag is set the hook stores its note but
+        // does NOT forward the raw payload to the previous stderr/journald
+        // hook; the boundary logs only `capture_panic`'s redacted summary
+        // and the query-stripped route. The guard drops at this block's end
+        // (also during unwinding), clearing route TLS and the flag so a
+        // reused worker thread never leaks one request's context into the
+        // next or into an uncaught fatal panic.
         let target = request.target.clone();
-        spawn_core::server_error::set_current_route(Some(&target));
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handler.handle(&mut request)
-        }));
-        let (response, panicked) = match caught {
-            Ok(response) => (response, false),
-            Err(payload) => {
-                spawn_core::server_error::capture_panic(
-                    spawn_core::server_error::Service::SpawnNodeGateway,
-                    &target,
-                    &*payload,
-                );
-                eprintln!("spawn-node-gateway: handler panicked on {target}; answered 500");
-                (
-                    Response::bytes(500, br#"{"error":"internal server error"}"#.to_vec())
-                        .header("Content-Type", "application/json"),
-                    true,
-                )
+        let (response, panicked) = {
+            let _scope = spawn_core::server_error::enter_request_scope(&target);
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler.handle(&mut request)
+            }));
+            match caught {
+                Ok(response) => (response, false),
+                Err(payload) => {
+                    let redacted = spawn_core::server_error::capture_panic(
+                        spawn_core::server_error::Service::SpawnNodeGateway,
+                        &target,
+                        &*payload,
+                    );
+                    eprintln!(
+                        "spawn-node-gateway: handler panicked on {}; answered 500: {redacted}",
+                        spawn_core::server_error::sanitize_route(&target),
+                    );
+                    (
+                        Response::bytes(500, br#"{"error":"internal server error"}"#.to_vec())
+                            .header("Content-Type", "application/json"),
+                        true,
+                    )
+                }
             }
         };
         if !panicked {
@@ -1481,11 +1499,12 @@ mod tests {
     static PR444_SERVER_ERROR_LOCK: Mutex<()> = Mutex::new(());
 
     /// Unique temp spool for the #444 gateway boundary test; on drop it
-    /// uninstalls the global sink and removes the active file plus its
-    /// rotation backup.
+    /// uninstalls the global sink and removes the active file, its rotation
+    /// backup and the cross-process advisory lock sibling.
     struct Pr444BoundarySpool {
         path: std::path::PathBuf,
         backup: std::path::PathBuf,
+        lock: std::path::PathBuf,
     }
 
     impl Pr444BoundarySpool {
@@ -1498,7 +1517,8 @@ mod tests {
                 std::process::id()
             ));
             let backup = std::path::PathBuf::from(format!("{}.1", path.display()));
-            Self { path, backup }
+            let lock = std::path::PathBuf::from(format!("{}.lock", path.display()));
+            Self { path, backup, lock }
         }
 
         fn path(&self) -> &std::path::Path {
@@ -1511,6 +1531,7 @@ mod tests {
             spawn_core::server_error::uninstall();
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_file(&self.backup);
+            let _ = std::fs::remove_file(&self.lock);
         }
     }
 
@@ -1616,6 +1637,19 @@ mod tests {
             "{ok_answer:?}"
         );
 
+        // R2 P1#8: the queue-full 503 write attributes the static
+        // `/overload` route rather than any caller path (the non-stalling
+        // write itself is covered by
+        // `backlog_overflow_returns_503_without_stalling_server`).
+        server_error::capture_http(
+            Service::SpawnNodeGateway,
+            "/overload",
+            503,
+            "busy: gateway worker backlog full",
+        );
+        // The bounded sink appends on a background flusher; the barrier makes
+        // every enqueued line durable in the temp spool before we read it.
+        server_error::flush_sink();
         let records = server_error::read_records(tmp.path()).expect("spool records readable");
         let panic_record = records
             .iter()
@@ -1657,6 +1691,18 @@ mod tests {
                 .iter()
                 .all(|record| record.route != "/__pr444_200__"),
             "a 200 response is not captured: {records:?}"
+        );
+
+        let overload_record = records
+            .iter()
+            .find(|record| record.route == "/overload")
+            .expect("the queue-full overload captures the static /overload route");
+        assert_eq!(overload_record.service, Service::SpawnNodeGateway);
+        assert_eq!(overload_record.status, 503);
+        assert!(
+            overload_record.summary.contains("backlog full"),
+            "the stable overload summary is kept: {}",
+            overload_record.summary
         );
     }
 }
