@@ -5206,11 +5206,19 @@ $$;
 -- under the session's admission lock too (1399957404, after the
 -- mission's, as spawn_task_delivery_submit and spawn_session_local_submit
 -- take it): a local command planned for the session before this delivery
--- is judged after it.
+-- is judged after it. Nor while a publication of the agent's work
+-- returned from a node is reserved (spawn_remote_return_locks, any task of
+-- the agent's: its head is on its way to the agent's branch), or when the
+-- agent's work returned from a node is newer than the delivery saw before
+-- it published the base (`p_expected_remote_gen`,
+-- spawn_agent_remote_return_gen read before; null asks nothing): the job
+-- would start from a base behind that work.
 drop function if exists spawn_task_delivered_remote(bigint, jsonb);
+drop function if exists spawn_task_delivered_remote(bigint, integer, text, text, jsonb);
 create or replace function spawn_task_delivered_remote(p_task bigint, p_revisions integer,
                                                        p_agent text, p_session text,
-                                                       p_job jsonb)
+                                                       p_job jsonb,
+                                                       p_expected_remote_gen bigint default null)
 returns boolean language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
@@ -5235,7 +5243,12 @@ begin
                      and c.state not in ('finished', 'failed', 'cancelled'))
        or exists (select 1 from mission_tasks sibling
                    where sibling.session_id = p_session and sibling.id <> p_task
-                     and sibling.state = 'delivered') then
+                     and sibling.state = 'delivered')
+       or exists (select 1 from spawn_remote_return_locks l
+                    join mission_tasks k on k.id = l.task_id
+                   where k.agent_id = p_agent)
+       or (p_expected_remote_gen is not null
+           and spawn_agent_remote_return_gen(p_agent) <> p_expected_remote_gen) then
         return false;
     end if;
     if p_job ->> 'kind' is distinct from 'agent'
@@ -13158,7 +13171,7 @@ begin
         'spawn_resident_retire(text)', 'spawn_resident_approve(text)',
         'spawn_task_steal(bigint, text, text, text)', 'spawn_cancel_notice_untold(text)',
         'spawn_task_delivered(bigint, bigint)',
-        'spawn_task_delivered_remote(bigint, integer, text, text, jsonb)',
+        'spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint)',
         'spawn_task_local_delivery_claimed(bigint)',
         'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb, bigint)',
         'spawn_agent_remote_return_gen(text)',

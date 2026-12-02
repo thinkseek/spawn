@@ -3742,6 +3742,98 @@ fn a_local_delivery_is_fenced_on_the_agents_returned_work() {
     assert!(deliver_later().is_some(), "once it is released");
 }
 
+/// A resident's delivery to a node is fenced on its work returned from a
+/// node too (`spawn_task_delivered_remote`'s `p_expected_remote_gen`):
+/// planned before a sibling's return was recorded (the sibling reported,
+/// so no sibling is delivered any more), it is not recorded and queues
+/// nothing; nor, fenced or not, while a publication of the agent's
+/// returned work is reserved, even for a task cancelled since; it is once
+/// planned against the newer generation with nothing reserved.
+#[test]
+fn a_remote_delivery_is_fenced_on_the_agents_returned_work() {
+    let (store, schema) = store("rj_fenced_remote");
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let first = store
+        .task_assign(mission, "resident", "core", "fix it remotely", "default")
+        .expect("a task");
+    let second = store
+        .task_assign(mission, "resident", "core", "then this remotely", "default")
+        .expect("a task");
+    let mut job = agent_job("agent-task-fenced03", None);
+    job.task_id = Some(first);
+    job.mission_id = Some(mission);
+    let first_worker = worker_of(&store, first);
+    assert!(
+        store
+            .task_delivered_remote(first, &worker_fence(&first_worker), &job)
+            .expect("delivered")
+    );
+    completed_at(&schema, &job.job_id, 1);
+    let resident = first_worker.1.clone();
+    let observed = store.agent_remote_return_gen(&resident).expect("read");
+    publish_return(&store, first, &job.job_id);
+    let second_worker = worker_of(&store, second);
+    let mut next = agent_job("agent-task-fenced04", None);
+    next.task_id = Some(second);
+    next.mission_id = Some(mission);
+    let deliver = |expected: Option<i64>| {
+        store
+            .task_delivered_remote_fenced(second, &worker_fence(&second_worker), &next, expected)
+            .expect("recorded or refused")
+    };
+    let queued = || {
+        admin(&schema)
+            .query(
+                "select 1 from spawn_remote_jobs where job_id = 'agent-task-fenced04'",
+                &[],
+            )
+            .expect("the ledger")
+            .len()
+    };
+    assert!(
+        !deliver(Some(observed)),
+        "planned before the sibling's return was recorded"
+    );
+    assert_eq!(queued(), 0, "nothing queued");
+    let fresh = store.agent_remote_return_gen(&resident).expect("read");
+    assert!(fresh > observed, "{fresh} > {observed}");
+
+    // A reservation of the agent's returned work, on a task cancelled since.
+    let cancelled = store
+        .task_assign(mission, "resident", "core", "abandoned", "default")
+        .expect("a task");
+    store.task_cancel(cancelled).expect("cancelled");
+    let mut client = admin(&schema);
+    client
+        .execute(
+            "insert into spawn_remote_return_locks
+                 (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id,
+                  fence_token, deadline_ms)
+             values ($1, 'agent-task-fenced05', 1, $2, 0, 'collector-a', 'fence-a',
+                     spawn_now_ms() + 600000)",
+            &[&cancelled, &"e".repeat(40)],
+        )
+        .expect("a reservation");
+    assert!(
+        !deliver(Some(fresh)),
+        "while a publication of the agent's work is reserved"
+    );
+    assert!(!deliver(None), "unfenced on the generation too");
+    assert_eq!(queued(), 0, "nothing queued");
+    client
+        .execute(
+            "delete from spawn_remote_return_locks where task_id = $1",
+            &[&cancelled],
+        )
+        .expect("released");
+    assert!(deliver(Some(fresh)), "planned against the newer return");
+    assert_eq!(queued(), 1, "queued once");
+}
+
 /// `spawn_remote_return_locks` made by an earlier version is brought up
 /// to date in place by applying the schema again, every reservation it
 /// holds taken for `uncertain` (an earlier collector left a started local

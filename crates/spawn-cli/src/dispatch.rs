@@ -1698,9 +1698,11 @@ type Reconciled = (Option<String>, Option<i64>);
 /// `spawn/<agent>` ([`crate::main_merge::reconcile_remote_work`]): a local
 /// checkpoint on the older head would fork the collected work. The
 /// generation of the agent's returned work
-/// ([`PostgresStore::agent_remote_return_gen`]) is read first, and the
-/// submit is fenced on it ([`submit`]): a return recorded after this read
-/// sends the delivery to a later pass, which brings the branch up first.
+/// ([`PostgresStore::agent_remote_return_head`]: its generation and the
+/// commit it names) is read first, and the submit is fenced on it
+/// ([`submit`]): a return recorded after this read sends the delivery to a
+/// later pass, which brings the branch up first. The branch must hold that
+/// commit once reconciled, or the delivery waits (fail closed).
 /// An agent that never had work on a node is not reconciled. An error (the
 /// log line) when the delivery waits for a later pass.
 fn reconcile_before(
@@ -1713,17 +1715,19 @@ fn reconcile_before(
     };
     let agent = order.agent_id.as_str();
     let held = |why: &str| format!("deliver: task #{task} waits: {why}; tried again next pass");
-    let observed = store
-        .agent_remote_return_gen(agent)
+    let returned = store
+        .agent_remote_return_head(agent)
         .map_err(|error| held(&format!("{agent}'s work returned from a node: {error}")))?;
-    let ran = observed > 0
+    let observed = returned.as_ref().map_or(0, |(generation, _)| *generation);
+    let ran = returned.is_some()
         || store
             .agent_ran_remote_work(agent)
             .map_err(|error| held(&format!("whether {agent} ran work on a node: {error}")))?;
     if !ran {
         return Ok((None, Some(observed)));
     }
-    match crate::main_merge::reconcile_remote_work(store, root, agent, &order.session_id) {
+    let commit = returned.as_ref().map(|(_, commit)| commit.as_str());
+    match crate::main_merge::reconcile_remote_work(store, root, agent, &order.session_id, commit) {
         Ok(true) => Ok((
             Some(format!(
                 "deliver: task #{task}: {agent}'s branch here takes its work collected from a node"
