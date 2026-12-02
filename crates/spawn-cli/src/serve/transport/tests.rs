@@ -7,7 +7,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -17,9 +17,9 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tiny_http::Response;
 
 use super::{
-    Ask, BoundServer, Clocks, Connection, Door, Gate, Halt, MAX_UPGRADE_TAIL, Open, PeerTable,
-    Pending, Relay, SCRATCH, Source, Step, StreamDeadline, TransportAbort, UpgradeGrantFilter,
-    UpgradeOutcome, UpgradeRefused, reset,
+    Ask, BoundServer, CLOSE_SENTINEL_LEN, Clocks, Connection, Door, Gate, Halt, MAX_UPGRADE_TAIL,
+    Open, PeerTable, Pending, Relay, SCRATCH, SentinelFilter, Source, Step, StreamDeadline,
+    TransportAbort, UpgradeGrantFilter, UpgradeOutcome, UpgradeRefused, mint_close_sentinel, reset,
 };
 
 fn door() -> BoundServer {
@@ -593,6 +593,7 @@ fn relayed(deadline: StreamDeadline, queued: &[u8]) -> (Open, TcpStream, TcpStre
         client_ended: false,
         bridge_told: false,
         deadline,
+        abort_at: None,
     };
     (open, page, backend)
 }
@@ -614,6 +615,7 @@ fn relay_of(open: Open) -> Relay {
             asks: Mutex::new(Vec::new()),
             begin_replies: Mutex::new(HashMap::new()),
             upgrade_replies: Mutex::new(HashMap::new()),
+            terminal_replies: Mutex::new(HashMap::new()),
             halt: OnceLock::new(),
             until: OnceLock::new(),
         }),
@@ -1564,4 +1566,197 @@ fn upgrade_grant_filter_waits_for_empty_line_after_trailing_header() {
     let payload = b"ws-frame-payload";
     assert_eq!(filter.feed(payload), payload);
     assert!(filter.complete());
+}
+
+/// R4 WI-2: the terminal-close sentinel is exactly 45 bytes and the
+/// streaming matcher strips it across arbitrary chunk boundaries while
+/// releasing mismatched candidate prefixes verbatim (including a mismatch
+/// byte that is itself the leading NUL).
+#[test]
+fn sentinel_filter_matches_exact_marker_across_chunks_and_releases_mismatch() {
+    let sentinel = "\x00spawn-close:0123456789abcdef0123456789abcdef";
+    assert_eq!(sentinel.len(), CLOSE_SENTINEL_LEN);
+    assert_eq!(mint_close_sentinel().len(), CLOSE_SENTINEL_LEN);
+
+    let head = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 27\r\n\r\n";
+    let body = b"{\"error\":\"busy: x\"}";
+    let trailing = b"TRAILING-BRIDGE-BYTES";
+    let mut stream = Vec::new();
+    stream.extend_from_slice(head);
+    stream.extend_from_slice(body);
+    stream.extend_from_slice(sentinel.as_bytes());
+    stream.extend_from_slice(trailing);
+    let expected_prefix: Vec<u8> = head.iter().chain(body).copied().collect();
+
+    // Byte-by-byte feeding: the marker is withheld and dropped, the prefix
+    // reaches the output exactly, and post-marker bytes are dropped.
+    let mut filter = SentinelFilter::new(sentinel);
+    let mut out = Vec::new();
+    for &byte in &stream {
+        out.extend_from_slice(&filter.feed(std::slice::from_ref(&byte)));
+    }
+    assert!(filter.complete());
+    assert_eq!(out, expected_prefix);
+    assert!(!contains_bytes(&out, b"spawn-close:"));
+    assert!(!contains_bytes(&out, trailing));
+
+    // Chunked feeding with a deterministic uneven chunk pattern must yield
+    // the identical result (the marker may straddle any boundary).
+    let mut filter = SentinelFilter::new(sentinel);
+    let mut out = Vec::new();
+    let mut pos = 0;
+    let mut chunk = 1usize;
+    while pos < stream.len() {
+        let end = (pos + chunk).min(stream.len());
+        out.extend_from_slice(&filter.feed(&stream[pos..end]));
+        pos = end;
+        chunk = chunk % 7 + 1;
+    }
+    assert!(filter.complete());
+    assert_eq!(out, expected_prefix);
+
+    // A NUL followed by a wrong byte: the held NUL is released verbatim and
+    // the mismatch byte (not a NUL) is emitted.
+    let mut filter = SentinelFilter::new(sentinel);
+    assert_eq!(filter.feed(b"\x00"), Vec::<u8>::new());
+    assert_eq!(filter.feed(b"X"), b"\x00X");
+    assert!(!filter.complete());
+
+    // A false candidate sharing the full prefix up to the first hex digit is
+    // released whole when the digit mismatches; the bytes after it pass.
+    let false_candidate = b"\x00spawn-close:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    assert_eq!(false_candidate.len(), CLOSE_SENTINEL_LEN);
+    let mut filter = SentinelFilter::new(sentinel);
+    let out = filter.feed(false_candidate);
+    assert_eq!(out, false_candidate);
+    assert!(!filter.complete());
+    // The real marker then strips cleanly with no output.
+    assert_eq!(filter.feed(sentinel.as_bytes()), Vec::<u8>::new());
+    assert!(filter.complete());
+
+    // A mismatch whose byte is the marker's leading NUL rescans that NUL as
+    // a fresh candidate start: the withheld prefix is flushed and the new NUL
+    // stays held.
+    let mut filter = SentinelFilter::new(sentinel);
+    let out = filter.feed(b"\x00spawn-close:\x00");
+    assert_eq!(out, b"\x00spawn-close:");
+    assert!(!filter.complete());
+}
+
+/// R4 required test 3 (WI-2): a short unconditional `abort_at` on a connection
+/// with EMPTY `down` (no response bytes queued) still severs the stalled
+/// client: the deadline merges into `Open::wake_at`, `expire`/`Open::turn`
+/// fire `client_gone`, the gate reaches Severed and the client sees an
+/// abortive reset (SO_LINGER=0), not a clean EOF.
+#[test]
+fn abort_at_with_empty_down_severs_stalled_connection() {
+    let (open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    let abort = TransportAbort {
+        connection: 0,
+        gate: Arc::clone(&gate),
+        door: Arc::clone(&relay.door),
+    };
+
+    abort.abort_at(Instant::now() + Duration::from_millis(50));
+    // Mimic one run-loop iteration: the ask wake makes `wait` return the
+    // Wake source; drain it and deliver the queued ask.
+    let _ = relay.wait().expect("wake wait");
+    while matches!((&relay.woken).read(&mut relay.scratch), Ok(read) if read > 0) {}
+    let asks = std::mem::take(&mut *relay.door.asks.lock().unwrap());
+    for (id, ask) in asks {
+        relay.asked(id, ask, Instant::now());
+    }
+    assert!(matches!(
+        relay.connections.get(&0),
+        Some(Connection::Open(open)) if open.abort_at.is_some()
+    ));
+
+    // Drive expire + turns until the 50 ms deadline fires (both enforcement
+    // points are exercised; the loop is bounded to 5 s).
+    let start = Instant::now();
+    while !gate.severed() {
+        assert!(Instant::now().saturating_duration_since(start) < Duration::from_secs(5));
+        relay.expire(Instant::now());
+        if gate.severed() {
+            break;
+        }
+        relay.turn(0, false, false, Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        gate.severed(),
+        "abort_at must sever the empty-down connection"
+    );
+
+    // The real client handle gets an abortive reset with no bytes.
+    let (seen, clean) = read_out(&mut page);
+    assert!(
+        seen.is_empty(),
+        "no response bytes may reach the client: {seen:?}"
+    );
+    assert!(!clean, "SO_LINGER=0 teardown is a reset, not a clean EOF");
+}
+
+/// R4 required test 7 (WI-5 P2-1): a clean client FIN arriving while the
+/// Upgrading connection has queued filtered `101` bytes and the client write
+/// side is blocked (full send buffer) is still surfaced by the OUT|IN mask
+/// and drained to `Ok(0)` in the same turn, refusing the handoff `Severed`
+/// immediately instead of stalling until the handshake timeout.
+#[test]
+fn upgrading_fin_with_write_blocked_fails_immediately() {
+    let (open, page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(open);
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+    relay.door.begin_replies.lock().unwrap().insert(0, begin_tx);
+    relay
+        .door
+        .upgrade_replies
+        .lock()
+        .unwrap()
+        .insert(0, done_tx);
+
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(())
+    );
+
+    // Fill the relay→client send path until writes WouldBlock, then park a
+    // queued filtered tail so the wait mask is OUT|IN.
+    let Some(Connection::Upgrading(up)) = relay.connections.get_mut(&0) else {
+        panic!("expected the connection to be Upgrading after the begin ack");
+    };
+    let filled = fill_up(&up.open.client);
+    assert!(filled > 0, "the fill must push real bytes");
+    up.open.down.keep(b"queued-down-bytes");
+
+    // The real client half-closes its write side: a FIN toward the relay.
+    page.shutdown(Shutdown::Write).expect("client FIN");
+
+    let sources = relay.wait().expect("wait after FIN while write-blocked");
+    assert!(
+        sources
+            .iter()
+            .any(|source| matches!(source, Source::Client(0))),
+        "the OUT|IN mask must surface the FIN client source: {sources:?}"
+    );
+
+    relay.turn(0, true, false, Instant::now());
+    assert!(
+        !relay.connections.contains_key(&0),
+        "the FIN drain refuses and removes the handoff"
+    );
+    match done_rx.recv_timeout(Duration::from_secs(5)).expect("done") {
+        UpgradeOutcome::Refused(reason) => assert_eq!(reason, UpgradeRefused::Severed),
+        UpgradeOutcome::Granted(_) => panic!("must not grant to a FIN'd write-blocked client"),
+    }
 }
