@@ -1,9 +1,9 @@
 name: Lint
 
-# Fast static gates for every change to main: Rust fmt/clippy and the core
-# contract tests, shell/Python hygiene plus the credential audits, and the
-# web typecheck/test/contrast/build pipeline. The documentation-specific
-# gates live in docs-check.yml.
+# Fast lint-only gates for every change to main: Rust fmt/clippy, shell/Python
+# hygiene plus credential audits, and web typecheck/contrast/build (test
+# suites run in CR / pr-verify). The documentation checks live in
+# docs-check.yml.
 on:
   pull_request:
     branches: [main]
@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   rust-lint:
-    name: Rust fmt, clippy and core tests
+    name: Rust fmt and clippy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,39 +37,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Fetch the FULL locked dependency graph before any build. The
-      # env_boundary_guard test shells out to
-      # `cargo tree --offline --locked --workspace -e normal,build --target all`,
-      # which needs target-specific crates for every target (e.g. the
-      # Windows-only `anstyle-wincon v3.0.11` pulled by clap/anstream).
-      # A Linux-host clippy/test run only downloads the host-target subset, so
-      # on a fresh runner the offline `cargo tree --target all` fails with a
-      # missing cached crate; `cargo fetch --locked` populates the registry
-      # cache for all targets first.
-      - name: Fetch all locked dependencies (all targets)
-        run: cargo fetch --locked
-
       - name: cargo fmt --all -- --check
         run: cargo fmt --all -- --check
 
       - name: cargo clippy --workspace --all-targets --locked -D warnings
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: spawn-core dependency/coverage/IPC contract tests
-        run: >-
-          cargo test --locked -p spawn-core
-          --test dependency_guard
-          --test feature_coverage
-          --test spawn_ipc_v1
-
-      # env_boundary_guard is a workspace static-analysis test (it shells out
-      # to cargo/clippy/cargo-tree and scans source); it needs no PostgreSQL.
-      # Its `cargo tree --offline --locked --target all` audit additionally
-      # requires the all-target locked crates, which the earlier
-      # `cargo fetch --locked` step downloads (see that step for the
-      # anstyle-wincon/Windows failure mode on fresh runners).
-      - name: spawn-postgres env boundary guard (no database required)
-        run: cargo test --locked -p spawn-postgres --test env_boundary_guard
 
   scripts-lint:
     name: Shell, Python and credential checks
@@ -176,7 +148,7 @@ jobs:
           done
 
   web-lint:
-    name: Web typecheck, node tests, contrast and build
+    name: Web typecheck, contrast and build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -196,9 +168,6 @@ jobs:
 
       - name: TypeScript typecheck (tsc --noEmit)
         run: pnpm --dir web exec tsc --noEmit
-
-      - name: Web node:test suite
-        run: (cd web && node --test)
 
       - name: Theme WCAG contrast audit
         run: node web/scripts/contrast.mjs
