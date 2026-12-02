@@ -49,6 +49,8 @@ fn settings() -> Settings {
         stuck_idle_dwell_ms: 60_000,
         stuck_quiet_dwell_ms: 180_000,
         task_stalled_ms: 1_200_000,
+        server_error_quiet_ms: 1_800_000,
+        server_error_log: None,
     }
 }
 
@@ -4111,6 +4113,8 @@ fn an_owner_request_with_no_outcome_for_its_bound_fires_once_and_its_outcome_cle
 mod archive_failed;
 
 mod restarts;
+
+mod server_errors;
 
 mod through_the_store;
 

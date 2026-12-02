@@ -132,6 +132,12 @@ impl Monitor {
                         row.state = "cleared".to_string();
                         lines.push(format!("alerts: cleared {key} ({subject})"));
                     }
+                    // The store accepted the event: the episode's explicit
+                    // sync marker may move to Synced. Transient errors and
+                    // rejections leave it Dirty so the next tick retries.
+                    if record["kind"].as_str() == Some(super::server_errors::KIND) {
+                        self.note_server_event_synced(&key);
+                    }
                 }
                 Err(StoreError::Rejected(why)) => {
                     // Another loop recorded it (or the record was refused):

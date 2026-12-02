@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::settings::Settings;
-use super::{archives, guardrails};
+use super::{archives, guardrails, server_errors};
 
 /// One alert transition the step decided on, before it is recorded.
 #[derive(Debug, Clone, PartialEq)]
@@ -300,6 +300,17 @@ pub(crate) struct Monitor {
     /// Earliest timestamp when a currently silent delivered task crosses
     /// `settings.task_stalled_ms`.
     pub(super) delivered_silence_due_ms: Option<i64>,
+    /// `server_error` episodes folded from the redacted JSONL spool, by
+    /// episode key (`server_error:<service>:<fingerprint>:<first_at_ms>`).
+    pub(super) server_episodes: BTreeMap<String, server_errors::ServerEpisode>,
+    /// The JSONL tail cursor for [`Settings::server_error_log`].
+    pub(super) server_error_watch: server_errors::SpoolWatch,
+    /// Current episode key per `(service slug, fingerprint)` shape, used
+    /// for quiet-gap continuity and the per-service shape cap.
+    pub(super) server_shape_current: BTreeMap<(String, String), String>,
+    /// Immutable startup overlap watermark (newest seeded `last_at_ms`)
+    /// per `(service slug, fingerprint)` shape.
+    pub(super) server_seed_watermarks: BTreeMap<(String, String), i64>,
 }
 
 /// What the supervisor has to dispatch, as one read of the attention view
@@ -369,6 +380,7 @@ impl Monitor {
             LogWatch::new("test", settings.test_log.clone()),
             LogWatch::new("live", settings.live_log.clone()),
         ];
+        let server_error_watch = server_errors::SpoolWatch::new();
         Self {
             settings,
             started: false,
@@ -415,6 +427,10 @@ impl Monitor {
             archives_due: true,
             archive_occurrences: BTreeMap::new(),
             delivered_silence_due_ms: None,
+            server_episodes: BTreeMap::new(),
+            server_error_watch,
+            server_shape_current: BTreeMap::new(),
+            server_seed_watermarks: BTreeMap::new(),
         }
     }
 }

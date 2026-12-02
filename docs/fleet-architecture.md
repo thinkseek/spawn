@@ -1638,7 +1638,89 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
   spawn-node v1 node's liveness is its `spawn_node_state`), `postgres_crash` (a `terminated by signal`, `No space
   left` or `could not resize` line in a database's log, cleared by the
   first `database system is ready to accept connections` line after it or by
-  `SPAWN_ALERT_PG_QUIET_SECS` of silence, default 900), `memory_low`
+  `SPAWN_ALERT_PG_QUIET_SECS` of silence, default 900), `server_error`
+  (issue #444, R2 round-2 semantics: `spawn serve` and `spawn-node-gateway`
+  append every HTTP answer at status `>= 500` — the serve JSON
+  (`json_response` inside the RAII `RequestScope` boundary) and board
+  (`answers::respond`) boundaries, the failure to spawn a serve stream
+  worker thread (a captured 500 with the request route), the serve
+  receive-loop stream-slot and queue-full admission 503s and the gateway's
+  central handler boundary and accept-loop backlog-overload 503 — plus
+  every panic caught at a request boundary, which is recorded with its
+  message and site and answered with a safe generic 500, as one JSON line
+  to the spool named by `SPAWN_SERVER_ERRORS_LOG` (a single
+  `resolve_spool_path()` trims whitespace and treats blank as unset, used
+  by both the writer and the alert settings), default
+  `$HOME/.local/share/spawn-rsi/server-errors.jsonl`. Capture never blocks
+  an answer: `capture_http` builds the redacted record and `try_send`s it
+  into a bounded `sync_channel(256)`; a full queue or a gone flusher drops
+  and counts the record, and one dedicated `spawn-server-error-spool`
+  thread appends lines in order. Rotation and append take an advisory
+  `flock` on the sibling `<spool>.lock`, and the active/lock files are
+  opened with `symlink_metadata` plus `O_NOFOLLOW`/`O_NONBLOCK` and mode
+  `0o600`, rejecting symlinks and FIFOs. Before serialization the summary
+  is truncated to 512–1024 bytes on a UTF-8 char boundary and both summary
+  and route are scrubbed of `?query`/`#fragment`, glued
+  `Authorization:<scheme> <credential>` headers, full `Cookie: a=1; b=2`
+  semicolon value lists and `https://user:pass@host` authority passwords,
+  then passed through the shared `spawn_core::redact`; no secret reaches
+  the spool or the fingerprint. The deterministic 16-hex `fingerprint`
+  hashes the status with a normalized route and summary in which pure
+  numeric path segments/ids are replaced first (`/jobs/12` and `/jobs/13`
+  fold to `/jobs/:dyn:`), then hex runs of at least 8 characters that
+  contain a digit (and UUIDs) become one placeholder, while short hex
+  words such as `deadbeef`/`feedface` survive, so errors differing only by
+  a generated id fold to one shape. The spool rotates once it reaches
+  1 MiB into `<file>.1`; the tail reader keeps a `(dev, ino, offset)`
+  cursor from `MetadataExt` with a raw `Vec<u8>` carry (never a partial
+  UTF-8 decode) capped at 64 KiB — oversized newline-free junk is
+  discarded up to the next newline — and on a device/inode change or a
+  shorter file, if `<spool>.1` matches the saved `(dev, ino)` it drains
+  the unread `[offset..]` tail of the backup before seating the new active
+  file at offset 0; the first seat reads the last 1 MiB of the active
+  file. Every write is best effort, so a full disk or a bad path can never
+  change an HTTP answer. The alert episode key is the four-part
+  `server_error:<service>:<fingerprint>:<first_at_ms>` with service slug
+  `serve` or `node-gateway`; the key fires one Fire per episode the store
+  has never held, and later records of the episode update the open alert
+  with `count`, `first_at_ms`, `last_at_ms`, `route`, `status`, the
+  redacted bounded `sample` and the newest `build_sha`. An episode clears
+  ONLY after `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` (default 1800) with no
+  new record of its shape — the R1 "newer build SHA auto-clears" rule was
+  removed because a redeploy must not erase an open incident — and a
+  recurrence after the quiet clear starts a NEW episode keyed with its own
+  first timestamp and fires again as a distinct alert row across restarts.
+  At startup `seed_server_errors` reloads open episodes and records an
+  immutable per-`(service, fingerprint)` watermark of the latest cleared
+  `last_at_ms`; spool records at or below the watermark are overlap from
+  before the restart and are skipped (a recurrence strictly after the
+  watermark fires fresh), while a fresh monitor with no seeded rows counts
+  two same-millisecond records together (`count == 2`). Each episode and
+  pending clear carries an explicit sync state: it is marked synced only
+  after the `alert_record` store call returns Ok, and every poll tick
+  retries all unsynced fires/updates/clears even when the spool is at EOF.
+  At most 256 active `(service, fingerprint)` episodes are tracked per
+  service; a 257th distinct shape is folded into one bounded
+  `server_error:<service>:overflow:<first_at_ms>` bucket whose count grows
+  with the excess. Admission overloads use the single static route
+  `/overload` (never the caller's path), so queue storms cannot mint one
+  episode per URL. The `build_sha` carried in every record and alert
+  evidence comes from `spawn-core`'s zero-dependency `build.rs`: the
+  `SPAWN_BUILD_SHA` environment value wins at build time, otherwise the
+  script runs `git rev-parse --short=12 HEAD` when `.git` exists, and
+  `build_sha()` allows a runtime env override; `deploy/deploy.sh` stamps
+  the deployed HEAD into `SPAWN_BUILD_SHA` for the sandboxed
+  `git archive` build (which has no `.git`) and `scripts/sandbox.sh`
+  forwards a caller-supplied value through its environment clear. Panic
+  boundaries install a chained hook: inside a `RequestScope` (RAII,
+  cleared on return and unwind) the hook stores the `PanicNote` but does
+  not forward the raw payload to the previous stderr/journald hook, and
+  the catching boundary logs only the core-returned redacted summary with
+  `sanitize_route` output; panics outside a request scope keep the normal
+  raw fatal-panic forwarding. `spawn alerts --once` and `GET /api/alerts`
+  show the condition through the same Monitor/PG path as every other kind,
+  while the local JSONL spool keeps capturing with the least-privilege
+  roles and when PostgreSQL is unavailable), `memory_low`
   (MemAvailable under `SPAWN_ALERT_MEMORY_LOW_MB`, default 4096; clears at
   `SPAWN_ALERT_MEMORY_OK_MB`, default 8192), `tmpfs_high` (the used space of
   the filesystem holding `SPAWN_ALERT_TMPFS_PATH`, default `/tmp`, over
