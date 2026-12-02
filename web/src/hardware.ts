@@ -2,7 +2,10 @@
 // (`GET /api/hardware?window=1h|6h|24h|7d&node=<all|name>`).
 //
 // Pure (zero DOM / React imports) so both Vite UI components and `node --test`
-// can execute this module directly.
+// can execute this module directly. The rollout ADT/parser lives in the
+// equally-pure `nodes.ts` (Issue #350).
+
+import { rolloutOf, type NodeRollout } from "./nodes.ts";
 
 export const HARDWARE_WINDOWS = ["1h", "6h", "24h", "7d"] as const;
 export type HardwareWindow = (typeof HARDWARE_WINDOWS)[number];
@@ -53,6 +56,9 @@ export interface HardwareNode {
   power: HardwareNodePower | null;
   build_sha: string | null;
   node_version: string | null;
+  /** Issue #350 rollout verdict for node-v1 cards; null for p1/control-plane
+   * cards and when no release is active or the projection is malformed. */
+  rollout: NodeRollout | null;
   last_seen_ms: number | null;
   samples_count: number;
 }
@@ -263,6 +269,7 @@ export function normalizeHardware(raw: unknown): HardwareResponse {
       power: powerOf(n.power),
       build_sha: txt(n.build_sha),
       node_version: txt(n.node_version),
+      rollout: rolloutOf(n.rollout),
       last_seen_ms: num(n.last_seen_ms),
       samples_count: Math.max(0, Math.round(nonNegNum(n.samples_count))),
     });

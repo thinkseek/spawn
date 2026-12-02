@@ -18,6 +18,7 @@ import {
 import {
   buildQueueDispatchRequest,
   buildQueueGuardFields,
+  choiceClickChords,
   defaultSendPolicyMode,
   buildSendKeysAction,
   buildSendTextAction,
@@ -40,6 +41,7 @@ import {
   isStaleSnapshotFetch,
   parseKeyChordList,
   parseStyledLine,
+  pinnedGuardRefusal,
   queueAnswerTouchedTerminal,
   queueKeyLeaving,
   queueListFromState,
@@ -75,6 +77,7 @@ import {
   type SerializedActionPorts,
   type SnapshotLoadState,
   type TuiAction,
+  type TuiChoice,
   type TuiSnapshot,
 } from "../../agentRuntime.ts";
 import {
@@ -116,8 +119,9 @@ import {
   SNAPSHOT_POLL_MS,
   matchesSearch,
   primaryAgentStatus,
+  queueModeForComposerIntent,
+  type ComposerIntent,
   type OriginFilter,
-  type WorkbenchMode,
 } from "./agentConsoleHelpers";
 import { AgentDiscoverySidebar } from "./AgentDiscoverySidebar";
 import {
@@ -253,9 +257,10 @@ export function AgentsConsoleView({
     null,
   );
 
-  // The workbench: how a message is sent, and the queue's delivery options.
-  const [workbenchMode, setWorkbenchMode] = useState<WorkbenchMode>("queue");
-  const [queueMode, setQueueMode] = useState<AgentQueueMode>("auto");
+  // The streamlined composer's single intent: auto/queue/steer map 1:1 onto
+  // the persistent queue dispatch modes; direct takes the guarded TUI text
+  // path. The old Queue/Direct tab split and the queue-mode radio are gone.
+  const [composerIntent, setComposerIntent] = useState<ComposerIntent>("auto");
   // Deliveries from the queue carry the screen's guard while this is on.
   const [screenCheck, setScreenCheck] = useState(false);
   // The idempotency key the next dispatch leaves with. The view makes every
@@ -1255,23 +1260,45 @@ export function AgentsConsoleView({
 
   const handleSendText = async () => {
     if (!selectedAddress || actionSubmitting) return;
+    const targetAddress = selectedAddress;
     const text = textDraft.text;
     const draftVersion = textDraft.version();
-    // The policy follows the screen the text is sent on: guarded on a styled
-    // screen, "not while blocked" on a plain-text one. Chosen when its turn
-    // comes, from the newest snapshot, like the guard it carries.
+    // Pin the screen the operator is looking at, its guard and the policy its
+    // fidelity implies AT CLICK TIME — before the serialized chain's turn.
+    // The builder re-checks the pin against the newest capabilities: if an
+    // earlier action's reload or a poll moved the screen (or the guard went
+    // stale), the send is refused with no POST and is never downgraded to an
+    // ungated send against an unseen screen.
+    const clickedSnapshot =
+      activeSnapshot !== null && activeSnapshot.address === targetAddress
+        ? activeSnapshot
+        : null;
+    const clickedGuard = clickedSnapshot?.guard ?? null;
+    const clickedMode = screenCheck
+      ? "only_if_guard"
+      : defaultSendPolicyMode(clickedSnapshot);
+    const screenChangedMessage = tr(
+      locale,
+      "点击发送时的屏幕版本已变化，文本未发送；请按当前画面确认后重新发送。",
+      "The screen version at send time has changed; the text was not sent. Check the current screen and send again.",
+    );
     await dispatchAction(
-      selectedAddress,
-      (fresh) =>
-        buildSendTextAction({
+      targetAddress,
+      (fresh) => {
+        if (clickedMode === "only_if_guard") {
+          const pinRefusal = pinnedGuardRefusal(
+            fresh,
+            clickedGuard,
+            screenChangedMessage,
+          );
+          if (pinRefusal !== null) return pinRefusal;
+        }
+        return buildSendTextAction({
           text,
-          mode: defaultSendPolicyMode(
-            latestSnapshotRef.current?.address === selectedAddress
-              ? latestSnapshotRef.current.snapshot
-              : null,
-          ),
+          mode: clickedMode,
           capabilities: fresh,
-        }),
+        });
+      },
       // Only the draft that was sent: one typed since stays, the same words
       // included.
       () => textDraft.release(draftVersion),
@@ -1285,6 +1312,50 @@ export function AgentsConsoleView({
       (fresh) => buildSendKeysAction({ keys, useGuard: true, capabilities: fresh }),
       taken,
     );
+  };
+
+  /** One-click TUI choice from the screen panel. The chord sequence is
+   * resolved by the pure helper against the exact snapshot the choice was
+   * rendered from (footer digit+Enter or a contiguous-menu arrow walk); the
+   * dispatch then pins that snapshot's guard inside the serialized chain, so
+   * a reload/poll that moved the menu before the action's turn refuses with
+   * no POST instead of answering the new screen with the old chords. */
+  const handleChoiceClick = (choice: TuiChoice) => {
+    if (!selectedAddress || actionSubmitting || isReadOnly) return;
+    const targetAddress = selectedAddress;
+    const clickedSnapshot =
+      activeSnapshot !== null && activeSnapshot.address === targetAddress
+        ? activeSnapshot
+        : null;
+    if (clickedSnapshot === null) return;
+    const clickedGuard = clickedSnapshot.guard;
+    const chords = choiceClickChords(clickedSnapshot, choice);
+    if (chords === null) {
+      setActionState({
+        kind: "failed",
+        address: targetAddress,
+        message: tr(
+          locale,
+          "无法从当前选中项推算方向键序列，请展开「终端按键 / 接管」抽屉手动发送。",
+          "Cannot derive arrow chords from the current selection; open the Keys / Take over drawer and send them manually.",
+        ),
+      });
+      return;
+    }
+    const screenChangedMessage = tr(
+      locale,
+      "点击时的选项画面已变化，该选择未发送；请按当前画面重新点击，或在「终端按键 / 接管」抽屉手动发送。",
+      "The choice screen at click time has changed; the choice was not sent. Click it again on the current screen, or send the keys manually in the Keys / Take over drawer.",
+    );
+    void dispatchAction(targetAddress, (fresh) => {
+      const pinRefusal = pinnedGuardRefusal(
+        fresh,
+        clickedGuard,
+        screenChangedMessage,
+      );
+      if (pinRefusal !== null) return pinRefusal;
+      return buildSendKeysAction({ keys: chords, useGuard: true, capabilities: fresh });
+    });
   };
 
   const handleSendCustomChords = () => {
@@ -1441,6 +1512,13 @@ export function AgentsConsoleView({
   const handleQueueDispatch = async () => {
     if (!selectedAddress || queueSubmitting || isReadOnly) return;
     const targetAddress = selectedAddress;
+    // The unified Send only reaches the queue handler for a queue-backed
+    // intent; `direct` routes to handleSendText. The ternary keeps the mapping
+    // total at the type boundary.
+    const queueMode: AgentQueueMode =
+      composerIntent === "direct"
+        ? "auto"
+        : queueModeForComposerIntent(composerIntent);
     const identity: QueueRequestIdentity = {
       address: targetAddress,
       mode: queueMode,
@@ -1460,7 +1538,13 @@ export function AgentsConsoleView({
       mode: identity.mode,
       text: identity.text,
       key: leaving.key,
-      guardOption: screenCheck ? "expected_guard" : "none",
+      // Rust's queue dispatch forbids `expected_guard` on the plain "queue"
+      // mode (agent_queue.rs): the durable queue must stay usable on exited
+      // terminals and stale guards. The switch is therefore effective only
+      // for the queue-backed auto/steer modes (and the direct path never
+      // reaches this handler).
+      guardOption:
+        queueMode !== "queue" && screenCheck ? "expected_guard" : "none",
       // Bound when the request leaves, like every guarded action: never the
       // guard a render from before an answered action still holds.
       capabilities: capabilitiesNow(targetAddress),
@@ -2046,11 +2130,15 @@ export function AgentsConsoleView({
                 viewportRef={attachViewport}
                 onViewportFocusChange={setViewportFocused}
                 onViewportKeyDown={handleViewportKeyDown}
+                capabilities={capabilities}
+                actionSubmitting={actionSubmitting}
+                onChoiceClick={handleChoiceClick}
                 locale={locale}
               />
 
               <AgentComposerPanel
                 locale={locale}
+                selectedAddress={selectedAddress}
                 isReadOnly={isReadOnly}
                 activeSnapshot={activeSnapshot}
                 capabilities={capabilities}
@@ -2060,13 +2148,8 @@ export function AgentsConsoleView({
                 onDismissQueueMutationState={() =>
                   setQueueMutationState({ kind: "idle" })
                 }
-                mode={capabilities.terminalExited ? "queue" : workbenchMode}
-                onModeChange={setWorkbenchMode}
-                queueMode={queueMode}
-                onQueueModeChange={(mode) => {
-                  setQueueMode(mode);
-                  if (mode === "queue") setScreenCheck(false);
-                }}
+                intent={composerIntent}
+                onIntentChange={setComposerIntent}
                 screenCheck={screenCheck}
                 onScreenCheckChange={setScreenCheck}
                 queueKey={heldQueueKey.key}

@@ -95,10 +95,8 @@ pub(crate) fn plan(
     let input = &file.input;
     let protected = input.protected_bytes(&file.dir)?;
     let mission_source = store
-        .bundle_inputs(mission, 0)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("no mission {mission}"))?
-        .source;
+        .mission_source(mission)
+        .map_err(|error| error.to_string())?;
     let source = match (&input.source, prior, mission_source) {
         (Some(source), _, _) => source.clone(),
         (None, Some(prior), _) => prior.source.clone(),
@@ -169,12 +167,15 @@ pub(super) fn stage(
 ) -> Result<Staged, Refusal> {
     let invariants = file.input.invariants(plan.protected.as_ref());
     let folded = super::bundle::fold(store, plan.mission, task, invariants.clone())?;
-    if folded.omitted_facts > 0 {
+    if folded.omitted.any() {
         eprintln!(
-            "context: mission {}'s bundle names {} fact(s); {} older one(s) left out (at most {})",
+            "context: mission {}'s bundle names {} fact(s), {} sibling lease(s) and {} \
+             decision(s); {} (at most {} facts, and the record cap)",
             plan.mission,
             folded.facts.len(),
-            folded.omitted_facts,
+            folded.bundle.siblings.len(),
+            folded.bundle.decisions.len(),
+            folded.omitted.line(),
             super::bundle::MAX_BUNDLE_FACTS
         );
     }

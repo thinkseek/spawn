@@ -22,9 +22,11 @@ with open_tasks as (
    where k.state in ('assigned', 'delivered', 'reported', 'revise', 'landing')
       or (k.state = 'accepted' and m.gate is not null)),
 latest as (
-  select distinct on (c.task) c.task, c.revision, c.digest, c.valid_digests
-    from coord_contracts c join open_tasks k on k.id = c.task
-   order by c.task, c.revision desc),
+  select l.task, l.revision, l.digest,
+         spawn_coord_held_digests(l.task, l.revision) as valid_digests
+    from (select distinct on (c.task) c.task, c.revision, c.digest
+            from coord_contracts c join open_tasks k on k.id = c.task
+           order by c.task, c.revision desc) l),
 records as (
   select e.id, e.session_seq, e.kind -> 'detail' -> 'record' as r
     from spawn_events e

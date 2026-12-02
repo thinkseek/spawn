@@ -1061,6 +1061,33 @@ it, on the same ladder.
   owner types it, or a handoff gives it) and not sent again. One that may
   have typed is not typed again. No step reads the time or the pane's text.
 
+  The deployed charter also carries the Autonomous Error Recording &
+  Self-Repair loop (Issue #373). On a `source.main_red` whose check keeps
+  failing on main, or on a recurring test-check regression, the supervisor
+  records the failing check/test names and the relevant logs, deduplicates
+  against open repair tasks for the same root error, and immediately
+  dispatches a high-priority "Make main green: <check or route/fingerprint>"
+  task to an ephemeral worker or the owning resident with those names and
+  logs (plus a redacted sample where one exists). The worker adds a
+  reproducing regression test together with the fix; the change passes
+  Codex High CR review and Seed QA and the gate, where a candidate SHA not
+  yet probed on that red main is judged immediately under red-unsolved diff
+  semantics (see §10.3), and the integrator lands it on main without waiting
+  on a human. `server_error` alerts from `spawn-serve` and
+  `spawn-node-gateway` (production HTTP 5xx/500 or a caught panic) are
+  triaged the same way: transient infrastructure faults - database
+  unreachable or restarting, disk or `/tmp` full, memory pressure/OOM, host
+  outage, service process down - stay with the existing alerts and infra
+  recovery (restart/wait, escalate if persistent) and never get a code-edit
+  task; a reproducible defect while database and host are healthy (repeated
+  5xx or panics on one service/route/normalized fingerprint) is recorded
+  with service, route, fingerprint, redacted sample, occurrence count and
+  build SHA, deduped on that fingerprint and sent into the repair loop.
+  After 3 failed repair cycles on the exact same root error or fingerprint
+  the loop halts and raises one `For the owner:` line. The owner-protected
+  boundary is unchanged: `deploy/`, `rsi/`, `scripts/`, credentials and
+  grants, deleting data and money are never edited by the loop.
+
   Residents need none of this. A resident's charter is not Spawn's code: it
   is the text the supervisor proposed and a person approved
   (`resident.proposed`), which no deploy changes and which cannot change
@@ -1611,7 +1638,89 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
   spawn-node v1 node's liveness is its `spawn_node_state`), `postgres_crash` (a `terminated by signal`, `No space
   left` or `could not resize` line in a database's log, cleared by the
   first `database system is ready to accept connections` line after it or by
-  `SPAWN_ALERT_PG_QUIET_SECS` of silence, default 900), `memory_low`
+  `SPAWN_ALERT_PG_QUIET_SECS` of silence, default 900), `server_error`
+  (issue #444, R2 round-2 semantics: `spawn serve` and `spawn-node-gateway`
+  append every HTTP answer at status `>= 500` — the serve JSON
+  (`json_response` inside the RAII `RequestScope` boundary) and board
+  (`answers::respond`) boundaries, the failure to spawn a serve stream
+  worker thread (a captured 500 with the request route), the serve
+  receive-loop stream-slot and queue-full admission 503s and the gateway's
+  central handler boundary and accept-loop backlog-overload 503 — plus
+  every panic caught at a request boundary, which is recorded with its
+  message and site and answered with a safe generic 500, as one JSON line
+  to the spool named by `SPAWN_SERVER_ERRORS_LOG` (a single
+  `resolve_spool_path()` trims whitespace and treats blank as unset, used
+  by both the writer and the alert settings), default
+  `$HOME/.local/share/spawn-rsi/server-errors.jsonl`. Capture never blocks
+  an answer: `capture_http` builds the redacted record and `try_send`s it
+  into a bounded `sync_channel(256)`; a full queue or a gone flusher drops
+  and counts the record, and one dedicated `spawn-server-error-spool`
+  thread appends lines in order. Rotation and append take an advisory
+  `flock` on the sibling `<spool>.lock`, and the active/lock files are
+  opened with `symlink_metadata` plus `O_NOFOLLOW`/`O_NONBLOCK` and mode
+  `0o600`, rejecting symlinks and FIFOs. Before serialization the summary
+  is truncated to 512–1024 bytes on a UTF-8 char boundary and both summary
+  and route are scrubbed of `?query`/`#fragment`, glued
+  `Authorization:<scheme> <credential>` headers, full `Cookie: a=1; b=2`
+  semicolon value lists and `https://user:pass@host` authority passwords,
+  then passed through the shared `spawn_core::redact`; no secret reaches
+  the spool or the fingerprint. The deterministic 16-hex `fingerprint`
+  hashes the status with a normalized route and summary in which pure
+  numeric path segments/ids are replaced first (`/jobs/12` and `/jobs/13`
+  fold to `/jobs/:dyn:`), then hex runs of at least 8 characters that
+  contain a digit (and UUIDs) become one placeholder, while short hex
+  words such as `deadbeef`/`feedface` survive, so errors differing only by
+  a generated id fold to one shape. The spool rotates once it reaches
+  1 MiB into `<file>.1`; the tail reader keeps a `(dev, ino, offset)`
+  cursor from `MetadataExt` with a raw `Vec<u8>` carry (never a partial
+  UTF-8 decode) capped at 64 KiB — oversized newline-free junk is
+  discarded up to the next newline — and on a device/inode change or a
+  shorter file, if `<spool>.1` matches the saved `(dev, ino)` it drains
+  the unread `[offset..]` tail of the backup before seating the new active
+  file at offset 0; the first seat reads the last 1 MiB of the active
+  file. Every write is best effort, so a full disk or a bad path can never
+  change an HTTP answer. The alert episode key is the four-part
+  `server_error:<service>:<fingerprint>:<first_at_ms>` with service slug
+  `serve` or `node-gateway`; the key fires one Fire per episode the store
+  has never held, and later records of the episode update the open alert
+  with `count`, `first_at_ms`, `last_at_ms`, `route`, `status`, the
+  redacted bounded `sample` and the newest `build_sha`. An episode clears
+  ONLY after `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` (default 1800) with no
+  new record of its shape — the R1 "newer build SHA auto-clears" rule was
+  removed because a redeploy must not erase an open incident — and a
+  recurrence after the quiet clear starts a NEW episode keyed with its own
+  first timestamp and fires again as a distinct alert row across restarts.
+  At startup `seed_server_errors` reloads open episodes and records an
+  immutable per-`(service, fingerprint)` watermark of the latest cleared
+  `last_at_ms`; spool records at or below the watermark are overlap from
+  before the restart and are skipped (a recurrence strictly after the
+  watermark fires fresh), while a fresh monitor with no seeded rows counts
+  two same-millisecond records together (`count == 2`). Each episode and
+  pending clear carries an explicit sync state: it is marked synced only
+  after the `alert_record` store call returns Ok, and every poll tick
+  retries all unsynced fires/updates/clears even when the spool is at EOF.
+  At most 256 active `(service, fingerprint)` episodes are tracked per
+  service; a 257th distinct shape is folded into one bounded
+  `server_error:<service>:overflow:<first_at_ms>` bucket whose count grows
+  with the excess. Admission overloads use the single static route
+  `/overload` (never the caller's path), so queue storms cannot mint one
+  episode per URL. The `build_sha` carried in every record and alert
+  evidence comes from `spawn-core`'s zero-dependency `build.rs`: the
+  `SPAWN_BUILD_SHA` environment value wins at build time, otherwise the
+  script runs `git rev-parse --short=12 HEAD` when `.git` exists, and
+  `build_sha()` allows a runtime env override; `deploy/deploy.sh` stamps
+  the deployed HEAD into `SPAWN_BUILD_SHA` for the sandboxed
+  `git archive` build (which has no `.git`) and `scripts/sandbox.sh`
+  forwards a caller-supplied value through its environment clear. Panic
+  boundaries install a chained hook: inside a `RequestScope` (RAII,
+  cleared on return and unwind) the hook stores the `PanicNote` but does
+  not forward the raw payload to the previous stderr/journald hook, and
+  the catching boundary logs only the core-returned redacted summary with
+  `sanitize_route` output; panics outside a request scope keep the normal
+  raw fatal-panic forwarding. `spawn alerts --once` and `GET /api/alerts`
+  show the condition through the same Monitor/PG path as every other kind,
+  while the local JSONL spool keeps capturing with the least-privilege
+  roles and when PostgreSQL is unavailable), `memory_low`
   (MemAvailable under `SPAWN_ALERT_MEMORY_LOW_MB`, default 4096; clears at
   `SPAWN_ALERT_MEMORY_OK_MB`, default 8192), `tmpfs_high` (the used space of
   the filesystem holding `SPAWN_ALERT_TMPFS_PATH`, default `/tmp`, over
@@ -3608,28 +3717,78 @@ are per-agent uids or a mount per engine.
      source's `red`. The task's gate is recorded `host_fault` with evidence
      `main_red` and `fact.on` `main`: no backoff, no run of host faults, no
      escalation, never counted toward the cap or a halt.
-     While the source's fetched main is the red one, its gates wait: a
-     ready task stays `reported`, no `task.gated` is written, and the
-     integrator says so once. Each `SPAWN_GATE_MAIN_RED_PROBE_MS` (an hour
-     by default) after the last red or probe, one gate runs anyway, a probe
-     (`source.main_probe`, written as its gate starts, so a ready task that
-     gets no gate that pass spends none; the store refuses one that is not
-     due, and the gate then does not start; `probe` on its `task.gated`), so
-     a candidate that fixes main is not starved. While a source is red, every gate on it is given
-     `SPAWN_GATE_BASE_CHECK=<check>`: the gate builds the base first and
-     runs that check on it twice before the candidate. A pass is written to
-     the verdict file at once and kept in every fact the gate writes after
-     (`base_check`), so the integrator records `source.main_green` whatever
-     the gate ends with (a verdict, a host fault on another check, no room,
-     an abort); it deletes the row (with the red's `since_ms`), and the
-     gate goes on judging the candidate as usual. A mission on the source
-     whose scenarios have no such check cannot run it ("not run"): it waits
-     like the others, until main moves or another mission's gate finds main
-     green. Two failures that
-     agree are the red again, before the candidate is built. A main that
-     moved lifts the hold at once (the next gate runs, with the base check).
-     The supervisor's digest tells a red once (its `alert`) and a green
-     once.
+     While the source's fetched main is the red one, a ready task is not
+     starved: `Integrator::red_holds` decides a probe per task. The interval
+     rule is unchanged for repeats: each `SPAWN_GATE_MAIN_RED_PROBE_MS` (an
+     hour by default) after the last red or probe, a gate runs anyway, a
+     probe (`source.main_probe`, written as its gate starts, so a ready task
+     that gets no gate that pass spends none; the store refuses one that is
+     not due, and the gate then does not start; `probe` on its `task.gated`).
+     Issue #373 adds the fresh-candidate bypass: the red row carries an
+     additive `probed_candidates` jsonb ledger of candidate SHAs spent on
+     that red main, and a task whose `candidate` SHA is absent from it is
+     probed on the next pass with no interval wait. The probe record names
+     the candidate; the `source.main_probe` fold appends it (deduped), and
+     the store's due guard accepts the immediate probe through the same
+     ledger clause, so the decision and the persistence agree. The same SHA
+     probed again is in the ledger and keeps the hourly backoff; a task with
+     no candidate keeps interval-only behavior.
+     A matching-main probe is judged under `SPAWN_GATE_RED_UNSOLVED=1` and is
+     NOT given `SPAWN_GATE_BASE_CHECK`: gate.sh's candidate-phase diff
+     semantics excuse exactly the tests main's red runs fail (the shared
+     `FAILED` lines) and reject a test the candidate newly fails as a
+     regression (`new_failures`), the same rule an owner's gated push gets.
+     This is the #373 fix: before it, every gate on a red source carried
+     `SPAWN_GATE_BASE_CHECK`, whose base pre-check exits 6 `main_red` before
+     the candidate is built, so a task that actually fixes main's red could
+     never be judged - the probe stopped at the base check. The
+     `SPAWN_GATE_BASE_CHECK` path remains for a red row naming a main that
+     has since moved: the check runs on the new main's base first; a pass is
+     written to the verdict file at once and kept in every fact the gate
+     writes after (`base_check`), so the integrator records
+     `source.main_green` whatever the gate ends with (a verdict, a host fault
+     on another check, no room, an abort); it deletes the row (with the red's
+     `since_ms`), and the gate goes on judging the candidate as usual. A
+     still-red confirmation folds a new `source.main_red` forward (moving
+     `main`/`scenario`/`failures`/`red_ms`, keeping `since_ms` and the
+     ledger). A mission on the source whose scenarios have no such check
+     cannot run it ("not run"): it waits like the others, until main moves
+     or another mission's gate finds main green. The head's re-judging of a
+     rejection runs on an older base and strips both red flags. Defense in
+     depth in gate.sh: if `SPAWN_GATE_RED_UNSOLVED=1` is set together with
+     `SPAWN_GATE_BASE_CHECK`, the alike base red is noted as the diff
+     baseline and the base pre-check does not abort; the candidate is judged
+     under red-unsolved semantics.
+     The transition for a real fix is then closed: the red-unsolved probe
+     accepts the repairing candidate (its new regression test passes and it
+     breaks no shared red test), the integrator records `accepted` and its
+     compare-and-swap landing advances the source main past the red row's
+     `main`; the stale row no longer matches, so the next gate carries
+     `BASE_CHECK` on the new main and writes `source.main_green` (or a
+     forward red if the check still fails). The supervisor charter
+     (`supervise::charter`, the Autonomous Error Recording & Self-Repair
+     Charter) turns these reds into the repair loop: it records the failing
+     check/test names and logs (and, for a `server_error` alert from
+     `spawn-serve` or `spawn-node-gateway` - production HTTP 5xx/500 or a
+     caught panic - the service, route, normalized fingerprint, redacted
+     sample, count and build SHA), deduplicates against open repair tasks
+     for the same check or fingerprint, and immediately dispatches a
+     high-priority "Make main green" task to an ephemeral worker or the
+     owning resident with the names, logs and redacted sample; the worker
+     adds a reproducing regression test and the fix, passes Codex High CR
+     review and Seed QA plus the gate, and the integrator lands it on main
+     without a human wait. Server errors are triaged first: transient
+     infrastructure faults (database unreachable/restarting, disk or `/tmp`
+     full, memory pressure/OOM, host outage, service process down) stay with
+     the existing alerts and infra recovery and get no code-edit task; only
+     a reproducible `server_error` while database and host are healthy
+     (repeated 5xx or panics on one route/fingerprint) enters the repair
+     loop. After 3 failed repair cycles on the exact same root error or
+     fingerprint the loop halts and escalates with one `For the owner:`
+     line instead of spinning. The owner-protected lines are unchanged:
+     `deploy/`, `rsi/`, `scripts/`, credentials and grants, deleting data
+     and money are never edited by this loop. The supervisor's digest tells
+     a red once (its `alert`) and a green once, with the new semantics.
 
      **A verdict on a main that moved is `stale`.** When the gate ends with
      anything but `accepted` (rejected, conflict, incompatible, a host

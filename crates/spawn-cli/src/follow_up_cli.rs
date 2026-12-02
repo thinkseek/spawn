@@ -5,9 +5,12 @@
 //! in [`spawn_core::follow_up`]; this module only parses flags, opens the
 //! owner store and prints the canonical shapes. `set` builds a
 //! [`spawn_core::follow_up::Request`] and validates it through
-//! [`spawn_core::follow_up::Request::validate`] against the database clock
-//! and the session's current open count, so the CLI enforces the same key,
-//! note, time and 32-open cap bounds as the SQL definer function. `list`
+//! [`spawn_core::follow_up::Request::validate_with_open_replay`] against the
+//! database clock and the session's current open rows, so the CLI enforces
+//! the same key, note, time and 32-open cap bounds as the SQL definer
+//! function while an exact verbatim replay of an existing open row reaches
+//! the SQL idempotency path instead of being refused for an aged lead or a
+//! full cap (issue #440). `list`
 //! classifies every row with [`spawn_core::follow_up::state`] and, without
 //! `--all`, shows only rows whose resolution is still
 //! [`Resolution::Open`] (`waiting`/`due`); `cancel` closes one open row.
@@ -37,10 +40,12 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
 }
 
 /// Parse a millisecond flag as a whole `i64`; the ADT validation applies
-/// the delay/lead bounds against the database clock.
-fn parse_ms(flag: &str, text: &str) -> Result<i64, String> {
+/// the delay/lead bounds against the database clock. `unit` names the
+/// flag's meaning in the parse error: `--in` is a delay in milliseconds,
+/// while `--at` is an absolute epoch-millisecond instant (issue #440).
+fn parse_ms(flag: &str, unit: &str, text: &str) -> Result<i64, String> {
     text.parse::<i64>()
-        .map_err(|_| format!("{flag} must be a whole number of epoch milliseconds, not {text:?}"))
+        .map_err(|_| format!("{flag} must be a whole number of {unit}, not {text:?}"))
 }
 
 /// `spawn follow-up set`: validate and insert one follow-up.
@@ -57,8 +62,8 @@ fn set(arguments: &[String]) -> Result<i32, String> {
     let note = flags.required("note")?;
     let session = SessionId::new(session_text.as_str()).map_err(|error| error.to_string())?;
     let when = match (flags.get("in"), flags.get("at")) {
-        (Some(delay), None) => When::In(parse_ms("--in", &delay)?),
-        (None, Some(at)) => When::At(Timestamp(parse_ms("--at", &at)?)),
+        (Some(delay), None) => When::In(parse_ms("--in", "delay milliseconds", &delay)?),
+        (None, Some(at)) => When::At(Timestamp(parse_ms("--at", "epoch milliseconds", &at)?)),
         (Some(_), Some(_)) => {
             return Err(format!("--in and --at are mutually exclusive\n{USAGE}"));
         }
@@ -74,8 +79,12 @@ fn set(arguments: &[String]) -> Result<i32, String> {
         .iter()
         .filter(|row| row.session_id() == &session)
         .count();
+    // Exact verbatim replays of an accepted `--at` set are rescued past the
+    // aged lead window and the 32-open cap so the SQL idempotency SELECT can
+    // return the existing id; every non-matching request still fails closed
+    // through the ordinary validator (issue #440).
     let validated = Request { when, note, key }
-        .validate(db_now, open_count)
+        .validate_with_open_replay(db_now, open_count, &session, &open)
         .map_err(|error| error.to_string())?;
     let id = store
         .follow_up_set(&session, &validated)
@@ -329,7 +338,7 @@ mod tests {
         ]))
         .expect_err("a non-numeric delay fails");
         assert!(
-            error.contains("--in must be a whole number of epoch milliseconds"),
+            error.contains("--in must be a whole number of delay milliseconds"),
             "{error}"
         );
     }
@@ -371,10 +380,22 @@ mod tests {
 
     // ---- Live PostgreSQL matrix against the migrated qa438cli install DB. ----
     //
-    // Run with SPAWN_DATABASE_URL pointing at the QA438 ephemeral cluster's
-    // qa438cli database and `--test-threads=1`. Each live test mints a unique
-    // session/key namespace from the nanosecond clock, so repeated runs
-    // against the same database stay independent.
+    // These two tests are the independent QA438 acceptance matrix (commit
+    // 1d27e79e, PR #438): they drive the real `spawn follow-up` CLI against a
+    // *migrated* install database named by SPAWN_DATABASE_URL and are run
+    // serially (`--test-threads=1`). They are therefore `#[ignore]`d from
+    // the ordinary workspace gate that `rsi/scenarios/check-tests.sh` runs:
+    // that scenario provides only SPAWN_TEST_DATABASE_URL (its fresh
+    // `check_tests_*` database) and runs the whole workspace in parallel, so
+    // the matrix cannot satisfy its provisioning contract there. Run the
+    // matrix explicitly with a migrated database:
+    //
+    //   SPAWN_DATABASE_URL=postgres://127.0.0.1:<port>/qa438cli \
+    //     cargo test -p spawn-cli --bin spawn qa438_live_cli \
+    //     -- --ignored --test-threads=1
+    //
+    // Each live test mints a unique session/key namespace from the nanosecond
+    // clock, so repeated runs against the same database stay independent.
 
     /// A fresh unique ledger namespace plus an assertion store.
     struct LiveLedger {
@@ -425,6 +446,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "QA438 live-PG matrix: needs SPAWN_DATABASE_URL on a migrated qa438cli DB; run with --ignored --test-threads=1"]
     fn qa438_live_cli_set_json_shape_waiting_state_and_list() {
         let ledger = LiveLedger::new("a");
         let key = ledger.key("reminder");
@@ -512,6 +534,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "QA438 live-PG matrix: needs SPAWN_DATABASE_URL on a migrated qa438cli DB; run with --ignored --test-threads=1"]
     fn qa438_live_cli_idempotent_duplicate_conflict_short_lead_and_cancel() {
         let ledger = LiveLedger::new("b");
         let key = ledger.key("idem");

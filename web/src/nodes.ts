@@ -58,7 +58,31 @@ export interface NodeRow {
   build_sha: string | null;
   /** Node daemon version (PR #196 / spawn-node #9); null when absent. */
   node_version: string | null;
+  /** Issue #350 rollout verdict against the active fleet release; null when
+   * no release is armed or the server projection is absent/malformed. */
+  rollout: NodeRollout | null;
 }
+
+/** Issue #350: the closed rollout ADT mirrored from
+ * `crates/spawn-cli/src/nodes/rollout.rs` (the server's `rollout` JSON
+ * object). The exact human wording is a contract shared with
+ * `spawn node list`; the web derives it itself via {@link rolloutText}. */
+export type RolloutState = "current" | "upgrading" | "rolled_back" | "behind";
+
+/** Closed failure vocabulary for a rolled-back upgrade (proto validation). */
+export type RolloutReason = "fetch_failed" | "verify_failed" | "crash_loop" | "no_beat";
+
+export type NodeRollout =
+  | { state: "current"; tag: string }
+  | { state: "upgrading"; seq: number; tag: string | null; build_sha: string }
+  | {
+      state: "rolled_back";
+      seq: number;
+      tag: string;
+      build_sha: string;
+      reason: RolloutReason;
+    }
+  | { state: "behind"; tag: string };
 
 /** Short/full pair for rendering a node's `build_sha` monospace badge with full SHA tooltip. */
 export interface BuildShaBadge {
@@ -191,6 +215,7 @@ export function normalizeNodeList(raw: unknown): NodeRow[] {
       schedulable: typeof node.schedulable === "boolean" ? node.schedulable : null,
       build_sha: trimmedText(node.build_sha) ?? trimmedText(beat?.build_sha),
       node_version: trimmedText(node.node_version) ?? trimmedText(beat?.node_version),
+      rollout: rolloutOf(node.rollout),
     });
   }
   return rows.sort((left, right) => left.name.localeCompare(right.name));
@@ -238,6 +263,7 @@ export function mergeNodeRows(
       tmpfs_total_mb: row.tmpfs_total_mb ?? peer.tmpfs_total_mb,
       build_sha: row.build_sha ?? peer.build_sha,
       node_version: row.node_version ?? peer.node_version,
+      rollout: row.rollout ?? peer.rollout,
     };
   });
   for (const remaining of byName.values()) merged.push(remaining);
@@ -328,4 +354,140 @@ export function nodeVersionText(row: Pick<NodeRow, "node_version">): string | nu
   const version = trimmedText(row.node_version);
   if (version === null) return null;
   return /^\d/.test(version) ? `v${version}` : version;
+}
+
+const ROLLOUT_REASONS: readonly RolloutReason[] = [
+  "fetch_failed",
+  "verify_failed",
+  "crash_loop",
+  "no_beat",
+];
+
+/** The closed reason vocabulary's human wording, byte-identical to the Rust
+ * `NodeUpgradeReason::human` in `spawn-postgres` (the `no_beat` wording is
+ * the mandated `no beat within 120 s`). */
+export function rolloutReasonText(reason: RolloutReason): string {
+  switch (reason) {
+    case "fetch_failed":
+      return "fetch failed";
+    case "verify_failed":
+      return "verify failed";
+    case "crash_loop":
+      return "crash loop";
+    case "no_beat":
+      return "no beat within 120 s";
+  }
+}
+
+const LOWER_HEX_SHA_7_TO_64 = /^[0-9a-f]{7,64}$/;
+
+/** Release tag grammar, aligned with the R3 SQL CHECK on
+ * `spawn_node_release.tag` (`tag <> 'v' and tag ~ '^v?[A-Za-z0-9._-]{1,64}$'`)
+ * and the Rust `valid_tag`/`is_release_tag` (strip exactly one optional
+ * leading lowercase `v`, then 1..=64 chars from `[A-Za-z0-9._-]`). The
+ * bare literal `"v"` is rejected by all three: the plain regex alone
+ * accepts it by backtracking (the optional `v?` matches empty and the body
+ * class consumes the `v`), hence the `(?!v$)` guard here and the explicit
+ * `tag <> 'v'` in SQL. Whitespace, control characters, `/`, `\\`, `!` and
+ * overlong tags fail closed. The RAW value is tested (the `text()` helper
+ * does not trim), so `"v0.7.0\n"` or `"v0.7.0 "` is rejected instead of
+ * being silently normalized into a chip label. */
+const ROLLOUT_TAG_GRAMMAR = /^(?!v$)v?[A-Za-z0-9._-]{1,64}$/;
+
+function rolloutTag(value: unknown): string | null {
+  return typeof value === "string" && ROLLOUT_TAG_GRAMMAR.test(value) ? value : null;
+}
+
+/** A validated upgrade sequence ordinal: the Rust ledger/proto bound is
+ * `1..=9007199254740991`, exactly the JavaScript safe-integer range. */
+function rolloutSeq(value: unknown): number | null {
+  return typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= Number.MAX_SAFE_INTEGER
+    ? value
+    : null;
+}
+
+/** Strictly parse the server's `rollout` object into the closed ADT.
+ * Anything unknown or malformed yields `null` so a bad projection can never
+ * break a node card; the server's own `text` field is deliberately ignored
+ * because the web derives the contract wording from the ADT. */
+export function rolloutOf(raw: unknown): NodeRollout | null {
+  const r = object(raw);
+  if (!r || typeof r.state !== "string") return null;
+  switch (r.state) {
+    case "current": {
+      const tag = rolloutTag(r.tag);
+      return tag === null ? null : { state: "current", tag };
+    }
+    case "behind": {
+      const tag = rolloutTag(r.tag);
+      return tag === null ? null : { state: "behind", tag };
+    }
+    case "upgrading": {
+      const seq = rolloutSeq(r.seq);
+      const buildSha =
+        typeof r.build_sha === "string" && LOWER_HEX_SHA_7_TO_64.test(r.build_sha)
+          ? r.build_sha
+          : null;
+      if (seq === null || buildSha === null) return null;
+      // `tag` is either the active release tag or JSON null for a stale-seq
+      // block whose target is named by its 12-char build prefix.
+      if (r.tag === null) return { state: "upgrading", seq, tag: null, build_sha: buildSha };
+      const tag = rolloutTag(r.tag);
+      return tag === null ? null : { state: "upgrading", seq, tag, build_sha: buildSha };
+    }
+    case "rolled_back": {
+      const seq = rolloutSeq(r.seq);
+      const buildSha =
+        typeof r.build_sha === "string" && LOWER_HEX_SHA_7_TO_64.test(r.build_sha)
+          ? r.build_sha
+          : null;
+      const tag = rolloutTag(r.tag);
+      const reason = ROLLOUT_REASONS.includes(r.reason as RolloutReason)
+        ? (r.reason as RolloutReason)
+        : null;
+      if (seq === null || buildSha === null || tag === null || reason === null) return null;
+      return { state: "rolled_back", seq, tag, build_sha: buildSha, reason };
+    }
+    default:
+      return null;
+  }
+}
+
+/** The exact one-line rollout wording, mirroring `rollout_text` in
+ * `crates/spawn-cli/src/nodes/rollout.rs`:
+ * `current` · `upgrading to <tag|12-hex>` ·
+ * `rolled back from <tag>: <reason>` · `behind`. */
+export function rolloutText(rollout: NodeRollout): string {
+  switch (rollout.state) {
+    case "current":
+      return "current";
+    case "behind":
+      return "behind";
+    case "upgrading":
+      return rollout.tag !== null
+        ? `upgrading to ${rollout.tag}`
+        : `upgrading to ${rollout.build_sha.slice(0, 12)}`;
+    case "rolled_back":
+      return `rolled back from ${rollout.tag}: ${rolloutReasonText(rollout.reason)}`;
+  }
+}
+
+/** Visual tone for a rollout chip: healthy current, in-flight upgrade
+ * (info/pulse), failed rollback (destructive), waiting behind (warning). */
+export type RolloutTone = "ok" | "info" | "bad" | "warn";
+
+export function rolloutTone(rollout: NodeRollout): RolloutTone {
+  switch (rollout.state) {
+    case "current":
+      return "ok";
+    case "upgrading":
+      return "info";
+    case "rolled_back":
+      return "bad";
+    case "behind":
+      return "warn";
+  }
 }

@@ -1,9 +1,11 @@
 //! Coordination records read back from their projections
 //! ([`spawn_core::coord`]): a task's latest contract ([`HeldContract`]),
 //! any record by its digest ([`ContextRecord`], the fallback when the
-//! `context` CAS copy was evicted), what a context bundle folds
-//! ([`BundleInputs`]) and where a task's checkpoint stands against main,
-//! which its touched paths are measured from ([`TaskMerge`]).
+//! `context` CAS copy was evicted), a mission's source, what a context
+//! bundle folds ([`BundleSource`]: one snapshot, every list read in pages
+//! in the order a bundle keeps it, so a fold reads no further than it
+//! keeps) and where a task's checkpoint stands against main, which its
+//! touched paths are measured from ([`TaskMerge`]).
 //!
 //! `jsonb` keeps a record's value, not its bytes (it reorders keys), so a
 //! record is read back as its type and encoded again: one value has one
@@ -14,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use spawn_core::coord::{
     Canonical, CoordError, DecisionRecord, FileLockLease, HandoffPacket, LeaseMode, LeasePath,
-    RepoPath, Sha256, TaskContract,
+    RepoPath, Sha256, Sibling, TaskContract,
 };
 use spawn_core::port::StoreError;
 
@@ -90,21 +92,6 @@ impl ContextRecord {
     }
 }
 
-/// What a mission's context bundle folds, read in one statement.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BundleInputs {
-    /// The mission's first source, if it names one.
-    pub source: Option<String>,
-    /// The mission's text: the bundle names its digest as the goal.
-    pub mission_text: String,
-    /// The last event the coordination projections fold.
-    pub through_event: i64,
-    /// The decisions in force about the mission, the task or the fleet.
-    pub decisions: Vec<Sha256>,
-    /// The leases the mission's other open tasks hold.
-    pub siblings: Vec<(i64, FileLockLease)>,
-}
-
 /// Task `$1`'s latest contract revision with the bundle its session held
 /// before it.
 const HELD_CONTRACT: &str = r"
@@ -136,24 +123,103 @@ select e.kind -> 'detail' -> 'record' -> 'handoff'
    and e.kind -> 'detail' -> 'record' ->> 'handoff_digest' = $1
  order by e.session_seq limit 1";
 
-/// What mission `$1`'s bundle folds for task `$2`.
-const BUNDLE_INPUTS: &str = r"
-select jsonb_build_object(
-  'source', m.sources ->> 0,
-  'mission_text', m.text,
-  'through_event', greatest(coalesce((select max(event) from coord_contracts), 0),
-                            coalesce((select max(event) from coord_decisions), 0)),
-  'decisions', coalesce((select jsonb_agg(d.digest order by d.digest) from coord_decisions d
-                          where d.superseded_by is null
-                            and (d.about = 'fleet'
-                                 or (d.about = 'mission' and d.about_id = $1)
-                                 or (d.about = 'task' and d.about_id = $2))), '[]'::jsonb),
-  'siblings', coalesce((select jsonb_agg(jsonb_build_object(
-                          'task', l.task, 'kind', l.kind, 'path', l.path, 'mode', l.mode)
-                          order by l.task, l.kind, l.path)
-                          from coord_leases l join mission_tasks k on k.id = l.task
-                         where k.mission_id = $1 and l.task <> $2), '[]'::jsonb))
-  from mission_missions m where m.id = $1";
+/// Mission `$1`'s first source; null when it names none.
+const MISSION_SOURCE: &str = "select m.sources ->> 0 from mission_missions m where m.id = $1";
+
+/// The decisions in force for task `$2` of mission `$1`: about the fleet,
+/// the mission or the task, superseded by none.
+macro_rules! in_force {
+    () => {
+        "d.superseded_by is null and (d.about = 'fleet' \
+         or (d.about = 'mission' and d.about_id = $1) or (d.about = 'task' and d.about_id = $2))"
+    };
+}
+
+/// The leases the open tasks of mission `$1` but `$2` hold (`coord_leases`
+/// holds open tasks' only).
+macro_rules! siblings_of {
+    () => {
+        " from coord_leases l join mission_tasks k on k.id = l.task \
+         where k.mission_id = $1 and l.task <> $2"
+    };
+}
+
+/// `latest`: the latest sealed handoff of each task of mission `$1` (its
+/// latest `task.reported` that holds one), with that record's event id,
+/// the digest it names and whether the task is open.
+macro_rules! latest_handoffs {
+    () => {
+        r"with latest as (
+  select h.task, h.event, h.digest, h.handoff, spawn_coord_task_open(h.task) as open
+    from (select distinct on (k.id) k.id as task, e.id as event,
+                 e.kind -> 'detail' -> 'record' ->> 'handoff_digest' as digest,
+                 e.kind -> 'detail' -> 'record' -> 'handoff' as handoff
+            from mission_tasks k
+            join spawn_events e
+              on e.session_id = 'session_control' and e.event_name = 'control.recorded'
+             and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
+             and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+             and jsonb_typeof(e.kind -> 'detail' -> 'record' -> 'handoff') = 'object'
+           where k.mission_id = $1
+           order by k.id, e.session_seq desc) h)"
+    };
+}
+
+/// What mission `$1`'s bundle for task `$2` folds, counted: its text; the
+/// last event it folds (the later of the coordination projections' last
+/// and the newest latest sealed handoff); how many decisions are in force,
+/// how many leases the other open tasks hold, and how many distinct facts
+/// the latest sealed handoffs hold. No mission, no row.
+const BUNDLE_HEAD: &str = concat!(
+    latest_handoffs!(),
+    "
+select m.text,
+       greatest(coalesce((select max(c.event) from coord_contracts c), 0),
+                coalesce((select max(d.event) from coord_decisions d), 0),
+                coalesce((select max(h.event) from latest h), 0)),
+       (select count(*) from coord_decisions d where ",
+    in_force!(),
+    "),
+       (select count(*)",
+    siblings_of!(),
+    "),
+       (select count(distinct f.fact) from latest h
+         cross join lateral jsonb_array_elements(h.handoff -> 'facts') as f(fact))
+  from mission_missions m where m.id = $1"
+);
+
+/// A page of the decisions in force (`in_force!`), `$4` from the `$3`-th,
+/// by digest byte for byte, the order a bundle names them in.
+const DECISION_PAGE: &str = concat!(
+    "select d.digest from coord_decisions d where ",
+    in_force!(),
+    " order by d.digest collate \"C\" offset $3 limit $4"
+);
+
+/// A page of the other open tasks' leases (`siblings_of!`), `$4` from the
+/// `$3`-th, in a bundle's order: by task, then a file before a directory,
+/// then by path byte for byte (a task holds one lease per kind and path).
+const SIBLING_PAGE: &str = concat!(
+    "select l.task, l.kind, l.path, l.mode",
+    siblings_of!(),
+    " order by l.task, l.kind = 'dir', l.path collate \"C\" offset $3 limit $4"
+);
+
+/// A page of mission `$1`'s latest sealed handoffs, `$3` from the `$2`-th,
+/// best first (an open task's before a closed one's, then the newest), with
+/// the digest each record names: only those that hold a fact no better one
+/// does, so every handoff read gives the bundle a fact.
+const HANDOFF_PAGE: &str = concat!(
+    latest_handoffs!(),
+    ",
+best as (
+  select distinct on (f.fact) h.task
+    from latest h cross join lateral jsonb_array_elements(h.handoff -> 'facts') as f(fact)
+   order by f.fact, h.open desc, h.event desc)
+select h.digest, h.handoff from latest h
+ where h.task in (select b.task from best b)
+ order by h.open desc, h.event desc offset $2 limit $3"
+);
 
 /// Where task `$1`'s checkpoint `$2` stands against main: whether `$2`
 /// is a checkpoint of the task's session at all, and the latest
@@ -243,19 +309,59 @@ impl PostgresStore {
         Ok(Some(record))
     }
 
-    /// What mission `mission`'s context bundle folds for task `task`; none
-    /// when there is no such mission.
-    pub fn bundle_inputs(
+    /// Mission `mission`'s first source, none when it names none: what a
+    /// contract's source defaults to. Refused when there is no such
+    /// mission.
+    pub fn mission_source(&self, mission: i64) -> Result<Option<String>, StoreError> {
+        self.query_opt(MISSION_SOURCE, &[&mission])?
+            .map(|row| row.get(0))
+            .ok_or_else(|| StoreError::Rejected(format!("no mission {mission}")))
+    }
+
+    /// `fold` over what mission `mission`'s context bundle for task `task`
+    /// folds ([`BundleSource`]), in one snapshot: a read-only
+    /// repeatable-read transaction, so its counts, its last event and every
+    /// page agree. Refused when there is no such mission. The source holds
+    /// this store's connection while `fold` runs: `fold` reads through it
+    /// alone.
+    pub fn fold_bundle<T>(
         &self,
         mission: i64,
         task: i64,
-    ) -> Result<Option<BundleInputs>, StoreError> {
-        let Some(value) = self.query_opt_json(BUNDLE_INPUTS, &[&mission, &task])? else {
-            return Ok(None);
+        fold: impl FnOnce(&mut BundleSource<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let said = |error: postgres::Error| crate::backend(&error).to_string();
+        let mut client = self.lock();
+        let mut transaction = client
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(said)?;
+        let head = transaction
+            .query_opt(BUNDLE_HEAD, &[&mission, &task])
+            .map_err(said)?
+            .ok_or_else(|| format!("no mission {mission}"))?;
+        let count = |column: usize| {
+            usize::try_from(head.get::<_, i64>(column))
+                .map_err(|error| format!("mission {mission}'s bundle counts: {error}"))
         };
-        bundle_inputs(&value)
-            .map(Some)
-            .map_err(|error| StoreError::Backend(format!("mission {mission}'s bundle: {error}")))
+        let totals = BundleTotals {
+            decisions: count(2)?,
+            siblings: count(3)?,
+            facts: count(4)?,
+        };
+        let mut source = BundleSource {
+            transaction,
+            mission,
+            task,
+            mission_text: head.get(0),
+            through_event: head.get(1),
+            totals,
+        };
+        let folded = fold(&mut source)?;
+        source.transaction.commit().map_err(said)?;
+        Ok(folded)
     }
 
     /// The mission of task `task`; none when there is no such task.
@@ -289,41 +395,128 @@ fn parse<R: Canonical>(what: &str, body: Value) -> Result<R, StoreError> {
     })
 }
 
-/// [`BundleInputs`] from [`BUNDLE_INPUTS`]'s object.
-fn bundle_inputs(value: &Value) -> Result<BundleInputs, String> {
-    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
-    let mission_text = text("mission_text").ok_or("no mission text")?;
-    let through_event = value
-        .get("through_event")
-        .and_then(Value::as_i64)
-        .ok_or("no through_event")?;
-    let decisions = value
-        .get("decisions")
-        .and_then(Value::as_array)
-        .ok_or("no decisions")?
-        .iter()
-        .map(|digest| {
-            digest
-                .as_str()
-                .ok_or_else(|| "a decision digest is not text".to_string())?
-                .parse::<Sha256>()
-                .map_err(|error| error.to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let siblings = value
-        .get("siblings")
-        .and_then(Value::as_array)
-        .ok_or("no siblings")?
-        .iter()
-        .map(sibling)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(BundleInputs {
-        source: text("source"),
-        mission_text,
-        through_event,
-        decisions,
-        siblings,
-    })
+/// What a mission's context bundle for one task folds, in one snapshot
+/// ([`PostgresStore::fold_bundle`]): the mission's text, the last event the
+/// bundle folds, how many items each list holds in all ([`BundleTotals`]),
+/// and each list in pages, in the order a bundle keeps it, so a fold reads
+/// no further than it keeps (and one page more).
+pub struct BundleSource<'a> {
+    transaction: postgres::Transaction<'a>,
+    mission: i64,
+    task: i64,
+    /// The mission's text: the bundle names its digest as its goal.
+    pub mission_text: String,
+    /// The last event the bundle folds: the later of the coordination
+    /// projections' last and the newest latest sealed handoff of the
+    /// mission.
+    pub through_event: i64,
+    /// How many items each list holds in all.
+    pub totals: BundleTotals,
+}
+
+/// How many decisions, sibling leases and facts a bundle could name: the
+/// whole of each list its pages read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleTotals {
+    /// The decisions in force about the fleet, the mission or the task.
+    pub decisions: usize,
+    /// The leases the mission's other open tasks hold.
+    pub siblings: usize,
+    /// The distinct facts of the mission's latest sealed handoffs.
+    pub facts: usize,
+}
+
+impl BundleSource<'_> {
+    /// The decisions in force, `limit` of them from the `offset`-th, by
+    /// digest.
+    pub fn decisions(&mut self, offset: usize, limit: usize) -> Result<Vec<Sha256>, StoreError> {
+        let (offset, limit) = bounds(offset, limit)?;
+        self.transaction
+            .query(DECISION_PAGE, &[&self.mission, &self.task, &offset, &limit])
+            .map_err(|error| crate::backend(&error))?
+            .iter()
+            .map(|row| {
+                row.get::<_, String>(0)
+                    .parse()
+                    .map_err(|error| StoreError::Backend(format!("a decision digest: {error}")))
+            })
+            .collect()
+    }
+
+    /// The leases the mission's other open tasks hold, `limit` of them from
+    /// the `offset`-th, in the order a bundle names them.
+    pub fn siblings(&mut self, offset: usize, limit: usize) -> Result<Vec<Sibling>, StoreError> {
+        let (offset, limit) = bounds(offset, limit)?;
+        self.transaction
+            .query(SIBLING_PAGE, &[&self.mission, &self.task, &offset, &limit])
+            .map_err(|error| crate::backend(&error))?
+            .iter()
+            .map(|row| {
+                let task = row.get(0);
+                lease_of(row.get(1), row.get(2), row.get(3))
+                    .map(|lease| Sibling { task, lease })
+                    .map_err(|error| StoreError::Backend(format!("task {task}'s lease: {error}")))
+            })
+            .collect()
+    }
+
+    /// The mission's latest sealed handoffs that hold a fact no better one
+    /// does, `limit` of them from the `offset`-th, best first: an open
+    /// task's before a closed one's, then the newest. A handoff whose bytes
+    /// do not rebuild to the digest its record names is refused, so every
+    /// fact folded from these is the one sealed.
+    pub fn handoffs(
+        &mut self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<HandoffPacket>, StoreError> {
+        let (offset, limit) = bounds(offset, limit)?;
+        self.transaction
+            .query(HANDOFF_PAGE, &[&self.mission, &offset, &limit])
+            .map_err(|error| crate::backend(&error))?
+            .iter()
+            .map(|row| {
+                let digest: Option<String> = row.get(0);
+                let packet: HandoffPacket = serde_json::from_value(row.get(1))
+                    .map_err(|error| StoreError::Backend(format!("a recorded handoff: {error}")))?;
+                let rebuilt = packet
+                    .digest()
+                    .map_err(|error| StoreError::Backend(format!("a recorded handoff: {error}")))?;
+                if digest.as_deref() != Some(rebuilt.to_string().as_str()) {
+                    return Err(StoreError::Backend(format!(
+                        "task {}'s handoff recorded as {} rebuilds as {rebuilt}",
+                        packet.task,
+                        digest.unwrap_or_default()
+                    )));
+                }
+                Ok(packet)
+            })
+            .collect()
+    }
+}
+
+/// A page's offset and limit as SQL takes them.
+fn bounds(offset: usize, limit: usize) -> Result<(i64, i64), StoreError> {
+    let sql = |n: usize| {
+        i64::try_from(n).map_err(|error| StoreError::Backend(format!("a page bound: {error}")))
+    };
+    Ok((sql(offset)?, sql(limit)?))
+}
+
+/// A lease as `coord_leases` holds it: its kind, root and mode.
+fn lease_of(kind: &str, root: &str, mode: &str) -> Result<FileLockLease, String> {
+    let root = RepoPath::new(root).map_err(|error| error.to_string())?;
+    let path = match kind {
+        "file" => LeasePath::File(root),
+        "dir" => LeasePath::Dir(root),
+        other => return Err(format!("a lease of kind {other:?}")),
+    };
+    let mode = match mode {
+        "exclusive" => LeaseMode::Exclusive,
+        "shared" => LeaseMode::Shared,
+        other => return Err(format!("a lease held {other:?}")),
+    };
+    Ok(FileLockLease { path, mode })
 }
 
 /// One sibling lease, `{task, kind, path, mode}` as `coord_leases` holds it.
@@ -333,16 +526,5 @@ pub(crate) fn sibling(value: &Value) -> Result<(i64, FileLockLease), String> {
         .get("task")
         .and_then(Value::as_i64)
         .ok_or("a sibling lease names no task")?;
-    let root = RepoPath::new(field("path")).map_err(|error| error.to_string())?;
-    let path = match field("kind") {
-        "file" => LeasePath::File(root),
-        "dir" => LeasePath::Dir(root),
-        other => return Err(format!("a lease of kind {other:?}")),
-    };
-    let mode = match field("mode") {
-        "exclusive" => LeaseMode::Exclusive,
-        "shared" => LeaseMode::Shared,
-        other => return Err(format!("a lease held {other:?}")),
-    };
-    Ok((task, FileLockLease { path, mode }))
+    Ok((task, lease_of(field("kind"), field("path"), field("mode"))?))
 }

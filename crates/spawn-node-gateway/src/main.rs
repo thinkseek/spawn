@@ -48,6 +48,9 @@ const DRAIN: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_millis(100);
 
 fn main() -> ExitCode {
+    // Issue #444: redacted server-error spool + panic note hook for the
+    // gateway's request boundary (see `http::connection`).
+    spawn_core::server_error::install_default();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

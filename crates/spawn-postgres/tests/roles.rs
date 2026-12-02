@@ -7,10 +7,16 @@
 //! test database's logins, which every other case uses, stay as they are.
 
 use postgres::{Client, NoTls};
+use serde_json::json;
+use spawn_core::coord::LeaseMode::{Exclusive, Shared};
+use spawn_core::coord::{Canonical, Sha256};
+use spawn_postgres::{PostgresStore, role_url_with_passfile};
 
 mod common;
+use common::coord::{contract, lease};
 use common::{LOGIN_BASES, admin, schema_name, store, url};
-use spawn_postgres::{PostgresStore, role_url_with_passfile};
+
+const READER_VIEW_SOURCE: &str = "/tmp/spawn-roles-reader-coord-view";
 
 /// The test URL taken apart: `scheme://user:password@host/database`.
 struct Parts {
@@ -675,11 +681,17 @@ const HUMAN_FUNCTIONS: [&str; 8] = [
 ];
 
 /// The functions granted to a database's reader login (schema.sql).
-const READER_FUNCTIONS: [&str; 9] = [
+const READER_FUNCTIONS: [&str; 12] = [
     "spawn_command_message(bigint,text,jsonb,text,boolean,bigint,bigint,bigint,bigint,bigint) \
     EXECUTE",
     "spawn_commit_now(text) EXECUTE",
     "spawn_commit_now_rows(text) EXECUTE",
+    // The coordinator view reads the contract chain's held digests; the
+    // SECURITY INVOKER walk-back helper and its shared-extension predicate
+    // are needed over an empty legacy row.
+    "spawn_coord_held_digests(bigint,integer) EXECUTE",
+    "spawn_coord_shared_extension(jsonb,jsonb) EXECUTE",
+    "spawn_coord_valid_digests(bigint,integer,text,jsonb) EXECUTE",
     "spawn_messages_marked_from() EXECUTE",
     "spawn_node_latest(text,text,bigint) EXECUTE",
     // The fleet board offers a reassign by the store's rule (PR #352).
@@ -1298,5 +1310,136 @@ fn human_and_reader_least_privilege_contract_matrix() {
     drop(reader);
     drop(owner);
     drop(store_guard);
+    drop(schema);
+}
+
+/// Fix R2 TODO #1: the read-only `spawn_reader` login serves the
+/// coordinator view over the contract chain. The three chain functions
+/// (`spawn_coord_held_digests`, the walk-back `spawn_coord_valid_digests`
+/// and the shared-extension predicate `spawn_coord_shared_extension`) are
+/// granted to it; a latest row left with an empty `valid_digests` exercises
+/// the walk-back fallback and still yields the whole chain. The reader's
+/// `PostgresStore` reads `coordinator_view_inputs` (the `spawn serve`
+/// path) as that login. The owner-only contract write, drift write,
+/// refold/control entrypoints and a direct table update stay denied with
+/// SQLSTATE 42501.
+#[test]
+fn spawn_reader_reads_the_coordinator_view_chain_but_not_mutators() {
+    let (store, schema) = store("roles_reader_coord_view");
+    let mut owner = admin(&schema);
+    let reader_role = common::login(&schema, "spawn_reader");
+
+    // A three-revision shared-extension chain, as coord_drift's chain
+    // tests build it: rev1 holds the exclusive source lease; rev2 and
+    // rev3 each only add a shared lease.
+    let mission = store
+        .mission_add("reader_coord", &json!([READER_VIEW_SOURCE]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "reader_view",
+            "reader_view",
+            "default",
+        )
+        .expect("a task");
+    let mut leases = vec![lease("src/a/", Exclusive)];
+    let first = contract(task, mission, READER_VIEW_SOURCE, 1, &leases);
+    store.task_contract(&first).expect("revision 1");
+    let d1 = first.digest().expect("d1 digest");
+    leases.push(lease("docs/feature-map/registry.json", Shared));
+    let second = contract(task, mission, READER_VIEW_SOURCE, 2, &leases);
+    store.task_contract(&second).expect("revision 2");
+    let d2 = second.digest().expect("d2 digest");
+    leases.push(lease("docs/upgrading.md", Shared));
+    let third = contract(task, mission, READER_VIEW_SOURCE, 3, &leases);
+    store.task_contract(&third).expect("revision 3");
+    let d3 = third.digest().expect("d3 digest");
+    let chain = |digests: &[Sha256]| digests.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let full = chain(&[d1, d2, d3]);
+
+    // Catalog-level grant matrix: the three chain entrypoints are executable
+    // by the reader; the owner-only contract/drift/refold functions are not.
+    assert_catalog_function_matrix(
+        &mut owner,
+        &reader_role,
+        &[
+            "spawn_coord_held_digests(bigint,integer)",
+            "spawn_coord_shared_extension(jsonb,jsonb)",
+            "spawn_coord_valid_digests(bigint,integer,text,jsonb)",
+        ],
+        &[
+            "spawn_task_contract(text)",
+            "spawn_task_drifted(jsonb)",
+            "spawn_control_refold()",
+        ],
+    );
+
+    // Leave the latest revision's stored chain empty, as an older binary's
+    // fold left it: held_digests must walk back through rev2 and rebuild
+    // [d1, d2, d3] via spawn_coord_valid_digests + the extension predicate.
+    let emptied = owner
+        .execute(
+            "update coord_contracts set valid_digests = '{}'::text[] \
+              where task = $1 and revision = 3",
+            &[&task],
+        )
+        .expect("empty the latest row");
+    assert_eq!(emptied, 1);
+
+    let mut reader = common::as_login(&schema, "spawn_reader");
+    let held_latest: Vec<String> = reader
+        .query_one("select spawn_coord_held_digests($1, $2)", &[&task, &3_i32])
+        .expect("the reader calls spawn_coord_held_digests with the empty-row fallback")
+        .get(0);
+    assert_eq!(held_latest, full, "the walk-back rebuilds the whole chain");
+    let held_first: Vec<String> = reader
+        .query_one("select spawn_coord_held_digests($1, $2)", &[&task, &1_i32])
+        .expect("the reader reads a filled row directly")
+        .get(0);
+    assert_eq!(held_first, chain(&[d1]));
+
+    // The coordinator view itself, through a PostgresStore connected as the
+    // reader login (the `spawn serve` read path): one open task, latest
+    // revision 3 and d3, and the chain-backed drift join still works.
+    let reader_url = role_url_with_passfile(&common::schema_url(&schema), "spawn_reader", None)
+        .expect("the reader's URL");
+    let reader_store = PostgresStore::connect_with_options(
+        &reader_url,
+        &spawn_postgres::ConnectOptions::default(),
+    )
+    .expect("the reader store connects");
+    let view = reader_store
+        .coordinator_view_inputs()
+        .expect("the reader reads the coordinator view");
+    let tasks = view["tasks"].as_array().expect("the tasks array");
+    assert_eq!(
+        tasks.len(),
+        1,
+        "only this case's task is open in its schema"
+    );
+    assert_eq!(tasks[0]["id"], json!(task));
+    assert_eq!(tasks[0]["contract"]["revision"], json!(3));
+    assert_eq!(tasks[0]["contract"]["digest"], json!(d3.to_string()));
+
+    // Every owner-only coord mutator stays a 42501 for the reader, live over
+    // its own session (not just the catalog ACL).
+    assert_live_calls_insufficient_privilege(
+        &mut reader,
+        &[
+            "select spawn_task_contract('{}'::text)",
+            "select spawn_task_drifted('{\"type\":\"noop\"}'::jsonb)",
+            "select spawn_control_refold()",
+            "select spawn_control_record('{\"type\":\"noop\"}'::jsonb)",
+            "update coord_contracts set valid_digests = valid_digests where false",
+        ],
+        "spawn_reader coord chain",
+    );
+
+    drop(reader_store);
+    drop(reader);
+    drop(owner);
+    drop(store);
     drop(schema);
 }

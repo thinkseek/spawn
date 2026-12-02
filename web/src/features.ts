@@ -127,6 +127,8 @@ export interface FeatureLanding {
   event: number | null;
   commit: string | null;
   base: string | null;
+  /** The pull request a `main_commit` landing merged, when its subject names one. */
+  pr: number | null;
 }
 
 export interface FeatureVerification {
@@ -432,6 +434,7 @@ function normalizeLanding(value: unknown): FeatureLanding {
     event: optionalNumber(raw.event),
     commit: optionalText(raw.commit),
     base: optionalText(raw.base),
+    pr: optionalNumber(raw.pr),
   };
 }
 
@@ -814,10 +817,11 @@ export function gapText(gap: FeatureGap, mission: number, locale: FeatureLocale 
 }
 
 /** A landing in words, for the inspector and the map's cards alike:
- * `landed task #12 · <commit> · <when>`, `solved on the base a task`, or
- * `gated owner landing · <commit> · <when>`. `when` is the landing's
- * relative time, empty when it has none. An owner landing is a gated
- * `spawn mission push`, so it names no task. */
+ * `landed task #12 · <commit> · <when>`, `solved on the base a task`,
+ * `gated owner landing · <commit> · <when>`, or `merged on main (PR #304) ·
+ * <commit> · <when>`. `when` is the landing's relative time, empty when it
+ * has none. An owner landing is a gated `spawn mission push`, and a commit
+ * on main is a merge the release read, so neither names a task. */
 export function landingLabel(
   landing: FeatureLanding,
   when: string,
@@ -825,6 +829,10 @@ export function landingLabel(
 ): string {
   const commit = landing.commit ? ` · ${landing.commit.slice(0, 10)}` : "";
   const at = when ? ` · ${when}` : "";
+  if (landing.kind === "main_commit") {
+    const pr = landing.pr === null ? "" : ` (PR #${landing.pr})`;
+    return locale === "zh" ? `已合并进主干${pr}${commit}${at}` : `merged on main${pr}${commit}${at}`;
+  }
   if (locale === "zh") {
     if (landing.kind === "owner_landing") return `门禁内负责人落地${commit}${at}`;
     const task = landing.task === null ? "某任务" : `任务 #${landing.task}`;

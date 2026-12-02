@@ -16,6 +16,7 @@ import {
   usedOfTotalText,
   type HardwareSeriesPoint,
 } from "../src/hardware.ts";
+import { rolloutText } from "../src/nodes.ts";
 
 const GIB = 1024 ** 3;
 
@@ -260,4 +261,54 @@ test("normalizeHardware parses physical/memory disks strictly and physicalDisks 
       ["data", "/data01"],
     ],
   );
+});
+
+test("normalizeHardware carries the Issue #350 rollout verdict on node cards", () => {
+  const target = "0123456789abcdef0123456789abcdef01234567";
+  const parsed = normalizeHardware({
+    nodes: [
+      {
+        name: "upgrader",
+        kind: "node-v1",
+        rollout: { state: "upgrading", seq: 5, tag: "v0.9.0", build_sha: target },
+      },
+      {
+        name: "rolled-back",
+        kind: "node-v1",
+        rollout: {
+          state: "rolled_back",
+          seq: 5,
+          tag: "v0.9.0",
+          build_sha: target,
+          reason: "no_beat",
+        },
+      },
+      {
+        name: "current",
+        kind: "node-v1",
+        rollout: { state: "current", tag: "v0.9.0" },
+      },
+      {
+        name: "p1-only",
+        kind: "node-p1",
+      },
+      {
+        name: "malformed",
+        kind: "node-v1",
+        rollout: { state: "rolled_back", seq: 1, tag: "v0.9.0", reason: "timeout" },
+      },
+    ],
+    series: [],
+  });
+
+  const byName = new Map(parsed.nodes.map((n) => [n.name, n]));
+  assert.equal(rolloutText(byName.get("upgrader")!.rollout!), "upgrading to v0.9.0");
+  assert.equal(
+    rolloutText(byName.get("rolled-back")!.rollout!),
+    "rolled back from v0.9.0: no beat within 120 s",
+  );
+  assert.equal(rolloutText(byName.get("current")!.rollout!), "current");
+  // P1/control-plane cards and malformed projections normalize to null.
+  assert.equal(byName.get("p1-only")!.rollout, null);
+  assert.equal(byName.get("malformed")!.rollout, null);
 });

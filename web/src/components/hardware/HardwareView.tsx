@@ -19,7 +19,15 @@ import {
   type HardwareWindow,
 } from "../../hardware";
 import { absoluteTitle } from "../../format";
-import { nodeVersionText, powerText, shortBuildSha } from "../../nodes";
+import {
+  nodeVersionText,
+  powerText,
+  rolloutText,
+  rolloutTone,
+  shortBuildSha,
+  type NodeRollout,
+  type RolloutTone,
+} from "../../nodes";
 import { SegmentedControl } from "../aui/kit";
 import { Card, EmptyState, LiveStatus, PageHeader, cx, tr, useLocale, type Locale } from "../ui";
 import { TelemetryChart } from "./TelemetryChart";
@@ -184,6 +192,36 @@ function SpecRow({ label, children, title }: { label: string; children: ReactNod
 
 const DASH = <span className="text-faint-foreground">—</span>;
 
+/** Issue #350 rollout chip palette: the same semantic tints as StateDot. */
+const ROLLOUT_CHIP_TONE: Record<RolloutTone, { badge: string; dot: string; pulse: boolean }> = {
+  ok: { badge: "bg-ok-tint text-success ring-success/25", dot: "bg-ok-mark", pulse: false },
+  info: { badge: "bg-info-tint text-info ring-info/25", dot: "bg-info", pulse: true },
+  bad: { badge: "bg-fail-tint text-destructive ring-destructive/25", dot: "bg-fail-mark", pulse: false },
+  warn: { badge: "bg-wait-tint text-warning ring-warning/25", dot: "bg-wait-mark", pulse: false },
+};
+
+/** The exact contract wording (`current` / `upgrading to X` /
+ * `rolled back from X: <reason>` / `behind`) with a tone dot. */
+function RolloutChip({ rollout }: { rollout: NodeRollout }) {
+  const tone = ROLLOUT_CHIP_TONE[rolloutTone(rollout)];
+  return (
+    <span
+      data-rollout-state={rollout.state}
+      title={rolloutText(rollout)}
+      className={cx(
+        "inline-flex max-w-full items-center gap-1.5 rounded-chip px-1.5 py-px font-mono text-micro font-medium ring-1 ring-inset",
+        tone.badge,
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={cx("size-1.5 shrink-0 rounded-full", tone.dot, tone.pulse && "animate-spawn-pulse")}
+      />
+      <span className="truncate">{rolloutText(rollout)}</span>
+    </span>
+  );
+}
+
 /** Free of total ("120G free / 3.4T"), the total alone ("total 3.4T"), or a dash. */
 function spaceText(space: DiskSpace, locale: Locale): ReactNode {
   if (space === null) return DASH;
@@ -327,6 +365,11 @@ function NodeCard({
             DASH
           )}
         </SpecRow>
+        {node.rollout && (
+          <SpecRow label={tr(locale, "升级", "Rollout")}>
+            <RolloutChip rollout={node.rollout} />
+          </SpecRow>
+        )}
       </dl>
 
       <div className="flex min-w-0 items-center justify-between gap-2 text-micro text-faint-foreground">

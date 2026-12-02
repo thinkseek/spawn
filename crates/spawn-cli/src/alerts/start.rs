@@ -206,6 +206,7 @@ impl Monitor {
         self.seed_red();
         self.seed_defects();
         self.seed_parked();
+        self.seed_server_errors(rows);
     }
 
     /// The judged stuck stretches in the alert `rows` the loop starts with

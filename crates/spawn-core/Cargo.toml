@@ -12,6 +12,13 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+# Advisory flock on the sibling `<spool>.lock` that coordinates the bounded
+# JSONL spool across the serve and gateway processes (safe wrapper, no
+# `unsafe` in spawn-core).
+rustix.workspace = true
+# `O_NOFOLLOW`/`O_NONBLOCK`/`O_CLOEXEC` constants for the symlink/FIFO-safe
+# spool open; the constants are plain values and no unsafe code is used.
+libc.workspace = true
 
 [features]
 # The in-memory backend and the conformance suite, for tests only.

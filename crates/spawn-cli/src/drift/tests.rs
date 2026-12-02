@@ -14,21 +14,43 @@
 //! and the probe writes nothing into the store; and a holder a pending
 //! replan already asks about is not drifted again by the same sibling's
 //! next checkpoint.
+//!
+//! On a real PostgreSQL (`SPAWN_TEST_DATABASE_URL`), the judgement cites the
+//! facts of the bundle the worker was **actually delivered**: the contract
+//! names a bundle digest kept in the same scratch context CAS as the D6
+//! trees, and that bundle plus every fact it names is read back verified.
+//! Two staged sequences pin the timing the cap makes decisive:
+//!
+//! - the delivered bundle names the cited fact because it was folded and
+//!   kept before sibling leases filled `RECORD_CAP`; a later fresh fold
+//!   drops that fact, yet the landing still asks a refresh against the
+//!   worker's earlier context;
+//! - the sibling leases fill the cap before the delivered bundle is folded,
+//!   so the delivered bundle names no fact and the same move asks nothing.
+//!
+//! When the contract's bundle was never kept in the CAS (the golden
+//! synthetic contract, or an evicted D6 record), the judgement falls back to
+//! the bundle folded for the mission now: a landing that changes a file
+//! only a fact that fold leaves out cites nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use spawn_cas::{Digest, TreeEntryKind, TreeMutation, empty_tree_digest};
 use spawn_core::coord::{
-    DriftAction, DriftCause, FileLockLease, LeaseMode, LeasePath, NonEmpty, Replan, RepoPath,
-    Sha256, classify,
+    Canonical, DriftAction, DriftCause, Evidence, Fact, FileLockLease, LeaseMode, LeasePath,
+    NonEmpty, Replan, RepoPath, Sha256, Text, classify,
 };
 use spawn_core::id::CommitId;
 use spawn_host::CasMerkleStore;
 use spawn_postgres::PendingDrift;
 
+use super::landing::action;
 use super::sibling::{replans_asked, to_record};
 use super::{Measured, may_conflict};
+use crate::coord_cli::bundle::keep;
+use crate::coord_cli::bundle_tests::{Mission, SOURCE, leases};
+use crate::coord_cli::cas::ContextCas;
 use crate::deliver::D6Tree;
 
 /// A scratch directory of its own, removed when dropped.
@@ -77,6 +99,33 @@ fn lease(path: &str, mode: LeaseMode) -> FileLockLease {
         path: LeasePath::File(RepoPath::new(path).expect("a path")),
         mode,
     }
+}
+
+/// The fact the bundled-sequence tests use: its evidence is the blob of the
+/// base `docs/cited.md` (`"cited 1\n"`), so `cited` is the path it cites.
+fn cited_fact() -> Fact {
+    Fact {
+        claim: Text::new("Read from docs/cited.md.").expect("a claim"),
+        evidence: Evidence::Blob {
+            path: RepoPath::new("docs/cited.md").expect("a path"),
+            blob: Sha256::of(b"cited 1\n"),
+        },
+    }
+}
+
+/// The move of the bundled sequences: main changes `docs/cited.md` from
+/// `"cited 1\n"` to `"cited 2\n"`; returns the main tree and the real Merkle
+/// delta of that move from `Case`'s base.
+fn cited_move(case: &Case) -> (D6Tree<'_>, BTreeSet<RepoPath>) {
+    let main_root = tree(
+        &case.cas,
+        &case.base,
+        &[file(&case.cas, "docs/cited.md", "cited 2\n")],
+    );
+    let base = D6Tree::of_root(&case.cas, case.base.clone());
+    let main = D6Tree::of_root(&case.cas, main_root);
+    let delta = base.touched(&main).expect("the move's paths");
+    (main, delta)
 }
 
 /// Every file under `dir`, counted: what a write would add to.
@@ -245,6 +294,176 @@ fn a_landing_that_changes_only_a_cited_file_asks_a_refresh() {
             stale: spawn_core::coord::NonEmpty::new([fact].into_iter().collect()).expect("a fact"),
         })
     );
+}
+
+#[test]
+fn a_landing_asks_a_refresh_only_for_facts_the_tasks_bundle_names() {
+    let case = Case::new("bundled");
+    let mission = Mission::new("drift_bundled");
+    let target = mission.task("target");
+    mission.contract(target, [lease("src/task.rs", LeaseMode::Exclusive)]);
+    let cited = cited_fact();
+    let digest = spawn_core::coord::Canonical::digest(&cited).expect("a digest");
+    mission.reporter("reporter", std::slice::from_ref(&cited), true);
+    // Main changes only the cited file; the target has no checkpoint, so it
+    // touched nothing and nothing is probed.
+    let delta = paths(&["docs/cited.md"]);
+    let main = D6Tree::of_root(&case.cas, case.base.clone());
+    // The target's contract names the golden synthetic bundle, whose record
+    // was never kept in this scratch CAS: `cited_by` takes the missing
+    // delivered-bundle branch and falls back to the fold for the mission
+    // now. Before the sibling leases fill the cap that fold names the fact.
+    let judge = |mission: &Mission| {
+        let targets = mission
+            .store
+            .drift_targets(Some(SOURCE), None)
+            .expect("the targets");
+        let target = targets
+            .iter()
+            .find(|candidate| candidate.task == target)
+            .expect("the target");
+        action(&mission.store, &case.cas, target, &delta, &main).expect("judged")
+    };
+    assert_eq!(mission.fold(target).facts.len(), 1);
+    assert_eq!(
+        judge(&mission),
+        Some(DriftAction::RefreshFacts {
+            stale: spawn_core::coord::NonEmpty::new([digest].into_iter().collect())
+                .expect("a fact"),
+        })
+    );
+    // Other tasks now hold enough leases to fill the bundle: the fact, the
+    // mission's only one and so its best ranked, is left out of the fresh
+    // fold, and the fallback judgement asks nothing.
+    mission.holder("older", leases("a", 900));
+    mission.holder("newer", leases("b", 900));
+    let folded = mission.fold(target);
+    assert!(folded.facts.is_empty());
+    assert_eq!(folded.omitted.facts, 1);
+    assert_eq!(judge(&mission), None);
+}
+
+/// Sequence A of the delivered-bundle judgement (the P1 regression): the
+/// cited fact is reported and the target's bundle is folded and kept in the
+/// scratch CAS **before** sibling leases fill `RECORD_CAP`. The target's
+/// staged contract names that kept bundle. Afterwards two sibling tasks
+/// hold 1,800 leases, so a fresh fold drops the cited fact; the landing
+/// changing `docs/cited.md` must still ask a refresh, because the worker was
+/// delivered the bundle that names the fact.
+#[test]
+fn a_landing_judges_staleness_against_the_bundle_delivered_before_cap_fill() {
+    let case = Case::new("delivered_first");
+    let mission = Mission::new("drift_delivered_first");
+    let target = mission.task("target");
+    let cited = cited_fact();
+    let fact_digest = spawn_core::coord::Canonical::digest(&cited).expect("a digest");
+    // The fact is established by an open reporter while no sibling lease
+    // competes for the record cap.
+    mission.reporter("reporter", std::slice::from_ref(&cited), true);
+    // Fold the target's delivered bundle now: it names the fact and omits
+    // nothing, and keep bundle + fact in the SAME scratch CAS the landing
+    // judgement opens from `case.cas`'s root.
+    let delivered = mission.fold(target);
+    assert_eq!(
+        delivered.facts.len(),
+        1,
+        "the delivered bundle names the fact"
+    );
+    assert_eq!(delivered.omitted.facts, 0);
+    let bundle_digest = delivered.bundle.digest().expect("a bundle digest");
+    let context = ContextCas::open(case.cas.cas().root()).expect("the scratch context store");
+    let kept = keep(&context, &delivered).expect("keep the delivered bundle and its facts");
+    assert_eq!(
+        kept.first(),
+        Some(&bundle_digest),
+        "the bundle digest is kept first"
+    );
+    assert!(
+        kept.contains(&fact_digest),
+        "the cited fact is kept beside the bundle"
+    );
+    // Stage the target's real contract naming exactly that delivered bundle.
+    mission.contract_with_bundle(
+        target,
+        [lease("src/task.rs", LeaseMode::Exclusive)],
+        bundle_digest,
+    );
+    // Only after delivery do the two sibling holders fill the cap: a fresh
+    // fold for the target now has no room for the fact.
+    mission.holder("older", leases("a", 900));
+    mission.holder("newer", leases("b", 900));
+    let refolded = mission.fold(target);
+    assert!(
+        refolded.facts.is_empty(),
+        "a fresh fold drops the cited fact"
+    );
+    assert_eq!(refolded.omitted.facts, 1);
+    // Main changes the cited file; the target has no checkpoint, so its own
+    // touched set is empty and no merge probe runs.
+    let (main, delta) = cited_move(&case);
+    let targets = mission
+        .store
+        .drift_targets(Some(SOURCE), None)
+        .expect("the targets");
+    let held = targets
+        .iter()
+        .find(|candidate| candidate.task == target)
+        .expect("the target");
+    let verdict = action(&mission.store, &case.cas, held, &delta, &main).expect("judged");
+    assert_eq!(
+        verdict,
+        Some(DriftAction::RefreshFacts {
+            stale: NonEmpty::new(BTreeSet::from([fact_digest])).expect("one stale fact"),
+        })
+    );
+}
+
+/// Sequence B of the delivered-bundle judgement: the two sibling lease
+/// holders fill `RECORD_CAP` **before** the target's bundle is folded and
+/// kept. The delivered bundle therefore names no fact (`omitted.facts ==
+/// 1`); the target's contract names that empty-fact bundle, and a landing
+/// changing `docs/cited.md` asks nothing — the worker's earlier context did
+/// not cite the file.
+#[test]
+fn a_landing_asks_nothing_when_the_delivered_bundle_left_the_fact_out() {
+    let case = Case::new("delivered_empty");
+    let mission = Mission::new("drift_delivered_empty");
+    let target = mission.task("target");
+    let cited = cited_fact();
+    let fact_digest = spawn_core::coord::Canonical::digest(&cited).expect("a digest");
+    mission.reporter("reporter", std::slice::from_ref(&cited), true);
+    // Sibling leases fill the cap first.
+    mission.holder("older", leases("a", 900));
+    mission.holder("newer", leases("b", 900));
+    // The bundle delivered to the target has no room for the mission's only
+    // fact.
+    let delivered = mission.fold(target);
+    assert!(delivered.bundle.facts.is_empty());
+    assert!(delivered.facts.is_empty());
+    assert_eq!(delivered.omitted.facts, 1);
+    let bundle_digest = delivered.bundle.digest().expect("a bundle digest");
+    let context = ContextCas::open(case.cas.cas().root()).expect("the scratch context store");
+    let kept = keep(&context, &delivered).expect("keep the delivered bundle");
+    assert_eq!(kept.first(), Some(&bundle_digest));
+    assert!(!kept.contains(&fact_digest), "the omitted fact is not kept");
+    // Stage the target's contract naming that fact-less delivered bundle.
+    mission.contract_with_bundle(
+        target,
+        [lease("src/task.rs", LeaseMode::Exclusive)],
+        bundle_digest,
+    );
+    let (main, delta) = cited_move(&case);
+    let targets = mission
+        .store
+        .drift_targets(Some(SOURCE), None)
+        .expect("the targets");
+    let held = targets
+        .iter()
+        .find(|candidate| candidate.task == target)
+        .expect("the target");
+    assert_eq!(held.held.contract.context.bundle, bundle_digest);
+    let verdict = action(&mission.store, &case.cas, held, &delta, &main).expect("judged");
+    assert_eq!(verdict, None);
 }
 
 /// The drift a sibling's checkpoint `event` writes for `holder`.

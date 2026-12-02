@@ -20,6 +20,8 @@ mod revision;
 mod show;
 
 #[cfg(test)]
+pub(crate) mod bundle_tests;
+#[cfg(test)]
 mod guard_tests;
 #[cfg(test)]
 mod tests;

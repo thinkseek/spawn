@@ -9,6 +9,7 @@ use crate::serve::{BAD_REQUEST, now_ms, objective_missions, open_store, paramete
 
 use super::ControlPlaneFallback;
 use super::evidence::blocker_for_mission;
+use super::main_landings::{MainFacts, MainLandings};
 use super::model::Facts;
 use super::owner_landings::{GatedFileLanding, MAX_OWNER_PUSHES_READ, owner_file_landings_of};
 use super::rollup::{graph_summary, roll_up_domains};
@@ -75,6 +76,8 @@ pub(super) fn read_map(
     });
     let fallback_registry = crate::config::feature_registry_override();
     let canonical_spawn_repo = crate::config::canonical_spawn_mission_repo();
+    let main_landings = MainLandings::of(&crate::serve::default_feature_coverage_source());
+    let main = MainFacts::of(&missions, &main_landings, canonical_spawn_repo.as_deref());
     let control_plane_fallback =
         fallback_registry
             .as_deref()
@@ -89,6 +92,7 @@ pub(super) fn read_map(
         &live_anchor,
         &blockers,
         &owner_file_landings,
+        &main,
         control_plane_fallback,
         now_ms(),
     ))
@@ -98,6 +102,10 @@ pub(super) fn read_map(
 #[cfg(test)]
 pub(super) static NO_OWNER_FILE_LANDINGS: BTreeMap<i64, BTreeMap<String, GatedFileLanding>> =
     BTreeMap::new();
+
+/// No release landings: the answer of a host that reads a source tree.
+#[cfg(test)]
+pub(super) static NO_MAIN_LANDINGS: MainLandings = MainLandings::NoRelease;
 
 /// The whole answer, from already-read records: pure apart from the
 /// mapping files `mission_row` reads.
@@ -138,13 +146,15 @@ pub(super) fn build_with_owner_landings(
         live_anchor,
         blockers,
         owner_file_landings,
+        &MainFacts::of(missions, &NO_MAIN_LANDINGS, None),
         None,
         now,
     )
 }
 
-/// `build`, with each mission's gated owner landings per repo file and an
-/// optional control-plane `SPAWN_FEATURE_REGISTRY` read-only fallback.
+/// `build`, with each mission's gated owner landings per repo file, main's
+/// release-built landings and an optional control-plane
+/// `SPAWN_FEATURE_REGISTRY` read-only fallback.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_with_owner_landings_and_fallback(
     missions: &[Value],
@@ -153,6 +163,7 @@ pub(super) fn build_with_owner_landings_and_fallback(
     live_anchor: &Value,
     blockers: &Value,
     owner_file_landings: &BTreeMap<i64, BTreeMap<String, GatedFileLanding>>,
+    main: &MainFacts<'_>,
     fallback: Option<ControlPlaneFallback<'_>>,
     now: i64,
 ) -> Value {
@@ -167,6 +178,7 @@ pub(super) fn build_with_owner_landings_and_fallback(
         anchor: live_anchor.as_object().map(|_| live_anchor),
         blockers: blockers.as_array().map_or(&[], Vec::as_slice),
         owner_file_landings,
+        main_landings: &main.by_mission,
     };
     let rows: Vec<Value> = missions
         .iter()
@@ -179,6 +191,9 @@ pub(super) fn build_with_owner_landings_and_fallback(
         // page can say what it stands on.
         "deploy": facts.deployments.first().cloned().unwrap_or(Value::Null),
         "live_anchor": live_anchor.clone(),
+        // The release-built landings of main the files-only capabilities
+        // stand on, or why there are none.
+        "main_landings": main.landings.json(),
         "missions": rows,
     });
     TranslateService::global().enrich_map_response(&mut answer);

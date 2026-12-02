@@ -2,7 +2,7 @@
 //! (`SPAWN_TEST_DATABASE_URL`): a task's latest contract with the bundle its
 //! session held before it; any contract, decision or sealed handoff by its
 //! digest (the fallback of `spawn context show`); what a context bundle
-//! folds; and the delivery rows and mission news that carry a contract and
+//! folds, in pages in a bundle's order; and the delivery rows and mission news that carry a contract and
 //! a handoff to the dispatcher; and where a task's checkpoint stands
 //! against main, which its touched paths are measured from: the latest
 //! merge since the revision that named its contract's base, so a revision
@@ -12,12 +12,13 @@
 use serde_json::json;
 use spawn_core::coord::LeaseMode::Exclusive;
 use spawn_core::coord::{
-    Canonical, DecisionRecord, HandoffPacket, Sha256, Subject, Supersedes, TaskContract, Text,
+    Canonical, DecisionRecord, HandoffPacket, Sha256, Sibling, Subject, Supersedes, TaskContract,
+    Text,
 };
 use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
 use spawn_core::id::{AgentId, BranchName, CommitId, SessionId};
 use spawn_core::port::EventLog;
-use spawn_postgres::{ContextRecord, HeldContract, PostgresStore, TaskMerge};
+use spawn_postgres::{BundleTotals, ContextRecord, HeldContract, PostgresStore, TaskMerge};
 
 mod common;
 use common::coord::{PACKET, contract, lease};
@@ -122,7 +123,7 @@ fn a_contract_a_decision_and_a_sealed_handoff_are_found_by_their_digest() {
 }
 
 #[test]
-fn a_bundle_folds_the_decisions_in_force_and_the_other_tasks_leases() {
+fn a_bundle_folds_the_decisions_in_force_and_the_other_tasks_leases_in_pages() {
     let (store, _schema) = store("coord_reads_bundle");
     let m = mission(&store);
     let [holder, asker, other] = ["holder", "asker", "other"].map(|w| task(&store, m, w));
@@ -132,7 +133,7 @@ fn a_bundle_folds_the_decisions_in_force_and_the_other_tasks_leases() {
             m,
             SOURCE,
             1,
-            &[lease("src/a/", Exclusive)],
+            &[lease("src/a/", Exclusive), lease("docs/b.md", Exclusive)],
         ))
         .expect("holder");
     let fleet = decision(Subject::Fleet, "One host.");
@@ -142,25 +143,73 @@ fn a_bundle_folds_the_decisions_in_force_and_the_other_tasks_leases() {
     for decided in [&fleet, &mission_wide, &for_asker, &for_other] {
         store.decision_record(decided).expect("decided");
     }
-    let inputs = store
-        .bundle_inputs(m, asker)
-        .expect("read")
-        .expect("a mission");
-    assert_eq!(inputs.source.as_deref(), Some("/tmp/spawn-coord-repo"));
-    assert_eq!(inputs.mission_text, "reads");
-    assert!(inputs.through_event > 0);
+    assert_eq!(
+        store.mission_source(m).expect("read").as_deref(),
+        Some(SOURCE)
+    );
     let mut expected: Vec<Sha256> = [&fleet, &mission_wide, &for_asker]
         .map(|decided| decided.digest().expect("a digest"))
         .to_vec();
     expected.sort();
-    assert_eq!(inputs.decisions, expected);
-    assert_eq!(inputs.siblings, [(holder, lease("src/a/", Exclusive))]);
-    let own = store
-        .bundle_inputs(m, holder)
-        .expect("read")
-        .expect("a mission");
-    assert!(own.siblings.is_empty(), "a task is no sibling of itself");
-    assert_eq!(store.bundle_inputs(m + 1000, asker).expect("read"), None);
+    // A file sorts before a directory, as a bundle sorts its siblings.
+    let siblings = [
+        Sibling {
+            task: holder,
+            lease: lease("docs/b.md", Exclusive),
+        },
+        Sibling {
+            task: holder,
+            lease: lease("src/a/", Exclusive),
+        },
+    ];
+    let read = |task: i64| {
+        store.fold_bundle(m, task, |source| {
+            let said = |error: spawn_core::port::StoreError| error.to_string();
+            // Page by page: one at a time, then past the end.
+            let pages = (
+                source.decisions(0, 2).map_err(said)?,
+                source.decisions(2, 2).map_err(said)?,
+                source.siblings(0, 1).map_err(said)?,
+                source.siblings(1, 5).map_err(said)?,
+                source.handoffs(0, 5).map_err(said)?,
+            );
+            Ok((
+                source.mission_text.clone(),
+                source.through_event,
+                source.totals,
+                pages,
+            ))
+        })
+    };
+    let (text, through_event, totals, pages) = read(asker).expect("read");
+    assert_eq!(text, "reads");
+    assert!(through_event > 0);
+    assert_eq!(
+        totals,
+        BundleTotals {
+            decisions: 3,
+            siblings: 2,
+            facts: 0,
+        }
+    );
+    assert_eq!(pages.0, expected[..2]);
+    assert_eq!(pages.1, expected[2..]);
+    assert_eq!(pages.2, siblings[..1]);
+    assert_eq!(pages.3, siblings[1..]);
+    assert!(pages.4.is_empty(), "no handoff sealed yet");
+    let (_, _, own, pages) = read(holder).expect("read");
+    assert_eq!(own.siblings, 0, "a task is no sibling of itself");
+    assert!(pages.2.is_empty() && pages.3.is_empty());
+    assert!(read_none(&store, m + 1000));
+    assert!(store.mission_source(m + 1000).is_err());
+}
+
+/// Whether a fold of mission `mission`'s bundle is refused for want of the
+/// mission.
+fn read_none(store: &PostgresStore, mission: i64) -> bool {
+    store
+        .fold_bundle(mission, 0, |_| Ok(()))
+        .is_err_and(|error| error == format!("no mission {mission}"))
 }
 
 #[test]

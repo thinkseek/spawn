@@ -115,6 +115,31 @@
 //!   resize`, stamped within the day; clears at the first `database system
 //!   is ready to accept connections` line after it, or after
 //!   `SPAWN_ALERT_PG_QUIET_SECS` (default 900) with no such line.
+//! - `server_error`, `serve` or `node-gateway`, key
+//!   `server_error:<service>:<fingerprint>:<first_at_ms>` (issue #444,
+//!   R2 round-2 keying; alerts/server_errors.rs): the redacted JSONL spool
+//!   (`SPAWN_SERVER_ERRORS_LOG`, default
+//!   `~/.local/share/spawn-rsi/server-errors.jsonl`) the two serving
+//!   binaries append every HTTP `>= 500` response, every caught request
+//!   panic and every static `/overload` admission 503 to, each summary
+//!   truncated on a UTF-8 boundary and scrubbed of query/fragment,
+//!   credentials in headers/cookies/URL authority and raw secrets before
+//!   `spawn_core::redact`; each fingerprint normalizes pure numeric path
+//!   segments first, then long hex/UUID runs. Records aggregate into
+//!   episodes: one Fire per episode key the store has never held, then
+//!   `alert.updated` as count/first/last/route/sample/build SHA grow. An
+//!   episode clears only after
+//!   `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` (default 1800) with no new
+//!   record of the shape; a later recurrence starts a NEW episode keyed
+//!   with its own first timestamp and fires again (fired → quiet-cleared →
+//!   recurring is not one lifetime key). On startup the reader seeds open
+//!   episodes from the store and takes an immutable per-shape watermark of
+//!   the latest cleared `last_at_ms`, so spool overlap across a restart is
+//!   deduplicated while two same-millisecond records on an empty database
+//!   still count together. The tail reader tracks `(dev, ino, offset)` with
+//!   a raw-byte carry and drains `<spool>.1` when a rotation's backup
+//!   identity matches the saved cursor. At most 256 active shapes per
+//!   service fold the excess into one bounded `overflow` episode.
 //! - `source_away`, `mission #<id>`, key `source_away:<mission>:<reading
 //!   ms>`, evidence its `source`: at two readings in a row, a source of an
 //!   open or active mission that is a path on this host (absolute) is not a
@@ -408,6 +433,7 @@ mod parked;
 mod postgres_log;
 mod record;
 mod scrub;
+mod server_errors;
 mod settings;
 mod sources;
 mod start;

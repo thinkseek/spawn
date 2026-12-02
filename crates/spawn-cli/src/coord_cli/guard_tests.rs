@@ -106,7 +106,7 @@ fn folded() -> Folded {
     Folded {
         bundle: bundle(),
         facts: std::collections::BTreeMap::new(),
-        omitted_facts: 0,
+        omitted: super::bundle::Omitted::default(),
     }
 }
 

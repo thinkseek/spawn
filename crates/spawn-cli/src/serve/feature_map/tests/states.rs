@@ -122,3 +122,39 @@ fn a_capability_with_no_objective_is_planned() {
     );
     assert_eq!(feature["evidence"]["deploy"], Value::Null);
 }
+
+/// R6 of the 11-30 capability map audit: a planned capability whose
+/// provenance names a task (`cap-feature-map-status` names tasks 488, 492
+/// and 494 of mission 7, a slice names `slice-a`) had its work assigned, so
+/// the map never says "no task has ever been assigned for it"; one whose
+/// provenance names none still says so.
+#[test]
+fn a_task_the_provenance_names_is_never_called_unassigned() {
+    let specs = parse_mapping(
+        &json!({"schema_version": 1, "features": [
+            {"id": "cap-tasked", "title": "Tasked", "kind": "capability",
+             "provenance": {"tasks": ["488", "492"]}},
+            {"id": "slice-tasked", "title": "Sliced", "kind": "slice",
+             "provenance": {"tasks": ["slice-a"]}},
+            {"id": "cap-untasked", "title": "Untasked", "kind": "capability",
+             "provenance": {"tasks": []}}
+        ]}),
+        4,
+    )
+    .expect("a registry");
+    let facts = facts_of(&[], &[], &[], &[]);
+    let gaps = |id: &str| -> Vec<String> {
+        let spec = specs.iter().find(|spec| spec.id == id).expect("the card");
+        let feature = derive(spec, &mission(), &facts);
+        assert_eq!(feature["state"], "planned", "{feature}");
+        feature["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|gap| gap["kind"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(gaps("cap-tasked"), vec!["no_objective"]);
+    assert_eq!(gaps("slice-tasked"), vec!["no_objective"]);
+    assert_eq!(gaps("cap-untasked"), vec!["no_objective", "no_task"]);
+}
