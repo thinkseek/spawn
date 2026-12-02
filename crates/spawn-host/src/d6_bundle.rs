@@ -165,6 +165,10 @@ impl<L: RefLedger + ?Sized> RefLedger for DynLedgerBridge<'_, L> {
         self.0.list_refs(project)
     }
 
+    fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
+        self.0.list_extra_gc_roots()
+    }
+
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
         self.0.retire_project_refs(project, reason)
     }

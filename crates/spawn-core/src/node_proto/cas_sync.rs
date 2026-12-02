@@ -203,6 +203,29 @@ impl CasObjectQuery {
             kind,
         })
     }
+
+    /// Parses the strict `GET /node/v1/cas/objects/<digest>` query grammar,
+    /// byte-parity with the frozen Go client's `validateCASObjectQuery` GET
+    /// arm (`proto/cas_sync.go`): exactly two parameters (`job_id`,
+    /// `lease_epoch`) joined by exactly one `&`, and never a `kind` (the Go
+    /// `CASObjectTarget` omits kind for GET; the gateway serves both whole
+    /// objects and chunk indexes through the kind-less fallback read).
+    ///
+    /// Key order is not pinned (Go's `url.ParseQuery` is a map), so
+    /// `lease_epoch=…&job_id=…` is accepted exactly as `job_id=…&lease_epoch=…`.
+    pub fn parse_get(query: Option<&str>) -> Result<Self, Error> {
+        let parsed = Self::parse(query, false)?;
+        if parsed.kind.is_some() {
+            return Err(Error::Target);
+        }
+        // `split('&')` yields `count('&') + 1` pairs; the generic parser has
+        // already rejected duplicates/unknown/empty pairs, so pin the literal
+        // separator count to the Go `strings.Count(query, "&") == 1` rule.
+        if query.is_some_and(|raw| raw.matches('&').count() != 1) {
+            return Err(Error::Target);
+        }
+        Ok(parsed)
+    }
 }
 
 /// Request body for `POST /node/v1/cas/have`.

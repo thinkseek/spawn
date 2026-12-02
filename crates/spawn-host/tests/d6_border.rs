@@ -229,6 +229,17 @@ impl RefLedger for PgRefLedger {
             .collect()
     }
 
+    fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
+        let strings = self
+            .pg
+            .list_remote_checkpoint_gc_roots()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        strings
+            .into_iter()
+            .map(|text| Ok(Digest::parse(&text)?))
+            .collect()
+    }
+
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
         let count = self
             .pg

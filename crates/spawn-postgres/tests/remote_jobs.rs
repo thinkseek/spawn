@@ -5902,7 +5902,10 @@ fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() 
     assert_eq!(c1_retry.answer["dedup"], true);
     assert_eq!(c1_retry.answer["recorded_at_ms"], recorded_ms);
 
-    // Same idempotency_key with different snapshot is rejected (`bad_request`).
+    // Same idempotency_key with different snapshot is an idempotency conflict
+    // (PR#399 R2 P1 #6: the SQL compares every persisted metadata field
+    // NULL-safe). The answer carries the node pubkey so the gateway's
+    // verify-then-commit callback signs the refusal.
     let mut conflicting = payload1.clone();
     conflicting["snapshot_digest"] = json!(format!("sha256:{}", "33".repeat(32)));
     let c1_conflict = owner
@@ -5916,7 +5919,14 @@ fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() 
         )
         .expect("ckpt conflict");
     assert!(!c1_conflict.committed);
-    assert_eq!(c1_conflict.answer["error"], "bad_request");
+    assert_eq!(c1_conflict.answer["error"], "idempotency_conflict");
+    assert!(
+        c1_conflict.answer["pubkey"]
+            .as_str()
+            .is_some_and(|pubkey| !pubkey.is_empty()),
+        "idempotency conflict answer must carry the caller pubkey: {}",
+        c1_conflict.answer
+    );
 
     // Non-monotonic turn_seq <= 1 is rejected (`bad_request`).
     let stale_turn = json!({
@@ -5941,6 +5951,302 @@ fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() 
 
     // Force lease expiration & sweep -> epoch moves, old epoch gets `lease_fenced`.
     assert_fenced_cas_and_checkpoint(&owner, &schema, &node_a, "job-ckpt-0001", epoch);
+}
+
+/// PR#399 R2 P1 #6: one idempotency key names one exact checkpoint
+/// submission. Drift in ANY persisted metadata field — a changed value or a
+/// field present in one submission and absent (SQL NULL) in the other — must
+/// answer `idempotency_conflict` with the caller pubkey, insert no extra row,
+/// while the byte-identical retry dedups with the same recorded_at_ms.
+#[test]
+#[expect(clippy::too_many_lines)]
+fn gateway_checkpoint_idempotency_conflict_covers_every_metadata_field() {
+    let (owner, schema) = store("rj_ckpt_idem_fields");
+    let node_a = enroll(&owner, "n_idem_fields", 31, &json!({}));
+    beat_and_ensure_spec(&owner, &node_a, 1);
+    let job_id = "job-idem-fields-01";
+    owner
+        .remote_job_enqueue(&mttr_job(job_id))
+        .expect("enqueue");
+    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch = grants(&granted)[0].1;
+
+    let digest = |byte: u8| format!("sha256:{}", format!("{byte:02x}").repeat(32));
+    let snap0 = digest(0x11);
+    let tree0 = digest(0x22);
+    let parent0 = digest(0x61);
+    let bundle0 = digest(0x62);
+    let tail0 = digest(0x63);
+    let idem_all = "idem-fields-all";
+    let baseline = json!({
+        "turn_seq": 1,
+        "snapshot_digest": snap0,
+        "tree_digest": tree0,
+        "parent_snapshot_digest": parent0,
+        "context_bundle_digest": bundle0,
+        "transcript_tail_digest": tail0,
+        "native_session_id": "sess-idem-fields-1",
+        "source_event_id": "evt-idem-fields-1",
+        "idempotency_key": idem_all,
+        "reason": "periodic",
+        "summary": "baseline summary",
+        "delta_bytes": 4096,
+    });
+    let first = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &baseline, |v| {
+            v["ok"] == true
+        })
+        .expect("baseline checkpoint");
+    assert!(first.committed);
+    assert_eq!(first.answer["dedup"], false);
+    let recorded_ms = first.answer["recorded_at_ms"]
+        .as_i64()
+        .expect("recorded_at_ms");
+
+    // Each mutable payload field changed to a distinct valid value, same key.
+    let mutations: [(&str, Value); 11] = [
+        ("turn_seq", json!(2)),
+        ("snapshot_digest", json!(digest(0x33))),
+        ("tree_digest", json!(digest(0x44))),
+        ("parent_snapshot_digest", json!(digest(0x55))),
+        ("context_bundle_digest", json!(digest(0x66))),
+        ("transcript_tail_digest", json!(digest(0x77))),
+        ("native_session_id", json!("sess-idem-fields-2")),
+        ("source_event_id", json!("evt-idem-fields-2")),
+        ("reason", json!("manual")),
+        ("summary", json!("mutated summary")),
+        ("delta_bytes", json!(9999)),
+    ];
+    for (field, value) in mutations {
+        let mut mutated = baseline.clone();
+        mutated[field] = value;
+        let res = owner
+            .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &mutated, |v| {
+                v["ok"] == true
+            })
+            .expect("conflict checkpoint call");
+        assert!(!res.committed, "{field} drift must not commit");
+        assert_eq!(
+            res.answer["error"], "idempotency_conflict",
+            "drift in {field} must be an idempotency conflict"
+        );
+        assert!(
+            res.answer["pubkey"]
+                .as_str()
+                .is_some_and(|pubkey| !pubkey.is_empty()),
+            "conflict on {field} must carry the caller pubkey"
+        );
+    }
+
+    // A field the baseline carried but the retry omits arrives as SQL NULL and
+    // is drift too (omitted reason falls back to its default 'turn_end').
+    for field in [
+        "parent_snapshot_digest",
+        "context_bundle_digest",
+        "transcript_tail_digest",
+        "native_session_id",
+        "summary",
+        "delta_bytes",
+        "reason",
+    ] {
+        let mut stripped = baseline.clone();
+        stripped.as_object_mut().expect("json object").remove(field);
+        let res = owner
+            .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &stripped, |v| {
+                v["ok"] == true
+            })
+            .expect("stripped conflict call");
+        assert_eq!(
+            res.answer["error"], "idempotency_conflict",
+            "omitting {field} must be an idempotency conflict"
+        );
+    }
+
+    // Reverse direction: a sparse first submission (optionals NULL, reason
+    // defaulted) then a same-key submission that adds values conflicts.
+    let idem_sparse = "idem-fields-sparse";
+    let sparse = json!({
+        "turn_seq": 2,
+        "snapshot_digest": digest(0x88),
+        "tree_digest": digest(0x99),
+        "source_event_id": "evt-idem-fields-sparse",
+        "idempotency_key": idem_sparse,
+    });
+    let sparse_first = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &sparse, |v| {
+            v["ok"] == true
+        })
+        .expect("sparse baseline");
+    assert!(sparse_first.committed);
+    assert_eq!(sparse_first.answer["dedup"], false);
+    for (field, value) in [
+        ("parent_snapshot_digest", json!(digest(0x1a))),
+        ("reason", json!("final")),
+        ("delta_bytes", json!(7)),
+        ("summary", json!("added later")),
+    ] {
+        let mut added = sparse.clone();
+        added[field] = value;
+        let res = owner
+            .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &added, |v| {
+                v["ok"] == true
+            })
+            .expect("sparse add conflict call");
+        assert_eq!(
+            res.answer["error"], "idempotency_conflict",
+            "adding {field} to a sparse key must conflict"
+        );
+    }
+    // The sparse key's identical retry dedups.
+    let sparse_retry = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &sparse, |v| {
+            v["ok"] == true
+        })
+        .expect("sparse retry");
+    assert!(sparse_retry.committed);
+    assert_eq!(sparse_retry.answer["dedup"], true);
+
+    // The full baseline's byte-identical retry dedups with the same timestamp.
+    let retry = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &baseline, |v| {
+            v["ok"] == true
+        })
+        .expect("identical retry");
+    assert!(retry.committed);
+    assert_eq!(retry.answer["dedup"], true);
+    assert_eq!(retry.answer["recorded_at_ms"].as_i64(), Some(recorded_ms));
+
+    // Exactly two durable rows (one per idempotency key); every conflict was
+    // rejected before insert and the baseline row keeps its original values.
+    let mut client = admin(&schema);
+    let count: i64 = client
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(count, 2);
+    let row = client
+        .query_one(
+            "select snapshot_digest, reason, summary, delta_bytes, parent_snapshot_digest \
+             from spawn_remote_checkpoints where job_id = $1 and idempotency_key = $2",
+            &[&job_id, &idem_all],
+        )
+        .expect("baseline row");
+    let snap: String = row.get(0);
+    let reason: String = row.get(1);
+    let summary: Option<String> = row.get(2);
+    let delta: Option<i64> = row.get(3);
+    let parent: Option<String> = row.get(4);
+    assert_eq!(snap, snap0);
+    assert_eq!(reason, "periodic");
+    assert_eq!(summary.as_deref(), Some("baseline summary"));
+    assert_eq!(delta, Some(4096));
+    assert_eq!(parent.as_deref(), Some(parent0.as_str()));
+}
+
+/// PR#399 R2 P1 #6: the idempotency comparison is epoch-scoped too. A key
+/// first recorded by node A at lease epoch 1 (enqueue starts the row at 0;
+/// A's grant advances it to 1); the completed job is owner-faulted back to
+/// the queue (the fault advances 1 -> 2 and excludes A), node B wins the
+/// next grant (the grant advances 2 -> 3), and B reuses the exact key and
+/// payload at its epoch-3 lease. The lease fence passes for B (the job's
+/// current owner is B at epoch 3), but the NULL-safe `lease_epoch` compare
+/// finds the stored 1 <> 3 and returns `idempotency_conflict`.
+#[test]
+fn gateway_checkpoint_same_key_across_lease_epoch_is_idempotency_conflict() {
+    let (owner, schema) = store("rj_ckpt_epoch_drift");
+    let node_a = enroll(&owner, "n_idem_epoch_a", 32, &json!({}));
+    beat_and_ensure_spec(&owner, &node_a, 1);
+    let node_b = enroll(&owner, "n_idem_epoch_b", 33, &json!({}));
+    beat_and_ensure_spec(&owner, &node_b, 1);
+    let job_id = "job-idem-epoch-01";
+    owner
+        .remote_job_enqueue(&job(job_id, &[], &[("gate_sandbox", 1)]))
+        .expect("enqueue");
+    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch1 = grants(&granted)
+        .into_iter()
+        .find(|(id, _)| id == job_id)
+        .map(|(_, epoch)| epoch)
+        .expect("epoch-1 grant");
+    assert_eq!(epoch1, 1);
+
+    let payload = json!({
+        "turn_seq": 1,
+        "snapshot_digest": format!("sha256:{}", "11".repeat(32)),
+        "tree_digest": format!("sha256:{}", "22".repeat(32)),
+        "source_event_id": "evt-epoch-drift-1",
+        "idempotency_key": "idem-epoch-drift",
+        "reason": "periodic",
+    });
+    let c1 = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch1, &payload, |v| {
+            v["ok"] == true
+        })
+        .expect("epoch-1 checkpoint");
+    assert!(c1.committed);
+    assert_eq!(c1.answer["dedup"], false);
+
+    // Complete the run, then owner-judge a generic fault back to the queue:
+    // the row moves to epoch 2 and the old node is excluded from re-grant.
+    complete(&owner, &node_a, job_id, epoch1);
+    let fault = owner
+        .remote_job_fault(
+            job_id,
+            epoch1,
+            "node_reported_failure",
+            false,
+            FaultNext::Queued,
+        )
+        .expect("fault requeue");
+    assert!(
+        matches!(
+            fault,
+            FaultOutcome::Applied {
+                next: FaultNext::Queued,
+                ..
+            }
+        ),
+        "{fault:?}"
+    );
+    let row = state(&owner, job_id);
+    assert_eq!((row.state(), row.lease_epoch), (RemoteJobState::Queued, 2));
+
+    // Node B's next beat wins the re-grant; the grant itself advances the
+    // row's epoch once more (2 -> 3), and the grant answer carries that epoch.
+    let granted2 = beat_once(&owner, &node_b, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch2 = grants(&granted2)
+        .into_iter()
+        .find(|(id, _)| id == job_id)
+        .map(|(_, epoch)| epoch)
+        .expect("re-grant to node B");
+    assert_eq!(epoch2, 3);
+
+    // Same key + identical payload at B's epoch: the stored checkpoint names
+    // epoch 1, so the lease_epoch compare mismatches -> idempotency_conflict.
+    let c2 = owner
+        .node_gw_checkpoint(&node_b, &boot(1), job_id, epoch2, &payload, |v| {
+            v["ok"] == true
+        })
+        .expect("epoch-drift same-key checkpoint");
+    assert!(!c2.committed);
+    assert_eq!(c2.answer["error"], "idempotency_conflict");
+    assert!(
+        c2.answer["pubkey"]
+            .as_str()
+            .is_some_and(|pubkey| !pubkey.is_empty())
+    );
+
+    let count: i64 = admin(&schema)
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(count, 1, "the epoch-drift conflict must not insert a row");
 }
 
 fn assert_fenced_cas_and_checkpoint(

@@ -550,6 +550,10 @@ impl<T: RefLedger + ?Sized> RefLedger for Arc<T> {
         (**self).list_refs(project)
     }
 
+    fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
+        (**self).list_extra_gc_roots()
+    }
+
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
         (**self).retire_project_refs(project, reason)
     }

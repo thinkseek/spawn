@@ -484,6 +484,35 @@ impl PostgresStore {
         rows.iter().map(ref_row).collect()
     }
 
+    /// List every non-null digest column of every durable remote checkpoint
+    /// (`snapshot_digest`, `tree_digest`, `parent_snapshot_digest`,
+    /// `context_bundle_digest`, `transcript_tail_digest`) as GC blob roots.
+    ///
+    /// PR#399 R2 P1 #2: the checkpoint transaction also records a
+    /// `remote-ckpt/<job>` wip ref naming the snapshot, which makes the
+    /// snapshot/tree/file graph reachable through the ordinary ref roots;
+    /// these extra roots additionally pin the recovery bundle/tail blobs and
+    /// every lineage digest defensively. The caller parses each string as a
+    /// [`spawn_cas::Digest`]; the columns' `sha256:` CHECK constraints make
+    /// every value canonical.
+    pub fn list_remote_checkpoint_gc_roots(&self) -> Result<Vec<String>, StoreError> {
+        let rows = self.query(
+            "select snapshot_digest, tree_digest, parent_snapshot_digest, \
+                    context_bundle_digest, transcript_tail_digest \
+               from spawn_remote_checkpoints",
+            &[],
+        )?;
+        let mut roots = Vec::new();
+        for row in &rows {
+            for index in 0..5usize {
+                if let Some(digest) = row.get::<_, Option<String>>(index) {
+                    roots.push(digest);
+                }
+            }
+        }
+        Ok(roots)
+    }
+
     /// List `spawn_ref_log` entries strictly after `after_seq`, ascending by `seq`.
     pub fn list_ref_log_after(&self, after_seq: i64) -> Result<Vec<RefLogRow>, StoreError> {
         self.query(

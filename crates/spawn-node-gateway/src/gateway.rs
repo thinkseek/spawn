@@ -48,7 +48,7 @@ use spawn_postgres::{NodeEnroll, PostgresStore, ResultPreflight};
 
 use crate::artifacts::{self, Miss, REGISTRY_MANIFEST};
 use crate::cache::KeyCache;
-use crate::cas_sync::StagingBudget;
+use crate::cas_sync::{JobGrants, StagingBudget};
 use crate::http::{self, Request, Response};
 use crate::limits::{Class, Limiter, Rates};
 use crate::results::{self, InFlight, Stored};
@@ -101,6 +101,8 @@ pub struct Gateway {
     results: PathBuf,
     pub(crate) cas: Option<Arc<spawn_cas::Store>>,
     pub(crate) cas_staging: Arc<StagingBudget>,
+    /// Process-local job-scoped CAS read/write grants (ledger roots + uploads).
+    pub(crate) cas_grants: Arc<JobGrants>,
     clock: Clock,
     connector: Connector,
     pub(crate) keys: KeyCache,
@@ -258,6 +260,7 @@ impl Gateway {
             results: settings.results,
             cas,
             cas_staging: Arc::new(StagingBudget::new(settings.staging_limits)),
+            cas_grants: Arc::new(JobGrants::new()),
             clock: settings.clock,
             connector: settings.connector,
             keys: KeyCache::default(),
@@ -427,7 +430,7 @@ impl Gateway {
             Verb::RegistryManifest => self.manifest(&checked, now, rid),
             Verb::CasHave => self.handle_cas_have(store, &checked, now, rid),
             Verb::CasObjectGet { digest, query } => {
-                self.handle_cas_object_get(store, &checked, digest, query)
+                self.handle_cas_object_get(store, &checked, digest, query, now)
             }
             Verb::CasObjectPut { digest, query } => {
                 self.handle_cas_object_put(store, &checked, digest, query, now, rid)
@@ -527,7 +530,11 @@ impl Gateway {
             "replay" => Refusal::Replay,
             "beat_first" => Refusal::BeatFirst,
             "lease_fenced" => Refusal::LeaseFenced,
-            "bad_request" => Refusal::BadRequest,
+            // `bad_request` is the generic payload rejection; P1#6's
+            // `idempotency_conflict` (a checkpoint retry whose metadata differs
+            // from the committed idempotency key) is likewise a client 400,
+            // not a 5xx.
+            "bad_request" | "idempotency_conflict" => Refusal::BadRequest,
             _ => Refusal::Unavailable,
         };
         Err(refusal.into())

@@ -396,6 +396,19 @@ pub trait RefLedger {
     /// List live refs, optionally scoped to `project`.
     fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError>;
 
+    /// Extra content roots pinned by ledger-specific durable records that are
+    /// not themselves `spawn_refs` snapshots.
+    ///
+    /// PR#399 R2 P1 #2: remote checkpoint rows pin five digest columns
+    /// (snapshot, tree, parent snapshot, context bundle, transcript tail);
+    /// the PostgreSQL ledger overrides this to return them. Persistent GC
+    /// expands each root like a tree File entry (standalone blob plus its
+    /// chunk-index → chunks closure). The default is empty so in-memory and
+    /// test ledgers keep the ref-root-only behavior.
+    fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
+        Ok(Vec::new())
+    }
+
     /// Retire all live refs for `project` when rolling back from D6 back to Git.
     ///
     /// Preserves recorded snapshots and append-only history while releasing
@@ -3002,6 +3015,10 @@ pub fn check_gc_fence(
 
 /// Collect live reachability roots across ALL projects in `ledger` and run one 2-round / grace-window
 /// [`Store::gc_persistent`] pass protected by `.gc-fence`.
+///
+/// Ref snapshots are the primary roots; [`RefLedger::list_extra_gc_roots`]
+/// adds ledger-recorded standalone roots (remote checkpoint digest columns,
+/// PR#399 R2 P1 #2) which the CAS GC expands through chunk indexes.
 pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
     store: &CasMerkleStore,
     ledger: &L,
@@ -3016,9 +3033,19 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
         unique_roots.insert(r.snapshot);
     }
     let roots: Vec<Digest> = unique_roots.into_iter().collect();
-    let report = store
-        .cas()
-        .gc_persistent(&roots, live_binding, pg_latest_ref_seq, grace)?;
+    let extra_roots: Vec<Digest> = ledger
+        .list_extra_gc_roots()?
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let report = store.cas().gc_persistent_with_extra_blob_roots(
+        &roots,
+        &extra_roots,
+        live_binding,
+        pg_latest_ref_seq,
+        grace,
+    )?;
     Ok(report)
 }
 

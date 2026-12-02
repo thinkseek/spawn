@@ -364,16 +364,33 @@ impl Store {
         }
         self.chunk_index_dir(file_id)?;
         let target = self.chunk_index_path(file_id);
-        let link_result = fs::hard_link(&staged, &target);
-        let _ = remove_missing_ok(&staged);
-        match link_result {
+        // Atomic replace (rename(2)): a validated PUT must repair a corrupt or
+        // stale index even when the existing target is mode 0444. The shard
+        // directory is mode 0700 and owned by this process, so rename replaces
+        // the read-only inode. The legacy hard-link path could only refresh
+        // mtime on `AlreadyExists` and could never replace a bad index.
+        match fs::rename(&staged, &target) {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if persistent {
-                    self.refresh_file_mtime(&target)?;
+            Err(rename_error) => {
+                // Defensive fallback for unusual filesystems: hard-link the
+                // staged index into place. If a target already exists we keep
+                // the legacy mtime-refresh semantics; callers that need a
+                // repair first verify the candidate and only then store.
+                match fs::hard_link(&staged, &target) {
+                    Ok(()) => {}
+                    Err(link_error) if link_error.kind() == io::ErrorKind::AlreadyExists => {
+                        if persistent {
+                            self.refresh_file_mtime(&target)?;
+                        }
+                    }
+                    Err(link_error) => return Err(link_error.into()),
                 }
+                let _ = remove_missing_ok(&staged);
+                // `rename` failed but the fallback succeeded or the target
+                // already existed; preserve the original rename error only as
+                // context is unnecessary — the store state is now correct.
+                let _ = rename_error;
             }
-            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
@@ -389,6 +406,78 @@ impl Store {
             });
         }
         Ok(index)
+    }
+
+    /// Verify a caller-supplied [`ChunkIndex`] against the chunks currently
+    /// stored in this CAS — without writing anything.
+    ///
+    /// Every chunk is read through the hash-verifying reader with damage
+    /// kept (no removal), each chunk's byte length must equal the index
+    /// entry, the SHA-256 of the concatenated chunk bytes must equal
+    /// `digest`, and the accumulated total must equal `idx.file_size`.
+    /// Returns the verified logical file size.
+    pub fn verify_chunk_index(&self, digest: &Digest, idx: &ChunkIndex) -> Result<u64, CasError> {
+        if &idx.file_id != digest {
+            return Err(CasError::CorruptIndex {
+                want: digest.clone(),
+                reason: "index file_id mismatches requested digest",
+            });
+        }
+        self.verify_index_chunks(digest, idx, OnDamage::Keep, None)
+    }
+
+    /// Read the stored [`ChunkIndex`] for `digest` and fully verify it:
+    /// index decode/file-id, every chunk hash and length, the concatenated
+    /// whole-file digest, and `file_size`. No disk writes; damaged chunks are
+    /// kept rather than removed. Returns the verified logical file size.
+    pub fn verify_stored_chunk_index(&self, digest: &Digest) -> Result<u64, CasError> {
+        let index = self.read_chunk_index(digest)?;
+        self.verify_chunk_index(digest, &index)
+    }
+
+    /// Walk `index.chunks` in order, verifying each chunk's content hash via
+    /// [`Store::read_with`] and its declared length, folding the bytes into a
+    /// whole-file SHA-256, and optionally copying the verified bytes to
+    /// `writer`. Returns the total verified byte count.
+    fn verify_index_chunks(
+        &self,
+        digest: &Digest,
+        index: &ChunkIndex,
+        on_damage: OnDamage,
+        mut writer: Option<&mut dyn Write>,
+    ) -> Result<u64, CasError> {
+        let mut whole_hasher = Hasher::from_sha256();
+        let mut written: u64 = 0;
+        for chunk in &index.chunks {
+            let bytes = self.read_with(&chunk.id, on_damage)?;
+            if u64::try_from(bytes.len()).ok() != Some(u64::from(chunk.len)) {
+                return Err(CasError::CorruptIndex {
+                    want: digest.clone(),
+                    reason: "chunk length mismatches index entry",
+                });
+            }
+            whole_hasher.update(&bytes);
+            if let Some(writer) = writer.as_mut() {
+                writer.write_all(&bytes)?;
+            }
+            written = written
+                .checked_add(u64::from(chunk.len))
+                .ok_or_else(|| bad_format("index size overflow"))?;
+        }
+        let got_digest = whole_hasher.finish();
+        if &got_digest != digest {
+            return Err(CasError::Mismatch {
+                want: digest.clone(),
+                got: got_digest.to_string(),
+            });
+        }
+        if written != index.file_size {
+            return Err(CasError::CorruptIndex {
+                want: digest.clone(),
+                reason: "chunk total mismatches index file_size",
+            });
+        }
+        Ok(written)
     }
 
     /// Verify and stream a blob (`<= 4 MiB` whole object, `> 4 MiB` chunked blob,
@@ -420,36 +509,7 @@ impl Store {
         }
 
         let index = self.read_chunk_index(digest)?;
-        let mut whole_hasher = Hasher::from_sha256();
-        let mut written: u64 = 0;
-        for chunk in &index.chunks {
-            let bytes = self.read_with(&chunk.id, on_damage)?;
-            if u64::try_from(bytes.len()).ok() != Some(u64::from(chunk.len)) {
-                return Err(CasError::CorruptIndex {
-                    want: digest.clone(),
-                    reason: "chunk length mismatches index entry",
-                });
-            }
-            whole_hasher.update(&bytes);
-            writer.write_all(&bytes)?;
-            written = written
-                .checked_add(u64::from(chunk.len))
-                .ok_or_else(|| bad_format("stream size overflow"))?;
-        }
-        let got_digest = whole_hasher.finish();
-        if &got_digest != digest {
-            return Err(CasError::Mismatch {
-                want: digest.clone(),
-                got: got_digest.to_string(),
-            });
-        }
-        if written != index.file_size {
-            return Err(CasError::CorruptIndex {
-                want: digest.clone(),
-                reason: "streamed byte total mismatches index file_size",
-            });
-        }
-        Ok(written)
+        self.verify_index_chunks(digest, &index, on_damage, Some(writer))
     }
 
     /// Verify and read an entire blob (chunked or unchunked) into memory.
