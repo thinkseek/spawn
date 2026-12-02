@@ -225,6 +225,7 @@ fn check_intent_is_not_outcome(world: &WorldState) -> Option<String> {
     if world.task.stop_status == StopLifecycle::Confirmed
         && let Some(detail) = check_confirmed_command(
             world,
+            world.task.task_id,
             world.task.last_stop_cmd_id,
             CommandKind::Stop,
             "Stop",
@@ -233,24 +234,41 @@ fn check_intent_is_not_outcome(world: &WorldState) -> Option<String> {
         return Some(detail);
     }
     if world.task.start_confirmed
-        && let Some(detail) =
-            check_confirmed_command(world, world.task.start_cmd_id, CommandKind::Start, "Start")
+        && let Some(detail) = check_confirmed_command(
+            world,
+            world.task.task_id,
+            world.task.start_cmd_id,
+            CommandKind::Start,
+            "Start",
+        )
     {
         return Some(detail);
     }
     if world.task.input_confirmed
-        && let Some(detail) =
-            check_confirmed_command(world, world.task.input_cmd_id, CommandKind::Input, "Input")
+        && let Some(detail) = check_confirmed_command(
+            world,
+            world.task.task_id,
+            world.task.input_cmd_id,
+            CommandKind::Input,
+            "Input",
+        )
     {
         return Some(detail);
     }
     None
 }
 
-/// Verify a `*_confirmed` projection points at a kind-matching queue row whose
-/// status is `Succeeded` and which has a successful `CommandFinished`.
+/// Verify a `*_confirmed` projection points at a kind-matching queue row owned
+/// by `expected_task_id`, whose status is `Succeeded` and which has a
+/// successful `CommandFinished`.
+///
+/// The ownership check is essential: the confirmation projection belongs to
+/// the active task, so a command row stamped with another task's `task_id`
+/// can never confirm this task's Start/Input/Stop (cross-task command
+/// confirmation shape).
 fn check_confirmed_command(
     world: &WorldState,
+    expected_task_id: u64,
     cmd_id: Option<u64>,
     kind: CommandKind,
     label: &str,
@@ -263,6 +281,12 @@ fn check_confirmed_command(
             "{label} lifecycle confirmed references missing command #{id}"
         ));
     };
+    if cmd.task_id != expected_task_id {
+        return Some(format!(
+            "{label} lifecycle for task {expected_task_id} is confirmed via command #{id} owned by task {}: one task can never confirm another task's command (CrossTaskCommandOwnership shape)",
+            cmd.task_id
+        ));
+    }
     if cmd.kind != kind || cmd.status != CommandStatus::Succeeded {
         return Some(format!(
             "{label} lifecycle confirmed but command #{id} is kind {:?} status {:?}",
@@ -374,13 +398,17 @@ fn check_landed_has_gate_chain(world: &WorldState) -> Option<String> {
 }
 
 /// Rule (c): a checkpoint commit in main ancestry with no `TaskLanded` is
-/// allowed only while its CAS landing is pending recovery; if its task was
-/// superseded, the gap is a dropped unlogged CAS landing.
+/// evidence of an unlogged CAS landing. It is allowed only while the active
+/// `world.unlogged_cas_landing` pending record names the SAME
+/// `(task_id, commit)` (the crash window between a successful push and the
+/// `TaskLanded` record). Every other state is a dropped landing:
+/// - a `TaskSuperseded` for the task while the landing is still unrecorded is
+///   a dropped recovery, and it is rejected even if a stale pending entry is
+///   still present (the pending slot must not mask the supersede);
+/// - a cleared pending slot, a pending record for a different task/commit, or
+///   an active projection that moved on without `TaskLanded` is
+///   `LatestStateIsNotEvidence`.
 fn check_orphan_checkpoints_have_no_dropped_landing(world: &WorldState) -> Option<String> {
-    let active_pending = world
-        .unlogged_cas_landing
-        .as_ref()
-        .map(|landing| landing.commit.clone());
     let superseded: BTreeSet<u64> = world
         .log
         .iter()
@@ -412,20 +440,81 @@ fn check_orphan_checkpoints_have_no_dropped_landing(world: &WorldState) -> Optio
         if has_landing {
             continue;
         }
-        if active_pending.as_deref() == Some(commit.as_str()) {
-            continue;
-        }
+        // (a) Supersede wins over any lingering pending slot: the landing is
+        //     still unrecorded, so the gap is a dropped unlogged CAS landing.
         if superseded.contains(task_id) {
             return Some(format!(
                 "checkpoint `{commit}` of task {task_id} is in main ancestry with no TaskLanded and the task was superseded: an unlogged CAS landing was dropped by recovery (DropLandedRecovery shape)"
+            ));
+        }
+        // (b) The sole legitimate shape is the crash window whose pending
+        //     record exactly names this task and commit.
+        let pending_matches = world
+            .unlogged_cas_landing
+            .as_ref()
+            .is_some_and(|landing| landing.task_id == *task_id && landing.commit == *commit);
+        if !pending_matches {
+            let pending_desc = match &world.unlogged_cas_landing {
+                Some(landing) => format!(
+                    "Some(task={}, revision={}, commit=`{}`)",
+                    landing.task_id, landing.revision, landing.commit
+                ),
+                None => "None".to_string(),
+            };
+            return Some(format!(
+                "checkpoint `{commit}` of task {task_id} is in main ancestry with no TaskLanded and no matching active unlogged_cas_landing (pending={pending_desc}): pending state was cleared or the active task moved on without recording the landing (LatestStateIsNotEvidence shape)"
             ));
         }
     }
     None
 }
 
+/// Derive a task's substantive fact watermark from the durable log prefix
+/// `world.log[..before]`.
+///
+/// `TaskState.latest_fact_seq` is a *global* 1-based log position advanced by
+/// every substantive `record_fact` event for the active task (and by a
+/// `CommandFinished` whose command row belongs to that task); the scalar is
+/// carried across task boundaries by `start_next_task`. This re-derives the
+/// same watermark from evidence instead of trusting the self-reported
+/// `latest_fact_seq` on a `TaskInferredIdle` event. Meta events
+/// (`ObservationRecorded`, `TaskInferredIdle`, `TaskWaitStarted`) never move
+/// the watermark; `OwnerMoved` is a global fact advanced on the active task's
+/// watermark and therefore counts as a global sequence position.
+fn derive_task_fact_watermark(world: &WorldState, before: usize, task_id: u64) -> u64 {
+    let mut watermark = 0u64;
+    for (i, ev) in world.log[..before].iter().enumerate() {
+        let position = (i + 1) as u64; // events are 1-based append positions
+        let advances = match ev {
+            SimEvent::ExecutionStarted { task_id: t }
+            | SimEvent::TurnCheckpoint { task_id: t, .. }
+            | SimEvent::ReportWritten { task_id: t, .. }
+            | SimEvent::TaskGated { task_id: t, .. }
+            | SimEvent::TaskLanded { task_id: t, .. }
+            | SimEvent::TaskSuperseded { task_id: t, .. } => *t == task_id,
+            SimEvent::CommandFinished { cmd_id, .. } => world
+                .commands
+                .iter()
+                .find(|c| c.id == *cmd_id)
+                .is_some_and(|c| c.task_id == task_id),
+            // Global fact with no task id; its append position is part of the
+            // monotonic global watermark.
+            SimEvent::OwnerMoved { .. } => true,
+            // Meta/inference events do not advance the substantive watermark.
+            SimEvent::ObservationRecorded { .. }
+            | SimEvent::TaskInferredIdle { .. }
+            | SimEvent::TaskWaitStarted { .. } => false,
+        };
+        if advances {
+            watermark = watermark.max(position);
+        }
+    }
+    watermark
+}
+
 /// Invariant 3: an explicit idle inference must cite a prior observation that
-/// covers the same fact watermark; silence in the observation log is not state.
+/// covers the task's *derived* fact watermark; silence in the observation log
+/// is not state, and a self-reported watermark cannot be trusted alone.
 fn check_absence_is_not_state(world: &WorldState) -> Option<String> {
     for (idx, ev) in world.log.iter().enumerate() {
         let SimEvent::TaskInferredIdle {
@@ -436,6 +525,44 @@ fn check_absence_is_not_state(world: &WorldState) -> Option<String> {
         else {
             continue;
         };
+        let derived_watermark = derive_task_fact_watermark(world, idx, *task_id);
+
+        // (1) The cited observation watermark must name a real prior
+        //     ObservationRecorded for this exact task and fact_seq.
+        let has_matching_observation = world.log[..idx].iter().any(|e| {
+            matches!(
+                e,
+                SimEvent::ObservationRecorded { task_id: t, fact_seq: f }
+                    if t == task_id && f == observed_seq
+            )
+        });
+        if !has_matching_observation {
+            return Some(format!(
+                "Dispatcher inferred idle for task {task_id} citing observed_seq={observed_seq} without a prior ObservationRecorded for that task/fact_seq (TreatMissingObservationAsIdle shape)"
+            ));
+        }
+
+        // (2) The cited observation must actually reach the watermark derived
+        //     from prior task/global facts: a stale observed_seq cannot justify
+        //     idle even if the event forges a larger latest_fact_seq.
+        if *observed_seq < derived_watermark {
+            return Some(format!(
+                "Dispatcher inferred idle for task {task_id} with stale observed_seq={observed_seq} but the log derives a fact watermark of {derived_watermark} from prior facts (TreatMissingObservationAsIdle shape)"
+            ));
+        }
+
+        // (3) The self-reported fact watermark must not under-report the
+        //     derived one; forging it downward to match a stale observation is
+        //     itself a contradiction.
+        if *latest_fact_seq < derived_watermark {
+            return Some(format!(
+                "Dispatcher inferred idle for task {task_id} under-reporting latest_fact_seq={latest_fact_seq} while the log derives watermark {derived_watermark}; the self-reported watermark is not evidence (TreatMissingObservationAsIdle shape)"
+            ));
+        }
+
+        // (4) The original coverage rule: some prior observation must cover the
+        //     reported latest_fact_seq (catches the injection where the real
+        //     watermark is high and the observation is stale/low).
         let covered = world.log[..idx].iter().any(|e| {
             matches!(
                 e,
@@ -445,7 +572,7 @@ fn check_absence_is_not_state(world: &WorldState) -> Option<String> {
         });
         if !covered {
             return Some(format!(
-                "Dispatcher inferred idle for task {task_id} (observation watermark={observed_seq}, fact watermark={latest_fact_seq}) without a prior ObservationRecorded covering fact_seq {latest_fact_seq} (TreatMissingObservationAsIdle shape)"
+                "Dispatcher inferred idle for task {task_id} (observation watermark={observed_seq}, fact watermark={latest_fact_seq}, derived={derived_watermark}) without a prior ObservationRecorded covering fact_seq {latest_fact_seq} (TreatMissingObservationAsIdle shape)"
             ));
         }
     }
@@ -455,10 +582,14 @@ fn check_absence_is_not_state(world: &WorldState) -> Option<String> {
 /// Invariant 4: cross-loop ordering must be carried by sequence numbers and
 /// record positions, never by wall-clock assumptions.
 ///
-/// Rules: accepted gates need `checkpoint_seq > 0`, a matching
-/// `TurnCheckpoint` with the same task/seq/commit, and that checkpoint must
-/// precede the gate; a landing must use the latest accepted verdict for its
-/// task (no stale revision / wrong base).
+/// Rules: accepted gates need `checkpoint_seq > 0`; the gate must judge a
+/// `ReportWritten` whose exact tuple `(task_id, revision, commit,
+/// turn_seq == checkpoint_seq)` is strictly prior to the gate; and the
+/// matching `TurnCheckpoint` `(task_id, seq == checkpoint_seq, commit)` must
+/// strictly precede that report. This closes the shape where a *later*
+/// checkpoint is cited to validate a pre-checkpoint (`turn_seq == 0`) report.
+/// A landing must use the latest accepted verdict for its task (no stale
+/// revision / wrong base).
 fn check_cross_loop_ordering(world: &WorldState) -> Option<String> {
     for (gate_idx, ev) in world.log.iter().enumerate() {
         let SimEvent::TaskGated {
@@ -477,29 +608,46 @@ fn check_cross_loop_ordering(world: &WorldState) -> Option<String> {
                 gate_idx + 1
             ));
         }
-        let checkpoint = world.log.iter().enumerate().find(|(cp_idx, e)| {
-            *cp_idx < gate_idx
-                && matches!(
-                    e,
-                    SimEvent::TurnCheckpoint { task_id: t, seq: s, commit: c }
-                        if t == task_id && *s == *checkpoint_seq && c == commit
-                )
-        });
-        match checkpoint {
-            None => {
-                return Some(format!(
-                    "TaskGated task {task_id} rev {revision} cites checkpoint seq {checkpoint_seq} commit `{commit}` with no prior matching TurnCheckpoint"
-                ));
-            }
-            Some((cp_idx, _)) => {
-                if cp_idx >= gate_idx {
-                    return Some(format!(
-                        "TaskGated at log #{} cites TurnCheckpoint at log #{} which is not prior",
-                        gate_idx + 1,
-                        cp_idx + 1
-                    ));
+        // (a) The verdict must name a ReportWritten with the same task/revision/
+        //     commit and `turn_seq == checkpoint_seq`, appended before the gate.
+        let report_idx = world.log[..gate_idx]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(r_idx, e)| match e {
+                SimEvent::ReportWritten {
+                    task_id: t,
+                    revision: r,
+                    turn_seq,
+                    commit: c,
+                } if t == task_id
+                    && r == revision
+                    && *turn_seq == *checkpoint_seq
+                    && c == commit =>
+                {
+                    Some(r_idx)
                 }
-            }
+                _ => None,
+            });
+        let Some(report_idx) = report_idx else {
+            return Some(format!(
+                "TaskGated task {task_id} rev {revision} checkpoint_seq {checkpoint_seq} commit `{commit}` at log #{} has no prior ReportWritten matching (task, revision, turn_seq==checkpoint_seq, commit): a later checkpoint cannot validate a pre-checkpoint report (GateWithoutCheckpointSeq ordering shape)",
+                gate_idx + 1
+            ));
+        };
+        // (b) The matching TurnCheckpoint must precede that ReportWritten.
+        let has_prior_checkpoint = world.log[..report_idx].iter().any(|e| {
+            matches!(
+                e,
+                SimEvent::TurnCheckpoint { task_id: t, seq: s, commit: c }
+                    if t == task_id && *s == *checkpoint_seq && c == commit
+            )
+        });
+        if !has_prior_checkpoint {
+            return Some(format!(
+                "TaskGated task {task_id} rev {revision} cites checkpoint seq {checkpoint_seq} commit `{commit}` but the matching ReportWritten at log #{} is not preceded by the matching TurnCheckpoint: checkpoint/report ordering is contradicted",
+                report_idx + 1
+            ));
         }
     }
 
@@ -773,11 +921,17 @@ mod tests {
     }
 
     #[test]
-    fn gate_after_real_checkpoint_passes_ordering() {
+    fn gate_after_real_checkpoint_and_report_passes_ordering() {
         let mut world = WorldState::default();
         world.log.push(SimEvent::TurnCheckpoint {
             task_id: 1,
             seq: 1,
+            commit: "c1".to_string(),
+        });
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 1,
+            revision: 1,
+            turn_seq: 1,
             commit: "c1".to_string(),
         });
         world.log.push(SimEvent::TaskGated {
@@ -793,10 +947,16 @@ mod tests {
     #[test]
     fn stale_revision_landing_is_cross_loop_violation() {
         let mut world = WorldState::default();
-        // First verdict rev1 on c1 with its checkpoint.
+        // First verdict rev1 on c1 with its checkpoint and matching report.
         world.log.push(SimEvent::TurnCheckpoint {
             task_id: 1,
             seq: 1,
+            commit: "c1".to_string(),
+        });
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 1,
+            revision: 1,
+            turn_seq: 1,
             commit: "c1".to_string(),
         });
         world.log.push(SimEvent::TaskGated {
@@ -810,6 +970,12 @@ mod tests {
         world.log.push(SimEvent::TurnCheckpoint {
             task_id: 1,
             seq: 3,
+            commit: "c2".to_string(),
+        });
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 1,
+            revision: 2,
+            turn_seq: 3,
             commit: "c2".to_string(),
         });
         world.log.push(SimEvent::TaskGated {
@@ -903,5 +1069,265 @@ mod tests {
             );
         }
         assert_eq!(baseline, Some(InvariantId::LatestStateIsNotEvidence));
+    }
+
+    // --- Codex R1 P1 regression tests (six findings + P2 dead branch) ---
+
+    #[test]
+    fn later_checkpoint_cannot_validate_precheckpoint_report() {
+        let mut world = WorldState::default();
+        // The agent's only report is the pre-checkpoint one (turn_seq == 0)
+        // written on the worker base c0.
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 1,
+            revision: 1,
+            turn_seq: 0,
+            commit: "c0".to_string(),
+        });
+        // A LATER checkpoint is minted on a fresh commit c1 (not pushed to
+        // main, so the LatestState orphan rule does not pre-empt).
+        let c1 = world.git.mint_commit("c0");
+        assert_eq!(c1, "c1");
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1.clone(),
+        });
+        // The gate cites the later checkpoint/commit while judging rev 1.
+        // There is no ReportWritten with turn_seq == 1 / commit c1.
+        world.log.push(SimEvent::TaskGated {
+            task_id: 1,
+            revision: 1,
+            checkpoint_seq: 1,
+            commit: c1,
+            accepted: true,
+        });
+        assert_eq!(
+            violation_id(&world),
+            Some(InvariantId::NoCrossLoopOrderingAssumption)
+        );
+    }
+
+    #[test]
+    fn full_checkpoint_report_gate_chain_in_order_passes() {
+        let mut world = WorldState::default();
+        let c1 = world.git.mint_commit("c0");
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 1,
+            revision: 1,
+            turn_seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::TaskGated {
+            task_id: 1,
+            revision: 1,
+            checkpoint_seq: 1,
+            commit: c1,
+            accepted: true,
+        });
+        assert_eq!(violation_id(&world), None);
+    }
+
+    #[test]
+    fn idle_inference_stale_observed_and_underreported_watermark_fails() {
+        let mut world = WorldState::default();
+        // Real prior facts for task 1 advance the derived watermark to log pos 2.
+        world.log.push(SimEvent::ExecutionStarted { task_id: 1 });
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: "c1".to_string(),
+        });
+        // A stale zero-watermark observation exists, matching observed_seq=0.
+        world.log.push(SimEvent::ObservationRecorded {
+            task_id: 1,
+            fact_seq: 0,
+        });
+        // The idle forges the fact watermark downward to 0 as well.
+        world.log.push(SimEvent::TaskInferredIdle {
+            task_id: 1,
+            observed_seq: 0,
+            latest_fact_seq: 0,
+        });
+        assert_eq!(violation_id(&world), Some(InvariantId::AbsenceIsNotState));
+        let detail = check_absence_is_not_state(&world).expect("absence violation");
+        assert!(
+            detail.contains("derives a fact watermark of 2"),
+            "unexpected detail: {detail}"
+        );
+    }
+
+    #[test]
+    fn idle_inference_forged_high_fact_watermark_still_needs_fresh_observation() {
+        let mut world = WorldState::default();
+        // One real fact at log position 1 derives watermark 1.
+        world.log.push(SimEvent::ExecutionStarted { task_id: 1 });
+        // Stale observation at fact_seq 0.
+        world.log.push(SimEvent::ObservationRecorded {
+            task_id: 1,
+            fact_seq: 0,
+        });
+        // Forged upward latest_fact_seq cannot rescue the stale observed_seq.
+        world.log.push(SimEvent::TaskInferredIdle {
+            task_id: 1,
+            observed_seq: 0,
+            latest_fact_seq: 99,
+        });
+        assert_eq!(violation_id(&world), Some(InvariantId::AbsenceIsNotState));
+    }
+
+    #[test]
+    fn idle_inference_matching_derived_watermark_passes() {
+        let mut world = WorldState::default();
+        world.log.push(SimEvent::ExecutionStarted { task_id: 1 });
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: "c1".to_string(),
+        });
+        world.log.push(SimEvent::ObservationRecorded {
+            task_id: 1,
+            fact_seq: 2,
+        });
+        world.log.push(SimEvent::TaskInferredIdle {
+            task_id: 1,
+            observed_seq: 2,
+            latest_fact_seq: 2,
+        });
+        assert_eq!(violation_id(&world), None);
+    }
+
+    #[test]
+    fn orphan_main_commit_with_cleared_pending_is_latest_state_violation() {
+        let mut world = WorldState::default();
+        let c1 = world.git.mint_commit("c0");
+        assert!(world.git.cas_push("c0", &c1)); // c1 is now on main ancestry
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1.clone(),
+        });
+        // No TaskLanded; the pending slot was cleared; no TaskSuperseded.
+        world.unlogged_cas_landing = None;
+        assert_eq!(
+            violation_id(&world),
+            Some(InvariantId::LatestStateIsNotEvidence)
+        );
+    }
+
+    #[test]
+    fn superseded_orphan_with_lingering_pending_is_latest_state_violation() {
+        let mut world = WorldState::default();
+        let c1 = world.git.mint_commit("c0");
+        assert!(world.git.cas_push("c0", &c1));
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::TaskSuperseded {
+            task_id: 1,
+            reason: "unlogged_cas_landing_dropped".to_string(),
+            commit: c1.clone(),
+        });
+        // A stale pending entry still names the landing and was not cleared.
+        world.unlogged_cas_landing = Some(CasLanding {
+            task_id: 1,
+            revision: 1,
+            commit: c1,
+        });
+        world.task.task_id = 2;
+        assert_eq!(
+            violation_id(&world),
+            Some(InvariantId::LatestStateIsNotEvidence)
+        );
+    }
+
+    #[test]
+    fn orphan_with_mismatched_pending_is_latest_state_violation() {
+        let mut world = WorldState::default();
+        let c1 = world.git.mint_commit("c0");
+        assert!(world.git.cas_push("c0", &c1));
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1,
+        });
+        // The active task moved on; the pending slot now belongs to task 2
+        // and a different commit.
+        world.unlogged_cas_landing = Some(CasLanding {
+            task_id: 2,
+            revision: 1,
+            commit: "c9".to_string(),
+        });
+        world.task.task_id = 2;
+        assert_eq!(
+            violation_id(&world),
+            Some(InvariantId::LatestStateIsNotEvidence)
+        );
+    }
+
+    #[test]
+    fn cross_task_command_confirmation_is_intent_violation() {
+        for kind in [CommandKind::Start, CommandKind::Input, CommandKind::Stop] {
+            let mut world = WorldState::default();
+            // The confirmed command row belongs to task 2 while the active
+            // projection is task 1; the command itself is fully consistent.
+            world.commands.push(SimCommand {
+                id: 1,
+                task_id: 2,
+                kind,
+                status: CommandStatus::Succeeded,
+            });
+            world.log.push(SimEvent::CommandFinished {
+                cmd_id: 1,
+                succeeded: true,
+            });
+            world.task.task_id = 1;
+            match kind {
+                CommandKind::Start => {
+                    world.task.start_cmd_id = Some(1);
+                    world.task.start_confirmed = true;
+                }
+                CommandKind::Input => {
+                    world.task.input_cmd_id = Some(1);
+                    world.task.input_confirmed = true;
+                }
+                CommandKind::Stop => {
+                    world.task.last_stop_cmd_id = Some(1);
+                    world.task.stop_status = StopLifecycle::Confirmed;
+                }
+            }
+            assert_eq!(
+                violation_id(&world),
+                Some(InvariantId::IntentIsNotOutcome),
+                "cross-task {kind:?} confirmation must be IntentIsNotOutcome"
+            );
+            let detail = check_intent_is_not_outcome(&world).expect("intent violation");
+            assert!(
+                detail.contains("owned by task 2"),
+                "cross-task {kind:?} detail was: {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_moved_to_unknown_commit_is_latest_state_violation() {
+        let mut world = WorldState::default();
+        // `missing` was never minted into the parent DAG; the strict
+        // is_ancestor must not self-match it.
+        world.log.push(SimEvent::OwnerMoved {
+            new_main: "missing".to_string(),
+            parent: "c0".to_string(),
+        });
+        assert_eq!(
+            violation_id(&world),
+            Some(InvariantId::LatestStateIsNotEvidence)
+        );
     }
 }

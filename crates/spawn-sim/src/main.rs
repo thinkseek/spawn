@@ -134,9 +134,20 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut summary = run_clean_sweep(opts);
+    // Compute the inclusive seed window with checked arithmetic so an
+    // overflowing `--start-seed + --seeds - 1` is a usage error (exit 2)
+    // instead of silently wrapping into a duplicate `u64::MAX` seed.
+    let end_seed = match inclusive_end_seed(opts.start_seed, opts.seeds) {
+        Ok(end_seed) => end_seed,
+        Err(err) => {
+            eprintln!("spawn-sim: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut summary = run_clean_sweep(opts, end_seed);
     if summary.passed && opts.verify_bug_detection {
-        summary.bug_checks = verify_all_bug_injections(opts);
+        summary.bug_checks = verify_all_bug_injections(opts, end_seed);
         if summary
             .bug_checks
             .iter()
@@ -247,8 +258,26 @@ fn parse_value<T: std::str::FromStr>(
     Ok(parsed)
 }
 
+/// Compute the inclusive final seed of a sweep window containing exactly
+/// `seeds` seeds: `start_seed ..= end_seed` where
+/// `end_seed = start_seed.checked_add(seeds - 1)`.
+///
+/// `seeds >= 1` is already enforced by [`parse_args`]; the check is repeated
+/// here so the invariant holds for any caller. On overflow the caller reports
+/// a usage error and exits with code `2` rather than iterating a wrapped,
+/// duplicate seed window.
+fn inclusive_end_seed(start_seed: u64, seeds: usize) -> Result<u64, String> {
+    if seeds == 0 {
+        return Err("--seeds must be >= 1".to_string());
+    }
+    let span = (seeds - 1) as u64;
+    start_seed
+        .checked_add(span)
+        .ok_or_else(|| "seed range overflows u64".to_string())
+}
+
 /// Run the clean (no-bug) seed sweep and aggregate counters.
-fn run_clean_sweep(opts: CliOptions) -> SimCliSummary {
+fn run_clean_sweep(opts: CliOptions, end_seed: u64) -> SimCliSummary {
     let mut summary = SimCliSummary {
         passed: true,
         start_seed: opts.start_seed,
@@ -269,8 +298,7 @@ fn run_clean_sweep(opts: CliOptions) -> SimCliSummary {
         bug_checks: Vec::new(),
     };
 
-    for offset in 0..opts.seeds {
-        let seed = opts.start_seed.saturating_add(offset as u64);
+    for seed in opts.start_seed..=end_seed {
         let report = Simulation::run(&SimConfig {
             seed,
             max_steps: opts.steps,
@@ -309,11 +337,11 @@ fn accumulate_report(summary: &mut SimCliSummary, report: &SimReport) {
 }
 
 /// Run every canonical bug case over the seed window.
-fn verify_all_bug_injections(opts: CliOptions) -> Vec<BugCheckResult> {
+fn verify_all_bug_injections(opts: CliOptions, end_seed: u64) -> Vec<BugCheckResult> {
     let bug_steps = opts.steps.max(400);
     bug_cases()
         .into_iter()
-        .map(|case| detect_single_bug(&case, opts.start_seed, opts.seeds, bug_steps, opts.shrink))
+        .map(|case| detect_single_bug(&case, opts.start_seed, end_seed, bug_steps, opts.shrink))
         .collect()
 }
 
@@ -321,12 +349,11 @@ fn verify_all_bug_injections(opts: CliOptions) -> Vec<BugCheckResult> {
 fn detect_single_bug(
     case: &BugCase,
     start_seed: u64,
-    max_seeds: usize,
+    end_seed: u64,
     steps: usize,
     shrink: bool,
 ) -> BugCheckResult {
-    for offset in 0..max_seeds {
-        let seed = start_seed.saturating_add(offset as u64);
+    for seed in start_seed..=end_seed {
         let config = SimConfig {
             seed,
             max_steps: steps,
@@ -418,5 +445,31 @@ fn print_human_summary(summary: &SimCliSummary) {
         } else {
             eprintln!("bug-check FAIL {:?} escaped detection", check.bug);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inclusive_end_seed;
+
+    #[test]
+    fn seed_range_end_is_inclusive_and_exact_width() {
+        assert_eq!(inclusive_end_seed(1, 100), Ok(100));
+        assert_eq!(inclusive_end_seed(1, 1), Ok(1));
+        assert_eq!(
+            inclusive_end_seed(u64::MAX, 1),
+            Ok(u64::MAX),
+            "a single u64::MAX seed is valid"
+        );
+    }
+
+    #[test]
+    fn seed_range_overflow_is_a_clean_error() {
+        let err = inclusive_end_seed(u64::MAX, 2).expect_err("MAX + 1 must overflow");
+        assert_eq!(err, "seed range overflows u64");
+        assert_eq!(
+            inclusive_end_seed(0, 0),
+            Err("--seeds must be >= 1".to_string())
+        );
     }
 }

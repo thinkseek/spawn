@@ -328,9 +328,20 @@ impl GitSource {
     /// Compare-and-swap update of `main` from `expected_base` to `new_commit`.
     ///
     /// The new commit must already carry its parent edge (via
-    /// [`GitSource::mint_commit`]); the CAS only moves the branch tip.
+    /// [`GitSource::mint_commit`]); the CAS only moves the branch tip. The
+    /// swap is accepted only when the tip still equals `expected_base`, both
+    /// commits are recorded nodes in [`GitSource::parents`], and
+    /// `expected_base` is a real ancestor of `new_commit`: a bare SHA string
+    /// that was never minted (or a commit whose parent edge is missing) can
+    /// never be CAS-pushed.
     pub fn cas_push(&mut self, expected_base: &str, new_commit: &str) -> bool {
         if self.main_sha != expected_base {
+            return false;
+        }
+        if !self.parents.contains_key(expected_base)
+            || !self.parents.contains_key(new_commit)
+            || !self.is_ancestor(expected_base, new_commit)
+        {
             return false;
         }
         self.main_sha = new_commit.to_string();
@@ -348,18 +359,84 @@ impl GitSource {
     /// Walk parent pointers from `tip`; return `true` when `ancestor` is `tip`
     /// itself or reachable by following parent edges. The hop guard keeps a
     /// malformed/cyclic graph terminating instead of looping forever.
+    ///
+    /// Both endpoints must be recorded commits in [`GitSource::parents`], and
+    /// every commit visited along the walk must itself be a recorded node with
+    /// a parent edge: an unknown SHA must not self-match (`is_ancestor(
+    /// "missing", "missing") == false`) and a walk that reaches an unrecorded
+    /// node fails closed rather than treating the string as a graph vertex.
     pub fn is_ancestor(&self, ancestor: &str, tip: &str) -> bool {
+        if !self.parents.contains_key(ancestor) || !self.parents.contains_key(tip) {
+            return false;
+        }
         let mut current = tip;
         for _ in 0..=self.parents.len() + 1 {
+            // Every visited commit must be a recorded DAG node.
+            let Some(edge) = self.parents.get(current) else {
+                return false;
+            };
             if current == ancestor {
                 return true;
             }
-            match self.parents.get(current) {
-                Some(Some(parent)) => current = parent.as_str(),
-                _ => return false,
+            match edge {
+                Some(parent) => current = parent.as_str(),
+                // A root commit (parent edge `None`) cannot reach another ancestor.
+                None => return false,
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GitSource;
+
+    #[test]
+    fn ancestor_walk_requires_recorded_endpoints_and_edges() {
+        let mut git = GitSource::default();
+        // c0 is the recorded root; c1 descends from c0.
+        let c1 = git.mint_commit("c0");
+        assert_eq!(c1, "c1");
+
+        assert!(git.is_ancestor("c0", "c0"));
+        assert!(git.is_ancestor("c0", "c1"));
+        assert!(git.is_ancestor("c1", "c1"));
+        // A descendant is not an ancestor of its parent.
+        assert!(!git.is_ancestor("c1", "c0"));
+        // Unknown SHAs never self-match or match across the graph.
+        assert!(!git.is_ancestor("missing", "missing"));
+        assert!(!git.is_ancestor("c0", "missing"));
+        assert!(!git.is_ancestor("missing", "c0"));
+    }
+
+    #[test]
+    fn cas_push_rejects_unknown_or_non_descendant_commits() {
+        let mut git = GitSource::default();
+        let c1 = git.mint_commit("c0");
+        assert_eq!(c1, "c1");
+        // A sibling fork of c0.
+        let fork = git.mint_commit("c0");
+        assert_eq!(fork, "c2");
+
+        // Unknown new commit: the CAS must fail and leave main at c0.
+        assert!(!git.cas_push("c0", "missing"));
+        assert_eq!(git.main_sha, "c0");
+        // Unknown expected base even though main still names c0.
+        assert!(!git.cas_push("missing", &c1));
+        assert_eq!(git.main_sha, "c0");
+
+        // Legal linear CAS c0 -> c1.
+        assert!(git.cas_push("c0", &c1));
+        assert_eq!(git.main_sha, "c1");
+        // Tip matches expected_base c1, but fork c2 descends from c0, not c1:
+        // the ancestry guard must reject the sideways move.
+        assert!(!git.cas_push("c1", &fork));
+        assert_eq!(git.main_sha, "c1");
+        // A genuine child of c1 is accepted.
+        let c3 = git.mint_commit("c1");
+        assert!(git.cas_push("c1", &c3));
+        assert_eq!(git.main_sha, "c3");
     }
 }
 
