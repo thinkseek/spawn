@@ -63,10 +63,26 @@ These hold no state that is not rebuildable.
 
 These are not about process lifetime. They break when two versions meet.
 
-1. **`EventKind` is a closed enum.** An event name written by one version of the
-   Bridge or Observer and read by a version without it produces `StoreError::Corrupt`.
-   The next tick exits 1. Every process that reads the log must therefore
-   carry the same enum. A writer is different: a record whose `source` a
+1. **`EventKind` is a closed enum for writing; the PostgreSQL reader is
+   forward-tolerant of unknown dotted names.** The core `EventKind` enum is
+   strongly typed and closed, so every event this build writes names one of
+   its variants. On the pinned PG read path (`crates/spawn-postgres/src/row.rs`,
+   `decode_event_kind`), a stored `kind` that is a syntactically valid dotted
+   ASCII name — at least two non-empty segments of lowercase letters, digits
+   or `_`, such as a future expand-contract name (the tolerance test uses
+   `future.v99_event`) or one of the retired names in `RETIRED_EVENTS`
+   (`session.native_ended`, `notice.typed`, `notice.received`,
+   `notification.received`) — but is not a known variant is skipped once with
+   one warning per name and decoded as `Ok(None)`; the row is omitted from
+   the folded log and the timeline, so a reader built before the writer keeps
+   recovering. A genuinely malformed row still fails closed with
+   `StoreError::Corrupt` and the next tick exits 1: an invalid dotted name, a
+   malformed `kind` JSON value, or an undecodable payload for a known event.
+   The tolerance is forward-only: a binary rolled back to a pre-tolerance
+   build after newer event kinds exist still treats the unknown name as
+   corrupt and takes the strict failure path in the `session.compacted`
+   rollback note later in this item.
+   A writer is different: a record whose `source` a
    reader does not know (a source since removed, such as `layerfs` or
    `codex`) is skipped with one warning per name, and the timeline shows it
    as stored, so removing a writer stops no reader. An `engine` field is
