@@ -17,7 +17,12 @@ Resolution order:
    :func:`shutil.which`.
 2. ``<script_repo_root>/target/release/spawn-check``.
 3. ``<script_repo_root>/target/debug/spawn-check``.
-4. ``shutil.which("spawn-check")`` on ``PATH``.
+4. A manual, trust-boundary-safe scan of ``PATH`` (Codex High R3 P1-2/P2-1):
+   empty and non-absolute entries (``.`` / ``target/release``) are skipped
+   instead of being resolved against the candidate cwd; only absolute entries
+   whose regular executable ``spawn-check`` has a realpath OUTSIDE the
+   ``-C`` candidate repository are accepted. A candidate-inside decoy is
+   rejected and the scan continues to a later trusted entry.
 5. A frozen ``cargo build`` for this script's repository, pinned with
    ``cwd=<script_repo_root>``, an explicit ``--target-dir
    <script_repo_root>/target``, and a child environment from which
@@ -108,6 +113,62 @@ def trusted_candidate_paths() -> list[Path]:
     ]
 
 
+def path_is_inside(child_real: str, parent_real: str) -> bool:
+    """True when canonical ``child_real`` equals ``parent_real`` or is below it.
+
+    Both arguments must already be canonical (e.g. from
+    :func:`os.path.realpath`).
+    """
+    return child_real == parent_real or child_real.startswith(parent_real + os.sep)
+
+
+def trusted_path_lookup(
+    candidate_repo: str | os.PathLike[str] | None,
+) -> str | None:
+    """Manually scan ``PATH`` for a trustworthy ``spawn-check`` executable.
+
+    This replaces the bare :func:`shutil.which` fallback (Codex High R3
+    P1-2/P2-1/P2-2), which evaluates empty and relative ``PATH`` entries
+    (``.``, ``target/release``) relative to the invoking cwd and can select a
+    binary planted inside the candidate checkout:
+
+    * empty entries and non-absolute entries are skipped;
+    * an entry must contain an existing regular executable ``spawn-check``
+      (``os.path.isfile`` + ``os.access(X_OK)``, following symlinks for the
+      permission check but canonicalizing via ``realpath`` for containment);
+    * any binary whose realpath is equal to or inside the realpath of
+      ``candidate_repo`` (default: the current working directory) is rejected
+      as a candidate-planted decoy; the scan continues with later entries so a
+      trusted entry after the decoy can still win.
+
+    Returns the accepted executable path (as spelled in the ``PATH`` entry)
+    or ``None`` when no trusted entry exists.
+    """
+    if candidate_repo is None:
+        candidate_real = os.path.realpath(os.getcwd())
+    else:
+        candidate_real = os.path.realpath(os.fspath(candidate_repo))
+
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            # Empty (leading/trailing/double colon) or relative (`.`,
+            # `target/release`) entries are never resolved against cwd.
+            continue
+        candidate_bin = os.path.join(entry, "spawn-check")
+        if not (os.path.isfile(candidate_bin) and os.access(candidate_bin, os.X_OK)):
+            continue
+        try:
+            bin_real = os.path.realpath(candidate_bin)
+        except OSError:
+            continue
+        if path_is_inside(bin_real, candidate_real):
+            # Candidate-inside decoy (including a symlink pointing into the
+            # candidate tree): reject and keep scanning.
+            continue
+        return candidate_bin
+    return None
+
+
 def build_analyzer() -> list[str]:
     """Build ``spawn-check`` with a pinned frozen cargo invocation.
 
@@ -171,14 +232,18 @@ def build_analyzer() -> list[str]:
     )
 
 
-def resolve_runner() -> list[str]:
+def resolve_runner(
+    candidate_repo: str | os.PathLike[str] | None = None,
+) -> list[str]:
     """Resolve the trusted analyzer argv prefix.
 
-    Resolution order (Codex R1 P1-1, R2 P1-2):
+    Resolution order (Codex R1 P1-1, R2 P1-2, R3 P1-2/P2-1):
 
     1. ``SPAWN_MOVE_CHECK_BIN`` explicit executable override (path or PATH name);
     2. ``<script_repo_root>/target/{release,debug}/spawn-check``;
-    3. ``shutil.which("spawn-check")`` on ``PATH``;
+    3. the manual trust-boundary ``PATH`` scan (:func:`trusted_path_lookup`)
+       with relative-entry skipping and candidate-containment rejection,
+       anchored at ``candidate_repo`` (the ``-C`` repository);
     4. pinned ``cargo build --frozen`` for the script repository's bin.
 
     ``CARGO_TARGET_DIR`` is never consulted for resolution. Raises
@@ -192,8 +257,8 @@ def resolve_runner() -> list[str]:
         if is_executable_file(candidate):
             return [str(candidate)]
 
-    on_path = shutil.which("spawn-check")
-    if on_path:
+    on_path = trusted_path_lookup(candidate_repo)
+    if on_path is not None:
         return [on_path]
 
     return build_analyzer()
@@ -226,7 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str]) -> int:
     ns = build_parser().parse_args(argv)
     try:
-        runner = resolve_runner()
+        runner = resolve_runner(ns.repo)
         cmd = build_child_argv(runner, ns)
     except RunnerStartupError as exc:
         print(f"move-check: startup error: {exc}", file=sys.stderr)

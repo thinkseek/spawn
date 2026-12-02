@@ -3,15 +3,17 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use spawn_check::{
-    Diagnostic, LintAuditMode, RawDiffRecord, Severity, TreeModeEntry, audit_cargo_manifest,
-    audit_core_purity, audit_crate_lint_attrs, audit_rust_lints, audit_rust_tests,
-    audit_rust_tests_in_ranges, is_regular_diff_mode, parse_ls_tree_modes, parse_raw_diff_z,
-    verify_pure_move,
+    Diagnostic, ExplicitPathRole, LintAuditMode, MoveCheckReport, RawDiffRecord, Severity,
+    TreeModeEntry, audit_cargo_manifest, audit_core_purity, audit_crate_lint_attrs,
+    audit_rust_lints, audit_rust_tests, audit_rust_tests_in_ranges, check_explicit_path_endpoint,
+    is_regular_diff_mode, parse_ls_tree_modes, parse_ls_tree_name_only_z, parse_raw_diff_z,
+    tree_mode_map, verify_pure_move_with_head_tree,
 };
 
 fn main() -> ExitCode {
@@ -429,52 +431,91 @@ fn change_gate_violation(
     false
 }
 
-/// Verify the git object mode of every explicitly inspected path at BOTH
-/// endpoints via `git ls-tree -z <commit> -- <paths>`. The raw-diff mode gate
-/// only covers changed records; this gate also inspects unchanged source and
-/// `--allow` paths so an unchanged `120000` symlink or `160000` gitlink is
-/// rejected before any `git show` blob read (Codex High R2 P1-3).
-///
-/// Paths absent at an endpoint (for example a newly added target at the base)
-/// produce no ls-tree record and are left to the diff status gate.
-fn explicit_path_mode_violations(
+/// Build a `path -> git mode` map from `git ls-tree -z <commit> -- <paths>`
+/// for one endpoint. Paths absent at the endpoint are simply absent from the
+/// map; the role gate turns that into the appropriate violation.
+fn endpoint_mode_map(
+    repo: &str,
+    commit: &str,
+    paths: &[String],
+    endpoint: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut args: Vec<&str> = vec!["ls-tree", "-z", commit, "--"];
+    let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    args.extend(path_refs.iter().copied());
+    let out = run_git_bytes(repo, &args)?;
+    let entries: Vec<TreeModeEntry> = parse_ls_tree_modes(&out)
+        .map_err(|err| format!("{endpoint} ls-tree output malformed: {err}"))?;
+    Ok(tree_mode_map(&entries))
+}
+
+/// Assign each explicitly inspected path its endpoint-presence role (Codex
+/// High R3 P2-3): the declared source is `Source`; a `--allow` path introduced
+/// by this diff (raw status `A`) is `AddedAllow`; every other `--allow`
+/// path is `ExistingAllow`; diff-added `.rs` files are `AddedAllow`.
+fn explicit_path_roles(
+    records: &[RawDiffRecord],
+    source: &str,
+    added_rs: &[&str],
+    allowed: &[String],
+) -> BTreeMap<String, ExplicitPathRole> {
+    let mut roles: BTreeMap<String, ExplicitPathRole> = BTreeMap::new();
+    roles.insert(source.to_string(), ExplicitPathRole::Source);
+    for path in allowed {
+        let role = if records
+            .iter()
+            .any(|record| record.path == *path && record.status == "A")
+        {
+            ExplicitPathRole::AddedAllow
+        } else {
+            ExplicitPathRole::ExistingAllow
+        };
+        // A path already registered as the declared source keeps `Source`.
+        roles.entry(path.clone()).or_insert(role);
+    }
+    for path in added_rs {
+        roles
+            .entry((*path).to_string())
+            .or_insert(ExplicitPathRole::AddedAllow);
+    }
+    roles
+}
+
+/// Role-aware endpoint presence/mode gate for every explicitly inspected path
+/// (declared source, `--allow` paths, diff-added `.rs` files). Returns
+/// human-readable violation messages; an ls-tree/parse failure is returned as
+/// `Err` so the caller exits 2 (startup/input fault) rather than verdict 1.
+fn explicit_endpoint_violations(
     repo: &str,
     base_commit: &str,
     head_commit: &str,
-    paths: &[String],
-) -> Vec<String> {
-    let mut messages = Vec::new();
-    if paths.is_empty() {
-        return messages;
-    }
-    for (label, commit) in [("base", base_commit), ("head", head_commit)] {
-        let mut args: Vec<&str> = vec!["ls-tree", "-z", commit, "--"];
-        let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        args.extend(path_refs.iter().copied());
-        let out = match run_git_bytes(repo, &args) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                messages.push(format!("{label} ls-tree failed: {err}"));
-                continue;
-            }
-        };
-        let entries: Vec<TreeModeEntry> = match parse_ls_tree_modes(&out) {
-            Ok(entries) => entries,
-            Err(err) => {
-                messages.push(format!("{label} ls-tree output malformed: {err}"));
-                continue;
-            }
-        };
-        for entry in entries {
-            if !is_regular_diff_mode(&entry.mode) {
-                messages.push(format!(
-                    "{label} path {} has non-regular git mode {}; symlinks and submodules are never read as Rust source",
-                    entry.path, entry.mode
-                ));
-            }
-        }
-    }
-    messages
+    roles: &BTreeMap<String, ExplicitPathRole>,
+) -> Result<Vec<String>, String> {
+    let paths: Vec<String> = roles.keys().cloned().collect();
+    let base_modes = endpoint_mode_map(repo, base_commit, &paths, "base")?;
+    let head_modes = endpoint_mode_map(repo, head_commit, &paths, "head")?;
+    Ok(roles
+        .iter()
+        .filter_map(|(path, role)| {
+            check_explicit_path_endpoint(path, *role, &base_modes, &head_modes)
+        })
+        .collect())
+}
+
+/// List every `.rs` path in the head commit's recursive tree via
+/// `git ls-tree -r -z --name-only`. The full tree feeds the P1-5 ambiguity
+/// check and the P1-8 reachability BFS inside the verifier.
+fn head_rust_tree_paths(repo: &str, head_commit: &str) -> Result<Vec<String>, String> {
+    let bytes = run_git_bytes(repo, &["ls-tree", "-r", "-z", "--name-only", head_commit])?;
+    let paths = parse_ls_tree_name_only_z(&bytes)?;
+    Ok(paths
+        .into_iter()
+        .filter(|path| {
+            Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        })
+        .collect())
 }
 
 /// Blob contents loaded for the declared source on both endpoints and for
@@ -519,43 +560,18 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
     let (base, head, source) = (opts.base.as_str(), opts.head.as_str(), opts.source.as_str());
 
     // P1-2: pin both endpoints to commit OIDs before any diff or blob access.
-    let base_commit = match resolve_commit(repo, base) {
-        Ok(oid) => oid,
-        Err(err) => {
-            eprintln!("move-check: cannot resolve base revision `{base}`: {err}");
-            return ExitCode::from(2);
-        }
-    };
-    let head_commit = match resolve_commit(repo, head) {
-        Ok(oid) => oid,
-        Err(err) => {
-            eprintln!("move-check: cannot resolve head revision `{head}`: {err}");
-            return ExitCode::from(2);
-        }
-    };
-
-    let raw_out = match run_git_bytes(
-        repo,
-        &[
-            "diff",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--ignore-submodules=none",
-            &base_commit,
-            &head_commit,
-        ],
-    ) {
-        Ok(bytes) => bytes,
+    let (base_commit, head_commit) = match resolve_pinned_commits(repo, base, head) {
+        Ok(commits) => commits,
         Err(err) => {
             eprintln!("move-check: {err}");
             return ExitCode::from(2);
         }
     };
-    let records = match parse_raw_diff_z(&raw_out) {
+
+    let records = match fetch_raw_diff_records(repo, &base_commit, &head_commit) {
         Ok(records) => records,
         Err(err) => {
-            eprintln!("move-check: malformed `git diff --raw -z` output: {err}");
+            eprintln!("move-check: {err}");
             return ExitCode::from(2);
         }
     };
@@ -570,21 +586,24 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    // P1-3: mode-gate every explicitly inspected path at both endpoints,
-    // including unchanged source/--allow files, before reading blobs.
-    let mut explicit_paths: Vec<String> = std::iter::once(source.to_string())
-        .chain(allowed.iter().cloned())
-        .chain(added_rs.iter().map(|path| (*path).to_string()))
-        .collect();
-    explicit_paths.sort();
-    explicit_paths.dedup();
-    let mode_messages =
-        explicit_path_mode_violations(repo, &base_commit, &head_commit, &explicit_paths);
-    if !mode_messages.is_empty() {
-        for message in mode_messages {
-            println!("move-check: FAIL {message}");
+    // P1-3/P2-3: role-aware endpoint presence and mode gate for every
+    // explicitly inspected path (declared source, --allow paths, added .rs),
+    // including unchanged paths so a missing allow path or an unchanged
+    // `120000` symlink / `160000` gitlink is rejected before blob reads.
+    let roles = explicit_path_roles(&records, source, &added_rs, allowed);
+    match explicit_endpoint_violations(repo, &base_commit, &head_commit, &roles) {
+        Ok(messages) => {
+            if !messages.is_empty() {
+                for message in messages {
+                    println!("move-check: FAIL {message}");
+                }
+                return ExitCode::from(1);
+            }
         }
-        return ExitCode::from(1);
+        Err(err) => {
+            eprintln!("move-check: {err}");
+            return ExitCode::from(2);
+        }
     }
 
     let sources = match load_move_sources(repo, &base_commit, &head_commit, source, &added_rs) {
@@ -600,21 +619,75 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
         .map(|(path, body)| (path.as_str(), body.as_str()))
         .collect();
 
-    let report = verify_pure_move(source, &sources.base_src, &sources.head_src, &added_refs);
+    // P1-5/P1-8: the complete head Rust tree drives ambiguity detection and
+    // the transitive reachability gate for added files.
+    let head_rust_paths = match head_rust_tree_paths(repo, &head_commit) {
+        Ok(paths) => paths,
+        Err(err) => {
+            eprintln!("move-check: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let report = verify_pure_move_with_head_tree(
+        source,
+        &sources.base_src,
+        &sources.head_src,
+        &added_refs,
+        Some(&head_rust_paths),
+    );
+    emit_move_report(&report, source, added_refs.len())
+}
+
+/// P1-2: resolve both revision endpoints to pinned commit OIDs.
+fn resolve_pinned_commits(repo: &str, base: &str, head: &str) -> Result<(String, String), String> {
+    let base_commit = resolve_commit(repo, base)
+        .map_err(|err| format!("cannot resolve base revision `{base}`: {err}"))?;
+    let head_commit = resolve_commit(repo, head)
+        .map_err(|err| format!("cannot resolve head revision `{head}`: {err}"))?;
+    Ok((base_commit, head_commit))
+}
+
+/// Fetch `git diff --raw -z --no-renames` between pinned OIDs and parse the
+/// NUL-separated raw records.
+fn fetch_raw_diff_records(
+    repo: &str,
+    base_commit: &str,
+    head_commit: &str,
+) -> Result<Vec<RawDiffRecord>, String> {
+    let raw_out = run_git_bytes(
+        repo,
+        &[
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=none",
+            base_commit,
+            head_commit,
+        ],
+    )?;
+    parse_raw_diff_z(&raw_out).map_err(|err| format!("malformed `git diff --raw -z` output: {err}"))
+}
+
+/// Print advisory flags and the pass/fail summary of a move verification
+/// report, returning the process exit code (`0` pass, `1` policy violation).
+fn emit_move_report(report: &MoveCheckReport, source: &str, added_count: usize) -> ExitCode {
     for flag in &report.flags {
         println!("move-check: look: {}: {}", flag.location, flag.message);
     }
     if report.ok {
         println!(
             "move-check: pass: {} tokens moved from {} into {} new file(s)",
-            report.moved_items,
-            source,
-            added_refs.len()
+            report.moved_items, source, added_count
         );
         ExitCode::SUCCESS
     } else {
-        for v in &report.violations {
-            println!("move-check: FAIL {}: {}", v.location, v.message);
+        for violation in &report.violations {
+            println!(
+                "move-check: FAIL {}: {}",
+                violation.location, violation.message
+            );
         }
         ExitCode::from(1)
     }

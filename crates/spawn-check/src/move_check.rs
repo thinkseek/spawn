@@ -6,14 +6,21 @@
 //! optional `pub(super)` / `pub(crate)` visibility promotion on moved items,
 //! and rustfmt trailing-comma normalization.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::str::FromStr;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use serde::{Deserialize, Serialize};
+use syn::__private::quote::ToTokens;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Expr, ExprClosure, Item, Meta, Stmt};
+use syn::visit_mut::{self as visit_mut, VisitMut};
+use syn::{
+    AngleBracketedGenericArguments, Attribute, Expr, ExprArray, ExprCall, ExprClosure,
+    ExprMethodCall, ExprStruct, ExprTuple, FieldsNamed, FieldsUnnamed, Generics, ImplItemFn, Item,
+    ItemEnum, ItemFn, Meta, PatSlice, PatStruct, PatTuple, PatTupleStruct, Stmt, TraitItemFn,
+    TypeFnPtr, TypeTuple, UseGroup, WhereClause,
+};
 
 /// Non-fatal review flag emitted by [`verify_pure_move`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,34 +157,108 @@ pub fn parse_ls_tree_modes(output: &[u8]) -> Result<Vec<TreeModeEntry>, String> 
     Ok(entries)
 }
 
+/// Role of an explicit path in the endpoint presence/mode gate (Codex High
+/// R3 P2-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplicitPathRole {
+    /// The declared `<source>` file: must be a regular file at both endpoints.
+    Source,
+    /// A `--allow` path introduced by this diff (raw status `A`): must be
+    /// absent at base and a regular file at head.
+    AddedAllow,
+    /// A `--allow` path not introduced by this diff: must be a regular file at
+    /// BOTH endpoints (a nonexistent allow path is never silently ignored).
+    ExistingAllow,
+}
+
+/// Index [`TreeModeEntry`] records into a `path -> git mode` map.
+pub fn tree_mode_map(entries: &[TreeModeEntry]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.mode.clone()))
+        .collect()
+}
+
+/// Check one explicit path's presence and git mode at the base and head
+/// endpoints according to its [`ExplicitPathRole`].
+///
+/// Returns `Some(message)` with a human-readable violation when the role's
+/// endpoint contract is broken, or `None` when the path satisfies it.
+pub fn check_explicit_path_endpoint(
+    path: &str,
+    role: ExplicitPathRole,
+    base_modes: &BTreeMap<String, String>,
+    head_modes: &BTreeMap<String, String>,
+) -> Option<String> {
+    let endpoint_violation = |modes: &BTreeMap<String, String>, endpoint: &str| -> Option<String> {
+        match modes.get(path) {
+            None => Some(format!("`{path}` is missing at the {endpoint} endpoint")),
+            Some(mode) if !is_regular_diff_mode(mode) => Some(format!(
+                "`{path}` has non-regular git mode `{mode}` at the {endpoint} endpoint"
+            )),
+            Some(_) => None,
+        }
+    };
+    match role {
+        ExplicitPathRole::Source | ExplicitPathRole::ExistingAllow => {
+            endpoint_violation(base_modes, "base")
+                .or_else(|| endpoint_violation(head_modes, "head"))
+        }
+        ExplicitPathRole::AddedAllow => {
+            if let Some(mode) = base_modes.get(path) {
+                return Some(format!(
+                    "`{path}` is diff-added but already present at base with git mode `{mode}`"
+                ));
+            }
+            endpoint_violation(head_modes, "head")
+        }
+    }
+}
+
+/// Parse the stdout of `git ls-tree -r -z --name-only <commit>`: NUL-separated
+/// repository-relative paths with empty records skipped and strict UTF-8
+/// (a non-UTF-8 tree is a fail-closed input error).
+pub fn parse_ls_tree_name_only_z(output: &[u8]) -> Result<Vec<String>, String> {
+    let text = std::str::from_utf8(output)
+        .map_err(|err| format!("ls-tree --name-only output is not valid UTF-8: {err}"))?;
+    Ok(text
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 /// Directory in which a declaring file's child modules live, following rustc
-/// module resolution for every Cargo target kind.
+/// module resolution for every Cargo target kind (Codex High R3 P1-5).
 ///
-/// Crate/target roots resolve `mod foo;` relative to the declaring file's OWN
-/// parent directory:
-/// - `src/lib.rs` / `src/main.rs` -> `src/` (`src/foo.rs`, `src/foo/mod.rs`);
-/// - `src/bin/<name>.rs` -> `src/bin/` (so `src/bin/tool.rs` resolves
-///   `mod foo;` to `src/bin/foo.rs` or `src/bin/foo/mod.rs`);
-/// - `tests/<name>.rs`, `examples/<name>.rs`, `benches/<name>.rs` -> their
-///   containing target directory (matching the compiler hint for
-///   `tests/alpha.rs` `mod common;`: create `tests/common.rs` or
-///   `tests/common/mod.rs`);
-/// - any `mod.rs` -> its own parent (`src/foo/mod.rs` -> `src/foo/`).
+/// Only the exact Cargo target-root spellings resolve `mod foo;` relative to
+/// the declaring file's OWN parent directory:
+/// - `"lib.rs"` / `"main.rs"` at the repository root -> `""`;
+/// - `"src/lib.rs"` / `"src/main.rs"` -> `"src"`;
+/// - `"src/bin/<stem>.rs"` -> `"src/bin"`;
+/// - `"tests/<stem>.rs"`, `"examples/<stem>.rs"`, `"benches/<stem>.rs"` ->
+///   their containing target directory;
+/// - any `mod.rs` -> its own parent (`"src/foo/mod.rs"` -> `"src/foo"`).
 ///
-/// Any other `dir/<stem>.rs` is an ordinary module file named `<stem>`, so its
-/// child modules live in `dir/<stem>/` (`src/big.rs` -> `src/big/foo.rs`).
+/// Every other `dir/<stem>.rs` is an ordinary module file NAMED `<stem>`, so
+/// its child modules live in `dir/<stem>/`. In particular a nested
+/// `"src/sub/main.rs"` or `"src/sub/lib.rs"` is NOT a crate target root: it
+/// maps to `"src/sub/main"` / `"src/sub/lib"` (the R3 correction of the
+/// earlier "any `main.rs`/`lib.rs` is a root" heuristic).
 pub fn module_directory(declaring_path: &str) -> String {
     let normalized = declaring_path.replace('\\', "/");
     let (parent, file_name) = match normalized.rsplit_once('/') {
         Some((dir, name)) => (dir, name),
         None => ("", normalized.as_str()),
     };
-    let stem = file_name.trim_end_matches(".rs");
-    let parent_basename = parent.rsplit('/').next().unwrap_or("");
-    let is_cargo_target_root = file_name == "mod.rs"
-        || stem == "lib"
-        || stem == "main"
-        || matches!(parent_basename, "bin" | "tests" | "examples" | "benches");
+    if file_name == "mod.rs" {
+        return parent.to_string();
+    }
+    let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
+    let is_cargo_target_root = matches!(
+        (parent, file_name),
+        ("" | "src", "lib.rs" | "main.rs") | ("src/bin" | "tests" | "examples" | "benches", _)
+    );
     if is_cargo_target_root {
         parent.to_string()
     } else if parent.is_empty() {
@@ -210,13 +291,22 @@ fn normalize_repo_relative(path: &str) -> Result<String, String> {
 
 /// Validate an explicit `#[path = "..."]` value for the gate's security
 /// policy. The path must be a safe relative module path: no leading `/` or
-/// `\` (absolute filesystem path), no Windows drive prefix (`C:`), and no
-/// empty or `..` path segments (Codex High R2 P1-4). Backslashes are accepted
-/// as separators and normalized to `/` by the caller.
+/// `\` (absolute filesystem path), no Windows drive prefix (`C:`), no NUL
+/// byte, and no empty or `..` path segments (Codex High R2 P1-4 / R3 P1-5).
+///
+/// The raw attribute value is used WITHOUT trimming: `" foo.rs "` is accepted
+/// verbatim as a filename containing spaces (the same spelling rustc would
+/// resolve), so it can never be silently canonicalized into `foo.rs`.
+/// Backslashes are accepted as separators and normalized to `/` by the caller.
 fn validate_explicit_path(attr_path: &str) -> Result<String, String> {
-    let normalized = attr_path.trim().replace('\\', "/");
+    let normalized = attr_path.replace('\\', "/");
     if normalized.is_empty() {
         return Err("`#[path = \"\"]` is empty".to_string());
+    }
+    if normalized.contains('\0') {
+        return Err(format!(
+            "`#[path = \"{attr_path}\"]` contains a NUL byte; module paths must be plain text"
+        ));
     }
     if normalized.starts_with('/') {
         return Err(format!(
@@ -495,6 +585,10 @@ struct HeadModDecl {
 struct ChildModDecl {
     /// Module label (`mod child;`).
     label: String,
+    /// Module name (`child`).
+    name: String,
+    /// Explicit `#[path = "..."]` value on the child declaration, if any.
+    path_attr: Option<String>,
     /// Whitespace-normalized full item token vector (attrs + declaration).
     raw_tokens: Vec<String>,
 }
@@ -540,11 +634,32 @@ struct ParsedItem {
 /// `source_path` is the repository-relative path of the declaring source file
 /// (the `move-check` `<source>` positional), used for exact Rust module
 /// resolution (`mod foo;` -> `<module_dir>/foo.rs`).
+///
+/// This is the library entry point used by unit tests; the CLI additionally
+/// supplies the full head tree via [`verify_pure_move_with_head_tree`].
 pub fn verify_pure_move(
     source_path: &str,
     base_source: &str,
     head_source: &str,
     added_files: &[(&str, &str)],
+) -> MoveCheckReport {
+    verify_pure_move_with_head_tree(source_path, base_source, head_source, added_files, None)
+}
+
+/// Verify a pure move with the head commit's complete Rust file tree.
+///
+/// When `head_rust_paths` is `Some`, the verifier additionally enforces the
+/// Codex High R3 P1-5 ambiguity check (both `<dir>/<name>.rs` and
+/// `<dir>/<name>/mod.rs` present in head) and the P1-8 reachability gate
+/// (every matched/claimed added file must be reachable from the head source's
+/// `mod` declarations through [`resolve_mod_candidates`], recursing into
+/// reachable added files). `None` skips the tree gates for focused unit tests.
+pub fn verify_pure_move_with_head_tree(
+    source_path: &str,
+    base_source: &str,
+    head_source: &str,
+    added_files: &[(&str, &str)],
+    head_rust_paths: Option<&[String]>,
 ) -> MoveCheckReport {
     let mut violations = Vec::new();
     let mut flags = Vec::new();
@@ -617,7 +732,7 @@ pub fn verify_pure_move(
     );
     let added_body_items = flatten_added_items(&added_map, &mut flags);
     let mut claimed_targets: BTreeSet<String> = BTreeSet::new();
-    let moved_items = {
+    let outcome = {
         let mut accum = MatchAccum {
             claimed_targets: &mut claimed_targets,
             flags: &mut flags,
@@ -632,12 +747,43 @@ pub fn verify_pure_move(
             &mut accum,
         )
     };
+    let moved_items = outcome.moved_items;
 
-    // P1-6 policy: a non-doc file-level inner attribute on an added file is
-    // allowed ONLY when that file is the exact extraction target of an
-    // externalized inline module whose own inner attributes match. Any other
-    // added file carrying `#![...]` is attribute smuggling.
-    for added in &added_map {
+    violations.extend(added_inner_attr_violations(&added_map, &claimed_targets));
+
+    // Codex High R3 P1-5/P1-8: with the head tree available, reject ambiguous
+    // module layouts and require every consumed added file to be reachable
+    // from the head source's module declarations.
+    if let Some(head_rust_paths) = head_rust_paths {
+        violations.extend(head_tree_gate_violations(
+            &source_path,
+            &head.mod_decls,
+            &added_map,
+            &added_body_items,
+            &outcome.matched_added,
+            &claimed_targets,
+            head_rust_paths,
+        ));
+    }
+
+    MoveCheckReport {
+        ok: violations.is_empty(),
+        violations,
+        flags,
+        moved_items,
+    }
+}
+
+/// P1-6 policy: a non-doc file-level inner attribute on an added file is
+/// allowed ONLY when that file is the exact extraction target of an
+/// externalized inline module whose own inner attributes match. Any other
+/// added file carrying `#![...]` is attribute smuggling.
+fn added_inner_attr_violations(
+    added_map: &[AddedFile<'_>],
+    claimed_targets: &BTreeSet<String>,
+) -> Vec<MoveViolation> {
+    let mut violations = Vec::new();
+    for added in added_map {
         if !claimed_targets.contains(added.path) && !added.inner_attrs.is_empty() {
             violations.push(MoveViolation {
                 location: added.path.to_string(),
@@ -650,13 +796,48 @@ pub fn verify_pure_move(
             });
         }
     }
+    violations
+}
 
-    MoveCheckReport {
-        ok: violations.is_empty(),
-        violations,
-        flags,
-        moved_items,
+/// Codex High R3 P1-5/P1-8 tree gates: reject ambiguous module layouts and
+/// require every consumed (matched or claimed) added file to be reachable
+/// from the head source's `mod` declarations through the exact layout
+/// candidates.
+fn head_tree_gate_violations(
+    source_path: &str,
+    head_mod_decls: &[HeadModDecl],
+    added_map: &[AddedFile<'_>],
+    added_body_items: &[(&str, &ParsedItem)],
+    matched_added: &[bool],
+    claimed_targets: &BTreeSet<String>,
+    head_rust_paths: &[String],
+) -> Vec<MoveViolation> {
+    let mut violations = ambiguous_layout_violations(head_rust_paths);
+    let tree_set: BTreeSet<String> = head_rust_paths.iter().cloned().collect();
+    let reachable = compute_reachable_rust_files(source_path, head_mod_decls, added_map, &tree_set);
+    let mut consumed_paths: BTreeSet<&str> = BTreeSet::new();
+    for (idx, used) in matched_added.iter().enumerate() {
+        if *used {
+            consumed_paths.insert(added_body_items[idx].0);
+        }
     }
+    for path in claimed_targets {
+        consumed_paths.insert(path.as_str());
+    }
+    for path in consumed_paths {
+        if !reachable.contains(path) {
+            violations.push(MoveViolation {
+                location: path.to_string(),
+                message: format!(
+                    "added Rust file `{path}` is not reachable from the head module tree: \
+                     no `mod` declaration in `{source_path}` or a reachable added file resolves \
+                     to it via the exact module-layout candidates; an orphaned added file cannot \
+                     be a pure move target"
+                ),
+            });
+        }
+    }
+    violations
 }
 
 /// Build a failed report carrying the collected diagnostics and zero moves.
@@ -795,6 +976,10 @@ fn match_head_against_base<'a>(
 ) -> Vec<&'a ParsedItem> {
     let mut base_remaining = Vec::new();
     let mut used_head = vec![false; head_kept.len()];
+    // Codex High R3 P2-4: each head `mod` declaration slot is consumed at most
+    // once, so two identical base declarations against one head declaration
+    // report the disappearance instead of both matching the same slot.
+    let mut used_head_mod_decls = vec![false; head_mod_decls.len()];
     for b_item in base_items {
         if let Some(pos) = head_kept
             .iter()
@@ -814,13 +999,17 @@ fn match_head_against_base<'a>(
                 }
             }
             ItemKind::HeaderModDecl { name, .. } => {
-                // P2-1: match unchanged out-of-line `mod name;` declarations as
-                // a multiset of raw token vectors, so duplicate names under
-                // mutually exclusive `#[cfg(...)]` predicates all survive.
-                let unchanged = head_mod_decls
-                    .iter()
-                    .any(|decl| decl.raw_tokens == b_item.raw_tokens);
-                if unchanged {
+                // P2-1/P2-4: match unchanged out-of-line `mod name;`
+                // declarations as a strict 1-to-1 multiset of raw token
+                // vectors, so duplicate names under mutually exclusive
+                // `#[cfg(...)]` predicates all survive and a multiplicity
+                // drop is reported.
+                let matched_slot = head_mod_decls.iter().enumerate().find_map(|(idx, decl)| {
+                    (!used_head_mod_decls[idx] && decl.raw_tokens == b_item.raw_tokens)
+                        .then_some(idx)
+                });
+                if let Some(idx) = matched_slot {
+                    used_head_mod_decls[idx] = true;
                     continue;
                 }
                 violations.push(MoveViolation {
@@ -892,6 +1081,14 @@ struct MatchAccum<'a> {
     violations: &'a mut Vec<MoveViolation>,
 }
 
+/// Result of the two-phase base-removal matching.
+struct MatchOutcome {
+    /// Number of base items matched as moved (inline modules + moved bodies).
+    moved_items: usize,
+    /// Bitmap over `added_body_items` consumed by a base item.
+    matched_added: Vec<bool>,
+}
+
 fn match_removed_base_items(
     source_path: &str,
     base_remaining: &[&ParsedItem],
@@ -899,42 +1096,45 @@ fn match_removed_base_items(
     added_map: &[AddedFile<'_>],
     added_body_items: &[(&str, &ParsedItem)],
     accum: &mut MatchAccum<'_>,
-) -> usize {
+) -> MatchOutcome {
     let mut matched_added = vec![false; added_body_items.len()];
     let mut moved_items = 0usize;
 
-    for base_item in base_remaining {
-        match &base_item.kind {
-            ItemKind::InlineMod { .. } => {
-                let mut ctx = InlineModCtx {
-                    source_path,
-                    head_mod_decls,
-                    added_map,
-                    added_body_items,
-                    matched_added: &mut matched_added,
-                    claimed_targets: &mut *accum.claimed_targets,
-                };
-                if match_inline_mod(&mut ctx, base_item, &mut *accum.violations) {
-                    moved_items += 1;
-                }
-            }
-            ItemKind::MovedBody {
-                tokens,
-                visibility_stripped,
-            } => {
-                if match_moved_body(
-                    &base_item.label,
-                    tokens,
-                    visibility_stripped,
-                    added_body_items,
-                    &mut matched_added,
-                    &mut *accum.flags,
-                    &mut *accum.violations,
-                ) {
-                    moved_items += 1;
-                }
-            }
-            ItemKind::HeaderUse | ItemKind::HeaderModDecl { .. } => {}
+    // Codex High R3 P1-7 strict phase 1: match ALL inline-module extractions
+    // first. `match_inline_mod` refuses a target path already claimed or with
+    // any consumed body item, so one added file can never be double-consumed.
+    for base_item in base_remaining
+        .iter()
+        .filter(|item| matches!(item.kind, ItemKind::InlineMod { .. }))
+    {
+        let mut ctx = InlineModCtx {
+            source_path,
+            head_mod_decls,
+            added_map,
+            added_body_items,
+            matched_added: &mut matched_added,
+            claimed_targets: &mut *accum.claimed_targets,
+        };
+        if match_inline_mod(&mut ctx, base_item, &mut *accum.violations) {
+            moved_items += 1;
+        }
+    }
+
+    // Phase 2: ordinary moved bodies match only unconsumed entries whose path
+    // is not an already-claimed inline extraction target.
+    for base_item in base_remaining
+        .iter()
+        .filter(|item| matches!(item.kind, ItemKind::MovedBody { .. }))
+    {
+        if match_moved_body(
+            base_item,
+            added_body_items,
+            &mut matched_added,
+            &*accum.claimed_targets,
+            &mut *accum.flags,
+            &mut *accum.violations,
+        ) {
+            moved_items += 1;
         }
     }
 
@@ -947,7 +1147,10 @@ fn match_removed_base_items(
             });
         }
     }
-    moved_items
+    MatchOutcome {
+        moved_items,
+        matched_added,
+    }
 }
 
 /// Immutable resolution context plus the per-run matched-item bitmap and the
@@ -1022,10 +1225,31 @@ fn match_inline_mod(
     };
     let target_path = target.path.to_string();
 
+    // P1-7 strict single-consumption: before any preservation check or claim,
+    // refuse if this target path is already claimed by another inline match or
+    // any of its flattened body items already has `matched_added == true`.
+    let already_consumed = ctx.claimed_targets.contains(&target_path)
+        || ctx
+            .added_body_items
+            .iter()
+            .enumerate()
+            .any(|(idx, (path, _))| *path == target_path.as_str() && ctx.matched_added[idx]);
+    if already_consumed {
+        violations.push(MoveViolation {
+            location: target_path.clone(),
+            message: format!(
+                "added module file `{target_path}` is consumed by more than one base item; \
+                 strict two-phase matching forbids double-consumption of one added file"
+            ),
+        });
+        return false;
+    }
+
     // Every preservation layer is checked independently so all drift classes
     // are reported in one pass.
     let inner_ok = check_inline_inner_attrs(name, target, inner_attrs, violations);
-    let children_ok = check_inline_child_mods(name, target, child_mods, violations);
+    let children_ok =
+        check_inline_child_mods(ctx.source_path, name, target, child_mods, violations);
     let body_ok = check_inline_body_tokens(name, target, body_tokens, violations);
     let ok = inner_ok && children_ok && body_ok;
 
@@ -1101,11 +1325,17 @@ fn check_inline_inner_attrs(
     false
 }
 
-/// P1-6: every out-of-line child `mod child;` inside the inline module must
-/// appear intact (same normalized tokens, attrs included) in the target file,
-/// matched as a multiset for duplicate cfg-gated names.
+/// P1-6: the base inline module's out-of-line child `mod child;` declarations
+/// must form a strict 1-to-1 multiset with the target file's top-level
+/// out-of-line `mod` declarations (same normalized tokens, attrs included; no
+/// missing AND no extra children). Additionally each matched child's resolved
+/// repository candidate paths must be identical on the base virtual layout
+/// (`<module_dir(source_path)>/<inline_name>.rs` as the declaring file) and
+/// the target layout (`target.path`), so moving `mod foo { mod bar; }` to an
+/// unrelated directory cannot silently change where `bar` is loaded from.
 fn check_inline_child_mods(
-    name: &str,
+    source_path: &str,
+    inline_name: &str,
     target: &AddedFile<'_>,
     child_mods: &[ChildModDecl],
     violations: &mut Vec<MoveViolation>,
@@ -1117,6 +1347,17 @@ fn check_inline_child_mods(
         .collect();
     let mut child_used = vec![false; target_child_decls.len()];
     let mut all_match = true;
+
+    // The inline block `mod inline_name { ... }` in `source_path` occupies the
+    // virtual declaring file `<module_directory(source_path)>/<inline_name>.rs`
+    // (or `<inline_name>.rs` at a root layout).
+    let base_module_dir = module_directory(source_path);
+    let base_virtual_declaring = if base_module_dir.is_empty() {
+        format!("{inline_name}.rs")
+    } else {
+        format!("{base_module_dir}/{inline_name}.rs")
+    };
+
     for child in child_mods {
         let found = target_child_decls
             .iter()
@@ -1124,16 +1365,67 @@ fn check_inline_child_mods(
             .find_map(|(idx, decl)| {
                 (!child_used[idx] && decl.raw_tokens == child.raw_tokens).then_some(idx)
             });
-        if let Some(idx) = found {
-            child_used[idx] = true;
-        } else {
+        let Some(idx) = found else {
             all_match = false;
             violations.push(MoveViolation {
                 location: target.path.to_string(),
                 message: format!(
-                    "out-of-line child module declaration `{}` from inline `mod {name}` is \
+                    "out-of-line child module declaration `{}` from inline `mod {inline_name}` is \
                      missing or changed in target file {}",
                     child.label, target.path
+                ),
+            });
+            continue;
+        };
+        child_used[idx] = true;
+        let target_path_attr = match &target_child_decls[idx].kind {
+            ItemKind::HeaderModDecl { path_attr, .. } => path_attr.clone(),
+            _ => None,
+        };
+
+        let base_candidates = resolve_mod_candidates(
+            &base_virtual_declaring,
+            &child.name,
+            child.path_attr.as_deref(),
+        );
+        let target_candidates =
+            resolve_mod_candidates(target.path, &child.name, target_path_attr.as_deref());
+        match (base_candidates, target_candidates) {
+            (Ok(base_c), Ok(target_c)) if base_c == target_c => {}
+            (Ok(base_c), Ok(target_c)) => {
+                all_match = false;
+                violations.push(MoveViolation {
+                    location: target.path.to_string(),
+                    message: format!(
+                        "child module `{}` resolution changed when inline `mod {inline_name}` \
+                         moved: base candidates {base_c:?} (declared inside \
+                         `{base_virtual_declaring}`) vs target candidates {target_c:?} \
+                         (from `{}`); the child file must resolve to the same repository path",
+                        child.name, target.path
+                    ),
+                });
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                all_match = false;
+                violations.push(MoveViolation {
+                    location: target.path.to_string(),
+                    message: err,
+                });
+            }
+        }
+    }
+
+    // P1-6: no EXTRA child declarations may appear in the target.
+    for (idx, decl) in target_child_decls.iter().enumerate() {
+        if !child_used[idx] {
+            all_match = false;
+            violations.push(MoveViolation {
+                location: target.path.to_string(),
+                message: format!(
+                    "extra out-of-line child module declaration `{}` in target file {} has no \
+                     matching child in the base inline `mod {inline_name}`; the child-mod \
+                     multiset must be exactly 1-to-1",
+                    decl.label, target.path
                 ),
             });
         }
@@ -1141,8 +1433,11 @@ fn check_inline_child_mods(
     all_match
 }
 
-/// P1-6: the moved module's body items (excluding header `use`/`mod`
-/// declarations) must token-match the non-header items of the target file.
+/// P1-6: the moved module's body items must token-match the target file's
+/// items. Out-of-line child `mod` declarations are excluded (they are checked
+/// 1-to-1 by [`check_inline_child_mods`]); everything else — including
+/// top-level `use` declarations such as `use super::*;` — is included so an
+/// inline-use mutation is a hard mismatch.
 fn check_inline_body_tokens(
     name: &str,
     target: &AddedFile<'_>,
@@ -1151,10 +1446,7 @@ fn check_inline_body_tokens(
 ) -> bool {
     let mut combined_target_tokens = Vec::new();
     for t_item in &target.items {
-        if !matches!(
-            t_item.kind,
-            ItemKind::HeaderUse | ItemKind::HeaderModDecl { .. }
-        ) {
+        if !matches!(t_item.kind, ItemKind::HeaderModDecl { .. }) {
             combined_target_tokens.extend(t_item.raw_tokens.iter().cloned());
         }
     }
@@ -1169,22 +1461,29 @@ fn check_inline_body_tokens(
 }
 
 fn match_moved_body(
-    label: &str,
-    tokens: &[String],
-    visibility_stripped: &[String],
+    base_item: &ParsedItem,
     added_body_items: &[(&str, &ParsedItem)],
     matched_added: &mut [bool],
+    claimed_targets: &BTreeSet<String>,
     flags: &mut Vec<MoveFlag>,
     violations: &mut Vec<MoveViolation>,
 ) -> bool {
+    let ItemKind::MovedBody {
+        tokens,
+        visibility_stripped,
+    } = &base_item.kind
+    else {
+        return false;
+    };
+    let label = &base_item.label;
     let found = added_body_items
         .iter()
         .enumerate()
-        .position(|(idx, (_, cand))| {
-            if matched_added[idx] {
+        .position(|(idx, (path, cand))| {
+            if matched_added[idx] || claimed_targets.contains(*path) {
                 return false;
             }
-            if cand.raw_tokens == tokens {
+            if cand.raw_tokens == *tokens {
                 return true;
             }
             matches!(
@@ -1227,6 +1526,18 @@ fn extract_items(location: &str, source: &str) -> Result<Vec<ParsedItem>, MoveVi
     Ok(items)
 }
 
+/// Module identity carried by a boundary sequence entry for pairing base
+/// inline modules with head out-of-line `mod name;` declarations.
+struct BoundaryModInfo {
+    /// Module name.
+    name: String,
+    /// Canonical outer header signature (non-doc attrs + visibility + mod name).
+    header_sig: Vec<String>,
+    /// True for an out-of-line `mod name;` declaration, false for an inline
+    /// `mod name { ... }` block.
+    is_out_of_line: bool,
+}
+
 /// One top-level item's position relative to `macro_rules!` boundaries.
 struct BoundaryEntry {
     /// Normalized item token vector (identity for shared-item matching).
@@ -1237,6 +1548,8 @@ struct BoundaryEntry {
     rank: usize,
     /// Whether this entry is itself a `macro_rules!` definition.
     is_macro_rules: bool,
+    /// Module pairing info when this entry is a `mod` item.
+    mod_info: Option<BoundaryModInfo>,
 }
 
 /// Build the boundary-rank sequence for a parsed source's top-level items.
@@ -1251,22 +1564,38 @@ fn macro_boundary_sequence(source: &str, items: &[Item]) -> Vec<BoundaryEntry> {
         if is_macro_rules {
             boundary_count += 1;
         }
+        let mod_info = match item {
+            Item::Mod(module) => Some(BoundaryModInfo {
+                name: module.ident.to_string(),
+                header_sig: mod_outer_header_signature(
+                    source,
+                    &module.attrs,
+                    &module.vis,
+                    &module.ident,
+                ),
+                is_out_of_line: module.content.is_none(),
+            }),
+            _ => None,
+        };
         sequence.push(BoundaryEntry {
             tokens: normalize_item_tokens(source, item),
             label: item_label(item),
             rank,
             is_macro_rules,
+            mod_info,
         });
     }
     sequence
 }
 
-/// P1-7: reject kept items that cross a `macro_rules!` textual-scoping
-/// boundary between the base and head versions of the modified source file.
+/// P1-7/P1-9: reject kept items and extracted inline modules that cross a
+/// `macro_rules!` textual-scoping boundary between the base and head versions
+/// of the modified source file.
 ///
-/// The main token matcher is order-insensitive (items may be compared as a
-/// multiset), but `macro_rules!` definitions are order-sensitive: moving a
-/// function or macro across a shadowing definition can change name resolution.
+/// Matching is strict 1-to-1 with consumed-slot bitmaps so duplicate identical
+/// items each consume a distinct head slot and every pair's rank is checked.
+/// Base inline `mod foo { ... }` blocks are additionally paired with head
+/// out-of-line `mod foo;` declarations by exact name + outer header signature.
 /// When neither endpoint defines any `macro_rules!` item this is a no-op, so
 /// ordering-independent moves in the legacy fixtures stay green.
 fn macro_boundary_order_violations(base_source: &str, head_source: &str) -> Vec<MoveViolation> {
@@ -1284,16 +1613,24 @@ fn macro_boundary_order_violations(base_source: &str, head_source: &str) -> Vec<
         return Vec::new();
     }
     let mut violations = Vec::new();
+
+    // Phase 1: kept top-level items, strict 1-to-1 over identical token vectors.
+    let mut used_head = vec![false; head_sequence.len()];
     for base_entry in &base_sequence {
         // Items moved into added files have no identical counterpart in the
         // head source and are handled by the body matcher; only kept items are
         // subject to the boundary-order rule.
-        let Some(head_entry) = head_sequence
+        let Some(head_pos) = head_sequence
             .iter()
-            .find(|entry| entry.tokens == base_entry.tokens)
+            .enumerate()
+            .find_map(|(idx, head_entry)| {
+                (!used_head[idx] && head_entry.tokens == base_entry.tokens).then_some(idx)
+            })
         else {
             continue;
         };
+        used_head[head_pos] = true;
+        let head_entry = &head_sequence[head_pos];
         if head_entry.rank != base_entry.rank {
             violations.push(MoveViolation {
                 location: "head".to_string(),
@@ -1305,7 +1642,147 @@ fn macro_boundary_order_violations(base_source: &str, head_source: &str) -> Vec<
             });
         }
     }
+
+    // Phase 2: extracted inline modules paired with head out-of-line stubs by
+    // exact name and outer header signature, also 1-to-1.
+    let mut used_head_mod = vec![false; head_sequence.len()];
+    for base_entry in base_sequence.iter().filter(|entry| {
+        entry
+            .mod_info
+            .as_ref()
+            .is_some_and(|info| !info.is_out_of_line)
+    }) {
+        let Some(base_mod) = &base_entry.mod_info else {
+            continue;
+        };
+        let Some(head_pos) = head_sequence
+            .iter()
+            .enumerate()
+            .find_map(|(idx, head_entry)| {
+                let head_mod = head_entry.mod_info.as_ref()?;
+                if used_head_mod[idx] || !head_mod.is_out_of_line {
+                    return None;
+                }
+                (head_mod.name == base_mod.name && head_mod.header_sig == base_mod.header_sig)
+                    .then_some(idx)
+            })
+        else {
+            continue;
+        };
+        used_head_mod[head_pos] = true;
+        let head_rank = head_sequence[head_pos].rank;
+        if head_rank != base_entry.rank {
+            violations.push(MoveViolation {
+                location: "head".to_string(),
+                message: format!(
+                    "inline module `{}` crossed a `macro_rules!` boundary (base rank {}, head rank {}); \
+                     moving an extracted module across a macro definition changes textual macro scoping",
+                    base_mod.name, base_entry.rank, head_rank
+                ),
+            });
+        }
+    }
     violations
+}
+
+/// Codex High R3 P1-5: reject head trees containing an ambiguous module
+/// layout where both `<dir>/<name>.rs` and `<dir>/<name>/mod.rs` exist.
+///
+/// Every non-`mod.rs` tree path `dir/name.rs` is checked for the sibling
+/// `dir/name/mod.rs`; the `mod.rs` side of a pair is detected when its
+/// `dir/name.rs` sibling is iterated.
+fn ambiguous_layout_violations(head_rust_paths: &[String]) -> Vec<MoveViolation> {
+    let tree: BTreeSet<&str> = head_rust_paths.iter().map(String::as_str).collect();
+    let mut violations = Vec::new();
+    for path in head_rust_paths {
+        let Some(stem) = path.strip_suffix(".rs") else {
+            continue;
+        };
+        if stem == "mod" || stem.ends_with("/mod") {
+            continue;
+        }
+        let mod_rs_path = format!("{stem}/mod.rs");
+        if tree.contains(mod_rs_path.as_str()) {
+            violations.push(MoveViolation {
+                location: path.clone(),
+                message: format!(
+                    "ambiguous module layout in head: both `{path}` and `{mod_rs_path}` exist; \
+                     rustc cannot uniquely resolve `mod {stem_name};` for this directory",
+                    stem_name = stem.rsplit('/').next().unwrap_or(stem)
+                ),
+            });
+        }
+    }
+    violations
+}
+
+/// Codex High R3 P1-8: compute the transitive set of repository-relative Rust
+/// paths reachable from the head source's `mod` declarations.
+///
+/// Seeds come from [`resolve_mod_candidates`] for every head `mod` declaration
+/// intersected with the actual head tree. BFS recurses through `mod`
+/// declarations inside reachable ADDED files (the only file contents the pure
+/// verifier receives); pre-existing tree files are already represented by the
+/// tree intersection at seed time.
+fn compute_reachable_rust_files(
+    source_path: &str,
+    head_mod_decls: &[HeadModDecl],
+    added_map: &[AddedFile<'_>],
+    head_rust_paths: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut reachable: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for decl in head_mod_decls {
+        push_reachable_candidates(
+            source_path,
+            &decl.name,
+            decl.path_attr.as_deref(),
+            head_rust_paths,
+            &mut reachable,
+            &mut queue,
+        );
+    }
+    while let Some(path) = queue.pop_front() {
+        let Some(added) = added_map.iter().find(|added| added.path == path) else {
+            continue;
+        };
+        for item in &added.items {
+            if let ItemKind::HeaderModDecl {
+                name, path_attr, ..
+            } = &item.kind
+            {
+                push_reachable_candidates(
+                    &path,
+                    name,
+                    path_attr.as_deref(),
+                    head_rust_paths,
+                    &mut reachable,
+                    &mut queue,
+                );
+            }
+        }
+    }
+    reachable
+}
+
+/// Resolve one `mod` declaration's candidates and enqueue those present in the
+/// head tree, recording them in the reachable set.
+fn push_reachable_candidates(
+    declaring: &str,
+    name: &str,
+    path_attr: Option<&str>,
+    head_rust_paths: &BTreeSet<String>,
+    reachable: &mut BTreeSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    let Ok(candidates) = resolve_mod_candidates(declaring, name, path_attr) else {
+        return;
+    };
+    for candidate in candidates {
+        if head_rust_paths.contains(&candidate) && reachable.insert(candidate.clone()) {
+            queue.push_back(candidate);
+        }
+    }
 }
 
 fn classify_item(source: &str, item: Item) -> ParsedItem {
@@ -1332,23 +1809,25 @@ fn classify_item(source: &str, item: Item) -> ParsedItem {
                 let mut body_tokens = Vec::new();
                 let mut child_mods = Vec::new();
                 for sub in content {
-                    if !matches!(sub, Item::Use(_) | Item::Mod(_)) {
-                        body_tokens.extend(normalize_item_tokens(source, &sub));
-                    } else if let Item::Mod(ref sub_mod) = sub
-                        && sub_mod.content.is_some()
-                    {
-                        body_tokens.extend(normalize_item_tokens(source, &sub));
-                    }
-                    // Retain out-of-line child `mod child;` declarations for
-                    // the P1-6 intactness check against the extraction target.
+                    // P1-6: an out-of-line `mod child;` is a child module
+                    // declaration matched 1-to-1 against the extraction target
+                    // (with resolved-candidate equality); it is not part of the
+                    // inline body token stream. Every other item — including
+                    // `use` declarations and nested inline modules — is
+                    // preserved verbatim in `body_tokens`, so mutating an
+                    // inline `use super::*;` can no longer slip through.
                     if let Item::Mod(ref sub_mod) = sub
                         && sub_mod.content.is_none()
                     {
                         child_mods.push(ChildModDecl {
                             label: format!("mod {};", sub_mod.ident),
+                            name: sub_mod.ident.to_string(),
+                            path_attr: extract_path_attr(&sub_mod.attrs),
                             raw_tokens: normalize_item_tokens(source, &sub),
                         });
+                        continue;
                     }
+                    body_tokens.extend(normalize_item_tokens(source, &sub));
                 }
                 let inner_attrs = mod_inner_attr_signature(source, &item_mod.attrs);
                 ParsedItem {
@@ -1514,120 +1993,203 @@ fn normalize_item_tokens(source: &str, item: &Item) -> Vec<String> {
     let Some(slice) = source.get(item_start..item_end) else {
         return Vec::new();
     };
-    // P1-4: closure-brace normalization is driven by parsed `Expr::Closure`
-    // nodes only. Exact brace byte spans of single-bare-expr closure blocks are
-    // elided from the item slice BEFORE tokenizing, so `|| { expr }` and
-    // `|| expr` normalize to the same token vector. No heuristic over opaque
-    // macro/TokenStream arguments (where `| { 1 }` vs `| 1` can select
-    // distinct matcher arms) is used.
-    let brace_ranges = closure_brace_elisions(source, item, item_start);
-    let normalized_slice = elide_byte_ranges(slice, &brace_ranges);
-    let ts = TokenStream::from_str(&normalized_slice).unwrap_or_default();
+    // Codex High R3 P1-3/P1-4: normalization is driven by the parsed AST, not
+    // token-level heuristics. First record the source offset of every opaque
+    // macro delimiter open so the rendered token stream can route those groups
+    // back to the injective raw-macro encoder (this catches both `foo!(...)`
+    // and `macro_rules! name { ... }`, where the rule name sits between `!`
+    // and the brace). Then a VisitMut pass removes only OPTIONAL trailing
+    // commas at parsed punctuated positions and elides single-expr closure
+    // block braces. Rendered AST groups retain their original spans, so
+    // `flatten_rendered` maps macro groups back to their source offsets.
+    let mut macro_collector = MacroOffsetCollector {
+        source,
+        opens: BTreeSet::new(),
+    };
+    macro_collector.visit_item(item);
+
+    let mut mutated = item.clone();
+    CommaClosureNormalizer.visit_item_mut(&mut mutated);
+
+    let rendered = mutated.to_token_stream();
     let mut out = Vec::new();
-    flatten_normalized(&ts, false, &mut out);
+    flatten_rendered(&rendered, source, &macro_collector.opens, &mut out);
     out.extend(extract_non_doc_comments(slice));
     out
 }
 
-/// Collect relative byte ranges (within the item slice) of the individual
-/// brace characters of eligible closure blocks. Only the `{` and `}` bytes are
-/// recorded (as two one-character ranges), never the span covering the block
-/// body, so elision removes just the braces. Ranges are sorted and merged by
-/// the elider when they overlap.
-fn closure_brace_elisions(source: &str, item: &Item, item_start: usize) -> Vec<(usize, usize)> {
-    let mut collector = ClosureBraceCollector {
-        source,
-        ranges: Vec::new(),
-    };
-    collector.visit_item(item);
-    let mut relative: Vec<(usize, usize)> = collector
-        .ranges
-        .into_iter()
-        .filter_map(|(start, end)| {
-            Some((start.checked_sub(item_start)?, end.checked_sub(item_start)?))
-        })
-        .filter(|(start, end)| start < end)
-        .collect();
-    relative.sort_unstable();
-    relative
-}
-
-/// AST visitor recording exact byte ranges of the `{`/`}` brace pair of
-/// closures whose body is a block containing exactly one bare expression
-/// statement (`{ expr }`).
-struct ClosureBraceCollector<'a> {
+/// Visitor recording the byte offset of the opening delimiter of every
+/// `Macro` node (including `macro_rules!` definitions). Macro token streams
+/// are opaque to AST traversal, so the delimiter span is the routing key.
+struct MacroOffsetCollector<'a> {
     source: &'a str,
-    ranges: Vec<(usize, usize)>,
+    opens: BTreeSet<usize>,
 }
 
-impl<'ast> Visit<'ast> for ClosureBraceCollector<'_> {
-    fn visit_expr_closure(&mut self, node: &'ast ExprClosure) {
+impl<'ast> Visit<'ast> for MacroOffsetCollector<'_> {
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if let Some((open, _)) = crate::span_byte_range(self.source, mac.delimiter.span().open()) {
+            self.opens.insert(open);
+        }
+        visit::visit_macro(self, mac);
+    }
+}
+
+/// AST pass normalizing optional trailing commas and single-bare-expression
+/// closure block braces (Codex High R3 P1-3/P1-4).
+///
+/// The 1-element tuple/pattern/type guards are deliberate: `return (x,)` is
+/// an `ExprTuple` with one element and a trailing comma that MUST survive so
+/// it stays distinct from `return (x)` (an `Expr::Paren`).
+struct CommaClosureNormalizer;
+
+impl VisitMut for CommaClosureNormalizer {
+    fn visit_expr_call_mut(&mut self, node: &mut ExprCall) {
+        let _ = node.args.pop_punct();
+        visit_mut::visit_expr_call_mut(self, node);
+    }
+
+    fn visit_expr_method_call_mut(&mut self, node: &mut ExprMethodCall) {
+        let _ = node.args.pop_punct();
+        visit_mut::visit_expr_method_call_mut(self, node);
+    }
+
+    fn visit_expr_array_mut(&mut self, node: &mut ExprArray) {
+        let _ = node.elems.pop_punct();
+        visit_mut::visit_expr_array_mut(self, node);
+    }
+
+    fn visit_expr_struct_mut(&mut self, node: &mut ExprStruct) {
+        let _ = node.fields.pop_punct();
+        visit_mut::visit_expr_struct_mut(self, node);
+    }
+
+    fn visit_expr_tuple_mut(&mut self, node: &mut ExprTuple) {
+        if node.elems.len() > 1 {
+            let _ = node.elems.pop_punct();
+        }
+        visit_mut::visit_expr_tuple_mut(self, node);
+    }
+
+    fn visit_expr_closure_mut(&mut self, node: &mut ExprClosure) {
+        // `|| { expr }` (one bare expression statement) normalizes to
+        // `|| expr` by replacing the block body with its inner expression;
+        // the block braces then disappear from the rendered stream.
         if let Expr::Block(block_expr) = &*node.body
             && block_expr.block.stmts.len() == 1
             && matches!(&block_expr.block.stmts[0], Stmt::Expr(_, None))
+            && let Stmt::Expr(inner, None) = &block_expr.block.stmts[0]
         {
-            let open_span = block_expr.block.brace_token.span.open();
-            let close_span = block_expr.block.brace_token.span.close();
-            if let (Some(open_range), Some(close_range)) = (
-                crate::span_byte_range(self.source, open_span),
-                crate::span_byte_range(self.source, close_span),
-            ) {
-                // Record each brace as its own range so the block body is kept.
-                self.ranges.push(open_range);
-                self.ranges.push(close_range);
-            }
+            *node.body = inner.clone();
         }
-        visit::visit_expr_closure(self, node);
+        visit_mut::visit_expr_closure_mut(self, node);
+    }
+
+    fn visit_fields_named_mut(&mut self, node: &mut FieldsNamed) {
+        let _ = node.named.pop_punct();
+        visit_mut::visit_fields_named_mut(self, node);
+    }
+
+    fn visit_fields_unnamed_mut(&mut self, node: &mut FieldsUnnamed) {
+        let _ = node.unnamed.pop_punct();
+        visit_mut::visit_fields_unnamed_mut(self, node);
+    }
+
+    fn visit_generics_mut(&mut self, node: &mut Generics) {
+        let _ = node.params.pop_punct();
+        visit_mut::visit_generics_mut(self, node);
+    }
+
+    fn visit_impl_item_fn_mut(&mut self, node: &mut ImplItemFn) {
+        let _ = node.sig.inputs.pop_punct();
+        visit_mut::visit_impl_item_fn_mut(self, node);
+    }
+
+    fn visit_item_enum_mut(&mut self, node: &mut ItemEnum) {
+        let _ = node.variants.pop_punct();
+        visit_mut::visit_item_enum_mut(self, node);
+    }
+
+    fn visit_item_fn_mut(&mut self, node: &mut ItemFn) {
+        let _ = node.sig.inputs.pop_punct();
+        visit_mut::visit_item_fn_mut(self, node);
+    }
+
+    fn visit_pat_slice_mut(&mut self, node: &mut PatSlice) {
+        let _ = node.elems.pop_punct();
+        visit_mut::visit_pat_slice_mut(self, node);
+    }
+
+    fn visit_pat_struct_mut(&mut self, node: &mut PatStruct) {
+        let _ = node.fields.pop_punct();
+        visit_mut::visit_pat_struct_mut(self, node);
+    }
+
+    fn visit_pat_tuple_mut(&mut self, node: &mut PatTuple) {
+        if node.elems.len() > 1 {
+            let _ = node.elems.pop_punct();
+        }
+        visit_mut::visit_pat_tuple_mut(self, node);
+    }
+
+    fn visit_pat_tuple_struct_mut(&mut self, node: &mut PatTupleStruct) {
+        let _ = node.elems.pop_punct();
+        visit_mut::visit_pat_tuple_struct_mut(self, node);
+    }
+
+    fn visit_trait_item_fn_mut(&mut self, node: &mut TraitItemFn) {
+        let _ = node.sig.inputs.pop_punct();
+        visit_mut::visit_trait_item_fn_mut(self, node);
+    }
+
+    fn visit_type_fn_ptr_mut(&mut self, node: &mut TypeFnPtr) {
+        let _ = node.inputs.pop_punct();
+        visit_mut::visit_type_fn_ptr_mut(self, node);
+    }
+
+    fn visit_type_tuple_mut(&mut self, node: &mut TypeTuple) {
+        if node.elems.len() > 1 {
+            let _ = node.elems.pop_punct();
+        }
+        visit_mut::visit_type_tuple_mut(self, node);
+    }
+
+    fn visit_use_group_mut(&mut self, node: &mut UseGroup) {
+        let _ = node.items.pop_punct();
+        visit_mut::visit_use_group_mut(self, node);
+    }
+
+    fn visit_where_clause_mut(&mut self, node: &mut WhereClause) {
+        let _ = node.predicates.pop_punct();
+        visit_mut::visit_where_clause_mut(self, node);
+    }
+
+    fn visit_angle_bracketed_generic_arguments_mut(
+        &mut self,
+        node: &mut AngleBracketedGenericArguments,
+    ) {
+        let _ = node.args.pop_punct();
+        visit_mut::visit_angle_bracketed_generic_arguments_mut(self, node);
     }
 }
 
-/// Remove the given `[start, end)` byte ranges from `slice`, merging
-/// overlapping ranges (nested closure braces).
-fn elide_byte_ranges(slice: &str, ranges: &[(usize, usize)]) -> String {
-    if ranges.is_empty() {
-        return slice.to_string();
-    }
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for &(start, end) in ranges {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-            continue;
-        }
-        merged.push((start, end));
-    }
-    let mut out = String::with_capacity(slice.len());
-    let mut cursor = 0usize;
-    for (start, end) in merged {
-        let start = start.min(slice.len());
-        let end = end.min(slice.len());
-        if start > cursor {
-            out.push_str(&slice[cursor..start]);
-        }
-        cursor = cursor.max(end);
-    }
-    if cursor < slice.len() {
-        out.push_str(&slice[cursor..]);
-    }
-    out
-}
-
-fn flatten_normalized(stream: &TokenStream, preceding_is_call_head: bool, out: &mut Vec<String>) {
-    let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
-    let mut prev_call_head = preceding_is_call_head;
-    // Char of the immediately preceding top-level punct in this stream, used to
-    // detect a macro invocation's argument group (`path! (...)`).
-    let mut prev_punct_char: Option<char> = None;
-    for tt in &trees {
+/// Faithfully flatten a rendered AST token stream into comparable token
+/// strings. Ordinary groups recurse with every comma/punct preserved (comma
+/// normalization already happened in the AST pass); groups whose open span
+/// matches a recorded macro delimiter are encoded injectively via
+/// [`flatten_macro_raw`] so macro matchers keep every comma and spacing detail.
+fn flatten_rendered(
+    stream: &TokenStream,
+    source: &str,
+    macro_opens: &BTreeSet<usize>,
+    out: &mut Vec<String>,
+) {
+    for tt in stream.clone() {
         match tt {
             TokenTree::Group(group) => {
-                // P1-5: a group immediately preceded by `!` is an opaque macro
-                // argument TokenStream. It is preserved completely raw: exact
-                // delimiters, every trailing comma, and Punct spacing
-                // (`Joint` vs `Alone`, so `m!(++)` != `m!(+ +)`). The ordinary
-                // trailing-comma heuristics below apply only to parsed syntax.
-                let is_macro_args = prev_punct_char == Some('!');
+                let open_byte =
+                    crate::span_byte_range(source, group.span_open()).map(|(start, _)| start);
+                let is_macro_group = open_byte.is_some_and(|byte| macro_opens.contains(&byte));
                 let (open, close) = match group.delimiter() {
                     Delimiter::Parenthesis => ("(", ")"),
                     Delimiter::Brace => ("{", "}"),
@@ -1637,43 +2199,18 @@ fn flatten_normalized(stream: &TokenStream, preceding_is_call_head: bool, out: &
                 if !open.is_empty() {
                     out.push(open.to_string());
                 }
-                if is_macro_args {
+                if is_macro_group {
                     flatten_macro_raw(&group.stream(), out);
                 } else {
-                    let inner: Vec<TokenTree> = group.stream().into_iter().collect();
-                    let drop_trailing_comma = match group.delimiter() {
-                        Delimiter::Brace | Delimiter::Bracket => true,
-                        Delimiter::Parenthesis => prev_call_head || top_level_commas(&inner) >= 2,
-                        Delimiter::None => false,
-                    };
-                    let mut inner_out = Vec::new();
-                    flatten_normalized(&group.stream(), false, &mut inner_out);
-                    if drop_trailing_comma && inner_out.last().is_some_and(|tok| tok == ",") {
-                        inner_out.pop();
-                    }
-                    out.extend(inner_out);
+                    flatten_rendered(&group.stream(), source, macro_opens, out);
                 }
                 if !close.is_empty() {
                     out.push(close.to_string());
                 }
-                prev_call_head = false;
-                prev_punct_char = None;
             }
-            TokenTree::Punct(p) => {
-                out.push(p.as_char().to_string());
-                prev_call_head = p.as_char() == '!';
-                prev_punct_char = Some(p.as_char());
-            }
-            TokenTree::Ident(id) => {
-                out.push(id.to_string());
-                prev_call_head = true;
-                prev_punct_char = None;
-            }
-            TokenTree::Literal(lit) => {
-                out.push(lit.to_string());
-                prev_call_head = false;
-                prev_punct_char = None;
-            }
+            TokenTree::Punct(punct) => out.push(punct.as_char().to_string()),
+            TokenTree::Ident(ident) => out.push(ident.to_string()),
+            TokenTree::Literal(literal) => out.push(literal.to_string()),
         }
     }
 }
@@ -1717,13 +2254,6 @@ fn flatten_macro_raw(stream: &TokenStream, out: &mut Vec<String>) {
             }
         }
     }
-}
-
-fn top_level_commas(trees: &[TokenTree]) -> usize {
-    trees
-        .iter()
-        .filter(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ','))
-        .count()
 }
 
 fn extract_non_doc_comments(source: &str) -> Vec<String> {

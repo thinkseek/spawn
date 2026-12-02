@@ -46,6 +46,11 @@ class ResolveRunnerTests(unittest.TestCase):
             os.environ.pop(key, None)
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
+        # Codex High R3 P1-2: the manual PATH scan must be hermetic too; point
+        # PATH at an empty temp entry unless a test overrides it itself.
+        self.path_dir = self.tmp / "pathbin"
+        self.path_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["PATH"] = str(self.path_dir)
         self._root_patch = mock.patch.object(
             wrapper, "script_repo_root", return_value=self.tmp
         )
@@ -184,12 +189,123 @@ class ResolveRunnerTests(unittest.TestCase):
         self.assertEqual(child_env.get("PATH"), os.environ.get("PATH"))
 
     def test_path_lookup_used_when_no_local_binary(self) -> None:
+        # Codex High R3 P1-2: the PATH fallback is the manual absolute-entry
+        # scan, not shutil.which. A trusted absolute PATH entry is selected.
+        on_path_bin = make_executable(self.path_dir / "spawn-check")
+        candidate_repo = self.tmp / "candidate-repo"
+        candidate_repo.mkdir()
+        self.assertEqual(
+            wrapper.resolve_runner(candidate_repo), [str(on_path_bin)]
+        )
+
+    def test_trusted_path_lookup_accepts_absolute_entry_outside_candidate(
+        self,
+    ) -> None:
+        trusted = make_executable(self.path_dir / "spawn-check")
+        candidate = self.tmp / "cand"
+        candidate.mkdir()
+        self.assertEqual(
+            wrapper.trusted_path_lookup(candidate), str(trusted)
+        )
+        self.assertEqual(
+            wrapper.resolve_runner(candidate), [str(trusted)]
+        )
+
+    def test_trusted_path_lookup_skips_relative_dot_entry(self) -> None:
+        # `PATH=.` must never resolve `./spawn-check` from the candidate cwd.
+        candidate = self.tmp / "cand"
+        candidate.mkdir()
+        make_executable(
+            candidate / "spawn-check",
+            body="#!/bin/sh\necho DOT-DECOY-RAN >&2\nexit 77\n",
+        )
+        old_cwd = os.getcwd()
+        os.chdir(candidate)
+        self.addCleanup(os.chdir, old_cwd)
+        os.environ["PATH"] = "."
+        self.assertIsNone(wrapper.trusted_path_lookup(candidate))
         with mock.patch.object(
-            wrapper.shutil, "which", return_value="/usr/local/bin/spawn-check"
-        ):
+            wrapper, "build_analyzer", return_value=["BUILT-FROM-FALLBACK"]
+        ) as build_mock:
             self.assertEqual(
-                wrapper.resolve_runner(), ["/usr/local/bin/spawn-check"]
+                wrapper.resolve_runner(candidate), ["BUILT-FROM-FALLBACK"]
             )
+            build_mock.assert_called_once_with()
+
+    def test_trusted_path_lookup_skips_relative_target_release_entry(self) -> None:
+        # `PATH=target/release` is relative and must be skipped even when the
+        # entry exists relative to cwd and contains a decoy binary.
+        candidate = self.tmp / "cand"
+        decoy_dir = candidate / "target" / "release"
+        make_executable(
+            decoy_dir / "spawn-check",
+            body="#!/bin/sh\necho RELATIVE-TARGET-DECOY >&2\nexit 77\n",
+        )
+        old_cwd = os.getcwd()
+        os.chdir(candidate)
+        self.addCleanup(os.chdir, old_cwd)
+        os.environ["PATH"] = "target/release"
+        self.assertIsNone(wrapper.trusted_path_lookup(candidate))
+        # A trusted absolute entry appended after the relative one wins.
+        trusted = make_executable(self.path_dir / "spawn-check")
+        os.environ["PATH"] = "target/release:" + str(self.path_dir)
+        self.assertEqual(
+            wrapper.trusted_path_lookup(candidate), str(trusted)
+        )
+
+    def test_trusted_path_lookup_rejects_candidate_inside_absolute_decoy(
+        self,
+    ) -> None:
+        # An ABSOLUTE PATH entry pointing inside the candidate tree is a
+        # planted decoy: rejected via realpath containment.
+        candidate = self.tmp / "cand"
+        decoy_dir = candidate / "target" / "release"
+        decoy = make_executable(
+            decoy_dir / "spawn-check",
+            body="#!/bin/sh\necho CANDIDATE-DECOY-RAN >&2\nexit 77\n",
+        )
+        candidate_real = os.path.realpath(candidate)
+        decoy_real = os.path.realpath(decoy)
+        self.assertTrue(
+            wrapper.path_is_inside(decoy_real, candidate_real)
+        )
+        os.environ["PATH"] = str(decoy_dir)
+        self.assertIsNone(wrapper.trusted_path_lookup(candidate))
+        # Decoy first, trusted outside entry second: the trusted entry wins.
+        trusted = make_executable(self.path_dir / "spawn-check")
+        os.environ["PATH"] = str(decoy_dir) + os.pathsep + str(self.path_dir)
+        self.assertEqual(
+            wrapper.trusted_path_lookup(candidate), str(trusted)
+        )
+        self.assertEqual(
+            wrapper.resolve_runner(candidate), [str(trusted)]
+        )
+
+    def test_trusted_path_lookup_rejects_symlink_decoy_into_candidate(
+        self,
+    ) -> None:
+        # The PATH entry itself is outside the candidate, but its
+        # spawn-check is a symlink whose realpath lands inside it.
+        candidate = self.tmp / "cand"
+        candidate.mkdir()
+        real_decoy = make_executable(candidate / "planted" / "spawn-check")
+        outside_entry = self.tmp / "outside-bin"
+        outside_entry.mkdir()
+        link = outside_entry / "spawn-check"
+        link.symlink_to(real_decoy)
+        os.environ["PATH"] = str(outside_entry)
+        self.assertIsNone(wrapper.trusted_path_lookup(candidate))
+
+    def test_path_is_inside_helper_semantics(self) -> None:
+        parent = os.path.realpath(self.tmp)
+        self.assertTrue(wrapper.path_is_inside(parent, parent))
+        self.assertTrue(
+            wrapper.path_is_inside(parent + os.sep + "a" + os.sep + "b", parent)
+        )
+        self.assertFalse(
+            wrapper.path_is_inside(parent + "-other" + os.sep + "x", parent)
+        )
+        self.assertFalse(wrapper.path_is_inside("/usr/bin/spawn-check", parent))
 
     def test_build_fallback_invoked_when_nothing_else(self) -> None:
         built = [str(self.tmp / "built-spawn-check")]

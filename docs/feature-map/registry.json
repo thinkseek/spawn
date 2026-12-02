@@ -2367,7 +2367,7 @@
         "rsi/scenarios/check-clippy.sh",
         "rsi/scenarios/check-e2e.sh",
         "rsi/scenarios/check-j12-hold-told.sh",
-        "rsi/scenarios/check-static-ast.sh",
+        "scripts/check-static-ast.sh",
         "rsi/scenarios/check-test-gate.sh",
         "rsi/scenarios/check-tests.sh",
         "rsi/scenarios/nightly/034.sh",

@@ -12,9 +12,7 @@ pub mod lints;
 pub mod move_check;
 pub mod tests_audit;
 
-use std::str::FromStr;
-
-use proc_macro2::{LineColumn, Span, TokenStream};
+use proc_macro2::{LineColumn, Span};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -23,12 +21,13 @@ pub use lints::{
     LintAuditMode, audit_cargo_manifest, audit_crate_lint_attrs, audit_crate_lint_attrs_allowing,
     audit_rust_lints,
 };
-pub use move_check::{MoveCheckReport, MoveFlag, MoveViolation};
 pub use move_check::{
-    RawDiffRecord, TreeModeEntry, file_inner_attr_signature, is_regular_diff_mode,
-    module_directory, parse_ls_tree_modes, parse_raw_diff_z, resolve_mod_candidates,
-    verify_pure_move,
+    ExplicitPathRole, RawDiffRecord, TreeModeEntry, check_explicit_path_endpoint,
+    file_inner_attr_signature, is_regular_diff_mode, module_directory, parse_ls_tree_modes,
+    parse_ls_tree_name_only_z, parse_raw_diff_z, resolve_mod_candidates, tree_mode_map,
+    verify_pure_move, verify_pure_move_with_head_tree,
 };
+pub use move_check::{MoveCheckReport, MoveFlag, MoveViolation};
 pub use tests_audit::{audit_rust_tests, audit_rust_tests_in_ranges};
 
 /// Extract the exact source slice covered by a `proc_macro2::Span` (`span-locations`).
@@ -47,12 +46,7 @@ pub(crate) fn span_byte_range(source: &str, span: Span) -> Option<(usize, usize)
     Some((start, end))
 }
 
-/// Tokenize the source slice covered by `span`.
-pub(crate) fn tokenize_span(source: &str, span: Span) -> Option<TokenStream> {
-    let slice = slice_span(source, span)?;
-    TokenStream::from_str(slice).ok()
-}
-
+/// Map a 1-based line / 0-based column [`LineColumn`] to a byte offset.
 fn line_col_to_byte(source: &str, lc: LineColumn) -> Option<usize> {
     if lc.line == 0 {
         return None;
@@ -106,7 +100,8 @@ pub enum CheckKind {
     ParseError,
     /// Test function has an empty body or only trivial `;` statements.
     EmptyTestBody,
-    /// Assertion always succeeds (`assert!(true)`, `assert_eq!(x, x)`).
+    /// Assertion is provably tautological on deterministic literals
+    /// (`assert!(true)`, `assert!(!false)`, `assert_eq!(1, 1)`).
     TautologicalAssertion,
     /// Test function performs no assertions, panic checks, or `Result` `?`.
     NoAssertions,
