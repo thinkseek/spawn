@@ -902,8 +902,22 @@ exec_interpreter_preflight() {
         # shellcheck disable=SC2086
         set -- $_eip_hdr
         if [ "${1:-}" != 23 ] || [ "${2:-}" != 21 ]; then
-            # Not a shebang: the entry already passed has_exec_magic and each
-            # advanced interpreter was magic-checked before the hop.
+            # Not a shebang (`#!`). For a readable ELF whose first two bytes
+            # are 7f 45, R17 P2-2 fully validates the ELF header and PT_INTERP
+            # before the launch path can reach dash's exec builtin and leak
+            # 127 or retry ENOEXEC through /bin/sh. This covers both the
+            # top-level evaluator entry and a terminal `#!` target that is
+            # itself an ELF. Mach-O and any other magic are admitted to the
+            # kernel exec backstop; an unreadable component already returned
+            # 0 at the top of the loop (the 0111 execute-only allowance).
+            if [ "${1:-}" = 7f ] && [ "${2:-}" = 45 ]; then
+                if _eip_elf_check "$_eip_cur" "$_eip_orig" "$_eip_od"; then
+                    return 0
+                fi
+                return 1
+            fi
+            # The entry already passed has_exec_magic and each advanced
+            # interpreter was magic-checked before the hop.
             return 0
         fi
         if [ "$_eip_depth" -ge 4 ]; then
@@ -972,6 +986,295 @@ _eip_fs_reason() {
     fi
 }
 
+# R17 P2-2: decode an unsigned integer from two-hex-digit `od -tx1` tokens in
+# file order. `$1` is the byte order (`le`: first token is the least
+# significant byte, as on x86-64; `be`: first token is the most significant);
+# the remaining arguments are the tokens. Only POSIX `$(( ))` arithmetic is
+# used (works in both dash and bash); callers range-check the result so a
+# 64-bit overflow that wraps to a negative value is rejected as absurd.
+_eip_dec_hex() {
+    _ed_endian=$1
+    shift
+    _ed_v=0
+    if [ "$_ed_endian" = le ]; then
+        _ed_shift=1
+        for _ed_tok in "$@"; do
+            _ed_v=$(( _ed_v + (0x$_ed_tok) * _ed_shift ))
+            _ed_shift=$(( _ed_shift * 256 ))
+        done
+    else
+        for _ed_tok in "$@"; do
+            _ed_v=$(( _ed_v * 256 + (0x$_ed_tok) ))
+        done
+    fi
+    printf '%s' "$_ed_v"
+}
+
+# R17 P2-2: validate a READABLE ELF image's header and its PT_INTERP program
+# header with trusted `od -v -An -tx1` bytes and pure POSIX arithmetic, so a
+# patched/truncated ELF whose PT_INTERP names a missing or non-executable
+# loader is rejected HERE (stable diagnostic + caller exit 2) instead of
+# reaching dash's exec builtin and leaking 127 or triggering the ENOEXEC ->
+# /bin/sh retry that can turn a bad image into an empty-script exit 0.
+# Returns 0 when the component is acceptable to hand to the kernel exec:
+#   - not a real ELF (Mach-O / other magic) -> kernel decides;
+#   - a structurally valid ELF with e_phnum == 0 or no PT_INTERP (static);
+#   - a PT_INTERP naming an existing regular executable whose readable magic
+#     passes has_exec_magic (the real /lib64/ld-linux-x86-64.so.2 case).
+# Returns 1 after logging the prescribed stable line for any malformed header,
+# absurd offset/count, short table read, or bad PT_INTERP. `$_eci_orig` is the
+# top-level evaluator path used in the diagnostic; `$_eci_cur` is the ELF
+# component currently reached by the preflight walk (entry or a #! target).
+# The caller guarantees `$_eci_cur` is readable (the 0111 execute-only arm
+# returns early), so an od read failure here is a genuine corruption.
+_eip_elf_check() {
+    _eci_cur=$1
+    _eci_orig=$2
+    _eci_od=$3
+    [ -n "$_eci_cur" ] && [ -n "$_eci_orig" ] && [ -n "$_eci_od" ] || return 1
+
+    _eci_diag() {
+        log_err "check-observer-eval: failed to execute evaluator $_eci_orig ($1); mapping the launch failure to exit 2"
+    }
+
+    # R17 P2-2 robustness: measure the file size with a TRUSTED absolute wc
+    # (fixed paths first, then an absolute PATH resolution), never a bare
+    # `wc` looked up on the candidate-controlled PATH. The retained R12 O3
+    # harness drives the controller with a whitelisted PATH that symlinks od
+    # but not wc; the bare lookup failed and the size normalized to 0, which
+    # falsely rejected the valid /bin/sh ELF (dash, e_phoff=64) as
+    # "absurd". `wc -c` with the file on stdin prints only the count. When no
+    # trusted wc exists the size stays unknown and the exact-token program
+    # header read below is the authoritative bounds check (a table read past
+    # EOF returns fewer tokens and is rejected).
+    _eci_wc=""
+    for _eci_wc_cand in /usr/bin/wc /bin/wc; do
+        if [ -x "$_eci_wc_cand" ]; then
+            _eci_wc=$_eci_wc_cand
+            break
+        fi
+    done
+    if [ -z "$_eci_wc" ]; then
+        _eci_wc_res=$(command -v wc 2>/dev/null || true)
+        case "$_eci_wc_res" in
+            /*) [ -x "$_eci_wc_res" ] && _eci_wc=$_eci_wc_res ;;
+        esac
+    fi
+    _eci_size=""
+    if [ -n "$_eci_wc" ]; then
+        _eci_size=$("$_eci_wc" -c < "$_eci_cur" 2>/dev/null) || _eci_size=""
+        case "$_eci_size" in '' | *[!0-9]*) _eci_size="" ;; esac
+    fi
+
+    _eci_hdr=$("$_eci_od" -v -An -tx1 -N64 -- "$_eci_cur" 2>/dev/null) || {
+        _eci_diag "cannot read ELF header of $_eci_cur"
+        return 1
+    }
+    # shellcheck disable=SC2086
+    set -- $_eci_hdr
+    _eci_ntok=$#
+    if [ "${1:-}" != 7f ] || [ "${2:-}" != 45 ] || [ "${3:-}" != 4c ] || [ "${4:-}" != 46 ]; then
+        # First two bytes were 7f 45 but the full magic is not ELF (or the
+        # read was short): not an ELF image; leave it to the kernel exec.
+        return 0
+    fi
+    _eci_class=${5:-}
+    _eci_data=${6:-}
+    case "$_eci_class" in
+        01)
+            # EI_CLASS=1 -> ELF32; the fixed header is 52 bytes and the
+            # fields below need tokens through position 46.
+            if [ "$_eci_ntok" -lt 52 ]; then
+                _eci_diag "truncated ELF32 header ($_eci_ntok header bytes) in $_eci_cur"
+                return 1
+            fi
+            _eci_hdrsz=52
+            ;;
+        02)
+            # EI_CLASS=2 -> ELF64; the fixed header is 64 bytes and the
+            # fields below need tokens through position 58.
+            if [ "$_eci_ntok" -lt 64 ]; then
+                _eci_diag "truncated ELF64 header ($_eci_ntok header bytes) in $_eci_cur"
+                return 1
+            fi
+            _eci_hdrsz=64
+            ;;
+        *)
+            _eci_diag "unsupported EI_CLASS=$_eci_class in $_eci_cur"
+            return 1
+            ;;
+    esac
+    case "$_eci_data" in
+        01) _eci_endian=le ;;
+        02) _eci_endian=be ;;
+        *)
+            _eci_diag "unsupported EI_DATA=$_eci_data in $_eci_cur"
+            return 1
+            ;;
+    esac
+
+    if [ "$_eci_class" = 01 ]; then
+        # ELF32 field offsets (byte offset -> 1-based od token position):
+        # e_phoff   4 bytes @28 -> tokens 29..32
+        # e_phentsize 2 bytes @42 -> tokens 43..44
+        # e_phnum   2 bytes @44 -> tokens 45..46
+        _eci_phoff=$(_eip_dec_hex "$_eci_endian" "${29}" "${30}" "${31}" "${32}")
+        _eci_phentsz=$(_eip_dec_hex "$_eci_endian" "${43}" "${44}")
+        _eci_phnum=$(_eip_dec_hex "$_eci_endian" "${45}" "${46}")
+        _eci_minent=32
+    else
+        # ELF64 field offsets:
+        # e_phoff   8 bytes @32 -> tokens 33..40
+        # e_phentsize 2 bytes @54 -> tokens 55..56
+        # e_phnum   2 bytes @56 -> tokens 57..58
+        _eci_phoff=$(_eip_dec_hex "$_eci_endian" "${33}" "${34}" "${35}" "${36}" "${37}" "${38}" "${39}" "${40}")
+        _eci_phentsz=$(_eip_dec_hex "$_eci_endian" "${55}" "${56}")
+        _eci_phnum=$(_eip_dec_hex "$_eci_endian" "${57}" "${58}")
+        _eci_minent=56
+    fi
+    # Decoded fields must be plain non-negative decimals; arithmetic overflow
+    # wraps to a negative value (which the digit-only case rejects).
+    case "$_eci_phoff" in '' | *[!0-9]*) _eci_diag "invalid e_phoff=$_eci_phoff in $_eci_cur"; return 1 ;; esac
+    case "$_eci_phentsz" in '' | *[!0-9]*) _eci_diag "invalid e_phentsize=$_eci_phentsz in $_eci_cur"; return 1 ;; esac
+    case "$_eci_phnum" in '' | *[!0-9]*) _eci_diag "invalid e_phnum=$_eci_phnum in $_eci_cur"; return 1 ;; esac
+
+    # e_phnum == 0: no program headers (a valid static/relocatable image);
+    # there is no PT_INTERP to validate.
+    [ "$_eci_phnum" = 0 ] && return 0
+
+    if [ "$_eci_phentsz" -lt "$_eci_minent" ]; then
+        _eci_diag "invalid e_phentsize=$_eci_phentsz for ELF$_eci_class (need >=$_eci_minent) in $_eci_cur"
+        return 1
+    fi
+    if [ "$_eci_phnum" -gt 1024 ]; then
+        _eci_diag "absurd e_phnum=$_eci_phnum (>1024) in $_eci_cur"
+        return 1
+    fi
+    if [ "$_eci_phoff" -lt "$_eci_hdrsz" ] \
+        || { [ -n "$_eci_size" ] && [ "$_eci_phoff" -gt "$_eci_size" ]; }; then
+        _eci_diag "absurd e_phoff=$_eci_phoff (file size ${_eci_size:-unknown}) in $_eci_cur"
+        return 1
+    fi
+    _eci_phtbytes=$(( _eci_phnum * _eci_phentsz ))
+    _eci_pht_end=$(( _eci_phoff + _eci_phtbytes ))
+    if [ "$_eci_phtbytes" -le 0 ] \
+        || { [ -n "$_eci_size" ] && [ "$_eci_pht_end" -gt "$_eci_size" ]; }; then
+        _eci_diag "program header table out of bounds (off=$_eci_phoff bytes=$_eci_phtbytes size=${_eci_size:-unknown}) in $_eci_cur"
+        return 1
+    fi
+
+    # Read the WHOLE program header table in one od call and verify the exact
+    # byte/token count before scanning (the task-prescribed read).
+    _eci_pht=$("$_eci_od" -v -An -tx1 -j "$_eci_phoff" -N "$_eci_phtbytes" -- "$_eci_cur" 2>/dev/null) || {
+        _eci_diag "cannot read program header table of $_eci_cur"
+        return 1
+    }
+    # shellcheck disable=SC2086
+    set -- $_eci_pht
+    if [ "$#" -ne "$_eci_phtbytes" ]; then
+        _eci_diag "short program header table read ($# tokens, want $_eci_phtbytes) in $_eci_cur"
+        return 1
+    fi
+
+    # Stream the table tokens with a byte position and a per-phdr relative
+    # offset (modulo e_phentsize, which may exceed the native struct size due
+    # to padding). Accumulate the fixed field ranges of each phdr and decode
+    # them at the phdr boundary. p_type is at relative +0 (4 bytes);
+    # p_offset/p_filesz are 4/4 bytes at +4/+16 for ELF32 and 8/8 bytes at
+    # +8/+32 for ELF64. p_type == 3 is PT_INTERP in both endians.
+    _eci_pos=0
+    _eci_type_toks=""
+    _eci_off_toks=""
+    _eci_fs_toks=""
+    for _eci_tok in $_eci_pht; do
+        _eci_rel=$(( _eci_pos % _eci_phentsz ))
+        if [ "$_eci_class" = 01 ]; then
+            case "$_eci_rel" in
+                0|1|2|3) _eci_type_toks="$_eci_type_toks $_eci_tok" ;;
+                4|5|6|7) _eci_off_toks="$_eci_off_toks $_eci_tok" ;;
+                16|17|18|19) _eci_fs_toks="$_eci_fs_toks $_eci_tok" ;;
+            esac
+        else
+            case "$_eci_rel" in
+                0|1|2|3) _eci_type_toks="$_eci_type_toks $_eci_tok" ;;
+                8|9|10|11|12|13|14|15) _eci_off_toks="$_eci_off_toks $_eci_tok" ;;
+                32|33|34|35|36|37|38|39) _eci_fs_toks="$_eci_fs_toks $_eci_tok" ;;
+            esac
+        fi
+        if [ "$_eci_rel" -eq "$(( _eci_phentsz - 1 ))" ]; then
+            _eci_ptype=$(_eip_dec_hex "$_eci_endian" $_eci_type_toks)
+            if [ "$_eci_ptype" = 3 ]; then
+                _eci_poff=$(_eip_dec_hex "$_eci_endian" $_eci_off_toks)
+                _eci_pfs=$(_eip_dec_hex "$_eci_endian" $_eci_fs_toks)
+                case "$_eci_pfs" in '' | *[!0-9]*)
+                    _eci_diag "invalid PT_INTERP p_filesz=$_eci_pfs in $_eci_cur"
+                    return 1
+                    ;;
+                esac
+                if [ "$_eci_pfs" -lt 2 ] || [ "$_eci_pfs" -gt 4096 ]; then
+                    _eci_diag "invalid PT_INTERP p_filesz=$_eci_pfs (need 2..4096) in $_eci_cur"
+                    return 1
+                fi
+                _eci_ip=$("$_eci_od" -v -An -tx1 -j "$_eci_poff" -N "$_eci_pfs" -- "$_eci_cur" 2>/dev/null) || {
+                    _eci_diag "cannot read PT_INTERP bytes of $_eci_cur"
+                    return 1
+                }
+                # shellcheck disable=SC2086
+                set -- $_eci_ip
+                if [ "$#" -ne "$_eci_pfs" ]; then
+                    _eci_diag "short PT_INTERP read ($# tokens, want $_eci_pfs) in $_eci_cur"
+                    return 1
+                fi
+                # Reconstruct the NUL-terminated path up to the first NUL as
+                # octal escapes handed to `printf %b`: every byte is encoded,
+                # so there is no globbing and spaces/metacharacters are safe.
+                # The full p_filesz read must end in NUL (the kernel requires
+                # the interpreter string to be NUL-terminated).
+                _eci_last_tok=""
+                _eci_octesc=""
+                for _eci_it in $_eci_ip; do
+                    _eci_last_tok=$_eci_it
+                    if [ "$_eci_it" = 00 ]; then
+                        break
+                    fi
+                    _eci_dec=$(( 0x$_eci_it ))
+                    _eci_oct=$(printf '%03o' "$_eci_dec")
+                    _eci_octesc="${_eci_octesc}\\${_eci_oct}"
+                done
+                if [ "$_eci_last_tok" != 00 ]; then
+                    _eci_diag "PT_INTERP path in $_eci_cur is not NUL-terminated within p_filesz=$_eci_pfs"
+                    return 1
+                fi
+                _eci_interp=$(printf '%b' "$_eci_octesc" 2>/dev/null) || _eci_interp=""
+                case "$_eci_interp" in
+                    /*) ;;
+                    *)
+                        _eci_diag "missing or non-executable ELF interpreter $_eci_interp"
+                        return 1
+                        ;;
+                esac
+                if [ ! -f "$_eci_interp" ] || [ ! -x "$_eci_interp" ]; then
+                    _eci_diag "missing or non-executable ELF interpreter $_eci_interp"
+                    return 1
+                fi
+                if [ -r "$_eci_interp" ] && ! has_exec_magic "$_eci_interp"; then
+                    _eci_diag "missing or non-executable ELF interpreter $_eci_interp"
+                    return 1
+                fi
+                # The PT_INTERP is sound; the kernel exec of this ELF will
+                # load the verified loader.
+                return 0
+            fi
+            _eci_type_toks=""
+            _eci_off_toks=""
+            _eci_fs_toks=""
+        fi
+        _eci_pos=$(( _eci_pos + 1 ))
+    done
+    # Scanned every phdr with no PT_INTERP: a static/no-interpreter ELF.
+    return 0
+}
+
 # R14 P2-1/P2-2: select a STRICTLY VERIFIED raw-exec helper used by the
 # pinned/prebuilt foreground tail and by the `setsid` fallback evaluator launch.
 # The helper replaces the controller/launcher process with the evaluator through
@@ -1009,65 +1312,110 @@ _eh_probe_ok() {
     case "$_eh_bin" in
         /*) [ -x "$_eh_bin" ] || return 1 ;;
     esac
-    # R16 P2-4: strict sentinel protocol. The probe output and the shell-tracked
-    # background PID are captured in ONE command substitution whose final printf
-    # appends a literal `x` after the expected PID. The `x` is a completion
-    # sentinel: command substitution strips trailing newlines, so without it the
-    # final `expected:<pid>` token could not be distinguished from a truncated
-    # capture, and a candidate that emitted a leading/trailing blank line would
-    # be silently tolerated by a line-skipping parser. A non-zero probe wait
-    # makes the substitution fail (`wait ... || exit 1`), failing the probe.
-    if ! _eh_out=$(
-        case "$_eh_kind" in
-            python3)
-                "$_eh_bin" -I -c 'import os; print("exec-probe-ok:%d" % os.getpid())' 2>/dev/null &
-                ;;
-            perl)
-                "$_eh_bin" -e 'print "exec-probe-ok:$$\n"' 2>/dev/null &
-                ;;
-            *)
-                exit 3
-                ;;
+    # R17 P2-3: byte-exact, NUL-proof probe verification replacing the old
+    # tolerant two-line sentinel parser. The probe stdout is piped through a
+    # TRUSTED absolute `od -v -An -tx1` (the `-v` defeats duplicate-row `*`
+    # collapse) inside a nested FD-capture block: the od hex payload rides FD4
+    # into `_eh_cap`, while the shell-tracked wait status and background PID
+    # are emitted as `rc:pid` on FD3 and captured as `_eh_meta`, then appended
+    # to the cap as the unique trailing `META=<rc>:<pid>` line. The payload is
+    # normalized (lowercased; every token must be exactly two hex digits) and
+    # compared EXACTLY against the normalized od of
+    # `printf 'exec-probe-ok:<pid>\n'` for the tracked PID. A NUL byte (od token
+    # `00`), an extra LF/blank line, extra output, a non-zero wait, a decimal
+    # malformation, or a PID mismatch all fail under both dash and bash. The
+    # normalizer is NESTED so the retained R16 extracted-probe unit harness
+    # (awk from `^_eh_probe_ok()` to the first column-0 `}`) captures a
+    # self-contained function.
+    _eh_norm_hex() {
+        _enh_lc=$(tr 'A-F' 'a-f' 2>/dev/null) || return 1
+        _enh_out=""
+        # shellcheck disable=SC2086
+        set -- $_enh_lc
+        for _enh_tok in "$@"; do
+            case "$_enh_tok" in
+                [0-9a-f][0-9a-f]) _enh_out=${_enh_out}${_enh_tok} ;;
+                *) return 1 ;;
+            esac
+        done
+        printf '%s' "$_enh_out"
+    }
+    _eh_od=""
+    for _eh_cand in /usr/bin/od /bin/od; do
+        if [ -x "$_eh_cand" ]; then
+            _eh_od=$_eh_cand
+            break
+        fi
+    done
+    if [ -z "$_eh_od" ]; then
+        _eh_od_res=$(command -v od 2>/dev/null || true)
+        case "$_eh_od_res" in
+            /*) [ -x "$_eh_od_res" ] && _eh_od=$_eh_od_res ;;
         esac
-        _eh_p=$!
-        wait "$_eh_p" || exit 1
-        printf 'expected:%sx' "$_eh_p"
-    ); then
-        return 1
     fi
-    # The capture must end with our sentinel `x`; strip exactly one trailing x.
-    case "$_eh_out" in
-        *x) _eh_out=${_eh_out%x} ;;
+    [ -n "$_eh_od" ] || return 1
+
+    _eh_cap=$(
+        {
+            _eh_meta=$(
+                {
+                    {
+                        case "$_eh_kind" in
+                            python3)
+                                "$_eh_bin" -I -c 'import os; print("exec-probe-ok:%d" % os.getpid())' 2>/dev/null 3>&- 4>&- &
+                                ;;
+                            perl)
+                                "$_eh_bin" -e 'print "exec-probe-ok:$$\n"' 2>/dev/null 3>&- 4>&- &
+                                ;;
+                            *)
+                                exit 3
+                                ;;
+                        esac
+                        _eh_p=$!
+                        _eh_rc=0
+                        wait "$_eh_p" || _eh_rc=$?
+                        printf '%s:%s' "$_eh_rc" "$_eh_p" >&3
+                    } | "$_eh_od" -v -An -tx1 2>/dev/null 3>&- >&4
+                } 3>&1
+            )
+            printf '\nMETA=%s\n' "$_eh_meta" >&4
+        } 4>&1
+    ) || return 1
+
+    # The cap ends with the unique trailing META line (command substitution
+    # stripped the final newline); split on the last LF.
+    case "$_eh_cap" in
+        *"$nl"*) _eh_meta_line=${_eh_cap##*"$nl"} ;;
         *) return 1 ;;
     esac
-    # Exactly one LF may separate the probe line from the expected line. Two LFs
-    # mean the candidate emitted a blank line or extra output — e.g. a shim that
-    # does `printf '\n'; exec /usr/bin/python3 "$@"` — which the old tolerant
-    # parser skipped and wrongly accepted.
-    case "$_eh_out" in
-        *"$nl"*"$nl"*) return 1 ;;
-    esac
-    case "$_eh_out" in
-        *"$nl"*) ;;
+    case "$_eh_meta_line" in
+        META=*) _eh_meta_val=${_eh_meta_line#META=} ;;
         *) return 1 ;;
     esac
-    _eh_line1=${_eh_out%%"$nl"*}
-    _eh_line2=${_eh_out#*"$nl"}
-    case "$_eh_line1" in
-        exec-probe-ok:*) _eh_tok=${_eh_line1#exec-probe-ok:} ;;
+    _eh_payload=${_eh_cap%"$nl$_eh_meta_line"}
+    # The hex payload must never itself contain a META marker (spoofed extra
+    # output trying to inject a second meta line).
+    case "$_eh_payload" in
+        *META=*) return 1 ;;
+    esac
+    case "$_eh_meta_val" in
+        *:*) ;;
         *) return 1 ;;
     esac
-    case "$_eh_line2" in
-        expected:*) _eh_exp=${_eh_line2#expected:} ;;
-        *) return 1 ;;
-    esac
-    case "$_eh_tok" in '' | *[!0-9]*) return 1 ;; esac
-    case "$_eh_exp" in '' | *[!0-9]*) return 1 ;; esac
-    # PID-preservation identity: the probe's reported pid must be the very
-    # backgrounded process the shell tracked, and it must not be the
-    # controller shell itself (which would indicate an in-place probe artifact).
-    [ "$_eh_tok" = "$_eh_exp" ] || return 1
-    [ "$_eh_tok" != "$$" ] || return 1
+    _eh_rc=${_eh_meta_val%%:*}
+    _eh_p=${_eh_meta_val#*:}
+    case "$_eh_rc" in '' | *[!0-9]*) return 1 ;; esac
+    case "$_eh_p" in '' | *[!0-9]*) return 1 ;; esac
+    [ "$_eh_rc" = 0 ] || return 1
+    # The tracked background PID must not be the controller shell itself.
+    [ "$_eh_p" != "$$" ] || return 1
+
+    _eh_norm_payload=$(printf '%s' "$_eh_payload" | _eh_norm_hex) || return 1
+    _eh_want_hex=$(printf 'exec-probe-ok:%s\n' "$_eh_p" \
+        | "$_eh_od" -v -An -tx1 2>/dev/null \
+        | _eh_norm_hex) || return 1
+    [ -n "$_eh_norm_payload" ] || return 1
+    [ "$_eh_norm_payload" = "$_eh_want_hex" ] || return 1
     return 0
 }
 resolve_exec_helper() {
@@ -2114,6 +2462,21 @@ except OSError as exc:
 ' "$eval_launch_marker" \
                         "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
                 elif [ "$exec_helper_kind" = perl ]; then
+                    # R17 P2-1: run the recursive shebang + ELF PT_INTERP
+                    # preflight on the private fallback evaluator BEFORE the
+                    # setsid Perl helper is launched. A mock evaluator whose
+                    # shebang names a plain-text executable interpreter (or an
+                    # ELF with a missing/bad PT_INTERP) previously reached the
+                    # chain ENOEXEC -> /bin/sh retry and could return 0 after
+                    # the ready marker was written. The preflight logs the
+                    # stable diagnostic and returns 1; exit 2 here runs the
+                    # EXIT trap that removes the private root. The Python
+                    # helper branch above deliberately keeps its raw os.execv
+                    # launch without a preflight (it never shell-retries and
+                    # preserves the `python launcher exec failed` path).
+                    if ! exec_interpreter_preflight "$fallback_target/debug/spawn-eval"; then
+                        exit 2
+                    fi
                     setsid "$exec_helper_bin" -e 'my $m=$ARGV[0]; my $t=$ARGV[1]; open(my $mf,">",$m) or exit 2; print {$mf} "ok\n"; close($mf) or exit 2; exec { $t } @ARGV[1..$#ARGV]; print STDERR "check-observer-eval: failed to execute evaluator $t ($!); mapping the launch failure to exit 2\n"; exit 2;' -- \
                         "$eval_launch_marker" \
                         "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
@@ -2129,6 +2492,16 @@ except OSError as exc:
                     # evaluator exec (bad `#!` interpreter) makes the inner sh
                     # exit 126/127 after the marker was written; the wait mapping
                     # handles that.
+                    # R17 P2-1: the helperless `setsid sh -c` chain is the
+                    # shape with the ENOEXEC -> /bin/sh retry hole (a
+                    # plain-text interpreter or a bad ELF PT_INTERP can be
+                    # retried as a shell script and return 0 after the marker
+                    # is written). Run the full preflight BEFORE launching; on
+                    # rejection exit 2 (EXIT trap cleans the private root) and
+                    # never create the ready marker.
+                    if ! exec_interpreter_preflight "$fallback_target/debug/spawn-eval"; then
+                        exit 2
+                    fi
                     setsid sh -c 'printf ok > "$1" 2>/dev/null || exit 2; shift; exec "$@"' _ \
                         "$eval_launch_marker" \
                         "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
@@ -2197,6 +2570,19 @@ except OSError as exc:
                 # to exit 2` wording. Layer B rejects over-long shebangs
                 # before this point, so the known Perl execvp ENOEXEC shell
                 # fallback cannot turn a W probe into a false success.
+                # R17 P2-1: this is the third fallback launch shape (the
+                # session backend itself is Perl, selected when no genuine
+                # setsid/python3 probe succeeded). Run the recursive shebang +
+                # ELF PT_INTERP preflight before the Perl supervisor. On
+                # rejection the preflight already emitted the stable
+                # `failed to execute evaluator ... mapping the launch failure
+                # to exit 2` line; ALSO emit the legacy `perl launcher exec
+                # failed` substring that the retained R11 Probe M assertions
+                # grep for, then exit 2 (the EXIT trap removes the root).
+                if ! exec_interpreter_preflight "$fallback_target/debug/spawn-eval"; then
+                    log_err "check-observer-eval: perl launcher exec failed: evaluator preflight rejected $fallback_target/debug/spawn-eval before launch; mapping the launch failure to exit 2"
+                    exit 2
+                fi
                 perl -MPOSIX -e 'my $m=$ARGV[0]; my $t=$ARGV[1]; POSIX::setsid() > 0 or exit 2; open(my $mf, ">", $m) or exit 2; print {$mf} "ok\n"; close($mf) or exit 2; exec { $t } @ARGV[1..$#ARGV]; print STDERR "check-observer-eval: perl launcher exec failed: $!; failed to execute evaluator $t ($!); mapping the launch failure to exit 2\n"; exit 2;' -- \
                     "$eval_launch_marker" \
                     "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
