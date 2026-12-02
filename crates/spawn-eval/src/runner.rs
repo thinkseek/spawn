@@ -893,8 +893,14 @@ fn validate_question_instructions(parsed: &Value, errors: &mut Vec<String>) -> b
 }
 
 /// Compare every expected verdict field against the observed one. The
-/// `wait_reason` comparison is unconditional [`Option`] equality: an omitted
-/// expectation (`None`) must assert that no wait reason was observed.
+/// `wait_reason` and `ambiguity` comparisons are unconditional [`Option`]
+/// equality: an omitted expectation (`None`) must assert that no value was
+/// observed. For ambiguity this is tier-correct because the dataset validator
+/// (`GoldenDataset::validate`, R11 P2-4) requires every `CaseTier::Jev` case
+/// to pin `Some(ambiguity)` and every `CaseTier::Rules` case to omit it (the
+/// Rules Certain arm observes `None`, so `None == None` passes); a
+/// directly-constructed Jev case with `expected.ambiguity: None` against an
+/// `Ambiguous` rules verdict now fails instead of skipping the check.
 ///
 /// Every mismatch except the semantic-state classification is a structural
 /// failure; this returns the number of such structural mismatches so the
@@ -916,11 +922,13 @@ fn check_expectations(
             case.expected.state, predicted_state
         ));
     }
-    if let Some(exp_amb) = case.expected.ambiguity
-        && observed_ambiguity != Some(exp_amb)
-    {
+    // R11 P2-4: unconditional ambiguity equality (previously an `if let
+    // Some(exp_amb)` guard let an omitted Tier-2 expectation skip the
+    // comparison entirely).
+    if case.expected.ambiguity != observed_ambiguity {
         errors.push(format!(
-            "ambiguity mismatch: expected {exp_amb:?}, got {observed_ambiguity:?}"
+            "ambiguity mismatch: expected {:?}, got {observed_ambiguity:?}",
+            case.expected.ambiguity,
         ));
         structural_failures += 1;
     }
@@ -2490,5 +2498,134 @@ mod tests {
             !report.meets_thresholds(&strict_contract_budget),
             "the real stuck.noul contract failure must still fail a zero budget"
         );
+    }
+
+    /// R11 P2-4 (runner side, negative): a `CaseTier::Jev` case built
+    /// directly (bypassing `GoldenDataset::from_json_str` validation) with
+    /// `expected.ambiguity: None` is evaluated against an `Ambiguous` rules
+    /// verdict (`QuietLive`). The unconditional ambiguity comparison must
+    /// add exactly one structural failure, record an
+    /// `ambiguity mismatch: expected None, got Some(QuietLive)` diagnostic,
+    /// and fail the case — before R11 the `if let Some(exp_amb)` guard
+    /// skipped the comparison when the expectation was omitted.
+    #[test]
+    fn r11_p2_4_jev_none_ambiguity_expectation_against_ambiguous_fails() {
+        let dataset = load_golden();
+        let green = case_by_id(&dataset, "tier2_quiet_live_thinking_working");
+        let (ambiguity, _guess) = ambiguous_parts(green);
+        assert_eq!(ambiguity, Ambiguity::QuietLive);
+        assert_eq!(green.expected.ambiguity, Some(Ambiguity::QuietLive));
+
+        let mut omitted = green.clone();
+        omitted.id = "r11_p2_4_jev_omitted_ambiguity".into();
+        omitted.expected.ambiguity = None;
+
+        let outcome = evaluate_case(&omitted);
+        assert_eq!(
+            outcome.observed_ambiguity,
+            Some(Ambiguity::QuietLive),
+            "the Jev-Ambiguous arm must observe the real rules ambiguity"
+        );
+        assert_eq!(
+            outcome.structural_failures, 1,
+            "the omitted ambiguity expectation is the only new structural mismatch: {:?}",
+            outcome.errors
+        );
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.contains("ambiguity mismatch: expected None")
+                    && error.contains("Some(QuietLive)")),
+            "expected an unconditional None-vs-Some ambiguity diagnostic, got {:?}",
+            outcome.errors
+        );
+        assert_eq!(outcome.status, CaseStatus::Failed);
+        // The wire contract for the curated reply is still clean; the failure
+        // is purely the expectation comparison.
+        assert!(
+            outcome.contract_ok,
+            "curated reply stays contract-valid: {:?}",
+            outcome.contract_errors
+        );
+        assert!(outcome.contract_errors.is_empty());
+    }
+
+    /// R11 P2-4 (runner side, positive + wrong-Some control): the same
+    /// Tier-2 fixture with the matching `Some(QuietLive)` expectation passes
+    /// with zero errors and zero structural failures; pinning a DIFFERENT
+    /// `Some(ambiguity)` (`Lost`) is an unconditional mismatch that fails the
+    /// case with one structural failure. This mirrors the dataset validator's
+    /// tier shape invariant through `evaluate_case` directly.
+    #[test]
+    fn r11_p2_4_jev_matching_some_ambiguity_passes_wrong_some_fails() {
+        let dataset = load_golden();
+        let green = case_by_id(&dataset, "tier2_quiet_live_thinking_working");
+
+        // Positive control: the unmodified curated case is fully green.
+        let matched = evaluate_case(green);
+        assert!(
+            matched.errors.is_empty(),
+            "matching Some(QuietLive) expectation must pass: {:?}",
+            matched.errors
+        );
+        assert_eq!(matched.status, CaseStatus::Passed);
+        assert_eq!(matched.structural_failures, 0);
+        assert_eq!(matched.expected_ambiguity, Some(Ambiguity::QuietLive));
+        assert_eq!(matched.observed_ambiguity, Some(Ambiguity::QuietLive));
+
+        // Wrong concrete ambiguity kind must be caught unconditionally.
+        let mut wrong = green.clone();
+        wrong.id = "r11_p2_4_jev_wrong_ambiguity".into();
+        wrong.expected.ambiguity = Some(Ambiguity::Lost);
+        let outcome = evaluate_case(&wrong);
+        assert_eq!(outcome.observed_ambiguity, Some(Ambiguity::QuietLive));
+        assert_eq!(outcome.structural_failures, 1);
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.contains("ambiguity mismatch")
+                    && error.contains("expected Some(Lost)")
+                    && error.contains("got Some(QuietLive)")),
+            "expected a Some(Lost)-vs-Some(QuietLive) mismatch, got {:?}",
+            outcome.errors
+        );
+        assert_eq!(outcome.status, CaseStatus::Failed);
+
+        // Tier-1 Rules semantics: a directly constructed Rules case with
+        // `ambiguity: None` on the Certain arm observes `None` and the
+        // unconditional comparison is `None == None` (no ambiguity failure).
+        let rules_case = GoldenCase {
+            id: "r11_p2_4_rules_none_ambiguity".into(),
+            description: "Rules tier with no ambiguity expectation".into(),
+            tier: CaseTier::Rules,
+            input: JudgeInput {
+                phase: ExecutionPhase::Running,
+                open_tools: 1,
+                permission_pending: true,
+                ..JudgeInput::default()
+            },
+            jev_reply: None,
+            human_reply: None,
+            expected: ExpectedVerdict {
+                state: SemanticState::Blocked,
+                ambiguity: None,
+                wait_reason: Some(WaitReason::WaitingForUserPermission),
+                needs_you: true,
+                attention_reason: Some("permission".into()),
+            },
+        };
+        let rules_outcome = evaluate_case(&rules_case);
+        assert_eq!(rules_outcome.observed_ambiguity, None);
+        assert!(
+            !rules_outcome
+                .errors
+                .iter()
+                .any(|error| error.contains("ambiguity mismatch")),
+            "Rules Certain arm with None expectation must not mismatch: {:?}",
+            rules_outcome.errors
+        );
+        assert_eq!(rules_outcome.status, CaseStatus::Passed);
     }
 }

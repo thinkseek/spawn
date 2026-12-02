@@ -141,6 +141,29 @@ impl GoldenDataset {
                     case.id
                 )));
             }
+            // R11 P2-4: `expected.ambiguity` is tier-defining. Every Tier-2
+            // (`jev`) case replays an ambiguous `rules()` verdict and must
+            // pin the exact `Ambiguity` kind; every Tier-1 (`rules`) case
+            // settles through the Certain arm, which observes `None`, so it
+            // must not set an ambiguity expectation. `runner::check_expectations`
+            // compares the field unconditionally (like `wait_reason`); this
+            // validation closes the dataset-shape hole where an omitted
+            // Tier-2 expectation silently skipped the ambiguity assertion.
+            match case.tier {
+                CaseTier::Jev if case.expected.ambiguity.is_none() => {
+                    return Err(EvalError::InvalidDataset(format!(
+                        "tier-2 case '{}' is missing expected.ambiguity",
+                        case.id
+                    )));
+                }
+                CaseTier::Rules if case.expected.ambiguity.is_some() => {
+                    return Err(EvalError::InvalidDataset(format!(
+                        "tier-1 rules case '{}' must not set expected.ambiguity",
+                        case.id
+                    )));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -328,5 +351,149 @@ mod tests {
         // outer duplicate-key enforcement (it has unique keys at every level).
         let real = GoldenDataset::load(&golden_path).expect("the real golden dataset loads");
         assert_eq!(real.cases.len(), dataset.cases.len());
+    }
+
+    /// R11 P2-4 (dataset side): a Tier-2 (`jev`) case that omits
+    /// `expected.ambiguity` must be rejected at validation as
+    /// [`EvalError::InvalidDataset`] (CLI exit 1, a candidate fixture fault),
+    /// even though it carries a `jev_reply` and every other required field.
+    #[test]
+    fn r11_p2_4_tier2_missing_expected_ambiguity_rejected() {
+        let json = r#"{
+          "version": 1,
+          "cases": [
+            {
+              "id": "r11_p2_4_jev_missing_ambiguity",
+              "description": "Tier-2 case with no expected.ambiguity",
+              "tier": "jev",
+              "input": { "execution_active": true, "open_tools": 0 },
+              "jev_reply": "{}",
+              "expected": { "state": "WORKING", "needs_you": false }
+            }
+          ]
+        }"#;
+        let error = GoldenDataset::from_json_str(json)
+            .expect_err("a Tier-2 case without expected.ambiguity must be rejected");
+        match error {
+            EvalError::InvalidDataset(message) => {
+                assert!(
+                    message.contains("tier-2 case 'r11_p2_4_jev_missing_ambiguity'"),
+                    "error must name the tier-2 case id, got: {message}"
+                );
+                assert!(
+                    message.contains("missing expected.ambiguity"),
+                    "error must explain the missing ambiguity expectation, got: {message}"
+                );
+            }
+            other => panic!("expected EvalError::InvalidDataset, got {other:?}"),
+        }
+
+        // An explicit JSON null is the same as omitted (`Option` + default).
+        let explicit_null = json.replace(
+            "\"expected\": { \"state\": \"WORKING\", \"needs_you\": false }",
+            "\"expected\": { \"state\": \"WORKING\", \"ambiguity\": null, \"needs_you\": false }",
+        );
+        let error = GoldenDataset::from_json_str(&explicit_null)
+            .expect_err("an explicit null expected.ambiguity on a Tier-2 case must be rejected");
+        assert!(
+            matches!(error, EvalError::InvalidDataset(ref message) if message.contains("missing expected.ambiguity")),
+            "explicit null ambiguity must hit the same invariant, got {error:?}"
+        );
+    }
+
+    /// R11 P2-4 (dataset side): a Tier-1 (`rules`) case that sets
+    /// `expected.ambiguity` must be rejected, because the deterministic Rules
+    /// arm always observes `None` ambiguity. A Rules case that omits the
+    /// field (or sets it to null) still parses.
+    #[test]
+    fn r11_p2_4_tier1_rules_setting_expected_ambiguity_rejected() {
+        let json = r#"{
+          "version": 1,
+          "cases": [
+            {
+              "id": "r11_p2_4_rules_with_ambiguity",
+              "description": "Tier-1 rules case wrongly carrying an ambiguity expectation",
+              "tier": "rules",
+              "input": {
+                "execution_active": true,
+                "open_tools": 1,
+                "permission_pending": true
+              },
+              "expected": {
+                "state": "BLOCKED",
+                "ambiguity": "turn_stopped_idle",
+                "wait_reason": "WAITING_FOR_USER_PERMISSION",
+                "needs_you": true,
+                "attention_reason": "permission"
+              }
+            }
+          ]
+        }"#;
+        let error = GoldenDataset::from_json_str(json)
+            .expect_err("a Tier-1 rules case with expected.ambiguity must be rejected");
+        match error {
+            EvalError::InvalidDataset(message) => {
+                assert!(
+                    message.contains("tier-1 rules case 'r11_p2_4_rules_with_ambiguity'"),
+                    "error must name the tier-1 case id, got: {message}"
+                );
+                assert!(
+                    message.contains("must not set expected.ambiguity"),
+                    "error must explain the tier mismatch, got: {message}"
+                );
+            }
+            other => panic!("expected EvalError::InvalidDataset, got {other:?}"),
+        }
+
+        // Positive control: the same Rules case without the ambiguity field
+        // is a valid dataset (the production fixture's 14 Rules cases rely
+        // on exactly this shape).
+        let valid_rules = r#"{
+          "version": 1,
+          "cases": [
+            {
+              "id": "r11_p2_4_rules_without_ambiguity",
+              "description": "Tier-1 rules case with no ambiguity expectation",
+              "tier": "rules",
+              "input": {
+                "execution_active": true,
+                "open_tools": 1,
+                "permission_pending": true
+              },
+              "expected": {
+                "state": "BLOCKED",
+                "wait_reason": "WAITING_FOR_USER_PERMISSION",
+                "needs_you": true,
+                "attention_reason": "permission"
+              }
+            }
+          ]
+        }"#;
+        let dataset = GoldenDataset::from_json_str(valid_rules)
+            .expect("a Tier-1 rules case omitting expected.ambiguity must parse");
+        assert_eq!(dataset.cases.len(), 1);
+        assert_eq!(dataset.cases[0].expected.ambiguity, None);
+
+        // Positive control for the Tier-2 side: a Jev case pinning a valid
+        // ambiguity kind passes validation.
+        let valid_jev = r#"{
+          "version": 1,
+          "cases": [
+            {
+              "id": "r11_p2_4_jev_with_ambiguity",
+              "description": "Tier-2 case pinning its ambiguity",
+              "tier": "jev",
+              "input": { "execution_active": true, "open_tools": 0 },
+              "jev_reply": "{}",
+              "expected": { "state": "WORKING", "ambiguity": "quiet_live", "needs_you": false }
+            }
+          ]
+        }"#;
+        let dataset = GoldenDataset::from_json_str(valid_jev)
+            .expect("a Tier-2 case with expected.ambiguity must parse");
+        assert_eq!(
+            dataset.cases[0].expected.ambiguity,
+            Some(spawn_core::observation::Ambiguity::QuietLive)
+        );
     }
 }
