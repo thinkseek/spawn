@@ -4577,6 +4577,30 @@ begin
         else
             raise exception 'legacy record of unknown table %', p_record ->> 'table';
         end case;
+    when 'follow_up.set' then
+        -- A follow-up reminder the owner or the supervisor set. The writer
+        -- assigns `id` from `spawn_follow_ups_id_seq` and carries it in the
+        -- record, so live apply and `spawn_control_refold` insert the same
+        -- primary key (the log is the truth; apply never validates).
+        insert into spawn_follow_ups (id, session_id, key, due_ms, note, set_by,
+                                     set_at_ms, status)
+        values (v_id, p_record ->> 'session_id', p_record ->> 'key',
+                (p_record ->> 'due_ms')::bigint, p_record ->> 'note',
+                p_record ->> 'set_by', p_at, 'open');
+    when 'follow_up.cancelled' then
+        -- Monotone close: only an open row moves to cancelled. A repeated
+        -- fold (refold after the row was already closed by an earlier record
+        -- in the same replay cannot happen, but the guard keeps the fold
+        -- idempotent) writes nothing.
+        update spawn_follow_ups
+           set status = 'cancelled', closed_at_ms = p_at
+         where id = v_id and status = 'open';
+    when 'follow_up.told' then
+        -- Monotone close with the command that delivered the reminder.
+        update spawn_follow_ups
+           set status = 'told', closed_at_ms = p_at,
+               told_command_id = (p_record ->> 'command_id')::bigint
+         where id = v_id and status = 'open';
     else
         raise exception 'unknown control record %', v_type;
     end case;
@@ -4650,6 +4674,7 @@ begin
     delete from mission_tasks;
     delete from mission_residents;
     delete from mission_missions;
+    delete from spawn_follow_ups;
     for v_event in
         select e.id, e.kind -> 'detail' -> 'record' as record, e.recorded_at_ms
           from spawn_events e
@@ -15578,5 +15603,317 @@ begin
         execute format('revoke all on table spawn_device_tokens from %I',
                        spawn_login_role(v_login));
     end loop;
+end
+$$;
+
+-- ============================================================================
+-- Follow-up ledger (issue #417, epic #426): the Wake-on-Record dispatch's
+-- one-shot reminders. This whole section is ONE contiguous tail block so it
+-- lifts out as a single migration under #380; the only earlier edits are the
+-- three `follow_up.*` branches inside `spawn_control_apply` and the
+-- `delete from spawn_follow_ups` in `spawn_control_refold`.
+--
+-- The table is the 1:1 SQL isomorphism of `spawn_core::follow_up::Resolution`:
+-- an open row has no close markers; a told row carries the positive command
+-- that delivered it; a cancelled row carries only its close time. The
+-- `(session_id, key)` unique key is the idempotency identity of a reminder.
+-- The id is assigned by `spawn_follow_ups_id_seq` inside the writer and
+-- carried in the `follow_up.set` record, exactly as `mission.added` carries
+-- its sequence id, so live apply and `spawn_control_refold` insert the same
+-- primary key.
+-- ============================================================================
+
+create sequence if not exists spawn_follow_ups_id_seq;
+
+create table if not exists spawn_follow_ups (
+    id              bigint primary key check (id > 0),
+    session_id      text   not null,
+    -- The blank test trims exactly the 25 Unicode White_Space code points
+    -- Rust's `char::is_whitespace` reports (U+0020 is the literal leading
+    -- space; every other point is an explicit `\uXXXX` escape). Never write
+    -- `\v` here: PostgreSQL E-strings decode `\v` as the literal letter `v`,
+    -- not U+000B. The `[[:cntrl:]]` regex rejects C0/DEL controls outright,
+    -- so a restricted login writing the table directly cannot smuggle a
+    -- control character past the blank test.
+    key             text   not null check (
+                        octet_length(key) between 1 and 240
+                    and btrim(key, E' \u0009\u000a\u000b\u000c\u000d\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000') <> ''
+                    and key !~ '[[:cntrl:]]'),
+    due_ms          bigint not null,
+    note            text   not null check (
+                        octet_length(note) between 1 and 1024
+                    and btrim(note, E' \u0009\u000a\u000b\u000c\u000d\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000') <> ''
+                    and note !~ '[[:cntrl:]]'),
+    set_by          text   not null,
+    set_at_ms       bigint not null,
+    status          text   not null default 'open'
+                           check (status in ('open', 'told', 'cancelled')),
+    closed_at_ms    bigint,
+    told_command_id bigint,
+    unique (session_id, key),
+    check (
+        (status = 'open'      and closed_at_ms is null     and told_command_id is null)
+     or (status = 'told'      and closed_at_ms is not null and told_command_id is not null and told_command_id > 0)
+     or (status = 'cancelled' and closed_at_ms is not null and told_command_id is null)
+    )
+);
+
+-- The dispatcher's wake scan reads only open rows, in due order; the partial
+-- index keeps the closed history out of the hot path.
+create index if not exists spawn_follow_ups_open on spawn_follow_ups (due_ms, id)
+    where status = 'open';
+
+revoke all on spawn_follow_ups from public;
+
+-- Set (or idempotently re-return) a follow-up reminder. The owner (the
+-- human CLI / controller) may set one for any `session_<body>`; the
+-- supervisor login may set only its own `session_supervisor` reminder.
+-- The domain windows mirror `spawn_core::follow_up` (60 seconds .. 90
+-- days, keys up to 240 bytes, notes up to 1024 bytes), with R2 parity
+-- and ordering rules:
+--     * the blank test trims the same 25 Unicode White_Space code points as
+--     Rust `char::is_whitespace` (the btrim trim-set literal in the two
+--     checks below; identical to the table CHECK set). Every non-space
+--     point is an explicit backslash-uXXXX escape; never write backslash-v
+--     in an E-string (PostgreSQL decodes it as literal `v`);
+--   * the supervisor scope and NULL-due rejections run BEFORE the
+--     idempotency SELECT, so a restricted login cannot probe another
+--     session's (session, key) identity;
+--   * the idempotency lookup runs BEFORE the lead window so an aged
+--     repeat of an identical row still returns its id;
+--   * the lower lead bound is 55000 ms rather than 60000: the Rust request
+--     is validated against the caller's clock a few milliseconds before
+--     this function reads `spawn_now_ms()`, so an exact When::In(60_000)
+--     must survive the validation-to-commit transit grace. The upper bound
+--     stays exactly 7776000000 ms (90 days).
+create or replace function spawn_follow_up_set(
+    p_session text, p_key text, p_due_ms bigint, p_note text
+) returns bigint language plpgsql security definer as $$
+declare
+    v_caller text := spawn_mission_caller();
+    v_now bigint;
+    v_id bigint;
+    v_existing_id bigint;
+    v_existing_due bigint;
+    v_existing_note text;
+    v_existing_status text;
+    v_open_count bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957402, 0);
+    if v_caller is null then
+        raise exception '% may not set follow-ups', session_user using errcode = '42501';
+    end if;
+    -- Scope first: the supervisor may touch only its own session, and this
+    -- check precedes every lookup so no cross-session key can be probed.
+    if v_caller = 'spawn_supervisor' and p_session <> 'session_supervisor' then
+        raise exception 'the supervisor may set follow-ups only for session_supervisor'
+            using errcode = '42501';
+    end if;
+    if p_due_ms is null then
+        raise exception 'follow-up due time must be a non-null epoch millisecond'
+            using errcode = '22023';
+    end if;
+    if p_session is null
+       or octet_length(p_session) not between 1 and 256
+       or p_session !~ '^session_[A-Za-z0-9_-]+$' then
+        raise exception 'follow-up session id must be session_ followed by 1..256 url-safe bytes'
+            using errcode = '22023';
+    end if;
+    if p_key is null
+       or octet_length(p_key) not between 1 and 240
+       or btrim(p_key, E' \u0009\u000a\u000b\u000c\u000d\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000') = ''
+       or p_key ~ '[[:cntrl:]]' then
+        raise exception 'follow-up key must be 1..240 non-blank bytes without control characters'
+            using errcode = '22023';
+    end if;
+    if p_note is null
+       or octet_length(p_note) not between 1 and 1024
+       or btrim(p_note, E' \u0009\u000a\u000b\u000c\u000d\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000') = ''
+       or p_note ~ '[[:cntrl:]]' then
+        raise exception 'follow-up note must be 1..1024 non-blank bytes without control characters'
+            using errcode = '22023';
+    end if;
+
+    -- Idempotency identity before the lead window. The same (session, key)
+    -- with the same due and note is the same reminder and returns its id
+    -- without a new record or event, even if its lead has aged past the
+    -- transit-grace lower bound. A cancelled key is a permanent 23505
+    -- refusal; any other field mismatch is also 23505.
+    select id, due_ms, note, status
+      into v_existing_id, v_existing_due, v_existing_note, v_existing_status
+      from spawn_follow_ups
+     where session_id = p_session and key = p_key;
+    if v_existing_id is not null then
+        if v_existing_status in ('open', 'told')
+           and v_existing_due = p_due_ms and v_existing_note = p_note then
+            return v_existing_id;
+        end if;
+        if v_existing_status = 'cancelled' then
+            raise exception 'a follow-up with the same session and key was already cancelled'
+                using errcode = '23505';
+        end if;
+        raise exception 'a follow-up with the same session and key already exists with different fields'
+            using errcode = '23505';
+    end if;
+
+    v_now := spawn_now_ms();
+    -- Numeric arithmetic so an extreme bigint argument cannot overflow the
+    -- subtraction before the window check rejects it. The lower bound is
+    -- 55000 ms (the 60 s contract minus the 5 s validation-to-commit
+    -- transit grace); the upper bound is the exact 90-day maximum.
+    if (p_due_ms::numeric - v_now::numeric) not between 55000 and 7776000000 then
+        raise exception 'follow-up due time must be within 55000..7776000000 ms ahead of the database clock (60 s minimum with a 5 s validation-to-commit grace)'
+            using errcode = '22023';
+    end if;
+
+    -- One session holds at most 32 open reminders; closing one frees a slot.
+    select count(*) into v_open_count
+      from spawn_follow_ups
+     where session_id = p_session and status = 'open';
+    if v_open_count >= 32 then
+        raise exception 'a session may hold at most 32 open follow-ups'
+            using errcode = '23514';
+    end if;
+
+    v_id := nextval('spawn_follow_ups_id_seq');
+    perform spawn_control_record(jsonb_build_object(
+        'type', 'follow_up.set',
+        'id', v_id,
+        'session_id', p_session,
+        'key', p_key,
+        'due_ms', p_due_ms,
+        'note', p_note,
+        'set_by', spawn_task_cancel_by()));
+    return v_id;
+end $$;
+
+-- Cancel an open reminder. The owner may cancel any row; the supervisor only
+-- rows of its own `session_supervisor`. Repeating a cancel on an already
+-- cancelled row is a no-op; closing a told row is refused.
+create or replace function spawn_follow_up_cancel(p_id bigint)
+returns void language plpgsql security definer as $$
+declare
+    v_caller text := spawn_mission_caller();
+    v_session text;
+    v_status text;
+begin
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957402, 0);
+    if v_caller is null then
+        raise exception '% may not cancel follow-ups', session_user using errcode = '42501';
+    end if;
+    select session_id, status into v_session, v_status
+      from spawn_follow_ups
+     where id = p_id;
+    if v_session is null then
+        raise exception 'follow-up % does not exist', p_id using errcode = 'P0002';
+    end if;
+    if v_caller = 'spawn_supervisor' and v_session <> 'session_supervisor' then
+        raise exception 'the supervisor may cancel only session_supervisor follow-ups'
+            using errcode = '42501';
+    end if;
+    if v_status = 'cancelled' then
+        return;
+    end if;
+    if v_status = 'told' then
+        raise exception 'a told follow-up cannot be cancelled' using errcode = '23514';
+    end if;
+    perform spawn_control_record(jsonb_build_object(
+        'type', 'follow_up.cancelled',
+        'id', p_id,
+        'by', spawn_task_cancel_by()));
+end $$;
+
+-- Mark a reminder told by the command that delivered it. Owner only (the
+-- dispatcher/controller reports delivery). Repeating the same command is a
+-- no-op; a different command on a told row, or any tell on a cancelled row,
+-- is refused so the resolution stays monotone.
+create or replace function spawn_follow_up_told(p_id bigint, p_command_id bigint)
+returns void language plpgsql security definer as $$
+declare
+    v_caller text := spawn_mission_caller();
+    v_status text;
+    v_existing_command bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957402, 0);
+    if v_caller is distinct from 'owner' then
+        raise exception 'only the owner may mark a follow-up told' using errcode = '42501';
+    end if;
+    if p_command_id is null or p_command_id <= 0 then
+        raise exception 'follow-up command id must be a positive bigint'
+            using errcode = '22023';
+    end if;
+    select status, told_command_id into v_status, v_existing_command
+      from spawn_follow_ups
+     where id = p_id;
+    if v_status is null then
+        raise exception 'follow-up % does not exist', p_id using errcode = 'P0002';
+    end if;
+    if v_status = 'told' then
+        if v_existing_command = p_command_id then
+            return;
+        end if;
+        raise exception 'follow-up is already told with a different command'
+            using errcode = '23505';
+    end if;
+    if v_status = 'cancelled' then
+        raise exception 'a cancelled follow-up cannot be told' using errcode = '23514';
+    end if;
+    perform spawn_control_record(jsonb_build_object(
+        'type', 'follow_up.told',
+        'id', p_id,
+        'command_id', p_command_id));
+end $$;
+
+-- Every apply: pin each definer function's search path (a caller's temp
+-- schema must not shadow these tables/functions), take back the default
+-- PUBLIC EXECUTE and every login grant, then re-issue exactly the grants
+-- the least-privilege matrix allows. `create or replace` keeps a function's
+-- ACLs, so the revokes are what make a tightened earlier shape converge.
+do $$
+declare
+    v_sig text;
+    v_login text;
+begin
+    foreach v_sig in array array[
+        'spawn_follow_up_set(text,text,bigint,text)',
+        'spawn_follow_up_cancel(bigint)',
+        'spawn_follow_up_told(bigint,bigint)']
+    loop
+        execute format(
+            'alter function %s set search_path = %I, pg_temp',
+            v_sig, current_schema()
+        );
+        execute format('revoke all on function %s from public', v_sig);
+        foreach v_login in array array[
+            'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway']
+        loop
+            execute format('revoke all on function %s from %I',
+                           v_sig, spawn_login_role(v_login));
+        end loop;
+    end loop;
+
+    foreach v_login in array array[
+        'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway']
+    loop
+        execute format('revoke all on table spawn_follow_ups from %I',
+                       spawn_login_role(v_login));
+    end loop;
+
+    -- Reader and supervisor read the ledger (the dispatcher's wake scan and
+    -- the supervisor's board); human and node gateway get no table grant.
+    execute format('grant select on table spawn_follow_ups to %I, %I',
+                   spawn_login_role('spawn_reader'),
+                   spawn_login_role('spawn_supervisor'));
+    -- The supervisor writes only its own session's reminders through set and
+    -- cancel; the told transition is the owner dispatcher's alone.
+    execute format(
+        'grant execute on function spawn_follow_up_set(text,text,bigint,text) to %I',
+        spawn_login_role('spawn_supervisor'));
+    execute format(
+        'grant execute on function spawn_follow_up_cancel(bigint) to %I',
+        spawn_login_role('spawn_supervisor'));
 end
 $$;

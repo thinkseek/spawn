@@ -89,6 +89,27 @@ pub(super) fn validate_control_record_strict(
             reject_extra(kind, &r.extra)?;
             r.outcome()?;
         }
+        ControlRecord::FollowUpSet(r) => {
+            reject_extra(kind, &r.extra)?;
+            if r.set_by.trim().is_empty() {
+                return Err(invariant_err(kind, "`set_by` must not be blank"));
+            }
+        }
+        ControlRecord::FollowUpCancelled(r) => {
+            reject_extra(kind, &r.extra)?;
+            if r.by.trim().is_empty() {
+                return Err(invariant_err(kind, "`by` must not be blank"));
+            }
+        }
+        ControlRecord::FollowUpTold(r) => {
+            reject_extra(kind, &r.extra)?;
+            // The SQL writer and the table CHECK both require a positive
+            // command id; the strict parser must reject the zero sentinel too
+            // so a `follow_up.told` event can never carry a fabricated command.
+            if r.command_id.0 == 0 {
+                return Err(invariant_err(kind, "`command_id` must be > 0"));
+            }
+        }
         _ => {}
     }
     Ok(())

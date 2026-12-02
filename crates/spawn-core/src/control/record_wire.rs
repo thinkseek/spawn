@@ -84,6 +84,9 @@ impl ControlRecord {
         "backup.drilled.controllers",
         "backup.drilled.sync",
         "legacy.imported",
+        "follow_up.set",
+        "follow_up.cancelled",
+        "follow_up.told",
     ];
 
     /// Strong kind enum for this record.
@@ -160,6 +163,9 @@ impl ControlRecord {
             Self::BackupDrilledControllers(_) => ControlRecordKind::BackupDrilledControllers,
             Self::BackupDrilledSync(_) => ControlRecordKind::BackupDrilledSync,
             Self::LegacyImported(_) => ControlRecordKind::LegacyImported,
+            Self::FollowUpSet(_) => ControlRecordKind::FollowUpSet,
+            Self::FollowUpCancelled(_) => ControlRecordKind::FollowUpCancelled,
+            Self::FollowUpTold(_) => ControlRecordKind::FollowUpTold,
         }
     }
 
