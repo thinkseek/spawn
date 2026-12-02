@@ -2497,6 +2497,7 @@
         "crates/spawn-dsl/src/main.rs",
         "crates/spawn-dsl/src/span.rs",
         "crates/spawn-dsl/tests/dsl_pipeline.rs",
+        "crates/spawn-dsl/tests/fold_exact_decimal_r6.rs",
         "crates/spawn-dsl/tests/fold_r1_edge.rs",
         "crates/spawn-dsl/tests/fold_soundness.rs",
         "crates/spawn-dsl/tests/gate_spec_r1.rs",
@@ -2526,6 +2527,7 @@
         "web/src/generated/folds/task_landing.ts",
         "web/src/generated/folds/r1_wire_edge.ts",
         "web/test/foldDsl.test.ts",
+        "web/test/foldDslExactDecimal.test.ts",
         "web/test/foldR1WireEdge.test.ts"
       ],
       "relations": [

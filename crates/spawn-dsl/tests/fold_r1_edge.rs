@@ -813,6 +813,57 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     // F9 literal preserved in the TS default.
     assert!(ts.contains(&format!("dollar_probe: \"{DOLLAR_PROBE_LITERAL}\",")));
 
+    // ---- R6 P1 #2: strict JSON-text parser with exact number tokens ----
+    // The validator rejects array roots, killing `Object.assign([], {kind})`.
+    assert!(
+        ts.contains(
+            "if (typeof raw !== \"object\" || raw === null || Array.isArray(raw)) return false;"
+        ),
+        "R6 is*Event rejects array roots:\n{ts}"
+    );
+    assert!(
+        ts.contains("export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {"),
+        "R6 parse entry emitted:\n{ts}"
+    );
+    assert!(
+        ts.contains("const dslNumSym: unique symbol = Symbol(\"dslExactNumber\");"),
+        "number leaves carry a function-local Symbol token wrapper:\n{ts}"
+    );
+    assert!(ts.contains("type DslNumToken = { readonly [dslNumSym]: string };"));
+    assert!(ts.contains("function dslExactInt(dslToken: string): number {"));
+    assert!(
+        ts.contains("const dslRange = \"[-9007199254740991, 9007199254740991]\";"),
+        "TS exact decoder pins the safe domain:\n{ts}"
+    );
+    assert!(
+        ts.contains("safe-integer range is \" + dslRange"),
+        "TS range errors concatenate the pinned domain:\n{ts}"
+    );
+    assert!(ts.contains("function dslParseNumber(): DslNumToken {"));
+    assert!(ts.contains("Object.create(null) as Record<string, unknown>"));
+    assert!(ts.contains("FoldSpec event JSON root must be a plain object"));
+    // One local decoder per interned shape; the nested matrix ids are present.
+    assert!(ts.contains("function dslDecodeT0(dslNode: unknown): number {"));
+    assert!(ts.contains("function dslDecodeT4(dslNode: unknown): Array<number> {"));
+    assert!(ts.contains("function dslDecodeT9(dslNode: unknown): Array<number> | null {"));
+    assert!(ts.contains("function dslDecodeT10(dslNode: unknown): Array<Array<number>> {"));
+    assert!(ts.contains("function dslDecodeT11(dslNode: unknown): Array<number | null> {"));
+    // Required-field presence diagnostics mirror the Rust missing_field pins.
+    assert!(ts.contains("throw new SyntaxError(\"missing field `altLabel`\");"));
+    assert!(ts.contains("throw new SyntaxError(\"missing field `maybe_nums`\");"));
+    assert!(ts.contains("throw new SyntaxError(\"missing field `maybe`\");"));
+    assert!(ts.contains("throw new SyntaxError(\"missing field `self`\");"));
+    // -0 normalization in reducer assignments (n === 0 catches +/- zero).
+    assert!(ts.contains("function dslCanonInt(n: number): number {"));
+    assert!(ts.contains("return n === 0 ? 0 : n;"));
+    assert!(ts.contains("count: dslCanonInt(event.taskId),"));
+    // The strict parser must never call JSON.parse; the only `JSON parse`
+    // substring is the error-prefix text.
+    assert!(
+        !ts.contains("JSON.parse("),
+        "R6 parser must not use JSON.parse:\n{ts}"
+    );
+
     // ---- Rust: raw renames replace rename_all ----
     assert!(rust.contains("#[serde(rename = \"workStarted\")]"));
     assert!(rust.contains("#[serde(rename = \"taskId\")]"));
@@ -820,163 +871,130 @@ fn edge_spec_codegen_markers_cover_sql_ts_r4_scheme() {
     assert!(rust.contains("#[serde(rename = \"taskIdMirror\")]"));
     assert!(!rust.contains("rename_all = \"snake_case\""));
 
-    // ---- R4 F4/F6 Rust: ShapeTable checkers + concrete serde wrappers ----
-    // The Error trait import is now unconditional (every artifact has wrappers).
-    assert!(rust.contains("use serde::de::Error as _;"));
-    assert!(
-        rust.contains("fn dsl_check_t0(value: i64) -> Result<(), String> {"),
-        "typed int checker:\n{rust}"
-    );
-    assert!(
-        rust.contains("(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value)"),
-        "Rust safe-integer domain:\n{rust}"
-    );
-    assert!(rust.contains("fn dsl_check_t10(value: &Vec<Vec<i64>>) -> Result<(), String> {"));
-    assert!(rust.contains("fn dsl_check_t11(value: &Vec<Option<i64>>) -> Result<(), String> {"));
-    assert!(rust.contains("fn dsl_check_t13(value: &Vec<WirePhase>) -> Result<(), String> {"));
-    // R4 clippy scheme: nullable checkers take `Option<&T>` (never
-    // `&Option<T>`), and infallible serde-delegating leaves carry the
-    // targeted `unnecessary_wraps` allow on the uniform Result family.
-    assert!(
-        rust.contains("fn dsl_check_t2(value: Option<&String>) -> Result<(), String> {"),
-        "Option checker uses Option<&T> signature:\n{rust}"
-    );
-    assert!(
-        rust.contains("#[allow(clippy::unnecessary_wraps)]\nfn dsl_check_t1(value: &String) -> Result<(), String> {"),
-        "infallible String leaf carries the wraps allow:\n{rust}"
-    );
-    // A `List<Option<Int>>` element is `&Option<i64>`; the nullable child
-    // checker receives `item.as_ref()` (`Option<&i64>`).
-    assert!(
-        rust.contains("dsl_check_t7(item.as_ref())?"),
-        "List<Option<T>> recursion re-borrows the element:\n{rust}"
-    );
-    // R5 F4 wrappers: integer leaves route through the shared f64-aware safe
-    // decoder (accepts `1.0`/`1e2` via visit_f64); Option/List shapes install
-    // recursive visitors/seeds calling the CHILD shape wrapper, so integer
-    // routing reaches `Vec<Vec<i64>>` and `Vec<Option<i64>>` leaves.
+    // ---- R6 P1 #1/#3 Rust: function-local RawValue exact-token decoders ----
+    // The Event enum carries only Serialize + the internal kind tag; the
+    // Deserialize impl is hand-written and buffers every field as a RawValue
+    // so each number's exact RFC 8259 token reaches the decimal proof before
+    // any i64/f64 coercion.
     assert!(
         rust.contains(
-            "fn dsl_deser_safe_integer_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>"
+            "#[derive(Debug, Clone, PartialEq, Eq, Serialize)]\n#[serde(tag = \"kind\")]\npub enum R1WireEdgeEvent {"
         ),
-        "shared f64-aware safe-int decoder emitted:\n{rust}"
+        "event enum is Serialize-only with internal kind tag:\n{rust}"
     );
     assert!(
-        rust.contains("deserializer.deserialize_any(DslSafeIntegerVisitor)"),
-        "safe decoder uses deserialize_any to reach visit_f64:\n{rust}"
+        rust.contains("impl<'de> serde::Deserialize<'de> for R1WireEdgeEvent {"),
+        "hand-written Event Deserialize impl:\n{rust}"
+    );
+    assert!(rust.contains("struct R1WireEdgeEventVisitor;"));
+    assert!(
+        rust.contains("dsl_formatter.write_str(\"expected a JSON object\")"),
+        "visitor expecting names the object root:\n{rust}"
     );
     assert!(
-        rust.contains("fn visit_f64<E>(self, value: f64) -> Result<i64, E>"),
-        "safe visitor implements visit_f64:\n{rust}"
+        rust.contains("fn visit_map<M>(self, mut dsl_map: M) -> Result<R1WireEdgeEvent, M::Error>"),
+        "visit_map drives the decode:\n{rust}"
+    );
+    // Exact decimal algorithm nested as a function-local item inside visit_map.
+    assert!(
+        rust.contains("fn dsl_r6_exact_int(dsl_token: &str) -> Result<i64, String> {"),
+        "exact token integer decoder emitted:\n{rust}"
     );
     assert!(
-        rust.contains(
-            "an integral number within the safe-integer range [-9007199254740991, 9007199254740991]"
-        ),
-        "f64 rejection names the safe domain:\n{rust}"
+        rust.contains("safe-integer range [-9007199254740991, 9007199254740991]"),
+        "exact decoder names the safe domain:\n{rust}"
+    );
+    // One RawValue decoder per interned shape; ids match the TS table (t0..t13).
+    for id in 0..=13u32 {
+        assert!(
+            rust.contains(&format!(
+                "fn dsl_r6_decode_t{id}(dsl_raw: &serde_json::value::RawValue)"
+            )),
+            "shape decoder t{id} emitted:\n{rust}"
+        );
+    }
+    assert!(rust.contains("dsl_r6_exact_int(dsl_raw.get())"));
+    assert!(
+        rust.contains("let mut dsl_fields: BTreeMap<String, Box<serde_json::value::RawValue>> ="),
+        "fields buffered as RawValue map (duplicate keys last-wins):\n{rust}"
     );
     assert!(
-        rust.contains("let value = dsl_deser_safe_integer_i64(deserializer)?"),
-        "t0 integer wrapper routes through the safe decoder:\n{rust}"
-    );
-    // t2 = Option<String>: custom Option visitor delegates Some to t1.
-    assert!(
-        rust.contains("let value = deserializer.deserialize_option(DslOptionVisitorT2)?"),
-        "Option wrapper uses a recursive option visitor:\n{rust}"
-    );
-    assert!(rust.contains("struct DslOptionVisitorT2;"));
-    assert!(
-        rust.contains("dsl_deser_t1(deserializer).map(Some)"),
-        "Option<String> Some delegates to the String child wrapper:\n{rust}"
-    );
-    // R5 null dispatch: internally-tagged enums buffer JSON null as
-    // Content::Unit and ContentDeserializer routes it to visit_unit (serde's
-    // own OptionVisitor overrides both visit_none and visit_unit). Every
-    // generated Option visitor must map visit_unit to None or explicit null
-    // Option fields fail before the checker runs.
-    assert!(
-        rust.contains("fn visit_unit<E>(self) -> Result<Option<String>, E>"),
-        "t2 Option visitor maps Content::Unit (JSON null) to None:\n{rust}"
+        rust.contains(".ok_or_else(|| M::Error::missing_field(\"kind\"))?"),
+        "kind presence via missing_field:\n{rust}"
     );
     assert!(
-        rust.contains("fn visit_unit<E>(self) -> Result<Option<i64>, E>"),
-        "integer Option visitors (t6/t7) map JSON null to None:\n{rust}"
+        rust.contains("serde_json::from_str::<String>(dsl_kind_raw.get())"),
+        "kind decoded from its exact raw token:\n{rust}"
     );
-    // t10 = Vec<Vec<i64>>: sequence visitor + seed delegating to t4
-    // (Vec<i64>), whose own seed delegates to the t0 safe decoder.
+    // Required/optional binding routes each shape through its decoder with the
+    // serde error mapping; the pinned missing-field diagnostics survive.
     assert!(
-        rust.contains("let value = deserializer.deserialize_seq(DslListVisitorT10)?"),
-        "List<List<Int>> wrapper uses a recursive sequence visitor:\n{rust}"
-    );
-    assert!(rust.contains("struct DslListSeedT10;"));
-    assert!(
-        rust.contains("impl<'de> serde::de::DeserializeSeed<'de> for DslListSeedT10 {"),
-        "list element seed implements DeserializeSeed:\n{rust}"
+        rust.contains("dsl_r6_decode_t0(dsl_raw).map_err(M::Error::custom)?"),
+        "scalar Int routes through t0 with serde error mapping:\n{rust}"
     );
     assert!(
-        rust.contains("while let Some(item) = seq.next_element_seed(DslListSeedT10)?"),
-        "sequence visitor pulls elements through the seed:\n{rust}"
+        rust.contains("return Err(M::Error::missing_field(\"altLabel\"));"),
+        "altLabel missing diagnostic pinned:\n{rust}"
     );
     assert!(
-        rust.contains("dsl_deser_t4(deserializer)"),
-        "t10 seed delegates each inner Vec<i64> to t4:\n{rust}"
+        rust.contains("return Err(M::Error::missing_field(\"maybe_nums\"));"),
+        "maybe_nums missing diagnostic pinned:\n{rust}"
     );
     assert!(
-        rust.contains("dsl_deser_t0(deserializer)"),
-        "nested integer leaf reaches the t0 wrapper from the t4 seed:\n{rust}"
-    );
-    // t11 = Vec<Option<i64>>: its seed calls t7 (Option<Int>), whose visitor
-    // maps Some through t0 — the `[1.0, null, 2e0]` path.
-    assert!(
-        rust.contains("dsl_deser_t7(deserializer)"),
-        "t11 seed delegates Option<i64> elements to t7:\n{rust}"
+        rust.contains("return Err(M::Error::missing_field(\"maybe\"));"),
+        "maybe missing diagnostic pinned:\n{rust}"
     );
     assert!(
-        rust.contains("dsl_deser_t0(deserializer).map(Some)"),
-        "Option<Int> visitor routes Some through the safe t0 decoder:\n{rust}"
+        rust.contains("return Err(M::Error::missing_field(\"self\"));"),
+        "self missing diagnostic pinned:\n{rust}"
     );
-    assert!(rust.contains("dsl_check_t10(&value).map_err(D::Error::custom)?"));
-    // Every event/state field carries a wrapper for its effective shape.
+    // Keyword identifiers survive construction with the suffix/raw ident.
+    assert!(rust.contains("Ok(R1WireEdgeEvent::KeywordProbe {"));
+    assert!(rust.contains("self_: dsl_f0,"));
+    assert!(rust.contains("r#gen: dsl_f1,"));
     assert!(
-        rust.contains(
-            "#[serde(deserialize_with = \"dsl_deser_t2\")]\n        alt_label: Option<String>,"
-        ),
-        "required explicit Option<String> gets t2 wrapper:\n{rust}"
-    );
-    assert!(
-        rust.contains(
-            "#[serde(deserialize_with = \"dsl_deser_t7\")]\n        maybe_extra: Option<i64>,"
-        ),
-        "optional Int effective Option<Int> gets t7 wrapper:\n{rust}"
+        rust.contains("dsl_deserializer.deserialize_any(R1WireEdgeEventVisitor)"),
+        "deserialize_any enters the map visitor:\n{rust}"
     );
     assert!(
-        rust.contains(
-            "#[serde(deserialize_with = \"dsl_deser_t9\")]\n    pub num_list: Option<Vec<i64>>,"
-        ),
-        "state Option<List<Int>> gets t9 wrapper:\n{rust}"
+        rust.contains("\"unknown event kind `{dsl_other}`\""),
+        "unknown kind fail-closed diagnostic:\n{rust}"
     );
+    // P1 #3 scoping: every R6 helper is nested (indented) inside visit_map;
+    // the artifact must declare ZERO column-0 decoder/visitor items and none
+    // of the old top-level visitor/seed/wrapper names that could collide with
+    // user-defined `DslListVisitorT3` / `EventMapVisitor` in the same module.
+    let column0_helpers: Vec<&str> = rust
+        .lines()
+        .filter(|l| {
+            l.starts_with("fn dsl_")
+                || l.starts_with("struct Dsl")
+                || l.starts_with("enum Dsl")
+                || l.starts_with("trait Dsl")
+        })
+        .collect();
     assert!(
-        rust.contains(
-            "#[serde(deserialize_with = \"dsl_deser_t10\")]\n        grid: Vec<Vec<i64>>,"
-        ),
-        "nested grid gets t10 wrapper:\n{rust}"
+        column0_helpers.is_empty(),
+        "no column-0 dsl/Dsl items allowed, found: {column0_helpers:?}"
     );
-
-    // ---- R4 F7 Rust: keyword field mapping with raw wire renames ----
-    assert!(
-        rust.contains("#[serde(rename = \"self\")]\n        #[serde(deserialize_with = \"dsl_deser_t0\")]\n        self_: i64,"),
-        "special keyword `self` → suffix ident `self_` + raw rename:\n{rust}"
-    );
-    assert!(
-        rust.contains("#[serde(rename = \"gen\")]\n        #[serde(deserialize_with = \"dsl_deser_t1\")]\n        r#gen: String,"),
-        "edition-2024 keyword `gen` → raw ident `r#gen` + raw rename:\n{rust}"
-    );
-    // The old five-helper scheme is gone.
-    assert!(!rust.contains("dsl_deser_required_option"));
-    assert!(!rust.contains("dsl_deser_safe_i64"));
-    assert!(!rust.contains("dsl_deser_safe_opt_i64"));
-    assert!(!rust.contains("dsl_deser_safe_vec_i64"));
-    assert!(!rust.contains("dsl_deser_safe_opt_vec_i64"));
+    for gone in [
+        "dsl_check_t",
+        "dsl_deser_t",
+        "dsl_deser_safe",
+        "DslListVisitor",
+        "DslOptionVisitor",
+        "DslListSeed",
+        "DslSafeIntegerVisitor",
+        "EventMapVisitor",
+        "visit_f64",
+        "deserialize_with",
+        "rename_all = \"snake_case\"",
+    ] {
+        assert!(
+            !rust.contains(gone),
+            "old R4/R5 scheme marker `{gone}` must be gone:\n{rust}"
+        );
+    }
 
     // ---- F6 Rust: pure-borrow pair comparisons and snapshot naming ----
     assert!(

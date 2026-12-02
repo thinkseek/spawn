@@ -62,7 +62,7 @@ export function defaultWireBoard(): WireBoard {
 const KNOWN_R1_WIRE_EDGE_KINDS = new Set<string>(["workStarted", "retagged", "noteSeen", "relabel", "clearLabel", "prevProbe", "intListProbe", "optListProbe", "keywordProbe", "nestedProbe", "unfoldedProbe"]);
 
 export function isR1WireEdgeEvent(raw: unknown): raw is R1WireEdgeEvent {
-  if (typeof raw !== "object" || raw === null) return false;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
   const rec = raw as Record<string, unknown>;
   if (typeof rec.kind !== "string" || !KNOWN_R1_WIRE_EDGE_KINDS.has(rec.kind)) return false;
   switch (rec.kind) {
@@ -139,6 +139,562 @@ export function isR1WireEdgeEvent(raw: unknown): raw is R1WireEdgeEvent {
   }
 }
 
+/// Strict JSON-text parser and exact safe-integer decoder for `R1WireEdgeEvent`.
+///
+/// Hand-written RFC 8259 recursive-descent parser: number tokens are
+/// captured verbatim in a function-local `Symbol` wrapper and validated by
+/// `dslExactInt` (the TypeScript mirror of the Rust `dsl_r6_exact_int` and
+/// the SQL numeric boundary) before any JS number is produced. Throws
+/// `SyntaxError` for malformed JSON / non-object roots / missing fields and
+/// `RangeError` for numbers outside the safe-integer domain.
+export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
+  const dslNumSym: unique symbol = Symbol("dslExactNumber");
+  type DslNumToken = { readonly [dslNumSym]: string };
+
+  let dslI = 0;
+  const dslSrc: string = json;
+
+  function dslFail(dslMessage: string): never {
+    throw new SyntaxError(
+      "FoldSpec JSON parse: " + dslMessage + " (position " + dslI + ")",
+    );
+  }
+
+  function dslSkipWs(): void {
+    while (dslI < dslSrc.length) {
+      const dslCode = dslSrc.charCodeAt(dslI);
+      if (dslCode === 0x20 || dslCode === 0x09 || dslCode === 0x0a || dslCode === 0x0d) {
+        dslI += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  function dslParseString(): string {
+    dslI += 1; // opening quote
+    let dslOut = "";
+    while (dslI < dslSrc.length) {
+      const dslCh = dslSrc[dslI];
+      if (dslCh === '"') {
+        dslI += 1;
+        return dslOut;
+      }
+      if (dslCh === "\\") {
+        dslI += 1;
+        if (dslI >= dslSrc.length) dslFail("unterminated escape");
+        const dslEsc = dslSrc[dslI];
+        if (dslEsc === '"') {
+          dslOut += '"';
+          dslI += 1;
+        } else if (dslEsc === "\\") {
+          dslOut += "\\";
+          dslI += 1;
+        } else if (dslEsc === "/") {
+          dslOut += "/";
+          dslI += 1;
+        } else if (dslEsc === "b") {
+          dslOut += "\b";
+          dslI += 1;
+        } else if (dslEsc === "f") {
+          dslOut += "\f";
+          dslI += 1;
+        } else if (dslEsc === "n") {
+          dslOut += "\n";
+          dslI += 1;
+        } else if (dslEsc === "r") {
+          dslOut += "\r";
+          dslI += 1;
+        } else if (dslEsc === "t") {
+          dslOut += "\t";
+          dslI += 1;
+        } else if (dslEsc === "u") {
+          const dslHex = dslSrc.slice(dslI + 1, dslI + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(dslHex)) dslFail("bad unicode escape");
+          dslOut += String.fromCharCode(parseInt(dslHex, 16));
+          dslI += 5;
+        } else {
+          dslFail("invalid escape");
+        }
+      } else {
+        if (dslCh.charCodeAt(0) < 0x20) dslFail("unescaped control character");
+        dslOut += dslCh;
+        dslI += 1;
+      }
+    }
+    dslFail("unterminated string");
+  }
+
+  // Exact RFC 8259 decimal normalization; returns a JS number only after
+  // proving the token is an integral value within +/- (2^53 - 1). Zero
+  // spellings (including `-0.0` and `0e999999999`) return the canonical +0.
+  function dslExactInt(dslToken: string): number {
+    let dslP = 0;
+    let dslNegative = false;
+    if (dslToken[dslP] === "-") {
+      dslNegative = true;
+      dslP += 1;
+    }
+    const dslIntBegin = dslP;
+    if (dslToken[dslP] === "0") {
+      dslP += 1;
+    } else if (dslToken[dslP] >= "1" && dslToken[dslP] <= "9") {
+      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+    } else {
+      throw new TypeError("invalid JSON number token: " + dslToken);
+    }
+    const dslIntLen = dslP - dslIntBegin;
+    let dslFracLen = 0;
+    if (dslToken[dslP] === ".") {
+      dslP += 1;
+      const dslFracBegin = dslP;
+      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+      dslFracLen = dslP - dslFracBegin;
+      if (dslFracLen === 0) throw new TypeError("invalid JSON number token: " + dslToken);
+    }
+    let dslExp = 0;
+    if (dslToken[dslP] === "e" || dslToken[dslP] === "E") {
+      dslP += 1;
+      let dslExpNegative = false;
+      if (dslToken[dslP] === "+") {
+        dslP += 1;
+      } else if (dslToken[dslP] === "-") {
+        dslExpNegative = true;
+        dslP += 1;
+      }
+      const dslExpBegin = dslP;
+      let dslE = 0;
+      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") {
+        dslE = dslE * 10 + (dslToken.charCodeAt(dslP) - 48);
+        if (dslE > 1_000_000) dslE = 1_000_000;
+        dslP += 1;
+      }
+      if (dslP === dslExpBegin) throw new TypeError("invalid JSON exponent: " + dslToken);
+      dslExp = dslExpNegative ? -dslE : dslE;
+    }
+    if (dslP !== dslToken.length) {
+      throw new TypeError("trailing characters in number token: " + dslToken);
+    }
+
+    let dslSig = dslToken.slice(dslIntBegin, dslIntBegin + dslIntLen);
+    if (dslFracLen > 0) {
+      const dslDot = dslIntBegin + dslIntLen;
+      dslSig += dslToken.slice(dslDot + 1, dslDot + 1 + dslFracLen);
+    }
+    let dslScale = dslExp - dslFracLen;
+    const dslTrimmed = dslSig.replace(/^0+/, "");
+    if (dslTrimmed === "") return 0;
+    dslSig = dslTrimmed;
+    const dslTrailing = dslSig.length - dslSig.replace(/0+$/, "").length;
+    if (dslTrailing > 0) {
+      dslSig = dslSig.slice(0, dslSig.length - dslTrailing);
+      dslScale += dslTrailing;
+    }
+    const dslRange = "[-9007199254740991, 9007199254740991]";
+    if (dslScale < 0) {
+      throw new RangeError(
+        "number token " + dslToken + " is fractional; safe-integer range is " + dslRange,
+      );
+    }
+    if (dslScale > 16 || dslSig.length + dslScale > 16) {
+      throw new RangeError(
+        "number token " + dslToken + " exceeds the safe-integer range " + dslRange,
+      );
+    }
+    let dslDigits = dslSig;
+    for (let dslK = 0; dslK < dslScale; dslK += 1) dslDigits += "0";
+    const dslValue = Number(dslDigits);
+    if (!Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
+      throw new RangeError(
+        "number token " + dslToken + " outside the safe-integer range " + dslRange,
+      );
+    }
+    return dslNegative ? -dslValue : dslValue;
+  }
+
+  function dslParseNumber(): DslNumToken {
+    const dslStart = dslI;
+    if (dslSrc[dslI] === "-") dslI += 1;
+    if (dslSrc[dslI] === "0") {
+      dslI += 1;
+    } else if (dslSrc[dslI] >= "1" && dslSrc[dslI] <= "9") {
+      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
+    } else {
+      dslFail("invalid number start");
+    }
+    if (dslSrc[dslI] === ".") {
+      dslI += 1;
+      const dslFracStart = dslI;
+      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
+      if (dslI === dslFracStart) dslFail("invalid fraction");
+    }
+    if (dslSrc[dslI] === "e" || dslSrc[dslI] === "E") {
+      dslI += 1;
+      if (dslSrc[dslI] === "+" || dslSrc[dslI] === "-") dslI += 1;
+      const dslExpStart = dslI;
+      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
+      if (dslI === dslExpStart) dslFail("invalid exponent");
+    }
+    const dslToken = dslSrc.slice(dslStart, dslI);
+    return { [dslNumSym]: dslToken };
+  }
+
+  function dslParseArray(): unknown[] {
+    dslI += 1;
+    const dslArr: unknown[] = [];
+    dslSkipWs();
+    if (dslSrc[dslI] === "]") {
+      dslI += 1;
+      return dslArr;
+    }
+    for (;;) {
+      dslArr.push(dslParseValue());
+      dslSkipWs();
+      if (dslSrc[dslI] === ",") {
+        dslI += 1;
+      } else if (dslSrc[dslI] === "]") {
+        dslI += 1;
+        return dslArr;
+      } else {
+        dslFail("expected ',' or ']'");
+      }
+    }
+  }
+
+  function dslParseObject(): Record<string, unknown> {
+    dslI += 1;
+    const dslObj = Object.create(null) as Record<string, unknown>;
+    dslSkipWs();
+    if (dslSrc[dslI] === "}") {
+      dslI += 1;
+      return dslObj;
+    }
+    for (;;) {
+      dslSkipWs();
+      if (dslSrc[dslI] !== '"') dslFail("object key must be a string");
+      const dslKey = dslParseString();
+      dslSkipWs();
+      if (dslSrc[dslI] !== ":") dslFail("expected ':' after object key");
+      dslI += 1;
+      dslObj[dslKey] = dslParseValue();
+      dslSkipWs();
+      if (dslSrc[dslI] === ",") {
+        dslI += 1;
+      } else if (dslSrc[dslI] === "}") {
+        dslI += 1;
+        return dslObj;
+      } else {
+        dslFail("expected ',' or '}' in object");
+      }
+    }
+  }
+
+  function dslParseValue(): unknown {
+    dslSkipWs();
+    const dslCh = dslSrc[dslI];
+    if (dslCh === '"') return dslParseString();
+    if (dslCh === "{") return dslParseObject();
+    if (dslCh === "[") return dslParseArray();
+    if (dslCh === "-" || (dslCh >= "0" && dslCh <= "9")) return dslParseNumber();
+    if (dslSrc.startsWith("true", dslI)) {
+      dslI += 4;
+      return true;
+    }
+    if (dslSrc.startsWith("false", dslI)) {
+      dslI += 5;
+      return false;
+    }
+    if (dslSrc.startsWith("null", dslI)) {
+      dslI += 4;
+      return null;
+    }
+    dslFail("unexpected JSON character");
+  }
+
+  dslSkipWs();
+  const dslRoot = dslParseValue();
+  dslSkipWs();
+  if (dslI !== dslSrc.length) dslFail("trailing characters after JSON value");
+  if (typeof dslRoot !== "object" || dslRoot === null || Array.isArray(dslRoot)) {
+    throw new SyntaxError("FoldSpec event JSON root must be a plain object");
+  }
+  const dslRec = dslRoot as Record<string, unknown>;
+  function dslDecodeT0(dslNode: unknown): number {
+    if (typeof dslNode !== "object" || dslNode === null) {
+      throw new TypeError("expected an exact JSON number token");
+    }
+    if (!(dslNumSym in dslNode)) {
+      throw new TypeError("expected an exact JSON number token");
+    }
+    return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
+  }
+
+  function dslDecodeT1(dslNode: unknown): string {
+    if (typeof dslNode !== "string") throw new TypeError("expected a JSON string");
+    return dslNode;
+  }
+
+  function dslDecodeT2(dslNode: unknown): string | null {
+    if (dslNode === null) return null;
+    return dslDecodeT1(dslNode);
+  }
+
+  function dslDecodeT3(dslNode: unknown): Array<string> {
+    if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+    return dslNode.map((dslItem) => dslDecodeT1(dslItem));
+  }
+
+  function dslDecodeT4(dslNode: unknown): Array<number> {
+    if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+    return dslNode.map((dslItem) => dslDecodeT0(dslItem));
+  }
+
+  function dslDecodeT5(dslNode: unknown): number {
+    if (typeof dslNode !== "object" || dslNode === null) {
+      throw new TypeError("expected an exact JSON number token");
+    }
+    if (!(dslNumSym in dslNode)) {
+      throw new TypeError("expected an exact JSON number token");
+    }
+    return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
+  }
+
+  function dslDecodeT6(dslNode: unknown): number | null {
+    if (dslNode === null) return null;
+    return dslDecodeT5(dslNode);
+  }
+
+  function dslDecodeT7(dslNode: unknown): number | null {
+    if (dslNode === null) return null;
+    return dslDecodeT0(dslNode);
+  }
+
+  function dslDecodeT8(dslNode: unknown): Array<number> {
+    if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+    return dslNode.map((dslItem) => dslDecodeT5(dslItem));
+  }
+
+  function dslDecodeT9(dslNode: unknown): Array<number> | null {
+    if (dslNode === null) return null;
+    return dslDecodeT4(dslNode);
+  }
+
+  function dslDecodeT10(dslNode: unknown): Array<Array<number>> {
+    if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+    return dslNode.map((dslItem) => dslDecodeT4(dslItem));
+  }
+
+  function dslDecodeT11(dslNode: unknown): Array<number | null> {
+    if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+    return dslNode.map((dslItem) => dslDecodeT7(dslItem));
+  }
+
+  function dslDecodeT12(dslNode: unknown): WirePhase {
+    if (typeof dslNode !== "string" || !WIRE_PHASE_VALUES.includes(dslNode)) {
+      throw new RangeError("unknown WirePhase variant: " + String(dslNode));
+    }
+    return dslNode as WirePhase;
+  }
+
+  function dslDecodeT13(dslNode: unknown): Array<WirePhase> {
+    if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+    return dslNode.map((dslItem) => dslDecodeT12(dslItem));
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(dslRec, "kind") || typeof dslRec.kind !== "string") {
+    throw new SyntaxError("missing string `kind` field");
+  }
+  const dslKind: string = dslRec.kind;
+  switch (dslKind) {
+    case "workStarted": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "taskId")) {
+        throw new SyntaxError("missing field `taskId`");
+      }
+      const dslF0 = dslDecodeT0(dslRec["taskId"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "workLabel")) {
+        throw new SyntaxError("missing field `workLabel`");
+      }
+      const dslF1 = dslDecodeT1(dslRec["workLabel"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "altLabel")) {
+        throw new SyntaxError("missing field `altLabel`");
+      }
+      const dslF2 = dslDecodeT2(dslRec["altLabel"]);
+      const dslF3: string | null | undefined = Object.prototype.hasOwnProperty.call(dslRec, "note")
+        ? dslDecodeT2(dslRec["note"])
+        : undefined;
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "tags")) {
+        throw new SyntaxError("missing field `tags`");
+      }
+      const dslF4 = dslDecodeT3(dslRec["tags"]);
+      return {
+        kind: "workStarted",
+        taskId: dslF0,
+        workLabel: dslF1,
+        altLabel: dslF2,
+        note: dslF3,
+        tags: dslF4,
+      };
+    }
+    case "retagged": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "tags")) {
+        throw new SyntaxError("missing field `tags`");
+      }
+      const dslF0 = dslDecodeT3(dslRec["tags"]);
+      return {
+        kind: "retagged",
+        tags: dslF0,
+      };
+    }
+    case "noteSeen": {
+      const dslF0: string | null | undefined = Object.prototype.hasOwnProperty.call(dslRec, "note")
+        ? dslDecodeT2(dslRec["note"])
+        : undefined;
+      return {
+        kind: "noteSeen",
+        note: dslF0,
+      };
+    }
+    case "relabel": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "newLabel")) {
+        throw new SyntaxError("missing field `newLabel`");
+      }
+      const dslF0 = dslDecodeT1(dslRec["newLabel"]);
+      return {
+        kind: "relabel",
+        newLabel: dslF0,
+      };
+    }
+    case "clearLabel": {
+      return {
+        kind: "clearLabel",
+      };
+    }
+    case "prevProbe": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "prev")) {
+        throw new SyntaxError("missing field `prev`");
+      }
+      const dslF0 = dslDecodeT1(dslRec["prev"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "taskId")) {
+        throw new SyntaxError("missing field `taskId`");
+      }
+      const dslF1 = dslDecodeT0(dslRec["taskId"]);
+      return {
+        kind: "prevProbe",
+        prev: dslF0,
+        taskId: dslF1,
+      };
+    }
+    case "intListProbe": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "nums")) {
+        throw new SyntaxError("missing field `nums`");
+      }
+      const dslF0 = dslDecodeT4(dslRec["nums"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "when_ms")) {
+        throw new SyntaxError("missing field `when_ms`");
+      }
+      const dslF1 = dslDecodeT5(dslRec["when_ms"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "maybe_ms")) {
+        throw new SyntaxError("missing field `maybe_ms`");
+      }
+      const dslF2 = dslDecodeT6(dslRec["maybe_ms"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "maybe_count")) {
+        throw new SyntaxError("missing field `maybe_count`");
+      }
+      const dslF3 = dslDecodeT7(dslRec["maybe_count"]);
+      const dslF4: number | null | undefined = Object.prototype.hasOwnProperty.call(dslRec, "maybe_extra")
+        ? dslDecodeT7(dslRec["maybe_extra"])
+        : undefined;
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "stamps")) {
+        throw new SyntaxError("missing field `stamps`");
+      }
+      const dslF5 = dslDecodeT8(dslRec["stamps"]);
+      return {
+        kind: "intListProbe",
+        nums: dslF0,
+        when_ms: dslF1,
+        maybe_ms: dslF2,
+        maybe_count: dslF3,
+        maybe_extra: dslF4,
+        stamps: dslF5,
+      };
+    }
+    case "optListProbe": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "maybe_nums")) {
+        throw new SyntaxError("missing field `maybe_nums`");
+      }
+      const dslF0 = dslDecodeT9(dslRec["maybe_nums"]);
+      return {
+        kind: "optListProbe",
+        maybe_nums: dslF0,
+      };
+    }
+    case "keywordProbe": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "self")) {
+        throw new SyntaxError("missing field `self`");
+      }
+      const dslF0 = dslDecodeT0(dslRec["self"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "gen")) {
+        throw new SyntaxError("missing field `gen`");
+      }
+      const dslF1 = dslDecodeT1(dslRec["gen"]);
+      return {
+        kind: "keywordProbe",
+        self: dslF0,
+        gen: dslF1,
+      };
+    }
+    case "nestedProbe": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "grid")) {
+        throw new SyntaxError("missing field `grid`");
+      }
+      const dslF0 = dslDecodeT10(dslRec["grid"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "opt_elems")) {
+        throw new SyntaxError("missing field `opt_elems`");
+      }
+      const dslF1 = dslDecodeT11(dslRec["opt_elems"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "phases")) {
+        throw new SyntaxError("missing field `phases`");
+      }
+      const dslF2 = dslDecodeT13(dslRec["phases"]);
+      return {
+        kind: "nestedProbe",
+        grid: dslF0,
+        opt_elems: dslF1,
+        phases: dslF2,
+      };
+    }
+    case "unfoldedProbe": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "task_id")) {
+        throw new SyntaxError("missing field `task_id`");
+      }
+      const dslF0 = dslDecodeT0(dslRec["task_id"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "grid")) {
+        throw new SyntaxError("missing field `grid`");
+      }
+      const dslF1 = dslDecodeT10(dslRec["grid"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "maybe")) {
+        throw new SyntaxError("missing field `maybe`");
+      }
+      const dslF2 = dslDecodeT7(dslRec["maybe"]);
+      return {
+        kind: "unfoldedProbe",
+        task_id: dslF0,
+        grid: dslF1,
+        maybe: dslF2,
+      };
+    }
+    default: {
+      throw new SyntaxError("unknown event kind: " + dslKind);
+    }
+  }
+}
+/// Normalize integer reducer outputs: `n === 0` catches both `+0` and `-0`
+/// and returns the canonical positive zero, so state never carries negative
+/// zero across the Rust/SQL/TypeScript boundary (R6 P1 #2).
+function dslCanonInt(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
 /// Structural equality for fold values, including arrays and nested
 /// objects. Mirrors Rust `PartialEq` for `Vec<T>` and SQL
 /// `IS NOT DISTINCT FROM` over JSONB-extracted lists.
@@ -170,10 +726,10 @@ export function applyR1WireEdgeEvent(
         phase: "working",
         label: event.workLabel,
         ev: event.note ?? null,
-        count: event.taskId,
-        p_count: event.taskId,
-        ev_collision_probe: event.taskId,
-        order: event.taskId,
+        count: dslCanonInt(event.taskId),
+        p_count: dslCanonInt(event.taskId),
+        ev_collision_probe: dslCanonInt(event.taskId),
+        order: dslCanonInt(event.taskId),
         tag_list: event.tags,
       };
     }
@@ -202,8 +758,8 @@ export function applyR1WireEdgeEvent(
       if (!(state.label === null)) return state;
       return {
         ...state,
-        p_count: 99,
-        order: 7,
+        p_count: dslCanonInt(99),
+        order: dslCanonInt(7),
       };
     }
     case "prevProbe": {
@@ -212,13 +768,13 @@ export function applyR1WireEdgeEvent(
         ...state,
         prev_echo: state.required_str,
         required_str: event.prev,
-        taskIdMirror: event.taskId,
+        taskIdMirror: dslCanonInt(event.taskId),
       };
     }
     case "intListProbe": {
       return {
         ...state,
-        last_ms: event.when_ms,
+        last_ms: dslCanonInt(event.when_ms),
         maybe_ms_state: event.maybe_ms ?? null,
         opt_count: event.maybe_count ?? null,
         stamp_list: event.stamps,

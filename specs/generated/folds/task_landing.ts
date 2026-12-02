@@ -30,7 +30,7 @@ export function defaultLandingView(): LandingView {
 const KNOWN_TASK_LANDING_KINDS = new Set<string>(["checkpoint_recorded", "task_gated", "task_landed"]);
 
 export function isTaskLandingEvent(raw: unknown): raw is TaskLandingEvent {
-  if (typeof raw !== "object" || raw === null) return false;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
   const rec = raw as Record<string, unknown>;
   if (typeof rec.kind !== "string" || !KNOWN_TASK_LANDING_KINDS.has(rec.kind)) return false;
   switch (rec.kind) {
@@ -63,6 +63,410 @@ export function isTaskLandingEvent(raw: unknown): raw is TaskLandingEvent {
   }
 }
 
+/// Strict JSON-text parser and exact safe-integer decoder for `TaskLandingEvent`.
+///
+/// Hand-written RFC 8259 recursive-descent parser: number tokens are
+/// captured verbatim in a function-local `Symbol` wrapper and validated by
+/// `dslExactInt` (the TypeScript mirror of the Rust `dsl_r6_exact_int` and
+/// the SQL numeric boundary) before any JS number is produced. Throws
+/// `SyntaxError` for malformed JSON / non-object roots / missing fields and
+/// `RangeError` for numbers outside the safe-integer domain.
+export function parseTaskLandingEventJson(json: string): TaskLandingEvent {
+  const dslNumSym: unique symbol = Symbol("dslExactNumber");
+  type DslNumToken = { readonly [dslNumSym]: string };
+
+  let dslI = 0;
+  const dslSrc: string = json;
+
+  function dslFail(dslMessage: string): never {
+    throw new SyntaxError(
+      "FoldSpec JSON parse: " + dslMessage + " (position " + dslI + ")",
+    );
+  }
+
+  function dslSkipWs(): void {
+    while (dslI < dslSrc.length) {
+      const dslCode = dslSrc.charCodeAt(dslI);
+      if (dslCode === 0x20 || dslCode === 0x09 || dslCode === 0x0a || dslCode === 0x0d) {
+        dslI += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  function dslParseString(): string {
+    dslI += 1; // opening quote
+    let dslOut = "";
+    while (dslI < dslSrc.length) {
+      const dslCh = dslSrc[dslI];
+      if (dslCh === '"') {
+        dslI += 1;
+        return dslOut;
+      }
+      if (dslCh === "\\") {
+        dslI += 1;
+        if (dslI >= dslSrc.length) dslFail("unterminated escape");
+        const dslEsc = dslSrc[dslI];
+        if (dslEsc === '"') {
+          dslOut += '"';
+          dslI += 1;
+        } else if (dslEsc === "\\") {
+          dslOut += "\\";
+          dslI += 1;
+        } else if (dslEsc === "/") {
+          dslOut += "/";
+          dslI += 1;
+        } else if (dslEsc === "b") {
+          dslOut += "\b";
+          dslI += 1;
+        } else if (dslEsc === "f") {
+          dslOut += "\f";
+          dslI += 1;
+        } else if (dslEsc === "n") {
+          dslOut += "\n";
+          dslI += 1;
+        } else if (dslEsc === "r") {
+          dslOut += "\r";
+          dslI += 1;
+        } else if (dslEsc === "t") {
+          dslOut += "\t";
+          dslI += 1;
+        } else if (dslEsc === "u") {
+          const dslHex = dslSrc.slice(dslI + 1, dslI + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(dslHex)) dslFail("bad unicode escape");
+          dslOut += String.fromCharCode(parseInt(dslHex, 16));
+          dslI += 5;
+        } else {
+          dslFail("invalid escape");
+        }
+      } else {
+        if (dslCh.charCodeAt(0) < 0x20) dslFail("unescaped control character");
+        dslOut += dslCh;
+        dslI += 1;
+      }
+    }
+    dslFail("unterminated string");
+  }
+
+  // Exact RFC 8259 decimal normalization; returns a JS number only after
+  // proving the token is an integral value within +/- (2^53 - 1). Zero
+  // spellings (including `-0.0` and `0e999999999`) return the canonical +0.
+  function dslExactInt(dslToken: string): number {
+    let dslP = 0;
+    let dslNegative = false;
+    if (dslToken[dslP] === "-") {
+      dslNegative = true;
+      dslP += 1;
+    }
+    const dslIntBegin = dslP;
+    if (dslToken[dslP] === "0") {
+      dslP += 1;
+    } else if (dslToken[dslP] >= "1" && dslToken[dslP] <= "9") {
+      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+    } else {
+      throw new TypeError("invalid JSON number token: " + dslToken);
+    }
+    const dslIntLen = dslP - dslIntBegin;
+    let dslFracLen = 0;
+    if (dslToken[dslP] === ".") {
+      dslP += 1;
+      const dslFracBegin = dslP;
+      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+      dslFracLen = dslP - dslFracBegin;
+      if (dslFracLen === 0) throw new TypeError("invalid JSON number token: " + dslToken);
+    }
+    let dslExp = 0;
+    if (dslToken[dslP] === "e" || dslToken[dslP] === "E") {
+      dslP += 1;
+      let dslExpNegative = false;
+      if (dslToken[dslP] === "+") {
+        dslP += 1;
+      } else if (dslToken[dslP] === "-") {
+        dslExpNegative = true;
+        dslP += 1;
+      }
+      const dslExpBegin = dslP;
+      let dslE = 0;
+      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") {
+        dslE = dslE * 10 + (dslToken.charCodeAt(dslP) - 48);
+        if (dslE > 1_000_000) dslE = 1_000_000;
+        dslP += 1;
+      }
+      if (dslP === dslExpBegin) throw new TypeError("invalid JSON exponent: " + dslToken);
+      dslExp = dslExpNegative ? -dslE : dslE;
+    }
+    if (dslP !== dslToken.length) {
+      throw new TypeError("trailing characters in number token: " + dslToken);
+    }
+
+    let dslSig = dslToken.slice(dslIntBegin, dslIntBegin + dslIntLen);
+    if (dslFracLen > 0) {
+      const dslDot = dslIntBegin + dslIntLen;
+      dslSig += dslToken.slice(dslDot + 1, dslDot + 1 + dslFracLen);
+    }
+    let dslScale = dslExp - dslFracLen;
+    const dslTrimmed = dslSig.replace(/^0+/, "");
+    if (dslTrimmed === "") return 0;
+    dslSig = dslTrimmed;
+    const dslTrailing = dslSig.length - dslSig.replace(/0+$/, "").length;
+    if (dslTrailing > 0) {
+      dslSig = dslSig.slice(0, dslSig.length - dslTrailing);
+      dslScale += dslTrailing;
+    }
+    const dslRange = "[-9007199254740991, 9007199254740991]";
+    if (dslScale < 0) {
+      throw new RangeError(
+        "number token " + dslToken + " is fractional; safe-integer range is " + dslRange,
+      );
+    }
+    if (dslScale > 16 || dslSig.length + dslScale > 16) {
+      throw new RangeError(
+        "number token " + dslToken + " exceeds the safe-integer range " + dslRange,
+      );
+    }
+    let dslDigits = dslSig;
+    for (let dslK = 0; dslK < dslScale; dslK += 1) dslDigits += "0";
+    const dslValue = Number(dslDigits);
+    if (!Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
+      throw new RangeError(
+        "number token " + dslToken + " outside the safe-integer range " + dslRange,
+      );
+    }
+    return dslNegative ? -dslValue : dslValue;
+  }
+
+  function dslParseNumber(): DslNumToken {
+    const dslStart = dslI;
+    if (dslSrc[dslI] === "-") dslI += 1;
+    if (dslSrc[dslI] === "0") {
+      dslI += 1;
+    } else if (dslSrc[dslI] >= "1" && dslSrc[dslI] <= "9") {
+      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
+    } else {
+      dslFail("invalid number start");
+    }
+    if (dslSrc[dslI] === ".") {
+      dslI += 1;
+      const dslFracStart = dslI;
+      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
+      if (dslI === dslFracStart) dslFail("invalid fraction");
+    }
+    if (dslSrc[dslI] === "e" || dslSrc[dslI] === "E") {
+      dslI += 1;
+      if (dslSrc[dslI] === "+" || dslSrc[dslI] === "-") dslI += 1;
+      const dslExpStart = dslI;
+      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
+      if (dslI === dslExpStart) dslFail("invalid exponent");
+    }
+    const dslToken = dslSrc.slice(dslStart, dslI);
+    return { [dslNumSym]: dslToken };
+  }
+
+  function dslParseArray(): unknown[] {
+    dslI += 1;
+    const dslArr: unknown[] = [];
+    dslSkipWs();
+    if (dslSrc[dslI] === "]") {
+      dslI += 1;
+      return dslArr;
+    }
+    for (;;) {
+      dslArr.push(dslParseValue());
+      dslSkipWs();
+      if (dslSrc[dslI] === ",") {
+        dslI += 1;
+      } else if (dslSrc[dslI] === "]") {
+        dslI += 1;
+        return dslArr;
+      } else {
+        dslFail("expected ',' or ']'");
+      }
+    }
+  }
+
+  function dslParseObject(): Record<string, unknown> {
+    dslI += 1;
+    const dslObj = Object.create(null) as Record<string, unknown>;
+    dslSkipWs();
+    if (dslSrc[dslI] === "}") {
+      dslI += 1;
+      return dslObj;
+    }
+    for (;;) {
+      dslSkipWs();
+      if (dslSrc[dslI] !== '"') dslFail("object key must be a string");
+      const dslKey = dslParseString();
+      dslSkipWs();
+      if (dslSrc[dslI] !== ":") dslFail("expected ':' after object key");
+      dslI += 1;
+      dslObj[dslKey] = dslParseValue();
+      dslSkipWs();
+      if (dslSrc[dslI] === ",") {
+        dslI += 1;
+      } else if (dslSrc[dslI] === "}") {
+        dslI += 1;
+        return dslObj;
+      } else {
+        dslFail("expected ',' or '}' in object");
+      }
+    }
+  }
+
+  function dslParseValue(): unknown {
+    dslSkipWs();
+    const dslCh = dslSrc[dslI];
+    if (dslCh === '"') return dslParseString();
+    if (dslCh === "{") return dslParseObject();
+    if (dslCh === "[") return dslParseArray();
+    if (dslCh === "-" || (dslCh >= "0" && dslCh <= "9")) return dslParseNumber();
+    if (dslSrc.startsWith("true", dslI)) {
+      dslI += 4;
+      return true;
+    }
+    if (dslSrc.startsWith("false", dslI)) {
+      dslI += 5;
+      return false;
+    }
+    if (dslSrc.startsWith("null", dslI)) {
+      dslI += 4;
+      return null;
+    }
+    dslFail("unexpected JSON character");
+  }
+
+  dslSkipWs();
+  const dslRoot = dslParseValue();
+  dslSkipWs();
+  if (dslI !== dslSrc.length) dslFail("trailing characters after JSON value");
+  if (typeof dslRoot !== "object" || dslRoot === null || Array.isArray(dslRoot)) {
+    throw new SyntaxError("FoldSpec event JSON root must be a plain object");
+  }
+  const dslRec = dslRoot as Record<string, unknown>;
+  function dslDecodeT0(dslNode: unknown): number {
+    if (typeof dslNode !== "object" || dslNode === null) {
+      throw new TypeError("expected an exact JSON number token");
+    }
+    if (!(dslNumSym in dslNode)) {
+      throw new TypeError("expected an exact JSON number token");
+    }
+    return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
+  }
+
+  function dslDecodeT1(dslNode: unknown): number {
+    if (typeof dslNode !== "object" || dslNode === null) {
+      throw new TypeError("expected an exact JSON number token");
+    }
+    if (!(dslNumSym in dslNode)) {
+      throw new TypeError("expected an exact JSON number token");
+    }
+    return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
+  }
+
+  function dslDecodeT2(dslNode: unknown): Verdict {
+    if (typeof dslNode !== "string" || !VERDICT_VALUES.includes(dslNode)) {
+      throw new RangeError("unknown Verdict variant: " + String(dslNode));
+    }
+    return dslNode as Verdict;
+  }
+
+  function dslDecodeT3(dslNode: unknown): string {
+    if (typeof dslNode !== "string") throw new TypeError("expected a JSON string");
+    return dslNode;
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(dslRec, "kind") || typeof dslRec.kind !== "string") {
+    throw new SyntaxError("missing string `kind` field");
+  }
+  const dslKind: string = dslRec.kind;
+  switch (dslKind) {
+    case "checkpoint_recorded": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "task_id")) {
+        throw new SyntaxError("missing field `task_id`");
+      }
+      const dslF0 = dslDecodeT0(dslRec["task_id"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "checkpoint_seq")) {
+        throw new SyntaxError("missing field `checkpoint_seq`");
+      }
+      const dslF1 = dslDecodeT0(dslRec["checkpoint_seq"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "at_ms")) {
+        throw new SyntaxError("missing field `at_ms`");
+      }
+      const dslF2 = dslDecodeT1(dslRec["at_ms"]);
+      return {
+        kind: "checkpoint_recorded",
+        task_id: dslF0,
+        checkpoint_seq: dslF1,
+        at_ms: dslF2,
+      };
+    }
+    case "task_gated": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "task_id")) {
+        throw new SyntaxError("missing field `task_id`");
+      }
+      const dslF0 = dslDecodeT0(dslRec["task_id"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "revision")) {
+        throw new SyntaxError("missing field `revision`");
+      }
+      const dslF1 = dslDecodeT0(dslRec["revision"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "checkpoint_seq")) {
+        throw new SyntaxError("missing field `checkpoint_seq`");
+      }
+      const dslF2 = dslDecodeT0(dslRec["checkpoint_seq"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "verdict")) {
+        throw new SyntaxError("missing field `verdict`");
+      }
+      const dslF3 = dslDecodeT2(dslRec["verdict"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "at_ms")) {
+        throw new SyntaxError("missing field `at_ms`");
+      }
+      const dslF4 = dslDecodeT1(dslRec["at_ms"]);
+      return {
+        kind: "task_gated",
+        task_id: dslF0,
+        revision: dslF1,
+        checkpoint_seq: dslF2,
+        verdict: dslF3,
+        at_ms: dslF4,
+      };
+    }
+    case "task_landed": {
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "task_id")) {
+        throw new SyntaxError("missing field `task_id`");
+      }
+      const dslF0 = dslDecodeT0(dslRec["task_id"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "revision")) {
+        throw new SyntaxError("missing field `revision`");
+      }
+      const dslF1 = dslDecodeT0(dslRec["revision"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "main_commit")) {
+        throw new SyntaxError("missing field `main_commit`");
+      }
+      const dslF2 = dslDecodeT3(dslRec["main_commit"]);
+      if (!Object.prototype.hasOwnProperty.call(dslRec, "at_ms")) {
+        throw new SyntaxError("missing field `at_ms`");
+      }
+      const dslF3 = dslDecodeT1(dslRec["at_ms"]);
+      return {
+        kind: "task_landed",
+        task_id: dslF0,
+        revision: dslF1,
+        main_commit: dslF2,
+        at_ms: dslF3,
+      };
+    }
+    default: {
+      throw new SyntaxError("unknown event kind: " + dslKind);
+    }
+  }
+}
+/// Normalize integer reducer outputs: `n === 0` catches both `+0` and `-0`
+/// and returns the canonical positive zero, so state never carries negative
+/// zero across the Rust/SQL/TypeScript boundary (R6 P1 #2).
+function dslCanonInt(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
 export function applyTaskLandingEvent(
   state: LandingView,
   event: TaskLandingEvent,
@@ -71,16 +475,16 @@ export function applyTaskLandingEvent(
     case "checkpoint_recorded": {
       return {
         ...state,
-        latest_checkpoint_seq: event.checkpoint_seq,
-        updated_at_ms: event.at_ms,
+        latest_checkpoint_seq: dslCanonInt(event.checkpoint_seq),
+        updated_at_ms: dslCanonInt(event.at_ms),
       };
     }
     case "task_gated": {
       return {
         ...state,
-        gated_revision: event.revision,
+        gated_revision: dslCanonInt(event.revision),
         last_verdict: event.verdict,
-        updated_at_ms: event.at_ms,
+        updated_at_ms: dslCanonInt(event.at_ms),
       };
     }
     case "task_landed": {
@@ -89,7 +493,7 @@ export function applyTaskLandingEvent(
         ...state,
         landed: true,
         main_commit: event.main_commit,
-        updated_at_ms: event.at_ms,
+        updated_at_ms: dslCanonInt(event.at_ms),
       };
     }
   }
