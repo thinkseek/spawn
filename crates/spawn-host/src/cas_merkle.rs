@@ -20,10 +20,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use spawn_cas::{
-    CasError, CommitActor, CommitIntent, CommitObject, CommitV2, Digest, GIT_POINTER_THRESHOLD,
-    GcFenceBinding, GitOid, GitOidCache, JournalEntry, NS_BLOB, OnDamage, PersistentGcReport,
-    Snapshot, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation, empty_tree_digest,
-    is_valid_entry_name, project_snapshot_oid, project_tree_oid, sha256_of, sha256_reader,
+    CasError, CommitActor, CommitIntent, CommitObject, CommitV2, Digest, ExtraGcRoots,
+    GIT_POINTER_THRESHOLD, GcFenceBinding, GitOid, GitOidCache, JournalEntry, NS_BLOB, OnDamage,
+    PersistentGcReport, Snapshot, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation,
+    empty_tree_digest, is_valid_entry_name, project_snapshot_oid, project_tree_oid, sha256_of,
+    sha256_reader,
 };
 
 use crate::canonical_root;
@@ -36,52 +37,17 @@ mod changed;
 /// unless tracked in both `base_tree` and `main_tree`.
 pub const BUILD_OUTPUT: [&str; 2] = ["target", ".spawn"];
 
-const REFS_JOURNAL_LOCK: &str = ".refs-journal.lock";
-
 /// Exclusive OS-level `flock` guard serializing PostgreSQL `RefLedger` ref writes
 /// alongside `<cas_root>/refs.journal` appends and reconciliation across threads and processes.
+///
+/// PR#399 R3 F2c: the lock is unified onto spawn-cas's single outer lock at
+/// `<cas_root>/refs.journal.lock` ([`spawn_cas::REFS_JOURNAL_LOCK`]); the
+/// host's legacy `.refs-journal.lock` name is no longer opened. The inner
+/// guard owns the `File` whose flock is held for the guard's lifetime.
 pub struct RefsJournalLock {
-    _file: fs::File,
-}
-
-fn open_refs_journal_lock(path: &Path) -> Result<fs::File, D6StoreError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.is_file() {
-                return Err(CasError::NotPlain(path.to_path_buf()).into());
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|err| {
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                D6StoreError::Cas(CasError::NotPlain(path.to_path_buf()))
-            } else {
-                D6StoreError::Io(err)
-            }
-        })?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(CasError::NotPlain(path.to_path_buf()).into());
-    }
-    if meta.permissions().mode() & 0o777 != 0o600 {
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    Ok(file)
+    /// The spawn-cas guard owning the locked `File`; held only for its
+    /// `Drop` (flock release), hence the underscore name.
+    _inner: spawn_cas::RefsJournalLock,
 }
 
 /// Errors returned by [`CasMerkleStore`] and [`crate::GitBorderAdapter`].
@@ -395,6 +361,32 @@ pub trait RefLedger {
 
     /// List live refs, optionally scoped to `project`.
     fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError>;
+
+    /// Extra content roots pinned by ledger-specific durable records that are
+    /// not themselves `spawn_refs` snapshots.
+    ///
+    /// PR#399 R2 P1 #2: remote checkpoint rows pin five digest columns
+    /// (snapshot, tree, parent snapshot, context bundle, transcript tail);
+    /// the PostgreSQL ledger overrides this to return them. Persistent GC
+    /// expands each root like a tree File entry (standalone blob plus its
+    /// chunk-index → chunks closure). The default is empty so in-memory and
+    /// test ledgers keep the ref-root-only behavior.
+    fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Typed extra GC roots (PR#399 R3 F2a): the five remote-checkpoint
+    /// digest columns classified as snapshots / trees / blobs so the
+    /// reachability walk expands commit chains and nested tree entries
+    /// instead of treating every column as a shallow standalone blob root.
+    ///
+    /// The default is empty; the PostgreSQL-backed ledgers override this
+    /// with the classified `spawn_remote_checkpoints` columns. The flat
+    /// [`RefLedger::list_extra_gc_roots`] remains for callers/tests that want
+    /// the unclassified digest list.
+    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
+        Ok(ExtraGcRoots::default())
+    }
 
     /// Retire all live refs for `project` when rolling back from D6 back to Git.
     ///
@@ -1042,18 +1034,21 @@ impl CasMerkleStore {
         &self.cas
     }
 
-    /// Path to `<cas_root>/.refs-journal.lock`, the cross-thread / cross-process `flock` file
-    /// serializing ledger ref updates with `refs.journal` appends.
+    /// Path to the unified outer refs-journal lock at
+    /// `<cas_root>/refs.journal.lock`, serializing ledger ref updates with
+    /// `refs.journal` appends, checkpoint installs and persistent GC roots.
     pub fn refs_journal_lock_path(&self) -> PathBuf {
-        self.cas.root().join(REFS_JOURNAL_LOCK)
+        self.cas.refs_journal_lock_path()
     }
 
-    /// Acquire an exclusive OS-level `flock` covering PG `RefLedger` ref writes and
-    /// `refs.journal` appends/reconciliation (must be acquired BEFORE any PG `cas_ref` call).
+    /// Acquire an exclusive OS-level `flock` covering CAS chunk-index
+    /// install, PG `RefLedger` ref writes and `refs.journal`
+    /// appends/reconciliation (must be acquired BEFORE any PG `cas_ref` call
+    /// and across the checkpoint closure verification + commit).
     pub fn lock_refs_journal(&self) -> Result<RefsJournalLock, D6StoreError> {
-        let file = open_refs_journal_lock(&self.refs_journal_lock_path())?;
-        file.lock()?;
-        Ok(RefsJournalLock { _file: file })
+        Ok(RefsJournalLock {
+            _inner: self.cas.lock_refs_journal()?,
+        })
     }
 
     /// Store a byte slice into the persistent `blob` namespace (`NS_BLOB`),
@@ -3002,6 +2997,12 @@ pub fn check_gc_fence(
 
 /// Collect live reachability roots across ALL projects in `ledger` and run one 2-round / grace-window
 /// [`Store::gc_persistent`] pass protected by `.gc-fence`.
+///
+/// Ref snapshots are the primary roots; [`RefLedger::list_extra_gc_roots_typed`]
+/// adds ledger-recorded typed roots (remote checkpoint digest columns,
+/// PR#399 R2 P1 #2 / R3 F2a) which the CAS GC expands with the correct
+/// snapshot/tree/blob classification. The outer refs-journal lock is taken
+/// first to establish the lock order refs-journal → GC lock.
 pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
     store: &CasMerkleStore,
     ledger: &L,
@@ -3016,9 +3017,14 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
         unique_roots.insert(r.snapshot);
     }
     let roots: Vec<Digest> = unique_roots.into_iter().collect();
-    let report = store
-        .cas()
-        .gc_persistent(&roots, live_binding, pg_latest_ref_seq, grace)?;
+    let extra = ledger.list_extra_gc_roots_typed()?;
+    let report = store.cas().gc_persistent_with_extra_roots(
+        &roots,
+        &extra,
+        live_binding,
+        pg_latest_ref_seq,
+        grace,
+    )?;
     Ok(report)
 }
 

@@ -28,6 +28,15 @@ pub const CHUNK_AVG: usize = 1_048_576;
 /// Maximum chunk size and single-object write cap in bytes (4 MiB).
 pub const CHUNK_MAX: usize = 4_194_304;
 
+/// Maximum total logical file bytes that full chunk-closure verification
+/// will walk (256 MiB, PR#399 R3 F1a). A `ChunkIndex::file_size` above this
+/// is rejected before any chunk object is opened or read.
+pub const MAX_VERIFIED_CHUNKED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Read cap for a stored `spawn-chunks-v1` index: the same 4 MiB
+/// single-object cap the producer enforces on encoded indexes.
+const MAX_CHUNK_INDEX_READ_BYTES: u64 = CHUNK_MAX as u64;
+
 /// Magic header for `spawn-chunks-v1` index objects.
 pub(crate) const CHUNKS_MAGIC: &[u8] = b"spawn-chunks-v1\n";
 
@@ -319,16 +328,12 @@ impl Store {
             chunker: CHUNKER_FASTCDC_V1,
             chunks,
         };
-        let encoded = index.encode()?;
-        if encoded.len() > CHUNK_MAX {
-            return Err(CasError::TooLarge {
-                kind: "chunk index",
-                size: encoded.len(),
-                max: CHUNK_MAX,
-            });
-        }
-        self.write_chunk_index(namespace, &file_id, &encoded)?;
         let chunk_count = index.chunks.len();
+        // Install through the locked, fully-verifying path (PR#399 R3 F1c):
+        // the chunks were just written and hashed by this producer, and the
+        // candidate verification under the refs-journal lock makes the
+        // rename install a single validated critical section.
+        self.put_chunk_index(namespace, &index)?;
         Ok(StoredBlob {
             digest: file_id,
             size: total_size,
@@ -350,6 +355,7 @@ impl Store {
         let write_result = temp
             .write_all(encoded)
             .and_then(|()| temp.flush())
+            .and_then(|()| temp.sync_all())
             .and_then(|()| {
                 if persistent {
                     temp.set_times(fs::FileTimes::new().set_accessed(now).set_modified(now))?;
@@ -364,23 +370,35 @@ impl Store {
         }
         self.chunk_index_dir(file_id)?;
         let target = self.chunk_index_path(file_id);
-        let link_result = fs::hard_link(&staged, &target);
-        let _ = remove_missing_ok(&staged);
-        match link_result {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if persistent {
-                    self.refresh_file_mtime(&target)?;
-                }
-            }
-            Err(error) => return Err(error.into()),
+        // Atomic replace (rename(2)): a validated PUT must repair a corrupt or
+        // stale index even when the existing target is mode 0444. The shard
+        // directory is mode 0700 and owned by this process, so rename
+        // replaces the read-only inode. There is deliberately NO hard-link
+        // fallback (PR#399 R3 F1c): `hard_link` onto an existing target fails
+        // `AlreadyExists` and the old broken index would survive while the
+        // caller believed the install succeeded. A rename failure removes
+        // the staged file and propagates.
+        if let Err(rename_error) = fs::rename(&staged, &target) {
+            remove_missing_ok(&staged)?;
+            return Err(rename_error.into());
+        }
+        // Persist the new directory entry itself.
+        if let Some(parent) = target.parent() {
+            let dir = crate::store::open_nofollow(parent)?;
+            dir.sync_all()?;
+        }
+        if persistent {
+            self.refresh_file_mtime(&target)?;
         }
         Ok(())
     }
 
     /// Read and validate the [`ChunkIndex`] for a chunked blob `file_digest`.
     pub fn read_chunk_index(&self, file_digest: &Digest) -> Result<ChunkIndex, CasError> {
-        let bytes = self.read_plain_bytes(&self.chunk_index_path(file_digest))?;
+        let bytes = Self::read_plain_bytes_bounded(
+            &self.chunk_index_path(file_digest),
+            MAX_CHUNK_INDEX_READ_BYTES,
+        )?;
         let index = ChunkIndex::decode(&bytes)?;
         if &index.file_id != file_digest {
             return Err(CasError::CorruptIndex {
@@ -389,6 +407,127 @@ impl Store {
             });
         }
         Ok(index)
+    }
+
+    /// Verify a caller-supplied [`ChunkIndex`] against the chunks currently
+    /// stored in this CAS — without writing anything.
+    ///
+    /// Every chunk is read through the hash-verifying reader with damage
+    /// kept (no removal), each chunk's byte length must equal the index
+    /// entry, the SHA-256 of the concatenated chunk bytes must equal
+    /// `digest`, and the accumulated total must equal `idx.file_size`.
+    /// Returns the verified logical file size.
+    pub fn verify_chunk_index(&self, digest: &Digest, idx: &ChunkIndex) -> Result<u64, CasError> {
+        if &idx.file_id != digest {
+            return Err(CasError::CorruptIndex {
+                want: digest.clone(),
+                reason: "index file_id mismatches requested digest",
+            });
+        }
+        // PR#399 R3 F1a: bound the verified closure BEFORE opening any
+        // chunk. A caller-supplied index claiming a >256 MiB logical file is
+        // rejected outright; the checked sum also proves the declared
+        // `file_size` is exactly the sum of entry lengths.
+        if idx.file_size > MAX_VERIFIED_CHUNKED_FILE_BYTES {
+            return Err(CasError::CorruptIndex {
+                want: digest.clone(),
+                reason: "chunked file exceeds the 256 MiB verified closure cap",
+            });
+        }
+        let declared_sum = idx
+            .chunks
+            .iter()
+            .try_fold(0_u64, |sum, chunk| sum.checked_add(u64::from(chunk.len)));
+        let Some(declared_sum) = declared_sum else {
+            return Err(CasError::CorruptIndex {
+                want: digest.clone(),
+                reason: "chunk length sum overflow",
+            });
+        };
+        if declared_sum != idx.file_size {
+            return Err(CasError::CorruptIndex {
+                want: digest.clone(),
+                reason: "chunk lengths do not sum to file_size",
+            });
+        }
+        self.verify_index_chunks(digest, idx, OnDamage::Keep, None)
+    }
+
+    /// Read the stored [`ChunkIndex`] for `digest` and fully verify it:
+    /// index decode/file-id, every chunk hash and length, the concatenated
+    /// whole-file digest, and `file_size`. No disk writes; damaged chunks are
+    /// kept rather than removed. Returns the verified logical file size.
+    pub fn verify_stored_chunk_index(&self, digest: &Digest) -> Result<u64, CasError> {
+        let index = self.read_chunk_index(digest)?;
+        self.verify_chunk_index(digest, &index)
+    }
+
+    /// Walk `index.chunks` in order, verifying each chunk's content hash via
+    /// [`Store::read_with`] and its declared length, folding the bytes into a
+    /// whole-file SHA-256, and optionally copying the verified bytes to
+    /// `writer`. Returns the total verified byte count.
+    fn verify_index_chunks(
+        &self,
+        digest: &Digest,
+        index: &ChunkIndex,
+        on_damage: OnDamage,
+        mut writer: Option<&mut dyn Write>,
+    ) -> Result<u64, CasError> {
+        let mut whole_hasher = Hasher::from_sha256();
+        let mut written: u64 = 0;
+        for chunk in &index.chunks {
+            // PR#399 R5 P2: one bounded, hash-verified read replaces the
+            // previous double-open (`open_object` + `metadata().len()` +
+            // drop + `read_with`). The read is capped at the index-declared
+            // chunk length, so a lying index or an oversized/corrupt chunk
+            // cannot drive an unbounded allocation; `TooLarge` (on-disk
+            // length above the declared entry) is reported as a corrupt
+            // index rather than a store-size error. Objects are
+            // content-addressed files replaced only by rename, and the
+            // hash check below is the authoritative content verification.
+            let bytes = match self.read_with_bounded(&chunk.id, on_damage, u64::from(chunk.len)) {
+                Ok(bytes) => bytes,
+                Err(CasError::TooLarge { .. }) => {
+                    // The bounded reader's fstat/cap guard trips when the
+                    // physical object is longer than the index entry, before
+                    // any buffer allocation or hash read. Keep the exact R3
+                    // reason substring pinned by
+                    // `verify_chunk_index_rejects_oversized_on_disk_chunk_before_alloc`.
+                    return Err(CasError::CorruptIndex {
+                        want: digest.clone(),
+                        reason: "chunk on-disk length mismatches index entry",
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+            if u64::try_from(bytes.len()).ok() != Some(u64::from(chunk.len)) {
+                return Err(CasError::CorruptIndex {
+                    want: digest.clone(),
+                    reason: "chunk length mismatches index entry",
+                });
+            }
+            whole_hasher.update(&bytes);
+            if let Some(writer) = writer.as_mut() {
+                writer.write_all(&bytes)?;
+            }
+            written = written
+                .checked_add(u64::from(chunk.len))
+                .ok_or_else(|| bad_format("index size overflow"))?;
+        }
+        let got_digest = whole_hasher.finish();
+        if &got_digest != digest {
+            return Err(CasError::Mismatch {
+                want: digest.clone(),
+                got: got_digest.to_string(),
+            });
+        }
+        if written != index.file_size {
+            return Err(CasError::CorruptIndex {
+                want: digest.clone(),
+                reason: "chunk total mismatches index file_size",
+            });
+        }
+        Ok(written)
     }
 
     /// Verify and stream a blob (`<= 4 MiB` whole object, `> 4 MiB` chunked blob,
@@ -420,36 +559,7 @@ impl Store {
         }
 
         let index = self.read_chunk_index(digest)?;
-        let mut whole_hasher = Hasher::from_sha256();
-        let mut written: u64 = 0;
-        for chunk in &index.chunks {
-            let bytes = self.read_with(&chunk.id, on_damage)?;
-            if u64::try_from(bytes.len()).ok() != Some(u64::from(chunk.len)) {
-                return Err(CasError::CorruptIndex {
-                    want: digest.clone(),
-                    reason: "chunk length mismatches index entry",
-                });
-            }
-            whole_hasher.update(&bytes);
-            writer.write_all(&bytes)?;
-            written = written
-                .checked_add(u64::from(chunk.len))
-                .ok_or_else(|| bad_format("stream size overflow"))?;
-        }
-        let got_digest = whole_hasher.finish();
-        if &got_digest != digest {
-            return Err(CasError::Mismatch {
-                want: digest.clone(),
-                got: got_digest.to_string(),
-            });
-        }
-        if written != index.file_size {
-            return Err(CasError::CorruptIndex {
-                want: digest.clone(),
-                reason: "streamed byte total mismatches index file_size",
-            });
-        }
-        Ok(written)
+        self.verify_index_chunks(digest, &index, on_damage, Some(writer))
     }
 
     /// Verify and read an entire blob (chunked or unchunked) into memory.
@@ -467,6 +577,53 @@ impl Store {
         let mut out = Vec::new();
         self.stream_blob_with(digest, &mut out, on_damage)?;
         Ok(out)
+    }
+
+    /// Persist a validated [`ChunkIndex`] into `chunk-index/` and record its
+    /// logical `file_id` access in `namespace`.
+    ///
+    /// PR#399 R3 F1c: the refs-journal outer lock is held across the full
+    /// candidate chunk verification and the atomic rename install, so a
+    /// concurrent checkpoint/GC/journal critical section never observes a
+    /// half-installed index. The candidate is verified here even when the
+    /// caller already verified it (the gateway reserves budget first and
+    /// verifies before calling; this is the install-time single truth).
+    pub fn put_chunk_index(&self, namespace: &str, index: &ChunkIndex) -> Result<(), CasError> {
+        if index.file_id.algo() != crate::Algo::Sha256
+            || index
+                .chunks
+                .iter()
+                .any(|c| c.id.algo() != crate::Algo::Sha256)
+        {
+            return Err(bad_format("chunk index requires sha256 digests"));
+        }
+        let encoded = index.encode()?;
+        if encoded.len() > CHUNK_MAX {
+            return Err(CasError::TooLarge {
+                kind: "chunk index",
+                size: encoded.len(),
+                max: CHUNK_MAX,
+            });
+        }
+        let _journal_lock = self.lock_refs_journal()?;
+        self.verify_chunk_index(&index.file_id, index)?;
+        self.write_chunk_index(namespace, &index.file_id, &encoded)
+    }
+
+    /// Read and validate the raw `spawn-chunks-v1` bytes for `file_digest`.
+    pub fn read_chunk_index_bytes(&self, file_digest: &Digest) -> Result<Vec<u8>, CasError> {
+        let bytes = Self::read_plain_bytes_bounded(
+            &self.chunk_index_path(file_digest),
+            MAX_CHUNK_INDEX_READ_BYTES,
+        )?;
+        let index = ChunkIndex::decode(&bytes)?;
+        if &index.file_id != file_digest {
+            return Err(CasError::CorruptIndex {
+                want: file_digest.clone(),
+                reason: "file_id mismatches requested digest",
+            });
+        }
+        Ok(bytes)
     }
 }
 

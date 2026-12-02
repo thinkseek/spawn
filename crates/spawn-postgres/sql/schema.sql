@@ -10008,6 +10008,35 @@ end $$;
 -- after a fence or a W3 requeue took the job from it (AR-5C).
 alter table spawn_remote_jobs add column if not exists holders text[] not null default '{}';
 
+create table if not exists spawn_remote_checkpoints (
+    job_id                 text not null references spawn_remote_jobs(job_id) on delete cascade,
+    lease_epoch            bigint not null check (lease_epoch >= 1),
+    turn_seq               bigint not null check (turn_seq >= 1),
+    node_id                text not null,
+    snapshot_digest        text not null check (snapshot_digest ~ '^sha256:[0-9a-f]{64}$'),
+    tree_digest            text not null check (tree_digest ~ '^sha256:[0-9a-f]{64}$'),
+    parent_snapshot_digest text check (parent_snapshot_digest is null
+                                       or parent_snapshot_digest ~ '^sha256:[0-9a-f]{64}$'),
+    context_bundle_digest  text check (context_bundle_digest is null
+                                       or context_bundle_digest ~ '^sha256:[0-9a-f]{64}$'),
+    transcript_tail_digest text check (transcript_tail_digest is null
+                                       or transcript_tail_digest ~ '^sha256:[0-9a-f]{64}$'),
+    native_session_id      text,
+    source_event_id        text not null,
+    idempotency_key        text not null,
+    reason                 text not null default 'turn_end'
+                           check (reason in ('periodic', 'pre_drain', 'preempt', 'turn_end',
+                                             'final', 'manual')),
+    summary                text,
+    delta_bytes            bigint check (delta_bytes is null or delta_bytes >= 0),
+    recorded_at_ms         bigint not null,
+    primary key (job_id, lease_epoch, turn_seq),
+    unique (job_id, idempotency_key)
+);
+
+create index if not exists spawn_remote_checkpoints_latest_idx
+    on spawn_remote_checkpoints (job_id, recorded_at_ms desc, lease_epoch desc, turn_seq desc);
+
 -- One `node.recorded` record of the control session. `p_key` makes a
 -- transition recorded once.
 create or replace function spawn_node_event(p_name text, p_type text, p_fields jsonb, p_key text)
@@ -11522,6 +11551,508 @@ begin
     );
 end $$;
 
+-- 6 of 7. CAS sync authorization (`POST /node/v1/cas/have`, `GET|PUT /node/v1/cas/objects/...`):
+-- verifies enrolled active boot_id and that `(p_node_id, p_lease_epoch)` currently owns `p_job_id`.
+-- `p_write` distinguishes write vs read intent while both currently enforce active lease ownership.
+create or replace function spawn_node_gw_cas_auth(
+    p_node_id text, p_boot_id text, p_job_id text, p_lease_epoch bigint, p_write boolean
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_n spawn_node_state;
+    v_j spawn_remote_jobs;
+    v_pub text;
+    v_base_oid text;
+    v_roots jsonb := '[]'::jsonb;
+begin
+    perform spawn_lock_migrate_shared();
+    select * into v_n from spawn_node_state where node_id = p_node_id for share;
+    if not found or v_n.status = 'pending' then
+        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
+    end if;
+    v_pub := encode(v_n.pubkey, 'base64');
+    if v_n.status = 'revoked' then
+        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if coalesce(p_boot_id, '') !~ '^[0-9a-f]{32}$'
+       or coalesce(p_job_id, '') = ''
+       or p_lease_epoch is null or p_lease_epoch <= 0
+       or p_write is null then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if v_n.boot_id is null then
+        return jsonb_build_object('ok', false, 'error', 'beat_first', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_boot_id <> v_n.boot_id then
+        return jsonb_build_object('ok', false, 'error', 'stale_boot', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id;
+    if not found
+       or v_j.node_id is distinct from p_node_id
+       or v_j.lease_epoch is distinct from p_lease_epoch
+       or v_j.state not in ('leased', 'result_pending') then
+        return jsonb_build_object('ok', false, 'error', 'lease_fenced', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+
+    -- PR#399 R2 P1 #5: the job-scoped CAS grant roots. The gateway combines
+    -- these ledger-declared roots with the digests this node has uploaded in
+    -- this process and expands each root's Merkle closure before authorizing
+    -- `have`/GET. Every candidate is regex-filtered to canonical sha256 ids;
+    -- the set covers spec-embedded snapshots, the job's base-commit snapshot,
+    -- all five checkpoint digest columns, and the same three categories for
+    -- a parent job named by `recovered_from_job_id` (cross-host recovery).
+    v_base_oid := coalesce(nullif(btrim(v_j.spec ->> 'base_commit'), ''), v_j.base_commit);
+    select coalesce(jsonb_agg(distinct d), '[]'::jsonb) into v_roots
+      from (
+        select d from (
+            select unnest(array[
+                v_j.spec ->> 'base_snapshot',
+                v_j.spec ->> 'snapshot',
+                v_j.spec #>> '{workspace,snapshot}',
+                v_j.spec #>> '{checkpoint,snapshot_digest}',
+                v_j.spec #>> '{checkpoint,context_bundle_digest}',
+                v_j.spec #>> '{checkpoint,transcript_tail_digest}',
+                v_j.spec #>> '{inputs,base_snapshot}',
+                v_j.spec #>> '{inputs,snapshot}',
+                v_j.spec #>> '{inputs,workspace,snapshot}',
+                v_j.spec #>> '{inputs,checkpoint,snapshot_digest}',
+                v_j.spec #>> '{inputs,checkpoint,context_bundle_digest}',
+                v_j.spec #>> '{inputs,checkpoint,transcript_tail_digest}'
+            ]) as d
+        ) spec_roots
+         where d ~ '^sha256:[0-9a-f]{64}$'
+        union
+        select s.id
+          from spawn_snapshots s
+         where v_base_oid ~ '^[0-9a-f]{40}$'
+           and s.git_oid = v_base_oid
+        union
+        select c.snapshot_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
+        union
+        select c.tree_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
+        union
+        select c.parent_snapshot_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
+        union
+        select c.context_bundle_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
+        union
+        select c.transcript_tail_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
+        union
+        select d from (
+            select unnest(array[
+                pj.spec ->> 'base_snapshot',
+                pj.spec ->> 'snapshot',
+                pj.spec #>> '{workspace,snapshot}',
+                pj.spec #>> '{checkpoint,snapshot_digest}',
+                pj.spec #>> '{checkpoint,context_bundle_digest}',
+                pj.spec #>> '{checkpoint,transcript_tail_digest}',
+                pj.spec #>> '{inputs,base_snapshot}',
+                pj.spec #>> '{inputs,snapshot}',
+                pj.spec #>> '{inputs,workspace,snapshot}',
+                pj.spec #>> '{inputs,checkpoint,snapshot_digest}',
+                pj.spec #>> '{inputs,checkpoint,context_bundle_digest}',
+                pj.spec #>> '{inputs,checkpoint,transcript_tail_digest}'
+            ]) as d
+            from spawn_remote_jobs pj
+           where pj.job_id = v_j.spec ->> 'recovered_from_job_id'
+        ) parent_spec_roots
+         where d ~ '^sha256:[0-9a-f]{64}$'
+        union
+        select ps.id
+          from spawn_remote_jobs pj
+          join spawn_snapshots ps
+            on ps.git_oid = coalesce(nullif(btrim(pj.spec ->> 'base_commit'), ''), pj.base_commit)
+         where pj.job_id = v_j.spec ->> 'recovered_from_job_id'
+           and coalesce(nullif(btrim(pj.spec ->> 'base_commit'), ''), pj.base_commit)
+               ~ '^[0-9a-f]{40}$'
+        union
+        select pc.snapshot_digest from spawn_remote_checkpoints pc
+         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
+        union
+        select pc.tree_digest from spawn_remote_checkpoints pc
+         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
+        union
+        select pc.parent_snapshot_digest from spawn_remote_checkpoints pc
+         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
+        union
+        select pc.context_bundle_digest from spawn_remote_checkpoints pc
+         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
+        union
+        select pc.transcript_tail_digest from spawn_remote_checkpoints pc
+         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
+    ) authorized(d);
+
+    -- PR#399 R5 P1-3: canonical projected git OIDs for the authorized roots
+    -- that already have a ledger row. The gateway resolves checkpoint OIDs
+    -- 1:1 with CasMerkleStore's projection, but an authoritative
+    -- spawn_snapshots.git_oid row (e.g. a host-landed main or a prior
+    -- checkpoint) wins over recursive projection so the journal entry and
+    -- the ledger never disagree. Only canonical 40-hex OIDs are exported.
+    return jsonb_build_object(
+        'ok', true, 'pubkey', v_pub, 'server_time_ms', v_now,
+        'authorized_roots', v_roots,
+        'known_snapshot_oids', coalesce((
+            select jsonb_object_agg(s.id, s.git_oid)
+              from spawn_snapshots s
+             where s.git_oid ~ '^[0-9a-f]{40}$'
+               and s.id in (select jsonb_array_elements_text(v_roots))
+        ), '{}'::jsonb)
+    );
+end $$;
+
+-- 7 of 7. POST /node/v1/jobs/<job_id>/checkpoint: verify-then-commit durable workspace checkpoint
+-- fenced by `(p_node_id, p_lease_epoch)`, idempotent on `idempotency_key` and monotone in `turn_seq`.
+create or replace function spawn_node_gw_checkpoint(
+    p_node_id text, p_boot_id text, p_job_id text, p_lease_epoch bigint, p_checkpoint jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_n spawn_node_state;
+    v_j spawn_remote_jobs;
+    v_existing spawn_remote_checkpoints;
+    v_pub text;
+    v_turn_seq bigint;
+    v_max_seq bigint;
+    v_snapshot text;
+    v_tree text;
+    v_parent text;
+    v_bundle text;
+    v_tail text;
+    v_native text;
+    v_src_ev text;
+    v_idem text;
+    v_reason text;
+    v_summary text;
+    v_delta bigint;
+    v_project text;
+    v_old_snapshot text;
+    v_ref_seq bigint;
+    v_git_oid text;
+    -- PR#399 R6 P1-3: optional exact parent-digest list of the projected
+    -- Git commit and the canonical snapshot id the ref ledger must name.
+    v_snapshot_parents jsonb;
+    v_parents text[];
+    v_ref_snapshot text;
+    v_inserted_snapshot text;
+    -- Scalar projections of an existing spawn_snapshots row. Do NOT declare
+    -- `spawn_snapshots%rowtype` here: this function is created before the
+    -- spawn_snapshots table DDL later in schema.sql, and %rowtype resolves
+    -- the relation at CREATE FUNCTION time (body DML is late-bound).
+    v_existing_id text;
+    v_existing_git_oid text;
+    v_existing_tree text;
+    v_existing_parents text[];
+    -- PR#399 R7 P1-1: the canonical row's lifecycle state. A checkpoint that
+    -- canonicalizes onto a `collected` snapshot must fail with 55000 (the
+    -- same `snapshot % is %, not live` contract as spawn_ref_cas) so the
+    -- checkpoint insert and its ref ledger writes roll back together.
+    v_existing_state text;
+begin
+    perform spawn_lock_migrate_shared();
+    select * into v_n from spawn_node_state where node_id = p_node_id for share;
+    if not found or v_n.status = 'pending' then
+        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
+    end if;
+    v_pub := encode(v_n.pubkey, 'base64');
+    if v_n.status = 'revoked' then
+        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if coalesce(p_boot_id, '') !~ '^[0-9a-f]{32}$'
+       or coalesce(p_job_id, '') = ''
+       or p_lease_epoch is null or p_lease_epoch <= 0 then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if v_n.boot_id is null then
+        return jsonb_build_object('ok', false, 'error', 'beat_first', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_boot_id <> v_n.boot_id then
+        return jsonb_build_object('ok', false, 'error', 'stale_boot', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_checkpoint is null or jsonb_typeof(p_checkpoint) is distinct from 'object'
+       or coalesce(p_checkpoint ->> 'turn_seq', '') !~ '^[0-9]{1,16}$' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    v_turn_seq := (p_checkpoint ->> 'turn_seq')::bigint;
+    v_snapshot := p_checkpoint ->> 'snapshot_digest';
+    v_tree := p_checkpoint ->> 'tree_digest';
+    v_parent := p_checkpoint ->> 'parent_snapshot_digest';
+    v_bundle := p_checkpoint ->> 'context_bundle_digest';
+    v_tail := p_checkpoint ->> 'transcript_tail_digest';
+    v_native := p_checkpoint ->> 'native_session_id';
+    v_src_ev := p_checkpoint ->> 'source_event_id';
+    v_idem := p_checkpoint ->> 'idempotency_key';
+    v_reason := coalesce(p_checkpoint ->> 'reason', 'turn_end');
+    v_summary := p_checkpoint ->> 'summary';
+    -- PR#399 R5 P1-3 / R6 P1-4: the gateway projects the canonical Git OID
+    -- 1:1 with CasMerkleStore and carries it on every checkpoint. R6 makes
+    -- it mandatory and strictly 40-hex: the old `substr(snapshot, 8, 40)`
+    -- fallback projected a sha256 prefix that is not a Git OID and could
+    -- collide with a real one in `spawn_snapshots.git_oid` canonicalization.
+    v_git_oid := nullif(btrim(p_checkpoint ->> 'git_oid'), '');
+    -- R6 P1-3: optional JSON array of the checkpoint commit's exact parent
+    -- snapshot digests (the gateway ClosureGraph parents). Absent/null falls
+    -- back to the single `parent_snapshot_digest` column below.
+    v_snapshot_parents := p_checkpoint -> 'snapshot_parents';
+    if v_turn_seq < 1
+       or coalesce(v_snapshot, '') !~ '^sha256:[0-9a-f]{64}$'
+       or coalesce(v_tree, '') !~ '^sha256:[0-9a-f]{64}$'
+       or (v_parent is not null and v_parent !~ '^sha256:[0-9a-f]{64}$')
+       or (v_bundle is not null and v_bundle !~ '^sha256:[0-9a-f]{64}$')
+       or (v_tail is not null and v_tail !~ '^sha256:[0-9a-f]{64}$')
+       or coalesce(v_git_oid, '') !~ '^[0-9a-f]{40}$'
+       or coalesce(v_src_ev, '') = '' or octet_length(v_src_ev) > 256
+       or coalesce(v_idem, '') = '' or octet_length(v_idem) > 256
+       or v_reason not in ('periodic', 'pre_drain', 'preempt', 'turn_end', 'final', 'manual') then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    -- Validate the optional parents array shape element-by-element before
+    -- any ledger write: a non-array, a non-string element or a malformed
+    -- digest is a client bad_request.
+    -- R6b polish: an explicit JSON `"snapshot_parents": null` arrives as the
+    -- jsonb null value (a real jsonb value, NOT SQL NULL), so the old
+    -- `is not null` guard entered the array branch and rejected it as
+    -- bad_request. Compare against `'null'::jsonb` exactly like the
+    -- `delta_bytes` guard below; JSON null then falls through to the same
+    -- scalar-parent / empty-array fallback as an absent key (per the
+    -- contract comment on `v_snapshot_parents` above).
+    if v_snapshot_parents is not null and v_snapshot_parents <> 'null'::jsonb then
+        if jsonb_typeof(v_snapshot_parents) <> 'array'
+           or exists (
+               select 1
+                 from jsonb_array_elements(v_snapshot_parents) as e
+                where jsonb_typeof(e) <> 'string'
+                   or (e #>> '{}') !~ '^sha256:[0-9a-f]{64}$'
+           ) then
+            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                      'server_time_ms', v_now);
+        end if;
+        select coalesce(array_agg(value #>> '{}' order by ordinality), '{}'::text[])
+          into v_parents
+          from jsonb_array_elements(v_snapshot_parents) with ordinality as e(value, ordinality);
+    else
+        v_parents := case when v_parent is null then '{}'::text[] else array[v_parent] end;
+    end if;
+    if p_checkpoint ? 'delta_bytes' and (p_checkpoint -> 'delta_bytes') <> 'null'::jsonb then
+        if coalesce(p_checkpoint ->> 'delta_bytes', '') !~ '^[0-9]{1,16}$' then
+            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                      'server_time_ms', v_now);
+        end if;
+        v_delta := (p_checkpoint ->> 'delta_bytes')::bigint;
+    end if;
+
+    select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id for update;
+    if not found
+       or v_j.node_id is distinct from p_node_id
+       or v_j.lease_epoch is distinct from p_lease_epoch
+       or v_j.state not in ('leased', 'result_pending') then
+        return jsonb_build_object('ok', false, 'error', 'lease_fenced', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+
+    select c.* into v_existing
+      from spawn_remote_checkpoints c
+     where c.job_id = p_job_id and c.idempotency_key = v_idem;
+    if found then
+        -- PR#399 R2 P1 #6: an idempotency key identifies one exact checkpoint
+        -- submission. Compare EVERY persisted metadata field with NULL-safe
+        -- `is not distinct from` (missing optional JSON fields arrive as SQL
+        -- NULL exactly like the nullable columns); any drift is a conflict the
+        -- gateway maps to a signed 409 `idempotency_conflict` (PR#399 R3 F6).
+        -- The answer carries `pubkey` so the gateway's verify-then-commit
+        -- callback can sign it.
+        if v_existing.lease_epoch is not distinct from p_lease_epoch
+           and v_existing.turn_seq is not distinct from v_turn_seq
+           and v_existing.snapshot_digest is not distinct from v_snapshot
+           and v_existing.tree_digest is not distinct from v_tree
+           and v_existing.parent_snapshot_digest is not distinct from v_parent
+           and v_existing.context_bundle_digest is not distinct from v_bundle
+           and v_existing.transcript_tail_digest is not distinct from v_tail
+           and v_existing.native_session_id is not distinct from v_native
+           and v_existing.source_event_id is not distinct from v_src_ev
+           and v_existing.reason is not distinct from v_reason
+           and v_existing.summary is not distinct from v_summary
+           and v_existing.delta_bytes is not distinct from v_delta then
+            return jsonb_build_object(
+                'ok', true, 'dedup', true,
+                'recorded_at_ms', v_existing.recorded_at_ms,
+                'pubkey', v_pub, 'server_time_ms', v_now
+            );
+        end if;
+        return jsonb_build_object(
+            'ok', false, 'error', 'idempotency_conflict',
+            'pubkey', v_pub, 'server_time_ms', v_now
+        );
+    end if;
+
+    select coalesce(max(c.turn_seq), 0) into v_max_seq
+      from spawn_remote_checkpoints c
+     where c.job_id = p_job_id and c.lease_epoch = p_lease_epoch;
+    if v_turn_seq <= v_max_seq then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+
+    insert into spawn_remote_checkpoints (
+        job_id, lease_epoch, turn_seq, node_id, snapshot_digest, tree_digest,
+        parent_snapshot_digest, context_bundle_digest, transcript_tail_digest,
+        native_session_id, source_event_id, idempotency_key, reason, summary,
+        delta_bytes, recorded_at_ms
+    ) values (
+        p_job_id, p_lease_epoch, v_turn_seq, p_node_id, v_snapshot, v_tree,
+        v_parent, v_bundle, v_tail,
+        v_native, v_src_ev, v_idem, v_reason, v_summary,
+        v_delta, v_now
+    );
+
+    -- PR#399 R2 P1 #2: pin this checkpoint's recovery graph in the D6 ref
+    -- ledger so persistent GC cannot collect the snapshot/tree/file blobs or
+    -- the bundle/tail recovery blobs. The checkpoint row's five digest
+    -- columns are additionally advertised as extra GC blob roots by
+    -- `PostgresStore::list_remote_checkpoint_gc_roots`. These direct
+    -- security-definer writes bypass the owner-only `spawn_snapshot_record` /
+    -- `spawn_ref_cas` wrappers (the gateway role may not call them); the
+    -- snapshot guard trigger only governs UPDATE/DELETE, so the INSERT is
+    -- accepted. Everything runs in this transaction: a later failure rolls
+    -- the checkpoint and its GC roots back together.
+    v_project := coalesce(
+        nullif(btrim(v_j.spec #>> '{inputs,workspace,repo}'), ''),
+        nullif(btrim(v_j.spec -> 'workspace' ->> 'repo'), ''),
+        '_remote_checkpoints'
+    );
+    -- PR#399 R6 P1-3: canonicalize the checkpoint snapshot row with the
+    -- same three-step rule as `spawn_snapshot_record`. The wire
+    -- `v_snapshot` is the gateway's V1 commit-projection digest; the same
+    -- Git commit content may already be recorded under a different digest
+    -- (a host-landed V2 commit object has different SHA-256 framing but the
+    -- same git_oid/tree/parents). The ref row and journal must name the
+    -- canonical id (`v_ref_snapshot`); the checkpoint row keeps the
+    -- gateway's own `v_snapshot`. A content collision raises 23505, which
+    -- the gateway maps to a store backend error.
+    -- PR#399 R7 P1-1: take the same snapshot-canonicalization advisory xact
+    -- lock as spawn_ref_cas / spawn_ref_land_main / spawn_snapshot_mark_collected
+    -- immediately before touching spawn_snapshots. The lock is held to commit,
+    -- so the conflict selects below and the remote-ckpt ref writes are
+    -- serialized against a concurrent live -> collected transition: a row that
+    -- mark_collected commits first is observed `collected` and rejected with
+    -- 55000 instead of anchoring a dead snapshot.
+    perform pg_advisory_xact_lock(1399957360);
+    insert into spawn_snapshots (id, git_oid, tree, parents, project, state, created_at_ms)
+    values (
+        v_snapshot,
+        v_git_oid,
+        v_tree,
+        v_parents,
+        v_project,
+        'live',
+        v_now
+    )
+    on conflict do nothing
+    returning id into v_inserted_snapshot;
+
+    if v_inserted_snapshot is not null then
+        v_ref_snapshot := v_inserted_snapshot;
+    else
+        select id, git_oid, tree, parents, state
+          into v_existing_id, v_existing_git_oid, v_existing_tree, v_existing_parents,
+               v_existing_state
+          from spawn_snapshots
+         where id = v_snapshot;
+        if found then
+            if v_existing_git_oid = v_git_oid
+               and v_existing_tree = v_tree
+               and v_existing_parents is not distinct from v_parents then
+                if v_existing_state <> 'live' then
+                    raise exception 'snapshot % is %, not live',
+                        v_existing_id, v_existing_state using errcode = '55000';
+                end if;
+                v_ref_snapshot := v_existing_id;
+            else
+                raise exception 'checkpoint snapshot % is recorded already with different content',
+                    v_snapshot using errcode = '23505';
+            end if;
+        else
+            select id, tree, parents, state
+              into v_existing_id, v_existing_tree, v_existing_parents, v_existing_state
+              from spawn_snapshots
+             where git_oid = v_git_oid;
+            if found then
+                if v_existing_tree = v_tree
+                   and v_existing_parents is not distinct from v_parents then
+                    if v_existing_state <> 'live' then
+                        raise exception 'snapshot % is %, not live',
+                            v_existing_id, v_existing_state using errcode = '55000';
+                    end if;
+                    v_ref_snapshot := v_existing_id;
+                else
+                    raise exception 'git_oid % is recorded already as snapshot % with different content',
+                        v_git_oid, v_existing_id using errcode = '23505';
+                end if;
+            else
+                raise exception 'checkpoint snapshot % conflicts with a row that is not visible',
+                    v_snapshot using errcode = '23505';
+            end if;
+        end if;
+    end if;
+
+    select s.snapshot into v_old_snapshot
+      from spawn_refs s
+     where s.project = v_project
+       and s.name = 'remote-ckpt/' || p_job_id;
+
+    insert into spawn_refs (project, name, kind, snapshot, updated_at_ms)
+    values (v_project, 'remote-ckpt/' || p_job_id, 'wip', v_ref_snapshot, v_now)
+    on conflict (project, name) do update
+       set snapshot = excluded.snapshot,
+           kind = excluded.kind,
+           updated_at_ms = excluded.updated_at_ms;
+
+    insert into spawn_ref_log (project, name, kind, old_snapshot, new_snapshot, reason, at_ms)
+    values (
+        v_project, 'remote-ckpt/' || p_job_id, 'wip',
+        v_old_snapshot, v_ref_snapshot, 'remote_checkpoint', v_now
+    )
+    returning seq into v_ref_seq;
+
+    perform spawn_node_events(jsonb_build_array(jsonb_build_object(
+        'name', v_n.name,
+        'type', 'remote_job.checkpointed',
+        'fields', jsonb_build_object(
+            'job_id', p_job_id, 'lease_epoch', p_lease_epoch, 'turn_seq', v_turn_seq,
+            'snapshot_digest', v_snapshot, 'tree_digest', v_tree, 'reason', v_reason
+        ),
+        'key', 'remote_job:' || p_job_id || ':' || p_lease_epoch || ':ckpt:' || v_turn_seq
+    )));
+
+    return jsonb_build_object(
+        'ok', true, 'dedup', false,
+        'recorded_at_ms', v_now,
+        'pubkey', v_pub, 'server_time_ms', v_now,
+        -- PR#399 R3 F2b: the gateway holds the unified refs-journal lock
+        -- across this commit and appends the matching `refs.journal` entry
+        -- using these exact fields, keeping PG `spawn_ref_log.seq` and the
+        -- CAS journal sequence aligned for GC fence verification.
+        'ref_seq', v_ref_seq,
+        'ref_project', v_project,
+        'ref_name', 'remote-ckpt/' || p_job_id,
+        'old_snapshot', v_old_snapshot,
+        -- R6 P1-3: the canonical spawn_snapshots id the ref row and log
+        -- actually name (may differ from the wire snapshot_digest when the
+        -- same Git content was first recorded under another digest).
+        'ref_snapshot', v_ref_snapshot,
+        'git_oid', v_git_oid
+    );
+end $$;
+
 -- Owner side (never granted to the gateway). The level-triggered sweep, run
 -- from the integrator's pass: a lease past its time waits `result_pending`
 -- for the configured grace window (default 30 s), then is fenced; a node
@@ -12218,6 +12749,8 @@ begin
         'spawn_node_gw_result(text, text, bigint, jsonb)',
         'spawn_node_gw_result_preflight(text, text, bigint, text)',
         'spawn_node_gw_agent_events(text, text, text, jsonb)',
+        'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
+        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)',
         'spawn_node_set_failover_policy(bigint, bigint, bigint)',
         'spawn_node_set_release(text, text, jsonb)',
         'spawn_node_clear_release()',
@@ -12241,12 +12774,17 @@ begin
         'spawn_node_gw_spec(text, text, text, jsonb)',
         'spawn_node_gw_result(text, text, bigint, jsonb)',
         'spawn_node_gw_result_preflight(text, text, bigint, text)',
-        'spawn_node_gw_agent_events(text, text, text, jsonb)'] loop
+        'spawn_node_gw_agent_events(text, text, text, jsonb)',
+        'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
+        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)'] loop
         execute format('grant execute on function %s to %I', v_function, v_role);
     end loop;
-    revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy,
-        spawn_node_release from public;
-    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy, spawn_node_release from %I', v_role);
+    -- Additive merge of PR#399 (spawn_remote_checkpoints D6 ledger) and
+    -- PR#464 (spawn_node_release auto-upgrade ledger): revoke the union of
+    -- both sides' tables from PUBLIC and from the gateway login.
+    revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints,
+        spawn_node_failover_policy, spawn_node_release from public;
+    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints, spawn_node_failover_policy, spawn_node_release from %I', v_role);
     execute format('grant select on spawn_node_failover_policy to %I', spawn_login_role('spawn_reader'));
     execute format('grant select on spawn_node_release to %I', spawn_login_role('spawn_reader'));
 end
@@ -14164,6 +14702,23 @@ create index if not exists spawn_ref_log_project_name
     on spawn_ref_log (project, name, seq);
 
 revoke all on spawn_snapshots, spawn_refs, spawn_ref_log from public;
+
+-- PR#399 R3 F2c: explicit defense-in-depth revoke of the three D6 ledger
+-- tables from this database's gateway role (`spawn_node_gateway_<db>`,
+-- resolved through `spawn_login_role` — no role is literally named
+-- `spawn_node_gateway`). The checkpoint path writes these tables only inside
+-- the security-definer `spawn_node_gw_checkpoint` function (owner rights);
+-- the gateway login itself must never read or write them directly (roles
+-- tests assert 42501). Re-runnable: REVOKE on an absent grant is a no-op.
+do $$
+declare
+    v_gw_role text := spawn_login_role('spawn_node_gateway');
+begin
+    execute format(
+        'revoke all on table spawn_snapshots, spawn_refs, spawn_ref_log from %I',
+        v_gw_role
+    );
+end $$;
 
 -- Snapshot rows are immutable except for marking an unreferenced live snapshot
 -- as collected (`live` -> `collected`). Deletes and truncates are forbidden.

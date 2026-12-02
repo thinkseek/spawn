@@ -5,7 +5,7 @@
 
 use crate::codec::{is_lower_hex, parse_decimal, sha256_hex};
 use crate::keys::{PublicKey, SigningKey, decode_signature};
-use crate::{Error, Limit, json, result};
+use crate::{Error, Limit, cas_sync, json, result};
 use spawn_cas::Digest;
 
 /// The first line of the request signing input.
@@ -36,30 +36,34 @@ pub const REQUEST_HEADERS: [&str; 5] = [
     HEADER_SIG,
 ];
 
-/// The two methods v1 has.
+/// The three HTTP methods v1 has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     /// HTTP `GET`.
     Get,
     /// HTTP `POST`.
     Post,
+    /// HTTP `PUT`.
+    Put,
 }
 
 impl Method {
-    /// Exactly `GET` or `POST`, upper case (rule 2).
+    /// Exactly `GET`, `POST`, or `PUT`, upper case (rule 2).
     pub fn parse(text: &str) -> Result<Self, Error> {
         match text {
             "GET" => Ok(Self::Get),
             "POST" => Ok(Self::Post),
+            "PUT" => Ok(Self::Put),
             _ => Err(Error::Method),
         }
     }
 
-    /// Returns the uppercase HTTP method name (`GET` or `POST`).
+    /// Returns the uppercase HTTP method name (`GET`, `POST`, or `PUT`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Put => "PUT",
         }
     }
 }
@@ -84,6 +88,27 @@ pub enum Verb {
         /// Job identifier whose execution result is being reported.
         job_id: String,
     },
+    /// `POST /node/v1/cas/have`.
+    CasHave,
+    /// `GET /node/v1/cas/objects/<sha256:64hex>?job_id=...&lease_epoch=...&kind=...`.
+    CasObjectGet {
+        /// Digest of the requested CAS object or chunk index.
+        digest: Digest,
+        /// Lease-binding query parameters.
+        query: cas_sync::CasObjectQuery,
+    },
+    /// `PUT /node/v1/cas/objects/<sha256:64hex>?job_id=...&lease_epoch=...&kind=...`.
+    CasObjectPut {
+        /// Digest of the uploaded CAS object or chunk index.
+        digest: Digest,
+        /// Lease-binding and kind query parameters.
+        query: cas_sync::CasObjectQuery,
+    },
+    /// `POST /node/v1/jobs/<job_id>/checkpoint`.
+    Checkpoint {
+        /// Job identifier reporting a durable CAS checkpoint.
+        job_id: String,
+    },
 }
 
 impl Verb {
@@ -91,7 +116,10 @@ impl Verb {
     /// route or the wrong method is a bad request.
     pub fn route(method: Method, target: &str) -> Result<Self, Error> {
         check_target(target)?;
-        let path = target.split_once('?').map_or(target, |(path, _)| path);
+        let (path, raw_query) = match target.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (target, None),
+        };
         let tail = &path[PATH_PREFIX.len()..];
         let verb = match tail {
             "enroll" => Self::Enroll,
@@ -99,15 +127,40 @@ impl Verb {
             "spec" => Self::Spec,
             "agent-events" => Self::AgentEvents,
             "registry-manifest" => Self::RegistryManifest,
+            "cas/have" => Self::CasHave,
             _ => {
                 if let Some(digest) = tail.strip_prefix("artifacts/") {
                     Self::Artifact(Digest::parse(digest).map_err(|_| Error::Target)?)
+                } else if let Some(digest_str) = tail.strip_prefix("cas/objects/") {
+                    cas_sync::check_sha256_digest(digest_str).map_err(|_| Error::Target)?;
+                    let digest = Digest::parse(digest_str).map_err(|_| Error::Target)?;
+                    match method {
+                        // Strict GET grammar (Go parity): exactly job_id +
+                        // lease_epoch, one `&`, no `kind`.
+                        Method::Get => Self::CasObjectGet {
+                            digest,
+                            query: cas_sync::CasObjectQuery::parse_get(raw_query)?,
+                        },
+                        Method::Put => Self::CasObjectPut {
+                            digest,
+                            query: cas_sync::CasObjectQuery::parse(raw_query, true)?,
+                        },
+                        Method::Post => return Err(Error::Method),
+                    }
                 } else if let Some(job_id) = tail
                     .strip_prefix("jobs/")
                     .and_then(|rest| rest.strip_suffix("/result"))
                     .filter(|job_id| is_job_id(job_id))
                 {
                     Self::Result {
+                        job_id: job_id.to_string(),
+                    }
+                } else if let Some(job_id) = tail
+                    .strip_prefix("jobs/")
+                    .and_then(|rest| rest.strip_suffix("/checkpoint"))
+                    .filter(|job_id| is_job_id(job_id))
+                {
+                    Self::Checkpoint {
                         job_id: job_id.to_string(),
                     }
                 } else {
@@ -125,7 +178,8 @@ impl Verb {
     /// Returns the HTTP method required by this verb.
     pub fn method(&self) -> Method {
         match self {
-            Self::Artifact(_) | Self::RegistryManifest => Method::Get,
+            Self::Artifact(_) | Self::RegistryManifest | Self::CasObjectGet { .. } => Method::Get,
+            Self::CasObjectPut { .. } => Method::Put,
             _ => Method::Post,
         }
     }
@@ -137,7 +191,7 @@ impl Verb {
             Self::Heartbeat => Limit::Beat.bytes(),
             Self::Spec => Limit::Spec.bytes(),
             Self::AgentEvents => Limit::AgentEvents.bytes(),
-            Self::Artifact(_) | Self::RegistryManifest => 0,
+            Self::Artifact(_) | Self::RegistryManifest | Self::CasObjectGet { .. } => 0,
             // The metadata line, its newline, the log and an agent's bundle.
             Self::Result { .. } => {
                 Limit::ResultMeta.bytes()
@@ -145,6 +199,9 @@ impl Verb {
                     + Limit::ResultLog.bytes()
                     + Limit::ResultBundle.bytes()
             }
+            Self::CasHave => Limit::CasHave.bytes(),
+            Self::CasObjectPut { .. } => Limit::CasObject.bytes(),
+            Self::Checkpoint { .. } => Limit::Checkpoint.bytes(),
         }
     }
 }
@@ -357,6 +414,9 @@ pub fn check_request<'a, 'h>(
                         Verb::Heartbeat => Limit::Beat,
                         Verb::Spec => Limit::Spec,
                         Verb::AgentEvents => Limit::AgentEvents,
+                        Verb::CasHave => Limit::CasHave,
+                        Verb::CasObjectPut { .. } => Limit::CasObject,
+                        Verb::Checkpoint { .. } => Limit::Checkpoint,
                         _ => Limit::GetBody,
                     },
                     size: body.len(),
@@ -509,5 +569,77 @@ mod tests {
         assert!(!is_clock_skewed(1_000_000, 1_120_000));
         assert!(is_clock_skewed(1_000_000, 1_120_001));
         assert!(is_clock_skewed(1_120_001, 1_000_000));
+    }
+
+    #[test]
+    fn cas_sync_routes_and_binary_put_signing_work() {
+        let hex_digest = format!("sha256:{}", "ab".repeat(32));
+        let put_target =
+            cas_sync::cas_object_path(&hex_digest, "agent-1", 2, cas_sync::CasObjectKind::Blob);
+        assert_eq!(
+            Verb::route(Method::Put, &put_target).unwrap(),
+            Verb::CasObjectPut {
+                digest: Digest::parse(&hex_digest).unwrap(),
+                query: cas_sync::CasObjectQuery {
+                    job_id: "agent-1".into(),
+                    lease_epoch: 2,
+                    kind: Some(cas_sync::CasObjectKind::Blob),
+                }
+            }
+        );
+        assert_eq!(Verb::route(Method::Post, &put_target), Err(Error::Method));
+        let get_target = format!("/node/v1/cas/objects/{hex_digest}?job_id=agent-1&lease_epoch=2");
+        assert!(matches!(
+            Verb::route(Method::Get, &get_target).unwrap(),
+            Verb::CasObjectGet { .. }
+        ));
+        assert_eq!(Verb::route(Method::Put, &get_target), Err(Error::Target));
+        assert_eq!(
+            Verb::route(Method::Post, cas_sync::CAS_HAVE_PATH).unwrap(),
+            Verb::CasHave
+        );
+        assert_eq!(
+            Verb::route(Method::Post, &cas_sync::checkpoint_path("agent-1")).unwrap(),
+            Verb::Checkpoint {
+                job_id: "agent-1".into()
+            }
+        );
+
+        let signer =
+            NodeSigner::new(SigningKey::from_seed(&[7; 32]).unwrap(), &"b".repeat(32)).unwrap();
+        let raw_binary = [0xff, 0x00, 0xfe, 0x01, 0x7f];
+        let env = signer
+            .sign(Method::Put, &put_target, 1, 1_000, &raw_binary)
+            .unwrap();
+        let hdrs = env.to_headers();
+        let checked = check_request(
+            "PUT",
+            &put_target,
+            |k| hdrs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str()),
+            &raw_binary,
+        )
+        .expect("binary PUT skips json check");
+        assert_eq!(checked.method, Method::Put);
+        assert_eq!(checked.signed_body, &raw_binary);
+        checked.verify(&signer.key.public_key()).unwrap();
+
+        let over_cas = vec![0x5a; Limit::CasObject.bytes() + 1];
+        let env_over = signer
+            .sign(Method::Put, &put_target, 2, 1_000, &over_cas)
+            .unwrap();
+        let hdrs_over = env_over.to_headers();
+        let err = check_request(
+            "PUT",
+            &put_target,
+            |k| {
+                hdrs_over
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.as_str())
+            },
+            &over_cas,
+        )
+        .unwrap_err();
+        assert_eq!(err.refusal(), crate::Refusal::TooLarge);
     }
 }

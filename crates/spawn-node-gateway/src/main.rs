@@ -32,7 +32,9 @@ use spawn_node_gateway::admin::{self, Admin, AdminToken};
 use spawn_node_gateway::config::AdminConfig;
 use spawn_node_gateway::config::{CREDENTIAL_EXIT_CODE, ConfigError, ENV_LISTEN};
 use spawn_node_gateway::http::Server;
-use spawn_node_gateway::{Config, Gateway, Settings, primary, reload, spawn, system_clock};
+use spawn_node_gateway::{
+    Config, Gateway, Settings, StagingLimits, primary, reload, spawn, system_clock,
+};
 use spawn_postgres::{ConnectOptions, PostgresStore};
 
 /// A ledger statement (and a connect) gives up after this.
@@ -123,6 +125,8 @@ fn run() -> Result<(), ConfigError> {
             public_prefix: config.public_prefix.clone(),
             artifacts: config.artifacts.clone(),
             results: config.results.clone(),
+            cas_dir: config.cas_dir.clone(),
+            staging_limits: StagingLimits::default(),
             clock: system_clock(),
             connector: Arc::new(move || {
                 PostgresStore::connect_with_options(
