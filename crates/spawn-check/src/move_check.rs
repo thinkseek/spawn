@@ -2271,14 +2271,26 @@ fn enumerate_macro_retention_candidates(
     }
     // Per-group ordered list of R-of-K index combinations; combo 0 is the
     // greedy first-R prefix that `match_head_against_base` produces.
+    //
+    // Codex High R12 Finding 6: for group coordinates at/beyond the global
+    // candidate cap only choice indices 0 and 1 are ever read — Seed 1 is
+    // `[0; G]`, Seed 2 is `[1; G]`, and Seed 3's single-flip tuples fill the
+    // 64 `seen` slots before the seed loop reaches `g_idx >= 64` (the
+    // enqueue cap below stops seeding at 64 total tuples). Materializing up
+    // to 128 length-R combos for EVERY one of G=256 duplicate groups used to
+    // allocate quadratic-ish memory before the search cap could bite; bound
+    // those tail groups to the two seed choices.
     let mut group_combos: Vec<Vec<BTreeSet<usize>>> = Vec::with_capacity(group_count);
-    for group in groups {
+    for (g_idx, group) in groups.iter().enumerate() {
+        let combo_cap = if g_idx < MACRO_RETENTION_CANDIDATE_CAP {
+            MACRO_RETENTION_GROUP_COMBO_CAP
+        } else {
+            2
+        };
         let mut combos = Vec::new();
-        for index_combo in bounded_index_combinations(
-            group.base_indices.len(),
-            group.head_slots,
-            MACRO_RETENTION_GROUP_COMBO_CAP,
-        ) {
+        for index_combo in
+            bounded_index_combinations(group.base_indices.len(), group.head_slots, combo_cap)
+        {
             let retained: BTreeSet<usize> = index_combo
                 .into_iter()
                 .map(|bit| group.base_indices[bit])
@@ -2291,12 +2303,24 @@ fn enumerate_macro_retention_candidates(
 
     let mut queue: VecDeque<Vec<usize>> = VecDeque::new();
     let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
-    let enqueue =
-        |tuple: Vec<usize>, queue: &mut VecDeque<Vec<usize>>, seen: &mut BTreeSet<Vec<usize>>| {
-            if seen.insert(tuple.clone()) {
-                queue.push_back(tuple);
-            }
-        };
+    // Enqueue one tuple under the GLOBAL cap. Returns true when the tuple was
+    // inserted into `seen`/`queue`; once `seen` already holds
+    // [`MACRO_RETENTION_CANDIDATE_CAP`] tuples no further tuple (and hence no
+    // further length-G allocation) is accepted.
+    let enqueue = |tuple: Vec<usize>,
+                   queue: &mut VecDeque<Vec<usize>>,
+                   seen: &mut BTreeSet<Vec<usize>>|
+     -> bool {
+        if seen.len() >= MACRO_RETENTION_CANDIDATE_CAP {
+            return false;
+        }
+        if seen.insert(tuple.clone()) {
+            queue.push_back(tuple);
+            true
+        } else {
+            false
+        }
+    };
 
     // Seed 1: all-prefix (the previously skipped greedy tuple).
     enqueue(vec![0usize; group_count], &mut queue, &mut seen);
@@ -2304,8 +2328,13 @@ fn enumerate_macro_retention_candidates(
     if choice_counts.iter().all(|count| *count >= 2) {
         enqueue(vec![1usize; group_count], &mut queue, &mut seen);
     }
-    // Seed 3: each single-group first flip, in group order.
+    // Seed 3: each single-group first flip, in group order. Stop as soon as
+    // the global tuple cap is full (the cap strictly bounds `seen.len()` and
+    // every queued/allocated tuple across the whole function to <= 64).
     for g_idx in 0..group_count {
+        if seen.len() >= MACRO_RETENTION_CANDIDATE_CAP {
+            break;
+        }
         if choice_counts[g_idx] >= 2 {
             let mut flip = vec![0usize; group_count];
             flip[g_idx] = 1;
@@ -2335,8 +2364,13 @@ fn enumerate_macro_retention_candidates(
             break;
         }
         // BFS expansion: one-step increment of each coordinate. Seeds already
-        // cover the `1` neighbors; `seen` suppresses duplicates.
+        // cover the `1` neighbors; `seen` suppresses duplicates. Break the
+        // coordinate walk immediately once the global cap is full so no
+        // neighbor tuples are even cloned.
         for g_idx in 0..group_count {
+            if seen.len() >= MACRO_RETENTION_CANDIDATE_CAP {
+                break;
+            }
             if tuple[g_idx] + 1 < choice_counts[g_idx] {
                 let mut neighbor = tuple.clone();
                 neighbor[g_idx] += 1;
@@ -5640,7 +5674,7 @@ fn macro_boundary_inline_mod_violations(
 /// themselves are excluded (their rule bodies are opaque token templates, not
 /// invocations at the enclosing scope).
 ///
-/// Resolution modeling (Codex High R11 F3):
+/// Resolution modeling (Codex High R11 F3; Codex High R13 R12 Findings 1+2):
 /// - Only UNQUALIFIED single-segment paths are collected. `other::m!()`,
 ///   `crate::m!()` and leading-colon `::m!()` do not textually refer to a
 ///   bare top-level `macro_rules! m` in the enclosing module, so reducing the
@@ -5652,10 +5686,32 @@ fn macro_boundary_inline_mod_violations(
 ///   before the definition or after the scope exits still resolve to the
 ///   outer binding and are collected. `#[macro_use]` inline modules publish
 ///   their rules into the enclosing frame.
+/// - A `macro_rules!` / `#[macro_use] mod` carrying ANY configuration gate
+///   (`#[cfg(...)]` or a cfg-introducing `#[cfg_attr(...)]`) does NOT create
+///   a definite shadow: when the predicate is false the item is absent and
+///   the outer binding remains live (Codex High R12 Finding 1).
+/// - Macro argument token streams are opaque to `syn`'s visitor, so nested
+///   calls such as `assert_eq!(m!(), 1)` and `outer!(inner!(m!()))` are
+///   scanned recursively (Codex High R12 Finding 2).
 struct MacroInvocationNameCollector {
     names: Vec<String>,
     scopes: Vec<BTreeSet<String>>,
 }
+
+/// Rust control-flow keywords whose token pattern `Ident ! Group` is unary
+/// negation / syntax rather than a macro invocation (`if !(cond)`,
+/// `return !(x)`, ...). These must never be collected as macro names.
+const MACRO_TOKEN_SYNTAX_KEYWORDS: &[&str] = &[
+    "macro_rules",
+    "if",
+    "while",
+    "match",
+    "return",
+    "break",
+    "in",
+    "yield",
+    "else",
+];
 
 impl MacroInvocationNameCollector {
     fn new() -> Self {
@@ -5667,6 +5723,92 @@ impl MacroInvocationNameCollector {
 
     fn name_is_shadowed(&self, name: &str) -> bool {
         self.scopes.iter().any(|frame| frame.contains(name))
+    }
+
+    /// Record one unqualified invocation name at the current lexical scope,
+    /// honoring the shadow stack and deduplicating repeated mentions.
+    fn record_name(&mut self, name: &str) {
+        if MACRO_TOKEN_SYNTAX_KEYWORDS.contains(&name) {
+            return;
+        }
+        if !self.name_is_shadowed(name) && !self.names.iter().any(|existing| existing == name) {
+            self.names.push(name.to_string());
+        }
+    }
+
+    /// Recursively scan an opaque macro argument token stream for nested
+    /// macro invocations (Codex High R12 Finding 2).
+    ///
+    /// The flat token walk recognizes three shapes at each index:
+    /// 1. a nested `macro_rules! <ident> <Group>` template — its rule body is
+    ///    a template and is skipped entirely (never walked, never inserted
+    ///    into a scope);
+    /// 2. a macro invocation `Ident ! Alone Group` (all of `m!(...)`,
+    ///    `m![...]`, `m!{...}` tokenize this way), excluding control-flow
+    ///    keyword forms such as `if !(cond)`;
+    /// 3. qualification via an immediately preceding `::` pair
+    ///    (`other::m!()`, `crate::m!()`, `::m!()`), which is not a bare
+    ///    reference to an enclosing top-level binding.
+    ///
+    /// Every `Group` stream is recursed into in order so calls nested inside
+    /// macro arguments are reached.
+    fn collect_token_stream_macro_invocations(&mut self, stream: TokenStream) {
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        let mut i = 0usize;
+        while i < trees.len() {
+            if Self::is_macro_rules_template_header(&trees, i) {
+                // Skip `macro_rules ! Ident Group` wholesale: the Group is
+                // the rule template and must not be scanned as call sites.
+                i += 4;
+                continue;
+            }
+            if let Some(name) = Self::macro_invocation_ident_at(&trees, i) {
+                let qualified = i >= 2
+                    && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == ':' && p.spacing() == proc_macro2::Spacing::Joint)
+                    && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == ':' && p.spacing() == proc_macro2::Spacing::Alone);
+                if !qualified {
+                    self.record_name(&name.to_string());
+                }
+            }
+            if let TokenTree::Group(group) = &trees[i] {
+                self.collect_token_stream_macro_invocations(group.stream());
+            }
+            i += 1;
+        }
+    }
+
+    /// True when `trees[i..i+4]` is the header of a nested
+    /// `macro_rules! name { ... }` template.
+    fn is_macro_rules_template_header(trees: &[TokenTree], i: usize) -> bool {
+        let Some(TokenTree::Ident(kw)) = trees.get(i) else {
+            return false;
+        };
+        if kw != "macro_rules" {
+            return false;
+        }
+        let Some(TokenTree::Punct(bang)) = trees.get(i + 1) else {
+            return false;
+        };
+        if bang.as_char() != '!' || bang.spacing() != proc_macro2::Spacing::Alone {
+            return false;
+        }
+        matches!(trees.get(i + 2), Some(TokenTree::Ident(_)))
+            && matches!(trees.get(i + 3), Some(TokenTree::Group(_)))
+    }
+
+    /// Return the invocation name when `trees[i]` starts an
+    /// `Ident ! Alone Group` macro invocation at this stream level.
+    fn macro_invocation_ident_at(trees: &[TokenTree], i: usize) -> Option<proc_macro2::Ident> {
+        let TokenTree::Ident(ident) = trees.get(i)? else {
+            return None;
+        };
+        let TokenTree::Punct(bang) = trees.get(i + 1)? else {
+            return None;
+        };
+        if bang.as_char() != '!' || bang.spacing() != proc_macro2::Spacing::Alone {
+            return None;
+        }
+        matches!(trees.get(i + 2), Some(TokenTree::Group(_))).then(|| ident.clone())
     }
 }
 
@@ -5680,14 +5822,22 @@ impl<'ast> Visit<'ast> for MacroInvocationNameCollector {
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let macro_use = node
+        // `#[macro_use] mod m { macro_rules! x { ... } }` publishes the
+        // rules into the enclosing scope: let definitions land in the
+        // current top frame instead of a private module frame. A cfg gate
+        // on the module (direct `#[cfg(...)]` or a cfg-introducing
+        // `#[cfg_attr(...)]`) makes the publication conditional: when the
+        // gate is false the module and its rules are absent, so it must not
+        // shadow the outer binding (Codex High R12 Finding 1). A gated
+        // `#[cfg(any())] #[macro_use] mod inner { ... }` therefore gets a
+        // private frame that is popped after the body is visited and cannot
+        // leak or shadow `m` at the enclosing call site.
+        let publish_macro_use = node
             .attrs
             .iter()
-            .any(|attr| attr.path().is_ident("macro_use"));
-        if macro_use {
-            // `#[macro_use] mod m { macro_rules! x { ... } }` publishes the
-            // rules into the enclosing scope: let definitions land in the
-            // current top frame instead of a private module frame.
+            .any(|attr| attr.path().is_ident("macro_use"))
+            && !has_any_cfg_attr(&node.attrs);
+        if publish_macro_use {
             visit::visit_item_mod(self, node);
         } else {
             self.scopes.push(BTreeSet::new());
@@ -5700,24 +5850,32 @@ impl<'ast> Visit<'ast> for MacroInvocationNameCollector {
         // A `macro_rules! name { ... }` item DEFINES a rule in the active
         // lexical frame; its token body is a template and must not be walked
         // as enclosing-scope invocations.
-        if item_mac.mac.path.is_ident("macro_rules") {
-            if let (Some(ident), Some(frame)) = (&item_mac.ident, self.scopes.last_mut()) {
-                frame.insert(ident.to_string());
-            }
+        if !item_mac.mac.path.is_ident("macro_rules") {
+            visit::visit_item_macro(self, item_mac);
             return;
         }
-        visit::visit_item_macro(self, item_mac);
+        // A configuration-gated local definition is not a definite shadow:
+        // if the cfg predicate is false the outer binding stays live (Codex
+        // High R12 Finding 1). Only an ungated rule inserts its name into the
+        // active frame.
+        if has_any_cfg_attr(&item_mac.attrs) {
+            return;
+        }
+        if let (Some(ident), Some(frame)) = (&item_mac.ident, self.scopes.last_mut()) {
+            frame.insert(ident.to_string());
+        }
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         let unqualified = mac.path.leading_colon.is_none() && mac.path.segments.len() == 1;
         if unqualified {
             let name = mac.path.segments[0].ident.to_string();
-            if name != "macro_rules" && !self.name_is_shadowed(&name) && !self.names.contains(&name)
-            {
-                self.names.push(name);
-            }
+            self.record_name(&name);
         }
+        // Codex High R12 Finding 2: syn does not visit macro token streams,
+        // so recursively scan the arguments for nested invocations before
+        // delegating (the default visitor only walks the path).
+        self.collect_token_stream_macro_invocations(mac.tokens.clone());
         visit::visit_macro(self, mac);
     }
 }
@@ -5946,6 +6104,29 @@ fn macro_boundary_kept_rank_violations(
             // this source; imported/other-file macros are outside this gate.
             let Some(base_binding) = nearest_preceding_macro_binding(&base_sequence, b_idx, &name)
             else {
+                // Codex High R12 Finding 3: the call had NO preceding
+                // top-level `macro_rules! name` in base (the definition sat
+                // later, or only a same-named local/conditional binding
+                // existed). Moving an unrelated EARLIER rule out can preserve
+                // the raw rank while a retained `macro_rules! name` moves
+                // ahead of the call in head and newly shadows its binding.
+                // The retained-slot zip still passes (retained rule order is
+                // preserved), so the old `continue` missed the crossing. When
+                // head now has a preceding binding, reject in BOTH retention
+                // modes (this branch is mode-independent).
+                if let Some(head_binding) =
+                    nearest_preceding_macro_binding(&head_sequence, h_idx, &name)
+                {
+                    violations.push(MoveViolation {
+                        location: "head".to_string(),
+                        message: format!(
+                            "kept item `{}` invokes macro `{name}` which had no preceding top-level \
+                             `macro_rules! {name}` definition in base, but is newly shadowed at head \
+                             position {head_binding}; crossed a `macro_rules!` boundary",
+                            base_entry.label
+                        ),
+                    });
+                }
                 continue;
             };
             if base_macro_retained.get(&base_binding) != Some(&true) {
@@ -8345,6 +8526,488 @@ mod r12_move_check_unit_tests {
             bad.iter()
                 .any(|v| v.message.contains("crossed a `macro_rules!` boundary")),
             "the [0,0] prefix assignment must cross an A-vs-B macro boundary: {bad:#?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod r13_move_check_unit_tests {
+    //! Codex High R13 (PR #409, R12 review) regression tests for the six R12
+    //! findings closed by the R13 implementation round:
+    //! - F1: configuration-gated local `macro_rules!` / gated
+    //!   `#[macro_use] mod` must NOT create a definite lexical shadow;
+    //! - F2: nested macro invocations inside opaque macro argument token
+    //!   streams (`assert_eq!(m!(), 1)`, `outer!(inner!(m!()))`) are
+    //!   collected, while qualified paths and control-flow `if !` are not;
+    //! - F3: a call with no preceding base binding that is newly shadowed by
+    //!   a retained head definition is rejected in BOTH retention modes even
+    //!   when the raw macro rank is preserved;
+    //! - F6: the retention BFS enforces the global 64-candidate cap across
+    //!   256 duplicate groups without materializing tail combo lists.
+    use super::*;
+
+    fn r13_ctx(
+        source: &str,
+        base: &str,
+        head: &str,
+        added: &[(&str, &str)],
+        tree: &[&str],
+    ) -> MoveCheckReport {
+        let tree_paths: Vec<String> = tree.iter().map(ToString::to_string).collect();
+        verify_pure_move_with_context(source, base, head, added, Some(&tree_paths), None)
+    }
+
+    fn r13_names_of_probe(body: &str) -> Vec<String> {
+        let src = format!("fn r13_probe() {{\n{body}\n}}");
+        let file = syn::parse_file(&src).expect("r13 probe parses");
+        let item = file.items.into_iter().next().expect("probe has one item");
+        macro_invocation_names(&item)
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 1: cfg-gated shadowing definitions are not definite shadows.
+    // ------------------------------------------------------------------
+
+    const R13_F1_OUTER: &str = "macro_rules! r13_f1_m {\n    () => { 1 };\n}\n";
+
+    const R13_F1_GATED_DIRECT: &str =
+        "#[cfg(any())]\n    macro_rules! r13_f1_m {\n        () => { 9 };\n    }\n    r13_f1_m!();";
+
+    const R13_F1_GATED_CFG_ATTR: &str = "#[cfg_attr(unix, cfg(any()))]\n    macro_rules! r13_f1_m {\n        () => { 9 };\n    }\n    r13_f1_m!();";
+
+    const R13_F1_GATED_MACRO_USE: &str = "#[cfg(any())]\n    #[macro_use]\n    mod r13_f1_inner {\n        macro_rules! r13_f1_m {\n            () => { 9 };\n        }\n    }\n    r13_f1_m!();";
+
+    const R13_F1_UNCONDITIONAL_ALLOW: &str = "#[allow(unused_macros)]\n    macro_rules! r13_f1_m {\n        () => { 9 };\n    }\n    r13_f1_m!();";
+
+    const R13_F1_PUBLISH_MACRO_USE: &str = "#[macro_use]\n    mod r13_f1_inner {\n        macro_rules! r13_f1_m {\n            () => { 9 };\n        }\n    }\n    r13_f1_m!();";
+
+    #[test]
+    fn r13_f1_gated_definitions_do_not_shadow_at_collector() {
+        // A direct `#[cfg(any())]` gate makes the local rule conditional:
+        // the call still binds the outer top-level `r13_f1_m`.
+        assert_eq!(
+            r13_names_of_probe(R13_F1_GATED_DIRECT),
+            vec!["r13_f1_m".to_string()],
+            "direct cfg-gated macro_rules must not insert a shadow frame"
+        );
+
+        // A cfg-introducing `#[cfg_attr(unix, cfg(any()))]` gate is detected
+        // by the recursive cfg-payload classifier.
+        assert_eq!(
+            r13_names_of_probe(R13_F1_GATED_CFG_ATTR),
+            vec!["r13_f1_m".to_string()],
+            "cfg_attr-introduced cfg gate must not insert a shadow frame"
+        );
+
+        // A gated `#[macro_use] mod` gets a private frame that is popped
+        // after the module body; its rules must not publish to the call site.
+        assert_eq!(
+            r13_names_of_probe(R13_F1_GATED_MACRO_USE),
+            vec!["r13_f1_m".to_string()],
+            "gated #[macro_use] module must not publish its rules"
+        );
+
+        // Positive controls: an UNGATED local rule (even with an allow lint
+        // attribute) shadows, and an ungated `#[macro_use]` module publishes.
+        assert!(
+            r13_names_of_probe(R13_F1_UNCONDITIONAL_ALLOW).is_empty(),
+            "an unconditional local macro_rules must still shadow"
+        );
+        assert!(
+            r13_names_of_probe(R13_F1_PUBLISH_MACRO_USE).is_empty(),
+            "an ungated #[macro_use] module must still publish its rules"
+        );
+    }
+
+    fn r13_f1_report(shape: &str) -> MoveCheckReport {
+        let base =
+            format!("{R13_F1_OUTER}pub fn r13_f1_keep() -> u32 {{\n    {shape}\n    2\n}}\n");
+        let head =
+            format!("mod moved;\n\npub fn r13_f1_keep() -> u32 {{\n    {shape}\n    2\n}}\n");
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", R13_F1_OUTER)];
+        r13_ctx("src/lib.rs", &base, &head, &added, &tree)
+    }
+
+    #[test]
+    fn r13_f1_gated_shadow_shapes_with_outer_moved_rejected() {
+        // End-to-end Codex R12 Finding 1: the outer `r13_f1_m` is moved into
+        // src/moved.rs while the kept fn's only same-named local binding is
+        // cfg-conditional (absent when the gate is false). The invocation
+        // therefore textually binds the moved outer rule and the move must be
+        // rejected for all three gate spellings.
+        for shape in [
+            R13_F1_GATED_DIRECT,
+            R13_F1_GATED_CFG_ATTR,
+            R13_F1_GATED_MACRO_USE,
+        ] {
+            let report = r13_f1_report(shape);
+            assert!(
+                !report.ok,
+                "gated-shadow shape must be rejected (shape={shape:?}): {:#?}",
+                report.violations
+            );
+            assert!(
+                report.violations.iter().any(|v| {
+                    v.message.contains("moved out")
+                        || v.message.contains("newly shadowed")
+                        || v.message.contains("boundary")
+                        || v.message.contains("macro_rules!")
+                }),
+                "rejection must attribute the call to the moved outer macro \
+                 (shape={shape:?}): {:#?}",
+                report.violations
+            );
+        }
+    }
+
+    #[test]
+    fn r13_f1_unconditional_local_shadow_extraction_accepted() {
+        // The positive control: a definite unconditional local rule shadows
+        // the moved outer name inside the kept fn, so moving the outer macro
+        // out is identity-preserving and the full pipeline accepts.
+        let report = r13_f1_report(R13_F1_UNCONDITIONAL_ALLOW);
+        assert!(
+            report.ok,
+            "unconditional local shadow must pass end-to-end: {:#?}",
+            report.violations
+        );
+        assert_eq!(
+            report.moved_items, 1,
+            "only the outer r13_f1_m moves: {report:?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 2: recursive scanning of opaque macro argument token streams.
+    // ------------------------------------------------------------------
+
+    const R13_F2_M: &str = "macro_rules! r13_f2_m {\n    () => { 1 };\n}\n";
+
+    const R13_F2_NESTED_ASSERT: &str = "assert_eq!(r13_f2_m!(), 1);";
+
+    const R13_F2_NESTED_DEEP: &str = "outer!(inner!(r13_f2_m!()));";
+
+    const R13_F2_GATED_BEFORE_ASSERT: &str = "#[cfg(any())]\n    macro_rules! r13_f2_m {\n        () => { 9 };\n    }\n    assert_eq!(r13_f2_m!(), 1);";
+
+    const R13_F2_QUALIFIED_NESTED: &str = "assert_eq!(other::r13_f2_m!(), 1);";
+
+    const R13_F2_LOCAL_SHADOW_NESTED: &str =
+        "macro_rules! r13_f2_m {\n        () => { 1 };\n    }\n    assert_eq!(r13_f2_m!(), 1);";
+
+    const R13_F2_IF_KEYWORD: &str = "assert_eq!(if !(true) { 1 } else { 2 }, 1);";
+
+    #[test]
+    fn r13_f2_nested_token_stream_invocations_collected() {
+        // `assert_eq!(m!(), 1)`: the nested `m!()` lives in assert_eq's opaque
+        // token stream and must be discovered by the recursive scan.
+        let names = r13_names_of_probe(R13_F2_NESTED_ASSERT);
+        assert!(
+            names.contains(&"assert_eq".to_string()) && names.contains(&"r13_f2_m".to_string()),
+            "nested call inside assert_eq args must be collected: {names:?}"
+        );
+
+        // Deeply nested `outer!(inner!(m!()))` collects every level.
+        let names = r13_names_of_probe(R13_F2_NESTED_DEEP);
+        for expected in ["outer", "inner", "r13_f2_m"] {
+            assert!(
+                names.contains(&expected.to_string()),
+                "deeply nested `{expected}!` must be collected: {names:?}"
+            );
+        }
+
+        // A gated local rule before the assert does not shadow, so the nested
+        // m call still binds the outer top-level name.
+        let names = r13_names_of_probe(R13_F2_GATED_BEFORE_ASSERT);
+        assert!(
+            names.contains(&"r13_f2_m".to_string()),
+            "gated local before nested assert must not hide m: {names:?}"
+        );
+
+        // Qualified nested paths are not bare references to the top-level m.
+        let names = r13_names_of_probe(R13_F2_QUALIFIED_NESTED);
+        assert!(
+            !names.contains(&"r13_f2_m".to_string()),
+            "qualified `other::m!()` must not collect bare m: {names:?}"
+        );
+        assert!(
+            names.contains(&"assert_eq".to_string()),
+            "the outer assert_eq itself is still collected: {names:?}"
+        );
+
+        // An unconditional local rule shadows the nested m call.
+        let names = r13_names_of_probe(R13_F2_LOCAL_SHADOW_NESTED);
+        assert!(
+            !names.contains(&"r13_f2_m".to_string()),
+            "a preceding local macro_rules must shadow the nested m: {names:?}"
+        );
+
+        // `if !(cond)` tokenizes as `Ident ! Group` but is control-flow
+        // syntax, never a macro invocation named `if`.
+        let names = r13_names_of_probe(R13_F2_IF_KEYWORD);
+        assert!(
+            !names.contains(&"if".to_string()),
+            "`if !(...)` must not be collected as a macro named if: {names:?}"
+        );
+        assert!(
+            names.contains(&"assert_eq".to_string()),
+            "the enclosing assert_eq is collected: {names:?}"
+        );
+    }
+
+    fn r13_f2_report(shape: &str) -> MoveCheckReport {
+        let base = format!("{R13_F2_M}pub fn r13_f2_keep() -> u32 {{\n    {shape}\n    2\n}}\n");
+        let head =
+            format!("mod moved;\n\npub fn r13_f2_keep() -> u32 {{\n    {shape}\n    2\n}}\n");
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", R13_F2_M)];
+        r13_ctx("src/lib.rs", &base, &head, &added, &tree)
+    }
+
+    #[test]
+    fn r13_f2_nested_calls_to_moved_macro_rejected() {
+        for shape in [
+            R13_F2_NESTED_ASSERT,
+            R13_F2_NESTED_DEEP,
+            R13_F2_GATED_BEFORE_ASSERT,
+        ] {
+            let report = r13_f2_report(shape);
+            assert!(
+                !report.ok,
+                "nested call to the moved macro must be rejected (shape={shape:?}): \
+                 {:#?}",
+                report.violations
+            );
+            assert!(
+                report.violations.iter().any(|v| {
+                    v.message.contains("moved out")
+                        || v.message.contains("newly shadowed")
+                        || v.message.contains("boundary")
+                }),
+                "the rejection must name the macro boundary/moved binding \
+                 (shape={shape:?}): {:#?}",
+                report.violations
+            );
+        }
+    }
+
+    #[test]
+    fn r13_f2_nested_control_controls_accepted() {
+        for shape in [
+            R13_F2_QUALIFIED_NESTED,
+            R13_F2_LOCAL_SHADOW_NESTED,
+            R13_F2_IF_KEYWORD,
+        ] {
+            let report = r13_f2_report(shape);
+            assert!(
+                report.ok,
+                "qualified / locally-shadowed / control-flow nested shapes must \
+                 pass (shape={shape:?}): {:#?}",
+                report.violations
+            );
+            assert_eq!(
+                report.moved_items, 1,
+                "only the outer r13_f2_m moves (shape={shape:?}): {report:?}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 3: newly-shadowed call with no preceding base binding.
+    // ------------------------------------------------------------------
+
+    const R13_F3_UNRELATED: &str = "macro_rules! r13_f3_unrelated {\n    () => { 0 };\n}\n";
+    const R13_F3_OUTER: &str = "macro_rules! r13_f3_outer_m {\n    () => { 1 };\n}\n";
+
+    fn r13_f3_kept_fn() -> String {
+        "pub fn r13_f3_kept() -> u32 {\n    r13_f3_outer_m!();\n    2\n}\n".to_string()
+    }
+
+    /// Base order: unrelated U (slot 0), kept K (slot 1, calls outer_m),
+    /// outer_m O (slot 2, defined AFTER the call).
+    fn r13_f3_base() -> String {
+        format!("{R13_F3_UNRELATED}{}\n{R13_F3_OUTER}", r13_f3_kept_fn())
+    }
+
+    /// Bad head order: `mod moved;`, then O moved AHEAD of K (the moved U is
+    /// the added file). Raw ranks for K are preserved (base rank 1 from U;
+    /// head rank 1 from O), so only the new-shadow branch catches the cross.
+    fn r13_f3_head_bad() -> String {
+        format!("mod moved;\n\n{R13_F3_OUTER}{}", r13_f3_kept_fn())
+    }
+
+    /// Good head order: K stays BEFORE O exactly as in base; U is extracted.
+    fn r13_f3_head_good() -> String {
+        format!("mod moved;\n\n{}\n{R13_F3_OUTER}", r13_f3_kept_fn())
+    }
+
+    #[test]
+    fn r13_f3_newly_shadowed_call_rejected_in_both_modes() {
+        let base = r13_f3_base();
+        let head_bad = r13_f3_head_bad();
+
+        for retention in [None, Some(MacroRetentionCandidate::default())] {
+            let violations =
+                macro_boundary_kept_rank_violations(&base, &head_bad, retention.as_ref());
+            assert!(
+                violations
+                    .iter()
+                    .any(|v| v.message.contains("newly shadowed")
+                        && v.message.contains("crossed a `macro_rules!` boundary")),
+                "the bad head order must raise the new-shadow crossing in \
+                 retention={retention:?}: {violations:#?}"
+            );
+        }
+
+        // An explicit assignment retaining O (base slot 2) and removing U
+        // (base slot 0) exercises the same mode-independent branch.
+        let explicit = MacroRetentionCandidate {
+            forced_retained: BTreeSet::from([2]),
+            forced_removed: BTreeSet::from([0]),
+        };
+        let violations = macro_boundary_kept_rank_violations(&base, &head_bad, Some(&explicit));
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.message.contains("newly shadowed")),
+            "explicit retention must still report the new-shadow crossing: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r13_f3_order_preserved_control_checker_contract() {
+        let base = r13_f3_base();
+        let head_good = r13_f3_head_good();
+
+        // Greedy raw mode sees the expected rank veto (base K rank 1 from U
+        // vs head K rank 0 before O) but must NOT raise the new-shadow branch
+        // (no preceding head binding for outer_m at K's position).
+        let greedy = macro_boundary_kept_rank_violations(&base, &head_good, None);
+        assert!(
+            greedy
+                .iter()
+                .any(|v| v.message.contains("crossed a `macro_rules!` boundary")),
+            "the good order still triggers the raw rank veto that opens \
+             adjusted adjudication: {greedy:#?}"
+        );
+        assert!(
+            !greedy.iter().any(|v| v.message.contains("newly shadowed")),
+            "the preserved K-before-O order must not be a new-shadow crossing: {greedy:#?}"
+        );
+
+        // The default retention candidate falls back to first-fit pairing
+        // (U moved out, O retained); adjusted ranks balance and the checker
+        // is clean.
+        let adjusted = macro_boundary_kept_rank_violations(
+            &base,
+            &head_good,
+            Some(&MacroRetentionCandidate::default()),
+        );
+        assert!(
+            adjusted.is_empty(),
+            "the order-preserving control must be checker-clean under adjusted \
+             ranks: {adjusted:#?}"
+        );
+    }
+
+    #[test]
+    fn r13_f3_exact_codex_repro_end_to_end() {
+        let base = r13_f3_base();
+        let head_bad = r13_f3_head_bad();
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", R13_F3_UNRELATED)];
+
+        let report = r13_ctx("src/lib.rs", &base, &head_bad, &added, &tree);
+        assert!(
+            !report.ok,
+            "the exact Codex R12 F3 repro (unrelated U moved out, O pulled \
+             ahead of the calling K) must be rejected: {:#?}",
+            report.violations
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.message.contains("newly shadowed")),
+            "the end-to-end report must carry the new-shadow violation: {:#?}",
+            report.violations
+        );
+
+        // The order-preserving head (K before O) with the same moved U passes.
+        let head_good = r13_f3_head_good();
+        let good = r13_ctx("src/lib.rs", &base, &head_good, &added, &tree);
+        assert!(
+            good.ok,
+            "the K-before-O preserved order must pass end-to-end: {:#?}",
+            good.violations
+        );
+        assert_eq!(good.moved_items, 1, "only U moves: {good:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 6: the global 64-candidate cap bounds a 256-group BFS.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r13_f6_bfs_strict_global_cap_g256() {
+        // 256 disjoint 2-of-1 duplicate groups (base slots 2g/2g+1). Every
+        // group has exactly the two seed choices (prefix retain 2g, suffix
+        // retain 2g+1). Seed construction fills `seen` to exactly 64
+        // ([0;G], [1;G], then 62 single flips), so emission must yield exactly
+        // CAP candidates and never clone length-G neighbors.
+        let groups: Vec<DuplicateMacroGroup> = (0..256)
+            .map(|g| DuplicateMacroGroup {
+                base_indices: vec![2 * g, 2 * g + 1],
+                head_slots: 1,
+            })
+            .collect();
+
+        let start = std::time::Instant::now();
+        let candidates = enumerate_macro_retention_candidates(&groups);
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            candidates.len(),
+            MACRO_RETENTION_CANDIDATE_CAP,
+            "the global cap must yield exactly 64 candidates for G=256"
+        );
+
+        // Every candidate is a well-formed partition of all 512 base slots:
+        // exactly one member of each pair is forced retained and the other
+        // forced removed.
+        for candidate in &candidates {
+            assert_eq!(candidate.forced_retained.len(), 256);
+            assert_eq!(candidate.forced_removed.len(), 256);
+            assert!(
+                candidate
+                    .forced_retained
+                    .is_disjoint(&candidate.forced_removed)
+            );
+            for g in 0..256usize {
+                let even = 2 * g;
+                let odd = 2 * g + 1;
+                let even_retained = candidate.forced_retained.contains(&even);
+                let odd_retained = candidate.forced_retained.contains(&odd);
+                assert!(
+                    even_retained != odd_retained,
+                    "group {g} must retain exactly one of slots {even}/{odd}: {candidate:?}"
+                );
+                assert_eq!(
+                    candidate.forced_removed.contains(&even),
+                    !even_retained,
+                    "the non-retained slot must be forced removed"
+                );
+                assert_eq!(
+                    candidate.forced_removed.contains(&odd),
+                    !odd_retained,
+                    "the non-retained slot must be forced removed"
+                );
+            }
+        }
+
+        assert!(
+            elapsed.as_millis() < 5_000,
+            "the capped 256-group enumeration must stay near-instant: {elapsed:?}"
         );
     }
 }
