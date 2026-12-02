@@ -51,7 +51,12 @@ import type {
 } from "../../featuresGraph";
 import type { FeatureTruthResponse } from "../../featureCoverage";
 import { featureTruthSummaryFor, purityCodeLabel } from "../../featureCoverage";
-import { RELATION_META, getSharedCoOwners, mindMapNodeTitle } from "../../featuresGraph";
+import {
+  RELATION_META,
+  getSharedCoOwners,
+  isHierarchyRedundantRelation,
+  mindMapNodeTitle,
+} from "../../featuresGraph";
 import { FOCUS_RING, cx, tr, useLocale } from "../ui";
 
 export interface FeatureInspectorProps {
@@ -219,8 +224,12 @@ function FeatureDetailBody({
   onSelectNode: (nodeId: string) => void;
   onOpenSession: (sessionId: string) => void;
 }) {
-  const outgoing = relationIndex.outgoing[feature.id] ?? [];
-  const incoming = relationIndex.incoming[feature.id] ?? [];
+  const outgoing = (relationIndex.outgoing[feature.id] ?? []).filter(
+    (rel) => !isHierarchyRedundantRelation(tree, feature.id, rel),
+  );
+  const incoming = (relationIndex.incoming[feature.id] ?? []).filter(
+    (rel) => !isHierarchyRedundantRelation(tree, rel.source, { kind: rel.kind, target: feature.id }),
+  );
   const newest = newestTask(feature);
   const parentNode = feature.parent ? tree.nodes[feature.parent] : null;
   const childIds = tree.nodes[feature.id]?.children ?? [];

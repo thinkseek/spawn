@@ -20,6 +20,23 @@ Spawn 不实现：Agent 框架、提示工程、文件系统、状态机引擎�
 
 `spawn serve` 提供 Thin Web + PWA 控制面（生产部署拆分运行：`spawn-core.service` 经 `%t/spawn/core.sock` 提供本地 UDS IPC，`spawn-node-edge.service` 对外承载 HTTP/SSE 与外置 PWA 资源；直接启动 HTTP 模式时默认绑 127.0.0.1，非回环地址必须设 `SPAWN_SERVE_TOKEN`；`SPAWN_SERVE_OPEN_NETWORKS` 列出的内网网段内、以该网段 IP 地址访问的客户端免 token）：`docs/api.md` / `ROUTES` 表内含 34 个 GET 路由模式和 9 个 POST 路由，另加 2 个契约锁定的表外只读 `GET|HEAD` 端点（`/api/features/truth` 与 `/api/episodes`，均在 `reads` 池以 `spawn_reader` 执行、非 `GET|HEAD` 返回 `405 Allow: GET`，见 [spawn-ipc-v1.md](./spawn-ipc-v1.md)）。GET 包括看板、事件查询、`GET /api/stream` 的 SSE 实时事件流、`#/grading` 视图（分级矩阵与 `/api/episodes` 控制流回放面板），以及把任务、落地、验证和部署分成 planned / implemented / verified / live 四态并由 `/api/features/truth` 提供真实代码依赖/纯度校验的能力图（`/api/features`、`#/features`，见 [feature-map.md](./feature-map.md)）。浏览器侧 `web/src/e2e.ts` 实现纯 WebCrypto `spawn-e2e-v2` 端到端密封信道（仅依赖标准 `crypto.subtle`）。POST 中 7 个是人的写入，都以 `spawn_human` 登录调用对应的 `spawn_human_*` 函数：对会话的输入、按键、给 supervisor 的消息、对审批提示的回答（`spawn_human_input`、`spawn_human_key`、`spawn_human_master_message`）经 `spawn_submit` 提交 principal 为 `human` 的命令；停滞 worker 的重启与改派（`spawn_human_task`）调用 `spawn_task_restart_as` / `spawn_task_reassign_as`，写 `task.restarted` 等控制记录，`by` 为 `human`；停摆任务的恢复（`spawn_human_resume`）写一条 `mission.resumed` 记录。另 2 个是能力图的重新扫描与文件关联。完整路由表、方法与 CLI 对应见 [api.md](./api.md)（`serve.rs` 与 `spawn_ipc_v1.rs` 契约测试保持一致）。发给 agent 会话的命令仍只经 `spawn_submit` 入队、由 Bridge 执行。
 
+## 1.5 核心架构实体与职责边界
+
+系统按五层控制/数据流清晰划分为八个核心运行时实体（Web 控制台 `#/features` 的“架构”视图直接映射并实时统计这些实体及其子能力状态）：
+
+| 层级 | 架构实体 | 载体组件 | 核心职责 | 明确边界（不负责） |
+| --- | --- | --- | --- | --- |
+| 1. 交互与接入 | 网页控制台与边缘接入 | `spawn-node-edge` · Thin Web/PWA · `spawn-e2e-v2` | 承接多端网页控制台、SSE 实时推送与浏览器端到端加密通信 | 只通过控制面接口读写投影与提交指令，不直连主数据库，不在前端持有状态真相 |
+| 1. 交互与接入 | 控制面服务与命令行 | `spawn` CLI · `spawn serve`（HTTP / UDS IPC） | 统一 CLI 分发与控制面读写路由，从账本读取只读投影并做人工指令幂等入队 | 仅通过事件账本与命令队列交互，不直接调用编排器或拉起隔离沙箱 |
+| 2. 编排与治理 | 主循环与任务编排器 | `spawn loop` · Bridge · 派发与评级 · 门禁集成器 | 运行同步主循环、事件归一化、任务调度、卡顿升级与黑盒门禁集成 | 不内置推理框架，各组件只通过账本同步点协作 |
+| 2. 编排与治理 | 质量治理、安全与运维 | 评分卡 · 成本核算 · 密钥脱敏 · 备份部署 | 统计自治评分与用量成本、告警收敛、输出脱敏、备份演练与主机服务运维 | 不介入具体任务派发调度或主干合入决策 |
+| 3. 语义观测 | 语义观测与裁判中继 | `Observer` · 尾屏解析 · `spawn-jev` / `spawn-node-out` | 先用确定性规则解析尾屏状态，模糊边界再经隔离出站代理调裁判模型 | 仅记录语义观测，不直接向工作会话注键或杀进程 |
+| 4. 事实账本 | 事实账本与命令队列 | PostgreSQL 16 · `CommandQueue` · RBAC KDF · 存储治理 | 唯一事实真相来源：持久化只追加事件、串行命令租约、受限角色派生与配额治理 | 不保存大体积工作区代码树，不暴露无鉴权外网访问 |
+| 5. 执行与节点 | 工作区与内容寻址引擎 | `spawn-cas` · `D6Workspace` · `GitBorderAdapter` | 管理内容寻址分块快照、Merkle 检查点、写时复制工作区与裸镜像边界投影 | 热路径不运行 Git 子进程，不管理交互式终端进程 |
+| 5. 执行与节点 | 节点网关与隔离沙箱运行时 | `spawn-node-gateway`（账本唯一入口） · `spawn-node` · `bwrap` · `spawn-hc` | 由签名节点网关向账本上报心跳与派发签名租约；各执行节点在隔离沙箱与独立终端中运行智能体（如 Seed、Claude Code）与门禁并回传日志用量 | 远端执行节点零主库凭据与直连数据库权限（仅经签名节点网关通信），单节点异常严格隔离 |
+
+另设两组非运行时**工程底座与专项演化组**（`工程底座与规范文档`与`能力地图与多机演进专项`），集中归口编译工具链、系统契约文档、能力地图审计与多机分布式预研，不在运行时拓扑中建立虚假调用边。
+
 ## 2. crate 结构
 
 | crate | 职责 | 依赖 |
