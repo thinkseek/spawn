@@ -119,20 +119,43 @@ scenario "check-version" ratchet {
     assert!(bundle.posix_sh.contains("# rsi: ratchet"));
     assert!(bundle.posix_sh.contains("export SPAWN_LOG='off'"));
     assert!(bundle.posix_sh.contains("\"$SPAWN_BIN\" 'version'"));
-    // R3 F4: `assert_stdout_contains` is a literal full-buffer substring
-    // check via `python3 -I` (`needle in out`), never `grep -Fq -e` (which
-    // treats newlines in the needle as OR patterns and mangles leading-dash
-    // / empty / trailing-newline cases).
+    // R4 F2: `assert_stdout_contains` is a literal full-buffer byte-substring
+    // check via `python3 -I` reading the secure mktemp capture files as raw
+    // bytes (`needle_bytes in out_bytes`), never `grep -Fq -e` (which treats
+    // newlines in the needle as OR patterns and mangles leading-dash / empty /
+    // trailing-newline cases) and never command-substitution transport (which
+    // strips trailing newlines and caps output at the pipe buffer).
     assert!(bundle.posix_sh.contains("DSL_CONTAINS_PY="));
     assert!(
         bundle
             .posix_sh
             .contains("needle = os.environ.get(\"DSL_CONTAINS_NEEDLE\", \"\")")
     );
-    assert!(bundle.posix_sh.contains("if needle in out:"));
+    assert!(bundle.posix_sh.contains("if needle_bytes in out_bytes:"));
     assert!(bundle.posix_sh.contains("dsl_stdout_contains() {"));
     assert!(bundle.posix_sh.contains("dsl_stdout_contains 'spawn '"));
     assert!(!bundle.posix_sh.contains("grep -Fq -e"));
+    // Every Run redirects into a secure mktemp out/err pair; EXIT/INT/TERM
+    // traps remove the files, and the Python helper receives the paths as
+    // raw-byte argv (no `$(...)` transport of the captured output).
+    assert!(bundle.posix_sh.contains("_dsl_out_file=$(mktemp"));
+    assert!(bundle.posix_sh.contains("_dsl_err_file=$(mktemp"));
+    assert!(bundle.posix_sh.contains("trap '_dsl_cleanup' EXIT"));
+    assert!(
+        bundle
+            .posix_sh
+            .contains("trap '_dsl_cleanup; exit 130' INT")
+    );
+    assert!(
+        bundle
+            .posix_sh
+            .contains("trap '_dsl_cleanup; exit 143' TERM")
+    );
+    assert!(
+        bundle
+            .posix_sh
+            .contains("python3 -I -c \"$DSL_CONTAINS_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\"")
+    );
 
     // Conflicting ratchet + task_only must fail static check.
     let conflict = src.replace("ratchet", "ratchet task_only");

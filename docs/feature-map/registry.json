@@ -2485,6 +2485,7 @@
         "crates/spawn-dsl/src/fold/mod.rs",
         "crates/spawn-dsl/src/fold/parser.rs",
         "crates/spawn-dsl/src/fold/safe_int.rs",
+        "crates/spawn-dsl/src/fold/shape.rs",
         "crates/spawn-dsl/src/gate_spec/ast.rs",
         "crates/spawn-dsl/src/gate_spec/check.rs",
         "crates/spawn-dsl/src/gate_spec/compile.rs",

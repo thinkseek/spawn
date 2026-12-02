@@ -12,6 +12,7 @@ use crate::span::{DslError, Span};
 pub fn check_fold_spec(spec: &ProtocolSpec) -> Result<(), DslError> {
     validate_safe_integers(spec)?;
     check_no_nested_option_types(spec)?;
+    check_postgres_identifier_limits(spec)?;
     check_rust_identifier_collisions(spec)?;
     let enums = collect_enums(spec)?;
     let events = collect_events(spec, &enums)?;
@@ -59,6 +60,70 @@ fn reject_nested_option(ty: &TypeExpr, span: Span, context: &str) -> Result<(), 
         TypeExpr::List(inner) => reject_nested_option(inner, span, context),
         _ => Ok(()),
     }
+}
+
+/// Reject generated PostgreSQL identifiers longer than 63 UTF-8 bytes
+/// (`NAMEDATALEN - 1`; PostgreSQL truncates over-long identifiers even when
+/// double-quoted, which would silently collide generated columns/functions).
+///
+/// The audit covers every SQL identifier the codegen derives from the spec:
+/// the `{proto}_events` table, `{proto}_fold_state()` function,
+/// `{proto}_state` view, `{proto}_{enum}` enum types, raw STATE column
+/// spellings (quoted CamelCase names keep their raw byte length), and the
+/// longest recursive validator name `{proto}_dsl_chk_t<max-id>`. Event field
+/// spellings are JSON payload keys (string literals inside `payload -> E'…'`),
+/// not SQL identifiers, so they are intentionally not length-audited here.
+fn check_postgres_identifier_limits(spec: &ProtocolSpec) -> Result<(), DslError> {
+    use crate::fold::codegen_sql::to_snake;
+    use crate::fold::shape::ShapeTable;
+
+    const MAX_IDENT_BYTES: usize = 63;
+
+    let proto = to_snake(&spec.name);
+    let table = ShapeTable::from_spec(spec);
+
+    let check = |name: &str, span: Span, kind: &str| -> Result<(), DslError> {
+        let len = name.len();
+        if len > MAX_IDENT_BYTES {
+            return Err(DslError::new(
+                span,
+                format!(
+                    "{kind} identifier `{name}` is {len} UTF-8 bytes long; PostgreSQL \
+                     identifiers are limited to {MAX_IDENT_BYTES} bytes (NAMEDATALEN-1) and \
+                     over-long names are truncated, which can collide generated objects; \
+                     shorten the declaration"
+                ),
+            ));
+        }
+        Ok(())
+    };
+
+    check(&format!("{proto}_events"), spec.span, "events table")?;
+    check(&format!("{proto}_fold_state"), spec.span, "fold function")?;
+    check(&format!("{proto}_state"), spec.span, "state view")?;
+
+    for en in &spec.enums {
+        check(
+            &format!("{proto}_{}", to_snake(&en.name)),
+            en.span,
+            "enum type",
+        )?;
+    }
+
+    for sf in &spec.state.fields {
+        check(&sf.name, sf.span, "state column")?;
+    }
+
+    // Shape ids are contiguous 0..shapes.len()-1, so the highest id yields
+    // the longest `dsl_chk_tN` name (digit count included).
+    if let Some(max_id) = table.shapes().len().checked_sub(1) {
+        check(
+            &format!("{proto}_dsl_chk_t{max_id}"),
+            spec.span,
+            "shape validator function",
+        )?;
+    }
+    Ok(())
 }
 
 /// Walk every expression in the spec and reject integer literals outside the

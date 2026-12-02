@@ -10,7 +10,10 @@ export type R1WireEdgeEvent =
   | { kind: "clearLabel" }
   | { kind: "prevProbe"; prev: string; taskId: number }
   | { kind: "intListProbe"; nums: Array<number>; when_ms: number; maybe_ms: number | null; maybe_count: number | null; maybe_extra?: number | null; stamps: Array<number> }
-  | { kind: "optListProbe"; maybe_nums: Array<number> | null };
+  | { kind: "optListProbe"; maybe_nums: Array<number> | null }
+  | { kind: "keywordProbe"; self: number; gen: string }
+  | { kind: "nestedProbe"; grid: Array<Array<number>>; opt_elems: Array<number | null>; phases: Array<WirePhase> }
+  | { kind: "unfoldedProbe"; task_id: number; grid: Array<Array<number>>; maybe: number | null };
 
 export interface WireBoard {
   phase: WirePhase;
@@ -56,7 +59,7 @@ export function defaultWireBoard(): WireBoard {
   };
 }
 
-const KNOWN_R1_WIRE_EDGE_KINDS = new Set<string>(["workStarted", "retagged", "noteSeen", "relabel", "clearLabel", "prevProbe", "intListProbe", "optListProbe"]);
+const KNOWN_R1_WIRE_EDGE_KINDS = new Set<string>(["workStarted", "retagged", "noteSeen", "relabel", "clearLabel", "prevProbe", "intListProbe", "optListProbe", "keywordProbe", "nestedProbe", "unfoldedProbe"]);
 
 export function isR1WireEdgeEvent(raw: unknown): raw is R1WireEdgeEvent {
   if (typeof raw !== "object" || raw === null) return false;
@@ -109,6 +112,26 @@ export function isR1WireEdgeEvent(raw: unknown): raw is R1WireEdgeEvent {
     case "optListProbe": {
       return (
         (Object.prototype.hasOwnProperty.call(rec, "maybe_nums") && (rec.maybe_nums === null || Array.isArray(rec.maybe_nums) && rec.maybe_nums.every((item) => typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item))))
+      );
+    }
+    case "keywordProbe": {
+      return (
+        typeof rec.self === "number" && Number.isInteger(rec.self) && Number.isSafeInteger(rec.self) &&
+        typeof rec.gen === "string"
+      );
+    }
+    case "nestedProbe": {
+      return (
+        Array.isArray(rec.grid) && rec.grid.every((item) => Array.isArray(item) && item.every((item) => typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item))) &&
+        Array.isArray(rec.opt_elems) && rec.opt_elems.every((item) => (item === null || item === undefined || typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item))) &&
+        Array.isArray(rec.phases) && rec.phases.every((item) => typeof item === "string" && WIRE_PHASE_VALUES.includes(item))
+      );
+    }
+    case "unfoldedProbe": {
+      return (
+        typeof rec.task_id === "number" && Number.isInteger(rec.task_id) && Number.isSafeInteger(rec.task_id) &&
+        Array.isArray(rec.grid) && rec.grid.every((item) => Array.isArray(item) && item.every((item) => typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item))) &&
+        (Object.prototype.hasOwnProperty.call(rec, "maybe") && (rec.maybe === null || typeof rec.maybe === "number" && Number.isInteger(rec.maybe) && Number.isSafeInteger(rec.maybe)))
       );
     }
     default:
@@ -208,5 +231,7 @@ export function applyR1WireEdgeEvent(
         num_list: event.maybe_nums ?? null,
       };
     }
+    default:
+      return state;
   }
 }

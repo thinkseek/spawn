@@ -5,35 +5,62 @@ set -eu
 [ -x "${SPAWN_BIN:-}" ] || exit 2
 export SPAWN_LOG='off'
 last_rc=0
-last_out=""
-last_err_file=$(mktemp "${TMPDIR:-/tmp}/spawn-dsl-gate-err.XXXXXX")
-trap 'rm -f "$last_err_file"' EXIT
+_dsl_out_file=$(mktemp "${TMPDIR:-/tmp}/spawn-dsl-gate-out.XXXXXX")
+_dsl_err_file=$(mktemp "${TMPDIR:-/tmp}/spawn-dsl-gate-err.XXXXXX")
+_dsl_cleanup() {
+    rm -f -- "$_dsl_out_file" "$_dsl_err_file"
+}
+trap '_dsl_cleanup' EXIT
+trap '_dsl_cleanup; exit 130' INT
+trap '_dsl_cleanup; exit 143' TERM
 last_err=""
 DSL_CONTAINS_PY='
 import os
 import sys
 
+out_path = sys.argv[1] if len(sys.argv) > 1 else ""
+err_path = sys.argv[2] if len(sys.argv) > 2 else ""
 needle = os.environ.get("DSL_CONTAINS_NEEDLE", "")
-out = os.environ.get("DSL_LAST_OUT", "")
-last_err = os.environ.get("DSL_LAST_ERR", "")
 
-if needle in out:
+try:
+    with open(out_path, "rb") as handle:
+        out_bytes = handle.read()
+except OSError as exc:
+    sys.stderr.write(
+        "assert_stdout_contains: cannot read captured output file `%s`: %s\n"
+        % (out_path, exc)
+    )
+    sys.exit(1)
+
+needle_bytes = needle.encode("utf-8")
+if needle_bytes in out_bytes:
     sys.exit(0)
 
-sys.stderr.write("assert_stdout_contains: needle not found in stdout: %s\n" % needle)
-if last_err:
-    sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
+out_display = out_bytes.decode("utf-8", "replace")
+sys.stderr.write(
+    "assert_stdout_contains: needle not found in stdout: %s\n" % needle
+)
+sys.stderr.write("captured stdout (exact bytes, shown with replacement):\n%s\n" % out_display)
+if err_path:
+    try:
+        with open(err_path, "rb") as handle:
+            err_bytes = handle.read()
+    except OSError:
+        err_bytes = b""
+    last_err = err_bytes.decode("utf-8", "replace")
+    if last_err:
+        sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
 sys.exit(1)
 '
 dsl_stdout_contains() {
-    DSL_CONTAINS_NEEDLE="$1" DSL_LAST_OUT="$last_out" DSL_LAST_ERR="$last_err" python3 -I -c "$DSL_CONTAINS_PY"
+    DSL_CONTAINS_NEEDLE="$1" python3 -I -c "$DSL_CONTAINS_PY" "$_dsl_out_file" "$_dsl_err_file"
 }
 # step: version output
 set +e
-last_out=$("$SPAWN_BIN" 'version' 2>"$last_err_file")
+"$SPAWN_BIN" 'version' > "$_dsl_out_file" 2> "$_dsl_err_file"
 last_rc=$?
 set -e
-last_err=$(cat "$last_err_file" 2>/dev/null || true)
+last_err=$(cat "$_dsl_err_file" 2>/dev/null || true)
 [ "$last_rc" -eq 0 ] || {
     printf 'assert_exit: expected 0 but got %s\n' "$last_rc" >&2
     printf '%s\n' "$last_err" >&2

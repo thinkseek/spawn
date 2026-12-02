@@ -14,43 +14,244 @@ create table if not exists r1_wire_edge_events (
     recorded_at_ms bigint not null
 );
 
-create or replace function r1_wire_edge_dsl_safe_i64(v bigint, field_name text)
-returns bigint
+create or replace function r1_wire_edge_dsl_chk_t0(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+declare
+    n numeric;
+begin
+    if v is null or jsonb_typeof(v) <> 'number' then
+        raise exception 'DSL shape check failed for field %: expected a JSON integer', field_name using errcode = '22023';
+    end if;
+    -- Cast through numeric (not bigint) first: the safe-domain range check
+    -- below must reject 2^53+1 cleanly instead of overflowing the cast.
+    n := (v #>> '{}')::numeric;
+    if n <> trunc(n) or n < -9007199254740991 or n > 9007199254740991 then
+        raise exception 'DSL shape check failed for field %: value % is not an integer within the safe range [-9007199254740991, 9007199254740991]', field_name, n using errcode = '22023';
+    end if;
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t1(v jsonb, field_name text)
+returns void
 language plpgsql
 immutable
 as $dsl_0$
 begin
-    if v is null then
-        return null;
+    if v is null or jsonb_typeof(v) <> 'string' then
+        raise exception 'DSL shape check failed for field %: expected a JSON string', field_name using errcode = '22023';
     end if;
-    if v < -9007199254740991 or v > 9007199254740991 then
-        raise exception 'DSL safe-integer check failed for field %: value % is outside the safe-integer range [-9007199254740991, 9007199254740991]', field_name, v using errcode = '22023';
-    end if;
-    return v;
 end;
 $dsl_0$;
-create or replace function r1_wire_edge_dsl_safe_int_list(v jsonb, field_name text)
-returns jsonb
+create or replace function r1_wire_edge_dsl_chk_t2(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+begin
+    -- SQL NULL is a missing key (presence guards handle required
+    -- keys separately); jsonb `null` is the explicit Option None.
+    if v is null or jsonb_typeof(v) = 'null' then
+        return;
+    end if;
+    perform r1_wire_edge_dsl_chk_t1(v, field_name);
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t3(v jsonb, field_name text)
+returns void
 language plpgsql
 immutable
 as $dsl_0$
 declare
     elem jsonb;
-    n numeric;
 begin
-    if v is null then
-        return null;
+    if v is null or jsonb_typeof(v) <> 'array' then
+        raise exception 'DSL shape check failed for field %: expected a JSON array', field_name using errcode = '22023';
     end if;
     for elem in select jsonb_array_elements(v) loop
-        if jsonb_typeof(elem) <> 'number' then
-            raise exception 'DSL safe-integer check failed for field %: list element is not a JSON number', field_name using errcode = '22023';
-        end if;
-        n := elem::numeric;
-        if n <> trunc(n) or n < -9007199254740991 or n > 9007199254740991 then
-            raise exception 'DSL safe-integer check failed for field %: list element % is not an integer within [-9007199254740991, 9007199254740991]', field_name, n using errcode = '22023';
-        end if;
+        perform r1_wire_edge_dsl_chk_t1(elem, field_name || '[]');
     end loop;
-    return v;
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t4(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+declare
+    elem jsonb;
+begin
+    if v is null or jsonb_typeof(v) <> 'array' then
+        raise exception 'DSL shape check failed for field %: expected a JSON array', field_name using errcode = '22023';
+    end if;
+    for elem in select jsonb_array_elements(v) loop
+        perform r1_wire_edge_dsl_chk_t0(elem, field_name || '[]');
+    end loop;
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t5(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+declare
+    n numeric;
+begin
+    if v is null or jsonb_typeof(v) <> 'number' then
+        raise exception 'DSL shape check failed for field %: expected a JSON integer', field_name using errcode = '22023';
+    end if;
+    -- Cast through numeric (not bigint) first: the safe-domain range check
+    -- below must reject 2^53+1 cleanly instead of overflowing the cast.
+    n := (v #>> '{}')::numeric;
+    if n <> trunc(n) or n < -9007199254740991 or n > 9007199254740991 then
+        raise exception 'DSL shape check failed for field %: value % is not an integer within the safe range [-9007199254740991, 9007199254740991]', field_name, n using errcode = '22023';
+    end if;
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t6(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+begin
+    -- SQL NULL is a missing key (presence guards handle required
+    -- keys separately); jsonb `null` is the explicit Option None.
+    if v is null or jsonb_typeof(v) = 'null' then
+        return;
+    end if;
+    perform r1_wire_edge_dsl_chk_t5(v, field_name);
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t7(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+begin
+    -- SQL NULL is a missing key (presence guards handle required
+    -- keys separately); jsonb `null` is the explicit Option None.
+    if v is null or jsonb_typeof(v) = 'null' then
+        return;
+    end if;
+    perform r1_wire_edge_dsl_chk_t0(v, field_name);
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t8(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+declare
+    elem jsonb;
+begin
+    if v is null or jsonb_typeof(v) <> 'array' then
+        raise exception 'DSL shape check failed for field %: expected a JSON array', field_name using errcode = '22023';
+    end if;
+    for elem in select jsonb_array_elements(v) loop
+        perform r1_wire_edge_dsl_chk_t5(elem, field_name || '[]');
+    end loop;
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t9(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+begin
+    -- SQL NULL is a missing key (presence guards handle required
+    -- keys separately); jsonb `null` is the explicit Option None.
+    if v is null or jsonb_typeof(v) = 'null' then
+        return;
+    end if;
+    perform r1_wire_edge_dsl_chk_t4(v, field_name);
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t10(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+declare
+    elem jsonb;
+begin
+    if v is null or jsonb_typeof(v) <> 'array' then
+        raise exception 'DSL shape check failed for field %: expected a JSON array', field_name using errcode = '22023';
+    end if;
+    for elem in select jsonb_array_elements(v) loop
+        perform r1_wire_edge_dsl_chk_t4(elem, field_name || '[]');
+    end loop;
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t11(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+declare
+    elem jsonb;
+begin
+    if v is null or jsonb_typeof(v) <> 'array' then
+        raise exception 'DSL shape check failed for field %: expected a JSON array', field_name using errcode = '22023';
+    end if;
+    for elem in select jsonb_array_elements(v) loop
+        perform r1_wire_edge_dsl_chk_t7(elem, field_name || '[]');
+    end loop;
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t12(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+begin
+    if v is null or jsonb_typeof(v) <> 'string' or (v #>> '{}') not in (E'idle', E'working', E'done') then
+        raise exception 'DSL shape check failed for field %: expected one of (idle, working, done)', field_name using errcode = '22023';
+    end if;
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t13(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+declare
+    elem jsonb;
+begin
+    if v is null or jsonb_typeof(v) <> 'array' then
+        raise exception 'DSL shape check failed for field %: expected a JSON array', field_name using errcode = '22023';
+    end if;
+    for elem in select jsonb_array_elements(v) loop
+        perform r1_wire_edge_dsl_chk_t12(elem, field_name || '[]');
+    end loop;
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t14(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+begin
+    -- SQL NULL is a missing key (presence guards handle required
+    -- keys separately); jsonb `null` is the explicit Option None.
+    if v is null or jsonb_typeof(v) = 'null' then
+        return;
+    end if;
+    perform r1_wire_edge_dsl_chk_t3(v, field_name);
+end;
+$dsl_0$;
+create or replace function r1_wire_edge_dsl_chk_t15(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+begin
+    -- SQL NULL is a missing key (presence guards handle required
+    -- keys separately); jsonb `null` is the explicit Option None.
+    if v is null or jsonb_typeof(v) = 'null' then
+        return;
+    end if;
+    perform r1_wire_edge_dsl_chk_t8(v, field_name);
 end;
 $dsl_0$;
 create or replace function r1_wire_edge_fold_state()
@@ -96,7 +297,7 @@ declare
     _p15 jsonb;
     _p16 bigint;
     _p17 bigint;
-    _ev record;
+    _e0 record;
 begin
     phase := (E'idle'::r1_wire_edge_wire_phase)::r1_wire_edge_wire_phase;
     label := (E'ready')::text;
@@ -116,11 +317,16 @@ begin
     stamp_list := (null)::jsonb;
     maybe_ms_state := (null)::bigint;
     opt_count := (null)::bigint;
-    for _ev in select e.kind as kind, e.payload as payload from r1_wire_edge_events as e order by e.seq asc loop
-        if _ev.kind = E'workStarted' then
-            if not (_ev.payload ? E'altLabel') then
+    for _e0 in select e.kind as kind, e.payload as payload from r1_wire_edge_events as e order by e.seq asc loop
+        if _e0.kind = E'workStarted' then
+            if not (_e0.payload ? E'altLabel') then
                 raise exception 'DSL event workStarted requires payload key "altLabel" (an explicit null is allowed)' using errcode = '22023';
             end if;
+            perform r1_wire_edge_dsl_chk_t0((_e0.payload -> E'taskId'), E'taskId');
+            perform r1_wire_edge_dsl_chk_t1((_e0.payload -> E'workLabel'), E'workLabel');
+            perform r1_wire_edge_dsl_chk_t2((_e0.payload -> E'altLabel'), E'altLabel');
+            perform r1_wire_edge_dsl_chk_t2((_e0.payload -> E'note'), E'note');
+            perform r1_wire_edge_dsl_chk_t3((_e0.payload -> E'tags'), E'tags');
             _p0 := phase;
             _p1 := label;
             _p2 := ev;
@@ -141,15 +347,16 @@ begin
             _p17 := opt_count;
             if (label is not distinct from E'ready') then
                 phase := E'working'::r1_wire_edge_wire_phase;
-                label := (_ev.payload ->> E'workLabel')::text;
-                ev := (_ev.payload ->> E'note')::text;
-                count := r1_wire_edge_dsl_safe_i64((_ev.payload ->> E'taskId')::bigint, E'taskId');
-                p_count := r1_wire_edge_dsl_safe_i64((_ev.payload ->> E'taskId')::bigint, E'taskId');
-                ev_collision_probe := r1_wire_edge_dsl_safe_i64((_ev.payload ->> E'taskId')::bigint, E'taskId');
-                "order" := r1_wire_edge_dsl_safe_i64((_ev.payload ->> E'taskId')::bigint, E'taskId');
-                tag_list := nullif((_ev.payload -> E'tags'), E'null'::jsonb);
+                label := (_e0.payload ->> E'workLabel')::text;
+                ev := (_e0.payload ->> E'note')::text;
+                count := (_e0.payload ->> E'taskId')::bigint;
+                p_count := (_e0.payload ->> E'taskId')::bigint;
+                ev_collision_probe := (_e0.payload ->> E'taskId')::bigint;
+                "order" := (_e0.payload ->> E'taskId')::bigint;
+                tag_list := nullif((_e0.payload -> E'tags'), E'null'::jsonb);
             end if;
-        elsif _ev.kind = E'retagged' then
+        elsif _e0.kind = E'retagged' then
+            perform r1_wire_edge_dsl_chk_t3((_e0.payload -> E'tags'), E'tags');
             _p0 := phase;
             _p1 := label;
             _p2 := ev;
@@ -168,10 +375,11 @@ begin
             _p15 := stamp_list;
             _p16 := maybe_ms_state;
             _p17 := opt_count;
-            if (nullif((_ev.payload -> E'tags'), E'null'::jsonb) is not distinct from tag_list) then
-                tag_list := nullif((_ev.payload -> E'tags'), E'null'::jsonb);
+            if (nullif((_e0.payload -> E'tags'), E'null'::jsonb) is not distinct from tag_list) then
+                tag_list := nullif((_e0.payload -> E'tags'), E'null'::jsonb);
             end if;
-        elsif _ev.kind = E'noteSeen' then
+        elsif _e0.kind = E'noteSeen' then
+            perform r1_wire_edge_dsl_chk_t2((_e0.payload -> E'note'), E'note');
             _p0 := phase;
             _p1 := label;
             _p2 := ev;
@@ -190,10 +398,11 @@ begin
             _p15 := stamp_list;
             _p16 := maybe_ms_state;
             _p17 := opt_count;
-            if ((_ev.payload ->> E'note')::text is not distinct from ev) then
-                ev := (_ev.payload ->> E'note')::text;
+            if ((_e0.payload ->> E'note')::text is not distinct from ev) then
+                ev := (_e0.payload ->> E'note')::text;
             end if;
-        elsif _ev.kind = E'relabel' then
+        elsif _e0.kind = E'relabel' then
+            perform r1_wire_edge_dsl_chk_t1((_e0.payload -> E'newLabel'), E'newLabel');
             _p0 := phase;
             _p1 := label;
             _p2 := ev;
@@ -213,8 +422,8 @@ begin
             _p16 := maybe_ms_state;
             _p17 := opt_count;
             label := _p2;
-            ev := (_ev.payload ->> E'newLabel')::text;
-        elsif _ev.kind = E'clearLabel' then
+            ev := (_e0.payload ->> E'newLabel')::text;
+        elsif _e0.kind = E'clearLabel' then
             _p0 := phase;
             _p1 := label;
             _p2 := ev;
@@ -237,7 +446,9 @@ begin
                 p_count := 99;
                 "order" := 7;
             end if;
-        elsif _ev.kind = E'prevProbe' then
+        elsif _e0.kind = E'prevProbe' then
+            perform r1_wire_edge_dsl_chk_t1((_e0.payload -> E'prev'), E'prev');
+            perform r1_wire_edge_dsl_chk_t0((_e0.payload -> E'taskId'), E'taskId');
             _p0 := phase;
             _p1 := label;
             _p2 := ev;
@@ -258,16 +469,22 @@ begin
             _p17 := opt_count;
             if (optional_str is not distinct from required_str) then
                 prev_echo := _p11;
-                required_str := (_ev.payload ->> E'prev')::text;
-                "taskIdMirror" := r1_wire_edge_dsl_safe_i64((_ev.payload ->> E'taskId')::bigint, E'taskId');
+                required_str := (_e0.payload ->> E'prev')::text;
+                "taskIdMirror" := (_e0.payload ->> E'taskId')::bigint;
             end if;
-        elsif _ev.kind = E'intListProbe' then
-            if not (_ev.payload ? E'maybe_ms') then
+        elsif _e0.kind = E'intListProbe' then
+            if not (_e0.payload ? E'maybe_ms') then
                 raise exception 'DSL event intListProbe requires payload key "maybe_ms" (an explicit null is allowed)' using errcode = '22023';
             end if;
-            if not (_ev.payload ? E'maybe_count') then
+            if not (_e0.payload ? E'maybe_count') then
                 raise exception 'DSL event intListProbe requires payload key "maybe_count" (an explicit null is allowed)' using errcode = '22023';
             end if;
+            perform r1_wire_edge_dsl_chk_t4((_e0.payload -> E'nums'), E'nums');
+            perform r1_wire_edge_dsl_chk_t5((_e0.payload -> E'when_ms'), E'when_ms');
+            perform r1_wire_edge_dsl_chk_t6((_e0.payload -> E'maybe_ms'), E'maybe_ms');
+            perform r1_wire_edge_dsl_chk_t7((_e0.payload -> E'maybe_count'), E'maybe_count');
+            perform r1_wire_edge_dsl_chk_t7((_e0.payload -> E'maybe_extra'), E'maybe_extra');
+            perform r1_wire_edge_dsl_chk_t8((_e0.payload -> E'stamps'), E'stamps');
             _p0 := phase;
             _p1 := label;
             _p2 := ev;
@@ -286,15 +503,16 @@ begin
             _p15 := stamp_list;
             _p16 := maybe_ms_state;
             _p17 := opt_count;
-            last_ms := r1_wire_edge_dsl_safe_i64((_ev.payload ->> E'when_ms')::bigint, E'when_ms');
-            maybe_ms_state := r1_wire_edge_dsl_safe_i64((_ev.payload ->> E'maybe_ms')::bigint, E'maybe_ms');
-            opt_count := r1_wire_edge_dsl_safe_i64((_ev.payload ->> E'maybe_count')::bigint, E'maybe_count');
-            stamp_list := r1_wire_edge_dsl_safe_int_list(nullif((_ev.payload -> E'stamps'), E'null'::jsonb), E'stamps');
-            num_list := r1_wire_edge_dsl_safe_int_list(nullif((_ev.payload -> E'nums'), E'null'::jsonb), E'nums');
-        elsif _ev.kind = E'optListProbe' then
-            if not (_ev.payload ? E'maybe_nums') then
+            last_ms := (_e0.payload ->> E'when_ms')::bigint;
+            maybe_ms_state := (_e0.payload ->> E'maybe_ms')::bigint;
+            opt_count := (_e0.payload ->> E'maybe_count')::bigint;
+            stamp_list := nullif((_e0.payload -> E'stamps'), E'null'::jsonb);
+            num_list := nullif((_e0.payload -> E'nums'), E'null'::jsonb);
+        elsif _e0.kind = E'optListProbe' then
+            if not (_e0.payload ? E'maybe_nums') then
                 raise exception 'DSL event optListProbe requires payload key "maybe_nums" (an explicit null is allowed)' using errcode = '22023';
             end if;
+            perform r1_wire_edge_dsl_chk_t9((_e0.payload -> E'maybe_nums'), E'maybe_nums');
             _p0 := phase;
             _p1 := label;
             _p2 := ev;
@@ -313,7 +531,23 @@ begin
             _p15 := stamp_list;
             _p16 := maybe_ms_state;
             _p17 := opt_count;
-            num_list := r1_wire_edge_dsl_safe_int_list(nullif((_ev.payload -> E'maybe_nums'), E'null'::jsonb), E'maybe_nums');
+            num_list := nullif((_e0.payload -> E'maybe_nums'), E'null'::jsonb);
+        elsif _e0.kind = E'keywordProbe' then
+            perform r1_wire_edge_dsl_chk_t0((_e0.payload -> E'self'), E'self');
+            perform r1_wire_edge_dsl_chk_t1((_e0.payload -> E'gen'), E'gen');
+        elsif _e0.kind = E'nestedProbe' then
+            perform r1_wire_edge_dsl_chk_t10((_e0.payload -> E'grid'), E'grid');
+            perform r1_wire_edge_dsl_chk_t11((_e0.payload -> E'opt_elems'), E'opt_elems');
+            perform r1_wire_edge_dsl_chk_t13((_e0.payload -> E'phases'), E'phases');
+        elsif _e0.kind = E'unfoldedProbe' then
+            if not (_e0.payload ? E'maybe') then
+                raise exception 'DSL event unfoldedProbe requires payload key "maybe" (an explicit null is allowed)' using errcode = '22023';
+            end if;
+            perform r1_wire_edge_dsl_chk_t0((_e0.payload -> E'task_id'), E'task_id');
+            perform r1_wire_edge_dsl_chk_t10((_e0.payload -> E'grid'), E'grid');
+            perform r1_wire_edge_dsl_chk_t7((_e0.payload -> E'maybe'), E'maybe');
+        else
+            raise exception 'DSL event kind % is not declared in protocol r1_wire_edge' , _e0.kind using errcode = '22023';
         end if;
     end loop;
     return next;

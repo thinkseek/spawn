@@ -2,21 +2,145 @@
 use serde::{Deserialize, Serialize};
 use serde::de::Error as _;
 
-/// Generated serde boundary helpers (safe-integer domain + Option presence).
-/// Decode an `i64` wire scalar and reject values outside the shared
-/// JavaScript safe-integer range `[-(2^53-1), 2^53-1]`.
-fn dsl_deser_safe_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+/// Generated recursive wire-shape validators (R4 F3/F4): one typed checker
+/// per interned `TypeExpr` shape, mirroring the SQL `{proto}_dsl_chk_tN`
+/// PL/pgSQL functions and the TypeScript recursive guards. Every integer
+/// leaf is checked against the JavaScript safe-integer domain.
+/// Recursive wire-shape check for shape `t0` (`String`).
+#[allow(clippy::unnecessary_wraps)]
+fn dsl_check_t0(value: &String) -> Result<(), String> {
+    let _ = value;
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t1` (`i64`).
+fn dsl_check_t1(value: i64) -> Result<(), String> {
+    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
+        return Err(format!(
+            "integer {value} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
+        ));
+    }
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t2` (`i64`).
+fn dsl_check_t2(value: i64) -> Result<(), String> {
+    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
+        return Err(format!(
+            "integer {value} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
+        ));
+    }
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t3` (`StopOutcome`).
+#[allow(clippy::unnecessary_wraps)]
+fn dsl_check_t3(value: StopOutcome) -> Result<(), String> {
+    let _ = value;
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t4` (`SessionPhase`).
+#[allow(clippy::unnecessary_wraps)]
+fn dsl_check_t4(value: SessionPhase) -> Result<(), String> {
+    let _ = value;
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t5` (`Option<String>`).
+fn dsl_check_t5(value: Option<&String>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(inner) => dsl_check_t0(inner),
+    }
+}
+/// Recursive wire-shape check for shape `t6` (`Option<StopOutcome>`).
+fn dsl_check_t6(value: Option<&StopOutcome>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(inner) => dsl_check_t3(*inner),
+    }
+}
+
+/// Serde boundary decoder for field shape `t0` (`String`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t0<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    dsl_check_t0(&value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t1` (`i64`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t1<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = i64::deserialize(deserializer)?;
-    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
-        return Err(D::Error::custom(format!(
-            "integer {value} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
-        )));
-    }
+    dsl_check_t1(value).map_err(D::Error::custom)?;
     Ok(value)
 }
+
+/// Serde boundary decoder for field shape `t2` (`i64`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t2<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = i64::deserialize(deserializer)?;
+    dsl_check_t2(value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t3` (`StopOutcome`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t3<'de, D>(deserializer: D) -> Result<StopOutcome, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = StopOutcome::deserialize(deserializer)?;
+    dsl_check_t3(value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t4` (`SessionPhase`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t4<'de, D>(deserializer: D) -> Result<SessionPhase, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = SessionPhase::deserialize(deserializer)?;
+    dsl_check_t4(value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t5` (`Option<String>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t5<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    dsl_check_t5(value.as_ref()).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t6` (`Option<StopOutcome>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t6<'de, D>(deserializer: D) -> Result<Option<StopOutcome>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<StopOutcome>::deserialize(deserializer)?;
+    dsl_check_t6(value.as_ref()).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
 
 /// Protocol enum `SessionPhase`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,14 +179,15 @@ pub enum SessionLifecycleEvent {
     TurnStarted {
         /// Event field `session_id` (Rust identifier `session_id`).
         #[serde(rename = "session_id")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         session_id: String,
         /// Event field `turn` (Rust identifier `turn`).
         #[serde(rename = "turn")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t1")]
         turn: i64,
         /// Event field `at_ms` (Rust identifier `at_ms`).
         #[serde(rename = "at_ms")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t2")]
         at_ms: i64,
     },
     /// `turn_completed` event payload.
@@ -70,14 +195,15 @@ pub enum SessionLifecycleEvent {
     TurnCompleted {
         /// Event field `session_id` (Rust identifier `session_id`).
         #[serde(rename = "session_id")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         session_id: String,
         /// Event field `turn` (Rust identifier `turn`).
         #[serde(rename = "turn")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t1")]
         turn: i64,
         /// Event field `at_ms` (Rust identifier `at_ms`).
         #[serde(rename = "at_ms")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t2")]
         at_ms: i64,
     },
     /// `stop_requested` event payload.
@@ -85,13 +211,15 @@ pub enum SessionLifecycleEvent {
     StopRequested {
         /// Event field `session_id` (Rust identifier `session_id`).
         #[serde(rename = "session_id")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         session_id: String,
         /// Event field `command_id` (Rust identifier `command_id`).
         #[serde(rename = "command_id")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         command_id: String,
         /// Event field `at_ms` (Rust identifier `at_ms`).
         #[serde(rename = "at_ms")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t2")]
         at_ms: i64,
     },
     /// `stop_confirmed` event payload.
@@ -99,16 +227,19 @@ pub enum SessionLifecycleEvent {
     StopConfirmed {
         /// Event field `session_id` (Rust identifier `session_id`).
         #[serde(rename = "session_id")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         session_id: String,
         /// Event field `command_id` (Rust identifier `command_id`).
         #[serde(rename = "command_id")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         command_id: String,
         /// Event field `outcome` (Rust identifier `outcome`).
         #[serde(rename = "outcome")]
+        #[serde(deserialize_with = "dsl_deser_t3")]
         outcome: StopOutcome,
         /// Event field `at_ms` (Rust identifier `at_ms`).
         #[serde(rename = "at_ms")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t2")]
         at_ms: i64,
     },
 }
@@ -118,20 +249,23 @@ pub enum SessionLifecycleEvent {
 pub struct SessionView {
     /// State field `phase` (Rust identifier `phase`).
     #[serde(rename = "phase")]
+    #[serde(deserialize_with = "dsl_deser_t4")]
     pub phase: SessionPhase,
     /// State field `active_turn` (Rust identifier `active_turn`).
     #[serde(rename = "active_turn")]
-    #[serde(deserialize_with = "dsl_deser_safe_i64")]
+    #[serde(deserialize_with = "dsl_deser_t1")]
     pub active_turn: i64,
     /// State field `last_stop_command_id` (Rust identifier `last_stop_command_id`).
     #[serde(rename = "last_stop_command_id")]
+    #[serde(deserialize_with = "dsl_deser_t5")]
     pub last_stop_command_id: Option<String>,
     /// State field `last_stop_outcome` (Rust identifier `last_stop_outcome`).
     #[serde(rename = "last_stop_outcome")]
+    #[serde(deserialize_with = "dsl_deser_t6")]
     pub last_stop_outcome: Option<StopOutcome>,
     /// State field `updated_at_ms` (Rust identifier `updated_at_ms`).
     #[serde(rename = "updated_at_ms")]
-    #[serde(deserialize_with = "dsl_deser_safe_i64")]
+    #[serde(deserialize_with = "dsl_deser_t2")]
     pub updated_at_ms: i64,
 }
 
@@ -149,7 +283,10 @@ impl Default for SessionView {
 
 impl SessionView {
     /// Apply one [`SessionLifecycleEvent`] to mutate `SessionView` deterministically.
-    #[allow(clippy::used_underscore_binding, clippy::too_many_lines)]
+    // The nested `if` guard is the uniform arm shape (snapshot-prefixed arms
+    // and bare guarded arms alike); collapsing the bare ones into match
+    // guards would split the emitter's guard rendering.
+    #[allow(clippy::used_underscore_binding, clippy::too_many_lines, clippy::collapsible_match)]
     pub fn apply(&mut self, event: &SessionLifecycleEvent) {
         match event {
             SessionLifecycleEvent::TurnStarted { turn, at_ms, .. } => {

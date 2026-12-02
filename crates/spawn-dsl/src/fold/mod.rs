@@ -9,6 +9,7 @@ pub mod codegen_ts;
 pub mod lexer;
 pub mod parser;
 pub mod safe_int;
+pub mod shape;
 
 use crate::span::DslError;
 

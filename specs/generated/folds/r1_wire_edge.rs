@@ -2,86 +2,317 @@
 use serde::{Deserialize, Serialize};
 use serde::de::Error as _;
 
-/// Generated serde boundary helpers (safe-integer domain + Option presence).
-/// Decoder for a required explicit `Option<T>` event field.
-///
-/// Attached with `#[serde(deserialize_with = "dsl_deser_required_option")]`
-/// to an `Option<T>` field that has NO `#[serde(default)]`. Serde derive's
-/// implicit missing-key-to-`None` rule applies to plain `Option<T>` fields;
-/// replacing the deserializer makes an absent key fail with `missing field`,
-/// while an explicit JSON `null` still decodes to `None` (triple-parity with
-/// the TypeScript `hasOwnProperty` check and the SQL `payload ? key` guard).
-fn dsl_deser_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer)
+/// Generated recursive wire-shape validators (R4 F3/F4): one typed checker
+/// per interned `TypeExpr` shape, mirroring the SQL `{proto}_dsl_chk_tN`
+/// PL/pgSQL functions and the TypeScript recursive guards. Every integer
+/// leaf is checked against the JavaScript safe-integer domain.
+/// Recursive wire-shape check for shape `t0` (`i64`).
+fn dsl_check_t0(value: i64) -> Result<(), String> {
+    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
+        return Err(format!(
+            "integer {value} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
+        ));
+    }
+    Ok(())
 }
-/// Decode an `i64` wire scalar and reject values outside the shared
-/// JavaScript safe-integer range `[-(2^53-1), 2^53-1]`.
-fn dsl_deser_safe_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+/// Recursive wire-shape check for shape `t1` (`String`).
+#[allow(clippy::unnecessary_wraps)]
+fn dsl_check_t1(value: &String) -> Result<(), String> {
+    let _ = value;
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t2` (`Option<String>`).
+fn dsl_check_t2(value: Option<&String>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(inner) => dsl_check_t1(inner),
+    }
+}
+/// Recursive wire-shape check for shape `t3` (`Vec<String>`).
+fn dsl_check_t3(value: &Vec<String>) -> Result<(), String> {
+    for item in value {
+        dsl_check_t1(item)?;
+    }
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t4` (`Vec<i64>`).
+fn dsl_check_t4(value: &Vec<i64>) -> Result<(), String> {
+    for item in value {
+        dsl_check_t0(*item)?;
+    }
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t5` (`i64`).
+fn dsl_check_t5(value: i64) -> Result<(), String> {
+    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
+        return Err(format!(
+            "integer {value} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
+        ));
+    }
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t6` (`Option<i64>`).
+fn dsl_check_t6(value: Option<&i64>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(inner) => dsl_check_t5(*inner),
+    }
+}
+/// Recursive wire-shape check for shape `t7` (`Option<i64>`).
+fn dsl_check_t7(value: Option<&i64>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(inner) => dsl_check_t0(*inner),
+    }
+}
+/// Recursive wire-shape check for shape `t8` (`Vec<i64>`).
+fn dsl_check_t8(value: &Vec<i64>) -> Result<(), String> {
+    for item in value {
+        dsl_check_t5(*item)?;
+    }
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t9` (`Option<Vec<i64>>`).
+fn dsl_check_t9(value: Option<&Vec<i64>>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(inner) => dsl_check_t4(inner),
+    }
+}
+/// Recursive wire-shape check for shape `t10` (`Vec<Vec<i64>>`).
+fn dsl_check_t10(value: &Vec<Vec<i64>>) -> Result<(), String> {
+    for item in value {
+        dsl_check_t4(item)?;
+    }
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t11` (`Vec<Option<i64>>`).
+fn dsl_check_t11(value: &Vec<Option<i64>>) -> Result<(), String> {
+    for item in value {
+        dsl_check_t7(item.as_ref())?;
+    }
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t12` (`WirePhase`).
+#[allow(clippy::unnecessary_wraps)]
+fn dsl_check_t12(value: WirePhase) -> Result<(), String> {
+    let _ = value;
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t13` (`Vec<WirePhase>`).
+fn dsl_check_t13(value: &Vec<WirePhase>) -> Result<(), String> {
+    for item in value {
+        dsl_check_t12(*item)?;
+    }
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t14` (`Option<Vec<String>>`).
+fn dsl_check_t14(value: Option<&Vec<String>>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(inner) => dsl_check_t3(inner),
+    }
+}
+/// Recursive wire-shape check for shape `t15` (`Option<Vec<i64>>`).
+fn dsl_check_t15(value: Option<&Vec<i64>>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(inner) => dsl_check_t8(inner),
+    }
+}
+
+/// Serde boundary decoder for field shape `t0` (`i64`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t0<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = i64::deserialize(deserializer)?;
-    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
-        return Err(D::Error::custom(format!(
-            "integer {value} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
-        )));
-    }
+    dsl_check_t0(value).map_err(D::Error::custom)?;
     Ok(value)
 }
-/// Decode an `Option<i64>` wire scalar; explicit `null` stays `None` and
-/// present integers must be inside the safe-integer range.
-fn dsl_deser_safe_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+
+/// Serde boundary decoder for field shape `t1` (`String`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t1<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<i64>::deserialize(deserializer)?;
-    if let Some(n) = value
-        && !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&n)
-    {
-        return Err(D::Error::custom(format!(
-            "integer {n} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
-        )));
-    }
+    let value = String::deserialize(deserializer)?;
+    dsl_check_t1(&value).map_err(D::Error::custom)?;
     Ok(value)
 }
-/// Decode a `Vec<i64>` wire list and check every element against the
-/// safe-integer range.
-fn dsl_deser_safe_vec_i64<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
+
+/// Serde boundary decoder for field shape `t2` (`Option<String>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t2<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    dsl_check_t2(value.as_ref()).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t3` (`Vec<String>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t3<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Vec::<String>::deserialize(deserializer)?;
+    dsl_check_t3(&value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t4` (`Vec<i64>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t4<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = Vec::<i64>::deserialize(deserializer)?;
-    for n in &value {
-        if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(n) {
-            return Err(D::Error::custom(format!(
-                "integer {n} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
-            )));
-        }
-    }
+    dsl_check_t4(&value).map_err(D::Error::custom)?;
     Ok(value)
 }
-/// Decode an `Option<Vec<i64>>` wire list; explicit `null` stays `None`
-/// and every present element must be a safe integer.
-fn dsl_deser_safe_opt_vec_i64<'de, D>(deserializer: D) -> Result<Option<Vec<i64>>, D::Error>
+
+/// Serde boundary decoder for field shape `t5` (`i64`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t5<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = i64::deserialize(deserializer)?;
+    dsl_check_t5(value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t6` (`Option<i64>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t6<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<i64>::deserialize(deserializer)?;
+    dsl_check_t6(value.as_ref()).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t7` (`Option<i64>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t7<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<i64>::deserialize(deserializer)?;
+    dsl_check_t7(value.as_ref()).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t8` (`Vec<i64>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t8<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Vec::<i64>::deserialize(deserializer)?;
+    dsl_check_t8(&value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t9` (`Option<Vec<i64>>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t9<'de, D>(deserializer: D) -> Result<Option<Vec<i64>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<Vec<i64>>::deserialize(deserializer)?;
-    if let Some(list) = &value {
-        for n in list {
-            if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(n) {
-                return Err(D::Error::custom(format!(
-                    "integer {n} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
-                )));
-            }
-        }
-    }
+    dsl_check_t9(value.as_ref()).map_err(D::Error::custom)?;
     Ok(value)
 }
+
+/// Serde boundary decoder for field shape `t10` (`Vec<Vec<i64>>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t10<'de, D>(deserializer: D) -> Result<Vec<Vec<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Vec::<Vec<i64>>::deserialize(deserializer)?;
+    dsl_check_t10(&value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t11` (`Vec<Option<i64>>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t11<'de, D>(deserializer: D) -> Result<Vec<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Vec::<Option<i64>>::deserialize(deserializer)?;
+    dsl_check_t11(&value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t12` (`WirePhase`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t12<'de, D>(deserializer: D) -> Result<WirePhase, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = WirePhase::deserialize(deserializer)?;
+    dsl_check_t12(value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t13` (`Vec<WirePhase>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t13<'de, D>(deserializer: D) -> Result<Vec<WirePhase>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Vec::<WirePhase>::deserialize(deserializer)?;
+    dsl_check_t13(&value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t14` (`Option<Vec<String>>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t14<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Vec<String>>::deserialize(deserializer)?;
+    dsl_check_t14(value.as_ref()).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t15` (`Option<Vec<i64>>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t15<'de, D>(deserializer: D) -> Result<Option<Vec<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Vec<i64>>::deserialize(deserializer)?;
+    dsl_check_t15(value.as_ref()).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
 
 /// Protocol enum `WirePhase`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,21 +337,24 @@ pub enum R1WireEdgeEvent {
     WorkStarted {
         /// Event field `taskId` (Rust identifier `task_id`).
         #[serde(rename = "taskId")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         task_id: i64,
         /// Event field `workLabel` (Rust identifier `work_label`).
         #[serde(rename = "workLabel")]
+        #[serde(deserialize_with = "dsl_deser_t1")]
         work_label: String,
         /// Event field `altLabel` (Rust identifier `alt_label`).
         #[serde(rename = "altLabel")]
-        #[serde(deserialize_with = "dsl_deser_required_option")]
+        #[serde(deserialize_with = "dsl_deser_t2")]
         alt_label: Option<String>,
         /// Event field `note` (Rust identifier `note`).
         #[serde(rename = "note")]
         #[serde(default)]
+        #[serde(deserialize_with = "dsl_deser_t2")]
         note: Option<String>,
         /// Event field `tags` (Rust identifier `tags`).
         #[serde(rename = "tags")]
+        #[serde(deserialize_with = "dsl_deser_t3")]
         tags: Vec<String>,
     },
     /// `retagged` event payload.
@@ -128,6 +362,7 @@ pub enum R1WireEdgeEvent {
     Retagged {
         /// Event field `tags` (Rust identifier `tags`).
         #[serde(rename = "tags")]
+        #[serde(deserialize_with = "dsl_deser_t3")]
         tags: Vec<String>,
     },
     /// `noteSeen` event payload.
@@ -136,6 +371,7 @@ pub enum R1WireEdgeEvent {
         /// Event field `note` (Rust identifier `note`).
         #[serde(rename = "note")]
         #[serde(default)]
+        #[serde(deserialize_with = "dsl_deser_t2")]
         note: Option<String>,
     },
     /// `relabel` event payload.
@@ -143,6 +379,7 @@ pub enum R1WireEdgeEvent {
     Relabel {
         /// Event field `newLabel` (Rust identifier `new_label`).
         #[serde(rename = "newLabel")]
+        #[serde(deserialize_with = "dsl_deser_t1")]
         new_label: String,
     },
     /// `clearLabel` event payload.
@@ -153,10 +390,11 @@ pub enum R1WireEdgeEvent {
     PrevProbe {
         /// Event field `prev` (Rust identifier `prev`).
         #[serde(rename = "prev")]
+        #[serde(deserialize_with = "dsl_deser_t1")]
         prev: String,
         /// Event field `taskId` (Rust identifier `task_id`).
         #[serde(rename = "taskId")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         task_id: i64,
     },
     /// `intListProbe` event payload.
@@ -164,28 +402,28 @@ pub enum R1WireEdgeEvent {
     IntListProbe {
         /// Event field `nums` (Rust identifier `nums`).
         #[serde(rename = "nums")]
-        #[serde(deserialize_with = "dsl_deser_safe_vec_i64")]
+        #[serde(deserialize_with = "dsl_deser_t4")]
         nums: Vec<i64>,
         /// Event field `when_ms` (Rust identifier `when_ms`).
         #[serde(rename = "when_ms")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t5")]
         when_ms: i64,
         /// Event field `maybe_ms` (Rust identifier `maybe_ms`).
         #[serde(rename = "maybe_ms")]
-        #[serde(deserialize_with = "dsl_deser_safe_opt_i64")]
+        #[serde(deserialize_with = "dsl_deser_t6")]
         maybe_ms: Option<i64>,
         /// Event field `maybe_count` (Rust identifier `maybe_count`).
         #[serde(rename = "maybe_count")]
-        #[serde(deserialize_with = "dsl_deser_safe_opt_i64")]
+        #[serde(deserialize_with = "dsl_deser_t7")]
         maybe_count: Option<i64>,
         /// Event field `maybe_extra` (Rust identifier `maybe_extra`).
         #[serde(rename = "maybe_extra")]
         #[serde(default)]
-        #[serde(deserialize_with = "dsl_deser_safe_opt_i64")]
+        #[serde(deserialize_with = "dsl_deser_t7")]
         maybe_extra: Option<i64>,
         /// Event field `stamps` (Rust identifier `stamps`).
         #[serde(rename = "stamps")]
-        #[serde(deserialize_with = "dsl_deser_safe_vec_i64")]
+        #[serde(deserialize_with = "dsl_deser_t8")]
         stamps: Vec<i64>,
     },
     /// `optListProbe` event payload.
@@ -193,8 +431,52 @@ pub enum R1WireEdgeEvent {
     OptListProbe {
         /// Event field `maybe_nums` (Rust identifier `maybe_nums`).
         #[serde(rename = "maybe_nums")]
-        #[serde(deserialize_with = "dsl_deser_safe_opt_vec_i64")]
+        #[serde(deserialize_with = "dsl_deser_t9")]
         maybe_nums: Option<Vec<i64>>,
+    },
+    /// `keywordProbe` event payload.
+    #[serde(rename = "keywordProbe")]
+    KeywordProbe {
+        /// Event field `self` (Rust identifier `self_`).
+        #[serde(rename = "self")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
+        self_: i64,
+        /// Event field `gen` (Rust identifier `r#gen`).
+        #[serde(rename = "gen")]
+        #[serde(deserialize_with = "dsl_deser_t1")]
+        r#gen: String,
+    },
+    /// `nestedProbe` event payload.
+    #[serde(rename = "nestedProbe")]
+    NestedProbe {
+        /// Event field `grid` (Rust identifier `grid`).
+        #[serde(rename = "grid")]
+        #[serde(deserialize_with = "dsl_deser_t10")]
+        grid: Vec<Vec<i64>>,
+        /// Event field `opt_elems` (Rust identifier `opt_elems`).
+        #[serde(rename = "opt_elems")]
+        #[serde(deserialize_with = "dsl_deser_t11")]
+        opt_elems: Vec<Option<i64>>,
+        /// Event field `phases` (Rust identifier `phases`).
+        #[serde(rename = "phases")]
+        #[serde(deserialize_with = "dsl_deser_t13")]
+        phases: Vec<WirePhase>,
+    },
+    /// `unfoldedProbe` event payload.
+    #[serde(rename = "unfoldedProbe")]
+    UnfoldedProbe {
+        /// Event field `task_id` (Rust identifier `task_id`).
+        #[serde(rename = "task_id")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
+        task_id: i64,
+        /// Event field `grid` (Rust identifier `grid`).
+        #[serde(rename = "grid")]
+        #[serde(deserialize_with = "dsl_deser_t10")]
+        grid: Vec<Vec<i64>>,
+        /// Event field `maybe` (Rust identifier `maybe`).
+        #[serde(rename = "maybe")]
+        #[serde(deserialize_with = "dsl_deser_t7")]
+        maybe: Option<i64>,
     },
 }
 
@@ -203,67 +485,75 @@ pub enum R1WireEdgeEvent {
 pub struct WireBoard {
     /// State field `phase` (Rust identifier `phase`).
     #[serde(rename = "phase")]
+    #[serde(deserialize_with = "dsl_deser_t12")]
     pub phase: WirePhase,
     /// State field `label` (Rust identifier `label`).
     #[serde(rename = "label")]
+    #[serde(deserialize_with = "dsl_deser_t2")]
     pub label: Option<String>,
     /// State field `ev` (Rust identifier `ev`).
     #[serde(rename = "ev")]
+    #[serde(deserialize_with = "dsl_deser_t2")]
     pub ev: Option<String>,
     /// State field `ev_collision_probe` (Rust identifier `ev_collision_probe`).
     #[serde(rename = "ev_collision_probe")]
-    #[serde(deserialize_with = "dsl_deser_safe_i64")]
+    #[serde(deserialize_with = "dsl_deser_t0")]
     pub ev_collision_probe: i64,
     /// State field `p_count` (Rust identifier `p_count`).
     #[serde(rename = "p_count")]
-    #[serde(deserialize_with = "dsl_deser_safe_i64")]
+    #[serde(deserialize_with = "dsl_deser_t0")]
     pub p_count: i64,
     /// State field `count` (Rust identifier `count`).
     #[serde(rename = "count")]
-    #[serde(deserialize_with = "dsl_deser_safe_i64")]
+    #[serde(deserialize_with = "dsl_deser_t0")]
     pub count: i64,
     /// State field `order` (Rust identifier `order`).
     #[serde(rename = "order")]
-    #[serde(deserialize_with = "dsl_deser_safe_i64")]
+    #[serde(deserialize_with = "dsl_deser_t0")]
     pub order: i64,
     /// State field `tag_list` (Rust identifier `tag_list`).
     #[serde(rename = "tag_list")]
+    #[serde(deserialize_with = "dsl_deser_t14")]
     pub tag_list: Option<Vec<String>>,
     /// State field `dollar_probe` (Rust identifier `dollar_probe`).
     #[serde(rename = "dollar_probe")]
+    #[serde(deserialize_with = "dsl_deser_t1")]
     pub dollar_probe: String,
     /// State field `taskIdMirror` (Rust identifier `task_id_mirror`).
     #[serde(rename = "taskIdMirror")]
-    #[serde(deserialize_with = "dsl_deser_safe_i64")]
+    #[serde(deserialize_with = "dsl_deser_t0")]
     pub task_id_mirror: i64,
     /// State field `optional_str` (Rust identifier `optional_str`).
     #[serde(rename = "optional_str")]
+    #[serde(deserialize_with = "dsl_deser_t2")]
     pub optional_str: Option<String>,
     /// State field `required_str` (Rust identifier `required_str`).
     #[serde(rename = "required_str")]
+    #[serde(deserialize_with = "dsl_deser_t1")]
     pub required_str: String,
     /// State field `prev_echo` (Rust identifier `prev_echo`).
     #[serde(rename = "prev_echo")]
+    #[serde(deserialize_with = "dsl_deser_t1")]
     pub prev_echo: String,
     /// State field `last_ms` (Rust identifier `last_ms`).
     #[serde(rename = "last_ms")]
-    #[serde(deserialize_with = "dsl_deser_safe_i64")]
+    #[serde(deserialize_with = "dsl_deser_t5")]
     pub last_ms: i64,
     /// State field `num_list` (Rust identifier `num_list`).
     #[serde(rename = "num_list")]
-    #[serde(deserialize_with = "dsl_deser_safe_opt_vec_i64")]
+    #[serde(deserialize_with = "dsl_deser_t9")]
     pub num_list: Option<Vec<i64>>,
     /// State field `stamp_list` (Rust identifier `stamp_list`).
     #[serde(rename = "stamp_list")]
-    #[serde(deserialize_with = "dsl_deser_safe_opt_vec_i64")]
+    #[serde(deserialize_with = "dsl_deser_t15")]
     pub stamp_list: Option<Vec<i64>>,
     /// State field `maybe_ms_state` (Rust identifier `maybe_ms_state`).
     #[serde(rename = "maybe_ms_state")]
-    #[serde(deserialize_with = "dsl_deser_safe_opt_i64")]
+    #[serde(deserialize_with = "dsl_deser_t6")]
     pub maybe_ms_state: Option<i64>,
     /// State field `opt_count` (Rust identifier `opt_count`).
     #[serde(rename = "opt_count")]
-    #[serde(deserialize_with = "dsl_deser_safe_opt_i64")]
+    #[serde(deserialize_with = "dsl_deser_t7")]
     pub opt_count: Option<i64>,
 }
 
@@ -294,7 +584,10 @@ impl Default for WireBoard {
 
 impl WireBoard {
     /// Apply one [`R1WireEdgeEvent`] to mutate `WireBoard` deterministically.
-    #[allow(clippy::used_underscore_binding, clippy::too_many_lines)]
+    // The nested `if` guard is the uniform arm shape (snapshot-prefixed arms
+    // and bare guarded arms alike); collapsing the bare ones into match
+    // guards would split the emitter's guard rendering.
+    #[allow(clippy::used_underscore_binding, clippy::too_many_lines, clippy::collapsible_match)]
     pub fn apply(&mut self, event: &R1WireEdgeEvent) {
         match event {
             R1WireEdgeEvent::WorkStarted { task_id, work_label, note, tags, .. } => {
@@ -348,6 +641,7 @@ impl WireBoard {
             R1WireEdgeEvent::OptListProbe { maybe_nums } => {
                 self.num_list.clone_from(maybe_nums);
             }
+            _ => {}
         }
     }
 }

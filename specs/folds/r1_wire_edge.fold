@@ -61,10 +61,42 @@ protocol R1WireEdge version 1 {
     }
 
     // Required explicit `Option<List<Int>>`: the JSON key must be present
-    // (Rust presence helper + SQL `payload ?` guard + TS hasOwnProperty),
+    // (Rust presence wrapper + SQL `payload ?` guard + TS hasOwnProperty),
     // explicit null is `None`/SQL NULL, and list elements are safe integers.
     event optListProbe {
         maybe_nums: Option<List<Int>>;
+    }
+
+    // R4 F7 keyword mapping probe: `self` is a special path keyword that
+    // rustc rejects even as `r#self`, so the Rust field is `self_` while the
+    // wire/JSON/SQL key stays the raw `self` (always `#[serde(rename = "self")]`).
+    // `gen` became a strict keyword in Rust edition 2024 and maps to `r#gen`.
+    // This event has NO fold rule: validation must still run unconditionally
+    // for every declared event (R4 F3/F4).
+    event keywordProbe {
+        self: Int;
+        gen: String;
+    }
+
+    // R4 F3/F4 recursive-shape probe: nested List<List<Int>>, List<Option<Int>>
+    // (null elements allowed, integer elements safe-range checked), and a list
+    // of protocol enums (wire labels idle/working/done). No fold rule, so the
+    // recursive validators are the only consumers — they must still fire on
+    // every event/field before the fold chain's unknown-kind else.
+    event nestedProbe {
+        grid: List<List<Int>>;
+        opt_elems: List<Option<Int>>;
+        phases: List<WirePhase>;
+    }
+
+    // R4 F3/F4 "unfolded event" probe: an event with no fold rule carrying
+    // both a plain safe-int scalar and nested shapes. Over-bound integers and
+    // malformed nested values must be rejected at every target even though no
+    // fold reads the payload.
+    event unfoldedProbe {
+        task_id: Int;
+        grid: List<List<Int>>;
+        maybe: Option<Int>;
     }
 
     state WireBoard {
@@ -73,8 +105,9 @@ protocol R1WireEdge version 1 {
         // (`Some("ready".to_string())`).
         label: Option<String> = "ready";
         ev: Option<String> = null;
-        // State field named `ev` collides with the old hard-coded loop record
-        // variable; the generator must rename the loop to `_dsl_ev`.
+        // State field named `ev` is a raw quoted column; the fold loop record
+        // uses the indexed collision-free allocator name `_e0` (R4 F5/F6), so
+        // the `"ev"` column and the `_e0` loop variable never collide.
         ev_collision_probe: Int = 0;
         p_count: Int = 0;
         count: Int = 0;
