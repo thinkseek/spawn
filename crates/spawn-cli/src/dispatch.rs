@@ -1067,6 +1067,12 @@ pub(crate) fn read_plan(
     // timer, so an idle loop issues no extra poll statements. A read failure
     // costs this pass its follow-up items only, exactly like the stall and
     // drift reads; `read_plan` stays read-only for `GET /api/attention`.
+    //
+    // Sample the host clock immediately before the ledger read so the
+    // host<->database offset brackets the `spawn_now_ms()` sampled inside
+    // `open_follow_ups`; sampling after row decode and the due-item loop
+    // would fold that transit into the mapped wake offset (R2 P2-4).
+    let follow_up_host_now = now_ms();
     match store.open_follow_ups() {
         Ok((db_now, open)) => {
             for row in follow_up::due(&open, db_now) {
@@ -1079,15 +1085,11 @@ pub(crate) fn read_plan(
                 });
             }
             if let Some(at) = follow_up::next_due(&open, db_now) {
-                // Sample the host clock immediately beside the database
-                // clock: the pass-start `now` above predates the stall and
-                // drift reads, so mapping the ledger instant through it would
-                // carry that whole transit into the wake offset (issue #440).
-                let host_now = now_ms();
                 // The ledger clock is the database's; map its instant onto
                 // this host's clock with the same offset the stall timers use.
-                let on_follow_up_host =
-                    |at: Timestamp| host_now.saturating_add(at.0.saturating_sub(db_now.0));
+                let on_follow_up_host = |at: Timestamp| {
+                    follow_up_host_now.saturating_add(at.0.saturating_sub(db_now.0))
+                };
                 soon(on_follow_up_host(at));
             }
         }

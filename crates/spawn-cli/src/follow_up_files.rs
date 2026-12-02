@@ -19,10 +19,22 @@
 //! returns no lines and issues no ledger query at all, so an idle
 //! dispatcher pass pays nothing here (issue #440). Only when at least one
 //! candidate is found does it read the open-ledger snapshot that fixes the
-//! per-session counts for the pass's Rust cap check; each file then samples
-//! a fresh database clock immediately before its own validation, shrinking
-//! the gap between the Rust lead check and the SQL function's clock sampled
-//! under the advisory lock (issue #442 P2-3).
+//! per-session counts for the pass's Rust cap check and feeds the exact
+//! replay rescue; each file then samples a fresh database clock
+//! immediately before its own validation, shrinking the gap between the Rust
+//! lead check and the SQL function's clock sampled under the advisory lock
+//! (issue #442 P2-3).
+//!
+//! Validation goes through
+//! [`Request::validate_with_open_replay`], the same rescue the owner CLI
+//! uses: when ordinary validation stops at the cap or the lead window, an
+//! exact four-field match against the pass's open snapshot (same session,
+//! verbatim key, unbounded `At` due, redacted note) reaches the SQL
+//! idempotency SELECT and returns the existing id. A resident `{"at"}` file
+//! left behind after a successful commit (for example because its unlink
+//! failed) is therefore settled and removed on a later pass even after its
+//! fixed due has aged past the 60 s window or the session is at 32 open
+//! rows; every non-matching request stays fail-closed (R2 P2-1).
 //!
 //! The file never names a session: the request shape has no `session_id`
 //! field and an unknown field is rejected. The target session is derived
@@ -69,12 +81,16 @@
 //! (`serde_json::Error::classify` plus the serde location), never as the raw
 //! serde message, which can echo request field values (issue #442 P2-5).
 //! Every dynamic fragment — agent and file names, refusal and store error
-//! text — passes through [`log_safe`], which runs the credential redactor
-//! ([`spawn_core::redact::redact`]) and single-line-escapes control
-//! characters, so a crafted name or message cannot break the log line or
-//! smuggle a secret into it. The raw note is never logged: validation
-//! messages and store errors are static or redacted, and the note itself is
-//! only persisted.
+//! text, the session id in the accepted line — passes through [`log_safe`],
+//! which runs the credential redactor ([`spawn_core::redact::redact`]) and
+//! single-line-escapes control characters, so a crafted name or message
+//! cannot break the log line or smuggle a secret into it. Outcome detail
+//! strings that describe a path-independent condition (oversized entry,
+//! vanished entry) are static: the sanitized file name already sits in the
+//! line prefix, and the raw [`TreePath`] / resident-controlled name is never
+//! interpolated into a detail (R2 P1-1). The raw note is never logged:
+//! validation messages and store errors are static or redacted, and the note
+//! itself is only persisted.
 //!
 //! ## Writer convention and retry semantics (issue #442 P2-8)
 //!
@@ -111,7 +127,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use spawn_core::follow_up::Request;
+use spawn_core::follow_up::{OpenFollowUp, Request};
 use spawn_core::id::SessionId;
 use spawn_core::port::StoreError;
 use spawn_core::redact::redact;
@@ -212,6 +228,10 @@ pub(crate) fn collect(store: &PostgresStore, rows: &[Facts], mounts: &Mounts) ->
     // anywhere) costs zero SQL statements.
     let mut pending: Vec<PendingPane<'_>> = Vec::new();
     for agent in agents {
+        // The agent id is dispatch-facts data and is resident-influenced in
+        // principle; sanitize it for every log line while the raw `agent`
+        // stays the lookup key for `Mounts` and ownership.
+        let safe_agent = log_safe(agent);
         let Some(workspace) = mounts.dir(agent) else {
             continue;
         };
@@ -219,7 +239,7 @@ pub(crate) fn collect(store: &PostgresStore, rows: &[Facts], mounts: &Mounts) ->
             Ok(names) => names,
             Err(error) => {
                 lines.push(format!(
-                    "follow-up: {agent}: {}",
+                    "follow-up: {safe_agent}: {}",
                     log_safe(&error.to_string())
                 ));
                 continue;
@@ -265,11 +285,12 @@ pub(crate) fn collect(store: &PostgresStore, rows: &[Facts], mounts: &Mounts) ->
     // Phase 3 — resolve ownership per pane, then settle each entry.
     for pane in pending {
         let agent = pane.agent;
+        let safe_agent = log_safe(agent);
         let session = match owning_session(agent, rows) {
             Ok(session) => session,
             Err(reason) => {
                 lines.push(format!(
-                    "follow-up: {agent}: {}; {} request file(s) kept for a later pass",
+                    "follow-up: {safe_agent}: {}; {} request file(s) kept for a later pass",
                     reason.note(),
                     pane.names.len()
                 ));
@@ -285,11 +306,11 @@ pub(crate) fn collect(store: &PostgresStore, rows: &[Facts], mounts: &Mounts) ->
             };
             let safe_name = log_safe(&name);
             let path = TreePath::from(format!("{FOLLOW_UPS}/{name}").as_str());
-            let outcome = settle_one(store, &pane.workspace, &path, count, &session);
+            let outcome = settle_one(store, &pane.workspace, &path, count, &session, &open);
             lines.push(report_outcome(
                 &pane.workspace,
                 &path,
-                agent,
+                &safe_agent,
                 &safe_name,
                 outcome,
             ));
@@ -401,7 +422,10 @@ fn owning_session(agent: &str, rows: &[Facts]) -> Result<SessionId, Ownership> {
 /// [`FileOutcome`]. The caller performs the removal the outcome implies and
 /// appends the honest removal result to the line.
 ///
-/// `open_count` is the pass snapshot's per-session count; the validation
+/// `open_count` is the pass snapshot's per-session count and `open` is the
+/// same snapshot's rows, used by [`Request::validate_with_open_replay`] so a
+/// leftover exact replay (an aged `At` file or a cap-bound retry) reaches
+/// SQL idempotency exactly as the owner CLI does (R2 P2-1). The validation
 /// clock is sampled fresh here so a file processed late in a long pass is
 /// not checked against a stale instant (issue #442 P2-3).
 fn settle_one(
@@ -410,16 +434,26 @@ fn settle_one(
     path: &TreePath,
     open_count: usize,
     session: &SessionId,
+    open: &[OpenFollowUp],
 ) -> FileOutcome {
     let bytes = match agent_files::read_regular(workspace, path, REQUEST_LIMIT) {
         Ok(Some((bytes, _, false))) => bytes,
         // The bounded read reports `more` when the file exceeds the limit;
         // the truncated bytes are never parsed as a request. Permanent: the
-        // writer must shrink the request.
+        // writer must shrink the request. The detail is static: the
+        // sanitized file name is already the line prefix, and interpolating
+        // the raw `TreePath` here would let a crafted name inject log lines
+        // (R2 P1-1).
         Ok(Some((_, _, true))) => {
-            return FileOutcome::Refused(format!("{path} is larger than {REQUEST_LIMIT} bytes"));
+            return FileOutcome::Refused(format!(
+                "request entry is larger than {REQUEST_LIMIT} bytes"
+            ));
         }
-        Ok(None) => return FileOutcome::Gone(format!("{path} is gone")),
+        // The entry vanished between the scan and the read; static detail
+        // for the same log-injection reason (R2 P1-1).
+        Ok(None) => {
+            return FileOutcome::Gone("the request entry vanished before it was read".to_owned());
+        }
         // A symlink, a non-regular entry (including a directory named
         // `dir.json`) or an unsafe path is a permanent property of this
         // path: the safe read refused it and the collect loop removes the
@@ -466,7 +500,7 @@ fn settle_one(
             ));
         }
     };
-    let validated = match request.validate(now, open_count) {
+    let validated = match request.validate_with_open_replay(now, open_count, session, open) {
         Ok(validated) => validated,
         Err(refusal) => {
             return FileOutcome::Refused(log_safe(&refusal.to_string()));
@@ -488,11 +522,12 @@ fn settle_one(
         }
     };
     // The SQL function returns the existing id on an idempotent key match,
-    // so this line covers both a fresh record and a repeated file.
+    // so this line covers both a fresh record and a repeated file (including
+    // the snapshot replay rescue). Every dynamic fragment is sanitized.
     FileOutcome::Accepted(format!(
         "accepted as follow-up #{} for session {} (key {})",
         id.as_i64(),
-        session.as_str(),
+        log_safe(session.as_str()),
         log_safe(validated.key().as_str())
     ))
 }
