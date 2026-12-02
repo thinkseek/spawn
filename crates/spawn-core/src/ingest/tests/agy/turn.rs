@@ -321,18 +321,15 @@ fn agy_file_search_mcp_summaries_and_redacted_output_preview() {
                 Some("\"node_v1\" in crates/spawn-postgres"),
                 false
             ),
-            (
-                "list_dir",
-                Some("crates/spawn-core/src/ingest"),
-                true
-            ),
+            ("list_dir", Some("crates/spawn-core/src/ingest"), true),
             ("mcp_custom_tool", Some("Fetch PR review status"), false),
         ]
     );
 
     // Output preview carries redacted & bounded file content while preserving tool.completed.
     let long_prefix = "line ".repeat(420); // 2100 chars -> exceeds MAX_OUTPUT_PREVIEW_CHARS
-    let secret_crossing = format!("{long_prefix}\nAuthorization: Bearer agy_secret_token_987654321");
+    let secret_crossing =
+        format!("{long_prefix}\nAuthorization: Bearer agy_secret_token_987654321");
     let res1 = line(2, "GENERIC", "DONE", &content(&secret_crossing));
     let ev1 = agy_line(&res1, &mut cursor);
     assert_eq!(kinds(&ev1), ["tool.completed"]);
