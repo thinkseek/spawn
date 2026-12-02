@@ -690,6 +690,167 @@ fn value_end(bytes: &[u8], start: usize, stops: &[u8]) -> usize {
             .count()
 }
 
+/// Count occurrences of one byte in `slice` with a plain loop (the
+/// `iter().filter(...).count()` shape trips `clippy::naive_bytecount` and
+/// this crate does not depend on `bytecount`).
+fn count_byte(slice: &[u8], needle: u8) -> usize {
+    let mut count = 0;
+    for &byte in slice {
+        if byte == needle {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// The end of a credential-header value token: [`value_end`] at the usual
+/// stops (`"`, `'`, `,`, `;`, `}`), then a trailing `)` / `]` is peeled
+/// while that closing bracket is in excess of its opening counterpart in
+/// the span. A header wrapped in parentheses or brackets
+/// (`(X-Api-Key: Token demo123)`, `[X-Api-Key: Token demo123]`) keeps the
+/// wrapper outside the collapsed span; balanced inner pairs (`foo(bar)`)
+/// and an already-redacted `[redacted]` (one `[` and one `]`) stay whole.
+/// Peeling iterates so interleaved wrappers (`demo)]`) come off together.
+fn header_value_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = value_end(bytes, start, b"\"',;}");
+    while end > start {
+        let slice = &bytes[start..end];
+        let last = bytes[end - 1];
+        let peel = (last == b')' && count_byte(slice, b')') > count_byte(slice, b'('))
+            || (last == b']' && count_byte(slice, b']') > count_byte(slice, b'['));
+        if peel {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+/// Whether a glued `Name:value` colon (no space or quote immediately after
+/// it) may be read as a credential header. The caller has already classified
+/// `name` (at `name_at`, ending at `colon_at`) as a credential header. The
+/// guards keep the URL shapes the [`userinfo`] pass owns:
+///
+/// - a name directly after `scheme://` is URL userinfo
+///   (`https://x-access-token:abc@github.com/o/r.git`);
+/// - the byte after the colon must start a real token: not another colon
+///   or a slash (an authority), and not whitespace or a quote/separator/
+///   closing bracket (those are the spaced gate's shapes);
+/// - a classified name immediately after `@` whose glued value is a port
+///   (`@X-Token:8080`) is an authority `host:port`, not a header value.
+fn glued_credential_colon_ok(bytes: &[u8], name_at: usize, colon_at: usize) -> bool {
+    if name_at >= 3 && &bytes[name_at - 3..name_at] == b"://" {
+        return false;
+    }
+    let Some(&next) = bytes.get(colon_at + 1) else {
+        return false;
+    };
+    if next.is_ascii_whitespace() || b":/\"',;})]".contains(&next) {
+        return false;
+    }
+    if name_at > 0
+        && bytes[name_at - 1] == b'@'
+        && is_port(&bytes[colon_at + 1..value_end(bytes, colon_at + 1, b"\"',;})]")])
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether `second_tok` is an adjacent assignment the BareValue collapse
+/// must stop before, leaving it to the [`assignments`] pass to mask its own
+/// secret value:
+///
+/// - unquoted `lhs=rhs` with a non-empty alphanumeric/`_`/`-` name and a
+///   non-empty rhs that is not only padding `=` (`stage=prod`,
+///   `API_KEY=sample`; padded Base64 `YWRtaW46cGFzcw==` has a rhs of one
+///   `=` after its first `=` and is not an assignment);
+/// - quoted `lhs="val"` / `lhs='val'`: the token ends in a single `=`
+///   (the byte at `second_end` is the quote opening the assigned value),
+///   the header value did not itself open with that same quote
+///   (`opening_quote`), and the quote is followed by a real value byte.
+fn adjacent_assignment(
+    bytes: &[u8],
+    second_end: usize,
+    second_tok: &[u8],
+    opening_quote: Option<u8>,
+) -> bool {
+    if let Some(eq) = second_tok.iter().position(|&byte| byte == b'=')
+        && eq > 0
+        && second_tok[..eq]
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        let rhs = &second_tok[eq + 1..];
+        if !rhs.is_empty() && !rhs.iter().all(|&byte| byte == b'=') {
+            return true;
+        }
+    }
+    if second_tok.len() > 1 && second_tok[second_tok.len() - 1] == b'=' {
+        let eq = second_tok.len() - 1;
+        if eq > 0
+            && !second_tok[..eq].ends_with(b"=")
+            && second_tok[..eq]
+                .iter()
+                .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+            && let Some(&quote) = bytes.get(second_end)
+            && (quote == b'"' || quote == b'\'')
+            && opening_quote != Some(quote)
+            && let Some(&next) = bytes.get(second_end + 1)
+            && !next.is_ascii_whitespace()
+            && !b",;})]".contains(&next)
+            && next != quote
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `second_tok` introduces another header marker, a URL or an
+/// already-redacted span rather than being a plain value token, so a
+/// BareValue collapse stops before it and the marker's own pass redacts its
+/// credential. A bare credential-header name is a marker only when it
+/// actually introduces a separator: `Authorization:` (colon glued to the
+/// name's end), `Authorization:Basic` (a glued colon inside the token),
+/// or `X-Api-Key :` / `X-Api-Key =` (the name followed, after horizontal
+/// whitespace/quotes, by its separator). The old unconditional
+/// `classify_credential_header(second_tok)` branch misread a `-key` value
+/// token such as `demo-key` as a header name and leaked the token after it.
+fn next_header_marker(bytes: &[u8], second_end: usize, second_tok: &[u8]) -> bool {
+    if second_tok.ends_with(b":")
+        && classify_credential_header(&second_tok[..second_tok.len() - 1]).is_some()
+    {
+        return true;
+    }
+    if let Some(colon) = second_tok.iter().position(|&byte| byte == b':')
+        && colon > 0
+        && classify_credential_header(&second_tok[..colon]).is_some()
+        && second_tok
+            .get(colon + 1)
+            .is_some_and(|&byte| byte != b':' && byte != b'/')
+    {
+        return true;
+    }
+    if classify_credential_header(second_tok).is_some() {
+        let mut after = second_end;
+        while bytes
+            .get(after)
+            .is_some_and(|byte| b" \t\"'".contains(byte))
+        {
+            after += 1;
+        }
+        if matches!(bytes.get(after), Some(b':' | b'=')) {
+            return true;
+        }
+    }
+    second_tok
+        .windows(3)
+        .any(|window| window == b"://".as_slice())
+        || second_tok == REDACTED.as_bytes()
+}
+
 /// The shape of a credential header's value, which decides how much of the
 /// value the header pass collapses into one [`REDACTED`] marker. This is
 /// the single closed classification every header site matches on.
@@ -737,18 +898,23 @@ fn classify_credential_header(name: impl AsRef<[u8]>) -> Option<CredentialHeader
 
 /// The end of the value span a [`CredentialHeader::BareValue`] header
 /// collapses into one [`REDACTED`] marker, starting at the first value
-/// byte `start`. The first value token is always secret. When that token
-/// is an ASCII all-letter word followed by horizontal space(s)
-/// (`' '`/`'\t'`, never `\n`) and a second token, the scheme-shaped first
-/// word is itself a secret token (`PRIVATE-TOKEN: Basic dXNlc…`), so the
-/// span extends through the second token and both collapse together. The
-/// extension is guarded: a second token that introduces another header
-/// marker (`Authorization:`, a bare credential-header name, `Name:`,
-/// `Bearer`, a trailing `name=` marker) or starts a CLI flag (`-…`) or a
-/// separator (`"`, `'`, `,`, `;`, `}`) is not swallowed; the span stops
-/// at the first token so the following marker stays for its own pass.
-fn bare_value_end(bytes: &[u8], start: usize) -> usize {
-    let first_end = value_end(bytes, start, b"\"',;}");
+/// byte `start`. `opening_quote` is the quote that opened this header
+/// value (consumed by the caller's leading skip), if any. The first value
+/// token is always secret. When that token is an ASCII all-letter word
+/// followed by horizontal space(s) (`' '`/`'\t'`, never `\n`) and a
+/// second token, the scheme-shaped first word is itself a secret token
+/// (`PRIVATE-TOKEN: Basic dXNlc…`), so the span extends through the
+/// second token and both collapse together. The extension is guarded: a
+/// second token that introduces another header separator
+/// ([`next_header_marker`]), an adjacent `lhs=rhs` assignment
+/// ([`adjacent_assignment`]), a CLI flag (`-…`) or a separator/closing
+/// bracket is not swallowed; the span stops at the first token so the
+/// following marker stays for its own pass. A second token that is the
+/// word `Bearer` gets the dedicated lookahead below: the [`bearer`] pass
+/// already masked a long token after it, and a short uncaught token is
+/// collapsed through `Bearer` and a plain third token.
+fn bare_value_end(bytes: &[u8], start: usize, opening_quote: Option<u8>) -> usize {
+    let first_end = header_value_end(bytes, start);
     let all_letters =
         first_end > start && bytes[start..first_end].iter().all(u8::is_ascii_alphabetic);
     let mut second_start = first_end;
@@ -758,23 +924,56 @@ fn bare_value_end(bytes: &[u8], start: usize) -> usize {
     let extend_second = all_letters
         && second_start > first_end
         && bytes.get(second_start).is_some_and(|byte| {
-            !byte.is_ascii_whitespace() && !b"\"',;}".contains(byte) && *byte != b'-'
+            !byte.is_ascii_whitespace() && !b"\"',;})]".contains(byte) && *byte != b'-'
         });
     if !extend_second {
         return first_end;
     }
-    let second_end = value_end(bytes, second_start, b"\"',;}");
+    // A closing wrapper bracket directly at the second token is not part
+    // of the collapsed value span.
+    if matches!(bytes.get(second_start), Some(b')' | b']')) {
+        return first_end;
+    }
+    let second_end = header_value_end(bytes, second_start);
     let second_tok = &bytes[second_start..second_end];
-    let is_next_marker = second_tok.ends_with(b":")
-        || classify_credential_header(second_tok).is_some()
-        || second_tok
-            .iter()
-            .position(|&byte| byte == b':')
-            .is_some_and(|colon| classify_credential_header(&second_tok[..colon]).is_some())
-        || second_tok.eq_ignore_ascii_case(b"bearer")
-        || (second_tok.ends_with(b"=")
-            && classify_credential_header(&second_tok[..second_tok.len() - 1]).is_some());
-    if is_next_marker {
+    if adjacent_assignment(bytes, second_end, second_tok, opening_quote) {
+        return first_end;
+    }
+    if second_tok.eq_ignore_ascii_case(b"bearer") {
+        let mut after_bearer = second_end;
+        while bytes
+            .get(after_bearer)
+            .is_some_and(|byte| b" \t".contains(byte))
+        {
+            after_bearer += 1;
+        }
+        // `Bearer [redacted]`: the bearer pass already consumed a long
+        // token; keep that marker as its own span and stop at the first
+        // value token so `X-Api-Key: [redacted] Bearer [redacted]` stands.
+        if bytes
+            .get(after_bearer..)
+            .is_some_and(|rest| rest.starts_with(REDACTED.as_bytes()))
+        {
+            return first_end;
+        }
+        // A short token the bearer pass missed (`demo Bearer abc123`):
+        // collapse through `Bearer`, and through a plain third token that
+        // is not a flag, stop byte or next marker/assignment/URL/redaction.
+        let mut span_end = second_end;
+        if bytes.get(after_bearer).is_some_and(|byte| {
+            !byte.is_ascii_whitespace() && !b"\"',;})]".contains(byte) && *byte != b'-'
+        }) {
+            let third_end = header_value_end(bytes, after_bearer);
+            let third_tok = &bytes[after_bearer..third_end];
+            if !adjacent_assignment(bytes, third_end, third_tok, opening_quote)
+                && !next_header_marker(bytes, third_end, third_tok)
+            {
+                span_end = third_end;
+            }
+        }
+        return span_end;
+    }
+    if next_header_marker(bytes, second_end, second_tok) {
         first_end
     } else {
         second_end
@@ -807,45 +1006,72 @@ fn headers(text: &str) -> String {
         };
         if let Some(kind) = kind {
             let mut start = at + name_len;
-            let skip = |start: &mut usize, set: &[u8]| {
-                while bytes.get(*start).is_some_and(|byte| set.contains(byte)) {
-                    *start += 1;
-                }
-            };
-            skip(&mut start, b" \t\"'");
+            // Skip horizontal space and quotes between the name and its
+            // separator (a JSON key's closing quote, or `Name :`).
+            while bytes
+                .get(start)
+                .is_some_and(|byte| b" \t\"'".contains(byte))
+            {
+                start += 1;
+            }
             // A header's colon is followed by a space or a quote; a colon
-            // glued to its value is a URL's userinfo (`token:pass@`), which
-            // [`userinfo`] reads.
+            // glued to its value (`Authorization:Basic …`) is accepted for
+            // a credential name when the URL/port guards pass; a colon
+            // glued to a URL's userinfo (`token:pass@`) is left to
+            // [`userinfo`] by [`glued_credential_colon_ok`].
             let separator = bytes.get(start).copied();
             let spaced = bytes
                 .get(start + 1)
                 .is_some_and(|byte| b" \t\"'".contains(byte));
-            if separator == Some(b'=') || (separator == Some(b':') && spaced) {
+            let glued =
+                separator == Some(b':') && !spaced && glued_credential_colon_ok(bytes, at, start);
+            if separator == Some(b'=') || (separator == Some(b':') && (spaced || glued)) {
                 start += 1;
-                skip(&mut start, b" \t\"'");
+                // Skip the whitespace/quote opening the value, remembering a
+                // quote that opens the header value itself: a quoted
+                // assignment later in the value must not be mistaken for the
+                // header's own closing quote.
+                let mut opening_quote = None;
+                while let Some(&byte) = bytes.get(start) {
+                    if !matches!(byte, b' ' | b'\t' | b'"' | b'\'') {
+                        break;
+                    }
+                    if byte == b'"' || byte == b'\'' {
+                        opening_quote = Some(byte);
+                    }
+                    start += 1;
+                }
                 // `start` is now `v_start`, the first value byte.
                 let end = match kind {
                     CredentialHeader::SchemeCarrying => {
                         // `Basic <credentials>` / `Bearer <token>` / a custom
                         // scheme (`token …`): the scheme word stays. It is a
-                        // word of letters followed by a space and more value.
-                        // A lone all-letter token with no second token is the
+                        // word of letters followed by one or more horizontal
+                        // spaces (`' '`/`'\t'`) and more value. A lone
+                        // all-letter token with no second token is the
                         // credential and is masked whole.
                         let word = bytes[start..]
                             .iter()
                             .take_while(|byte| byte.is_ascii_alphabetic())
                             .count();
-                        if word > 0
-                            && bytes.get(start + word) == Some(&b' ')
-                            && bytes.get(start + word + 1).is_some_and(|byte| {
-                                !byte.is_ascii_whitespace() && !b"\"'".contains(byte)
-                            })
-                        {
-                            start += word + 1;
+                        if word > 0 {
+                            let scheme_end = start + word;
+                            let gaps = bytes[scheme_end..]
+                                .iter()
+                                .take_while(|byte| **byte == b' ' || **byte == b'\t')
+                                .count();
+                            if gaps > 0 {
+                                let value_start = scheme_end + gaps;
+                                if bytes.get(value_start).is_some_and(|byte| {
+                                    !byte.is_ascii_whitespace() && !b"\"',;})]".contains(byte)
+                                }) {
+                                    start = value_start;
+                                }
+                            }
                         }
-                        value_end(bytes, start, b"\"',;}")
+                        header_value_end(bytes, start)
                     }
-                    CredentialHeader::BareValue => bare_value_end(bytes, start),
+                    CredentialHeader::BareValue => bare_value_end(bytes, start, opening_quote),
                 };
                 if end > start && &bytes[start..end] != REDACTED.as_bytes() {
                     out.extend_from_slice(&bytes[at..start]);

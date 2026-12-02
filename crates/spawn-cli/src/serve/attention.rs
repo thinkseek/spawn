@@ -77,11 +77,14 @@
 //! judge's opinions (`state`, `needs_human`, `attention`) are no such fact:
 //! a turn that ended on an ordinary report asks nothing, whatever the judge
 //! made of it. Its words come from its transcript (the engine's own
-//! record, by role), read with the Observer's reader ([`Reply`]) over the
-//! transcript's end; the log names the transcript
-//! (`session.native_started`). When the transcript cannot be read, the
-//! screen tail stored with the judgement stands in. `human` is the last
-//! `HUMAN:` line it wrote since a prompt that was not a dispatcher digest.
+//! record, by role), parsed line by line with
+//! [`spawn_core::observe::reply::claude_reply`] over the transcript's end;
+//! the log names the transcript
+//! (`session.native_started`). The latest turn's reply is kept whole until
+//! the projection redacts it and caps the redacted tail. When the
+//! transcript cannot be read, the screen tail stored with the judgement
+//! stands in. `human` is the last `HUMAN:` line it wrote since a prompt
+//! that was not a dispatcher digest.
 //!
 //! A `For the owner:` line is no question. The supervisor's charter
 //! (`supervise::charter`) has it decide what its grants allow and name what
@@ -138,7 +141,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use spawn_core::id::WorkspaceId;
 use spawn_core::observation::Observation;
-use spawn_core::observe::reply::{Reply, ReplyPart, claude_reply};
+use spawn_core::observe::reply::{ReplyPart, claude_reply};
 use spawn_core::port::TerminalHost;
 
 use crate::dispatch::{self, Escalation, Facts, Plan};
@@ -527,9 +530,14 @@ fn asks(facts: &Facts) -> Option<&Observation> {
 /// reach `supervisor.question.text` / `human.text` raw while the owner
 /// lines are masked. Redaction replaces only credential spans and leaves
 /// ordinary prose, line breaks and the web/Home last-paragraph selection
-/// intact; the reply's 16 KiB truncation already happened in
-/// [`Reply::feed`]. The screen branch reads strings the store redacted at
-/// append time (`redact_event` on `ObservationRecorded`).
+/// intact. The reply is redacted over the whole latest turn first and only
+/// then capped to [`spawn_core::observe::reply::REPLY_CHARS`] with
+/// [`spawn_core::observe::reply::tail_chars`] (issue #443 R4): the cap is
+/// the tail of the already-clean text, so a credential split by the cut
+/// cannot survive as a fragment the redactor no longer sees whole. The
+/// `HUMAN:` line is one line and needs redaction only. The screen branch
+/// reads strings the store redacted at append time (`redact_event` on
+/// `ObservationRecorded`).
 fn question(facts: &Facts, observation: &Observation, turn: &Value, said: Option<&Said>) -> Value {
     let asked_at = turn["turn_ended_at_ms"]
         .as_i64()
@@ -538,8 +546,15 @@ fn question(facts: &Facts, observation: &Observation, turn: &Value, said: Option
     let (text, source, human) = if let Some(said) = said {
         // The filter above keeps only a `Said` whose `reply` is `Some`, so
         // map the `Option<&str>` through the redactor directly; there is no
-        // empty-string fallback to reach.
-        let reply = said.reply.as_deref().map(spawn_core::redact::redact);
+        // empty-string fallback to reach. Redact the full latest turn, then
+        // keep the last REPLY_CHARS characters of the redacted text.
+        let reply = said.reply.as_deref().map(|text| {
+            let redacted = spawn_core::redact::redact(text);
+            spawn_core::observe::reply::tail_chars(
+                &redacted,
+                spawn_core::observe::reply::REPLY_CHARS,
+            )
+        });
         let human = said
             .human
             .as_ref()
@@ -798,7 +813,10 @@ fn review_ask(line: &str) -> bool {
 /// What the end of a transcript says the model wrote last.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Said {
-    /// Its reply since the last prompt, as the Observer reads it ([`Reply`]).
+    /// Its reply since the last prompt, collected unclipped from the
+    /// transcript's assistant text blocks (the read tail is bounded by
+    /// [`TRANSCRIPT_TAIL`]); the projection redacts first and only then
+    /// caps to [`spawn_core::observe::reply::REPLY_CHARS`].
     reply: Option<String>,
     /// The last `HUMAN:` line it wrote since a prompt that was not a
     /// dispatcher digest, and that line's time.
@@ -815,14 +833,17 @@ struct Said {
 /// Read `bytes`, the end of a Claude Code transcript. A first line cut by
 /// where the read started is not JSON and counts nothing.
 fn said(bytes: &[u8]) -> Said {
-    let mut reply = Reply::default();
-    reply.feed(bytes);
     let whole = bytes
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(&[][..], |end| &bytes[..end]);
     let mut human = None;
     let mut notes = Vec::new();
+    // The latest turn's reply, assembled from its assistant text blocks in
+    // order. It is deliberately NOT clipped here: `question()` redacts the
+    // whole turn first and caps the redacted tail afterwards, so a secret
+    // split by the 16 KiB cut cannot survive as an unredacted fragment.
+    let mut reply_text = String::new();
     // The turn each line is of: a prompt, a digest included, begins one.
     let mut turn = 0_usize;
     for line in whole.split(|byte| *byte == b'\n') {
@@ -830,11 +851,16 @@ fn said(bytes: &[u8]) -> Said {
         match claude_reply(&line) {
             Some(ReplyPart::Prompt) => {
                 turn += 1;
+                reply_text.clear();
                 if !is_digest(&line) {
                     human = None;
                 }
             }
             Some(ReplyPart::Text(text)) => {
+                if !reply_text.is_empty() {
+                    reply_text.push('\n');
+                }
+                reply_text.push_str(&text);
                 if let Some(question) = text
                     .lines()
                     .rev()
@@ -868,7 +894,7 @@ fn said(bytes: &[u8]) -> Said {
         }
     }
     Said {
-        reply: reply.text().map(str::to_string),
+        reply: (!reply_text.is_empty()).then_some(reply_text),
         human,
         for_owner,
         current,
