@@ -29,6 +29,30 @@
 #     redirected to `/dev/full` yields the real verdict exit code (0/1/2),
 #     never the Rust panic code 101 (Probe K).
 #
+# R10 closes the final two High R10 P2 portability/teardown findings:
+#   - P2-1: guaranteed process-group isolation no longer depends on `setsid`
+#     alone (macOS / minimal Linux may lack it). Before creating
+#     `$fallback_target` the controller selects an ordered portable launcher
+#     `setsid` -> `python3` (`os.setsid(); os.execvp(...)`) -> `perl`
+#     (`POSIX::setsid(); exec @ARGV`); with none of the three on PATH it
+#     refuses the fallback with exit 2 and points at SPAWN_EVAL_BIN / a
+#     prebuilt target. Each cargo and evaluator background child is launched
+#     through the selected backend directly at the `case` site, so the
+#     tracked `$!` is the launcher PID which becomes the isolated session/group
+#     leader (PGID == PID == `$!`); `terminate_active_child` therefore ALWAYS
+#     signals both the dedicated group (`-$pid`) and the direct PID with
+#     bounded TERM -> ~0.5s grace -> KILL -> reap -> group settle (Probes
+#     I3-python3 / I3-perl / I3-none on both dash and bash, plus the R9 I1/I2
+#     setsid regression).
+#   - P2-2: `cleanup_fallback_target` makes normal EXIT teardown
+#     interrupt-safe and retry-safe. It first sets `trap '' INT TERM` so an
+#     INT/TERM arriving while `rm -rf` runs is ignored by the controller and
+#     inherited across exec by `rm`/`chmod` (SIG_IGN survives exec); it removes
+#     the exact root and clears `fallback_target` ONLY once the path is
+#     confirmed absent, with a `chmod -R u+rwx` + retry pass for read-only
+#     trees. A Ctrl-C to the foreground group during EXIT removal can thus no
+#     longer kill `rm` mid-tree and leak files (Probe L).
+#
 # The script NEVER changes the working directory of the caller. It evaluates
 # the tree under test whose checkout is the caller's current working
 # directory; every path is resolved from the physical working directory
@@ -96,30 +120,37 @@
 #      `is_in_tree_exec_file`; it is run with the golden dataset and its exit
 #      status is propagated.
 #
-#      Fallback lifecycle (R7 + R8 + R9): the 128-bit nonce is generated from
-#      `/dev/urandom` BEFORE any directory is created (R9 P2-2; a short/
-#      unreadable random source is exit 2). The EXIT/INT/TERM traps are armed
-#      FIRST and the exact root is then created atomically with
-#      `mkdir -m 0700`; there is no mktemp-before-trap leak window and no
-#      glob sweep. The EXIT cleanup helper removes ONLY the exact assigned
-#      `$fallback_target` (it clears the variable before `rm -rf`, making the
-#      helper idempotent), so a same-PID controller in a sibling container
-#      sharing the checkout can never be swept. INT/TERM route through
-#      `cancel_with_signal`, which recovers a PID lost in the `&`-assignment
-#      window via `$!`, then calls `terminate_active_child`: TERM to the
-#      setsid process group and the direct PID, a bounded ~0.5s grace, KILL
-#      escalation to group/PID, `wait` reaping, and a bounded group-settle
-#      before the root is removed; the controller then exits with the
-#      conventional 130 (SIGINT) / 143 (SIGTERM) status. Both the cargo build
-#      and the evaluator run as tracked BACKGROUND children (`&` + `wait
-#      "$pid"`) launched under `setsid` (R9 P2-1; `set +m` first so the
-#      background child is not itself a group leader and `setsid(2)` succeeds
-#      directly with `PGID == PID == $!`): a trapped signal breaks the wait
-#      immediately on both dash and bash, whereas a POSIX shell may defer a
-#      trapped signal until a FOREGROUND child exits (R8 P2-1). Every setup
-#      command that can fail under `set -e` (creating `target/`, the private
-#      root, and its 0700 chmod) is checked and mapped to exit 2 (a harness
-#      fault) instead of leaking the raw command status (typically 1).
+#      Fallback lifecycle (R7 + R8 + R9 + R10): the 128-bit nonce is
+#      generated from `/dev/urandom` BEFORE any directory is created (R9
+#      P2-2; a short/unreadable random source is exit 2). The portable
+#      pgroup launcher is selected even earlier (R10 P2-1), before the root
+#      name is assigned, and a missing launcher trio is exit 2 with zero
+#      directories created. The EXIT/INT/TERM traps are armed FIRST and the
+#      exact root is then created atomically with `mkdir -m 0700`; there is no
+#      mktemp-before-trap leak window and no glob sweep. The EXIT cleanup
+#      helper removes ONLY the exact assigned `$fallback_target` and (R10
+#      P2-2) ignores INT/TERM across the removal, clearing the variable only
+#      after the path is confirmed gone (plus a chmod-retry pass), so the
+#      helper is idempotent and a signal during `rm -rf` cannot leave a
+#      half-deleted tree or re-enter teardown; a same-PID controller in a
+#      sibling container sharing the checkout can never be swept. INT/TERM
+#      route through `cancel_with_signal`, which recovers a PID lost in the
+#      `&`-assignment window via `$!`, then calls `terminate_active_child`:
+#      TERM to the isolated process group and the direct PID, a bounded
+#      ~0.5s grace, KILL escalation to group/PID, `wait` reaping, and a
+#      bounded group-settle before the root is removed; the controller then
+#      exits with the conventional 130 (SIGINT) / 143 (SIGTERM) status. Both
+#      the cargo build and the evaluator run as tracked BACKGROUND children
+#      (`&` + `wait "$pid"`) launched through the selected session launcher
+#      directly at the `case` site (R9 P2-1 + R10 P2-1; `set +m` first so
+#      the background child is not itself a group leader and the launcher's
+#      `setsid(2)` succeeds directly with `PGID == PID == $!`): a trapped
+#      signal breaks the wait immediately on both dash and bash, whereas a
+#      POSIX shell may defer a trapped signal until a FOREGROUND child exits
+#      (R8 P2-1). Every setup command that can fail under `set -e` (creating
+#      `target/`, the private root, and its 0700 chmod) is checked and mapped
+#      to exit 2 (a harness fault) instead of leaking the raw command status
+#      (typically 1).
 #
 #      All diagnostic output goes through `log_info`/`log_err` (R8 P2-3),
 #      each a `printf ... || true`; a write that fails with ENOSPC (for
@@ -152,15 +183,18 @@
 # Signal cancellations in the fallback path are not folded into 0/1/2: a
 # SIGINT or SIGTERM delivered to this controller while the tracked background
 # cargo build or evaluator is waited on triggers the dedicated INT/TERM trap
-# (`cancel_with_signal`), which stops the child and its setsid process group
-# (TERM then bounded KILL escalation), removes the exact private root and
-# exits 130 / 143 respectively. The background-plus-`wait` structure makes the
-# trap prompt on both dash (`/bin/sh`) and bash. (When the controller is itself
-# launched as a POSIX asynchronous job `cmd &`, the invoking shell starts that
-# child with SIGINT/SIGQUIT ignored per the shell async-list convention; a
-# real gate runs this script in the foreground, where the traps arm normally.
-# The R8/R9 Probe B launches the controller through a tiny SIG_DFL-resetting
-# launcher to reproduce that foreground disposition explicitly.)
+# (`cancel_with_signal`), which stops the child and its isolated process group
+# (the group is established by setsid/python3/perl per R10 P2-1; TERM then
+# bounded KILL escalation), removes the exact private root (R10 P2-2 makes
+# that removal ignore INT/TERM) and exits 130 / 143 respectively. The
+# background-plus-`wait` structure makes the trap prompt on both dash
+# (`/bin/sh`) and bash. (When the controller is itself launched as a POSIX
+# asynchronous job `cmd &`, the invoking shell starts that child with
+# SIGINT/SIGQUIT ignored per the shell async-list convention; a real gate runs
+# this script in the foreground, where the traps arm normally. The R8/R9
+# Probe B and the R10 Probe L launch the controller through a tiny
+# SIG_DFL-resetting / own-process-group launcher to reproduce that foreground
+# disposition explicitly.)
 set -eu
 
 # R9 P2-1: disable shell job control before any background launch. A
@@ -574,71 +608,116 @@ if [ -z "$bin" ]; then
     # `set -e` is checked and mapped to exit 2 instead of leaking the
     # command's raw status (typically 1).
     if [ -z "$bin" ]; then
-        # R9 P2-1/P2-2: fallback cancellation state. `fallback_target` is the
-        # exact private root assigned below from a PID + 128-bit random nonce;
-        # cleanup removes ONLY that path (no glob sweep). `active_child_pid`
-        # is the tracked background launch PID (equal to its setsid group id
-        # when setsid is available); `child_armed` is 1 across each
-        # `&`-to-`wait` window; `last_bg_pid` records the previous launch's
-        # PID so the trap's `$!` recovery can prove a NEW background job ran.
-        # All state is initialized here, immediately before fallback setup, so
-        # no trap or helper observes an unset variable under `set -u`.
+        # R9 P2-1/P2-2 + R10 P2-1: fallback cancellation state.
+        # `fallback_target` is the exact private root assigned below from a
+        # PID + 128-bit random nonce; cleanup removes ONLY that path (no glob
+        # sweep). `active_child_pid` is the tracked background launch PID,
+        # which is ALWAYS also the isolated session/process-group leader
+        # (PGID == PID == $!) because every fallback child is launched through
+        # the portable session launcher selected just below; `child_armed` is 1
+        # across each `&`-to-`wait` window; `last_bg_pid` records the previous
+        # launch's PID so the trap's `$!` recovery can prove a NEW background
+        # job ran. All state is initialized here, immediately before fallback
+        # setup, so no trap or helper observes an unset variable under `set -u`.
         fallback_target=""
         active_child_pid=""
         child_armed=0
         last_bg_pid=""
-        use_setsid=0
+
+        # R10 P2-1: detect an ordered portable session/process-group launcher
+        # BEFORE creating `$fallback_target` (the root name is assigned only
+        # after the layout/nonce steps further down). `setsid` is preferred
+        # (util-linux on Linux, present on macOS via the util-linux/homebrew
+        # or base system in some images); on minimal Linux or macOS images
+        # without it, a Python 3 or Perl one-liner calls setsid(2) in the
+        # launched child before exec'ing the real command, so every fallback
+        # child still gets its own session/group with PGID == PID == $!. With
+        # none of the three available the fallback cannot guarantee
+        # group-scoped cancellation, so refuse cleanly with exit 2 (the
+        # caller can pass SPAWN_EVAL_BIN or prebuild target/debug/spawn-eval);
+        # no fallback directory has been created at this point (Probe I3-none).
+        pgroup_mode=""
         if command -v setsid >/dev/null 2>&1; then
-            use_setsid=1
+            pgroup_mode=setsid
+        elif command -v python3 >/dev/null 2>&1; then
+            pgroup_mode=python3
+        elif command -v perl >/dev/null 2>&1; then
+            pgroup_mode=perl
+        else
+            log_err "check-observer-eval: refusing fallback build: no setsid, python3, or perl available to isolate the child process group; pass SPAWN_EVAL_BIN or prebuild target/debug/spawn-eval"
+            exit 2
         fi
 
-        # R9 P2-2: delete ONLY the exact private root this controller created.
-        # The variable is cleared before the removal so the EXIT trap and an
-        # explicit cancel-time call cannot double-act; there is intentionally
-        # no `.check-observer-eval.$$.*` glob: two containers sharing one
+        # R9 P2-2 + R10 P2-2: delete ONLY the exact private root this
+        # controller created. There is intentionally no
+        # `.check-observer-eval.$$.*` glob: two containers sharing one
         # checkout can share `$$`, and a glob would delete the sibling's live
-        # root (Probe J).
+        # root (Probe J). R10 P2-2 makes the EXIT removal interrupt-safe and
+        # retry-safe:
+        #   - `trap '' INT TERM` ignores INT/TERM for the remainder of teardown
+        #     in the controller; the disposition is inherited by the `rm`/
+        #     `chmod` children and survives their `exec` (SIG_IGN is preserved
+        #     across execve), so a Ctrl-C sent to the whole foreground group
+        #     while `rm -rf` is deleting the tree cannot kill `rm` mid-tree
+        #     (Probe L). This runs inside the EXIT trap, after any INT/TERM
+        #     cancel handler has already done its own child teardown.
+        #   - `fallback_target` is cleared ONLY after the exact path is
+        #     confirmed gone (or after a chmod-retry second pass succeeds), so
+        #     a signal arriving in the window before `trap ''` takes effect
+        #     still leaves the path intact for the EXIT removal to finish; the
+        #     helper stays idempotent for the EXIT trap after a cancel call.
         cleanup_fallback_target() {
+            trap '' INT TERM
             if [ -n "$fallback_target" ]; then
                 _cleanup_dir=$fallback_target
-                fallback_target=""
-                rm -rf -- "$_cleanup_dir" || true
+                if rm -rf -- "$_cleanup_dir" 2>/dev/null \
+                    && [ ! -e "$_cleanup_dir" ] && [ ! -L "$_cleanup_dir" ]; then
+                    fallback_target=""
+                else
+                    chmod -R u+rwx -- "$_cleanup_dir" 2>/dev/null || true
+                    rm -rf -- "$_cleanup_dir" 2>/dev/null || true
+                    if [ ! -e "$_cleanup_dir" ] && [ ! -L "$_cleanup_dir" ]; then
+                        fallback_target=""
+                    fi
+                fi
             fi
         }
 
-        # R9 P2-1: stop one tracked background child. When `_pgroup=1` the
-        # child was launched under `setsid` and is a process-group leader with
-        # PGID == PID, so the whole build/eval group (cargo's rustc and
-        # build-script grandchildren, an evaluator's children) is signalled.
+        # R9 P2-1 + R10 P2-1: stop one tracked background child. Every
+        # fallback child is launched through the selected session launcher
+        # (setsid/python3/perl) directly at its `case` site, so the tracked
+        # PID is the launcher/command PID and is ALWAYS a process-group leader
+        # with PGID == PID; the whole build/eval group (cargo's rustc and
+        # build-script grandchildren, a stub's background sleep, an
+        # evaluator's children) is therefore signalled via `-"$_tac_pid"`.
         # Escalation is bounded TERM -> ~0.5s grace -> KILL, then the direct
         # child is reaped and the group is given a bounded settle window so
         # killed grandchildren vanish before the private root is deleted.
         terminate_active_child() {
             _tac_pid=$1
-            _tac_pgroup=$2
 
             # TERM the group first and the direct PID as well. The direct
-            # signal covers the brief window before setsid(2) has established
-            # the new group (and the no-setsid fallback). The group operand is
-            # written `-"$_tac_pid"` with no `--`: dash and bash both parse a
+            # signal covers the brief window before the python/perl launcher
+            # has called setsid(2) (or before setsid(2) has established the new
+            # group); a `kill -TERM -<pid>` whose group does not exist yet
+            # returns ESRCH and is ignored. The group operand is written
+            # `-"$_tac_pid"` with no `--`: dash and bash both parse a
             # leading-dash numeric operand as the process-group id.
-            if [ "$_tac_pgroup" = 1 ]; then
-                kill -TERM "-$_tac_pid" 2>/dev/null || true
-            fi
+            kill -TERM "-$_tac_pid" 2>/dev/null || true
             kill -TERM "$_tac_pid" 2>/dev/null || true
 
             # Bounded graceful window: 10 slices of 0.05s (~0.5s), well under
-            # the Probe A/B/I 2s budget while giving a responsive cargo/eval a
-            # moment to unwind. GNU sleep accepts fractional seconds; the
+            # the Probe A/B/I/I3 2s budget while giving a responsive cargo/eval
+            # a moment to unwind. GNU sleep accepts fractional seconds; the
             # `|| sleep 1` fallback keeps the loop correct on integer-only
             # sleeps (this host uses coreutils). Note `kill -0` still succeeds
-            # on a terminated-but-unreaped zombie, so the loop may run the
-            # full window even for an instant death; we never block on `wait`
-            # here, which is what would hang on a TERM-ignoring child.
+            # on a terminated-but-unreaped zombie, so the loop may run the full
+            # window even for an instant death; we never block on `wait` here,
+            # which is what would hang on a TERM-ignoring child.
             _tac_tries=0
             while [ "$_tac_tries" -lt 10 ]; do
                 _tac_alive=0
-                if [ "$_tac_pgroup" = 1 ] && kill -0 "-$_tac_pid" 2>/dev/null; then
+                if kill -0 "-$_tac_pid" 2>/dev/null; then
                     _tac_alive=1
                 elif kill -0 "$_tac_pid" 2>/dev/null; then
                     _tac_alive=1
@@ -651,9 +730,7 @@ if [ -z "$bin" ]; then
             done
 
             # Escalate to unblockable KILL for anything still present.
-            if [ "$_tac_pgroup" = 1 ]; then
-                kill -KILL "-$_tac_pid" 2>/dev/null || true
-            fi
+            kill -KILL "-$_tac_pid" 2>/dev/null || true
             kill -KILL "$_tac_pid" 2>/dev/null || true
 
             # Reap the tracked direct child so it does not linger as a zombie
@@ -664,13 +741,11 @@ if [ -z "$bin" ]; then
             # (including KILLed grandchildren being reaped by init) remains,
             # so a later `rm -rf` of the private root cannot race a live
             # rustc/build-script process holding files inside it.
-            if [ "$_tac_pgroup" = 1 ]; then
-                _tac_settle=0
-                while [ "$_tac_settle" -lt 10 ] && kill -0 "-$_tac_pid" 2>/dev/null; do
-                    sleep 0.05 2>/dev/null || sleep 1
-                    _tac_settle=$((_tac_settle + 1))
-                done
-            fi
+            _tac_settle=0
+            while [ "$_tac_settle" -lt 10 ] && kill -0 "-$_tac_pid" 2>/dev/null; do
+                sleep 0.05 2>/dev/null || sleep 1
+                _tac_settle=$((_tac_settle + 1))
+            done
         }
 
         cancel_with_signal() {
@@ -697,7 +772,7 @@ if [ -z "$bin" ]; then
             active_child_pid=""
             child_armed=0
             if [ -n "$_target_pid" ]; then
-                terminate_active_child "$_target_pid" "$use_setsid"
+                terminate_active_child "$_target_pid"
             fi
             cleanup_fallback_target
             exit "$_cancel_rc"
@@ -778,30 +853,50 @@ if [ -z "$bin" ]; then
         # 3. Pin BOTH cargo output environment variables and --target-dir to
         #    the fresh empty root so no pre-existing symlinked intermediate
         #    directory can redirect artifacts outside the checkout. The build
-        #    runs as a TRACKED BACKGROUND child under setsid (R9 P2-1) and
-        #    the controller waits on its PID: a trapped INT/TERM breaks that
-        #    `wait` immediately (a POSIX shell may defer a trapped signal while
-        #    waiting on a foreground child), and the cancel handler signals
-        #    the child's whole process group with bounded TERM/KILL escalation
-        #    and reaps it. `child_armed`/`last_bg_pid` bracket the launch so a
+        #    runs as a TRACKED BACKGROUND child launched directly through the
+        #    selected session launcher (R9 P2-1 + R10 P2-1) and the controller
+        #    waits on its PID: a trapped INT/TERM breaks that `wait`
+        #    immediately (a POSIX shell may defer a trapped signal while
+        #    waiting on a foreground child), and the cancel handler signals the
+        #    child's whole process group with bounded TERM/KILL escalation and
+        #    reaps it. Each branch backgrounds the LAUNCHER command itself (no
+        #    wrapper function/subshell), so `active_child_pid=$!` on the next
+        #    line is exactly the setsid/python3/perl PID that becomes the group
+        #    leader (PGID == PID). The env assignments are passed as arguments
+        #    to `env` AFTER the launcher, so they reach cargo regardless of
+        #    backend and no `( ... & )` subshell can run in the parent group
+        #    before setsid. `child_armed`/`last_bg_pid` bracket the launch so a
         #    signal in the `&`-to-assignment window is recovered via `$!`.
         active_child_pid=""
         child_armed=1
-        if [ "$use_setsid" = 1 ]; then
-            setsid env CARGO_TARGET_DIR="$fallback_target" \
-                 CARGO_BUILD_BUILD_DIR="$fallback_target" \
-                 cargo build --frozen --quiet \
-                     --manifest-path "$pwd_real/Cargo.toml" \
-                     --target-dir "$fallback_target" \
-                     -p spawn-eval --bin spawn-eval &
-        else
-            CARGO_TARGET_DIR="$fallback_target" \
-                 CARGO_BUILD_BUILD_DIR="$fallback_target" \
-                 cargo build --frozen --quiet \
-                     --manifest-path "$pwd_real/Cargo.toml" \
-                     --target-dir "$fallback_target" \
-                     -p spawn-eval --bin spawn-eval &
-        fi
+        case "$pgroup_mode" in
+            setsid)
+                setsid env CARGO_TARGET_DIR="$fallback_target" \
+                     CARGO_BUILD_BUILD_DIR="$fallback_target" \
+                     cargo build --frozen --quiet \
+                         --manifest-path "$pwd_real/Cargo.toml" \
+                         --target-dir "$fallback_target" \
+                         -p spawn-eval --bin spawn-eval &
+                ;;
+            python3)
+                python3 -I -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+                     env CARGO_TARGET_DIR="$fallback_target" \
+                     CARGO_BUILD_BUILD_DIR="$fallback_target" \
+                     cargo build --frozen --quiet \
+                         --manifest-path "$pwd_real/Cargo.toml" \
+                         --target-dir "$fallback_target" \
+                         -p spawn-eval --bin spawn-eval &
+                ;;
+            perl)
+                perl -MPOSIX -e 'POSIX::setsid() > 0 or die $!; exec @ARGV or die $!' -- \
+                     env CARGO_TARGET_DIR="$fallback_target" \
+                     CARGO_BUILD_BUILD_DIR="$fallback_target" \
+                     cargo build --frozen --quiet \
+                         --manifest-path "$pwd_real/Cargo.toml" \
+                         --target-dir "$fallback_target" \
+                         -p spawn-eval --bin spawn-eval &
+                ;;
+        esac
         active_child_pid=$!
         last_bg_pid=$active_child_pid
         if wait "$active_child_pid"; then
@@ -818,20 +913,30 @@ if [ -z "$bin" ]; then
 
         # 4. The produced binary must be a contained non-symlink executable
         #    under the private root. Run the evaluator as a tracked background
-        #    child under setsid too (not in the foreground) so INT/TERM
-        #    cancellation is prompt on both dash and bash and its descendants
-        #    share the killable group; capture and propagate its status.
+        #    child through the same session launcher (not in the foreground)
+        #    so INT/TERM cancellation is prompt on both dash and bash and its
+        #    descendants share the killable group; capture and propagate its
+        #    status. As at the cargo site, the launcher itself is the
+        #    backgrounded command so `$!` is the group leader PID.
         if ! is_in_tree_exec_file "$fallback_target/debug/spawn-eval"; then
             log_err "check-observer-eval: fallback build did not produce an in-tree executable $fallback_target/debug/spawn-eval"
             exit 2
         fi
         active_child_pid=""
         child_armed=1
-        if [ "$use_setsid" = 1 ]; then
-            setsid "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
-        else
-            "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
-        fi
+        case "$pgroup_mode" in
+            setsid)
+                setsid "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
+                ;;
+            python3)
+                python3 -I -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+                    "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
+                ;;
+            perl)
+                perl -MPOSIX -e 'POSIX::setsid() > 0 or die $!; exec @ARGV or die $!' -- \
+                    "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
+                ;;
+        esac
         active_child_pid=$!
         last_bg_pid=$active_child_pid
         if wait "$active_child_pid"; then
