@@ -13,7 +13,7 @@ use spawn_check::{
     Severity, TreeModeEntry, audit_cargo_manifest, audit_core_purity_ratcheted,
     audit_crate_lint_attrs, audit_rust_lints, audit_rust_tests, audit_rust_tests_in_ranges,
     check_explicit_path_endpoint, extract_cargo_target_roots, is_regular_diff_mode,
-    parse_ls_tree_modes, parse_raw_diff_z, tree_mode_map, verify_pure_move_with_context,
+    parse_ls_tree_modes, parse_raw_diff_z, tree_mode_map, verify_pure_move_with_tree_modes,
 };
 
 // Codex High R6 P1-1/P2-1: the trust-boundary git resolver moved out of the
@@ -626,13 +626,16 @@ fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<Aud
                     if safe {
                         let parent = parent_dir_or_dot(&ctx.declaring);
                         let joined = audit_abs_path(&parent.join(attr));
-                        if joined.extension().is_some_and(|ext| ext == "rs") {
-                            // Explicit non-`mod.rs` file: its pathless children
-                            // use the P1-4 parent rule.
-                            (joined, true)
-                        } else {
-                            (joined.join("mod.rs"), false)
-                        }
+                        // Codex High R14 P2-2: this is an INLINE module with a
+                        // body, so the `#[path]` spelling is the directory base
+                        // for its children EVEN when it ends in `.rs`. rustc
+                        // resolves `#[path = "fixtures.rs"] mod inner {
+                        // mod helper; }` to `fixtures.rs/helper.rs`; treating
+                        // `fixtures.rs` as an explicit file with force-parent
+                        // wrongly sent `helper` to `src/helper.rs`. The virtual
+                        // declaring file is therefore always
+                        // `<joined>/mod.rs` with `force_parent = false`.
+                        (joined.join("mod.rs"), false)
                     } else {
                         (default_base.join("mod.rs"), false)
                     }
@@ -740,6 +743,30 @@ fn seed_audit_test_state(
 fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<String> {
     let root_abs: Vec<PathBuf> = roots.iter().map(|root| audit_abs_path(root)).collect();
 
+    // Codex High R14 P2-3: the CLI accepts either the conventional source
+    // directory (`audit-core crates/spawn-core/src`) or the crate directory
+    // (`audit-core crates/spawn-core`). Module resolution for a key needs the
+    // deepest TARGET-ROOT BASE directory that contains it: for a crate dir
+    // `<crate>` the Cargo source base is `<crate>/src`, so
+    // `<crate>/src/lib.rs` strips to `lib.rs`, `<crate>/src/main.rs` to
+    // `main.rs`, `<crate>/src/bin/tool.rs` to `bin/tool.rs`, and
+    // `<crate>/src/bin/tool/main.rs` to `bin/tool/main.rs` — all recognized
+    // by [`audit_is_src_target_root`]. Mapping every key to the bare supplied
+    // crate root made `audit_module_directory` fall back to the stem directory
+    // (`<crate>/src/lib/...`), so a plain production `mod helper;` in
+    // `src/lib.rs` missed `src/helper.rs` and a test-only alias could wrongly
+    // exclude the shared production file. A bare `.rs` file argument maps to
+    // its parent directory.
+    let mut effective_roots: Vec<PathBuf> = Vec::new();
+    for root in &root_abs {
+        if root.is_file() {
+            effective_roots.push(parent_dir_or_dot(root));
+        } else {
+            effective_roots.push(root.clone());
+            effective_roots.push(root.join("src"));
+        }
+    }
+
     let mut keys: Vec<String> = Vec::with_capacity(files.len());
     let mut parsed: BTreeMap<String, syn::File> = BTreeMap::new();
     for path in files {
@@ -766,7 +793,7 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
     let mut root_for: BTreeMap<String, PathBuf> = BTreeMap::new();
     for key in &keys {
         let declaring = PathBuf::from(key);
-        let root = root_abs
+        let root = effective_roots
             .iter()
             .filter(|root| declaring.starts_with(root))
             .max_by_key(|root| root.components().count())
@@ -1008,10 +1035,153 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         .collect()
 }
 
-/// Resolve the unified force-parent mode map for phase-2 orphan files via a
-/// CONVERGENT FIXED-POINT over `(file -> active force modes)` (Codex High R11
-/// Finding 4; Codex High R12 Finding 5 unifies the two previously split
-/// maps).
+/// Maximum number of mode-mask flips applied to one phase-2 node by the
+/// incremental solver. The cap is EVEN so the documented two-state oscillation
+/// gadget (`A/{false}` <-> `A/{true}` via a self-referential `#[path]` edge)
+/// lands back on its initial S0 mask `{false}` after exactly eight flips; the
+/// ninth mismatch is left un-enqueued and the worklist drains deterministically.
+const MAX_PHASE2_NODE_FLIPS: u8 = 8;
+
+/// Cached edge lists for one phase-2 node: slot `0` is the force-`false`
+/// scan, slot `1` the force-`true` scan.
+type Phase2EdgeCacheSlots = [Option<Vec<(usize, bool)>>; 2];
+
+/// Cached phase-2 edge list for one `(node, force)` scan state. The provider
+/// is invoked at most once per slot, so a graph of `N` nodes collects audit
+/// edges at most `2N` times (Codex High R14 P2-4 replaces the old whole-map
+/// re-walk with `visited_states` that re-collected every state each iteration).
+fn phase2_cached_edges<'a>(
+    cache: &'a mut [Phase2EdgeCacheSlots],
+    node: usize,
+    force: bool,
+    collect: &mut impl FnMut(usize, bool) -> Vec<(usize, bool)>,
+) -> &'a Vec<(usize, bool)> {
+    let slot = &mut cache[node][usize::from(force)];
+    if slot.is_none() {
+        *slot = Some(collect(node, force));
+    }
+    slot.as_ref().expect("the slot was just populated")
+}
+
+/// Derive the desired active-mode bitmask for one node from its active
+/// incoming contribution refcounts. Bit `0` is force `false`, bit `1` is
+/// force `true`; with no active incoming contribution the R5 default scan
+/// `{false}` (mask `1`) applies.
+fn phase2_desired_mask(in_count: &[usize; 2]) -> u8 {
+    let mut mask = 0u8;
+    if in_count[0] > 0 {
+        mask |= 1;
+    }
+    if in_count[1] > 0 {
+        mask |= 2;
+    }
+    if mask == 0 {
+        mask = 1;
+    }
+    mask
+}
+
+/// Linear refcounted bitmask worklist for the phase-2 force fixed point
+/// (Codex High R14 P2-4).
+///
+/// `nodes` are compact `0..n` ids in deterministic `BTreeSet` key order and
+/// `collect_edges(node, force)` returns the phase-2-target edges of scanning
+/// that node's file under the given force mode as
+/// `(target_node, target_force)` pairs. Each `(node, force)` edge list is
+/// cached at most once.
+///
+/// `mode[node]` is the currently APPLIED active-mode mask (initially `1`,
+/// i.e. every node starts scanned under `{false}`). `in_count[node][g]` counts
+/// active incoming edges whose target force bit is `g`; a source state is
+/// active exactly when its bit is set in its node's mask. Nodes whose applied
+/// mask differs from [`phase2_desired_mask`] sit in a dedup `VecDeque`; on
+/// pop the mask is recomputed and, when the per-node flip cap is not reached,
+/// replaced with the desired mask while the edge contributions of the newly
+/// activated/deactivated source states are delta-applied to the refcounts.
+/// Every edge target whose desired mask may have changed is enqueued. The
+/// returned `Vec<u8>` is the final applied mask per node.
+fn solve_phase2_mode_masks(
+    n: usize,
+    mut collect_edges: impl FnMut(usize, bool) -> Vec<(usize, bool)>,
+) -> Vec<u8> {
+    let mut cache: Vec<Phase2EdgeCacheSlots> = (0..n).map(|_| [None, None]).collect();
+    let mut mode = vec![1u8; n];
+    let mut in_count = vec![[0usize; 2]; n];
+    let mut flips = vec![0u8; n];
+    let mut queued = vec![false; n];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+
+    // The initial applied map is every node at `{false}`; seed the refcounts
+    // from exactly those active false states (one cached collection per node).
+    for node in 0..n {
+        let edges = phase2_cached_edges(&mut cache, node, false, &mut collect_edges);
+        for (target, force_bit) in edges {
+            in_count[*target][usize::from(*force_bit)] += 1;
+        }
+    }
+    for node in 0..n {
+        if mode[node] != phase2_desired_mask(&in_count[node]) {
+            queued[node] = true;
+            queue.push_back(node);
+        }
+    }
+
+    while let Some(node) = queue.pop_front() {
+        queued[node] = false;
+        let desired = phase2_desired_mask(&in_count[node]);
+        if mode[node] == desired {
+            continue;
+        }
+        if flips[node] >= MAX_PHASE2_NODE_FLIPS {
+            // Bounded termination for contrived oscillating cycles: leave the
+            // applied mask unchanged and do not re-enqueue this node. The
+            // even cap makes the canonical two-cycle settle on S0 `{false}`.
+            continue;
+        }
+        let old_mask = mode[node];
+        let new_mask = desired;
+        flips[node] = flips[node].saturating_add(1);
+        mode[node] = new_mask;
+
+        // Delta-update the active incoming refcounts for every source-force
+        // bit whose membership changed, then enqueue affected targets.
+        for force_index in 0..2u8 {
+            let bit = 1u8 << force_index;
+            let was_active = old_mask & bit != 0;
+            let now_active = new_mask & bit != 0;
+            if was_active == now_active {
+                continue;
+            }
+            let force = force_index == 1;
+            let edges = phase2_cached_edges(&mut cache, node, force, &mut collect_edges);
+            if now_active {
+                for (target, force_bit) in edges {
+                    in_count[*target][usize::from(*force_bit)] += 1;
+                }
+            } else {
+                for (target, force_bit) in edges {
+                    in_count[*target][usize::from(*force_bit)] =
+                        in_count[*target][usize::from(*force_bit)].saturating_sub(1);
+                }
+            }
+            for (target, _force_bit) in edges {
+                let target = *target;
+                if !queued[target] && mode[target] != phase2_desired_mask(&in_count[target]) {
+                    queued[target] = true;
+                    queue.push_back(target);
+                }
+            }
+        }
+    }
+
+    mode
+}
+
+/// Resolve the unified force-parent mode map for phase-2 orphan files via the
+/// linear refcounted bitmask worklist [`solve_phase2_mode_masks`] (Codex
+/// High R11 Finding 4; R12 Finding 5 unifies the two previously split maps;
+/// R14 P2-4 replaces the O(N^2) whole-map re-walk / `visited_states` loop
+/// with cached per-`(file, force)` edges and compact node ids).
 ///
 /// Returns ONE `BTreeMap<String, BTreeSet<bool>>` (`active_modes`) containing
 /// EVERY key in `phase2`: each key maps to the force modes under which it is
@@ -1019,82 +1189,50 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
 /// seeding and gated-edge emission). A key with no incoming Phase-2 edge
 /// keeps the R5 default `{false}` stem/`mod.rs` scan.
 ///
-/// The previous accumulating worklist seeded `(key, false)` for every orphan
-/// and recorded incoming modes from EVERY processed state forever. For an
-/// explicitly loaded orphan chain this kept a phantom `(loader, false)` edge
-/// alive even after the real explicit `(loader, true)` state was discovered:
-/// the phantom false edge resolved a pathless child against the stem directory
-/// and could pull a stem-relative decoy helper into the test tree. The R11
-/// rewrite recomputed `incoming` from scratch over the current active pairs,
-/// but returned BOTH the converged `active_modes` and the last `incoming` map;
-/// on an oscillating cyclic graph those two maps described different states,
-/// and the two Phase-2 passes consumed different maps (R12 Finding 5). This
-/// version returns the single complete map that both passes read.
-///
-/// The solver starts every phase-2 key at `{false}`, then each iteration
-/// recomputes incoming edges from scratch over ONLY the current active pairs
-/// and derives the next mode map (non-empty incoming target forces, else the
-/// default `{false}` root). Iteration stops at the fixed point; a visited-state
-/// set gives a clean deterministic termination for contrived cyclic graphs
-/// that oscillate: the freshly derived complete `next_modes` (the map
-/// justified by the last fully evaluated incoming edges) is returned, and
-/// both seeding passes use that exact map.
+/// The solver starts every phase-2 key at `{false}` and incrementally applies
+/// the derived incoming force sets; ordinary DAGs converge to the unique
+/// fixed point. Contrived cyclic graphs that oscillate are terminated by the
+/// per-node even flip cap, returning the settled consistent mask so both
+/// seeding passes consume ONE map (the R12 Finding 5 contract).
 fn discover_phase2_incoming_forces(
     phase2: &BTreeSet<String>,
     parsed: &BTreeMap<String, syn::File>,
     root_for: &BTreeMap<String, PathBuf>,
 ) -> BTreeMap<String, BTreeSet<bool>> {
-    let mut active_modes: BTreeMap<String, BTreeSet<bool>> = phase2
+    let keys: Vec<String> = phase2.iter().cloned().collect();
+    let index: BTreeMap<String, usize> = keys
         .iter()
-        .map(|key| (key.clone(), BTreeSet::from([false])))
+        .enumerate()
+        .map(|(idx, key)| (key.clone(), idx))
         .collect();
-    let mut visited_states: BTreeSet<BTreeMap<String, BTreeSet<bool>>> = BTreeSet::new();
-    visited_states.insert(active_modes.clone());
 
-    loop {
-        // Recompute incoming edges from scratch over the current active
-        // `(from, force)` pairs. Modes absent from `active_modes` emit no
-        // edges here, so stale phantom states cannot survive.
-        let mut incoming: BTreeMap<String, BTreeSet<bool>> = BTreeMap::new();
-        for (from, modes) in &active_modes {
-            for force in modes.iter().copied() {
-                for edge in collect_audit_state_edges(from, force, parsed, root_for) {
-                    if !phase2.contains(&edge.target) {
-                        continue;
-                    }
-                    incoming
-                        .entry(edge.target.clone())
-                        .or_default()
-                        .insert(edge.target_force);
-                }
-            }
-        }
-
-        // Derive the next COMPLETE map: every phase-2 key gets its incoming
-        // target-force set, or the R5 default `{false}` root scan.
-        let next_modes: BTreeMap<String, BTreeSet<bool>> = phase2
-            .iter()
-            .map(|key| {
-                let modes = incoming
-                    .get(key)
-                    .filter(|modes| !modes.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| BTreeSet::from([false]));
-                (key.clone(), modes)
+    let masks = solve_phase2_mode_masks(keys.len(), |node, force| {
+        let raw = collect_audit_state_edges(&keys[node], force, parsed, root_for);
+        raw.into_iter()
+            .filter_map(|edge| {
+                index
+                    .get(&edge.target)
+                    .map(|&target| (target, edge.target_force))
             })
-            .collect();
+            .collect()
+    });
 
-        if next_modes == active_modes {
-            return active_modes; // fixed point
-        }
-        if !visited_states.insert(next_modes.clone()) {
-            // Contrived cyclic graph oscillates between mode maps; terminate
-            // with the freshly derived complete map so the caller's two
-            // seeding passes share ONE consistent mode map.
-            return next_modes;
-        }
-        active_modes = next_modes;
-    }
+    keys.into_iter()
+        .zip(masks)
+        .map(|(key, mask)| {
+            let mut modes = BTreeSet::new();
+            if mask & 1 != 0 {
+                modes.insert(false);
+            }
+            if mask & 2 != 0 {
+                modes.insert(true);
+            }
+            if modes.is_empty() {
+                modes.insert(false);
+            }
+            (key, modes)
+        })
+        .collect()
 }
 
 /// Drain a test-tree seed queue to completion over ALL module edges. A
@@ -1464,45 +1602,53 @@ fn explicit_endpoint_violations(
         .collect())
 }
 
-/// Run `git ls-tree -r -z <head>` and keep only regular-file entries
-/// (git modes `100644` and `100755`).
+/// Run `git ls-tree -r -z <head>` once and return EVERY recursive tree entry
+/// with its mode (Codex High R14 P1-5). The single listing feeds the regular
+/// path set, the manifest blob scan, and the non-regular mode map so the CLI
+/// no longer issues three independent full-tree listings.
 ///
-/// Codex High R6 P2-2: the tree listing must carry modes instead of using
-/// `--name-only`, so symlinks (`120000`) and gitlinks (`160000`) are never
-/// handed to the path gates or `git show` as if they were regular source or
-/// manifest blobs.
-fn head_regular_tree_entries(
+/// The tree listing carries modes instead of using `--name-only` (Codex High
+/// R6 P2-2), so symlinks (`120000`) and gitlinks (`160000`) are never handed
+/// to the path gates or `git show` as if they were regular source or manifest
+/// blobs.
+fn head_all_tree_entries(
     git_bin: &Path,
     repo: &str,
     head_commit: &str,
 ) -> Result<Vec<TreeModeEntry>, String> {
     let bytes = run_git_bytes(git_bin, repo, &["ls-tree", "-r", "-z", head_commit])?;
-    let entries = parse_ls_tree_modes(&bytes)?;
-    Ok(entries
-        .into_iter()
-        .filter(|entry| matches!(entry.mode.as_str(), "100644" | "100755"))
-        .collect())
+    parse_ls_tree_modes(&bytes)
 }
 
-/// List EVERY regular path in the head commit's recursive tree via
-/// `git ls-tree -r -z` with mode filtering (Codex High R5 P1-6 removed the
-/// `.rs` extension filter; R6 P2-2 adds the regular-mode filter). The full
-/// path set feeds the P1-6/P1-7 tree gate and the reachability BFS inside the
-/// verifier, so a new `#[path = "preexisting.inc"] mod x;` activating an
-/// unchanged non-`.rs` file is visible. Rust AST parsing remains `.rs`-only
-/// inside the verifier.
-fn head_tree_all_paths(
-    git_bin: &Path,
-    repo: &str,
-    head_commit: &str,
-) -> Result<Vec<String>, String> {
-    Ok(head_regular_tree_entries(git_bin, repo, head_commit)?
-        .into_iter()
-        .map(|entry| entry.path)
-        .collect())
+/// Split one complete head recursive tree listing into:
+///
+/// * `regular_paths` — paths with git modes `100644`/`100755`, the sole
+///   input to the verifier's tree/reachability gates and Cargo target-root
+///   extraction (R5 P1-6 removed the `.rs` extension filter, so non-`.rs`
+///   regular paths such as `policy.inc` stay visible);
+/// * `regular_entries` — the same regular records (with modes), used to select
+///   manifest blobs for `git show` (non-regular entries are never shown);
+/// * `nonregular_modes` — every other path mapped to its git mode
+///   (`120000` symlink, `160000` gitlink/submodule, ...), threaded to the
+///   verifier's R14 P1-5 activation gate.
+fn split_head_tree_entries(
+    entries: &[TreeModeEntry],
+) -> (Vec<String>, Vec<TreeModeEntry>, BTreeMap<String, String>) {
+    let mut regular_paths = Vec::new();
+    let mut regular_entries = Vec::new();
+    let mut nonregular_modes = BTreeMap::new();
+    for entry in entries {
+        if matches!(entry.mode.as_str(), "100644" | "100755") {
+            regular_paths.push(entry.path.clone());
+            regular_entries.push(entry.clone());
+        } else {
+            nonregular_modes.insert(entry.path.clone(), entry.mode.clone());
+        }
+    }
+    (regular_paths, regular_entries, nonregular_modes)
 }
 
-/// Load every `Cargo.toml` blob in the head commit's recursive tree
+/// Load every `Cargo.toml` blob among the REGULAR head tree entries
 /// (repository root manifest plus every workspace member manifest). The blobs
 /// feed [`extract_cargo_target_roots`] so explicit `[lib].path` and
 /// `[[bin]]`/`[[test]]`/`[[example]]`/`[[bench]]` targets participate in
@@ -1511,23 +1657,61 @@ fn head_tree_all_paths(
 /// Codex High R6 P2-2: the manifest path test is exact
 /// (`Cargo.toml` at the root or a path component suffix `/Cargo.toml`) so a
 /// look-alike such as `NotCargo.toml` is not loaded as a manifest, and only
-/// regular-mode blobs are read.
-fn head_manifest_blobs(
+/// regular-mode blobs are read (the caller supplies the regular split).
+fn head_manifest_blobs_from_entries(
     git_bin: &Path,
     repo: &str,
     head_commit: &str,
+    regular_entries: &[TreeModeEntry],
 ) -> Result<Vec<(String, String)>, String> {
-    let entries = head_regular_tree_entries(git_bin, repo, head_commit)?;
     let mut blobs = Vec::new();
-    for entry in entries {
-        let path = entry.path;
+    for entry in regular_entries {
+        let path = &entry.path;
         if path != "Cargo.toml" && !path.ends_with("/Cargo.toml") {
             continue;
         }
         let text = run_git(git_bin, repo, &["show", &format!("{head_commit}:{path}")])?;
-        blobs.push((path, text));
+        blobs.push((path.clone(), text));
     }
     Ok(blobs)
+}
+
+/// The head-tree inputs the move verifier consumes after one recursive
+/// `ls-tree -r -z` parse (Codex High R14 P1-5/P1-3).
+struct HeadTreeContext {
+    /// Regular-mode (`100644`/`100755`) head paths.
+    tree_paths: Vec<String>,
+    /// Cargo target roots collected from regular manifest blobs.
+    target_roots: BTreeSet<String>,
+    /// Every non-regular head path mapped to its git mode (`120000` symlink,
+    /// `160000` gitlink, ...).
+    nonregular_modes: BTreeMap<String, String>,
+}
+
+/// Load the head recursive tree exactly once via `ls-tree -r -z`, split it
+/// into the regular path list and the non-regular mode map, and parse every
+/// regular manifest blob to collect explicit/autodiscovered Cargo target
+/// roots. The result is the tree input of
+/// [`verify_pure_move_with_tree_modes`] (Codex High R14 P1-5/P1-3).
+fn load_head_tree_context(
+    git_bin: &Path,
+    repo: &str,
+    head_commit: &str,
+) -> Result<HeadTreeContext, String> {
+    let head_entries = head_all_tree_entries(git_bin, repo, head_commit)?;
+    let (tree_paths, regular_entries, nonregular_modes) = split_head_tree_entries(&head_entries);
+    let manifest_blobs =
+        head_manifest_blobs_from_entries(git_bin, repo, head_commit, &regular_entries)?;
+    let manifest_refs: Vec<(&str, &str)> = manifest_blobs
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let target_roots = extract_cargo_target_roots(&manifest_refs, &tree_paths);
+    Ok(HeadTreeContext {
+        tree_paths,
+        target_roots,
+        nonregular_modes,
+    })
 }
 
 /// Blob contents loaded for the declared source on both endpoints and for
@@ -1650,40 +1834,28 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
         .map(|(path, body)| (path.as_str(), body.as_str()))
         .collect();
 
-    // P1-5/P1-6/P1-7/P1-8: the complete head tree (ALL paths, not only `.rs`)
-    // drives ambiguity detection, the tree gate, and the transitive
-    // reachability gate for added files.
-    let head_tree_paths = match head_tree_all_paths(&git_bin, repo, &head_commit) {
-        Ok(paths) => paths,
+    // Codex High R14 P1-5/P1-3: parse the recursive head tree ONCE. Regular
+    // entries are the sole input to the path/reachability gates, target-root
+    // extraction, and manifest `git show` reads; every non-regular entry
+    // (symlink `120000`, gitlink `160000`, ...) goes into the mode map the
+    // verifier uses to reject module activations through links BEFORE any
+    // linked target is read as Rust source.
+    let head_context = match load_head_tree_context(&git_bin, repo, &head_commit) {
+        Ok(context) => context,
         Err(err) => {
             eprintln!("move-check: {err}");
             return ExitCode::from(2);
         }
     };
 
-    // P1-3: parse every head manifest to collect explicit/custom Cargo
-    // target roots (`[lib].path`, `[[bin]].path`, ...) alongside the standard
-    // autodiscovered roots already present in the tree.
-    let manifest_blobs = match head_manifest_blobs(&git_bin, repo, &head_commit) {
-        Ok(blobs) => blobs,
-        Err(err) => {
-            eprintln!("move-check: {err}");
-            return ExitCode::from(2);
-        }
-    };
-    let manifest_refs: Vec<(&str, &str)> = manifest_blobs
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
-    let target_roots = extract_cargo_target_roots(&manifest_refs, &head_tree_paths);
-
-    let report = verify_pure_move_with_context(
+    let report = verify_pure_move_with_tree_modes(
         source,
         &sources.base_src,
         &sources.head_src,
         &added_refs,
-        Some(&head_tree_paths),
-        Some(&target_roots),
+        Some(&head_context.tree_paths),
+        Some(&head_context.target_roots),
+        Some(&head_context.nonregular_modes),
     );
     emit_move_report(&report, source, added_refs.len())
 }
@@ -1874,8 +2046,9 @@ mod r5_main_tests {
     fn r5_p1_1_resolve_trusted_git_drives_real_repo_and_p1_6_lists_all_paths() {
         // End-to-end through the production resolver + git runner: a real git
         // repository containing both a `.rs` file and a non-`.rs` include
-        // target must have BOTH paths listed by head_tree_all_paths (R5 P1-6
-        // removed the `.rs` extension filter).
+        // target must have BOTH paths in the regular split of the single
+        // head `ls-tree` listing (R5 P1-6 removed the `.rs` extension filter;
+        // R14 P1-5 keeps one listing and splits modes).
         let tmp = R5TempDir::new("git-tree");
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join("src")).expect("create src");
@@ -1908,8 +2081,9 @@ mod r5_main_tests {
         git(&["commit", "-q", "-m", "base"]);
         let head = resolve_commit(&git_bin, &repo_str, "HEAD").expect("HEAD oid");
 
-        let all_paths = head_tree_all_paths(&git_bin, &repo_str, &head)
-            .expect("ls-tree -r --name-only must succeed");
+        let head_entries =
+            head_all_tree_entries(&git_bin, &repo_str, &head).expect("ls-tree -r -z must succeed");
+        let (all_paths, _regular_entries, _nonregular) = split_head_tree_entries(&head_entries);
         assert!(
             all_paths.contains(&"src/lib.rs".to_string()),
             "rust path listed: {all_paths:?}"
@@ -2214,9 +2388,12 @@ mod r6_main_tests {
 
     #[test]
     fn r6_p2_2_ls_tree_modes_filter_and_exact_manifest_paths() {
-        // R6 P2-2: head_tree_all_paths/head_manifest_blobs must parse ls-tree
-        // mode records, keep only 100644/100755 regular entries, and select
-        // manifests by an exact root-or-`/Cargo.toml` suffix test.
+        // R6 P2-2 + R14 P1-5: the single `head_all_tree_entries` ls-tree
+        // listing carries mode records; `split_head_tree_entries` keeps only
+        // 100644/100755 regular entries in the path set and routes every
+        // non-regular entry (120000 symlinks) into the mode map;
+        // `head_manifest_blobs_from_entries` selects manifests by an exact
+        // root-or-`/Cargo.toml` suffix test over regular entries only.
         let tmp = R6MainTempDir::new("ls-tree-modes");
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join("crates/foo/src")).expect("foo src");
@@ -2272,7 +2449,8 @@ mod r6_main_tests {
         git(&["commit", "-q", "-m", "base"]);
         let head = resolve_commit(&git_bin, &repo_str, "HEAD").expect("HEAD oid");
 
-        let paths = head_tree_all_paths(&git_bin, &repo_str, &head).expect("all paths");
+        let entries = head_all_tree_entries(&git_bin, &repo_str, &head).expect("all entries");
+        let (paths, regular_entries, nonregular_modes) = split_head_tree_entries(&entries);
         assert!(
             paths.contains(&"Cargo.toml".to_string()),
             "root manifest listed: {paths:?}"
@@ -2293,8 +2471,24 @@ mod r6_main_tests {
             !paths.iter().any(|p| p.ends_with("linkmember/Cargo.toml")),
             "symlink manifest excluded from tree paths: {paths:?}"
         );
+        // R14 P1-5: both symlink records survive in the non-regular mode map
+        // with their exact git mode for the activation gate.
+        assert_eq!(
+            nonregular_modes.get("planted-link").map(String::as_str),
+            Some("120000"),
+            "root symlink recorded as non-regular: {nonregular_modes:?}"
+        );
+        assert_eq!(
+            nonregular_modes
+                .get("crates/linkmember/Cargo.toml")
+                .map(String::as_str),
+            Some("120000"),
+            "symlink manifest recorded as non-regular: {nonregular_modes:?}"
+        );
 
-        let manifests = head_manifest_blobs(&git_bin, &repo_str, &head).expect("manifest blobs");
+        let manifests =
+            head_manifest_blobs_from_entries(&git_bin, &repo_str, &head, &regular_entries)
+                .expect("manifest blobs");
         let mut manifest_paths: Vec<String> =
             manifests.iter().map(|(path, _)| path.clone()).collect();
         manifest_paths.sort();
@@ -3593,5 +3787,422 @@ mod r13_main_tests {
             Some(&BTreeSet::from([true])),
             "the explicit #[path] target converges to force=true: {modes:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod r14_main_tests {
+    //! Codex High R14 P1-5: real-git in-process CLI integration for the
+    //! non-regular head-tree activation gate. Each repository performs a
+    //! valid function extraction (`r14_p1_5_moved_fn`: `src/lib.rs` ->
+    //! `src/moved.rs`) and carries an UNCHANGED mode-120000 tree entry at
+    //! `src/dormant` (either a symlink-to-file `src/dormant.rs` or a
+    //! symlinked directory `src/dormant`). The head `src/lib.rs` optionally
+    //! gains the activating `mod dormant;`.
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static R14_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Unique scratch directory under the system temp root, removed on drop.
+    struct R14MainTempDir {
+        path: PathBuf,
+    }
+
+    impl R14MainTempDir {
+        fn new(label: &str) -> Self {
+            let seq = R14_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pr409-r14-main-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create r14 main scratch dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for R14MainTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Build the two-commit fixture. `link_kind` is `"file"` (the link itself
+    /// is `src/dormant.rs`, mode 120000, pointing at a regular target) or
+    /// `"dir"` (`src/dormant` is a mode-120000 symlink to a directory).
+    /// Returns the scratch guard and the pinned base commit OID.
+    fn build_r14_symlink_move_repo(
+        link_kind: &str,
+        add_dormant_mod: bool,
+    ) -> (R14MainTempDir, String) {
+        let tmp = R14MainTempDir::new(&format!("p15-{link_kind}-{add_dormant_mod}"));
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).expect("src dir");
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"r14sym\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("Cargo.toml");
+        let base_lib = "pub fn r14_p1_5_moved_fn() -> u32 {\n    42\n}\n\n\
+                        pub fn r14_p1_5_keep() -> u32 {\n    7\n}\n";
+        fs::write(repo.join("src/lib.rs"), base_lib).expect("base src/lib.rs");
+
+        // The non-regular entry is planted in the BASE commit and never
+        // touched by the head commit, so it is absent from the base..head diff
+        // records and can only be observed through the recursive head tree map.
+        #[cfg(unix)]
+        {
+            match link_kind {
+                "file" => {
+                    fs::write(
+                        repo.join("src/dormant-target.rs"),
+                        "pub fn r14_p1_5_dormant_target() -> u32 { 9 }\n",
+                    )
+                    .expect("dormant symlink target file");
+                    std::os::unix::fs::symlink("dormant-target.rs", repo.join("src/dormant.rs"))
+                        .expect("mode-120000 file symlink src/dormant.rs");
+                }
+                "dir" => {
+                    fs::create_dir_all(repo.join("src/dormant-dir")).expect("dormant target dir");
+                    fs::write(
+                        repo.join("src/dormant-dir/mod.rs"),
+                        "pub fn r14_p1_5_dormant_dir() -> u32 { 9 }\n",
+                    )
+                    .expect("dormant target dir mod.rs");
+                    std::os::unix::fs::symlink("dormant-dir", repo.join("src/dormant"))
+                        .expect("mode-120000 dir symlink src/dormant");
+                }
+                other => panic!("unknown r14 link kind: {other}"),
+            }
+        }
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let git_bin = crate::trusted_git::resolve_trusted_git(&repo)
+            .expect("the host provides a trusted git");
+        let git = |args: &[&str]| {
+            run_git(&git_bin, &repo_str, args)
+                .unwrap_or_else(|err| panic!("git {args:?} failed: {err}"))
+        };
+        git(&["init", "-q"]);
+        git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git(&["config", "user.email", "r14@example.com"]);
+        git(&["config", "user.name", "r14"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "r14 base"]);
+        let base_oid = resolve_commit(&git_bin, &repo_str, "HEAD").expect("base commit oid");
+
+        // Head: the valid extraction plus the optional dormant activation.
+        let mut head_lib = String::from("mod moved;\n");
+        if add_dormant_mod {
+            head_lib.push_str("mod dormant;\n");
+        }
+        head_lib.push_str("\npub fn r14_p1_5_keep() -> u32 {\n    7\n}\n");
+        fs::write(repo.join("src/lib.rs"), head_lib).expect("head src/lib.rs");
+        fs::write(
+            repo.join("src/moved.rs"),
+            "pub fn r14_p1_5_moved_fn() -> u32 {\n    42\n}\n",
+        )
+        .expect("head src/moved.rs");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "r14 head extraction"]);
+
+        (tmp, base_oid)
+    }
+
+    fn run_r14_move_check_cli(repo: &Path, base_oid: &str) -> ExitCode {
+        let args: Vec<String> = vec![
+            "-C".to_string(),
+            repo.to_string_lossy().into_owned(),
+            base_oid.to_string(),
+            "HEAD".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        cmd_move_check(&args)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn r14_p1_5_cli_symlink_file_activation_exits_1() {
+        let (tmp, base_oid) = build_r14_symlink_move_repo("file", true);
+        let code = run_r14_move_check_cli(tmp.path().join("repo").as_path(), &base_oid);
+        assert_eq!(
+            code,
+            ExitCode::from(1),
+            "an unchanged mode-120000 `src/dormant.rs` activated by a new \
+             `mod dormant;` alongside a valid extraction must be rejected"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn r14_p1_5_cli_symlinked_directory_activation_exits_1() {
+        let (tmp, base_oid) = build_r14_symlink_move_repo("dir", true);
+        let code = run_r14_move_check_cli(tmp.path().join("repo").as_path(), &base_oid);
+        assert_eq!(
+            code,
+            ExitCode::from(1),
+            "an unchanged mode-120000 `src/dormant` symlinked directory activated \
+             by a new `mod dormant;` alongside a valid extraction must be rejected"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn r14_p1_5_cli_unactivated_symlink_with_valid_extraction_passes() {
+        let (tmp, base_oid) = build_r14_symlink_move_repo("file", false);
+        let code = run_r14_move_check_cli(tmp.path().join("repo").as_path(), &base_oid);
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "a valid extraction whose head does not declare the planted symlink \
+             module must pass even though the non-regular entry exists in the tree"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Codex High R14 P2-2: inline `#[path = "fixtures.rs"]` treats the
+    // spelling as a DIRECTORY base for the inline block's children, so
+    // `#[cfg(test)] mod helper;` resolves to `src/fixtures.rs/helper.rs`.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r14_p2_2_inline_rs_suffix_path_directory_geometry() {
+        let tmp = R14MainTempDir::new("p22-inline-rs-dir");
+        let repo = tmp.path().join("crate");
+        // A real DIRECTORY whose name ends in `.rs` (the rustc layout the
+        // finding proves: `fixtures.rs/helper.rs`).
+        fs::create_dir_all(repo.join("src/fixtures.rs")).expect("src/fixtures.rs directory");
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"r14p22\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("Cargo.toml");
+        fs::write(
+            repo.join("src/lib.rs"),
+            "mod helper;\n\n\
+             #[cfg(test)]\n\
+             #[path = \"fixtures.rs\"]\n\
+             mod test_fixtures {\n\
+                 #[cfg(test)]\n\
+                 mod helper;\n\
+             }\n",
+        )
+        .expect("src/lib.rs");
+        fs::write(
+            repo.join("src/helper.rs"),
+            "pub fn r14_p2_2_prod_helper() -> u32 {\n\
+             let _ = std::fs::read_to_string(\"prod\");\n\
+             1\n}\n",
+        )
+        .expect("src/helper.rs production module");
+        let fixture_helper = repo.join("src/fixtures.rs/helper.rs");
+        fs::write(
+            &fixture_helper,
+            "pub fn r14_p2_2_fixture_helper() -> u32 {\n\
+             let _ = std::fs::read_to_string(\"fix\");\n\
+             2\n}\n",
+        )
+        .expect("src/fixtures.rs/helper.rs test-only module");
+
+        let mut files = Vec::new();
+        collect_rust_files_strict(&repo, &mut files).expect("strict collect");
+        let prod_key = audit_abs_key(&repo.join("src/helper.rs"));
+        let fixture_key = audit_abs_key(&fixture_helper);
+        let lib_key = audit_abs_key(&repo.join("src/lib.rs"));
+
+        // Both the `src`-dir and the crate-dir root spellings must yield the
+        // exact singleton exclusion: only the test-only directory subtree.
+        for roots in [vec![repo.join("src")], vec![repo.clone()]] {
+            let excluded = cfg_test_excluded_paths(&files, &roots);
+            assert_eq!(
+                excluded,
+                BTreeSet::from([fixture_key.clone()]),
+                "P2-2: `src/fixtures.rs/helper.rs` is the sole test exclusion for \
+                 roots={roots:?}; the old explicit-file branch mis-resolved the \
+                 gated child to `src/helper.rs` and excluded nothing here: {excluded:?}"
+            );
+            assert!(
+                !excluded.contains(&prod_key),
+                "the production `mod helper;` target `src/helper.rs` stays audited: {excluded:?}"
+            );
+            assert!(
+                !excluded.contains(&lib_key),
+                "`src/lib.rs` stays production-reachable: {excluded:?}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Codex High R14 P2-3: `audit-core <crate>` (package directory rather
+    // than `<crate>/src`) must map the `src/...` tree onto the `<crate>/src`
+    // target-root base so plain production module edges resolve.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r14_p2_3_audit_core_crate_root_keeps_shared_production_helper() {
+        let tmp = R14MainTempDir::new("p23-audit-core-root");
+        let repo = tmp.path().join("r14p23crate");
+        fs::create_dir_all(repo.join("src")).expect("src directory");
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"r14p23\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("Cargo.toml");
+        // The plain production edge `mod helper;` must resolve to
+        // `src/helper.rs` even though the audit root is the crate directory.
+        // The same file is aliased by a test-gated explicit `#[path]` edge;
+        // the production route wins and the file stays audited.
+        fs::write(
+            repo.join("src/lib.rs"),
+            "mod helper;\n\n\
+             #[cfg(test)]\n\
+             #[path = \"helper.rs\"]\n\
+             mod test_alias;\n",
+        )
+        .expect("src/lib.rs");
+        let helper = repo.join("src/helper.rs");
+        fs::write(
+            &helper,
+            "pub fn r14_p2_3_helper() -> u32 {\n\
+             let _ = std::fs::read_to_string(\"core\");\n\
+             3\n}\n",
+        )
+        .expect("src/helper.rs with host IO");
+
+        let mut files = Vec::new();
+        collect_rust_files_strict(&repo, &mut files).expect("strict collect");
+        let helper_key = audit_abs_key(&helper);
+        let excluded = cfg_test_excluded_paths(&files, std::slice::from_ref(&repo));
+        assert!(
+            !excluded.contains(&helper_key),
+            "P2-3: `src/helper.rs` has a production route via plain `mod helper;` \
+             and must not be excluded when audit-core is given the crate dir: {excluded:?}"
+        );
+
+        // End-to-end CLI proof: the helper's `std::fs` call is a live
+        // ImpureCoreIo finding (the CORE_PURITY_BASELINE only pins spawn-core
+        // repo-relative paths), so `audit-core <crate>` exits 1. Before the
+        // root fix the plain edge mis-resolved to `src/lib/helper.rs`, the
+        // shared helper was treated as test-only and skipped, and the command
+        // exited 0.
+        let args = vec![repo.to_string_lossy().into_owned()];
+        let code = cmd_audit_core(&args);
+        assert_eq!(
+            code,
+            ExitCode::from(1),
+            "audit-core on the crate directory must audit `src/helper.rs` and fail \
+             on its disallowed `std::fs` host-IO call"
+        );
+
+        let helper_src = fs::read_to_string(&helper).expect("read helper source");
+        let diags = spawn_check::invariants::audit_core_purity("r14p23/src/helper.rs", &helper_src);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.kind == CheckKind::ImpureCoreIo && d.message.contains("`std::fs`")),
+            "`src/helper.rs` must emit ImpureCoreIo naming `std::fs`: {diags:?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Codex High R14 P2-4: the phase-2 solver is linear in edge collection
+    // via per-(node,force) caching and a refcounted bitmask worklist.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r14_p2_4_linear_chain_200_converges_with_cached_edge_bound() {
+        const N: usize = 200;
+        let root = PathBuf::from("/r14_p2_4_chain");
+        let mut parsed: BTreeMap<String, syn::File> = BTreeMap::new();
+        let mut root_for: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut phase2: BTreeSet<String> = BTreeSet::new();
+        let mut keys: Vec<String> = Vec::with_capacity(N);
+        for i in 0..N {
+            let key = format!("/r14_p2_4_chain/f{i}.rs");
+            keys.push(key.clone());
+            phase2.insert(key.clone());
+            root_for.insert(key.clone(), root.clone());
+            // Every link is a top-level OUT-OF-LINE explicit `#[path]` edge,
+            // so its target carries target_force=true under either scan force.
+            let src = if i + 1 < N {
+                format!("#[path = \"f{}.rs\"]\nmod next;\n", i + 1)
+            } else {
+                "pub fn r14_p2_4_chain_end() {}\n".to_string()
+            };
+            parsed.insert(key, syn::parse_file(&src).expect("chain file parses"));
+        }
+        let index: BTreeMap<String, usize> = keys
+            .iter()
+            .enumerate()
+            .map(|(idx, key)| (key.clone(), idx))
+            .collect();
+
+        // Count actual `collect_audit_state_edges` evaluations through the
+        // counted variant of the solver core.
+        let mut calls = 0usize;
+        let masks = solve_phase2_mode_masks(N, |node, force| {
+            calls += 1;
+            let raw = collect_audit_state_edges(&keys[node], force, &parsed, &root_for);
+            raw.into_iter()
+                .filter_map(|edge| {
+                    index
+                        .get(&edge.target)
+                        .map(|&target| (target, edge.target_force))
+                })
+                .collect::<Vec<_>>()
+        });
+
+        // Hand trace: the initial `{false}` seed collects all N false slots
+        // (200); each of f1..f199 flips 1 -> 2 once and activates its true
+        // slot (199 more); deactivation reuses the cached false list. Total
+        // 399 <= 2N = 400 — the old whole-map re-walk would have re-collected
+        // every state on every iteration (O(N^2) edge walks).
+        assert_eq!(
+            calls, 399,
+            "each (node, force) edge list is collected at most once: {calls}"
+        );
+        assert!(
+            calls <= 2 * N,
+            "cached collection bound 2N: {calls} <= {}",
+            2 * N
+        );
+
+        let id_of = |name: &str| -> usize {
+            *index
+                .get(&format!("/r14_p2_4_chain/{name}"))
+                .expect("chain key indexed")
+        };
+        assert_eq!(
+            masks[id_of("f0.rs")],
+            1,
+            "the un-pointed-at chain head f0 keeps the default {{false}} mask"
+        );
+        for i in 1..N {
+            assert_eq!(
+                masks[id_of(&format!("f{i}.rs"))],
+                2,
+                "f{i} receives an explicit target_force=true edge and converges to {{true}}"
+            );
+        }
+
+        // The production entry returns the same unified map the two Phase-2
+        // consumption passes read.
+        let modes = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
+        assert_eq!(
+            modes.get(&keys[0]),
+            Some(&BTreeSet::from([false])),
+            "production map: chain head f0 = {{false}}"
+        );
+        for (i, key) in keys.iter().enumerate().skip(1) {
+            assert_eq!(
+                modes.get(key),
+                Some(&BTreeSet::from([true])),
+                "production map: f{i} = {{true}}"
+            );
+        }
     }
 }

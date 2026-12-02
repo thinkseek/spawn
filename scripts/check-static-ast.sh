@@ -21,6 +21,17 @@
 #     target directory and (when controller and candidate roots differ)
 #     outside the candidate root; a symlinked controller target/ dir is
 #     rejected outright.
+#   * Codex High R14 P1-6: every cargo subprocess (the fallback frozen build
+#     and `cargo metadata`) runs with a sanitized environment: target-dir /
+#     rustflags / toolchain / loader-injection variables and the
+#     CARGO_TARGET_* / CARGO_UNSTABLE_* / CARGO_ENV_* / CC_* / CXX_* / AR_*
+#     prefix families are unset; the four rustc-wrapper variables are
+#     exported empty (cargo 1.95 env precedence neutralizes a config-file
+#     rustc-wrapper); PATH is rebuilt around the pinned cargo's lexical
+#     directory with candidate-excluding entries only; CARGO/RUSTC/
+#     CARGO_BUILD_RUSTC pin a trusted cargo and a trusted sibling rustc; and
+#     inherited CARGO_HOME/RUSTUP_HOME must be absolute and outside the
+#     candidate tree.
 #   * The files audited are taken from the caller's physical working directory
 #     (`pwd -P`), i.e. the candidate checkout under test -- never from the
 #     controller checkout. Running this script from a candidate root audits
@@ -489,6 +500,181 @@ validate_controller_bin() {
     return 0
 }
 
+# ===========================================================================
+# Codex High R14 P1-6: sanitized environment for the trusted cargo build
+# fallback and for `cargo metadata`.
+#
+# The resolved CARGO_BIN is a lexical PATH entry (on the gate host it is a
+# rustup proxy symlink whose dispatch depends on the argv[0] basename, so the
+# lexical spelling must be preserved rather than canonicalized). Before any
+# cargo subprocess we:
+#   * rebuild PATH around the pinned cargo's lexical directory, keeping only
+#     non-empty absolute existing directories whose canonical path is outside
+#     the candidate tree (dedup by canonical path);
+#   * resolve a trusted rustc in that cargo directory / on the sanitized PATH;
+#   * reject relative or candidate-inside CARGO_HOME / RUSTUP_HOME;
+#   * in the main flow, unset the blocklist/prefix env families and export
+#     PATH/CARGO/RUSTC/CARGO_BUILD_RUSTC plus empty rustc-wrapper knobs.
+# Every resolution failure exits 2 (startup fault), never a verdict code.
+# ===========================================================================
+
+# r14_list_contains <item> <newline-separated list>
+# POSIX membership test used for canonical-path dedup.
+r14_list_contains() {
+    _rlc_item=$1
+    _rlc_list=$2
+    _rlc_saved_ifs=$IFS
+    IFS='
+'
+    for _rlc_entry in $_rlc_list; do
+        if [ "$_rlc_entry" = "$_rlc_item" ]; then
+            IFS=$_rlc_saved_ifs
+            return 0
+        fi
+    done
+    IFS=$_rlc_saved_ifs
+    return 1
+}
+
+# r14_build_trusted_path <candidate_real> <cargo_bin>
+# Prints the sanitized PATH (colon-joined). Returns 0 on success; returns 2
+# when the pinned cargo directory canonicalizes inside the candidate.
+r14_build_trusted_path() {
+    _btp_cand_real=$1
+    _btp_cargo_bin=$2
+    _btp_cargo_dir=${_btp_cargo_bin%/*}
+    if [ "$_btp_cargo_dir" = "$_btp_cargo_bin" ] || [ -z "$_btp_cargo_dir" ]; then
+        _btp_cargo_dir=.
+    fi
+    if ! _btp_cargo_dir_real=$(CDPATH= cd -P -- "$_btp_cargo_dir" 2>/dev/null && pwd -P); then
+        echo "check-static-ast: cannot canonicalize pinned cargo directory $_btp_cargo_dir" >&2
+        return 2
+    fi
+    if path_is_inside "$_btp_cargo_dir_real" "$_btp_cand_real"; then
+        echo "check-static-ast: pinned cargo directory $_btp_cargo_dir resolves inside candidate $_btp_cand_real" >&2
+        return 2
+    fi
+    _btp_out=$_btp_cargo_dir
+    _btp_seen=$_btp_cargo_dir_real
+    _btp_saved_ifs=$IFS
+    _btp_saved_opts=$-
+    set -f
+    IFS=:
+    for _btp_entry in $PATH; do
+        # Unquoted expansion is intentional: IFS=: splits PATH; `set -f`
+        # prevents glob expansion of entries containing `*`/`?`.
+        if [ -z "$_btp_entry" ]; then
+            continue
+        fi
+        case "$_btp_entry" in
+            /*) ;;
+            *) continue ;;
+        esac
+        if ! _btp_entry_real=$(CDPATH= cd -P -- "$_btp_entry" 2>/dev/null && pwd -P); then
+            continue
+        fi
+        if path_is_inside "$_btp_entry_real" "$_btp_cand_real"; then
+            # Candidate-contained PATH directory (incl. a symlink into the
+            # candidate): drop it so a planted rustc/linker cannot win.
+            continue
+        fi
+        if r14_list_contains "$_btp_entry_real" "$_btp_seen"; then
+            continue
+        fi
+        _btp_seen=$(printf '%s\n%s' "$_btp_seen" "$_btp_entry_real")
+        _btp_out=$_btp_out:$_btp_entry
+    done
+    IFS=$_btp_saved_ifs
+    case "$_btp_saved_opts" in *f*) set -f ;; *) set +f ;; esac
+    printf '%s\n' "$_btp_out"
+    return 0
+}
+
+# r14_resolve_trusted_rustc <cargo_bin> <trusted_path> <candidate_real>
+# Prints the lexical path of a trusted executable rustc: first the directory
+# of the pinned cargo (rustup proxy sibling spelling), then each directory on
+# the sanitized PATH. Candidate-contained rustc realpaths are skipped.
+# Returns 1 (no output) when no trusted rustc exists.
+r14_resolve_trusted_rustc() {
+    _rtr_cargo_bin=$1
+    _rtr_path=$2
+    _rtr_cand_real=$3
+    _rtr_cargo_dir=${_rtr_cargo_bin%/*}
+    if [ "$_rtr_cargo_dir" = "$_rtr_cargo_bin" ] || [ -z "$_rtr_cargo_dir" ]; then
+        _rtr_cargo_dir=.
+    fi
+    _rtr_dirs=$_rtr_cargo_dir
+    _rtr_saved_ifs=$IFS
+    _rtr_saved_opts=$-
+    set -f
+    IFS=:
+    for _rtr_entry in $_rtr_path; do
+        [ -z "$_rtr_entry" ] && continue
+        _rtr_dirs=$(printf '%s\n%s' "$_rtr_dirs" "$_rtr_entry")
+    done
+    IFS=$_rtr_saved_ifs
+    case "$_rtr_saved_opts" in *f*) set -f ;; *) set +f ;; esac
+    _rtr_seen=""
+    IFS='
+'
+    for _rtr_dir in $_rtr_dirs; do
+        [ -z "$_rtr_dir" ] && continue
+        if r14_list_contains "$_rtr_dir" "$_rtr_seen"; then
+            continue
+        fi
+        if [ -z "$_rtr_seen" ]; then
+            _rtr_seen=$_rtr_dir
+        else
+            _rtr_seen=$(printf '%s\n%s' "$_rtr_seen" "$_rtr_dir")
+        fi
+        _rtr_rustc=$_rtr_dir/rustc
+        if [ ! -f "$_rtr_rustc" ] || [ ! -x "$_rtr_rustc" ]; then
+            continue
+        fi
+        if ! _rtr_rustc_real=$(canonical_path "$_rtr_rustc"); then
+            continue
+        fi
+        if path_is_inside "$_rtr_rustc_real" "$_rtr_cand_real"; then
+            continue
+        fi
+        printf '%s\n' "$_rtr_rustc"
+        return 0
+    done
+    IFS=$_rtr_saved_ifs
+    echo "check-static-ast: trusted rustc not found next to pinned cargo ($_rtr_cargo_dir) or on the sanitized PATH; refusing the pinned build" >&2
+    return 1
+}
+
+# r14_validate_trusted_tool_homes <candidate_real>
+# CARGO_HOME/RUSTUP_HOME, when set, must be absolute and canonicalize outside
+# the candidate tree (a candidate-controlled home could supply cargo config,
+# a rustc wrapper, or toolchains). Returns 2 on violation.
+r14_validate_trusted_tool_homes() {
+    _rth_cand_real=$1
+    for _rth_name in CARGO_HOME RUSTUP_HOME; do
+        eval "_rth_value=\${$_rth_name:-}"
+        if [ -z "$_rth_value" ]; then
+            continue
+        fi
+        case "$_rth_value" in
+            /*) ;;
+            *)
+                echo "check-static-ast: $_rth_name=$_rth_value must be an absolute path for the trusted build" >&2
+                return 2
+                ;;
+        esac
+        if ! _rth_real=$(canonical_path "$_rth_value"); then
+            echo "check-static-ast: cannot canonicalize $_rth_name=$_rth_value" >&2
+            return 2
+        fi
+        if path_is_inside "$_rth_real" "$_rth_cand_real"; then
+            echo "check-static-ast: $_rth_name=$_rth_value resolves inside candidate $_rth_cand_real; a candidate-controlled cargo/rustup home is never trusted" >&2
+            return 2
+        fi
+    done
+    return 0
+}
+
 # Resolve the trusted cargo and python3 interpreters FIRST: the frozen build
 # below needs cargo, and the embedded audit needs the isolated python.
 if ! CARGO_BIN=$(trusted_path_lookup_tool cargo); then
@@ -499,6 +685,56 @@ if ! PYTHON_BIN=$(trusted_path_lookup_tool python3); then
     echo "check-static-ast: no trusted python3 executable found on absolute PATH entries outside the candidate repository" >&2
     exit 2
 fi
+
+# Codex High R14 P1-6: derive the sanitized tool environment before any
+# resolver step that may spawn the fallback cargo build (resolve_bin below).
+if ! CANDIDATE_ROOT_REAL=$(canonical_path "$candidate_root"); then
+    echo "check-static-ast: cannot canonicalize candidate root $candidate_root" >&2
+    exit 2
+fi
+if ! TRUSTED_PATH=$(r14_build_trusted_path "$CANDIDATE_ROOT_REAL" "$CARGO_BIN"); then
+    exit 2
+fi
+if ! RUSTC_BIN=$(r14_resolve_trusted_rustc "$CARGO_BIN" "$TRUSTED_PATH" "$CANDIDATE_ROOT_REAL"); then
+    exit 2
+fi
+if ! r14_validate_trusted_tool_homes "$CANDIDATE_ROOT_REAL"; then
+    exit 2
+fi
+# Remove the blocklisted exact names and the prefix families from the exported
+# environment. Enumerate the current names through the trusted isolated python
+# (POSIX sh has no env-name builtin); names are POSIX identifiers here.
+_r14_env_names=$("$PYTHON_BIN" -I -c 'import os, sys; sys.stdout.write("\n".join(os.environ))')
+for _r14_env_name in $_r14_env_names; do
+    case "$_r14_env_name" in
+        CARGO_TARGET_DIR|CARGO_BUILD_TARGET_DIR|CARGO_BUILD_BUILD_DIR|\
+        RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|\
+        RUSTDOC|RUSTDOCFLAGS|CARGO_BUILD_RUSTDOC|CARGO_BUILD_RUSTDOCFLAGS|\
+        CC|CXX|AR|LD|LINKER|HOST_CC|TARGET_CC|\
+        LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|\
+        RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)
+            unset "$_r14_env_name"
+            ;;
+        CARGO_TARGET_*|CARGO_UNSTABLE_*|CARGO_ENV_*|CC_*|CXX_*|AR_*)
+            unset "$_r14_env_name"
+            ;;
+    esac
+done
+# Pin the trusted toolchain and rebuild PATH around it. The four wrapper
+# variables are exported EMPTY: cargo 1.95 gives an explicitly-set empty
+# environment variable precedence over build.rustc-wrapper in any
+# .cargo/config.toml (verified empirically with the 1.95.0 toolchain), so a
+# candidate/inherited config wrapper cannot intercept the build.
+export PATH="$TRUSTED_PATH"
+export CARGO="$CARGO_BIN"
+export RUSTC="$RUSTC_BIN"
+export CARGO_BUILD_RUSTC="$RUSTC_BIN"
+RUSTC_WRAPPER=
+RUSTC_WORKSPACE_WRAPPER=
+CARGO_BUILD_RUSTC_WRAPPER=
+CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=
+export RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
+echo "check-static-ast: using trusted rustc $RUSTC_BIN with sanitized PATH"
 
 # Resolve the trusted analyzer controller-side. A set-but-invalid
 # SPAWN_CHECK_BIN is an operator misconfiguration and fails closed (exit 2)
@@ -562,8 +798,10 @@ resolve_bin() {
     fi
 
     # 4) Last resort: a frozen build inside the trusted controller root using
-    #    the trusted cargo. Target-dir overrides from the ambient environment
-    #    are stripped so the output lands in the validated controller target.
+    #    the trusted cargo. The main shell already exported the R14 P1-6
+    #    sanitized environment (blocklist/prefix unset, wrappers empty,
+    #    PATH/CARGO/RUSTC pinned); the target-dir unsets below are retained as
+    #    defense in depth so the output lands in the validated controller target.
     echo "check-static-ast: building trusted spawn-check via $CARGO_BIN build --frozen in $controller_root" >&2
     (
         cd "$controller_root" || exit 2
@@ -621,6 +859,78 @@ PRODUCTION_KINDS = {
     "bin",
 }
 NON_PROD_KINDS = {"test", "example", "bench"}
+
+# Codex High R14 P1-6: the shell wrapper already exports a sanitized
+# environment to this interpreter; this repeats the policy in-process so the
+# `cargo metadata` subprocess is pinned and stripped even if the embedded
+# driver is reused directly. The lists mirror scripts/move-check.py and the
+# shell sanitization block above.
+_BLOCKED_EXACT_ENV = {
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_BUILD_DIR",
+    "RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "RUSTDOC",
+    "RUSTDOCFLAGS",
+    "CARGO_BUILD_RUSTDOC",
+    "CARGO_BUILD_RUSTDOCFLAGS",
+    "CC",
+    "CXX",
+    "AR",
+    "LD",
+    "LINKER",
+    "HOST_CC",
+    "TARGET_CC",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+}
+_BLOCKED_ENV_PREFIXES = (
+    "CARGO_TARGET_",
+    "CARGO_UNSTABLE_",
+    "CARGO_ENV_",
+    "CC_",
+    "CXX_",
+    "AR_",
+)
+_EMPTY_WRAPPER_ENV = (
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+)
+
+
+def sanitized_cargo_env() -> dict[str, str]:
+    """Return the stripped/pinned environment for a trusted cargo subprocess."""
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if key in _BLOCKED_EXACT_ENV:
+            continue
+        if any(key.startswith(prefix) for prefix in _BLOCKED_ENV_PREFIXES):
+            continue
+        env[key] = value
+    env["CARGO"] = cargo_bin
+    # RUSTC / CARGO_BUILD_RUSTC are exported by the shell wrapper pointing at
+    # the resolved trusted rustc; re-pin them from the inherited values when
+    # present so the policy is explicit.
+    if os.environ.get("RUSTC"):
+        env["RUSTC"] = os.environ["RUSTC"]
+    if os.environ.get("CARGO_BUILD_RUSTC"):
+        env["CARGO_BUILD_RUSTC"] = os.environ["CARGO_BUILD_RUSTC"]
+    for wrapper_name in _EMPTY_WRAPPER_ENV:
+        env[wrapper_name] = ""
+    return env
+
+
+METADATA_ENV = sanitized_cargo_env()
 
 
 def fail(message: str, code: int = 2) -> "None":
@@ -701,7 +1011,11 @@ for offline in (True, False):
         cmd.append("--offline")
     try:
         metadata_proc = subprocess.run(
-            cmd, capture_output=True, text=True, check=False
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=METADATA_ENV,
         )
     except OSError as exc:
         fail(f"failed to launch trusted cargo {cargo_bin!r}: {exc}")

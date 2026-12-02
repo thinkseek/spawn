@@ -33,11 +33,22 @@ Resolution order:
 4. A frozen ``cargo build`` for this script's repository, pinned with
    ``cwd=<script_repo_root>``, an explicit ``--target-dir
    <script_repo_root>/target``, a trusted candidate-excluding ``cargo``
-   resolved by the step-3 scan, and a child environment from which
-   ``CARGO_TARGET_DIR`` / ``CARGO_BUILD_TARGET_DIR`` /
-   ``CARGO_BUILD_BUILD_DIR`` are removed. The caller's ``CARGO_TARGET_DIR``
-   and any candidate-repo cargo configuration can therefore never redirect
-   the trusted build. The built binary is re-validated; there is no
+   resolved by the step-3 scan, and a sanitized child environment
+   (Codex High R14 P1-6): every target-dir / rustflags / toolchain /
+   loader-injection variable (exact names and the
+   ``CARGO_TARGET_*`` / ``CARGO_UNSTABLE_*`` / ``CARGO_ENV_*`` /
+   ``CC_*`` / ``CXX_*`` / ``AR_*`` prefix families) is removed; the four
+   rustc-wrapper variables are forced to empty strings so a candidate or
+   inherited ``.cargo/config.toml`` ``rustc-wrapper`` cannot intercept the
+   build; ``PATH`` is rebuilt from the physical directory of the pinned
+   cargo plus only absolute, existing, candidate-excluding entries; and
+   ``CARGO`` / ``RUSTC`` / ``CARGO_BUILD_RUSTC`` are pinned to the trusted
+   cargo and a trusted rustc resolved next to it (rustup proxies multiplex on
+   ``argv[0]``, so the lexical symlink spelling is preserved). Inherited
+   ``CARGO_HOME`` / ``RUSTUP_HOME`` must be absolute and canonicalize outside
+   the candidate tree. The caller's environment and any candidate-repo cargo
+   configuration can therefore never redirect or instrument the trusted build.
+   The built binary is re-validated; there is no
    ``shutil.which("spawn-check")`` fallback.
 
 Startup / launch failures (missing binary, frozen build failure, ``OSError``)
@@ -58,15 +69,72 @@ from pathlib import Path
 #: Distinct exit code for launcher/startup faults (never conflated with verdict 1).
 EXIT_STARTUP_ERROR = 2
 
-#: Environment variables that must not redirect the trusted fallback build.
-#: ``CARGO_TARGET_DIR`` is the documented knob; ``CARGO_BUILD_TARGET_DIR`` and
-#: ``CARGO_BUILD_BUILD_DIR`` are the config-key-derived spellings of the same
-#: target-directory setting (Codex High R4 P1-1).
+#: Environment variables that must not redirect or instrument the trusted
+#: fallback build. ``CARGO_TARGET_DIR`` is the documented knob;
+#: ``CARGO_BUILD_TARGET_DIR`` and ``CARGO_BUILD_BUILD_DIR`` are the
+#: config-key-derived spellings of the same target-directory setting
+#: (Codex High R4 P1-1). Codex High R14 P1-6 extends the blocklist to every
+#: flag/toolchain/loader knob a hostile caller or candidate ``.cargo`` setup
+#: could use to redirect the pinned build.
 _STRIPPED_BUILD_ENV = (
+    # Target directory.
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_BUILD_BUILD_DIR",
+    # Rust flags / rustdoc.
+    "RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "RUSTDOC",
+    "RUSTDOCFLAGS",
+    "CARGO_BUILD_RUSTDOC",
+    "CARGO_BUILD_RUSTDOCFLAGS",
+    # C/C++/ar/linker toolchain selection.
+    "CC",
+    "CXX",
+    "AR",
+    "LD",
+    "LINKER",
+    "HOST_CC",
+    "TARGET_CC",
+    # Dynamic loader injection / library search paths.
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
 )
+
+#: Prefix families stripped from the child environment. These cover
+#: target-triple-specific cargo knobs (``CARGO_TARGET_<triple>_LINKER`` /
+#: ``_RUNNER`` / ``_RUSTFLAGS``), unstable cargo toggles, ``[env]`` passthrough
+#: names, and target-specific ``CC_<triple>`` / ``CXX_<triple>`` /
+#: ``AR_<triple>`` selections (Codex High R14 P1-6).
+_STRIPPED_BUILD_ENV_PREFIXES = (
+    "CARGO_TARGET_",
+    "CARGO_UNSTABLE_",
+    "CARGO_ENV_",
+    "CC_",
+    "CXX_",
+    "AR_",
+)
+
+#: Rustc wrapper knobs forced to an EMPTY value in the build child. Cargo 1.95
+#: gives an explicitly-set (even empty) environment variable precedence over
+#: the matching ``build.rustc-wrapper`` / ``build.rustc-workspace-wrapper``
+#: key in ``.cargo/config.toml``, so emptying these neutralizes a wrapper
+#: configured by any inherited cargo configuration while still letting the
+#: pinned ``RUSTC`` binary drive the build (Codex High R14 P1-6).
+_EMPTY_WRAPPER_ENV = (
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+)
+
+#: Cargo/rustup homes that may point at candidate-controlled configuration or
+#: toolchains; when set they must be absolute and canonicalize outside the
+#: candidate repository (Codex High R14 P1-6).
+_TRUSTED_HOME_ENV = ("CARGO_HOME", "RUSTUP_HOME")
 
 
 class RunnerStartupError(RuntimeError):
@@ -293,17 +361,183 @@ def validated_controller_binary(
     return str(bin_path)
 
 
+def candidate_realpath(candidate_repo: str | os.PathLike[str] | None) -> str:
+    """Canonical realpath of the audited candidate repository (or cwd)."""
+    if candidate_repo is None:
+        return os.path.realpath(os.getcwd())
+    return os.path.realpath(os.fspath(candidate_repo))
+
+
+def _env_key_blocked(key: str) -> bool:
+    """True when ``key`` must be removed from the sanitized build environment.
+
+    Covers the exact blocklist, the four wrapper knobs (re-added empty by
+    :func:`sanitized_build_env`), and the prefix families (Codex High R14
+    P1-6).
+    """
+    if key in _STRIPPED_BUILD_ENV or key in _EMPTY_WRAPPER_ENV:
+        return True
+    return any(key.startswith(prefix) for prefix in _STRIPPED_BUILD_ENV_PREFIXES)
+
+
+def build_trusted_path(candidate_real: str, cargo_bin: str) -> str:
+    """Build the sanitized ``PATH`` for the pinned fallback build.
+
+    The physical directory of the resolved trusted cargo is prepended using
+    its LEXICAL spelling: on the gate host the trusted ``cargo``/``rustc``
+    are rustup proxy symlinks whose dispatch depends on the ``argv[0]``
+    basename, so canonicalizing the symlink to the rustup binary would break
+    toolchain multiplexing. Inherited entries are retained only when they
+    are non-empty, absolute, existing directories whose canonical path is
+    outside the candidate tree; duplicates by canonical path are collapsed
+    with the first lexical spelling winning. Raises
+    :class:`RunnerStartupError` when the pinned cargo directory itself
+    canonicalizes inside the candidate.
+    """
+    cargo_dir = os.path.dirname(os.path.abspath(cargo_bin))
+    cargo_dir_real = os.path.realpath(cargo_dir)
+    if path_is_inside(cargo_dir_real, candidate_real):
+        raise RunnerStartupError(
+            f"trusted cargo {cargo_bin!r} directory {cargo_dir!r} resolves inside "
+            f"the candidate repository {candidate_real!r}; refusing to build with it"
+        )
+    entries: list[str] = [cargo_dir]
+    seen_real: set[str] = {cargo_dir_real}
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            # Empty (leading/trailing/double colon) or relative entries are
+            # never resolved against the build cwd.
+            continue
+        try:
+            if not os.path.isdir(entry):
+                continue
+            entry_real = os.path.realpath(entry)
+        except OSError:
+            continue
+        if path_is_inside(entry_real, candidate_real):
+            # Candidate-contained PATH directory (including a symlink into the
+            # candidate): drop it so a planted rustc/linker cannot win.
+            continue
+        if entry_real in seen_real:
+            continue
+        seen_real.add(entry_real)
+        entries.append(entry)
+    return os.pathsep.join(entries)
+
+
+def resolve_trusted_rustc(
+    cargo_bin: str,
+    trusted_path: str,
+    candidate_real: str,
+) -> str:
+    """Resolve a trusted ``rustc`` for the pinned fallback build.
+
+    Candidate directories are, in order: the lexical directory of the pinned
+    cargo (so a rustup proxy ``<toolchain-bin>/rustc`` sibling is used with
+    the same argv[0] multiplexing as cargo), then every directory on the
+    sanitized ``PATH``. Each candidate must be an existing executable whose
+    realpath is outside the candidate tree. The accepted LEXICAL path is
+    returned; when no trusted rustc exists this fails closed with a
+    :class:`RunnerStartupError` naming ``rustc`` (Codex High R14 P1-6).
+    """
+    candidate_dirs: list[str] = [os.path.dirname(os.path.abspath(cargo_bin))]
+    candidate_dirs.extend(directory for directory in trusted_path.split(os.pathsep) if directory)
+    seen_dirs: set[str] = set()
+    for directory in candidate_dirs:
+        if not directory or directory in seen_dirs:
+            continue
+        seen_dirs.add(directory)
+        rustc_path = os.path.join(directory, "rustc")
+        if not is_executable_file(rustc_path):
+            continue
+        try:
+            rustc_real = os.path.realpath(rustc_path)
+        except OSError:
+            continue
+        if path_is_inside(rustc_real, candidate_real):
+            continue
+        return rustc_path
+    raise RunnerStartupError(
+        "trusted rustc executable not found next to the pinned cargo "
+        f"({os.path.dirname(os.path.abspath(cargo_bin))!r}) or on the sanitized "
+        f"PATH; candidate repository {candidate_real!r}; the fallback build "
+        "refuses to run without a pinned trusted rustc"
+    )
+
+
+def validate_trusted_tool_homes(candidate_real: str) -> None:
+    """Validate inherited ``CARGO_HOME`` / ``RUSTUP_HOME``.
+
+    When set, each must be an absolute path whose canonical location is
+    outside the candidate tree: a candidate-controlled home could supply
+    cargo configuration (including a rustc wrapper), toolchains, or
+    credentials. Unset/empty values are accepted (cargo/rustup use their
+    compiled-in defaults) (Codex High R14 P1-6).
+    """
+    for name in _TRUSTED_HOME_ENV:
+        value = os.environ.get(name)
+        if value is None or value == "":
+            continue
+        if not os.path.isabs(value):
+            raise RunnerStartupError(
+                f"{name}={value!r} must be an absolute path for the trusted fallback build"
+            )
+        home_real = os.path.realpath(value)
+        if path_is_inside(home_real, candidate_real):
+            raise RunnerStartupError(
+                f"{name}={value!r} resolves inside the candidate repository "
+                f"{candidate_real!r}; a candidate-controlled cargo/rustup home is "
+                "never trusted for the pinned build"
+            )
+
+
+def sanitized_build_env(
+    trusted_path: str,
+    cargo_bin: str,
+    rustc_bin: str,
+) -> dict[str, str]:
+    """Construct the sanitized child environment for the pinned cargo build.
+
+    The caller environment is inherited except for the blocked exact names,
+    the prefix families, and the wrapper keys; ``PATH`` is replaced by the
+    trust-filtered value; ``CARGO`` / ``RUSTC`` /
+    ``CARGO_BUILD_RUSTC`` are pinned to the resolved trusted tools; and all
+    four rustc-wrapper variables are present-but-empty so environment
+    precedence neutralizes any wrapper configured by inherited or
+    controller ``.cargo/config.toml`` files (Codex High R14 P1-6).
+    """
+    child_env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if _env_key_blocked(key):
+            continue
+        child_env[key] = value
+    child_env["PATH"] = trusted_path
+    child_env["CARGO"] = cargo_bin
+    child_env["RUSTC"] = rustc_bin
+    child_env["CARGO_BUILD_RUSTC"] = rustc_bin
+    for wrapper_name in _EMPTY_WRAPPER_ENV:
+        child_env[wrapper_name] = ""
+    return child_env
+
+
 def build_analyzer(
     candidate_repo: str | os.PathLike[str] | None = None,
 ) -> list[str]:
     """Build ``spawn-check`` with a pinned frozen cargo invocation.
 
     The build runs with ``cwd`` set to this script's repository root and an
-    explicit ``--target-dir`` inside it; the child environment has
-    ``CARGO_TARGET_DIR`` and its config-derived spellings removed. This keeps
-    a hostile ``-C`` candidate tree's ``.cargo/config.toml`` or the caller's
-    target-dir environment from redirecting the trusted build (Codex High R2
-    P1-2 / R4 P1-1).
+    explicit ``--target-dir`` inside it. The child environment is sanitized
+    (Codex High R14 P1-6): target-dir/rustflags/toolchain/loader variables
+    and the ``CARGO_TARGET_*`` / ``CARGO_UNSTABLE_*`` / ``CARGO_ENV_*`` /
+    ``CC_*`` / ``CXX_*`` / ``AR_*`` prefix families are removed, the four
+    rustc-wrapper variables are emptied, ``PATH`` is rebuilt around the
+    pinned cargo directory with candidate-excluding entries only, and
+    ``CARGO`` / ``RUSTC`` / ``CARGO_BUILD_RUSTC`` pin a trusted cargo and a
+    trusted sibling rustc. Inherited ``CARGO_HOME`` / ``RUSTUP_HOME`` must be
+    absolute and outside the candidate. This keeps a hostile ``-C`` candidate
+    tree's ``.cargo/config.toml`` or the caller's environment from
+    redirecting or instrumenting the trusted build (Codex High R2 P1-2 /
+    R4 P1-1 / R14 P1-6).
 
     ``cargo`` itself is resolved ONLY through the candidate-excluding
     :func:`trusted_path_lookup` so a candidate-planted ``cargo`` on ``PATH``
@@ -323,12 +557,21 @@ def build_analyzer(
         )
     target_dir = root / "target"
     reject_controller_target_symlinks(root)
+    candidate_real = candidate_realpath(candidate_repo)
+    validate_trusted_tool_homes(candidate_real)
     cargo = trusted_path_lookup(candidate_repo, name="cargo")
     if cargo is None:
         raise RunnerStartupError(
             "trusted cargo executable not found on absolute PATH entries outside "
-            f"the candidate repository {os.path.realpath(os.fspath(candidate_repo)) if candidate_repo is not None else os.path.realpath(os.getcwd())!r}"
+            f"the candidate repository {candidate_real!r}"
         )
+    # Codex High R14 P1-6: rebuild PATH from the pinned cargo's lexical
+    # directory plus candidate-excluding entries, pin a trusted rustc beside
+    # it, and sanitize every env knob that could redirect or instrument the
+    # build. All resolution failures fail closed with exit 2.
+    trusted_path = build_trusted_path(candidate_real, cargo)
+    rustc = resolve_trusted_rustc(cargo, trusted_path, candidate_real)
+    child_env = sanitized_build_env(trusted_path, cargo, rustc)
     build_cmd = [
         cargo,
         "build",
@@ -343,9 +586,6 @@ def build_analyzer(
         "--bin",
         "spawn-check",
     ]
-    child_env = {
-        key: value for key, value in os.environ.items() if key not in _STRIPPED_BUILD_ENV
-    }
     try:
         completed = subprocess.run(
             build_cmd,

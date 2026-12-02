@@ -462,23 +462,56 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
         if pat_is_wild(&node.pat)
             && let Some(init) = &node.init
         {
-            // Codex High R2 P2-5: a wildcard binding whose initializer
-            // contains an assertion macro (`let _ = assert!(... )`,
-            // `let _: () = assert_eq!(..)`) still performs a real check.
-            // Visit the initializer so the macro is counted and
-            // tautology-audited instead of being reported as a swallowed
-            // result.
-            if expr_contains_assert_macro(&init.expr) {
+            // Codex High R14 P2-5: a wildcard binding still performs a real
+            // check when its initializer ends in a credited operation
+            // (`let _ = "1".parse::<u32>().unwrap();`, `.expect(..)`, or a
+            // `?`-propagated `Result`). Peel transparent paren/group wrappers
+            // before classifying the outer expression.
+            let peeled = peel_outer_wrappers(&init.expr);
+
+            // A direct check/assertion macro (`let _ = assert!(..)`,
+            // `let _ = assert_eq!(..)`, `let _ = panic!(..)`) is a real
+            // check: walk the whole local so `visit_macro` counts it and runs
+            // the tautology audit.
+            if is_counted_check_macro(peeled) {
                 visit::visit_local(self, node);
                 return;
             }
-            if let Some(desc) = suspicious_swallowed_expr(&init.expr) {
+
+            // The outer call is itself a suspicious discarded result
+            // (`let _ = parse::<u32>();`, `let _ = verify_something();`,
+            // `let _ = format!(..)`). Record it as a swallowed call, but walk
+            // only the nested subexpressions so genuine checks inside the
+            // arguments/receiver (e.g. an inner `.unwrap()`) are still
+            // credited; the outer call itself is never credited.
+            if let Some(desc) = suspicious_swallowed_expr(peeled) {
                 let start = node.pat.span().start();
                 self.swallowed_calls
                     .push((start.line, start.column + 1, desc));
+                match peeled {
+                    Expr::Call(call) => {
+                        for arg in &call.args {
+                            self.visit_expr(arg);
+                        }
+                    }
+                    Expr::MethodCall(mc) => {
+                        self.visit_expr(&mc.receiver);
+                        for arg in &mc.args {
+                            self.visit_expr(arg);
+                        }
+                    }
+                    // A non-counted macro's tokens are a `TokenStream`, not
+                    // parsed expressions; `visit_macro` is intentionally not
+                    // invoked because the macro itself is the discarded call.
+                    Expr::Macro(_) | _ => {}
+                }
+                return;
             }
-            // Do not count calls inside `let _ = ...` as meaningful checks unless
-            // they are explicit inner assertions (which themselves are still suspect).
+
+            // No suspicious outer call: traverse the initializer normally so
+            // credited method calls (`unwrap`/`expect`), `?` operators, and
+            // assertion macros nested in arguments are counted.
+            visit::visit_local(self, node);
             return;
         }
         visit::visit_local(self, node);
@@ -1294,43 +1327,39 @@ fn is_deterministic_literal_expr(expr: &Expr) -> bool {
     }
 }
 
-/// Visitor that detects any assertion-family macro anywhere inside an
-/// expression (including nested in blocks, calls, or other macros' arguments
-/// parsed as expressions).
-struct AssertMacroFinder {
-    found: bool,
-}
-
-impl<'ast> Visit<'ast> for AssertMacroFinder {
-    fn visit_macro(&mut self, mac: &'ast Macro) {
-        let name = mac
-            .path
-            .segments
-            .last()
-            .map(|segment| segment.ident.to_string())
-            .unwrap_or_default();
-        if is_assert_macro_name(&name) {
-            self.found = true;
-            return;
-        }
-        visit::visit_macro(self, mac);
-    }
-}
-
-/// True for the standard assertion macro families (`assert!`, `assert_eq!`,
-/// `assert_ne!`, `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`) and
-/// custom `assert_*` / `debug_assert_*` macros.
-fn is_assert_macro_name(name: &str) -> bool {
-    matches!(name, "assert" | "debug_assert")
-        || name.starts_with("assert_")
-        || name.starts_with("debug_assert_")
-}
-
-/// Whether `expr` contains an assertion-family macro invocation.
-fn expr_contains_assert_macro(expr: &Expr) -> bool {
-    let mut finder = AssertMacroFinder { found: false };
-    finder.visit_expr(expr);
-    finder.found
+/// True when `expr` is a direct invocation of one of the check macro families
+/// that [`BodyInspector::visit_macro`] credits as a meaningful test check
+/// (Codex High R14 P2-5). The caller is expected to peel transparent
+/// paren/group wrappers first. The set mirrors the counting arms of
+/// `visit_macro`: the core assertion/debug families, the equality/inequality
+/// and matches variants, the panic-family terminators, and any custom
+/// `assert_*` macro.
+fn is_counted_check_macro(expr: &Expr) -> bool {
+    let Expr::Macro(expr_macro) = expr else {
+        return false;
+    };
+    let Some(name) = expr_macro
+        .mac
+        .path
+        .segments
+        .last()
+        .map(|segment| segment.ident.to_string())
+    else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "assert"
+            | "debug_assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "assert_matches"
+            | "panic"
+            | "unreachable"
+            | "todo"
+    ) || name.starts_with("assert_")
 }
 
 #[cfg(test)]
@@ -1700,6 +1729,155 @@ fn r11_f6_control() {
             or_names.iter().filter(|n| n.as_str() == "h").count(),
             2,
             "every Or case contributes its bound ident: {or_names:?}"
+        );
+    }
+}
+
+/// Codex High R14 P2-5: wildcard `let _ = ...` initializers must still credit
+/// genuine checks performed by the discarded expression (terminal
+/// `unwrap`/`expect`, `?` propagation) while bare suspicious calls remain
+/// `SwallowedResult` and direct assertion macros keep their tautology audit.
+#[cfg(test)]
+mod r14_p2_5_wild_let_tests {
+    use super::*;
+
+    const PATH: &str = "crates/spawn-check/tests/r14_p2_5_wild_let.rs";
+
+    fn audit(src: &str) -> Vec<Diagnostic> {
+        audit_rust_tests(PATH, src)
+    }
+
+    fn kind_count(diags: &[Diagnostic], kind: CheckKind) -> usize {
+        diags.iter().filter(|d| d.kind == kind).count()
+    }
+
+    /// Shape 1 — the Codex repro: a parse followed by terminal `unwrap`
+    /// discarded through `let _ =`. The `.unwrap()` is a real check and must
+    /// credit `meaningful_checks`, so the test emits NO diagnostic.
+    #[test]
+    fn r14_p2_5_wild_let_parse_unwrap_is_checked() {
+        let src = r#"#[test]
+fn r14_p2_5_parse_unwrap() {
+    let _ = "1".parse::<u32>().unwrap();
+}
+"#;
+        let diags = audit(src);
+        assert!(
+            diags.is_empty(),
+            "terminal unwrap under `let _ =` must count as a check: {diags:?}"
+        );
+    }
+
+    /// Shape 2 — terminal `.expect("valid")` is likewise a credited check.
+    #[test]
+    fn r14_p2_5_wild_let_parse_expect_is_checked() {
+        let src = r#"#[test]
+fn r14_p2_5_parse_expect() {
+    let _ = "valid".parse::<u32>().expect("valid");
+}
+"#;
+        let diags = audit(src);
+        assert!(
+            diags.is_empty(),
+            "terminal expect under `let _ =` must count as a check: {diags:?}"
+        );
+    }
+
+    /// Shape 3 — `?` propagation in a `Result`-returning test is a credited
+    /// check via `visit_expr_try`, even when the parsed value is discarded.
+    #[test]
+    fn r14_p2_5_wild_let_try_question_is_checked() {
+        let src = r#"#[test]
+fn r14_p2_5_try_question() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = "1".parse::<u32>()?;
+    Ok(())
+}
+"#;
+        let diags = audit(src);
+        assert!(
+            diags.is_empty(),
+            "`?` under `let _ =` in a Result test must count as a check: {diags:?}"
+        );
+    }
+
+    /// Shape 4 — a bare `parse::<u32>()` with no terminal check is still a
+    /// discarded suspicious result and must emit exactly one
+    /// `SwallowedResult` (never `NoAssertions`).
+    #[test]
+    fn r14_p2_5_wild_let_bare_parse_still_swallowed() {
+        let src = r#"#[test]
+fn r14_p2_5_bare_parse() {
+    let _ = "1".parse::<u32>();
+}
+"#;
+        let diags = audit(src);
+        assert_eq!(
+            kind_count(&diags, CheckKind::SwallowedResult),
+            1,
+            "bare parse under `let _ =` must be SwallowedResult: {diags:?}"
+        );
+        assert_eq!(
+            kind_count(&diags, CheckKind::NoAssertions),
+            0,
+            "the swallowed diagnostic supersedes NoAssertions: {diags:?}"
+        );
+        let swallowed = diags
+            .iter()
+            .find(|d| d.kind == CheckKind::SwallowedResult)
+            .expect("one swallowed diagnostic");
+        assert!(
+            swallowed.message.contains(".parse()"),
+            "detail should name the parse method: {}",
+            swallowed.message
+        );
+    }
+
+    /// Shape 5 — an arbitrary `verify_something()` call discarded via
+    /// `let _ =` remains a `SwallowedResult`.
+    #[test]
+    fn r14_p2_5_wild_let_verify_call_still_swallowed() {
+        let src = r"#[test]
+fn r14_p2_5_verify_call() {
+    let _ = verify_something();
+}
+";
+        let diags = audit(src);
+        assert_eq!(
+            kind_count(&diags, CheckKind::SwallowedResult),
+            1,
+            "verify_something under `let _ =` must be SwallowedResult: {diags:?}"
+        );
+        assert_eq!(
+            kind_count(&diags, CheckKind::NoAssertions),
+            0,
+            "the swallowed diagnostic supersedes NoAssertions: {diags:?}"
+        );
+        let swallowed = diags
+            .iter()
+            .find(|d| d.kind == CheckKind::SwallowedResult)
+            .expect("one swallowed diagnostic");
+        assert!(
+            swallowed.message.contains("verify_something"),
+            "detail should name the call: {}",
+            swallowed.message
+        );
+    }
+
+    /// Shape 6 — `let _ = assert!(true);` is a direct counted-check macro:
+    /// it must still be tautology-audited and emit exactly one
+    /// `TautologicalAssertion` (the pre-R14 behavior must not regress).
+    #[test]
+    fn r14_p2_5_wild_let_assert_true_still_tautological() {
+        let src = r"#[test]
+fn r14_p2_5_wild_assert() {
+    let _ = assert!(true);
+}
+";
+        let diags = audit(src);
+        assert_eq!(
+            kind_count(&diags, CheckKind::TautologicalAssertion),
+            1,
+            "wildcard-wrapped tautological assert must still be flagged: {diags:?}"
         );
     }
 }
