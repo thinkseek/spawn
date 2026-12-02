@@ -36,6 +36,16 @@ pub(crate) const DECISIONS: usize = 16;
 /// Most missions a view lists.
 pub(crate) const MISSIONS: usize = 8;
 
+/// Most `For the owner:` lines a view lists: the same bound as
+/// [`crate::serve::attention::FOR_OWNER_ITEMS`], whose extraction feeds
+/// [`ViewInputs::owner_notes`].
+pub(crate) const OWNER_NOTES: usize = 10;
+
+/// The extraction keeps `FOR_OWNER_ITEMS` lines and the view lists
+/// `OWNER_NOTES`; a mismatch would silently truncate what the handoff
+/// carries, so the two bounds are pinned equal at compile time.
+const _: () = assert!(OWNER_NOTES == crate::serve::attention::FOR_OWNER_ITEMS);
+
 /// What a view folds, as the store reads it.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +58,16 @@ pub(crate) struct ViewInputs {
     pub(crate) missions: Vec<ViewMission>,
     #[serde(default)]
     pub(crate) escalations: Vec<String>,
+    /// The supervisor's last `For the owner:` lines, newest first and
+    /// deduplicated, as [`crate::serve::attention::supervisor_owner_lines`]
+    /// reads them from its transcript tail (or the judgement's screen tail):
+    /// what it already told the owner, so a fresh native session after a
+    /// handoff or compaction does not repeat them (issue #423). The store's
+    /// `coordinator_view_inputs` statement does not read the transcript, so
+    /// its JSON omits this field and `#[serde(default)]` keeps old input
+    /// deserializing.
+    #[serde(default)]
+    pub(crate) owner_notes: Vec<String>,
 }
 
 /// An open task.
@@ -191,8 +211,13 @@ impl CoordinatorView {
         let value = store
             .coordinator_view_inputs()
             .map_err(|error| format!("the coordinator view's inputs: {error}"))?;
-        let inputs: ViewInputs = serde_json::from_value(value)
+        let mut inputs: ViewInputs = serde_json::from_value(value)
             .map_err(|error| format!("the coordinator view's inputs: {error}"))?;
+        // The one statement above folds the log's tables; the supervisor's
+        // spoken `For the owner:` lines live in its transcript/screen tail
+        // and are read best-effort by the same extraction as /api/attention
+        // (issue #423). The helper returns an empty list on any failure.
+        inputs.owner_notes = crate::serve::attention::supervisor_owner_lines(store);
         let view = Self::of(&inputs);
         if let Ok(cas) = crate::coord_cli::cas::ContextCas::locate(None)
             .and_then(|dir| crate::coord_cli::cas::ContextCas::open(&dir))
