@@ -87,7 +87,7 @@ gate_target_dir() {
 gate_checkout_target_dir() {
     checkout_root=$1
     base_target=$2
-    canonical_root=$(cd "$checkout_root" 2>/dev/null && pwd) || {
+    canonical_root=$(cd "$checkout_root" 2>/dev/null && pwd -P) || {
         echo "gate: cannot canonicalize gate root: $checkout_root" >&2
         return 1
     }

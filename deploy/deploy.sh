@@ -1728,10 +1728,18 @@ publish_mirror() {
 export_dir=${TMPDIR:-/tmp}/spawn-deploy-export-$(id -u)
 stopped=0
 completing_at_start=0
+# Set only after controller.sh activate returns: the build->activate pin
+# marker (named with this deploy's PID) is removed by activate itself on
+# success; on_exit removes it when the deploy aborts in the build->activate
+# window so no stale live-looking pin outlives this process (Codex R4 P1 #1).
+controller_activated=0
 on_exit() {
   local status=$?
   rm -rf "$export_dir" "$live/bin/spawn.staged" "$live/bin/spawn-hc.staged" "$live/bin/spawn-node-gateway.staged" "$live/web.staged"
   [ -z "${cutover_dir-}" ] || rm -rf "$cutover_dir"
+  if [ "$controller_activated" != 1 ] && [ -n "${controller_dir-}" ]; then
+    rm -f -- "$(dirname "$controller_dir")/.pins/$(basename "$controller_dir").$$" 2>/dev/null || true
+  fi
   if [ "$status" -ne 0 ] && [ "$stopped" = 1 ]; then
     printf "deploy: failed (exit %s); restarting the services\n" "$status" >&2
     [ "$completing_at_start" = 1 ] || (complete_pending) || printf "deploy: the pending deploy is not complete: %s\n" "$pending" >&2
@@ -2177,7 +2185,10 @@ gate_bin="$target/release/spawn-gate"
 # the directory the live spawn symlink points at, so gates and the
 # integrator keep running on the old generation until the cutover activate
 # below flips the pointer with one atomic symlink rename (Codex R3 P1 #2).
-controller_dir=$(bash "$repo/deploy/controller.sh" build spawn \
+# SPAWN_CONTROLLER_PIN_PID stamps the build->activate pin markers with this
+# long-lived deploy PID: a concurrent gc keeps the published generation
+# until the activate below clears the markers (Codex R4 P1 #1).
+controller_dir=$(SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" build spawn \
   "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" "$gate_bin")
 [ -n "$controller_dir" ] && [ -f "$controller_dir/.controller" ] ||
   die "controller build did not print a built controller directory"
@@ -2198,8 +2209,10 @@ install_build
 # pre-stop build published, with the atomic activate symlink swap, while the
 # integrator is stopped, so no gate of this host runs across it. activate
 # also runs the generation-aware cleanup (the previous target becomes
-# spawn.prev and is retained).
-bash "$repo/deploy/controller.sh" activate spawn "$controller_dir"
+# spawn.prev and is retained). The same deploy PID owns the pin markers the
+# build wrote; activate clears that generation's markers after the swap.
+SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" activate spawn "$controller_dir"
+controller_activated=1
 if [ "$old" != "$head" ]; then
   # Written before the push, removed once the missions took the new main:
   # a deploy that dies in between is completed by on_exit or the next deploy.

@@ -117,6 +117,10 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
     let mut lib_path: Option<String> = None;
     let mut lib_name: Option<String> = None;
     let mut explicit_bins: Vec<(String, Option<String>)> = Vec::new();
+    // Cargo's path-less `[[bin]]` inference differs between the 2015
+    // legacy layout and editions 2018+ (Codex R4 P1 #6). Omitted edition
+    // defaults to 2015, matching Cargo.
+    let mut edition = BinEdition::Legacy2015;
 
     if let Some(text) = &manifest {
         let value = toml::from_str::<toml::Value>(text).map_err(|err| {
@@ -131,6 +135,7 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
                 manifest_path.display()
             ));
         };
+        edition = resolve_manifest_edition(root, table);
 
         if let Some(package) = table.get("package").and_then(toml::Value::as_table) {
             if let Some(name) = package.get("name").and_then(toml::Value::as_str) {
@@ -177,6 +182,14 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
             }
         }
     }
+
+    // Whether a library target exists for the legacy `src/<name>.rs`
+    // fallback suppression: an explicit `[lib]` (with or without path) or
+    // the implicit autolib root `src/lib.rs` (autolib defaults to true).
+    // Computed before the library section moves `lib_path` out of its
+    // `Option`.
+    let lib_target_present =
+        lib_path.is_some() || has_lib_table || (autolib && root.join("src/lib.rs").is_file());
 
     // Library targets: explicit [lib] wins over the implicit autolib root.
     if let Some(lib_path) = lib_path {
@@ -285,10 +298,11 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
                 name,
             );
         } else {
-            // Path-less explicit bin: Cargo's exact inference precedence
-            // (Codex R3 P1 #7). The resolved path is an existing file or
-            // the helper returns a hard resolution error.
-            let resolved = resolve_pathless_bin(root, &name, &package_name)?;
+            // Path-less explicit bin: Cargo's exact edition-aware inference
+            // precedence (Codex R3 P1 #7, R4 P1 #6). The resolved path is an
+            // existing file or the helper returns a hard resolution error.
+            let resolved =
+                resolve_pathless_bin(root, &name, &package_name, edition, lib_target_present)?;
             add(&mut targets, resolved, CrateTargetKind::Bin, name);
         }
     }
@@ -296,39 +310,170 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
     Ok(targets.into_values().collect())
 }
 
+/// Cargo edition family governing path-less explicit `[[bin]]` inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinEdition {
+    /// Edition 2015 and the omitted-edition default (Cargo defaults to
+    /// 2015): the legacy `src/<name>.rs` top-level layout is a candidate.
+    Legacy2015,
+    /// Editions 2018/2021/2024 (and later years): only the modern candidate
+    /// set `src/main.rs` (package-named bins), `src/bin/<name>.rs` and
+    /// `src/bin/<name>/main.rs` is considered; `src/<name>.rs` is ignored.
+    Modern,
+}
+
+impl BinEdition {
+    /// Classify a literal `package.edition` string. Cargo's default edition
+    /// is 2015; the inference layout changed with edition 2018.
+    fn from_edition_str(edition: &str) -> Self {
+        let year = edition
+            .chars()
+            .take(4)
+            .collect::<String>()
+            .parse::<u32>()
+            .unwrap_or(2015);
+        if year < 2018 {
+            Self::Legacy2015
+        } else {
+            Self::Modern
+        }
+    }
+}
+
+/// Read `[workspace.package].edition` from a parsed manifest table.
+fn workspace_package_edition(table: &toml::Table) -> Option<&str> {
+    table
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .and_then(|workspace| workspace.get("package"))
+        .and_then(toml::Value::as_table)
+        .and_then(|package| package.get("edition"))
+        .and_then(toml::Value::as_str)
+}
+
+/// Resolve the effective edition of the package manifest at `root`.
+///
+/// `package.edition` is either a literal string or `{ workspace = true }`.
+/// The inherited form is resolved first from the same manifest's
+/// `[workspace.package].edition` (a root manifest that is both a package and
+/// a workspace, as in the workspace-root-package layout), then from the
+/// nearest ancestor `Cargo.toml` that declares a `[workspace]` table with
+/// `[workspace.package].edition` (a member crate under `crates/<name>`).
+/// Omitted or unresolvable editions fall back to Cargo's 2015 default.
+fn resolve_manifest_edition(root: &Path, table: &toml::Table) -> BinEdition {
+    let Some(package) = table.get("package").and_then(toml::Value::as_table) else {
+        return BinEdition::Legacy2015;
+    };
+    match package.get("edition") {
+        Some(toml::Value::String(edition)) => BinEdition::from_edition_str(edition),
+        Some(toml::Value::Table(edition_table))
+            if edition_table.get("workspace") == Some(&toml::Value::Boolean(true)) =>
+        {
+            if let Some(edition) = workspace_package_edition(table) {
+                return BinEdition::from_edition_str(edition);
+            }
+            let mut ancestor = root.parent();
+            while let Some(dir) = ancestor {
+                let manifest_path = dir.join("Cargo.toml");
+                if let Ok(text) = fs::read_to_string(&manifest_path)
+                    && let Ok(value) = toml::from_str::<toml::Value>(&text)
+                    && let Some(ancestor_table) = value.as_table()
+                    && ancestor_table.contains_key("workspace")
+                    && let Some(edition) = workspace_package_edition(ancestor_table)
+                {
+                    return BinEdition::from_edition_str(edition);
+                }
+                ancestor = dir.parent();
+            }
+            BinEdition::Legacy2015
+        }
+        _ => BinEdition::Legacy2015,
+    }
+}
+
+/// Format the Cargo-style ambiguity error naming the first two candidates
+/// in resolution order.
+fn pathless_bin_ambiguity_error(root: &Path, name: &str, first: &str, second: &str) -> String {
+    format!(
+        "cannot infer path for `{name}` bin in {}: Cargo doesn't know which to use because multiple target files found at `{first}` and `{second}`",
+        root.display()
+    )
+}
+
 /// Resolve the default root of a path-less explicit `[[bin]]` entry using
-/// Cargo's target-inference precedence.
+/// Cargo 1.95's edition-aware target-inference precedence.
 ///
-/// The decision table below was pinned against Cargo 1.95.0 via
-/// `cargo metadata --no-deps` on a 14-case scratch matrix:
+/// The decision table below was pinned against `cargo metadata --no-deps`
+/// and `cargo check` on a 40+ case scratch matrix (Codex R3 P1 #7,
+/// R4 P1 #6):
 ///
-/// - When `name == package_name` and `src/main.rs` exists as a regular file,
-///   it is the default and wins even if `src/bin/<name>.rs` and/or
-///   `src/bin/<name>/main.rs` also exist (Cargo reports no ambiguity).
-/// - Otherwise Cargo infers between `src/bin/<name>.rs` (flat layout) and
-///   `src/bin/<name>/main.rs` (directory layout): exactly one must exist.
-/// - Both present is an ambiguity error; neither is a not-found error.
+/// - **Modern editions (2018/2021/2024, including
+///   `edition.workspace = true` resolving to one):** the ordered candidate
+///   set is `src/main.rs` (only when `name == package_name`),
+///   `src/bin/<name>.rs` (flat), `src/bin/<name>/main.rs` (directory).
+///   Zero existing candidates is the not-found error naming the two
+///   `src/bin/...` spellings; exactly one resolves; two or three present is
+///   the ambiguity error naming the first two candidates in that order
+///   (Cargo reports `src/main.rs` + flat for the all-three case).
+/// - **Legacy edition 2015 (or omitted):** when `name == package_name` and
+///   `src/main.rs` exists it wins unconditionally (verified with main plus
+///   flat, nested, top-level and all layouts). Otherwise the legacy
+///   top-level `src/<name>.rs` layout is a candidate only when no library
+///   target exists (`[lib]` table/path or the implicit `autolib`
+///   `src/lib.rs`); then the flat/nested pair follows the same
+///   exactly-one/ambiguity/not-found rule.
 ///
 /// The returned path is guaranteed to be an existing regular file.
-fn resolve_pathless_bin(root: &Path, name: &str, package_name: &str) -> Result<PathBuf, String> {
+fn resolve_pathless_bin(
+    root: &Path,
+    name: &str,
+    package_name: &str,
+    edition: BinEdition,
+    lib_target_present: bool,
+) -> Result<PathBuf, String> {
     let main_rs = root.join("src/main.rs");
-    if name == package_name && main_rs.is_file() {
-        return Ok(main_rs);
-    }
     let flat = root.join("src/bin").join(format!("{name}.rs"));
     let nested = root.join("src/bin").join(name).join("main.rs");
-    let flat_exists = flat.is_file();
-    let nested_exists = nested.is_file();
-    match (flat_exists, nested_exists) {
-        (true, false) => Ok(flat),
-        (false, true) => Ok(nested),
-        (true, true) => Err(format!(
-            "cannot infer path for `{name}` bin in {}: Cargo doesn't know which to use because multiple target files found at `src/bin/{name}.rs` and `src/bin/{name}/main.rs`",
-            root.display()
-        )),
-        (false, false) => Err(format!(
+    let top_level = root.join("src").join(format!("{name}.rs"));
+
+    if edition == BinEdition::Legacy2015 {
+        // Legacy package-named main wins over every other layout.
+        if name == package_name && main_rs.is_file() {
+            return Ok(main_rs);
+        }
+        // Legacy top-level `src/<name>.rs` is suppressed by a library
+        // target (Cargo treats the crate as a lib+bin package and the
+        // top-level path as the lib-adjacent legacy root).
+        if !lib_target_present && top_level.is_file() {
+            return Ok(top_level);
+        }
+    }
+
+    // Modern ordered candidate set (the legacy branch reaches this tail
+    // only after its main/top fallbacks missed). Each entry carries the
+    // Cargo-relative display path used in ambiguity errors.
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    if name == package_name && main_rs.is_file() {
+        candidates.push(("src/main.rs".to_string(), main_rs));
+    }
+    if flat.is_file() {
+        candidates.push((format!("src/bin/{name}.rs"), flat));
+    }
+    if nested.is_file() {
+        candidates.push((format!("src/bin/{name}/main.rs"), nested));
+    }
+
+    match candidates.len() {
+        0 => Err(format!(
             "can't find `{name}` bin in {} at `src/bin/{name}.rs` or `src/bin/{name}/main.rs`; specify [[bin]] path if the target lives elsewhere",
             root.display()
+        )),
+        1 => Ok(candidates.pop().expect("one candidate").1),
+        _ => Err(pathless_bin_ambiguity_error(
+            root,
+            name,
+            &candidates[0].0,
+            &candidates[1].0,
         )),
     }
 }
@@ -665,31 +810,246 @@ mod tests {
         );
     }
 
+    const PATHLESS_PKG_BIN_TOML_2024: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n";
+
     #[test]
-    fn pathless_package_named_bin_src_main_wins_over_bin_layouts() {
-        // Cargo matrix B/C: with src/main.rs present it wins unconditionally
-        // even when src/bin/demo.rs and src/bin/demo/main.rs also exist.
-        let tmp = TempDir::new("p7-main-wins");
+    fn pathless_modern_edition_main_wins_over_layouts_is_ambiguous() {
+        // Codex R4 P1 #6: under a modern edition (2018+), `src/main.rs` is
+        // only the FIRST candidate of the ordered modern set, not an
+        // unconditional winner. With main + flat + nested all present,
+        // Cargo 1.95 reports the ambiguity naming the first two candidates
+        // in order (`src/main.rs` and `src/bin/demo.rs`). The old test
+        // pinned the buggy unconditional main-wins for every edition.
+        let tmp = TempDir::new("p7-modern-main-all");
         let crate_dir = tmp.path().join("demo");
-        write(&crate_dir, "Cargo.toml", PATHLESS_PKG_BIN_TOML.as_bytes());
+        write(
+            &crate_dir,
+            "Cargo.toml",
+            PATHLESS_PKG_BIN_TOML_2024.as_bytes(),
+        );
         write(&crate_dir, "src/main.rs", b"fn main() {}\n");
         write(&crate_dir, "src/bin/demo.rs", b"fn main() {}\n");
         write(&crate_dir, "src/bin/demo/main.rs", b"fn main() {}\n");
 
-        let targets = discover_crate_targets(&crate_dir).expect("main wins");
+        let err = discover_crate_targets(&crate_dir)
+            .expect_err("modern main + bin layouts must be ambiguous");
+        assert!(err.contains("cannot infer path for `demo` bin"), "{err}");
+        assert!(
+            err.contains("`src/main.rs`"),
+            "first candidate must be main: {err}"
+        );
+        assert!(
+            err.contains("`src/bin/demo.rs`"),
+            "second candidate must be the flat layout: {err}"
+        );
+        assert!(
+            !err.contains("src/bin/demo/main.rs` and"),
+            "the error names only the first two candidates: {err}"
+        );
+    }
+
+    #[test]
+    fn pathless_modern_main_plus_flat_ambiguous_in_both_modes() {
+        // The exact Cargo 1.95 main+flat ambiguity, propagated by both
+        // directory discovery and explicit-file classification.
+        let tmp = TempDir::new("p7-modern-main-flat");
+        let crate_dir = tmp.path().join("demo");
+        write(
+            &crate_dir,
+            "Cargo.toml",
+            PATHLESS_PKG_BIN_TOML_2024.as_bytes(),
+        );
+        write(&crate_dir, "src/main.rs", b"fn main() {}\n");
+        write(&crate_dir, "src/bin/demo.rs", b"fn main() {}\n");
+
+        let err = discover_crate_targets(&crate_dir)
+            .expect_err("main + flat is ambiguous in directory mode");
+        assert!(err.contains("cannot infer path for `demo` bin"), "{err}");
+        assert!(err.contains("`src/main.rs` and `src/bin/demo.rs`"), "{err}");
+
+        let file_err = explicit_file_is_crate_root(&crate_dir.join("src/bin/demo.rs"))
+            .expect_err("ambiguity must propagate in explicit-file mode");
+        assert!(
+            file_err.contains("cannot infer path for `demo` bin")
+                && file_err.contains("`src/main.rs` and `src/bin/demo.rs`"),
+            "file mode must surface the same edition-aware ambiguity: {file_err}"
+        );
+
+        // A modern crate with ONLY src/main.rs (package-named) resolves it.
+        let only_main = TempDir::new("p7-modern-main-only");
+        let only_main_dir = only_main.path().join("demo");
+        write(
+            &only_main_dir,
+            "Cargo.toml",
+            PATHLESS_PKG_BIN_TOML_2024.as_bytes(),
+        );
+        write(&only_main_dir, "src/main.rs", b"fn main() {}\n");
+        let targets = discover_crate_targets(&only_main_dir).expect("modern main-only resolves");
         assert!(
             targets
                 .iter()
                 .any(|t| t.kind == CrateTargetKind::Bin && t.path.ends_with("src/main.rs")),
-            "src/main.rs must be the resolved bin: {targets:?}"
+            "modern main-only must resolve src/main.rs: {targets:?}"
+        );
+    }
+
+    #[test]
+    fn pathless_legacy_edition_main_wins_over_all_layouts() {
+        // Edition 2015 keeps the legacy unconditional package-named main
+        // precedence even when every competing layout exists (Cargo 1.95
+        // matrix4: main+flat+nested -> src/main.rs).
+        let toml = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n";
+        let tmp = TempDir::new("p7-legacy-main-all");
+        let crate_dir = tmp.path().join("demo");
+        write(&crate_dir, "Cargo.toml", toml.as_bytes());
+        write(&crate_dir, "src/main.rs", b"fn main() {}\n");
+        write(&crate_dir, "src/demo.rs", b"fn main() {}\n");
+        write(&crate_dir, "src/bin/demo.rs", b"fn main() {}\n");
+        write(&crate_dir, "src/bin/demo/main.rs", b"fn main() {}\n");
+
+        let targets = discover_crate_targets(&crate_dir).expect("legacy main wins");
+        let bins: Vec<&CrateTarget> = targets
+            .iter()
+            .filter(|t| t.kind == CrateTargetKind::Bin)
+            .collect();
+        assert_eq!(
+            bins.len(),
+            1,
+            "only the resolved main bin target: {targets:?}"
         );
         assert!(
-            !targets
-                .iter()
-                .any(|t| t.path.ends_with("src/bin/demo.rs")
-                    || t.path.ends_with("src/bin/demo/main.rs")),
-            "the bin-layout candidates must not be added when src/main.rs wins: {targets:?}"
+            bins[0].path.ends_with("src/main.rs"),
+            "legacy edition must resolve src/main.rs: {}",
+            bins[0].path.display()
         );
+        assert!(
+            explicit_file_is_crate_root(&crate_dir.join("src/main.rs")).expect("file mode"),
+            "legacy main is a root in file mode"
+        );
+    }
+
+    #[test]
+    fn pathless_legacy_top_level_demo_rs_resolves_without_lib() {
+        // Codex R4 P1 #6 required case: edition 2015 (and the omitted
+        // edition default) with the legacy top-level `src/demo.rs` layout
+        // and no library target resolves it in both modes.
+        for edition_line in ["edition = \"2015\"\n", ""] {
+            let tag = if edition_line.is_empty() {
+                "p7-legacy-top-omitted"
+            } else {
+                "p7-legacy-top-2015"
+            };
+            let tmp = TempDir::new(tag);
+            let crate_dir = tmp.path().join("demo");
+            let toml = format!(
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n{edition_line}autobins = false\n\n[[bin]]\nname = \"demo\"\n"
+            );
+            write(&crate_dir, "Cargo.toml", toml.as_bytes());
+            write(&crate_dir, "src/demo.rs", b"fn main() {}\n");
+
+            let targets = discover_crate_targets(&crate_dir).expect("legacy top resolves");
+            assert!(
+                targets
+                    .iter()
+                    .any(|t| t.kind == CrateTargetKind::Bin && t.path.ends_with("src/demo.rs")),
+                "edition line {edition_line:?} must resolve src/demo.rs: {targets:?}"
+            );
+            assert!(
+                explicit_file_is_crate_root(&crate_dir.join("src/demo.rs")).expect("file mode"),
+                "src/demo.rs must be a crate root in explicit-file mode"
+            );
+        }
+
+        // A library target suppresses the legacy top-level fallback: with
+        // the implicit autolib src/lib.rs (default autolib=true) the same
+        // src/demo.rs is not a bin candidate and the resolver reports
+        // not-found for the src/bin spellings.
+        let with_lib = TempDir::new("p7-legacy-top-with-lib");
+        let with_lib_dir = with_lib.path().join("demo");
+        write(
+            &with_lib_dir,
+            "Cargo.toml",
+            PATHLESS_PKG_BIN_TOML.as_bytes(),
+        );
+        write(&with_lib_dir, "src/demo.rs", b"fn main() {}\n");
+        write(&with_lib_dir, "src/lib.rs", b"pub fn x() {}\n");
+        let err = discover_crate_targets(&with_lib_dir)
+            .expect_err("legacy top is suppressed when a lib target exists");
+        assert!(err.contains("can't find `demo` bin"), "{err}");
+        assert!(err.contains("src/bin/demo.rs"), "{err}");
+
+        // `autolib = false` with src/lib.rs present removes the implicit
+        // lib target, so the top-level layout resolves again.
+        let autolib_off = TempDir::new("p7-legacy-top-autolib-off");
+        let autolib_off_dir = autolib_off.path().join("demo");
+        let toml = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\nautolib = false\nautobins = false\n\n[[bin]]\nname = \"demo\"\n";
+        write(&autolib_off_dir, "Cargo.toml", toml);
+        write(&autolib_off_dir, "src/demo.rs", b"fn main() {}\n");
+        write(&autolib_off_dir, "src/lib.rs", b"pub fn x() {}\n");
+        assert_eq!(paths(&autolib_off_dir), vec!["src/demo.rs".to_string()]);
+    }
+
+    #[test]
+    fn pathless_edition_workspace_inheritance_is_resolved() {
+        // Codex R4 P1 #6 recommended case: `edition.workspace = true`
+        // inherits from the same-file [workspace.package] (root package +
+        // workspace manifest) or the nearest ancestor workspace Cargo.toml.
+        // Inherited 2024 keeps the modern ambiguity; inherited 2015 keeps
+        // the legacy top-level fallback.
+
+        // (w1) Same-file workspace.package edition = 2024.
+        let same_file = TempDir::new("p7-ws-same-file");
+        let root_pkg = same_file.path().join("demo");
+        write(
+            &root_pkg,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nautobins = false\n\n\
+              [workspace]\nmembers = []\n\n[workspace.package]\nedition = \"2024\"\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        write(&root_pkg, "src/main.rs", b"fn main() {}\n");
+        write(&root_pkg, "src/bin/demo.rs", b"fn main() {}\n");
+        let err = discover_crate_targets(&root_pkg)
+            .expect_err("same-file inherited 2024 must use modern ambiguity");
+        assert!(err.contains("cannot infer path for `demo` bin"), "{err}");
+        assert!(err.contains("`src/main.rs` and `src/bin/demo.rs`"), "{err}");
+
+        // (w2) Parent workspace at <tmp>/ws with edition 2024; member crate
+        // at ws/crates/demo.
+        let parent_modern = TempDir::new("p7-ws-parent-2024");
+        let ws_root = parent_modern.path().join("ws");
+        write(
+            &ws_root,
+            "Cargo.toml",
+            b"[workspace]\nmembers = [\"crates/demo\"]\n\n[workspace.package]\nedition = \"2024\"\nversion = \"0.1.0\"\n",
+        );
+        let member = ws_root.join("crates/demo");
+        write(
+            &member,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nedition.workspace = true\nversion.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        write(&member, "src/main.rs", b"fn main() {}\n");
+        write(&member, "src/bin/demo.rs", b"fn main() {}\n");
+        let err = discover_crate_targets(&member)
+            .expect_err("parent inherited 2024 must use modern ambiguity");
+        assert!(err.contains("`src/main.rs` and `src/bin/demo.rs`"), "{err}");
+
+        // (w3) Parent workspace edition = 2015 with the legacy top layout.
+        let parent_legacy = TempDir::new("p7-ws-parent-2015");
+        let ws15 = parent_legacy.path().join("ws");
+        write(
+            &ws15,
+            "Cargo.toml",
+            b"[workspace]\nmembers = [\"crates/demo\"]\n\n[workspace.package]\nedition = \"2015\"\n",
+        );
+        let member15 = ws15.join("crates/demo");
+        write(
+            &member15,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nedition.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        write(&member15, "src/demo.rs", b"fn main() {}\n");
+        assert_eq!(paths(&member15), vec!["src/demo.rs".to_string()]);
     }
 
     #[test]
