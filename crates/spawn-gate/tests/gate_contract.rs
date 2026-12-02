@@ -1113,3 +1113,82 @@ fn cli_audit_rust_orphan_edition_workspace_fails_closed() {
         "scenario (c) orphan edition.workspace",
     );
 }
+
+#[test]
+fn cli_audit_rust_r6_nearest_workspace_missing_edition_exits_2() {
+    // Codex R6 P1 #4 CLI closure: an OUTER workspace declares edition 2015,
+    // but the NEAREST ancestor workspace (inner/) declares `[workspace]`
+    // without `[workspace.package].edition`; the member inherits
+    // `edition.workspace = true`. The resolver must fail against the nearest
+    // manifest only and audit-rust must exit 2. Real Cargo 1.95 metadata
+    // exits 101 with "`workspace.package.edition` was not defined" and never
+    // falls back to the outer workspace's 2015.
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let bare_rs = b"fn main() {}\n";
+
+    let nested = TempDir::new("r6-cli-nearest-workspace-no-edition");
+    let outer = nested.path().join("outer");
+    write_file(
+        &outer,
+        "Cargo.toml",
+        b"[workspace]\nmembers = [\"inner\"]\n\n[workspace.package]\nedition = \"2015\"\n",
+    );
+    let inner = outer.join("inner");
+    write_file(&inner, "Cargo.toml", b"[workspace]\nmembers = [\"demo\"]\n");
+    let member = inner.join("demo");
+    write_file(
+        &member,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+    );
+    write_file(&member, "src/main.rs", bare_rs);
+
+    let run = run_audit_rust_crate_root(bin, Some(&member), ".");
+    assert_audit_resolver_exit2(
+        &run,
+        &[
+            "nearest workspace manifest",
+            "inner/Cargo.toml",
+            "[workspace.package].edition",
+        ],
+        "R6 P1 #4 nested nearest workspace missing edition",
+    );
+}
+
+#[test]
+fn cli_audit_rust_r6_literal_edition_2015_beats_workspace_2024() {
+    // Codex R6 P1 #3 CLI closure: a member with a LITERAL
+    // `edition = "2015"` and `workspace = ".."` pointing at a workspace that
+    // declares edition 2024 must classify as 2015. The legacy top-level
+    // src/demo.rs is the resolved clean root and audit-rust exits 0; the old
+    // pointer-first ordering inherited 2024, found no modern candidate, and
+    // exited 2 (or mis-resolved).
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    // A clean audited crate root: the gate's lint contract requires the
+    // unconditional `#![forbid(unsafe_code)]` inner attribute.
+    let clean_bin = b"#![forbid(unsafe_code)]\n\nfn main() {}\n";
+
+    let lit = TempDir::new("r6-cli-literal-2015-beats-pointer");
+    let ws_root = lit.path().join("ws");
+    write_file(
+        &ws_root,
+        "Cargo.toml",
+        b"[workspace]\nmembers = [\"demo\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+    );
+    let member = ws_root.join("demo");
+    write_file(
+        &member,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\nworkspace = \"..\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+    );
+    write_file(&member, "src/demo.rs", clean_bin);
+
+    let run = run_audit_rust_crate_root(bin, Some(&member), ".");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "literal 2015 must resolve src/demo.rs and audit cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

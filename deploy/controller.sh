@@ -449,7 +449,10 @@ candidate_reusable() {
 # collision, a tampered/partial tree, or a WRITABLE plant with matching gate
 # bytes that the survivor scan already rejected), allocate a free
 # <gate8>.g<N> name instead; a matching read-only occupant is returned for
-# idempotent reuse (Codex R5 P1 #3).
+# idempotent reuse (Codex R5 P1 #3). The .g<N> suffix search is UNBOUNDED
+# (Codex R6 P2 removed the old hardcoded .g2.. .g12 cap): any number of
+# occupied suffixes is skipped until a reusable generation or a free name is
+# found.
 generation_target() {
   local name=$1 commit=$2 gate_bin=$3 gate8 base cand n
   gate8=$(gate_sha "$gate_bin") || die "cannot hash gate binary $gate_bin"
@@ -463,7 +466,8 @@ generation_target() {
     printf '%s\n' "$base"
     return
   fi
-  for n in 2 3 4 5 6 7 8 9 10 11 12; do
+  n=2
+  while :; do
     cand=$base.g$n
     if candidate_reusable "$cand" "$commit" "$gate_bin"; then
       printf '%s\n' "$cand"
@@ -473,8 +477,8 @@ generation_target() {
       printf '%s\n' "$cand"
       return
     fi
+    n=$((n + 1))
   done
-  die "cannot allocate a free generation name for $name-$commit with gate $gate8 under $dir"
 }
 
 # generation_readonly <dir>: a published generation root has no write bit set
@@ -588,14 +592,21 @@ pin_live_for() {
 # GNU coreutils, which we concatenate into one integer. The value stays well
 # inside int64 range through the year ~2286. Fall back to whole seconds when
 # fractional formatting is unavailable.
+#
+# Numeric formatting is locale-dependent: under a comma decimal locale
+# (LC_NUMERIC=de_DE.UTF-8 / fr_FR / es_ES / it_IT) `%.9Y` prints
+# `1700000000,900000000`; the dot test then fails and the fallback whole-second
+# value re-ties same-second generations, so the newer nanosecond generation
+# can lose the survivor switch (Codex R6 P1 #1). Force LC_ALL=C on every stat
+# invocation so the decimal separator is always a dot.
 mtime_ns() {
   local path=$1 stamp sec frac
-  if stamp=$(stat -c '%.9Y' -- "$path" 2>/dev/null) && [[ $stamp == *.* ]]; then
+  if stamp=$(LC_ALL=C stat -c '%.9Y' -- "$path" 2>/dev/null) && [[ $stamp == *.* ]]; then
     sec=${stamp%%.*}
     frac=${stamp##*.}
     printf '%s%s\n' "$sec" "${frac:0:9}"
   else
-    stat -c '%Y' -- "$path" 2>/dev/null || printf '0\n'
+    LC_ALL=C stat -c '%Y' -- "$path" 2>/dev/null || printf '0\n'
   fi
 }
 

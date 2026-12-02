@@ -287,12 +287,18 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
                 let entry = entry
                     .map_err(|err| format!("cannot read entry in {}: {err}", bin_dir.display()))?;
                 let path = entry.path();
-                if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-                    let stem = path
-                        .file_stem()
-                        .map_or_else(|| "bin".to_string(), |s| s.to_string_lossy().into_owned());
-                    add(&mut targets, path, CrateTargetKind::Bin, stem);
-                } else if path.is_dir() {
+                // Cargo 1.95 `infer_any` (src/cargo/util/toml/targets.rs
+                // ~line 744) classifies each src/bin entry with the
+                // NON-FOLLOWING `DirEntry::file_type().is_dir()`: a symlink
+                // at src/bin/<name> pointing at a directory is therefore NOT
+                // the nested <name>/main.rs target. The flat *.rs branch keys
+                // on the extension and the `add` closure's `is_file()` follows
+                // a symlink to a real .rs file, matching Cargo's flat inference
+                // (Codex R6 P1 #2, pinned with real cargo metadata).
+                let file_type = entry
+                    .file_type()
+                    .map_err(|err| format!("cannot stat entry in {}: {err}", bin_dir.display()))?;
+                if file_type.is_dir() {
                     let main_rs = path.join("main.rs");
                     if main_rs.is_file() {
                         let name = path.file_name().map_or_else(
@@ -301,6 +307,11 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
                         );
                         add(&mut targets, main_rs, CrateTargetKind::Bin, name);
                     }
+                } else if path.extension().is_some_and(|ext| ext == "rs") && path.is_file() {
+                    let stem = path
+                        .file_stem()
+                        .map_or_else(|| "bin".to_string(), |s| s.to_string_lossy().into_owned());
+                    add(&mut targets, path, CrateTargetKind::Bin, stem);
                 }
             }
         }
@@ -440,30 +451,65 @@ fn absolutize_root(root: &Path) -> Result<PathBuf, String> {
 
 /// Resolve the effective edition of the package manifest at `root`.
 ///
-/// `package.edition` is either a literal string or `{ workspace = true }`.
-/// Resolution order (matching Cargo 1.95, Codex R5 P1 #5):
-///   1. an explicit `[package] workspace = "<rel-or-abs>"` pointer names the
-///      workspace manifest whose `[workspace.package].edition` is inherited;
-///   2. a literal `package.edition = "20xx"` classifies directly;
-///   3. `edition.workspace = true` inherits from the same manifest's
-///      `[workspace.package].edition` (a root package that is also a
-///      workspace), then from the nearest ancestor `Cargo.toml` declaring a
-///      `[workspace]` table with `[workspace.package].edition` (a member
-///      crate under `crates/<name>`).
+/// Resolution order, matching Cargo 1.95 (`src/cargo/util/toml/targets.rs`
+/// and `workspace.rs`) and pinned against real `cargo metadata` (Codex R6
+/// P1 #3/#4):
+///   1. A literal `package.edition = "20xx"` is returned directly. A
+///      `[package] workspace = "<path>"` pointer is NOT consulted for a
+///      literal edition: real Cargo reports the literal (2015) even when
+///      the pointer names a workspace declaring edition 2024.
+///   2. An omitted (or unrecognized) `package.edition` defaults to Cargo's
+///      2015. The workspace pointer is again irrelevant unless the edition
+///      is explicitly inherited via `edition.workspace = true`.
+///   3. Only `edition = { workspace = true }` inherits: an explicit
+///      `[package] workspace` pointer names the ONE workspace manifest to
+///      read; otherwise the nearest `[workspace]` manifest is the package's
+///      own manifest (a root package) or the FIRST ancestor `Cargo.toml`
+///      containing a `[workspace]` table. That nearest manifest's
+///      `[workspace.package].edition` is the only source; if it is missing
+///      the resolution is a hard error (Cargo fails with
+///      "`workspace.package.edition` was not defined" and never walks to an
+///      outer workspace).
 ///
 /// A virtual workspace manifest with no `[package]`, or a package with no
 /// edition key, defaults to Cargo's 2015. An explicit
-/// `edition.workspace = true` (or `package.workspace` pointer) that cannot
-/// yield a readable edition is a hard error: silently falling back to 2015
-/// would apply the legacy path precedence and wrongly accept a modern
-/// ambiguity.
+/// `edition.workspace = true` that cannot yield a readable nearest edition
+/// is a hard error: silently falling back to 2015 would apply the legacy
+/// path precedence and wrongly accept a modern ambiguity.
 fn resolve_manifest_edition(root: &Path, table: &toml::Table) -> Result<BinEdition, String> {
     let Some(package) = table.get("package").and_then(toml::Value::as_table) else {
         // A virtual workspace manifest has no package edition.
         return Ok(BinEdition::Legacy2015);
     };
 
-    // (1) Explicit workspace-root pointer wins.
+    match package.get("edition") {
+        // (1) Literal edition wins outright; the package.workspace pointer
+        // is irrelevant and must not be inspected (Codex R6 P1 #3).
+        Some(toml::Value::String(edition)) => Ok(BinEdition::from_edition_str(edition)),
+        // (2) Explicit inheritance is the only case that reads a workspace
+        // manifest.
+        Some(toml::Value::Table(edition_table))
+            if edition_table.get("workspace") == Some(&toml::Value::Boolean(true)) =>
+        {
+            resolve_inherited_edition(root, table, package)
+        }
+        // (3) No edition key (or an unrecognized form): Cargo's 2015
+        // default. A [package] workspace pointer does not change the
+        // default without edition.workspace = true (Codex R6 P1 #3).
+        _ => Ok(BinEdition::Legacy2015),
+    }
+}
+
+/// Resolve `edition.workspace = true` to the nearest workspace's
+/// `[workspace.package].edition` (Codex R6 P1 #4).
+fn resolve_inherited_edition(
+    root: &Path,
+    table: &toml::Table,
+    package: &toml::Table,
+) -> Result<BinEdition, String> {
+    // An explicit [package] workspace pointer names the ONLY manifest
+    // consulted: a missing/unreadable target or one without
+    // [workspace.package].edition is a hard error.
     if let Some(workspace_rel) = package.get("workspace").and_then(toml::Value::as_str) {
         let manifest_path = package_workspace_manifest(root, workspace_rel);
         let edition = read_workspace_package_edition(&manifest_path)?.ok_or_else(|| {
@@ -477,38 +523,53 @@ fn resolve_manifest_edition(root: &Path, table: &toml::Table) -> Result<BinEditi
         return Ok(BinEdition::from_edition_str(&edition));
     }
 
-    match package.get("edition") {
-        // (2) Literal edition.
-        Some(toml::Value::String(edition)) => Ok(BinEdition::from_edition_str(edition)),
-        // (3) Inherited edition.
-        Some(toml::Value::Table(edition_table))
-            if edition_table.get("workspace") == Some(&toml::Value::Boolean(true)) =>
+    // A package manifest that itself declares [workspace] is the nearest
+    // workspace root (a root package whose edition is inherited).
+    if table.contains_key("workspace") {
+        let manifest_path = root.join("Cargo.toml");
+        return edition_from_nearest_workspace(root, &manifest_path, table);
+    }
+
+    // Walk ancestors and STOP at the first Cargo.toml declaring [workspace].
+    // That nearest workspace is the only inheritance source; never continue
+    // to an outer workspace (Codex R6 P1 #4).
+    let mut ancestor = root.parent();
+    while let Some(dir) = ancestor {
+        let manifest_path = dir.join("Cargo.toml");
+        if let Ok(text) = fs::read_to_string(&manifest_path)
+            && let Ok(value) = toml::from_str::<toml::Value>(&text)
+            && let Some(ancestor_table) = value.as_table()
+            && ancestor_table.contains_key("workspace")
         {
-            if let Some(edition) = workspace_package_edition(table) {
-                return Ok(BinEdition::from_edition_str(edition));
-            }
-            let mut ancestor = root.parent();
-            while let Some(dir) = ancestor {
-                let manifest_path = dir.join("Cargo.toml");
-                if let Ok(text) = fs::read_to_string(&manifest_path)
-                    && let Ok(value) = toml::from_str::<toml::Value>(&text)
-                    && let Some(ancestor_table) = value.as_table()
-                    && ancestor_table.contains_key("workspace")
-                    && let Some(edition) = workspace_package_edition(ancestor_table)
-                {
-                    return Ok(BinEdition::from_edition_str(edition));
-                }
-                ancestor = dir.parent();
-            }
-            Err(format!(
-                "cannot resolve edition for package at {}: edition.workspace = true but no \
-                 readable [workspace.package].edition was found in the same manifest or an \
-                 ancestor Cargo.toml",
-                root.display()
-            ))
+            return edition_from_nearest_workspace(root, &manifest_path, ancestor_table);
         }
-        // No edition key (or an unrecognized form): Cargo's 2015 default.
-        _ => Ok(BinEdition::Legacy2015),
+        ancestor = dir.parent();
+    }
+
+    Err(format!(
+        "cannot resolve edition for package at {}: edition.workspace = true but no readable \
+         [workspace.package].edition was found in the same manifest or an ancestor Cargo.toml",
+        root.display()
+    ))
+}
+
+/// Classify the edition declared by the nearest workspace manifest, failing
+/// closed when that manifest lacks `[workspace.package].edition` instead of
+/// walking to an outer workspace (Codex R6 P1 #4).
+fn edition_from_nearest_workspace(
+    root: &Path,
+    workspace_manifest: &Path,
+    workspace_table: &toml::Table,
+) -> Result<BinEdition, String> {
+    match workspace_package_edition(workspace_table) {
+        Some(edition) => Ok(BinEdition::from_edition_str(edition)),
+        None => Err(format!(
+            "cannot resolve edition for package at {}: edition.workspace = true but the nearest \
+             workspace manifest {} has no [workspace.package].edition; Cargo selects the nearest \
+             workspace only and fails rather than inheriting from an outer workspace",
+            root.display(),
+            workspace_manifest.display()
+        )),
     }
 }
 
@@ -532,6 +593,13 @@ fn pathless_bin_ambiguity_error(root: &Path, name: &str, first: &str, second: &s
 ///   2. `src/bin/<name>.rs` (the flat file stem);
 ///   3. `src/bin/<name>/main.rs` (the directory target name).
 ///
+/// Candidate (3) requires `src/bin/<name>` to be a REAL directory entry:
+/// Cargo builds the inferred list with the non-following
+/// `DirEntry::file_type().is_dir()`, so a symlink at that path to a
+/// directory is excluded even though `<link>/main.rs` resolves through the
+/// link (Codex R6 P1 #2). Candidate (2) keeps a symlink to a `.rs` file
+/// because the flat branch is extension-based and opens the path later.
+///
 /// Exactly one matching candidate is returned for EVERY edition, including
 /// 2015: this is why a 2015 crate that has BOTH `src/<name>.rs` and
 /// `src/bin/<name>.rs` resolves the flat `src/bin/<name>.rs` — the top-level
@@ -554,7 +622,8 @@ fn resolve_pathless_bin(
 ) -> Result<PathBuf, String> {
     let main_rs = root.join("src/main.rs");
     let flat = root.join("src/bin").join(format!("{name}.rs"));
-    let nested = root.join("src/bin").join(name).join("main.rs");
+    let nested_dir = root.join("src/bin").join(name);
+    let nested = nested_dir.join("main.rs");
 
     // Ordered inferred candidates whose inferred target name equals `name`.
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
@@ -564,7 +633,9 @@ fn resolve_pathless_bin(
     if flat.is_file() {
         candidates.push((format!("src/bin/{name}.rs"), flat));
     }
-    if nested.is_file() {
+    // Non-following directory classification mirrors Cargo's infer_any; a
+    // symlinked directory must not enter the inferred candidate set.
+    if nested_bin_dir_is_real_dir(root, name) && nested.is_file() {
         candidates.push((format!("src/bin/{name}/main.rs"), nested));
     }
 
@@ -595,6 +666,16 @@ fn resolve_pathless_bin(
             &candidates[1].0,
         ))
     }
+}
+
+/// True when `src/bin/<name>` is a directory entry itself rather than a
+/// symlink to a directory. Uses `symlink_metadata` (non-following) to mirror
+/// Cargo 1.95's `DirEntry::file_type().is_dir()` classification of nested
+/// bin directories (Codex R6 P1 #2). A missing path or a stat error yields
+/// `false`; the subsequent `main.rs` existence check still fails closed.
+fn nested_bin_dir_is_real_dir(root: &Path, name: &str) -> bool {
+    fs::symlink_metadata(root.join("src/bin").join(name))
+        .is_ok_and(|metadata| metadata.file_type().is_dir())
 }
 
 /// Cargo 1.95 `legacy_bin_path`: the edition-2015 fallback chain consulted
@@ -1292,11 +1373,16 @@ mod tests {
     #[test]
     fn r5_edition_workspace_pointer_and_orphan_fail_closed() {
         // Codex R5 P1 #5 unit coverage for the edition resolution layer.
+        // Codex R6 P1 #3 corrected the precedence: a LITERAL or OMITTED
+        // edition wins over a [package] workspace pointer; only
+        // `edition.workspace = true` consults a workspace manifest. Cases
+        // (a) and (d) still cover inherited-edition fail-closed behavior;
+        // (b)/(c) were rewritten for the corrected ordering.
 
-        // (a) Explicit [package] workspace = "../custom-ws" is honored
-        // FIRST: the pointed manifest declares edition 2024, so an MF
-        // layout is the modern ambiguity. Ignoring the pointer would leave
-        // the manifest with no literal edition -> Legacy2015 -> src/main.rs.
+        // (a) Explicit `edition.workspace = true` together with
+        // [package] workspace = "../custom-ws" is honored via the pointer
+        // FIRST in the inheritance path: the pointed manifest declares
+        // edition 2024, so an MF layout is the modern ambiguity.
         let pointer_modern = TempDir::new("r5-pkg-ws-pointer-2024");
         let p_root = pointer_modern.path();
         write(
@@ -1316,9 +1402,12 @@ mod tests {
             .expect_err("package.workspace pointer to edition 2024 must yield modern ambiguity");
         assert!(err.contains("`src/main.rs` and `src/bin/demo.rs`"), "{err}");
 
-        // (b) The pointer target is readable but has no
-        // [workspace.package].edition: explicit hard error, never silent 2015.
-        let pointer_no_ed = TempDir::new("r5-pkg-ws-pointer-no-edition");
+        // (b) Codex R6 P1 #3: an OMITTED edition defaults to 2015 and the
+        // [package] workspace pointer is NOT consulted at all. The pointer
+        // target is readable but has no [workspace.package].edition; that
+        // must be irrelevant. With only src/main.rs and a package-named
+        // path-less bin, the 2015 default resolves src/main.rs exactly.
+        let pointer_no_ed = TempDir::new("r6-omitted-edition-ignores-pointer-no-ed");
         let n_root = pointer_no_ed.path();
         write(
             n_root,
@@ -1332,24 +1421,28 @@ mod tests {
             b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nworkspace = \"../custom-ws\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
         );
         write(&member_no_ed, "src/main.rs", b"fn main() {}\n");
-        let err = discover_crate_targets(&member_no_ed)
-            .expect_err("pointer without workspace edition must fail closed");
-        assert!(
-            err.contains("no readable [workspace.package].edition"),
-            "{err}"
+        assert_eq!(
+            paths(&member_no_ed),
+            vec!["src/main.rs".to_string()],
+            "omitted edition must default to 2015 and ignore the workspace pointer"
         );
 
-        // (c) The pointer target does not exist: the read error propagates.
-        let pointer_missing = TempDir::new("r5-pkg-ws-pointer-missing");
+        // (c) A DANGLING [package] workspace pointer with an omitted edition
+        // is likewise never opened: the crate resolves on the 2015 default
+        // instead of propagating a missing-manifest read error.
+        let pointer_missing = TempDir::new("r6-omitted-edition-ignores-pointer-missing");
         let member_missing = pointer_missing.path().join("pkg");
         write(
             &member_missing,
             "Cargo.toml",
             b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nworkspace = \"../does-not-exist-ws\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
         );
-        let err = discover_crate_targets(&member_missing)
-            .expect_err("missing package.workspace target must error");
-        assert!(err.contains("cannot read workspace manifest"), "{err}");
+        write(&member_missing, "src/main.rs", b"fn main() {}\n");
+        assert_eq!(
+            paths(&member_missing),
+            vec!["src/main.rs".to_string()],
+            "a missing pointer target must not be read when edition is omitted"
+        );
 
         // (d) Orphan crate with edition.workspace = true and no workspace
         // manifest in the same file or any ancestor: explicit hard error.
@@ -1643,5 +1736,167 @@ mod tests {
                 "with_lib={with_lib}: explicit-file mode must classify src/main.rs as root"
             );
         }
+    }
+
+    #[test]
+    fn r6_literal_edition_precedes_package_workspace_pointer() {
+        // Codex R6 P1 #3, pinned against real Cargo 1.95 `cargo metadata`
+        // (probe fixture /tmp/r6-p1-probe/e3): a member under a workspace
+        // root carries `workspace = ".."` and a LITERAL `edition = "2015"`
+        // while the workspace declares edition 2024. The literal must win;
+        // with only the legacy top-level src/demo.rs present (no
+        // src/main.rs), the 2015 legacy chain resolves src/demo.rs. The old
+        // pointer-first ordering inherited 2024 and failed not-found.
+        let tmp = TempDir::new("r6-p1-3-literal-beats-pointer");
+        let ws_root = tmp.path().join("ws");
+        write(
+            &ws_root,
+            "Cargo.toml",
+            b"[workspace]\nmembers = [\"demo\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+        );
+        let member = ws_root.join("demo");
+        write(
+            &member,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\nworkspace = \"..\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        write(&member, "src/demo.rs", b"fn main() {}\n");
+
+        assert_eq!(paths(&member), vec!["src/demo.rs".to_string()]);
+        assert!(
+            explicit_file_is_crate_root(&member.join("src/demo.rs")).expect("file mode"),
+            "src/demo.rs is the resolved root under the literal 2015 edition"
+        );
+    }
+
+    #[test]
+    fn r6_nearest_workspace_only_for_inherited_edition() {
+        // Codex R6 P1 #4, pinned against real Cargo 1.95 (probe fixture
+        // /tmp/r6-p1-probe/e4: `cargo metadata` rc=101 "`workspace.package.edition`
+        // was not defined"): an OUTER workspace declares edition 2015, but
+        // the NEAREST ancestor [workspace] (inner/) has no
+        // [workspace.package].edition. `edition.workspace = true` must fail
+        // closed against the nearest manifest only and must NOT walk to the
+        // outer workspace and silently inherit 2015.
+        let tmp = TempDir::new("r6-p1-4-nearest-only");
+        let outer = tmp.path().join("outer");
+        write(
+            &outer,
+            "Cargo.toml",
+            b"[workspace]\nmembers = [\"inner\"]\n\n[workspace.package]\nedition = \"2015\"\n",
+        );
+        let inner = outer.join("inner");
+        write(&inner, "Cargo.toml", b"[workspace]\nmembers = [\"demo\"]\n");
+        let member = inner.join("demo");
+        write(
+            &member,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        write(&member, "src/main.rs", b"fn main() {}\n");
+
+        let err = discover_crate_targets(&member)
+            .expect_err("nearest workspace lacking edition must be a hard error");
+        assert!(
+            err.contains("nearest workspace manifest")
+                && err.contains("inner/Cargo.toml")
+                && err.contains("[workspace.package].edition"),
+            "error must name the nearest inner workspace and its missing edition: {err}"
+        );
+    }
+
+    #[test]
+    fn r6_pathless_bin_symlinked_nested_dir_is_not_a_candidate() {
+        // Codex R6 P1 #2 exact case, pinned against real Cargo 1.95 metadata
+        // (probe fixture /tmp/r6-p1-probe/case2): edition 2015,
+        // autobins=false, path-less package-named [[bin]] demo; both
+        // src/main.rs and the legacy top-level src/demo.rs exist;
+        // src/bin/demo is a SYMLINK to an outside directory containing
+        // main.rs. Cargo's non-following file_type().is_dir() classification
+        // excludes the symlinked nested candidate, leaving exactly
+        // src/main.rs as the one inferred match. The old code followed the
+        // link, saw main + nested (+legacy), and the zero/>=2 branch ran the
+        // 2015 legacy chain to wrongly return src/demo.rs.
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("r6-p1-2-symlink-nested");
+        let crate_dir = tmp.path().join("demo");
+        let outside = tmp.path().join("outside_target");
+        write(
+            &outside,
+            "main.rs",
+            b"fn main() { println!(\"outside\"); }\n",
+        );
+        write(
+            &crate_dir,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        write(&crate_dir, "src/main.rs", b"fn main() {}\n");
+        write(&crate_dir, "src/demo.rs", b"fn main() {}\n");
+        fs::create_dir_all(crate_dir.join("src/bin")).expect("create src/bin");
+        symlink(&outside, crate_dir.join("src/bin/demo")).expect("symlink src/bin/demo");
+
+        let targets = discover_crate_targets(&crate_dir).expect("resolves src/main.rs");
+        let bins: Vec<&CrateTarget> = targets
+            .iter()
+            .filter(|target| target.kind == CrateTargetKind::Bin)
+            .collect();
+        assert_eq!(bins.len(), 1, "exactly one bin target: {targets:?}");
+        assert!(
+            bins[0].path.ends_with("src/main.rs"),
+            "symlinked nested dir must not be followed; expected src/main.rs, got {}",
+            bins[0].path.display()
+        );
+        assert!(
+            explicit_file_is_crate_root(&crate_dir.join("src/main.rs")).expect("file mode"),
+            "src/main.rs is the resolved root"
+        );
+        assert!(
+            !explicit_file_is_crate_root(&crate_dir.join("src/demo.rs")).expect("file mode"),
+            "src/demo.rs must NOT be selected via the legacy chain"
+        );
+        let linked_main = crate_dir.join("src/bin/demo/main.rs");
+        assert!(
+            !explicit_file_is_crate_root(&linked_main).expect("file mode"),
+            "the symlink-reachable nested main.rs is not a crate root"
+        );
+    }
+
+    #[test]
+    fn r6_autobin_scan_skips_symlinked_dir_but_keeps_symlinked_flat_rs() {
+        // Codex R6 P1 #2 second site: the implicit src/bin scan must mirror
+        // Cargo's infer_any (targets.rs:744). A symlink at src/bin/<name>
+        // to a directory is skipped (non-following is_dir), while a
+        // symlinked flat src/bin/tool.rs to a real file IS discovered (the
+        // .rs extension branch follows the link when the root is opened).
+        // Pinned with real cargo metadata (probes V3/V6 under
+        // /tmp/r6-p1-probe).
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("r6-p1-2-autobin-symlinks");
+        let root = tmp.path();
+        let crate_dir = root.join("demo");
+        write(root, "outside_dir/main.rs", b"fn main() {}\n");
+        write(root, "outside_tool.rs", b"fn main() {}\n");
+        let outside_dir = root.join("outside_dir");
+        let outside_file = root.join("outside_tool.rs");
+        write(
+            &crate_dir,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\n",
+        );
+        write(&crate_dir, "src/main.rs", b"fn main() {}\n");
+        fs::create_dir_all(crate_dir.join("src/bin")).expect("create src/bin");
+        symlink(&outside_dir, crate_dir.join("src/bin/nestedlink")).expect("dir symlink");
+        symlink(&outside_file, crate_dir.join("src/bin/tool.rs")).expect("file symlink");
+
+        let mut found = paths(&crate_dir);
+        found.sort();
+        assert_eq!(
+            found,
+            vec!["src/bin/tool.rs".to_string(), "src/main.rs".to_string(),],
+            "symlinked dir target skipped; symlinked flat .rs kept: {found:?}"
+        );
     }
 }
