@@ -1,0 +1,15 @@
+[package]
+name = "spawn-sim"
+description = "Deterministic cross-loop causal-invariant chaos simulator for Spawn (docs/design.md §14)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
