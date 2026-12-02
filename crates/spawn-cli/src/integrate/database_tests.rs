@@ -3598,6 +3598,7 @@ fn an_empty_base_is_an_abort_before_pregate_git_work() {
                 0,
                 &ready_task(&db, task),
                 None,
+                None,
             )
             .expect("an empty base becomes a parameter abort before fetching a candidate");
         assert!(!ran, "a parameter error runs no gate");
@@ -4410,6 +4411,7 @@ fn an_empty_adopted_candidate_is_an_abort_before_the_gate() {
                 &row,
                 0,
                 &ready_task(&db, task),
+                None,
                 None,
             )
             .expect("an empty adopted candidate becomes a parameter abort");
@@ -8637,6 +8639,185 @@ fn a_fresh_candidate_sha_probes_immediately_and_the_same_sha_waits() {
 
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Codex High CR R2 P1: in one mission the selection used to take only the
+/// oldest ready task and return early when that task was held (per-task
+/// backoff or the red ledger's interval). An older ready Task A that had
+/// already probed its SHA could therefore starve a newer ready Task B whose
+/// pushed SHA was fresh on the same red main: B's due check was never
+/// reached. The selection now scans every ready task in order, skipping only
+/// the ineligible task, so B is probed on the same pass.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn an_older_probed_task_does_not_starve_a_fresh_sha_repair_task() {
+    // world() builds its scratch base at `spawn-db-<tag>-<pid>`; use the same
+    // path for the stub's logs and cleanup.
+    let base =
+        std::env::temp_dir().join(format!("spawn-db-main-red-starve-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base dir");
+    let runs = base.join("runs");
+    let cands = base.join("cands");
+    let runs_path = runs.display();
+    let cands_path = cands.display();
+    // The same main-red fact the fresh-SHA model stub emits; the extra
+    // `cand=` line logs the judged candidate merge and its parents, which
+    // makes the R2 P2 pin observable: the gate's candidate is a merge whose
+    // second parent is the selection-resolved pinned SHA.
+    let gate = format!(
+        "echo \"base_check=${{SPAWN_GATE_BASE_CHECK-}} red_unsolved=${{SPAWN_GATE_RED_UNSOLVED-}}\" >>'{runs_path}'\n\
+         echo \"cand=$3 parents=$(git --git-dir=\"$1\" log -1 --format=%P \"$3\" 2>/dev/null || echo no-git)\" >>'{cands_path}'\n\
+         printf '{{\"host_fault\":true,\"scenario\":\"check-tests.sh\",\"on\":\"main\",\"runs\":\"1, then 1 on the candidate; 1, then 1 on the base\",\"reason\":\"r\",\"failures\":[{{\"test\":\"api::tests::adds\",\"message\":\"assertion `left == right` failed\"}}]}}\\n' >\"$SPAWN_GATE_VERDICT\"\n\
+         exit 6\n"
+    );
+    let (world_base, source, scenarios, mut integrator) = world("main-red-starve", &gate);
+    assert_eq!(
+        world_base, base,
+        "world() uses the tag/pid base the logs live in"
+    );
+    integrator.judge.host = super::HostSettings {
+        server_log: None,
+        backoff: std::time::Duration::from_secs(1),
+        cap: 1,
+    };
+    // Keep the red ledger interval at the full hour: Task A's repeat is Held
+    // by the probed_candidates ledger, not by a short probe timer.
+    integrator.red_probe_ms = 3_600_000;
+    let db = Db::new("main_red_starve_r2");
+    let mission = db.gated_mission(&source, &scenarios);
+
+    // Task A is the older assignment (lower task id, first in mission order);
+    // Task B is the newer "make main green" repair with its own pushed SHA.
+    let task_a = db
+        .store
+        .task_assign(mission, "ephemeral", "old-one", "brief", "default")
+        .expect("assign old task");
+    let task_b = db
+        .store
+        .task_assign(mission, "ephemeral", "fresh-one", "brief", "default")
+        .expect("assign fresh task");
+    db.store.task_delivered(task_a, 1).expect("delivered A");
+    db.store.task_delivered(task_b, 1).expect("delivered B");
+    let agent_of = |task_id: i64| -> String {
+        db.mission(mission)["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .find(|t| t["id"] == task_id)
+            .and_then(|t| t["agent_id"].as_str())
+            .expect("the task's agent")
+            .to_string()
+    };
+    let agent_a = agent_of(task_a);
+    let agent_b = agent_of(task_b);
+    let sha_a = push_work(&base, &source, &agent_a, "work-a.txt");
+    let sha_b = push_work(&base, &source, &agent_b, "work-b.txt");
+    assert!(
+        db.store
+            .task_reported_with(task_a, "done", Some(&sha_a))
+            .expect("reported A")
+    );
+    assert!(
+        db.store
+            .task_reported_with(task_b, "done", Some(&sha_b))
+            .expect("reported B")
+    );
+
+    let read_lines = |path: &std::path::Path| -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let pass = |integrator: &Integrator| {
+        integrator.pass_on(&db.store).expect("a pass");
+        integrator.settle();
+    };
+
+    // Pass 1: the oldest ready Task A is selected. No red row exists yet, so
+    // the gate runs with neither flag and its main-red fact creates the
+    // source's red (alert once).
+    pass(&integrator);
+    assert_eq!(read_lines(&runs), ["base_check= red_unsolved="]);
+    assert_eq!(control_records(&db, "source.main_red").len(), 1);
+    let main = source_main(&source);
+    assert_eq!(gated(&db, mission).red.expect("red").main, main);
+
+    // Pass 2: Task A's SHA is fresh on the new red main -> its probe runs
+    // under RED_UNSOLVED and the ledger appends [shaA].
+    pass(&integrator);
+    assert_eq!(
+        read_lines(&runs),
+        ["base_check= red_unsolved=", "base_check= red_unsolved=1"]
+    );
+    let probes = control_records(&db, "source.main_probe");
+    assert_eq!(probes.len(), 1, "A's probe spent");
+    assert_eq!(probes[0]["task"], json!(task_a));
+    assert_eq!(probes[0]["candidate"], json!(sha_a));
+    assert_eq!(
+        gated(&db, mission).red.expect("red").probed_candidates,
+        vec![sha_a.clone()],
+    );
+
+    // Pass 3 (the R2 P1 scenario): A is still the oldest ready task, but its
+    // SHA is already in the ledger and the hour interval has not elapsed, so
+    // red_holds returns Held for A. The scan must skip A and select B, whose
+    // shaB is absent from the ledger -> B is probed immediately. On the old
+    // first-ready-and-return code this pass starts no gate at all.
+    pass(&integrator);
+    let gate_lines = read_lines(&runs);
+    assert_eq!(
+        gate_lines.len(),
+        3,
+        "held older A must not starve fresh newer B: {gate_lines:?}"
+    );
+    assert_eq!(gate_lines[2], "base_check= red_unsolved=1");
+    let probes = control_records(&db, "source.main_probe");
+    assert_eq!(probes.len(), 2, "B's probe is spent by the same scan");
+    assert_eq!(probes[0]["task"], json!(task_a));
+    assert_eq!(probes[0]["candidate"], json!(sha_a));
+    assert_eq!(probes[1]["task"], json!(task_b), "the second probe is B's");
+    assert_eq!(
+        probes[1]["candidate"],
+        json!(sha_b),
+        "B's fresh resolved SHA is the probe identity"
+    );
+    assert_eq!(
+        gated(&db, mission).red.expect("red").probed_candidates,
+        vec![sha_a.clone(), sha_b.clone()],
+        "the ledger appends both SHAs in mission order"
+    );
+    assert_eq!(
+        probes.iter().filter(|p| p["task"] == json!(task_a)).count(),
+        1,
+        "A was probed exactly once"
+    );
+    assert_eq!(
+        probes.iter().filter(|p| p["task"] == json!(task_b)).count(),
+        1,
+        "B was probed exactly once"
+    );
+    // The last verdict recorded is B's probe (the stub's main-red fact).
+    let (record, _, _) = last_verdict(&db);
+    assert_eq!(record["id"], json!(task_b), "{record}");
+    assert_eq!(record["probe"], true, "{record}");
+    // P2 wiring smoke: the third gate judged a merge whose parents include
+    // B's pinned selection SHA (record and judge bind the same SHA).
+    let cand_lines = read_lines(&cands);
+    assert_eq!(
+        cand_lines.len(),
+        3,
+        "one candidate log per gate: {cand_lines:?}"
+    );
+    assert!(
+        cand_lines[2].contains(&sha_b),
+        "B's gate candidate merge lists the pinned shaB as a parent: {}",
+        cand_lines[2]
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// Objective 033's evidence beside the cap (this objective's): a base

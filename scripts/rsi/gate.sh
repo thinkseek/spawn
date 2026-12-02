@@ -978,6 +978,17 @@ new_failures() {
         ' "$new_red" "$new_out"
     done | awk '!seen[$0]++'
 }
+# crashed_lines <out>...: the `CRASHED <target>: …` summary lines a candidate
+# run printed (a test binary aborted or was killed without naming a test),
+# first seen first, deduped. Under SPAWN_GATE_RED_UNSOLVED the red baseline
+# tracks FAILED test names only, so a CRASHED binary is never explained by
+# main's red: any candidate CRASHED line is an unexplained failure and the
+# candidate is rejected (Codex High CR R1 P1).
+crashed_lines() {
+    for crash_out in "$@"; do
+        grep '^CRASHED ' "$crash_out" 2>/dev/null || true
+    done | awk '!seen[$0]++'
+}
 shared_failed() {
     awk '
         FNR == NR { if ($1 == "FAILED") { t = $2; sub(/:$/, "", t); seen[t] = 1 } next }
@@ -4487,8 +4498,15 @@ candidate_job() {
                             run_status=main_red
                             # An owner's push: unsolved on the base only for the
                             # tests main fails; one more the candidate fails is
-                            # its own regression.
+                            # its own regression. A candidate test binary that
+                            # crashed (CRASHED names no test) is never covered by
+                            # that FAILED-test baseline: reject it outright.
                             if [ "${SPAWN_GATE_RED_UNSOLVED-}" = 1 ]; then
+                                red_crashed=$(crashed_lines "$job/out.1" "$job/out.2")
+                                if [ -n "$red_crashed" ]; then
+                                    job_say "| $(basename "$job_scenario"): a candidate test binary crashed ($(printf '%s' "$red_crashed" | tr '\n' ' ' | sed 's/ $//')): CRASHED names no failed test and main's red baseline tracks FAILED tests only under SPAWN_GATE_RED_UNSOLVED: a regression"
+                                    run_status=$again
+                                fi
                                 red_new=$(new_failures "$job/main-red" "$job/out.1" "$job/out.2")
                                 if [ -n "$red_new" ]; then
                                     job_say "| $(basename "$job_scenario"): the candidate fails what main's red runs do not ($(printf '%s' "$red_new" | tr '\n' ' ' | sed 's/ $//')): a regression"

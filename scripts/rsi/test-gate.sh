@@ -677,6 +677,27 @@ expect "an owner's push whose run of the red check names no failed test is rejec
     '"verdict":"rejected","reason":"regression: check-red.sh fails on the candidate"'
 expect "and says so" "$(cat "$work/gate.out")" \
     "check-red.sh: the candidate fails what main's red runs do not ((no FAILED line)): a regression"
+# Codex High CR R1 P1: the candidate keeps the two known FAILED tests AND a
+# test binary crashes (CRASHED names no test). new_failures() diffs FAILED
+# names only and sees nothing new, so without the CRASHED scan the gate would
+# excuse the candidate as main's unsolved red and land a crashing binary.
+red_crashed=$work/red-crashed
+cp -r "$red_scenarios" "$red_crashed"
+cat >"$red_crashed/check-red.sh" <<'EOF'
+#!/bin/sh
+echo "FAILED lib::tests::adds: assertion failed: 1 + 1 == 3"
+echo "FAILED lib::tests::other: boom"
+if [ "$PWD" != "$SPAWN_BASELINE_TREE" ]; then
+    echo "CRASHED -p a --lib: signal: 6, SIGABRT: process abort signal"
+fi
+exit 1
+EOF
+expect "an owner's push with a known failed test plus a crashed binary in the red check is rejected" \
+    "$(export SPAWN_GATE_RED_UNSOLVED=1; judge "$good" "" "$red_crashed")" \
+    '"verdict":"rejected","reason":"regression: check-red.sh fails on the candidate"'
+expect "and names the crashed binary as an unexplained regression" "$(cat "$work/gate.out")" \
+    'a candidate test binary crashed (CRASHED -p a --lib: signal: 6, SIGABRT: process abort signal)'
+refuse "and the crash is not excused as the base's unsolved red" "$(cat "$work/gate.out")" 'so it is unsolved on the base (SPAWN_GATE_RED_UNSOLVED): not a regression'
 # The control (F2): beside the red check, an objective the base solves and
 # the candidate breaks is still a regression under SPAWN_GATE_RED_UNSOLVED.
 red_objective=$work/red-objective

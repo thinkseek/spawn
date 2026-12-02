@@ -1481,11 +1481,17 @@ impl Mission {
                     && task.state == TaskState::Reported))
     }
 
-    /// The task the gate judges next: one the supervisor accepted, or, when
-    /// the gate alone accepts, also one just reported; never one whose
-    /// report is not sealed under its latest contract ([`Task::unsealed`]).
-    fn ready(&self) -> Option<&Task> {
-        self.tasks.iter().find(|task| {
+    /// Every task the gate may judge, in mission order (the gated-missions
+    /// SQL orders tasks by id, so the oldest ready task comes first): one the
+    /// supervisor accepted, or, when the gate alone accepts, also one just
+    /// reported; never one whose report is not sealed under its latest
+    /// contract ([`Task::unsealed`]), and never one the load-sensitive bound
+    /// parked. The caller scans the whole iterator because a task that is
+    /// ready by state can still be in a per-task backoff or red-probe hold;
+    /// skipping only that task must not starve a newer ready task with a
+    /// fresh candidate SHA (Codex High CR R2 P1).
+    fn ready_tasks(&self) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(|task| {
             // A task the load-sensitive bound parked is not judged; the
             // mission's next one is ([`Integrator::parked`] says it once).
             !matches!(
@@ -1493,6 +1499,14 @@ impl Mission {
                 Ok(LoadSensitiveState::Parked { .. })
             ) && self.can_judge(task)
         })
+    }
+
+    /// The oldest task the gate judges next. Production selection scans
+    /// [`Self::ready_tasks`] so a held older task can be skipped; this
+    /// one-element view stays for the ordering unit tests.
+    #[cfg(test)]
+    fn ready(&self) -> Option<&Task> {
+        self.ready_tasks().next()
     }
 
     /// Its tasks the load-sensitive bound parked that would be judged
@@ -2993,10 +3007,14 @@ struct Ready {
     /// its gate starts, never before.
     probe: Option<String>,
     /// The candidate SHA this pass resolved from the task's pushed
-    /// `spawn/<agent>` branch (the commit the gate judges), used as the
-    /// identity for the red's `probed_candidates` ledger. The board's
-    /// `Task.candidate` column is only set by an accepted verdict, so it is
-    /// null for a first report and cannot drive the fresh-SHA bypass.
+    /// `spawn/<agent>` branch via [`sources::fetch_pushed_into`] during
+    /// selection, used as the identity for the red's
+    /// `probed_candidates` ledger and — for a probe judging — pinned as the
+    /// judge's branch identity so the ledger record and the gate judge the
+    /// exact same resolved SHA even if the branch is pushed again between
+    /// recording and judging (Codex R2 P2). The board's `Task.candidate`
+    /// column is only set by an accepted verdict, so it is null for a first
+    /// report and cannot drive the fresh-SHA bypass.
     candidate: Option<String>,
 }
 
@@ -4351,6 +4369,10 @@ impl Integrator {
                             count,
                             &task,
                             jobs,
+                            // An adopted judging has no selection-resolved
+                            // SHA to pin: keep the judge's own freshness
+                            // resolution of the pushed head.
+                            None,
                         )
                     });
                 });
@@ -4657,37 +4679,52 @@ impl Integrator {
         if let Some((mirror, _)) = judgeable.as_ref() {
             self.parked(store, mission, source, mirror)?;
         }
-        if let (Some((mirror, main)), Some(task)) = (judgeable, mission.ready()) {
-            if self.backs_off(mission, task).is_some() {
-                return Ok(false);
+        if let Some((mirror, main)) = judgeable {
+            // Codex High CR R2 P1: iterate ALL ready tasks in mission order
+            // instead of judging only the oldest. An older ready task can be
+            // in a per-task host/room backoff or held by the red ledger
+            // (its resolved SHA is already probed within the interval);
+            // skipping just that task lets a newer ready task with a fresh
+            // candidate SHA (absent from probed_candidates) be selected on
+            // the same pass. The mission/source-global guards below still
+            // end the pass for the whole mission, exactly as before.
+            let mut selected: Option<Ready> = None;
+            for task in mission.ready_tasks() {
+                if self.backs_off(mission, task).is_some() {
+                    continue;
+                }
+                // `Err(())` is RedHold::Held for this task's resolved SHA;
+                // a resolution read failure already fell back to no SHA.
+                let Ok((probe, pushed_candidate)) =
+                    self.red_probe_decision(mission, source, &main, task, &mirror)
+                else {
+                    continue;
+                };
+                if self.controller_behind(store, mission, task, source, &mirror, &scenarios)? {
+                    return Ok(false);
+                }
+                if self.nightly_holds(mission, task, source) {
+                    return Ok(false);
+                }
+                let mut gated = mission.clone();
+                gated.gate = scenarios.to_string_lossy().into_owned();
+                gated.scenarios_now = Some(names.clone());
+                selected = Some(Ready {
+                    mission: mission.id,
+                    source: source.to_string(),
+                    mirror,
+                    main,
+                    gated,
+                    count,
+                    task: task.clone(),
+                    probe,
+                    candidate: pushed_candidate,
+                });
+                break;
             }
-            // Issue #373: resolve the judged pushed head for the red ledger's
-            // fresh-SHA decision and the probe record, and apply the hold.
-            let Ok((probe, pushed_candidate)) =
-                self.red_probe_decision(mission, source, &main, task, &mirror)
-            else {
-                return Ok(false);
-            };
-            if self.controller_behind(store, mission, task, source, &mirror, &scenarios)? {
-                return Ok(false);
+            if let Some(ready_one) = selected {
+                ready.push(ready_one);
             }
-            if self.nightly_holds(mission, task, source) {
-                return Ok(false);
-            }
-            let mut gated = mission.clone();
-            gated.gate = scenarios.to_string_lossy().into_owned();
-            gated.scenarios_now = Some(names.clone());
-            ready.push(Ready {
-                mission: mission.id,
-                source: source.to_string(),
-                mirror,
-                main,
-                gated,
-                count,
-                task: task.clone(),
-                probe,
-                candidate: pushed_candidate,
-            });
         }
         Ok(false)
     }
@@ -4796,6 +4833,12 @@ impl Integrator {
             probe,
             candidate,
         } = candidate;
+        // P2 (Codex R2): bind the probe ledger record and the judge to the
+        // exact SHA resolved during selection. The record below takes
+        // `candidate`; the judging thread gets this clone as the pinned
+        // branch so `Judge::judge` does not re-resolve the pushed head and
+        // judge a concurrent newer push while the ledger recorded this SHA.
+        let pinned_candidate = candidate.clone();
         // A probe of a red main is spent here, as its gate starts: the
         // store refuses one that is not due (another mission's on the same
         // source took it), and then the gate does not start. The resolved
@@ -4858,6 +4901,7 @@ impl Integrator {
                             count,
                             &task,
                             jobs,
+                            pinned_candidate.as_deref(),
                         )
                     });
                 });
@@ -5116,6 +5160,14 @@ impl Judge {
 
     /// Judge one task from its pushed branch, on its own thread. True when
     /// the gate ran; a stale push runs none.
+    ///
+    /// `pinned_branch` is the pushed head SHA the selection pass resolved
+    /// and (for a red probe) recorded in `source.main_probe` and the red
+    /// ledger. When given, the judge binds to that exact SHA instead of
+    /// re-resolving the branch: a concurrent push between the probe record
+    /// and this thread must not make the ledger name SHA A while the gate
+    /// judges SHA B (Codex High CR R2 P2). `None` keeps the normal
+    /// freshness-checked resolution ([`Self::pushed_candidate`]).
     #[allow(clippy::too_many_arguments)]
     fn judge(
         &self,
@@ -5127,6 +5179,7 @@ impl Judge {
         count: u32,
         task: &Task,
         jobs: Option<usize>,
+        pinned_branch: Option<&str>,
     ) -> Result<bool, String> {
         if gate::validate_revision("base", main).is_err() {
             // judge_pushed records the parameter abort before it reads a
@@ -5154,25 +5207,31 @@ impl Judge {
                 )
                 .map(|()| true);
         }
-        let branch = match Self::pushed_candidate(store, mirror, source, task)? {
-            Freshness::Fresh(branch) => Some(branch),
-            Freshness::Nothing => None,
-            Freshness::Stale(reason) => {
-                // Said once in this integrator's life (objective 194).
-                if reason.contains("checkpoint is from before the rewrite: ")
-                    && !first_stale(task.id, task.revisions, &reason)
-                {
+        let branch = if let Some(pinned) = pinned_branch {
+            // The selection-resolved SHA is already fetched into the mirror
+            // and is the one the probe ledger record names; judge it.
+            Some(pinned.to_string())
+        } else {
+            match Self::pushed_candidate(store, mirror, source, task)? {
+                Freshness::Fresh(branch) => Some(branch),
+                Freshness::Nothing => None,
+                Freshness::Stale(reason) => {
+                    // Said once in this integrator's life (objective 194).
+                    if reason.contains("checkpoint is from before the rewrite: ")
+                        && !first_stale(task.id, task.revisions, &reason)
+                    {
+                        return Ok(false);
+                    }
+                    // Not a verdict on the work: the pusher has not caught up.
+                    record(
+                        store,
+                        &json!({"type": "task.gated", "id": task.id, "verdict": "stale",
+                                "revision": task.revisions, "reason": reason,
+                                "inputs": inputs::known(Some(main), None), "env": null}),
+                    )?;
+                    println!("integrate: task {} stale: {reason}", task.id);
                     return Ok(false);
                 }
-                // Not a verdict on the work: the pusher has not caught up.
-                record(
-                    store,
-                    &json!({"type": "task.gated", "id": task.id, "verdict": "stale",
-                            "revision": task.revisions, "reason": reason,
-                            "inputs": inputs::known(Some(main), None), "env": null}),
-                )?;
-                println!("integrate: task {} stale: {reason}", task.id);
-                return Ok(false);
             }
         };
         self.judge_pushed(
