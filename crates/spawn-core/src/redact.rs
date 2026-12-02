@@ -651,7 +651,11 @@ fn elided_tail_byte(byte: u8) -> bool {
     byte.is_ascii_graphic() && !b"'\"`,;)]}>".contains(&byte)
 }
 
-/// `Bearer <token>`: the word stays, the token goes.
+/// `Bearer <token>`: the word stays, the token goes. A `--long-flag` in the
+/// token position (`Bearer --password sample`) is a CLI flag, not a bearer
+/// token: swallowing it would hide the flag from the [`flags`] pass and leave
+/// its value raw. A single leading `-` (a base64url token such as
+/// `-abcdefgh1234`) is still a token and is redacted.
 fn bearer(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -664,11 +668,12 @@ fn bearer(text: &str) -> String {
                 .take_while(|byte| **byte == b' ' || **byte == b'\t')
                 .count();
             let start = at + 6 + spaces;
+            let long_flag = bytes[start..].starts_with(b"--");
             let token = bytes[start..]
                 .iter()
                 .take_while(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=_".contains(byte))
                 .count();
-            if spaces > 0 && token >= 8 {
+            if spaces > 0 && token >= 8 && !long_flag {
                 out.extend_from_slice(&bytes[at..start]);
                 out.extend_from_slice(REDACTED.as_bytes());
                 at = start + token;
@@ -690,19 +695,6 @@ fn value_end(bytes: &[u8], start: usize, stops: &[u8]) -> usize {
             .count()
 }
 
-/// Count occurrences of one byte in `slice` with a plain loop (the
-/// `iter().filter(...).count()` shape trips `clippy::naive_bytecount` and
-/// this crate does not depend on `bytecount`).
-fn count_byte(slice: &[u8], needle: u8) -> usize {
-    let mut count = 0;
-    for &byte in slice {
-        if byte == needle {
-            count += 1;
-        }
-    }
-    count
-}
-
 /// The end of a credential-header value token: [`value_end`] at the usual
 /// stops (`"`, `'`, `,`, `;`, `}`), then a trailing `)` / `]` is peeled
 /// while that closing bracket is in excess of its opening counterpart in
@@ -711,17 +703,40 @@ fn count_byte(slice: &[u8], needle: u8) -> usize {
 /// wrapper outside the collapsed span; balanced inner pairs (`foo(bar)`)
 /// and an already-redacted `[redacted]` (one `[` and one `]`) stay whole.
 /// Peeling iterates so interleaved wrappers (`demo)]`) come off together.
+///
+/// The four bracket counts are gathered in ONE forward pass over the
+/// initial span and the closing counts are decremented in O(1) per peel,
+/// so a value followed by a long run of unmatched closing brackets
+/// (`sample` + 200_000 `]`) stays linear; rescanning the shrinking span on
+/// every peel was O(N^2) CPU.
 fn header_value_end(bytes: &[u8], start: usize) -> usize {
     let mut end = value_end(bytes, start, b"\"',;}");
+    let mut open_parens = 0usize;
+    let mut close_parens = 0usize;
+    let mut open_brackets = 0usize;
+    let mut close_brackets = 0usize;
+    for &byte in &bytes[start..end] {
+        match byte {
+            b'(' => open_parens += 1,
+            b')' => close_parens += 1,
+            b'[' => open_brackets += 1,
+            b']' => close_brackets += 1,
+            _ => {}
+        }
+    }
     while end > start {
-        let slice = &bytes[start..end];
         let last = bytes[end - 1];
-        let peel = (last == b')' && count_byte(slice, b')') > count_byte(slice, b'('))
-            || (last == b']' && count_byte(slice, b']') > count_byte(slice, b'['));
-        if peel {
-            end -= 1;
-        } else {
+        let peel = (last == b')' && close_parens > open_parens)
+            || (last == b']' && close_brackets > open_brackets);
+        if !peel {
             break;
+        }
+        end -= 1;
+        // The peeled trailing byte is the closing bracket just counted.
+        if last == b')' {
+            close_parens -= 1;
+        } else if last == b']' {
+            close_brackets -= 1;
         }
     }
     end
@@ -735,8 +750,10 @@ fn header_value_end(bytes: &[u8], start: usize) -> usize {
 /// - a name directly after `scheme://` is URL userinfo
 ///   (`https://x-access-token:abc@github.com/o/r.git`);
 /// - the byte after the colon must start a real token: not another colon
-///   or a slash (an authority), and not whitespace or a quote/separator/
-///   closing bracket (those are the spaced gate's shapes);
+///   (`Name::item`), not a doubled slash (an authority URL
+///   `Name://host/path`), and not whitespace or a quote/separator/closing
+///   bracket (those are the spaced gate's shapes); a single leading slash
+///   (`Name:/path`) is accepted as a glued path-like value;
 /// - a classified name immediately after `@` whose glued value is a port
 ///   (`@X-Token:8080`) is an authority `host:port`, not a header value.
 fn glued_credential_colon_ok(bytes: &[u8], name_at: usize, colon_at: usize) -> bool {
@@ -746,7 +763,19 @@ fn glued_credential_colon_ok(bytes: &[u8], name_at: usize, colon_at: usize) -> b
     let Some(&next) = bytes.get(colon_at + 1) else {
         return false;
     };
-    if next.is_ascii_whitespace() || b":/\"',;})]".contains(&next) {
+    if next.is_ascii_whitespace() {
+        return false;
+    }
+    // Another colon (`Name::value`) or a quote/separator/closing bracket
+    // after the glued colon is not a plain value start.
+    if b":\"',;})]".contains(&next) {
+        return false;
+    }
+    // A single leading slash is a glued path-like value
+    // (`X-Api-Key:/demo` -> the header pass masks `/demo`); a doubled slash
+    // starts an authority URL (`X-Api-Key://host/path`) owned by the URL
+    // passes, so the header gate keeps rejecting it.
+    if next == b'/' && bytes[colon_at + 1..].starts_with(b"//") {
         return false;
     }
     if name_at > 0
@@ -849,6 +878,33 @@ fn next_header_marker(bytes: &[u8], second_end: usize, second_tok: &[u8]) -> boo
         .windows(3)
         .any(|window| window == b"://".as_slice())
         || second_tok == REDACTED.as_bytes()
+}
+
+/// Whether the token immediately after a [`CredentialHeader::SchemeCarrying`]
+/// scheme word's horizontal gap is a following boundary rather than the
+/// scheme's credential: a CLI flag whose first byte is `-` (`--password`,
+/// `-u`), another credential header marker / URL (via
+/// [`next_header_marker`]), or an adjacent `lhs=value` assignment (via
+/// [`adjacent_assignment`]). In those shapes the alphabetic scheme-shaped
+/// word is the actual lone credential and the caller masks only it, leaving
+/// the boundary token for the pass that owns it (`flags`, `headers` or
+/// `assignments`). A token that is already the [`REDACTED`] marker is
+/// deliberately NOT a boundary, so an idempotent
+/// `Authorization: Basic [redacted]` keeps its scheme word and stays a fixed
+/// point.
+fn scheme_credential_is_boundary(
+    bytes: &[u8],
+    cred_start: usize,
+    cred_end: usize,
+    cred_tok: &[u8],
+    opening_quote: Option<u8>,
+) -> bool {
+    if cred_tok == REDACTED.as_bytes() {
+        return false;
+    }
+    bytes[cred_start] == b'-'
+        || next_header_marker(bytes, cred_end, cred_tok)
+        || adjacent_assignment(bytes, cred_end, cred_tok, opening_quote)
 }
 
 /// The shape of a credential header's value, which decides how much of the
@@ -1061,11 +1117,29 @@ fn headers(text: &str) -> String {
                                 .take_while(|byte| **byte == b' ' || **byte == b'\t')
                                 .count();
                             if gaps > 0 {
-                                let value_start = scheme_end + gaps;
-                                if bytes.get(value_start).is_some_and(|byte| {
+                                let cred_start = scheme_end + gaps;
+                                if bytes.get(cred_start).is_some_and(|byte| {
                                     !byte.is_ascii_whitespace() && !b"\"',;})]".contains(byte)
                                 }) {
-                                    start = value_start;
+                                    let cred_end = header_value_end(bytes, cred_start);
+                                    let cred_tok = &bytes[cred_start..cred_end];
+                                    // If the token after the gap is a CLI
+                                    // flag, another header/URL or an adjacent
+                                    // assignment, the alphabetic word is the
+                                    // lone credential: keep `start` on it and
+                                    // mask just that token; the boundary
+                                    // stays for its own pass. Otherwise the
+                                    // word is a scheme and `start` advances
+                                    // to the credential.
+                                    if !scheme_credential_is_boundary(
+                                        bytes,
+                                        cred_start,
+                                        cred_end,
+                                        cred_tok,
+                                        opening_quote,
+                                    ) {
+                                        start = cred_start;
+                                    }
                                 }
                             }
                         }
@@ -1126,13 +1200,21 @@ fn userinfo(text: &str) -> String {
     text_of(out)
 }
 
-/// `8080/…`: digits up to the first `/` (or the end) read as a port.
+/// `8080/…`, `8443?…` or `8443#…`: digits up to the first URL terminator
+/// (`/`, `?`, `#`) or the end read as a port. Accepting `?`/`#` lets the
+/// glued-header port guard recognize `@x-token:8443?mode=1` and
+/// `@x-token:8443#frag` as an authority `host:port` the [`userinfo`] pass
+/// owns, rather than swallowing the port and query/fragment as a header
+/// value.
 fn is_port(after_colon: &[u8]) -> bool {
     let digits = after_colon
         .iter()
         .take_while(|byte| byte.is_ascii_digit())
         .count();
-    digits > 0 && after_colon.get(digits).is_none_or(|byte| *byte == b'/')
+    digits > 0
+        && after_colon
+            .get(digits)
+            .is_none_or(|byte| matches!(*byte, b'/' | b'?' | b'#'))
 }
 
 /// Does an assignment's or a key's `name` say its value is a credential?
