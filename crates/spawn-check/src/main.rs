@@ -497,9 +497,15 @@ fn audit_module_directory(declaring: &Path, root_abs: &Path) -> PathBuf {
 
 /// Resolve the absolute candidate file keys for one `mod <name>;` edge in the
 /// audit walker, mirroring rustc layout rules and the R5 P1-4 explicit-loaded
-/// parent rule. Explicit `#[path]` values are restricted to safe relative
-/// spellings (absolute/`..` paths cannot be among the strictly collected
-/// tree). Returns the two conventional candidates for pathless modules
+/// parent rule. Explicit `#[path]` values reject absolute spellings (an
+/// absolute edge could escape every audited root). Relative spellings —
+/// including lexical `..` segments that reach a sibling directory of the
+/// declaring file inside a workspace collection root, e.g.
+/// `src/orphan_a.rs` -> `../custom/loader.rs` (Codex High R12 Finding 4) —
+/// are joined and lexically normalized by [`audit_abs_key`]; every caller
+/// filters resolved keys against the strictly collected file set / phase-2
+/// key set, so an escaping `..` target simply matches no collected file.
+/// Returns the two conventional candidates for pathless modules
 /// (`<dir>/<name>.rs` and `<dir>/<name>/mod.rs`) or the single explicit
 /// path candidate.
 fn resolve_audit_mod_candidates(
@@ -515,11 +521,7 @@ fn resolve_audit_mod_candidates(
     if let Some(attr_path) = path_attr {
         let attr_slash = attr_path.replace('\\', "/");
         let attr = Path::new(&attr_slash);
-        if attr.is_absolute()
-            || attr
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
-        {
+        if attr.is_absolute() {
             return Vec::new();
         }
         let parent = parent_dir_or_dot(declaring);
@@ -927,7 +929,9 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
     // expanded its pathless `mod helper;` to the stem decoy
     // `custom/inner/leaf/helper.rs` while missing the real
     // `custom/inner/helper.rs`.
-    let incoming_explicit = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
+    let force_resolution = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
+    let incoming_explicit = &force_resolution.incoming;
+    let active_modes = &force_resolution.active_modes;
     // (a) Inner-`#![cfg(test)]` orphan keys enter the test tree as their own
     // seed state under a single resolved force mode.
     for key in &phase2 {
@@ -951,13 +955,12 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
             );
         }
     }
-    // (b) Gated edges from orphan files seed their edge targets.
-    for key in &phase2 {
-        let seed_modes: Vec<bool> = match incoming_explicit.get(key) {
-            Some(modes) => modes.iter().copied().collect(),
-            None => vec![false],
-        };
-        for force in seed_modes {
+    // (b) Gated edges from orphan files seed their edge targets. Evaluated
+    // over the CONVERGED active modes only (Codex High R11 F4): phantom
+    // `(loader, false)` states discarded by the fixed point never scan edges
+    // and never seed a stem-relative decoy helper.
+    for (key, seed_modes) in active_modes {
+        for force in seed_modes.iter().copied() {
             for edge in collect_audit_state_edges(key, force, &parsed, &root_for) {
                 if edge.gated && collected.contains(&edge.target) {
                     seed_audit_test_state(
@@ -987,48 +990,96 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         .collect()
 }
 
-/// Discover the force-parent modes under which phase-2 orphan files are
-/// reached by incoming module edges, following multi-hop explicit
-/// `#[path]` chains (Codex High R11 Finding 4).
+/// Converged Phase-2 force resolution (Codex High R11 Finding 4).
+struct Phase2ForceResolution {
+    /// Converged active force modes for every phase-2 key (each key has at
+    /// least the R5 default `{false}` root state).
+    active_modes: BTreeMap<String, BTreeSet<bool>>,
+    /// Incoming edge force modes recomputed from scratch over the converged
+    /// `active_modes` only.
+    incoming: BTreeMap<String, BTreeSet<bool>>,
+}
+
+/// Resolve the force-parent modes under which phase-2 orphan files are active
+/// via a CONVERGENT FIXED-POINT over `(file -> active force modes)`
+/// (Codex High R11 Finding 4).
 ///
-/// The worklist seeds `(key, false)` for EVERY phase-2 key (the R5 default
-/// stem/`mod.rs` scan that the old single-pass loop performed) with a
-/// `(key, force)` seen-set. Whenever an emitted edge targets another phase-2
-/// key, the edge's own `target_force` is recorded as one of that target's
-/// incoming modes and the target is enqueued under that state so its outgoing
-/// edges are re-scanned with the correct resolution rule. This propagates
-/// `force=true` through arbitrary chains of explicit-loaded loaders and
-/// nested inline modules; a pathless edge (`target_force=false`) only
-/// re-enters the already-seeded default state.
+/// The previous accumulating worklist seeded `(key, false)` for every orphan
+/// and recorded incoming modes from EVERY processed state forever. For an
+/// explicitly loaded orphan chain this kept a phantom `(loader, false)` edge
+/// alive even after the real explicit `(loader, true)` state was discovered:
+/// the phantom false edge resolved a pathless child against the stem directory
+/// and could pull a stem-relative decoy helper into the test tree.
+///
+/// This solver starts every phase-2 key at `{false}`, then each iteration
+/// recomputes `incoming` from scratch over ONLY the current active pairs and
+/// derives the next mode map (non-empty incoming set, else the default
+/// `{false}` root). Iteration stops at the fixed point; a visited-state set
+/// gives a clean conservative termination for contrived cyclic graphs. The
+/// returned `incoming` therefore contains no modes that disappeared during
+/// convergence.
 fn discover_phase2_incoming_forces(
     phase2: &BTreeSet<String>,
     parsed: &BTreeMap<String, syn::File>,
     root_for: &BTreeMap<String, PathBuf>,
-) -> BTreeMap<String, BTreeSet<bool>> {
-    let mut incoming: BTreeMap<String, BTreeSet<bool>> = BTreeMap::new();
-    let mut seen: BTreeSet<(String, bool)> = BTreeSet::new();
-    let mut queue: VecDeque<(String, bool)> = VecDeque::new();
-    for key in phase2 {
-        if seen.insert((key.clone(), false)) {
-            queue.push_back((key.clone(), false));
-        }
-    }
-    while let Some((from, force)) = queue.pop_front() {
-        for edge in collect_audit_state_edges(&from, force, parsed, root_for) {
-            if !phase2.contains(&edge.target) {
-                continue;
+) -> Phase2ForceResolution {
+    let mut active_modes: BTreeMap<String, BTreeSet<bool>> = phase2
+        .iter()
+        .map(|key| (key.clone(), BTreeSet::from([false])))
+        .collect();
+    let mut visited_states: BTreeSet<BTreeMap<String, BTreeSet<bool>>> = BTreeSet::new();
+    visited_states.insert(active_modes.clone());
+
+    // Assigned at the top of every fixed-point iteration before any break.
+    let mut incoming: BTreeMap<String, BTreeSet<bool>>;
+    loop {
+        // Recompute incoming edges from scratch over the current active
+        // `(from, force)` pairs. Modes absent from `active_modes` emit no
+        // edges here, so stale phantom states cannot survive.
+        incoming = BTreeMap::new();
+        for (from, modes) in &active_modes {
+            for force in modes.iter().copied() {
+                for edge in collect_audit_state_edges(from, force, parsed, root_for) {
+                    if !phase2.contains(&edge.target) {
+                        continue;
+                    }
+                    incoming
+                        .entry(edge.target.clone())
+                        .or_default()
+                        .insert(edge.target_force);
+                }
             }
-            incoming
-                .entry(edge.target.clone())
-                .or_default()
-                .insert(edge.target_force);
-            let state = (edge.target.clone(), edge.target_force);
-            if seen.insert(state.clone()) {
-                queue.push_back(state);
+        }
+
+        let mut next_modes: BTreeMap<String, BTreeSet<bool>> = BTreeMap::new();
+        for key in phase2 {
+            match incoming.get(key) {
+                Some(modes) if !modes.is_empty() => {
+                    next_modes.insert(key.clone(), modes.clone());
+                }
+                _ => {
+                    // No incoming Phase-2 edge: a true Phase-2 root keeps the
+                    // default stem/mod.rs scan.
+                    next_modes.insert(key.clone(), BTreeSet::from([false]));
+                }
             }
         }
+
+        if next_modes == active_modes {
+            break; // fixed point
+        }
+        if !visited_states.insert(next_modes.clone()) {
+            // Contrived cyclic graph oscillates between mode maps; terminate
+            // with the last fully evaluated conservative state.
+            break;
+        }
+        active_modes = next_modes;
     }
-    incoming
+
+    Phase2ForceResolution {
+        active_modes,
+        incoming,
+    }
 }
 
 /// Drain a test-tree seed queue to completion over ALL module edges. A
@@ -3074,5 +3125,160 @@ mod leaf;
             "the deep orphan stays audited: {excluded:?}"
         );
         decoy_still_audited(&root.join("deep/inner/leaf/helper.rs"));
+    }
+}
+
+#[cfg(test)]
+mod r12_main_tests {
+    //! Codex High R12 (PR #409, R11 review) Finding 4 regression: the exact
+    //! workspace-sibling `#[path = "../custom/..."]` orphan fixture. The
+    //! convergent phase-2 fixed point plus lexical normalization of relative
+    //! `..` explicit paths must exclude exactly the inner-test leaf and its
+    //! PARENT-relative helper, while the stem-relative host-IO decoy stays
+    //! audited and still reports `ImpureCoreIo` / `` `std::fs` ``.
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static R12_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct R12MainTempDir {
+        path: PathBuf,
+    }
+
+    impl R12MainTempDir {
+        fn new(label: &str) -> Self {
+            let seq = R12_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pr409-r12-main-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create r12 main scratch dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for R12MainTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn r12_excluded_keys(root: &Path) -> BTreeSet<String> {
+        let mut files = Vec::new();
+        collect_rust_files_strict(root, &mut files).expect("strict collect");
+        let roots = vec![root.to_path_buf()];
+        cfg_test_excluded_paths(&files, &roots)
+    }
+
+    fn r12_abs_key(path: &Path) -> String {
+        audit_abs_key(path)
+    }
+
+    #[test]
+    fn r12_f4_exact_workspace_sibling_custom_path_fixture() {
+        let tmp = R12MainTempDir::new("exact-workspace-sibling-custom");
+        // The audited root is `ws` itself: `src/` and `custom/` are siblings,
+        // so the orphan `#[path]` spellings climb one `..` component.
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("src")).expect("create ws/src");
+        fs::create_dir_all(ws.join("custom/loader/leaf")).expect("create custom tree");
+
+        // Phase-2 orphan A: explicit relative path climbing into custom/.
+        fs::write(
+            ws.join("src/orphan_a.rs"),
+            "#[path = \"../custom/loader.rs\"]\nmod loader;\n",
+        )
+        .expect("orphan_a.rs");
+
+        // Phase-2 orphan B: explicit path directly at the inner-test leaf.
+        fs::write(
+            ws.join("src/orphan_b.rs"),
+            "#[path = \"../custom/loader/leaf.rs\"]\nmod leaf;\n",
+        )
+        .expect("orphan_b.rs");
+
+        // Loader reached from A; its pathless `mod leaf;` resolves (under the
+        // converged force=true explicit-loaded state) against custom/ ... but
+        // the real leaf lives at custom/loader/leaf.rs, so the decisive edge
+        // is B's explicit one directly at the leaf.
+        fs::write(ws.join("custom/loader.rs"), "mod leaf;\n").expect("custom/loader.rs");
+
+        // The inner-`#![cfg(test)]` leaf with a pathless child helper.
+        fs::write(
+            ws.join("custom/loader/leaf.rs"),
+            "#![cfg(test)]\n\nmod helper;\n",
+        )
+        .expect("custom/loader/leaf.rs");
+
+        // Correct parent-relative helper: custom/loader/helper.rs — this is
+        // the file the test-tree drain must exclude.
+        fs::write(
+            ws.join("custom/loader/helper.rs"),
+            "pub fn r12_f4_real_parent_helper() {}\n",
+        )
+        .expect("custom/loader/helper.rs");
+
+        // Stem-relative decoy: custom/loader/leaf/helper.rs. Under the old
+        // phantom (leaf, false) stem resolution this was pulled into the
+        // test tree and skipped; the fixed point seeds leaf under {true}
+        // only, so the drain resolves the parent-relative helper and the
+        // decoy remains audited with its std::fs host-IO diagnostic.
+        let decoy_path = ws.join("custom/loader/leaf/helper.rs");
+        fs::write(
+            &decoy_path,
+            "pub fn r12_f4_stem_decoy() -> u32 {\n\
+             let _ = std::fs::read_to_string(\"x\");\n\
+             9\n\
+             }\n",
+        )
+        .expect("custom/loader/leaf/helper.rs decoy");
+
+        let excluded = r12_excluded_keys(&ws);
+        let leaf_key = r12_abs_key(&ws.join("custom/loader/leaf.rs"));
+        let real_helper_key = r12_abs_key(&ws.join("custom/loader/helper.rs"));
+        let decoy_key = r12_abs_key(&decoy_path);
+        let loader_key = r12_abs_key(&ws.join("custom/loader.rs"));
+        let orphan_keys = [
+            r12_abs_key(&ws.join("src/orphan_a.rs")),
+            r12_abs_key(&ws.join("src/orphan_b.rs")),
+        ];
+
+        assert_eq!(
+            excluded,
+            BTreeSet::from([leaf_key.clone(), real_helper_key.clone()]),
+            "the exact R12 F4 fixture must exclude ONLY the inner-test leaf and \
+             its parent-relative helper: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&decoy_key),
+            "the stem-relative decoy must remain audited: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&loader_key),
+            "custom/loader.rs is not inner-test marked and stays audited: {excluded:?}"
+        );
+        assert!(
+            orphan_keys.iter().all(|key| !excluded.contains(key)),
+            "the orphan roots stay audited: {excluded:?}"
+        );
+
+        // The decoy's host-IO call is still diagnosed through the real
+        // purity checker with the canonical `std::fs` route and the
+        // ImpureCoreIo kind.
+        let src = fs::read_to_string(&decoy_path).expect("read decoy source");
+        let diags = spawn_check::invariants::audit_core_purity(
+            "crates/spawn-core/src/r12_f4_stem_decoy.rs",
+            &src,
+        );
+        assert!(
+            diags.iter().any(|d| d.kind == CheckKind::ImpureCoreIo
+                && d.message.contains("disallowed host IO/clock path")
+                && d.message.contains("`std::fs`")),
+            "the stem decoy must still report ImpureCoreIo / `std::fs`: {diags:?}"
+        );
     }
 }
