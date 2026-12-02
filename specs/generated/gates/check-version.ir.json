@@ -1,0 +1,53 @@
+{
+  "name": "check-version",
+  "flags": {
+    "ratchet": true,
+    "task_only": false
+  },
+  "env": [
+    [
+      "SPAWN_LOG",
+      "off"
+    ]
+  ],
+  "steps": [
+    {
+      "label": "version output",
+      "stmts": [
+        {
+          "op": "run",
+          "argv": [
+            "$SPAWN_BIN",
+            "version"
+          ],
+          "span": {
+            "line": 5,
+            "col": 9,
+            "start": 99,
+            "end": 102
+          }
+        },
+        {
+          "op": "assert_exit",
+          "code": 0,
+          "span": {
+            "line": 6,
+            "col": 9,
+            "start": 135,
+            "end": 146
+          }
+        },
+        {
+          "op": "assert_stdout_contains",
+          "needle": "spawn ",
+          "span": {
+            "line": 7,
+            "col": 9,
+            "start": 158,
+            "end": 180
+          }
+        }
+      ]
+    }
+  ]
+}

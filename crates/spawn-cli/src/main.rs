@@ -180,7 +180,7 @@ const MORE_USAGE: &str = concat!(
      spawn config init --data-dir <dir> [--name <name>] [--output <file>] [--from-host]\n       \
      spawn config docker-plan [--config <path>] [--data-dir <dir>] [--image <image>] [--json]\n       \
      spawn doctor [--config <path>] [--root <dir>] [--json]\n       \
-     spawn status [--json]\n       \
+     spawn status [--json] [--all]\n       \
      spawn say <agent> <message> [--session <sid>] [--key <idempotency-key>] [--json]\n       \
      spawn auth list [--config <path>] [--json]\n       \
      spawn auth add-relay <name> --url <url> (--key-env <VAR> | --key-file <PATH>) [--engines claude,codex] [--tiers L1,L2,L3] [--config <path>] [--json]\n       \
@@ -235,7 +235,7 @@ const COMMANDS: &[Command] = &[
         name: "status",
         aliases: &[],
         usage: &[inspect::STATUS_USAGE],
-        run: |rest| inspect::status(&Flags::parse_with_switches(rest, &["json"])?),
+        run: |rest| inspect::status(&Flags::parse_with_switches(rest, &["json", "all"])?),
     },
     Command {
         name: "say",
