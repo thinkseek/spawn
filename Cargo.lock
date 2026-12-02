@@ -948,6 +948,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "spawn-eval"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "spawn-core",
+ "spawn-jev",
+ "thiserror",
+]
+
+[[package]]
 name = "spawn-hc"
 version = "0.1.0"
 dependencies = [
