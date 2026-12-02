@@ -1458,20 +1458,32 @@ fn classify_objective_base(
 }
 
 // ---------------------------------------------------------------------------
-// Check failure-evidence extraction (Codex R3 P1 #9): faithful Rust ports of
-// the awk/grep helpers in scripts/rsi/gate.sh — `failed_names` (:980) and
-// `shared_failed` (:970), plus the `^FAILED `/`^CRASHED ` presence gates at
-// :4197-4199 and the `main_red` line parsing at :919-924. The shell scans
-// the per-run `$job/out.N` tee of the scenario's stdout (its stderr goes to
-// `log.N`); the typed executor keeps both streams, and the task directs the
-// port to operate on `RunOutcome` stdout/stderr, so the extractors scan the
-// two joined with a newline.
+// Check failure-evidence extraction (Codex R3 P1 #9; R4 P1 #7 corrected to
+// stdout-only): faithful Rust ports of the awk/grep helpers in
+// scripts/rsi/gate.sh — `failed_names` (:980) and `shared_failed` (:970),
+// plus the `^FAILED `/`^CRASHED ` presence gates at :4197-4199 and the
+// `main_red` line parsing at :919-924.
+//
+// Stream parity (Codex R4 P1 #7): gate.sh `job_run` captures a scenario as
+// `{ { sandbox ... & wait; echo status; } | tee "$1/out.$2"; } >"$1/log.$2"
+// 2>&1`. The scenario's STDOUT therefore lands in BOTH `out.N` (via tee) and
+// `log.N`, while its stderr lands ONLY in `log.N`. Every evidence decision
+// reads the tee file `out.N`: the disjoint-failure matrix at gate.sh:
+// 4186-4206 greps `$job/out.1`/`out.2` (and the base runs `out.3`/`out.4`
+// via `shared_failed`), and the `FAILED`/`CRASHED` presence gates at
+// :4197-4203 grep the same `out.N` files. Markers emitted only on stderr
+// must consequently be INVISIBLE to failure identity and the disjoint-flake
+// decision; `RunOutcome.stderr` is still captured for diagnostics and the
+// verdict logs but is never joined into the evidence text.
 // ---------------------------------------------------------------------------
 
-/// Join a run's captured streams into the text the shell evidence helpers
-/// scan.
-fn evidence_text(outcome: &RunOutcome) -> String {
-    format!("{}\n{}", outcome.stdout, outcome.stderr)
+/// The scenario stdout text the shell evidence helpers scan — the Rust
+/// equivalent of `$job/out.<n>` written by `tee`. The captured stderr
+/// (`$job/log.<n>`) is deliberately excluded (Codex R4 P1 #7): a
+/// `FAILED <test>` line on stderr alone must not create a disjoint-flake
+/// pair or drive the base-red matrix.
+fn evidence_text(outcome: &RunOutcome) -> &str {
+    &outcome.stdout
 }
 
 /// Whether the output contains a line beginning with the `FAILED ` marker
@@ -1674,16 +1686,16 @@ fn run_check_candidate(
     // calls, matching the shell's `apart` branch).
     let first_text = evidence_text(&first);
     let second_text = evidence_text(&second);
-    let apart = has_failed_marker(&first_text)
-        && has_failed_marker(&second_text)
-        && !has_crashed_marker(&first_text)
-        && !has_crashed_marker(&second_text)
-        && shared_failed_lines(&first_text, &second_text).is_empty();
+    let apart = has_failed_marker(first_text)
+        && has_failed_marker(second_text)
+        && !has_crashed_marker(first_text)
+        && !has_crashed_marker(second_text)
+        && shared_failed_lines(first_text, second_text).is_empty();
     if apart {
         log_lines.push(format!(
             "| {name} failed twice on the candidate (1, then 1) but no test failed in both runs ({}; then {}): each failing test passed in the other run, a flake, not a regression",
-            failed_names_preview(&first_text, 5),
-            failed_names_preview(&second_text, 5),
+            failed_names_preview(first_text, 5),
+            failed_names_preview(second_text, 5),
         ));
         flakes.push(spec.name.clone());
         passed.push(spec.name.clone());
@@ -1740,7 +1752,7 @@ fn confirm_check_base_red_or_unstable(
     )?;
     let text3 = evidence_text(base3);
     let text4 = evidence_text(&base4);
-    let shared = shared_failed_lines(&text3, &text4);
+    let shared = shared_failed_lines(text3, text4);
     if base4.exit_code == 1 && !shared.is_empty() {
         let failures: Vec<RedFailure> = shared.into_iter().take(20).collect();
         log_lines.push(format!(

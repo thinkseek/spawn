@@ -18,7 +18,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use spawn_check::{CheckKind, Diagnostic, Severity, audit_rust_tests_in_ranges};
+use spawn_check::{
+    CheckKind, Diagnostic, Severity, audit_rust_tests_in_ranges, is_rust_xid_continue,
+    is_rust_xid_start,
+};
 
 use crate::protected::{ProtectedRules, check_protected_and_build};
 
@@ -428,6 +431,21 @@ fn check_lints_stage(
         let base_cfg = base_manifests.get(rel);
         let transitioned_to_package =
             base_cfg.is_some_and(|base| !base.has_package) && cand_cfg.has_package;
+        // Codex R4 P1 #4: a manifest that is brand-new in the candidate
+        // (`base_cfg.is_none()`) must not declare its own `[workspace]`
+        // table — this includes a bare `[workspace]` and a local
+        // `[workspace.lints]` beside a new `[package]` with pure
+        // `[lints] workspace = true` inheritance. The shared workspace
+        // root already owns `[workspace.lints]`; a nested/new workspace
+        // would split the lint contract and the crate boundary. The only
+        // allowed `[workspace]` beside a package is a same-path manifest
+        // that already existed on the base as a virtual workspace manifest
+        // (`base_existed && !base_has_package`): that is the
+        // virtual→package transition handled below, whose
+        // `workspace_lints` equality is enforced independently.
+        if base_cfg.is_none() && cand_cfg.has_workspace {
+            return Ok(Some(lint_config_rejection()));
+        }
         if let Some(base_cfg) = base_cfg {
             if transitioned_to_package {
                 // Codex R3 P1 #5: the `[workspace.lints]` projection is
@@ -565,6 +583,12 @@ struct ManifestLintConfig {
     /// Whether the manifest defines a `[package]` table (any spelling,
     /// including the quoted `["package"]` and dotted `package = { ... }`).
     has_package: bool,
+    /// Whether the manifest defines a top-level `[workspace]` table (any
+    /// spelling, including `[workspace.lints]` which parses under it). A
+    /// manifest that is brand-new in the candidate must not declare its own
+    /// workspace; only a base-existing virtual workspace manifest may carry
+    /// one across a virtual→package transition (Codex R4 P1 #4).
+    has_workspace: bool,
     /// The top-level root `[lints]` value (`None` when absent; a
     /// `[package]`-scoped `lints` key is intentionally not projected).
     lints: Option<toml::Value>,
@@ -605,6 +629,7 @@ fn collect_manifest_lint_configs(root: &Path) -> Result<ManifestLintCollection, 
         match toml::from_str::<toml::Value>(text) {
             Ok(toml::Value::Table(table)) => {
                 let has_package = table.contains_key("package");
+                let has_workspace = table.contains_key("workspace");
                 let lints = normalized_lints_projection(&table);
                 let workspace_lints = table
                     .get("workspace")
@@ -615,6 +640,7 @@ fn collect_manifest_lint_configs(root: &Path) -> Result<ManifestLintCollection, 
                     rel,
                     ManifestLintConfig {
                         has_package,
+                        has_workspace,
                         lints,
                         workspace_lints,
                     },
@@ -854,11 +880,15 @@ fn extract_scoped_inner_attrs(content: &str) -> Vec<(String, String)> {
             }
         }
 
-        // Detect the `mod` keyword at an identifier boundary (so `module`
-        // and `r#mod` do not trigger a module frame).
-        if is_ident_start_byte(b)
-            && keyword_matches_at(bytes, pos, b"mod")
-            && is_ident_boundary(bytes, pos + 3)
+        // Detect the `mod` keyword at an identifier boundary on both
+        // sides (so `module`, `xmod` and the keyword inside `r#mod` do not
+        // trigger a module frame). Boundaries decode UTF-8 scalars with the
+        // Rust XID tables: U+0085 (NEL) is whitespace and hence a boundary,
+        // while a multi-byte XID character such as U+00B7 (middle dot) is
+        // part of the following module path (Codex R4 P1 #5).
+        if keyword_matches_at(bytes, pos, b"mod")
+            && is_ident_start_boundary(bytes, pos)
+            && is_ident_end_boundary(bytes, pos + 3)
             && let Some((path, terminator)) = parse_mod_path(bytes, pos + 3)
         {
             pending_mod = Some(path);
@@ -965,21 +995,26 @@ fn skip_trivia(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// True when `b` can start a Rust identifier (ASCII letter/underscore or the
-/// lead byte of a multi-byte UTF-8 sequence).
-fn is_ident_start_byte(b: u8) -> bool {
-    b == b'_' || b.is_ascii_alphabetic() || b >= 0x80
+/// True when the UTF-8 scalar starting at byte index `pos` is not an
+/// identifier-continuation character: an identifier token ends right before
+/// `pos` (end of input counts as a boundary).
+fn is_ident_end_boundary(bytes: &[u8], pos: usize) -> bool {
+    char_at(bytes, pos).is_none_or(|(ch, _)| !is_rust_xid_continue(ch))
 }
 
-/// True when `b` can continue a Rust identifier.
-fn is_ident_continue_byte(b: u8) -> bool {
-    b == b'_' || b.is_ascii_alphanumeric() || b >= 0x80
-}
-
-/// True when the byte at `pos` is not an identifier-continuation byte (end
-/// of an identifier token).
-fn is_ident_boundary(bytes: &[u8], pos: usize) -> bool {
-    pos >= bytes.len() || !is_ident_continue_byte(bytes[pos])
+/// True when the UTF-8 scalar ending at byte index `pos` (i.e. immediately
+/// before `pos`) is not an identifier-continuation character: an identifier
+/// token does not run into `pos` from the left. Walks back over UTF-8
+/// continuation bytes to the scalar's lead byte.
+fn is_ident_start_boundary(bytes: &[u8], pos: usize) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    let mut start = pos - 1;
+    while start > 0 && bytes[start] & 0xC0 == 0x80 {
+        start -= 1;
+    }
+    char_at(bytes, start).is_none_or(|(ch, _)| !is_rust_xid_continue(ch))
 }
 
 /// Compare the ASCII keyword `kw` against `bytes[pos..pos+kw.len()]`.
@@ -994,8 +1029,10 @@ fn keyword_matches_at(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
 /// significant token (the opening `{` of a module body or the `;` of a
 /// declaration). Raw identifiers (`r#type`, `r#match`) keep their `r#`
 /// spelling in the joined label so distinct raw-named modules get distinct
-/// scope keys; Unicode identifiers are decoded by char
-/// (`char::is_alphanumeric` or `_`) (Codex R3 P1 #6).
+/// scope keys; Unicode identifiers are decoded by char and classified with
+/// the Rust XID tables (`is_rust_xid_start`/`is_rust_xid_continue`), so
+/// U+00B7 (middle dot) is part of a segment while U+0085 (NEL) is skipped
+/// as whitespace (Codex R4 P1 #5).
 fn parse_mod_path(bytes: &[u8], start: usize) -> Option<(String, usize)> {
     let n = bytes.len();
     let mut pos = skip_trivia(bytes, start);
@@ -1006,13 +1043,22 @@ fn parse_mod_path(bytes: &[u8], start: usize) -> Option<(String, usize)> {
         let is_raw = pos + 2 < n
             && bytes[pos] == b'r'
             && bytes[pos + 1] == b'#'
-            && char_at(bytes, pos + 2).is_some_and(|(ch, _)| ch == '_' || ch.is_alphanumeric());
+            && char_at(bytes, pos + 2).is_some_and(|(ch, _)| is_rust_xid_start(ch));
         if is_raw {
             pos += 2;
         }
+        // The first scalar of a segment must start an identifier; every
+        // later scalar may continue one (XID_Continue includes U+00B7).
+        let mut first = true;
         while let Some((ch, len)) = char_at(bytes, pos) {
-            if ch == '_' || ch.is_alphanumeric() {
+            let ok = if first {
+                is_rust_xid_start(ch)
+            } else {
+                is_rust_xid_continue(ch)
+            };
+            if ok {
                 pos += len;
+                first = false;
             } else {
                 break;
             }
@@ -2396,6 +2442,76 @@ mod lexer_tests {
     }
 
     #[test]
+    fn nel_is_a_mod_boundary_and_middle_dot_is_ident_continue() {
+        // Codex R4 P1 #5: U+0085 (NEL) is Rust whitespace. The old byte
+        // heuristic treated its UTF-8 lead byte (0xC2) as an identifier
+        // continuation, so the trailing boundary check failed and the
+        // `mod` keyword was missed entirely. Char-decoded XID boundaries
+        // must split `mod<NEL>foo` from `mod<NEL>bar` into distinct scopes.
+        let nel_src = "mod\u{0085}foo {\n#![allow(dead_code)]\n}\n\
+                       mod\u{0085}bar {\n#![allow(dead_code)]\n}\n";
+        assert_eq!(
+            extract_scoped_inner_attrs(nel_src),
+            vec![
+                ("mod foo".to_string(), "#![allow(dead_code)]".to_string()),
+                ("mod bar".to_string(), "#![allow(dead_code)]".to_string()),
+            ],
+            "NEL must be a boundary between the mod keyword and its path"
+        );
+
+        // U+00B7 (middle dot) is XID_Continue but not XID_Start:
+        // `a·b` and `a·c` are each one identifier and must yield distinct
+        // module scopes carrying the inner lint.
+        let dot_first = "mod a\u{00B7}b {\n#![allow(dead_code)]\n}\n";
+        let dot_second = "mod a\u{00B7}c {\n#![allow(dead_code)]\n}\n";
+        assert_eq!(
+            extract_scoped_inner_attrs(dot_first),
+            vec![(
+                "mod a\u{00B7}b".to_string(),
+                "#![allow(dead_code)]".to_string()
+            )],
+            "middle dot must stay inside the module path"
+        );
+        assert_eq!(
+            extract_scoped_inner_attrs(dot_second),
+            vec![(
+                "mod a\u{00B7}c".to_string(),
+                "#![allow(dead_code)]".to_string()
+            )],
+            "middle-dot sibling module must parse"
+        );
+        assert_ne!(
+            extract_scoped_inner_attrs(dot_first),
+            extract_scoped_inner_attrs(dot_second),
+            "`mod a·b` and `mod a·c` must be distinct scopes"
+        );
+
+        // The keyword boundary is enforced on the leading side too: the
+        // `mod` suffix inside the glued identifier `xmod` must not open a
+        // `mod` frame (the inner attr, if any, stays in an anonymous block).
+        let glued = "xmod foo {\n#![allow(dead_code)]\n}\n";
+        let glued_scoped = extract_scoped_inner_attrs(glued);
+        assert!(
+            glued_scoped
+                .iter()
+                .all(|(scope, _)| !scope.starts_with("mod ")),
+            "the `mod` inside `xmod` must not open a module frame: {glued_scoped:?}"
+        );
+
+        // The ASCII keyword-boundary behavior is unchanged: `module` and
+        // `modx` are not module declarations.
+        let keyword_like =
+            "module foo {\n#![allow(dead_code)]\n}\nmodx bar {\n#![allow(dead_code)]\n}\n";
+        let like_scoped = extract_scoped_inner_attrs(keyword_like);
+        assert!(
+            like_scoped
+                .iter()
+                .all(|(scope, _)| !scope.starts_with("mod ")),
+            "`module`/`modx` must not open module frames: {like_scoped:?}"
+        );
+    }
+
+    #[test]
     fn build_key_detection_is_structural() {
         let parse = |s: &str| toml::from_str::<toml::Table>(s).expect("valid TOML");
         assert!(table_contains_build_key(&parse(
@@ -3327,6 +3443,100 @@ mod diff_audit_tests {
         assert_eq!(
             rej.reason, "candidate changes lint configuration",
             "weakening must be the generic lint-config rejection: {rej:?}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn brand_new_manifest_declaring_workspace_table_is_rejected() {
+        // Codex R4 P1 #4: a Cargo.toml that is brand-new in the candidate
+        // must not declare its own `[workspace]` table — not even beside a
+        // correct `[package]` + pure `[lints] workspace = true` inheritance
+        // and a local `[workspace.lints]` copy. The shared workspace root
+        // owns the workspace lint contract.
+        let root = scratch("brand-new-workspace-table");
+        let base = root.join("base");
+        let with_ws_lints = root.join("cand-ws-lints");
+        let bare_workspace = root.join("cand-bare-ws");
+        let pure_inherit = root.join("cand-pure-inherit");
+        let transition_ok = root.join("cand-transition-ok");
+        fs::create_dir_all(&base).unwrap();
+        for cand in [
+            &with_ws_lints,
+            &bare_workspace,
+            &pure_inherit,
+            &transition_ok,
+        ] {
+            fs::create_dir_all(cand.join("src")).unwrap();
+            fs::write(cand.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        }
+
+        // (b1) Brand-new package with pure inheritance PLUS its own
+        // `[workspace]`/`[workspace.lints]` table: rejected.
+        fs::write(
+            with_ws_lints.join("Cargo.toml"),
+            "[package]\nname = \"newcrate\"\nversion = \"0.1.0\"\n\
+             \n[lints]\nworkspace = true\n\
+             \n[workspace]\nmembers = []\n\
+             \n[workspace.lints.clippy]\nall = \"deny\"\n",
+        )
+        .unwrap();
+        let rej = check_lints_stage(&base, &with_ws_lints)
+            .unwrap()
+            .expect("brand-new manifest with its own [workspace.lints] rejects");
+        assert_eq!(
+            rej.reason, "candidate changes lint configuration",
+            "the workspace table on a brand-new manifest is a lint-config rejection: {rej:?}"
+        );
+
+        // (b2) A bare `[workspace]` table on a brand-new package is enough
+        // to reject (the key presence, not the lints projection).
+        fs::write(
+            bare_workspace.join("Cargo.toml"),
+            "[package]\nname = \"newcrate2\"\nversion = \"0.1.0\"\n\
+             \n[lints]\nworkspace = true\n\
+             \n[workspace]\nmembers = [\"crates/newcrate2\"]\n",
+        )
+        .unwrap();
+        assert!(
+            check_lints_stage(&base, &bare_workspace).unwrap().is_some(),
+            "a brand-new manifest declaring [workspace] must reject"
+        );
+
+        // (b3) Positive control: the canonical new-crate manifest —
+        // `[package]` + pure inheritance, no `[workspace]` — passes.
+        fs::write(
+            pure_inherit.join("Cargo.toml"),
+            "[package]\nname = \"newcrate3\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             \n[lints]\nworkspace = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            check_lints_stage(&base, &pure_inherit).unwrap(),
+            None,
+            "a brand-new package with pure workspace inheritance must pass"
+        );
+
+        // (b4) The sole exception: a same-path manifest that already existed
+        // on the base as a virtual workspace manifest keeps its
+        // `[workspace]`/`[workspace.lints]` when it transitions to a package
+        // with inheritance, as long as the workspace lints are unchanged.
+        fs::write(
+            base.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n",
+        )
+        .unwrap();
+        fs::write(
+            transition_ok.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n\
+             \n[lints]\nworkspace = true\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            check_lints_stage(&base, &transition_ok).unwrap(),
+            None,
+            "the base-existing virtual→package transition with preserved \
+             [workspace.lints] must pass"
         );
         fs::remove_dir_all(&root).unwrap();
     }

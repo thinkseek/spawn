@@ -9,13 +9,21 @@ use spawn_gate::{
     check_protected_and_build, extract_metric_line, gate_base_cache_key, run_gate,
 };
 
-/// Scripted executor: each `(tree, scenario)` key gets FIFO code/stdout
-/// queues; every invocation is recorded in [`ScriptedExec::calls`] so tests
-/// can prove cache reuse makes zero scenario calls. Error queues inject
+/// Scripted executor: each `(tree, scenario)` key gets FIFO code/stdout/
+/// stderr queues; every invocation is recorded in [`ScriptedExec::calls`] so
+/// tests can prove cache reuse makes zero scenario calls. Error queues inject
 /// executor infrastructure failures (e.g. `sandbox_never_started`).
+///
+/// Stream parity (Codex R4 P1 #7): production evidence scans only the stdout
+/// text of a [`RunOutcome`] — the Rust equivalent of gate.sh's `$job/out.<n>`
+/// tee file. `stderr` mirrors `$job/log.<n>` and must never feed the
+/// disjoint-flake / shared-failure decisions; the
+/// `stderr_only_disjoint_markers_...` and `stdout_disjoint_markers_...` tests
+/// pin that boundary.
 struct ScriptedExec {
     replies: BTreeMap<(bool, String), VecDeque<i32>>,
     stdouts: BTreeMap<(bool, String), VecDeque<String>>,
+    stderrs: BTreeMap<(bool, String), VecDeque<String>>,
     errors: BTreeMap<(bool, String), VecDeque<String>>,
     calls: Vec<(bool, String)>,
 }
@@ -25,18 +33,30 @@ impl ScriptedExec {
         Self {
             replies: BTreeMap::new(),
             stdouts: BTreeMap::new(),
+            stderrs: BTreeMap::new(),
             errors: BTreeMap::new(),
             calls: Vec::new(),
         }
     }
 
     fn push(&mut self, tree: RunTree, scenario: &str, code: i32, stdout: &str) {
+        self.push_full(tree, scenario, code, stdout, "");
+    }
+
+    /// Queue one scripted run with explicit stdout AND stderr streams. The
+    /// stderr queue is popped in lock-step with the code/stdout queues for
+    /// the same `(tree, scenario)` key.
+    fn push_full(&mut self, tree: RunTree, scenario: &str, code: i32, stdout: &str, stderr: &str) {
         let key = (matches!(tree, RunTree::Candidate), scenario.to_string());
         self.replies.entry(key.clone()).or_default().push_back(code);
         self.stdouts
-            .entry(key)
+            .entry(key.clone())
             .or_default()
             .push_back(stdout.to_string());
+        self.stderrs
+            .entry(key)
+            .or_default()
+            .push_back(stderr.to_string());
     }
 
     fn push_error(&mut self, tree: RunTree, scenario: &str, message: &str) {
@@ -75,10 +95,15 @@ impl ScenarioExecutor for ScriptedExec {
             .get_mut(&key)
             .and_then(VecDeque::pop_front)
             .unwrap_or_default();
+        let stderr = self
+            .stderrs
+            .get_mut(&key)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_default();
         Ok(RunOutcome {
             exit_code: code,
             stdout,
-            stderr: String::new(),
+            stderr,
             duration_ms: 12,
         })
     }
@@ -745,6 +770,80 @@ fn check_pair_1_1_disjoint_failed_names_is_flake_passed_without_base() {
     assert_eq!(out.exit_code, EXIT_OK);
     assert!(log_has(&out, "no test failed in both runs"));
     assert!(log_has(&out, "alpha_test alpha_other; then beta_test"));
+    let v = verdict_of(out);
+    assert_eq!(v.verdict, VerdictKind::Accepted);
+    assert_eq!(v.flakes, vec!["001.sh"]);
+    assert_eq!(v.passed, vec!["001.sh"]);
+    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 0);
+}
+
+#[test]
+fn check_pair_1_1_disjoint_markers_only_on_stderr_falls_to_base_and_rejects() {
+    // Codex R4 P1 #7 (stream parity): gate.sh's evidence helpers grep the tee
+    // file `$job/out.<n>` (scenario stdout); markers written only to stderr
+    // land solely in `$job/log.<n>` and are invisible to failure identity.
+    // Here both candidate runs exit 1 with disjoint `FAILED test_a` /
+    // `FAILED test_b` lines on STDERR and EMPTY stdout, so the pair is NOT
+    // the disjoint flake: exactly one base confirmation runs and passes
+    // (exit 0) -> the exact regression Rejected verdict, no flakes.
+    let req = single_scenario_req(ScenarioKind::Check, None, None);
+    let mut exec = ScriptedExec::new();
+    exec.push_full(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "",
+        "FAILED test_a: stderr-only first-run failure\n",
+    );
+    exec.push_full(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "",
+        "FAILED test_b: stderr-only second-run failure\n",
+    );
+    exec.push(RunTree::Base, "001.sh", 0, "");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_OK);
+    let v = verdict_of(out);
+    assert_eq!(v.verdict, VerdictKind::Rejected);
+    assert_eq!(
+        v.reason.as_deref(),
+        Some("regression: 001.sh fails on the candidate")
+    );
+    assert!(v.flakes.is_empty());
+    assert_eq!(v.passed, Vec::<String>::new());
+    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 1);
+    // If stderr were incorrectly joined into evidence, the disjoint markers
+    // would classify this pair as a flake (Accepted, 0 base calls) and the
+    // Rejected / one-base assertions above would fail.
+}
+
+#[test]
+fn check_pair_1_1_disjoint_markers_on_stdout_is_flake_without_base() {
+    // Codex R4 P1 #7 positive parity pin: the SAME disjoint `FAILED test_a` /
+    // `FAILED test_b` markers on STDOUT (the `out.<n>` stream gate.sh scans)
+    // produce the test-by-test flake classification: Accepted,
+    // `flakes == ["001.sh"]`, and ZERO base invocations.
+    let req = single_scenario_req(ScenarioKind::Check, None, None);
+    let mut exec = ScriptedExec::new();
+    exec.push(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "FAILED test_a: stdout first-run failure\n",
+    );
+    exec.push(
+        RunTree::Candidate,
+        "001.sh",
+        1,
+        "FAILED test_b: stdout second-run failure\n",
+    );
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_OK);
+    assert!(log_has(&out, "no test failed in both runs"));
     let v = verdict_of(out);
     assert_eq!(v.verdict, VerdictKind::Accepted);
     assert_eq!(v.flakes, vec!["001.sh"]);

@@ -386,6 +386,17 @@ fn gate_of(gate: &Path, controllers: &Path, resolved: Option<&Path>) -> Gate {
             gate.display()
         ));
     }
+    // Dot-prefixed entries directly under `controllers/` are controller
+    // internal state, never a controller tree: `.pins/` holds the R4 P1 #1
+    // GC pin markers (`<generation>.<pin-pid>`) and `.<name>.lock` files are
+    // the per-name flock files. A gate path rooted there must be skipped, not
+    // classified as a built generation or a controller (Codex R4 P2a).
+    if name.starts_with('.') {
+        return Gate::Skipped(format!(
+            "its gate {} is under {name}, controller-internal metadata (for example .pins/), not a controller",
+            gate.display()
+        ));
+    }
     let path = controllers.join(&name);
     let built = match fs::symlink_metadata(&path) {
         Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir(),
@@ -940,6 +951,55 @@ mod tests {
     }
 
     #[test]
+    fn gate_of_skips_dot_prefixed_pins_metadata_directory() {
+        // Codex R4 P2a (paired with R4 P1 #1): deploy/controller.sh keeps GC
+        // pin markers under `controllers/.pins/<generation>.<pin-pid>`. That
+        // internal metadata directory must be skipped by gate classification
+        // (never read as a controller or a built generation), while a normal
+        // current-controller symlink still classifies as its controller.
+        let base = std::env::temp_dir().join(format!(
+            "spawn-r4-pins-{}-{}",
+            std::process::id(),
+            super::super::super::random_hex(4).expect("random")
+        ));
+        let controllers = base.join("controllers");
+        let pins = controllers.join(".pins");
+        fs::create_dir_all(&pins).expect("mkdir .pins");
+        // One live-pin marker for a read-only generation (empty marker file).
+        write(
+            &pins,
+            "spawn-0123456789abcdef0123456789abcdef01234567.12345",
+            "",
+            0o644,
+        );
+        let gate_under_pins =
+            pins.join("spawn-0123456789abcdef0123456789abcdef01234567.12345/bin/spawn-gate");
+        match super::gate_of(&gate_under_pins, &controllers, None) {
+            super::Gate::Skipped(why) => assert!(
+                why.contains(".pins") || why.contains("metadata"),
+                "unexpected .pins skip reason: {why}"
+            ),
+            super::Gate::Controller(other) => {
+                panic!("expected Skipped for a gate under .pins, got Controller({other:?})")
+            }
+        }
+        // The dot-directory name is not a built generation name either.
+        assert!(!is_built_name(".pins"));
+        // A regular current-controller symlink is still classified normally.
+        symlink(
+            "spawn-0123456789abcdef0123456789abcdef01234567",
+            controllers.join("spawn"),
+        )
+        .expect("controller symlink");
+        let gate = controllers.join("spawn/bin/spawn-gate");
+        assert!(matches!(
+            super::gate_of(&gate, &controllers, None),
+            super::Gate::Controller(name) if name == "spawn"
+        ));
+        fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    #[test]
     fn the_tree_compare_names_every_kind_of_difference() {
         let base = std::env::temp_dir().join(format!(
             "spawn-198-compare-{}-{}",
@@ -1021,16 +1081,6 @@ mod tests {
             "the generated binary alone must not be drift"
         );
 
-        // A symlink (or any non-regular entry) at the same path is NOT the
-        // installed artifact: it stays in the compare and is reported as
-        // drift against the commit's tree (fail-closed).
-        fs::remove_file(live.join("bin/spawn-gate")).expect("remove regular gate");
-        symlink("../../etc/hosts", live.join("bin/spawn-gate")).expect("symlink at bin/spawn-gate");
-        let live_entries = entries(&live).expect("live entries with symlink");
-        assert!(
-            live_entries.contains_key("bin/spawn-gate"),
-            "a symlink at bin/spawn-gate must be compared, not allowlisted"
-        );
         // A symlink (or any non-regular entry) at the same path is NOT the
         // installed artifact: it stays in the compare and is reported as
         // drift against the commit's tree (fail-closed).

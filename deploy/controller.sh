@@ -40,19 +40,48 @@
 #                                  SPAWN_GATE, the missions' --gate and
 #                                  --backlog, spawn-maintenance's ExecStart);
 #   <name>.prev                    symlink to the generation before it.
+#   .pins/<generation-basename>.<pid>
+#                                  build->activate pin markers (Codex R4
+#                                  P1 #1). `build` writes one for every
+#                                  generation it prints, tagged with
+#                                  SPAWN_CONTROLLER_PIN_PID (the deploying
+#                                  process's PID; this script's $$ by
+#                                  default). While that PID is alive, gc and
+#                                  activate's cleanup keep the pinned
+#                                  generation even when it is neither current
+#                                  nor previous (the window between a
+#                                  pre-stop build and the cutover activate).
+#                                  `activate` removes the target's markers
+#                                  only after the atomic swap; gc prunes
+#                                  markers whose owner PID is dead. The
+#                                  restore drill treats `.pins/` as internal
+#                                  metadata, never a controller.
 #
 # build publishes one generation from a temporary directory with a single
-# rename: a half-built tree never has a final name. A same-commit build whose
-# supplied gate already matches an existing generation (the primary or a
-# <gate8> generation) prints that directory and changes nothing (idempotent).
-# When the primary exists but its gate is missing or mismatches, build
-# publishes a NEW <gate8> generation instead of touching the primary.
+# rename: a half-built tree never has a final name. The whole stage (root
+# included) is chmod a-w BEFORE the rename, so the published path is
+# read-only the instant it appears (Codex R4 P1 #3); reuse predicates test
+# the root mode bits with `find -perm /0222` (root-safe), never `[ -w ]`.
+# A same-commit build whose supplied gate already matches an existing
+# READ-ONLY generation reuses that exact path: the survivor scan covers the
+# primary <name>-<commit>, every <name>-<commit>-<gate8>[.g<N>] generation,
+# and prefers the active link, then <name>.prev, then the newest matching
+# survivor (Codex R4 P1 #2). The primary may already have been pruned by an
+# earlier switch while a content-addressed gate generation survives as
+# current/previous; the scan reuses it instead of recreating the primary.
+# When the primary exists but its gate is missing or mismatches (or its root
+# is writable and so cannot be a reuse target), build publishes a NEW
+# <gate8> generation instead of touching the primary.
 # activate points <name> at any built generation with one atomic symlink swap
-# (the generation it replaces becomes <name>.prev); switch is activate of the
-# primary <name>-<commit>; update builds and activates the printed directory.
+# (the generation it replaces becomes <name>.prev); switch resolves a commit
+# to the exact primary, then a <name>.prev whose .controller names it, then
+# the current link matching it, then the newest surviving
+# <name>-<commit>-* generation (Codex R4 P1 #2b); update builds and activates
+# the printed directory.
 # list enumerates a name's generations with their role and gate hash; verify
 # checks the active generation's .controller and strict bin/spawn-gate; gc
-# runs the reference/holder/judging-aware pruning that switch/activate run.
+# runs the stale-pin prune plus the reference/holder/judging/pin-aware
+# pruning that switch/activate run.
 #
 # What holds the previous controller keeps it. A reader resolves the symlink
 # once and then reads the directory, not the link: the integrator pins its
@@ -133,6 +162,11 @@ live=${SPAWN_LIVE:-$HOME/.local/share/spawn-rsi}
 tree=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 dir=$live/controllers
 deps=$live/deps
+# PID stamped into .pins/<generation>.<pid> markers. deploy.sh exports its own
+# long-lived PID so the pin protects the freshly built generation across the
+# pre-stop build -> cutover activate window; a standalone controller invocation
+# defaults to this process (whose marker is stale once the invocation exits).
+pin_pid=${SPAWN_CONTROLLER_PIN_PID:-$$}
 
 usage() { die "usage: deploy/controller.sh build|update <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>] | activate <name> <built-directory> | switch <name> <commit> | list <name> | verify <name> | gc <name> | deps <name> <git-dir> <commit> | deps-prune <name> | path <name>"; }
 
@@ -418,6 +452,156 @@ generation_target() {
   die "cannot allocate a free generation name for $name-$commit with gate $gate8 under $dir"
 }
 
+# generation_readonly <dir>: a published generation root has no write bit set
+# for any class. build chmod a-w's the root BEFORE the atomic rename, so this
+# holds the instant the generation appears. `[ ! -w ]` is unreliable for the
+# root user (root bypasses mode bits), so inspect the mode with find's
+# /0222 (any of owner/group/other write bits) instead (Codex R4 P1 #3).
+generation_readonly() {
+  local g=$1
+  [ -d "$g" ] || return 1
+  [ "$(find "$g" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ]
+}
+
+# generation_complete <dir> <commit>: a reusable published generation of
+# <commit>: its .controller names the full commit AND its root is read-only.
+# A writable directory that merely carries a .controller (a synthetic fixture,
+# a tampered or half-repaired tree) is never a reuse target.
+generation_complete() {
+  local g=$1 commit=$2
+  [ -f "$g/.controller" ] || return 1
+  [ "$(cat "$g/.controller" 2>/dev/null)" = "$commit" ] || return 1
+  generation_readonly "$g"
+}
+
+# generation_gate_ok <dir> <gate-bin>: for a non-empty supplied gate the
+# generation's installed gate must be the strict regular non-symlink
+# executable with exactly the supplied bytes (installed_gate_matches); for
+# an empty gate-bin (the 4-arg build form) any complete generation is a
+# valid reuse candidate.
+generation_gate_ok() {
+  local g=$1 gate_bin=$2
+  if [ -z "$gate_bin" ]; then
+    return 0
+  fi
+  installed_gate_matches "$g" "$gate_bin"
+}
+
+# write_pin <generation-dir>: stamp a build->activate pin marker for the
+# generation under $dir/.pins, named <generation-basename>.<pin_pid>. The
+# caller holds the per-name flock. Every successful build emission calls this,
+# including reuse paths, because the deploying process still needs the
+# generation protected until its activate (Codex R4 P1 #1).
+write_pin() {
+  local target=$1 pdir base marker
+  pdir=$dir/.pins
+  mkdir -p "$pdir"
+  base=${target##*/}
+  marker=$pdir/$base.$pin_pid
+  printf 'pin-pid=%s\ngeneration=%s\n' "$pin_pid" "$base" >"$marker"
+}
+
+# clear_pins <generation-basename>: remove every pin marker for a generation
+# (any owner PID). Called by activate only AFTER the atomic symlink swap.
+clear_pins() {
+  local base=$1 marker
+  for marker in "$dir/.pins/$base".*; do
+    [ -e "$marker" ] || [ -L "$marker" ] || continue
+    rm -f -- "$marker"
+  done
+}
+
+# prune_pins: delete pin markers whose owner PID is dead. Marker names are
+# <generation-basename>.<pid>; the PID is the segment after the LAST dot
+# (generation basenames may themselves end in `.g<N>`). Unknown/non-numeric
+# marker names are left alone. Runs under the per-name lock from cleanup, so
+# both gc and activate sweep stale pins (Codex R4 P1 #1).
+prune_pins() {
+  local pdir marker name pid
+  pdir=$dir/.pins
+  [ -d "$pdir" ] || return 0
+  for marker in "$pdir"/*; do
+    [ -e "$marker" ] || [ -L "$marker" ] || continue
+    name=${marker##*/}
+    pid=${name##*.}
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f -- "$marker"
+      say "pruned stale pin $name: owner pid $pid is no longer alive"
+    fi
+  done
+}
+
+# pin_live_for <generation-basename>: succeeds when at least one marker for
+# the generation names a live owner PID. A marker whose PID is dead is stale
+# and does not protect the generation (prune_pins removes it).
+pin_live_for() {
+  local base=$1 marker name pid
+  for marker in "$dir/.pins/$base".*; do
+    [ -e "$marker" ] || [ -L "$marker" ] || continue
+    name=${marker##*/}
+    pid=${name#"$base."}
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    if kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# find_surviving_generation <name> <commit> <gate-bin>: print the basename of
+# the best surviving complete read-only generation of <commit> that satisfies
+# the gate request, or nothing when none exists. Preference (Codex R4 P1 #2a):
+#   1. the current <name> link target;
+#   2. the <name>.prev link target;
+#   3. the newest matching <name>-<commit> / <name>-<commit>-<gate8>[.g<N>]
+#      survivor (root mtime orders publish time).
+# This is what lets a same-commit rebuild reuse a content-addressed gate
+# generation after the plain primary was pruned, instead of recreating the
+# primary.
+find_surviving_generation() {
+  local name=$1 commit=$2 gate_bin=$3
+  local current="" prev="" base entry mt best="" best_mtime=0
+  [ -L "$dir/$name" ] && current=$(readlink "$dir/$name")
+  [ -L "$dir/$name.prev" ] && prev=$(readlink "$dir/$name.prev")
+  if [ -n "$current" ] && generation_complete "$dir/$current" "$commit" &&
+    generation_gate_ok "$dir/$current" "$gate_bin"; then
+    printf '%s\n' "$current"
+    return 0
+  fi
+  if [ -n "$prev" ] && [ "$prev" != "$current" ] &&
+    generation_complete "$dir/$prev" "$commit" &&
+    generation_gate_ok "$dir/$prev" "$gate_bin"; then
+    printf '%s\n' "$prev"
+    return 0
+  fi
+  for entry in "$dir/$name-$commit" "$dir/$name-$commit"-*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base=${entry##*/}
+    if [ "$base" != "$name-$commit" ] &&
+      ! [[ $base =~ ^"$name-$commit"-[0-9a-f]{8}(\.g[0-9]+)?$ ]]; then
+      continue
+    fi
+    generation_complete "$entry" "$commit" || continue
+    generation_gate_ok "$entry" "$gate_bin" || continue
+    mt=$(stat -c %Y -- "$entry" 2>/dev/null || printf '0')
+    if [ "$mt" -ge "$best_mtime" ]; then
+      best_mtime=$mt
+      best=$base
+    fi
+  done
+  [ -n "$best" ] && printf '%s\n' "$best"
+  return 0
+}
+
+# newest_commit_generation <name> <commit>: the newest surviving complete
+# read-only <name>-<commit>-* gate generation (the switch resolver's last
+# resort after the exact primary and the current/previous links). Prints the
+# basename or nothing.
+newest_commit_generation() {
+  find_surviving_generation "$1" "$2" ""
+}
+
 # build <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]: prints the directory.
 build() {
   local name=$1 git_dir=$2 commit=$3 modules=${4-} gate_bin=${5-}
@@ -441,31 +625,52 @@ build() {
   # live pointer keep using the intact old tree for the whole rebuild (Codex
   # R3 P1 #2).
   local target=""
+  # Codex R4 P1 #2a: first look for ANY surviving complete read-only
+  # generation of this commit that already satisfies the request (active ->
+  # .prev -> newest matching). The plain primary may already have been pruned
+  # by later switches while a content-addressed <commit>-<gate8> generation
+  # survives as current/previous; reusing it avoids recreating the primary
+  # (and any duplicate/`.prev` rotation).
+  local reused
+  reused=$(find_surviving_generation "$name" "$commit" "$gate_bin")
+  if [ -n "$reused" ]; then
+    if [ "$reused" = "$name-$commit" ]; then
+      if [ -n "$gate_bin" ]; then
+        say "$name-$commit is already built with the supplied bin/spawn-gate"
+      else
+        say "$name-$commit is already built"
+      fi
+    else
+      say "$reused is already built with the supplied bin/spawn-gate"
+    fi
+    write_pin "$dir/$reused"
+    printf '%s\n' "$dir/$reused"
+    return
+  fi
+  # No reusable survivor. Resolve the publish target. When the plain primary
+  # path carries a .controller naming this commit it is the existing primary:
+  # a gate request its read-only bytes do not satisfy publishes a NEW
+  # content-addressed generation beside it and never mutates the primary
+  # (Codex R3 P1 #2). A writable primary root cannot be a reuse target (R4
+  # P1 #3); the same fresh-generation path publishes a proper read-only tree
+  # and leaves the anomalous directory untouched.
   if [ -f "$final/.controller" ] && [ "$(cat "$final/.controller")" = "$commit" ]; then
     if [ -z "$gate_bin" ]; then
-      say "$name-$commit is already built"
-      printf '%s\n' "$final"
-      return
-    fi
-    # A same-commit build that now supplies <gate-bin> must not take the
-    # plain "already built" return: a first 4-arg build (or an older deploy)
-    # has no bin/spawn-gate, and a rebuilt binary for the same commit may
-    # differ. Reuse the primary only when its installed gate is the strict
-    # regular non-symlink executable with the exact supplied SHA-256.
-    if installed_gate_matches "$final" "$gate_bin"; then
-      say "$name-$commit is already built with the supplied bin/spawn-gate"
-      printf '%s\n' "$final"
-      return
+      die "$final has the commit's .controller but no read-only root to reuse: look at it and remove or repair it"
     fi
     target=$(generation_target "$name" "$commit" "$gate_bin")
-    if [ -f "$target/.controller" ] && installed_gate_matches "$target" "$gate_bin"; then
+    if [ -f "$target/.controller" ] && installed_gate_matches "$target" "$gate_bin" &&
+      generation_readonly "$target"; then
       say "$(basename "$target") is already built with the supplied bin/spawn-gate"
+      write_pin "$target"
       printf '%s\n' "$target"
       return
     fi
-    say "$name-$commit exists but its bin/spawn-gate is missing, not a regular non-symlink executable, or differs from the supplied gate: publishing fresh generation $(basename "$target") while keeping $name-$commit intact"
+    say "$name-$commit exists but its bin/spawn-gate is missing, not a regular non-symlink executable, differs from the supplied gate, or its root is writable: publishing fresh generation $(basename "$target") while keeping $name-$commit intact"
   else
-    [ ! -e "$final" ] || die "$final exists but is not a complete controller (no .controller naming $commit): look at it and remove it"
+    if [ -e "$final" ] || [ -L "$final" ]; then
+      die "$final exists but is not a complete controller (no .controller naming $commit): look at it and remove it"
+    fi
     target=$final
   fi
   local sha
@@ -500,16 +705,22 @@ build() {
   fi
   printf '%s\n' "$commit" >"$tmp/.controller"
   if [ -n "$sha" ]; then printf '%s\n' "$sha" >"$tmp/.deps"; fi
+  # Codex R4 P1 #3: make the whole stage — the staging root included —
+  # read-only BEFORE the rename. The rename needs write+execute only on the
+  # parent directory ($dir), never on $tmp itself; the EXIT trap's
+  # remove_tree re-adds u+w to the stage before rm. There is therefore no
+  # post-rename writable window and no post-mv chmod a-w pass: the target
+  # root already has zero write bits when build prints it, which is exactly
+  # what generation_readonly tests.
   set_mode "$tmp" a-w
-  chmod u+w "$tmp" # the rename below needs only the parent; this keeps rm simple
   # One rename publishes the complete generation at its final name. The
   # target is guaranteed absent (the primary for a first build, or a fresh
   # generation name from generation_target); no live directory is ever
   # renamed or removed here, so a killed build leaves only the EXIT-trapped
   # stage and the generations readers are already using.
   mv -T "$tmp" "$target"
-  chmod a-w "$target"
   trap - EXIT
+  write_pin "$target"
   if [ "$target" = "$final" ]; then
     say "built $name-$commit"
   else
@@ -555,6 +766,11 @@ activate() {
     mv -T "$dir/.$name.new" "$dir/$name"
     say "$name -> $target${current:+ (was $current)}"
   fi
+  # The pointer now names the target: only after the atomic swap may its
+  # build->activate pin markers be cleared (Codex R4 P1 #1). Markers of every
+  # owner PID for this generation are removed; pins for OTHER generations
+  # stay and keep them protected through cleanup below.
+  clear_pins "$target"
   cleanup "$name"
   local sha=''
   if [ -f "$dir/$target/.deps" ]; then sha=$(cat "$dir/$target/.deps"); fi
@@ -562,18 +778,46 @@ activate() {
   deps_prune "$name"
 }
 
-# switch <name> <commit>: activate the primary generation <name>-<commit>.
+# switch <name> <commit>: point <name> at a generation of the full commit,
+# resolving the commit to the best surviving path (Codex R4 P1 #2b):
+#   1. the exact primary <name>-<commit>;
+#   2. <name>.prev when its .controller names <commit> (the previous pointer
+#      may name a content-addressed gate generation whose primary was GC'd);
+#   3. the current <name> link target when its .controller names <commit>;
+#   4. the newest surviving read-only <name>-<commit>-<gate8>[.g<N>] gen.
+# Fails when no generation of the commit survives; the controller stays put.
 switch() {
-  local name=$1 commit=$2
+  local name=$1 commit=$2 target="" prev_base cur_base
   valid_name "$name"
   [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "switch takes a full commit id, not $commit"
-  activate "$name" "$name-$commit"
+  lock "$name"
+  local primary=$name-$commit
+  if generation_complete "$dir/$primary" "$commit"; then
+    target=$primary
+  elif [ -L "$dir/$name.prev" ] && prev_base=$(readlink "$dir/$name.prev") &&
+    generation_complete "$dir/$prev_base" "$commit"; then
+    target=$prev_base
+  elif [ -L "$dir/$name" ] && cur_base=$(readlink "$dir/$name") &&
+    generation_complete "$dir/$cur_base" "$commit"; then
+    target=$cur_base
+  else
+    target=$(newest_commit_generation "$name" "$commit")
+  fi
+  [ -n "$target" ] ||
+    die "no built generation of $name for commit $commit (build it with deploy/controller.sh build $name <git-dir> $commit)"
+  activate "$name" "$target"
 }
 
 cleanup() {
-  local name=$1 keep_current keep_prev="" entry base
-  keep_current=$(readlink "$dir/$name")
-  [ -L "$dir/$name.prev" ] && keep_prev=$(readlink "$dir/$name.prev")
+  local name=$1 keep_current="" keep_prev="" entry base
+  # A gc may run for a name that has a built generation but no active pointer
+  # yet (the build->activate pin window, Codex R4 P1 #1): readlink on the
+  # absent link must yield an empty keep-set, not abort under set -e.
+  [ -L "$dir/$name" ] && keep_current=$(readlink "$dir/$name") || true
+  [ -L "$dir/$name.prev" ] && keep_prev=$(readlink "$dir/$name.prev") || true
+  # Sweep dead-owner pin markers first (gc and activate paths both run
+  # cleanup under the per-name lock); live pins then protect their gens.
+  prune_pins
   for entry in "$dir/$name"-* "$dir/.$name"-*.tmp.*; do
     [ -e "$entry" ] || continue
     base=${entry##*/}
@@ -587,6 +831,10 @@ cleanup() {
     *) continue ;;
     esac
     [ "$base" = "$keep_current" ] || [ "$base" = "$keep_prev" ] && continue
+    if pin_live_for "$base"; then
+      say "kept $base: a build->activate pin names a live deployment pid"
+      continue
+    fi
     if in_use "$entry"; then
       say "kept $base: a process still uses it"
       continue

@@ -26,6 +26,18 @@
 # and previous controllers remain otherwise; a leftover half build is
 # removed; build and switch run again change nothing.
 #
+# R4 regressions (Codex R4 P1 #1-#3): build stamps
+# .pins/<generation-basename>.<deploy-pid> markers so a staged generation
+# survives gc while the deploying PID is alive; activate clears the target's
+# markers only after the atomic swap; dead-PID markers are pruned. A fresh
+# publication has every root write bit cleared BEFORE the rename, and reuse
+# requires the root to pass `find -perm /0222` (a writable directory carrying
+# .controller is never reused). Same-commit gate generations survive the
+# primary's GC via the active -> .prev -> newest-matching survivor scan, and
+# switch resolves a commit through primary -> .prev(.controller match) ->
+# current -> newest <name>-<commit>-<gate8> generation, failing closed when
+# nothing survives.
+#
 # TEST_CONTROLLER_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
 
@@ -561,11 +573,22 @@ check "only the current and the previous remain" \
   [ "$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -name 'spawn-*' | sort | tr '\n' ' ')" = "$(printf './spawn-%s ./spawn-%s ' "$C" "$D" | tr ' ' '\n' | sort | grep . | tr '\n' ' ')" ]
 
 echo "== run again"
-before=$(cd "$dir" && ls -la --time-style=+%s.%N)
+# The internal .pins/ directory (R4 P1 #1) gets a marker created and removed
+# by every build->activate pair, so its mtime churns even on a pure reuse;
+# exclude that one internal entry from the byte-exact directory snapshot.
+snapshot_controllers() {
+  local listing
+  listing=$(cd "$dir" && ls -la --time-style=+%s.%N)
+  # The internal .pins/ directory (R4 P1 #1) gets a marker created and removed
+  # by every build->activate pair, so its mtime churns even on a pure reuse;
+  # exclude that one internal entry from the byte-exact directory snapshot.
+  printf '%s\n' "$listing" | grep -v -E ' \.pins$'
+}
+before=$(snapshot_controllers)
 ctl update spawn "$git_dir" "$C" "$modules" 2>"$scratch/err" >/dev/null
 check "says it is built and current" \
   bash -c 'grep -q "spawn-$2 is already built" "$1" && grep -q "spawn is already spawn-$2" "$1"' _ "$scratch/err" "$C"
-check "nothing changed" [ "$before" = "$(cd "$dir" && ls -la --time-style=+%s.%N)" ]
+check "nothing changed" [ "$before" = "$(snapshot_controllers)" ]
 
 echo "== another name beside it"
 ctl update supply-pa "$git_dir" "$B" 2>/dev/null >/dev/null
@@ -674,6 +697,201 @@ four=$(sha_of "lockfile v4")
 check "a tree pnpm imported as hardlinks is refused" [ "$status" -ne 0 ]
 check "says why" grep -q "hardlinked outside it" "$scratch/err"
 check "and leaves nothing behind" [ ! -e "$deps_dir/supply-pa/$four" ]
+
+echo
+echo "== R4 P1 #1/#2/#3: pin lifecycle, read-only publication, survivor reuse"
+# Isolated R4 scratch repo and controller names: these scenarios must not
+# perturb the shared spawn/supply-pa state machine above. The R4 commits carry
+# no root pnpm-lock.yaml, so build never requires a deps tree.
+r4src=$scratch/r4src
+git init -q "$r4src"
+r4commit() { # r4commit <label> -> full commit sha on stdout
+  mkdir -p "$r4src/rsi/scenarios"
+  echo "$1" >"$r4src/rsi/scenarios/which"
+  git -C "$r4src" add -A
+  git -C "$r4src" -c user.name=t -c user.email=t@t commit -q -m "$1"
+  git -C "$r4src" rev-parse HEAD
+}
+R4A=$(r4commit R4-A)
+R4B=$(r4commit R4-B)
+R4D=$(r4commit R4-D)
+r4git=$r4src/.git
+mkdir -p "$dir"
+
+# Three distinct gate byte sets -> three distinct content-addressed gate8.
+r4g0=$scratch/r4-gate-g0
+cat >"$r4g0" <<'SH'
+#!/bin/sh
+printf 'r4-gate-G0-bytes\n'
+exit 0
+SH
+chmod 0755 "$r4g0"
+r4g1=$scratch/r4-gate-g1
+cat >"$r4g1" <<'SH'
+#!/bin/sh
+printf 'r4-gate-G1-bytes\n'
+exit 0
+SH
+chmod 0755 "$r4g1"
+r4g2=$scratch/r4-gate-g2
+cat >"$r4g2" <<'SH'
+#!/bin/sh
+printf 'r4-gate-G2-bytes\n'
+exit 0
+SH
+chmod 0755 "$r4g2"
+r4g08=$(sha256sum "$r4g0" | awk '{ print substr($1, 1, 8) }')
+r4g18=$(sha256sum "$r4g1" | awk '{ print substr($1, 1, 8) }')
+r4g28=$(sha256sum "$r4g2" | awk '{ print substr($1, 1, 8) }')
+check "R4 fixture gate hashes are distinct" \
+  bash -c '[ "$1" != "$2" ] && [ "$2" != "$3" ] && [ "$1" != "$3" ]' _ "$r4g08" "$r4g18" "$r4g28"
+
+echo "-- R4 P1 #3a: a fresh publication is read-only the instant it appears"
+r4ro_gen=$dir/r4ro-$R4A
+r4ro_out=$(ctl build r4ro "$r4git" "$R4A" "" "$r4g0" 2>"$scratch/r4-ro-err")
+check "R4#3a build prints the primary generation" [ "$r4ro_out" = "$r4ro_gen" ]
+check "R4#3a the root has no write bits (find -perm /0222 count 0)" \
+  [ "$(find "$r4ro_gen" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ]
+check "R4#3a the root refuses a new file even for its owner" \
+  bash -c '! touch "$1/.r4-write-probe" 2>/dev/null' _ "$r4ro_gen"
+check "R4#3a a tracked file has no write bits" \
+  [ "$(find "$r4ro_gen/rsi/scenarios/which" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ]
+check "R4#3a the installed gate is mode 0555" [ "$(stat -c %a -- "$r4ro_gen/bin/spawn-gate")" = "555" ]
+check "R4#3a the installed gate is a regular non-symlink executable" \
+  bash -c '[ ! -L "$1" ] && [ -f "$1" ] && [ -x "$1" ]' _ "$r4ro_gen/bin/spawn-gate"
+check "R4#3a the installed gate runs its own bytes" \
+  [ "$("$r4ro_gen/bin/spawn-gate" 2>/dev/null)" = "r4-gate-G0-bytes" ]
+check "R4#3a the marker names the commit" [ "$(cat "$r4ro_gen/.controller")" = "$R4A" ]
+
+echo "-- R4 P1 #3b: a writable directory carrying .controller is never reused"
+r4rw_primary=$dir/r4rw-$R4B
+mkdir -p "$r4rw_primary/bin"
+printf '%s\n' "$R4B" >"$r4rw_primary/.controller"
+cp -- "$r4g2" "$r4rw_primary/bin/spawn-gate"
+chmod 0755 -- "$r4rw_primary/bin/spawn-gate"
+check "R4#3b fixture primary root is writable" \
+  [ "$(find "$r4rw_primary" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -ge 1 ]
+r4rw_gen=$dir/r4rw-$R4B-$r4g28
+r4rw_out=$(ctl build r4rw "$r4git" "$R4B" "" "$r4g2" 2>"$scratch/r4-rw-err")
+check "R4#3b build prints the read-only content-addressed generation" [ "$r4rw_out" = "$r4rw_gen" ]
+check "R4#3b the new generation root is read-only" \
+  [ "$(find "$r4rw_gen" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ]
+check "R4#3b the writable synthetic primary was not reused or mutated" \
+  bash -c '[ "$(find "$1" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -ge 1 ] && [ "$(cat "$1/.controller")" = "$2" ] && cmp -s "$3" "$1/bin/spawn-gate"' \
+    _ "$r4rw_primary" "$R4B" "$r4g2"
+check "R4#3b the build says it publishes fresh beside the writable primary" \
+  grep -q "publishing fresh generation r4rw-$R4B-$r4g28" "$scratch/r4-rw-err"
+
+echo "-- R4 P1 #1: live pins protect staged generations; activate clears; dead pins prune"
+r4pin_gen=$dir/r4pin-$R4A
+sleep 300 &
+r4pin_owner=$!
+holders+=("$r4pin_owner")
+SPAWN_CONTROLLER_PIN_PID=$r4pin_owner ctl build r4pin "$r4git" "$R4A" "" "$r4g0" \
+  >"$scratch/r4-pin-build-out" 2>"$scratch/r4-pin-build-err"
+r4pin_out=$(cat "$scratch/r4-pin-build-out")
+pin_marker=$dir/.pins/r4pin-$R4A.$r4pin_owner
+check "R4#1 pinned build prints the primary generation" [ "$r4pin_out" = "$r4pin_gen" ]
+check "R4#1 build writes .pins/<generation>.<pin-pid>" [ -f "$pin_marker" ]
+check "R4#1 marker records the owner pid" grep -q "pin-pid=$r4pin_owner" "$pin_marker"
+check "R4#1 marker records the generation basename" grep -q "^generation=r4pin-$R4A$" "$pin_marker"
+ctl gc r4pin 2>"$scratch/r4-pin-gc-live"
+check "R4#1 gc preserves the live-pinned staged generation" [ -d "$r4pin_gen" ]
+check "R4#1 gc preserves the live pin marker" [ -f "$pin_marker" ]
+check "R4#1 gc logs the live-pin keep" \
+  grep -q "kept r4pin-$R4A: a build->activate pin names a live deployment pid" "$scratch/r4-pin-gc-live"
+ctl activate r4pin "$r4pin_gen" 2>"$scratch/r4-pin-act"
+check "R4#1 activate points r4pin at the pinned generation" \
+  [ "$(readlink "$dir/r4pin")" = "r4pin-$R4A" ]
+check "R4#1 activate clears the target pin marker after the swap" [ ! -e "$pin_marker" ]
+sleep 0.05 &
+r4dead=$!
+wait "$r4dead" 2>/dev/null || true
+r4dead_marker=$dir/.pins/r4pin-deadgen-$R4B.$r4dead
+printf 'pin-pid=%s\ngeneration=r4pin-deadgen-%s\n' "$r4dead" "$R4B" >"$r4dead_marker"
+ctl gc r4pin 2>"$scratch/r4-pin-gc-dead"
+check "R4#1 gc prunes a dead-PID stale pin marker" [ ! -e "$r4dead_marker" ]
+check "R4#1 gc logs the stale pin prune" \
+  grep -q "pruned stale pin r4pin-deadgen-$R4B.$r4dead: owner pid $r4dead is no longer alive" "$scratch/r4-pin-gc-dead"
+kill "$r4pin_owner" 2>/dev/null || true
+
+echo "-- R4 P1 #2: A(G0 primary) -> B(G1) -> C(G2), primary GC, survivor reuse, switch"
+sA=$R4A
+sD=$R4D
+s_primary=$dir/r4surv-$sA
+s_B=$dir/r4surv-$sA-$r4g18
+s_C=$dir/r4surv-$sA-$r4g28
+s_D=$dir/r4surv-$sD
+r4g2_sha=$(sha256sum "$r4g2" | awk '{ print $1 }')
+
+r4surv_out=$(ctl build r4surv "$r4git" "$sA" "" "$r4g0" 2>"$scratch/r4-s-1")
+check "R4#2 step1 G0 build prints primary A" [ "$r4surv_out" = "$s_primary" ]
+ctl activate r4surv "$s_primary" 2>"$scratch/r4-s-actA"
+check "R4#2 step1 activate A: current=A and no prev" \
+  bash -c '[ "$(readlink "$1/r4surv")" = "$2" ] && [ ! -L "$1/r4surv.prev" ]' _ "$dir" "r4surv-$sA"
+
+r4surv_out=$(ctl build r4surv "$r4git" "$sA" "" "$r4g1" 2>"$scratch/r4-s-2")
+check "R4#2 step2 G1 rebuild prints content-addressed B" [ "$r4surv_out" = "$s_B" ]
+check "R4#2 step2 B carries G1 bytes" cmp -s "$r4g1" "$s_B/bin/spawn-gate"
+ctl activate r4surv "$s_B" 2>"$scratch/r4-s-actB"
+check "R4#2 step2 activate B: current=B, prev=A" \
+  bash -c '[ "$(readlink "$1/r4surv")" = "$2" ] && [ "$(readlink "$1/r4surv.prev")" = "$3" ]' \
+    _ "$dir" "r4surv-$sA-$r4g18" "r4surv-$sA"
+check "R4#2 step2 primary A survives as .prev" [ -d "$s_primary" ]
+
+r4surv_out=$(ctl build r4surv "$r4git" "$sA" "" "$r4g2" 2>"$scratch/r4-s-3")
+check "R4#2 step3 G2 rebuild prints content-addressed C" [ "$r4surv_out" = "$s_C" ]
+check "R4#2 step3 C carries G2 bytes" cmp -s "$r4g2" "$s_C/bin/spawn-gate"
+ctl activate r4surv "$s_C" 2>"$scratch/r4-s-actC"
+check "R4#2 step3 activate C: current=C, prev=B" \
+  bash -c '[ "$(readlink "$1/r4surv")" = "$2" ] && [ "$(readlink "$1/r4surv.prev")" = "$3" ]' \
+    _ "$dir" "r4surv-$sA-$r4g28" "r4surv-$sA-$r4g18"
+check "R4#2 step3 primary A is GCd once C is current and B is prev" [ ! -e "$s_primary" ]
+check "R4#2 step3 B retained as .prev" [ -d "$s_B" ]
+check "R4#2 step3 C retained as current" [ -d "$s_C" ]
+
+r4surv_out=$(ctl build r4surv "$r4git" "$sA" "" "$r4g2" 2>"$scratch/r4-s-4")
+check "R4#2 step4 G2 rebuild after primary GC reuses surviving C" [ "$r4surv_out" = "$s_C" ]
+check "R4#2 step4 reuse is announced" \
+  grep -q "r4surv-$sA-$r4g28 is already built with the supplied bin/spawn-gate" "$scratch/r4-s-4"
+check "R4#2 step4 no primary A is recreated" [ ! -e "$s_primary" ]
+check "R4#2 step4 no .g<N> duplicate of C appears" \
+  [ -z "$(find "$dir" -maxdepth 1 -name "r4surv-$sA-$r4g28.g*" -print -quit 2>/dev/null)" ]
+
+ctl activate r4surv "$s_C" 2>"$scratch/r4-s-actC2"
+check "R4#2 step5 re-activate C leaves .prev=B" \
+  bash -c '[ "$(readlink "$1/r4surv")" = "$2" ] && [ "$(readlink "$1/r4surv.prev")" = "$3" ]' \
+    _ "$dir" "r4surv-$sA-$r4g28" "r4surv-$sA-$r4g18"
+
+r4surv_out=$(ctl build r4surv "$r4git" "$sD" "" 2>"$scratch/r4-s-5")
+check "R4#2 step6 D 4-arg build prints primary D" [ "$r4surv_out" = "$s_D" ]
+ctl activate r4surv "$s_D" 2>"$scratch/r4-s-actD"
+check "R4#2 step6 activate D: current=D, prev=C" \
+  bash -c '[ "$(readlink "$1/r4surv")" = "$2" ] && [ "$(readlink "$1/r4surv.prev")" = "$3" ]' \
+    _ "$dir" "r4surv-$sD" "r4surv-$sA-$r4g28"
+check "R4#2 step6 B is pruned once C is prev and D current" [ ! -e "$s_B" ]
+check "R4#2 step6 C survives as .prev" [ -d "$s_C" ]
+
+ctl switch r4surv "$sA" 2>"$scratch/r4-s-switchA"
+check "R4#2 step7 switch to A resolves via .prev=C" \
+  [ "$(readlink "$dir/r4surv")" = "r4surv-$sA-$r4g28" ]
+check "R4#2 step7 after switch D becomes .prev" \
+  [ "$(readlink "$dir/r4surv.prev")" = "r4surv-$sD" ]
+ctl verify r4surv >"$scratch/r4-s-verify" 2>&1
+check "R4#2 step7 verify names C and commit A" \
+  grep -q "verify r4surv -> r4surv-$sA-$r4g28 commit=$sA gate-sha256=" "$scratch/r4-s-verify"
+check "R4#2 step7 verify hashes the exact G2 bytes" \
+  grep -q "$r4g2_sha" "$scratch/r4-s-verify"
+
+set +e
+ctl switch r4surv "$R4B" 2>"$scratch/r4-s-switchB-bad"
+r4bad_status=$?
+set -e
+check "R4#2 step8 switch to a commit with no surviving generation fails" [ "$r4bad_status" -ne 0 ]
+check "R4#2 step8 failed switch leaves current on C" \
+  [ "$(readlink "$dir/r4surv")" = "r4surv-$sA-$r4g28" ]
+check "R4#2 step8 failure names the missing generation" \
+  grep -q "no built generation of r4surv for commit $R4B" "$scratch/r4-s-switchB-bad"
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-controller: all passed"; else

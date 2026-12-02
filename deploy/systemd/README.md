@@ -916,6 +916,20 @@ integrator resolves the symlink once per step (gate and scenarios), so a gate
 runs on one commit's files even across a switch. `deploy/test-controller.sh`
 tests the switch (scratch directories only).
 
+Between a deploy's pre-stop build and its cutover activate, the built
+generation is pinned by a marker in
+`controllers/.pins/<generation-basename>.<deploy-pid>`: while that PID is
+alive, `gc` and activate's cleanup keep the pinned generation even when it
+is neither current nor previous; activate removes the marker only after the
+atomic symlink swap, and `gc` prunes markers whose owner PID is dead. The
+restore drill classifies `.pins/` as internal metadata. `switch <name>
+<commit>` resolves a commit to the exact `<name>-<commit>` primary, then a
+`<name>.prev` whose `.controller` names the commit (so a rollback to a
+commit whose primary was pruned still lands on the surviving gate
+generation), then the matching current link, then the newest surviving
+`<name>-<commit>-<gate8>` generation; it fails when nothing of the commit
+survives.
+
 | Controller | Commit | Read by | Moved by |
 | --- | --- | --- | --- |
 | `spawn` | the deployed commit (the missions repo's `main` after a deploy) | `spawn-integrate` (`SPAWN_GATE`), `spawn-maintenance`, mission 4's `--gate .../rsi/scenarios` and `--backlog .../rsi/backlog` | `deploy/deploy.sh`, with the install |
