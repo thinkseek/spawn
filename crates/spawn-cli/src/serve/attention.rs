@@ -3360,4 +3360,185 @@ Baked for 41s · done 8:53 PM";
             "a Said with no human line projects null human: {question}"
         );
     }
+
+    /// R4 acceptance (issue #443 round 4, tail-cap ordering): a latest-turn
+    /// reply longer than [`spawn_core::observe::reply::REPLY_CHARS`] where
+    /// the `X-Api-Key: demotail` header straddles the 16 KiB boundary from
+    /// the end (the raw last-16384 cut would start exactly at the secret's
+    /// first byte, dropping the header name and leaving `demotail` as a
+    /// bare word the redactor no longer recognizes). `question()` must
+    /// redact the WHOLE turn first and only then tail-cap, so the raw secret
+    /// never reaches `supervisor.question.text`.
+    #[test]
+    fn qa_r4_question_redacts_before_16k_tail_straddle() {
+        use spawn_core::observe::reply::REPLY_CHARS;
+        let at = "2026-12-02T12:00:00.000Z";
+        // `X-Api-Key: ` is 11 chars; placing the cut (len - 16384) at index
+        // 11 puts it exactly on the `d` of `demotail`. The newline separates
+        // the header line from the long ordinary padding.
+        let header = "X-Api-Key: demotail";
+        let padding = "Q".repeat(16_375);
+        let reply = format!("{header}\n{padding}");
+        assert_eq!(reply.chars().count(), 16_395);
+        assert_eq!(reply.chars().count() - REPLY_CHARS, 11);
+
+        let transcript = [
+            line("user", &json!("supervisor, status?"), at),
+            line("assistant", &json!(reply.clone()), at),
+        ]
+        .concat();
+        let parsed = said(transcript.as_bytes());
+        // The new `said()` accumulates the whole latest turn unclipped.
+        let raw_reply = parsed.reply.clone().expect("the latest reply");
+        assert_eq!(
+            raw_reply.chars().count(),
+            16_395,
+            "said() must not pre-clip"
+        );
+        assert!(
+            raw_reply.contains("demotail"),
+            "fixture must genuinely carry the secret"
+        );
+
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let question = question(supervisor, observation, &turn, Some(&parsed));
+        let text = question["text"].as_str().expect("question text");
+
+        // The mandated invariant: the straddling secret is absent from the
+        // projected (tail-capped, already-redacted) text and from the whole
+        // question JSON.
+        assert!(
+            !text.contains("demotail"),
+            "straddling secret survived in question text: {text:?}"
+        );
+        assert!(
+            !question.to_string().contains("demotail"),
+            "straddling secret survived in question JSON: {question}"
+        );
+        assert!(
+            text.chars().count() <= REPLY_CHARS,
+            "projected text must stay within REPLY_CHARS: {}",
+            text.chars().count()
+        );
+        assert_eq!(
+            spawn_core::redact::redact(text),
+            text,
+            "R4 tail projection must be a redaction fixed point"
+        );
+    }
+
+    /// R4 acceptance: a latest-turn reply of exactly REPLY_CHARS ASCII
+    /// chars containing `X-Api-Key: a` expands by `[redacted]` (+9 chars)
+    /// during redaction. The projection caps the REDACTED text with
+    /// `tail_chars`, so `question().text` never overflows 16_384 chars (the
+    /// pre-R4 cap-first path projected 16_393 chars).
+    #[test]
+    fn qa_r4_question_exact_16k_reply_never_overflows_after_redaction() {
+        use spawn_core::observe::reply::REPLY_CHARS;
+        let at = "2026-12-02T12:00:00.000Z";
+        // `X-Api-Key: a\n` is 13 chars; the padding brings the reply to
+        // exactly 16_384 chars with the header value a distinct token.
+        let reply = format!("X-Api-Key: a\n{}", "Q".repeat(16_371));
+        assert_eq!(reply.chars().count(), REPLY_CHARS);
+
+        let transcript = [
+            line("user", &json!("supervisor, status?"), at),
+            line("assistant", &json!(reply), at),
+        ]
+        .concat();
+        let parsed = said(transcript.as_bytes());
+        assert_eq!(
+            parsed.reply.as_ref().expect("reply").chars().count(),
+            REPLY_CHARS,
+            "fixture reply is exactly REPLY_CHARS"
+        );
+
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let question = question(supervisor, observation, &turn, Some(&parsed));
+        let text = question["text"].as_str().expect("question text");
+
+        assert!(
+            text.chars().count() <= REPLY_CHARS,
+            "redaction expansion must not overflow REPLY_CHARS: {} chars",
+            text.chars().count()
+        );
+        assert!(
+            text.contains("[redacted]"),
+            "the header value must be redacted: {text:?}"
+        );
+        assert_eq!(
+            spawn_core::redact::redact(text),
+            text,
+            "R4 exact-cap projection must be a fixed point"
+        );
+    }
+
+    /// R4 projection-layer check for the B4 bearer/flag edge: the mandated
+    /// `X-Api-Key: demo Bearer --password <value>` shape must project with
+    /// the flag password masked through the real `question()` path (the
+    /// core redact gate pins the same contract).
+    #[test]
+    fn qa_r4_question_bearer_password_flag_projection_masks_value() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+        let reply = "X-Api-Key: demo Bearer --password hunter2";
+        let said = super::Said {
+            reply: Some(reply.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let question = question(supervisor, observation, &turn, Some(&said));
+        let text = question["text"].as_str().expect("text");
+        assert!(
+            !text.contains("hunter2"),
+            "R4 bearer/flag password leaked through question(): {text:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text), text);
+    }
+
+    /// R6 acceptance for the QA-R5 tab carry-forward at the attention
+    /// boundary: `question()` redacts the full Said reply through the shared
+    /// `spawn_core::redact::redact` before the 16 KiB tail cap, so the
+    /// tab-separated `--password\thunter2` shape must project with the
+    /// secret gone and the exact tab gap preserved, and the projected text
+    /// must itself be a strict redaction fixed point.
+    #[test]
+    fn qa_r6_question_tab_separated_flag_value_is_redacted() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+        let reply = "X-Api-Key: demo Bearer --password\thunter2";
+        let said = super::Said {
+            reply: Some(reply.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let question = question(supervisor, observation, &turn, Some(&said));
+        let text = question["text"].as_str().expect("text");
+        let expected = spawn_core::redact::redact(reply);
+        assert_eq!(
+            text, expected,
+            "R6 question() must project the full redacted reply"
+        );
+        assert!(
+            !text.contains("hunter2"),
+            "R6 tab flag password leaked through question(): {text:?}"
+        );
+        assert!(
+            text.contains("--password\t[redacted]"),
+            "R6 tab gap rendering not preserved in question(): {text:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text), text);
+    }
 }
