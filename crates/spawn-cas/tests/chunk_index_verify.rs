@@ -9,7 +9,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use spawn_cas::{CasError, ChunkIndex, NS_BLOB, Store};
+use spawn_cas::{
+    CHUNKER_FASTCDC_V1, CasError, ChunkIndex, ChunkRef, MAX_VERIFIED_CHUNKED_FILE_BYTES, NS_BLOB,
+    Store, sha256_of,
+};
 
 struct Scratch(PathBuf);
 
@@ -214,4 +217,176 @@ fn verify_chunk_index_fails_when_a_chunk_is_missing() {
         matches!(err, CasError::Io(_) | CasError::CorruptIndex { .. }),
         "got {err:?}"
     );
+}
+
+// --- PR#399 R3 F1a/F1c: bounded reads, the 256 MiB logical cap, the
+// sum-before-I/O ordering, and install-time candidate verification. ---
+
+#[test]
+fn verify_chunk_index_rejects_logical_size_over_256_mib_cap() {
+    let dir = Scratch::new("r3-cap");
+    let store = Store::open(dir.0.join("cas")).expect("open");
+    let file_id = sha256_of(b"r3-over-cap-file");
+
+    // One byte over the mandated 256 MiB verified-closure cap: rejected at
+    // the cap guard with an empty chunk list (no chunk I/O is possible).
+    let over_cap = ChunkIndex {
+        file_id: file_id.clone(),
+        file_size: MAX_VERIFIED_CHUNKED_FILE_BYTES + 1,
+        chunker: CHUNKER_FASTCDC_V1,
+        chunks: vec![],
+    };
+    let err = store
+        .verify_chunk_index(&file_id, &over_cap)
+        .expect_err("over-cap logical file must fail");
+    match err {
+        CasError::CorruptIndex { reason, .. } => {
+            assert!(reason.contains("256 MiB"), "unexpected reason: {reason}");
+        }
+        other => panic!("expected CorruptIndex, got {other:?}"),
+    }
+
+    // Boundary: exactly 256 MiB is NOT rejected by the cap (`>` only); the
+    // checked sum then fails because the empty chunk list sums to zero.
+    let at_cap = ChunkIndex {
+        file_id: file_id.clone(),
+        file_size: MAX_VERIFIED_CHUNKED_FILE_BYTES,
+        chunker: CHUNKER_FASTCDC_V1,
+        chunks: vec![],
+    };
+    let err = store
+        .verify_chunk_index(&file_id, &at_cap)
+        .expect_err("sum mismatch at the cap boundary must fail");
+    match err {
+        CasError::CorruptIndex { reason, .. } => {
+            assert!(reason.contains("do not sum"), "unexpected reason: {reason}");
+        }
+        other => panic!("expected CorruptIndex sum error, got {other:?}"),
+    }
+}
+
+#[test]
+fn verify_chunk_index_sum_check_precedes_chunk_reads() {
+    let dir = Scratch::new("r3-sum-order");
+    let store = Store::open(dir.0.join("cas")).expect("open");
+    let file_id = sha256_of(b"r3-sum-file");
+    let ghost_chunk = sha256_of(b"r3-ghost-chunk");
+
+    // file_size (100) disagrees with the single entry's len (99). The named
+    // chunk object does not exist on disk; reaching chunk I/O would yield an
+    // Io error instead of the deterministic sum CorruptIndex.
+    let idx = ChunkIndex {
+        file_id: file_id.clone(),
+        file_size: 100,
+        chunker: CHUNKER_FASTCDC_V1,
+        chunks: vec![ChunkRef {
+            id: ghost_chunk.clone(),
+            len: 99,
+        }],
+    };
+    let err = store
+        .verify_chunk_index(&file_id, &idx)
+        .expect_err("sum lie must fail before chunk I/O");
+    assert!(matches!(err, CasError::CorruptIndex { .. }), "got {err:?}");
+    assert!(
+        !store.object_path(&ghost_chunk).exists(),
+        "the ghost chunk must never be opened when the sum check fails"
+    );
+}
+
+#[test]
+fn verify_chunk_index_rejects_oversized_on_disk_chunk_before_alloc() {
+    let dir = Scratch::new("r3-big-chunk");
+    let store = Store::open(dir.0.join("cas")).expect("open");
+    let file_id = sha256_of(b"r3-big-chunk-file");
+    let chunk_id = sha256_of(b"r3-oversized-chunk");
+    let chunk_path = store.object_path(&chunk_id);
+    fs::create_dir_all(chunk_path.parent().expect("shard parent")).expect("shard dir");
+
+    // The index declares a 100-byte chunk but the physical object is 5 MiB.
+    // The fstat length guard must reject this before any buffer allocation or
+    // hash read of the oversized file.
+    fs::write(&chunk_path, vec![0xAB_u8; 5 * 1024 * 1024]).expect("write oversized chunk");
+    let idx = ChunkIndex {
+        file_id: file_id.clone(),
+        file_size: 100,
+        chunker: CHUNKER_FASTCDC_V1,
+        chunks: vec![ChunkRef {
+            id: chunk_id,
+            len: 100,
+        }],
+    };
+    let err = store
+        .verify_chunk_index(&file_id, &idx)
+        .expect_err("on-disk length lie must fail");
+    match err {
+        CasError::CorruptIndex { reason, .. } => {
+            assert!(
+                reason.contains("on-disk length"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("expected CorruptIndex length error, got {other:?}"),
+    }
+}
+
+#[test]
+fn read_chunk_index_bytes_rejects_oversized_index_via_bounded_read() {
+    let dir = Scratch::new("r3-big-index");
+    let store = Store::open(dir.0.join("cas")).expect("open");
+    let file_id = sha256_of(b"r3-oversized-index-file");
+    let index_path = store.chunk_index_path(&file_id);
+    fs::create_dir_all(index_path.parent().expect("index shard parent")).expect("index shard dir");
+
+    // 5 MiB of raw bytes exceeds the 4 MiB MAX_CHUNK_INDEX_READ_BYTES cap;
+    // the bounded reader rejects on fstat length before decoding/allocating.
+    fs::write(&index_path, vec![0_u8; 5 * 1024 * 1024 + 1]).expect("write oversized index");
+
+    let err = store
+        .read_chunk_index_bytes(&file_id)
+        .expect_err("oversized raw index must be rejected");
+    assert!(matches!(err, CasError::TooLarge { .. }), "got {err:?}");
+
+    let err = store
+        .read_chunk_index(&file_id)
+        .expect_err("typed index read uses the same bounded cap");
+    assert!(matches!(err, CasError::TooLarge { .. }), "got {err:?}");
+}
+
+#[test]
+fn put_chunk_index_rejects_unverifiable_candidate_and_keeps_good_index() {
+    let dir = Scratch::new("r3-put-bad-candidate");
+    let store = Store::open(dir.0.join("cas")).expect("open");
+    let payload = big_payload();
+    let stored = store
+        .put_blob(NS_BLOB, &mut payload.as_slice())
+        .expect("put_blob");
+    let good_index = store.read_chunk_index(&stored.digest).expect("good index");
+
+    // A candidate that lies about the total file size (while every chunk
+    // stays encodable) passes encoding but fails install-time verification
+    // (the checked sum under the refs.journal lock) and must NOT replace the
+    // installed good index.
+    let mut bad_candidate = good_index.clone();
+    bad_candidate.file_size += 1;
+    let err = store
+        .put_chunk_index(NS_BLOB, &bad_candidate)
+        .expect_err("unverifiable candidate must be rejected");
+    assert!(
+        matches!(err, CasError::CorruptIndex { .. } | CasError::BadFormat(_)),
+        "got {err:?}"
+    );
+
+    let verified = store
+        .verify_stored_chunk_index(&stored.digest)
+        .expect("the previously installed good index still verifies");
+    assert_eq!(verified, stored.size);
+    assert_eq!(
+        store.read_blob(&stored.digest).expect("reconstruct"),
+        payload
+    );
+    let raw = store
+        .read_chunk_index_bytes(&stored.digest)
+        .expect("raw good index");
+    assert_eq!(ChunkIndex::decode(&raw).expect("decode"), good_index);
 }

@@ -4,11 +4,11 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use spawn_cas::{
-    ChunkIndex, CommitV2, Digest, NS_BLOB, NS_TREE, OnDamage, Snapshot, Store, Tree, TreeEntryKind,
-    sha256_of,
+    ChunkIndex, CommitV2, Digest, GitOid, JournalEntry, NS_BLOB, NS_TREE, OnDamage, Snapshot,
+    Store, Tree, TreeEntryKind, sha256_of,
 };
 use spawn_node_proto::cas_sync::{
     CAS_GLOBAL_MAX_STAGED_BYTES, CAS_JOB_MAX_STAGED_BYTES, CAS_MAX_OBJECT_BYTES,
@@ -59,6 +59,14 @@ impl StagingLimits {
 
 /// One job's live staging accounting, bound to the authenticated node and
 /// lease epoch that own it.
+///
+/// The charged bytes are split into two maps so the checkpoint path can
+/// retire exactly the digests its committed closure pins (PR#399 R3 F3):
+/// * `pending` holds in-flight reservation slices keyed by the monotonic
+///   reservation sequence; a failed/duplicate PUT releases its slice;
+/// * `committed_staged` holds digests whose PUT has written into the CAS
+///   but whose bytes stay charged until the checkpoint that commits the
+///   closure retires them.
 #[derive(Debug, Clone)]
 struct JobStaging {
     /// Authenticated node id that owns this entry (the ledger CAS auth pins
@@ -70,11 +78,20 @@ struct JobStaging {
     /// reserve, TTL-eviction replacement, epoch rollover). Accumulating
     /// reserves into one live entry share its generation.
     generation: u64,
-    /// Bytes currently reserved (and not yet released/committed).
+    /// Bytes currently charged to this entry = the sum of `pending` and
+    /// `committed_staged` values; maintained incrementally for O(1) caps.
     bytes: u64,
-    /// Clock millis of the last *successful* reserve; rejected reserves and
-    /// releases never touch it, so repeated 413 retries cannot extend TTL.
+    /// Clock millis of the last *successful* reserve (each write PUT reserves
+    /// immediately before its commit, at the same request clock); rejected
+    /// reserves and releases never touch it, so repeated 413 retries cannot
+    /// extend TTL.
     last_touch_ms: u64,
+    /// In-flight reservation slices not yet committed or released:
+    /// global reservation sequence -> reserved bytes.
+    pending: HashMap<u64, u64>,
+    /// Digests whose bytes have been written but not yet retired by a
+    /// committed checkpoint closure: content digest -> charged bytes.
+    committed_staged: HashMap<Digest, u64>,
 }
 
 #[derive(Debug, Default)]
@@ -84,12 +101,16 @@ struct StagingState {
     /// Monotonic generator for entry incarnations; starts at 0 so the first
     /// generation is 1 and generations are never reused.
     next_generation: u64,
+    /// Monotonic generator for reservation sequences; starts at 0 so the
+    /// first reservation carries seq 1 and tokens are never reused.
+    next_reserve_seq: u64,
 }
 
-/// A successful reservation token: the reserved slice and the exact entry
-/// generation it was minted against. A later release only applies while the
-/// live entry still carries this generation, so a TTL replacement or epoch
-/// rollover can never have its accounting subtracted by a stale slice.
+/// A successful reservation token: the reserved slice, its exact entry
+/// generation and its unique reservation sequence. A later release only
+/// applies while the live entry still carries this generation and the
+/// pending slice still exists, so a TTL replacement or epoch rollover can
+/// never have its accounting subtracted by a stale slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagingReservation {
     /// Job identifier.
@@ -98,6 +119,8 @@ pub struct StagingReservation {
     pub generation: u64,
     /// Reserved byte count.
     pub bytes: u64,
+    /// Unique reservation sequence within the budget process.
+    pub seq: u64,
 }
 
 /// Tracks staged upload bytes per active leased job against both a per-job
@@ -111,10 +134,11 @@ pub struct StagingReservation {
 ///   and mints a fresh generation;
 /// * a same-epoch reserve from a *different* authenticated node is rejected
 ///   without touching the owner's entry (a lease epoch belongs to one node);
-/// * releases present a generation token and only subtract from the matching
-///   incarnation;
-/// * checkpoint commit clears via a generation captured before the ledger
-///   call; terminal refusal clears only the exact `(job, node, epoch)` entry.
+/// * releases present a seq+generation token and only subtract the matching
+///   pending slice from the matching incarnation;
+/// * a committed checkpoint retires exactly the digests in its fully
+///   verified closure via a generation captured before the ledger call;
+///   terminal refusal clears only the exact `(job, node, epoch)` entry.
 ///
 /// Without these rules a sync that died mid-checkpoint (failed commit,
 /// fencing, crashed node) left its bytes counted forever and the job's next
@@ -229,69 +253,130 @@ impl StagingBudget {
             state.next_generation = state.next_generation.checked_add(1)?;
             state.next_generation
         };
-        state.jobs.insert(
-            job_id.to_owned(),
-            JobStaging {
+        let seq = state.next_reserve_seq.checked_add(1)?;
+        state.next_reserve_seq = seq;
+        let entry = state
+            .jobs
+            .entry(job_id.to_owned())
+            .or_insert_with(|| JobStaging {
                 node_id: node_id.to_owned(),
                 lease_epoch,
                 generation,
-                bytes: next_job,
+                bytes: 0,
                 last_touch_ms: now_ms,
-            },
-        );
+                pending: HashMap::new(),
+                committed_staged: HashMap::new(),
+            });
+        // The cap arithmetic above already validated `next_job`; fold the
+        // slice into the cached total and the seq-keyed pending map.
+        entry.bytes = next_job;
+        entry.last_touch_ms = now_ms;
+        entry.pending.insert(seq, bytes);
         Some(StagingReservation {
             job_id: job_id.to_owned(),
             generation,
             bytes,
+            seq,
         })
     }
 
-    /// Releases a previously reserved slice after a CAS write failure. The
-    /// slice is subtracted only if the live entry is still the exact
-    /// generation incarnation the token was minted for; a replacement entry
-    /// (TTL eviction, epoch rollover) is untouched.
+    /// Releases a previously reserved slice after a CAS write failure or a
+    /// verified duplicate that never wrote. The exact seq-keyed pending slice
+    /// is subtracted only if the live entry is still the exact generation
+    /// incarnation the token was minted for; a replacement entry (TTL
+    /// eviction, epoch rollover) is untouched.
     pub fn release(&self, reservation: &StagingReservation) {
         let mut state = self.lock();
-        // Scope the `jobs` borrow: `state` is a MutexGuard, so a held entry
-        // reference would otherwise conflict with the `total` field update.
-        let remaining = {
+        let (freed, remove_entry): (u64, bool) = {
             let Some(entry) = state.jobs.get_mut(&reservation.job_id) else {
                 return;
             };
             if entry.generation != reservation.generation {
                 return;
             }
-            entry.bytes = entry.bytes.saturating_sub(reservation.bytes);
-            entry.bytes
+            let Some(pending_bytes) = entry.pending.remove(&reservation.seq) else {
+                // Already committed/released, or a foreign token: no-op.
+                return;
+            };
+            entry.bytes = entry.bytes.saturating_sub(pending_bytes);
+            let remove_entry =
+                entry.bytes == 0 && entry.pending.is_empty() && entry.committed_staged.is_empty();
+            (pending_bytes, remove_entry)
         };
-        state.total = state.total.saturating_sub(reservation.bytes);
-        if remaining == 0 {
+        state.total = state.total.saturating_sub(freed);
+        if remove_entry {
             state.jobs.remove(&reservation.job_id);
         }
     }
 
-    /// Clears a job's entry once its checkpoint commits durably.
+    /// Moves a successfully written reservation's pending slice into the
+    /// committed-digest map. The global and per-job byte totals are unchanged:
+    /// the bytes stay charged until the checkpoint that pins this digest's
+    /// closure calls [`StagingBudget::retire_digests`]. Generation-guarded like
+    /// [`StagingBudget::release`].
+    pub fn commit_reservation(&self, reservation: &StagingReservation, digest: Digest) {
+        let mut state = self.lock();
+        let Some(entry) = state.jobs.get_mut(&reservation.job_id) else {
+            return;
+        };
+        if entry.generation != reservation.generation {
+            return;
+        }
+        let Some(pending_bytes) = entry.pending.remove(&reservation.seq) else {
+            return;
+        };
+        // In the gateway flow each committed digest has exactly one
+        // reservation (a retry hits the verification-aware dedup branch and
+        // never reserves); a repeated key simply re-records the same charge.
+        entry.committed_staged.insert(digest, pending_bytes);
+    }
+
+    /// Frees the staging bytes charged to the digests of a checkpoint's fully
+    /// verified closure after the checkpoint commits durably.
     ///
     /// `pre_commit_generation` is the generation captured immediately before
-    /// the ledger checkpoint call. The entry is removed only when it is still
+    /// the ledger checkpoint call. The entry is touched only when it is still
     /// the exact owner `(node_id, lease_epoch)` incarnation and its generation
-    /// is no newer than the captured one: a TTL replacement or epoch rollover
-    /// that raced the checkpoint mints a newer generation and must survive.
-    pub fn clear_job_committed(
+    /// is no newer than the captured one: a TTL replacement or epoch
+    /// rollover that raced the checkpoint mints a newer generation and must
+    /// survive untouched. Digests not currently charged (dedup uploads,
+    /// objects published by another process, already retired) are ignored.
+    pub fn retire_digests(
         &self,
         job_id: &str,
         node_id: &str,
         lease_epoch: u64,
         pre_commit_generation: u64,
+        digests: &HashSet<Digest>,
     ) {
         let mut state = self.lock();
-        if let Some(entry) = state.jobs.get(job_id)
-            && entry.node_id == node_id
-            && entry.lease_epoch == lease_epoch
-            && entry.generation <= pre_commit_generation
-        {
-            let entry = state.jobs.remove(job_id).expect("entry present");
-            state.total = state.total.saturating_sub(entry.bytes);
+        let (freed, remove_entry): (u64, bool) = {
+            let Some(entry) = state.jobs.get_mut(job_id) else {
+                return;
+            };
+            if entry.node_id != node_id
+                || entry.lease_epoch != lease_epoch
+                || entry.generation > pre_commit_generation
+            {
+                return;
+            }
+            let mut freed = 0u64;
+            for digest in digests {
+                if let Some(bytes) = entry.committed_staged.remove(digest) {
+                    freed = freed.saturating_add(bytes);
+                }
+            }
+            if freed == 0 {
+                return;
+            }
+            entry.bytes = entry.bytes.saturating_sub(freed);
+            let remove_entry =
+                entry.bytes == 0 && entry.pending.is_empty() && entry.committed_staged.is_empty();
+            (freed, remove_entry)
+        };
+        state.total = state.total.saturating_sub(freed);
+        if remove_entry {
+            state.jobs.remove(job_id);
         }
     }
 
@@ -362,15 +447,18 @@ fn cas_present_verified(cas: &Store, digest: &Digest) -> Result<u64, spawn_cas::
     cas.verify_stored_chunk_index(digest)
 }
 
-/// Validates a PUT payload against its declared kind. For `chunk_index` the
-/// candidate index is additionally fully verified against the chunks already
-/// stored in this CAS — BEFORE any budget reserve or write — so an
-/// unverifiable index is rejected with 400 and leaves no disk trace.
-fn validate_cas_put_payload(
+/// Structural-only validation of a PUT payload against its declared kind.
+///
+/// Size, self-hash and wire-decode checks run BEFORE the budget reserve so a
+/// malformed body is rejected cheaply. For `chunk_index` this decodes the
+/// index and binds its `file_id` to the URL digest but does NOT verify the
+/// referenced chunks: the full [`Store::verify_chunk_index`] runs after the
+/// reservation is taken (PR#399 R3 F1b), with the reservation released on
+/// verification failure.
+fn decode_cas_put_payload(
     kind: CasObjectKind,
     digest: &Digest,
     body: &[u8],
-    cas: &Store,
 ) -> Result<Option<ChunkIndex>, Answer> {
     if body.len() > CAS_MAX_OBJECT_BYTES {
         return Err(Refusal::TooLarge.into());
@@ -381,7 +469,6 @@ fn validate_cas_put_payload(
             if &idx.file_id != digest {
                 return Err(BAD);
             }
-            cas.verify_chunk_index(digest, &idx).map_err(|_| BAD)?;
             Ok(Some(idx))
         }
         CasObjectKind::Tree => {
@@ -411,75 +498,201 @@ fn validate_cas_put_payload(
     }
 }
 
-/// Maximum tree depth walked while verifying a checkpoint closure or
-/// expanding an authorization root. The snapshot's root tree is depth 1; a
-/// chain of 128 nested directory entries is accepted, depth 129 rejected —
-/// the bound that turns a deeply nested malicious tree into a bounded walk.
+/// Maximum number of directory EDGES walked while verifying a checkpoint
+/// closure or expanding an authorization root (PR#399 R3 F4, Go parity).
+///
+/// The snapshot's root tree is at edge depth `0`; every nested `Dir` entry
+/// adds one edge. A chain of exactly 128 directory edges (129 tree objects
+/// including the root) is accepted; 129 edges (130 trees) is rejected. The
+/// walker additionally memoizes each tree's subtree height and re-checks
+/// `depth + cached_height` on diamond revisits so a shared subtree reached
+/// through a deeper merge cannot bypass the cap via the visited set.
 pub(crate) const MAX_TREE_DEPTH: u32 = 128;
 
 /// Verifies one tree-referenced blob and returns its verified size.
 /// `verified_sizes` memoizes digest -> verified size across one closure
 /// walk: a repeated digest is verified once, and the same digest appearing
 /// with two different declared sizes is rejected.
-fn verify_blob_present(
+fn verify_blob_present_cas(
     cas: &Store,
     digest: &Digest,
     expected_size: Option<u64>,
     verified_sizes: &mut HashMap<Digest, u64>,
-) -> Result<u64, Answer> {
+) -> Result<u64, spawn_cas::CasError> {
     if let Some(cached) = verified_sizes.get(digest) {
         if let Some(want_size) = expected_size
             && *cached != want_size
         {
-            return Err(BAD);
+            return Err(spawn_cas::CasError::CorruptIndex {
+                want: digest.clone(),
+                reason: "tree entry declared size disagrees with the memoized verified size",
+            });
         }
         return Ok(*cached);
     }
-    let size = cas_present_verified(cas, digest).map_err(|_| BAD)?;
+    let size = cas_present_verified(cas, digest)?;
     if let Some(want_size) = expected_size
         && size != want_size
     {
-        return Err(BAD);
+        return Err(spawn_cas::CasError::CorruptIndex {
+            want: digest.clone(),
+            reason: "tree entry declared size disagrees with the on-disk verified blob size",
+        });
     }
     verified_sizes.insert(digest.clone(), size);
     Ok(size)
 }
 
+/// The fully verified closure of one checkpoint root: every digest the
+/// provenance gate must authorize and the budget must retire.
+#[derive(Debug)]
+pub(crate) struct ClosureGraph {
+    /// Every digest proven present and consistent while walking: the
+    /// starting snapshot, its root tree, parent snapshot/commit lineages
+    /// and their trees, all nested trees, file blobs, chunk indexes and
+    /// chunks. Callers merge the optional bundle/tail expansions in.
+    pub digests: HashSet<Digest>,
+    /// The checkpoint snapshot's root tree digest (the response
+    /// `tree_digest` field).
+    pub root_tree: Digest,
+}
+
+/// Recursive edge-depth tree walker shared by checkpoint verification and
+/// authorization-root expansion (PR#399 R3 F4).
+///
+/// * `depth` is the number of directory edges from the walk's seed root
+///   tree (seed = 0); the entry guard rejects `depth > MAX_TREE_DEPTH`.
+/// * `heights` memoizes a fully walked tree's longest dir-edge chain below
+///   it (leaf/file-only tree = 0, dir tree = 1 + max child height). On a
+///   memoized diamond revisit the cap is re-checked as
+///   `depth + cached_height <= MAX_TREE_DEPTH`.
+/// * `active` is the current DFS path; a tree already on it is a cycle and
+///   fails closed.
+fn visit_tree_edges(
+    cas: &Store,
+    tree_digest: &Digest,
+    depth: u32,
+    graph: &mut HashSet<Digest>,
+    sizes: &mut HashMap<Digest, u64>,
+    heights: &mut HashMap<Digest, u32>,
+    active: &mut HashSet<Digest>,
+) -> Result<u32, spawn_cas::CasError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(spawn_cas::CasError::BadFormat(
+            "tree closure exceeds 128 directory edges",
+        ));
+    }
+    if let Some(&cached_height) = heights.get(tree_digest) {
+        // Diamond revisit through a different (possibly deeper) path: the
+        // cached height describes this tree's own subtree, so the combined
+        // path must still fit the edge cap.
+        if depth.saturating_add(cached_height) > MAX_TREE_DEPTH {
+            return Err(spawn_cas::CasError::BadFormat(
+                "tree closure exceeds 128 directory edges on a diamond revisit",
+            ));
+        }
+        return Ok(cached_height);
+    }
+    if !active.insert(tree_digest.clone()) {
+        return Err(spawn_cas::CasError::BadFormat("cycle detected in tree DAG"));
+    }
+    graph.insert(tree_digest.clone());
+    let tree = cas.read_tree(tree_digest)?;
+    let mut height = 0u32;
+    for entry in &tree.entries {
+        let id = Digest::from_raw_sha256(entry.id);
+        match entry.kind {
+            TreeEntryKind::Dir => {
+                let child_height =
+                    visit_tree_edges(cas, &id, depth + 1, graph, sizes, heights, active)?;
+                height = height.max(child_height.saturating_add(1));
+            }
+            TreeEntryKind::File | TreeEntryKind::Executable | TreeEntryKind::Symlink => {
+                verify_blob_present_cas(cas, &id, Some(entry.size), sizes)?;
+                // Expand the blob's chunk index and chunks into the graph so
+                // the provenance gate and budget retirement cover them.
+                collect_authorized_blob(cas, &id, graph)?;
+            }
+            TreeEntryKind::Gitlink => {}
+        }
+    }
+    active.remove(tree_digest);
+    heights.insert(tree_digest.clone(), height);
+    Ok(height)
+}
+
 /// Walks the entire Merkle DAG under `snapshot_digest` and returns its
-/// verified root `tree` digest. Every referenced tree/blob/chunk-index is
-/// verified exactly once; nested directories beyond [`MAX_TREE_DEPTH`] and
-/// any missing/corrupt object fail the checkpoint with `400 bad_request`.
+/// verified [`ClosureGraph`]. The root tree is walked at edge depth 0;
+/// parent snapshots/commits are collected and their trees walked as
+/// independent depth-0 roots. Every referenced tree/blob/chunk-index/chunk
+/// is verified; nested directories beyond [`MAX_TREE_DEPTH`], diamond
+/// bypasses, cycles and any missing/corrupt object fail the checkpoint with
+/// `400 bad_request`.
 pub(crate) fn verify_snapshot_closure(
     cas: &Store,
     snapshot_digest: &Digest,
-) -> Result<Digest, Answer> {
+) -> Result<ClosureGraph, Answer> {
     let snapshot = cas.read_merkle_snapshot(snapshot_digest).map_err(|_| BAD)?;
-    let mut visited_trees: HashSet<Digest> = HashSet::new();
-    let mut verified_blobs: HashMap<Digest, u64> = HashMap::new();
-    // `(tree digest, depth)`; the snapshot root tree is depth 1.
-    let mut stack: Vec<(Digest, u32)> = vec![(snapshot.tree.clone(), 1)];
-    while let Some((tree_digest, depth)) = stack.pop() {
-        if depth > MAX_TREE_DEPTH {
-            return Err(BAD);
-        }
-        if !visited_trees.insert(tree_digest.clone()) {
-            continue;
-        }
-        let tree = cas.read_tree(&tree_digest).map_err(|_| BAD)?;
-        for entry in &tree.entries {
-            let id = Digest::from_raw_sha256(entry.id);
-            match entry.kind {
-                TreeEntryKind::Dir => {
-                    stack.push((id, depth + 1));
-                }
-                TreeEntryKind::File | TreeEntryKind::Executable | TreeEntryKind::Symlink => {
-                    verify_blob_present(cas, &id, Some(entry.size), &mut verified_blobs)?;
-                }
-                TreeEntryKind::Gitlink => {}
+    let mut graph = ClosureGraph {
+        digests: HashSet::new(),
+        root_tree: snapshot.tree.clone(),
+    };
+    graph.digests.insert(snapshot_digest.clone());
+    graph.digests.insert(snapshot.tree.clone());
+    let mut sizes: HashMap<Digest, u64> = HashMap::new();
+    let mut heights: HashMap<Digest, u32> = HashMap::new();
+    let mut active: HashSet<Digest> = HashSet::new();
+    visit_tree_edges(
+        cas,
+        &snapshot.tree,
+        0,
+        &mut graph.digests,
+        &mut sizes,
+        &mut heights,
+        &mut active,
+    )
+    .map_err(|_| BAD)?;
+
+    // Parent lineage: each parent is a `spawn-snapshot-v1` or a commit
+    // envelope. Its tree is an independent closure root at edge depth 0;
+    // its own parents are recorded for the gate/retire set.
+    for parent in &snapshot.parents {
+        graph.digests.insert(parent.clone());
+        if let Ok(parent_snapshot) = cas.read_merkle_snapshot(parent) {
+            graph.digests.insert(parent_snapshot.tree.clone());
+            visit_tree_edges(
+                cas,
+                &parent_snapshot.tree,
+                0,
+                &mut graph.digests,
+                &mut sizes,
+                &mut heights,
+                &mut active,
+            )
+            .map_err(|_| BAD)?;
+            for grandparent in &parent_snapshot.parents {
+                graph.digests.insert(grandparent.clone());
+            }
+        } else {
+            let commit = cas.get_commit_object(parent).map_err(|_| BAD)?;
+            let tree = commit.tree().clone();
+            graph.digests.insert(tree.clone());
+            visit_tree_edges(
+                cas,
+                &tree,
+                0,
+                &mut graph.digests,
+                &mut sizes,
+                &mut heights,
+                &mut active,
+            )
+            .map_err(|_| BAD)?;
+            for grandparent in commit.parents() {
+                graph.digests.insert(grandparent.clone());
             }
         }
     }
-    Ok(snapshot.tree)
+    Ok(graph)
 }
 
 /// Adds a file blob digest and, for a chunked logical file, its chunk index
@@ -503,54 +716,95 @@ fn collect_authorized_blob(
 
 /// Expands one ledger-declared authorization root into every digest
 /// reachable through its Merkle closure: the root itself, commit/snapshot
-/// trees (and parent commits), nested trees, file blobs, chunk indexes and
-/// chunks. Returns an error (fail-closed) when any object is unreadable,
+/// trees (and parent lineage), nested trees walked with the same edge-depth,
+/// height-memo and cycle rules as checkpoint verification, file blobs,
+/// chunk indexes and chunks. A root that is neither a tree nor a
+/// snapshot/commit envelope is treated as a standalone plain/chunked blob
+/// (PR#399 R3 F5b: bundle/tail roots expand their index and chunks).
+/// Returns an error (fail-closed) when any object is unreadable,
 /// undecodable or the depth cap is exceeded.
 fn expand_root_closure(cas: &Store, root: &Digest) -> Result<HashSet<Digest>, spawn_cas::CasError> {
     let mut out = HashSet::new();
     out.insert(root.clone());
+    let mut sizes: HashMap<Digest, u64> = HashMap::new();
+    let mut heights: HashMap<Digest, u32> = HashMap::new();
+    let mut active: HashSet<Digest> = HashSet::new();
     let mut seed_trees: Vec<Digest> = Vec::new();
+    let mut lineage: Vec<Digest> = Vec::new();
+
     if cas.read_tree(root).is_ok() {
         // The root is itself a `spawn-tree-v1`.
         seed_trees.push(root.clone());
     } else if let Ok(snapshot) = cas.read_merkle_snapshot(root) {
         // The root is a `spawn-snapshot-v1` checkpoint root.
+        out.insert(snapshot.tree.clone());
         seed_trees.push(snapshot.tree);
-    } else {
+        lineage.extend(snapshot.parents);
+    } else if let Ok(commit) = cas.get_commit_object(root) {
         // A `spawn-snapshot-v1` Git envelope or `spawn-commit-v2`.
-        let commit = cas.get_commit_object(root)?;
+        out.insert(commit.tree().clone());
         seed_trees.push(commit.tree().clone());
-        for parent in commit.parents() {
-            out.insert(parent.clone());
-            if let Ok(parent_commit) = cas.get_commit_object(parent) {
-                seed_trees.push(parent_commit.tree().clone());
-            }
+        lineage.extend(commit.parents().iter().cloned());
+    } else {
+        // Standalone blob or chunked logical file (context bundle /
+        // transcript tail / raw chunk): expand itself plus its chunk index
+        // and every chunk digest.
+        collect_authorized_blob(cas, root, &mut out)?;
+        return Ok(out);
+    }
+
+    // Parent lineage is a graph, not a chain: dedupe while expanding and
+    // walk each parent's tree at edge depth 0.
+    let mut seen_lineage: HashSet<Digest> = HashSet::new();
+    while let Some(parent) = lineage.pop() {
+        if !seen_lineage.insert(parent.clone()) {
+            continue;
+        }
+        out.insert(parent.clone());
+        if let Ok(parent_snapshot) = cas.read_merkle_snapshot(&parent) {
+            out.insert(parent_snapshot.tree.clone());
+            seed_trees.push(parent_snapshot.tree);
+            lineage.extend(parent_snapshot.parents);
+        } else if let Ok(parent_commit) = cas.get_commit_object(&parent) {
+            out.insert(parent_commit.tree().clone());
+            seed_trees.push(parent_commit.tree().clone());
+            lineage.extend(parent_commit.parents().iter().cloned());
+        } else {
+            collect_authorized_blob(cas, &parent, &mut out)?;
         }
     }
 
-    let mut visited_trees: HashSet<Digest> = HashSet::new();
-    let mut stack: Vec<(Digest, u32)> = seed_trees.into_iter().map(|tree| (tree, 1)).collect();
-    while let Some((tree_digest, depth)) = stack.pop() {
-        if depth > MAX_TREE_DEPTH {
-            return Err(spawn_cas::CasError::BadFormat("tree depth exceeds cap"));
-        }
-        if !visited_trees.insert(tree_digest.clone()) {
-            continue;
-        }
-        let tree = cas.read_tree(&tree_digest)?;
-        for entry in &tree.entries {
-            let id = Digest::from_raw_sha256(entry.id);
-            match entry.kind {
-                TreeEntryKind::Dir => stack.push((id, depth + 1)),
-                TreeEntryKind::File | TreeEntryKind::Executable | TreeEntryKind::Symlink => {
-                    collect_authorized_blob(cas, &id, &mut out)?;
-                }
-                TreeEntryKind::Gitlink => {}
-            }
-        }
+    for tree in seed_trees {
+        visit_tree_edges(
+            cas,
+            &tree,
+            0,
+            &mut out,
+            &mut sizes,
+            &mut heights,
+            &mut active,
+        )?;
     }
     Ok(out)
 }
+
+/// Idle TTL for process-local job grants: a grant untouched for this long
+/// is evicted on the next access; the ledger remains the authority and the
+/// next authenticated call re-derives the roots.
+pub(crate) const JOB_GRANT_TTL_MS: u64 = 600_000;
+/// Maximum number of tracked `(job, lease_epoch)` grants; past it the
+/// least-recently-touched grant is evicted.
+pub(crate) const MAX_TRACKED_JOBS: usize = 1_024;
+/// Maximum number of cached root closures; the cache is cleared wholesale
+/// at the cap (Arc-shared sets held by in-flight views stay alive).
+pub(crate) const MAX_CACHED_ROOTS: usize = 2_048;
+/// A closure larger than this many digests is expanded for the current view
+/// but never cached.
+pub(crate) const MAX_CACHED_CLOSURE_DIGESTS: usize = 262_144;
+/// Per-job cap on process-observed upload digests; on overflow the set is
+/// reset to the newest digest (prior turns stay covered by ledger roots and
+/// their cached closures).
+pub(crate) const MAX_UPLOADED_DIGESTS_PER_JOB: usize = 65_536;
 
 /// One job's process-local CAS read grant, derived from the ledger's
 /// `authorized_roots` answer plus the digests this gateway has observed the
@@ -571,20 +825,46 @@ struct JobGrant {
     last_touch_ms: u64,
 }
 
+/// An immutable, Arc-shared authorization snapshot for ONE request batch
+/// (a have batch, a GET, or a checkpoint closure gate). Every digest check
+/// goes through [`JobGrantView::allows`], so a request naming hundreds of
+/// digests never clones the job's root/closure sets per digest.
+#[derive(Debug, Clone)]
+pub(crate) struct JobGrantView {
+    /// Directly allowed digests: ledger roots union process-observed
+    /// uploads, shared by reference across all checks of the batch.
+    direct: Arc<HashSet<Digest>>,
+    /// Arc-shared expanded root closures; each `Arc` is shared with the
+    /// [`JobGrants`] closure cache.
+    closures: Vec<Arc<HashSet<Digest>>>,
+}
+
+impl JobGrantView {
+    /// True iff `digest` is directly rooted/uploaded for the grant or
+    /// reachable through one of its cached root closures.
+    pub(crate) fn allows(&self, digest: &Digest) -> bool {
+        if self.direct.contains(digest) {
+            return true;
+        }
+        self.closures.iter().any(|set| set.contains(digest))
+    }
+}
+
 /// Process-local job-scoped CAS authorization state for the gateway.
 ///
 /// The ledger is the authority for *roots* (`spawn_node_gw_cas_auth` returns
 /// `authorized_roots`); this type adds process-local upload observations and
-/// a cached expansion of each root's Merkle closure. Expansion is fail-closed:
-/// a root whose closure cannot be fully proven contributes no grants rather
-/// than an open-ended read. The closure cache has a soft cap and is cleared
-/// wholesale past it.
+/// a cached Arc-shared expansion of each root's Merkle closure. Expansion is
+/// fail-closed: a root whose closure cannot be fully proven contributes no
+/// grants rather than an open-ended read. Job grants are TTL- and count-
+/// bounded; the closure cache has root-count and digest-count caps.
 #[derive(Debug, Default)]
 pub(crate) struct JobGrants {
     /// `(job_id, lease_epoch)` -> grant.
     jobs: Mutex<HashMap<(String, u64), JobGrant>>,
-    /// Root digest -> fully expanded reachable digest set.
-    closures: Mutex<HashMap<Digest, HashSet<Digest>>>,
+    /// Root digest -> fully expanded reachable digest set (Arc-shared with
+    /// the views built from it).
+    closures: Mutex<HashMap<Digest, Arc<HashSet<Digest>>>>,
 }
 
 impl JobGrants {
@@ -592,8 +872,41 @@ impl JobGrants {
         Self::default()
     }
 
+    fn lock_jobs(&self) -> std::sync::MutexGuard<'_, HashMap<(String, u64), JobGrant>> {
+        self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_closures(&self) -> std::sync::MutexGuard<'_, HashMap<Digest, Arc<HashSet<Digest>>>> {
+        self.closures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Evicts TTL-expired grants and enforces [`MAX_TRACKED_JOBS`] by
+    /// dropping least-recently-touched entries. Called on every access.
+    fn evict_jobs(jobs: &mut HashMap<(String, u64), JobGrant>, now_ms: u64) {
+        let expired: Vec<(String, u64)> = jobs
+            .iter()
+            .filter_map(|(key, grant)| {
+                (now_ms.saturating_sub(grant.last_touch_ms) >= JOB_GRANT_TTL_MS)
+                    .then_some(key.clone())
+            })
+            .collect();
+        for key in expired {
+            jobs.remove(&key);
+        }
+        while jobs.len() > MAX_TRACKED_JOBS {
+            let oldest = jobs
+                .iter()
+                .min_by_key(|(_, grant)| grant.last_touch_ms)
+                .map(|(key, _)| key.clone());
+            let Some(key) = oldest else { break };
+            jobs.remove(&key);
+        }
+    }
+
     /// Records or refreshes the ledger-proven roots for an authenticated CAS
     /// call. The caller has already verified the ledger answer's signature.
+    /// A note for a newer lease epoch drops the same job's older epoch
+    /// grants (the epoch is the incarnation boundary).
     pub(crate) fn note_auth(
         &self,
         node_id: &str,
@@ -602,7 +915,8 @@ impl JobGrants {
         roots: HashSet<Digest>,
         now_ms: u64,
     ) {
-        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut jobs = self.lock_jobs();
+        Self::evict_jobs(&mut jobs, now_ms);
         let key = (job_id.to_owned(), lease_epoch);
         let fresh_grant = JobGrant {
             node_id: node_id.to_owned(),
@@ -610,7 +924,7 @@ impl JobGrants {
             uploaded: HashSet::new(),
             last_touch_ms: now_ms,
         };
-        match jobs.entry(key) {
+        match jobs.entry(key.clone()) {
             Entry::Occupied(mut occupied) => {
                 let grant = occupied.get_mut();
                 if grant.node_id == node_id {
@@ -630,10 +944,18 @@ impl JobGrants {
                 vacant.insert(fresh_grant);
             }
         }
+        let older: Vec<(String, u64)> = jobs
+            .keys()
+            .filter(|(job, epoch)| job == job_id && *epoch < lease_epoch)
+            .cloned()
+            .collect();
+        for old_key in older {
+            jobs.remove(&old_key);
+        }
     }
 
     /// Records a digest the job has just uploaded (or dedup-confirmed)
-    /// through this gateway. Idempotent.
+    /// through this gateway. Idempotent, with a per-job observation cap.
     pub(crate) fn note_uploaded(
         &self,
         job_id: &str,
@@ -641,12 +963,19 @@ impl JobGrants {
         digest: Digest,
         now_ms: u64,
     ) {
-        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut jobs = self.lock_jobs();
+        Self::evict_jobs(&mut jobs, now_ms);
         let key = (job_id.to_owned(), lease_epoch);
         match jobs.entry(key) {
             Entry::Occupied(mut occupied) => {
                 let grant = occupied.get_mut();
-                grant.uploaded.insert(digest);
+                grant.uploaded.insert(digest.clone());
+                if grant.uploaded.len() > MAX_UPLOADED_DIGESTS_PER_JOB {
+                    // Cap overflow: retain only the newest observation. Earlier
+                    // turns are authorized by the ledger roots and closures.
+                    grant.uploaded.clear();
+                    grant.uploaded.insert(digest);
+                }
                 grant.last_touch_ms = now_ms;
             }
             Entry::Vacant(vacant) => {
@@ -664,54 +993,77 @@ impl JobGrants {
         }
     }
 
-    /// Returns the cached closure expansion of `root`, expanding and caching
-    /// on miss. `None` means the closure could not be fully proven; callers
-    /// deny the unprovable subtree.
-    fn closure(&self, cas: &Store, root: &Digest) -> Option<HashSet<Digest>> {
+    /// Drops one exact `(job_id, lease_epoch)` grant. Used by the terminal
+    /// refusal path (`lease_fenced`, `unknown_node`, `revoked`) alongside
+    /// the exact-epoch staging clear.
+    pub(crate) fn forget_job(&self, job_id: &str, lease_epoch: u64) {
+        let mut jobs = self.lock_jobs();
+        jobs.remove(&(job_id.to_owned(), lease_epoch));
+    }
+
+    /// Returns the Arc-shared cached closure expansion of `root`, expanding
+    /// and caching on miss. `None` means the closure could not be fully
+    /// proven; callers deny the unprovable subtree. Oversized closures are
+    /// returned but not cached; the root cache clears at its entry cap.
+    fn closure_arc(&self, cas: &Store, root: &Digest) -> Option<Arc<HashSet<Digest>>> {
         {
-            let closures = self.closures.lock().unwrap_or_else(PoisonError::into_inner);
+            let closures = self.lock_closures();
             if let Some(cached) = closures.get(root) {
-                return Some(cached.clone());
+                return Some(Arc::clone(cached));
             }
         }
         let expanded = expand_root_closure(cas, root).ok()?;
-        let mut closures = self.closures.lock().unwrap_or_else(PoisonError::into_inner);
-        if closures.len() >= 2_048 {
+        let arc = Arc::new(expanded);
+        if arc.len() > MAX_CACHED_CLOSURE_DIGESTS {
+            return Some(arc);
+        }
+        let mut closures = self.lock_closures();
+        if closures.len() >= MAX_CACHED_ROOTS {
             closures.clear();
         }
-        closures.insert(root.clone(), expanded.clone());
-        Some(expanded)
+        closures.insert(root.clone(), Arc::clone(&arc));
+        Some(arc)
     }
 
-    /// Returns true iff `digest` is directly uploaded/root-listed for the
-    /// `(job_id, lease_epoch)` grant or reachable through one of its root
-    /// closures. Unknown grants and unprovable closures deny (fail-closed).
-    pub(crate) fn is_authorized(
+    /// Builds the single authorization view for one request batch. An
+    /// unknown/expired grant yields an empty view that denies everything
+    /// (fail-closed). Access slides the grant's TTL touch.
+    pub(crate) fn view(
         &self,
         cas: &Store,
         job_id: &str,
         lease_epoch: u64,
-        digest: &Digest,
-    ) -> bool {
+        now_ms: u64,
+    ) -> JobGrantView {
         let grant = {
-            let jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut jobs = self.lock_jobs();
+            Self::evict_jobs(&mut jobs, now_ms);
             jobs.get(&(job_id.to_owned(), lease_epoch)).cloned()
         };
         let Some(grant) = grant else {
-            return false;
-        };
-        if grant.uploaded.contains(digest) || grant.roots.contains(digest) {
-            return true;
-        }
-        for root in &grant.roots {
-            let Some(closure) = self.closure(cas, root) else {
-                continue;
+            return JobGrantView {
+                direct: Arc::new(HashSet::new()),
+                closures: Vec::new(),
             };
-            if closure.contains(digest) {
-                return true;
+        };
+        {
+            let mut jobs = self.lock_jobs();
+            if let Some(current) = jobs.get_mut(&(job_id.to_owned(), lease_epoch)) {
+                current.last_touch_ms = now_ms;
             }
         }
-        false
+        let mut closures = Vec::with_capacity(grant.roots.len());
+        for root in &grant.roots {
+            if let Some(arc) = self.closure_arc(cas, root) {
+                closures.push(arc);
+            }
+        }
+        let mut direct = grant.roots;
+        direct.extend(grant.uploaded);
+        JobGrantView {
+            direct: Arc::new(direct),
+            closures,
+        }
     }
 }
 
@@ -725,10 +1077,15 @@ impl Gateway {
     /// Maps a ledger CAS/checkpoint answer through the shared refusal logic
     /// and, for a *verified* refusal that means the calling lease or node
     /// identity is dead (`lease_fenced`, `unknown_node`, `revoked`), drops
-    /// exactly this caller's `(job, node, epoch)` staging entry. The clear is
-    /// owner- and epoch-exact, so a stranger or a non-owner node's refused
-    /// call can never remove the lease owner's live budget, and a valid
-    /// concurrent newer lease survives.
+    /// exactly this caller's `(job, node, epoch)` staging entry and grant.
+    /// The clear is owner- and epoch-exact, so a stranger or a non-owner
+    /// node's refused call can never remove the lease owner's live budget,
+    /// and a valid concurrent newer lease survives.
+    ///
+    /// An *unverified* terminal-looking answer (e.g. the ledger's
+    /// `unknown_node` body carries no public key to verify) is intentionally
+    /// NOT cleared here: without a verified key the caller's identity is not
+    /// proven, and the budget/grant TTLs (10 min) reclaim the stale entry.
     fn refuse_cas_lease(
         &self,
         answer: &serde_json::Value,
@@ -748,6 +1105,7 @@ impl Gateway {
                 {
                     self.cas_staging
                         .clear_job_owner_epoch(job_id, node_id, lease_epoch);
+                    self.cas_grants.forget_job(job_id, lease_epoch);
                 }
                 Err(Answer::Refuse(refusal))
             }
@@ -833,6 +1191,9 @@ impl Gateway {
             .map_err(|error| Answer::Refuse(error.refusal()))?;
         self.authorize_cas_lease(store, checked, &req.job_id, req.lease_epoch, false, now)?;
         let cas = self.cas_store()?;
+        // ONE Arc-shared view for the whole batch: the grant's roots and
+        // uploaded sets plus cached closures are resolved once.
+        let view = self.cas_grants.view(cas, &req.job_id, req.lease_epoch, now);
         let mut have = Vec::new();
         let mut missing = Vec::new();
         for raw in req.digests {
@@ -842,10 +1203,7 @@ impl Gateway {
             // jobs/nodes). An authorized digest counts as present only when
             // it fully verifies (plain object hash, or chunk index + all
             // chunks + whole-file digest), so a corrupt index is re-fetched.
-            let present = self
-                .cas_grants
-                .is_authorized(cas, &req.job_id, req.lease_epoch, &digest)
-                && cas_present_verified(cas, &digest).is_ok();
+            let present = view.allows(&digest) && cas_present_verified(cas, &digest).is_ok();
             if present {
                 have.push(raw);
             } else {
@@ -871,13 +1229,14 @@ impl Gateway {
     ) -> Flow {
         self.authorize_cas_lease(store, checked, &query.job_id, query.lease_epoch, false, now)?;
         let cas = self.cas_store()?;
-        // Job-scoped authorization BEFORE any disk read: a digest outside
-        // this job's grant (uploaded set, ledger roots or root closure) is a
-        // signed 404, indistinguishable from a genuinely absent object.
-        if !self
+        // Job-scoped authorization via one view BEFORE any disk read: a
+        // digest outside this job's grant (uploaded set, ledger roots or
+        // root closure) is a signed 404, indistinguishable from a genuinely
+        // absent object.
+        let view = self
             .cas_grants
-            .is_authorized(cas, &query.job_id, query.lease_epoch, digest)
-        {
+            .view(cas, &query.job_id, query.lease_epoch, now);
+        if !view.allows(digest) {
             return Err(Answer::NotFound);
         }
         // Strict GET query parity with the frozen Go client: no `kind` is
@@ -896,6 +1255,7 @@ impl Gateway {
         Ok(Response::bytes(200, bytes).header("Content-Type", "application/octet-stream"))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn handle_cas_object_put(
         &self,
         store: &mut Option<PostgresStore>,
@@ -915,21 +1275,80 @@ impl Gateway {
         if body.len() > CAS_MAX_OBJECT_BYTES {
             return Err(Refusal::TooLarge.into());
         }
-        // Payload validation (including full chunk-index verification for
-        // `kind=chunk_index`) happens before the budget reserve or any write.
-        let maybe_chunk_idx = validate_cas_put_payload(kind, digest, body, cas)?;
         let len_u64 = u64::try_from(body.len()).map_err(|_| Answer::Refuse(Refusal::TooLarge))?;
+        // Structural validation (size/self-hash/wire-decode/file_id) first.
+        let maybe_chunk_idx = decode_cas_put_payload(kind, digest, body)?;
 
-        // Dedup is verification-aware for chunk indexes: a stored index that
-        // decodes and fully verifies is a true duplicate (`stored:false`); a
-        // missing or corrupt index falls through to reserve + atomic
-        // `put_chunk_index` rename, which repairs the bad inode (even mode
-        // 0444) and reports `stored:true`.
-        let already = match kind {
-            CasObjectKind::ChunkIndex => cas.verify_stored_chunk_index(digest).is_ok(),
-            _ => cas.has(digest),
-        };
-        if already {
+        if kind == CasObjectKind::ChunkIndex {
+            // F1b: reserve the index slice BEFORE the full candidate
+            // verification against stored chunks; an unverifiable index
+            // releases the slice and returns 400 with no write.
+            let Some(reservation) = self.cas_staging.reserve(
+                &query.job_id,
+                &checked.envelope.node_id,
+                query.lease_epoch,
+                len_u64,
+                now,
+            ) else {
+                return Err(Refusal::TooLarge.into());
+            };
+            let idx = maybe_chunk_idx.as_ref().expect("chunk index decoded");
+            if cas.verify_chunk_index(digest, idx).is_err() {
+                self.cas_staging.release(&reservation);
+                return Err(BAD);
+            }
+            // Verification-aware dedup: a stored index that decodes and
+            // fully verifies is a true duplicate (`stored:false`) and its
+            // slice is returned; a missing/corrupt index installs via the
+            // lock-protected atomic rename (F1a), repairing even a mode-0444
+            // bad inode and reporting `stored:true`.
+            if cas.verify_stored_chunk_index(digest).is_ok() {
+                self.cas_staging.release(&reservation);
+                self.cas_grants.note_uploaded(
+                    &query.job_id,
+                    query.lease_epoch,
+                    digest.clone(),
+                    now,
+                );
+                return Ok(self.signed(
+                    200,
+                    rid,
+                    now,
+                    json::to_vec(&CasObjectPutResponse {
+                        v: VERSION,
+                        digest: digest.to_string(),
+                        stored: false,
+                        bytes: len_u64,
+                        server_time_ms: now,
+                    }),
+                ));
+            }
+            if cas.put_chunk_index(NS_BLOB, idx).is_err() {
+                self.cas_staging.release(&reservation);
+                return Err(Refusal::Unavailable.into());
+            }
+            self.cas_staging
+                .commit_reservation(&reservation, digest.clone());
+            self.cas_grants
+                .note_uploaded(&query.job_id, query.lease_epoch, digest.clone(), now);
+            let resp = CasObjectPutResponse {
+                v: VERSION,
+                digest: digest.to_string(),
+                stored: true,
+                bytes: len_u64,
+                server_time_ms: now,
+            };
+            return Ok(self.signed(200, rid, now, json::to_vec(&resp)));
+        }
+
+        // Plain kinds (Blob/Chunk/Tree/Snapshot/Commit): a verification-aware
+        // dedup probe BEFORE reserving preserves the "duplicate PUT costs no
+        // budget slice" contract (the TTL-resume choreography relies on dedup
+        // re-PUTs not refreshing or consuming the evicted entry). A corrupt
+        // target fails the Keep-read probe and falls through to the
+        // repair-write path.
+        let already_verified = cas.has(digest) && cas.read_with(digest, OnDamage::Keep).is_ok();
+        if already_verified {
             self.cas_grants
                 .note_uploaded(&query.job_id, query.lease_epoch, digest.clone(), now);
             let resp = CasObjectPutResponse {
@@ -951,31 +1370,50 @@ impl Gateway {
         ) else {
             return Err(Refusal::TooLarge.into());
         };
-        let store_res = match (kind, maybe_chunk_idx.as_ref()) {
-            (CasObjectKind::ChunkIndex, Some(idx)) => cas.put_chunk_index(NS_BLOB, idx),
-            (CasObjectKind::Tree | CasObjectKind::Snapshot | CasObjectKind::Commit, _) => {
-                cas.put_bytes(NS_TREE, body).map(drop)
-            }
-            _ => cas.put_bytes(NS_BLOB, body).map(drop),
+        // F1d: verification-aware repair write. `put_or_repair_bytes`
+        // re-probes under the GC shared lock; a target that verifies is a
+        // dedup `(digest, false)` (possible concurrent race), a missing or
+        // corrupt target is staged, fsynced, chmod 0444 and rename-installed
+        // with parent fsync as `(digest, true)`.
+        let namespace = if matches!(
+            kind,
+            CasObjectKind::Tree | CasObjectKind::Snapshot | CasObjectKind::Commit
+        ) {
+            NS_TREE
+        } else {
+            NS_BLOB
         };
-        if store_res.is_err() {
-            // The write failed transiently: give the reserved slice back at
-            // once (generation-guarded) so an immediate retry fits the cap.
+        let Ok((written_digest, stored)) = cas.put_or_repair_bytes(namespace, body) else {
             self.cas_staging.release(&reservation);
             return Err(Refusal::Unavailable.into());
+        };
+        if stored {
+            // The slice moved from pending to committed-staged; the bytes stay
+            // charged until the checkpoint closure retires this digest.
+            self.cas_staging
+                .commit_reservation(&reservation, written_digest.clone());
+        } else {
+            // A concurrent writer installed a verifiable object first: this
+            // request wrote nothing, so return the slice.
+            self.cas_staging.release(&reservation);
         }
-        self.cas_grants
-            .note_uploaded(&query.job_id, query.lease_epoch, digest.clone(), now);
+        self.cas_grants.note_uploaded(
+            &query.job_id,
+            query.lease_epoch,
+            written_digest.clone(),
+            now,
+        );
         let resp = CasObjectPutResponse {
             v: VERSION,
             digest: digest.to_string(),
-            stored: true,
+            stored,
             bytes: len_u64,
             server_time_ms: now,
         };
         Ok(self.signed(200, rid, now, json::to_vec(&resp)))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn handle_checkpoint(
         &self,
         store: &mut Option<PostgresStore>,
@@ -992,19 +1430,53 @@ impl Gateway {
         // not exist, and no closure walk can be used as an oracle or DoS.
         self.authorize_cas_lease(store, checked, job_id, req.lease_epoch, true, now)?;
         let cas = self.cas_store()?;
+        // F2b: hold the unified refs-journal outer lock across the closure
+        // walk, blob verification, store sync, the PostgreSQL checkpoint
+        // commit and the matching refs.journal append. Persistent GC takes
+        // the same lock before collecting roots, so a checkpoint graph is
+        // either fully journaled before a GC sweep or not yet visible to it.
+        let _journal_lock = cas
+            .lock_refs_journal()
+            .map_err(|_| Answer::Refuse(Refusal::Unavailable))?;
         let snapshot_digest = Digest::parse(&req.snapshot).map_err(|_| BAD)?;
-        let tree_digest = verify_snapshot_closure(cas, &snapshot_digest)?;
-        // The optional recovery blobs share a size-memo map with each other
-        // (the closure walk has its own internal memo).
-        let mut extra_verified: HashMap<Digest, u64> = HashMap::new();
-        if let Some(bundle) = req.context_bundle_digest.as_deref() {
-            let digest = Digest::parse(bundle).map_err(|_| BAD)?;
-            verify_blob_present(cas, &digest, None, &mut extra_verified)?;
+        let mut graph = verify_snapshot_closure(cas, &snapshot_digest)?;
+        // The optional recovery blobs join the same verified graph: verify
+        // size/presence and expand chunk indexes/chunks into the gate and
+        // retirement sets.
+        let mut extra_sizes: HashMap<Digest, u64> = HashMap::new();
+        for raw in [
+            req.context_bundle_digest.as_deref(),
+            req.transcript_tail_digest.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let digest = Digest::parse(raw).map_err(|_| BAD)?;
+            verify_blob_present_cas(cas, &digest, None, &mut extra_sizes).map_err(|_| BAD)?;
+            collect_authorized_blob(cas, &digest, &mut graph.digests).map_err(|_| BAD)?;
+            graph.digests.insert(digest);
         }
-        if let Some(tail) = req.transcript_tail_digest.as_deref() {
-            let digest = Digest::parse(tail).map_err(|_| BAD)?;
-            verify_blob_present(cas, &digest, None, &mut extra_verified)?;
+        // The request's explicit parent column is part of the provenance
+        // set even when the snapshot envelope's embedded parents differ.
+        if let Some(parent) = req.parent_snapshot.as_deref() {
+            let parent_digest = Digest::parse(parent).map_err(|_| BAD)?;
+            graph.digests.insert(parent_digest);
         }
+
+        // F5a: ONE authorization view for the whole checkpoint graph. Every
+        // digest — snapshot, parent lineage, trees, files, chunk indexes,
+        // chunks and recovery blobs — must be ledger-rooted or observed as
+        // uploaded by THIS job/epoch. Failure is a signed 400 with ZERO SQL
+        // commit (the ledger call below is never reached), so a job cannot
+        // checkpoint another job's graph even when the shared CAS dir holds
+        // every object.
+        let view = self.cas_grants.view(cas, job_id, req.lease_epoch, now);
+        for digest in &graph.digests {
+            if !view.allows(digest) {
+                return Err(BAD);
+            }
+        }
+
         cas.sync_store()
             .map_err(|_| Answer::Refuse(Refusal::Unavailable))?;
 
@@ -1012,7 +1484,7 @@ impl Gateway {
         let payload = serde_json::json!({
             "turn_seq": req.turn_seq,
             "snapshot_digest": req.snapshot,
-            "tree_digest": tree_digest.to_string(),
+            "tree_digest": graph.root_tree.to_string(),
             "parent_snapshot_digest": req.parent_snapshot,
             "context_bundle_digest": req.context_bundle_digest,
             "transcript_tail_digest": req.transcript_tail_digest,
@@ -1025,7 +1497,7 @@ impl Gateway {
         });
         let envelope = &checked.envelope;
         // Capture the budget incarnation immediately before the durable
-        // checkpoint call; the post-commit clear only removes this exact
+        // checkpoint call; post-commit retirement only touches this exact
         // generation (a concurrent TTL replacement/rollover survives).
         let pre_commit_generation =
             self.cas_staging
@@ -1059,22 +1531,52 @@ impl Gateway {
             return Err(Refusal::Unavailable.into());
         };
         self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
-        self.cas_staging.clear_job_committed(
-            job_id,
-            &envelope.node_id,
-            req.lease_epoch,
-            pre_commit_generation,
-        );
 
         let recorded_at_ms = called.answer["recorded_at_ms"].as_u64().unwrap_or(now);
         let dedup = called.answer["dedup"].as_bool().unwrap_or(false);
+        if !dedup {
+            // F2b: append the matching CAS journal entry from the SQL
+            // answer's exact ref-log fields while still holding the outer
+            // lock. PG is the durable truth; a journal append failure is
+            // logged but does not fail the committed 200 — the node's
+            // idempotent retry receives `dedup:true` and must not append
+            // again, and the GC fence only requires pg_seq >= journal_seq,
+            // so a lagging journal is safe and reconcile-able.
+            match checkpoint_journal_entry(&called.answer, &snapshot_digest, now) {
+                Ok(entry) => {
+                    if let Err(error) = cas.append_ref_journal(&entry) {
+                        eprintln!(
+                            "spawn-node-gateway: refs.journal append failed after checkpoint \
+                             commit job={job_id} seq={}: {error}",
+                            entry.seq
+                        );
+                    }
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "spawn-node-gateway: cannot build refs.journal entry for checkpoint \
+                         job={job_id}: {reason}"
+                    );
+                }
+            }
+            // F3: retire exactly the closure digests this checkpoint pins;
+            // only the bytes recorded as committed-staged are freed.
+            self.cas_staging.retire_digests(
+                job_id,
+                &envelope.node_id,
+                req.lease_epoch,
+                pre_commit_generation,
+                &graph.digests,
+            );
+        }
+
         let resp = CheckpointResponse {
             v: VERSION,
             job_id: job_id.to_string(),
             lease_epoch: req.lease_epoch,
             turn_seq: req.turn_seq,
             snapshot: req.snapshot,
-            tree_digest: tree_digest.to_string(),
+            tree_digest: graph.root_tree.to_string(),
             recorded_at_ms,
             dedup,
             server_time_ms: now,
@@ -1083,10 +1585,60 @@ impl Gateway {
     }
 }
 
+/// Builds the [`JournalEntry`] that mirrors a newly committed checkpoint's
+/// `spawn_ref_log` row from the gateway checkpoint answer (PR#399 R3 F2b).
+/// The `kind` is the SQL-literal `"wip"` and the ref name/project come
+/// straight from the answer so PG and the CAS journal describe the same
+/// transition. `at_ms` uses the gateway request clock.
+fn checkpoint_journal_entry(
+    answer: &serde_json::Value,
+    new_snapshot: &Digest,
+    now_ms: u64,
+) -> Result<JournalEntry, String> {
+    let seq = answer["ref_seq"]
+        .as_i64()
+        .ok_or_else(|| "answer missing integer ref_seq".to_owned())?;
+    let seq = u64::try_from(seq).map_err(|_| "ref_seq negative".to_owned())?;
+    if seq == 0 {
+        return Err("ref_seq must be >= 1".to_owned());
+    }
+    let project = answer["ref_project"]
+        .as_str()
+        .ok_or_else(|| "answer missing ref_project".to_owned())?
+        .to_owned();
+    let name = answer["ref_name"]
+        .as_str()
+        .ok_or_else(|| "answer missing ref_name".to_owned())?
+        .to_owned();
+    let old_snapshot = match answer["old_snapshot"].as_str() {
+        Some(raw) if !raw.is_empty() => {
+            Some(Digest::parse(raw).map_err(|error| format!("old_snapshot parse: {error}"))?)
+        }
+        _ => None,
+    };
+    let git_oid_raw = answer["git_oid"]
+        .as_str()
+        .ok_or_else(|| "answer missing git_oid".to_owned())?;
+    let git_oid =
+        GitOid::parse_hex(git_oid_raw).map_err(|error| format!("git_oid parse: {error}"))?;
+    let at_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
+    Ok(JournalEntry {
+        seq,
+        project,
+        name,
+        kind: "wip".to_owned(),
+        old_snapshot,
+        new_snapshot: new_snapshot.clone(),
+        git_oid,
+        at_ms,
+    })
+}
+
 #[cfg(test)]
 mod staging_budget_tests {
     use super::*;
     use spawn_cas::TreeEntry;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     const NODE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1120,14 +1672,17 @@ mod staging_budget_tests {
                 job_id: "j1".into(),
                 generation: 1,
                 bytes: 40,
+                seq: 1,
             }
         );
         let t2 = b
             .reserve("j1", NODE_A, 1, 60, 1_000)
             .expect("second reserve");
-        // Accumulations into the live entry share its generation.
+        // Accumulations into the live entry share its generation; each
+        // reservation gets its own monotonic sequence.
         assert_eq!(t2.generation, 1);
         assert_eq!(t2.bytes, 60);
+        assert_eq!(t2.seq, 2);
         assert_eq!(
             b.job_bytes("j1").unwrap(),
             (NODE_A.to_string(), 1, 100, 1_000)
@@ -1240,35 +1795,30 @@ mod staging_budget_tests {
     }
 
     #[test]
-    fn release_is_generation_guarded_and_removes_at_zero() {
+    fn release_is_seq_and_generation_guarded_and_removes_at_zero() {
         let b = budget();
         let t1 = b.reserve("j1", NODE_A, 1, 60, 0).expect("r1");
-        // A matching-generation partial release subtracts the slice.
-        let partial = StagingReservation {
-            job_id: "j1".into(),
-            generation: t1.generation,
-            bytes: 20,
-        };
-        b.release(&partial);
-        assert_eq!(b.job_bytes("j1").unwrap().2, 40);
-        assert_eq!(b.total_bytes(), 40);
+        assert_eq!(t1.seq, 1);
+        // Releasing the whole seq-keyed slice subtracts exactly its bytes
+        // and removes the entry at zero.
+        b.release(&t1);
+        assert!(b.job_bytes("j1").is_none());
+        assert_eq!(b.total_bytes(), 0);
+        // Releasing the same token again is harmless (pending slice gone).
+        b.release(&t1);
 
         // TTL expiry replaces the entry with a fresh generation G2.
         let t2 = b
             .reserve("j1", NODE_A, 1, 40, 10_000)
             .expect("post-ttl reserve");
-        // The remaining 40 of G1 was evicted at age >= ttl; the new reserve
-        // starts a fresh entry of 40 under generation 2.
+        // The remaining 60 of G1 was evicted at age >= ttl; the new reserve
+        // starts a fresh entry of 40 under generation 2 / seq 2.
         assert_eq!(t2.generation, 2);
+        assert_eq!(t2.seq, 2);
         assert_eq!(b.job_bytes("j1").unwrap().2, 40);
 
         // A release token from the old G1 incarnation is a no-op against G2.
-        let stale = StagingReservation {
-            job_id: "j1".into(),
-            generation: t1.generation,
-            bytes: 40,
-        };
-        b.release(&stale);
+        b.release(&t1);
         assert_eq!(b.job_bytes("j1").unwrap().2, 40);
         assert_eq!(b.total_bytes(), 40);
 
@@ -1281,44 +1831,84 @@ mod staging_budget_tests {
             job_id: "nope".into(),
             generation: 1,
             bytes: 10,
+            seq: 99,
         });
     }
 
     #[test]
-    fn clear_job_committed_respects_generation_owner_and_epoch() {
-        // Phase 1: a capture taken before any incarnation (generation 0)
-        // must not clear the live G1; the captured current generation does.
+    fn commit_moves_pending_into_committed_and_retire_frees_named_digests() {
         let b = budget();
-        b.reserve("j1", NODE_A, 1, 40, 0).expect("reserve");
-        b.clear_job_committed("j1", NODE_A, 1, 0);
+        let r_a = b.reserve("j1", NODE_A, 1, 10, 0).expect("ra");
+        let digest_a = sha256_of(b"object-a");
+        b.commit_reservation(&r_a, digest_a.clone());
+        // Commit does not change the charged total.
+        assert_eq!(b.job_bytes("j1").unwrap().2, 10);
+        assert_eq!(b.total_bytes(), 10);
+
+        let r_b = b.reserve("j1", NODE_A, 1, 20, 1).expect("rb");
+        let digest_b = sha256_of(b"object-b");
+        b.commit_reservation(&r_b, digest_b.clone());
+        assert_eq!(b.job_bytes("j1").unwrap().2, 30);
+        assert_eq!(b.total_bytes(), 30);
+
+        // Retiring only A frees exactly A's charged slice; B stays charged.
+        b.retire_digests("j1", NODE_A, 1, 1, &HashSet::from([digest_a.clone()]));
+        assert_eq!(b.job_bytes("j1").unwrap().2, 20);
+        assert_eq!(b.total_bytes(), 20);
+        // Retiring A again (already removed from the committed map) is a no-op.
+        b.retire_digests("j1", NODE_A, 1, 1, &HashSet::from([digest_a]));
+        assert_eq!(b.job_bytes("j1").unwrap().2, 20);
+        assert_eq!(b.total_bytes(), 20);
+        // Retiring B removes the now-empty entry.
+        b.retire_digests("j1", NODE_A, 1, 1, &HashSet::from([digest_b]));
+        assert!(b.job_bytes("j1").is_none());
+        assert_eq!(b.total_bytes(), 0);
+    }
+
+    #[test]
+    fn retire_digests_respects_generation_owner_and_epoch() {
+        // Phase 1: a capture taken before any incarnation (generation 0)
+        // must not retire the live G1; the captured current generation does.
+        let b = budget();
+        let r1 = b.reserve("j1", NODE_A, 1, 40, 0).expect("reserve");
+        let d1 = sha256_of(b"g1-object");
+        b.commit_reservation(&r1, d1.clone());
+        b.retire_digests("j1", NODE_A, 1, 0, &HashSet::from([d1.clone()]));
         assert!(b.job_bytes("j1").is_some());
-        b.clear_job_committed("j1", NODE_A, 1, 1);
+        b.retire_digests("j1", NODE_A, 1, 1, &HashSet::from([d1]));
         assert!(b.job_bytes("j1").is_none());
         assert_eq!(b.total_bytes(), 0);
 
         // Phase 2: a TTL replacement mints G2. A commit that captured the
-        // pre-eviction G1 must not clear the newer G2 incarnation; the exact
-        // current generation clears it.
+        // pre-eviction G1 must not retire the newer G2 incarnation; the exact
+        // current generation retires it.
         let b2 = budget();
-        b2.reserve("j1", NODE_A, 1, 70, 0).expect("g1");
-        b2.reserve("j1", NODE_A, 1, 70, 10_000)
+        let g1 = b2.reserve("j1", NODE_A, 1, 70, 0).expect("g1");
+        let d_old = sha256_of(b"g1-only");
+        b2.commit_reservation(&g1, d_old);
+        let g2 = b2
+            .reserve("j1", NODE_A, 1, 70, 10_000)
             .expect("g2 after eviction");
         assert_eq!(b2.generation_for_owner("j1", NODE_A, 1), 2);
-        b2.clear_job_committed("j1", NODE_A, 1, 1);
+        let d_new = sha256_of(b"g2-object");
+        b2.commit_reservation(&g2, d_new.clone());
+        b2.retire_digests("j1", NODE_A, 1, 1, &HashSet::from([d_new.clone()]));
         assert_eq!(b2.job_bytes("j1").unwrap().2, 70);
-        b2.clear_job_committed("j1", NODE_A, 1, 2);
+        b2.retire_digests("j1", NODE_A, 1, 2, &HashSet::from([d_new]));
         assert!(b2.job_bytes("j1").is_none());
         assert_eq!(b2.total_bytes(), 0);
 
         // Phase 3: owner and epoch guards are exact even with a maximal
         // captured generation.
         let b3 = budget();
-        b3.reserve("j1", NODE_A, 1, 30, 0).expect("again");
-        b3.clear_job_committed("j1", NODE_B, 1, u64::MAX); // wrong node
+        let r3 = b3.reserve("j1", NODE_A, 1, 30, 0).expect("again");
+        let d3 = sha256_of(b"owner-object");
+        b3.commit_reservation(&r3, d3.clone());
+        b3.retire_digests("j1", NODE_B, 1, u64::MAX, &HashSet::from([d3.clone()])); // wrong node
         assert!(b3.job_bytes("j1").is_some());
-        b3.clear_job_committed("j1", NODE_A, 2, u64::MAX); // wrong epoch
+        b3.retire_digests("j1", NODE_A, 2, u64::MAX, &HashSet::from([d3.clone()])); // wrong epoch
         assert!(b3.job_bytes("j1").is_some());
-        b3.clear_job_committed("j1", NODE_A, 1, u64::MAX); // exact
+        b3.retire_digests("j1", NODE_A, 1, u64::MAX, &HashSet::from([d3])); // exact
         assert!(b3.job_bytes("j1").is_none());
     }
 
@@ -1337,22 +1927,23 @@ mod staging_budget_tests {
         b.clear_job_owner_epoch("j1", NODE_A, 1);
     }
 
-    /// Builds a chain of `trees` nested directory trees ending in one file
-    /// tree that references a real leaf blob; returns the store and the
-    /// root snapshot digest (the snapshot's tree is the outermost tree).
-    fn depth_chain(dir: &Path, trees: usize) -> (Store, Digest) {
+    /// Builds a chain of `edges` directory edges above one leaf file tree.
+    /// The leaf tree holds `leaf.txt`; each wrapper adds one Dir entry
+    /// pointing at the previous root, so there are `edges + 1` tree objects
+    /// and the leaf sits at edge depth `edges` from the snapshot root tree
+    /// (which is the outermost wrapper at depth 0). Returns the store, the
+    /// snapshot digest and the leaf blob digest.
+    fn depth_chain_edges(dir: &Path, edges: u32) -> (Store, Digest, Digest) {
         let cas = Store::open(dir.to_path_buf()).expect("open unit cas");
         let leaf = cas.put_bytes(NS_BLOB, b"deep-leaf-payload").expect("leaf");
-        let mut root_tree = {
-            let tree = Tree::from_entries(vec![TreeEntry::file(
-                b"leaf.txt".to_vec(),
-                &leaf,
-                b"deep-leaf-payload".len() as u64,
-            )])
-            .expect("leaf tree");
-            cas.put_tree(&tree).expect("put leaf tree")
-        };
-        for level in 1..trees {
+        let leaf_tree = Tree::from_entries(vec![TreeEntry::file(
+            b"leaf.txt".to_vec(),
+            &leaf,
+            b"deep-leaf-payload".len() as u64,
+        )])
+        .expect("leaf tree");
+        let mut root_tree: Digest = cas.put_tree(&leaf_tree).expect("put leaf tree");
+        for level in 0..edges {
             let tree = Tree::from_entries(vec![TreeEntry::dir(
                 format!("d{level:03}").into_bytes(),
                 &root_tree,
@@ -1366,28 +1957,152 @@ mod staging_budget_tests {
             commit_body: b"unit depth chain\n".to_vec(),
         };
         let snap_digest = cas.put_merkle_snapshot(&snap).expect("put snapshot");
+        (cas, snap_digest, leaf)
+    }
+
+    #[test]
+    fn closure_accepts_128_edges_and_rejects_129_edges() {
+        let dir_ok = unit_temp_dir("depth-edges-128");
+        let (cas_ok, snap_ok, leaf_ok) = depth_chain_edges(&dir_ok, MAX_TREE_DEPTH);
+        let graph = verify_snapshot_closure(&cas_ok, &snap_ok)
+            .expect("a chain of exactly 128 directory edges must verify");
+        assert!(graph.digests.contains(&snap_ok));
+        assert!(graph.digests.contains(&leaf_ok));
+        drop(cas_ok);
+        let _ = std::fs::remove_dir_all(&dir_ok);
+
+        let dir_bad = unit_temp_dir("depth-edges-129");
+        let (cas_bad, snap_bad, _leaf_bad) = depth_chain_edges(&dir_bad, MAX_TREE_DEPTH + 1);
+        assert!(
+            verify_snapshot_closure(&cas_bad, &snap_bad).is_err(),
+            "a chain of 129 directory edges must be rejected by the edge cap"
+        );
+        drop(cas_bad);
+        let _ = std::fs::remove_dir_all(&dir_bad);
+    }
+
+    /// Builds a shared subtree `T` that is a chain of `height` directory
+    /// edges above a leaf tree (so T's memoized height is `height`), then a
+    /// root with two branches: a SHALLOW direct edge to T (T first walked at
+    /// depth 1) and a DEEP chain of `deep_wrappers` edges reaching T at
+    /// depth `1 + deep_wrappers`. Entry order puts the shallow branch first
+    /// so T is memoized before the deep revisit.
+    fn diamond_chain(dir: &Path, height: u32, deep_wrappers: u32) -> (Store, Digest) {
+        let cas = Store::open(dir.to_path_buf()).expect("open unit cas");
+        let leaf = cas.put_bytes(NS_BLOB, b"diamond-leaf").expect("leaf");
+        let leaf_tree = Tree::from_entries(vec![TreeEntry::file(
+            b"leaf.txt".to_vec(),
+            &leaf,
+            b"diamond-leaf".len() as u64,
+        )])
+        .expect("leaf tree");
+        let mut shared: Digest = cas.put_tree(&leaf_tree).expect("put leaf tree");
+        for level in 0..height {
+            let tree = Tree::from_entries(vec![TreeEntry::dir(
+                format!("h{level:03}").into_bytes(),
+                &shared,
+            )])
+            .expect("shared dir");
+            shared = cas.put_tree(&tree).expect("put shared dir");
+        }
+        // Deep branch: `deep_wrappers` nested dir trees, innermost -> shared.
+        let mut deep_root: Digest = shared.clone();
+        for level in 0..deep_wrappers {
+            let tree = Tree::from_entries(vec![TreeEntry::dir(
+                format!("k{level:03}").into_bytes(),
+                &deep_root,
+            )])
+            .expect("deep dir");
+            deep_root = cas.put_tree(&tree).expect("put deep dir");
+        }
+        // Root: shallow direct branch first (DFS walks it and memoizes T),
+        // then the deep merge branch.
+        let root = Tree::from_entries(vec![
+            TreeEntry::dir(b"shallow".to_vec(), &shared),
+            TreeEntry::dir(b"deep".to_vec(), &deep_root),
+        ])
+        .expect("diamond root");
+        let root_digest = cas.put_tree(&root).expect("put diamond root");
+        let snap = Snapshot {
+            tree: root_digest,
+            parents: Vec::new(),
+            commit_body: b"diamond\n".to_vec(),
+        };
+        let snap_digest = cas.put_merkle_snapshot(&snap).expect("put snapshot");
         (cas, snap_digest)
     }
 
     #[test]
-    fn closure_accepts_depth_128_and_rejects_depth_129() {
-        let dir_ok = unit_temp_dir("depth128");
-        let (cas_ok, snap_ok) = depth_chain(&dir_ok, MAX_TREE_DEPTH as usize);
+    fn closure_diamond_revisit_checks_depth_plus_cached_height() {
+        // Shallow first walk: T at depth 1 with height 100 -> deepest 101,
+        // accepted and memoized. Deep revisit reaches T at depth 31;
+        // 31 + 100 = 131 > 128 -> the memo revisit arm rejects, which the
+        // old visited-set skip would have missed.
+        let dir = unit_temp_dir("diamond-bypass");
+        let (cas, snap) = diamond_chain(&dir, 100, 30);
         assert!(
-            verify_snapshot_closure(&cas_ok, &snap_ok).is_ok(),
-            "a 128-tree chain (deepest at depth 128) must verify"
+            verify_snapshot_closure(&cas, &snap).is_err(),
+            "a diamond whose deeper merge exceeds depth+height must fail"
         );
+        drop(cas);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A small diamond within the cap is accepted and the shared subtree
+        // is collected once into the graph set.
+        let dir_ok = unit_temp_dir("diamond-ok");
+        let (cas_ok, snap_ok) = diamond_chain(&dir_ok, 1, 1);
+        let graph =
+            verify_snapshot_closure(&cas_ok, &snap_ok).expect("a small diamond must verify");
+        let leaf = sha256_of(b"diamond-leaf");
+        assert!(graph.digests.contains(&leaf));
         drop(cas_ok);
         let _ = std::fs::remove_dir_all(&dir_ok);
+    }
 
-        let dir_bad = unit_temp_dir("depth129");
-        let (cas_bad, snap_bad) = depth_chain(&dir_bad, MAX_TREE_DEPTH as usize + 1);
+    #[test]
+    fn closure_rejects_damaged_tree_object() {
+        // A content-addressed verifying store cannot contain a true hash
+        // cycle (each object's path is sha256 of its bytes), so the
+        // active-path cycle guard is defense-in-depth for foreign stores.
+        // The observable fail-closed contract is: any unreadable/undecodable
+        // tree in the closure rejects the whole checkpoint graph.
+        let dir = unit_temp_dir("tree-damaged");
+        let cas = Store::open(dir.clone()).expect("open cas");
+        let blob = cas.put_bytes(NS_BLOB, b"damage-me").expect("blob");
+        let tree = Tree::from_entries(vec![TreeEntry::file(
+            b"f.txt".to_vec(),
+            &blob,
+            b"damage-me".len() as u64,
+        )])
+        .expect("tree");
+        let tree_digest = cas.put_tree(&tree).expect("put tree");
+        let snap = Snapshot {
+            tree: tree_digest.clone(),
+            parents: Vec::new(),
+            commit_body: b"damaged\n".to_vec(),
+        };
+        let snap_digest = cas.put_merkle_snapshot(&snap).expect("snap");
+        assert!(verify_snapshot_closure(&cas, &snap_digest).is_ok());
+
+        // Corrupt the tree object in place (the shard dir is writable; the
+        // object itself is 0444, so chmod first).
+        let tree_path = cas.object_path(&tree_digest);
+        let mut perms = std::fs::metadata(&tree_path).expect("meta").permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&tree_path, perms).expect("chmod");
+        let mut bad = std::fs::read(&tree_path).expect("read tree");
+        bad[0] ^= 0xFF;
+        std::fs::write(&tree_path, bad).expect("corrupt tree");
+        let mut perms = std::fs::metadata(&tree_path).expect("meta").permissions();
+        perms.set_mode(0o444);
+        std::fs::set_permissions(&tree_path, perms).expect("restore 0444");
+
         assert!(
-            verify_snapshot_closure(&cas_bad, &snap_bad).is_err(),
-            "a 129-tree chain must be rejected by the depth cap"
+            verify_snapshot_closure(&cas, &snap_digest).is_err(),
+            "a damaged tree must fail the closure gate"
         );
-        drop(cas_bad);
-        let _ = std::fs::remove_dir_all(&dir_bad);
+        drop(cas);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1445,20 +2160,108 @@ mod staging_budget_tests {
 
         let grants = JobGrants::new();
         grants.note_auth(NODE_A, "j1", 1, HashSet::from([tree_digest.clone()]), 100);
-        // The root itself is directly authorized.
-        assert!(grants.is_authorized(&cas, "j1", 1, &tree_digest));
+        // One Arc-shared view for the whole batch; the root itself is direct.
+        let view = grants.view(&cas, "j1", 1, 100);
+        assert!(view.allows(&tree_digest));
         // The referenced file is reachable through the cached closure.
-        assert!(grants.is_authorized(&cas, "j1", 1, &secret));
+        assert!(view.allows(&secret));
         // An unrelated digest is denied.
         let other = sha256_of(b"not-in-closure");
-        assert!(!grants.is_authorized(&cas, "j1", 1, &other));
-        // Unknown job/epoch grants deny.
-        assert!(!grants.is_authorized(&cas, "j2", 1, &secret));
-        assert!(!grants.is_authorized(&cas, "j1", 2, &secret));
+        assert!(!view.allows(&other));
+        // Unknown job/epoch grants yield an empty fail-closed view.
+        let view_j2 = grants.view(&cas, "j2", 1, 100);
+        assert!(!view_j2.allows(&secret));
+        let view_epoch2 = grants.view(&cas, "j1", 2, 100);
+        assert!(!view_epoch2.allows(&secret));
         // A process-local upload is authorized even with no root closure.
         let fresh = sha256_of(b"fresh-upload");
         grants.note_uploaded("j1", 1, fresh.clone(), 101);
-        assert!(grants.is_authorized(&cas, "j1", 1, &fresh));
+        let view_after_upload = grants.view(&cas, "j1", 1, 101);
+        assert!(view_after_upload.allows(&fresh));
+        // The closure Arc is cached and shared: a second view reuses it.
+        let view_again = grants.view(&cas, "j1", 1, 102);
+        assert!(view_again.allows(&secret));
+        drop(cas);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_grants_ttl_evicts_idle_and_forget_removes_exact_grant() {
+        let dir = unit_temp_dir("grants-ttl");
+        let cas = Store::open(dir.clone()).expect("open cas");
+        let d0 = sha256_of(b"ttl-upload");
+        let grants = JobGrants::new();
+        grants.note_uploaded("j-ttl", 1, d0.clone(), 0);
+        // At exactly the TTL boundary the idle grant is evicted on view.
+        let expired = grants.view(&cas, "j-ttl", 1, JOB_GRANT_TTL_MS);
+        assert!(
+            !expired.allows(&d0),
+            "idle grant at TTL age must be evicted"
+        );
+        // A fresh observation re-creates the grant.
+        grants.note_uploaded("j-ttl", 1, d0.clone(), JOB_GRANT_TTL_MS);
+        let live = grants.view(&cas, "j-ttl", 1, JOB_GRANT_TTL_MS);
+        assert!(live.allows(&d0));
+        // Touching inside the TTL keeps it alive past the original age.
+        let touched = grants.view(&cas, "j-ttl", 1, JOB_GRANT_TTL_MS + 100);
+        assert!(touched.allows(&d0));
+        // Terminal refusal path forgets the exact (job, epoch) grant.
+        grants.forget_job("j-ttl", 1);
+        let forgotten = grants.view(&cas, "j-ttl", 1, JOB_GRANT_TTL_MS + 101);
+        assert!(!forgotten.allows(&d0));
+        // A different epoch key is untouched by the exact forget.
+        grants.note_uploaded("j-ttl", 2, d0.clone(), 0);
+        grants.forget_job("j-ttl", 1);
+        let epoch2 = grants.view(&cas, "j-ttl", 2, 0);
+        assert!(epoch2.allows(&d0));
+        drop(cas);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_grants_tracks_max_jobs_with_lru_eviction() {
+        let dir = unit_temp_dir("grants-lru");
+        let cas = Store::open(dir.clone()).expect("open cas");
+        let old_digest = sha256_of(b"old-job-upload");
+        let grants = JobGrants::new();
+        grants.note_uploaded("j-old", 1, old_digest.clone(), 0);
+        // Fill to MAX_TRACKED_JOBS additional grants; the cap evicts the
+        // least-recently-touched entry (j-old at touch 0) during the flood.
+        for i in 0..MAX_TRACKED_JOBS {
+            grants.note_auth(NODE_A, &format!("j{i}"), 1, HashSet::new(), 10 + i as u64);
+        }
+        let old_view = grants.view(&cas, "j-old", 1, 10_000);
+        assert!(
+            !old_view.allows(&old_digest),
+            "the oldest grant must be LRU-evicted past MAX_TRACKED_JOBS"
+        );
+        // A flooded job remains functional and accepts new uploads.
+        let flood_digest = sha256_of(b"flooded-job-upload");
+        grants.note_uploaded("j1023", 1, flood_digest.clone(), 10_000);
+        let flood_view = grants.view(&cas, "j1023", 1, 10_000);
+        assert!(flood_view.allows(&flood_digest));
+        drop(cas);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_grants_uploaded_set_caps_to_newest_digest() {
+        let dir = unit_temp_dir("grants-cap");
+        let cas = Store::open(dir.clone()).expect("open cas");
+        let grants = JobGrants::new();
+        grants.note_auth(NODE_A, "j-cap", 1, HashSet::new(), 0);
+        let mut digests = Vec::new();
+        for i in 0..=MAX_UPLOADED_DIGESTS_PER_JOB {
+            let d = sha256_of(format!("upload-{i}").as_bytes());
+            digests.push(d.clone());
+            grants.note_uploaded("j-cap", 1, d, i as u64);
+        }
+        let view = grants.view(&cas, "j-cap", 1, MAX_UPLOADED_DIGESTS_PER_JOB as u64 + 1);
+        // The overflow reset on the final insert leaves only the newest
+        // observation; the earlier 65 536 are discarded.
+        assert!(view.allows(digests.last().unwrap()));
+        assert!(!view.allows(&digests[0]));
+        assert!(!view.allows(&digests[10]));
         drop(cas);
         let _ = std::fs::remove_dir_all(&dir);
     }

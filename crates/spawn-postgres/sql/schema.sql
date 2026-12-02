@@ -11194,6 +11194,7 @@ declare
     v_delta bigint;
     v_project text;
     v_old_snapshot text;
+    v_ref_seq bigint;
 begin
     perform spawn_lock_migrate_shared();
     select * into v_n from spawn_node_state where node_id = p_node_id for share;
@@ -11272,8 +11273,9 @@ begin
         -- submission. Compare EVERY persisted metadata field with NULL-safe
         -- `is not distinct from` (missing optional JSON fields arrive as SQL
         -- NULL exactly like the nullable columns); any drift is a conflict the
-        -- gateway maps to a signed 400 `bad_request`. The answer carries
-        -- `pubkey` so the gateway's verify-then-commit callback can sign it.
+        -- gateway maps to a signed 409 `idempotency_conflict` (PR#399 R3 F6).
+        -- The answer carries `pubkey` so the gateway's verify-then-commit
+        -- callback can sign it.
         if v_existing.lease_epoch is not distinct from p_lease_epoch
            and v_existing.turn_seq is not distinct from v_turn_seq
            and v_existing.snapshot_digest is not distinct from v_snapshot
@@ -11361,7 +11363,8 @@ begin
     values (
         v_project, 'remote-ckpt/' || p_job_id, 'wip',
         v_old_snapshot, v_snapshot, 'remote_checkpoint', v_now
-    );
+    )
+    returning seq into v_ref_seq;
 
     perform spawn_node_events(jsonb_build_array(jsonb_build_object(
         'name', v_n.name,
@@ -11376,7 +11379,16 @@ begin
     return jsonb_build_object(
         'ok', true, 'dedup', false,
         'recorded_at_ms', v_now,
-        'pubkey', v_pub, 'server_time_ms', v_now
+        'pubkey', v_pub, 'server_time_ms', v_now,
+        -- PR#399 R3 F2b: the gateway holds the unified refs-journal lock
+        -- across this commit and appends the matching `refs.journal` entry
+        -- using these exact fields, keeping PG `spawn_ref_log.seq` and the
+        -- CAS journal sequence aligned for GC fence verification.
+        'ref_seq', v_ref_seq,
+        'ref_project', v_project,
+        'ref_name', 'remote-ckpt/' || p_job_id,
+        'old_snapshot', v_old_snapshot,
+        'git_oid', substr(v_snapshot, 8, 40)
     );
 end $$;
 
@@ -13994,6 +14006,23 @@ create index if not exists spawn_ref_log_project_name
     on spawn_ref_log (project, name, seq);
 
 revoke all on spawn_snapshots, spawn_refs, spawn_ref_log from public;
+
+-- PR#399 R3 F2c: explicit defense-in-depth revoke of the three D6 ledger
+-- tables from this database's gateway role (`spawn_node_gateway_<db>`,
+-- resolved through `spawn_login_role` — no role is literally named
+-- `spawn_node_gateway`). The checkpoint path writes these tables only inside
+-- the security-definer `spawn_node_gw_checkpoint` function (owner rights);
+-- the gateway login itself must never read or write them directly (roles
+-- tests assert 42501). Re-runnable: REVOKE on an absent grant is a no-op.
+do $$
+declare
+    v_gw_role text := spawn_login_role('spawn_node_gateway');
+begin
+    execute format(
+        'revoke all on table spawn_snapshots, spawn_refs, spawn_ref_log from %I',
+        v_gw_role
+    );
+end $$;
 
 -- Snapshot rows are immutable except for marking an unreferenced live snapshot
 -- as collected (`live` -> `collected`). Deletes and truncates are forbidden.

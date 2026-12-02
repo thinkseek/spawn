@@ -19,9 +19,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde_json::json;
 use spawn_cas::{
-    CommitActor, CommitIntent, CommitObject, CommitOrigin, Digest, GIT_POINTER_THRESHOLD, GitOid,
-    NS_BLOB, Snapshot, Tree, TreeEntry, TreeEntryKind, WorkBoundary, WorkChange, bind_gc_fence,
-    empty_tree_digest, git_pointer_bytes, verify_gc_fence,
+    CommitActor, CommitIntent, CommitObject, CommitOrigin, Digest, ExtraGcRoots,
+    GIT_POINTER_THRESHOLD, GitOid, NS_BLOB, Snapshot, Tree, TreeEntry, TreeEntryKind, WorkBoundary,
+    WorkChange, bind_gc_fence, empty_tree_digest, git_pointer_bytes, verify_gc_fence,
 };
 use spawn_core::id::BranchName;
 use spawn_core::port::{Branch, WorkspaceStore};
@@ -238,6 +238,12 @@ impl RefLedger for PgRefLedger {
             .into_iter()
             .map(|text| Ok(Digest::parse(&text)?))
             .collect()
+    }
+
+    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
+        self.pg
+            .list_remote_checkpoint_gc_roots_typed()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
     }
 
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {

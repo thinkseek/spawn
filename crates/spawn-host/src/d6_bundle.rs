@@ -16,8 +16,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use spawn_cas::{
-    CommitObject, Digest, GIT_POINTER_THRESHOLD, GitOid, NS_BLOB, Snapshot, Store, Tree, TreeEntry,
-    git_pointer_bytes,
+    CommitObject, Digest, ExtraGcRoots, GIT_POINTER_THRESHOLD, GitOid, NS_BLOB, Snapshot, Store,
+    Tree, TreeEntry, git_pointer_bytes,
 };
 
 use crate::cas_merkle::{
@@ -167,6 +167,10 @@ impl<L: RefLedger + ?Sized> RefLedger for DynLedgerBridge<'_, L> {
 
     fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
         self.0.list_extra_gc_roots()
+    }
+
+    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
+        self.0.list_extra_gc_roots_typed()
     }
 
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {

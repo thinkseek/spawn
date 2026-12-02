@@ -60,8 +60,8 @@ use std::io;
 use std::path::PathBuf;
 
 pub use chunker::{
-    CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, CHUNKER_FASTCDC_V1, ChunkIndex, ChunkRef, StoredBlob,
-    fastcdc_gear_table, next_chunk_len,
+    CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, CHUNKER_FASTCDC_V1, ChunkIndex, ChunkRef,
+    MAX_VERIFIED_CHUNKED_FILE_BYTES, StoredBlob, fastcdc_gear_table, next_chunk_len,
 };
 pub use commit::{
     COMMIT_V2_MAGIC, CommitActor, CommitIntent, CommitObject, CommitOrigin, CommitV2, WorkBoundary,
@@ -75,8 +75,8 @@ pub use gc::{
     Quotas, TMP_MAX_AGE, default_quotas,
 };
 pub use gc_fence::{
-    DEFAULT_PERSISTENT_GC_GRACE, GC_UNREACH_STATE_FILE, GcFenceBinding, PersistentGcReport,
-    bind_gc_fence, verify_gc_fence,
+    DEFAULT_PERSISTENT_GC_GRACE, ExtraGcRoots, GC_UNREACH_STATE_FILE, GcFenceBinding,
+    PersistentGcReport, bind_gc_fence, verify_gc_fence,
 };
 pub use git_oid::{
     GIT_POINTER_THRESHOLD, GitOid, GitOidCache, git_blob_oid_of_bytes, git_pointer_bytes,
@@ -88,8 +88,8 @@ pub use merkle::{
     Snapshot, Tree, TreeEntry, TreeEntryKind, TreeMutation, empty_tree_digest, is_valid_entry_name,
 };
 pub use store::{
-    CAS_MARKER, Clock, GcLock, GcSharedLock, ObjectEntry, OnDamage, Publish, Store, is_valid_name,
-    system_clock,
+    CAS_MARKER, Clock, GcLock, GcSharedLock, ObjectEntry, OnDamage, Publish, REFS_JOURNAL_LOCK,
+    RefsJournalLock, Store, is_valid_name, system_clock,
 };
 pub use tree::{TREE_SKIP_REGISTRY, registry_sha256, scenarios_sha256, tree_sha256_v1};
 

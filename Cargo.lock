@@ -1041,6 +1041,7 @@ dependencies = [
  "postgres-protocol",
  "serde",
  "serde_json",
+ "spawn-cas",
  "spawn-core",
  "spawn-kdf",
  "spawn-postgres",
