@@ -36,7 +36,7 @@ Spawn 不实现：Agent 框架、提示工程、文件系统、状态机引擎�
 | `ghostty-vt` | 供 `[patch."https://github.com/herdrdev/herdr-core"]` 使用的纯 Rust VT100/xterm/OSC-7501 仿真替代层（实现 `Terminal`、`StatusReport`、`Rgb`，零 Zig / 零 C FFI / 零 `build.rs`） | serde、serde_json |
 | `spawn-hc` | 独立配套二进制 `spawn-hc`：封装 `herdr-core` CLI/守护进程与 OpenRPC Unix socket 入口，将 `herdr-core` 及其 tokio 运行时与主 `spawn` 二进制进程外隔离 | herdr-core（及patched `ghostty-vt`） |
 | `spawn-cli` | 二进制 `spawn`，装配上述实现（不含 `herdr-core`/`ghostty-vt`，通过子进程与 Unix socket 驱动 `spawn-hc`）；`spawn serve` 的 HTTP 服务、SSH 节点管理与 `spawn-node` v1 运维命令 | 上述 core/host/pg 等实现层，以及 tiny_http、rustix、ring 等 |
-| `spawn-check` | AST 与策略静态分析（空/永真/静默吞结果测试审计、lint 走私检测与 `move-check` 纯搬运验证）；同名二进制提供 `audit-tests`、`audit-lints`、`audit-core`、`audit-manifests` 与 `move-check` 子命令 | syn、proc-macro2、serde、serde_json、thiserror |
+| `spawn-check` | AST 与策略静态分析（空/永真/静默吞结果测试审计、lint 走私检测与 `move-check` 纯搬运验证）；同名二进制提供 `audit-tests`、`audit-lints`、`audit-core`、`audit-manifests` 与 `move-check` 子命令 | syn、proc-macro2、serde、serde_json、thiserror、toml |
 
 ```mermaid
 flowchart LR

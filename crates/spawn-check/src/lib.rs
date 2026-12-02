@@ -20,14 +20,27 @@ use thiserror::Error;
 
 pub use invariants::{audit_commit_map_usage, audit_core_purity};
 pub use lints::{audit_cargo_manifest, audit_crate_lint_attrs, audit_crate_lint_attrs_allowing};
-pub use move_check::{MoveCheckReport, MoveFlag, MoveViolation, verify_pure_move};
+pub use move_check::{MoveCheckReport, MoveFlag, MoveViolation};
+pub use move_check::{
+    RawDiffRecord, file_inner_attr_signature, is_regular_diff_mode, module_directory,
+    parse_raw_diff_z, resolve_mod_candidates, verify_pure_move,
+};
 pub use tests_audit::{audit_rust_tests, audit_rust_tests_in_ranges};
 
 /// Extract the exact source slice covered by a `proc_macro2::Span` (`span-locations`).
 pub(crate) fn slice_span(source: &str, span: Span) -> Option<&str> {
+    let (start, end) = span_byte_range(source, span)?;
+    (start <= end && end <= source.len()).then(|| &source[start..end])
+}
+
+/// Return the inclusive-start / exclusive-end byte offsets of a span in `source`.
+///
+/// With `span-locations`, a token span's end column is the column immediately
+/// after its last character, so the returned range is the exact token byte range.
+pub(crate) fn span_byte_range(source: &str, span: Span) -> Option<(usize, usize)> {
     let start = line_col_to_byte(source, span.start())?;
     let end = line_col_to_byte(source, span.end())?;
-    (start <= end && end <= source.len()).then(|| &source[start..end])
+    Some((start, end))
 }
 
 /// Tokenize the source slice covered by `span`.

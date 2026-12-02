@@ -2406,6 +2406,7 @@
         "scripts/blackbox/test-serve-log-restart.sh",
         "scripts/e2e.sh",
         "scripts/move-check-test.py",
+        "scripts/move-check-wrapper-test.py",
         "scripts/move-check.py",
         "scripts/rsi/check-credential-prints.py",
         "scripts/rsi/failed-tests.awk",

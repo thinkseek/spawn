@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use spawn_check::{
-    Diagnostic, Severity, audit_cargo_manifest, audit_core_purity, audit_crate_lint_attrs,
-    audit_rust_tests, audit_rust_tests_in_ranges, verify_pure_move,
+    Diagnostic, RawDiffRecord, Severity, audit_cargo_manifest, audit_core_purity,
+    audit_crate_lint_attrs, audit_rust_tests, audit_rust_tests_in_ranges, is_regular_diff_mode,
+    parse_raw_diff_z, verify_pure_move,
 };
 
 fn main() -> ExitCode {
@@ -239,6 +240,35 @@ fn run_git(repo: &str, git_args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Run git and return raw stdout bytes (used for NUL-delimited `--raw -z`
+/// records whose paths must not be lossily re-encoded).
+fn run_git_bytes(repo: &str, git_args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(git_args)
+        .output()
+        .map_err(|err| format!("git {}: {err}", git_args.join(" ")))?;
+    if !out.status.success() {
+        let err_msg = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "git {} exited {}: {}",
+            git_args.join(" "),
+            out.status,
+            err_msg.trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// Resolve a revision to a full commit OID via `git rev-parse --verify
+/// <rev>^{commit}`. Ambiguous or non-commit refs are a startup fault (exit 2).
+fn resolve_commit(repo: &str, rev: &str) -> Result<String, String> {
+    let spec = format!("{rev}^{{commit}}");
+    let resolved = run_git(repo, &["rev-parse", "--verify", &spec])?;
+    Ok(resolved.trim().to_string())
+}
+
 struct MoveCheckArgs {
     repo: String,
     allowed: Vec<String>,
@@ -290,6 +320,91 @@ fn parse_move_check_args(args: &[String]) -> Result<MoveCheckArgs, String> {
     })
 }
 
+/// Reject records whose base or head mode is not regular (symlink `120000`,
+/// gitlink `160000`, ...). Prints the failure and returns `true` when the
+/// command must abort with exit 1.
+fn reject_non_regular_modes(records: &[RawDiffRecord]) -> bool {
+    for record in records {
+        if !is_regular_diff_mode(&record.src_mode) || !is_regular_diff_mode(&record.dst_mode) {
+            println!(
+                "move-check: FAIL {}: non-regular git mode {} -> {} (status {}); \
+                 symlinks and submodules are never read as Rust source",
+                record.path, record.src_mode, record.dst_mode, record.status
+            );
+            return true;
+        }
+    }
+    false
+}
+
+/// Repository-relative paths of added (status `A`) `.rs` records.
+fn added_rust_paths(records: &[RawDiffRecord]) -> Vec<&str> {
+    records
+        .iter()
+        .filter(|record| {
+            record.status == "A"
+                && Path::new(&record.path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        })
+        .map(|record| record.path.as_str())
+        .collect()
+}
+
+/// Change gate: only the declared source, newly added `.rs` files, and
+/// explicit `--allow` paths may differ between the endpoints. Returns `true`
+/// after printing the first gate violation.
+fn change_gate_violation(
+    records: &[RawDiffRecord],
+    source: &str,
+    added_rs: &[&str],
+    allowed: &[String],
+) -> bool {
+    for record in records {
+        let changed = record.path.as_str();
+        if changed != source
+            && !added_rs.contains(&changed)
+            && !allowed.iter().any(|path| path == changed)
+        {
+            println!(
+                "move-check: FAIL {changed}: only {source}, new .rs files, and --allow paths may change"
+            );
+            return true;
+        }
+    }
+    false
+}
+
+/// Blob contents loaded for the declared source on both endpoints and for
+/// every added Rust file at the head endpoint.
+struct MoveSources {
+    base_src: String,
+    head_src: String,
+    added_contents: Vec<(String, String)>,
+}
+
+/// Load all source texts the verifier needs via `git show <oid>:<path>`.
+fn load_move_sources(
+    repo: &str,
+    base_commit: &str,
+    head_commit: &str,
+    source: &str,
+    added_rs: &[&str],
+) -> Result<MoveSources, String> {
+    let base_src = run_git(repo, &["show", &format!("{base_commit}:{source}")])?;
+    let head_src = run_git(repo, &["show", &format!("{head_commit}:{source}")])?;
+    let mut added_contents = Vec::with_capacity(added_rs.len());
+    for path in added_rs {
+        let body = run_git(repo, &["show", &format!("{head_commit}:{path}")])?;
+        added_contents.push(((*path).to_string(), body));
+    }
+    Ok(MoveSources {
+        base_src,
+        head_src,
+        added_contents,
+    })
+}
+
 fn cmd_move_check(args: &[String]) -> ExitCode {
     let opts = match parse_move_check_args(args) {
         Ok(opts) => opts,
@@ -301,58 +416,71 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
     let (repo, allowed) = (opts.repo.as_str(), &opts.allowed);
     let (base, head, source) = (opts.base.as_str(), opts.head.as_str(), opts.source.as_str());
 
-    let Ok(changed_out) = run_git(repo, &["diff", "--name-only", "-z", base, head]) else {
-        return ExitCode::from(2);
-    };
-    let Ok(added_out) = run_git(
-        repo,
-        &["diff", "--name-only", "--diff-filter=A", "-z", base, head],
-    ) else {
-        return ExitCode::from(2);
-    };
-    let added_set: Vec<&str> = added_out
-        .split('\0')
-        .filter(|s| {
-            !s.is_empty()
-                && Path::new(s)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
-        })
-        .collect();
-    for changed in changed_out.split('\0').filter(|s| !s.is_empty()) {
-        if changed != source
-            && !added_set.contains(&changed)
-            && !allowed.iter().any(|a| a == changed)
-        {
-            println!(
-                "move-check: FAIL {changed}: only {source}, new .rs files, and --allow paths may change"
-            );
-            return ExitCode::from(1);
-        }
-    }
-
-    let base_ref = format!("{base}:{source}");
-    let head_ref = format!("{head}:{source}");
-    let Ok(base_src) = run_git(repo, &["show", &base_ref]) else {
-        return ExitCode::from(2);
-    };
-    let Ok(head_src) = run_git(repo, &["show", &head_ref]) else {
-        return ExitCode::from(2);
-    };
-    let mut added_contents = Vec::new();
-    for path in &added_set {
-        let obj = format!("{head}:{path}");
-        let Ok(body) = run_git(repo, &["show", &obj]) else {
+    // P1-2: pin both endpoints to commit OIDs before any diff or blob access.
+    let base_commit = match resolve_commit(repo, base) {
+        Ok(oid) => oid,
+        Err(err) => {
+            eprintln!("move-check: cannot resolve base revision `{base}`: {err}");
             return ExitCode::from(2);
-        };
-        added_contents.push((*path, body));
+        }
+    };
+    let head_commit = match resolve_commit(repo, head) {
+        Ok(oid) => oid,
+        Err(err) => {
+            eprintln!("move-check: cannot resolve head revision `{head}`: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let raw_out = match run_git_bytes(
+        repo,
+        &[
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            &base_commit,
+            &head_commit,
+        ],
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("move-check: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let records = match parse_raw_diff_z(&raw_out) {
+        Ok(records) => records,
+        Err(err) => {
+            eprintln!("move-check: malformed `git diff --raw -z` output: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // Reject symlinks/gitlinks before any blob is read as Rust source.
+    if reject_non_regular_modes(&records) {
+        return ExitCode::from(1);
     }
-    let added_refs: Vec<(&str, &str)> = added_contents
+    let added_rs = added_rust_paths(&records);
+
+    if change_gate_violation(&records, source, &added_rs, allowed) {
+        return ExitCode::from(1);
+    }
+
+    let sources = match load_move_sources(repo, &base_commit, &head_commit, source, &added_rs) {
+        Ok(sources) => sources,
+        Err(err) => {
+            eprintln!("move-check: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let added_refs: Vec<(&str, &str)> = sources
+        .added_contents
         .iter()
-        .map(|(p, b)| (*p, b.as_str()))
+        .map(|(path, body)| (path.as_str(), body.as_str()))
         .collect();
 
-    let report = verify_pure_move(&base_src, &head_src, &added_refs);
+    let report = verify_pure_move(source, &sources.base_src, &sources.head_src, &added_refs);
     for flag in &report.flags {
         println!("move-check: look: {}: {}", flag.location, flag.message);
     }
