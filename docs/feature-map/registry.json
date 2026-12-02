@@ -3953,6 +3953,7 @@
         "web/src/featuresApi.ts",
         "web/src/featuresGraph.ts",
         "web/test/features.test.ts",
+        "web/test/architectureModel.test.ts",
         "web/test/featuresGraph.test.ts"
       ],
       "relations": [
@@ -4884,6 +4885,7 @@
         "web/src/features.ts",
         "web/src/featuresGraph.ts",
         "web/test/features.test.ts",
+        "web/test/architectureModel.test.ts",
         "web/test/featuresGraph.test.ts"
       ],
       "relations": [

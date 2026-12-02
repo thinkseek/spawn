@@ -4,7 +4,7 @@ import { test } from "node:test";
 
 import { normalizeFeatureMap } from "../src/features.ts";
 import type { Feature, FeatureMission, RelationKind } from "../src/features.ts";
-import type { CanvasGestures, CanvasPoint, CanvasPointer, CanvasView, MindMapViewport } from "../src/featuresGraph.ts";
+import type { CanvasGestures, CanvasPoint, CanvasPointer, CanvasView, MindMapRelationEdge, MindMapViewport } from "../src/featuresGraph.ts";
 import {
   MIND_MAP_MAX_ZOOM,
   MIND_MAP_MIN_ZOOM,
@@ -21,18 +21,22 @@ import {
   gesturePointerMove,
   gesturePointerUp,
   getSharedCoOwners,
+  isHierarchyRedundantRelation,
   layoutMindMap,
   mindMapEscapeAction,
   mindMapGraphIdentity,
   mindMapNodeTitle,
   moveViewport,
+  prepareVisibleRelationEdges,
   reconcileExpandedIds,
   searchMindMap,
+  selectVisibleRelationLabels,
   shouldAutoFitOnInspectorToggle,
   shouldAutoFitOnRefresh,
   spineEdgeLabel,
   spineLinkText,
   spineWorkSignalText,
+  summarizeFeatureLinks,
   TAP_SLOP,
   validateFeatureGraph,
   wheelZoomFactor,
@@ -1540,18 +1544,23 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
     mapView,
     /data-mindmap-overlay-drawer="true"[\s\S]*absolute inset-x-0 bottom-0 z-30 flex h-\[58%\][\s\S]*sm:right-0 sm:h-auto sm:w-\[400px\] sm:max-w-\[92vw\]/,
   );
-  const mindmapShell = mapView.slice(mapView.indexOf('viewMode === "mindmap" ? ('), mapView.indexOf('<div className="min-h-0 flex-1 overflow-y-auto">'));
+  const mindmapStart = mapView.indexOf('viewMode === "mindmap" ? (');
+  const mindmapEnd = mapView.indexOf('<div className="min-h-0 flex-1 overflow-y-auto">', mindmapStart);
+  assert.ok(mindmapStart >= 0 && mindmapEnd > mindmapStart);
+  const mindmapShell = mapView.slice(mindmapStart, mindmapEnd);
   assert.doesNotMatch(mindmapShell, /<InspectorDrawer/, "no inspector beside the canvas that would shrink it");
   assert.doesNotMatch(mindmapShell, /fullscreen && selectedNode \?/, "the overlay is not fullscreen-only");
   assert.match(mapView, /window\.addEventListener\("keydown"/);
   assert.match(mapView, /mindMapEscapeAction\(/);
 
-  // The view-mode group holds the three map views and the Coverage tab
+  // The view-mode group holds the four map views and the Coverage tab
   // (`#/features/coverage`, Wave 2: no separate page or outbound link); the
   // mission picker sits outside it, as a <select>.
   const group = mapView.slice(mapView.indexOf('role="group"'), mapView.indexOf("</div>", mapView.indexOf('role="group"')));
   assert.match(group, /onClick=\{onOpenCoverage\}[\s\S]*aria-pressed=\{coverage\}/);
-  assert.equal((group.match(/<button/g) ?? []).length, 4, "Dependencies, Mind map, States, Coverage");
+  assert.equal((group.match(/<button/g) ?? []).length, 5, "Dependencies, Architecture, Mind map, States, Coverage");
+  assert.match(group, /onClick=\{\(\) => showMap\("architecture"\)\}[\s\S]*?aria-pressed=\{!coverage && viewMode === "architecture"\}/);
+  assert.match(mapView, /useState<ViewMode>\("spine"\)/);
   assert.match(mapView, /coverage \? \([\s\S]*<CoveragePage \/>/);
   assert.match(mapView, /<select[\s\S]*`#\$\{entry\.id\} — \$\{missionText\(entry, locale\)\}`/);
   // One-line mission head: live/total, and only non-zero warnings.
@@ -1561,11 +1570,7 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   for (const gone of ["RuntimeTelemetryStrip", "Planned is not implemented", "accepts by", "Provenance: ", "shared files", "Wild-file scan"]) {
     assert.ok(!mapView.includes(gone), `FeatureMapView no longer shows ${gone}`);
   }
-  const mindmapBranch = mapView.slice(
-    mapView.indexOf('viewMode === "mindmap" ? ('),
-    mapView.indexOf('<div className="min-h-0 flex-1 overflow-y-auto">'),
-  );
-  assert.match(mindmapBranch, /overflow-x-hidden overflow-y-auto/);
+  assert.match(mindmapShell, /overflow-x-hidden overflow-y-auto/);
 
   // The canvas keeps a real height outside fullscreen and refits on resize.
   assert.match(mindMap, /min-h-\[max\(520px,62dvh\)\]/);
@@ -1597,8 +1602,7 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   assert.match(mindMap, /const moving = gesture\.kind === "move" && gesture\.pointers\.some\(\(held\) => held\.id === pointer\.id\);/);
   // The map counts as moved by hand only once a gesture moves it.
   assert.match(mindMap, /if \(moved\.viewport\) \{\s*userTransformedRef\.current = true;/);
-  assert.match(mindMap, /new ResizeObserver\(/);
-  assert.match(mindMap, /requestAnimationFrame\(\(\) => fitToView\(\)\)/);
+  assert.match(mindMap, /new ResizeObserver\([\s\S]*?requestAnimationFrame\(/);
   assert.match(mindMap, /Minimize2/);
   assert.match(mindMap, /"退出全屏"/);
   // Toolbar: no Reset beside Fit, one expand toggle, links folded into a menu.
@@ -1642,6 +1646,8 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   assert.match(inspector, /defaultOpen=\{feature\.files\.length <= 5\}/);
   assert.match(inspector, /truthSummary\.status !== "clean"/);
   assert.match(inspector, /relationLabel\(rel\.kind, locale, true\)/);
+  assert.match(inspector, /isHierarchyRedundantRelation\(tree,\s*feature\.id,\s*rel\)/);
+  assert.match(inspector, /isHierarchyRedundantRelation\(tree,\s*rel\.source/);
 });
 
 test("visibleCanvasRect: a right panel leaves the strip left of it, a bottom sheet the strip above it", () => {
@@ -1683,4 +1689,459 @@ test("focusedRelationEdges draws only the focused node's arcs unless all are ask
   assert.deepEqual(focusedRelationEdges(edges, "y", false).map((e) => e.id), ["a", "b"]);
   assert.deepEqual(focusedRelationEdges(edges, "w", false).map((e) => e.id), ["c"]);
   assert.equal(focusedRelationEdges(edges, null, true), edges);
+});
+
+test("mind map link counters and overlays omit only direct hierarchy contains relations", () => {
+  const mission = makeMission([
+    {
+      id: "parent",
+      files: ["shared.ts", "parent.ts"],
+      relations: [
+        { kind: "contains", target: "child" },
+        { kind: "contains", target: "unrelated" },
+        { kind: "depends_on", target: "child" },
+      ],
+    },
+    { id: "child", parent: "parent", files: ["shared.ts", "child.ts"] },
+    { id: "leaf", parent: "child", files: ["child.ts", "leaf.ts"] },
+    { id: "sibling", parent: "parent", files: ["leaf.ts"] },
+    { id: "unrelated", files: ["shared.ts", "unrelated.ts"] },
+  ]);
+  const tree = buildFeatureMindMapTree(mission);
+  const relationIndex = buildRelationIndex(mission.features);
+  assert.deepEqual(relationIndex.outgoing.parent.map((rel) => isHierarchyRedundantRelation(tree, "parent", rel)), [
+    true, false, false,
+  ]);
+  assert.deepEqual(summarizeFeatureLinks("parent", tree, relationIndex), { outgoing: 2, incoming: 0, total: 2 });
+  assert.deepEqual(summarizeFeatureLinks("child", tree, relationIndex), { outgoing: 0, incoming: 1, total: 1 });
+  assert.deepEqual(summarizeFeatureLinks("unrelated", tree, relationIndex), { outgoing: 0, incoming: 1, total: 1 });
+  assert.equal(tree.nodes[tree.rootId].totalFiles, 5);
+  assert.equal(tree.nodes.parent.totalFiles, 4);
+  assert.equal(tree.nodes.child.totalFiles, 3);
+  assert.equal(tree.nodes.leaf.totalFiles, 2);
+
+  const collapsed = layoutMindMap(tree, { relationIndex, expandedIds: new Set([tree.rootId]) });
+  assert.deepEqual(collapsed.relationEdges.map(({ kind, targetId }) => [kind, targetId]), [["contains", "unrelated"]]);
+  assert.equal(collapsed.hiddenRelationCount, 1, "only the collapsed dependency is hidden");
+  const expanded = layoutMindMap(tree, { relationIndex, expandedIds: allBranchIds(tree) });
+  assert.equal(expanded.hiddenRelationCount, 0);
+  assert.deepEqual(expanded.relationEdges.map(({ kind, targetId }) => [kind, targetId]), [
+    ["contains", "unrelated"], ["depends_on", "child"],
+  ]);
+  const elbow = expanded.hierarchyEdges.find(({ sourceId, targetId }) => sourceId === "parent" && targetId === "child");
+  assert.ok(elbow);
+  assert.match(elbow.path, /^M [\d.]+ [\d.]+ H .* Q .* V .* Q .* H /);
+  const parent = expanded.nodeMap.parent;
+  const child = expanded.nodeMap.child;
+  assert.ok(elbow.path.startsWith(`M ${parent.x + parent.width} ${parent.y + parent.height / 2} `));
+  assert.ok(elbow.path.endsWith(` H ${child.x}`));
+});
+
+function sampleSvgPath(path: string): CanvasPoint[] {
+  const points: CanvasPoint[] = [];
+  let point = { x: 0, y: 0 };
+  for (const [, command, args] of path.matchAll(/([MLHVQC])([^MLHVQC]*)/g)) {
+    const values = args.match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+    const end = command === "H" ? { x: values[0], y: point.y }
+      : command === "V" ? { x: point.x, y: values[0] }
+      : { x: values.at(-2)!, y: values.at(-1)! };
+    const controls = command === "Q" || command === "C"
+      ? Array.from({ length: values.length / 2 - 1 }, (_, i) => ({ x: values[2 * i], y: values[2 * i + 1] }))
+      : [];
+    if (command !== "M") {
+      for (let step = 1; step <= 100; step += 1) {
+        const t = step / 100;
+        let polygon = [point, ...controls, end];
+        while (polygon.length > 1) {
+          polygon = polygon.slice(1).map((next, i) => ({
+            x: polygon[i].x * (1 - t) + next.x * t,
+            y: polygon[i].y * (1 - t) + next.y * t,
+          }));
+        }
+        points.push(polygon[0]);
+      }
+    }
+    point = end;
+  }
+  return points;
+}
+
+test("a same-column arc passes outside the expanded cards between its endpoints", () => {
+  const mission = makeMission([
+    { id: "parent", title: "Parent" },
+    { id: "a-source", title: "A source", parent: "parent", relations: [{ kind: "depends_on", target: "c-target" }] },
+    { id: "b-middle", title: "B middle", parent: "parent" },
+    { id: "obstacle", title: "Expanded child", parent: "b-middle" },
+    { id: "c-target", title: "C target", parent: "parent" },
+  ]);
+  const tree = buildFeatureMindMapTree(mission);
+  const layout = layoutMindMap(tree, { relationIndex: buildRelationIndex(mission.features), expandedIds: allBranchIds(tree) });
+  const [arc] = layout.relationEdges;
+  const source = layout.nodeMap["a-source"];
+  const target = layout.nodeMap["c-target"];
+  const child = layout.nodeMap.obstacle;
+  assert.equal(source.x, target.x);
+  assert.ok(child.x > source.x && child.y > source.y && child.y + child.height < target.y);
+  const points = sampleSvgPath(arc.path);
+  assert.ok(points.length >= 100, arc.path);
+  for (const card of [layout.nodeMap["b-middle"], child]) {
+    const hit = points.find(({ x, y }) => x > card.x && x < card.x + card.width && y > card.y && y < card.y + card.height);
+    assert.equal(hit, undefined, `arc ${arc.path} intersects ${card.id} at ${JSON.stringify(hit)}`);
+  }
+
+  // Real registry: t567u-multi-machine-distributed -> t559u-feature-map-initiative under allBranchIds(tree).
+  const { features: realFeatures } = JSON.parse(
+    readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"),
+  ) as { features: Array<Record<string, unknown>> };
+  const realMission = makeMission(realFeatures, 4);
+  const realTree = buildFeatureMindMapTree(realMission);
+  const realRel = buildRelationIndex(realMission.features);
+  const realLayout = layoutMindMap(realTree, {
+    expandedIds: allBranchIds(realTree),
+    relationIndex: realRel,
+  });
+  const realArc = realLayout.relationEdges.find(
+    (e) => e.sourceId === "t567u-multi-machine-distributed" && e.targetId === "t559u-feature-map-initiative",
+  );
+  assert.ok(realArc, "expected real t567u-multi-machine-distributed -> t559u-feature-map-initiative arc");
+  assert.equal(
+    realLayout.nodeMap["t567u-multi-machine-distributed"].x,
+    realLayout.nodeMap["t559u-feature-map-initiative"].x,
+  );
+  const realArcPoints = sampleSvgPath(realArc.path);
+  assert.ok(realArcPoints.length >= 100);
+  for (const card of realLayout.nodes) {
+    const hit = realArcPoints.find(
+      ({ x, y }) => x > card.x + 0.5 && x < card.x + card.width - 0.5 && y > card.y + 0.5 && y < card.y + card.height - 0.5,
+    );
+    assert.equal(hit, undefined, `real arc intersects ${card.id} at ${JSON.stringify(hit)}`);
+  }
+});
+
+test("compact 2-column leaf sub-grid halves stack height with zero overlaps or connector hits", () => {
+  const leafIds = Array.from({ length: 6 }, (_, i) => `leaf-${i + 1}`);
+  const mission = makeMission([
+    { id: "domain-compact", title: "Compact Domain", kind: "domain" },
+    ...leafIds.map((id, i) => ({ id, title: `Leaf ${i + 1}`, parent: "domain-compact" })),
+  ]);
+  const tree = buildFeatureMindMapTree(mission);
+  const compact = layoutMindMap(tree, { expandedIds: allBranchIds(tree) });
+
+  const leaves = leafIds.map((id) => compact.nodeMap[id]);
+  const distinctX = [...new Set(leaves.map((n) => n.x))].sort((a, b) => a - b);
+  assert.equal(distinctX.length, 2, "6 unexpanded leaves pack into 2 columns");
+  const leafSpanY = Math.max(...leaves.map((n) => n.y + n.height)) - Math.min(...leaves.map((n) => n.y));
+  const flatStackHeight = 6 * 108 + 5 * 16;
+  assert.ok(leafSpanY <= flatStackHeight / 2, `2-column height ${leafSpanY} should roughly halve ${flatStackHeight}`);
+
+  // Expanding one child into a 3rd column reverts that branch cleanly to 1-column stack.
+  const nestedMission = makeMission([
+    { id: "domain-compact", title: "Compact Domain", kind: "domain" },
+    ...leafIds.map((id, i) => ({ id, title: `Leaf ${i + 1}`, parent: "domain-compact" })),
+    { id: "grandchild", title: "Grandchild", parent: "leaf-1" },
+  ]);
+  const nestedTree = buildFeatureMindMapTree(nestedMission);
+  const nestedLayout = layoutMindMap(nestedTree, { expandedIds: allBranchIds(nestedTree) });
+  const nestedCols = new Set(leafIds.map((id) => nestedLayout.nodeMap[id].x));
+  assert.equal(nestedCols.size, 1, "branch with an expanded child falls back to 1 column");
+
+  // Verify zero card overlaps and zero hierarchy connector intersections on both synthetic & real registry.
+  const { features: realFeatures } = JSON.parse(
+    readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"),
+  ) as { features: Array<Record<string, unknown>> };
+  const realMission = makeMission(realFeatures, 4);
+  const realTree = buildFeatureMindMapTree(realMission);
+  const realLayout = layoutMindMap(realTree, { expandedIds: allBranchIds(realTree) });
+
+  for (const layout of [compact, nestedLayout, realLayout]) {
+    for (let i = 0; i < layout.nodes.length; i += 1) {
+      for (let j = i + 1; j < layout.nodes.length; j += 1) {
+        const a = layout.nodes[i];
+        const b = layout.nodes[j];
+        const overlaps = a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+        assert.equal(overlaps, false, `cards ${a.id} and ${b.id} overlap`);
+      }
+    }
+    for (const edge of layout.hierarchyEdges) {
+      const pts = sampleSvgPath(edge.path);
+      assert.ok(pts.length >= 10, `empty path for ${edge.id}`);
+      for (const card of layout.nodes) {
+        const hit = pts.find(
+          ({ x, y }) => x > card.x + 0.5 && x < card.x + card.width - 0.5 && y > card.y + 0.5 && y < card.y + card.height - 0.5,
+        );
+        assert.equal(hit, undefined, `hierarchy edge ${edge.id} intersects ${card.id} at ${JSON.stringify(hit)}`);
+      }
+    }
+  }
+});
+
+test("prepareVisibleRelationEdges bundles focused hubs and dense all-links while keeping normal focus and small graphs 1:1", () => {
+  const { features: realFeatures } = JSON.parse(
+    readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"),
+  ) as { features: Array<Record<string, unknown>> };
+  const realMission = makeMission(realFeatures, 4);
+  const realTree = buildFeatureMindMapTree(realMission);
+  const realRel = buildRelationIndex(realMission.features);
+  const realLayout = layoutMindMap(realTree, {
+    expandedIds: allBranchIds(realTree),
+    relationIndex: realRel,
+  });
+
+  // 1. Focused hub (> 8 edges): real cap-cli-entrypoint (18 links) bundles onto domain cards (<= 8 arcs).
+  const cliRaw = realLayout.relationEdges.filter(
+    (e) => e.sourceId === "cap-cli-entrypoint" || e.targetId === "cap-cli-entrypoint",
+  );
+  assert.equal(cliRaw.length, 18);
+  const cliBundled = prepareVisibleRelationEdges(realTree, realLayout, "cap-cli-entrypoint", false);
+  assert.ok(cliBundled.length <= 8, `expected <= 8 bundled arcs for hub, got ${cliBundled.length}`);
+  assert.ok(cliBundled.some((e) => (e.bundleCount ?? 1) > 1), "hub bundling merges multi-target domain edges");
+
+  // 2. Dense all-links (> 24 edges on real expanded registry): clean domain-to-domain arcs (<= 22, zero intra-domain).
+  assert.ok(realLayout.relationEdges.length > 24);
+  const allBundled = prepareVisibleRelationEdges(realTree, realLayout, null, true);
+  assert.ok(allBundled.length > 0 && allBundled.length <= 22, `expected 1..22 domain-to-domain arcs in all-links, got ${allBundled.length}`);
+  const topBranches = new Set(realTree.nodes[realTree.rootId].children);
+  for (const edge of allBundled) {
+    assert.ok(topBranches.has(edge.sourceId), `expected top-branch source, got ${edge.sourceId}`);
+    assert.ok(topBranches.has(edge.targetId), `expected top-branch target, got ${edge.targetId}`);
+    assert.notEqual(edge.sourceId, edge.targetId, "zero intra-domain arcs in bundled all-links");
+  }
+
+  // 3. Normal focus (<= 8 edges) and small all-links (<= 24 edges, J-UI-03 sized) pass through 1:1 unchanged.
+  const smallMission = makeMission([
+    { id: "dom-a", title: "Domain A", kind: "domain" },
+    { id: "a1", title: "A1", parent: "dom-a", relations: [{ kind: "depends_on", target: "b1" }, { kind: "depends_on", target: "b2" }] },
+    { id: "a2", title: "A2", parent: "dom-a", relations: [{ kind: "relates_to", target: "b1" }] },
+    { id: "dom-b", title: "Domain B", kind: "domain" },
+    { id: "b1", title: "B1", parent: "dom-b" },
+    { id: "b2", title: "B2", parent: "dom-b" },
+  ]);
+  const smallTree = buildFeatureMindMapTree(smallMission);
+  const smallRel = buildRelationIndex(smallMission.features);
+  const smallLayout = layoutMindMap(smallTree, { expandedIds: allBranchIds(smallTree), relationIndex: smallRel });
+  assert.equal(smallLayout.relationEdges.length, 3);
+  assert.deepEqual(prepareVisibleRelationEdges(smallTree, smallLayout, "a1", false), smallLayout.relationEdges.slice(0, 2));
+  assert.deepEqual(prepareVisibleRelationEdges(smallTree, smallLayout, null, true), smallLayout.relationEdges);
+});
+
+function labelEdge(
+  id: string,
+  labelY: number,
+  options: Partial<MindMapRelationEdge> = {},
+): MindMapRelationEdge {
+  return {
+    id, sourceId: "focus", targetId: id, kind: "depends_on",
+    label: null, labelX: 100, labelY, path: "", ...options,
+  };
+}
+
+test("relation pills require focus and keep non-colliding labels on a six-edge node", () => {
+  const edges = [0, 40, 80, 120, 160, 200].map((y, index) => labelEdge(`link-${index}`, y));
+  edges.push(labelEdge("unrelated", 0, { sourceId: "other", label: "Custom unrelated label" }));
+  assert.deepEqual(selectVisibleRelationLabels(edges, null), new Set());
+  assert.deepEqual(selectVisibleRelationLabels(edges, "focus"), new Set(edges.slice(0, 6).map(({ id }) => id)));
+  const colliding = [labelEdge("plain", 0), labelEdge("named", 12, { label: "Visible contract" })];
+  assert.deepEqual(selectVisibleRelationLabels(colliding, "focus"), new Set(["named"]));
+});
+
+test("a hub keeps spaced custom and blocker pills up to the cap", () => {
+  const edges = [
+    labelEdge("unnamed", 0),
+    labelEdge("blank", 36, { label: "  " }),
+    labelEdge("custom", 72, { label: "reads projection" }),
+    labelEdge("colliding-blocker", 84, { kind: "blocks" }),
+    labelEdge("blocker", 116, { kind: "blocks", sourceId: "prerequisite", targetId: "focus" }),
+    labelEdge("second-blocker", 152, { kind: "blocks" }),
+    labelEdge("another-dependency", 200),
+  ];
+  assert.deepEqual(selectVisibleRelationLabels(edges, "focus"), new Set(["custom", "blocker", "second-blocker"]));
+  assert.deepEqual(selectVisibleRelationLabels(edges, "focus", { maxLabels: 2 }), new Set(["custom", "blocker"]));
+});
+
+test("hub label spacing accounts for wide pill rectangles", () => {
+  const edges = [
+    labelEdge("first", 40, { label: "Dispatch validated changes through the event ledger", labelX: 100 }),
+    labelEdge("second", 40, { label: "Publish refreshed ownership from the event ledger", labelX: 270 }),
+    labelEdge("third", 90, { label: "Run the integration gate", labelX: 270 }),
+    ...Array.from({ length: 4 }, (_, i) => labelEdge(`generic-${i}`, 140 + i * 40)),
+  ];
+  const labels = selectVisibleRelationLabels(edges, "focus");
+  assert.ok(labels.has("third"));
+  // Both long labels render 220 px wide. At the same y, centers 170 px
+  // apart produce a 50 px overlap if both pills are shown.
+  assert.equal(["first", "second"].filter((id) => labels.has(id)).length, 1);
+});
+
+test("mind map connects architecture jump, protected viewport centering, and focus summary HUD", () => {
+  const read = (name: string) =>
+    readFileSync(new URL(`../src/components/features/${name}`, import.meta.url), "utf8");
+  const map = read("FeatureMapView.tsx");
+  const scene = read("FeatureMindMap.tsx");
+  assert.match(map, /const handleJumpToMindMap = useCallback\([\s\S]*?setViewMode\("mindmap"\)[\s\S]*?setSelectedNodeId\(featureId\)[\s\S]*?setFocusTrigger\(\(n\) => n \+ 1\)/);
+  assert.match(map, /onJumpToMindMap=\{handleJumpToMindMap\}/);
+  assert.match(map, /focusTrigger=\{focusTrigger\}/);
+  assert.match(scene, /userTransformedRef = useRef\(focusTrigger > 0 && selectedNodeId !== null\)/);
+  assert.match(scene, /setFitRequest] = useState\(\(\) => \(focusTrigger > 0 && selectedNodeId \? 0 : 1\)\)/);
+  assert.match(scene, /if \(fitRequest === 0\) return;\s*const raf = window\.requestAnimationFrame\(\(\) => \{\s*if \(!userTransformedRef\.current\) fitToView\(\)/);
+  assert.match(scene, /new ResizeObserver\([\s\S]*?shouldAutoFitOnInspectorToggle\(userTransformedRef\.current\)[\s\S]*?if \(!userTransformedRef\.current\) fitToView\(\)/);
+  assert.match(scene, /if \(focusTrigger === 0 \|\| !selectedNodeId\) return;[\s\S]*?userTransformedRef\.current = true;\s+revealRef\.current = null;[\s\S]*?requestAnimationFrame\(\(\) => \{[\s\S]*?setViewport\(revealViewport\([^\n]+"center"\)\)/);
+  assert.match(scene, /top-3 left-3[\s\S]*?data-mindmap-focus-summary="true"[\s\S]*?focusSummary\.title[\s\S]*?focusSummary\.outgoing[\s\S]*?focusSummary\.incoming/);
+});
+
+function extractChannelX(path: string): number | null {
+  const match = /Q\s+([\d.-]+)\s+[\d.-]+\s+[\d.-]+\s+[\d.-]+\s+V/.exec(path);
+  return match ? Number(match[1]) : null;
+}
+
+test("Round 2 acceptance: all-links caps real 51-feature bundles <= 22 and fans overlapping same-column gutter lanes", () => {
+  const { features: realFeatures } = JSON.parse(
+    readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"),
+  ) as { features: Array<Record<string, unknown>> };
+  assert.equal(realFeatures.length, 51, "expected real 51-feature registry");
+
+  const realMission = makeMission(realFeatures, 4);
+  const realTree = buildFeatureMindMapTree(realMission);
+  const realRel = buildRelationIndex(realMission.features);
+  const realLayout = layoutMindMap(realTree, {
+    expandedIds: allBranchIds(realTree),
+    relationIndex: realRel,
+  });
+
+  // 1. All-links mode produces <= 22 domain bundles, at most one bundle per directed branch pair.
+  const allBundled = prepareVisibleRelationEdges(realTree, realLayout, null, true);
+  assert.ok(allBundled.length > 0 && allBundled.length <= 22, `expected 1..22 domain bundles, got ${allBundled.length}`);
+  assert.equal(
+    new Set(allBundled.map((e) => `${e.sourceId}->${e.targetId}`)).size,
+    allBundled.length,
+    "all-links bundles at most one arc per directed domain pair",
+  );
+
+  // 2. Overlapping same-column arcs in the same inter-column gutter fan across distinct channelX lanes.
+  const sameColReal = allBundled.filter((edge) => {
+    const src = realLayout.nodeMap[edge.sourceId];
+    const dst = realLayout.nodeMap[edge.targetId];
+    return src && dst && Math.abs(src.x - dst.x) < 20;
+  });
+  assert.ok(sameColReal.length >= 8, `expected >= 8 same-column domain arcs, got ${sameColReal.length}`);
+
+  const domainRight = Math.max(...sameColReal.map((e) => realLayout.nodeMap[e.sourceId].x + realLayout.nodeMap[e.sourceId].width));
+  const nextColLeft = Math.min(
+    ...realLayout.nodes.filter((n) => n.x > domainRight).map((n) => n.x),
+  );
+  const realChannelXs = sameColReal.map((edge) => {
+    const cx = extractChannelX(edge.path);
+    assert.notEqual(cx, null, `expected rounded orthogonal U-channel for ${edge.id}: ${edge.path}`);
+    assert.ok(
+      cx! > domainRight && cx! < nextColLeft,
+      `channelX=${cx} must sit strictly inside gutter (${domainRight}, ${nextColLeft})`,
+    );
+    return cx!;
+  });
+  assert.ok(
+    new Set(realChannelXs).size >= 6,
+    `expected same-column gutter arcs to fan across >= 6 distinct channelX lanes, got ${[...new Set(realChannelXs)].join(", ")}`,
+  );
+
+  // 3. Synthetic 5-arc overlapping same-column gutter test: all 5 overlapping arcs get pairwise distinct channelX.
+  const nestedSynFeatures: Array<Record<string, unknown>> = [
+    { id: "root-dom", title: "Root Domain", kind: "domain" },
+    ...Array.from({ length: 5 }, (_, i) => ({
+      id: `mid-${i}`,
+      title: `Mid ${i}`,
+      parent: "root-dom",
+      relations: i < 4 ? [{ kind: "depends_on", target: "mid-4" }] : [],
+    })),
+    { id: "mid-blocker", title: "Mid Blocker", parent: "root-dom", relations: [{ kind: "blocks", target: "mid-4" }] },
+    { id: "right-child", title: "Right Child", parent: "mid-2" },
+  ];
+  const nestedMission = makeMission(nestedSynFeatures);
+  const nestedTree = buildFeatureMindMapTree(nestedMission);
+  const nestedLayout = layoutMindMap(nestedTree, {
+    expandedIds: allBranchIds(nestedTree),
+    relationIndex: buildRelationIndex(nestedMission.features),
+  });
+  const mid0 = nestedLayout.nodeMap["mid-0"];
+  const midGutterLeft = mid0.x + mid0.width;
+  const midGutterRight = nestedLayout.nodeMap["right-child"].x;
+  const overlappingMidArcs = nestedLayout.relationEdges.filter((edge) => {
+    const s = nestedLayout.nodeMap[edge.sourceId];
+    const t = nestedLayout.nodeMap[edge.targetId];
+    return s && t && Math.abs(s.x - t.x) < 20 && s.x === mid0.x;
+  });
+  assert.equal(overlappingMidArcs.length, 5);
+  const midChannelXs = overlappingMidArcs.map((edge) => {
+    const cx = extractChannelX(edge.path);
+    assert.notEqual(cx, null, `expected U-channel path for ${edge.id}`);
+    assert.ok(cx! > midGutterLeft && cx! < midGutterRight, `channelX=${cx} inside (${midGutterLeft}, ${midGutterRight})`);
+    return cx!;
+  });
+  assert.equal(
+    new Set(midChannelXs).size,
+    overlappingMidArcs.length,
+    `expected 5 overlapping same-column arcs to get 5 distinct channelX lanes, got ${midChannelXs.join(", ")}`,
+  );
+});
+
+test("Round 2 acceptance: FeatureMindMap renders HTML RelationPill above cards, preserves svg arc selector, and widens LEAF_COL_GAP >= 64", () => {
+  const mindMapSrc = readFileSync(
+    new URL("../src/components/features/FeatureMindMap.tsx", import.meta.url),
+    "utf8",
+  );
+  const featuresGraphSrc = readFileSync(
+    new URL("../src/featuresGraph.ts", import.meta.url),
+    "utf8",
+  );
+
+  // 1. LEAF_COL_GAP >= 64 in source and in actual 2-column sub-grid coordinates on real registry.
+  const gapMatch = /const\s+LEAF_COL_GAP\s*=\s*(\d+)/.exec(featuresGraphSrc);
+  assert.ok(gapMatch, "LEAF_COL_GAP constant present in featuresGraph.ts");
+  assert.ok(Number(gapMatch[1]) >= 64, `expected LEAF_COL_GAP >= 64, got ${gapMatch[1]}`);
+
+  const { features: realFeatures } = JSON.parse(
+    readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"),
+  ) as { features: Array<Record<string, unknown>> };
+  const realMission = makeMission(realFeatures, 4);
+  const realTree = buildFeatureMindMapTree(realMission);
+  const realLayout = layoutMindMap(realTree, { expandedIds: allBranchIds(realTree) });
+  let verifiedTwoColSubgrids = 0;
+  for (const parentId of realTree.nodes[realTree.rootId].children) {
+    const parent = realTree.nodes[parentId];
+    if (parent.children.length < 4) continue;
+    const childNodes = parent.children.map((id) => realLayout.nodeMap[id]);
+    const xs = [...new Set(childNodes.map((n) => n.x))].sort((a, b) => a - b);
+    assert.equal(xs.length, 2, `expected 2-col leaf sub-grid for ${parentId}`);
+    const col0Width = childNodes.find((n) => n.x === xs[0])!.width;
+    const gap = xs[1] - (xs[0] + col0Width);
+    assert.ok(gap >= 64, `expected 2-col gap >= 64px for ${parentId}, got ${gap}px`);
+    verifiedTwoColSubgrids += 1;
+  }
+  assert.ok(verifiedTwoColSubgrids >= 4, `expected >= 4 2-col sub-grids on real registry, got ${verifiedTwoColSubgrids}`);
+
+  // 2. HTML RelationPill layer appears AFTER MindMapNodeCard in MindMapScene with data-mindmap-relation-pill and zIndex: 25.
+  const sceneStart = mindMapSrc.indexOf("const MindMapScene = memo(");
+  const sceneEnd = mindMapSrc.indexOf("function RelationArc(", sceneStart);
+  assert.ok(sceneStart >= 0 && sceneEnd > sceneStart);
+  const sceneSrc = mindMapSrc.slice(sceneStart, sceneEnd);
+  const cardIdx = sceneSrc.indexOf("<MindMapNodeCard");
+  const pillIdx = sceneSrc.indexOf("<RelationPill");
+  assert.ok(cardIdx >= 0 && pillIdx > cardIdx, "RelationPill renders after MindMapNodeCard in MindMapScene");
+
+  const arcStart = mindMapSrc.indexOf("function RelationArc(");
+  const pillFnStart = mindMapSrc.indexOf("function RelationPill(");
+  assert.ok(arcStart >= 0 && pillFnStart > arcStart);
+  const relationArcSrc = mindMapSrc.slice(arcStart, pillFnStart);
+  assert.doesNotMatch(relationArcSrc, /<rect\b|<text\b/, "RelationArc must not render SVG <rect>/<text> pills behind cards");
+
+  const pillFnEnd = mindMapSrc.indexOf("function StateMiniBar(", pillFnStart);
+  assert.ok(pillFnEnd > pillFnStart);
+  const relationPillSrc = mindMapSrc.slice(pillFnStart, pillFnEnd);
+  assert.match(relationPillSrc, /data-mindmap-relation-pill=\{edge\.id\}/);
+  assert.match(relationPillSrc, /zIndex:\s*25/);
+
+  // 3. Preserve `svg > g:nth-of-type(2) > g` selector: <svg> has <defs>, first <g> (hierarchy), second <g> wrapping <RelationArc> which returns <g>.
+  assert.match(
+    sceneSrc,
+    /<svg[\s\S]*?<defs>[\s\S]*?<\/defs>[\s\S]*?<g>[\s\S]*?layout\.hierarchyEdges\.map[\s\S]*?<\/g>[\s\S]*?<g>[\s\S]*?relationEdges\.map[\s\S]*?<RelationArc[\s\S]*?<\/g>[\s\S]*?<\/svg>/,
+  );
+  assert.match(relationArcSrc, /return \(\s*<g\b/);
 });
