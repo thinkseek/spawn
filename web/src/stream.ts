@@ -139,6 +139,10 @@ export class SseParser {
 export type LiveSignal =
   /** One event of the log, as `/api/events` lists it. */
   | { kind: "event"; id: number; name: string; data: unknown }
+  /** The cost record changed (a fold of the loop's cost step): the
+   * server's `event: cost`, which carries no id and is no event of the log
+   * (crates/spawn-cli/src/serve/stream.rs). */
+  | { kind: "cost" }
   /** The stream is live: `replayed` events were caught up first. */
   | { kind: "ready"; latest_event_id: number | null; replayed: number }
   /** The page could not be caught up: read everything again. */
@@ -219,6 +223,9 @@ export function frameSignal(frame: SseFrame, cursor: number | null): { signal: L
     const next = reason === "slow_consumer" ? cursor : latest;
     return { signal: { kind: "resync", reason, latest_event_id: latest }, cursor: next };
   }
+  // No `id:` of its own (the parser's id is the last event's): taken
+  // before an id is read, and the cursor stays.
+  if (frame.event === "cost") return { signal: { kind: "cost" }, cursor };
   if (frame.event === "") return { signal: null, cursor };
   const id = frame.id !== null && /^\d+$/.test(frame.id) ? Number(frame.id) : null;
   if (id === null || !Number.isSafeInteger(id)) return { signal: null, cursor };
@@ -226,8 +233,17 @@ export function frameSignal(frame: SseFrame, cursor: number | null): { signal: L
   return { signal: { kind: "event", id, name: frame.event, data: json(frame.data) }, cursor: id };
 }
 
-/** What a view reads again for a signal. */
-export type LiveTopic = "fleet" | "overview" | "attention" | "missions" | "nodes" | "approvals" | "digest" | "alerts";
+/** What a view reads again for a signal: one per live board, each named
+ * by the `usePoll(..., { live: [...] })` that reads it. */
+export type LiveTopic =
+  | "fleet"
+  | "overview"
+  | "attention"
+  | "missions"
+  | "nodes"
+  | "approvals"
+  | "alerts"
+  | "core_lines";
 
 export const ALL_TOPICS: readonly LiveTopic[] = [
   "fleet",
@@ -236,21 +252,348 @@ export const ALL_TOPICS: readonly LiveTopic[] = [
   "missions",
   "nodes",
   "approvals",
-  "digest",
   "alerts",
+  "core_lines",
 ];
 
-/** The board topics a `control.recorded` event's record makes stale, by
- * its `type` (`detail.record.type`: `task.gated`, `mission.configured`,
- * `alert.fired`, `node.joined`...); a record of no type it knows marks all
- * three, so nothing it might have changed stays stale. */
-export function controlTopics(recordType: string | null): LiveTopic[] {
-  if (recordType === null) return ["missions", "alerts", "nodes"];
-  const topics: LiveTopic[] = [];
-  if (/^(mission|task|objective|resident|gate)\./.test(recordType)) topics.push("missions");
-  if (/^alert\./.test(recordType)) topics.push("alerts");
-  if (/^node\./.test(recordType)) topics.push("nodes");
-  return topics.length > 0 ? topics : ["missions", "alerts", "nodes"];
+/** Every name the log writes: spawn-core's `ACTIVE_EVENT_NAMES`
+ * (crates/spawn-core/src/event.rs), which web/test/liveTopics.test.ts keeps
+ * equal to this list. A name added there fails that test until it is here,
+ * and then fails to type-check until [`EVENT_DOMAIN`] maps it. */
+export const EVENT_NAMES = [
+  "session.native_started",
+  "session.compacted",
+  "session.linked",
+  "message.received",
+  "message.typed",
+  "message.taken",
+  "message.acted",
+  "tool.started",
+  "tool.completed",
+  "tool.failed",
+  "turn.stopped",
+  "model.usage",
+  "turn.failed",
+  "job.started",
+  "job.ended",
+  "execution.started",
+  "execution.terminal_started",
+  "execution.ended",
+  "execution.end_stalled",
+  "execution.unmounting",
+  "command.step",
+  "artifact.committed",
+  "artifact.branch_recreated",
+  "merge.conflicted",
+  "archive.failed",
+  "archive.resumed",
+  "command.accepted",
+  "command.finished",
+  "screen.observed",
+  "observation.recorded",
+  "control.recorded",
+  "node.recorded",
+  "grading.recorded",
+  "agent.observed",
+  "agent.queue_updated",
+] as const;
+
+export type EventName = (typeof EVENT_NAMES)[number];
+
+/** Every `control.recorded` record type: spawn-core's `ControlRecordKind`
+ * (crates/spawn-core/src/control/kind.rs, `as_str`), kept equal by the
+ * same test; mapped by [`CONTROL_RECORD_DOMAIN`]. */
+export const CONTROL_RECORD_TYPES = [
+  "mission.added",
+  "mission.configured",
+  "mission.closed",
+  "mission.halted",
+  "mission.resumed",
+  "mission.paused",
+  "mission.unpaused",
+  "task.assigned",
+  "task.delivered",
+  "task.reported",
+  "task.report_unfinished",
+  "task.fork_failed",
+  "task.reviewed",
+  "task.rerouted",
+  "task.restarted",
+  "task.cancelled",
+  "task.stolen",
+  "task.aborted",
+  "task.over_budget",
+  "task.gated",
+  "task.shadow_gated",
+  "task.held",
+  "task.released",
+  "task.landed",
+  "task.contracted",
+  "task.drifted",
+  "decision.recorded",
+  "resident.proposed",
+  "resident.approved",
+  "resident.retired",
+  "objective.solved",
+  "objective.verified",
+  "objective.retired",
+  "source.moved",
+  "source.held",
+  "source.released",
+  "source.hold_expired",
+  "source.push_requested",
+  "source.push_refused",
+  "source.push_no_verdict",
+  "source.main_red",
+  "source.main_probe",
+  "source.main_green",
+  "integrator.started",
+  "integrator.draining",
+  "integrator.drained",
+  "integrator.drain_expired",
+  "host.disk",
+  "host.storage",
+  "host.core_lines",
+  "host.storage_bytes",
+  "host.judge",
+  "host.gc",
+  "host.messages_marked",
+  "host.loop_started",
+  "execution.interrupted",
+  "execution.cleared",
+  "alert.fired",
+  "alert.updated",
+  "alert.judged",
+  "alert.cleared",
+  "deploy.finished",
+  "backup.dumped",
+  "backup.bundled",
+  "backup.verified",
+  "backup.stored",
+  "backup.drilled.transcripts",
+  "backup.drilled.missions",
+  "backup.drilled.controllers",
+  "backup.drilled.sync",
+  "legacy.imported",
+  // Main gained the follow-up ledger (PRs #432/#438/#458) after this
+  // topic model's base: set/cancel/told are mission work facts the
+  // missions and Home reads cover (the resident pane and dispatcher are
+  // the other consumers).
+  "follow_up.set",
+  "follow_up.cancelled",
+  "follow_up.told",
+] as const;
+
+export type ControlRecordType = (typeof CONTROL_RECORD_TYPES)[number];
+
+/** What a signal changed, by the store data the boards read:
+ * - `session`: an agent's session, execution, pane, judgement, checkpoint
+ *   or message;
+ * - `engine_output`: what its engine wrote: a tool call, a turn's end, a
+ *   model call's usage, a background job (the names a delivered task's
+ *   activity reads, crates/spawn-postgres/src/activity.rs `TASK_ACTIVITY`);
+ * - `command`: a command into a session;
+ * - `work`: a mission, task, objective, resident, source, integrator or
+ *   follow-up fact;
+ * - `grading`: the grading catalog (`preset.*`: a task's tier);
+ * - `alert`: an alert;
+ * - `node`: a compute node (joined, heartbeat, lost...);
+ * - `host`: a host fact (`host.disk`, `host.core_lines`...);
+ * - `backup`: a backup copy, bundle or restore drill;
+ * - `deploy`: a deploy;
+ * - `cost`: the cost record (the server's `cost` frame, after a fold). */
+export type LiveDomain =
+  | "session"
+  | "engine_output"
+  | "command"
+  | "work"
+  | "grading"
+  | "alert"
+  | "node"
+  | "host"
+  | "backup"
+  | "deploy"
+  | "cost";
+
+/** What each event changes; `control.recorded` by its record's type
+ * ([`CONTROL_RECORD_DOMAIN`]). Every name, no default: a name added to
+ * [`EVENT_NAMES`] does not type-check until it is here. */
+const EVENT_DOMAIN: { readonly [Name in Exclude<EventName, "control.recorded">]: LiveDomain } = {
+  "session.native_started": "session",
+  "session.compacted": "session",
+  "session.linked": "session",
+  "message.received": "session",
+  "message.typed": "session",
+  "message.taken": "session",
+  "message.acted": "session",
+  "tool.started": "engine_output",
+  "tool.completed": "engine_output",
+  "tool.failed": "engine_output",
+  "turn.stopped": "engine_output",
+  "model.usage": "engine_output",
+  "turn.failed": "engine_output",
+  "job.started": "engine_output",
+  "job.ended": "engine_output",
+  "execution.started": "session",
+  "execution.terminal_started": "session",
+  "execution.ended": "session",
+  "execution.end_stalled": "session",
+  "execution.unmounting": "session",
+  "command.step": "command",
+  "artifact.committed": "session",
+  "artifact.branch_recreated": "session",
+  "merge.conflicted": "session",
+  "archive.failed": "session",
+  "archive.resumed": "session",
+  "command.accepted": "command",
+  "command.finished": "command",
+  "screen.observed": "session",
+  "observation.recorded": "session",
+  "node.recorded": "node",
+  "grading.recorded": "grading",
+  "agent.observed": "session",
+  "agent.queue_updated": "session",
+};
+
+/** What each control record changes. Every type, no default. */
+const CONTROL_RECORD_DOMAIN: { readonly [Type in ControlRecordType]: LiveDomain } = {
+  "mission.added": "work",
+  "mission.configured": "work",
+  "mission.closed": "work",
+  "mission.halted": "work",
+  "mission.resumed": "work",
+  "mission.paused": "work",
+  "mission.unpaused": "work",
+  "task.assigned": "work",
+  "task.delivered": "work",
+  "task.reported": "work",
+  "task.report_unfinished": "work",
+  "task.fork_failed": "work",
+  "task.reviewed": "work",
+  "task.rerouted": "work",
+  "task.restarted": "work",
+  "task.cancelled": "work",
+  "task.stolen": "work",
+  "task.aborted": "work",
+  "task.over_budget": "work",
+  "task.gated": "work",
+  "task.shadow_gated": "work",
+  "task.held": "work",
+  "task.released": "work",
+  "task.landed": "work",
+  "task.contracted": "work",
+  "task.drifted": "work",
+  "decision.recorded": "work",
+  "resident.proposed": "work",
+  "resident.approved": "work",
+  "resident.retired": "work",
+  "objective.solved": "work",
+  "objective.verified": "work",
+  "objective.retired": "work",
+  "source.moved": "work",
+  "source.held": "work",
+  "source.released": "work",
+  "source.hold_expired": "work",
+  "source.push_requested": "work",
+  "source.push_refused": "work",
+  "source.push_no_verdict": "work",
+  "source.main_red": "work",
+  "source.main_probe": "work",
+  "source.main_green": "work",
+  "integrator.started": "work",
+  "integrator.draining": "work",
+  "integrator.drained": "work",
+  "integrator.drain_expired": "work",
+  "host.disk": "host",
+  "host.storage": "host",
+  "host.core_lines": "host",
+  "host.storage_bytes": "host",
+  "host.judge": "host",
+  "host.gc": "host",
+  "host.messages_marked": "host",
+  "host.loop_started": "host",
+  "execution.interrupted": "session",
+  "execution.cleared": "session",
+  "alert.fired": "alert",
+  "alert.updated": "alert",
+  "alert.judged": "alert",
+  "alert.cleared": "alert",
+  "deploy.finished": "deploy",
+  "backup.dumped": "backup",
+  "backup.bundled": "backup",
+  "backup.verified": "backup",
+  "backup.stored": "backup",
+  "backup.drilled.transcripts": "backup",
+  "backup.drilled.missions": "backup",
+  "backup.drilled.controllers": "backup",
+  "backup.drilled.sync": "backup",
+  "legacy.imported": "work",
+  "follow_up.set": "work",
+  "follow_up.cancelled": "work",
+  "follow_up.told": "work",
+};
+
+/** Which domains each board's read shows (its server reader in
+ * crates/spawn-cli/src/serve.rs and serve/*.rs; web/test/liveTopics.test.ts
+ * checks this against what each endpoint reads):
+ * - `overview` `/api/overview`: every session's state and its log's newest
+ *   event (`states()`: any event of the session), and the RSI summary of
+ *   the objectives' mission (`objective_missions`);
+ * - `fleet` `/api/fleet`: the agents (`fleet_board`, with their commands'
+ *   deliveries and task labels), the health strip (`fleet_health`: tool
+ *   calls, judgements, missions; `host_disk`, the storage report, kept ten
+ *   minutes; `newest_backups`). Its nodes (fleet.ts `nodes`) are not among
+ *   them: `/api/fleet` sends none;
+ * - `attention` `/api/attention`: the dispatcher's plan (`dispatch_facts`,
+ *   `stall_facts`: sessions, executions, commands, tasks, alerts), its
+ *   record items (gates, objectives, holds, alert rows), disk escalations
+ *   (`host_disk`) and labels;
+ * - `approvals` `/api/approvals`: the sessions' panes and judgements, the
+ *   mission board (each task's tier: the grading catalog), the resolver's
+ *   commands;
+ * - `missions` `/api/missions` and `/api/objectives`: the missions, tasks,
+ *   objectives, residents and holds, each task's tier (the grading
+ *   catalog) and a delivered task's activity (its engine's output since
+ *   the delivery: `TASK_ACTIVITY`);
+ * - `alerts` `/api/alerts?active=1`: the alerts;
+ * - `nodes` `/api/hardware`: the nodes and their heartbeats, and the
+ *   tokens and dollars of the cost record (`token_trend`);
+ * - `core_lines` `/api/core-lines`: the backups' ages and the restore
+ *   drills' verdicts, the `host.core_lines` trends and storage readings,
+ *   the first deploy, the needs' judgements. Its performance, cost and
+ *   intervention figures are kept a minute by the server (core_lines.rs),
+ *   which its own minute's poll follows. */
+export const BOARD_READS: Readonly<Record<LiveTopic, readonly LiveDomain[]>> = {
+  overview: ["session", "engine_output", "command", "work"],
+  fleet: ["session", "engine_output", "command", "work", "host", "backup"],
+  attention: ["session", "engine_output", "command", "work", "alert", "host"],
+  approvals: ["session", "engine_output", "command", "work", "grading"],
+  missions: ["engine_output", "work", "grading"],
+  alerts: ["alert"],
+  nodes: ["node", "cost"],
+  core_lines: ["host", "backup", "deploy", "alert"],
+};
+
+const isEventName = (name: string): name is EventName => (EVENT_NAMES as readonly string[]).includes(name);
+
+const isControlRecordType = (type: string): type is ControlRecordType =>
+  (CONTROL_RECORD_TYPES as readonly string[]).includes(type);
+
+/** What a `control.recorded` record of type `type` changed; null for a
+ * type this page does not know (or none), which every board reads again
+ * so nothing it might have changed stays stale. */
+export function recordDomain(type: string | null): LiveDomain | null {
+  return type !== null && isControlRecordType(type) ? CONTROL_RECORD_DOMAIN[type] : null;
+}
+
+/** What an event named `name` changed: a `control.recorded` one by its
+ * record's type ([`recordDomain`]), any other by its name; null for a name
+ * this page does not know (a newer server's), which every board reads
+ * again. */
+export function eventDomain(name: string, data: unknown): LiveDomain | null {
+  if (!isEventName(name)) return null;
+  if (name === "control.recorded") return recordDomain(recordType(data));
+  return EVENT_DOMAIN[name];
 }
 
 /** A `control.recorded` event's record type, as `/api/events` lists it
@@ -260,22 +603,35 @@ export function recordType(data: unknown): string | null {
   return typeof type === "string" && type !== "" ? type : null;
 }
 
-/** The topics a signal makes stale: any event the fleet's boards; a
- * `control.recorded` one (how missions, tasks, objectives, alerts and
- * nodes are written) by its record's type ([`controlTopics`]); an event
- * named for a mission, task, node or alert by its name; a resync or a
- * catch-up everything; a status none. */
+/** The boards that show `domain` ([`BOARD_READS`]). */
+const boardsReading = (domain: LiveDomain): readonly LiveTopic[] =>
+  ALL_TOPICS.filter((topic) => BOARD_READS[topic].includes(domain));
+
+/** The topics a signal makes stale: an event's, every board that shows
+ * its domain, or every board for one this page does not know; the cost
+ * frame's, the boards that show the cost record; a resync or a catch-up
+ * everything; a status none. */
 export function topicsOf(signal: LiveSignal): readonly LiveTopic[] {
-  if (signal.kind === "status") return [];
-  if (signal.kind === "resync") return ALL_TOPICS;
-  if (signal.kind === "ready") return signal.replayed > 0 ? ALL_TOPICS : [];
-  const name = signal.name;
-  const topics = new Set<LiveTopic>(["fleet", "overview", "attention", "approvals", "digest"]);
-  if (name === "control.recorded") for (const topic of controlTopics(recordType(signal.data))) topics.add(topic);
-  if (/^(mission|task|objective|gate)\./.test(name)) topics.add("missions");
-  if (name.startsWith("node.")) topics.add("nodes");
-  if (name.startsWith("alert")) topics.add("alerts");
-  return [...topics];
+  switch (signal.kind) {
+    case "status":
+      return [];
+    case "resync":
+      return ALL_TOPICS;
+    case "ready":
+      // A returning browser with `replayed === 0` missed no *log* events,
+      // but cost folds (`node.recorded` → the `cost` domain) are pushed as
+      // non-log `cost` frames and are never part of the replay window. Its
+      // Hardware board read the cost record before the disconnect, so force
+      // the `nodes` topic (`/api/hardware`, node + cost reads) once on
+      // ready even with nothing replayed (ADR-003 Finding 3).
+      return signal.replayed > 0 ? ALL_TOPICS : ["nodes"];
+    case "cost":
+      return boardsReading("cost");
+    case "event": {
+      const domain = eventDomain(signal.name, signal.data);
+      return domain === null ? ALL_TOPICS : boardsReading(domain);
+    }
+  }
 }
 
 /** The parts of a `BroadcastChannel` used. */
