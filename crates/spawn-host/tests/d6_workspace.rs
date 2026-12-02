@@ -6,6 +6,7 @@
 //!   `merge_base` (`diff3` + `.merge/*`), `hold` locking, `set_aside` / `set_aside_when`, `unmount`,
 //!   and `discard`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ use spawn_host::{
     format_commit_body, reconcile_refs_journal, run_persistent_gc_for_ledger, test_git_command,
 };
 use spawn_postgres::testing::TestSchema;
-use spawn_postgres::{PostgresStore, RefKind};
+use spawn_postgres::{NodeEnroll, PostgresStore, RefKind, RemoteJobKind, RemoteJobSpec};
 
 struct Scratch(PathBuf);
 
@@ -231,6 +232,17 @@ impl RefLedger for PgRefLedger {
                     updated_at_ms: r.updated_at_ms,
                 })
             })
+            .collect()
+    }
+
+    fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
+        let strings = self
+            .pg
+            .list_remote_checkpoint_gc_roots()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        strings
+            .into_iter()
+            .map(|text| Ok(Digest::parse(&text)?))
             .collect()
     }
 
@@ -2631,4 +2643,370 @@ fn verify_native_v2_land_merge_set_aside_and_compat(
         cas.cas().get_commit_object(&head5.id).expect("read head5"),
         CommitObject::V1(_)
     ));
+}
+
+/// Deterministic incompressible-ish payload of `len` bytes with a per-run
+/// multiplier so the two chunked fixtures (workspace file, context bundle)
+/// have distinct chunk digests.
+fn r2_checkpoint_payload(multiplier: u64, add: u64, len: usize) -> Vec<u8> {
+    (0..len as u64)
+        .map(|i| {
+            u8::try_from((i.wrapping_mul(multiplier).wrapping_add(add)) % 251)
+                .expect("byte in 0..250")
+        })
+        .collect()
+}
+
+/// PR#399 R2 P1 #2: the real `spawn_node_gw_checkpoint` transaction pins a
+/// remote-checkpoint recovery graph in the D6 ledger — a `remote-ckpt/<job>`
+/// `wip` ref naming the checkpoint snapshot (ordinary ref-root walk) plus the
+/// checkpoint row's five digest columns advertised as extra GC blob roots by
+/// `PostgresStore::list_remote_checkpoint_gc_roots`. Two persistent GC sweeps
+/// with zero grace must keep the entire graph verifiable and reconstructible:
+/// a chunked workspace file reached through ref→snapshot→tree→File expansion,
+/// and a chunked context bundle / plain transcript tail reached ONLY through
+/// the extra-root expansion. An unreferenced decoy is marked on sweep 1 and
+/// collected on sweep 2 (the two-consecutive-round gate).
+#[test]
+#[expect(clippy::too_many_lines)]
+fn pr399_r2_pg_remote_checkpoint_graph_survives_two_gc_sweeps() {
+    let scratch = Scratch::new("pr399_r2_ckpt_gc");
+    let cas = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open cas"));
+    let ledger = Arc::new(PgRefLedger::connect_isolated("r2_ckpt_gc_roots"));
+    let binding = binding_from_pg(&ledger.pg);
+    bind_store_gc_fence(&cas, &binding).expect("bind gc fence");
+
+    // --- Checkpoint recovery graph in the CAS ------------------------------
+    // Workspace tree: a small state file plus a >4 MiB chunked file whose
+    // chunks/index are reached by the ref-root tree walk.
+    let state_bytes = b"{\"phase\":\"turn_end\",\"turn_seq\":1}\n".to_vec();
+    let (state_id, state_sz) = cas.put_bytes_blob(&state_bytes).expect("state blob");
+    let ws_payload = r2_checkpoint_payload(31, 7, 4_718_592);
+    let (ws_file_id, ws_len) = cas
+        .put_bytes_blob(&ws_payload)
+        .expect("chunked workspace file");
+    assert!(
+        cas.cas().chunk_index_path(&ws_file_id).is_file(),
+        "the 4.7 MiB workspace file must be chunked"
+    );
+    let ws_tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![
+                TreeEntry::file(b"state.json".to_vec(), &state_id, state_sz),
+                TreeEntry::file(b"workspace-large.bin".to_vec(), &ws_file_id, ws_len),
+            ])
+            .expect("workspace tree"),
+        )
+        .expect("put workspace tree");
+
+    // Parent snapshot lineage, also named in the checkpoint row's parent column.
+    let parent_bytes = b"parent checkpoint workspace state\n".to_vec();
+    let (parent_state_id, parent_state_sz) = cas
+        .put_bytes_blob(&parent_bytes)
+        .expect("parent state blob");
+    let parent_tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![TreeEntry::file(
+                b"parent.txt".to_vec(),
+                &parent_state_id,
+                parent_state_sz,
+            )])
+            .expect("parent tree"),
+        )
+        .expect("put parent tree");
+    let parent_snap = Snapshot {
+        tree: parent_tree.clone(),
+        parents: Vec::new(),
+        commit_body: format_commit_body(
+            "Spawn <spawn@localhost> 1700000100 +0000",
+            "Spawn <spawn@localhost> 1700000100 +0000",
+            "remote checkpoint parent\n",
+        ),
+    };
+    let parent_snap_digest = cas
+        .cas()
+        .put_merkle_snapshot(&parent_snap)
+        .expect("put parent snapshot");
+
+    // The checkpoint's own snapshot roots the workspace tree and the parent.
+    let ckpt_snap = Snapshot {
+        tree: ws_tree.clone(),
+        parents: vec![parent_snap_digest.clone()],
+        commit_body: format_commit_body(
+            "Spawn <spawn@localhost> 1700000200 +0000",
+            "Spawn <spawn@localhost> 1700000200 +0000",
+            "remote checkpoint turn 1\n",
+        ),
+    };
+    let snap_digest = cas
+        .cas()
+        .put_merkle_snapshot(&ckpt_snap)
+        .expect("put checkpoint snapshot");
+    cas.cas().sync_store().expect("sync checkpoint graph");
+
+    // Recovery artifacts advertised ONLY by the checkpoint row's digest
+    // columns: a chunked context bundle (exercises extra-root chunk-index
+    // expansion) and a plain transcript tail. Neither appears in any tree.
+    let bundle_payload = r2_checkpoint_payload(17, 11, 5_000_000);
+    let (bundle_digest, bundle_len) = cas
+        .put_bytes_blob(&bundle_payload)
+        .expect("chunked context bundle");
+    assert!(
+        cas.cas().chunk_index_path(&bundle_digest).is_file(),
+        "the 5 MiB context bundle must be chunked"
+    );
+    let tail_bytes = b"transcript tail: turn 1 assistant summary ...\n".to_vec();
+    let (tail_digest, tail_len) = cas.put_bytes_blob(&tail_bytes).expect("tail blob");
+    assert_eq!(tail_len, u64::try_from(tail_bytes.len()).expect("tail len"));
+
+    // An unreferenced decoy the two sweeps must collect.
+    let decoy_bytes = b"decoy-unreferenced-pr399-r2-gc\n".to_vec();
+    let (decoy_digest, _decoy_len) = cas.put_bytes_blob(&decoy_bytes).expect("decoy blob");
+
+    // --- Real PG checkpoint transaction: enroll node, grant job, checkpoint --
+    let pg = &ledger.pg;
+    let node_name = "n_r2_gc_ckpt";
+    let boot_id = format!("{:016x}8796a5b4c3d2e1f0", 1_u64);
+    let spec_sha = "b".repeat(64);
+    let token = [81_u8; 32];
+    let pubkey = [82_u8; 32];
+    pg.node_enroll_token(node_name, None, &token, 600_000)
+        .expect("enroll token");
+    let enrolled = pg
+        .node_gw_enroll(
+            &NodeEnroll {
+                token_sha256: &token,
+                pubkey: &pubkey,
+                boot_id: &boot_id,
+                spec_sha256: &spec_sha,
+                spec: &json!({"v": 1, "name": node_name, "holds": {}}),
+            },
+            |answer| answer["ok"] == true,
+        )
+        .expect("node enroll");
+    assert!(
+        enrolled.committed,
+        "enroll must commit: {}",
+        enrolled.answer
+    );
+    let node_id = enrolled.answer["node_id"]
+        .as_str()
+        .expect("node id")
+        .to_string();
+
+    // Seq-1 idle beat establishes the node beat state (zero capacity grant).
+    let warm_beat = json!({
+        "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
+        "capacities": {"gate_sandbox": {"free": 0, "total": 0}},
+        "tmpfs_budget_mb": {"free": 0, "total": 0},
+        "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+    });
+    pg.node_gw_beat(&node_id, &boot_id, 1, &warm_beat, |_| true)
+        .expect("warm beat");
+
+    let job_id = "job-r2-gc-ckpt-01";
+    pg.remote_job_enqueue(&RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Gate,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({"inputs": {}}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::new(),
+        base_commit: None,
+        max_attempts: Some(1),
+        queue_wait_ms: None,
+        attended_on: None,
+    })
+    .expect("enqueue checkpoint job");
+
+    // Seq-2 capacity beat wins the grant at lease epoch 1.
+    let grant_beat = json!({
+        "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
+        "capacities": {"gate_sandbox": {"free": 1, "total": 1}},
+        "tmpfs_budget_mb": {"free": 1000, "total": 1000},
+        "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+    });
+    let grant = pg
+        .node_gw_beat(&node_id, &boot_id, 2, &grant_beat, |_| true)
+        .expect("grant beat");
+    let epoch = grant.answer["grants"]
+        .as_array()
+        .expect("grants array")
+        .iter()
+        .find(|g| g["job_id"].as_str() == Some(job_id))
+        .map(|g| g["lease_epoch"].as_i64().expect("lease epoch"))
+        .expect("checkpoint job granted");
+    assert_eq!(epoch, 1, "first grant advances the row from epoch 0 to 1");
+
+    let checkpoint = json!({
+        "turn_seq": 1,
+        "snapshot_digest": snap_digest.to_string(),
+        "tree_digest": ws_tree.to_string(),
+        "parent_snapshot_digest": parent_snap_digest.to_string(),
+        "context_bundle_digest": bundle_digest.to_string(),
+        "transcript_tail_digest": tail_digest.to_string(),
+        "native_session_id": "sess-r2-gc-01",
+        "source_event_id": "evt-r2-gc-01",
+        "idempotency_key": "idem-r2-gc-01",
+        "reason": "turn_end",
+        "summary": "pr399 r2 checkpoint gc pin regression",
+        "delta_bytes": ws_len,
+    });
+    let ckpt = pg
+        .node_gw_checkpoint(&node_id, &boot_id, job_id, epoch, &checkpoint, |v| {
+            v["ok"] == true
+        })
+        .expect("checkpoint call");
+    assert!(ckpt.committed, "checkpoint must commit: {}", ckpt.answer);
+    assert_eq!(ckpt.answer["dedup"], false);
+
+    // --- The ledger advertises exactly the pinning roots -------------------
+    let pg_roots = pg
+        .list_remote_checkpoint_gc_roots()
+        .expect("checkpoint gc roots");
+    for digest in [
+        &snap_digest,
+        &ws_tree,
+        &parent_snap_digest,
+        &bundle_digest,
+        &tail_digest,
+    ] {
+        assert!(
+            pg_roots.contains(&digest.to_string()),
+            "checkpoint root {digest} must be advertised by SQL: {pg_roots:?}"
+        );
+    }
+    let extra_roots = ledger.list_extra_gc_roots().expect("RefLedger extra roots");
+    assert!(
+        extra_roots.contains(&bundle_digest) && extra_roots.contains(&tail_digest),
+        "the trait adapter must surface bundle/tail extra roots: {extra_roots:?}"
+    );
+    let all_refs = ledger.list_refs(None).expect("all ledger refs");
+    assert!(
+        all_refs.iter().any(|r| {
+            r.name == format!("remote-ckpt/{job_id}")
+                && r.kind == D6RefKind::Wip
+                && r.snapshot == snap_digest
+        }),
+        "the remote-ckpt wip ref must pin the checkpoint snapshot: {all_refs:?}"
+    );
+
+    // --- Two persistent GC sweeps with zero grace --------------------------
+    let seq_now = pg.latest_ref_log_seq().expect("ref log seq");
+    let gc1 =
+        run_persistent_gc_for_ledger(&cas, ledger.as_ref(), &binding, seq_now, Duration::ZERO)
+            .expect("gc sweep 1");
+    // One ref root (remote-ckpt/<job>) plus five checkpoint digest columns.
+    assert_eq!(gc1.roots, 6, "sweep 1 root count: {gc1:?}");
+    assert!(
+        gc1.deleted_objects.is_empty(),
+        "round 1 must only mark the decoy unreachable: {:?}",
+        gc1.deleted_objects
+    );
+    assert!(
+        cas.cas().has(&decoy_digest),
+        "the decoy survives round 1 behind the two-consecutive-round gate"
+    );
+
+    let gc2 =
+        run_persistent_gc_for_ledger(&cas, ledger.as_ref(), &binding, seq_now, Duration::ZERO)
+            .expect("gc sweep 2");
+    assert_eq!(gc2.roots, 6, "sweep 2 root count: {gc2:?}");
+    assert!(
+        gc2.deleted_objects.contains(&decoy_digest),
+        "the unreferenced decoy is collected on round 2: {:?}",
+        gc2.deleted_objects
+    );
+    assert!(
+        !cas.cas().has(&decoy_digest),
+        "the decoy object file must be removed after sweep 2"
+    );
+
+    // --- The whole checkpoint recovery graph survives and reconstructs -----
+    for digest in [
+        &snap_digest,
+        &ws_tree,
+        &parent_snap_digest,
+        &parent_tree,
+        &state_id,
+        &parent_state_id,
+        &tail_digest,
+    ] {
+        assert!(
+            cas.cas().has(digest),
+            "checkpoint object {digest} must survive both GC sweeps"
+        );
+    }
+    assert!(
+        cas.cas()
+            .verify_stored_chunk_index(&ws_file_id)
+            .is_ok_and(|size| size == ws_len),
+        "the chunked workspace index must verify after GC"
+    );
+    assert_eq!(
+        cas.cas()
+            .read_blob(&ws_file_id)
+            .expect("reconstruct workspace file"),
+        ws_payload,
+        "the chunked workspace file must reconstruct byte-for-byte"
+    );
+    assert!(
+        cas.cas()
+            .verify_stored_chunk_index(&bundle_digest)
+            .is_ok_and(|size| size == bundle_len),
+        "the chunked context-bundle index must verify after GC (extra-root path)"
+    );
+    assert_eq!(
+        cas.cas()
+            .read_blob(&bundle_digest)
+            .expect("reconstruct context bundle"),
+        bundle_payload,
+        "the chunked context bundle must reconstruct byte-for-byte"
+    );
+    assert_eq!(
+        cas.cas()
+            .read_blob(&tail_digest)
+            .expect("read transcript tail"),
+        tail_bytes,
+        "the plain transcript tail must survive via its extra root"
+    );
+    for chunk in cas
+        .cas()
+        .read_chunk_index(&ws_file_id)
+        .expect("workspace chunk index")
+        .chunks
+    {
+        assert!(
+            cas.cas().has(&chunk.id),
+            "workspace chunk {} must survive GC",
+            chunk.id
+        );
+    }
+    for chunk in cas
+        .cas()
+        .read_chunk_index(&bundle_digest)
+        .expect("bundle chunk index")
+        .chunks
+    {
+        assert!(
+            cas.cas().has(&chunk.id),
+            "bundle chunk {} must survive GC",
+            chunk.id
+        );
+    }
+    assert!(cas.cas().chunk_index_path(&ws_file_id).is_file());
+    assert!(cas.cas().chunk_index_path(&bundle_digest).is_file());
+
+    // GC only touches the CAS: the PG pinning records still advertise all five
+    // roots for any later sweep / recovery.
+    assert_eq!(
+        pg.list_remote_checkpoint_gc_roots()
+            .expect("checkpoint roots after GC")
+            .len(),
+        5
+    );
 }

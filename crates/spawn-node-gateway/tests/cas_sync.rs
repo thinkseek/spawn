@@ -26,7 +26,7 @@ use spawn_node_proto::cas_sync::{
 };
 use spawn_node_proto::enroll::EnrollToken;
 use spawn_node_proto::heartbeat::Ack;
-use spawn_node_proto::{Method, NodeSigner, Refusal, codec, json as wire_json};
+use spawn_node_proto::{Method, NodeSigner, Refusal, SigningKey, codec, json as wire_json};
 use spawn_postgres::testing::{TestSchema, test_passfile};
 use spawn_postgres::{ConnectOptions, PostgresStore, RemoteJobKind, RemoteJobSpec};
 
@@ -73,14 +73,15 @@ impl NodeClient<'_> {
         self.h.put(self.signer, &target, s, bytes)
     }
 
-    fn get_object(&mut self, digest: &Digest, kind: Option<CasObjectKind>) -> Reply {
-        let target = match kind {
-            Some(k) => cas_object_path(&digest.to_string(), self.job_id, self.epoch, k),
-            None => format!(
-                "/node/v1/cas/objects/{digest}?job_id={}&lease_epoch={}",
-                self.job_id, self.epoch
-            ),
-        };
+    /// Strict Go-parity GET: `/node/v1/cas/objects/<digest>?job_id=…&lease_epoch=…`
+    /// with exactly those two query parameters and no `kind`. The gateway
+    /// serves a verified whole object or the raw chunk-index bytes. A 200 is
+    /// unsigned `application/octet-stream`; error answers are signed JSON.
+    fn get_object(&mut self, digest: &Digest) -> Reply {
+        let target = format!(
+            "/node/v1/cas/objects/{digest}?job_id={}&lease_epoch={}",
+            self.job_id, self.epoch
+        );
         let s = self.seq;
         self.seq += 1;
         self.h.get(self.signer, &target, s, &[])
@@ -513,18 +514,27 @@ fn verify_chunked_download(
     expected: &[u8],
 ) {
     let (_dst_scratch, dst_store) = Scratch::open_store("client2");
-    let get_with_kind = client.get_object(file_digest, Some(CasObjectKind::ChunkIndex));
-    assert_eq!(get_with_kind.status, 200);
-    assert_eq!(get_with_kind.body, raw_idx);
+    // The kind-less GET for a chunked logical file falls back to the stored
+    // `spawn-chunks-v1` index bytes (strict GET parity with the Go client).
+    let get_idx = client.get_object(file_digest);
+    assert_eq!(
+        get_idx.status,
+        200,
+        "kind-less index GET: {}",
+        String::from_utf8_lossy(&get_idx.body)
+    );
+    assert_eq!(get_idx.body, raw_idx);
 
-    let get_no_kind = client.get_object(file_digest, None);
-    assert_eq!(get_no_kind.status, 200);
-    assert_eq!(get_no_kind.body, raw_idx);
-
-    let decoded_idx = ChunkIndex::decode(&get_with_kind.body).expect("decode idx");
+    let decoded_idx = ChunkIndex::decode(&get_idx.body).expect("decode idx");
     for chunk in &decoded_idx.chunks {
-        let g = client.get_object(&chunk.id, Some(CasObjectKind::Chunk));
-        assert_eq!(g.status, 200);
+        // Chunks are plain objects; the same kind-less route serves them.
+        let g = client.get_object(&chunk.id);
+        assert_eq!(
+            g.status,
+            200,
+            "kind-less chunk GET: {}",
+            String::from_utf8_lossy(&g.body)
+        );
         dst_store.put_bytes(NS_BLOB, &g.body).expect("store chunk");
     }
     dst_store
@@ -680,7 +690,7 @@ fn verify_fenced_epoch_refusals(
     fenced_have.assert_refused(Refusal::LeaseFenced, have_seq);
 
     let get_seq = client.seq;
-    let fenced_get = client.get_object(seed_digest, Some(CasObjectKind::Blob));
+    let fenced_get = client.get_object(seed_digest);
     fenced_get.assert_refused(Refusal::LeaseFenced, get_seq);
 
     let put_seq = client.seq;
@@ -707,10 +717,6 @@ fn cas_sync_have_chunked_roundtrip_merkle_closure_checkpoint_and_fencing() {
     let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
 
     let (_local_scratch, local) = Scratch::open_store("client1");
-    let gw_cas = Store::open(h.cas_dir.clone()).expect("open gateway cas");
-    let seed_digest = gw_cas
-        .put_bytes(NS_BLOB, b"shared-seed-object")
-        .expect("seed");
     let new_digest = sha256_of(b"brand-new-file");
     let missing_chunked = sha256_of(&deterministic_large_blob(4_718_592));
 
@@ -721,6 +727,18 @@ fn cas_sync_have_chunked_roundtrip_merkle_closure_checkpoint_and_fencing() {
         epoch,
         seq,
     };
+
+    // The shared seed object is uploaded THROUGH the authenticated client so
+    // the job's process-local upload grant authorizes the first `have`
+    // (P1#5: a direct disk write would be invisible to JobGrants and must
+    // be reported missing to this job).
+    let seed_body = b"shared-seed-object";
+    let seed_digest = sha256_of(seed_body);
+    let seed_seq = client.seq;
+    let seed_put = client.put_object(&seed_digest, CasObjectKind::Blob, seed_body);
+    assert_eq!(seed_put.status, 200, "seed PUT: {}", seed_put.json());
+    seed_put.verify(&node_id(), &boot_id(), seed_seq);
+    assert!(CasObjectPutResponse::parse(&seed_put.body).unwrap().stored);
 
     let have1 = client.post_have(&[
         seed_digest.to_string(),
@@ -1100,4 +1118,887 @@ fn pr399_staging_ttl_expiry_allows_dedup_resume_and_checkpoint() {
         .unwrap()
         .get(0);
     assert_eq!(rows, 1, "exactly one durable checkpoint row");
+}
+
+// --- PR#399 R2 author regression suite: the six Codex High-CR P1 blockers
+// (streaming index verify/self-heal, GC pinning is covered in spawn-host
+// d6_workspace, generation-scoped budgets, auth-first depth cap/memo,
+// job-scoped authz, checkpoint idempotency) plus strict GET parity. ---
+
+/// Builds a node signer from a deterministic seed with the shared fixture
+/// boot id. Distinct seeds derive distinct 64-hex node ids; `spawn_node_state`
+/// has no unique constraint on `boot_id`, so several test nodes may share it.
+fn r2_node_signer(seed: &[u8; 32]) -> NodeSigner {
+    NodeSigner::new(
+        SigningKey::from_seed(seed).expect("signing key"),
+        &boot_id(),
+    )
+    .expect("node signer")
+}
+
+/// Enrolls an extra node with its own key seed and enrollment-token seed,
+/// then sends the seq-1 boot heartbeat. Returns the capability spec SHA;
+/// the caller's first job-grant beat must use seq 2 (enroll consumed 0,
+/// the boot beat consumed 1).
+fn enroll_r2_node(
+    owner: &PostgresStore,
+    h: &Harness,
+    signer: &NodeSigner,
+    name: &str,
+    token_seed: [u8; 32],
+) -> String {
+    let pub_b64u = signer.key.public_key().to_b64u();
+    let tok = EnrollToken::new(token_seed, &primary_key().public_key());
+    let tok_sha = codec::sha256(tok.as_str().as_bytes());
+    owner
+        .node_enroll_token(name, None, &tok_sha, 600_000)
+        .expect("enroll token");
+    let spec_bytes = wire_json::to_vec(&agent_spec_json(name));
+    let spec_sha = codec::sha256_hex(&spec_bytes);
+    let mut enroll_body = format!(
+        "{{\"v\":1,\"token\":\"{}\",\"pubkey\":\"{pub_b64u}\",\"spec\":",
+        tok.as_str()
+    )
+    .into_bytes();
+    enroll_body.extend_from_slice(&spec_bytes);
+    enroll_body.push(b'}');
+    let enr = h.post(signer, "/node/v1/enroll", 0, &enroll_body);
+    assert_eq!(enr.status, 200, "enroll {name}: {}", enr.json());
+    enr.verify(&signer.node_id, &signer.boot_id, 0);
+
+    let beat_bytes = wire_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "state": "idle",
+        "spec_sha256": spec_sha,
+        "capacities": {
+            SANDBOX_POOL: {"free": 4, "total": 4},
+            "agent_claude": {"free": 2, "total": 2}
+        },
+        "tmpfs_budget_mb": {"free": 65_536, "total": 65_536},
+        "edge": "boot"
+    }));
+    let beat_reply = h.post(signer, "/node/v1/heartbeat", 1, &beat_bytes);
+    assert_eq!(
+        beat_reply.status,
+        200,
+        "boot beat {name}: {}",
+        beat_reply.json()
+    );
+    beat_reply.verify(&signer.node_id, &signer.boot_id, 1);
+    spec_sha
+}
+
+/// Like [`grant_agent_job`], but merges `extra` keys into the job's `spec`
+/// JSON (used for the top-level `recovered_from_job_id` recovery grant that
+/// drives the SQL parent-root UNION branches).
+fn grant_r2_job_with_spec_extra(
+    owner: &PostgresStore,
+    h: &Harness,
+    signer: &NodeSigner,
+    spec_sha: &str,
+    seq: &mut u64,
+    job_id: &str,
+    extra: &Value,
+) -> u64 {
+    let mut spec_json = json!({
+        "timeout_s": 3600,
+        "attendance": "unattended",
+        "inputs": {
+            "engine": "claude",
+            "terminal": job_id,
+            "workspace": {"repo": "spawn", "base": RUNTIME2_BASE},
+            "prompt_mode": "oneshot",
+            "initial_prompt": "run test task",
+            "model": "claude-opus-5-5",
+            "turn_timeout_s": 900
+        },
+        "env": {"LANG": "C.UTF-8"},
+        "requires": {}
+    });
+    if let (Some(obj), Some(add)) = (spec_json.as_object_mut(), extra.as_object()) {
+        for (key, value) in add {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+    let spec = RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: spec_json,
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            (SANDBOX_POOL.to_string(), 1),
+            ("agent_claude".to_string(), 1),
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some(RUNTIME2_BASE.to_string()),
+        attended_on: None,
+        max_attempts: Some(2),
+        queue_wait_ms: Some(60_000),
+    };
+    owner.remote_job_enqueue(&spec).expect("enqueue agent");
+
+    let beat_bytes = wire_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "state": "idle",
+        "spec_sha256": spec_sha,
+        "capacities": {
+            SANDBOX_POOL: {"free": 4, "total": 4},
+            "agent_claude": {"free": 2, "total": 2}
+        },
+        "tmpfs_budget_mb": {"free": 65_536, "total": 65_536},
+        "edge": "timer"
+    }));
+    let s = *seq;
+    *seq += 1;
+    let reply = h.post(signer, "/node/v1/heartbeat", s, &beat_bytes);
+    assert_eq!(reply.status, 200, "grant beat: {}", reply.json());
+    reply.verify(&signer.node_id, &signer.boot_id, s);
+    let ack = Ack::parse(&reply.body).expect("parse beat ack");
+    assert_eq!(ack.grants.len(), 1, "expected 1 grant: {}", reply.json());
+    let (_, grant) = ack.grants[0]
+        .open(&primary_key().public_key(), &signer.node_id, now_ms())
+        .expect("open signed grant");
+    assert_eq!(grant.job_id, job_id);
+    grant.lease_epoch
+}
+
+/// Builds a nested directory chain of `trees` Tree objects directly in `cas`
+/// (the leaf tree holds one fixed file) and returns the snapshot digest whose
+/// root tree is the outermost wrapper. The root tree is depth 1, so the
+/// deepest leaf tree sits at depth `trees`: 128 is accepted, 129 rejected.
+fn build_r2_depth_chain(cas: &Store, trees: u32) -> Digest {
+    let leaf_payload = b"deep-leaf-payload";
+    let leaf_digest = cas.put_bytes(NS_BLOB, leaf_payload).expect("leaf blob");
+    let mut root_tree = {
+        let tree = Tree::from_entries(vec![TreeEntry::file(
+            b"leaf.txt".to_vec(),
+            &leaf_digest,
+            leaf_payload.len() as u64,
+        )])
+        .expect("leaf tree");
+        cas.put_tree(&tree).expect("put leaf tree")
+    };
+    for level in 1..trees {
+        let tree = Tree::from_entries(vec![TreeEntry::dir(
+            format!("d{level:03}").into_bytes(),
+            &root_tree,
+        )])
+        .expect("wrapper tree");
+        root_tree = cas.put_tree(&tree).expect("put wrapper tree");
+    }
+    let snap = Snapshot {
+        tree: root_tree,
+        parents: Vec::new(),
+        commit_body: b"r2 depth chain\n".to_vec(),
+    };
+    cas.put_merkle_snapshot(&snap).expect("put depth snapshot")
+}
+
+/// Asserts a signed error reply produced for a non-golden signer: exact HTTP
+/// status and wire error, with the primary response signature verifying the
+/// caller's own `(node_id, boot_id, seq)` request id.
+fn assert_r2_refusal(reply: &Reply, signer: &NodeSigner, seq: u64, refusal: Refusal) {
+    assert_eq!(
+        (
+            reply.status,
+            reply.json()["error"].as_str().unwrap_or_default()
+        ),
+        (refusal.status(), refusal.error()),
+        "expected {:?} on {}",
+        refusal,
+        String::from_utf8_lossy(&reply.body)
+    );
+    reply.verify(&signer.node_id, &signer.boot_id, seq);
+}
+
+/// P1 #1 E2E: a chunk-index PUT is fully verified before reserve. Garbage
+/// and length-lie indexes get 400 and leave the good stored index intact; a
+/// corrupt read-only stored index is repaired by a validated re-PUT (atomic
+/// rename over the 0444 inode); kind-less GET then serves the exact raw index
+/// and chunks reconstruct the file; re-corruption makes the checkpoint fail
+/// 400 with zero durable checkpoint rows.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r2_chunk_index_verify_repair_and_checkpoint_reject() {
+    let (schema, owner, h) = setup("pr399_r2_idx_repair");
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r2-repair");
+    let job_id = "agent-r2-repair-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let (_local_scratch, local) = Scratch::open_store("r2-repair-client");
+    let payload = deterministic_large_blob(4_718_592);
+    let stored = local
+        .put_blob(NS_BLOB, &mut payload.as_slice())
+        .expect("local chunked put");
+    assert!(stored.chunked);
+    let f_digest = stored.digest;
+    let raw_idx = local.read_chunk_index_bytes(&f_digest).expect("raw index");
+    let good_idx = ChunkIndex::decode(&raw_idx).expect("decoded index");
+
+    for chunk in &good_idx.chunks {
+        let cbytes = local.read(&chunk.id).expect("chunk bytes");
+        let put_c = client.put_object(&chunk.id, CasObjectKind::Chunk, &cbytes);
+        assert_eq!(put_c.status, 200, "chunk PUT: {}", put_c.json());
+        put_c.verify(&node_id(), &boot_id(), client.seq - 1);
+        assert!(CasObjectPutResponse::parse(&put_c.body).unwrap().stored);
+    }
+    let put_idx = client.put_object(&f_digest, CasObjectKind::ChunkIndex, &raw_idx);
+    assert_eq!(put_idx.status, 200, "good index PUT: {}", put_idx.json());
+    assert!(CasObjectPutResponse::parse(&put_idx.body).unwrap().stored);
+
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("gateway CAS handle");
+    let index_path = gw_cas.chunk_index_path(&f_digest);
+    assert!(index_path.is_file(), "index published at {index_path:?}");
+
+    // (a) Undecodable index body -> 400 before any write; no index path.
+    let garbage = b"not a spawn-chunks-v1 index";
+    let garbage_digest = sha256_of(garbage);
+    let garbage_seq = client.seq;
+    let garbage_put = client.put_object(&garbage_digest, CasObjectKind::ChunkIndex, garbage);
+    garbage_put.assert_refused(Refusal::BadRequest, garbage_seq);
+    assert!(
+        !gw_cas.chunk_index_path(&garbage_digest).exists(),
+        "rejected index PUT must leave no index file"
+    );
+
+    // (b) Decodable but lying index -> full verification fails -> 400;
+    // the previously stored good index still verifies. A one-sided length
+    // bump cannot be canonical-encoded (the encoder enforces per-chunk bounds
+    // and the length sum), so shift one declared byte from chunk 0 (which is
+    // exactly CHUNK_MAX) to chunk 1: the wire bytes decode and sum-check, but
+    // chunk 0's declared length no longer matches the stored chunk object.
+    let mut lying_idx = good_idx.clone();
+    assert!(
+        lying_idx.chunks.len() >= 2,
+        "4.5 MiB payload must chunk into >= 2"
+    );
+    lying_idx.chunks[0].len -= 1;
+    lying_idx.chunks[1].len += 1;
+    let lying_raw = lying_idx.encode().expect("encode lying index");
+    let lie_seq = client.seq;
+    let lie_put = client.put_object(&f_digest, CasObjectKind::ChunkIndex, &lying_raw);
+    lie_put.assert_refused(Refusal::BadRequest, lie_seq);
+    assert!(
+        gw_cas.verify_stored_chunk_index(&f_digest).is_ok(),
+        "the good stored index must survive a rejected replacement"
+    );
+
+    // (c) Corrupt the stored index in place and restore mode 0444 exactly
+    // like the production writer's read-only object mode.
+    let mut perms = std::fs::metadata(&index_path)
+        .expect("index meta")
+        .permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&index_path, perms).expect("chmod index rw");
+    std::fs::write(&index_path, b"torn-corrupt-index-bytes").expect("corrupt index");
+    let mut perms = std::fs::metadata(&index_path)
+        .expect("index meta")
+        .permissions();
+    perms.set_mode(0o444);
+    std::fs::set_permissions(&index_path, perms).expect("restore 0444");
+    assert!(gw_cas.verify_stored_chunk_index(&f_digest).is_err());
+
+    let have_corrupt = client.post_have(&[f_digest.to_string()]);
+    assert!(have_corrupt.have.is_empty());
+    assert_eq!(have_corrupt.missing, vec![f_digest.to_string()]);
+
+    // (d) Re-PUT the validated good index: the corrupt stored index is not a
+    // true duplicate, so the handler reserves and atomically renames the
+    // repaired index over the read-only inode; stored:true.
+    let repair_seq = client.seq;
+    let repair_put = client.put_object(&f_digest, CasObjectKind::ChunkIndex, &raw_idx);
+    assert_eq!(repair_put.status, 200, "repair PUT: {}", repair_put.json());
+    repair_put.verify(&node_id(), &boot_id(), repair_seq);
+    let repair_ack = CasObjectPutResponse::parse(&repair_put.body).expect("repair ack");
+    assert!(
+        repair_ack.stored,
+        "corrupt index must be repaired as newly stored"
+    );
+
+    let have_repaired = client.post_have(&[f_digest.to_string()]);
+    assert_eq!(have_repaired.have, vec![f_digest.to_string()]);
+
+    // Kind-less GET serves the exact canonical index bytes (200 is raw
+    // unsigned octet-stream, so no Reply::verify on it).
+    let get_idx = client.get_object(&f_digest);
+    assert_eq!(
+        get_idx.status,
+        200,
+        "repaired index GET: {}",
+        String::from_utf8_lossy(&get_idx.body)
+    );
+    assert_eq!(get_idx.body, raw_idx);
+    verify_chunked_download(&mut client, &f_digest, &raw_idx, &payload);
+
+    // (e) Re-corrupt the index; a checkpoint whose closure references the
+    // chunked file must fail closure verification with 400 and write no row.
+    let mut perms = std::fs::metadata(&index_path)
+        .expect("index meta")
+        .permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&index_path, perms).expect("chmod index rw again");
+    std::fs::write(&index_path, b"torn-corrupt-index-bytes-2").expect("re-corrupt index");
+    let mut perms = std::fs::metadata(&index_path)
+        .expect("index meta")
+        .permissions();
+    perms.set_mode(0o444);
+    std::fs::set_permissions(&index_path, perms).expect("restore 0444 again");
+
+    let built = build_snapshot(
+        &local,
+        vec![TreeEntry::file(
+            b"weights.bin".to_vec(),
+            &f_digest,
+            payload.len() as u64,
+        )],
+        "repair reject checkpoint",
+    );
+    assert_eq!(
+        client
+            .put_object(&built.tree_digest, CasObjectKind::Tree, &built.tree_bytes)
+            .status,
+        200
+    );
+    assert_eq!(
+        client
+            .put_object(
+                &built.snap_digest,
+                CasObjectKind::Snapshot,
+                &built.snap_bytes
+            )
+            .status,
+        200
+    );
+    let (ckpt_seq, ckpt) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": "evt-r2-repair-bad",
+        "idempotency_key": "idem-r2-repair-bad"
+    }));
+    ckpt.assert_refused(Refusal::BadRequest, ckpt_seq);
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 0, "failed closure checkpoint must not persist");
+}
+
+/// P1 #4 E2E: checkpoint authorization runs before any CAS walk (a stranger
+/// gets a signed 401 `unknown_node` even for a nonexistent snapshot); the
+/// tree-depth cap is enforced over HTTP (129 nested trees -> 400, 128 ->
+/// 200); and one tree with two File entries sharing one digest and identical
+/// size verifies through the size memo and commits.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r2_checkpoint_auth_first_depth_cap_and_memo() {
+    let (schema, owner, h) = setup("pr399_r2_depth_auth");
+    let job_id = "agent-r2-depth-01";
+
+    // (a) Unenrolled stranger: the named snapshot does not exist, but auth
+    // is first and returns 401 unknown_node without a closure walk.
+    let stranger = common::stranger();
+    let stranger_seq = 1u64; // non-enroll verbs must carry seq != 0
+    let stranger_body = wire_json::to_vec(&json!({
+        "lease_epoch": 1,
+        "turn_seq": 1,
+        "snapshot": format!("sha256:{}", "00".repeat(32)),
+        "source_event_id": "evt-r2-stranger",
+        "idempotency_key": "idem-r2-stranger"
+    }));
+    let stranger_reply = h.post(
+        &stranger,
+        &format!("/node/v1/jobs/{job_id}/checkpoint"),
+        stranger_seq,
+        &stranger_body,
+    );
+    assert_r2_refusal(
+        &stranger_reply,
+        &stranger,
+        stranger_seq,
+        Refusal::UnknownNode,
+    );
+
+    // Golden enrolled node owns the job.
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r2-depth");
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("gateway CAS handle");
+
+    // (b) A 129-tree chain exceeds MAX_TREE_DEPTH -> 400 before the ledger.
+    let snap129 = build_r2_depth_chain(&gw_cas, 129);
+    let (seq129, r129) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": snap129.to_string(),
+        "source_event_id": "evt-r2-depth-129",
+        "idempotency_key": "idem-r2-depth-129"
+    }));
+    r129.assert_refused(Refusal::BadRequest, seq129);
+
+    // (c) A 128-tree chain is exactly at the bound -> 200 and durable.
+    let snap128 = build_r2_depth_chain(&gw_cas, 128);
+    let (seq128, r128) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": snap128.to_string(),
+        "source_event_id": "evt-r2-depth-128",
+        "idempotency_key": "idem-r2-depth-128"
+    }));
+    assert_eq!(r128.status, 200, "depth-128 checkpoint: {}", r128.json());
+    r128.verify(&node_id(), &boot_id(), seq128);
+    let resp128: CheckpointResponse = serde_json::from_slice(&r128.body).expect("ckpt ack");
+    assert!(!resp128.dedup);
+
+    // (d) Two File entries naming one blob with the same size: the shared
+    // verified-size memo must accept the duplicate rather than conflict.
+    let shared = b"memo-shared-blob";
+    let shared_digest = gw_cas.put_bytes(NS_BLOB, shared).expect("shared blob");
+    let memo_tree = Tree::from_entries(vec![
+        TreeEntry::file(b"a.txt".to_vec(), &shared_digest, shared.len() as u64),
+        TreeEntry::file(b"b.txt".to_vec(), &shared_digest, shared.len() as u64),
+    ])
+    .expect("memo tree");
+    let memo_tree_digest = gw_cas.put_tree(&memo_tree).expect("put memo tree");
+    let memo_snap = Snapshot {
+        tree: memo_tree_digest,
+        parents: Vec::new(),
+        commit_body: b"memo duplicate\n".to_vec(),
+    };
+    let memo_snap_digest = gw_cas
+        .put_merkle_snapshot(&memo_snap)
+        .expect("put memo snapshot");
+    let (seq_memo, r_memo) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 2,
+        "snapshot": memo_snap_digest.to_string(),
+        "source_event_id": "evt-r2-memo",
+        "idempotency_key": "idem-r2-memo"
+    }));
+    assert_eq!(
+        r_memo.status,
+        200,
+        "duplicate-digest memo checkpoint: {}",
+        r_memo.json()
+    );
+    r_memo.verify(&node_id(), &boot_id(), seq_memo);
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        rows, 2,
+        "depth-128 and memo checkpoints commit; depth-129 was rejected"
+    );
+}
+
+/// P1 #5 E2E: job-scoped CAS authorization across three nodes. A owns job A
+/// and uploads a secret blob, a 4.5 MiB chunked file (index + chunks), a
+/// bundle and a tail, then commits a checkpoint carrying all five digest
+/// columns. B owns an unrelated job: every A digest is missing from `have`
+/// and a GET of A's secret is a signed 404 `not_found` verified with B's
+/// identity, while B's own PUT/have/GET round-trips. C owns a job whose spec
+/// carries top-level `recovered_from_job_id = A`: the SQL parent UNION
+/// branches grant A's checkpoint roots and the gateway expands the closures,
+/// so C sees and fetches every A object — including the raw chunk index and
+/// all chunks — and reconstructs the 4.5 MiB file byte-for-byte.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r2_job_scoped_cas_authz_three_nodes() {
+    let (_schema, owner, h) = setup("pr399_r2_authz3");
+    let job_a = "agent-r2-authz-a";
+    let job_b = "agent-r2-authz-b";
+    let job_c = "agent-r2-authz-c";
+
+    // ---- Node A (golden fixture key): producer + checkpoint owner ----
+    let node_a = signer();
+    let (spec_a, mut seq_a) = enroll_and_beat_agent(
+        &owner,
+        &h,
+        &node_a,
+        &v("node_pubkey_b64u"),
+        "node-r2-authz-a",
+    );
+    let epoch_a = grant_agent_job(&owner, &h, &node_a, &spec_a, &mut seq_a, job_a);
+    let mut client_a = NodeClient {
+        h: &h,
+        signer: &node_a,
+        job_id: job_a,
+        epoch: epoch_a,
+        seq: seq_a,
+    };
+
+    let (_local_scratch_a, local_a) = Scratch::open_store("r2-authz-a");
+    let secret = b"top-secret-cross-node-payload";
+    let secret_digest = sha256_of(secret);
+    let secret_put = client_a.put_object(&secret_digest, CasObjectKind::Blob, secret);
+    assert_eq!(
+        secret_put.status,
+        200,
+        "A secret PUT: {}",
+        secret_put.json()
+    );
+    secret_put.verify(&node_id(), &boot_id(), client_a.seq - 1);
+
+    let (f_digest, f_size) = upload_and_verify_chunked_blob(&mut client_a, &local_a);
+    let f_payload = deterministic_large_blob(4_718_592);
+    let raw_f_idx = local_a
+        .read_chunk_index_bytes(&f_digest)
+        .expect("A raw F index");
+    let f_idx = ChunkIndex::decode(&raw_f_idx).expect("F index");
+
+    let bundle = b"recovery-context-bundle-bytes";
+    let bundle_digest = sha256_of(bundle);
+    let tail = b"redacted-transcript-tail-bytes";
+    let tail_digest = sha256_of(tail);
+    for (digest, bytes) in [
+        (&bundle_digest, bundle.as_slice()),
+        (&tail_digest, tail.as_slice()),
+    ] {
+        let reply = client_a.put_object(digest, CasObjectKind::Blob, bytes);
+        assert_eq!(reply.status, 200, "A extra blob PUT: {}", reply.json());
+        reply.verify(&node_id(), &boot_id(), client_a.seq - 1);
+    }
+
+    let built_a = build_snapshot(
+        &local_a,
+        vec![
+            TreeEntry::file(b"secret.txt".to_vec(), &secret_digest, secret.len() as u64),
+            TreeEntry::file(b"weights.bin".to_vec(), &f_digest, f_size),
+        ],
+        "authz A checkpoint",
+    );
+    assert_eq!(
+        client_a
+            .put_object(
+                &built_a.tree_digest,
+                CasObjectKind::Tree,
+                &built_a.tree_bytes
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        client_a
+            .put_object(
+                &built_a.snap_digest,
+                CasObjectKind::Snapshot,
+                &built_a.snap_bytes
+            )
+            .status,
+        200
+    );
+    let (ckpt_a_seq, ckpt_a) = client_a.post_checkpoint(&json!({
+        "lease_epoch": epoch_a,
+        "turn_seq": 1,
+        "snapshot": built_a.snap_digest.to_string(),
+        "source_event_id": "evt-r2-authz-a-1",
+        "idempotency_key": "idem-r2-authz-a-1",
+        "context_bundle_digest": bundle_digest.to_string(),
+        "transcript_tail_digest": tail_digest.to_string(),
+        "native_session_id": "sess-r2-authz-a",
+        "summary": "three-node authz fixture",
+        "delta_bytes": 4_718_592u64,
+        "reason": "periodic"
+    }));
+    assert_eq!(ckpt_a.status, 200, "A checkpoint: {}", ckpt_a.json());
+    ckpt_a.verify(&node_id(), &boot_id(), ckpt_a_seq);
+    let resp_a: CheckpointResponse = serde_json::from_slice(&ckpt_a.body).expect("A ckpt ack");
+    assert!(!resp_a.dedup);
+
+    // Every digest in A's graph that B/C might ask for.
+    let a_digests: Vec<String> = std::iter::once(secret_digest.to_string())
+        .chain(std::iter::once(f_digest.to_string()))
+        .chain(f_idx.chunks.iter().map(|chunk| chunk.id.to_string()))
+        .chain(std::iter::once(bundle_digest.to_string()))
+        .chain(std::iter::once(tail_digest.to_string()))
+        .collect();
+
+    // ---- Node B: own job, no grant into A's graph ----
+    let node_b = r2_node_signer(&[0x11; 32]);
+    let spec_b = enroll_r2_node(&owner, &h, &node_b, "node-r2-authz-b", [0x45; 32]);
+    let mut seq_b = 2u64;
+    let epoch_b = grant_agent_job(&owner, &h, &node_b, &spec_b, &mut seq_b, job_b);
+    let mut client_b = NodeClient {
+        h: &h,
+        signer: &node_b,
+        job_id: job_b,
+        epoch: epoch_b,
+        seq: seq_b,
+    };
+
+    let have_b = client_b.post_have(&a_digests);
+    assert!(
+        have_b.have.is_empty(),
+        "B must not see any A digest: {:?}",
+        have_b.have
+    );
+    assert_eq!(have_b.missing.len(), a_digests.len());
+
+    // GET A's secret through B's lease -> signed 404 not_found, verified as B.
+    let get_b_seq = client_b.seq;
+    let get_b_secret = client_b.get_object(&secret_digest);
+    assert_eq!(
+        get_b_secret.status,
+        404,
+        "B GET A secret must be 404: {}",
+        String::from_utf8_lossy(&get_b_secret.body)
+    );
+    assert_eq!(get_b_secret.json()["error"], "not_found");
+    get_b_secret.verify(&node_b.node_id, &node_b.boot_id, get_b_seq);
+
+    // B's own object round-trips under B's job scope.
+    let b_secret = b"b-private-object";
+    let b_digest = sha256_of(b_secret);
+    let b_put = client_b.put_object(&b_digest, CasObjectKind::Blob, b_secret);
+    assert_eq!(b_put.status, 200, "B own PUT: {}", b_put.json());
+    b_put.verify(&node_b.node_id, &node_b.boot_id, client_b.seq - 1);
+    let have_b_own = client_b.post_have(&[b_digest.to_string()]);
+    assert_eq!(have_b_own.have, vec![b_digest.to_string()]);
+    let b_get = client_b.get_object(&b_digest);
+    assert_eq!(
+        b_get.status,
+        200,
+        "B own GET: {}",
+        String::from_utf8_lossy(&b_get.body)
+    );
+    assert_eq!(b_get.body, b_secret);
+
+    // ---- Node C: recovery job naming A as the parent ----
+    let node_c = r2_node_signer(&[0x22; 32]);
+    let spec_c = enroll_r2_node(&owner, &h, &node_c, "node-r2-authz-c", [0x46; 32]);
+    let mut seq_c = 2u64;
+    let epoch_c = grant_r2_job_with_spec_extra(
+        &owner,
+        &h,
+        &node_c,
+        &spec_c,
+        &mut seq_c,
+        job_c,
+        &json!({"recovered_from_job_id": job_a}),
+    );
+    let mut client_c = NodeClient {
+        h: &h,
+        signer: &node_c,
+        job_id: job_c,
+        epoch: epoch_c,
+        seq: seq_c,
+    };
+
+    let have_c = client_c.post_have(&a_digests);
+    assert!(
+        have_c.missing.is_empty(),
+        "C must see every A digest via the parent closure: missing={:?}",
+        have_c.missing
+    );
+    let mut expected_have = a_digests.clone();
+    expected_have.sort();
+    let mut got_have = have_c.have.clone();
+    got_have.sort();
+    assert_eq!(got_have, expected_have);
+
+    // Exact-body GETs for A's small objects.
+    let c_secret = client_c.get_object(&secret_digest);
+    assert_eq!(
+        c_secret.status,
+        200,
+        "C GET secret: {}",
+        String::from_utf8_lossy(&c_secret.body)
+    );
+    assert_eq!(c_secret.body, secret);
+    let c_bundle = client_c.get_object(&bundle_digest);
+    assert_eq!(
+        c_bundle.status,
+        200,
+        "C GET bundle: {}",
+        String::from_utf8_lossy(&c_bundle.body)
+    );
+    assert_eq!(c_bundle.body, bundle);
+    let c_tail = client_c.get_object(&tail_digest);
+    assert_eq!(
+        c_tail.status,
+        200,
+        "C GET tail: {}",
+        String::from_utf8_lossy(&c_tail.body)
+    );
+    assert_eq!(c_tail.body, tail);
+
+    // The chunked logical file: raw index via kind-less GET, every chunk via
+    // C's grant, byte-for-byte reconstruction of the 4.5 MiB payload.
+    verify_chunked_download(&mut client_c, &f_digest, &raw_f_idx, &f_payload);
+}
+
+/// P1 #3 interaction E2E: an unenrolled stranger's refused `have` for the
+/// owner's job is a signature-unverified `unknown_node`, so the budget clear
+/// arm (verified-only) must not touch the owner's generation-scoped entry.
+/// The owner's 60-byte reservation survives: 50 more bytes exceed the
+/// 100-byte cap (413, no mutation) and 40 more then fits exactly (60+40=100).
+#[test]
+fn pr399_r2_unknown_stranger_cannot_clear_owner_budget() {
+    let limits = StagingLimits::with_limits(100, 1 << 30, 3_600_000);
+    let (_schema, owner, h) = setup_with_staging("pr399_r2_race_stranger", limits);
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r2-race-s");
+    let job_id = "agent-r2-race-stranger";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let body60 = vec![0x61_u8; 60];
+    let d60 = sha256_of(&body60);
+    let r60 = client.put_object(&d60, CasObjectKind::Blob, &body60);
+    assert_eq!(r60.status, 200, "owner 60B PUT: {}", r60.json());
+    r60.verify(&node_id(), &boot_id(), client.seq - 1);
+
+    // A never-enrolled stranger probes the owner's job/epoch.
+    let stranger = common::stranger();
+    let stranger_seq = 1u64;
+    let stranger_reply = h.post(
+        &stranger,
+        "/node/v1/cas/have",
+        stranger_seq,
+        &wire_json::to_vec(&json!({
+            "job_id": job_id,
+            "lease_epoch": epoch,
+            "digests": [d60.to_string()]
+        })),
+    );
+    assert_r2_refusal(
+        &stranger_reply,
+        &stranger,
+        stranger_seq,
+        Refusal::UnknownNode,
+    );
+
+    // The owner's 60-byte entry still accounts: 50 more -> 110 > 100 -> 413.
+    let body50 = vec![0x62_u8; 50];
+    let d50 = sha256_of(&body50);
+    let seq50 = client.seq;
+    let r50 = client.put_object(&d50, CasObjectKind::Blob, &body50);
+    r50.assert_refused(Refusal::TooLarge, seq50);
+
+    // The rejected reserve mutates nothing; 40 more reaches exactly the cap.
+    let body40 = vec![0x63_u8; 40];
+    let d40 = sha256_of(&body40);
+    let seq40 = client.seq;
+    let r40 = client.put_object(&d40, CasObjectKind::Blob, &body40);
+    assert_eq!(
+        r40.status,
+        200,
+        "owner 40B after rejected 50B: {}",
+        r40.json()
+    );
+    r40.verify(&node_id(), &boot_id(), seq40);
+    assert!(CasObjectPutResponse::parse(&r40.body).unwrap().stored);
+}
+
+/// P1 #3 E2E: an ENROLLED node B that does not own job A's lease calls
+/// `have` with A's job/epoch and receives a signature-verified
+/// `lease_fenced` (409). The clear arm is owner- and epoch-exact
+/// (`clear_job_owner_epoch` matches the budget entry's node id), so B's
+/// refusal cannot drop A's live accounting: A's 50B PUT is still 413
+/// (60+50>100) and A's 40B PUT then succeeds at exactly the cap.
+#[test]
+fn pr399_r2_nonowner_lease_fenced_does_not_clear_owner() {
+    let limits = StagingLimits::with_limits(100, 1 << 30, 3_600_000);
+    let (_schema, owner, h) = setup_with_staging("pr399_r2_race_nonowner", limits);
+    let job_a = "agent-r2-race-nonowner";
+    let node_a = signer();
+    let (spec_a, mut seq_a) = enroll_and_beat_agent(
+        &owner,
+        &h,
+        &node_a,
+        &v("node_pubkey_b64u"),
+        "node-r2-race-a",
+    );
+    let epoch_a = grant_agent_job(&owner, &h, &node_a, &spec_a, &mut seq_a, job_a);
+    let mut client_a = NodeClient {
+        h: &h,
+        signer: &node_a,
+        job_id: job_a,
+        epoch: epoch_a,
+        seq: seq_a,
+    };
+
+    let body60 = vec![0x71_u8; 60];
+    let d60 = sha256_of(&body60);
+    let r60 = client_a.put_object(&d60, CasObjectKind::Blob, &body60);
+    assert_eq!(r60.status, 200, "A 60B PUT: {}", r60.json());
+    r60.verify(&node_id(), &boot_id(), client_a.seq - 1);
+
+    // B is fully enrolled with a current boot beat but owns no job.
+    let node_b = r2_node_signer(&[0x11; 32]);
+    enroll_r2_node(&owner, &h, &node_b, "node-r2-race-b", [0x45; 32]);
+    // enroll consumed seq 0 and the boot beat seq 1; B's next request is 2.
+    let b_seq = 2u64;
+    let fenced = h.post(
+        &node_b,
+        "/node/v1/cas/have",
+        b_seq,
+        &wire_json::to_vec(&json!({
+            "job_id": job_a,
+            "lease_epoch": epoch_a,
+            "digests": [d60.to_string()]
+        })),
+    );
+    assert_r2_refusal(&fenced, &node_b, b_seq, Refusal::LeaseFenced);
+
+    // A's entry (node A, job A, epoch 1, 60 bytes) survives B's exact-miss clear.
+    let body50 = vec![0x72_u8; 50];
+    let d50 = sha256_of(&body50);
+    let seq50 = client_a.seq;
+    let r50 = client_a.put_object(&d50, CasObjectKind::Blob, &body50);
+    r50.assert_refused(Refusal::TooLarge, seq50);
+
+    let body40 = vec![0x73_u8; 40];
+    let d40 = sha256_of(&body40);
+    let seq40 = client_a.seq;
+    let r40 = client_a.put_object(&d40, CasObjectKind::Blob, &body40);
+    assert_eq!(
+        r40.status,
+        200,
+        "A 40B after B fenced probe: {}",
+        r40.json()
+    );
+    r40.verify(&node_id(), &boot_id(), seq40);
 }

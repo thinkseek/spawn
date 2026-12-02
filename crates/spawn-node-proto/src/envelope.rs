@@ -135,9 +135,11 @@ impl Verb {
                     cas_sync::check_sha256_digest(digest_str).map_err(|_| Error::Target)?;
                     let digest = Digest::parse(digest_str).map_err(|_| Error::Target)?;
                     match method {
+                        // Strict GET grammar (Go parity): exactly job_id +
+                        // lease_epoch, one `&`, no `kind`.
                         Method::Get => Self::CasObjectGet {
                             digest,
-                            query: cas_sync::CasObjectQuery::parse(raw_query, false)?,
+                            query: cas_sync::CasObjectQuery::parse_get(raw_query)?,
                         },
                         Method::Put => Self::CasObjectPut {
                             digest,

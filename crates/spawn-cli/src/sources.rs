@@ -875,6 +875,20 @@ impl RefLedger for PostgresRefLedger {
         pg_list_refs(&self.store, project)
     }
 
+    fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
+        // PR#399 R2 P1 #2: remote checkpoint digest columns are GC roots in
+        // addition to the `remote-ckpt/<job>` wip refs written by the
+        // checkpoint transaction.
+        let strings = self
+            .store
+            .list_remote_checkpoint_gc_roots()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        strings
+            .into_iter()
+            .map(|text| Digest::parse(&text).map_err(|e| D6StoreError::InvalidInput(e.to_string())))
+            .collect()
+    }
+
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
         pg_retire_project_refs(&self.store, project, reason)
     }

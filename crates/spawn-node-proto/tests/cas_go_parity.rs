@@ -148,6 +148,99 @@ fn go_paths_and_query_strings_are_byte_identical() {
     ));
 }
 
+/// R2 TODO #2: strict GET query parity with the frozen Go
+/// `validateCASObjectQuery` GET arm (`proto/cas_sync.go:222-226`):
+/// `len(params) == 2` and `strings.Count(query, "&") == 1`, so a GET never
+/// carries `kind` or any extra parameter; key order is irrelevant because Go
+/// parses the query into a `url.Values` map. The PUT arm (`:227-235`) keeps
+/// its three params and accepts `kind` in any position.
+#[test]
+fn go_strict_get_query_rejects_kind_and_accepts_reordered_params() {
+    let digest_a = digest_a();
+
+    // Both key orders parse through the strict GET grammar to identical bindings.
+    for query in [
+        "job_id=job-0001&lease_epoch=12",
+        "lease_epoch=12&job_id=job-0001",
+    ] {
+        let parsed = CasObjectQuery::parse_get(Some(query)).expect("Go-order GET query");
+        assert_eq!(parsed.job_id, "job-0001");
+        assert_eq!(parsed.lease_epoch, 12);
+        assert_eq!(parsed.kind, None);
+    }
+
+    // The reordered exact Go target routes through the same GET verb as the
+    // byte-canonical `go_get_target()` (the gateway's kind-less fallback
+    // read serves whole objects and chunk indexes alike).
+    let reordered_get = format!("/node/v1/cas/objects/{digest_a}?lease_epoch=12&job_id=job-0001");
+    let routed = Verb::route(Method::Get, &reordered_get).expect("reordered Go GET routes");
+    let Verb::CasObjectGet { digest, query } = routed else {
+        panic!("expected CasObjectGet");
+    };
+    assert_eq!(digest.to_string(), digest_a);
+    assert_eq!(query.job_id, "job-0001");
+    assert_eq!(query.lease_epoch, 12);
+    assert_eq!(query.kind, None);
+
+    // A GET carrying `kind` — even one of the four Go kinds, in any position
+    // — violates the Go GET arm and must be rejected at the strict parser and
+    // at full routing (R2 strict GET parity).
+    for bad_query in [
+        "job_id=job-0001&lease_epoch=12&kind=chunk_index",
+        "kind=chunk&job_id=job-0001&lease_epoch=12",
+        "job_id=job-0001&kind=tree&lease_epoch=12",
+    ] {
+        assert!(
+            CasObjectQuery::parse_get(Some(bad_query)).is_err(),
+            "strict GET must reject kind: {bad_query}"
+        );
+        let target = format!("/node/v1/cas/objects/{digest_a}?{bad_query}");
+        assert!(
+            Verb::route(Method::Get, &target).is_err(),
+            "GET route must reject kind-bearing query: {target}"
+        );
+    }
+    // The canonical Go GET target with an appended kind is rejected end-to-end.
+    assert!(
+        Verb::route(
+            Method::Get,
+            &format!("{}&kind=chunk_index", go_get_target())
+        )
+        .is_err()
+    );
+
+    // The Go GET arm's `len(params) == 2` / one-`&` rule also rejects unknown
+    // params, duplicate keys and a trailing separator.
+    for bad_query in [
+        "job_id=job-0001&lease_epoch=12&x=1",
+        "job_id=job-0001&job_id=job-0002&lease_epoch=12",
+        "job_id=job-0001&lease_epoch=12&",
+        "job_id=job-0001&&lease_epoch=12",
+    ] {
+        assert!(
+            CasObjectQuery::parse_get(Some(bad_query)).is_err(),
+            "strict GET must reject malformed query: {bad_query}"
+        );
+    }
+
+    // PUT parity with order independence: `kind` mid-query among the three
+    // params (exactly two `&`) routes with the same bindings as canonical order.
+    let reordered_put =
+        format!("/node/v1/cas/objects/{digest_a}?lease_epoch=12&kind=chunk_index&job_id=job-0001");
+    let routed_put = Verb::route(Method::Put, &reordered_put).expect("reordered Go PUT routes");
+    let Verb::CasObjectPut { digest, query } = routed_put else {
+        panic!("expected CasObjectPut");
+    };
+    assert_eq!(digest.to_string(), digest_a);
+    assert_eq!(query.job_id, "job-0001");
+    assert_eq!(query.lease_epoch, 12);
+    assert_eq!(query.kind, Some(CasObjectKind::ChunkIndex));
+
+    // A PUT without `kind` fails the require-kind arm even though the GET
+    // grammar accepts the same two-param query.
+    assert!(Verb::route(Method::Put, &go_get_target()).is_err());
+}
+
 #[test]
 fn go_have_request_fixture_parses_and_reserializes_byte_identically() {
     let go_json = go_have_json();

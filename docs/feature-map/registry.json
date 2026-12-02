@@ -1649,6 +1649,7 @@
         "crates/spawn-cas/testdata/d6-cas-v2/commit_minimal.bin",
         "crates/spawn-cas/testdata/d6-cas-v2/commit_native.bin",
         "crates/spawn-cas/testdata/d6-cas-v2/manifest.json",
+        "crates/spawn-cas/tests/chunk_index_verify.rs",
         "crates/spawn-cas/tests/commit_v2.rs",
         "crates/spawn-cas/tests/d6_cas.rs",
         "crates/spawn-cas/tests/d6_journal_gc.rs",
@@ -1694,6 +1695,7 @@
           "2a785c5cd"
         ],
         "tests": [
+          "crates/spawn-cas/tests/chunk_index_verify.rs",
           "crates/spawn-cas/tests/commit_v2.rs",
           "crates/spawn-cas/tests/d6_cas.rs",
           "crates/spawn-cas/tests/d6_journal_gc.rs",
