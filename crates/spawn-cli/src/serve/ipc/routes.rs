@@ -651,48 +651,17 @@ fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResp
         return resp;
     }
 
-    let answer = serve::run_with_reader_pool_status(
-        &state.pools.reader,
-        true,
-        || {
-            if req.path == "/api/features/truth" {
-                serve::feature_map::feature_truth_answer(&req.query)
-            } else if req.path == "/api/episodes" {
-                serve::episodes_answer(&req.query)
-            } else if req.path == "/api/hardware" {
-                serve::hardware::hardware_answer(&req.query)
-            } else {
-                let Some(read) = serve::reader(&req.path, &req.query) else {
-                    return answers::Answer {
-                        status: 404,
-                        body: json!({ "error": "not found" }).to_string(),
-                        etag: None,
-                    };
-                };
-                let compute = || answers::answer(&req.path, read(), BAD_REQUEST);
-                if answers::shared(&req.path) {
-                    answers::ANSWERS.get(
-                        &answers::key(&req.path, &req.query),
-                        answers::accepted_age(cache_control.as_deref()),
-                        compute,
-                    )
-                } else {
-                    std::sync::Arc::new(compute())
-                }
-                .as_ref()
-                .clone()
-            }
-        },
-        |ans| ans.status == 500,
-        |err| {
-            let (status, msg) = err.status_and_message();
-            answers::Answer {
-                status,
-                body: json!({ "error": msg }).to_string(),
-                etag: None,
-            }
-        },
-    );
+    let accepted = answers::accepted_age(cache_control.as_deref());
+
+    // Shared whole-response boards coalesce same-query loads in
+    // `ANSWERS` (generation-ordered publication, see answers.rs); the
+    // non-shared routes keep the upfront reader lease. Both paths are
+    // extracted so this handler stays a thin response/ETag adapter.
+    let answer = if answers::shared(&req.path) {
+        shared_api_answer(req, state, accepted)
+    } else {
+        direct_api_answer(req, state, accepted)
+    };
 
     if let Some(etag) = answer.etag.as_deref()
         && answers::not_modified(if_none_match.as_deref(), etag)
@@ -713,6 +682,93 @@ fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResp
         resp = resp.with_header("ETag", etag);
     }
     resp
+}
+
+/// A shared whole-response board over IPC: same-query loads coalesce in
+/// `ANSWERS` with monotonic generation publication (see answers.rs), and the
+/// reader lease is acquired INSIDE the leader's computation with
+/// `acquire_upfront: false`, exactly as the TCP path does. Requests parked
+/// waiting for a coalesced answer hold no reader-pool slot, so a burst of
+/// same-key IPC reads cannot exhaust the reader pool while one load runs.
+fn shared_api_answer(
+    req: &IpcRequest,
+    state: &IpcState,
+    accepted: std::time::Duration,
+) -> answers::Answer {
+    let path = req.path.clone();
+    let query = req.query.clone();
+    answers::ANSWERS
+        .get(&answers::key(&path, &query), accepted, move || {
+            serve::run_with_reader_pool_status(
+                &state.pools.reader,
+                false,
+                || {
+                    let freshness = serve::Freshness::of(accepted);
+                    let Some(read) = serve::reader(&path, &query, freshness) else {
+                        return answers::Answer {
+                            status: 404,
+                            body: json!({ "error": "not found" }).to_string(),
+                            etag: None,
+                        };
+                    };
+                    answers::answer(&path, read(), BAD_REQUEST)
+                },
+                |ans| ans.status == 500,
+                |err| {
+                    let (status, msg) = err.status_and_message();
+                    answers::Answer {
+                        status,
+                        body: json!({ "error": msg }).to_string(),
+                        etag: None,
+                    }
+                },
+            )
+        })
+        .as_ref()
+        .clone()
+}
+
+/// A non-shared IPC GET route: the reader lease is taken up front (the
+/// historical pooling behavior for per-request endpoints such as truth,
+/// episodes and hardware).
+fn direct_api_answer(
+    req: &IpcRequest,
+    state: &IpcState,
+    accepted: std::time::Duration,
+) -> answers::Answer {
+    serve::run_with_reader_pool_status(
+        &state.pools.reader,
+        true,
+        || {
+            if req.path == "/api/features/truth" {
+                serve::feature_map::feature_truth_answer(&req.query)
+            } else if req.path == "/api/episodes" {
+                serve::episodes_answer(&req.query)
+            } else if req.path == "/api/hardware" {
+                serve::hardware::hardware_answer(&req.query)
+            } else {
+                let freshness = serve::Freshness::of(accepted);
+                let Some(read) = serve::reader(&req.path, &req.query, freshness) else {
+                    return answers::Answer {
+                        status: 404,
+                        body: json!({ "error": "not found" }).to_string(),
+                        etag: None,
+                    };
+                };
+                let compute = || answers::answer(&req.path, read(), BAD_REQUEST);
+                std::sync::Arc::new(compute()).as_ref().clone()
+            }
+        },
+        |ans| ans.status == 500,
+        |err| {
+            let (status, msg) = err.status_and_message();
+            answers::Answer {
+                status,
+                body: json!({ "error": msg }).to_string(),
+                etag: None,
+            }
+        },
+    )
 }
 
 fn handle_api_post(pattern: &str, id: &str, req: &IpcRequest, state: &IpcState) -> IpcResponse {

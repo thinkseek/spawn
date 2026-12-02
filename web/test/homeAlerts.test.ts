@@ -1,0 +1,166 @@
+// The Home alert-placement drift contract for the server-driven Home
+// (PR #313's ADR-003 port onto main's #397 Home):
+//
+//   * the alert steps in crates/spawn-cli/src/alerts raise a closed set of
+//     kinds (plus the retired `node_lost`, whose open rows are still read);
+//   * crates/spawn-cli/src/serve/home/actions.rs places every one of them in
+//     ALL_ALERT_KINDS and partitions that universe into CRITICAL_ALERT_KINDS
+//     (always on Home), NOISY_ALERT_KINDS (log only) and the command-gated
+//     remainder; an unknown kind is shown fail-open by the Rust filter;
+//   * every always-action kind has an explicit English and Chinese title in
+//     web/src/home.ts, and the pinned drill strings match the PR contract.
+//
+// The behavioral placement tests live in Rust
+// (crates/spawn-cli/src/serve/home/tests.rs); this file pins the source
+// contract that keeps the three sides in lockstep.
+
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { test } from "node:test";
+
+import { alertTitle } from "../src/home.ts";
+
+const REPO_ROOT = new URL("../../", import.meta.url);
+const ALERTS_DIR = new URL("crates/spawn-cli/src/alerts/", REPO_ROOT);
+const ACTIONS_RS = new URL("crates/spawn-cli/src/serve/home/actions.rs", REPO_ROOT);
+const HOME_TS = new URL("web/src/home.ts", REPO_ROOT);
+
+/** Every `kind: "..."` and `const ...KIND: &str = "..."` the alert steps
+ * raise in non-test source, and the kinds the module doc lists. */
+function serverAlertKinds(): { raised: Set<string>; documented: Set<string> } {
+  const raised = new Set<string>();
+  for (const name of readdirSync(ALERTS_DIR).filter((file) => file.endsWith(".rs"))) {
+    const text = readFileSync(new URL(name, ALERTS_DIR), "utf8");
+    const cut = text.indexOf("\n#[cfg(test)]");
+    const source = cut === -1 ? text : text.slice(0, cut);
+    for (const match of source.matchAll(/\bkind:\s*"([a-z_]+)"/g)) raised.add(match[1]);
+    for (const match of source.matchAll(/\bconst [A-Z_]*KIND: &str = "([a-z_]+)";/g)) {
+      raised.add(match[1]);
+    }
+  }
+  const doc = readFileSync(new URL("mod.rs", ALERTS_DIR), "utf8");
+  const documented = new Set(
+    [...doc.matchAll(/^\/\/! - `([a-z_]+)`/gm)].map((match) => match[1]),
+  );
+  return { raised, documented };
+}
+
+/** Pull the string literals out of a Rust `const NAME: [&str; N] = [ ... ];`. */
+function rustStringArray(source: string, name: string): string[] {
+  const start = source.indexOf(`const ${name}:`);
+  assert.notEqual(start, -1, `actions.rs declares ${name}`);
+  const open = source.indexOf("[", start);
+  const close = source.indexOf("];", open);
+  assert.notEqual(close, -1, `${name} array is closed`);
+  const body = source.slice(open + 1, close);
+  return [...body.matchAll(/"([a-z_]+)"/g)].map((match) => match[1]);
+}
+
+/** Pull the `kind: "title"` keys out of a `Record<string, string>` map in
+ * home.ts. */
+function titleMapKeys(source: string, name: string): string[] {
+  const marker = `const ${name}: Record<string, string> = {`;
+  const start = source.indexOf(marker);
+  assert.notEqual(start, -1, `home.ts declares ${name}`);
+  const close = source.indexOf("\n};", start);
+  assert.notEqual(close, -1, `${name} map is closed`);
+  const body = source.slice(start + marker.length, close);
+  return [...body.matchAll(/^\s*([a-z_]+):\s*"/gm)].map((match) => match[1]);
+}
+
+const actionsSource = readFileSync(ACTIONS_RS, "utf8");
+const homeSource = readFileSync(HOME_TS, "utf8");
+const ALL_KINDS = rustStringArray(actionsSource, "ALL_ALERT_KINDS");
+const CRITICAL_KINDS = rustStringArray(actionsSource, "CRITICAL_ALERT_KINDS");
+const NOISY_KINDS = rustStringArray(actionsSource, "NOISY_ALERT_KINDS");
+const EN_TITLES = new Set(titleMapKeys(homeSource, "ALERT_TITLES"));
+const ZH_TITLES = new Set(titleMapKeys(homeSource, "ALERT_TITLES_ZH"));
+
+test("the Rust placement universe covers every kind the alert steps raise", () => {
+  const { raised, documented } = serverAlertKinds();
+  assert.ok(raised.size >= 30, `scanner read the Rust alert sources (got ${raised.size})`);
+
+  const all = new Set(ALL_KINDS);
+  assert.equal(ALL_KINDS.length, all.size, "ALL_ALERT_KINDS has no duplicates");
+  for (const kind of raised) {
+    assert.ok(all.has(kind), `raised alert kind ${kind} is placed in ALL_ALERT_KINDS`);
+  }
+  // The one kind no step raises any more is the retired `node_lost`: open
+  // rows raised before its raiser was retired are still read and titled.
+  assert.deepEqual(
+    ALL_KINDS.filter((kind) => !raised.has(kind)),
+    ["node_lost"],
+    "only the retired node_lost is not raised today",
+  );
+  assert.ok(documented.has("node_lost"), "the module doc still lists node_lost");
+  for (const kind of documented) {
+    assert.ok(all.has(kind), `documented alert kind ${kind} is in the universe`);
+  }
+});
+
+test("the Home placement lists are a disjoint partition of the universe", () => {
+  assert.equal(CRITICAL_KINDS.length, 13);
+  assert.equal(NOISY_KINDS.length, 7);
+  const all = new Set(ALL_KINDS);
+  for (const kind of CRITICAL_KINDS) {
+    assert.ok(all.has(kind), `critical ${kind} is in ALL_ALERT_KINDS`);
+    assert.ok(!NOISY_KINDS.includes(kind), `${kind} cannot be critical and noisy`);
+  }
+  for (const kind of NOISY_KINDS) {
+    assert.ok(all.has(kind), `noisy ${kind} is in ALL_ALERT_KINDS`);
+    assert.ok(!CRITICAL_KINDS.includes(kind), `${kind} cannot be noisy and critical`);
+  }
+  // Every remaining universe kind is command-gated in the Rust filter.
+  const placed = new Set([...CRITICAL_KINDS, ...NOISY_KINDS]);
+  assert.equal(ALL_KINDS.filter((kind) => !placed.has(kind)).length, 16);
+});
+
+test("every always-action alert kind has explicit English and Chinese titles", () => {
+  for (const kind of CRITICAL_KINDS) {
+    assert.ok(EN_TITLES.has(kind), `ALERT_TITLES has an English title for ${kind}`);
+    assert.ok(ZH_TITLES.has(kind), `ALERT_TITLES_ZH has a Chinese title for ${kind}`);
+    const en = alertTitle({ kind, subject: "probe" }, null, "en");
+    assert.notEqual(
+      en,
+      `${kind.replaceAll("_", " ")} · probe`,
+      `${kind} must use its authored English title, not the humanized fallback`,
+    );
+    const zh = alertTitle({ kind, subject: "probe" }, null, "zh");
+    assert.notEqual(
+      zh,
+      `${kind.replaceAll("_", " ")} · probe`,
+      `${kind} must use its authored Chinese title, not the humanized fallback`,
+    );
+  }
+});
+
+test("the ported drill and server-error titles pin the ADR-003 contract", () => {
+  assert.equal(
+    alertTitle({ kind: "drill_failed", subject: "drill" }, null, "en"),
+    "A restore drill failed · drill",
+  );
+  assert.equal(
+    alertTitle({ kind: "drill_failed", subject: "drill" }, null, "zh"),
+    "恢复演练失败 · drill",
+  );
+  assert.equal(
+    alertTitle({ kind: "server_error", subject: "edge" }, null, "en"),
+    "A server error was recorded · edge",
+  );
+  assert.equal(
+    alertTitle({ kind: "server_error", subject: "edge" }, null, "zh"),
+    "已记录服务器错误 · edge",
+  );
+});
+
+test("a kind the title maps do not know humanizes instead of dropping the alert", () => {
+  assert.equal(
+    alertTitle({ kind: "some_future_kind", subject: "host" }, null, "en"),
+    "some future kind · host",
+  );
+  // Chinese locale falls back to the English map, then the humanized kind.
+  assert.equal(
+    alertTitle({ kind: "some_future_kind", subject: "host" }, null, "zh"),
+    "some future kind · host",
+  );
+});

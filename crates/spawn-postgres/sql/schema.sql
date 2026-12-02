@@ -3212,6 +3212,16 @@ begin
         returning 1
     )
     select count(*) into v_count from upserted;
+    -- The record changed (`/api/hardware`'s tokens and cost read it): say so
+    -- on `spawn_cost`, delivered at commit, after the change is visible;
+    -- serve's stream tells every page (serve/stream.rs, the `cost` frame).
+    -- The payload is the schema of the record that changed
+    -- (`PostgresStore::cost_record_schema` reads the same): a server acts
+    -- only on its own.
+    if v_count > 0 then
+        perform pg_notify('spawn_cost', (select c.relnamespace::regnamespace::text from pg_class c
+                                         where c.oid = 'spawn_cost_messages'::regclass));
+    end if;
     return v_count;
 end $$;
 
@@ -3358,6 +3368,11 @@ begin
     select (select count(*) from added),
            (select count(*) from given) - (select count(*) from placed)
       into v_counted, v_unplaced;
+    -- As spawn_cost_record says a change of the record.
+    if v_counted > 0 then
+        perform pg_notify('spawn_cost', (select c.relnamespace::regnamespace::text from pg_class c
+                                         where c.oid = 'spawn_cost_messages'::regclass));
+    end if;
     return jsonb_build_object('counted', v_counted, 'unplaced', v_unplaced);
 end $$;
 
