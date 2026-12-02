@@ -191,6 +191,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use spawn_core::command::NamedKey;
@@ -738,21 +739,27 @@ enum Busy {
     Peer,
 }
 
-/// The JSON refusal a request handed to [`Refusals`] must be answered with.
-/// The receive loop never answers a request synchronously itself: every
-/// refusal (past-the-listener 403, stream-slot 503, bounded-queue 503) is
-/// queued with its reply class and answered on a bounded `serve-forbid`
-/// thread, so a sender that never finishes its body cannot pin the receive
-/// loop (R3 P1-3).
+/// The exact 503 message a [`BusyRefusals`] item is answered with (R4 WI-3).
+/// The messages are fixed wire contracts: the coordinator work order pins
+/// the three strings verbatim so clients and tests can match them.
 #[derive(Debug, Clone, Copy)]
-enum RefusalReply {
-    /// The request did not come through this server's listener.
-    Forbidden403,
+enum BusyReply {
     /// The bounded serve-request queue was full.
-    BusyQueue503,
-    /// The stream slot admission failed; `None`/[`Busy::All`] is the
-    /// global cap, [`Busy::Peer`] the per-address cap.
-    BusyStream503(Option<Busy>),
+    Queue,
+    /// The stream slot admission failed; `None`/[`Busy::All`] is the global
+    /// cap, [`Busy::Peer`] the per-address cap.
+    Stream(Option<Busy>),
+}
+
+impl BusyReply {
+    /// The exact JSON `error` message for this refusal class.
+    fn message(self) -> &'static str {
+        match self {
+            BusyReply::Queue => "busy: too many requests at once",
+            BusyReply::Stream(Some(Busy::Peer)) => "busy: too many streams from this address",
+            BusyReply::Stream(Some(Busy::All) | None) => "busy: too many streams at once",
+        }
+    }
 }
 
 impl Slots {
@@ -921,6 +928,9 @@ fn serve_requests_with_queue(
         },
     );
     let mut refusals = Refusals::default();
+    // R4 WI-3: 503 overload refusals have their own bounded queue and
+    // worker pool, separate from the strictly-403 past-the-listener queue.
+    let mut busy = BusyRefusals::default();
     loop {
         let request = match server.recv() {
             Ok(request) => request,
@@ -946,20 +956,28 @@ fn serve_requests_with_queue(
         // and no stream slot, and is told so (403) even with every one of
         // those taken. The answer is produced on a Refusals thread, never
         // synchronously on this loop (R3 P1-3).
-        if shared.peers.client(&request).is_none() {
-            refusals.refuse(request, RefusalReply::Forbidden403);
+        // R4 WI-3: the registered client handle (with its TransportAbort) is
+        // captured once here and handed to every 503 refusal path, which
+        // needs the abort handle for the terminal-close wire contract.
+        let Some(client) = shared.peers.client(&request) else {
+            refusals.refuse(request);
             continue;
-        }
+        };
         if stream::is_stream(&request) {
             let taken = Slots::take_from(streams, shared.peer(&request).map(|peer| peer.ip()));
             let Ok(slot) = taken else {
-                // Off-loop 503: the refusal thread writes the exact existing
-                // busy body (per-address vs global) and owns the request's
-                // body drain, so the receive loop never blocks on a slow
-                // sender or answers a Request inline.
-                // R4: capture_overload() is preserved on this path inside the
-                // new BusyRefusals admission (Work Item 3).
-                refusals.refuse(request, RefusalReply::BusyStream503(taken.err()));
+                // Off-loop 503: the BusyRefusals worker writes the exact
+                // existing busy body (per-address vs global) and owns the
+                // request's body drain / terminal close, so the receive
+                // loop never blocks on a slow sender or answers a Request
+                // inline. R4 WI-1: the #448 overload capture is preserved on
+                // this stream-slot exhaustion path.
+                capture_overload();
+                busy.refuse(BusyItem {
+                    request,
+                    reply: BusyReply::Stream(taken.err()),
+                    abort: client.abort.clone(),
+                });
                 continue;
             };
             let shared = Arc::clone(shared);
@@ -992,40 +1010,32 @@ fn serve_requests_with_queue(
         // then spawn their own `serve-attach` session thread inside
         // `attach::handle_stream` (P1-2).
         if let Err(request) = queue.offer(request) {
-            // Queue full: answer the 503 off-loop on a Refusals thread with
-            // the same body as before instead of responding inline.
-            // R4: capture_overload() is preserved on this path inside the new
-            // BusyRefusals admission (Work Item 3).
-            refusals.refuse(request, RefusalReply::BusyQueue503);
+            // Queue full: answer the 503 off-loop on a BusyRefusals worker
+            // with the exact queue-busy body instead of responding inline.
+            // R4 WI-1: the #448 overload capture is preserved on this
+            // queue-full path too.
+            capture_overload();
+            busy.refuse(BusyItem {
+                request,
+                reply: BusyReply::Queue,
+                abort: client.abort,
+            });
         }
     }
 }
 
-/// Build and send the JSON refusal for one [`RefusalReply`]. This is the
-/// single mapping from refusal class to the exact status/body the receive
-/// loop used to produce synchronously; the `Forbidden403` arm is shared with
-/// [`forbid_past_the_listener`] and the `handle` peer re-check.
-fn answer_refusal(request: Request, reply: RefusalReply) -> Result<(), String> {
-    let (status, message) = match reply {
-        RefusalReply::Forbidden403 => (403_u16, "forbidden: not through this server's listener"),
-        RefusalReply::BusyQueue503 => (503_u16, "busy: too many requests at once"),
-        RefusalReply::BusyStream503(Some(Busy::Peer)) => {
-            (503_u16, "busy: too many streams from this address")
-        }
-        RefusalReply::BusyStream503(Some(Busy::All) | None) => {
-            (503_u16, "busy: too many streams at once")
-        }
-    };
-    request
-        .respond(json_response(status, &json!({ "error": message })))
-        .map_err(|error| error.to_string())
-}
-
 /// The answer to a request that did not come through this server's
 /// listener (a process on this machine that reached tiny_http's loopback
-/// port itself, [`transport`]): 403, and nothing is served to it.
+/// port itself, [`transport`]): 403, and nothing is served to it. The
+/// response goes through [`json_response`] so a 4xx is not captured as a
+/// server error (only status >= 500 is).
 fn forbid_past_the_listener(request: Request) -> Result<(), String> {
-    answer_refusal(request, RefusalReply::Forbidden403)
+    request
+        .respond(json_response(
+            403,
+            &json!({ "error": "forbidden: not through this server's listener" }),
+        ))
+        .map_err(|error| error.to_string())
 }
 
 /// How many requests past the listener are answered at once
@@ -1047,6 +1057,10 @@ const REFUSERS: usize = 4;
 /// when no thread could be started waits for one started later. However
 /// many such requests come, they take no more than [`REFUSERS`] threads,
 /// and no worker or stream slot.
+///
+/// R4 WI-3: this queue is strictly the 403 past-the-listener class. The
+/// 503 overload class lives in [`BusyRefusals`] with its own cap, threads
+/// and terminal-close deadline.
 #[derive(Default)]
 struct Refusals {
     queue: Arc<RefusalQueue>,
@@ -1063,21 +1077,21 @@ struct RefusalQueue {
 
 #[derive(Default)]
 struct RefusalState {
-    waiting: VecDeque<(Request, RefusalReply)>,
+    waiting: VecDeque<Request>,
     closed: bool,
 }
 
 impl Refusals {
-    /// Hand `request` over to be answered with `reply` (struct doc). It is
-    /// queued first, so a thread that cannot be started leaves it waiting
-    /// there, never back on the caller's thread.
-    fn refuse(&mut self, request: Request, reply: RefusalReply) {
+    /// Hand `request` over to be answered 403 (struct doc). It is queued
+    /// first, so a thread that cannot be started leaves it waiting there,
+    /// never back on the caller's thread.
+    fn refuse(&mut self, request: Request) {
         self.queue
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .waiting
-            .push_back((request, reply));
+            .push_back(request);
         self.queue.cond.notify_one();
         if self.started < REFUSERS {
             let queue = Arc::clone(&self.queue);
@@ -1107,11 +1121,138 @@ impl Drop for Refusals {
 }
 
 impl RefusalQueue {
-    /// One refusing thread: the next request and its reply class, answered
-    /// until the queue is closed and empty.
+    /// One refusing thread: the next request, answered 403 until the queue
+    /// is closed and empty.
     fn answer_all(&self) {
         loop {
-            let (request, reply) = {
+            let request = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(request) = state.waiting.pop_front() {
+                        break request;
+                    }
+                    if state.closed {
+                        return;
+                    }
+                    state = self
+                        .cond
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            if let Err(error) = forbid_past_the_listener(request) {
+                eprintln!("serve: {error}");
+            }
+        }
+    }
+}
+
+/// How many 503 overload requests are answered at once ([`BusyRefusals`]).
+const BUSY_REFUSERS: usize = 4;
+
+/// Hard cap on queued 503 items. Past it the receive loop sheds the item
+/// O(1): it asks the transport to sever that connection within 50 ms and
+/// drops the [`Request`], so an overload flood can never grow the queue
+/// without bound or hold the receive loop.
+const MAX_BUSY_QUEUE: usize = 64;
+
+/// Deadline for a busy refusal's terminal response: the transport must
+/// have written the raw `Connection: close` response (plus the close
+/// sentinel) through the relay within this long, or the connection is
+/// severed instead.
+const BUSY_REPLY_DEADLINE: Duration = Duration::from_millis(500);
+
+/// One 503 overload item waiting for a [`BusyRefusals`] worker.
+struct BusyItem {
+    request: Request,
+    reply: BusyReply,
+    abort: transport::TransportAbort,
+}
+
+/// The bounded, isolated 503 overload refusal pool (R4 WI-3). It is the
+/// only place that answers [`BusyReply`] classes; the strictly-403
+/// [`Refusals`] pool never sees a 503 and vice versa.
+#[derive(Default)]
+struct BusyRefusals {
+    queue: Arc<BusyQueue>,
+    /// Threads started so far.
+    started: usize,
+}
+
+#[derive(Default)]
+struct BusyQueue {
+    state: Mutex<BusyState>,
+    cond: Condvar,
+}
+
+#[derive(Default)]
+struct BusyState {
+    waiting: VecDeque<BusyItem>,
+    closed: bool,
+}
+
+impl BusyRefusals {
+    /// Hand one overload item to the pool. When the queue is already at
+    /// [`MAX_BUSY_QUEUE`], shed it immediately: ask its transport to sever
+    /// the connection within 50 ms (the abort helper waits for the
+    /// Severed gate only briefly) and drop the request. The receive loop
+    /// never blocks and the queue stays bounded.
+    fn refuse(&mut self, item: BusyItem) {
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.waiting.len() >= MAX_BUSY_QUEUE {
+            // At cap: do not push. Drop the lock first (the abort ask and
+            // its 50 ms gate wait must not hold the queue mutex), then shed
+            // the item O(1): ask its transport to sever within 50 ms and
+            // drop the request. The receive loop never blocks and the queue
+            // stays bounded.
+            drop(state);
+            let BusyItem { abort, request, .. } = item;
+            let severed = abort.abort_within(Duration::from_millis(50));
+            drop(request);
+            if !severed {
+                eprintln!("serve: busy queue cap reached and the transport did not sever in 50 ms");
+            }
+            return;
+        }
+        state.waiting.push_back(item);
+        drop(state);
+        self.queue.cond.notify_one();
+        if self.started < BUSY_REFUSERS {
+            let queue = Arc::clone(&self.queue);
+            let spawned = std::thread::Builder::new()
+                .name("serve-busy".to_string())
+                .spawn(move || queue.answer_all());
+            match spawned {
+                Ok(_) => self.started += 1,
+                Err(error) => {
+                    eprintln!("serve: no thread to answer busy refusals: {error}");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BusyRefusals {
+    fn drop(&mut self) {
+        self.queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed = true;
+        self.queue.cond.notify_all();
+    }
+}
+
+impl BusyQueue {
+    /// One busy-refusal thread: answer items until the queue is closed and
+    /// empty.
+    fn answer_all(&self) {
+        loop {
+            let item = {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 loop {
                     if let Some(item) = state.waiting.pop_front() {
@@ -1126,11 +1267,92 @@ impl RefusalQueue {
                         .unwrap_or_else(PoisonError::into_inner);
                 }
             };
-            if let Err(error) = answer_refusal(request, reply) {
-                eprintln!("serve: {error}");
-            }
+            Self::answer_one(item);
         }
     }
+
+    /// Answer one overload item. A request with no declared body length
+    /// (or an explicit zero) gets a normal keep-alive-capable plain 503
+    /// through tiny_http with a short `abort_at` backstop so a stalled
+    /// body read cannot pin the worker; any request that may carry a body
+    /// gets the raw terminal `Connection: close` response with the close
+    /// sentinel (R4 WI-2/WI-3).
+    fn answer_one(item: BusyItem) {
+        let BusyItem {
+            request,
+            reply,
+            abort,
+        } = item;
+        let message = reply.message();
+        if request.body_length() == Some(0) {
+            abort.abort_at(std::time::Instant::now() + BUSY_REPLY_DEADLINE);
+            let result = request.respond(json_response_plain(503, &json!({ "error": message })));
+            abort.clear_abort_at();
+            if let Err(error) = result {
+                eprintln!("serve: busy refusal answer failed: {error}");
+            }
+        } else if let Err(error) = respond_terminal_json(
+            request,
+            &abort,
+            503,
+            "Service Unavailable",
+            message,
+            BUSY_REPLY_DEADLINE,
+        ) {
+            eprintln!("serve: terminal busy refusal failed: {error}");
+        }
+    }
+}
+
+/// Write a terminal JSON error response DIRECTLY to the request's raw
+/// writer with an explicit `Connection: close` and the transport close
+/// sentinel appended after the body (R4 WI-2).
+///
+/// tiny_http 0.12 silently drops response `Connection` headers
+/// (`Response::add_header` filters hop-by-hop headers), so the literal
+/// header must be emitted on the raw writer. The transport relay strips
+/// the 45-byte `\x00spawn-close:<32 hex>` sentinel from the bridge stream
+/// and then closes the client connection in order; the sentinel is never
+/// visible on the wire to the client. If the relay cannot begin the
+/// terminal close (connection already gone / ask timeout), the request is
+/// dropped and `Ok(())` returned: the transport has already severed the
+/// client, so no answer is possible or needed.
+fn respond_terminal_json(
+    request: Request,
+    abort: &transport::TransportAbort,
+    status: u16,
+    reason: &str,
+    message: &str,
+    deadline: Duration,
+) -> Result<(), String> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    let body = serde_json::to_vec(&json!({ "error": message }))
+        .map_err(|error| format!("encode terminal JSON: {error}"))?;
+    let Some(sentinel) = abort.begin_terminal_close(std::time::Instant::now() + deadline) else {
+        drop(request);
+        return Ok(());
+    };
+    let mut writer = request.into_writer();
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Connection: close\r\n"
+    );
+    if let Some(link) = successor_link() {
+        // `Header`'s Display is `Name: value`; it is a static-safe header.
+        let _ = write!(head, "{link}\r\n");
+    }
+    let _ = write!(head, "Content-Length: {}\r\n\r\n", body.len());
+    writer
+        .write_all(head.as_bytes())
+        .and_then(|()| writer.write_all(&body))
+        .and_then(|()| writer.write_all(sentinel.as_bytes()))
+        .and_then(|()| writer.flush())
+        .map_err(|error| format!("write terminal response: {error}"))?;
+    drop(writer);
+    Ok(())
 }
 
 /// Resolve the UI/API bearer token, preferring Keep's `$CREDENTIALS_DIRECTORY/spawn-serve.token`
@@ -11103,7 +11325,7 @@ mod tests {
             waiting.push(owing_past(address));
             let request = server.recv().expect("a request");
             let handed = Instant::now();
-            refusals.refuse(request, super::RefusalReply::Forbidden403);
+            refusals.refuse(request);
             assert!(
                 handed.elapsed() < Duration::from_millis(500),
                 "handing a request over waited {:?}",
@@ -11166,6 +11388,550 @@ mod tests {
             );
         }
         drop(flood);
+    }
+
+    // --- PR #460 R4 required wire tests (work order WI-2/WI-3) -------------
+
+    use std::time::{Duration, Instant};
+
+    /// Unique per-process socket directory sequence for the R4 ticket wire
+    /// server (tests run in parallel inside one test binary).
+    static R4_TICKET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    /// A ticket-POST wire server backed by the mock herdr UDS: the real
+    /// front-door relay plus the real `serve_requests` worker pool, with the
+    /// static bearer token `secret` and `agent_socket` pointing at the mock.
+    /// The `BoundServer` moves into the serve thread exactly as in
+    /// [`serving_past`]; the caller stops/joins the mock handle and removes
+    /// the socket directory.
+    fn ticket_mock_server() -> (
+        u16,
+        PathBuf,
+        PathBuf,
+        std::thread::JoinHandle<()>,
+        Arc<MockAgentServerState>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let sock_dir = std::env::temp_dir().join(format!(
+            "spawn-pr460-r4-ticket-{}-{nanos}-{}",
+            std::process::id(),
+            R4_TICKET_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&sock_dir).expect("create ticket sock dir");
+        let mock_sock = sock_dir.join("hc.sock");
+        let (mock_handle, mock_state) = spawn_mock_agent_uds(&mock_sock);
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen ticket server");
+        let port = server.address().port();
+        let shared = Arc::new(Shared {
+            web: std::env::temp_dir(),
+            token: Some("secret".to_string()),
+            port: Some(port),
+            hosts: server_hosts("127.0.0.1:0", port),
+            open: Vec::new(),
+            pools: Ok(None),
+            agent_socket: Some(mock_sock.clone()),
+            local_open: false,
+            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
+            peers: server.peers(),
+        });
+        let slots = Arc::new(Slots::new(4));
+        let streams = Arc::new(Slots::new(4));
+        std::thread::spawn(move || {
+            let _ = serve_requests(&server, &shared, &slots, &streams);
+        });
+        (port, mock_sock, sock_dir, mock_handle, mock_state)
+    }
+
+    /// Read one complete HTTP/1.1 response (head + `Content-Length` body)
+    /// from a buffered stream. Ticket and busy 503 responses carry an
+    /// explicit Content-Length.
+    fn read_one_http_response(
+        reader: &mut std::io::BufReader<std::net::TcpStream>,
+    ) -> (u16, String, Vec<u8>) {
+        use std::io::{BufRead, Read};
+        let mut head = Vec::new();
+        let mut line = Vec::new();
+        let mut status = 0u16;
+        let mut content_length = None;
+        loop {
+            line.clear();
+            let n = reader
+                .read_until(b'\n', &mut line)
+                .expect("read response head line");
+            assert!(n > 0, "EOF while reading response head");
+            head.extend_from_slice(&line);
+            if line.as_slice() == b"\r\n" || line.as_slice() == b"\n" {
+                break;
+            }
+            let text = String::from_utf8_lossy(&line);
+            if status == 0 {
+                status = text
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|code| code.parse().ok())
+                    .unwrap_or(0);
+            }
+            let lower = text.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("content-length:") {
+                content_length = rest.trim().parse().ok();
+            }
+        }
+        let body_len = content_length.expect("response carries Content-Length");
+        let mut body = vec![0u8; body_len];
+        reader.read_exact(&mut body).expect("read response body");
+        (status, String::from_utf8_lossy(&head).into_owned(), body)
+    }
+
+    /// Read until the peer closes, with a 200 ms socket read timeout so a
+    /// stalled peer is retried until the outer `timeout` deadline. Panics
+    /// with the bytes collected so far on timeout.
+    fn read_to_eof_within(client: &mut std::net::TcpStream, timeout: Duration) -> Vec<u8> {
+        use std::io::Read;
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set read timeout");
+        let deadline = Instant::now() + timeout;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "read_to_eof timed out after {timeout:?}; {} bytes: {}",
+                out.len(),
+                String::from_utf8_lossy(&out[..out.len().min(400)])
+            );
+            match client.read(&mut buf) {
+                Ok(0) => return out,
+                Ok(read) => out.extend_from_slice(&buf[..read]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => panic!("read to eof failed: {error}; {} bytes", out.len()),
+            }
+        }
+    }
+
+    /// R4 required test 1: three ticket POSTs — Content-Length 1,
+    /// Content-Length exactly 4096, and chunked exactly 4096 — reuse ONE
+    /// keep-alive TCP connection through the relay; each gets a 200 ticket
+    /// with `Cache-Control: no-store` and no `Connection: close`, and the
+    /// three tickets are distinct.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ticket_post_keep_alive_reuses_connection_for_cl_and_chunked_bodies() {
+        use std::io::Write as _;
+        let (port, mock_sock, sock_dir, mock_handle, _mock_state) = ticket_mock_server();
+        let mut client = std::io::BufReader::new(
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect ticket client"),
+        );
+        client
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("timeout");
+        let origin = format!("http://127.0.0.1:{port}");
+        let base = format!(
+            "POST /api/agents/t1/attach-ticket HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Origin: {origin}\r\n\
+             Authorization: Bearer secret\r\n"
+        );
+
+        // Request 1: a one-byte Content-Length body.
+        let mut req1 = base.clone();
+        req1.push_str("Content-Length: 1\r\n\r\nx");
+        client
+            .get_mut()
+            .write_all(req1.as_bytes())
+            .expect("write ticket request 1");
+        let (status1, head1, body1) = read_one_http_response(&mut client);
+        assert_eq!(status1, 200, "req1 head: {head1} body: {body1:?}");
+        let json1: serde_json::Value = serde_json::from_slice(&body1).expect("ticket json 1");
+        let ticket1 = json1["ticket"].as_str().expect("ticket 1").to_owned();
+        assert!(ticket1.len() >= 16, "ticket too short: {ticket1}");
+        assert_eq!(json1["mode"], "observe");
+        assert_eq!(json1["protocol"], "spawn-attach-ticket");
+        let lower1 = head1.to_ascii_lowercase();
+        assert!(lower1.contains("cache-control: no-store"), "{head1}");
+        assert!(!lower1.contains("connection: close"), "{head1}");
+
+        // Request 2: Content-Length exactly at the 4096 cap.
+        let mut req2 = base.clone();
+        req2.push_str("Content-Length: 4096\r\n\r\n");
+        req2.push_str(&"z".repeat(4096));
+        client
+            .get_mut()
+            .write_all(req2.as_bytes())
+            .expect("write ticket request 2");
+        let (status2, head2, body2) = read_one_http_response(&mut client);
+        assert_eq!(status2, 200, "req2 head: {head2} body: {body2:?}");
+        let json2: serde_json::Value = serde_json::from_slice(&body2).expect("ticket json 2");
+        let ticket2 = json2["ticket"].as_str().expect("ticket 2").to_owned();
+        assert_ne!(ticket2, ticket1);
+        let lower2 = head2.to_ascii_lowercase();
+        assert!(lower2.contains("cache-control: no-store"), "{head2}");
+        assert!(!lower2.contains("connection: close"), "{head2}");
+
+        // Request 3: chunked, exactly 4096 de-chunked bytes (chunk 0x1000).
+        let mut req3 = base;
+        req3.push_str("Transfer-Encoding: chunked\r\n\r\n");
+        req3.push_str("1000\r\n");
+        req3.push_str(&"q".repeat(4096));
+        req3.push_str("\r\n0\r\n\r\n");
+        client
+            .get_mut()
+            .write_all(req3.as_bytes())
+            .expect("write ticket request 3");
+        let (status3, head3, body3) = read_one_http_response(&mut client);
+        assert_eq!(status3, 200, "req3 head: {head3} body: {body3:?}");
+        let json3: serde_json::Value = serde_json::from_slice(&body3).expect("ticket json 3");
+        let ticket3 = json3["ticket"].as_str().expect("ticket 3").to_owned();
+        assert_ne!(ticket3, ticket1);
+        assert_ne!(ticket3, ticket2);
+        let lower3 = head3.to_ascii_lowercase();
+        assert!(lower3.contains("cache-control: no-store"), "{head3}");
+        assert!(!lower3.contains("connection: close"), "{head3}");
+
+        drop(client);
+        stop_mock_agent_uds(&mock_sock);
+        let _ = mock_handle.join();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// R4 required test 2: a chunked ticket body delivering 8192
+    /// de-chunked bytes past the 4096 tripwire gets a terminal 413 with a
+    /// literal `Connection: close`; the 45-byte close sentinel is stripped
+    /// (no NUL / marker on the wire) and the pipelined second request is
+    /// never answered on this connection. Ten fresh-connection rounds; the
+    /// gate additionally repeats this whole test 10x under
+    /// `--test-threads=1`.
+    #[test]
+    fn ticket_oversized_chunked_body_gets_terminal_413_and_closes_wire() {
+        use std::io::Write as _;
+        let (port, _past) = serving_past(Some("secret"), Slots::new(4), Slots::new(4));
+        for round in 0..10u32 {
+            let mut client = std::net::TcpStream::connect(("127.0.0.1", port))
+                .unwrap_or_else(|error| panic!("round {round}: connect: {error}"));
+            let origin = format!("http://127.0.0.1:{port}");
+            let mut buf = format!(
+                "POST /api/agents/t1/attach-ticket HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: {origin}\r\n\
+                 Authorization: Bearer secret\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 \r\n\
+                 2000\r\n"
+            )
+            .into_bytes();
+            // Chunk size 0x2000 = 8192 payload bytes: past the 4097 tripwire.
+            buf.extend_from_slice(&[b'x'; 8192]);
+            buf.extend_from_slice(b"\r\n0\r\n\r\n");
+            // Pipelined second request: the relay's terminal teardown and
+            // SentinelFilter/Drain must keep its answer off this wire.
+            buf.extend_from_slice(
+                format!(
+                    "GET /api/overview HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\
+                     Authorization: Bearer secret\r\n\
+                     Connection: close\r\n\
+                     \r\n"
+                )
+                .as_bytes(),
+            );
+            // The buffer is small enough for loopback; a write failure here
+            // still leaves the read assertions to report the wire state.
+            let _ = client.write_all(&buf);
+            let bytes = read_to_eof_within(&mut client, Duration::from_secs(15));
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                text.starts_with("HTTP/1.1 413 Payload Too Large"),
+                "round {round}: unexpected wire start: {}",
+                text.chars().take(300).collect::<String>()
+            );
+            let head_end = text.find("\r\n\r\n").map_or(text.len(), |index| index + 4);
+            let head_lower = text[..head_end].to_ascii_lowercase();
+            assert!(
+                head_lower.contains("connection: close"),
+                "round {round}: missing literal close header: {head_lower}"
+            );
+            assert!(
+                text.contains("ticket request body is too large"),
+                "round {round}: {text}"
+            );
+            assert!(
+                !bytes.contains(&0u8),
+                "round {round}: close sentinel NUL leaked to the client"
+            );
+            assert!(
+                !text.contains("spawn-close:"),
+                "round {round}: close sentinel marker leaked to the client"
+            );
+            assert_eq!(
+                text.matches("HTTP/1.1 ").count(),
+                1,
+                "round {round}: a pipelined second response reached the wire: {text}"
+            );
+        }
+    }
+
+    /// R4 required test 4: a ticket POST declaring `Content-Length: 65536`
+    /// with headers only (no body bytes) is refused immediately with the
+    /// terminal 413 wire contract — literal `Connection: close`, sentinel
+    /// stripped, exactly one response, clean EOF.
+    #[test]
+    fn ticket_declared_oversize_headers_only_gets_immediate_terminal_413() {
+        use std::io::Write as _;
+        let (port, _past) = serving_past(Some("secret"), Slots::new(4), Slots::new(4));
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let request = format!(
+            "POST /api/agents/t1/attach-ticket HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Origin: http://127.0.0.1:{port}\r\n\
+             Authorization: Bearer secret\r\n\
+             Content-Length: 65536\r\n\
+             \r\n"
+        );
+        client
+            .write_all(request.as_bytes())
+            .expect("write headers-only oversize request");
+        let bytes = read_to_eof_within(&mut client, Duration::from_secs(15));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "unexpected wire: {}",
+            text.chars().take(300).collect::<String>()
+        );
+        let head_end = text.find("\r\n\r\n").map_or(text.len(), |index| index + 4);
+        let head_lower = text[..head_end].to_ascii_lowercase();
+        assert!(head_lower.contains("connection: close"), "{head_lower}");
+        assert!(text.contains("ticket request body is too large"), "{text}");
+        assert!(!bytes.contains(&0u8), "sentinel NUL leaked");
+        assert!(!text.contains("spawn-close:"), "sentinel marker leaked");
+        assert_eq!(
+            text.matches("HTTP/1.1 ").count(),
+            1,
+            "more than one response on the wire: {text}"
+        );
+    }
+
+    /// R4 required test 5: the bounded [`super::BusyRefusals`] queue holds
+    /// exactly [`super::MAX_BUSY_QUEUE`] real relayed CL:0 items with no
+    /// drain thread started (`started == 0`); the 65th item through the real
+    /// `refuse` hits the cap and its client is severed (RST/EOF) while the
+    /// queue stays at 64 and no worker spawns; a manual `answer_all` drain
+    /// answers all 64 with the exact Queue 503 message; and a separate
+    /// strict [`super::Refusals`] pool answers a request that reached
+    /// tiny_http's own port directly with 403 `NOT_THROUGH`, proving the
+    /// 403 and 503 pools are isolated.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn busy_refusals_cap_shed_severs_drains_and_refusals_pool_is_isolated() {
+        use std::io::{Read as _, Write as _};
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen busy test server");
+        let port = server.address().port();
+        let past = server
+            .past_the_door()
+            .expect("tiny_http own address for the past-door client");
+        let shared = Arc::new(Shared {
+            web: std::env::temp_dir(),
+            token: Some("secret".to_string()),
+            port: Some(port),
+            hosts: server_hosts("127.0.0.1:0", port),
+            open: Vec::new(),
+            pools: Ok(None),
+            agent_socket: None,
+            local_open: false,
+            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
+            peers: server.peers(),
+        });
+        let peers = Arc::clone(&shared.peers);
+        let mut busy = super::BusyRefusals::default();
+
+        // 64 real relayed CL:0 POSTs, each recv'd from tiny_http and mapped
+        // to its relay peer, pushed straight into the busy queue (bypassing
+        // refuse() so no drain worker is started).
+        let mut clients: Vec<std::io::BufReader<std::net::TcpStream>> =
+            Vec::with_capacity(super::MAX_BUSY_QUEUE);
+        for i in 0..super::MAX_BUSY_QUEUE {
+            let mut client = std::io::BufReader::new(
+                std::net::TcpStream::connect(("127.0.0.1", port))
+                    .unwrap_or_else(|error| panic!("connect queued {i}: {error}")),
+            );
+            client
+                .get_mut()
+                .write_all(
+                    format!(
+                        "POST /api/busy-probe-{i} HTTP/1.1\r\n\
+                         Host: 127.0.0.1:{port}\r\n\
+                         Content-Length: 0\r\n\
+                         \r\n"
+                    )
+                    .as_bytes(),
+                )
+                .expect("write queued busy request");
+            let request = server.recv().expect("recv queued busy request");
+            let client_handle = peers
+                .client(&request)
+                .unwrap_or_else(|| panic!("queued request {i} has a registered relay peer"));
+            busy.queue
+                .state
+                .lock()
+                .unwrap()
+                .waiting
+                .push_back(super::BusyItem {
+                    request,
+                    reply: super::BusyReply::Queue,
+                    abort: client_handle.abort.clone(),
+                });
+            clients.push(client);
+        }
+        assert_eq!(
+            busy.queue.state.lock().unwrap().waiting.len(),
+            super::MAX_BUSY_QUEUE
+        );
+        assert_eq!(busy.started, 0, "direct queue fill starts no drain worker");
+
+        // The 65th request through the real refuse() takes the cap branch:
+        // its connection is shed within the 50 ms abort wait.
+        let mut shed =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect cap-shed client");
+        shed.set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("shed read timeout");
+        shed.write_all(
+            format!(
+                "POST /api/busy-shed HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Content-Length: 0\r\n\
+                 \r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("write cap-shed request");
+        let shed_request = server.recv().expect("recv cap-shed request");
+        let shed_peer = peers
+            .client(&shed_request)
+            .expect("cap-shed request has a relay peer");
+        busy.refuse(super::BusyItem {
+            request: shed_request,
+            reply: super::BusyReply::Queue,
+            abort: shed_peer.abort.clone(),
+        });
+        assert_eq!(
+            busy.queue.state.lock().unwrap().waiting.len(),
+            super::MAX_BUSY_QUEUE,
+            "cap shed must not grow the queue"
+        );
+        assert_eq!(busy.started, 0, "cap shed spawns no drain worker");
+
+        // The shed client observes the kernel RST (or a clean EOF in a
+        // scheduling-tolerant run) and never receives a 503.
+        let shed_deadline = Instant::now() + Duration::from_secs(5);
+        let mut shed_gone = false;
+        let mut shed_buf = [0u8; 64];
+        while Instant::now() < shed_deadline {
+            match shed.read(&mut shed_buf) {
+                Ok(0) => {
+                    shed_gone = true;
+                    break;
+                }
+                Ok(n) => panic!(
+                    "cap-shed client received {n} response bytes instead of a reset: {:?}",
+                    &shed_buf[..n]
+                ),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => {
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionAborted
+                        ),
+                        "cap-shed client error: {error}"
+                    );
+                    shed_gone = true;
+                    break;
+                }
+            }
+        }
+        assert!(shed_gone, "the cap-shed client was never severed");
+
+        // Drain the 64 queued items through the real answer_all loop.
+        let drain_queue = Arc::clone(&busy.queue);
+        let drain = std::thread::spawn(move || drain_queue.answer_all());
+        for (i, reader) in clients.iter_mut().enumerate() {
+            reader
+                .get_mut()
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .expect("drain read timeout");
+            let (status, head, body) = read_one_http_response(reader);
+            assert_eq!(status, 503, "queued item {i} status: {head}");
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("busy 503 json");
+            assert_eq!(
+                json["error"], "busy: too many requests at once",
+                "queued item {i} body: {body:?}"
+            );
+            assert!(
+                !head.to_ascii_lowercase().contains("too many streams"),
+                "Queue class must not carry a stream message: {head}"
+            );
+        }
+        {
+            let mut state = busy.queue.state.lock().unwrap();
+            state.closed = true;
+            busy.queue.cond.notify_all();
+        }
+        drain.join().expect("busy answer_all drain thread joined");
+        assert!(busy.queue.state.lock().unwrap().waiting.is_empty());
+        assert_eq!(busy.started, 0);
+
+        // Isolation: a direct-to-tiny_http request (past the relay) has no
+        // peer table entry and is answered strictly 403 by a Refusals pool.
+        let mut past_client = std::net::TcpStream::connect(past).expect("connect past-door client");
+        past_client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("past client timeout");
+        past_client
+            .write_all(b"GET /api/overview HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .expect("write past-door request");
+        let past_request = server.recv().expect("recv past-door request");
+        assert!(
+            peers.client(&past_request).is_none(),
+            "a direct tiny_http request has no relay peer"
+        );
+        let mut refusals = super::Refusals::default();
+        refusals.refuse(past_request);
+        let past_bytes = read_to_eof_within(&mut past_client, Duration::from_secs(10));
+        let past_text = String::from_utf8_lossy(&past_bytes);
+        assert!(
+            past_text.starts_with("HTTP/1.1 403"),
+            "past-door answer: {past_text}"
+        );
+        assert!(
+            past_text.contains(NOT_THROUGH),
+            "past-door body: {past_text}"
+        );
+        assert!(
+            !past_text.contains("busy"),
+            "403 pool must not emit a busy body: {past_text}"
+        );
+        assert!(busy.queue.state.lock().unwrap().waiting.is_empty());
+
+        drop(clients);
+        drop(shed);
+        drop(past_client);
     }
 
     /// Rev 1: over HTTP, a stream from an address that holds its share of

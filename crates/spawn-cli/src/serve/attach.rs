@@ -76,7 +76,7 @@ use spawn_host::herdr_global::{
 use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
 use super::device_auth::{self, DeviceLookup};
 use super::transport::{UpgradeOutcome, UpgradeRefused};
-use super::{Shared, json_response, not_allowed, refuse};
+use super::{Shared, json_response, not_allowed, refuse, respond_terminal_json};
 
 /// The only WebSocket subprotocol this server selects. The ticket rides as a
 /// second, unselected protocol entry.
@@ -500,6 +500,21 @@ fn header_values<'a>(request: &'a Request, name: &'static str) -> Vec<&'a str> {
 /// CR/LF or other Unicode whitespace, so a malformed value carrying a
 /// trailing control byte fails an exact token comparison instead of being
 /// silently normalized.
+///
+/// Parity note (R4 P2-3): tiny_http 0.12 itself trims header values before
+/// they reach this code — `Header::from_str` runs `value.trim()`
+/// (`src/common.rs`, the `FromStr for Header` path) and the request parser
+/// trims each raw header line with `line.as_str().trim()`
+/// (`src/client.rs`) — so by the time `request.headers()` yields a value,
+/// leading/trailing Unicode whitespace (including CR/LF) is already gone.
+/// That pre-trim is broader than strict RFC 7230 OWS (which is only SP /
+/// HTAB) on the *whole* header line and on the header value; within a
+/// comma-separated token list (e.g. `Connection: keep-alive, upgrade`),
+/// however, the whitespace around each comma token is NOT removed by
+/// tiny_http's whole-value trim, so this function keeps the strict
+/// `' '`/`'\t'` token trim and deliberately does not use `str::trim`: a
+/// token carrying another Unicode whitespace or a control byte must not
+/// compare equal to `upgrade`.
 fn trim_ows(value: &str) -> &str {
     value.trim_matches(|c: char| c == ' ' || c == '\t')
 }
@@ -720,17 +735,6 @@ fn respond_json_error(request: Request, status: u16, message: &str) -> Result<()
         .map_err(|error| error.to_string())
 }
 
-/// Answer a ticket POST failure with `Connection: close`. The ticket route
-/// defines no body and a refusal may happen with the body unread or oversized;
-/// the sender must not pipeline another request on this connection.
-fn respond_ticket_error(request: Request, status: u16, message: &str) -> Result<(), String> {
-    let close = Header::from_bytes("Connection", "close")
-        .expect("the static Connection: close header is valid bytes");
-    request
-        .respond(json_response(status, &json!({ "error": message })).with_header(close))
-        .map_err(|error| error.to_string())
-}
-
 /// Why a strict ticket body read was rejected.
 #[derive(Debug)]
 enum TicketBodyError {
@@ -797,14 +801,24 @@ pub(super) fn handle_route(
 /// `POST /api/agents/<addr>/attach-ticket`: authenticate, authorize, check the
 /// terminal is observable, and mint a single-use ticket. Admission order is
 /// strict: method, strict Origin, Authoritative access — only then is the
-/// request body inspected. The ticket connection gets at most ONE
-/// `TransportAbort::bound`: a declared length over 4096 → one 500 ms bind
-/// and 413 (`Connection: close`) unread; `Content-Length: 0` → no bind and
-/// keep-alive; any non-empty declared length or unknown length (chunked /
-/// bodyless without Content-Length) → one 5 s bind, a 4097-byte capped read,
-/// and `Connection: close` on every answer (400 read error, 413 cap
-/// tripwire, or the 200 ticket). The cap closes the chunked >4096 B bypass
-/// and the single-bind rule avoids the relay's double-bind reset.
+/// request body inspected.
+///
+/// R4 WI-2 replaces the R3 `TransportAbort::bound` + `Connection: close`
+/// response-header machinery. tiny_http 0.12 silently drops `Connection`
+/// response headers (it owns framing), so the R3 close signal never reached
+/// the client; and a second `Bound` ask on an already-bound `Connection::Open`
+/// made the relay reset the socket before the refusal flushed. Instead:
+///
+/// * an unconditional `abort_at` deadline arms the relay's own deadline sweep
+///   (it fires even while the connection has an empty outbound queue);
+/// * terminal refusals are written RAW through `into_writer` by
+///   [`super::respond_terminal_json`], which emits a real
+///   `Connection: close` header and appends the relay's 45-byte close
+///   sentinel; the relay `Closing` state strips the sentinel and closes the
+///   real client socket in order;
+/// * a fully read, in-cap body clears the deadline and the 200 ticket is an
+///   ordinary keep-alive JSON response with only `Cache-Control: no-store`,
+///   so the ticket POST can be reused (WI-1 test 1).
 #[allow(clippy::too_many_lines)]
 fn handle_ticket(
     mut request: Request,
@@ -829,73 +843,82 @@ fn handle_ticket(
         Err(reason) => return refuse(request, reason),
     };
     // The ticket POST is itself a request through the front-door relay; its
-    // TransportAbort lets the handler bind read/refusal deadlines on the
-    // real client connection (P1-3). A request with no registered relay
-    // client is answered 403 like the receive-loop past-the-listener case.
+    // TransportAbort drives the unconditional read/refusal deadlines and the
+    // raw terminal-close path. A request with no registered relay client is
+    // answered 403 like the receive-loop past-the-listener case.
     let Some(transport_client) = shared.peers.client(&request) else {
-        return respond_ticket_error(request, 403, "attach connection is no longer registered");
+        return respond_json_error(request, 403, "attach connection is no longer registered");
     };
-    // No body is defined for this route. Admission order is preserved:
-    // Origin/auth ran before any body inspection. The R3 single-bound rule
-    // (coord clarification) applies: at most ONE `TransportAbort::bound`
-    // per ticket connection, because the relay treats a second `Bound` ask
-    // on an already-bound `Connection::Open` as a second stream and resets
-    // the socket (`client_gone`) before the refusal can flush. Every answer
-    // on a connection we bound carries `Connection: close` so it is never
-    // keep-alive reused into another bound ask.
+    let abort = &transport_client.abort;
     let body_length = request.body_length();
-    // True only on the non-empty/chunked path that armed the 5 s read
-    // deadline; the normal `Content-Length: 0` POST stays unbound and
-    // keep-alive.
-    let mut ticket_close = false;
     if body_length.is_some_and(|length| length > TICKET_BODY_LIMIT) {
-        // Declared oversize: one short abort deadline, then 413 unread.
-        transport_client.abort.bound(StreamDeadline::Monotonic {
-            closes_at: Instant::now() + TICKET_BODY_REFUSE_DEADLINE,
-        });
-        return respond_ticket_error(request, 413, "ticket request body is too large");
+        // Declared oversize: terminal 413 immediately, unread. The raw
+        // response carries a literal `Connection: close` and the relay
+        // tears the client connection down after the bytes flush.
+        return respond_terminal_json(
+            request,
+            abort,
+            413,
+            "Payload Too Large",
+            "ticket request body is too large",
+            TICKET_BODY_REFUSE_DEADLINE,
+        );
     }
     if body_length != Some(0) {
-        // Non-empty declared length (1..=4096) or unknown length
-        // (chunked, or a bodyless POST with no Content-Length): arm the 5 s
-        // read deadline exactly once, then read through the 4097-byte
-        // tripwire. The TooLarge arm must NOT bind again.
-        ticket_close = true;
-        transport_client.abort.bound(StreamDeadline::Monotonic {
-            closes_at: Instant::now() + TICKET_BODY_READ_DEADLINE,
-        });
-        match read_ticket_body_from(request.as_reader()) {
-            Ok(_body) => {
-                // The route takes no body; the bounded bytes are discarded.
-            }
+        // Non-empty declared length (1..=4096) or unknown length (chunked,
+        // or a bodyless POST with no Content-Length): arm the unconditional
+        // 5 s read deadline, then read through the 4097-byte tripwire.
+        abort.abort_at(Instant::now() + TICKET_BODY_READ_DEADLINE);
+        let body = match read_ticket_body_from(request.as_reader()) {
+            Ok(body) => body,
             Err(TicketBodyError::ReadFailed(error)) => {
                 eprintln!("serve-attach: ticket body read: {error}");
-                return respond_ticket_error(request, 400, "ticket request body could not be read");
+                return respond_terminal_json(
+                    request,
+                    abort,
+                    400,
+                    "Bad Request",
+                    "ticket request body could not be read",
+                    TICKET_BODY_REFUSE_DEADLINE,
+                );
             }
             Err(TicketBodyError::TooLarge) => {
-                // Chunked/lying sender past the cap: the 5 s deadline is
-                // already armed; answer 413 with Connection: close and do
-                // not issue a second bound.
-                return respond_ticket_error(request, 413, "ticket request body is too large");
+                // Chunked/lying sender past the cap: terminal 413.
+                return respond_terminal_json(
+                    request,
+                    abort,
+                    413,
+                    "Payload Too Large",
+                    "ticket request body is too large",
+                    TICKET_BODY_REFUSE_DEADLINE,
+                );
             }
+        };
+        if body_length.is_some_and(|declared| body.len() < declared) {
+            // The declared Content-Length promised more bytes than arrived:
+            // the sender truncated the body. Refuse terminally rather than
+            // minting a ticket for a malformed request.
+            return respond_terminal_json(
+                request,
+                abort,
+                400,
+                "Bad Request",
+                "ticket request body ended early",
+                TICKET_BODY_REFUSE_DEADLINE,
+            );
         }
+        // Full in-cap body consumed: release the read deadline BEFORE any
+        // decode/open/mint work so a slow herdr cannot sever a connection
+        // whose request was fully read. The 200 below is keep-alive.
+        abort.clear_abort_at();
     }
-    // Later failures on the bounded path must also close the connection;
-    // the unbound empty-POST path keeps the ordinary JSON responder.
-    let answer_ticket_error = |request: Request, status: u16, message: &str| {
-        if ticket_close {
-            respond_ticket_error(request, status, message)
-        } else {
-            respond_json_error(request, status, message)
-        }
-    };
     let Some(address) = super::decode_agent_address(raw_addr) else {
-        return answer_ticket_error(request, 400, "invalid terminal address");
+        return respond_json_error(request, 400, "invalid terminal address");
     };
     let visibility = super::agent_visibility(&principal);
     let address_text = address.as_str().to_owned();
     if let Err((status, message)) = open_attach(shared, &address_text, visibility) {
-        return answer_ticket_error(request, status, &message);
+        return respond_json_error(request, status, &message);
     }
     // The device hash is derived from the presented credential so redemption
     // can re-check revocation without storing the credential itself.
@@ -905,7 +928,7 @@ fn handle_ticket(
         match raw {
             Some(raw) => Some(super::auth_token::hash_device_token(raw)),
             None => {
-                return answer_ticket_error(
+                return respond_json_error(
                     request,
                     500,
                     "device principal without a present credential",
@@ -943,16 +966,9 @@ fn handle_ticket(
     });
     let no_store =
         Header::from_bytes("Cache-Control", "no-store").expect("static header value is valid");
-    let mut response = json_response(200, &body).with_header(no_store);
-    if ticket_close {
-        // The 5 s read deadline is bound to this relay connection; close it
-        // after the ticket answer rather than risk keep-alive reuse into a
-        // second bound ask.
-        let close = Header::from_bytes("Connection", "close")
-            .expect("the static Connection: close header is valid bytes");
-        response = response.with_header(close);
-    }
-    request.respond(response).map_err(|error| error.to_string())
+    request
+        .respond(json_response(200, &body).with_header(no_store))
+        .map_err(|error| error.to_string())
 }
 
 /// `GET /api/agents/<addr>/attach`: validate the upgrade, authorize via ticket
@@ -1640,6 +1656,16 @@ struct WsOut {
     sent: usize,
     /// Absolute end offset in [`WsOut::bytes`] of each enqueued frame.
     frame_ends: Vec<usize>,
+    /// R4 WI-4: after [`WsOut::compact`] resets `sent` to 0, the retained
+    /// bytes may start in the MIDDLE of a partially written frame (the
+    /// compact drained the already-written prefix up to a mid-frame cursor).
+    /// In that state `sent == 0` is NOT a frame boundary, so
+    /// [`WsOut::truncate_to_current_frame`] must keep the partial frame's
+    /// unsent tail instead of clearing the whole queue and splicing a Close
+    /// frame into the middle of a data frame (which would desync the WS
+    /// stream and hide the 1009). False whenever the cursor is at a genuine
+    /// boundary or the queue is empty/full-cleared.
+    mid_frame_at_zero: bool,
 }
 
 impl WsOut {
@@ -1697,12 +1723,22 @@ impl WsOut {
         if sent == 0 {
             return;
         }
+        // Decide boundary status against the PRE-drain offsets: the cursor
+        // is at a frame boundary when it has consumed the whole queue or
+        // exactly lands on a recorded frame end. A cursor strictly inside a
+        // frame means the retained prefix starts mid-frame after the drain.
+        let ended_on_boundary =
+            sent >= self.bytes.len() || self.frame_ends.binary_search(&sent).is_ok();
         self.bytes.drain(..sent);
         for end in &mut self.frame_ends {
             *end = end.saturating_sub(sent);
         }
         self.frame_ends.retain(|&end| end > 0);
         self.sent = 0;
+        // Compute on the RETAINED bytes: a non-empty remainder with the
+        // cursor having stopped inside a frame is the mid-frame-at-zero
+        // state the truncate path must preserve.
+        self.mid_frame_at_zero = !ended_on_boundary && !self.bytes.is_empty();
     }
 
     /// Compact when the flush progress/cap rule asks for it.
@@ -1791,31 +1827,45 @@ impl WsOut {
         self.bytes.clear();
         self.sent = 0;
         self.frame_ends.clear();
+        self.mid_frame_at_zero = false;
         Ok(written_total)
     }
 
     /// Truncate the queue at the frame boundary relevant to the write
     /// cursor. When the cursor is exactly on a boundary (including `sent ==
-    /// 0`, i.e. nothing has been written yet) the ENTIRE queue is cleared:
-    /// a draining session must not send an unsent whole frame ahead of its
-    /// terminal Close. When the cursor is strictly inside a frame, keep that
-    /// frame's unsent tail (`bytes[sent..end]`) so a partially written frame
-    /// is finished by the next flush, and drop every later whole frame.
-    /// Called by [`begin_close`] before appending the terminal Close.
+    /// 0` at a genuine frame start — but NOT `sent == 0` after a mid-frame
+    /// compaction, recorded by [`WsOut::mid_frame_at_zero`]) the ENTIRE
+    /// queue is cleared: a draining session must not send an unsent whole
+    /// frame ahead of its terminal Close. When the cursor is strictly inside
+    /// a frame, keep that frame's unsent tail (`bytes[sent..end]`, or
+    /// `bytes[0..end]` in the compacted mid-frame state) so a partially
+    /// written frame is finished by the next flush, and drop every later
+    /// whole frame. Called by [`begin_close`] before appending the terminal
+    /// Close.
     fn truncate_to_current_frame(&mut self) {
-        let at_boundary = self.sent == 0 || self.frame_ends.binary_search(&self.sent).is_ok();
+        let at_boundary = if self.sent == 0 {
+            !self.mid_frame_at_zero
+        } else {
+            self.frame_ends.binary_search(&self.sent).is_ok()
+        };
         if at_boundary {
             self.bytes.clear();
             self.sent = 0;
             self.frame_ends.clear();
+            self.mid_frame_at_zero = false;
             return;
         }
-        let Some(end) = self
-            .frame_ends
-            .iter()
-            .copied()
-            .find(|&frame_end| frame_end > self.sent)
-        else {
+        let end = if self.sent == 0 {
+            // Compacted mid-frame state: the first recorded end is the end
+            // of the partial frame's retained tail.
+            self.frame_ends.first().copied()
+        } else {
+            self.frame_ends
+                .iter()
+                .copied()
+                .find(|&frame_end| frame_end > self.sent)
+        };
+        let Some(end) = end else {
             // No boundary beyond the cursor: leave the unsent tail intact.
             return;
         };
@@ -1823,6 +1873,10 @@ impl WsOut {
         self.bytes = kept;
         self.sent = 0;
         self.frame_ends = vec![self.bytes.len()];
+        // The retained bytes are the unsent tail of a frame whose head was
+        // already written: cursor zero is again mid-frame for any later
+        // truncate/flush accounting.
+        self.mid_frame_at_zero = true;
     }
 }
 
@@ -2362,41 +2416,27 @@ fn run_session(
                 }
             }
             if outbound_overflow {
-                // Hard outbound cap hit: never stall silently behind a dead
-                // client. Detach herdr, flush what the socket accepts, append
-                // a cap-exempt 1009 terminal close and flush it with the
-                // same deadline discipline, then return (the ActiveSession
-                // drop releases slot/guard and the herdr Drop does its
-                // blocking tail/WIRE_CLOSE fallback).
+                // R4 P2-2: the hard outbound cap is handled through the SAME
+                // ordered close machinery as every other session close.
+                // `begin_close` truncates the queue at the current frame
+                // boundary (WI-4 keeps a partially written frame's tail,
+                // including the mid-frame-after-compaction case), appends
+                // the cap-exempt 1009 Close, and arms the closing grace.
+                // The next loop-top flush writes the preserved tail and the
+                // 1009; the grace/echo logic then ends the session, and a
+                // deadline Expired flush goes through `expire_session`.
                 eprintln!(
                     "serve-attach: outbound queue exceeded {MAX_OUTBOUND_BYTES} bytes; disconnecting 1009"
                 );
                 herdr.queue_close();
-                match out.flush(&mut client, deadline) {
-                    Ok(_) => {}
-                    Err(FlushError::Expired) => {
-                        expire_session(client, herdr);
-                        return;
-                    }
-                    Err(FlushError::Io(error)) => {
-                        eprintln!("serve-attach: websocket overflow drain write: {error}");
-                        return;
-                    }
-                }
-                out.push_terminal_close(CLOSE_TOO_BIG, b"outbound queue limit");
-                match out.flush(&mut client, deadline) {
-                    Ok(_) => {}
-                    Err(FlushError::Expired) => {
-                        expire_session(client, herdr);
-                        return;
-                    }
-                    Err(FlushError::Io(error)) => {
-                        eprintln!("serve-attach: websocket 1009 close write: {error}");
-                        return;
-                    }
-                }
-                let _ = herdr.flush_outbound();
-                return;
+                begin_close(
+                    &mut out,
+                    &mut close_sent,
+                    &mut closing,
+                    CLOSE_TOO_BIG,
+                    b"outbound queue limit",
+                    Instant::now(),
+                );
             }
         }
     }
@@ -2824,6 +2864,223 @@ mod tests {
             Ok(n) => panic!("peer read {n} bytes despite Expired"),
             Err(error) => panic!("unexpected peer read error: {error}"),
         }
+    }
+
+    /// R4 required test 6 (WI-4): a compaction that drains an already-written
+    /// prefix from the MIDDLE of a frame leaves `sent == 0` but NOT at a
+    /// boundary (`mid_frame_at_zero`). The terminal-close truncation must
+    /// preserve that partial frame's unsent tail (so the peer can finish the
+    /// frame) and drop the later whole frames, then append the 1009 Close.
+    /// The reconstructed wire stream is byte-exact: the pre-compaction prefix
+    /// plus the preserved tail rebuild the original 4096-byte binary frame,
+    /// followed by the exact encoded Close (code 1009, reason
+    /// "outbound queue limit").
+    #[test]
+    fn ws_out_compacted_mid_frame_truncate_preserves_tail_then_close_1009() {
+        let mut out = WsOut::default();
+        // Frame 0: one FIN binary frame with a 4096-byte payload (4100 wire
+        // bytes). Frames 1/2 are later whole frames the close truncation
+        // must shed.
+        assert!(out.push_frame(OP_BINARY, true, &vec![b'q'; 4096]));
+        let big_end = out.frame_ends[0];
+        assert_eq!(big_end, 4 + 4096);
+        assert!(out.push_frame(OP_TEXT, true, b"later-one"));
+        assert!(out.push_frame(OP_TEXT, true, b"later-two"));
+        let original = out.bytes.clone();
+
+        // The write cursor stopped 100 bytes into the big frame (inside its
+        // payload after the 4-byte header).
+        let cursor = 100usize;
+        assert!(cursor < big_end, "cursor is strictly inside the big frame");
+        let preserved_tail = original[cursor..big_end].to_vec();
+        assert_eq!(preserved_tail.len(), big_end - cursor);
+
+        // compact() drains the written prefix and flags the mid-frame state.
+        out.sent = cursor;
+        out.compact();
+        assert_eq!(out.sent, 0);
+        assert!(
+            out.mid_frame_at_zero,
+            "compaction at a mid-frame cursor must set mid_frame_at_zero"
+        );
+        assert_eq!(out.bytes, original[cursor..]);
+        assert_eq!(out.frame_ends[0], big_end - cursor);
+
+        // begin_close performs truncate + cap-exempt terminal Close exactly
+        // as the production close arms do.
+        let mut close_sent = false;
+        let mut closing = None;
+        begin_close(
+            &mut out,
+            &mut close_sent,
+            &mut closing,
+            CLOSE_TOO_BIG,
+            b"outbound queue limit",
+            Instant::now(),
+        );
+        assert!(close_sent, "begin_close marks the close sent");
+        assert!(closing.is_some(), "begin_close arms the close-down state");
+
+        let close_payload = {
+            let mut payload = Vec::with_capacity(2 + b"outbound queue limit".len());
+            payload.extend_from_slice(&CLOSE_TOO_BIG.to_be_bytes());
+            payload.extend_from_slice(b"outbound queue limit");
+            payload
+        };
+        let expected_close = encode_frame(OP_CLOSE, true, &close_payload);
+        let tail_len = preserved_tail.len();
+        assert_eq!(out.frame_ends.len(), 2, "one retained tail + the Close");
+        assert_eq!(&out.bytes[..tail_len], preserved_tail.as_slice());
+        assert_eq!(&out.bytes[tail_len..], expected_close.as_slice());
+
+        // Wire simulation over a loopback pair: the 100-byte prefix was
+        // already handed to the socket before the stall; flush now writes
+        // the preserved tail and the Close.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let mut peer = listener.accept().unwrap().0;
+        client.set_nonblocking(true).unwrap();
+        client
+            .write_all(&original[..cursor])
+            .expect("write the already-sent prefix");
+
+        let written = out
+            .flush(&mut client, StreamDeadline::Unbounded)
+            .expect("unbounded flush writes the retained tail and Close");
+        assert_eq!(written, tail_len + expected_close.len());
+
+        let total = cursor + tail_len + expected_close.len();
+        let mut received = vec![0_u8; total];
+        std::io::Read::read_exact(&mut peer, &mut received).expect("peer reads the full stream");
+
+        // Prefix + preserved tail reconstruct the original big frame exactly.
+        assert_eq!(&received[..big_end], &original[..big_end]);
+        // The stream ends with the exact Close frame.
+        assert_eq!(&received[big_end..], expected_close.as_slice());
+        assert_eq!(received[big_end], 0x88, "FIN + Close opcode");
+        assert_eq!(
+            received[big_end + 1],
+            u8::try_from(close_payload.len()).expect("close payload is 23 bytes"),
+            "unmasked short length byte"
+        );
+        let code = u16::from_be_bytes([received[big_end + 2], received[big_end + 3]]);
+        assert_eq!(code, 1009, "Close code is 1009");
+        assert_eq!(
+            &received[big_end + 4..],
+            b"outbound queue limit",
+            "Close reason is the overflow message"
+        );
+    }
+
+    /// R4 required test 8 (P2-2 + WI-4): pushing a ~4 MiB+ binary message
+    /// through the 16 KiB fragmentation encoder hits the hard outbound cap
+    /// and returns false with a near-cap queue. After a mid-frame compaction
+    /// and the production overflow arm's `begin_close(CLOSE_TOO_BIG, …)`,
+    /// the queue sheds every later chunk and shrinks to the first frame's
+    /// tail plus the cap-exempt Close (< 64 KiB). Flushing over a loopback
+    /// pair puts the reconstructed first chunk and an exact 1009 Close frame
+    /// on the wire; no ~4 MiB backlog reaches the peer.
+    #[test]
+    fn ws_out_four_mib_overflow_begin_close_writes_1009() {
+        let mut out = WsOut::default();
+        let big = vec![b'x'; MAX_OUTBOUND_BYTES + 64 * 1024];
+        assert!(
+            !out.push_binary_message(&big),
+            "the oversized push must be rejected by the cap"
+        );
+        let queued_before = out.bytes.len();
+        // 255 full 16 KiB chunk frames (16388 wire bytes each) fit just under
+        // the 4 MiB pending cap; the 256th crosses it.
+        assert_eq!(out.frame_ends.len(), 255);
+        assert!(
+            queued_before >= MAX_OUTBOUND_BYTES - OUT_FRAME_CHUNK * 2,
+            "rejected push leaves a near-cap queue: {queued_before}"
+        );
+        let original = out.bytes.clone();
+        let first_end = out.frame_ends[0];
+        assert_eq!(first_end, OUT_FRAME_CHUNK + 4);
+
+        // Simulate 100 bytes of the first chunk frame written before a
+        // compaction drained the prefix (the WI-4 mid-frame state).
+        out.sent = 100;
+        out.compact();
+        assert!(out.mid_frame_at_zero);
+        let retained_first_tail =
+            out.bytes[..out.frame_ends.first().copied().expect("first end")].to_vec();
+        assert_eq!(retained_first_tail.len(), first_end - 100);
+
+        // The exact production overflow-arm call.
+        let mut close_sent = false;
+        let mut closing = None;
+        begin_close(
+            &mut out,
+            &mut close_sent,
+            &mut closing,
+            CLOSE_TOO_BIG,
+            b"outbound queue limit",
+            Instant::now(),
+        );
+        assert!(close_sent);
+        assert!(
+            out.bytes.len() < 64 * 1024,
+            "truncation must shrink the queue below 64 KiB, got {}",
+            out.bytes.len()
+        );
+        assert_eq!(out.frame_ends.len(), 2, "first-frame tail + Close");
+
+        let close_payload = {
+            let mut payload = Vec::with_capacity(2 + b"outbound queue limit".len());
+            payload.extend_from_slice(&CLOSE_TOO_BIG.to_be_bytes());
+            payload.extend_from_slice(b"outbound queue limit");
+            payload
+        };
+        let expected_close = encode_frame(OP_CLOSE, true, &close_payload);
+        let tail_len = first_end - 100;
+        assert_eq!(&out.bytes[..tail_len], retained_first_tail.as_slice());
+        assert_eq!(&out.bytes[tail_len..], expected_close.as_slice());
+
+        // Wire flush with the already-sent prefix replayed first.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let mut peer = listener.accept().unwrap().0;
+        client.set_nonblocking(true).unwrap();
+        client
+            .write_all(&original[..100])
+            .expect("write the already-sent prefix");
+
+        let flushed = out
+            .flush(&mut client, StreamDeadline::Unbounded)
+            .expect("flush the truncated overflow queue");
+        assert_eq!(flushed, tail_len + expected_close.len());
+
+        let total = 100 + tail_len + expected_close.len();
+        let mut received = vec![0_u8; total];
+        std::io::Read::read_exact(&mut peer, &mut received).expect("peer reads the stream");
+
+        // The first chunk frame is reconstructed whole (prefix + tail).
+        assert_eq!(&received[..first_end], &original[..first_end]);
+        // The stream is exactly the first chunk frame followed by the Close.
+        let close_start = first_end;
+        assert_eq!(received.len(), close_start + expected_close.len());
+        assert_eq!(&received[close_start..], expected_close.as_slice());
+        assert_eq!(received[close_start], 0x88);
+        assert_eq!(
+            received[close_start + 1],
+            u8::try_from(close_payload.len()).expect("close payload is 23 bytes"),
+            "Close length byte"
+        );
+        assert_eq!(
+            u16::from_be_bytes([received[close_start + 2], received[close_start + 3]]),
+            CLOSE_TOO_BIG,
+            "wire Close code must be 1009"
+        );
+        assert_eq!(
+            &received[close_start + 4..],
+            b"outbound queue limit",
+            "wire Close reason"
+        );
     }
 
     #[test]

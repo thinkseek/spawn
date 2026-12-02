@@ -176,6 +176,12 @@ impl RpcFailure {
     fn into_error(self, method: &str) -> GlobalHerdrError {
         match self {
             Self::Refused { kind, message } => {
+                // R4 P2-4: classify from the RAW kind token first (the closed
+                // mapping must see the exact protocol value), then bound and
+                // sanitize both strings for the forwarded diagnostic. The
+                // helpers redact credentials, escape C0/DEL controls (so a
+                // mock or compromised daemon cannot inject newlines/ESC into
+                // logs or browser lines) and truncate on char boundaries.
                 let mapped = match kind.as_str() {
                     "not_found" => GlobalErrorKind::NotFound,
                     "invalid_params" => GlobalErrorKind::InvalidParams,
@@ -185,9 +191,11 @@ impl RpcFailure {
                     "unavailable" | "timeout" => GlobalErrorKind::Unavailable,
                     _ => GlobalErrorKind::Internal,
                 };
+                let kind_text = bounded_attach_text(&kind, ATTACH_ERROR_KIND_MAX_CHARS);
+                let message_text = bounded_attach_text(&message, ATTACH_ERROR_TEXT_MAX_CHARS);
                 GlobalHerdrError::new(
                     mapped,
-                    format!("herdr-core {method} refused ({kind}): {message}"),
+                    format!("herdr-core {method} refused ({kind_text}): {message_text}"),
                 )
             }
             Self::ConnectUnreachable(err) | Self::Other(err) => err,
@@ -3980,5 +3988,178 @@ time.sleep(30)
 
         // The peer end is closed with the handle; no duplicate CLOSE follows.
         assert_eq!(read_attach_test_frame(&mut peer), None);
+    }
+
+    /// R4 required test 9 (P2-4): a JSON-RPC refusal carrying an adversarial
+    /// message (raw C0/DEL controls, an embedded `Authorization: Basic`
+    /// credential, a 300-char padding run) and a `busy` kind propagates
+    /// through `client_for_address`'s Discovered branch — the branch that
+    /// deliberately does NOT swallow non-`not_found` refusals — and through
+    /// `check_observe_allowed`. The forwarded diagnostic classifies from the
+    /// RAW kind (`busy` -> StateConflict) and is redacted, control-escaped
+    /// and char-bounded. A 300-char unknown kind maps to Internal and is
+    /// bounded to 64 chars plus the truncation marker.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn refused_busy_terminal_get_sanitizes_and_propagates_through_client_for_address() {
+        let dir = temp_dir("shg-r4-busy");
+        let sock = dir.0.join("busy.sock");
+        let listener = UnixListener::bind(&sock).expect("bind busy mock socket");
+
+        let secret = "dXNlcjpwYXNzLXNlY3JldA";
+        // Sanitization payload FIRST so the 256-char bound keeps the
+        // escaped/redacted prefix and drops the long padding tail.
+        let evil_message = format!(
+            "busy refusal\n\r\t\x1b[31m\x07\x7f Authorization: Basic {secret} | {}",
+            "A".repeat(300)
+        );
+        let long_kind = "k".repeat(300);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut line = String::new();
+                if std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .is_err()
+                    || line.is_empty()
+                {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).expect("valid rpc request");
+                let method = req["method"].as_str().unwrap_or_default();
+                if method == "__stop" {
+                    let _ = stream.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n");
+                    break;
+                }
+                let terminal = req["params"]["terminal"].as_str().unwrap_or_default();
+                let (kind, message) = if terminal == "t2" {
+                    (long_kind.as_str(), "long-kind probe")
+                } else {
+                    ("busy", evil_message.as_str())
+                };
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": {
+                        "code": -32_000,
+                        "message": message,
+                        "data": { "kind": kind }
+                    }
+                });
+                let _ = stream.write_all(format!("{resp}\n").as_bytes());
+            }
+        });
+
+        // 1) client_for_address(Discovered) propagates the busy refusal.
+        let scope = SocketScope::Discovered(vec![sock.clone()]);
+        let err = HerdrGlobalClient::client_for_address(&scope, "t1")
+            .expect_err("busy terminal.get must propagate out of discovery");
+        assert_eq!(err.kind, GlobalErrorKind::StateConflict, "{err}");
+        assert!(
+            err.message
+                .starts_with("herdr-core terminal.get refused (busy): "),
+            "unexpected forwarded prefix: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains(secret),
+            "credential secret must be redacted in the propagated error: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("[redacted]"),
+            "redaction marker expected in: {}",
+            err.message
+        );
+        assert!(
+            !err.message
+                .chars()
+                .any(|c| (c as u32) < 0x20 || c == '\u{7f}'),
+            "no raw C0/DEL control may survive: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\n"),
+            "newline must be escaped: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\r"),
+            "CR must be escaped: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\t"),
+            "tab must be escaped: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\u001b"),
+            "ESC must be escaped: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\u0007"),
+            "BEL must be escaped: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\u007f"),
+            "DEL must be escaped: {:?}",
+            err.message
+        );
+        // The fixed prefix is 40 chars; the detail is at most 256 kept chars
+        // plus the 3-char truncation marker.
+        assert!(
+            err.message.chars().count() <= 40 + ATTACH_ERROR_TEXT_MAX_CHARS + 3,
+            "forwarded error must be bounded, got {} chars: {}",
+            err.message.chars().count(),
+            err.message
+        );
+
+        // 2) check_observe_allowed maps the same refusal through call_rpc.
+        let client = HerdrGlobalClient::at_socket(&sock);
+        let observe_err = client
+            .check_observe_allowed("t1", DiscoveryScope::All)
+            .expect_err("observe gate must surface the busy refusal");
+        assert_eq!(observe_err.kind, GlobalErrorKind::StateConflict);
+        assert!(!observe_err.message.contains(secret));
+        assert!(observe_err.message.contains("[redacted]"));
+        assert!(
+            !observe_err
+                .message
+                .chars()
+                .any(|c| (c as u32) < 0x20 || c == '\u{7f}'),
+            "observe error must be a single control-free line: {:?}",
+            observe_err.message
+        );
+
+        // 3) A 300-char unknown kind classifies Internal and the kind token
+        //    is bounded to 64 chars plus "...".
+        let long_err = HerdrGlobalClient::client_for_address(&scope, "t2")
+            .expect_err("long-kind refusal must propagate");
+        assert_eq!(long_err.kind, GlobalErrorKind::Internal, "{long_err}");
+        let expected_kind_fragment = format!("refused ({}...):", "k".repeat(64));
+        assert!(
+            long_err.message.contains(&expected_kind_fragment),
+            "kind must be bounded to 64 chars + marker: {}",
+            long_err.message
+        );
+        assert!(
+            !long_err.message.contains(&"k".repeat(65)),
+            "a 65-char raw kind run must not survive: {}",
+            long_err.message
+        );
+
+        // Tear down the mock thread and its socket directory.
+        let mut stop = std::os::unix::net::UnixStream::connect(&sock).expect("connect stop socket");
+        stop.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"__stop\"}\n")
+            .expect("write stop request");
+        let mut stop_line = String::new();
+        let _ = std::io::BufReader::new(&stop).read_line(&mut stop_line);
+        server.join().expect("mock rpc server thread joined");
+        drop(dir);
     }
 }

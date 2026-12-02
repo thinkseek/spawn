@@ -196,7 +196,7 @@ impl Gate {
 }
 
 /// What a handler asks the loop to do with its client.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Ask {
     /// Hold it to its stream's deadline (module doc).
     Bound(StreamDeadline),
@@ -214,6 +214,24 @@ enum Ask {
     /// the begin on the registered begin channel and then drives the ordered
     /// `Upgrading` state until the lease is granted or refused.
     BeginUpgrade { nonce: String },
+    /// Arm an unconditional request-exchange deadline (R4 WI-2): it fires
+    /// [`Step::ClientGone`] / `client_gone` even when no response bytes are
+    /// queued and no stream deadline is bound, so a stalled request body can
+    /// never pin the connection. The handler arms it around a bounded body
+    /// read and clears it once the whole body arrived.
+    AbortAt(Instant),
+    /// Disarm a previously armed [`Ask::AbortAt`] (the body was read whole).
+    ClearAbortAt,
+    /// Begin a terminal raw-JSON close (R4 WI-2): the handler writes a
+    /// terminal `Connection: close` response whose final 45-byte sentinel
+    /// (`\0spawn-close:<32 hex>`) the relay's [`SentinelFilter`] strips.
+    /// The relay immediately removes the peer entry and freezes/shuts the
+    /// client→bridge direction (so pipelined bytes can never be attributed
+    /// to this client and tiny_http body readers see EOF), then pumps the
+    /// response through [`Connection::Closing`] and closes the client in
+    /// order once the sentinel is fully streamed. The begin ack is
+    /// `Ok(())` on the registered terminal-reply channel.
+    BeginTerminalClose { sentinel: String, deadline: Instant },
 }
 
 /// Hex alphabet for the 128-bit upgrade grant nonce, lowercase.
@@ -234,6 +252,26 @@ fn mint_grant_nonce() -> String {
         nonce.push(char::from(GRANT_NONCE_HEX[(byte & 0x0f) as usize]));
     }
     nonce
+}
+
+/// Prefix of the R4 terminal-close sentinel: one NUL, then `spawn-close:`
+/// (12 bytes). The NUL cannot appear in an HTTP status/header block or a
+/// JSON body, so the marker is unambiguous on the bridge→client stream.
+const CLOSE_SENTINEL_PREFIX: &[u8] = b"\x00spawn-close:";
+/// Total sentinel length: 1 NUL + 12 prefix bytes + 32 hex nonce = 45.
+const CLOSE_SENTINEL_LEN: usize = CLOSE_SENTINEL_PREFIX.len() + GRANT_NONCE_LEN;
+
+/// Mint a fresh 45-byte terminal-close sentinel:
+/// `\0spawn-close:` followed by a fresh 128-bit CSPRNG nonce. The relay's
+/// [`SentinelFilter`] strips exactly this marker from the raw terminal
+/// response before its bytes reach the real client.
+fn mint_close_sentinel() -> String {
+    let mut sentinel = String::with_capacity(CLOSE_SENTINEL_LEN);
+    sentinel.push('\0');
+    sentinel.push_str("spawn-close:");
+    sentinel.push_str(&mint_grant_nonce());
+    debug_assert_eq!(sentinel.len(), CLOSE_SENTINEL_LEN);
+    sentinel
 }
 
 /// The raw client socket handed to a WebSocket handler after a successful
@@ -309,6 +347,13 @@ struct Door {
     /// connection id. On a successful begin the sender moves into the
     /// [`Upgrading`] state; on an immediate refusal the relay drops it.
     upgrade_replies: Mutex<HashMap<u64, mpsc::Sender<UpgradeOutcome>>>,
+    /// Oneshot ack senders for pending [`Ask::BeginTerminalClose`]
+    /// transitions, keyed by connection id. Registered before the ask is
+    /// pushed and taken by the relay when it moves the connection into
+    /// [`Connection::Closing`] (`Ok(())`) or drops the sender on a missing /
+    /// non-Open connection (the handler treats a disconnected ack as "the
+    /// connection is already gone" and drops its request).
+    terminal_replies: Mutex<HashMap<u64, mpsc::Sender<Result<(), ()>>>>,
     halt: OnceLock<Halt>,
     until: OnceLock<Instant>,
 }
@@ -360,6 +405,20 @@ impl Door {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&connection);
     }
+
+    fn register_terminal_reply(&self, connection: u64, tx: mpsc::Sender<Result<(), ()>>) {
+        self.terminal_replies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(connection, tx);
+    }
+
+    fn remove_terminal_reply(&self, connection: u64) {
+        self.terminal_replies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&connection);
+    }
 }
 
 /// One client's connection, for the handler of a request on it: the way a
@@ -386,6 +445,90 @@ impl TransportAbort {
     /// what the kernel had not sent is dropped: nothing reaches it later.
     pub(super) fn abort(&self) {
         self.ask(Ask::Abort, Reached::Severed);
+    }
+
+    /// Arm an unconditional deadline at `until` for this connection's whole
+    /// request exchange (R4 WI-2). Unlike [`TransportAbort::bound`] this is
+    /// independent of the SSE stream deadline and fires even with no response
+    /// bytes queued: the relay severs the client (and shuts the bridge write
+    /// side, unblocking a body read in tiny_http) at or after `until`.
+    /// Fire-and-forget: the deadline is in the future and the caller does not
+    /// wait for a gate transition. Pair every arm with
+    /// [`TransportAbort::clear_abort_at`] once the bounded body read completes.
+    pub(super) fn abort_at(&self, until: Instant) {
+        if self.gate.severed() {
+            return;
+        }
+        self.door.ask(self.connection, Ask::AbortAt(until));
+    }
+
+    /// Disarm a deadline previously armed with [`TransportAbort::abort_at`]
+    /// (the request body was read whole). Fire-and-forget.
+    pub(super) fn clear_abort_at(&self) {
+        if self.gate.severed() {
+            return;
+        }
+        self.door.ask(self.connection, Ask::ClearAbortAt);
+    }
+
+    /// Ask the relay to reset the client now and wait at most `at_most` for
+    /// the gate to reach [`Reached::Severed`]. Returns whether it did. Used by
+    /// the bounded busy-queue cap shed: the excess request is dropped O(1)
+    /// while its connection is torn down promptly.
+    pub(super) fn abort_within(&self, at_most: Duration) -> bool {
+        if self.gate.severed() {
+            return true;
+        }
+        self.door.ask(self.connection, Ask::Abort);
+        self.gate.wait(Reached::Severed, at_most)
+    }
+
+    /// Begin a terminal raw-JSON close (R4 WI-2). Mints the 45-byte sentinel,
+    /// registers the begin ack and asks the relay to move the connection to
+    /// [`Connection::Closing`]: the peer entry is removed immediately and the
+    /// client→bridge direction is shut so no pipelined/smuggled request is
+    /// parsed against this client and tiny_http body readers see EOF.
+    ///
+    /// On `Ok(sentinel)` the caller writes the raw terminal HTTP response
+    /// (status line, headers, `Content-Length`, JSON body) followed by
+    /// `sentinel` through `Request::into_writer()` and flushes/drops the
+    /// writer; the relay strips the sentinel from the bytes reaching the
+    /// client and closes the connection in order after the marker. `None`
+    /// means the gate was already severed or the relay did not ack in time:
+    /// the caller must drop the request without writing (the connection is
+    /// already gone or being torn down).
+    pub(super) fn begin_terminal_close(&self, deadline: Instant) -> Option<String> {
+        if self.gate.severed() {
+            return None;
+        }
+        let sentinel = mint_close_sentinel();
+        let (tx, rx) = mpsc::channel::<Result<(), ()>>();
+        self.door.register_terminal_reply(self.connection, tx);
+        self.door.ask(
+            self.connection,
+            Ask::BeginTerminalClose {
+                sentinel: sentinel.clone(),
+                deadline,
+            },
+        );
+        match rx.recv_timeout(ASK_WAIT) {
+            Ok(Ok(())) => Some(sentinel),
+            // The relay rejected the terminal close (e.g. the connection was
+            // already gone) or its reply channel was dropped: same outcome —
+            // the caller must not write.
+            Ok(Err(())) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.door.remove_terminal_reply(self.connection);
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.door.remove_terminal_reply(self.connection);
+                eprintln!(
+                    "serve: transport did not begin terminal close for connection {} within {ASK_WAIT:?}",
+                    self.connection
+                );
+                None
+            }
+        }
     }
 
     /// End the answer here: `last`, its end, is the loop's to hand over,
@@ -583,6 +726,7 @@ impl BoundServer {
             asks: Mutex::new(Vec::new()),
             begin_replies: Mutex::new(HashMap::new()),
             upgrade_replies: Mutex::new(HashMap::new()),
+            terminal_replies: Mutex::new(HashMap::new()),
             halt: OnceLock::new(),
             until: OnceLock::new(),
         });
@@ -866,6 +1010,12 @@ struct Open {
     /// The deadline of the stream it carries ([`TransportAbort::bound`]);
     /// none for every other answer.
     deadline: StreamDeadline,
+    /// Unconditional request-exchange deadline armed by
+    /// [`TransportAbort::abort_at`] (R4 WI-2). Independent of `deadline`:
+    /// fires even when `down` is empty, so a stalled request body cannot
+    /// pin the connection. Cleared once the bounded body read completes or
+    /// when the connection enters [`Connection::Closing`].
+    abort_at: Option<Instant>,
 }
 
 /// What a turn made of an [`Open`] connection.
@@ -912,10 +1062,16 @@ impl Open {
     /// client next reads). None for one with no deadline, or with nothing
     /// waiting past it: the first bytes that come reset it.
     fn wake_at(&self, clocks: Clocks) -> Option<Instant> {
-        match stream_window(self.deadline, clocks) {
+        let stream = match stream_window(self.deadline, clocks) {
             StreamWindow::Unbounded => None,
             StreamWindow::Remaining(left) => clocks.monotonic.checked_add(left),
             StreamWindow::Expired => (!self.down.is_empty()).then_some(clocks.monotonic),
+        };
+        // R4 unconditional deadline participates even with `down` empty:
+        // the poll loop must wake to sever a stalled request body.
+        match (stream, self.abort_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -938,6 +1094,13 @@ impl Open {
             }
             self.connected = true;
             return Step::Keep;
+        }
+        // R4 unconditional deadline: fires with empty `down` too, so a
+        // stalled request body (or a stalled response exchange) cannot pin
+        // the connection. Fresh clock read; the expire sweep is the
+        // backstop when poll does not wake exactly here.
+        if self.abort_at.is_some_and(|at| clock().monotonic >= at) {
+            return Step::ClientGone;
         }
         // The deadline is read afresh before each write to the client:
         // what still waits here, or comes from the bridge, at or after it
@@ -1258,6 +1421,93 @@ impl UpgradeGrantFilter {
     }
 }
 
+/// Streaming exact matcher for the 45-byte R4 terminal-close sentinel
+/// (`\0spawn-close:` + 32 hex). The raw terminal response written by
+/// [`super::respond_terminal_json`] ends with this marker; the relay feeds
+/// bridge bytes through this filter on the [`Connection::Closing`] path so
+/// the marker never reaches the client while every byte before it (the HTTP
+/// response head and JSON body) is forwarded verbatim.
+///
+/// Only a matching prefix of the sentinel is withheld across chunk
+/// boundaries. On the first mismatching byte the withheld prefix is released
+/// verbatim and the mismatching byte is rescanned as a possible marker start
+/// (it may be NUL = `sentinel[0]`). A full match drops the marker, sets
+/// `complete` and every further bridge byte is dropped (the terminal
+/// response is the last thing on this bridge exchange).
+struct SentinelFilter {
+    sentinel: Vec<u8>,
+    /// Matched prefix length currently withheld (== `sentinel[..matched]`).
+    matched: usize,
+    complete: bool,
+}
+
+impl SentinelFilter {
+    fn new(sentinel: &str) -> Self {
+        debug_assert_eq!(sentinel.len(), CLOSE_SENTINEL_LEN);
+        Self {
+            sentinel: sentinel.as_bytes().to_vec(),
+            matched: 0,
+            complete: false,
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Feed one bridge chunk; return the bytes that may be written to the
+    /// client now (matching prefixes are held back).
+    fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(chunk.len());
+        for &byte in chunk {
+            self.byte(byte, &mut out);
+        }
+        out
+    }
+
+    fn byte(&mut self, byte: u8, out: &mut Vec<u8>) {
+        if self.complete {
+            // Marker already consumed: the terminal exchange is over; drop
+            // any trailing bridge bytes rather than forwarding them.
+            return;
+        }
+        if byte == self.sentinel[self.matched] {
+            self.matched += 1;
+            if self.matched == self.sentinel.len() {
+                self.complete = true;
+                self.matched = 0;
+            }
+            // Matching prefix held back until the next byte proves or
+            // disproves the candidate.
+            return;
+        }
+        // Mismatch: release the withheld candidate prefix verbatim.
+        out.extend_from_slice(&self.sentinel[..self.matched]);
+        self.matched = 0;
+        // Rescan the mismatching byte as a fresh marker start. For the
+        // concrete sentinel the only NUL is index 0, so a mismatch byte
+        // equal to NUL starts a new candidate; any other byte is emitted.
+        if byte == self.sentinel[0] {
+            self.matched = 1;
+        } else {
+            out.push(byte);
+        }
+    }
+}
+
+/// A connection carrying a raw terminal JSON close (R4 WI-2). The terminal
+/// response (head + JSON body + sentinel) is being streamed from the
+/// handler's raw writer through the bridge; [`SentinelFilter`] strips the
+/// sentinel and the connection is closed in order once the marker is seen and
+/// all filtered bytes are flushed. `deadline` is the hard outer bound for the
+/// whole terminal exchange (the handler's `BUSY_REPLY_DEADLINE` or the
+/// ticket refuse deadline plus relay grace); expiry resets the client.
+struct Closing {
+    open: Open,
+    filter: SentinelFilter,
+    deadline: Instant,
+}
+
 /// A connection mid ordered upgrade handoff. The relay keeps pumping
 /// bridge→client (the `101` and anything after it) with a fresh deadline
 /// check before every client write, but freezes client→bridge forwarding:
@@ -1280,6 +1530,7 @@ enum Connection {
     Upgrading(Upgrading),
     Tail(Tail),
     Drain(Drain),
+    Closing(Closing),
 }
 
 /// What `poll` waited on.
@@ -1351,6 +1602,7 @@ impl Drop for Relay {
                     // The handler waits on `done`; dropping the sender makes
                     // its recv fail and the thread exit.
                 }
+                Connection::Closing(closing) => closing.open.gate.sever(),
                 Connection::Tail(_) | Connection::Drain(_) => {}
             }
         }
@@ -1495,18 +1747,20 @@ impl Relay {
                     // POLLIN with a zero read (an empty interest mask would
                     // NOT surface that FIN — verified against Linux poll
                     // semantics — and the handoff would stall to its
-                    // timeout). The turn's bounded client drain reads the EOF
-                    // or the pipelined bytes a half-closed client still
-                    // buffered, capped at MAX_UPGRADE_TAIL.
-                    // While a tail of the filtered `101` waits, the client
-                    // is waited on for writability.
+                    // timeout). While a tail of the filtered `101` waits,
+                    // the client is waited on for writability AND input so a
+                    // FIN arriving while the write tail drains is still
+                    // surfaced in the same turn (R4 P2-1). The turn's
+                    // bounded client drain reads the EOF or the pipelined
+                    // bytes a half-closed client still buffered, capped at
+                    // MAX_UPGRADE_TAIL.
                     sources.push(Source::Client(id));
                     fds.push(PollFd::new(
                         &up.open.client,
                         if up.open.down.is_empty() {
                             PollFlags::IN
                         } else {
-                            PollFlags::OUT
+                            PollFlags::OUT | PollFlags::IN
                         },
                     ));
                     // Bridge output (the `101` with its grant line) is read
@@ -1515,6 +1769,26 @@ impl Relay {
                     if up.open.down.is_empty() {
                         sources.push(Source::Bridge(id));
                         fds.push(PollFd::new(&up.open.bridge, PollFlags::IN));
+                    }
+                }
+                Connection::Closing(closing) => {
+                    // The terminal exchange has its own hard deadline in
+                    // addition to any (cleared) request deadline.
+                    if let Some(at) = closing.open.wake_at(clocks) {
+                        sooner(at);
+                    }
+                    sooner(closing.deadline);
+                    // Only filtered response bytes flow to the client; the
+                    // client side is never read in Closing (its upstream was
+                    // shut at begin). Strict ordering: flush queued filtered
+                    // bytes before reading more from the bridge.
+                    if !closing.open.down.is_empty() {
+                        sources.push(Source::Client(id));
+                        fds.push(PollFd::new(&closing.open.client, PollFlags::OUT));
+                    }
+                    if closing.open.down.is_empty() && !closing.filter.complete() {
+                        sources.push(Source::Bridge(id));
+                        fds.push(PollFd::new(&closing.open.bridge, PollFlags::IN));
                     }
                 }
                 Connection::Tail(tail) => {
@@ -1625,6 +1899,7 @@ impl Relay {
                 client_ended: false,
                 bridge_told: false,
                 deadline: StreamDeadline::Unbounded,
+                abort_at: None,
             }),
         );
         Ok(())
@@ -1645,6 +1920,9 @@ impl Relay {
             Connection::Upgrading(up) => self.upgrading_turn(up, client_ready, bridge_ready, now),
             Connection::Tail(tail) => self.tail(tail, now),
             Connection::Drain(drain) => self.drain(drain),
+            Connection::Closing(closing) => {
+                self.closing_turn(closing, client_ready, bridge_ready, now)
+            }
         };
         if let Some(next) = next {
             self.connections.insert(id, next);
@@ -1749,6 +2027,12 @@ impl Relay {
             self.begin_upgrade(id, &nonce);
             return;
         }
+        // R4 terminal close likewise moves the connection to Closing itself
+        // and acks the handler's begin oneshot.
+        if let Ask::BeginTerminalClose { sentinel, deadline } = ask {
+            self.begin_terminal_close(id, &sentinel, deadline);
+            return;
+        }
         // One that is closed already was severed as it closed, and so is
         // one whose answer has ended.
         let Some(connection) = self.connections.remove(&id) else {
@@ -1773,6 +2057,20 @@ impl Relay {
                 None
             }
             (Ask::Finish(last), Connection::Open(open)) => self.finish(open, last, now),
+            // R4 unconditional request deadline (WI-2): arm/disarm on an
+            // Open exchange. An already-expired arm severs immediately.
+            (Ask::AbortAt(until), Connection::Open(mut open)) => {
+                if until <= Clocks::now().monotonic {
+                    self.client_gone(open)
+                } else {
+                    open.abort_at = Some(until);
+                    Some(Connection::Open(open))
+                }
+            }
+            (Ask::ClearAbortAt, Connection::Open(mut open)) => {
+                open.abort_at = None;
+                Some(Connection::Open(open))
+            }
             // A deadline bound while the ordered upgrade handoff is in flight
             // still governs the Upgrading pump: record it and acknowledge the
             // Bound wait (the attach thread normally binds before BeginUpgrade).
@@ -1783,6 +2081,21 @@ impl Relay {
                 }
                 Some(Connection::Upgrading(up))
             }
+            // R4 unconditional deadline may also be armed around a body read
+            // that races the upgrade handoff; the Upgrading pump and expire
+            // sweep honour it.
+            (Ask::AbortAt(until), Connection::Upgrading(mut up)) => {
+                if until <= Clocks::now().monotonic {
+                    self.upgrade_fail(up, UpgradeRefused::Severed)
+                } else {
+                    up.open.abort_at = Some(until);
+                    Some(Connection::Upgrading(up))
+                }
+            }
+            (Ask::ClearAbortAt, Connection::Upgrading(mut up)) => {
+                up.open.abort_at = None;
+                Some(Connection::Upgrading(up))
+            }
             // An abort during the handoff tears it down as severed: reset the
             // real client and refuse the waiting upgrade caller.
             (Ask::Abort, Connection::Upgrading(up)) => {
@@ -1791,12 +2104,18 @@ impl Relay {
             // Finish has no meaning for an upgrading attach; leave the
             // handoff to its scan/grant/timeout path.
             (Ask::Finish(_), Connection::Upgrading(up)) => Some(Connection::Upgrading(up)),
-            // Tail/Drain connections are left untouched by these asks; the
-            // BeginUpgrade arm is unreachable here (the early branch in
-            // `asked` handles it) but keeps the match exhaustive.
-            (Ask::Bound(_) | Ask::Finish(_), connection @ Connection::Tail(_))
-            | (_, connection @ Connection::Drain(_))
-            | (Ask::BeginUpgrade { .. }, connection) => Some(connection),
+            // Tail/Drain/Closing connections are left untouched by these
+            // asks; the BeginUpgrade/BeginTerminalClose arms are unreachable
+            // here (their early branches in `asked` handle them) but keep
+            // the match exhaustive.
+            (
+                Ask::Bound(_) | Ask::Finish(_) | Ask::AbortAt(_) | Ask::ClearAbortAt,
+                connection @ Connection::Tail(_),
+            )
+            | (_, connection @ (Connection::Drain(_) | Connection::Closing(_)))
+            | (Ask::BeginUpgrade { .. } | Ask::BeginTerminalClose { .. }, connection) => {
+                Some(connection)
+            }
         };
         if let Some(next) = next {
             self.connections.insert(id, next);
@@ -1840,6 +2159,7 @@ impl Relay {
                 Connection::Open(_)
                 | Connection::Tail(_)
                 | Connection::Drain(_)
+                | Connection::Closing(_)
                 | Connection::Upgrading(_) => Some(UpgradeRefused::Severed),
             }
         };
@@ -1863,6 +2183,151 @@ impl Relay {
         let _ = begin_tx.send(Ok(()));
     }
 
+    /// Process an [`Ask::BeginTerminalClose`] (R4 WI-2): validate the door
+    /// state, perform the immediate ordered teardown (peer entry removal,
+    /// freeze/drop client→bridge bytes, bridge write shutdown), move the
+    /// [`Connection::Open`] into [`Connection::Closing`] with the sentinel
+    /// filter and deadline, and ack the handler's begin oneshot. On any
+    /// refusal the connection is reinserted unchanged and `Err(())` is sent.
+    fn begin_terminal_close(&mut self, id: u64, sentinel: &str, deadline: Instant) {
+        let tx = self
+            .door
+            .terminal_replies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        let Some(tx) = tx else {
+            // The caller timed out or gave up and removed its registration.
+            return;
+        };
+        let Some(connection) = self.connections.remove(&id) else {
+            let _ = tx.send(Err(()));
+            return;
+        };
+        let Connection::Open(mut open) = connection else {
+            self.connections.insert(id, connection);
+            let _ = tx.send(Err(()));
+            return;
+        };
+        if open.gate.severed() {
+            self.connections.insert(id, Connection::Open(open));
+            let _ = tx.send(Err(()));
+            return;
+        }
+        // Immediate ordered teardown, all before the ack so the handler's
+        // raw writer starts only once the relay is in Closing.
+        // 1. The peer table entry goes now: a late request parsed on this
+        //    bridge (e.g. a pipelined second request) no longer maps to a
+        //    live client and the receive loop answers it through the 403
+        //    door rather than admitting it.
+        self.peers.remove(&open.key);
+        // 2. Freeze client→bridge: drop relayed-but-unwritten upstream bytes
+        //    (a pipelined request body / second request) and tell tiny_http
+        //    the client's write side ended, which unblocks a lazy body read
+        //    (CL > 1024 EqualReader or chunked) with EOF.
+        open.client_ended = true;
+        open.up = Pending::default();
+        if !open.bridge_told {
+            let _ = open.bridge.shutdown(Shutdown::Write);
+            open.bridge_told = true;
+        }
+        // The unconditional request deadline is superseded by the terminal
+        // exchange's own deadline.
+        open.abort_at = None;
+        self.connections.insert(
+            id,
+            Connection::Closing(Closing {
+                open,
+                filter: SentinelFilter::new(sentinel),
+                deadline,
+            }),
+        );
+        let _ = tx.send(Ok(()));
+    }
+
+    /// One turn of a terminal raw-JSON close (R4 WI-2). Flush filtered
+    /// response bytes to the client with a fresh deadline check before every
+    /// write; read the bridge through [`SentinelFilter`] only while the marker
+    /// is pending and nothing is queued; once the marker is stripped and all
+    /// filtered bytes are flushed, move the bridge to [`Connection::Drain`]
+    /// (mirroring [`Relay::finish`]) and close the client cleanly in order
+    /// via [`Relay::ended`]. Any deadline expiry or socket fault resets the
+    /// client through [`Relay::client_gone`].
+    fn closing_turn(
+        &mut self,
+        mut closing: Closing,
+        _client_ready: bool,
+        bridge_ready: bool,
+        _now: Instant,
+    ) -> Option<Connection> {
+        let deadline_passed = || Clocks::now().monotonic >= closing.deadline;
+
+        // Flush queued filtered bytes to the client first: strict byte order.
+        if !closing.open.down.is_empty()
+            && (deadline_passed() || closing.open.down.flush(&closing.open.client).is_err())
+        {
+            return self.client_gone(closing.open);
+        }
+        // Read more bridge bytes only with nothing queued and until the
+        // sentinel has been consumed.
+        if closing.open.down.is_empty() && !closing.filter.complete() && bridge_ready {
+            match closing.open.bridge.read(&mut self.scratch) {
+                Ok(0) => {
+                    // tiny_http ended the bridge before the marker arrived:
+                    // the terminal response is incomplete on the wire.
+                    return self.client_gone(closing.open);
+                }
+                Err(error) if not_now(&error) => {}
+                Err(_) => return self.client_gone(closing.open),
+                Ok(read) => {
+                    let filtered = closing.filter.feed(&self.scratch[..read]);
+                    if deadline_passed() {
+                        return self.client_gone(closing.open);
+                    }
+                    match send(&closing.open.client, &filtered) {
+                        Ok(sent) => closing.open.down.keep(&filtered[sent..]),
+                        Err(_) => return self.client_gone(closing.open),
+                    }
+                }
+            }
+        }
+        // Flush the tail a partial direct write left, with a fresh deadline
+        // verdict immediately before the write.
+        if !closing.open.down.is_empty()
+            && (deadline_passed() || closing.open.down.flush(&closing.open.client).is_err())
+        {
+            return self.client_gone(closing.open);
+        }
+        // Marker consumed and every filtered byte handed to the client:
+        // drain the bridge (tiny_http's writer drop / EOF) under a fresh id
+        // and close the real client in order (write shutdown + LINGER tail).
+        if closing.filter.complete() && closing.open.down.is_empty() {
+            if !closing.open.bridge_told {
+                let _ = closing.open.bridge.shutdown(Shutdown::Write);
+                closing.open.bridge_told = true;
+            }
+            let drained = self.id();
+            self.connections.insert(
+                drained,
+                Connection::Drain(Drain {
+                    bridge: closing.open.bridge,
+                    key: closing.open.key,
+                }),
+            );
+            return self.ended(
+                closing.open.client,
+                &closing.open.gate,
+                Clocks::now().monotonic,
+            );
+        }
+        // Hard outer bound for the terminal exchange (the expire sweep is
+        // the backstop when poll has no ready source).
+        if deadline_passed() {
+            return self.client_gone(closing.open);
+        }
+        Some(Connection::Closing(closing))
+    }
+
     /// One turn of an ordered upgrade handoff: probe a client hang-up, pump
     /// bridge→client through the grant-line filter with fresh deadline
     /// checks, and grant the lease once the filtered `101` block (grant
@@ -1882,15 +2347,17 @@ impl Relay {
         {
             return self.upgrade_fail(up, UpgradeRefused::Severed);
         }
-        // With nothing queued, a client-ready wake means POLLIN data,
-        // POLLHUP/POLLERR or a clean FIN (an interest mask of 0 does not
-        // surface a Linux FIN). Probe the socket error first, then drain the
-        // client in a bounded chunk loop: every byte joins the frozen `up`
-        // tail, and the loop stops on WouldBlock so the outer `poll` blocks
-        // again instead of spinning one byte per syscall. A clean EOF (even
+        // With a client-ready wake (POLLIN data/FIN/HUP, or POLLOUT while a
+        // filtered tail is queued — the wait mask is OUT|IN in that case,
+        // R4 P2-1), probe the socket error first, then drain the client in a
+        // bounded chunk loop: every byte joins the frozen `up` tail, and the
+        // loop stops on WouldBlock so the outer `poll` blocks again instead
+        // of spinning one byte per syscall. The drain runs even while queued
+        // `101` bytes wait for the client, so a clean FIN arriving during a
+        // write-blocked tail is observed in the same turn. A clean EOF (even
         // after buffered bytes), any other read error, or more than
         // MAX_UPGRADE_TAIL bytes refuses the handoff fail-closed.
-        if client_ready && up.open.down.is_empty() {
+        if client_ready {
             match sockopt::socket_error(&up.open.client) {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) | Err(_) => {
@@ -2038,12 +2505,20 @@ impl Relay {
             .connections
             .iter()
             .filter(|(_, connection)| match connection {
-                Connection::Open(open) => !open.down.is_empty() && open.expired(Clocks::now()),
+                // R4 unconditional deadline fires even with empty `down`.
+                Connection::Open(open) => {
+                    open.abort_at.is_some_and(|at| now >= at)
+                        || (!open.down.is_empty() && open.expired(Clocks::now()))
+                }
                 Connection::Upgrading(up) => {
-                    up.open.expired(Clocks::now())
+                    up.open.abort_at.is_some_and(|at| now >= at)
+                        || up.open.expired(Clocks::now())
                         || now.saturating_duration_since(up.started) >= UPGRADE_HANDSHAKE_TIMEOUT
                 }
                 Connection::Tail(tail) => tail.until <= now,
+                // The terminal close's hard deadline is enforced unconditionally
+                // here even if no poll source fired.
+                Connection::Closing(closing) => closing.deadline <= now,
                 Connection::Drain(_) => false,
             })
             .map(|(&id, _)| id)
@@ -2055,6 +2530,7 @@ impl Relay {
                     self.upgrade_fail(up, UpgradeRefused::Severed);
                     None
                 }
+                Some(Connection::Closing(closing)) => self.client_gone(closing.open),
                 Some(Connection::Tail(_)) | None => None,
                 Some(drain @ Connection::Drain(_)) => Some(drain),
             };
