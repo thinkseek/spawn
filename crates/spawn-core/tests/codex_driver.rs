@@ -737,6 +737,7 @@ fn rollout_filename_session_meta_and_event_msg_item_completed_work_end_to_end() 
         EventKind::ToolCompleted {
             tool_use_id,
             duration_ms: Some(25),
+            ..
         } if tool_use_id == "it_ok"
     ));
 
@@ -751,5 +752,109 @@ fn rollout_filename_session_meta_and_event_msg_item_completed_work_end_to_end() 
             assert!(!error.contains("secret-xyz"), "{error}");
         }
         other => panic!("expected ToolFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn codex_file_tools_and_output_previews_redact_secrets() {
+    let mut cursor = LineCursor::default();
+    let patch_call = codex_line(
+        &json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "call_patch",
+                "name": "apply_patch",
+                "input": "*** Begin Patch\n*** Update File: crates/spawn-cli/src/serve/hardware.rs\n@@\n-a\n+b\n*** End Patch"
+            }
+        })
+        .to_string(),
+        &mut cursor,
+    );
+    assert!(matches!(
+        &patch_call.events[0].kind,
+        EventKind::ToolStarted {
+            tool_name,
+            summary: Some(summary),
+            ..
+        } if tool_name == "Edit" && summary == "crates/spawn-cli/src/serve/hardware.rs"
+    ));
+
+    let read_call = codex_line(
+        &json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "call_id": "call_read",
+                "name": "read_file",
+                "arguments": "{\"Path\":\"src/main.rs\",\"StartLine\":1,\"EndLine\":20}"
+            }
+        })
+        .to_string(),
+        &mut cursor,
+    );
+    assert!(matches!(
+        &read_call.events[0].kind,
+        EventKind::ToolStarted {
+            tool_name,
+            summary: Some(summary),
+            ..
+        } if tool_name == "read_file" && summary == "src/main.rs:1-20"
+    ));
+
+    let read_out = codex_line(
+        &json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_read",
+                "output": "fn main() {}\nAuthorization: Bearer codex_secret_token_12345"
+            }
+        })
+        .to_string(),
+        &mut cursor,
+    );
+    match &read_out.events[0].kind {
+        EventKind::ToolCompleted {
+            tool_use_id,
+            output_preview: Some(preview),
+            ..
+        } => {
+            assert_eq!(tool_use_id, "call_read");
+            assert!(preview.contains("fn main()"), "{preview}");
+            assert!(!preview.contains("codex_secret_token_12345"), "{preview}");
+        }
+        other => panic!("expected ToolCompleted, got {other:?}"),
+    }
+
+    let exec_done = codex_line(
+        &json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "id": "it_exec_preview",
+                    "type": "command_execution",
+                    "status": "completed",
+                    "exit_code": 0,
+                    "duration_ms": 42,
+                    "aggregated_output": "test result: ok\nPGPASSWORD=secret_exec_pw"
+                }
+            }
+        })
+        .to_string(),
+        &mut cursor,
+    );
+    match &exec_done.events[0].kind {
+        EventKind::ToolCompleted {
+            tool_use_id,
+            duration_ms: Some(42),
+            output_preview: Some(preview),
+        } => {
+            assert_eq!(tool_use_id, "it_exec_preview");
+            assert!(preview.contains("test result: ok"), "{preview}");
+            assert!(!preview.contains("secret_exec_pw"), "{preview}");
+        }
+        other => panic!("expected ToolCompleted, got {other:?}"),
     }
 }
