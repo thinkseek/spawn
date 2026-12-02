@@ -134,6 +134,12 @@ pub struct CannotJudgeFact {
     /// Load-sensitive scenarios encountered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_sensitive: Vec<LoadSensitiveEntry>,
+    /// Recovered base check name when the fact was produced while running a
+    /// `check` scenario with `SPAWN_GATE_BASE_CHECK` set (for example
+    /// `check-tests.sh`). Omitted from JSON when absent so older consumers
+    /// keep parsing the fact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_check: Option<String>,
 }
 
 /// No-room JSON line (`exit 5`).
@@ -161,6 +167,11 @@ pub struct NoRoomFact {
     /// Slot wait budget in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<u64>,
+    /// Recovered base check name when the no-room fact was produced while
+    /// running a `check` scenario with `SPAWN_GATE_BASE_CHECK` set. Omitted
+    /// from JSON when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_check: Option<String>,
 }
 
 /// Unified typed gate fact written to `SPAWN_GATE_VERDICT`.

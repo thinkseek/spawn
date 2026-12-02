@@ -15,15 +15,19 @@ pub mod runner;
 pub mod static_checks;
 pub mod verdict;
 
-pub use cache::BaseCacheKey;
+pub use cache::{BASE_CACHE_KEY_PREFIX, BaseCacheKey, BaseCacheKeyInputs};
 pub use protected::{
     ProtectedError, ProtectedRules, ProtectedViolation, check_protected_and_build,
 };
 pub use runner::{
     BaseCacheResult, GateOutcome, GateRequest, ProcessExecutor, RunOutcome, RunTree,
-    ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec, run_gate,
+    SCENARIO_START_MARKER, ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec,
+    build_scenario_profile, run_gate, stderr_has_start_marker, validate_scenario_basename,
 };
-pub use static_checks::{StaticCheckInput, StaticCheckStage, StaticRejection, run_static_checks};
+pub use static_checks::{
+    StaticCheckInput, StaticCheckStage, StaticRejection, TouchedEntry, audit_touched_entries,
+    confine_relative, parse_touched_diff, parse_touched_tsv, run_static_checks,
+};
 pub use verdict::{
     CannotJudgeFact, EXIT_BASE_DISAGREES, EXIT_HOST_FAULT, EXIT_NO_ROOM, EXIT_OK, GateFact,
     GateVerdict, HostFaultFact, LoadSensitiveEntry, NoRoomFact, RedFailure, VerdictKind,

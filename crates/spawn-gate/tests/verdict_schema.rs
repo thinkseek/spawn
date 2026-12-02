@@ -74,6 +74,7 @@ fn every_fact_serializes_as_one_v1_line() {
             load_sensitive: vec![LoadSensitiveEntry {
                 scenario: "002.sh".to_string(),
             }],
+            base_check: None,
         }),
         GateFact::NoRoom(NoRoomFact {
             v: 1,
@@ -84,6 +85,7 @@ fn every_fact_serializes_as_one_v1_line() {
             tmpdir: Some("/var/tmp/spawn".to_string()),
             waited_ms: None,
             budget: None,
+            base_check: None,
         }),
     ];
 
@@ -258,5 +260,69 @@ fn accepted_verdict_minimal_shape() {
             assert!(v.reason.is_none());
         }
         other => panic!("expected Verdict, got {other:?}"),
+    }
+}
+
+#[test]
+fn base_check_roundtrips_on_all_fact_kinds_and_omits_when_absent() {
+    // The recovered SPAWN_GATE_BASE_CHECK name must appear on every fact
+    // emitted while a check scenario runs, and old shell lines without the
+    // field must still deserialize to None.
+    let with_check = CannotJudgeFact {
+        v: 1,
+        cannot_judge: true,
+        scenario: "check-tests.sh".to_string(),
+        runs: "6".to_string(),
+        load_sensitive: vec![],
+        base_check: Some("check-tests.sh".to_string()),
+    };
+    let line = GateFact::CannotJudge(with_check.clone()).to_json_line();
+    let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(value["base_check"], "check-tests.sh");
+    let parsed: GateFact = serde_json::from_str(&line).unwrap();
+    match parsed {
+        GateFact::CannotJudge(f) => assert_eq!(f.base_check.as_deref(), Some("check-tests.sh")),
+        other => panic!("expected CannotJudge, got {other:?}"),
+    }
+
+    let no_room = NoRoomFact {
+        v: 1,
+        no_room: true,
+        check: None,
+        free_kb: None,
+        min_gb: None,
+        tmpdir: None,
+        waited_ms: None,
+        budget: None,
+        base_check: Some("check-tests.sh".to_string()),
+    };
+    let line = GateFact::NoRoom(no_room).to_json_line();
+    assert!(line.contains("\"base_check\":\"check-tests.sh\""));
+
+    let host = HostFaultFact {
+        v: 1,
+        host_fault: true,
+        scenario: "check-tests.sh".to_string(),
+        on: "candidate and base".to_string(),
+        runs: "1,1".to_string(),
+        reason: SENTINEL.to_string(),
+        evidence: Some("validator_defect".to_string()),
+        tree: None,
+        validator_defects: vec!["check-tests.sh".to_string()],
+        base_check: Some("check-tests.sh".to_string()),
+        main_red_scenarios: vec![],
+        failures: vec![],
+        base: BASE_SHA.to_string(),
+        candidate: CAND_SHA.to_string(),
+    };
+    let line = GateFact::HostFault(host).to_json_line();
+    assert!(line.contains("\"base_check\":\"check-tests.sh\""));
+
+    // Shell-shaped line without base_check still parses to None.
+    let legacy = r#"{"v":1,"cannot_judge":true,"scenario":"check-tests.sh","runs":"6"}"#;
+    let parsed: GateFact = serde_json::from_str(legacy).unwrap();
+    match parsed {
+        GateFact::CannotJudge(f) => assert!(f.base_check.is_none()),
+        other => panic!("expected CannotJudge, got {other:?}"),
     }
 }

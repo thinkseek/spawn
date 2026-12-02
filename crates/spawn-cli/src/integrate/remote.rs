@@ -2089,9 +2089,10 @@ impl Artifacts {
     /// The `controller_pack`: a deterministic ustar (sorted names, mtime 0,
     /// owner and group 0) of the controller's `scripts/`, the scenario set
     /// `scenarios` under its place in the controller `scenarios_at` (e.g.
-    /// `rsi/scenarios`), and `web/package-lock.json`. Cached under `key`
-    /// when one is given (built by [`controller_pack_key`] from every
-    /// packed input).
+    /// `rsi/scenarios`), `web/package-lock.json` and `bin/spawn-gate` (when
+    /// the controller revision carries the packaged gate binary). Cached
+    /// under `key` when one is given (built by [`controller_pack_key`] from
+    /// every packed input).
     pub(super) fn controller_pack(
         &self,
         controller: &Path,
@@ -2159,6 +2160,14 @@ impl Artifacts {
         if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
             copy_open(&mut lock, &stage.join("web/package-lock.json"))?;
             members.push(PathBuf::from("web/package-lock.json"));
+        }
+        // The controller revision carries the gate binary deploy/controller.sh
+        // installed at bin/spawn-gate (mode 0755 before the read-only pass,
+        // 0555 after): pack it with its permission bits so an unpacked remote
+        // controller resolves `$gate_root/bin/spawn-gate` first.
+        if let Some(mut gate) = open_regular_within(controller, &GATE_BIN)? {
+            copy_open(&mut gate, &stage.join("bin/spawn-gate"))?;
+            members.push(PathBuf::from("bin/spawn-gate"));
         }
         // A deployed controller is read-only and cp keeps the modes: the
         // stage must stay removable.
@@ -2320,6 +2329,11 @@ pub(super) fn toolchain_channel(controller: &Path) -> Result<Option<String>, Str
     }))
 }
 
+/// The controller's packaged gate binary, as [`open_regular_within`] names
+/// it: `deploy/controller.sh build <name> <git-dir> <commit> <modules>
+/// <gate-bin>` installs the release binary there.
+const GATE_BIN: [&str; 2] = ["bin", "spawn-gate"];
+
 /// The controller's web lockfile, as [`open_regular_within`] names it.
 const WEB_LOCK: [&str; 2] = ["web", "package-lock.json"];
 
@@ -2452,13 +2466,17 @@ fn copy_open(file: &mut std::fs::File, to: &Path) -> Result<(), String> {
 /// The cache key of a `controller_pack` ([`Artifacts::controller_pack`]):
 /// a sha256 over everything the pack holds, so no change the pack would
 /// carry can be served from a stale cache entry. Fields, each
-/// length-prefixed: the controller's commit, `scenarios_at`, the set's
-/// `scenarios_sha256`, a digest of the controller's `scripts/` (kinds,
-/// modes, contents and link targets, walked in bytewise path order;
-/// absent marked as such), a digest of the `scenarios` tree (kinds, modes,
-/// contents and link targets), and the mode, size and sha256 of
-/// `web/package-lock.json` (absent marked as such). Cargo lockfiles listed
-/// in [`TREE_SKIP_REGISTRY`] are skipped to match
+/// length-prefixed, under the `controller-pack-key-v2` domain label: the
+/// controller's commit, `scenarios_at`, the set's `scenarios_sha256`, a
+/// digest of the controller's `scripts/` (kinds, modes, contents and link
+/// targets, walked in bytewise path order; absent marked as such), a digest
+/// of the `scenarios` tree (kinds, modes, contents and link targets), the
+/// mode, size and sha256 of `web/package-lock.json` (absent marked as such),
+/// and the mode, size and sha256 of `bin/spawn-gate` (the packaged gate
+/// binary; absent marked as such). The v2 label exists because v1 keys did
+/// not cover the gate binary: a controller that gains or changes
+/// `bin/spawn-gate` must never reuse a v1-era cached tarball. Cargo
+/// lockfiles listed in [`TREE_SKIP_REGISTRY`] are skipped to match
 /// `tar --exclude`. An entry that cannot be read is an error: the caller
 /// packs uncached then.
 pub(super) fn controller_pack_key(
@@ -2473,7 +2491,7 @@ pub(super) fn controller_pack_key(
         hasher.update(bytes);
     }
     let mut key = Sha256::new();
-    field(&mut key, b"controller-pack-key-v1");
+    field(&mut key, b"controller-pack-key-v2");
     field(&mut key, controller_commit.as_bytes());
     field(&mut key, scenarios_at.as_os_str().as_bytes());
     field(&mut key, scenarios_sha256.as_bytes());
@@ -2502,6 +2520,18 @@ pub(super) fn controller_pack_key(
         field(&mut key, format!("{mode:o}\0{size}\0{digest}").as_bytes());
     } else {
         field(&mut key, b"web-lock:absent");
+    }
+    // The packaged gate binary is part of every controller revision's pack:
+    // its presence, mode and bytes all invalidate the key.
+    if let Some(mut gate) = open_regular_within(controller, &GATE_BIN)? {
+        let shown = controller.join("bin/spawn-gate");
+        let unread = |error: std::io::Error| format!("{}: {error}", shown.display());
+        let mode = gate.metadata().map_err(unread)?.mode() & 0o7777;
+        let (digest, size) = hash_reader(&mut gate).map_err(unread)?;
+        field(&mut key, b"gate-bin:present");
+        field(&mut key, format!("{mode:o}\0{size}\0{digest}").as_bytes());
+    } else {
+        field(&mut key, b"gate-bin:absent");
     }
     Ok(hex(&key.finalize()))
 }
@@ -5692,6 +5722,100 @@ pub(super) mod tests {
         )
         .expect("key9");
         assert_ne!(key9, key8);
+    }
+
+    #[test]
+    fn the_controller_pack_carries_bin_spawn_gate_and_the_key_covers_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Scratch::new("gate-pack");
+        let ctl = controller(&dir.0);
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let at = Path::new("rsi/scenarios");
+        let scenarios = ctl.join("rsi/scenarios");
+        let scenarios_digest = super::super::inputs::scenarios_sha256(&scenarios).unwrap();
+        let key_of =
+            || controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &scenarios_digest).unwrap();
+
+        // A controller without bin/spawn-gate packs no such member and the
+        // key carries the absent marker.
+        let key_absent = key_of();
+        assert_eq!(key_absent.len(), 64);
+        let (key_before, published_before) = keyed_pack(&artifacts, &ctl, at);
+        assert_eq!(key_before, key_absent);
+        let listing_before = tar_list(&artifacts.path_of(&published_before.digest));
+        assert!(
+            !names(&listing_before)
+                .iter()
+                .any(|name| name == "bin/spawn-gate"),
+            "a controller without bin/spawn-gate must not pack one: {listing_before:?}"
+        );
+
+        // Install the gate exactly as deploy/controller.sh does: a regular
+        // executable file at bin/spawn-gate with mode 0755.
+        let bin_dir = ctl.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let gate = bin_dir.join("spawn-gate");
+        let gate_bytes = b"#!/bin/sh\necho spawn-gate-pack-test-7f3a9c\nexit 0\n";
+        std::fs::write(&gate, gate_bytes).unwrap();
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let key_present = key_of();
+        assert_ne!(key_present, key_absent, "adding the gate changes the key");
+        let (key_packed, published) = keyed_pack(&artifacts, &ctl, at);
+        assert_eq!(key_packed, key_present);
+        let listing = tar_list(&artifacts.path_of(&published.digest));
+        let gate_line = listing
+            .iter()
+            .find(|line| line.ends_with("bin/spawn-gate"))
+            .unwrap_or_else(|| panic!("tar holds bin/spawn-gate: {listing:?}"));
+        assert!(
+            gate_line.starts_with("-rwxr-xr-x"),
+            "the packed gate must keep the executable 0755 mode: {gate_line}"
+        );
+        assert!(
+            gate_line.contains(" 0/0 "),
+            "ustar owner/group are zero: {gate_line}"
+        );
+        let extracted = Command::new("tar")
+            .args(["-xOf"])
+            .arg(artifacts.path_of(&published.digest))
+            .arg("bin/spawn-gate")
+            .output()
+            .unwrap();
+        assert!(extracted.status.success());
+        assert_eq!(extracted.stdout, gate_bytes);
+
+        // The key covers the gate's bytes, mode and presence.
+        std::fs::write(&gate, b"#!/bin/sh\necho changed-gate-bytes\nexit 0\n").unwrap();
+        let key_bytes = key_of();
+        assert_ne!(
+            key_bytes, key_present,
+            "gate content changes invalidate the key"
+        );
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let key_mode = key_of();
+        assert_ne!(
+            key_mode, key_bytes,
+            "gate mode 0755 -> 0644 invalidates the key"
+        );
+        std::fs::remove_file(&gate).unwrap();
+        let key_removed = key_of();
+        assert_ne!(key_removed, key_mode, "gate removal invalidates the key");
+        assert_eq!(
+            key_removed, key_absent,
+            "removing the gate restores the gate-absent key"
+        );
+
+        // A symlink at bin/spawn-gate is refused fail-closed by the key and
+        // the pack, never followed out of the controller.
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("outside-gate"), &gate).unwrap();
+        assert!(controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &scenarios_digest).is_err());
+        assert!(
+            artifacts
+                .controller_pack(&ctl, &scenarios, at, None, &|| false)
+                .is_err()
+        );
     }
 
     #[test]

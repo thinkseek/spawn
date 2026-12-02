@@ -12,7 +12,7 @@
 //! rejected deterministically: the walk uses `symlink_metadata` and never
 //! follows symlinks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -72,8 +72,12 @@ pub struct StaticCheckInput<'a> {
     /// Extracted candidate tree root.
     pub candidate_dir: Option<&'a Path>,
     /// TSV file mapping candidate relative `.rs` paths to touched `start-end`
-    /// line ranges.
+    /// line ranges (the `audit-touched` / `--touched-rust` protocol).
     pub touched_rust_path: Option<&'a Path>,
+    /// Raw `git diff -U0` bytes file (`--touched-diff`). The Rust parser
+    /// decodes Git C-quoted headers and derives the added line ranges; when
+    /// present it takes precedence over [`StaticCheckInput::touched_rust_path`].
+    pub touched_diff_path: Option<&'a Path>,
 }
 
 /// Deterministic gate rejection produced by static checks.
@@ -135,7 +139,15 @@ pub fn run_static_checks(
         if let Some(rej) = check_lints_stage(base_dir, candidate_dir)? {
             return Ok(Some(rej));
         }
-        if let Some(touched_path) = input.touched_rust_path
+        if let Some(diff_path) = input.touched_diff_path {
+            let bytes = fs::read(diff_path).map_err(|err| {
+                format!("cannot read touched-diff `{}`: {err}", diff_path.display())
+            })?;
+            let entries = parse_touched_diff(&bytes)?;
+            if let Some(rej) = audit_touched_entries(candidate_dir, &entries)? {
+                return Ok(Some(rej));
+            }
+        } else if let Some(touched_path) = input.touched_rust_path
             && touched_path.is_file()
             && let Some(rej) = check_touched_rust_tests(candidate_dir, touched_path)?
         {
@@ -359,6 +371,7 @@ fn symlink_rejection(side: &str, hits: &[String]) -> StaticRejection {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_lints_stage(
     base_dir: &Path,
     candidate_dir: &Path,
@@ -371,38 +384,90 @@ fn check_lints_stage(
         }
     }
 
-    let base_lints = collect_lint_config_lines(base_dir)?;
-    let cand_lints = collect_lint_config_lines(candidate_dir)?;
-    let base_manifests: BTreeSet<String> = collect_files_named(base_dir, &["Cargo.toml"])?
-        .into_iter()
-        .collect();
-
-    let filtered_cand: Vec<String> = cand_lints
-        .iter()
-        .filter(|line| {
-            let Some((file, rest)) = line.split_once(": ") else {
-                return true;
-            };
-            let is_inheritance_line = matches!(
-                rest,
-                "[lints]" | "workspace=true" | "lints.workspace=true" | "lints={workspace=true}"
-            );
-            base_manifests.contains(file) || !is_inheritance_line
-        })
-        .cloned()
-        .collect();
-
-    if base_lints != filtered_cand {
-        return Ok(Some(StaticRejection {
-            stdout_lines: vec![
-                "| candidate changes lint configuration ([lints] tables or clippy.toml)"
-                    .to_string(),
-            ],
-            reason: "candidate changes lint configuration".to_string(),
-        }));
+    // clippy.toml / .clippy.toml are raw line files: their exact contents
+    // (including comments and formatting) are the configuration contract.
+    let base_clippy = collect_clippy_lines(base_dir)?;
+    let cand_clippy = collect_clippy_lines(candidate_dir)?;
+    if base_clippy != cand_clippy {
+        return Ok(Some(lint_config_rejection()));
     }
 
-    let lint_free = find_new_lint_free_manifests(&base_manifests, candidate_dir, &cand_lints)?;
+    // Cargo lint configuration is compared as a structural TOML projection,
+    // so `[lints]` + `workspace = true`, the dotted `lints.workspace = true`,
+    // the inline `lints = { workspace = true }`, and the quoted
+    // `["lints"]` spellings all desugar to the same value.
+    let base_collection = collect_manifest_lint_configs(base_dir)?;
+    let cand_collection = collect_manifest_lint_configs(candidate_dir)?;
+    if !cand_collection.malformed.is_empty() {
+        return Ok(Some(malformed_manifest_rejection(
+            cand_collection.malformed,
+        )));
+    }
+    if !base_collection.malformed.is_empty() {
+        // The extracted base is a committed tree; a manifest that does not
+        // parse there is still a deterministic audit failure rather than a
+        // silent skip of the lint comparison.
+        return Ok(Some(malformed_manifest_rejection(
+            base_collection.malformed,
+        )));
+    }
+    let base_manifests = base_collection.configs;
+    let cand_manifests = cand_collection.configs;
+
+    for (rel, cand_cfg) in &cand_manifests {
+        if let Some(base_cfg) = base_manifests.get(rel) {
+            if base_cfg.lints != cand_cfg.lints
+                || base_cfg.workspace_lints != cand_cfg.workspace_lints
+            {
+                return Ok(Some(lint_config_rejection()));
+            }
+        } else {
+            // A manifest new in the candidate. Virtual/workspace-only
+            // manifests (no `[package]`, however spelled) are not crates
+            // and carry no inheritance obligation.
+            if !cand_cfg.has_package {
+                continue;
+            }
+            if is_pure_workspace_inheritance(cand_cfg) {
+                continue;
+            }
+            if cand_cfg.lints.is_none() && cand_cfg.workspace_lints.is_none() {
+                // Collected below into the exact new-crate rejection.
+                continue;
+            }
+            // Any other lint projection on a brand-new package manifest
+            // (e.g. a `[lints.clippy]` table without the inheritance
+            // marker) changes the lint configuration relative to the base.
+            return Ok(Some(lint_config_rejection()));
+        }
+    }
+
+    // A manifest that existed on the base and disappears with any lint
+    // projection is a lint-configuration change too.
+    for (rel, base_cfg) in &base_manifests {
+        if !cand_manifests.contains_key(rel)
+            && (base_cfg.lints.is_some() || base_cfg.workspace_lints.is_some())
+        {
+            return Ok(Some(lint_config_rejection()));
+        }
+    }
+
+    let lint_free: Vec<String> = cand_manifests
+        .iter()
+        .filter_map(|(rel, cfg)| {
+            if base_manifests.contains_key(rel) || !cfg.has_package {
+                return None;
+            }
+            if is_pure_workspace_inheritance(cfg) {
+                return None;
+            }
+            if cfg.lints.is_none() && cfg.workspace_lints.is_none() {
+                Some(rel.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
     if !lint_free.is_empty() {
         let joined = lint_free.join(" ");
         let reasons: Vec<String> = lint_free
@@ -465,68 +530,122 @@ fn check_lints_stage(
     Ok(None)
 }
 
-fn find_new_lint_free_manifests(
-    base_manifests: &BTreeSet<String>,
-    candidate_dir: &Path,
-    cand_lints: &[String],
-) -> Result<Vec<String>, String> {
-    let cand_manifests = collect_files_named(candidate_dir, &["Cargo.toml"])?;
-    let lint_set: BTreeSet<&str> = cand_lints.iter().map(String::as_str).collect();
-    let mut missing = Vec::new();
-    for manifest in cand_manifests {
-        if base_manifests.contains(&manifest) {
-            continue;
-        }
-        let full = candidate_dir.join(manifest.strip_prefix("./").unwrap_or(&manifest));
-        let content = fs::read_to_string(&full)
-            .map_err(|err| format!("cannot read `{}`: {err}", full.display()))?;
-        let has_package = content.lines().any(|line| {
-            let no_comment = line.split('#').next().unwrap_or("");
-            no_comment.trim() == "[package]"
-        });
-        if !has_package {
-            continue;
-        }
-        let table_header = format!("{manifest}: [lints]");
-        let table_body = format!("{manifest}: workspace=true");
-        let dotted = format!("{manifest}: lints.workspace=true");
-        let inline = format!("{manifest}: lints={{workspace=true}}");
-        let inherits = (lint_set.contains(table_header.as_str())
-            && lint_set.contains(table_body.as_str()))
-            || lint_set.contains(dotted.as_str())
-            || lint_set.contains(inline.as_str());
-        if !inherits {
-            missing.push(manifest);
-        }
+fn lint_config_rejection() -> StaticRejection {
+    StaticRejection {
+        stdout_lines: vec![
+            "| candidate changes lint configuration ([lints] tables or clippy.toml)".to_string(),
+        ],
+        reason: "candidate changes lint configuration".to_string(),
     }
-    Ok(missing)
 }
 
-fn collect_lint_config_lines(root: &Path) -> Result<Vec<String>, String> {
-    let mut lines = Vec::new();
-    for rel in collect_files_named(root, &["Cargo.toml"])? {
-        let full = root.join(rel.strip_prefix("./").unwrap_or(&rel));
-        let content = fs::read_to_string(&full)
-            .map_err(|err| format!("cannot read `{}`: {err}", full.display()))?;
-        let mut in_lints = false;
-        for raw_line in content.lines() {
-            let no_comment = raw_line.split('#').next().unwrap_or("");
-            let trimmed_start = no_comment.trim_start();
-            if trimmed_start.starts_with('[') {
-                in_lints = trimmed_start.starts_with("[lints]")
-                    || trimmed_start.starts_with("[lints.")
-                    || trimmed_start.starts_with("[workspace.lints]")
-                    || trimmed_start.starts_with("[workspace.lints.");
+/// Structural lint projection of one `Cargo.toml` manifest.
+///
+/// Only [`PartialEq`] is derived because [`toml::Value`] can hold floats and
+/// therefore does not implement [`Eq`]; the gate only needs equality of the
+/// normalized projections.
+#[derive(Debug, Clone, PartialEq)]
+struct ManifestLintConfig {
+    /// Whether the manifest defines a `[package]` table (any spelling,
+    /// including the quoted `["package"]` and dotted `package = { ... }`).
+    has_package: bool,
+    /// The top-level `[lints]` value (`None` when absent).
+    lints: Option<toml::Value>,
+    /// The `[workspace.lints]` value (`None` when absent).
+    workspace_lints: Option<toml::Value>,
+}
+
+/// Collected lint projections plus any manifests that could not be decoded
+/// or parsed (deterministic rejection, not a harness error).
+#[derive(Debug, Default)]
+struct ManifestLintCollection {
+    /// Sorted `./relative` manifest path → structural lint projection.
+    configs: BTreeMap<String, ManifestLintConfig>,
+    /// `(relative path, one-line parse/detail error)` for malformed manifests.
+    malformed: Vec<(String, String)>,
+}
+
+/// Collect every `Cargo.toml` under `root` (sorted `./relative` keys) and
+/// project its lint configuration structurally. Walk/IO failures are
+/// `Err` (harness exit 2); a manifest that is not valid UTF-8 or does not
+/// parse as TOML is recorded in [`ManifestLintCollection::malformed`] so the
+/// caller can emit the deterministic malformed-manifest rejection.
+fn collect_manifest_lint_configs(root: &Path) -> Result<ManifestLintCollection, String> {
+    let rels = collect_files_named(root, &["Cargo.toml"])?;
+    let mut collection = ManifestLintCollection::default();
+    for rel in rels {
+        let stripped = rel.strip_prefix("./").unwrap_or(&rel);
+        let full = root.join(stripped);
+        let bytes =
+            fs::read(&full).map_err(|err| format!("cannot read `{}`: {err}", full.display()))?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            collection.malformed.push((
+                stripped.to_string(),
+                "manifest is not valid UTF-8".to_string(),
+            ));
+            continue;
+        };
+        match toml::from_str::<toml::Value>(text) {
+            Ok(toml::Value::Table(table)) => {
+                let has_package = table.contains_key("package");
+                let lints = normalized_lints_projection(&table);
+                let workspace_lints = table
+                    .get("workspace")
+                    .and_then(|w| w.as_table())
+                    .and_then(|w| w.get("lints"))
+                    .cloned();
+                collection.configs.insert(
+                    rel,
+                    ManifestLintConfig {
+                        has_package,
+                        lints,
+                        workspace_lints,
+                    },
+                );
             }
-            let direct_key = starts_with_lint_key(trimmed_start);
-            if in_lints || direct_key {
-                let stripped: String = no_comment.chars().filter(|c| !c.is_whitespace()).collect();
-                if !stripped.is_empty() {
-                    lines.push(format!("{rel}: {stripped}"));
-                }
+            Ok(_) => {
+                collection.malformed.push((
+                    stripped.to_string(),
+                    "Cargo.toml is not a table".to_string(),
+                ));
+            }
+            Err(err) => {
+                collection
+                    .malformed
+                    .push((stripped.to_string(), one_line(&err.to_string())));
             }
         }
     }
+    Ok(collection)
+}
+
+/// Build the exact malformed-manifest rejection shared by the build-key and
+/// lint stages (`test-gate.sh` parity for the diagnostic prefix).
+fn malformed_manifest_rejection(mut malformed: Vec<(String, String)>) -> StaticRejection {
+    malformed.sort_by(|a, b| a.0.cmp(&b.0));
+    let detail = malformed
+        .iter()
+        .map(|(rel, err)| format!("{rel} ({err})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let rels = malformed
+        .iter()
+        .map(|(rel, _)| rel.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    StaticRejection {
+        stdout_lines: vec![format!(
+            "| candidate Cargo.toml is malformed and cannot be audited: {detail} "
+        )],
+        reason: format!("candidate Cargo.toml does not parse: {rels}"),
+    }
+}
+
+/// Collect raw `clippy.toml` / `.clippy.toml` lines as `"<rel>: <raw line>"`
+/// in sorted path order. Line content is compared verbatim (comments and
+/// formatting are part of the clippy configuration contract).
+fn collect_clippy_lines(root: &Path) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
     for rel in collect_files_named(root, &["clippy.toml", ".clippy.toml"])? {
         let full = root.join(rel.strip_prefix("./").unwrap_or(&rel));
         let content = fs::read_to_string(&full)
@@ -538,15 +657,40 @@ fn collect_lint_config_lines(root: &Path) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-fn starts_with_lint_key(trimmed_start: &str) -> bool {
-    let rest = trimmed_start
-        .strip_prefix("workspace.")
-        .unwrap_or(trimmed_start);
-    let Some(after) = rest.strip_prefix("lints") else {
+/// Canonicalize the lint projection of one parsed manifest.
+///
+/// The canonical Cargo location is the top-level `[lints]` table (and the
+/// top-level dotted/inline spellings that parse there). The gate's spelling
+/// contract (test-gate.sh `lints-new-dotted` / `lints-new-inline`) also
+/// accepts the key spellings `lints.workspace = true` and
+/// `lints = { workspace = true }` when they are written *after* a
+/// `[package]` header: TOML then scopes those dotted/inline keys under
+/// `package` (`package.lints`). Hoist that projection to the same canonical
+/// value so all spellings normalize to `lints = { workspace = true }` and
+/// compare equal. A `[dependencies] workspace = true` fixture has no `lints`
+/// table at either scope and is correctly not inherited.
+fn normalized_lints_projection(table: &toml::Table) -> Option<toml::Value> {
+    if let Some(lints) = table.get("lints") {
+        return Some(lints.clone());
+    }
+    table
+        .get("package")
+        .and_then(|package| package.as_table())
+        .and_then(|package| package.get("lints"))
+        .cloned()
+}
+
+/// True when a new package manifest only inherits workspace lints through
+/// the canonical single-key projection `lints = { workspace = true }`, in
+/// any TOML spelling (`[lints]` table + `workspace = true`, dotted
+/// `lints.workspace = true`, or inline table).
+fn is_pure_workspace_inheritance(cfg: &ManifestLintConfig) -> bool {
+    let Some(toml::Value::Table(lints)) = &cfg.lints else {
         return false;
     };
-    let after_ws = after.trim_start_matches([' ', '\t']);
-    after_ws.starts_with('.') || after_ws.starts_with('=')
+    lints.len() == 1
+        && lints.get("workspace") == Some(&toml::Value::Boolean(true))
+        && cfg.workspace_lints.is_none()
 }
 
 fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
@@ -605,7 +749,11 @@ fn extract_inner_attrs(content: &str) -> Vec<String> {
                 && let Some(end) = scan_balanced_attr(bytes, j)
                 && let Ok(text) = std::str::from_utf8(&bytes[pos..=end])
             {
-                let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                // Whitespace AND comments are removed (so
+                // `#![allow /* reason */ (dead_code)]` compacts to
+                // `#![allow(dead_code)]`), while literals are copied verbatim
+                // so spaces or comment-like text inside strings survive.
+                let compact = compact_attr_text(text);
                 attrs.push(compact);
                 pos = end + 1;
                 continue;
@@ -614,6 +762,40 @@ fn extract_inner_attrs(content: &str) -> Vec<String> {
         pos += 1;
     }
     attrs
+}
+
+/// Compact an inner-attribute source slice (`#![...]`): drop all whitespace
+/// and all Rust comments (line `//...` and nested block `/*...*/`), while
+/// copying string/raw-string/byte-string/char literals verbatim. This makes
+/// `#![allow /* c */ (dead_code)]` classify exactly like
+/// `#![allow(dead_code)]` without letting comment or literal contents move
+/// the compacted form. The input is valid UTF-8 (the attribute slice came
+/// from `str::from_utf8`), so byte-wise copying preserves multi-byte chars.
+fn compact_attr_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut pos = 0usize;
+    while pos < n {
+        if let Some(end) = literal_span(bytes, pos) {
+            // A literal token: copy it exactly (internal spaces matter).
+            out.extend_from_slice(&bytes[pos..end]);
+            pos = end;
+            continue;
+        }
+        if pos + 1 < n && bytes[pos] == b'/' && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+            // A comment: drop the whole span (line or nested block).
+            pos = skip_lexed_token(bytes, pos).unwrap_or(n);
+            continue;
+        }
+        if matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+            pos += 1;
+            continue;
+        }
+        out.push(bytes[pos]);
+        pos += 1;
+    }
+    String::from_utf8(out).expect("attribute slice was valid UTF-8")
 }
 
 /// Skip one comment or literal token starting at `pos`. Returns the index
@@ -628,6 +810,16 @@ fn skip_lexed_token(bytes: &[u8], pos: usize) -> Option<usize> {
             return Some(skip_block_comment(bytes, pos));
         }
     }
+    literal_span(bytes, pos)
+}
+
+/// If `pos` starts a Rust literal token (ordinary string, raw string with
+/// any number of `#` hashes, byte string `b"..."`, raw byte string
+/// `br#"..."#`, or char literal), return the index just past it. Returns
+/// `None` for ordinary code, including raw identifiers such as `r#type`
+/// (the `r#` is not followed by a quote).
+fn literal_span(bytes: &[u8], pos: usize) -> Option<usize> {
+    let n = bytes.len();
     if bytes[pos] == b'r'
         && let Some(end) = raw_string_span(bytes, pos)
     {
@@ -825,31 +1017,343 @@ fn scan_balanced_attr(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-fn check_touched_rust_tests(
-    candidate_dir: &Path,
-    touched_rust_path: &Path,
+/// One touched Rust path and the inclusive 1-based line ranges added or
+/// changed on the new side of a diff (or listed in a TSV protocol file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TouchedEntry {
+    /// Candidate-relative POSIX path (always confined under the candidate root
+    /// by [`audit_touched_entries`]).
+    pub rel_path: String,
+    /// Inclusive `(start, end)` line ranges.
+    pub ranges: Vec<(usize, usize)>,
+}
+
+/// Parse raw `git diff -U0` bytes (the gate invokes Git with the default
+/// `a/`/`b/` prefixes and `core.quotePath=false`) into touched entries.
+///
+/// Git still C-quotes headers whose paths contain tab, backslash, double
+/// quote, CR/LF or other control bytes; those escapes are decoded here. A
+/// `+++ /dev/null` header (a pure deletion) produces no entry. Malformed
+/// hunk headers or range specs are an [`Err`] so the caller fails closed
+/// (CLI exit 2) instead of auditing an incomplete touched set.
+pub fn parse_touched_diff(bytes: &[u8]) -> Result<Vec<TouchedEntry>, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|err| format!("touched diff is not valid UTF-8: {err}"))?;
+    let mut entries: Vec<TouchedEntry> = Vec::new();
+    let mut path: Option<String> = None;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.starts_with("diff --git ") {
+            push_touched_entry(&mut path, &mut ranges, &mut entries);
+            path = None;
+            ranges.clear();
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            push_touched_entry(&mut path, &mut ranges, &mut entries);
+            ranges.clear();
+            path = parse_diff_target_path(rest)?;
+        } else if line.starts_with("@@") {
+            if path.is_none() {
+                continue;
+            }
+            if let Some(range) = parse_hunk_new_range(line)? {
+                ranges.push(range);
+            }
+        }
+    }
+    push_touched_entry(&mut path, &mut ranges, &mut entries);
+    Ok(entries)
+}
+
+fn push_touched_entry(
+    path: &mut Option<String>,
+    ranges: &mut Vec<(usize, usize)>,
+    entries: &mut Vec<TouchedEntry>,
+) {
+    if let Some(rel) = path.take() {
+        if ranges.is_empty() {
+            ranges.clear();
+        } else {
+            entries.push(TouchedEntry {
+                rel_path: rel,
+                ranges: std::mem::take(ranges),
+            });
+        }
+    }
+}
+
+/// Parse a `+++ ` header payload into the candidate-relative path. Returns
+/// `Ok(None)` for `+++ /dev/null` (deleted target).
+fn parse_diff_target_path(rest: &str) -> Result<Option<String>, String> {
+    if rest == "/dev/null" {
+        return Ok(None);
+    }
+    let decoded = if rest.starts_with('"') {
+        let bytes = rest.as_bytes();
+        let mut j = 1usize;
+        let mut closed = false;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j += 2; // skip the escaped pair; the decoder validates it
+                continue;
+            }
+            if bytes[j] == b'"' {
+                closed = true;
+                break;
+            }
+            j += 1;
+        }
+        if !closed {
+            return Err(format!("unterminated C-quoted diff path header: {rest:?}"));
+        }
+        let decoded_bytes = decode_git_c_quoted(&bytes[1..j])?;
+        String::from_utf8(decoded_bytes)
+            .map_err(|err| format!("C-quoted diff path is not valid UTF-8: {err}"))?
+    } else {
+        rest.to_string()
+    };
+    // The gate passes --dst-prefix=b/; strip exactly that prefix. A real
+    // directory named `b` at the repo root is indistinguishable in the raw
+    // header without the prefix flag, and the flag is part of the contract.
+    let rel = decoded.strip_prefix("b/").unwrap_or(&decoded).to_string();
+    if rel.is_empty() {
+        return Err("diff target path is empty".to_string());
+    }
+    Ok(Some(rel))
+}
+
+/// Decode Git's C-style path quoting (`quote.c`): `\a \b \t \n \v \f \r`,
+/// `\\`, `\"`, `\'`, and exactly three octal digits (`\nnn`).
+pub fn decode_git_c_quoted(inner: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < inner.len() {
+        let b = inner[i];
+        if b != b'\\' {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= inner.len() {
+            return Err("trailing backslash in C-quoted path".to_string());
+        }
+        let esc = inner[i];
+        match esc {
+            b'a' => {
+                out.push(0x07);
+                i += 1;
+            }
+            b'b' => {
+                out.push(0x08);
+                i += 1;
+            }
+            b't' => {
+                out.push(0x09);
+                i += 1;
+            }
+            b'n' => {
+                out.push(0x0A);
+                i += 1;
+            }
+            b'v' => {
+                out.push(0x0B);
+                i += 1;
+            }
+            b'f' => {
+                out.push(0x0C);
+                i += 1;
+            }
+            b'r' => {
+                out.push(0x0D);
+                i += 1;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                i += 1;
+            }
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+            }
+            b'\'' => {
+                out.push(b'\'');
+                i += 1;
+            }
+            _ if esc.is_ascii_digit() => {
+                let mut value: u32 = 0;
+                let mut digits = 0;
+                while digits < 3 && i < inner.len() && inner[i].is_ascii_digit() {
+                    value = value * 8 + u32::from(inner[i] - b'0');
+                    i += 1;
+                    digits += 1;
+                }
+                let byte = u8::try_from(value)
+                    .map_err(|_| "octal escape in C-quoted path exceeds 0xFF".to_string())?;
+                out.push(byte);
+            }
+            _ => {
+                return Err(format!(
+                    "unknown C escape `\\{}` in quoted path",
+                    esc as char
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parse the new-side range of one unified-diff hunk header:
+/// `@@ -old[,count] +new[,count] @@ [context]`. Returns `Ok(None)` when the
+/// new-side count is zero (a pure deletion hunk contributes no lines).
+fn parse_hunk_new_range(line: &str) -> Result<Option<(usize, usize)>, String> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let at = tokens
+        .iter()
+        .position(|token| *token == "@@")
+        .ok_or_else(|| format!("malformed hunk header (no @@): {line:?}"))?;
+    let new_token = tokens
+        .get(at + 2)
+        .ok_or_else(|| format!("malformed hunk header (missing new range): {line:?}"))?;
+    let spec = new_token
+        .strip_prefix('+')
+        .ok_or_else(|| format!("malformed hunk new range `{new_token}` in {line:?}"))?;
+    let (start_s, count_s) = match spec.split_once(',') {
+        Some((start, count)) => (start, Some(count)),
+        None => (spec, None),
+    };
+    let start = start_s
+        .parse::<usize>()
+        .map_err(|_| format!("bad hunk new start `{start_s}` in {line:?}"))?;
+    let count = match count_s {
+        Some(count_s) => count_s
+            .parse::<usize>()
+            .map_err(|_| format!("bad hunk new count `{count_s}` in {line:?}"))?,
+        None => 1,
+    };
+    if count == 0 {
+        return Ok(None);
+    }
+    if start == 0 {
+        return Err(format!(
+            "hunk new range starts at 0 with count {count} in {line:?}"
+        ));
+    }
+    Ok(Some((start, start + count - 1)))
+}
+
+/// Parse the strict TSV touched-rust protocol: each non-empty line is
+/// `<rel-path>\t<s-e> [<s-e> ...]` with inclusive 1-based ranges and
+/// `start >= 1`, `end >= start`. Any malformed line is an [`Err`].
+pub fn parse_touched_tsv(text: &str) -> Result<Vec<TouchedEntry>, String> {
+    let mut entries = Vec::new();
+    for (lineno, raw_line) in text.lines().enumerate() {
+        let line_no = lineno + 1;
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let Some((rel_path, ranges_str)) = raw_line.split_once('\t') else {
+            return Err(format!(
+                "touched TSV line {line_no} is missing a tab separator"
+            ));
+        };
+        if rel_path.is_empty() || rel_path.contains('\0') {
+            return Err(format!(
+                "touched TSV line {line_no} has an empty or NUL path"
+            ));
+        }
+        let mut ranges = Vec::new();
+        for token in ranges_str.split_whitespace() {
+            let Some((start_s, end_s)) = token.split_once('-') else {
+                return Err(format!(
+                    "touched TSV line {line_no} has malformed range `{token}`"
+                ));
+            };
+            let start = start_s.parse::<usize>().map_err(|_| {
+                format!("touched TSV line {line_no} has bad range start `{start_s}`")
+            })?;
+            let end = end_s
+                .parse::<usize>()
+                .map_err(|_| format!("touched TSV line {line_no} has bad range end `{end_s}`"))?;
+            if start < 1 || end < start {
+                return Err(format!(
+                    "touched TSV line {line_no} has invalid range `{token}`"
+                ));
+            }
+            ranges.push((start, end));
+        }
+        if ranges.is_empty() {
+            return Err(format!("touched TSV line {line_no} lists no line ranges"));
+        }
+        entries.push(TouchedEntry {
+            rel_path: rel_path.to_string(),
+            ranges,
+        });
+    }
+    Ok(entries)
+}
+
+/// Lexically confine a candidate-relative path inside `root`. Rejects empty
+/// paths, NUL/CR/LF control bytes, absolute paths (Unix `RootDir` or Windows
+/// `Prefix`), and any `ParentDir` (`..`) component. `CurDir` (`.`) and
+/// `Normal` components are joined verbatim. The returned path is not
+/// canonicalized: the caller uses [`fs::symlink_metadata`] so a symlink is
+/// never followed.
+pub fn confine_relative(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() {
+        return Err("touched path is empty".to_string());
+    }
+    if rel.contains('\0') || rel.contains('\r') || rel.contains('\n') {
+        return Err(format!(
+            "touched path `{}` contains a control separator",
+            rel.escape_debug()
+        ));
+    }
+    let mut joined = PathBuf::from(root);
+    for component in Path::new(rel).components() {
+        match component {
+            std::path::Component::Normal(part) => joined.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::RootDir
+            | std::path::Component::Prefix(_)
+            | std::path::Component::ParentDir => {
+                return Err(format!("touched path `{rel}` escapes the candidate root"));
+            }
+        }
+    }
+    Ok(joined)
+}
+
+/// Confine and audit every touched entry under `root`, aggregating the exact
+/// empty-body and spawn-check AST rejection shapes. A path that escapes the
+/// root, is missing, is not a regular file (symlinks included), or cannot be
+/// read is an [`Err`] so the gate fails closed to CLI exit 2. Deleted files
+/// never reach here: the diff parser represents `+++ /dev/null` as no entry.
+pub fn audit_touched_entries(
+    root: &Path,
+    entries: &[TouchedEntry],
 ) -> Result<Option<StaticRejection>, String> {
-    let tsv = fs::read_to_string(touched_rust_path).map_err(|err| {
-        format!(
-            "cannot read touched-rust `{}`: {err}",
-            touched_rust_path.display()
-        )
-    })?;
     let mut empty_entries = Vec::new();
     let mut ast_failures: Vec<Diagnostic> = Vec::new();
 
-    for raw_line in tsv.lines().filter(|l| !l.trim().is_empty()) {
-        let Some((rel_path, ranges_str)) = raw_line.split_once('\t') else {
-            continue;
-        };
-        let full_path = candidate_dir.join(rel_path);
-        if !full_path.is_file() {
-            continue;
+    for entry in entries {
+        let full_path = confine_relative(root, &entry.rel_path)?;
+        let metadata = fs::symlink_metadata(&full_path).map_err(|err| {
+            format!(
+                "touched file `{}` is not accessible under the candidate root: {err}",
+                entry.rel_path
+            )
+        })?;
+        if !metadata.file_type().is_file() {
+            return Err(format!(
+                "touched path `{}` is not a regular file",
+                entry.rel_path
+            ));
         }
         let source = fs::read_to_string(&full_path)
             .map_err(|err| format!("cannot read `{}`: {err}", full_path.display()))?;
-        let ranges = parse_line_ranges(ranges_str);
-        for diag in audit_rust_tests_in_ranges(rel_path, &source, &ranges) {
+        for diag in audit_rust_tests_in_ranges(&entry.rel_path, &source, &entry.ranges) {
             if diag.severity != Severity::Error {
                 continue;
             }
@@ -901,16 +1405,18 @@ fn check_touched_rust_tests(
     Ok(None)
 }
 
-fn parse_line_ranges(ranges_str: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    for tok in ranges_str.split_whitespace() {
-        if let Some((s, e)) = tok.split_once('-')
-            && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
-        {
-            ranges.push((start, end));
-        }
-    }
-    ranges
+fn check_touched_rust_tests(
+    candidate_dir: &Path,
+    touched_rust_path: &Path,
+) -> Result<Option<StaticRejection>, String> {
+    let tsv = fs::read_to_string(touched_rust_path).map_err(|err| {
+        format!(
+            "cannot read touched-rust `{}`: {err}",
+            touched_rust_path.display()
+        )
+    })?;
+    let entries = parse_touched_tsv(&tsv)?;
+    audit_touched_entries(candidate_dir, &entries)
 }
 
 fn collect_files_named(root: &Path, names: &[&str]) -> Result<Vec<String>, String> {
@@ -945,9 +1451,11 @@ fn collect_rs_files(root: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Recursively walk `dir` in sorted entry order. Directory entries are
-/// recursed into only when `symlink_metadata` reports a real directory;
-/// symlinks are reported as [`WalkEntryKind::Symlink`] and never followed.
+/// Recursively walk `dir` in sorted entry order. Each entry's type is taken
+/// from [`std::fs::DirEntry::file_type`] (an lstat-style call that does not
+/// follow symlinks): directories are recursed into only when that reports a
+/// real directory; symlinks are reported as [`WalkEntryKind::Symlink`] and
+/// never followed.
 fn walk_tree(
     root: &Path,
     dir: &Path,
@@ -1047,6 +1555,50 @@ mod lexer_tests {
     }
 
     #[test]
+    fn comment_inside_inner_allow_is_compacted_away() {
+        // Codex R1 P1 #4c: a comment between the attr name and its paren
+        // must not hide a relaxation from the diff classification.
+        let src = "#![allow /* reason */ (dead_code)]\n";
+        let attrs = extract_inner_attrs(src);
+        assert_eq!(
+            attrs,
+            vec!["#![allow(dead_code)]".to_string()],
+            "comment trivia must be stripped before classification: {attrs:?}"
+        );
+        assert!(is_crate_lint_attr(&attrs[0]));
+
+        let nested = "#![deny(/* outer /* inner */ */ missing_docs)]\n";
+        let attrs = extract_inner_attrs(nested);
+        assert_eq!(attrs, vec!["#![deny(missing_docs)]".to_string()]);
+        assert!(is_crate_lint_attr(&attrs[0]));
+
+        let line_comment = "#![warn(dead_code // trailing reason\n)]\n";
+        let attrs = extract_inner_attrs(line_comment);
+        assert_eq!(attrs, vec!["#![warn(dead_code)]".to_string()]);
+    }
+
+    #[test]
+    fn compaction_preserves_spaces_inside_literals() {
+        // Comment stripping must not eat spaces that are part of a literal,
+        // and comment-like text inside a literal stays verbatim.
+        let src = "#![allow(dead_code, reason = \"a b /* not a comment */ c\")]\n";
+        let attrs = extract_inner_attrs(src);
+        assert_eq!(
+            attrs,
+            vec!["#![allow(dead_code,reason=\"a b /* not a comment */ c\")]".to_string()]
+        );
+
+        let raw = r##"#![cfg_attr(feature = "x", allow(dead_code, note = r#"keep  spaces"#))]"##;
+        let attrs = extract_inner_attrs(raw);
+        assert_eq!(
+            attrs,
+            vec![
+                "#![cfg_attr(feature=\"x\",allow(dead_code,note=r#\"keep  spaces\"#))]".to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn build_key_detection_is_structural() {
         let parse = |s: &str| toml::from_str::<toml::Table>(s).expect("valid TOML");
         assert!(table_contains_build_key(&parse(
@@ -1096,5 +1648,478 @@ mod lexer_tests {
             vec!["| a changed path holds a newline: src/b?weird.rs ".to_string()]
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod diff_audit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch(tag: &str) -> PathBuf {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-gate-diff-{tag}-{}-{}-{seq}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn decodes_git_c_quoted_tab_backslash_and_quote_paths() {
+        // The header bytes contain a literal backslash + `t` (Git C-quote for
+        // a tab), a doubled backslash (C-quote for one backslash) and
+        // `\"` (C-quote for a double quote).
+        let diff = b"diff --git a/src/ta\\tb.rs b/src/ta\\tb.rs\n\
+                    --- a/src/ta\\tb.rs\n\
+                    +++ \"b/src/ta\\tb.rs\"\n\
+                    @@ -0,0 +1,3 @@\n\
+                    +#[test]\n\
+                    +fn d() { ; }\n\
+                    +}\n";
+        let entries = parse_touched_diff(diff).expect("tab header parses");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, "src/ta\tb.rs");
+        assert_eq!(entries[0].ranges, vec![(1, 3)]);
+
+        let tricky = b"+++ \"b/src/a\\\\b\\\"c.rs\"\n@@ -0,0 +1,1 @@\n+x\n";
+        let entries = parse_touched_diff(tricky).expect("escaped header parses");
+        assert_eq!(entries[0].rel_path, "src/a\\b\"c.rs");
+        assert_eq!(entries[0].ranges, vec![(1, 1)]);
+
+        // Every C escape the decoder documents round-trips.
+        let raw = b"\"b/a\\a\\b\\t\\n\\v\\f\\r\\\\\\\"\\'\\101\\000z\"";
+        let rest = std::str::from_utf8(raw).unwrap();
+        let path = parse_diff_target_path(rest).unwrap().unwrap();
+        assert_eq!(path, "a\x07\x08\t\n\x0B\x0C\r\\\"\x27A\0z");
+    }
+
+    #[test]
+    fn dev_null_and_zero_count_hunks_contribute_nothing() {
+        let deleted = b"diff --git a/src/gone.rs b/src/gone.rs\n\
+                        --- a/src/gone.rs\n\
+                        +++ /dev/null\n\
+                        @@ -1,3 +0,0 @@\n\
+                        -old\n";
+        assert!(
+            parse_touched_diff(deleted).unwrap().is_empty(),
+            "pure deletion has no candidate target entry"
+        );
+
+        let hunks = b"+++ b/src/a.rs\n\
+                      @@ -1,2 +1,2 @@\n\
+                       a\n\
+                      -b\n\
+                      +c\n\
+                      @@ -10,1 +10,0 @@\n\
+                      -x\n\
+                      @@ -20 +20,2 @@\n\
+                      +y\n\
+                      +z\n";
+        let entries = parse_touched_diff(hunks).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].ranges, vec![(1, 2), (20, 21)]);
+    }
+
+    #[test]
+    fn malformed_diff_headers_fail_closed() {
+        assert!(parse_touched_diff(b"+++ b/src/a.rs\n@@ -0,0 +x,3 @@\n").is_err());
+        assert!(parse_touched_diff(b"+++ \"b/src/a.rs\n@@ -0,0 +1 @@\n").is_err());
+        assert!(
+            parse_touched_diff(b"+++ b/src/a.rs\n@@ -0,0 +1,999999999999999999999 @@\n").is_err()
+        );
+        assert!(decode_git_c_quoted(b"a\\q").is_err());
+        assert!(decode_git_c_quoted(b"a\\400").is_err());
+        assert!(decode_git_c_quoted(b"a\\").is_err());
+    }
+
+    #[test]
+    fn confine_rejects_absolute_parent_and_control_paths() {
+        let root = Path::new("/tmp/spawn-gate-confine-root");
+        assert!(confine_relative(root, "../escape.rs").is_err());
+        assert!(confine_relative(root, "src/../../escape.rs").is_err());
+        assert!(confine_relative(root, "/etc/passwd").is_err());
+        assert!(confine_relative(root, "").is_err());
+        assert!(confine_relative(root, "a\0b").is_err());
+        assert!(confine_relative(root, "a\rb").is_err());
+        assert!(confine_relative(root, "a\nb").is_err());
+        let ok = confine_relative(root, "./src/./lib.rs").unwrap();
+        assert_eq!(ok, root.join("src/lib.rs"));
+    }
+
+    #[test]
+    fn strict_tsv_protocol_rejects_malformed_lines() {
+        assert!(parse_touched_tsv("src/a.rs\t1-3\n").is_ok());
+        let good = parse_touched_tsv("src/a.rs\t1-2 4-5\n").unwrap();
+        assert_eq!(good[0].ranges, vec![(1, 2), (4, 5)]);
+        assert!(parse_touched_tsv("src/a.rs\n").is_err(), "missing tab");
+        assert!(parse_touched_tsv("src/a.rs\t1-3 2-x\n").is_err());
+        assert!(parse_touched_tsv("src/a.rs\t0-3\n").is_err());
+        assert!(parse_touched_tsv("src/a.rs\t3-1\n").is_err());
+        assert!(parse_touched_tsv("src/a.rs\t\n").is_err());
+        assert!(parse_touched_tsv("src/a.rs\t1-3\nx").is_err());
+    }
+
+    #[test]
+    fn diff_audit_flags_empty_body_in_c_quoted_tab_path() {
+        let dir = scratch("tabpath");
+        let tab_rel = "src/ta\tb.rs";
+        let full = dir.join(tab_rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, "#[test]\nfn d() {\n    ;\n}\n").unwrap();
+        let diff_path = dir.join("diff.u0");
+        fs::write(
+            &diff_path,
+            b"+++ \"b/src/ta\\tb.rs\"\n@@ -0,0 +1,4 @@\n\
+              +#[test]\n+fn d() {\n    ;\n+}\n",
+        )
+        .unwrap();
+
+        let bytes = fs::read(&diff_path).unwrap();
+        let entries = parse_touched_diff(&bytes).unwrap();
+        let rejection = audit_touched_entries(&dir, &entries)
+            .unwrap()
+            .expect("empty-body test must be rejected");
+        assert!(
+            rejection.reason.contains("empty body"),
+            "reason: {}",
+            rejection.reason
+        );
+        assert!(
+            rejection.reason.contains("src/ta\tb.rs:1 d"),
+            "reason must carry decoded tab path and attr line: {}",
+            rejection.reason
+        );
+        assert!(
+            rejection.stdout_lines[0].contains("src/ta\tb.rs:1 d"),
+            "stdout line: {:?}",
+            rejection.stdout_lines
+        );
+
+        // End-to-end through run_static_checks (lint stage has no manifests).
+        let base = dir.join("missing-base");
+        let input = StaticCheckInput {
+            base_dir: Some(&base),
+            candidate_dir: Some(&dir),
+            touched_diff_path: Some(&diff_path),
+            ..StaticCheckInput::default()
+        };
+        let via_dispatch = run_static_checks(StaticCheckStage::LintsAndTests, &input)
+            .unwrap()
+            .expect("dispatch must surface the rejection");
+        assert_eq!(via_dispatch.reason, rejection.reason);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn audit_fails_closed_on_escape_missing_and_directory() {
+        let dir = scratch("failclosed");
+        let escape = vec![TouchedEntry {
+            rel_path: "../escape.rs".to_string(),
+            ranges: vec![(1, 1)],
+        }];
+        assert!(audit_touched_entries(&dir, &escape).is_err());
+
+        let missing = vec![TouchedEntry {
+            rel_path: "src/missing.rs".to_string(),
+            ranges: vec![(1, 1)],
+        }];
+        assert!(audit_touched_entries(&dir, &missing).is_err());
+
+        fs::create_dir_all(dir.join("src/adir")).unwrap();
+        let directory = vec![TouchedEntry {
+            rel_path: "src/adir".to_string(),
+            ranges: vec![(1, 1)],
+        }];
+        assert!(audit_touched_entries(&dir, &directory).is_err());
+
+        // A symlink to a regular file is not accepted as a plain file.
+        let target = dir.join("real.rs");
+        fs::write(&target, "#[test]\nfn t() { assert_eq!(1, 1); }\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, dir.join("link.rs")).unwrap();
+        #[cfg(unix)]
+        {
+            let link = vec![TouchedEntry {
+                rel_path: "link.rs".to_string(),
+                ranges: vec![(1, 1)],
+            }];
+            assert!(audit_touched_entries(&dir, &link).is_err());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lint_projections_are_structurally_equal_across_spellings() {
+        let dir = scratch("toml-spell");
+        let cases = [
+            (
+                "a",
+                "[\"package\"]\nname = \"a\"\n[lints]\nworkspace = true\n",
+            ),
+            ("b", "[package]\nname = \"b\"\nlints.workspace = true\n"),
+            (
+                "c",
+                "[package]\nname = \"c\"\nlints = { workspace = true }\n",
+            ),
+        ];
+        for (name, manifest) in cases {
+            let sub = dir.join(name);
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("Cargo.toml"), manifest).unwrap();
+        }
+        let ws = dir.join("wsroot");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace.lints.clippy]\nall = \"warn\"\n",
+        )
+        .unwrap();
+
+        let collection = collect_manifest_lint_configs(&dir).unwrap();
+        assert!(
+            collection.malformed.is_empty(),
+            "{:?}",
+            collection.malformed
+        );
+        let a = &collection.configs["./a/Cargo.toml"];
+        let b = &collection.configs["./b/Cargo.toml"];
+        let c = &collection.configs["./c/Cargo.toml"];
+        assert!(a.has_package);
+        assert_eq!(a.lints, b.lints);
+        assert_eq!(b.lints, c.lints);
+        assert_eq!(
+            a.lints,
+            Some(toml::Value::Table({
+                let mut t = toml::map::Map::new();
+                t.insert("workspace".to_string(), toml::Value::Boolean(true));
+                t
+            }))
+        );
+        assert!(is_pure_workspace_inheritance(a));
+        assert!(is_pure_workspace_inheritance(b));
+        assert!(is_pure_workspace_inheritance(c));
+
+        let ws_cfg = &collection.configs["./wsroot/Cargo.toml"];
+        assert!(
+            !ws_cfg.has_package,
+            "a workspace-only manifest has no package"
+        );
+        assert!(ws_cfg.lints.is_none());
+        let ws_lints = ws_cfg
+            .workspace_lints
+            .as_ref()
+            .expect("workspace lints projected");
+        assert!(ws_lints.as_table().unwrap().contains_key("clippy"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lint_stage_accepts_spelling_normalization_and_rejects_new_lint_table() {
+        let root = scratch("lint-stage");
+        let base = root.join("base");
+        let cand_ok = root.join("cand-ok");
+        let cand_bad = root.join("cand-bad");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&cand_ok).unwrap();
+        fs::create_dir_all(&cand_bad).unwrap();
+        let base_toml = "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\
+                         [lints]\nworkspace = true\n";
+        fs::write(base.join("Cargo.toml"), base_toml).unwrap();
+        // Candidate only re-spells the same inheritance projection.
+        fs::write(
+            cand_ok.join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\
+             lints.workspace = true\n",
+        )
+        .unwrap();
+        let ok_input = StaticCheckInput {
+            base_dir: Some(&base),
+            candidate_dir: Some(&cand_ok),
+            ..StaticCheckInput::default()
+        };
+        assert_eq!(
+            run_static_checks(StaticCheckStage::LintsAndTests, &ok_input).unwrap(),
+            None,
+            "equivalent TOML spellings must not be a lint-config change"
+        );
+
+        // Candidate adds a real `[lints.clippy]` table.
+        fs::write(
+            cand_bad.join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\
+             [lints]\nworkspace = true\n\
+             [lints.clippy]\nall = \"deny\"\n",
+        )
+        .unwrap();
+        let bad_input = StaticCheckInput {
+            base_dir: Some(&base),
+            candidate_dir: Some(&cand_bad),
+            ..StaticCheckInput::default()
+        };
+        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &bad_input)
+            .unwrap()
+            .expect("new lint table rejects");
+        assert_eq!(rej.reason, "candidate changes lint configuration");
+        assert_eq!(
+            rej.stdout_lines,
+            vec![
+                "| candidate changes lint configuration ([lints] tables or clippy.toml)"
+                    .to_string()
+            ]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn quoted_package_is_detected_for_new_crate_inheritance_obligation() {
+        let root = scratch("quoted-package");
+        let base = root.join("base");
+        let cand = root.join("cand");
+        let new_crate = cand.join("newcrate");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(new_crate.join("src")).unwrap();
+        // `["package"]` is the quoted-key spelling of `[package]`.
+        fs::write(
+            new_crate.join("Cargo.toml"),
+            "[\"package\"]\nname = \"newcrate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(new_crate.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+
+        let input = StaticCheckInput {
+            base_dir: Some(&base),
+            candidate_dir: Some(&cand),
+            ..StaticCheckInput::default()
+        };
+        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &input)
+            .unwrap()
+            .expect("new package without inheritance rejects");
+        assert!(
+            rej.stdout_lines[0].contains(
+                "| crates new in the candidate without [lints] workspace = true: ./newcrate/Cargo.toml "
+            ),
+            "stdout: {:?}",
+            rej.stdout_lines
+        );
+        assert!(
+            rej.reason
+                .contains("crate newcrate is new and lacks `[lints] workspace = true`"),
+            "reason: {}",
+            rej.reason
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn new_crate_lint_spelling_parity_with_test_gate_suite() {
+        // Mirrors scripts/rsi/test-gate.sh section 8 cases
+        // lints-new-dotted / lints-new-inline / lints-new-other-table.
+        let root = scratch("lint-parity");
+        let base = root.join("base");
+        let cand = root.join("cand");
+        for side in [&base, &cand] {
+            fs::create_dir_all(side.join("crates/lib/src")).unwrap();
+            fs::write(
+                side.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"crates/lib\"]\n\n\
+                 [workspace.lints.clippy]\nall = \"deny\"\n",
+            )
+            .unwrap();
+            fs::write(
+                side.join("crates/lib/Cargo.toml"),
+                "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n\n[lints]\nworkspace = true\n",
+            )
+            .unwrap();
+            fs::write(
+                side.join("crates/lib/src/lib.rs"),
+                "#![deny(missing_docs)]\n//! A library.\n",
+            )
+            .unwrap();
+        }
+        let kdf = cand.join("crates/kdf");
+        fs::create_dir_all(&kdf).unwrap();
+
+        let run = || {
+            let input = StaticCheckInput {
+                base_dir: Some(&base),
+                candidate_dir: Some(&cand),
+                ..StaticCheckInput::default()
+            };
+            run_static_checks(StaticCheckStage::LintsAndTests, &input)
+        };
+
+        // Dotted key spelling placed after [package] (TOML-scoped under
+        // package) still normalizes to pure workspace inheritance.
+        fs::write(
+            kdf.join("Cargo.toml"),
+            "[package]\nname = \"kdf\"\nversion = \"0.1.0\"\n\nlints.workspace=true\n",
+        )
+        .unwrap();
+        assert_eq!(run().unwrap(), None, "dotted spelling must inherit");
+
+        // Inline table spelling with arbitrary spacing likewise.
+        fs::write(
+            kdf.join("Cargo.toml"),
+            "[package]\nname = \"kdf\"\n\nlints = {  workspace =true }\n",
+        )
+        .unwrap();
+        assert_eq!(run().unwrap(), None, "inline spelling must inherit");
+
+        // `workspace = true` under [dependencies] is NOT a lint inheritance.
+        fs::write(
+            kdf.join("Cargo.toml"),
+            "[package]\nname = \"kdf\"\n\n[dependencies]\nworkspace = true\n",
+        )
+        .unwrap();
+        let rej = run().unwrap().expect("non-lint workspace marker rejects");
+        assert!(
+            rej.reason
+                .contains("crate crates/kdf is new and lacks `[lints] workspace = true`"),
+            "reason: {}",
+            rej.reason
+        );
+        assert!(
+            rej.stdout_lines[0].contains("./crates/kdf/Cargo.toml"),
+            "stdout: {:?}",
+            rej.stdout_lines
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn malformed_manifest_is_deterministic_rejection_not_harness_error() {
+        let root = scratch("malformed-toml");
+        let base = root.join("base");
+        let cand = root.join("cand");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&cand).unwrap();
+        fs::write(base.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(cand.join("Cargo.toml"), "[package\nname = \"broken\"\n").unwrap();
+        let input = StaticCheckInput {
+            base_dir: Some(&base),
+            candidate_dir: Some(&cand),
+            ..StaticCheckInput::default()
+        };
+        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &input)
+            .unwrap()
+            .expect("malformed TOML is a deterministic rejection");
+        assert!(
+            rej.reason
+                .starts_with("candidate Cargo.toml does not parse: Cargo.toml"),
+            "reason: {}",
+            rej.reason
+        );
+        assert!(rej.stdout_lines[0].starts_with(
+            "| candidate Cargo.toml is malformed and cannot be audited: Cargo.toml ("
+        ));
+        fs::remove_dir_all(&root).unwrap();
     }
 }

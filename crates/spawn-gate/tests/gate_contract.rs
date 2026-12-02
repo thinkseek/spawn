@@ -89,6 +89,7 @@ fn paths_stage_enforces_newline_missing_protected_and_exceptions() {
             base_dir: Some(&base_dir),
             candidate_dir: Some(&cand_dir),
             touched_rust_path: None,
+            touched_diff_path: None,
         },
     )
     .expect("run ok");
@@ -251,6 +252,7 @@ fn build_keys_and_workspace_lint_inheritance_contracts() {
                     base_dir: Some(&base_dir),
                     candidate_dir: Some(&cand_dir),
                     touched_rust_path: None,
+                    touched_diff_path: None,
                 },
             )
             .expect("valid inheritance"),
@@ -416,6 +418,7 @@ fn broken() {
                 base_dir: Some(&base_dir),
                 candidate_dir: Some(&cand_dir),
                 touched_rust_path: Some(&touched),
+                touched_diff_path: None,
             },
         )
         .expect("broken type test passes pre-build static check"),
@@ -515,5 +518,258 @@ mod tests {
     assert_eq!(
         rej.reason,
         "candidate adds or edits a test with an empty body (src/lib.rs:19 b)"
+    );
+}
+
+#[test]
+fn cli_touched_diff_decodes_c_quoted_tab_path_and_rejects_empty_body() {
+    // Seed F2 / Codex P1 #5: Git C-quotes a path containing a real TAB even
+    // with core.quotePath=false. The raw diff carries `\t` (backslash-t)
+    // inside double-quoted headers; the Rust parser must decode it to the
+    // tab-containing candidate path and anchor the empty-body diagnostic.
+    let tmp = TempDir::new("diff-tab");
+    let (_changed_nul, _protected, base_dir, cand_dir) = setup_base_pair(tmp.path());
+
+    let tab_rel = "src/ta\tb.rs";
+    write_file(&cand_dir, tab_rel, b"#[test]\nfn d() {}\n");
+
+    // Raw `git diff -U0` bytes with C-quoted tab in every path header.
+    // The `+++` target header is what anchors the entry path; without it the
+    // hunk is correctly ignored (no target path).
+    let diff_path = tmp.path().join("touched-rust.diff");
+    let diff_bytes: &[u8] = b"diff --git \"a/src/ta\\tb.rs\" \"b/src/ta\\tb.rs\"\n\
++++ \"b/src/ta\\tb.rs\"\n\
+@@ -0,0 +1,2 @@\n\
++#[test]\n\
++fn d() {}\n";
+    fs::write(&diff_path, diff_bytes).expect("write raw diff");
+
+    let reason_file = tmp.path().join("diff-tab.reason");
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let output = Command::new(bin)
+        .args([
+            "static-check",
+            "--stage",
+            "lints-and-tests",
+            "--base-dir",
+            base_dir.to_str().expect("utf8"),
+            "--candidate-dir",
+            cand_dir.to_str().expect("utf8"),
+            "--touched-diff",
+            diff_path.to_str().expect("utf8"),
+            "--reason-file",
+            reason_file.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run spawn-gate static-check");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reason = fs::read_to_string(&reason_file).expect("read reason file");
+    let expected_entry = "src/ta\tb.rs:1 d";
+    assert!(
+        reason.contains(expected_entry),
+        "reason {reason:?} must anchor the decoded tab path at the attr line"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("empty body"), "{stdout}");
+}
+
+#[test]
+fn cli_audit_touched_fails_closed_on_out_of_tree_diff_path() {
+    // A C-quoted or plain `+++ b/../escape.rs` target must be confined under
+    // the candidate root; escape attempts are CLI exit 2 (harness error),
+    // never a silent skip or a rejection with a wrong path.
+    let tmp = TempDir::new("diff-escape");
+    let cand_dir = tmp.path().join("candidate");
+    fs::create_dir_all(&cand_dir).expect("candidate dir");
+    let diff_path = tmp.path().join("escape.diff");
+    let diff_bytes: &[u8] = b"diff --git a/../escape.rs b/../escape.rs\n\
++++ b/../escape.rs\n\
+@@ -0,0 +1,1 @@\n\
++fn x() {}\n";
+    fs::write(&diff_path, diff_bytes).expect("write escape diff");
+
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let output = Command::new(bin)
+        .args([
+            "audit-touched",
+            diff_path.to_str().expect("utf8"),
+            cand_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run spawn-gate audit-touched");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("escapes the candidate root"),
+        "stderr must name the confinement failure: {stderr}"
+    );
+}
+
+#[test]
+fn cli_cache_key_v2_flags_change_with_dep_bytes_and_reject_unreadable_dep() {
+    let tmp = TempDir::new("cache-cli");
+    let scenario = tmp.path().join("001.sh");
+    fs::write(&scenario, b"#!/bin/sh\nexit 1\n").expect("scenario");
+    let dep = tmp.path().join("helper.sh");
+    fs::write(&dep, b"echo helper v1\n").expect("dep v1");
+
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let run_key = || {
+        Command::new(bin)
+            .args([
+                "cache-key",
+                "--base",
+                "1111111111111111111111111111111111111111",
+                "--scenario-name",
+                "001.sh",
+                "--scenario-file",
+                scenario.to_str().expect("utf8"),
+                "--gate-key",
+                "gate-blob",
+                "--toolchain-key",
+                "rustc-1.95.0",
+                "--scenarios-key",
+                "scenarios-sha",
+                "--binds-key",
+                "binds-sha",
+                "--depends-on",
+                &format!("helper.sh:{}", dep.display()),
+            ])
+            .output()
+            .expect("run cache-key")
+    };
+
+    let first = run_key();
+    assert!(
+        first.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let key1 = String::from_utf8_lossy(&first.stdout).trim().to_string();
+    assert_eq!(key1.len(), 64, "key must be 64 hex chars: {key1}");
+    assert!(key1.chars().all(|c| c.is_ascii_hexdigit()));
+
+    // Changed dependency bytes must change the v2 key.
+    fs::write(&dep, b"echo helper v2 with different bytes\n").expect("dep v2");
+    let second = run_key();
+    assert!(second.status.success());
+    let key2 = String::from_utf8_lossy(&second.stdout).trim().to_string();
+    assert_ne!(key1, key2);
+
+    // An unreadable explicit dependency is exit 2 with a stderr message.
+    let missing_dep = "/no/such/spawn-gate-dep-helper-7f3a9c.sh";
+    let bad = Command::new(bin)
+        .args([
+            "cache-key",
+            "--base",
+            "aaa",
+            "--scenario-name",
+            "001.sh",
+            "--scenario-file",
+            scenario.to_str().expect("utf8"),
+            "--depends-on",
+            &format!("missing:{missing_dep}"),
+        ])
+        .output()
+        .expect("run cache-key bad dep");
+    assert_eq!(bad.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("cannot read --depends-on"),
+        "stderr must explain the unreadable dependency: {stderr}"
+    );
+
+    // Missing required flags are usage errors (exit 2), not a panic.
+    let missing = Command::new(bin)
+        .args(["cache-key", "--base", "aaa"])
+        .output()
+        .expect("run cache-key missing flags");
+    assert_eq!(missing.status.code(), Some(2));
+}
+
+#[test]
+fn cli_audit_rust_crate_root_discovers_lib_bin_and_custom_targets() {
+    let tmp = TempDir::new("crate-root");
+    let crate_dir = tmp.path().join("demo");
+    write_file(
+        &crate_dir,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n\
+          [lib]\npath = \"src/custom_lib.rs\"\n\n\
+          [[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\n",
+    );
+    // Default src/lib.rs is discovered too (and is a clean root).
+    write_file(
+        &crate_dir,
+        "src/lib.rs",
+        b"#![forbid(unsafe_code)]\n//! demo lib\n\npub fn answer() -> u32 { 42 }\n",
+    );
+    // Custom [lib] target, clean root.
+    write_file(
+        &crate_dir,
+        "src/custom_lib.rs",
+        b"#![forbid(unsafe_code)]\n//! custom lib root\n\npub fn custom() -> u32 { 1 }\n",
+    );
+    // src/bin/*.rs discovered as a crate root; its unconditional allow is a
+    // root-level relaxation error (and it lacks the forbid-unsafe root).
+    write_file(
+        &crate_dir,
+        "src/bin/tool.rs",
+        b"#![allow(clippy::all)]\n\nfn main() {}\n",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let bad = Command::new(bin)
+        .args([
+            "audit-rust",
+            "--crate-root",
+            crate_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run audit-rust --crate-root");
+    assert_eq!(bad.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("src/bin/tool.rs"),
+        "discovered src/bin target must be audited with its path: {stderr}"
+    );
+    assert!(
+        stderr.contains("forbid(unsafe_code)") || stderr.contains("relax"),
+        "root audit must report the root lint policy: {stderr}"
+    );
+
+    // A fully clean discovered crate exits 0.
+    let clean = TempDir::new("crate-root-clean");
+    let clean_crate = clean.path().join("clean");
+    write_file(
+        &clean_crate,
+        "Cargo.toml",
+        b"[package]\nname = \"clean\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &clean_crate,
+        "src/main.rs",
+        b"#![forbid(unsafe_code)]\n\nfn main() {}\n",
+    );
+    let ok = Command::new(bin)
+        .args([
+            "audit-rust",
+            "--crate-root",
+            clean_crate.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run clean audit-rust");
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "clean crate must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
     );
 }

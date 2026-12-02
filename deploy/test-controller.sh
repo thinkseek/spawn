@@ -5,7 +5,11 @@
 #   deploy/test-controller.sh
 #
 # Covered: a build is the commit's tree, read-only, with web/node_modules
-# copied in (and refused when installed from another lockfile); the switch
+# copied in (and refused when installed from another lockfile); the optional
+# fifth gate-bin argument installs bin/spawn-gate (bytes, exec bit, mode 555
+# after the read-only pass, direct execution; a 5-arg update with an empty
+# modules argument; refusal of a 0644 file, a directory and a missing path
+# before any temp directory is made); the switch
 # is atomic (a reader resolving the symlink in a loop never misses, while
 # the same loop over unlink-then-symlink does); a process holding the previous
 # controller (a running script, a working directory, an open file) keeps
@@ -121,6 +125,78 @@ check "a node_modules installed from another lockfile is refused" [ "$status" -n
 check "says so" grep -q "installed from another lockfile" "$scratch/err"
 check "and leaves nothing behind" [ -z "$(find "$dir" -maxdepth 1 -name "*$B*")" ]
 echo "lockfile v1" >"$modules/.pnpm/lock.yaml"
+
+echo "== the packaged gate binary (build's optional fifth argument)"
+# deploy/controller.sh build ... [<web-node-modules>] [<gate-bin>] installs
+# the release spawn-gate as bin/spawn-gate. A fake executable stands in for
+# the cargo-built binary; the real deploy passes $target/release/spawn-gate.
+fake_gate=$scratch/fake-spawn-gate
+cat >"$fake_gate" <<'SH'
+#!/bin/sh
+printf 'fake-spawn-gate-7f3a9c\n'
+exit 0
+SH
+chmod 0755 "$fake_gate"
+gate_commit=$(commit GATE-PACK)
+gate_out=$(ctl build spawn "$git_dir" "$gate_commit" "$modules" "$fake_gate" 2>"$scratch/err-gate")
+check "a build with a gate prints its directory" [ "$gate_out" = "$dir/spawn-$gate_commit" ]
+gate_dst=$dir/spawn-$gate_commit/bin/spawn-gate
+check "the gate is installed at bin/spawn-gate" [ -f "$gate_dst" ]
+check "the installed gate is a regular executable" [ -x "$gate_dst" ]
+check "the installed gate keeps the source bytes" cmp -s "$fake_gate" "$gate_dst"
+# install sets 0755; the tree-wide a-w pass then strips write bits, leaving
+# 0555: read-only like every controller file, execute bits intact.
+check "the installed gate is mode 555 after the read-only pass" \
+  [ "$(stat -c %a "$gate_dst")" = "555" ]
+check "the installed gate runs through its exec bit" \
+  bash -c '"$1" | grep -q fake-spawn-gate-7f3a9c' _ "$gate_dst"
+check "the build says it installed bin/spawn-gate" grep -q "installed bin/spawn-gate" "$scratch/err-gate"
+# The empty fourth argument (no web node_modules) still takes the gate as
+# the fifth, through update + switch on a separate name: the spawn/A state
+# the switch section below expects is left exactly as it was.
+gate_up_commit=$(commit GATE-UPDATE)
+ctl update gatepack "$git_dir" "$gate_up_commit" "" "$fake_gate" 2>"$scratch/err-gate-update" >/dev/null
+check "a 5-arg update with an empty modules argument builds and switches" \
+  [ "$(readlink "$dir/gatepack")" = "gatepack-$gate_up_commit" ]
+check "the updated gatepack controller carries an executable bin/spawn-gate through the symlink" \
+  [ -x "$dir/gatepack/bin/spawn-gate" ] && cmp -s "$fake_gate" "$dir/gatepack/bin/spawn-gate"
+# Refusals, each with a fresh commit: validation is before mktemp, so no
+# controller directory or temp build is left behind.
+fake_noexec=$scratch/fake-spawn-gate-0644
+printf 'not executable\n' >"$fake_noexec"
+chmod 0644 "$fake_noexec"
+gate_bad_mode_commit=$(commit GATE-BAD-MODE)
+set +e
+ctl build spawn "$git_dir" "$gate_bad_mode_commit" "$modules" "$fake_noexec" 2>"$scratch/err-gate-bad-mode"
+gate_bad_mode_status=$?
+set -e
+check "a 0644 regular file passed as the gate is refused" [ "$gate_bad_mode_status" -ne 0 ]
+check "the 0644 refusal names the regular-executable requirement" \
+  grep -q "regular executable file" "$scratch/err-gate-bad-mode"
+check "the 0644 refusal leaves no controller directory" [ ! -e "$dir/spawn-$gate_bad_mode_commit" ]
+check "the 0644 refusal leaves no temp build directory" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".spawn-$gate_bad_mode_commit.tmp.*" -print -quit)" ]
+gate_dir=$scratch/fake-gate-dir
+mkdir -p "$gate_dir"
+gate_bad_dir_commit=$(commit GATE-BAD-DIR)
+set +e
+ctl build spawn "$git_dir" "$gate_bad_dir_commit" "$modules" "$gate_dir" 2>"$scratch/err-gate-bad-dir"
+gate_bad_dir_status=$?
+set -e
+check "a directory passed as the gate is refused" [ "$gate_bad_dir_status" -ne 0 ]
+check "the directory refusal names the regular-executable requirement" \
+  grep -q "regular executable file" "$scratch/err-gate-bad-dir"
+check "the directory refusal leaves no controller directory" [ ! -e "$dir/spawn-$gate_bad_dir_commit" ]
+gate_missing_commit=$(commit GATE-MISSING)
+set +e
+ctl build spawn "$git_dir" "$gate_missing_commit" "$modules" "$scratch/does-not-exist-gate" \
+  2>"$scratch/err-gate-missing"
+gate_missing_status=$?
+set -e
+check "a missing gate path is refused" [ "$gate_missing_status" -ne 0 ]
+check "the missing-gate refusal names the regular-executable requirement" \
+  grep -q "regular executable file" "$scratch/err-gate-missing"
+check "the missing-gate refusal leaves no controller directory" [ ! -e "$dir/spawn-$gate_missing_commit" ]
 
 echo "== switch"
 ctl switch spawn "$A" 2>/dev/null
