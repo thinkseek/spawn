@@ -821,19 +821,21 @@ fn r5_p2_6_symlinked_parent_pin_dst_is_canonical() {
 #[test]
 #[allow(clippy::too_many_lines)] // host BwrapView prepare_launch FD-pin real-exec proof with tamper/verify
 fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
-    // Codex R5 P1-1 host half: `BwrapView::prepare_launch` (the spawn-host
-    // API that keeps live mask descriptors) must return a PreparedLaunch
-    // whose MaskFile slot is rewritten to
-    // `--perms 0444 --ro-bind-data <fd> <canonical-secret-dst>` and whose
-    // retained File is exactly that FD token. AFTER prepare_launch returns we
-    // unlink/replace the shared host mask source; the post-replace identity
-    // re-check fails closed, and the REAL nested bwrap still mounts the
-    // original empty 0444 inode at the engine-view secret destination and
-    // never sees the replacement marker.
+    // Codex R5 P1-1 host half (updated Codex R10 F1): `BwrapView::prepare_launch`
+    // (the spawn-host API over `spawn_sandbox::PreparedLaunch`) returns a
+    // PreparedLaunch whose MaskFile slot is rewritten to
+    // `--perms 0444 --ro-bind-data 3 <canonical-secret-dst>`; every mask
+    // window references the SAME deterministic child fd 3 opened once by the
+    // `/bin/sh` trampoline (`exec 3</dev/null`), and the parent process
+    // retains no mask descriptor (the prepare-time verification File is
+    // dropped). AFTER prepare_launch returns we unlink/replace the shared
+    // host mask source; the post-replace identity re-check fails closed, and
+    // the REAL nested bwrap still materializes the empty 0444 mask at the
+    // engine-view secret destination (byte-identical to the contracted empty
+    // mask) and never sees the replacement marker.
     use spawn_core::port::ViewedLaunch;
     use spawn_sandbox::PinnedMountKind;
     use std::ffi::OsString;
-    use std::os::fd::AsRawFd;
 
     let Some(bwrap) = r5_host_resolve_bwrap() else {
         eprintln!("R5_HOST_P1_1_SKIP: no executable bwrap found");
@@ -861,7 +863,27 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
         .prepare_launch(&launch)
         .expect("BwrapView::prepare_launch builds the FD-pinned command");
 
-    let args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
+    // R10 F1: inspect the spliced native argv in plan coordinates
+    // (`target_args`); `command()` is the `/bin/sh` trampoline whose args
+    // carry the extra `-c <script> _ <bwrap>` prefix.
+    assert_eq!(prepared.pinned_mask_count(), 1);
+    assert_eq!(
+        prepared.command().get_program(),
+        OsStr::new("/bin/sh"),
+        "a mask-bearing host launch runs through the POSIX trampoline"
+    );
+    let trampoline_script = prepared
+        .command()
+        .get_args()
+        .nth(1)
+        .expect("trampoline `-c <script>` argument")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        trampoline_script.contains("exec 3</dev/null"),
+        "the host trampoline opens the shared fd 3: {trampoline_script}"
+    );
+    let args: Vec<OsString> = prepared.target_args().to_vec();
     let window = args
         .windows(5)
         .find(|w| {
@@ -870,10 +892,15 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
                 && w[2] == OsStr::new("--ro-bind-data")
                 && w[4] == secret_canonical.as_os_str()
         })
-        .expect("host argv must carry --perms 0444 --ro-bind-data <fd> <canonical secret dst>");
+        .expect("host argv must carry --perms 0444 --ro-bind-data 3 <canonical secret dst>");
     let fd_token = window[3].clone();
+    assert_eq!(
+        fd_token,
+        OsStr::new("3"),
+        "R10 F1: the host mask window uses the shared deterministic fd token 3"
+    );
     eprintln!(
-        "R5_HOST_P1_1_RO_BIND_DATA_FD={}",
+        "R5_HOST_P1_1_RO_BIND_DATA_FD={} (shared trampoline fd)",
         fd_token.to_string_lossy()
     );
 
@@ -890,7 +917,11 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
     let mask_src = pin.src.clone();
     assert_eq!(pin.mode & 0o7777, 0o444);
 
-    // Tamper the shared host mask source only after the descriptor pin exists.
+    // Tamper the shared host mask source after prepare verified the pin.
+    // Under R10 the parent retains no mask descriptor; the child synthesizes
+    // the mask from the trampoline's shared fd 3 -> /dev/null (the MaskFile
+    // contract is an empty 0444 regular file), so the replacement marker
+    // cannot reach the sandbox. The identity re-check still fails closed.
     std::fs::remove_file(&mask_src).expect("unlink the shared host empty mask");
     std::fs::write(&mask_src, &marker).expect("replace the host mask path with a marker");
     assert_eq!(
@@ -904,21 +935,11 @@ fn r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec() {
         "post-replace host pin identity re-verification must fail closed: {recheck:?}"
     );
 
-    // R9 F6: the retained pinned Files stay owned by PreparedLaunch; the
-    // borrow accessor lets us assert the raw FD number embedded in the
-    // rewritten argv. The guarded spawn window clears FD_CLOEXEC only for the
-    // serialized clear->spawn->restore interval inside PreparedLaunch.
-    let files = prepared.pinned_files();
-    assert_eq!(
-        files.len(),
-        1,
-        "the single secret mask keeps exactly one pinned File"
-    );
-    assert_eq!(
-        fd_token.to_string_lossy().as_ref(),
-        files[0].as_raw_fd().to_string(),
-        "the argv FD token must name the retained pinned descriptor"
-    );
+    // R10 F1: PreparedLaunch no longer exposes retained mask Files — the
+    // prepare-time verification descriptor is dropped before return and the
+    // only child mask descriptor is the trampoline's shared fd 3 (asserted
+    // above as the argv token and script shape). The concurrent fd-leak
+    // stress in spawn-sandbox covers the parent-side invariant.
 
     // Append the workload after the native argv's trailing `--` via the
     // PreparedLaunch builder. `output()` configures stdin null and piped
@@ -1160,16 +1181,19 @@ fn r6_p2_6_exit_file_reaches_workload_real_exec() {
 #[test]
 #[allow(clippy::too_many_lines)] // full native-plan -> projected prepare -> FD token index-shift proof
 fn r6_p1_1_host_pin_argv_index_shifts_off_program_word() {
-    // Codex R6 P1-1 host half: `emit_mask_words` records each MaskFile pin's
-    // argv_index against the FULL native argv whose word 0 is the bwrap
-    // program. `execution_plan_from_native` removes that program word and
-    // subtracts one from every pin index so the unified
-    // `ExecutionPlan::prepare_launch` splices the exact slot in the projected
-    // argv. This test locks the shift arithmetic and the FD-token alignment
-    // through the public `BwrapView::prepare_launch` path (no spawn needed).
+    // Codex R6 P1-1 host half (updated Codex R10 F1): `emit_mask_words`
+    // records each MaskFile pin's argv_index against the FULL native argv
+    // whose word 0 is the bwrap program. `execution_plan_from_native`
+    // removes that program word and subtracts one from every pin index so
+    // the unified `ExecutionPlan::prepare_launch` splices the exact slot in
+    // the projected argv. This test locks the shift arithmetic and the
+    // R10 shared-fd-3 token alignment through the public
+    // `BwrapView::prepare_launch` path (no spawn needed). Coordinate
+    // inspection uses `PreparedLaunch::target_args`; the trampoline
+    // `command().get_args()` carries the extra `-c script _ <program>`
+    // prefix and is NOT in plan-argv coordinates.
     use spawn_core::port::ViewedLaunch;
     use spawn_sandbox::PinnedMountKind;
-    use std::os::fd::AsRawFd;
 
     let Some(bwrap) = r5_host_resolve_bwrap() else {
         eprintln!("R6_P1_1_HOST_SHIFT_SKIP: no executable bwrap found");
@@ -1222,11 +1246,18 @@ fn r6_p1_1_host_pin_argv_index_shifts_off_program_word() {
     assert_eq!(pair_position, native_index);
 
     // Public prepare path: projected argv drops the program word, the index
-    // shifts down by one, and the indexed splice installs the FD window.
+    // shifts down by one, and the indexed splice installs the R10 shared-fd
+    // window. Coordinates are read from target_args (plan-argv space).
     let prepared = view
         .prepare_launch(&launch)
         .expect("prepare_launch splices the shifted host pin slot");
-    let args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
+    assert_eq!(prepared.pinned_mask_count(), 1);
+    assert_eq!(
+        prepared.command().get_program(),
+        OsStr::new("/bin/sh"),
+        "the mask-bearing host launch uses the trampoline"
+    );
+    let args: Vec<OsString> = prepared.target_args().to_vec();
     let window_start = args
         .windows(5)
         .position(|w| {
@@ -1235,7 +1266,7 @@ fn r6_p1_1_host_pin_argv_index_shifts_off_program_word() {
                 && w[2] == OsStr::new("--ro-bind-data")
                 && w[4] == secret_canonical.as_os_str()
         })
-        .expect("the spliced host --perms 0444 --ro-bind-data <fd> <dst> window");
+        .expect("the spliced host --perms 0444 --ro-bind-data 3 <dst> window");
     assert_eq!(
         window_start,
         native_index - 1,
@@ -1243,17 +1274,18 @@ fn r6_p1_1_host_pin_argv_index_shifts_off_program_word() {
     );
     let window = &args[window_start..window_start + 5];
     let fd_token = window[3].clone();
-
-    let files = prepared.pinned_files();
     assert_eq!(
-        files.len(),
-        1,
-        "the single secret pin keeps one File descriptor"
+        fd_token,
+        OsStr::new("3"),
+        "R10 F1: the shifted host slot must use the shared fd token 3"
     );
-    assert_eq!(
-        fd_token.to_string_lossy().as_ref(),
-        files[0].as_raw_fd().to_string(),
-        "the spliced FD token must name the retained pin File"
+    assert!(
+        prepared
+            .command()
+            .get_args()
+            .nth(1)
+            .is_some_and(|script| script.to_string_lossy().contains("exec 3</dev/null")),
+        "the host trampoline script opens shared fd 3"
     );
     assert!(
         !args.windows(3).any(|w| {
