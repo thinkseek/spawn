@@ -737,6 +737,23 @@ enum Busy {
     Peer,
 }
 
+/// The JSON refusal a request handed to [`Refusals`] must be answered with.
+/// The receive loop never answers a request synchronously itself: every
+/// refusal (past-the-listener 403, stream-slot 503, bounded-queue 503) is
+/// queued with its reply class and answered on a bounded `serve-forbid`
+/// thread, so a sender that never finishes its body cannot pin the receive
+/// loop (R3 P1-3).
+#[derive(Debug, Clone, Copy)]
+enum RefusalReply {
+    /// The request did not come through this server's listener.
+    Forbidden403,
+    /// The bounded serve-request queue was full.
+    BusyQueue503,
+    /// The stream slot admission failed; `None`/[`Busy::All`] is the
+    /// global cap, [`Busy::Peer`] the per-address cap.
+    BusyStream503(Option<Busy>),
+}
+
 impl Slots {
     #[cfg(test)]
     fn new(limit: usize) -> Arc<Self> {
@@ -922,24 +939,20 @@ fn serve_requests_with_queue(
         // Whose request it is comes before any admission: one that did not
         // come through the listener takes no worker, no place in the queue
         // and no stream slot, and is told so (403) even with every one of
-        // those taken.
+        // those taken. The answer is produced on a Refusals thread, never
+        // synchronously on this loop (R3 P1-3).
         if shared.peers.client(&request).is_none() {
-            refusals.refuse(request);
+            refusals.refuse(request, RefusalReply::Forbidden403);
             continue;
         }
         if stream::is_stream(&request) {
             let taken = Slots::take_from(streams, shared.peer(&request).map(|peer| peer.ip()));
             let Ok(slot) = taken else {
-                let busy = json_response(
-                    503,
-                    &json!({ "error": match taken.err() {
-                        Some(Busy::Peer) => "busy: too many streams from this address",
-                        _ => "busy: too many streams at once",
-                    } }),
-                );
-                if let Err(error) = request.respond(busy) {
-                    eprintln!("serve: {error}");
-                }
+                // Off-loop 503: the refusal thread writes the exact existing
+                // busy body (per-address vs global) and owns the request's
+                // body drain, so the receive loop never blocks on a slow
+                // sender or answers a Request inline.
+                refusals.refuse(request, RefusalReply::BusyStream503(taken.err()));
                 continue;
             };
             let shared = Arc::clone(shared);
@@ -963,24 +976,38 @@ fn serve_requests_with_queue(
         // then spawn their own `serve-attach` session thread inside
         // `attach::handle_stream` (P1-2).
         if let Err(request) = queue.offer(request) {
-            let busy = json_response(503, &json!({ "error": "busy: too many requests at once" }));
-            if let Err(error) = request.respond(busy) {
-                eprintln!("serve: {error}");
-            }
+            // Queue full: answer the 503 off-loop on a Refusals thread with
+            // the same body as before instead of responding inline.
+            refusals.refuse(request, RefusalReply::BusyQueue503);
         }
     }
+}
+
+/// Build and send the JSON refusal for one [`RefusalReply`]. This is the
+/// single mapping from refusal class to the exact status/body the receive
+/// loop used to produce synchronously; the `Forbidden403` arm is shared with
+/// [`forbid_past_the_listener`] and the `handle` peer re-check.
+fn answer_refusal(request: Request, reply: RefusalReply) -> Result<(), String> {
+    let (status, message) = match reply {
+        RefusalReply::Forbidden403 => (403_u16, "forbidden: not through this server's listener"),
+        RefusalReply::BusyQueue503 => (503_u16, "busy: too many requests at once"),
+        RefusalReply::BusyStream503(Some(Busy::Peer)) => {
+            (503_u16, "busy: too many streams from this address")
+        }
+        RefusalReply::BusyStream503(Some(Busy::All) | None) => {
+            (503_u16, "busy: too many streams at once")
+        }
+    };
+    request
+        .respond(json_response(status, &json!({ "error": message })))
+        .map_err(|error| error.to_string())
 }
 
 /// The answer to a request that did not come through this server's
 /// listener (a process on this machine that reached tiny_http's loopback
 /// port itself, [`transport`]): 403, and nothing is served to it.
 fn forbid_past_the_listener(request: Request) -> Result<(), String> {
-    request
-        .respond(json_response(
-            403,
-            &json!({ "error": "forbidden: not through this server's listener" }),
-        ))
-        .map_err(|error| error.to_string())
+    answer_refusal(request, RefusalReply::Forbidden403)
 }
 
 /// How many requests past the listener are answered at once
@@ -1018,21 +1045,21 @@ struct RefusalQueue {
 
 #[derive(Default)]
 struct RefusalState {
-    waiting: VecDeque<Request>,
+    waiting: VecDeque<(Request, RefusalReply)>,
     closed: bool,
 }
 
 impl Refusals {
-    /// Hand `request` over to be answered 403 (struct doc). It is queued
-    /// first, so a thread that cannot be started leaves it waiting there,
-    /// never back on the caller's thread.
-    fn refuse(&mut self, request: Request) {
+    /// Hand `request` over to be answered with `reply` (struct doc). It is
+    /// queued first, so a thread that cannot be started leaves it waiting
+    /// there, never back on the caller's thread.
+    fn refuse(&mut self, request: Request, reply: RefusalReply) {
         self.queue
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .waiting
-            .push_back(request);
+            .push_back((request, reply));
         self.queue.cond.notify_one();
         if self.started < REFUSERS {
             let queue = Arc::clone(&self.queue);
@@ -1062,15 +1089,15 @@ impl Drop for Refusals {
 }
 
 impl RefusalQueue {
-    /// One refusing thread: the next request, answered, until the queue is
-    /// closed and empty.
+    /// One refusing thread: the next request and its reply class, answered
+    /// until the queue is closed and empty.
     fn answer_all(&self) {
         loop {
-            let request = {
+            let (request, reply) = {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 loop {
-                    if let Some(request) = state.waiting.pop_front() {
-                        break request;
+                    if let Some(item) = state.waiting.pop_front() {
+                        break item;
                     }
                     if state.closed {
                         return;
@@ -1081,7 +1108,7 @@ impl RefusalQueue {
                         .unwrap_or_else(PoisonError::into_inner);
                 }
             };
-            if let Err(error) = forbid_past_the_listener(request) {
+            if let Err(error) = answer_refusal(request, reply) {
                 eprintln!("serve: {error}");
             }
         }
@@ -10974,7 +11001,7 @@ mod tests {
             waiting.push(owing_past(address));
             let request = server.recv().expect("a request");
             let handed = Instant::now();
-            refusals.refuse(request);
+            refusals.refuse(request, super::RefusalReply::Forbidden403);
             assert!(
                 handed.elapsed() < Duration::from_millis(500),
                 "handing a request over waited {:?}",

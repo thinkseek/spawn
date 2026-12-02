@@ -7,6 +7,7 @@
 //! digests, interrupt, and wait on both Spawn-managed and external/human terminals.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
@@ -55,10 +56,40 @@ const ATTACH_ERROR_TEXT_MAX_CHARS: usize = 256;
 /// Maximum chars kept from a JSON-RPC refusal `data.kind` token.
 const ATTACH_ERROR_KIND_MAX_CHARS: usize = 64;
 
-/// Truncate `text` to at most `max_chars` Unicode scalar values on a char
-/// boundary, appending an ASCII `...` marker when something was dropped.
+/// Escape the C0 control characters and DEL in a single-line attach text so
+/// that a terminal/engine reply embedded in a JSON error or a browser line
+/// cannot carry raw newlines, carriage returns, tabs or ESC sequences that
+/// forge log lines or terminal control. The common controls use their
+/// backslash escapes; every other control (and DEL) uses `\u00xx`. All other
+/// Unicode scalar values (including multi-byte UTF-8 and printable ASCII)
+/// pass through unchanged. The output is itself a single line with no raw
+/// control bytes.
+fn escape_single_line_controls(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other if (other as u32) < 0x20 || other == '\u{7f}' => {
+                let _ = write!(&mut escaped, "\\u{:04x}", other as u32);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// Redact credentials, escape line/control characters, then truncate to at
+/// most `max_chars` Unicode scalar values on a char boundary, appending an
+/// ASCII `...` marker when something was dropped. Bounding is applied to the
+/// ESCAPED form so an expanded control escape (`\u001b` is 6 chars) counts
+/// against the same budget and the returned text can never contain a raw
+/// control byte or an obvious credential.
 fn bounded_attach_text(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
+    let redacted = spawn_core::redact::redact(text);
+    let escaped = escape_single_line_controls(&redacted);
+    let mut chars = escaped.chars();
     let kept: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
         let mut bounded = kept;
@@ -1522,20 +1553,32 @@ impl AsFd for HerdrAttachStream {
     }
 }
 
-impl Drop for HerdrAttachStream {
-    fn drop(&mut self) {
-        // Detach at a clean wire-frame boundary. Any queued frame that was
-        // only partially written (the socket was non-blocking and `flush`
-        // returned WouldBlock) is completed with blocking writes first; the
-        // CLOSE frame is always queued AFTER the preceding frames, so it can
-        // never be appended in the middle of a CREDIT/DATA frame. All errors
-        // are ignored: closing the fd makes the core detach the viewer too.
-        let _ = self.stream.set_nonblocking(false);
-        if self.out_sent < self.outbound.len() {
-            let _ = self.stream.write_all(&self.outbound[self.out_sent..]);
-            self.outbound.clear();
-            self.out_sent = 0;
+impl HerdrAttachStream {
+    /// Blocking best-effort flush of the partially written outbound tail
+    /// during drop. The socket is switched to blocking mode by the caller.
+    /// Returns `true` when there was no unsent tail or the whole tail was
+    /// written (and the queue cursors were reset); returns `false` when the
+    /// write failed because the core end is gone. A failed tail means the
+    /// connection is dead and a subsequent WIRE_CLOSE write would be
+    /// pointless, so [`Drop`] skips it.
+    fn write_outbound_tail_blocking(&mut self) -> bool {
+        if self.out_sent >= self.outbound.len() {
+            return true;
         }
+        match self.stream.write_all(&self.outbound[self.out_sent..]) {
+            Ok(()) => {
+                self.outbound.clear();
+                self.out_sent = 0;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Write the detached WIRE_CLOSE frame once, best-effort, at the current
+    /// wire boundary (it is always a standalone 9-byte frame). Idempotent via
+    /// [`HerdrAttachStream::close_queued`].
+    fn write_wire_close_blocking(&mut self) {
         if self.close_queued {
             return;
         }
@@ -1545,6 +1588,25 @@ impl Drop for HerdrAttachStream {
         frame.push(WIRE_CLOSE);
         frame.extend_from_slice(&0_u32.to_le_bytes());
         let _ = self.stream.write_all(&frame);
+    }
+}
+
+impl Drop for HerdrAttachStream {
+    fn drop(&mut self) {
+        // Detach at a clean wire-frame boundary. Any queued frame that was
+        // only partially written (the socket was non-blocking and `flush`
+        // returned WouldBlock) is completed with blocking writes first; the
+        // CLOSE frame is always queued AFTER the preceding frames, so it can
+        // never be appended in the middle of a CREDIT/DATA frame. If the
+        // tail write fails (the core already closed the socket), skip the
+        // standalone CLOSE: the fd close detaches the viewer regardless.
+        // All errors are ignored.
+        let _ = self.stream.set_nonblocking(false);
+        let tail_ok = self.write_outbound_tail_blocking();
+        if !tail_ok || self.close_queued {
+            return;
+        }
+        self.write_wire_close_blocking();
     }
 }
 
@@ -3767,6 +3829,88 @@ time.sleep(30)
         assert_eq!(bounded.chars().count(), 13); // 10 kept chars + "..."
         assert!(bounded.ends_with("..."));
         assert!(bounded[..bounded.len() - 3].chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn bounded_attach_text_redacts_credentials_and_escapes_controls() {
+        // A credential header value is redacted before bounding; the secret
+        // material never reaches the bounded string and the marker is present.
+        let secret = "dXNlcjpwYXNzLXNlY3JldA";
+        let raw = format!("Authorization: Basic {secret}\nsecond line");
+        let bounded = bounded_attach_text(&raw, 256);
+        assert!(
+            !bounded.contains(secret),
+            "credential secret must be redacted: {bounded}"
+        );
+        assert!(
+            bounded.contains("[redacted]"),
+            "expected the redaction marker: {bounded}"
+        );
+        assert!(
+            bounded.contains("Authorization: Basic"),
+            "the scheme word stays while the value is redacted: {bounded}"
+        );
+
+        // The escaper turns raw line/control bytes into literal backslash
+        // sequences and leaves no C0/DEL scalar in the output.
+        let controls = "line1\nline2\r\n\ttab\x1b[31mred\x07\x7fend";
+        let escaped = escape_single_line_controls(controls);
+        assert!(
+            escaped.contains("line1\\nline2\\r\\n\\ttab"),
+            "newline/CR/tab escapes: {escaped:?}"
+        );
+        assert!(escaped.contains("\\u001b"), "ESC escape: {escaped:?}");
+        assert!(escaped.contains("\\u0007"), "BEL escape: {escaped:?}");
+        assert!(escaped.contains("\\u007f"), "DEL escape: {escaped:?}");
+        assert!(
+            !escaped.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}'),
+            "escaped text has no raw control bytes: {escaped:?}"
+        );
+        // Printable Unicode passes through unchanged.
+        assert_eq!(escape_single_line_controls("héllo → 终端"), "héllo → 终端");
+
+        // End-to-end bounding also yields a single control-free line.
+        let bounded_controls = bounded_attach_text(controls, 256);
+        assert!(!bounded_controls.contains('\n'));
+        assert!(!bounded_controls.contains('\r'));
+        assert!(!bounded_controls.contains('\u{1b}'));
+        assert!(bounded_controls.contains("\\n"));
+        assert!(bounded_controls.contains("\\u001b"));
+    }
+
+    #[test]
+    fn herdr_attach_stream_drop_skips_close_when_tail_write_fails() {
+        let (mut att, peer) = attach_stream_pair(32);
+
+        // Queue one CREDIT frame and simulate a flush that wrote only its
+        // first 3 bytes before WouldBlock (those bytes are already in the
+        // peer receive buffer; `out_sent` accounts for them).
+        att.queue_credit(0x1122_3344);
+        att.stream
+            .write_all(&att.outbound[..3])
+            .expect("write first 3 credit bytes");
+        att.out_sent = 3;
+        assert!(!att.close_queued);
+
+        // The core end vanishes: the blocking tail write fails with
+        // BrokenPipe. The extracted helper reports failure and must not arm
+        // close_queued (the standalone CLOSE is skipped on a dead socket).
+        drop(peer);
+        assert!(
+            !att.write_outbound_tail_blocking(),
+            "tail write to a closed peer must fail"
+        );
+        assert!(
+            !att.close_queued,
+            "CLOSE must not be queued after tail failure"
+        );
+        assert!(
+            att.out_sent < att.outbound.len(),
+            "tail remains for drop fallback"
+        );
+
+        // Dropping the stream runs the same guarded path and must not panic.
+        drop(att);
     }
 
     #[test]
