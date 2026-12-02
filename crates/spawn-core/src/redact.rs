@@ -74,6 +74,10 @@ pub fn redact_event(kind: &mut EventKind) {
         | EventKind::ExecutionEndStalled { error, .. }
         | EventKind::CommandFinished {
             error: Some(error), ..
+        }
+        | EventKind::ToolCompleted {
+            output_preview: Some(error),
+            ..
         } => clean(error),
         EventKind::ScreenObserved { evidence, .. } => clean(evidence),
         EventKind::ToolStarted {
@@ -1923,5 +1927,29 @@ mod tests {
             "a literal of a literal"
         );
         assert_eq!(super::safe_key(&key), literal);
+    }
+
+    #[test]
+    fn a_completed_tools_output_preview_is_redacted() {
+        let mut completed = EventKind::ToolCompleted {
+            tool_use_id: "tool_1".to_string(),
+            duration_ms: Some(12),
+            output_preview: Some(
+                "Authorization: Bearer topsecret_token_123456\nPGPASSWORD=s3cret_pw\nsk-0123456789abcdefghij"
+                    .to_string(),
+            ),
+        };
+        redact_event(&mut completed);
+        let EventKind::ToolCompleted {
+            output_preview: Some(preview),
+            ..
+        } = completed
+        else {
+            panic!("still ToolCompleted");
+        };
+        assert!(!preview.contains("topsecret_token_123456"), "{preview}");
+        assert!(!preview.contains("s3cret_pw"), "{preview}");
+        assert!(!preview.contains("sk-0123456789abcdefghij"), "{preview}");
+        assert!(preview.contains(REDACTED), "{preview}");
     }
 }

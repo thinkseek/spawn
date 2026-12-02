@@ -38,6 +38,7 @@ mod tests;
 pub use agy::agy_line;
 pub(crate) use claude::claude_version;
 pub use claude::{claude_line, claude_usage};
-pub use normalized::Normalized;
+pub use normalized::{MAX_OUTPUT_PREVIEW_CHARS, Normalized};
+pub(crate) use normalized::{output_preview_of, output_preview_str};
 pub use summary::{TOOL_SUMMARY_CHARS, tool_summary};
 pub use utc::utc_ms;
