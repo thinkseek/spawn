@@ -770,37 +770,6 @@ fn accepts_glued_colon_after(rest: &[u8]) -> bool {
         && !rest.starts_with(b"//")
 }
 
-/// Whether the token starting at `at` — the first byte AFTER an `@`
-/// (`bytes[at - 1] == b'@'`) — is the host side of a real URL authority:
-/// scanning backward to the token start (stopping at whitespace or a
-/// quote/angle bracket), the span contains a `scheme://` separator, and
-/// there is no `?` or `#` between the end of that separator and the `@`.
-/// A bare `@Name:port` in prose or at the start of text has no scheme
-/// authority and returns `false`, so its glued credential header is masked
-/// by [`headers`] rather than exempted as an authority `host:port`.
-fn in_url_authority(bytes: &[u8], at: usize) -> bool {
-    if at == 0 || bytes[at - 1] != b'@' {
-        return false;
-    }
-    // Walk back from the `@` (at - 1) to the first byte of the contiguous
-    // scheme/authority token.
-    let mut token_start = at - 1;
-    while token_start > 0 {
-        let prev = bytes[token_start - 1];
-        if prev.is_ascii_whitespace() || b"\"'<>".contains(&prev) {
-            break;
-        }
-        token_start -= 1;
-    }
-    // The span up to but excluding the `@` holds `scheme://userinfo`.
-    let span = &bytes[token_start..at - 1];
-    let Some(sep) = span.windows(3).position(|window| window == b"://") else {
-        return false;
-    };
-    let after_sep = &span[sep + 3..];
-    !after_sep.contains(&b'?') && !after_sep.contains(&b'#')
-}
-
 /// Whether a glued `Name:value` colon (no space or quote immediately after
 /// it) may be read as a credential header. The caller has already classified
 /// `name` (at `name_at`, ending at `colon_at`) as a credential header. The
@@ -811,10 +780,21 @@ fn in_url_authority(bytes: &[u8], at: usize) -> bool {
 ///   (`https://x-access-token:abc@github.com/o/r.git`);
 /// - a classified name immediately after `@` whose glued value is a port
 ///   (`https://u:demo@x-token:8443?mode=1`) is an authority `host:port`,
-///   but only when [`in_url_authority`] proves a real `scheme://`
-///   authority; a scheme-less `@X-Db-Password:123456?mode=1` is a glued
-///   header value and is masked.
-fn glued_credential_colon_ok(bytes: &[u8], name_at: usize, colon_at: usize) -> bool {
+///   but only when the single forward URL scan in [`headers`] recorded
+///   `authority_host_start == Some(name_at)` for a REAL
+///   `scheme://userinfo@` authority (the exact [`userinfo`] predicate, which
+///   rejects an `@` sitting after a path such as
+///   `https://example.test:8080/path/@X-Db-Password:123456`). A scheme-less
+///   `@X-Db-Password:123456?mode=1` has no recorded authority and is a
+///   glued header value and is masked. The tracked offset makes this check
+///   O(1) per glued colon; the old backward scan was O(N^2) on long
+///   `@name:1,` repeats.
+fn glued_credential_colon_ok(
+    bytes: &[u8],
+    name_at: usize,
+    colon_at: usize,
+    authority_host_start: Option<usize>,
+) -> bool {
     if name_at >= 3 && &bytes[name_at - 3..name_at] == b"://" {
         return false;
     }
@@ -823,12 +803,41 @@ fn glued_credential_colon_ok(bytes: &[u8], name_at: usize, colon_at: usize) -> b
     }
     if name_at > 0
         && bytes[name_at - 1] == b'@'
-        && in_url_authority(bytes, name_at)
+        && authority_host_start == Some(name_at)
         && is_port(&bytes[colon_at + 1..value_end(bytes, colon_at + 1, b"\"',;})]")])
     {
         return false;
     }
     true
+}
+
+/// Forward-scan authority tracker for the glued-colon gate. When `at` is the
+/// `:` of a `scheme://` separator, return the absolute offset of the first
+/// host byte after the LAST `@` in the scheme URL part — but only when that
+/// `@` is genuine userinfo under the exact [`userinfo`] predicate: no `/` in
+/// the pre-`@` span, or a `user:password` colon whose password is not a
+/// [`is_port`] shape (a `host:port` colon sitting after a path is rejected).
+/// Returns `None` when `at` is not a `://` separator or the authority is not
+/// real, so the caller keeps the most recent real authority. The single
+/// forward pass makes this O(N) overall; the old per-colon backward scan was
+/// O(N^2) on long `@name:1,` repeats.
+fn authority_host_start_at(bytes: &[u8], at: usize) -> Option<usize> {
+    if !bytes[at..].starts_with(b"://") {
+        return None;
+    }
+    let url_end = value_end(bytes, at + 3, b"?#\"'<>`");
+    let url_part = &bytes[at + 3..url_end];
+    let last_at = url_part.iter().rposition(|&b| b == b'@')?;
+    let userinfo_is_real = !url_part[..last_at].contains(&b'/')
+        || url_part[..last_at]
+            .iter()
+            .position(|&b| b == b':')
+            .is_some_and(|colon| {
+                !url_part[..colon].contains(&b'/')
+                    && colon + 1 < last_at
+                    && !is_port(&url_part[colon + 1..last_at])
+            });
+    userinfo_is_real.then_some(at + 3 + last_at + 1)
 }
 
 /// The LHS name of an adjacent assignment embedded in `second_tok`, if the
@@ -895,21 +904,42 @@ fn adjacent_assignment(
     adjacent_assignment_lhs(second_tok, bytes, second_end, opening_quote).is_some()
 }
 
+/// The trailing contiguous `[A-Za-z0-9_]+` identifier bytes of `lhs`. This
+/// is the EXACT slice [`assignments`] extracts as a name immediately before
+/// `=`: its `rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))`
+/// stops at the last `-`/other separator, so `bypass-mode` yields `mode`
+/// (not `bypass`), `API_KEY` yields `API_KEY`, and `X-Api-Key` yields `Key`.
+/// Testing only this suffix keeps a hyphenated non-credential compound such
+/// as `bypass-mode` (whose `bypass` contains the substring `PASS`) from being
+/// mistaken for a secret name.
+fn assignment_ident_suffix(lhs: &[u8]) -> &[u8] {
+    let start = lhs
+        .iter()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(0, |bad| bad + 1);
+    &lhs[start..]
+}
+
 /// Whether `second_tok` is an adjacent assignment whose LHS is itself a
-/// credential name (`API_KEY="sample"`, `--password=…` via the header
-/// classifier). Only credential-LHS assignments are a boundary for a
-/// SchemeCarrying credential: an arbitrary `lhs=rhs` such as
-/// `Custom proof=sample` is part of the scheme credential and is collapsed
-/// with the rest of the token, while a credential-named assignment is left
-/// for the [`assignments`]/[`headers`] pass that masks its value.
+/// credential name (`API_KEY="sample"`, `X-Api-Key=secret`,
+/// `--password=…` via the header classifier). Only credential-LHS
+/// assignments are a boundary for a SchemeCarrying credential: an arbitrary
+/// `lhs=rhs` such as `Custom proof=sample` or `Custom bypass-mode=sample`
+/// (the trailing ident suffix is `mode`, not a secret name) is part of the
+/// scheme credential and is collapsed with the rest of the token, while a
+/// credential-named assignment is left for the
+/// [`assignments`]/[`headers`] pass that masks its value.
 fn credential_name_assignment(
     bytes: &[u8],
     second_end: usize,
     second_tok: &[u8],
     opening_quote: Option<u8>,
 ) -> bool {
-    adjacent_assignment_lhs(second_tok, bytes, second_end, opening_quote)
-        .is_some_and(|lhs| secret_name(lhs) || classify_credential_header(lhs).is_some())
+    adjacent_assignment_lhs(second_tok, bytes, second_end, opening_quote).is_some_and(|lhs| {
+        classify_credential_header(lhs).is_some()
+            || (!assignment_ident_suffix(lhs).is_empty()
+                && secret_name(assignment_ident_suffix(lhs)))
+    })
 }
 
 /// Whether `second_tok` introduces another header marker, a URL or an
@@ -961,13 +991,19 @@ fn next_header_marker(bytes: &[u8], second_end: usize, second_tok: &[u8]) -> boo
 ///
 /// - the exact credential flags `-u` / `--user` / `--password` /
 ///   `--passwd` (the `flags` pass redacts their value, including the
-///   `admin:password` half after `-u`'s colon);
+///   `admin:password` half after `-u`'s colon), both as bare tokens and as
+///   the `name` half of a `--user=admin:…` / `-u=…` assignment;
 /// - a dash-prefixed `--name=value` assignment whose `name` (with or
 ///   without its leading dashes) is itself a credential name under
-///   [`classify_credential_header`] or [`secret_name`]
+///   [`classify_credential_header`] or whose trailing identifier suffix (the
+///   exact slice [`assignments`] inspects via
+///   [`assignment_ident_suffix`]) is a [`secret_name`]
 ///   (`--api-key=secret`, `--password=…`). A quoted value stops at the
 ///   quote in `header_value_end`, leaving `--password=` here, which still
-///   matches via `secret_name(b"password")`.
+///   matches via the exact `--password` name or `secret_name("password")`.
+///   Testing the suffix rather than the whole hyphenated name keeps
+///   `--bypass-mode=sample` (suffix `mode`; `bypass` merely contains
+///   `PASS`) a bearer credential the [`bearer`] pass masks whole.
 ///
 /// Every other dash-shaped token — including a `--abcdefgh1234` bearer
 /// secret or a bare `-abc` scheme credential — is NOT a flag and is masked
@@ -989,9 +1025,11 @@ fn is_credential_flag(tok: &[u8]) -> bool {
         }
         let bare = &name[bare_start..];
         if !bare.is_empty()
-            && (classify_credential_header(name).is_some()
+            && (matches!(name, b"-u" | b"--user" | b"--password" | b"--passwd")
+                || classify_credential_header(name).is_some()
                 || classify_credential_header(bare).is_some()
-                || secret_name(bare))
+                || (!assignment_ident_suffix(bare).is_empty()
+                    && secret_name(assignment_ident_suffix(bare))))
         {
             return true;
         }
@@ -1170,7 +1208,19 @@ fn headers(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
+    // Host start of the most recent REAL `scheme://userinfo@` authority
+    // found by this single forward pass. The predicate is the exact
+    // [`userinfo`] userinfo test (a `/` in the pre-`@` span means the `@`
+    // is inside a path, not userinfo), so a later glued `Name:port` at this
+    // offset is an authority `host:port` the [`userinfo`] pass owns.
+    // Host start of the most recent REAL `scheme://userinfo@` authority seen
+    // by this forward pass; the glued colon gate reads the recorded offset
+    // in O(1) via [`glued_credential_colon_ok`].
+    let mut authority_host_start: Option<usize> = None;
     while at < bytes.len() {
+        if let Some(host_start) = authority_host_start_at(bytes, at) {
+            authority_host_start = Some(host_start);
+        }
         let boundary = at == 0 || !word_byte(bytes[at - 1]);
         let name_len = bytes[at..]
             .iter()
@@ -1200,8 +1250,9 @@ fn headers(text: &str) -> String {
             let spaced = bytes
                 .get(start + 1)
                 .is_some_and(|byte| b" \t\"'".contains(byte));
-            let glued =
-                separator == Some(b':') && !spaced && glued_credential_colon_ok(bytes, at, start);
+            let glued = separator == Some(b':')
+                && !spaced
+                && glued_credential_colon_ok(bytes, at, start, authority_host_start);
             if separator == Some(b'=') || (separator == Some(b':') && (spaced || glued)) {
                 start += 1;
                 // Skip the whitespace/quote opening the value, remembering a
@@ -1218,54 +1269,17 @@ fn headers(text: &str) -> String {
                     }
                     start += 1;
                 }
-                // `start` is now `v_start`, the first value byte.
-                let end = match kind {
+                // `start` is now `v_start`, the first value byte. The
+                // SchemeCarrying arm may advance `start` past the scheme word
+                // to the credential token; the helper returns that adjusted
+                // start together with the collapse end.
+                let (start, end) = match kind {
                     CredentialHeader::SchemeCarrying => {
-                        // `Basic <credentials>` / `Bearer <token>` / a custom
-                        // scheme (`token …`): the scheme word stays. It is a
-                        // word of letters followed by one or more horizontal
-                        // spaces (`' '`/`'\t'`) and more value. A lone
-                        // all-letter token with no second token is the
-                        // credential and is masked whole.
-                        let word = bytes[start..]
-                            .iter()
-                            .take_while(|byte| byte.is_ascii_alphabetic())
-                            .count();
-                        if word > 0 {
-                            let scheme_end = start + word;
-                            let gaps = bytes[scheme_end..]
-                                .iter()
-                                .take_while(|byte| **byte == b' ' || **byte == b'\t')
-                                .count();
-                            if gaps > 0 {
-                                let cred_start = scheme_end + gaps;
-                                if bytes.get(cred_start).is_some_and(|byte| {
-                                    !byte.is_ascii_whitespace() && !b"\"',;})]".contains(byte)
-                                }) {
-                                    let cred_end = header_value_end(bytes, cred_start);
-                                    let cred_tok = &bytes[cred_start..cred_end];
-                                    // If the token after the gap is a CLI
-                                    // flag, another header/URL or an adjacent
-                                    // assignment, the alphabetic word is the
-                                    // lone credential: keep `start` on it and
-                                    // mask just that token; the boundary
-                                    // stays for its own pass. Otherwise the
-                                    // word is a scheme and `start` advances
-                                    // to the credential.
-                                    if !scheme_credential_is_boundary(
-                                        bytes,
-                                        cred_end,
-                                        cred_tok,
-                                        opening_quote,
-                                    ) {
-                                        start = cred_start;
-                                    }
-                                }
-                            }
-                        }
-                        header_value_end(bytes, start)
+                        scheme_carrying_span(bytes, start, opening_quote)
                     }
-                    CredentialHeader::BareValue => bare_value_end(bytes, start, opening_quote),
+                    CredentialHeader::BareValue => {
+                        (start, bare_value_end(bytes, start, opening_quote))
+                    }
                 };
                 if end > start && &bytes[start..end] != REDACTED.as_bytes() {
                     out.extend_from_slice(&bytes[at..start]);
@@ -1281,6 +1295,91 @@ fn headers(text: &str) -> String {
         at += step;
     }
     text_of(out)
+}
+
+/// Collapse span for a [`CredentialHeader::SchemeCarrying`] header value
+/// (`Basic <credentials>` / `Bearer <token>` / a custom `scheme …`).
+///
+/// The alphabetic word at `start` is the scheme when it is followed by one
+/// or more horizontal spaces and a non-marker second token; in that case the
+/// returned start advances to the credential token. If the token after the gap
+/// is itself a CLI flag, another header/URL or an adjacent assignment, the
+/// alphabetic word is the lone credential and `start` stays on it so the
+/// boundary pass owns the following marker.
+///
+/// The collapse end is usually [`header_value_end`]; but a SchemeCarrying
+/// credential can itself be a quoted auth parameter (`Custom proof="a b"`),
+/// where the ordinary end stops at the opening quote following a trailing
+/// `=` and would leave the quoted value (and any internal space) raw for the
+/// per-byte copy. The span is then extended through the matching closing
+/// quote (backslash escapes skipped), or to newline/EOF when no closing quote
+/// exists. The header's own opening quote (a JSON/shell value quote) and a
+/// quote followed by whitespace or a separator (a closing wrapper quote)
+/// are deliberately not extended.
+fn scheme_carrying_span(
+    bytes: &[u8],
+    mut start: usize,
+    opening_quote: Option<u8>,
+) -> (usize, usize) {
+    let word = bytes[start..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphabetic())
+        .count();
+    if word > 0 {
+        let scheme_end = start + word;
+        let gaps = bytes[scheme_end..]
+            .iter()
+            .take_while(|byte| **byte == b' ' || **byte == b'\t')
+            .count();
+        if gaps > 0 {
+            let cred_start = scheme_end + gaps;
+            if bytes
+                .get(cred_start)
+                .is_some_and(|byte| !byte.is_ascii_whitespace() && !b"\"',;})]".contains(byte))
+            {
+                let cred_end = header_value_end(bytes, cred_start);
+                let cred_tok = &bytes[cred_start..cred_end];
+                if !scheme_credential_is_boundary(bytes, cred_end, cred_tok, opening_quote) {
+                    start = cred_start;
+                }
+            }
+        }
+    }
+    let mut end = header_value_end(bytes, start);
+    if end > start
+        && bytes[end - 1] == b'='
+        && let Some(&quote) = bytes.get(end)
+        && (quote == b'"' || quote == b'\'')
+        && opening_quote != Some(quote)
+        && let Some(&next) = bytes.get(end + 1)
+        && !next.is_ascii_whitespace()
+        && !b",;})]".contains(&next)
+        && next != quote
+    {
+        let mut scan = end + 1;
+        let mut closing = None;
+        while scan < bytes.len() {
+            let byte = bytes[scan];
+            if byte == b'\n' {
+                break;
+            }
+            if byte == b'\\' {
+                // Skip the escape and the escaped byte.
+                scan = (scan + 2).min(bytes.len());
+                continue;
+            }
+            if byte == quote {
+                closing = Some(scan);
+                break;
+            }
+            scan += 1;
+        }
+        end = match closing {
+            Some(close) => close + 1,
+            None => scan,
+        };
+    }
+    (start, end)
 }
 
 /// `scheme://user:password@host`: the password goes, the user stays. A
@@ -1430,13 +1529,16 @@ fn flags(text: &str) -> String {
             let flag = &bytes[at..at + flag_len];
             let line = &lower[line_start..at];
             let next = |from: usize| -> Option<(usize, usize)> {
-                // The value gap may be spaces, tabs or an `=` separator;
-                // `value_end`/`token_end` already treat tab as whitespace,
-                // so omitting `b'\t'` here left `--password\thunter2`
-                // with a zero-length value and the raw secret survived.
+                // The value gap is spaces or an `=` separator only, matching
+                // `main`. A TAB is a field separator in TSV / `sort` output
+                // (`sort -u\tlogs:today`): accepting it here made the exact
+                // `-u` flag arm treat the next tab-separated field's
+                // `colon:value` as `-u`'s user:password and over-redact it.
+                // Tab-separated credential flags are not a supported shape;
+                // the bearer/header passes keep their own horizontal gaps.
                 let gap = bytes[from..]
                     .iter()
-                    .take_while(|byte| **byte == b' ' || **byte == b'\t' || **byte == b'=')
+                    .take_while(|byte| **byte == b' ' || **byte == b'=')
                     .count();
                 let start = from + gap;
                 let start =
