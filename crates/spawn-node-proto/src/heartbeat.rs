@@ -39,6 +39,173 @@ pub const MAX_UNREADY_REASONS: usize = 8;
 pub const MAX_MISUSED_PATHS: usize = 4;
 /// The node paths a `root_disk_misuse` may name (Go `proto.Path*`).
 pub const MISUSED_PATHS: [&str; 4] = ["agent_work_root", "cas", "tmpdir", "work_root"];
+/// Largest release/upgrade sequence: 2^53 − 1, matching the ledger's
+/// `c_max` numeric bound in `spawn_node_beat_valid`.
+pub const MAX_UPGRADE_SEQ: u64 = crate::codec::MAX_SAFE - 1;
+/// Most platform assets one release offer carries (the ledger setter allows 16).
+pub const MAX_RELEASE_ASSETS: usize = 16;
+/// Maximum release tag length (mirrors the ledger `tag` check).
+pub const MAX_RELEASE_TAG_LEN: usize = 64;
+/// The `sha256:` prefix of a content-addressed asset digest.
+pub const ASSET_DIGEST_PREFIX: &str = "sha256:";
+
+/// A node's auto-upgrade phase, as its latest beat reports it (issue #350).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradeState {
+    /// The node is fetching, verifying, staging or installing the offer.
+    Upgrading,
+    /// The upgrade failed and the node is back on (or staying on) the old build.
+    RolledBack,
+}
+
+/// The closed vocabulary of why an upgrade did not complete
+/// (spawn-node#26). The wire words are snake_case; [`UpgradeReason::human`]
+/// gives the exact fleet-visibility text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradeReason {
+    /// Fetching the release assets failed.
+    FetchFailed,
+    /// A checksum/signature verification failed.
+    VerifyFailed,
+    /// The new binary crashed repeatedly.
+    CrashLoop,
+    /// The upgrading node stopped beating within the 120 s window.
+    NoBeat,
+}
+
+impl UpgradeReason {
+    /// The wire word this reason serializes to.
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::FetchFailed => "fetch_failed",
+            Self::VerifyFailed => "verify_failed",
+            Self::CrashLoop => "crash_loop",
+            Self::NoBeat => "no_beat",
+        }
+    }
+
+    /// The exact human text used by `spawn node list`, `/api/nodes` and the
+    /// Web UI rollout line (`rolled back from <tag>: <text>`).
+    pub fn human(self) -> &'static str {
+        match self {
+            Self::FetchFailed => "fetch failed",
+            Self::VerifyFailed => "verify failed",
+            Self::CrashLoop => "crash loop",
+            Self::NoBeat => "no beat within 120 s",
+        }
+    }
+}
+
+/// A beat's optional `upgrade` block: the node's progress on release `seq`.
+/// Absent on older daemons; the ledger's `spawn_node_beat_valid` applies the
+/// same closed grammar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Upgrade {
+    /// The monotonic release sequence this upgrade belongs to
+    /// (`1..=[`MAX_UPGRADE_SEQ`]`).
+    pub seq: u64,
+    /// The node's current upgrade phase.
+    pub state: UpgradeState,
+    /// The target release's build SHA: 7 to 64 lowercase hex digits.
+    pub build_sha: String,
+    /// The closed failure reason. Required for
+    /// [`UpgradeState::RolledBack`]; optional while [`UpgradeState::Upgrading`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<UpgradeReason>,
+}
+
+impl Upgrade {
+    /// Strict shape and bounds, mirroring the ledger's beat validation.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !(1..=MAX_UPGRADE_SEQ).contains(&self.seq) {
+            return Err(Error::Body("upgrade.seq"));
+        }
+        if !is_build_sha(&self.build_sha) {
+            return Err(Error::Body("upgrade.build_sha"));
+        }
+        if self.state == UpgradeState::RolledBack && self.reason.is_none() {
+            return Err(Error::Body("upgrade.reason"));
+        }
+        Ok(())
+    }
+}
+
+/// The active fleet release carried in an Ack's optional `release` key
+/// (issue #350). The gateway copies the ledger answer verbatim; old nodes
+/// ignore the unknown key, and a missing key means no offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    /// The monotonic release sequence (never reused, even after `release off`).
+    pub seq: u64,
+    /// The release tag: an optional single leading `v` plus 1..=64 of
+    /// `[A-Za-z0-9._-]`.
+    pub tag: String,
+    /// The release's embedded commit SHA: 7 to 64 lowercase hex digits.
+    pub build_sha: String,
+    /// Platform key (`linux/amd64`, `linux/arm64`) to the staged asset
+    /// digest (`sha256:<64 lowercase hex>`), in ledger order.
+    pub assets: OrderedMap<String>,
+}
+
+impl Release {
+    /// Strict shape and bounds, mirroring `spawn_node_set_release`.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !(1..=MAX_UPGRADE_SEQ).contains(&self.seq) {
+            return Err(Error::Body("release.seq"));
+        }
+        if !is_release_tag(&self.tag) {
+            return Err(Error::Body("release.tag"));
+        }
+        if !is_build_sha(&self.build_sha) {
+            return Err(Error::Body("release.build_sha"));
+        }
+        if self.assets.is_empty() || self.assets.0.len() > MAX_RELEASE_ASSETS {
+            return Err(Error::Body("release.assets"));
+        }
+        for (platform, digest) in &self.assets.0 {
+            if !is_platform_key(platform) || !is_asset_digest(digest) {
+                return Err(Error::Body("release.assets"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `^v?[A-Za-z0-9._-]{1,64}$` with the optional leading `v` counted outside
+/// the 1..=64 body (mirrors the ledger tag check).
+fn is_release_tag(tag: &str) -> bool {
+    let body = tag.strip_prefix('v').unwrap_or(tag);
+    (1..=MAX_RELEASE_TAG_LEN).contains(&body.len())
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// `^[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,64}$`: a `GOOS/GOARCH` platform
+/// key such as `linux/amd64`. Splitting at the first slash and validating
+/// both tokens rejects extra slashes (a token may not contain `/`).
+fn is_platform_key(key: &str) -> bool {
+    let Some((os, arch)) = key.split_once('/') else {
+        return false;
+    };
+    let token = |part: &str| {
+        (1..=MAX_RELEASE_TAG_LEN).contains(&part.len())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    token(os) && token(arch)
+}
+
+/// `sha256:` followed by exactly 64 lowercase hex digits.
+fn is_asset_digest(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix(ASSET_DIGEST_PREFIX) else {
+        return false;
+    };
+    hex.len() == 64 && is_lower_hex(hex, 64)
+}
 
 /// The node's own wish (`state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +477,10 @@ pub struct Beat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Node paths on `/` that belong on a data disk.
     pub root_disk_misuse: Option<RootDiskMisuse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The node's auto-upgrade progress on the active release (issue #350);
+    /// absent on daemons that do not upgrade.
+    pub upgrade: Option<Upgrade>,
 }
 
 impl Beat {
@@ -365,6 +536,9 @@ impl Beat {
             .is_some_and(|version| !is_node_version(version))
         {
             return Err(Error::Body("node_version"));
+        }
+        if let Some(upgrade) = &self.upgrade {
+            upgrade.validate()?;
         }
         self.validate_hardware()
     }
@@ -500,6 +674,10 @@ pub struct Ack {
     pub grants: Vec<SignedGrant>,
     /// Whether the node should transition to [`NodeState::Draining`].
     pub drain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The active release the ledger offers this node (issue #350); absent
+    /// when no offer applies. Old nodes ignore the unknown key.
+    pub release: Option<Release>,
 }
 
 impl Ack {
@@ -511,6 +689,9 @@ impl Ack {
         }
         if ack.grants.len() > MAX_GRANTS_PER_ANSWER {
             return Err(Error::Body("grants"));
+        }
+        if let Some(release) = &ack.release {
+            release.validate()?;
         }
         Ok(ack)
     }
@@ -557,6 +738,7 @@ mod tests {
             ephemeral_ram_budget_bytes: None,
             disks: vec![],
             root_disk_misuse: None,
+            upgrade: None,
         }
     }
 
@@ -857,5 +1039,236 @@ mod tests {
         assert!(!bytes.windows(7).any(|w| w == b"\"phase\""));
         let parsed = Beat::parse(&bytes).unwrap();
         assert_eq!((parsed.leases.len(), parsed.disks.len()), (60, 0));
+    }
+
+    fn sample_release() -> Release {
+        Release {
+            seq: 1,
+            tag: "v0.7.0".into(),
+            build_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            assets: OrderedMap(vec![
+                ("linux/amd64".into(), format!("sha256:{}", "a".repeat(64))),
+                ("linux/arm64".into(), format!("sha256:{}", "b".repeat(64))),
+            ]),
+        }
+    }
+
+    const MIN_ACK_JSON: &str = r#"{"v":1,"server_time_ms":1,"next_beat_ms":30000,"lease_ttl_s":300,"need_spec":false,"drain":false}"#;
+
+    #[test]
+    fn upgrade_reason_wire_and_human_texts_are_exact() {
+        assert_eq!(UpgradeReason::FetchFailed.as_wire(), "fetch_failed");
+        assert_eq!(UpgradeReason::VerifyFailed.as_wire(), "verify_failed");
+        assert_eq!(UpgradeReason::CrashLoop.as_wire(), "crash_loop");
+        assert_eq!(UpgradeReason::NoBeat.as_wire(), "no_beat");
+        assert_eq!(UpgradeReason::FetchFailed.human(), "fetch failed");
+        assert_eq!(UpgradeReason::VerifyFailed.human(), "verify failed");
+        assert_eq!(UpgradeReason::CrashLoop.human(), "crash loop");
+        assert_eq!(UpgradeReason::NoBeat.human(), "no beat within 120 s");
+    }
+
+    #[test]
+    fn upgrade_roundtrips_snake_case_and_omits_absent_reason() {
+        let upgrading = Upgrade {
+            seq: 7,
+            state: UpgradeState::Upgrading,
+            build_sha: "abcdef0".into(),
+            reason: None,
+        };
+        let text = String::from_utf8(crate::json::to_vec(&upgrading)).unwrap();
+        assert!(text.contains(r#""state":"upgrading""#));
+        assert!(!text.contains("reason"));
+        let back: Upgrade = crate::json::parse(text.as_bytes()).unwrap();
+        assert_eq!(back, upgrading);
+        upgrading.validate().unwrap();
+
+        let rolled = Upgrade {
+            seq: 2,
+            state: UpgradeState::RolledBack,
+            build_sha: "0123456789abcdef".into(),
+            reason: Some(UpgradeReason::NoBeat),
+        };
+        let text = String::from_utf8(crate::json::to_vec(&rolled)).unwrap();
+        assert!(text.contains(r#""state":"rolled_back""#));
+        assert!(text.contains(r#""reason":"no_beat""#));
+        let back: Upgrade = crate::json::parse(text.as_bytes()).unwrap();
+        assert_eq!(back, rolled);
+        rolled.validate().unwrap();
+    }
+
+    #[test]
+    fn upgrade_validation_mirrors_the_ledger_grammar() {
+        let good = Upgrade {
+            seq: MAX_UPGRADE_SEQ,
+            state: UpgradeState::Upgrading,
+            build_sha: "0123456789abcdef".into(),
+            reason: None,
+        };
+        good.validate().unwrap();
+
+        let mut bad = good.clone();
+        bad.seq = 0;
+        assert!(bad.validate().is_err());
+        let mut bad = good.clone();
+        bad.seq = MAX_UPGRADE_SEQ + 1;
+        assert!(bad.validate().is_err());
+        let mut bad = good.clone();
+        bad.build_sha = "ZZZ".into();
+        assert!(bad.validate().is_err());
+        let mut bad = good.clone();
+        bad.build_sha = "abc".into();
+        assert!(bad.validate().is_err());
+
+        let mut rolled_no_reason = good.clone();
+        rolled_no_reason.state = UpgradeState::RolledBack;
+        rolled_no_reason.reason = None;
+        assert!(rolled_no_reason.validate().is_err());
+
+        let mut rolled = rolled_no_reason.clone();
+        rolled.reason = Some(UpgradeReason::FetchFailed);
+        rolled.validate().unwrap();
+    }
+
+    #[test]
+    fn beat_carries_upgrade_and_parse_rejects_invalid_blocks() {
+        let plain = beat(0);
+        let plain_text = String::from_utf8(plain.to_bytes().unwrap()).unwrap();
+        assert!(!plain_text.contains("upgrade"));
+
+        let mut with_upgrade = beat(0);
+        with_upgrade.upgrade = Some(Upgrade {
+            seq: 1,
+            state: UpgradeState::Upgrading,
+            build_sha: "0123456789abcdef".into(),
+            reason: None,
+        });
+        let bytes = with_upgrade.to_bytes().unwrap();
+        let parsed = Beat::parse(&bytes).unwrap();
+        assert_eq!(parsed.upgrade, with_upgrade.upgrade);
+
+        let mut bad = with_upgrade.clone();
+        bad.upgrade = Some(Upgrade {
+            seq: 1,
+            state: UpgradeState::RolledBack,
+            build_sha: "0123456789abcdef".into(),
+            reason: None,
+        });
+        assert!(Beat::parse(&bad.to_bytes().unwrap()).is_err());
+
+        // An unknown upgrade state word is a Shape error, not a silently
+        // accepted enum (the beat's own top-level state stays "active").
+        let bytes = with_upgrade.to_bytes().unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let mutated = text.replacen(
+            r#""upgrade":{"seq":1,"state":"upgrading""#,
+            r#""upgrade":{"seq":1,"state":"weird""#,
+            1,
+        );
+        assert_ne!(mutated, text);
+        assert!(matches!(
+            Beat::parse(mutated.as_bytes()),
+            Err(Error::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn release_roundtrips_preserving_asset_order() {
+        let release = sample_release();
+        release.validate().unwrap();
+        let text = String::from_utf8(crate::json::to_vec(&release)).unwrap();
+        let amd64_at = text.find("linux/amd64").unwrap();
+        let arm64_at = text.find("linux/arm64").unwrap();
+        assert!(amd64_at < arm64_at, "ledger asset order must survive");
+        let back: Release = crate::json::parse(text.as_bytes()).unwrap();
+        assert_eq!(back, release);
+    }
+
+    #[test]
+    fn release_validation_mirrors_the_ledger_setter() {
+        sample_release().validate().unwrap();
+
+        let mut bad = sample_release();
+        bad.tag = "bad tag!".into();
+        assert!(bad.validate().is_err(), "tag with space");
+
+        let mut bad = sample_release();
+        bad.tag = "a".repeat(65);
+        assert!(bad.validate().is_err(), "tag body over 64");
+
+        // The optional single lowercase `v` is outside the 64-char body,
+        // exactly like the SQL regex `^v?[A-Za-z0-9._-]{1,64}$`.
+        let mut long_v = sample_release();
+        long_v.tag = format!("v{}", "a".repeat(64));
+        long_v.validate().unwrap();
+        let mut too_long_v = sample_release();
+        too_long_v.tag = format!("v{}", "a".repeat(65));
+        assert!(too_long_v.validate().is_err());
+
+        let mut bad = sample_release();
+        bad.build_sha = "0".repeat(65);
+        assert!(bad.validate().is_err(), "build_sha over 64");
+
+        let mut bad = sample_release();
+        bad.assets = OrderedMap(vec![("linux".into(), format!("sha256:{}", "a".repeat(64)))]);
+        assert!(bad.validate().is_err(), "platform without slash");
+
+        let mut bad = sample_release();
+        bad.assets = OrderedMap(vec![(
+            "linux/amd64/extra".into(),
+            format!("sha256:{}", "a".repeat(64)),
+        )]);
+        assert!(bad.validate().is_err(), "platform with two slashes");
+
+        let mut bad = sample_release();
+        bad.assets = OrderedMap(vec![("linux/amd64".into(), "sha256:aaa".into())]);
+        assert!(bad.validate().is_err(), "short digest");
+
+        let mut bad = sample_release();
+        bad.assets = OrderedMap(vec![(
+            "linux/amd64".into(),
+            format!("sha256:{}", "A".repeat(64)),
+        )]);
+        assert!(bad.validate().is_err(), "uppercase digest hex");
+
+        let mut empty = sample_release();
+        empty.assets = OrderedMap(vec![]);
+        assert!(empty.validate().is_err(), "empty assets");
+
+        let mut too_many = sample_release();
+        too_many.assets = OrderedMap(
+            (0..=MAX_RELEASE_ASSETS)
+                .map(|n| {
+                    (
+                        format!("linux/arch{n}"),
+                        format!("sha256:{}", "a".repeat(64)),
+                    )
+                })
+                .collect(),
+        );
+        assert!(too_many.validate().is_err(), "17 assets");
+    }
+
+    #[test]
+    fn ack_without_release_omits_the_key_and_parses() {
+        let ack = Ack::parse(MIN_ACK_JSON.as_bytes()).unwrap();
+        assert_eq!(ack.release, None);
+        let text = String::from_utf8(ack.to_bytes()).unwrap();
+        assert!(!text.contains("release"));
+    }
+
+    #[test]
+    fn ack_carries_release_and_rejects_invalid_release() {
+        let release_json = String::from_utf8(crate::json::to_vec(&sample_release())).unwrap();
+        let ack_json = format!(
+            r#"{{"v":1,"server_time_ms":1,"next_beat_ms":30000,"lease_ttl_s":300,"need_spec":false,"drain":false,"release":{release_json}}}"#
+        );
+        let ack = Ack::parse(ack_json.as_bytes()).unwrap();
+        assert_eq!(ack.release.as_ref(), Some(&sample_release()));
+        // Re-serializing keeps the release key and its contents.
+        let again = Ack::parse(&ack.to_bytes()).unwrap();
+        assert_eq!(again.release, ack.release);
+
+        let bad = r#"{"v":1,"server_time_ms":1,"next_beat_ms":30000,"lease_ttl_s":300,"need_spec":false,"drain":false,"release":{"seq":0,"tag":"v1","build_sha":"0123456789abcdef","assets":{"linux/amd64":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#;
+        assert!(Ack::parse(bad.as_bytes()).is_err());
     }
 }

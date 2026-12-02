@@ -138,6 +138,8 @@ const MORE_USAGE: &str = concat!(
      spawn node drain|undrain|remove <name>\n       \
      spawn node enroll-token <name> [--cell <cell>] [--primary-pubkey <base64url> | --primary-pubkey-file <path>]\n       \
      spawn node revoke <name>\n       \
+     spawn node release <tag> [--dir <path>] [--build-sha <sha>]\n       \
+     spawn node release off\n       \
      spawn alerts --once [--json] [--since <90s|30m|2h|1d|ms>]\n       \
      spawn alerts --follow [--json] [--since <event id>]\n       \
      spawn alert judge <key> [<key>...] right|false|stale|duplicate\n       \

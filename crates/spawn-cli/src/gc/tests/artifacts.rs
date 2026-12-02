@@ -5,6 +5,8 @@
 use std::fs::{self, OpenOptions};
 use std::time::{Duration, SystemTime};
 
+use spawn_postgres::NodeRelease;
+
 use super::{
     ActiveRemoteJobRefs, TempDir, confirm_still_expired_before_delete, set_old_mtime,
     sweep_artifacts, write_file,
@@ -68,8 +70,17 @@ fn artifact_gc_fails_closed_without_db_and_preserves_active_jobs_and_digests() {
 
     // Fail-closed when active_refs is None (--disk-only / DB down).
     let mut warnings = Vec::new();
-    let skipped = sweep_artifacts(&art, &res, 7, true, None, SystemTime::now(), &mut warnings)
-        .expect("fail-closed");
+    let skipped = sweep_artifacts(
+        &art,
+        &res,
+        7,
+        true,
+        None,
+        None,
+        SystemTime::now(),
+        &mut warnings,
+    )
+    .expect("fail-closed");
     assert_eq!(skipped.skipped_reason.as_deref(), Some("db_unavailable"));
     assert!(art.join("sha256/bb").join(orphan_hex).exists());
     assert!(res.join("job-orphan-99.1").exists());
@@ -88,6 +99,7 @@ fn artifact_gc_fails_closed_without_db_and_preserves_active_jobs_and_digests() {
         7,
         true,
         Some(&active_refs),
+        None,
         SystemTime::now(),
         &mut warnings,
     )
@@ -142,4 +154,80 @@ fn confirm_still_expired_skips_blob_touched_after_scan() {
             .is_none(),
         "refreshed blob must not be unlinked"
     );
+}
+
+#[test]
+fn node_release_asset_blobs_are_protected_from_blob_gc() {
+    let tmp = TempDir::new("node_release_gc");
+    let art = tmp.0.join("node-artifacts");
+    let res = tmp.0.join("node-results");
+
+    let release_hex = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1";
+    let orphan_hex = "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2";
+
+    // Both blobs are far past the 7-day retention, so age alone would delete
+    // either one.
+    write_file(
+        &art.join("sha256/d1").join(release_hex),
+        b"spawn-node-linux-amd64-release-binary",
+        Some(30 * 86_400),
+    );
+    write_file(
+        &art.join("sha256/e2").join(orphan_hex),
+        b"orphan-blob",
+        Some(30 * 86_400),
+    );
+
+    let mut assets = std::collections::BTreeMap::new();
+    assets.insert("linux/amd64".to_string(), format!("sha256:{release_hex}"));
+    let release = NodeRelease {
+        seq: 7,
+        tag: "v0.8.0".to_string(),
+        build_sha: "0123456789abcdef".to_string(),
+        assets,
+        updated_at_ms: 1_764_000_000_000,
+    };
+    let job_refs = ActiveRemoteJobRefs::default();
+    let mut warnings = Vec::new();
+
+    let protected_sweep = sweep_artifacts(
+        &art,
+        &res,
+        7,
+        true,
+        Some(&job_refs),
+        Some(&release),
+        SystemTime::now(),
+        &mut warnings,
+    )
+    .expect("gc with release protection");
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    assert_eq!(
+        protected_sweep.pruned_artifacts,
+        vec![format!("sha256/e2/{orphan_hex}")]
+    );
+    assert!(
+        art.join("sha256/d1").join(release_hex).exists(),
+        "active release asset must survive GC"
+    );
+    assert!(!art.join("sha256/e2").join(orphan_hex).exists());
+
+    // Without the release row the same old blob is ordinary orphan content
+    // and is pruned — proving the survival above came from the ledger.
+    let unprotected_sweep = sweep_artifacts(
+        &art,
+        &res,
+        7,
+        true,
+        Some(&job_refs),
+        None,
+        SystemTime::now(),
+        &mut warnings,
+    )
+    .expect("gc without release protection");
+    assert_eq!(
+        unprotected_sweep.pruned_artifacts,
+        vec![format!("sha256/d1/{release_hex}")]
+    );
+    assert!(!art.join("sha256/d1").join(release_hex).exists());
 }

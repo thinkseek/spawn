@@ -947,6 +947,10 @@ pub struct NodeV1 {
     /// Filesystems discovered and reported in `beat.disks`, empty if unreported.
     #[serde(default)]
     pub disks: Vec<NodeDisk>,
+    /// The node's auto-upgrade progress from its last beat's `upgrade`
+    /// block (issue #350); `None` when the beat carries no well-formed one.
+    #[serde(default)]
+    pub upgrade: Option<NodeUpgrade>,
 }
 
 #[derive(Deserialize)]
@@ -1003,6 +1007,8 @@ struct RawNodeV1 {
     ephemeral_ram_budget_bytes: Option<u64>,
     #[serde(default)]
     disks: Vec<NodeDisk>,
+    #[serde(default)]
+    upgrade: Option<NodeUpgrade>,
 }
 
 impl TryFrom<RawNodeV1> for NodeV1 {
@@ -1054,6 +1060,7 @@ impl TryFrom<RawNodeV1> for NodeV1 {
             scratch_total_mb: raw.scratch_total_mb,
             ephemeral_ram_budget_bytes: raw.ephemeral_ram_budget_bytes,
             disks: raw.disks,
+            upgrade: raw.upgrade,
         })
     }
 }
@@ -1188,7 +1195,39 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
                     '[]'::jsonb)
              else '[]'::jsonb end,
         'root_disk_misuse',
-        coalesce(jsonb_typeof(n.beat -> 'root_disk_misuse') = 'object', false))";
+        coalesce(jsonb_typeof(n.beat -> 'root_disk_misuse') = 'object', false)
+    )
+    || jsonb_build_object(
+        'upgrade',
+        case when jsonb_typeof(n.beat -> 'upgrade') = 'object'
+              and jsonb_typeof(n.beat -> 'upgrade' -> 'seq') = 'number'
+              and (n.beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+              and ((n.beat -> 'upgrade' ->> 'seq')::numeric between 1 and 9007199254740991)
+              and jsonb_typeof(n.beat -> 'upgrade' -> 'state') = 'string'
+              and (n.beat -> 'upgrade' ->> 'state') in ('upgrading', 'rolled_back')
+              and jsonb_typeof(n.beat -> 'upgrade' -> 'build_sha') = 'string'
+              and (n.beat -> 'upgrade' ->> 'build_sha') ~ '^[0-9a-f]{7,64}$'
+              and (
+                    (n.beat -> 'upgrade' ->> 'state') = 'upgrading'
+                 or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string'
+                     and (n.beat -> 'upgrade' ->> 'reason')
+                         in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat'))
+              )
+              and (
+                    n.beat -> 'upgrade' -> 'reason' is null
+                 or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string'
+                     and (n.beat -> 'upgrade' ->> 'reason')
+                         in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat'))
+              )
+           then jsonb_build_object(
+                  'seq', (n.beat -> 'upgrade' ->> 'seq')::bigint,
+                  'state', n.beat -> 'upgrade' -> 'state',
+                  'build_sha', n.beat -> 'upgrade' -> 'build_sha',
+                  'reason', case when jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string'
+                                    and (n.beat -> 'upgrade' ->> 'reason')
+                                        in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')
+                               then n.beat -> 'upgrade' -> 'reason' end)
+        end)";
 
 /// `POST /node/v1/enroll`'s call: the token's digest, the node's new key,
 /// its boot id and its spec (hashed by the gateway).
@@ -1360,6 +1399,169 @@ impl Default for NodeFailoverPolicy {
             updated_at_ms: 0,
         }
     }
+}
+
+/// A node's auto-upgrade phase as its latest beat reports it (issue #350).
+/// The wire words are the protocol's closed vocabulary
+/// (`spawn_node_proto::heartbeat::UpgradeState`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeUpgradeState {
+    /// The node is fetching, verifying, staging or installing the offer.
+    Upgrading,
+    /// The upgrade failed and the node is back on (or staying on) the old build.
+    RolledBack,
+}
+
+/// The closed failure-reason vocabulary of a rolled-back upgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeUpgradeReason {
+    /// Fetching the release assets failed.
+    FetchFailed,
+    /// A checksum verification failed.
+    VerifyFailed,
+    /// The new binary crashed repeatedly.
+    CrashLoop,
+    /// The upgrading node stopped beating within the 120 s window.
+    NoBeat,
+}
+
+impl NodeUpgradeReason {
+    /// The snake-case wire word used in beats and the ledger.
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::FetchFailed => "fetch_failed",
+            Self::VerifyFailed => "verify_failed",
+            Self::CrashLoop => "crash_loop",
+            Self::NoBeat => "no_beat",
+        }
+    }
+
+    /// The exact human text for fleet visibility; `no_beat` expands to
+    /// `no beat within 120 s` (the brief's contract string).
+    pub fn human(self) -> &'static str {
+        match self {
+            Self::FetchFailed => "fetch failed",
+            Self::VerifyFailed => "verify failed",
+            Self::CrashLoop => "crash loop",
+            Self::NoBeat => "no beat within 120 s",
+        }
+    }
+}
+
+/// The strict projection of a beat's optional `upgrade` block:
+/// [`NODE_V1_BEAT_FIELDS`] cleans it with the same grammar as
+/// `spawn_node_beat_valid`, so a malformed block reads as `None`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeUpgrade {
+    /// The monotonic release sequence this upgrade belongs to.
+    pub seq: u64,
+    /// The node's current upgrade phase.
+    pub state: NodeUpgradeState,
+    /// The target release's build SHA (7..=64 lowercase hex).
+    pub build_sha: String,
+    /// The closed failure reason; the ledger requires one for `rolled_back`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<NodeUpgradeReason>,
+}
+
+/// The single active fleet release row (`spawn_node_release`, singleton
+/// `id = 1`), written only by the owner through `spawn_node_set_release`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRelease {
+    /// Monotonic sequence from `spawn_node_release_seq`; never reused,
+    /// even after `spawn_node_clear_release`.
+    pub seq: i64,
+    /// Release tag matching `^v?[A-Za-z0-9._-]{1,64}$`.
+    pub tag: String,
+    /// Release build SHA: 7..=64 lowercase hex.
+    pub build_sha: String,
+    /// Platform key (`linux/amd64`, `linux/arm64`) to
+    /// `sha256:<64 lowercase hex>` asset digest.
+    pub assets: BTreeMap<String, String>,
+    /// Epoch milliseconds of the last set.
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+impl NodeRelease {
+    /// The staged digest for a canonical platform key, e.g. `linux/amd64`.
+    pub fn platform_digest(&self, platform: &str) -> Option<&str> {
+        self.assets.get(platform).map(String::as_str)
+    }
+
+    /// Every referenced asset digest (`sha256:<hex>`), for GC protection.
+    pub fn asset_digests(&self) -> impl Iterator<Item = &str> {
+        self.assets.values().map(String::as_str)
+    }
+}
+
+/// Local validation of an owner release publish, mirroring
+/// `spawn_node_set_release` so the CLI fails before touching the ledger.
+fn validate_node_release_inputs(
+    tag: &str,
+    build_sha: &str,
+    assets: &BTreeMap<String, String>,
+) -> Result<(), StoreError> {
+    let tag_body = tag.strip_prefix('v').unwrap_or(tag);
+    let tag_ok = (1..=64).contains(&tag_body.len())
+        && tag_body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !tag_ok {
+        return Err(StoreError::Backend(format!(
+            "release tag {tag:?} must match ^v?[A-Za-z0-9._-]{{1,64}}$"
+        )));
+    }
+    let sha_ok = (7..=64).contains(&build_sha.len())
+        && build_sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+    if !sha_ok {
+        return Err(StoreError::Backend(
+            "release build_sha must be 7..=64 lowercase hex".to_string(),
+        ));
+    }
+    if !(1..=16).contains(&assets.len()) {
+        return Err(StoreError::Backend(
+            "release assets must contain 1..=16 platform entries".to_string(),
+        ));
+    }
+    let token_ok = |part: &str| {
+        (1..=64).contains(&part.len())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    for (platform, digest) in assets {
+        let mut parts = platform.split('/');
+        let (Some(os), Some(arch), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(StoreError::Backend(format!(
+                "release asset platform {platform:?} must be `os/arch`"
+            )));
+        };
+        if !token_ok(os) || !token_ok(arch) {
+            return Err(StoreError::Backend(format!(
+                "release asset platform {platform:?} has an invalid os/arch token"
+            )));
+        }
+        let Some(hex) = digest.strip_prefix("sha256:") else {
+            return Err(StoreError::Backend(format!(
+                "release asset {platform} digest must start with `sha256:`"
+            )));
+        };
+        let digest_ok = hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+        if !digest_ok {
+            return Err(StoreError::Backend(format!(
+                "release asset {platform} digest must be sha256:<64 lowercase hex>"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Closed outcome of judging a completed remote job as a host fault (`spawn_remote_job_fault`).
@@ -1733,6 +1935,48 @@ impl PostgresStore {
             "select spawn_node_set_failover_policy($1, $2, $3)",
             &[&lost_ms, &lease_ttl_ms, &grace_ms],
         )?)
+    }
+
+    /// Read the active node release ledger row (`id = 1`), or `None` when
+    /// the owner has never published one or has cleared it (`release off`).
+    pub fn node_release(&self) -> Result<Option<NodeRelease>, StoreError> {
+        self.query_opt_json(
+            "select jsonb_build_object('seq', seq, 'tag', tag, 'build_sha', build_sha, \
+             'assets', assets, 'updated_at_ms', updated_at_ms) \
+               from spawn_node_release where id = 1",
+            &[],
+        )?
+        .map(decode)
+        .transpose()
+    }
+
+    /// Publish or replace the active node release (owner only). Local
+    /// validation mirrors the SQL setter; `spawn_node_set_release` is the
+    /// authority and stamps the next monotonic sequence. The CLI stages all
+    /// asset bytes before calling this, so the ledger row is the last thing
+    /// that becomes visible.
+    pub fn set_node_release(
+        &self,
+        tag: &str,
+        build_sha: &str,
+        assets: &BTreeMap<String, String>,
+    ) -> Result<NodeRelease, StoreError> {
+        validate_node_release_inputs(tag, build_sha, assets)?;
+        let assets_json =
+            serde_json::to_value(assets).map_err(|error| StoreError::Backend(error.to_string()))?;
+        decode(self.query_json(
+            "select spawn_node_set_release($1, $2, $3)",
+            &[&tag, &build_sha, &assets_json],
+        )?)
+    }
+
+    /// Clear the active node release (owner only). Returns the cleared
+    /// row's sequence, or `None` when no row existed. The sequence itself is
+    /// never reset, so stale `rolled_back` beats cannot collide with a
+    /// future release of the same number.
+    pub fn clear_node_release(&self) -> Result<Option<i64>, StoreError> {
+        let value = self.query_json("select spawn_node_clear_release()", &[])?;
+        Ok(value.get("seq").and_then(Value::as_i64))
     }
 
     /// Queue a remote job (owner only). Returns its id.
