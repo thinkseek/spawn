@@ -153,7 +153,7 @@ const TRANSCRIPT_TAIL: u64 = 1 << 20;
 const FOR_OWNER: &str = "For the owner";
 
 /// Most `For the owner:` lines shown.
-const FOR_OWNER_ITEMS: usize = 10;
+pub(crate) const FOR_OWNER_ITEMS: usize = 10;
 
 /// `GET /api/attention`.
 pub(super) fn attention() -> Result<Value, String> {
@@ -889,6 +889,79 @@ fn screen_said(facts: &Facts, turn: Option<&Value>) -> Option<Said> {
     })
 }
 
+/// The supervisor's last `For the owner:` lines as plain words, newest
+/// first, each once, at most [`FOR_OWNER_ITEMS`]: the same words the
+/// `/api/attention` handler reads for its `supervisor.for_owner`
+/// ([`attention`]'s turn → [`transcript_tail`] → [`said`]; when the
+/// transcript tail cannot be read on this host, the screen tail stored
+/// with its latest judgement → [`screen_said`]), without the task,
+/// settled and `current` shaping the API adds. The coordinator view's
+/// `Already told the owner` section folds these so a fresh native session
+/// after a `handoff`, or a re-grounding after compaction, knows what the
+/// supervisor already told the owner (issue #423, Epic #426 M1).
+///
+/// Best effort only: a database, turn, facts or transcript read that
+/// fails, or facts that do not parse, yields an empty list, so
+/// [`crate::coord_view::CoordinatorView::read`] never fails because a
+/// transcript file is missing (the control plane may run on another host
+/// than the engine's). All line parsing stays in [`said`] /
+/// [`screen_said`] and their [`owner_lines`]; this helper only selects
+/// which of the two existing reads stands and projects the words, masking
+/// every projected line with [`spawn_core::redact::redact`] so raw
+/// transcript secrets never enter the context store or
+/// `spawn_commands.action`.
+pub(crate) fn supervisor_owner_lines(store: &spawn_postgres::PostgresStore) -> Vec<String> {
+    // The supervisor's facts are the same `dispatch_facts` rows the
+    // attention pass reads; parsed without the pass's `check` so a row
+    // the view does not need cannot empty the list on a strict check.
+    let supervisor = store
+        .dispatch_facts()
+        .ok()
+        .and_then(|raw| serde_json::from_value::<Vec<Facts>>(raw).ok())
+        .and_then(|rows| {
+            rows.into_iter()
+                .find(|facts| facts.session_id == SUPERVISOR_SESSION)
+        });
+    // A failed turn read is a null value, exactly as `attention`'s match
+    // sets `turn = Value::Null`; the screen fallback then has no turn time.
+    let turn = store.latest_turn(SUPERVISOR_SESSION).unwrap_or(Value::Null);
+    supervisor_owner_lines_from(&turn, supervisor.as_ref())
+}
+
+/// The selection [`supervisor_owner_lines`] makes from one turn value and
+/// the supervisor's facts: the transcript tail's [`said`] when its bytes
+/// can be read here, otherwise the judgement's screen tail
+/// ([`screen_said`]) — the same `said.or_else(screen)` choice as
+/// [`attention`], including not falling back when the transcript was read
+/// but carried no owner line.
+fn supervisor_owner_lines_from(turn: &Value, supervisor: Option<&Facts>) -> Vec<String> {
+    supervisor_owner_lines_select(
+        transcript_tail(turn).map(|bytes| said(&bytes)),
+        turn,
+        supervisor,
+    )
+}
+
+/// Pure selector behind [`supervisor_owner_lines_from`]: chooses the
+/// transcript's [`Said`] when readable, otherwise the judgement's
+/// [`screen_said`], and masks each projected line with
+/// [`spawn_core::redact::redact`] so unredacted secrets cannot reach the
+/// context store or `spawn_commands.action`.
+fn supervisor_owner_lines_select(
+    transcript_said: Option<Said>,
+    turn: &Value,
+    supervisor: Option<&Facts>,
+) -> Vec<String> {
+    let read =
+        transcript_said.or_else(|| supervisor.and_then(|facts| screen_said(facts, Some(turn))));
+    read.map_or_else(Vec::new, |said| {
+        said.for_owner
+            .into_iter()
+            .map(|(words, _at_ms)| spawn_core::redact::redact(&words))
+            .collect()
+    })
+}
+
 /// The words of a line the supervisor wrote for the owner: one that starts
 /// with [`FOR_OWNER`] and a colon, after any list marker, quote or emphasis
 /// (`- **For the owner:** ...`). Empty for a heading over a list.
@@ -1013,7 +1086,8 @@ fn line_time(line: &str) -> Option<i64> {
 mod tests {
     use super::{
         FOR_OWNER_ITEMS, answer, asks, for_owner, list_item, named_tasks, owner_lines, owner_note,
-        question, review_ask, said, screen_said, task_states, waiting_holds,
+        question, review_ask, said, screen_said, supervisor_owner_lines_from,
+        supervisor_owner_lines_select, task_states, waiting_holds,
     };
     use crate::deliver::Work;
     use crate::dispatch::{Escalation, Facts, Why, decide_with};
@@ -1568,6 +1642,145 @@ Baked for 41s · done 8:53 PM";
         bare["evidence"] = json!(null);
         let bare = facts(&row("session_supervisor", "agent_supervisor", &bare, NOW));
         assert!(screen_said(&bare, Some(&turn)).is_none());
+    }
+
+    /// Issue #423: the shared `supervisor_owner_lines` selection makes the
+    /// attention handler's `transcript tail → said`, else `screen_said`
+    /// choice and projects the lines to plain words. With no readable
+    /// transcript the screen tail stands in; a failed turn read (`Value::Null`,
+    /// as `attention` sets on `latest_turn` error) is the same; neither
+    /// source is an empty list rather than an error. The transcript parsing
+    /// itself is the `said` coverage in the tests above.
+    #[test]
+    fn supervisor_owner_lines_fall_back_to_the_screen_tail() {
+        let screen = "claude: For the owner:\n- first told line\n- second told line";
+        let mut observation = judged("WAITING", 0.66, true, 40);
+        observation["evidence"]["screen_tail"] = json!(screen);
+        let supervisor = facts(&row(
+            "session_supervisor",
+            "agent_supervisor",
+            &observation,
+            NOW - 60_000,
+        ));
+        // A turn naming a transcript this host cannot read (missing file and
+        // no terminal host in the test process): the screen stands in.
+        let turn = json!({"transcript": "/nonexistent/supervisor.jsonl",
+                          "workspace": "missing-workspace",
+                          "turn_ended_at_ms": NOW - 120_000});
+        assert_eq!(
+            supervisor_owner_lines_from(&turn, Some(&supervisor)),
+            vec![
+                "first told line".to_string(),
+                "second told line".to_string()
+            ]
+        );
+        // The turn read failed in the store: a null turn still lets the
+        // screen tail stand in (its time falls back to the judgement's).
+        assert_eq!(
+            supervisor_owner_lines_from(&Value::Null, Some(&supervisor)),
+            vec![
+                "first told line".to_string(),
+                "second told line".to_string()
+            ]
+        );
+        // No facts and no readable transcript: empty, never a panic.
+        assert!(supervisor_owner_lines_from(&Value::Null, None).is_empty());
+        // A screen tail with no owner lines projects to an empty list.
+        let quiet = "claude: Landed task 612; main is green. Nothing else is due.";
+        let mut observation = judged("WAITING", 0.66, true, 40);
+        observation["evidence"]["screen_tail"] = json!(quiet);
+        let quiet_supervisor = facts(&row(
+            "session_supervisor",
+            "agent_supervisor",
+            &observation,
+            NOW - 60_000,
+        ));
+        assert!(supervisor_owner_lines_from(&Value::Null, Some(&quiet_supervisor)).is_empty());
+    }
+
+    #[test]
+    fn supervisor_owner_lines_redact_credentials_from_transcript_and_screen() {
+        let mut fallback_observation = judged("WAITING", 0.66, true, 41);
+        fallback_observation["evidence"]["screen_tail"] =
+            json!("claude: For the owner: fallback line should not override transcript");
+        let screen_fallback = facts(&row(
+            "session_supervisor",
+            "agent_supervisor",
+            &fallback_observation,
+            NOW - 60_000,
+        ));
+        let transcript = [
+            line("user", &json!("status?"), "2026-11-06T10:00:00.000Z"),
+            line(
+                "assistant",
+                &json!(
+                    "For the owner: deploy ffc9fe7 after checks pass\n\
+                     For the owner: rotate token ghp_0123456789abcdefABCDEF0123 rejected\n\
+                     For the owner: auth failed for sk-ant-api03-AbCdEf0123456789xyz, retry"
+                ),
+                "2026-11-06T10:00:30.000Z",
+            ),
+        ]
+        .concat();
+        let projected = supervisor_owner_lines_select(
+            Some(said(transcript.as_bytes())),
+            &Value::Null,
+            Some(&screen_fallback),
+        );
+        assert_eq!(projected.len(), 3);
+        assert_eq!(
+            projected,
+            vec![
+                "auth failed for [redacted], retry",
+                "rotate token [redacted] rejected",
+                "deploy ffc9fe7 after checks pass",
+            ]
+        );
+        for line in &projected {
+            assert!(!line.contains("ghp_"), "{line}");
+            assert!(!line.contains("0123456789abcdefABCDEF0123"), "{line}");
+            assert!(!line.contains("sk-ant-"), "{line}");
+            assert!(!line.contains("AbCdEf0123456789xyz"), "{line}");
+            assert!(!line.contains("fallback line"), "{line}");
+        }
+        assert!(projected[0].contains("[redacted]"));
+        assert!(projected[1].contains("[redacted]"));
+
+        // A readable transcript without owner lines yields empty and does not
+        // fall back to `screen_said`.
+        let quiet_transcript = [
+            line("user", &json!("status?"), "2026-11-06T10:01:00.000Z"),
+            line(
+                "assistant",
+                &json!("All green; nothing for the owner."),
+                "2026-11-06T10:01:10.000Z",
+            ),
+        ]
+        .concat();
+        assert!(
+            supervisor_owner_lines_select(
+                Some(said(quiet_transcript.as_bytes())),
+                &Value::Null,
+                Some(&screen_fallback),
+            )
+            .is_empty()
+        );
+
+        // Screen-tail fallback also masks credentials in the projection.
+        let mut secret_observation = judged("WAITING", 0.66, true, 42);
+        secret_observation["evidence"]["screen_tail"] = json!(
+            "claude: For the owner: token ghp_0123456789abcdefABCDEF0123 expired in screen tail"
+        );
+        let screen_secret = facts(&row(
+            "session_supervisor",
+            "agent_supervisor",
+            &secret_observation,
+            NOW - 30_000,
+        ));
+        let from_screen = supervisor_owner_lines_from(&Value::Null, Some(&screen_secret));
+        assert_eq!(from_screen, vec!["token [redacted] expired in screen tail"]);
+        assert!(!from_screen[0].contains("ghp_"));
+        assert!(!from_screen[0].contains("0123456789abcdefABCDEF0123"));
     }
 
     /// PR #352 review: a turn that ended on an ordinary report, judged
