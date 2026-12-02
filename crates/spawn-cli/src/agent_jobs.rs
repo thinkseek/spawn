@@ -1717,9 +1717,15 @@ struct Fetch<'a> {
 /// only when git's words name the bundle's data ([`is_bundle_defect`]).
 /// Anything else (a bundle that cannot be opened, a hook, the mirror's
 /// disk or a lock), or a scratch ref that cannot be read back, is this
-/// host's trouble: a later pass.
+/// host's trouble: a later pass. All of it (the verify, the fetch, the
+/// reads and the probe's check of the base) runs under one hold of the
+/// mirror while it is a mirror of its own
+/// ([`crate::sources::hold_safe_mirror`]): a mirror that is not, or a lock
+/// that cannot be taken, is a later pass, before git runs.
 fn fetch_bundle(fetch: &Fetch<'_>, probes: &Path) -> Result<String, Stop> {
     let (mirror, head) = (fetch.mirror, fetch.head);
+    let _hold = crate::sources::hold_safe_mirror(Path::new(mirror))
+        .map_err(|error| Stop::Later(format!("fetch a bundle into {mirror}: {error}")))?;
     let file = fetch.bundle.to_string_lossy().to_string();
     let node = |evidence: &str, why: String| Stop::Fault(Failure::node(evidence, why));
     let unreadable = |what: &str, error: String| {

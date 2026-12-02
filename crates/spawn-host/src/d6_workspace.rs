@@ -5968,7 +5968,10 @@ fn verify_raw_entries_tracked(
 /// Remove, bottom-up, each empty directory under the directory `full`
 /// (`rel` in the tree) that a target has files below and none has a
 /// gitlink at: a parent an earlier write made for files it never wrote (a
-/// crash cut it short). Only `fs::remove_dir`, only of a directory found
+/// crash cut it short). A nested gitlink's directory a target also has
+/// files below (one target's gitlink, another's files) is gone through
+/// like any, its empty parents removed, and is itself kept even when that
+/// leaves it empty. Only `fs::remove_dir`, only of a directory found
 /// empty, and never through a link: a directory no target has anything
 /// below (untracked), an empty nested gitlink's, and `full` itself stay.
 fn prune_written_parents(
@@ -5996,11 +5999,14 @@ fn prune_written_parents(
                 .get(&child)
                 .is_some_and(|tracked| tracked.kind == TreeEntryKind::Gitlink)
         });
-        if !is_dir || !written || gitlink {
+        if !is_dir || !written {
             continue;
         }
         let path = entry.path();
         prune_written_parents(&path, &child, targets)?;
+        if gitlink {
+            continue;
+        }
         let empty = fs::read_dir(&path)
             .map_err(|err| failed("read", &path, err))?
             .next()
@@ -7573,6 +7579,113 @@ mod tests {
             } else {
                 assert_eq!(
                     fs::read_to_string(dir.join("sub/deep/file")).expect("the file"),
+                    "deep\n"
+                );
+            }
+            assert_eq!(store.fast_forward_marker("agent_gs").expect("read"), None);
+        }
+    }
+
+    /// A gitlink `sub` replaced by a nested gitlink `sub/nested` (a
+    /// fast-forward cut short, its marker the prior one), then by a file
+    /// deep below it (`sub/nested/deep/file`), cut short once the write
+    /// made `sub/nested/deep` and before the file: taken up again, the
+    /// empty parent is removed ([`prune_written_parents`] goes through the
+    /// nested gitlink's directory) and `sub/nested`, the prior target's
+    /// gitlink, is kept, even when a stray directory then refuses the
+    /// fast-forward; once it is gone, the fast-forward converges toward
+    /// the target, or toward a later one that drops `sub`.
+    #[test]
+    fn a_nested_gitlink_replaced_by_a_deep_file_cut_short_keeps_it_and_converges() {
+        for later in [false, true] {
+            let (_scratch, cas, _ledger, store, _clock) = test_workspace();
+            let (ws, dir, head, _files) = gitlink_and_files(&store, &cas);
+            let nested = upsert_as(
+                &cas,
+                &["sub", "nested"],
+                TreeEntryKind::Gitlink,
+                &[0xCD_u8; 20],
+            );
+            let tree = cas
+                .apply_mutations(
+                    &head.tree,
+                    &[
+                        TreeMutation::Remove {
+                            path: vec![b"sub".to_vec()],
+                        },
+                        nested,
+                    ],
+                )
+                .expect("the nested gitlink's tree");
+            let prior = branch_at_tree(&store, &cas, "gs_nested", tree, vec![head.id.clone()]);
+            let tree = cas
+                .apply_mutations(
+                    &prior.tree,
+                    &[
+                        TreeMutation::Remove {
+                            path: vec![b"sub".to_vec(), b"nested".to_vec()],
+                        },
+                        upsert(&cas, &["sub", "nested", "deep", "file"], b"deep\n"),
+                    ],
+                )
+                .expect("the deep file's tree");
+            let target =
+                branch_at_tree(&store, &cas, "gs_nested_deep", tree, vec![prior.id.clone()]);
+            let first = FastForward::over(&head, &prior, "r1".to_string(), None);
+            store
+                .write_fast_forward(
+                    "agent_gs",
+                    &FastForward::over(&head, &target, "r2".to_string(), Some(&first)),
+                )
+                .expect("marker");
+            fs::create_dir_all(dir.join("sub/nested/deep")).expect("the parent the write made");
+            fs::create_dir(dir.join("sub/stray")).expect("an untracked empty directory");
+            store.invalidate_stat_cache("agent_gs", Some(&dir));
+
+            let (name, goal) = if later {
+                let tree = cas
+                    .apply_mutations(
+                        &target.tree,
+                        &[
+                            TreeMutation::Remove {
+                                path: vec![b"sub".to_vec()],
+                            },
+                            upsert(&cas, &["c.txt"], b"c\n"),
+                        ],
+                    )
+                    .expect("the later target's tree");
+                let past = branch_at_tree(&store, &cas, "gs_later", tree, vec![target.id.clone()]);
+                ("gs_later", past)
+            } else {
+                ("gs_nested_deep", target)
+            };
+            let refused = store.fast_forward_branch("agent_gs", name, Some(&ws), &|| Ok(()));
+            assert!(
+                matches!(&refused, Err(WorkspaceError::Unavailable(message)) if message.contains("sub/stray")),
+                "{name}: {refused:?}"
+            );
+            assert!(!dir.join("sub/nested/deep").exists(), "{name}: pruned");
+            assert!(is_real_directory(&dir.join("sub/nested")), "{name}: kept");
+
+            fs::remove_dir(dir.join("sub/stray")).expect("the stray goes");
+            store.invalidate_stat_cache("agent_gs", Some(&dir));
+            assert!(
+                store
+                    .fast_forward_branch("agent_gs", name, Some(&ws), &|| Ok(()))
+                    .expect("taken up"),
+                "{name}"
+            );
+            let now = store
+                .branch_snapshot("agent_gs")
+                .expect("read")
+                .expect("head");
+            assert_eq!(now.id, goal.id, "{name}");
+            if later {
+                assert!(fs::symlink_metadata(dir.join("sub")).is_err(), "sub gone");
+                assert_eq!(fs::read_to_string(dir.join("c.txt")).expect("c"), "c\n");
+            } else {
+                assert_eq!(
+                    fs::read_to_string(dir.join("sub/nested/deep/file")).expect("the file"),
                     "deep\n"
                 );
             }

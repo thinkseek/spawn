@@ -674,7 +674,9 @@ fn d6_blocks(
     let main = main.git_oid.to_hex();
     let mirror_path = mirror.to_string_lossy();
     // In the mirror, which holds the candidate and all its history here: a
-    // D6 main it lacks is no ancestor of the candidate.
+    // D6 main it lacks is no ancestor of the candidate. Read only while it
+    // is a mirror of its own, held ([`sources::hold_safe_mirror`]).
+    let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
     let is_ancestor = |older: &str, newer: &str| {
         git(&[
             "--git-dir",
@@ -807,6 +809,10 @@ pub(super) fn land(
             println!("integrate: task {}: {reason}; judging again", task.id);
             return judged_again(store, task, (base, candidate), Some(reason.as_str()));
         }
+        // Pushed from only while the mirror is one of its own, held so no
+        // publication swaps it meanwhile ([`sources::hold_safe_mirror`]):
+        // a mirror that is not fails the pass, before git runs.
+        let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
         git(&[
             "--git-dir",
             &mirror_path,
@@ -828,15 +834,19 @@ pub(super) fn land(
         // its base without it. The fetch brings `now` into the mirror; one
         // that fails decides nothing this pass.
         sources::refresh(mirror, source)?;
-        let under_main = git(&[
-            "--git-dir",
-            &mirror_path,
-            "merge-base",
-            "--is-ancestor",
-            candidate,
-            &now,
-        ])
-        .is_ok();
+        // Read after the fetch, under a hold of its own.
+        let under_main = {
+            let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
+            git(&[
+                "--git-dir",
+                &mirror_path,
+                "merge-base",
+                "--is-ancestor",
+                candidate,
+                &now,
+            ])
+            .is_ok()
+        };
         if !under_main {
             println!(
                 "integrate: task {}: {branch} moved to {now}; judging again",
@@ -848,7 +858,10 @@ pub(super) fn land(
             "integrate: task {}: {candidate} is already under {branch} ({now})",
             task.id
         );
-    } else {
+    } else if let Ok(_hold) = sources::hold_safe_mirror(mirror) {
+        // The mirror's main follows the push only while it is a mirror of
+        // its own, held; as before, a mirror that does not follow decides
+        // nothing.
         let _ = git(&[
             "--git-dir",
             &mirror_path,
@@ -931,8 +944,15 @@ pub(super) fn foreign(
         ])
         .is_ok()
     };
+    // Read only while the mirror is one of its own, held
+    // ([`sources::hold_safe_mirror`]); the fetch takes a hold of its own,
+    // so this one ends before it, and is taken again after.
+    let hold_mirror = || sources::hold_safe_mirror(mirror).map_err(|error| error.to_string());
+    let mut held = hold_mirror()?;
     if !known(base) || !known(candidate) {
+        drop(held);
         sources::refresh(mirror, source)?;
+        held = hold_mirror()?;
         if !known(base) {
             return Ok(Some(format!(
                 "the base {base} is an unknown commit (in neither the commit map nor the source)"
@@ -951,6 +971,7 @@ pub(super) fn foreign(
         candidate,
     ])
     .is_ok();
+    drop(held);
     Ok((!descends)
         .then(|| format!("the candidate {candidate} does not descend from its base {base}")))
 }
