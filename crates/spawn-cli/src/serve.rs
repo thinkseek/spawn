@@ -6536,7 +6536,11 @@ fn events(query: &str) -> Result<Value, String> {
 /// `/api/scorecard?mission=&since=&until=`: exactly the JSON of `spawn
 /// scorecard --json` with the same flags (crate::scorecard), read through
 /// the reader login and from this server's own transcript archive
-/// (`SPAWN_WORKSPACE_ROOT`). An empty parameter is one not given.
+/// (`SPAWN_WORKSPACE_ROOT`). An empty parameter is one not given. Unlike the
+/// strict `spawn scorecard` CLI, a control plane with no
+/// `SPAWN_WORKSPACE_ROOT` (or one whose root has no `.transcripts`) answers
+/// 200 with an empty archive — `tokens_short: "window"`, null cost — rather
+/// than a 500: every Postgres-backed dimension still computes.
 fn scorecard(query: &str) -> Result<Value, String> {
     let given = |name: &str| -> Result<Option<String>, String> {
         parameter(query, name)
@@ -6553,12 +6557,12 @@ fn scorecard(query: &str) -> Result<Value, String> {
     };
     let store = open_store()?;
     let root = env_value("SPAWN_WORKSPACE_ROOT");
-    crate::scorecard::measure(&store, root.as_deref().map(Path::new), &asked).map_err(|failure| {
-        match failure {
+    crate::scorecard::measure_api(&store, root.as_deref().map(Path::new), &asked).map_err(
+        |failure| match failure {
             crate::scorecard::Failure::Request(error) => format!("{BAD_REQUEST}{error}"),
             crate::scorecard::Failure::Record(error) => error,
-        }
-    })
+        },
+    )
 }
 
 /// `/api/scorecard/fleet?window=24h|7d|30d|90d&until=<RFC 3339>`: how the
