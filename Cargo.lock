@@ -1058,6 +1058,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "spawn-sim"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "stringprep"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

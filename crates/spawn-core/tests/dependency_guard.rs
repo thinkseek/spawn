@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const NO_CRYPTO_NO_BASE64_CRATES: [&str; 7] = [
+const NO_CRYPTO_NO_BASE64_CRATES: [&str; 8] = [
     "spawn-core",
     "spawn-cas",
     "spawn-host",
@@ -18,6 +18,7 @@ const NO_CRYPTO_NO_BASE64_CRATES: [&str; 7] = [
     "spawn-codegraph",
     "spawn-jev",
     "spawn-check",
+    "spawn-sim",
 ];
 
 const BANNED_ALL: [&str; 8] = [
@@ -638,7 +639,7 @@ struct SafeCratePolicy {
     require_missing_docs: bool,
 }
 
-const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 14] = [
+const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 15] = [
     SafeCratePolicy {
         name: "spawn-core",
         entry_files: &["lib.rs"],
@@ -706,6 +707,11 @@ const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 14] = [
     },
     SafeCratePolicy {
         name: "spawn-eval",
+        entry_files: &["lib.rs", "main.rs"],
+        require_missing_docs: true,
+    },
+    SafeCratePolicy {
+        name: "spawn-sim",
         entry_files: &["lib.rs", "main.rs"],
         require_missing_docs: true,
     },
@@ -842,10 +848,10 @@ fn assert_safe_crate_policy(root: &Path, policy: &SafeCratePolicy) {
     }
 }
 
-/// Issue #98 boundary guard: all 13 safe workspace crates (library crates,
-/// `spawn-node-gateway` lib + bin, `spawn-hc`, and `spawn-cli`) declare
+/// Issue #98 boundary guard: every safe workspace crate (library crates,
+/// `spawn-node-gateway` lib + bin, `spawn-hc`, and `spawn-cli`) declares
 /// `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]` where required, and
-/// contain zero non-test `unsafe` tokens in `src/`.
+/// contains zero non-test `unsafe` tokens in `src/`.
 #[test]
 fn pure_crates_forbid_unsafe_code() {
     let root = repo_root();
