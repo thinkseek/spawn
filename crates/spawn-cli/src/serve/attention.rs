@@ -3505,18 +3505,42 @@ Baked for 41s · done 8:53 PM";
         assert_eq!(spawn_core::redact::redact(text), text);
     }
 
-    /// R6 acceptance for the QA-R5 tab carry-forward at the attention
-    /// boundary: `question()` redacts the full Said reply through the shared
-    /// `spawn_core::redact::redact` before the 16 KiB tail cap, so the
-    /// tab-separated `--password\thunter2` shape must project with the
-    /// secret gone and the exact tab gap preserved, and the projected text
-    /// must itself be a strict redaction fixed point.
+    /// R7 re-pin of the R6 tab projection test after the mandated P2#4
+    /// contract reversal: TAB is a TSV/`sort` field separator, so a
+    /// tab-separated credential flag is not consumed by `flags()` and a
+    /// `sort -u\tlogs:today` line reaches the question text byte-for-byte.
+    /// `question()` still projects the shared `spawn_core::redact::redact`
+    /// output exactly (redact-before-16KiB-tail) and the projection is a
+    /// strict redaction fixed point.
     #[test]
-    fn qa_r6_question_tab_separated_flag_value_is_redacted() {
+    fn qa_r7_question_tab_tsv_contract_projection() {
         let (rows, _work, _host) = situation();
         let supervisor = &rows[4];
         let observation = supervisor.observation.as_ref().expect("a judgement");
         let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+
+        // (a) A TSV/sort line with a tab-separated `-u` field survives
+        // question() unchanged, tab and `logs:today` field included.
+        let tsv = "sort -u\tlogs:today";
+        let said_tsv = super::Said {
+            reply: Some(tsv.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let q_tsv = question(supervisor, observation, &turn, Some(&said_tsv));
+        let text_tsv = q_tsv["text"].as_str().expect("text");
+        assert_eq!(
+            text_tsv, tsv,
+            "R7 TSV sort line must survive question(): {text_tsv:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text_tsv), text_tsv);
+
+        // (b) The R6 combined tab-flag reply follows the reverted contract:
+        // the X-Api-Key header value (including the collapsed `demo Bearer`
+        // span) is redacted by the headers pass, but the tab-separated
+        // `--password\thunter2` shape is not a supported flags gap and
+        // survives verbatim. question() must project redact() exactly.
         let reply = "X-Api-Key: demo Bearer --password\thunter2";
         let said = super::Said {
             reply: Some(reply.to_string()),
@@ -3524,20 +3548,108 @@ Baked for 41s · done 8:53 PM";
             for_owner: Vec::new(),
             current: 0,
         };
-        let question = question(supervisor, observation, &turn, Some(&said));
-        let text = question["text"].as_str().expect("text");
+        let q = question(supervisor, observation, &turn, Some(&said));
+        let text = q["text"].as_str().expect("text");
         let expected = spawn_core::redact::redact(reply);
         assert_eq!(
             text, expected,
-            "R6 question() must project the full redacted reply"
+            "R7 question() must project the full redacted reply"
+        );
+        assert_eq!(
+            text, "X-Api-Key: [redacted] --password\thunter2",
+            "R7 combined tab arrow rendering changed: {text:?}"
         );
         assert!(
-            !text.contains("hunter2"),
-            "R6 tab flag password leaked through question(): {text:?}"
+            text.contains("--password\thunter2"),
+            "R7 tab field must survive as a TSV separator: {text:?}"
         );
         assert!(
-            text.contains("--password\t[redacted]"),
-            "R6 tab gap rendering not preserved in question(): {text:?}"
+            !text.contains("demo"),
+            "header BareValue span must still collapse demo+Bearer: {text:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text), text);
+    }
+
+    /// R8 projection-layer check: the two R8 P1 shapes that travel through
+    /// supervisor question strings — the RFC 7235 comma-list `Digest`
+    /// challenge and the JSON-escaped `Custom proof=\"…\"` parameter —
+    /// project through the real `question()` path with the core redact
+    /// contract byte-exact and remain strict redaction fixed points.
+    #[test]
+    fn qa_r8_question_digest_escaped_projection() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+
+        let digest =
+            "Authorization: Digest username=\"Mufasa\", realm=\"test\", response=\"6629fae4\"";
+        let said_digest = super::Said {
+            reply: Some(digest.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let q_digest = question(supervisor, observation, &turn, Some(&said_digest));
+        let text_digest = q_digest["text"].as_str().expect("text");
+        assert_eq!(
+            text_digest, "Authorization: Digest [redacted]",
+            "R8 Digest comma-list projection changed: {text_digest:?}"
+        );
+        assert!(
+            !text_digest.contains("Mufasa") && !text_digest.contains("6629fae4"),
+            "R8 Digest secrets leaked through question(): {text_digest:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text_digest), text_digest);
+
+        let escaped = r#"{"Authorization":"Custom proof=\"sample\""}"#;
+        let said_escaped = super::Said {
+            reply: Some(escaped.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let q_escaped = question(supervisor, observation, &turn, Some(&said_escaped));
+        let text_escaped = q_escaped["text"].as_str().expect("text");
+        assert_eq!(
+            text_escaped, r#"{"Authorization":"Custom [redacted]"}"#,
+            "R8 escaped-quote JSON projection changed: {text_escaped:?}"
+        );
+        assert!(
+            !text_escaped.contains("sample"),
+            "R8 escaped param secret leaked through question(): {text_escaped:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text_escaped), text_escaped);
+    }
+
+    /// R9 projection-layer check for the backslash-parity P1: the k=3
+    /// embedded escaped quote (`left\\\"suffixSecrets`) must keep scanning
+    /// through the value and collapse the whole Custom parameter through the
+    /// real `question()` path, with the sibling JSON user key preserved and
+    /// the projection a strict redaction fixed point.
+    #[test]
+    fn qa_r9_question_backslash_parity_projection() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+
+        let parity = r#"{"Authorization":"Custom proof=\"left\\\"suffixSecrets\"","user":"u"}"#;
+        let said = super::Said {
+            reply: Some(parity.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let q = question(supervisor, observation, &turn, Some(&said));
+        let text = q["text"].as_str().expect("text");
+        assert_eq!(
+            text, r#"{"Authorization":"Custom [redacted]","user":"u"}"#,
+            "R9 k=3 backslash-parity projection changed: {text:?}"
+        );
+        assert!(
+            !text.contains("suffixSecrets") && !text.contains("left"),
+            "R9 parity secret leaked through question(): {text:?}"
         );
         assert_eq!(spawn_core::redact::redact(text), text);
     }

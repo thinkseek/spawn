@@ -4377,59 +4377,57 @@ mod tests {
     // R6 alignment refinements from the Round-6 work order.
     // ===================================================================
 
-    /// R6 Fix 5 + the QA-R5 adversarial carry-forward (evidence
-    /// /data01/t3-evidence/qa443-r5-qa/16-r5-tab-probe.log and
-    /// qa-r6-tab-flag-regression.snippet.rs): a tab is a valid gap between
-    /// a credential flag and its value. At 700eca1c the `flags()` value
-    /// gap closure accepted only space/`=`, so all seven shapes leaked the
-    /// raw value and were strict fixed points (idempotency alone cannot
-    /// catch a zero-length value span). R6 extends the gap to `\t` and the
-    /// exact gap bytes (space/tab order) are preserved in the rendering.
+    /// R7 re-pin of the R6 tab carry-forward after the mandated P2#4
+    /// contract reversal (author commit aac3f232, Codex R6 item): the
+    /// `flags()` value gap accepts only space/`=`, matching `main`. A TAB
+    /// is a TSV/`sort` field separator (`sort -u\tlogs:today`), so a
+    /// tab-separated credential flag is NOT a supported flag-value shape
+    /// and its fields survive byte-for-byte. In the old seven-case matrix
+    /// the combined `X-Api-Key: demo Bearer …` line still changes: the
+    /// headers BareValue collapse masks `demo Bearer` (the all-letter
+    /// first value plus the `Bearer` second token collapse into one span),
+    /// while the tab-separated `--password\thunter2` tail survives. Every
+    /// pin is an exact whole-pipeline rendering plus a strict fixed point.
     #[test]
-    fn qa_r6_tab_separated_credential_flag_value_is_redacted() {
-        let cases: &[(&str, &str, &[&str])] = &[
-            (
-                "--password\thunter2",
-                "--password\t[redacted]",
-                &["hunter2"],
-            ),
-            (
-                "--password \thunter2",
-                "--password \t[redacted]",
-                &["hunter2"],
-            ),
-            (
-                "--password\t hunter2",
-                "--password\t [redacted]",
-                &["hunter2"],
-            ),
-            (
-                "Bearer\t--password\thunter2",
-                "Bearer\t--password\t[redacted]",
-                &["hunter2"],
-            ),
+    fn qa_r7_tab_is_tsv_sort_separator_not_flag_gap() {
+        // (input, exact R7 rendering). Tab-separated flag shapes are
+        // intentionally NOT consumed by `flags()` under the reverted main
+        // contract; the raw tab fields are the pinned behavior.
+        let cases: &[(&str, &str)] = &[
+            ("--password\thunter2", "--password\thunter2"),
+            ("--password \thunter2", "--password \thunter2"),
+            ("--password\t hunter2", "--password\t hunter2"),
+            ("Bearer\t--password\thunter2", "Bearer\t--password\thunter2"),
             (
                 "X-Api-Key: demo Bearer --password\thunter2",
-                "X-Api-Key: [redacted] --password\t[redacted]",
-                &["hunter2", "demo"],
+                "X-Api-Key: [redacted] --password\thunter2",
             ),
-            (
-                "--passwd\tpw2secret",
-                "--passwd\t[redacted]",
-                &["pw2secret"],
-            ),
-            ("-u\tadmin:hunter2", "-u\tadmin:[redacted]", &["hunter2"]),
+            ("--passwd\tpw2secret", "--passwd\tpw2secret"),
+            ("-u\tadmin:hunter2", "-u\tadmin:hunter2"),
+            ("sort -u\tlogs:today", "sort -u\tlogs:today"),
         ];
-        for (input, expected, secrets) in cases {
+        for (input, expected) in cases {
             let once = redact(input);
-            assert_eq!(&once, *expected, "qa_r6 tab-flag arrow for {input:?}");
-            qa_443_assert_absent(&once, secrets, "qa_r6 tab-flag");
+            assert_eq!(&once, *expected, "qa_r7 tab/TSV arrow for {input:?}");
             assert_eq!(
                 redact(&once),
                 once,
-                "qa_r6 tab-flag idempotency for {input:?}: {once:?}"
+                "qa_r7 tab/TSV idempotency for {input:?}: {once:?}"
             );
         }
+        // Contract guards: the TSV sort line keeps its tab and its
+        // `logs:today` field; the unsupported tab flag keeps its secret
+        // field verbatim (the accepted R7 contract reversal). The revert is
+        // tab-specific: the space/`=` flag arms still redact exactly.
+        let sort_line = redact("sort -u\tlogs:today");
+        assert!(
+            sort_line.contains('\t'),
+            "TSV tab must survive: {sort_line:?}"
+        );
+        assert!(sort_line.contains("logs:today"));
+        assert_eq!(redact("--password\thunter2"), "--password\thunter2");
+        assert_eq!(redact("--password hunter2"), "--password [redacted]");
+        assert_eq!(redact("-u admin:hunter2"), "-u admin:[redacted]");
     }
 
     /// R6 Fix 1: the bearer and SchemeCarrying boundary sites now share the
@@ -4623,5 +4621,292 @@ mod tests {
                 "qa_r6 glued/authority idempotency for {input:?}: {once:?}"
             );
         }
+    }
+
+    // ===================================================================
+    // Independent QA Round-7 acceptance for PR #443, pinned production
+    // head aac3f232 ("R7 close Codex R6 flag-suffix, quoted-param and
+    // authority items"). Test-only additions: the two R6 tab pins are
+    // re-pinned to the reverted TSV contract as
+    // qa_r7_tab_is_tsv_sort_separator_not_flag_gap and the attention
+    // projection test qa_r7_question_tab_tsv_contract_projection; the
+    // compact R7 fix arrows and the linearity sanity bound follow. The
+    // R3/R4/R5/R6 suites above stay pinned and green.
+    // ===================================================================
+
+    /// R7 Codex R6 fix arrows (author commit aac3f232): the flag-name
+    /// suffix predicate must not mistake `bypass-mode` (whose whole name
+    /// contains `PASS`) for a credential flag; quoted SchemeCarrying auth
+    /// parameters must be collapsed through their closing quote; and an
+    /// `@name:secret` sitting in a URL PATH must be treated as a glued
+    /// credential header rather than a real authority. Every case pins the
+    /// exact whole-pipeline rendering, boundary-aware secret absence and
+    /// strict idempotency.
+    #[test]
+    fn qa_r7_codex_r6_final_contract_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            // P1#1: `--user=admin:sample` keeps the `admin:` user half and
+            // masks only the password after the colon via the `--user` arm's
+            // user:password split with the `=` value gap.
+            (
+                "Bearer --user=admin:sample",
+                "Bearer --user=admin:[redacted]",
+                &["sample"],
+            ),
+            // Shared predicate: a long `--`-shaped bearer secret that is
+            // not a credential flag is masked whole by the bearer pass.
+            (
+                "Bearer --abcdefgh1234",
+                "Bearer [redacted]",
+                &["--abcdefgh1234"],
+            ),
+            // P1#1 root cause: `--bypass-mode=sample` classifies through the
+            // trailing ident suffix `mode` (not the PASS-containing whole
+            // name), so it is not a credential flag and bearer collapses
+            // the entire token.
+            (
+                "Bearer --bypass-mode=sample",
+                "Bearer [redacted]",
+                &["sample", "bypass-mode"],
+            ),
+            // P1#2: a quoted auth parameter inside a SchemeCarrying span is
+            // collapsed through the matching closing quote.
+            (
+                "Authorization: Custom proof=\"sample\"",
+                "Authorization: Custom [redacted]",
+                &["sample"],
+            ),
+            // P2#1: an arbitrary hyphenated LHS whose trailing suffix is not
+            // a secret name is part of the scheme credential and collapses.
+            (
+                "Authorization: Custom bypass-mode=sample",
+                "Authorization: Custom [redacted]",
+                &["sample", "bypass-mode"],
+            ),
+            // P2#2/#3: the `@x-api-key:secret` sits after a path segment, so
+            // the forward authority tracker records no real authority and
+            // the glued header marker is masked; the URL prefix stays intact.
+            (
+                "http://example.test:8080/path/@x-api-key:secret",
+                "http://example.test:8080/path/@x-api-key:[redacted]",
+                &["secret"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r7 contract arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r7 contract");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r7 contract idempotency for {input:?}: {once:?}"
+            );
+        }
+    }
+
+    /// P2#2/#3 linearity sanity: the old per-glued-colon backward authority
+    /// scan was quadratic on repeated `@x-key:1,` markers. The R7 single
+    /// forward pass must stay linear and mask every marker. The bound is
+    /// deliberately generous for a contended debug test build; a quadratic
+    /// regression at N=20_000 would blow past it.
+    #[test]
+    fn qa_r7_repeated_glued_at_is_linear_time() {
+        let n = 20_000usize;
+        let input = "@x-key:1,".repeat(n);
+        let started = std::time::Instant::now();
+        let once = redact(&input);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "qa_r7 linearity bound exceeded: {elapsed:?} for {n} repeated markers"
+        );
+        let marker = "@x-key:[redacted],";
+        assert_eq!(
+            once.matches(marker).count(),
+            n,
+            "every repeated glued marker must render as one redacted marker"
+        );
+        assert!(!once.contains('1'), "glued value `1` survived: {once:?}");
+        assert_eq!(redact(&once), once, "qa_r7 linearity idempotency");
+    }
+
+    /// R8 Codex R7 P1 arrows (author commit 0f900300): escaped auth
+    /// parameters whose runtime bytes contain literal backslash+quote
+    /// (`name=\"value\"` inside JSON or a double-quoted shell argument),
+    /// the RFC 7235 comma-separated `Digest` parameter list collapsing to
+    /// one marker while a sibling JSON key is preserved, the unterminated
+    /// escaped-param trace where the outer wrapper quote/brace survive, and
+    /// the frozen `https://u:p@x-token:8443/path` authority fixed point
+    /// protected by the strictly O(N) authority scan's bracket balance.
+    /// Every row pins the exact whole-pipeline rendering, boundary-aware
+    /// secret absence and strict idempotence (`redact(redact(x)) == redact(x)`).
+    #[test]
+    fn qa_r8_codex_r7_p1_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            // R8 P1#1 trace 5: JSON-embedded Authorization with literal
+            // backslash-escaped quotes around the Custom proof parameter.
+            (
+                r#"{"Authorization":"Custom proof=\"sample\""}"#,
+                r#"{"Authorization":"Custom [redacted]"}"#,
+                &["sample", "proof"],
+            ),
+            // R8 P1#1 trace 6: the same escaped shape inside a double-quoted
+            // shell `-H` argument; the outer shell wrapper quote survives.
+            (
+                r#"curl -H "Authorization: Custom proof=\"sample\"""#,
+                r#"curl -H "Authorization: Custom [redacted]""#,
+                &["sample", "proof"],
+            ),
+            // R8 P1#1 trace 7: RFC 7235 comma list with three params; the
+            // whole Digest challenge collapses to scheme + one marker and
+            // every parameter name/value disappears.
+            (
+                "Authorization: Digest username=\"Mufasa\", realm=\"test\", response=\"6629fae4\"",
+                "Authorization: Digest [redacted]",
+                &[
+                    "Mufasa", "test", "6629fae4", "username", "realm", "response",
+                ],
+            ),
+            // R8 P1#1 trace 8: the comma list with escaped quotes inside a
+            // JSON string; the sibling `"user": "u"` key/value is preserved.
+            (
+                r#"{"Authorization": "Digest username=\"Mufasa\", realm=\"test\", response=\"6629fae4\"", "user": "u"}"#,
+                r#"{"Authorization": "Digest [redacted]", "user": "u"}"#,
+                &[
+                    "Mufasa", "test", "6629fae4", "username", "realm", "response",
+                ],
+            ),
+            // R8 P1#1 unterminated escaped parameter: the scan stops before
+            // the outer JSON wrapper quote, so the wrapper quote and brace
+            // survive while the param name/value collapse.
+            (
+                r#"{"Authorization":"Custom proof=\"unterminated"}"#,
+                r#"{"Authorization":"Custom [redacted]"}"#,
+                &["unterminated", "proof"],
+            ),
+            // R8 P1#2 frozen scheme-authority arrow: the userinfo password
+            // is masked while the `x-token:8443` host:port stays intact.
+            (
+                "https://u:p@x-token:8443/path",
+                "https://u:[redacted]@x-token:8443/path",
+                &["p"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r8 R7-P1 arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r8 R7-P1");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r8 strict idempotency for {input:?}: {once:?}"
+            );
+        }
+        // The literal fixed-point spelling from the R8 mandate must be a
+        // no-op under a second full pipeline pass (bracket-balance path).
+        let fixed = "https://u:[redacted]@x-token:8443/path";
+        assert_eq!(redact(fixed), fixed, "qa_r8 authority fixed point");
+    }
+
+    /// R8/R9 P1#2 linearity sanity for the repeated URL shape that drove the
+    /// quadratic old authority scan: `"https://u:p@h.test/,".repeat(5000)`
+    /// is ~100 KB and the old unbounded `value_end` scan visited O(N^2)
+    /// bytes from every `://`. The R8 bounded scan (R9 keeps the next-`://`
+    /// disjoint-span break and allows commas inside an authority) must finish
+    /// well inside the generous debug-contention bound. This is a TIMING
+    /// sanity only: the pre-existing `userinfo()` pass's greedy scan over a
+    /// comma-joined LIST of authorities is the separate Issue #459 follow-up
+    /// explicitly split out of PR #443, so the exact per-repeat expansion is
+    /// intentionally not pinned here. The output must still be a strict
+    /// redaction fixed point and must not contain the raw `u:p` userinfo
+    /// secret (assertions that stay valid both before and after the #459 fix).
+    #[test]
+    fn qa_r9_repeated_authority_url_is_linear_time() {
+        let n = 5_000usize;
+        let input = "https://u:p@h.test/,".repeat(n);
+        let started = std::time::Instant::now();
+        let once = redact(&input);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "qa_r9 URL linearity bound exceeded: {elapsed:?} for {n} repeated authorities"
+        );
+        assert!(
+            once.starts_with("https://u:[redacted]@h.test/,"),
+            "qa_r9 repeat probe must redact the leading authority: {once:?}"
+        );
+        assert!(!once.contains("u:p"), "raw userinfo password survived");
+        assert_eq!(redact(&once), once, "qa_r9 URL repeat idempotency");
+    }
+
+    /// R9 Codex R8 micro-patch arrows (author commit 8ae6c14f): (1) a
+    /// horizontal space before the comma in an RFC 7235 parameter list is
+    /// peeked so `username="u" , response=…` still collapses whole;
+    /// (2) empty quoted auth params (`realm=""`, including JSON-escaped
+    /// `realm=\"\"`) are real parameters and do not break the list;
+    /// (3) the escaped-quote scan counts the consecutive-backslash run with
+    /// k%4 parity — k=3 (`\\\"` embedded escaped quote) is skipped in-value
+    /// and k=5 (terminal `\\\\\"`) consumes the parameter close; (4) a comma
+    /// inside the URL userinfo password is legal in the authority scan so the
+    /// `x-token:8443` host:port exemption still fires. Every row pins the
+    /// exact whole-pipeline rendering, boundary-aware secret absence and
+    /// strict idempotence.
+    #[test]
+    fn qa_r9_codex_r8_items_arrows() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            // R9 #1a: horizontal whitespace before the comma between params.
+            (
+                "Authorization: Digest username=\"u\" , response=\"6629fae4\"",
+                "Authorization: Digest [redacted]",
+                &["6629fae4", "username", "response"],
+            ),
+            // R9 #1b: an empty quoted realm parameter in a plain header list.
+            (
+                "Authorization: Digest username=\"u\", realm=\"\", response=\"6629fae4\"",
+                "Authorization: Digest [redacted]",
+                &["6629fae4", "username", "realm", "response"],
+            ),
+            // R9 #1b + escaped list: an empty escaped realm inside a JSON
+            // string; the sibling `"user": "u"` key/value must survive.
+            (
+                r#"{"Authorization":"Custom realm=\"\", response=\"6629fae4\"","user":"u"}"#,
+                r#"{"Authorization":"Custom [redacted]","user":"u"}"#,
+                &["6629fae4", "realm", "response"],
+            ),
+            // R9 #2 k=3: three backslashes before an embedded quote
+            // (`left\\\"suffixSecrets`): that quote is an in-value escaped
+            // sequence, so scanning continues and the suffix collapses.
+            (
+                r#"{"Authorization":"Custom proof=\"left\\\"suffixSecrets\"","user":"u"}"#,
+                r#"{"Authorization":"Custom [redacted]","user":"u"}"#,
+                &["suffixSecrets", "left", "proof"],
+            ),
+            // R9 #2 k=5: five backslashes before the terminal parameter quote
+            // (`a\\\\\"`): k ≡ 1 (mod 4) consumes the run + quote as close.
+            (
+                r#"{"Authorization":"Custom proof=\"a\\\\\"","user":"u"}"#,
+                r#"{"Authorization":"Custom [redacted]","user":"u"}"#,
+                &[],
+            ),
+            // R9 #4: a comma inside the userinfo password; host:port intact.
+            (
+                "https://u:p,word@x-token:8443/path",
+                "https://u:[redacted]@x-token:8443/path",
+                &["word"],
+            ),
+        ];
+        for (input, expected, secrets) in cases {
+            let once = redact(input);
+            assert_eq!(&once, *expected, "qa_r9 R8-item arrow for {input:?}");
+            qa_443_assert_absent(&once, secrets, "qa_r9 R8-items");
+            assert_eq!(
+                redact(&once),
+                once,
+                "qa_r9 strict idempotency for {input:?}: {once:?}"
+            );
+        }
+        // The mandated marker URL is itself the strict fixed point.
+        let fixed = "https://u:[redacted]@x-token:8443/path";
+        assert_eq!(redact(fixed), fixed, "qa_r9 comma-password fixed point");
     }
 }
