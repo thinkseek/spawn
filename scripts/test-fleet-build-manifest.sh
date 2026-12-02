@@ -623,6 +623,42 @@ pbind_neg "non-empty report.consistency.invalid_paths rejected" \
   "$parity_dir/coverage-invalidpaths.json" "$parity_dir/landings.json" "$parity_dir/registry.json" \
   "staged feature-coverage.json failed schema"
 
+# R5 P1: collapsed excluded directory sentinels (".git/", "target/") carry a
+# single trailing "/" and must pass excluded_files validation alongside plain
+# excluded files, while malformed excluded paths and trailing-"/" paths in
+# unassociated_files remain rejected.
+jq -c '.report.excluded_files = [
+    {"path":".git/","rule_id":"excl-git","category":"vcs","reason":"git metadata"},
+    {"path":"target/","rule_id":"excl-target","category":"build-output","reason":"cargo target"},
+    {"path":"foo/bar.tmp","rule_id":"excl-tmp","category":"scratch","reason":"temp file"}
+  ] | .report.counts.total_seen = 6 | .report.counts.explicit_exclusions = 3' \
+  "$parity_dir/coverage.json" > "$parity_dir/coverage-excluded-dirs.json"
+out_excluded_ok="$root/out-excluded-dirs-r5"
+run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
+  --feature-coverage "$parity_dir/coverage-excluded-dirs.json" --feature-registry "$parity_dir/registry.json" \
+  --feature-landings "$parity_dir/landings.json" --out-dir "$out_excluded_ok"
+check "R5: excluded_files accepts .git/, target/ and regular excluded files (rc=0)" '[ "$rc" = 0 ]'
+check "R5: excluded_files build publishes valid SHA256SUMS" \
+  '(cd "$out_excluded_ok" && [ -f SHA256SUMS ] && sha256sum -c SHA256SUMS >/dev/null 2>&1)'
+
+for bad_excl in "/" ".git//" "./.git/" "../target/"; do
+  jq -c --arg p "$bad_excl" '.report.excluded_files = [
+      {"path":$p,"rule_id":"excl-bad","category":"vcs","reason":"bad sentinel"}
+    ] | .report.counts.total_seen = 4 | .report.counts.explicit_exclusions = 1' \
+    "$parity_dir/coverage.json" > "$parity_dir/coverage-bad-excl.json"
+  pbind_neg "malformed excluded_files path $bad_excl rejected" \
+    "$parity_dir/coverage-bad-excl.json" "$parity_dir/landings.json" "$parity_dir/registry.json" \
+    "staged feature-coverage.json failed schema"
+done
+
+jq -c '.report.unassociated_files = [
+    {"path":"dir/","tracked":true,"size_bytes":0,"reason":"bad dir","evidence":[],"suggested_features":[]}
+  ]' \
+  "$parity_dir/coverage.json" > "$parity_dir/coverage-unassoc-dir.json"
+pbind_neg "unassociated_files trailing-slash path dir/ remains rejected" \
+  "$parity_dir/coverage-unassoc-dir.json" "$parity_dir/landings.json" "$parity_dir/registry.json" \
+  "staged feature-coverage.json failed schema"
+
 # The committed release registry in this checkout must itself pass the R4
 # strict grammar and unique-id gate (the same predicate the packager runs).
 real_registry="$here/../docs/feature-map/registry.json"
