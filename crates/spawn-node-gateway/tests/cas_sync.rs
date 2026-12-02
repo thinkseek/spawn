@@ -5232,14 +5232,16 @@ fn build_recovery_candidates(owner: &PostgresStore) -> Vec<NodeCandidate> {
 
 /// Plans the cross-host failover to `to_node_id` and runs the owner-only
 /// `spawn_remote_job_recover` with a COMPLETE runtime-2 recovery spec (the
-/// SQL top-level jsonb merge replaces `inputs` wholesale).
+/// SQL top-level jsonb merge replaces `inputs` wholesale). The snapshot
+/// digest is carried by the durable checkpoint row the recover function
+/// embeds into the successor spec; it must NOT appear under `inputs`, where
+/// the R3 strict runtime-2 allowlist rejects unknown keys.
 fn plan_and_recover_to_node_b(
     owner: &PostgresStore,
     from_node_id: &str,
     to_node_id: &str,
     old_job: &str,
     new_job: &str,
-    snap_digest: &Digest,
 ) {
     let ckpt = owner
         .remote_job_latest_checkpoint(old_job)
@@ -5288,9 +5290,7 @@ fn plan_and_recover_to_node_b(
                     "prompt_mode": "oneshot",
                     "initial_prompt": "resume cross-host failover",
                     "model": "claude-opus-5-5",
-                    "turn_timeout_s": 900,
-                    // The checkpoint root the destination must reconstruct.
-                    "snapshot_digest": snap_digest.to_string()
+                    "turn_timeout_s": 900
                 }
             }),
         )
@@ -5402,14 +5402,7 @@ fn cross_host_minimal_bandwidth_failover_reconstructs_workspace_and_folds_usage(
     push_turn_usage(&h, &signer_a, &mut seq_a, job_a, "msg-a-1", (1_200, 340));
 
     let job_b = "agent-xhost-0002";
-    plan_and_recover_to_node_b(
-        &owner,
-        &signer_a.node_id,
-        &signer_b.node_id,
-        job_a,
-        job_b,
-        &snap_digest,
-    );
+    plan_and_recover_to_node_b(&owner, &signer_a.node_id, &signer_b.node_id, job_a, job_b);
 
     // Recovery fences A's epoch; all further A CAS operations are refused.
     client_a.seq = seq_a;

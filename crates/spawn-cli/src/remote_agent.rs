@@ -644,7 +644,14 @@ fn origin_health_for_job(
     nodes: &[NodeV1],
     origin_id: &str,
     progress: &RemoteJobProgress,
+    excluded_nodes: &[String],
 ) -> HostHealth {
+    // R3-3: an origin the old job already excludes (a prior host fault was
+    // recorded against it) is fenced from recovery: it can never be the
+    // HotAdopt/NativeResume host or the planner's implicit origin.
+    if excluded_nodes.iter().any(|id| id == origin_id) {
+        return HostHealth::Fenced;
+    }
     match nodes
         .iter()
         .find(|node| node.node_id.as_deref() == Some(origin_id))
@@ -672,6 +679,7 @@ fn origin_health_for_job(
 /// attendance binding. Every error here is returned BEFORE the SQL recover
 /// call; `spawn_remote_job_recover` repeats the cell/attendance check as the
 /// backstop and returns `ineligible_target` on any mismatch.
+#[allow(clippy::too_many_arguments)] // identity + cell/engine/attendance/exclusion context of one recovery
 fn resolve_explicit_recovery_target(
     nodes: &[NodeV1],
     wanted: &str,
@@ -680,6 +688,7 @@ fn resolve_explicit_recovery_target(
     engine: &str,
     attendance: Attendance<'_>,
     base_commit: Option<&str>,
+    excluded_nodes: &[String],
 ) -> Result<String, String> {
     let node = nodes
         .iter()
@@ -696,6 +705,19 @@ fn resolve_explicit_recovery_target(
         .node_id
         .clone()
         .ok_or_else(|| format!("target node {wanted:?} lacks a node id"))?;
+    // R3-3: a node the old job already excludes (a prior host fault appended
+    // it to `excluded_nodes`) is never an explicit recovery target. Refuse
+    // here, before any SQL/fence; `spawn_remote_job_recover` repeats the
+    // check and returns `ineligible_target` as the backstop.
+    if excluded_nodes
+        .iter()
+        .any(|excluded_id| excluded_id == &node_id)
+    {
+        return Err(format!(
+            "target node {wanted:?} ({node_id}) is excluded from recovery for job \
+             {old_job_id} after a prior host fault; refusing to recover onto it"
+        ));
+    }
     let candidate = node_v1_to_candidate(node, engine)
         .ok_or_else(|| format!("target node {wanted:?} has no parseable node spec"))?;
     let ranked = rank_nodes_for_agent(&[candidate], engine, attendance, base_commit, None);
@@ -709,24 +731,109 @@ fn resolve_explicit_recovery_target(
     Ok(node_id)
 }
 
-fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
-    let mut job_id: Option<String> = None;
-    let mut target_node: Option<String> = None;
-    let mut json_out = false;
+/// Parsed `spawn remote-agent recover` flags (R3-4: `--target-node` is read
+/// first by the orchestration seam).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecoverArgs {
+    pub(crate) job_id: Option<String>,
+    pub(crate) target_node: Option<String>,
+    pub(crate) json_out: bool,
+}
+
+pub(crate) fn parse_recover_args(args: &[String]) -> Result<RecoverArgs, String> {
+    let mut parsed = RecoverArgs::default();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--job-id" => job_id = Some(take_flag_value(&mut iter, "--job-id")?),
-            "--target-node" => target_node = Some(take_flag_value(&mut iter, "--target-node")?),
-            "--json" => json_out = true,
+            "--job-id" => parsed.job_id = Some(take_flag_value(&mut iter, "--job-id")?),
+            "--target-node" => {
+                parsed.target_node = Some(take_flag_value(&mut iter, "--target-node")?);
+            }
+            "--json" => parsed.json_out = true,
             other => return Err(format!("unknown flag {other:?}\n{USAGE}")),
         }
     }
-    let old_job_id = job_id.ok_or_else(|| format!("--job-id is required\n{USAGE}"))?;
+    Ok(parsed)
+}
+
+/// The observable result of [`recover_report`], asserted directly by the
+/// in-file ledger tests without capturing stdout.
+#[derive(Debug)]
+pub(crate) enum RecoverReport {
+    /// R3-4 Case A: a live leased terminal on the planned origin is
+    /// re-adopted in place. No SQL recover call, fence or successor row.
+    Adopted {
+        plan: RemoteRecoveryPlan,
+        old_job_id: String,
+        node_id: String,
+        lease_epoch: u64,
+        turn_seq: u64,
+    },
+    /// R3-4 Cases B/C/D: the SQL recover call committed a successor (or its
+    /// race dedup branch returned the canonical first successor). `outcome`
+    /// is the SQL JSON and carries the canonical target/plan.
+    Recovered {
+        plan: RemoteRecoveryPlan,
+        outcome: Value,
+        intended_target_id: String,
+    },
+    /// R3-5: the canonical successor already existed before planning; the
+    /// response is the canonical dedup JSON (target/plan read from the
+    /// successor row, so a retry naming another target stays canonical).
+    CanonicalDedup { response: Value },
+}
+
+/// Orchestration seam for `spawn remote-agent recover`. `run_recover` only
+/// parses flags and renders the report; the ledger tests call this directly.
+///
+/// Order (R3-4/R3-5): load old job -> Completed exact error -> early
+/// canonical-successor dedup -> checkpoint/health/planner -> resolve explicit
+/// target against the exclusion set -> Case A in-place adoption (no write) ->
+/// Case C same-host native resume -> Cases B/D cross-host failover SQL.
+#[allow(clippy::too_many_lines)] // the four R3 recovery cases are one ordered seam; each arm is documented
+pub(crate) fn recover_report(
+    store: &PostgresStore,
+    args: &RecoverArgs,
+) -> Result<RecoverReport, String> {
+    let old_job_id = args
+        .job_id
+        .clone()
+        .ok_or_else(|| format!("--job-id is required\n{USAGE}"))?;
     let old_job = store
         .remote_job(&old_job_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("remote job {old_job_id:?} not found"))?;
+
+    // R3-5: a job that already reached its successful terminal state is never
+    // recovered. The exact CLI error mirrors the SQL `already_succeeded`.
+    if matches!(old_job.progress, RemoteJobProgress::Completed { .. }) {
+        return Err("recover rejected: \"already_succeeded\"".to_string());
+    }
+
+    // R3-5: canonical successor first — before the checkpoint read, health
+    // classification, planning or explicit-target resolution. A retry with a
+    // different `--target-node` still reports the FIRST successor's pin/plan.
+    if let Some(existing) = store
+        .remote_job_recovery_successor(&old_job_id)
+        .map_err(|error| error.to_string())?
+    {
+        let ckpt_row = store
+            .remote_job_latest_checkpoint(&old_job_id)
+            .map_err(|error| error.to_string())?;
+        let checkpoint = serde_json::to_value(&ckpt_row).unwrap_or(Value::Null);
+        let response = json!({
+            "ok": true,
+            "dedup": true,
+            "old_job_id": old_job_id,
+            "new_job_id": existing.job_id,
+            "target_node_id": existing.spec.get("target_node_id").cloned().unwrap_or(Value::Null),
+            "fenced_epoch": old_job.lease_epoch,
+            "checkpoint": checkpoint,
+            "plan": existing.spec.get("recovery_plan").cloned().unwrap_or(Value::Null),
+        });
+        return Ok(RecoverReport::CanonicalDedup { response });
+    }
+
     let ckpt_row = store
         .remote_job_latest_checkpoint(&old_job_id)
         .map_err(|error| error.to_string())?;
@@ -740,13 +847,19 @@ fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
         None => Attendance::Unattended,
     };
     let nodes = store.nodes_v1().map_err(|error| error.to_string())?;
-    // R2-2: recovery stays inside the old job's exact cell. The ledger's
-    // grant scan only places a job on a node with `j.cell_id = n.cell_id`,
-    // so ranking another cell's nodes could only produce a target that never
-    // receives the successor's lease.
+    let excluded = &old_job.excluded_nodes;
+
+    // R2-2/R3-3: recovery stays inside the old job's exact cell and never
+    // ranks a node the old job already faulted on. The ledger's grant scan
+    // only places a job on a node with `j.cell_id = n.cell_id`.
     let cell_nodes: Vec<&NodeV1> = nodes
         .iter()
         .filter(|node| node.cell_id == old_job.cell_id)
+        .filter(|node| {
+            node.node_id
+                .as_deref()
+                .is_none_or(|id| !excluded.iter().any(|excluded_id| excluded_id == id))
+        })
         .collect();
     let candidates: Vec<NodeCandidate> = cell_nodes
         .iter()
@@ -759,8 +872,8 @@ fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
         .or_else(|| old_job.progress.node_id())
         .unwrap_or_default();
     // Health is read from the full node table (the origin row is unique by
-    // id); only the ranking candidates are cell-scoped above.
-    let origin_health = origin_health_for_job(&nodes, origin_id, &old_job.progress);
+    // id); only the ranking candidates are cell/exclusion-scoped above.
+    let origin_health = origin_health_for_job(&nodes, origin_id, &old_job.progress, excluded);
     let plan = plan_recovery(
         origin_id,
         origin_health,
@@ -770,8 +883,11 @@ fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
         attendance,
         old_job.base_commit.as_deref(),
     );
-    let chosen_target_id = if let Some(ref wanted) = target_node {
-        resolve_explicit_recovery_target(
+
+    // R3-4: parse/resolve the explicit target first; its exclusion, cell and
+    // eligibility gates all run BEFORE the SQL recover call.
+    let explicit_target_id = match args.target_node.as_deref() {
+        Some(wanted) => Some(resolve_explicit_recovery_target(
             &nodes,
             wanted,
             &old_job_id,
@@ -779,42 +895,272 @@ fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
             engine,
             attendance,
             old_job.base_commit.as_deref(),
-        )?
-    } else {
-        match &plan {
+            excluded,
+        )?),
+        None => None,
+    };
+
+    // R3-4 Case A: a live leased terminal on the planned origin is
+    // re-adopted in place — NO SQL, fence or successor. An explicit target
+    // naming the same node is the same adoption; naming another host
+    // overrides HotAdopt and falls through to Case B.
+    let hot_adopt = match &plan {
+        RemoteRecoveryPlan::SameHostHotAdopt {
+            node_id,
+            lease_epoch,
+            turn_seq,
+            ..
+        } if explicit_target_id
+            .as_deref()
+            .is_none_or(|target| target == node_id.as_str()) =>
+        {
+            Some((node_id.clone(), *lease_epoch, *turn_seq))
+        }
+        _ => None,
+    };
+    if let Some((node_id, lease_epoch, turn_seq)) = hot_adopt {
+        return Ok(RecoverReport::Adopted {
+            plan,
+            old_job_id,
+            node_id,
+            lease_epoch,
+            turn_seq,
+        });
+    }
+
+    // Case C: a non-leased attended/origin job with a native session resumes
+    // on the planned host. An explicit target equal to that host is the same
+    // resume; an override to another host falls through to Case D.
+    let native_resume = match &plan {
+        RemoteRecoveryPlan::SameHostNativeResume {
+            node_id,
+            resume_native_session_id,
+            ..
+        } if explicit_target_id
+            .as_deref()
+            .is_none_or(|target| target == node_id.as_str()) =>
+        {
+            Some((node_id.clone(), resume_native_session_id.clone()))
+        }
+        _ => None,
+    };
+    if let Some((host_node, native_session_id)) = native_resume {
+        let mut inputs = old_job
+            .spec
+            .get("inputs")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if let Some(object) = inputs.as_object_mut() {
+            object.insert("prompt_mode".to_string(), json!("resume"));
+            object.insert(
+                "resume_native_session_id".to_string(),
+                json!(native_session_id),
+            );
+        }
+        let rec_spec = json!({ "inputs": inputs, "recovery_plan": plan.clone() });
+        let new_job_id = next_job_id("agent-rec");
+        let outcome = store
+            .remote_job_recover(&old_job_id, &new_job_id, Some(&host_node), &rec_spec)
+            .map_err(|error| error.to_string())?;
+        if outcome["ok"] != true {
+            return Err(recover_rejected_error(&outcome));
+        }
+        return Ok(RecoverReport::Recovered {
+            plan,
+            outcome,
+            intended_target_id: host_node,
+        });
+    }
+
+    // Cases B/D: cross-host failover — the planner chose a
+    // CrossHostCheckpointFailover target, or an explicit target overrides a
+    // same-host plan / an Unrecoverable verdict.
+    let destination_id = match explicit_target_id.clone() {
+        Some(id) => id,
+        None => match &plan {
             RemoteRecoveryPlan::CrossHostCheckpointFailover { target, .. } => {
                 target.node_id.clone()
             }
-            RemoteRecoveryPlan::SameHostNativeResume { node_id, .. }
-            | RemoteRecoveryPlan::SameHostHotAdopt { node_id, .. } => node_id.clone(),
+            RemoteRecoveryPlan::SameHostHotAdopt { .. }
+            | RemoteRecoveryPlan::SameHostNativeResume { .. } => {
+                // The matching arms above handle the no-override same-host
+                // cases; an explicit override always arrives as `Some(id)`.
+                return Err("recovery plan did not select a cross-host destination".to_string());
+            }
             RemoteRecoveryPlan::Unrecoverable { reason } => {
                 return Err(format!("job {old_job_id} unrecoverable: {reason:?}"));
             }
-        }
+        },
     };
+
+    // Case B's explicit override from a HotAdopt arm may bypass the
+    // planner's digest check (HotAdopt returns before it); the cross-host
+    // plan and the SQL gate both need a syntactically valid durable digest.
+    let ckpt = ckpt_state.as_ref().ok_or_else(|| {
+        format!("job {old_job_id} has no durable checkpoint; cannot cross-host recover")
+    })?;
+    spawn_core::node_proto::cas_sync::check_sha256_digest(&ckpt.snapshot_digest).map_err(
+        |error| format!("checkpoint snapshot_digest is not a valid sha256 digest: {error}"),
+    )?;
+
+    let destination = nodes
+        .iter()
+        .find(|node| node.node_id.as_deref() == Some(destination_id.as_str()))
+        .ok_or_else(|| format!("resolved recovery target {destination_id:?} vanished"))?;
+    let cross_plan = cross_host_plan_for(ckpt, destination, old_job.base_commit.as_deref());
+
+    // Case D: a resume-shaped predecessor's native session is bound to the
+    // origin host; normalize the cloned inputs to the attendance-consistent
+    // fresh mode before the SQL runtime-2 contract gate.
+    let inputs =
+        normalize_cross_host_inputs(old_job.spec.get("inputs"), old_job.attended_on.is_some());
+    let rec_spec = json!({ "inputs": inputs, "recovery_plan": cross_plan.clone() });
     let new_job_id = next_job_id("agent-rec");
-    let rec_spec = json!({ "recovery_plan": plan });
     let outcome = store
-        .remote_job_recover(&old_job_id, &new_job_id, Some(&chosen_target_id), &rec_spec)
+        .remote_job_recover(&old_job_id, &new_job_id, Some(&destination_id), &rec_spec)
         .map_err(|error| error.to_string())?;
     if outcome["ok"] != true {
-        return Err(format!("recover rejected: {}", outcome["error"]));
+        return Err(recover_rejected_error(&outcome));
     }
-    // R2-5: a retried call after a lost response is deduped by SQL and
-    // returns the FIRST successor's id; print that canonical id rather than
-    // the fresh (unused) id we generated locally.
-    let reported_new_id = outcome["new_job_id"]
-        .as_str()
-        .unwrap_or(new_job_id.as_str());
-    if json_out {
-        println!("{}", json!({ "plan": plan, "recovery": outcome }));
-    } else if outcome["dedup"].as_bool().unwrap_or(false) {
-        println!(
-            "recovered {old_job_id} -> {reported_new_id} (dedup: existing successor) on \
-             {chosen_target_id}"
-        );
-    } else {
-        println!("recovered {old_job_id} -> {reported_new_id} on {chosen_target_id}");
+    Ok(RecoverReport::Recovered {
+        plan: cross_plan,
+        outcome,
+        intended_target_id: destination_id,
+    })
+}
+
+/// Build the canonical cross-host failover plan for a resolved destination
+/// from the latest durable checkpoint. `warm_hit` records whether the old
+/// job's base commit is already warm in the destination's cache.
+fn cross_host_plan_for(
+    ckpt: &RemoteCheckpointState,
+    destination: &NodeV1,
+    base_commit: Option<&str>,
+) -> RemoteRecoveryPlan {
+    let warm_hit =
+        base_commit.is_some_and(|base| destination.warm_bases.iter().any(|warm| warm == base));
+    RemoteRecoveryPlan::CrossHostCheckpointFailover {
+        target: RecoveryTarget {
+            node_id: destination.node_id.clone().unwrap_or_default(),
+            name: destination.name.clone(),
+            warm_hit,
+        },
+        snapshot_digest: ckpt.snapshot_digest.clone(),
+        tree_digest: ckpt.tree_digest.clone(),
+        context_bundle_digest: ckpt.context_bundle_digest.clone(),
+        transcript_tail_digest: ckpt.transcript_tail_digest.clone(),
+        turn_seq: ckpt.turn_seq,
+        summary: ckpt.summary.clone(),
+    }
+}
+
+/// R3-4 Case D: clone the old job's inputs for a cross-host successor and
+/// strip resume-only state. A predecessor in `prompt_mode = "resume"` carried
+/// an engine-native session id bound to the origin host; cross-host failover
+/// starts a fresh engine, so the mode resets to `interactive` for an attended
+/// binding and `oneshot` for an unattended one (the mode/attendance
+/// consistency `spawn_remote_agent_job_problem` enforces), and the session id
+/// is always removed. Non-resume inputs pass through apart from the defensive
+/// removal of a stray session id.
+fn normalize_cross_host_inputs(old_inputs: Option<&Value>, attended: bool) -> Value {
+    let mut inputs = old_inputs.cloned().unwrap_or_else(|| json!({}));
+    if let Some(object) = inputs.as_object_mut() {
+        if object.get("prompt_mode").and_then(Value::as_str) == Some("resume") {
+            object.insert(
+                "prompt_mode".to_string(),
+                json!(if attended { "interactive" } else { "oneshot" }),
+            );
+        }
+        object.remove("resume_native_session_id");
+    }
+    inputs
+}
+
+/// Render a failed SQL recover outcome as the CLI error. `bad_request` carries
+/// the runtime-2 predicate reason (`problem`); surface it so operators see
+/// which contract clause rejected the successor.
+fn recover_rejected_error(outcome: &Value) -> String {
+    match outcome.get("problem").and_then(Value::as_str) {
+        Some(problem) => format!("recover rejected: {} ({problem})", outcome["error"]),
+        None => format!("recover rejected: {}", outcome["error"]),
+    }
+}
+
+fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
+    let parsed = parse_recover_args(args)?;
+    let json_out = parsed.json_out;
+    match recover_report(store, &parsed)? {
+        RecoverReport::Adopted {
+            plan,
+            old_job_id,
+            node_id,
+            lease_epoch,
+            turn_seq,
+        } => {
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "plan": plan,
+                        "adopted": true,
+                        "job_id": old_job_id,
+                        "node_id": node_id,
+                        "lease_epoch": lease_epoch,
+                        "turn_seq": turn_seq,
+                    })
+                );
+            } else {
+                println!(
+                    "adopted {old_job_id} in place on {node_id} \
+                     (lease_epoch={lease_epoch}, turn_seq={turn_seq})"
+                );
+            }
+        }
+        RecoverReport::CanonicalDedup { response } => {
+            if json_out {
+                println!("{response}");
+            } else {
+                println!(
+                    "recovered {} -> {} (dedup: existing successor) on {}",
+                    response["old_job_id"].as_str().unwrap_or("?"),
+                    response["new_job_id"].as_str().unwrap_or("?"),
+                    response["target_node_id"].as_str().unwrap_or("control"),
+                );
+            }
+        }
+        RecoverReport::Recovered {
+            plan,
+            outcome,
+            intended_target_id,
+        } => {
+            let dedup = outcome["dedup"].as_bool().unwrap_or(false);
+            // R3-5 race branch: the SQL dedup answer carries the canonical
+            // successor's pin and embedded plan; never print the local plan
+            // or the locally generated id for it.
+            let reported_new_id = outcome["new_job_id"].as_str().unwrap_or("?");
+            let reported_target = outcome["target_node_id"]
+                .as_str()
+                .unwrap_or(&intended_target_id);
+            if json_out {
+                let plan_value = if dedup {
+                    outcome.get("recovery_plan").cloned().unwrap_or(Value::Null)
+                } else {
+                    serde_json::to_value(&plan).unwrap_or(Value::Null)
+                };
+                println!("{}", json!({ "plan": plan_value, "recovery": outcome }));
+            } else if dedup {
+                println!(
+                    "recovered {} -> {reported_new_id} (dedup: existing successor) on \
+                     {reported_target}",
+                    outcome["old_job_id"].as_str().unwrap_or("?")
+                );
+            } else {
+                println!(
+                    "recovered {} -> {reported_new_id} on {reported_target}",
+                    outcome["old_job_id"].as_str().unwrap_or("?")
+                );
+            }
+        }
     }
     Ok(0)
 }
@@ -2078,7 +2424,25 @@ mod tests {
             lease_expires_ms: 2,
         };
         assert_eq!(
-            super::origin_health_for_job(&nodes, &origin_id, &leased),
+            super::origin_health_for_job(&nodes, &origin_id, &leased, &[]),
+            HostHealth::Online {
+                terminal_alive: true
+            }
+        );
+        // R3-3: an excluded origin (a prior host fault) classifies Fenced
+        // even though the node row is active and the job is still Leased;
+        // a different excluded id does not affect this origin.
+        assert_eq!(
+            super::origin_health_for_job(
+                &nodes,
+                &origin_id,
+                &leased,
+                std::slice::from_ref(&origin_id)
+            ),
+            HostHealth::Fenced
+        );
+        assert_eq!(
+            super::origin_health_for_job(&nodes, &origin_id, &leased, &["other-node".to_string()]),
             HostHealth::Online {
                 terminal_alive: true
             }
@@ -2090,19 +2454,19 @@ mod tests {
             RemoteJobProgress::DeadLetter,
         ] {
             assert_eq!(
-                super::origin_health_for_job(&nodes, &origin_id, &progress),
+                super::origin_health_for_job(&nodes, &origin_id, &progress, &[]),
                 HostHealth::Online {
                     terminal_alive: false
                 }
             );
         }
         assert_eq!(
-            super::origin_health_for_job(&nodes, &origin_id, &RemoteJobProgress::Cancelled),
+            super::origin_health_for_job(&nodes, &origin_id, &RemoteJobProgress::Cancelled, &[]),
             HostHealth::Fenced
         );
         // No origin row at all.
         assert_eq!(
-            super::origin_health_for_job(&nodes, "missing-node", &leased),
+            super::origin_health_for_job(&nodes, "missing-node", &leased, &[]),
             HostHealth::LostOrRevoked
         );
         // Non-active, lost-recorded and degraded all collapse to LostOrRevoked.
@@ -2121,7 +2485,7 @@ mod tests {
                 Some(spec_value.clone()),
             );
             assert_eq!(
-                super::origin_health_for_job(&[node], &origin_id, &leased),
+                super::origin_health_for_job(&[node], &origin_id, &leased, &[]),
                 HostHealth::LostOrRevoked,
                 "status={status:?} drained={drained} degraded={degraded} lost={lost}"
             );
@@ -2137,7 +2501,7 @@ mod tests {
             Some(spec_value),
         );
         assert_eq!(
-            super::origin_health_for_job(&[drained_node], &origin_id, &leased),
+            super::origin_health_for_job(&[drained_node], &origin_id, &leased, &[]),
             HostHealth::Drained
         );
 
@@ -2220,17 +2584,108 @@ mod tests {
         );
     }
 
-    /// R2-2/R2-5 CLI half: an attended job on a healthy operator is granted,
-    /// checkpointed and recovered through `run_recover`; the SQL rewrites the
-    /// terminal and keeps the attended/cell binding, and a second CLI recover
-    /// with a fresh generated id dedupes to the first successor.
+    /// A grant/renewal beat advertising the runtime-2 spec sha, `free`
+    /// agent_claude slots and the leases this node currently holds (echoed at
+    /// their granted epochs so reconciliation renews rather than fences).
+    fn r3_beat(free: u64, leases: &[(&str, i64)], tmpfs_free: u64) -> Value {
+        let lease_list: Vec<Value> = leases
+            .iter()
+            .map(|(job_id, epoch)| {
+                json!({"job_id": job_id, "lease_epoch": epoch,
+                       "phase": "running", "elapsed_s": 5})
+            })
+            .collect();
+        json!({"v": 1, "cell_id": "c0", "state": "idle",
+               "spec_sha256": SPEC_SHA,
+               "capacities": {"agent_claude": {"free": free, "total": 8}},
+               "tmpfs_budget_mb": {"free": tmpfs_free, "total": 1_048_576},
+               "leases": lease_list, "lease_results_pending": [],
+               "warm_bases": [], "edge": "timer"})
+    }
+
+    /// The `(job_id, lease_epoch)` pairs of a beat answer's grants.
+    fn r3_grant_pairs(answer: &Value) -> Vec<(String, i64)> {
+        answer["grants"]
+            .as_array()
+            .expect("grants")
+            .iter()
+            .map(|grant| {
+                (
+                    grant["job_id"].as_str().expect("job id").to_string(),
+                    grant["lease_epoch"].as_i64().expect("epoch"),
+                )
+            })
+            .collect()
+    }
+
+    /// Record one durable checkpoint, optionally carrying the engine-native
+    /// session id that drives same-host resume.
+    fn r3_checkpoint(
+        ledger: &Ledger,
+        node: &str,
+        job: &str,
+        epoch: i64,
+        turn: i64,
+        key: &str,
+        native: Option<&str>,
+    ) {
+        let mut payload = json!({
+            "turn_seq": turn,
+            "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
+            "tree_digest": format!("sha256:{}", "bb".repeat(32)),
+            "git_oid": "cc".repeat(20),
+            "source_event_id": format!("evt-{key}"),
+            "idempotency_key": format!("idem-{key}"),
+            "summary": "R3 CLI recovery checkpoint",
+        });
+        if let Some(native) = native {
+            payload["native_session_id"] = json!(native);
+        }
+        let res = ledger
+            .store
+            .node_gw_checkpoint(node, BOOT, job, epoch, &payload, |v| v["ok"] == true)
+            .expect("checkpoint call");
+        assert!(res.committed, "checkpoint committed: {}", res.answer);
+    }
+
+    /// The single successor id of `old` (the test asserts the count first).
+    fn r3_successor_id(ledger: &Ledger, old: &str) -> String {
+        ledger
+            .admin()
+            .query_one(
+                "select job_id from spawn_remote_jobs \
+                  where spec ->> 'recovered_from_job_id' = $1",
+                &[&old],
+            )
+            .unwrap()
+            .get(0)
+    }
+
+    /// The runtime-2 problem predicate verdict for a stored job row.
+    fn r3_problem(ledger: &Ledger, job_id: &str) -> Option<String> {
+        ledger
+            .admin()
+            .query_one(
+                "select spawn_remote_agent_job_problem(to_jsonb(j)) \
+                   from spawn_remote_jobs j where job_id = $1",
+                &[&job_id],
+            )
+            .unwrap()
+            .get(0)
+    }
+
+    /// R3-4 Case A: a LIVE leased attended job on its healthy operator plans
+    /// `SameHostHotAdopt`; `recover_report` returns `Adopted` and the CLI
+    /// printer exits 0 with NO SQL recover call, fence, successor or recovery
+    /// event. The lease stays at epoch 1 on the operator, and a following
+    /// beat echoing it renews the lease with an empty answer `fenced` list.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn r2_cli_attended_operator_recover_is_single_successor() {
-        let ledger = Ledger::new("ra400_r2_att");
-        let op = ledger.node_agent_cell("cli-att-op", 51, "c0", 8);
+    fn r3_cli_hot_adopt_live_lease_is_in_place_without_sql() {
+        let ledger = Ledger::new("ra400_r3_hot");
+        let op = ledger.node_agent_cell("cli-r3-hot-op", 81, "c0", 8);
 
-        let marker = "r2-cli-att-marker-0001";
+        let marker = "r3-hot-marker-0001";
         assert_eq!(
             super::run_enqueue(
                 &ledger.store,
@@ -2242,7 +2697,7 @@ mod tests {
                     "--attendance".into(),
                     "attended".into(),
                     "--target-node".into(),
-                    "cli-att-op".into(),
+                    "cli-r3-hot-op".into(),
                     "--prompt".into(),
                     marker.into(),
                     "--json".into(),
@@ -2252,84 +2707,270 @@ mod tests {
             0
         );
         let old_id = ledger.job_id_by_prompt(marker);
-        let old_row = ledger.job_row(&old_id);
-        assert_eq!(old_row["cell_id"], "c0");
-        assert_eq!(old_row["attended_on"], "cli-att-op");
-        assert_eq!(
-            old_row["spec"]["target_node_id"].as_str(),
-            Some(op.as_str())
-        );
 
-        // Grant the attended lease on its operator (seq 2 after the enroll beat).
-        let grant_beat = json!({"v": 1, "cell_id": "c0", "state": "idle",
-                                "spec_sha256": SPEC_SHA,
-                                "capacities": {"agent_claude": {"free": 8, "total": 8}},
-                                "tmpfs_budget_mb": {"free": 16_384, "total": 16_384},
-                                "leases": [], "lease_results_pending": [],
-                                "warm_bases": [], "edge": "timer"});
-        let grant_answer = ledger
+        // Seq 2 grant beat (empty leases): the attended lease is granted epoch 1.
+        let grant = ledger
             .store
-            .node_gw_beat(&op, BOOT, 2, &grant_beat, |_| true)
-            .expect("grant beat")
-            .answer;
-        let grants = grant_answer["grants"].as_array().expect("grants");
-        assert_eq!(grants.len(), 1, "{grant_answer}");
-        assert_eq!(grants[0]["job_id"].as_str(), Some(old_id.as_str()));
-        assert_eq!(grants[0]["lease_epoch"].as_i64(), Some(1));
+            .node_gw_beat(&op, BOOT, 2, &r3_beat(8, &[], 16_384), |_| true)
+            .expect("grant beat");
+        assert!(grant.committed, "{}", grant.answer);
+        assert_eq!(r3_grant_pairs(&grant.answer), vec![(old_id.clone(), 1)]);
+        r3_checkpoint(&ledger, &op, &old_id, 1, 1, "r3-hot", Some("nat-r3-hot-1"));
 
-        let ckpt_payload = json!({
-            "turn_seq": 1,
-            "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
-            "tree_digest": format!("sha256:{}", "bb".repeat(32)),
-            "git_oid": "cc".repeat(20),
-            "native_session_id": "nat-cli-att-1",
-            "source_event_id": "evt-r2-cli-att",
-            "idempotency_key": "idem-r2-cli-att",
-            "summary": "R2 CLI attended checkpoint"
-        });
-        let ckpt = ledger
-            .store
-            .node_gw_checkpoint(&op, BOOT, &old_id, 1, &ckpt_payload, |v| v["ok"] == true)
-            .expect("checkpoint call");
-        assert!(ckpt.committed, "{}", ckpt.answer);
+        // The seam reports the in-place adoption directly.
+        let args = super::parse_recover_args(&["--job-id".into(), old_id.clone(), "--json".into()])
+            .expect("args");
+        let report = super::recover_report(&ledger.store, &args).expect("hot adopt report");
+        match report {
+            super::RecoverReport::Adopted {
+                plan,
+                old_job_id,
+                node_id,
+                lease_epoch,
+                turn_seq,
+            } => {
+                assert_eq!(old_job_id, old_id);
+                assert_eq!(node_id, op);
+                assert_eq!(lease_epoch, 1);
+                assert_eq!(turn_seq, 1);
+                assert!(
+                    matches!(plan, RemoteRecoveryPlan::SameHostHotAdopt { .. }),
+                    "{plan:?}"
+                );
+            }
+            other => panic!("expected Adopted, got {other:?}"),
+        }
 
-        // First CLI recover: planner sees Online{terminal_alive=true} (Leased)
-        // -> SameHostHotAdopt -> explicit chosen target is the operator itself.
+        // The rendered CLI path is Ok(0) and still writes nothing.
         assert_eq!(
             super::run_recover(
                 &ledger.store,
                 &["--job-id".into(), old_id.clone(), "--json".into()],
             )
-            .expect("first cli recover"),
+            .expect("hot adopt cli"),
             0
         );
-        let successors = ledger
+        assert_eq!(ledger.successor_count(&old_id), 0);
+        let total_agent: i64 = ledger
             .admin()
-            .query(
-                "select job_id from spawn_remote_jobs \
-                  where spec ->> 'recovered_from_job_id' = $1",
-                &[&old_id],
+            .query_one(
+                "select count(*) from spawn_remote_jobs where kind = 'agent'",
+                &[],
             )
-            .unwrap();
-        assert_eq!(successors.len(), 1, "exactly one successor");
-        let new_id: String = successors[0].get(0);
-        let new_row = ledger.job_row(&new_id);
-        assert_eq!(new_row["spec"]["inputs"]["terminal"], new_id);
-        assert_eq!(new_row["cell_id"], "c0");
-        assert_eq!(new_row["attended_on"], "cli-att-op");
-        assert_eq!(
-            new_row["spec"]["target_node_id"].as_str(),
-            Some(op.as_str())
-        );
-        assert_eq!(ledger.job_row(&old_id)["state"], "cancelled");
-        assert_eq!(ledger.successor_count(&old_id), 1);
+            .unwrap()
+            .get(0);
+        assert_eq!(total_agent, 1, "the adopted job is the only agent row");
+        let row = ledger.job_row(&old_id);
+        assert_eq!(row["state"], "leased");
+        assert_eq!(row["lease_epoch"], 1);
+        assert_eq!(row["node_id"], op);
+        let recovery_events: i64 = ledger
+            .admin()
+            .query_one(
+                "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(recovery_events, 0, "Case A emits no recovery event");
 
-        // A retried recover with the same explicit operator target generates a
-        // fresh proposed id locally, but the SQL dedup lookup returns the first
-        // successor; the non-JSON path prints that canonical id. The explicit
-        // target passes the CLI cell/eligibility gate even though the old job
-        // is already cancelled (a plan-driven retry would correctly plan
-        // Fenced -> NoEligibleNode before reaching the ledger).
+        // Seq 3 beat echoes the held lease at epoch 1: it renews and the
+        // answer's `fenced` (held-but-unknown) list is empty.
+        let renew = ledger
+            .store
+            .node_gw_beat(
+                &op,
+                BOOT,
+                3,
+                &r3_beat(8, &[(old_id.as_str(), 1)], 16_384),
+                |_| true,
+            )
+            .expect("renew beat");
+        assert!(renew.committed, "{}", renew.answer);
+        assert_eq!(
+            renew.answer["fenced"],
+            json!([]),
+            "the echoed lease is held"
+        );
+        let renewed = renew.answer["renewed"].as_array().expect("renewed");
+        assert!(
+            renewed
+                .iter()
+                .any(|item| item["job_id"] == old_id && item["lease_epoch"] == 1),
+            "the live lease must be renewed: {renewed:?}"
+        );
+        let after = ledger.job_row(&old_id);
+        assert_eq!(after["state"], "leased");
+        assert_eq!(after["lease_epoch"], 1);
+        assert_eq!(after["node_id"], op);
+    }
+
+    /// R3-4 Case C + R3-5: a non-leased attended job with a native session
+    /// resumes on its operator through the SQL recover (successor carries
+    /// `prompt_mode=resume` and the native id); a retry naming a DIFFERENT
+    /// target (even a ghost) is answered by the early canonical-dedup branch
+    /// with the FIRST successor's target/plan.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r3_cli_native_resume_creates_successor_and_early_dedup_is_canonical() {
+        let ledger = Ledger::new("ra400_r3_resume");
+        let op = ledger.node_agent_cell("cli-r3-resume-op", 82, "c0", 8);
+        let _peer = ledger.node_agent_cell("cli-r3-resume-peer", 83, "c0", 8);
+
+        let marker = "r3-resume-marker-0002";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--attendance".into(),
+                    "attended".into(),
+                    "--target-node".into(),
+                    "cli-r3-resume-op".into(),
+                    "--prompt".into(),
+                    marker.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("attended enqueue"),
+            0
+        );
+        let old_id = ledger.job_id_by_prompt(marker);
+        let grant = ledger
+            .store
+            .node_gw_beat(&op, BOOT, 2, &r3_beat(8, &[], 16_384), |_| true)
+            .expect("grant beat");
+        assert_eq!(r3_grant_pairs(&grant.answer), vec![(old_id.clone(), 1)]);
+        r3_checkpoint(
+            &ledger,
+            &op,
+            &old_id,
+            1,
+            1,
+            "r3-resume",
+            Some("nat-r3-resume-1"),
+        );
+        // The operator's lease is gone (job back in the queue, e.g. after a
+        // process restart): the requeue transition releases the epoch-1 lease
+        // columns but keeps `lease_epoch = 1`, so the planner chooses
+        // SameHostNativeResume (origin comes from the checkpoint) and the
+        // recover fence advances the epoch to 2. The typed RemoteJob decoder
+        // rejects a queued row that still carries node_id/lease timers.
+        assert_eq!(
+            ledger
+                .admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set state = 'queued', \
+                            node_id = null, \
+                            lease_expires_ms = null, \
+                            grace_until_ms = null, \
+                            leased_at_ms = null \
+                      where job_id = $1",
+                    &[&old_id],
+                )
+                .unwrap(),
+            1
+        );
+
+        let args = super::parse_recover_args(&["--job-id".into(), old_id.clone(), "--json".into()])
+            .expect("args");
+        let report = super::recover_report(&ledger.store, &args).expect("native resume report");
+        let (plan, outcome, intended) = match report {
+            super::RecoverReport::Recovered {
+                plan,
+                outcome,
+                intended_target_id,
+            } => (plan, outcome, intended_target_id),
+            other => panic!("expected Recovered, got {other:?}"),
+        };
+        assert_eq!(intended, op);
+        assert!(
+            matches!(&plan, RemoteRecoveryPlan::SameHostNativeResume {
+                node_id,
+                resume_native_session_id,
+                turn_seq,
+                ..
+            } if node_id.as_str() == op
+                && resume_native_session_id == "nat-r3-resume-1"
+                && *turn_seq == 1),
+            "expected NativeResume on the operator: {plan:?}"
+        );
+        assert_eq!(outcome["ok"], true, "{outcome}");
+        assert_eq!(outcome["dedup"], false);
+        assert_eq!(outcome["target_node_id"], op);
+        assert_eq!(outcome["recovery_plan"]["kind"], "same_host_native_resume");
+
+        assert_eq!(ledger.successor_count(&old_id), 1);
+        let succ_id = r3_successor_id(&ledger, &old_id);
+        let succ = ledger.job_row(&succ_id);
+        assert_eq!(succ["spec"]["inputs"]["terminal"], succ_id);
+        assert_eq!(succ["spec"]["inputs"]["prompt_mode"], "resume");
+        assert_eq!(
+            succ["spec"]["inputs"]["resume_native_session_id"],
+            "nat-r3-resume-1"
+        );
+        assert_eq!(
+            succ["spec"]["recovery_plan"]["kind"],
+            "same_host_native_resume"
+        );
+        assert_eq!(succ["spec"]["target_node_id"], op);
+        assert_eq!(succ["attended_on"], "cli-r3-resume-op");
+        assert!(r3_problem(&ledger, &succ_id).is_none());
+        let old_row = ledger.job_row(&old_id);
+        assert_eq!(old_row["state"], "cancelled");
+        assert_eq!(
+            old_row["lease_epoch"], 2,
+            "the queued epoch-1 lease fences to 2"
+        );
+        assert!(old_row["node_id"].is_null());
+        assert_eq!(
+            ledger
+                .admin()
+                .query_one(
+                    "select count(*) from spawn_events where source_event_id = $1",
+                    &[&format!("remote_job:{succ_id}:recovery")],
+                )
+                .unwrap()
+                .get::<_, i64>(0),
+            1
+        );
+
+        // R3-5: a retry naming the PEER (a different target) hits the early
+        // canonical-successor branch before checkpoint/planner/resolve.
+        let dedup_args = super::parse_recover_args(&[
+            "--job-id".into(),
+            old_id.clone(),
+            "--target-node".into(),
+            "cli-r3-resume-peer".into(),
+            "--json".into(),
+        ])
+        .expect("dedup args");
+        let dedup = match super::recover_report(&ledger.store, &dedup_args)
+            .expect("canonical dedup report")
+        {
+            super::RecoverReport::CanonicalDedup { response } => response,
+            other => panic!("expected CanonicalDedup, got {other:?}"),
+        };
+        assert_eq!(dedup["ok"], true);
+        assert_eq!(dedup["dedup"], true);
+        assert_eq!(dedup["old_job_id"], old_id);
+        assert_eq!(dedup["new_job_id"], succ_id);
+        assert_eq!(
+            dedup["target_node_id"], op,
+            "canonical pin is the first successor's"
+        );
+        assert_eq!(dedup["fenced_epoch"], json!(2));
+        assert_eq!(dedup["plan"]["kind"], "same_host_native_resume");
+        assert_eq!(dedup["plan"]["resume_native_session_id"], "nat-r3-resume-1");
+        assert_eq!(dedup["checkpoint"]["job_id"], old_id);
+
+        // A ghost target would fail resolution; the early dedup still wins and
+        // the rendered CLI path exits 0.
         assert_eq!(
             super::run_recover(
                 &ledger.store,
@@ -2337,10 +2978,11 @@ mod tests {
                     "--job-id".into(),
                     old_id.clone(),
                     "--target-node".into(),
-                    "cli-att-op".into(),
+                    "cli-r3-ghost".into(),
+                    "--json".into(),
                 ],
             )
-            .expect("dedup cli recover still Ok"),
+            .expect("ghost-target retry dedups"),
             0
         );
         assert_eq!(ledger.successor_count(&old_id), 1);
@@ -2352,16 +2994,389 @@ mod tests {
             )
             .unwrap()
             .get(0);
-        assert_eq!(total_agent, 2, "old + one successor only");
-        let recovery_events: i64 = ledger
+        assert_eq!(total_agent, 2, "old + exactly one resume successor");
+    }
+
+    /// R3-4 Case B: a live HotAdopt plan on origin A is overridden by an
+    /// explicit `--target-node` naming healthy peer B. The CLI validates the
+    /// durable digest, builds a CrossHostCheckpointFailover plan to B and the
+    /// SQL commits one successor pinned to B with A appended to
+    /// `excluded_nodes`; B's next beat grants the successor epoch 1. A retry
+    /// naming A then returns the canonical B successor via early dedup.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r3_cli_explicit_override_hot_adopt_to_peer_is_case_b() {
+        let ledger = Ledger::new("ra400_r3_caseb");
+        let a = ledger.node_agent_cell("cli-r3b-a", 71, "c0", 8);
+        let b = ledger.node_agent_cell("cli-r3b-b", 72, "c0", 8);
+        assert_ne!(a, b);
+
+        let marker = "r3-caseb-marker-0003";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--target-node".into(),
+                    "cli-r3b-a".into(),
+                    "--prompt".into(),
+                    marker.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("pinned enqueue"),
+            0
+        );
+        let old_id = ledger.job_id_by_prompt(marker);
+        let grant = ledger
+            .store
+            .node_gw_beat(&a, BOOT, 2, &r3_beat(8, &[], 1_048_576), |_| true)
+            .expect("grant beat A");
+        assert_eq!(r3_grant_pairs(&grant.answer), vec![(old_id.clone(), 1)]);
+        r3_checkpoint(&ledger, &a, &old_id, 1, 1, "r3b", None);
+
+        let args = super::parse_recover_args(&[
+            "--job-id".into(),
+            old_id.clone(),
+            "--target-node".into(),
+            "cli-r3b-b".into(),
+            "--json".into(),
+        ])
+        .expect("args");
+        let report = super::recover_report(&ledger.store, &args).expect("case B report");
+        let (plan, outcome, intended) = match report {
+            super::RecoverReport::Recovered {
+                plan,
+                outcome,
+                intended_target_id,
+            } => (plan, outcome, intended_target_id),
+            other => panic!("expected Recovered, got {other:?}"),
+        };
+        assert_eq!(intended, b);
+        assert!(
+            matches!(&plan, RemoteRecoveryPlan::CrossHostCheckpointFailover { target, .. }
+                if target.node_id == b && target.name == "cli-r3b-b"),
+            "expected cross-host plan to B: {plan:?}"
+        );
+        assert_eq!(outcome["ok"], true, "{outcome}");
+        assert_eq!(outcome["dedup"], false);
+        assert_eq!(outcome["target_node_id"], b);
+        assert_eq!(
+            outcome["recovery_plan"]["kind"],
+            "cross_host_checkpoint_failover"
+        );
+        assert_eq!(outcome["recovery_plan"]["target"]["node_id"], b);
+
+        assert_eq!(ledger.successor_count(&old_id), 1);
+        let succ_id = r3_successor_id(&ledger, &old_id);
+        let succ = ledger.job_row(&succ_id);
+        assert_eq!(succ["spec"]["inputs"]["terminal"], succ_id);
+        assert_eq!(succ["spec"]["inputs"]["prompt_mode"], "oneshot");
+        assert!(
+            succ["spec"]["inputs"]
+                .get("resume_native_session_id")
+                .is_none()
+        );
+        assert_eq!(succ["spec"]["target_node_id"], b);
+        assert_eq!(
+            succ["spec"]["recovery_plan"]["kind"],
+            "cross_host_checkpoint_failover"
+        );
+        assert_eq!(
+            succ["excluded_nodes"],
+            json!([a]),
+            "the origin A is excluded"
+        );
+        assert!(r3_problem(&ledger, &succ_id).is_none());
+        let old_row = ledger.job_row(&old_id);
+        assert_eq!(old_row["state"], "cancelled");
+        assert_eq!(old_row["lease_epoch"], 2);
+        assert!(old_row["node_id"].is_null());
+
+        // B's next beat grants the new pinned successor at epoch 1.
+        let grant_b = ledger
+            .store
+            .node_gw_beat(&b, BOOT, 2, &r3_beat(8, &[], 1_048_576), |_| true)
+            .expect("grant beat B");
+        assert!(grant_b.committed, "{}", grant_b.answer);
+        assert_eq!(r3_grant_pairs(&grant_b.answer), vec![(succ_id.clone(), 1)]);
+
+        // A retry naming the ORIGIN A (now excluded from the successor's set)
+        // still returns the canonical B successor via early dedup.
+        let retry = super::recover_report(
+            &ledger.store,
+            &super::parse_recover_args(&[
+                "--job-id".into(),
+                old_id.clone(),
+                "--target-node".into(),
+                "cli-r3b-a".into(),
+                "--json".into(),
+            ])
+            .unwrap(),
+        )
+        .expect("canonical retry");
+        match retry {
+            super::RecoverReport::CanonicalDedup { response } => {
+                assert_eq!(response["new_job_id"], succ_id);
+                assert_eq!(response["target_node_id"], b);
+                assert_eq!(response["plan"]["kind"], "cross_host_checkpoint_failover");
+            }
+            other => panic!("expected CanonicalDedup, got {other:?}"),
+        }
+        assert_eq!(ledger.successor_count(&old_id), 1);
+        let total_agent: i64 = ledger
             .admin()
             .query_one(
-                "select count(*) from spawn_events where source_event_id = $1",
-                &[&format!("remote_job:{new_id}:recovery")],
+                "select count(*) from spawn_remote_jobs where kind = 'agent'",
+                &[],
             )
             .unwrap()
             .get(0);
-        assert_eq!(recovery_events, 1);
+        assert_eq!(total_agent, 2);
+    }
+
+    /// R3-4 Case D: a resume-shaped ATTENDED predecessor (a prior Case C
+    /// successor that later needs failover) is normalized for the cross-host
+    /// branch: `prompt_mode` resets to `interactive` (attended) and the
+    /// origin-bound native session id is stripped, so the SQL runtime-2 gate
+    /// accepts the successor.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r3_cli_resume_predecessor_cross_host_normalizes_inputs_case_d() {
+        let ledger = Ledger::new("ra400_r3_cased");
+        let op = ledger.node_agent_cell("cli-r3d-op", 73, "c0", 8);
+
+        // A valid attended resume job (the shape a Case C successor stores).
+        let mut resume_job = agent_job("agent-r3d-resume-0001", Some("cli-r3d-op"));
+        resume_job.spec["inputs"]["prompt_mode"] = json!("resume");
+        resume_job.spec["inputs"]["resume_native_session_id"] = json!("nat-r3d-resume-1");
+        ledger
+            .store
+            .remote_job_enqueue(&resume_job)
+            .expect("enqueue the resume-shaped predecessor");
+        let old_id = "agent-r3d-resume-0001";
+
+        let grant = ledger
+            .store
+            .node_gw_beat(&op, BOOT, 2, &r3_beat(8, &[], 16_384), |_| true)
+            .expect("grant beat");
+        assert_eq!(r3_grant_pairs(&grant.answer), vec![(old_id.to_string(), 1)]);
+        r3_checkpoint(&ledger, &op, old_id, 1, 1, "r3d", Some("nat-r3d-resume-1"));
+        // The predecessor is cancelled before the second recovery round; the
+        // cancel transition releases the lease columns (the typed decoder
+        // forbids node_id/lease timers on a cancelled row). The durable
+        // checkpoint still names the origin, so the health seam classifies it
+        // Fenced and the explicit target drives the cross-host branch.
+        assert_eq!(
+            ledger
+                .admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set state = 'cancelled', \
+                            node_id = null, \
+                            lease_expires_ms = null, \
+                            grace_until_ms = null \
+                      where job_id = $1",
+                    &[&old_id],
+                )
+                .unwrap(),
+            1
+        );
+
+        let args = super::parse_recover_args(&[
+            "--job-id".into(),
+            old_id.into(),
+            "--target-node".into(),
+            "cli-r3d-op".into(),
+            "--json".into(),
+        ])
+        .expect("args");
+        let report = super::recover_report(&ledger.store, &args).expect("case D report");
+        let (plan, outcome, intended) = match report {
+            super::RecoverReport::Recovered {
+                plan,
+                outcome,
+                intended_target_id,
+            } => (plan, outcome, intended_target_id),
+            other => panic!("expected Recovered, got {other:?}"),
+        };
+        assert_eq!(intended, op);
+        assert!(
+            matches!(plan, RemoteRecoveryPlan::CrossHostCheckpointFailover { .. }),
+            "Case D must build a cross-host plan: {plan:?}"
+        );
+        assert_eq!(outcome["ok"], true, "{outcome}");
+        assert_eq!(outcome["target_node_id"], op);
+
+        let succ_id = r3_successor_id(&ledger, old_id);
+        let succ = ledger.job_row(&succ_id);
+        assert_eq!(succ["spec"]["inputs"]["terminal"], succ_id);
+        assert_eq!(succ["spec"]["inputs"]["prompt_mode"], "interactive");
+        assert!(
+            succ["spec"]["inputs"]
+                .get("resume_native_session_id")
+                .is_none(),
+            "the origin-bound native session id must be stripped: {}",
+            succ["spec"]["inputs"]
+        );
+        assert!(r3_problem(&ledger, &succ_id).is_none());
+        assert_eq!(succ["attended_on"], "cli-r3d-op");
+    }
+
+    /// R3-3 CLI half: a node the old job already excludes (a prior host
+    /// fault) named as `--target-node` is refused by the CLI resolution seam
+    /// BEFORE any SQL/fence; the old row stays dead-lettered and no successor
+    /// exists. The health seam independently classifies the excluded origin
+    /// as `Fenced`.
+    #[test]
+    fn r3_cli_excluded_origin_target_rejected_before_sql() {
+        let ledger = Ledger::new("ra400_r3_excl");
+        let fault = ledger.node_agent_cell("cli-r3x-fault", 75, "c0", 8);
+        let _peer = ledger.node_agent_cell("cli-r3x-peer", 76, "c0", 8);
+
+        let marker = "r3-excl-marker-0004";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--target-node".into(),
+                    "cli-r3x-fault".into(),
+                    "--prompt".into(),
+                    marker.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("pinned enqueue"),
+            0
+        );
+        let old_id = ledger.job_id_by_prompt(marker);
+        let grant = ledger
+            .store
+            .node_gw_beat(&fault, BOOT, 2, &r3_beat(8, &[], 1_048_576), |_| true)
+            .expect("grant beat");
+        assert_eq!(r3_grant_pairs(&grant.answer), vec![(old_id.clone(), 1)]);
+        r3_checkpoint(&ledger, &fault, &old_id, 1, 1, "r3x", None);
+        // Simulate the R2-3 pinned host-fault outcome: dead-lettered with the
+        // faulting node appended to the exclusion set and the terminal lease
+        // timers released (the typed RemoteJob decoder requires this shape;
+        // node_id may stay because excluded_nodes is non-empty).
+        assert_eq!(
+            ledger
+                .admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set state = 'dead_letter', \
+                            lease_expires_ms = null, \
+                            grace_until_ms = null, \
+                            excluded_nodes = array_append(coalesce(excluded_nodes, '{}'), $1) \
+                      where job_id = $2",
+                    &[&fault, &old_id],
+                )
+                .unwrap(),
+            1
+        );
+
+        let err = super::run_recover(
+            &ledger.store,
+            &[
+                "--job-id".into(),
+                old_id.clone(),
+                "--target-node".into(),
+                "cli-r3x-fault".into(),
+                "--json".into(),
+            ],
+        )
+        .expect_err("recover onto an excluded node is refused pre-SQL");
+        assert!(
+            err.contains("excluded from recovery") && err.contains("cli-r3x-fault"),
+            "expected the exclusion refusal naming the target, got {err}"
+        );
+        let row = ledger.job_row(&old_id);
+        assert_eq!(row["state"], "dead_letter");
+        assert_eq!(row["excluded_nodes"], json!([fault]));
+        assert_eq!(ledger.successor_count(&old_id), 0);
+        let total_agent: i64 = ledger
+            .admin()
+            .query_one(
+                "select count(*) from spawn_remote_jobs where kind = 'agent'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(total_agent, 1);
+
+        // The health seam agrees: the excluded origin is Fenced even though
+        // its node row is active.
+        let nodes = ledger.store.nodes_v1().expect("nodes_v1");
+        assert_eq!(
+            super::origin_health_for_job(
+                &nodes,
+                &fault,
+                &RemoteJobProgress::DeadLetter,
+                std::slice::from_ref(&fault),
+            ),
+            HostHealth::Fenced
+        );
+    }
+
+    /// R3-4 Case D pure seam: cross-host input normalization resets a resume
+    /// mode to the attendance-consistent fresh mode and always drops the
+    /// origin-bound native session id; non-resume inputs pass through apart
+    /// from the defensive session removal.
+    #[test]
+    fn r3_cross_host_inputs_normalizes_resume_state() {
+        let attended_resume = json!({
+            "engine": "claude", "terminal": "t1", "prompt_mode": "resume",
+            "resume_native_session_id": "nat-1", "initial_prompt": "p",
+        });
+        let out = super::normalize_cross_host_inputs(Some(&attended_resume), true);
+        assert_eq!(out["prompt_mode"], "interactive");
+        assert!(out.get("resume_native_session_id").is_none());
+        assert_eq!(out["engine"], "claude");
+
+        let unattended_resume = json!({
+            "engine": "claude", "terminal": "t2", "prompt_mode": "resume",
+            "resume_native_session_id": "nat-2",
+        });
+        let out = super::normalize_cross_host_inputs(Some(&unattended_resume), false);
+        assert_eq!(out["prompt_mode"], "oneshot");
+        assert!(out.get("resume_native_session_id").is_none());
+
+        let passthrough = json!({
+            "engine": "claude", "prompt_mode": "oneshot",
+            "resume_native_session_id": "stray",
+        });
+        let out = super::normalize_cross_host_inputs(Some(&passthrough), false);
+        assert_eq!(out["prompt_mode"], "oneshot");
+        assert!(out.get("resume_native_session_id").is_none());
+
+        assert_eq!(super::normalize_cross_host_inputs(None, true), json!({}));
+    }
+
+    /// R3-4 argument parsing reads `--target-node` and `--job-id` in any
+    /// order and rejects unknown flags.
+    #[test]
+    fn r3_parse_recover_args_reads_flags_in_any_order() {
+        let args = super::parse_recover_args(&[
+            "--target-node".into(),
+            "n1".into(),
+            "--job-id".into(),
+            "j1".into(),
+            "--json".into(),
+        ])
+        .expect("parsed");
+        assert_eq!(args.job_id.as_deref(), Some("j1"));
+        assert_eq!(args.target_node.as_deref(), Some("n1"));
+        assert!(args.json_out);
+        assert!(super::parse_recover_args(&["--bogus".into()]).is_err());
+        assert!(super::parse_recover_args(&["--job-id".into()]).is_err());
     }
 
     /// R2-2 CLI cell scoping: fleet enqueue inherits the winner's cell with no
@@ -2625,6 +3640,29 @@ mod tests {
             })
             .expect("checkpoint");
         assert!(ckpt.committed, "{}", ckpt.answer);
+        // R3-4 Case A: a LIVE leased job on its own healthy node with an
+        // explicit target naming that same node is adopted in place with no
+        // SQL successor. This tail exercises the cross-host successor path, so
+        // project the job back to `queued` (lease gone: release the epoch-1
+        // lease columns so the typed decoder accepts the row; the checkpoint
+        // has no native session): the planner then selects CrossHost and the
+        // explicit `--target-node cli-cell-c` drives the SQL recover below.
+        assert_eq!(
+            ledger
+                .admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set state = 'queued', \
+                            node_id = null, \
+                            lease_expires_ms = null, \
+                            grace_until_ms = null, \
+                            leased_at_ms = null \
+                      where job_id = $1",
+                    &[&pos_id],
+                )
+                .unwrap(),
+            1
+        );
         assert_eq!(
             super::run_recover(
                 &ledger.store,
