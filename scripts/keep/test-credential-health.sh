@@ -752,7 +752,7 @@ else
 fi
 
 # Case 2: a unit with an active Environment= line carrying the dead literal -> violation
-# JSON naming the unit/directive and a non-zero audit exit.
+# JSON naming the unit/file/line/literal (no raw directive text) and a non-zero audit exit.
 cat >"$proxy_audit/spawn-proxy-bad.service" <<'EOF'
 [Unit]
 Description=CODE-1 proxy lint violating fixture
@@ -770,8 +770,9 @@ if [ "$proxy_bad_st" -ne 0 ] &&
      (.proxy_topology.records | length == 1) and
      .proxy_topology.records[0].unit == "spawn-proxy-bad.service" and
      .proxy_topology.records[0].file == "spawn-proxy-bad.service" and
+     .proxy_topology.records[0].line == 4 and
      .proxy_topology.records[0].dead_proxy_literal == "127.0.0.1:10801" and
-     (.proxy_topology.records[0].directive | contains("127.0.0.1:10801"))
+     (.proxy_topology.records[0] | has("directive") | not)
    ' <<<"$proxy_bad_out" >/dev/null; then
   pass "CODE-1 proxy lint case 2: active Environment 10801 -> proxy violation JSON and non-zero exit"
 else
@@ -779,7 +780,8 @@ else
 fi
 
 # The same guard scans drop-ins: an active 10801 directive in spawn-proxy-bad.service.d/
-# is flagged in the human output with the relative file name and still exits non-zero.
+# is flagged in the human output with relative file:line (without echoing raw Environment=)
+# and still exits non-zero.
 mkdir -p "$proxy_audit/spawn-proxy-bad.service.d"
 cat >"$proxy_audit/spawn-proxy-bad.service.d/override.conf" <<'EOF'
 [Service]
@@ -790,11 +792,92 @@ proxy_drop_st=$?
 if [ "$proxy_drop_st" -ne 0 ] &&
    grep -qF 'summary_proxy: dead_proxy=127.0.0.1:10801 violation violations=spawn-proxy-bad.service' \
      <<<"$proxy_drop_out" &&
-   grep -qF 'PROXY-LINT active 127.0.0.1:10801 in spawn-proxy-bad.service (spawn-proxy-bad.service.d/override.conf)' \
-     <<<"$proxy_drop_out"; then
-  pass "CODE-1 proxy lint: active 10801 in a unit drop-in is flagged in human output with non-zero exit"
+   grep -qF 'PROXY-LINT active 127.0.0.1:10801 in spawn-proxy-bad.service (spawn-proxy-bad.service.d/override.conf:2)' \
+     <<<"$proxy_drop_out" &&
+   ! grep -qF 'HTTP_PROXY=' <<<"$proxy_drop_out"; then
+  pass "CODE-1 proxy lint: active 10801 in a unit drop-in is flagged by file:line without directive echo"
 else
   fail "CODE-1 proxy lint drop-in (rc=$proxy_drop_st): $proxy_drop_out"
+fi
+
+# Regression case A (canary inline secret): dead proxy + API_TOKEN on one Environment= line
+# must never leak the inline credential in JSON or human output.
+proxy_canary_dir=$scratch/proxy-canary
+mkdir -p "$proxy_canary_dir"
+cat >"$proxy_canary_dir/spawn-proxy-canary.service" <<'EOF'
+[Service]
+Environment=API_TOKEN=canary-inline-proxy-secret-7741 HTTP_PROXY=http://127.0.0.1:10801
+EOF
+proxy_canary_json=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_canary_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_canary_json_st=$?
+proxy_canary_human=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_canary_dir" bash "$check" --audit-keep-migration 2>&1)
+proxy_canary_human_st=$?
+if [ "$proxy_canary_json_st" -ne 0 ] && [ "$proxy_canary_human_st" -ne 0 ] &&
+   jq -e '
+     .proxy_topology.ok == false and
+     (.proxy_topology.records | length == 1) and
+     .proxy_topology.records[0].unit == "spawn-proxy-canary.service" and
+     .proxy_topology.records[0].file == "spawn-proxy-canary.service" and
+     .proxy_topology.records[0].line == 2 and
+     .proxy_topology.records[0].dead_proxy_literal == "127.0.0.1:10801"
+   ' <<<"$proxy_canary_json" >/dev/null &&
+   grep -qF 'PROXY-LINT active 127.0.0.1:10801 in spawn-proxy-canary.service (spawn-proxy-canary.service:2)' \
+     <<<"$proxy_canary_human" &&
+   ! grep -qF 'canary-inline-proxy-secret-7741' <<<"$proxy_canary_json$proxy_canary_human"; then
+  pass "CODE-1 proxy lint canary: never echoes inline secrets on violating Environment= lines"
+else
+  fail "CODE-1 proxy lint canary (rc=$proxy_canary_json_st/$proxy_canary_human_st): $proxy_canary_json"
+fi
+
+# Regression case B (continued Environment= with mid-continuation comment under [Service]):
+# must catch the continued literal and report the directive's starting line number.
+proxy_cont_dir=$scratch/proxy-continuation
+mkdir -p "$proxy_cont_dir"
+cat >"$proxy_cont_dir/spawn-proxy-cont.service" <<'EOF'
+[Service]
+Environment=PATH=/usr/bin \
+# comment mid-continuation
+  HTTP_PROXY=http://127.0.0.1:10801
+ExecStart=/bin/true
+EOF
+proxy_cont_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_cont_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_cont_st=$?
+if [ "$proxy_cont_st" -ne 0 ] &&
+   jq -e '
+     .proxy_topology.ok == false and
+     (.proxy_topology.violations == ["spawn-proxy-cont.service"]) and
+     (.proxy_topology.records | length == 1) and
+     .proxy_topology.records[0].line == 2
+   ' <<<"$proxy_cont_out" >/dev/null; then
+  pass "CODE-1 proxy lint continuation: catches continued [Service] Environment= at start line"
+else
+  fail "CODE-1 proxy lint continuation (rc=$proxy_cont_st): $proxy_cont_out"
+fi
+
+# Regression case C (non-[Service] section + continued ExecStart= argument):
+# [Unit] Environment= and Environment= inside a continued ExecStart= must not fail.
+proxy_scope_dir=$scratch/proxy-scope
+mkdir -p "$proxy_scope_dir"
+cat >"$proxy_scope_dir/spawn-proxy-scope.service" <<'EOF'
+[Unit]
+Description=Non-service Environment and continued ExecStart fixture
+Environment=HTTP_PROXY=http://127.0.0.1:10801
+[Service]
+ExecStart=/usr/bin/env \
+  Environment=HTTP_PROXY=http://127.0.0.1:10801 \
+  /bin/true
+EOF
+proxy_scope_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_scope_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_scope_st=$?
+if [ "$proxy_scope_st" -eq 0 ] &&
+   jq -e '
+     .proxy_topology.ok == true and
+     (.proxy_topology.violations | length == 0) and
+     (.proxy_topology.records | length == 0)
+   ' <<<"$proxy_scope_out" >/dev/null; then
+  pass "CODE-1 proxy lint scoping: ignores [Unit] entries and continued ExecStart= args (rc=0)"
+else
+  fail "CODE-1 proxy lint scoping (rc=$proxy_scope_st): $proxy_scope_out"
 fi
 
 # Case 3: the committed deploy/systemd tree at the post-fix pin has zero ACTIVE 10801
