@@ -1,6 +1,10 @@
 #!/bin/sh
-# Check (PR #411, Codex High R4/R5 P2): the Observer/Jev offline golden eval
-# suite must replay all curated cases at 100% with the strict thresholds.
+# Check (PR #411, Codex High R4/R5/R7/R8 P2): the Observer/Jev offline golden
+# eval suite must replay all curated cases at 100% with the strict thresholds.
+# R8 hardens the fallback controller: guarded diagnostic writes (P2-3),
+# prompt INT/TERM cancellation of tracked background cargo/evaluator
+# children (P2-1), and pre-mktemp traps with a PID-prefix sweep that closes
+# the mktemp creation leak window (P2-2).
 #
 # The script NEVER changes the working directory of the caller. It evaluates
 # the tree under test whose checkout is the caller's current working
@@ -58,23 +62,41 @@
 #   4. Last resort: after the R5 P2-4 pre-build layout guard (target dir and
 #      `target/debug` are non-symlink directories whose physical path is
 #      contained, and no symlink/directory sits at the output path), create a
-#      brand-new private in-tree root `target/.check-observer-eval.XXXXXX`
-#      (0700) and run
+#      brand-new private in-tree root `target/.check-observer-eval.$$.XXXXXX`
+#      (0700; the `$$` PID segment is R8 P2-2) and run
 #      `CARGO_TARGET_DIR=<root> CARGO_BUILD_BUILD_DIR=<root> cargo build
 #       --frozen --quiet --manifest-path "$pwd_real/Cargo.toml"
 #       --target-dir <root> -p spawn-eval --bin spawn-eval`
 #      (R6 P2-1: a fresh empty root means `debug/deps` cannot pre-exist as an
 #      external symlink). The produced `<root>/debug/spawn-eval` must pass
 #      `is_in_tree_exec_file`; it is run with the golden dataset and its exit
-#      status is propagated. R7 P2-1 installs one idempotent cleanup helper and
-#      separate EXIT/INT/TERM traps: the EXIT trap removes `<root>` on every
-#      path, while INT/TERM clean up and then exit with the conventional 130
-#      (SIGINT) / 143 (SIGTERM) status so a cancellation arriving during the
-#      foreground evaluator is recorded as a signal exit rather than a success.
-#      R7 P2-2 checks every fallback setup command that can fail under `set -e`
-#      (creating `target/`, the private mktemp root, and its 0700 chmod) and
-#      maps the failure to exit 2 (a harness fault) instead of leaking the raw
-#      command status (typically 1).
+#      status is propagated.
+#
+#      Fallback lifecycle (R7 + R8): one idempotent cleanup helper and
+#      EXIT/INT/TERM traps are installed BEFORE `mktemp` starts (R8 P2-2), so
+#      there is no mktemp-before-trap leak window. The mktemp template carries
+#      this controller's PID in its prefix; the cleanup helper removes the
+#      exact assigned root when known and otherwise sweeps every
+#      `target/.check-observer-eval.$$.*` entry, which closes the race where
+#      mktemp created the directory but the shell had not yet assigned
+#      `fallback_target` when the signal arrived. INT/TERM route through
+#      `cancel_with_signal`, which forwards SIGTERM to the tracked child PID
+#      (non-interactive async children ignore SIGINT per POSIX), reaps it,
+#      sweeps/removes the private root, and exits with the conventional 130
+#      (SIGINT) / 143 (SIGTERM) status. Both the cargo build and the evaluator
+#      run as tracked BACKGROUND children (`&` + `wait "$pid"`): a trapped
+#      signal breaks the wait immediately on both dash and bash, whereas a
+#      POSIX shell may defer a trapped signal until a FOREGROUND child exits
+#      (R8 P2-1). Every setup command that can fail under `set -e` (creating
+#      `target/`, the private mktemp root, and its 0700 chmod) is checked and
+#      mapped to exit 2 (a harness fault) instead of leaking the raw command
+#      status (typically 1).
+#
+#      All diagnostic output goes through `log_info`/`log_err` (R8 P2-3),
+#      each a `printf ... || true`; a write that fails with ENOSPC (for
+#      example stderr/stdout redirected to `/dev/full`) can therefore never
+#      abort the controller under `set -e` before the explicit exit 2/1/0 or
+#      signal status is reached.
 #
 # Exit status of this controller (and the `spawn-eval` process it `exec`s,
 # whose status is propagated):
@@ -97,13 +119,30 @@
 #       evaluator hit an I/O error (for example a nonexistent dataset path).
 #
 # Signal cancellations in the fallback path are not folded into 0/1/2: a
-# SIGINT or SIGTERM delivered to this controller while the fallback evaluator
-# runs triggers the dedicated INT/TERM trap, which removes the private root
-# and exits 130 / 143 respectively. (When the controller is itself launched as
-# a POSIX asynchronous job `cmd &`, the invoking shell starts that child with
-# SIGINT/SIGQUIT ignored per the shell async-list convention; a real gate runs
-# this script in the foreground, where the traps arm normally.)
+# SIGINT or SIGTERM delivered to this controller while the tracked background
+# cargo build or evaluator is waited on triggers the dedicated INT/TERM trap
+# (`cancel_with_signal`), which stops the child, removes/sweeps the private
+# root and exits 130 / 143 respectively. The background-plus-`wait` structure
+# makes the trap prompt on both dash (`/bin/sh`) and bash. (When the
+# controller is itself launched as a POSIX asynchronous job `cmd &`, the
+# invoking shell starts that child with SIGINT/SIGQUIT ignored per the shell
+# async-list convention; a real gate runs this script in the foreground,
+# where the traps arm normally. The R8 Probe B launches the controller through
+# a tiny SIG_DFL-resetting launcher to reproduce that foreground disposition
+# explicitly.)
 set -eu
+
+# R8 P2-3: every diagnostic write goes through these helpers so a failing
+# write to a full stderr/stdout (for example `2>/dev/full`, which returns
+# ENOSPC) can never abort the controller under `set -e` before an explicit
+# `exit 2`/`exit 1`/signal status is reached. The `|| true` guards the printf
+# itself; callers still control the exit status.
+log_info() {
+    printf '%s\n' "$*" || true
+}
+log_err() {
+    printf '%s\n' "$*" >&2 || true
+}
 
 # A literal newline character.
 nl='
@@ -156,7 +195,9 @@ capture_physical_dir() {
 # Capture the physical working directory of the caller (the script never
 # `cd`s in the main shell). A newline-bearing cwd is a harness fault.
 if ! capture_physical_dir .; then
-    echo "check-observer-eval: cannot resolve the physical working directory, or its path contains a newline (cwd=$(pwd))" >&2
+    # R8 P2-3: guard the `pwd` substitution too so a failing subshell cannot
+    # trip `set -e` before the explicit `exit 2` below.
+    log_err "check-observer-eval: cannot resolve the physical working directory, or its path contains a newline (cwd=$(pwd 2>/dev/null || true))"
     exit 2
 fi
 pwd_real=$CAPTURED_DIR
@@ -338,7 +379,7 @@ if [ -L "$pwd_real/evals" ] \
         fi
     fi
     if [ "$_fixture_ok" != 1 ]; then
-        echo "check-observer-eval: candidate golden fixture must be a non-symlink regular file under non-symlink in-tree evals/observer ($golden); refusing to replay a symlinked or out-of-tree fixture" >&2
+        log_err "check-observer-eval: candidate golden fixture must be a non-symlink regular file under non-symlink in-tree evals/observer ($golden); refusing to replay a symlinked or out-of-tree fixture"
         exit 1
     fi
 fi
@@ -348,7 +389,7 @@ if [ ! -f "$golden" ]; then
     # fault regardless of `SPAWN_BASELINE_TREE` (running from `/tmp` with
     # `SPAWN_BASELINE_TREE=/tmp` or `/` must exit 2, not 0/1).
     if ! is_spawn_checkout "$pwd_real"; then
-        echo "check-observer-eval: usage: run from a Spawn checkout containing $golden (cwd=$pwd_real is not a Spawn checkout)" >&2
+        log_err "check-observer-eval: usage: run from a Spawn checkout containing $golden (cwd=$pwd_real is not a Spawn checkout)"
         exit 2
     fi
 
@@ -362,12 +403,12 @@ if [ ! -f "$golden" ]; then
     # is exactly the tree under test and still lacks the eval crate.
     if [ -n "${SPAWN_BASELINE_TREE-}" ] && [ -d "$SPAWN_BASELINE_TREE" ]; then
         if ! capture_physical_dir "$SPAWN_BASELINE_TREE"; then
-            echo "check-observer-eval: SPAWN_BASELINE_TREE=$SPAWN_BASELINE_TREE cannot be resolved to a newline-free physical directory" >&2
+            log_err "check-observer-eval: SPAWN_BASELINE_TREE=$SPAWN_BASELINE_TREE cannot be resolved to a newline-free physical directory"
             exit 2
         fi
         base_real=$CAPTURED_DIR
         if [ "$base_real" = "$pwd_real" ] && [ ! -d "$pwd_real/crates/spawn-eval" ]; then
-            echo "check-observer-eval: pre-feature baseline has no $golden; skipping"
+            log_info "check-observer-eval: pre-feature baseline has no $golden; skipping"
             exit 0
         fi
     fi
@@ -376,7 +417,7 @@ if [ ! -f "$golden" ]; then
     # failure (exit 1), not a harness fault: the tree under test is expected
     # to carry the golden fixture this feature adds (and a post-feature tree
     # that already has `crates/spawn-eval` but no dataset is the same case).
-    echo "check-observer-eval: missing candidate dataset $golden (invoke from the candidate tree under test)" >&2
+    log_err "check-observer-eval: missing candidate dataset $golden (invoke from the candidate tree under test)"
     exit 1
 fi
 
@@ -390,11 +431,11 @@ bin=""
 #    another candidate when the pin is unusable.
 if [ "${SPAWN_EVAL_BIN+set}" = set ]; then
     if [ -z "$SPAWN_EVAL_BIN" ]; then
-        echo "check-observer-eval: SPAWN_EVAL_BIN is set but empty" >&2
+        log_err "check-observer-eval: SPAWN_EVAL_BIN is set but empty"
         exit 2
     fi
     if has_newline "$SPAWN_EVAL_BIN"; then
-        echo "check-observer-eval: SPAWN_EVAL_BIN must not contain a newline" >&2
+        log_err "check-observer-eval: SPAWN_EVAL_BIN must not contain a newline"
         exit 2
     fi
     case "$SPAWN_EVAL_BIN" in
@@ -402,7 +443,7 @@ if [ "${SPAWN_EVAL_BIN+set}" = set ]; then
         *) explicit_bin=$pwd_real/$SPAWN_EVAL_BIN ;;
     esac
     if ! is_exec_file "$explicit_bin"; then
-        echo "check-observer-eval: SPAWN_EVAL_BIN=$SPAWN_EVAL_BIN is not an executable regular file ($explicit_bin)" >&2
+        log_err "check-observer-eval: SPAWN_EVAL_BIN=$SPAWN_EVAL_BIN is not an executable regular file ($explicit_bin)"
         exit 2
     fi
     bin=$explicit_bin
@@ -431,7 +472,7 @@ if [ -z "$bin" ]; then
         if has_newline "$CARGO_TARGET_DIR"; then
             # R5 P2-2: a newline-bearing target dir is never usable; ignore it
             # and fall back to the contained default (fail closed to the tree).
-            echo "check-observer-eval: CARGO_TARGET_DIR contains a newline; ignoring it and using the contained default target" >&2
+            log_err "check-observer-eval: CARGO_TARGET_DIR contains a newline; ignoring it and using the contained default target"
         else
             case "$CARGO_TARGET_DIR" in
                 /*) cand_input=$CARGO_TARGET_DIR ;;
@@ -444,11 +485,11 @@ if [ -z "$bin" ]; then
         if [ -n "$cand_real" ] && is_within_tree "$cand_real"; then
             target_dir=$cand_real
         else
-            echo "check-observer-eval: ignoring out-of-tree or unresolvable CARGO_TARGET_DIR=$CARGO_TARGET_DIR (resolved=${cand_real:-<none>})" >&2
+            log_err "check-observer-eval: ignoring out-of-tree or unresolvable CARGO_TARGET_DIR=$CARGO_TARGET_DIR (resolved=${cand_real:-<none>})"
             if [ "$default_target_ok" = 1 ]; then
                 target_dir=$default_target
             else
-                echo "check-observer-eval: default target $pwd_real/target is not contained in the tree; refusing to use an out-of-tree build directory" >&2
+                log_err "check-observer-eval: default target $pwd_real/target is not contained in the tree; refusing to use an out-of-tree build directory"
                 exit 2
             fi
         fi
@@ -456,7 +497,7 @@ if [ -z "$bin" ]; then
         if [ "$default_target_ok" = 1 ]; then
             target_dir=$default_target
         else
-            echo "check-observer-eval: default target directory $pwd_real/target resolves outside $pwd_real (resolved=${default_target:-<unresolvable>}); refusing to run an out-of-tree build" >&2
+            log_err "check-observer-eval: default target directory $pwd_real/target resolves outside $pwd_real (resolved=${default_target:-<unresolvable>}); refusing to run an out-of-tree build"
             exit 2
         fi
     fi
@@ -489,22 +530,59 @@ if [ -z "$bin" ]; then
     # and each setup command that can fail under `set -e` is checked and mapped
     # to exit 2 instead of leaking the command's raw status (typically 1).
     if [ -z "$bin" ]; then
-        # R7 P2-1: the single idempotent cleanup for the private fallback root.
-        # `fallback_target` is cleared before the removal so a second call
-        # (the EXIT trap firing after an INT/TERM trap's `exit`) is a no-op.
-        # It is initialized here, immediately before fallback setup, so no
-        # trap or helper can observe an unset variable under `set -u`.
+        # R8 P2-1/P2-2: fallback cancellation and the mktemp creation-race
+        # closure. `fallback_target` is the exact private root once mktemp
+        # assigns it; `fallback_parent`/`fallback_prefix` name this
+        # controller's unique `.check-observer-eval.$$.*` namespace so the
+        # cleanup can sweep a directory mktemp created on disk but the shell
+        # has not assigned yet (a signal landing inside the mktemp command
+        # substitution). All state is initialized here, immediately before
+        # fallback setup, so no trap or helper observes an unset variable
+        # under `set -u`.
+        fallback_parent=""
+        fallback_prefix=""
         fallback_target=""
+        active_child_pid=""
         cleanup_fallback_target() {
             if [ -n "$fallback_target" ]; then
                 _cleanup_dir=$fallback_target
                 fallback_target=""
+                fallback_prefix=""
                 rm -rf -- "$_cleanup_dir" || true
+            elif [ -n "$fallback_parent" ] && [ -n "$fallback_prefix" ]; then
+                # Creation-race sweep: remove every entry carrying this
+                # controller's unique PID prefix, including a directory the
+                # stub/real mktemp created before `fallback_target` was set.
+                _sweep_parent=$fallback_parent
+                _sweep_prefix=$fallback_prefix
+                fallback_prefix=""
+                for _d in "$_sweep_parent/$_sweep_prefix"*; do
+                    if [ -e "$_d" ] || [ -L "$_d" ]; then
+                        rm -rf -- "$_d" || true
+                    fi
+                done
             fi
+        }
+        cancel_with_signal() {
+            _cancel_rc=$1
+            # Ignore further INT/TERM so a repeated signal cannot re-enter
+            # the handler while the tracked child is reaped and the root
+            # removed.
+            trap '' INT TERM
+            if [ -n "$active_child_pid" ]; then
+                # Non-interactive async children ignore SIGINT per POSIX, so
+                # always forward SIGTERM to stop a stalled cargo build or
+                # evaluator promptly; `wait` reaps the tracked child.
+                kill -TERM "$active_child_pid" 2>/dev/null || true
+                wait "$active_child_pid" 2>/dev/null || true
+                active_child_pid=""
+            fi
+            cleanup_fallback_target
+            exit "$_cancel_rc"
         }
 
         if ! prebuild_layout_is_contained; then
-            echo "check-observer-eval: refusing fallback cargo build: target layout under $target_dir is not a contained non-symlink directory (R5 P2-4 guard); no build was invoked" >&2
+            log_err "check-observer-eval: refusing fallback cargo build: target layout under $target_dir is not a contained non-symlink directory (R5 P2-4 guard); no build was invoked"
             exit 2
         fi
 
@@ -512,82 +590,103 @@ if [ -z "$bin" ]; then
         #    inside `$pwd_real`; create it only after the physical resolution
         #    proves the missing path stays in the tree.
         if [ -L "$target_dir" ]; then
-            echo "check-observer-eval: refusing fallback build: target directory $target_dir is a symlink" >&2
+            log_err "check-observer-eval: refusing fallback build: target directory $target_dir is a symlink"
             exit 2
         fi
         if [ ! -e "$target_dir" ]; then
             if ! resolve_physical_dir "$target_dir" || ! is_within_tree "$RESOLVED_DIR"; then
-                echo "check-observer-eval: refusing fallback build: target directory $target_dir cannot be resolved inside $pwd_real" >&2
+                log_err "check-observer-eval: refusing fallback build: target directory $target_dir cannot be resolved inside $pwd_real"
                 exit 2
             fi
             if ! mkdir -p -- "$target_dir"; then
-                echo "check-observer-eval: cannot create target directory $target_dir" >&2
+                log_err "check-observer-eval: cannot create target directory $target_dir"
                 exit 2
             fi
         fi
         if [ ! -d "$target_dir" ] || [ -L "$target_dir" ]; then
-            echo "check-observer-eval: refusing fallback build: target directory $target_dir is not a non-symlink directory" >&2
+            log_err "check-observer-eval: refusing fallback build: target directory $target_dir is not a non-symlink directory"
             exit 2
         fi
         if ! capture_physical_dir "$target_dir" || ! is_within_tree "$CAPTURED_DIR"; then
-            echo "check-observer-eval: refusing fallback build: target directory $target_dir is not physically inside $pwd_real" >&2
+            log_err "check-observer-eval: refusing fallback build: target directory $target_dir is not physically inside $pwd_real"
             exit 2
         fi
 
-        # 2. Create the brand-new private build root inside `$target_dir`.
-        fallback_target=$(mktemp -d "$target_dir/.check-observer-eval.XXXXXX") || {
-            echo "check-observer-eval: cannot create a private fallback target under $target_dir" >&2
+        # 2. Arm the cleanup/cancellation traps BEFORE mktemp starts and then
+        #    create the brand-new private build root inside `$target_dir`. The
+        #    template embeds this controller's PID (`$$`) in the prefix, so
+        #    the pre-installed handlers can sweep exactly this controller's
+        #    roots even when a signal arrives after mktemp created the
+        #    directory but before the assignment completes. The EXIT trap
+        #    covers normal completion and `exit 2` setup failures; INT/TERM
+        #    route through `cancel_with_signal`, which stops the tracked
+        #    background child, removes the root, and exits 130/143. That
+        #    `exit` also runs the EXIT trap, but the helper is idempotent (it
+        #    clears its state before removing/sweeping).
+        fallback_parent=$target_dir
+        fallback_prefix=".check-observer-eval.$$."
+        trap 'cleanup_fallback_target' EXIT
+        trap 'cancel_with_signal 130' INT
+        trap 'cancel_with_signal 143' TERM
+        fallback_target=$(mktemp -d "$fallback_parent/${fallback_prefix}XXXXXX") || {
+            log_err "check-observer-eval: cannot create a private fallback target under $target_dir"
             exit 2
         }
-        # R7 P2-1: register the cleanup traps BEFORE chmod/build/run so any
-        # later failure or cancellation still removes the root. The EXIT trap
-        # covers normal completion and `exit 2` setup failures; the INT/TERM
-        # traps clean up and then exit with the conventional 130/143 status.
-        # That `exit` also runs the EXIT trap, but the helper is idempotent
-        # (it clears `fallback_target` first). On dash/bash a signal arriving
-        # while the foreground evaluator is waited on interrupts the wait and
-        # runs the trap before the evaluator's own status is consumed.
-        trap 'cleanup_fallback_target' EXIT
-        trap 'cleanup_fallback_target; exit 130' INT
-        trap 'cleanup_fallback_target; exit 143' TERM
         if ! chmod 0700 -- "$fallback_target"; then
-            echo "check-observer-eval: cannot set 0700 permissions on private fallback target $fallback_target" >&2
+            log_err "check-observer-eval: cannot set 0700 permissions on private fallback target $fallback_target"
             exit 2
         fi
         if ! capture_physical_dir "$fallback_target" || ! is_within_tree "$CAPTURED_DIR"; then
-            echo "check-observer-eval: private fallback target $fallback_target escapes the tree under $pwd_real" >&2
+            log_err "check-observer-eval: private fallback target $fallback_target escapes the tree under $pwd_real"
             exit 2
         fi
 
-        echo "check-observer-eval: no in-tree prebuilt spawn-eval found; running frozen cargo build in private target $fallback_target" >&2
+        log_err "check-observer-eval: no in-tree prebuilt spawn-eval found; running frozen cargo build in private target $fallback_target"
         # 3. Pin BOTH cargo output environment variables and --target-dir to
         #    the fresh empty root so no pre-existing symlinked intermediate
-        #    directory can redirect artifacts outside the checkout.
-        if ! CARGO_TARGET_DIR="$fallback_target" \
+        #    directory can redirect artifacts outside the checkout. The build
+        #    runs as a TRACKED BACKGROUND child and the controller waits on
+        #    its PID: a trapped INT/TERM breaks that `wait` immediately (a
+        #    POSIX shell may defer a trapped signal while waiting on a
+        #    foreground child), and the cancel handler forwards SIGTERM to
+        #    this PID and reaps it.
+        CARGO_TARGET_DIR="$fallback_target" \
              CARGO_BUILD_BUILD_DIR="$fallback_target" \
              cargo build --frozen --quiet \
                  --manifest-path "$pwd_real/Cargo.toml" \
                  --target-dir "$fallback_target" \
-                 -p spawn-eval --bin spawn-eval; then
-            echo "check-observer-eval: fallback cargo build failed for $pwd_real" >&2
+                 -p spawn-eval --bin spawn-eval &
+        active_child_pid=$!
+        if wait "$active_child_pid"; then
+            build_rc=0
+        else
+            build_rc=$?
+        fi
+        active_child_pid=""
+        if [ "$build_rc" -ne 0 ]; then
+            log_err "check-observer-eval: fallback cargo build failed for $pwd_real (rc=$build_rc)"
             exit 2
         fi
 
         # 4. The produced binary must be a contained non-symlink executable
-        #    under the private root. Run it directly (not via `exec`, so the
-        #    cleanup trap still fires), capture its status and propagate it.
+        #    under the private root. Run the evaluator as a tracked background
+        #    child too (not in the foreground) so INT/TERM cancellation is
+        #    prompt on both dash and bash; capture and propagate its status.
         if ! is_in_tree_exec_file "$fallback_target/debug/spawn-eval"; then
-            echo "check-observer-eval: fallback build did not produce an in-tree executable $fallback_target/debug/spawn-eval" >&2
+            log_err "check-observer-eval: fallback build did not produce an in-tree executable $fallback_target/debug/spawn-eval"
             exit 2
         fi
-        if "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0; then
+        "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
+        active_child_pid=$!
+        if wait "$active_child_pid"; then
             fallback_rc=0
         else
             fallback_rc=$?
         fi
+        active_child_pid=""
         exit "$fallback_rc"
     fi
 fi
 
-echo "check-observer-eval: pwd=$pwd_real dataset=$golden using $bin"
+log_info "check-observer-eval: pwd=$pwd_real dataset=$golden using $bin"
 exec "$bin" --dataset "$golden" --min-accuracy 1.0

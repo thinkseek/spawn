@@ -713,9 +713,17 @@ fn parse_criteria_keys_strict(request_json: &str) -> Result<Vec<String>, String>
 ///   [`JudgeInput`] the request was built from (phase wire fields,
 ///   ambiguity, task, screen tail, perpetual, exit status, ...);
 /// - the three question `type` markers are the wire contract;
+/// - the three question `instructions` fields are non-empty trimmed strings
+///   (R8 P2-4): a missing, null, or whitespace-only prompt would render an
+///   empty question to the model and is a request contract defect;
 /// - the exact path `questions.semantic_state.criteria` is an object whose
 ///   raw streaming keys contain no duplicates and whose ordered keys are
-///   exactly [`SemanticState::ALL`] in wire order.
+///   exactly [`SemanticState::ALL`] in wire order, and every criteria value
+///   is a non-empty trimmed string (R8 P2-4) so no option renders a blank
+///   label;
+/// - no provider/model allowlist or Seed constant is introduced here (PR
+///   #404 compliance): the validator checks shape only and never names a
+///   provider or pins a model.
 fn validate_jev_request(
     request_json: &str,
     expected_input: &JudgeInput,
@@ -791,6 +799,11 @@ fn validate_jev_request(
         ok = false;
     }
 
+    // R8 P2-4: every question prompt must be a non-empty trimmed string.
+    if !validate_question_instructions(&parsed, errors) {
+        ok = false;
+    }
+
     // Navigate to the exact criteria object and validate its entry types
     // through the parsed `Value`. Note that without serde_json's
     // `preserve_order` feature `serde_json::Map` is a BTreeMap and iterates
@@ -831,14 +844,51 @@ fn validate_jev_request(
         }
     }
     for (key, value) in criteria_map {
-        if !value.is_string() {
+        // R8 P2-4: each criterion description must be a non-empty trimmed
+        // string; a non-string value or a blank/whitespace-only label would
+        // render an empty choice for the model. The diagnostic carries the
+        // exact dotted path including the criteria key.
+        if !matches!(value.as_str(), Some(text) if !text.trim().is_empty()) {
             errors.push(format!(
-                "questions.semantic_state.criteria.{key} must be a string"
+                "questions.semantic_state.criteria.{key} must be a non-empty string"
             ));
             ok = false;
         }
     }
 
+    ok
+}
+
+/// R8 P2-4: validate the three question `instructions` prompts in a parsed
+/// Jev request. Each must be a non-empty trimmed string: a missing field, a
+/// JSON null, a non-string, or a whitespace-only prompt would render an empty
+/// question to the model. Pushes one diagnostic per offending path (the
+/// message carries the exact dotted `questions.<question>.instructions`
+/// path) and returns `false` when at least one prompt is invalid.
+fn validate_question_instructions(parsed: &Value, errors: &mut Vec<String>) -> bool {
+    let mut ok = true;
+    for (pointer_path, field_path) in [
+        (
+            "/questions/semantic_state/instructions",
+            "questions.semantic_state.instructions",
+        ),
+        (
+            "/questions/needs_human/instructions",
+            "questions.needs_human.instructions",
+        ),
+        (
+            "/questions/stuck/instructions",
+            "questions.stuck.instructions",
+        ),
+    ] {
+        match parsed.pointer(pointer_path).and_then(Value::as_str) {
+            Some(text) if !text.trim().is_empty() => {}
+            _ => {
+                errors.push(format!("{field_path} must be a non-empty string"));
+                ok = false;
+            }
+        }
+    }
     ok
 }
 
@@ -1205,6 +1255,43 @@ mod tests {
         ordered_dump(&root)
     }
 
+    /// Recursively remove the leaf field named by the first path segment
+    /// (the final segment of the caller's path), preserving every remaining
+    /// object entry order.
+    fn remove_ordered_field(node: &mut OrderedJson, path: &[&str]) {
+        let (key, rest) = path.split_first().expect("removal path is non-empty");
+        let OrderedJson::Object(entries) = node else {
+            panic!("expected a JSON object at path segment {key:?}");
+        };
+        if rest.is_empty() {
+            entries.retain(|(entry_key, _)| entry_key != key);
+        } else {
+            let child = &mut entries
+                .iter_mut()
+                .find(|(entry_key, _)| entry_key == key)
+                .unwrap_or_else(|| panic!("expected existing parent key {key:?}"))
+                .1;
+            remove_ordered_field(child, rest);
+        }
+    }
+
+    /// Remove the leaf field named by `path` from the order-preserving tree,
+    /// preserving every remaining key order. Every parent segment must
+    /// already exist.
+    fn remove_ordered_json_field(raw: &str, path: &[&str]) -> String {
+        let mut root = ordered_parse(raw);
+        remove_ordered_field(&mut root, path);
+        ordered_dump(&root)
+    }
+
+    /// Set the leaf field named by `path` to `value` via the order-preserving
+    /// tree (the path must already exist).
+    fn set_ordered_json_value(raw: &str, path: &[&str], value: OrderedJson) -> String {
+        let mut root = ordered_parse(raw);
+        set_ordered_value(&mut root, path, value);
+        ordered_dump(&root)
+    }
+
     impl OrderedJson {
         /// Return the mutable entry list when this node is an object.
         fn object_entries_mut(&mut self) -> Option<&mut Vec<(String, OrderedJson)>> {
@@ -1554,6 +1641,118 @@ mod tests {
                 .iter()
                 .any(|error| error.contains("duplicate key") && error.contains("path 'model'")),
             "escaped duplicate must be reported at path model, got {errors:?}"
+        );
+    }
+
+    /// R8 P2-4: all three question `instructions` fields must be non-empty
+    /// trimmed strings. Missing, JSON-null, and whitespace-only prompts are
+    /// each rejected with a diagnostic naming the exact
+    /// `questions.<question>.instructions` path. The mutations go through the
+    /// order-preserving tree so the canonical criteria wire order and the
+    /// full `state` comparison stay intact and the instructions defect is
+    /// the only failure.
+    #[test]
+    fn r8_p2_4_missing_null_or_blank_question_instructions_rejected() {
+        let input = ambiguous_input();
+        let canonical = spawn_jev::build_request(&input);
+        let mut canonical_errors = Vec::new();
+        assert!(
+            validate_jev_request(&canonical, &input, &mut canonical_errors),
+            "canonical request must validate: {canonical_errors:?}"
+        );
+
+        let cases: [(&str, String, &str); 4] = [
+            (
+                "missing questions.stuck.instructions",
+                remove_ordered_json_field(&canonical, &["questions", "stuck", "instructions"]),
+                "questions.stuck.instructions",
+            ),
+            (
+                "null questions.stuck.instructions",
+                set_ordered_json_value(
+                    &canonical,
+                    &["questions", "stuck", "instructions"],
+                    OrderedJson::Null,
+                ),
+                "questions.stuck.instructions",
+            ),
+            (
+                "whitespace questions.needs_human.instructions",
+                set_ordered_json_value(
+                    &canonical,
+                    &["questions", "needs_human", "instructions"],
+                    OrderedJson::String("   \t ".to_owned()),
+                ),
+                "questions.needs_human.instructions",
+            ),
+            (
+                "missing questions.semantic_state.instructions",
+                remove_ordered_json_field(
+                    &canonical,
+                    &["questions", "semantic_state", "instructions"],
+                ),
+                "questions.semantic_state.instructions",
+            ),
+        ];
+
+        for (label, mutated, expected_path) in cases {
+            // The mutation must actually be present in the serialized wire
+            // text (the null/blank cases especially must not collapse).
+            let mut errors = Vec::new();
+            assert!(
+                !validate_jev_request(&mutated, &input, &mut errors),
+                "{label} must be rejected"
+            );
+            assert!(
+                errors.iter().any(|error| error.contains(expected_path)
+                    && error.contains("must be a non-empty string")),
+                "{label}: expected an error naming {expected_path} and the non-empty \
+                 requirement, got {errors:?}"
+            );
+        }
+    }
+
+    /// R8 P2-4: a criteria description that is only whitespace is a blank
+    /// option label and must be rejected with the exact dotted path
+    /// `questions.semantic_state.criteria.WORKING` (including the key).
+    #[test]
+    fn r8_p2_4_blank_criteria_description_rejected() {
+        let input = ambiguous_input();
+        let canonical = spawn_jev::build_request(&input);
+        let mutated = set_ordered_json_value(
+            &canonical,
+            &["questions", "semantic_state", "criteria", "WORKING"],
+            OrderedJson::String("   ".to_owned()),
+        );
+        assert!(
+            mutated.contains(r#""WORKING":"   ""#),
+            "mutation must carry the blank WORKING description: {mutated}"
+        );
+
+        let mut errors = Vec::new();
+        assert!(
+            !validate_jev_request(&mutated, &input, &mut errors),
+            "a whitespace-only WORKING criterion must be rejected"
+        );
+        assert!(
+            errors.iter().any(
+                |error| error.contains("questions.semantic_state.criteria.WORKING")
+                    && error.contains("must be a non-empty string")
+            ),
+            "error must name questions.semantic_state.criteria.WORKING, got {errors:?}"
+        );
+
+        // A padded but non-blank description still validates (trim check is
+        // emptiness only; surrounding whitespace is allowed).
+        let padded = set_ordered_json_value(
+            &canonical,
+            &["questions", "semantic_state", "criteria", "WORKING"],
+            OrderedJson::String("  the agent is working  ".to_owned()),
+        );
+        let mut padded_errors = Vec::new();
+        assert!(
+            validate_jev_request(&padded, &input, &mut padded_errors),
+            "a non-blank padded criterion must be accepted: {padded_errors:?}"
         );
     }
 
