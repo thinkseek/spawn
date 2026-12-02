@@ -16,8 +16,9 @@ use crate::backend::{
 };
 use crate::isolation::{NetworkPolicy, SeccompProfile};
 use crate::profile::{
-    MountSpec, SandboxProfile, audit_gate_bind_source, canonicalize_lenient, normalize_abs_path,
-    resolve_link_target, validate_trusted_ancestor_chain, validate_unix_socket_source,
+    MountSpec, SandboxProfile, audit_gate_bind_source_with_mode, canonicalize_lenient,
+    normalize_abs_path, resolve_link_target, validate_trusted_ancestor_chain,
+    validate_unix_socket_source,
 };
 
 /// Environment variable names permitted in [`BwrapBackend::systemd_user_env`].
@@ -676,104 +677,220 @@ fn stack_to_path(stack: &[OsString]) -> PathBuf {
     path
 }
 
+/// One step in the explicit left-to-right component resolution stream
+/// (Codex R7 P1-1).
+#[derive(Clone)]
+enum WalkStep<'a> {
+    /// A path component to push, fold (`..`), or expand through an alias.
+    Component(std::path::Component<'a>),
+    /// Remove the named alias link from the branch's scoped cycle-guard set
+    /// once that alias's target expansion has been fully walked. The guard
+    /// therefore scopes ONLY to the target expansion, not to the outer tail
+    /// that follows the expanded link.
+    PopActive(PathBuf),
+}
+
+/// One branch of the step-stream walk: the unprocessed suffix of the stream,
+/// the resolved component stack, the scoped active-link set, and the hop count.
+#[derive(Clone)]
+struct WalkState<'a> {
+    steps: Vec<WalkStep<'a>>,
+    stack: Vec<OsString>,
+    active: BTreeSet<PathBuf>,
+    hops: usize,
+}
+
+/// Apply one alias expansion at stream index `index` in `state`: pop the
+/// matched link frame from the stack (the target resolves against the link
+/// parent), insert the link into the scoped active set, bump the hop count,
+/// and replace the matched component step with the raw target components
+/// followed by a [`WalkStep::PopActive`] marker. The original tail after the
+/// matched component stays in the stream and is processed after the marker.
+fn apply_alias_expansion<'a>(state: &mut WalkState<'a>, index: usize, alias: &'a LayoutAlias) {
+    state.stack.pop();
+    state.active.insert(alias.link.clone());
+    state.hops += 1;
+    let mut replacement: Vec<WalkStep<'a>> = alias
+        .raw_target
+        .components()
+        .map(WalkStep::Component)
+        .collect();
+    replacement.push(WalkStep::PopActive(alias.link.clone()));
+    state.steps.splice(index..=index, replacement);
+}
+
 /// Left-to-right POSIX component walker with declared alias expansion
-/// (Codex R6 P1-2).
+/// (Codex R6 P1-2; R7 P1-1 scoped cycle guard and explicit step stream).
 ///
 /// `seq` is the component sequence currently being resolved; `stack` is the
-/// already-resolved prefix as normal component names (empty means root).
-/// When a pushed normal component's current prefix matches an alias link
-/// (under any of its precomputed effective forms), the link component is
-/// replaced by the alias's raw target: an absolute target restarts at root,
-/// a relative target resolves against the link's parent stack. The target
-/// components and the remaining outer tail are then walked together, so a
-/// `..` AFTER an expanded alias pops the EXPANDED top (e.g. `/a -> /dst/child`
-/// followed by `..` yields `/dst`, not `/`).
+/// already-resolved prefix as normal component names (empty means root; the
+/// anchor helper seeds it from a relative link's parent). When a pushed normal
+/// component's current prefix matches an alias link (under any of its
+/// precomputed effective forms), the link component is replaced by the alias's
+/// raw target: an absolute target restarts at root (its RootDir component
+/// clears the stack), a relative target resolves against the seeded parent
+/// stack. The target components are followed by a `PopActive(link)` marker so
+/// the cycle guard is released as soon as the target expansion finishes; the
+/// remaining outer tail is then walked with the guard no longer covering the
+/// link (a later spelling of the same link in the tail may expand again, as
+/// in `/sub/../sub/secret` with `/sub -> /real`).
 ///
-/// Each expansion branches over every matching alias; `active` is the set of
-/// alias links already expanded on this branch (cycle guard) and `hops`
-/// enforces [`ALIAS_REWRITE_MAX_HOPS`]. Terminal resolved paths are collected
-/// in `out`.
-fn walk_sandbox_components(
-    seq: &[std::path::Component<'_>],
+/// Each component may match several aliases; the first expansion is applied
+/// in place to the current state and every additional match clones the
+/// pre-expansion state onto a worklist (active sets are cloned only for such
+/// branching). `active` is the set of alias links currently inside a target
+/// expansion on this branch; `hops` enforces
+/// [`ALIAS_REWRITE_MAX_HOPS`]. Terminal resolved paths are collected in `out`.
+fn walk_sandbox_components<'a>(
+    seq: &[std::path::Component<'a>],
     stack: Vec<OsString>,
-    aliases: &[LayoutAlias],
+    aliases: &'a [LayoutAlias],
     hops: usize,
     active: &BTreeSet<PathBuf>,
     out: &mut BTreeSet<PathBuf>,
 ) {
-    let mut stack = stack;
-    let mut i = 0;
-    while i < seq.len() {
-        match seq[i] {
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                stack.clear();
-            }
-            std::path::Component::CurDir => {
-                // `.` is a no-op.
-            }
-            std::path::Component::ParentDir => {
-                // Pop the resolved stack: if a preceding symlink component was
-                // expanded, the stack already holds the TARGET's components.
-                stack.pop();
-            }
-            std::path::Component::Normal(name) => {
-                stack.push(name.to_owned());
-                let current = stack_to_path(&stack);
-                let matches: Vec<&LayoutAlias> = aliases
-                    .iter()
-                    .filter(|alias| alias.link_forms.contains(&current))
-                    .collect();
-                if matches.is_empty() {
+    let initial_steps: Vec<WalkStep<'a>> = seq.iter().copied().map(WalkStep::Component).collect();
+    let mut work: Vec<WalkState<'a>> = vec![WalkState {
+        steps: initial_steps,
+        stack,
+        active: active.clone(),
+        hops,
+    }];
+    while let Some(mut state) = work.pop() {
+        let mut i = 0;
+        while i < state.steps.len() {
+            let Some(step) = state.steps.get(i).cloned() else {
+                break;
+            };
+            match step {
+                WalkStep::PopActive(link) => {
+                    state.active.remove(&link);
                     i += 1;
-                    continue;
                 }
-                let mut expanded_any = false;
-                for alias in &matches {
-                    if hops >= ALIAS_REWRITE_MAX_HOPS || active.contains(&alias.link) {
-                        continue;
+                WalkStep::Component(component) => match component {
+                    std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                        state.stack.clear();
+                        i += 1;
                     }
-                    expanded_any = true;
-                    let mut next_active = BTreeSet::clone(active);
-                    next_active.insert(alias.link.clone());
-                    // The link's own component is the last frame on `stack`;
-                    // the symlink target is resolved relative to the link's
-                    // parent directory (the stack without that frame).
-                    let mut base = stack.clone();
-                    base.pop();
-                    if alias.raw_target.is_absolute() {
-                        base.clear();
+                    std::path::Component::CurDir => {
+                        // `.` is a no-op.
+                        i += 1;
                     }
-                    let mut next_seq: Vec<std::path::Component<'_>> =
-                        alias.raw_target.components().collect();
-                    next_seq.extend_from_slice(&seq[i + 1..]);
-                    walk_sandbox_components(&next_seq, base, aliases, hops + 1, &next_active, out);
-                }
-                if expanded_any {
-                    // The matched link component is replaced by the expansion
-                    // branches; this frame's remaining tail is carried inside
-                    // each recursive walk.
-                    return;
-                }
-                // All matches were cycle/hop-blocked: keep the literal
-                // component and continue the walk.
+                    std::path::Component::ParentDir => {
+                        // Pop the resolved stack: if a preceding symlink
+                        // component was expanded, the stack already holds the
+                        // TARGET's components.
+                        state.stack.pop();
+                        i += 1;
+                    }
+                    std::path::Component::Normal(name) => {
+                        state.stack.push(name.to_owned());
+                        let current = stack_to_path(&state.stack);
+                        let expandable: Vec<&LayoutAlias> = aliases
+                            .iter()
+                            .filter(|alias| alias.link_forms.contains(&current))
+                            .filter(|alias| {
+                                state.hops < ALIAS_REWRITE_MAX_HOPS
+                                    && !state.active.contains(&alias.link)
+                            })
+                            .collect();
+                        if expandable.is_empty() {
+                            // No expandable match (or every match is cycle/hop
+                            // blocked): keep the literal component and continue.
+                            i += 1;
+                            continue;
+                        }
+                        // Branch over every match after the first by cloning
+                        // the pre-expansion state onto the worklist.
+                        for &alias in expandable.iter().skip(1) {
+                            let mut child = state.clone();
+                            apply_alias_expansion(&mut child, i, alias);
+                            work.push(child);
+                        }
+                        // Apply the first expansion to the current state and
+                        // resume at the first inserted target component (same
+                        // index); the splice grew the stream in place.
+                        apply_alias_expansion(&mut state, i, expandable[0]);
+                    }
+                },
             }
         }
-        i += 1;
+        out.insert(stack_to_path(&state.stack));
     }
-    out.insert(stack_to_path(&stack));
 }
 
 /// Resolve a RAW sandbox path through the declared earlier `Symlink` alias
-/// table with kernel-order left-to-right semantics (Codex R6 P1-2).
+/// table with kernel-order left-to-right semantics (Codex R6 P1-2; R7 P1-1).
 ///
 /// Returns every distinct effective path form reachable through alias
 /// expansion (the unexpanded lexical fold is the terminal form when no alias
 /// matches). The result is sorted via [`BTreeSet`].
-fn resolve_sandbox_path_through_aliases(raw: &Path, aliases: &[LayoutAlias]) -> BTreeSet<PathBuf> {
-    let seq: Vec<std::path::Component<'_>> = raw.components().collect();
+fn resolve_sandbox_path_through_aliases<'a>(
+    raw: &'a Path,
+    aliases: &'a [LayoutAlias],
+) -> BTreeSet<PathBuf> {
+    let seq: Vec<std::path::Component<'a>> = raw.components().collect();
     let mut out = BTreeSet::new();
     walk_sandbox_components(&seq, Vec::new(), aliases, 0, &BTreeSet::new(), &mut out);
     out
+}
+
+/// Compute every effective target form of one alias for the anchor rule
+/// (Codex R7 P1-1).
+///
+/// The lexical resolved target (`alias.target`, which already anchors a
+/// relative declared target at the link parent) is ALWAYS included. The raw
+/// declared target is NEVER inserted as a bare spelling: a relative raw
+/// target such as `run` or `../run` must be anchored at each effective link
+/// parent form (`/opt/app/current -> run` means `/opt/app/run`, never the
+/// root-anchored `/run` that the old code produced and then falsely matched
+/// the `/run` runtime shield). Absolute raw targets are walked through the
+/// full alias table from the root; relative raw targets are walked with the
+/// component stack seeded from each link parent and the alias's own link
+/// pre-seeded in the scoped cycle guard.
+fn alias_anchor_target_forms(alias: &LayoutAlias, aliases: &[LayoutAlias]) -> BTreeSet<PathBuf> {
+    let mut forms: BTreeSet<PathBuf> = BTreeSet::new();
+    forms.insert(alias.target.clone());
+    if alias.raw_target.is_absolute() {
+        forms.extend(resolve_sandbox_path_through_aliases(
+            &alias.raw_target,
+            aliases,
+        ));
+        return forms;
+    }
+    let mut seed_parents: BTreeSet<PathBuf> = alias
+        .link_forms
+        .iter()
+        .map(|form| {
+            form.parent()
+                .unwrap_or_else(|| Path::new("/"))
+                .to_path_buf()
+        })
+        .collect();
+    if !alias.link_forms.contains(&alias.link) {
+        seed_parents.insert(
+            alias
+                .link
+                .parent()
+                .unwrap_or_else(|| Path::new("/"))
+                .to_path_buf(),
+        );
+    }
+    let seq: Vec<std::path::Component<'_>> = alias.raw_target.components().collect();
+    let guard = BTreeSet::from([alias.link.clone()]);
+    for parent in seed_parents {
+        let stack: Vec<OsString> = parent
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(name) => Some(name.to_owned()),
+                _ => None,
+            })
+            .collect();
+        let mut walked = BTreeSet::new();
+        walk_sandbox_components(&seq, stack, aliases, 0, &guard, &mut walked);
+        forms.extend(walked);
+    }
+    forms
 }
 
 /// All spelling forms a shield/bind destination must be checked under:
@@ -983,13 +1100,7 @@ fn check_alias_anchor(
         if !covers_alias_link {
             continue;
         }
-        let mut target_forms: BTreeSet<PathBuf> = BTreeSet::new();
-        target_forms.insert(alias.target.clone());
-        target_forms.insert(alias.raw_target.clone());
-        target_forms.extend(resolve_sandbox_path_through_aliases(
-            &alias.raw_target,
-            aliases,
-        ));
+        let target_forms = alias_anchor_target_forms(alias, aliases);
         let alias_protected = target_forms.iter().any(|target| {
             crate::profile::runtime_shield_covering(target).is_some()
                 || shields.iter().any(|shield| {
@@ -1163,9 +1274,13 @@ fn enforce_socket_mask(profile: &SandboxProfile) -> Result<Vec<AuditedDir>, Sand
     // active-ancestor stack of the DFS event walk (insert on enter, remove on
     // exit), so the same `(dev, ino)` exposed through two non-ancestor paths
     // (submounts / hard-linked directory trees) is walked under every path.
+    // Codex R7 P1-2: identity is the mount-aware triple `(mnt_id, dev, ino)`;
+    // an ancestor bind of a directory onto its own descendant shares dev:ino
+    // with the root frame but has a distinct mnt_id, so the anchor exposure
+    // is walked instead of being collapsed into the root frame.
     let mut audited_dirs = Vec::new();
     for bind in &dir_binds {
-        let mut active_ancestors: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut active_ancestors: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
         if let Some(record) = audit_one_generic_bind(profile, bind, &mut active_ancestors, mask_on)?
         {
             audited_dirs.push(record);
@@ -1279,7 +1394,7 @@ fn earlier_tmpfs_shield_roots(profile: &SandboxProfile, bind_idx: usize) -> Vec<
 fn audit_one_generic_bind(
     profile: &SandboxProfile,
     bind: &DirBind,
-    active_ancestors: &mut BTreeSet<(u64, u64)>,
+    active_ancestors: &mut BTreeSet<(u64, u64, u64)>,
     socket_audit: bool,
 ) -> Result<Option<AuditedDir>, SandboxError> {
     let class = classify_generic_bind_source(bind)?;
@@ -1364,7 +1479,7 @@ fn audit_one_generic_bind(
             shield_roots,
             approved_root: None,
             check_sockets: socket_audit,
-            allow_cargo_exception,
+            allow_cargo_exception: Some(allow_cargo_exception),
         },
         GenericBindSource::RegularFile { dev, ino } => AuditedDir {
             src: bind.src.clone(),
@@ -1377,7 +1492,7 @@ fn audit_one_generic_bind(
             shield_roots,
             approved_root: None,
             check_sockets: socket_audit,
-            allow_cargo_exception,
+            allow_cargo_exception: Some(allow_cargo_exception),
         },
         GenericBindSource::Directory { dev, ino } => {
             let approved_root = canonicalize_lenient(&bind.src).unwrap_or_else(|| bind.src.clone());
@@ -1392,7 +1507,7 @@ fn audit_one_generic_bind(
                 shield_roots,
                 approved_root: Some(approved_root),
                 check_sockets: socket_audit,
-                allow_cargo_exception,
+                allow_cargo_exception: Some(allow_cargo_exception),
             }
         }
         GenericBindSource::SymlinkToDir {
@@ -1415,7 +1530,7 @@ fn audit_one_generic_bind(
             shield_roots,
             approved_root: Some(walk_root),
             check_sockets: socket_audit,
-            allow_cargo_exception,
+            allow_cargo_exception: Some(allow_cargo_exception),
         },
         GenericBindSource::SymlinkToFile {
             link_target,
@@ -1436,7 +1551,7 @@ fn audit_one_generic_bind(
             shield_roots,
             approved_root: None,
             check_sockets: false,
-            allow_cargo_exception,
+            allow_cargo_exception: Some(allow_cargo_exception),
         },
         GenericBindSource::DanglingSymlink { link_target } => AuditedDir {
             src: bind.src.clone(),
@@ -1449,7 +1564,7 @@ fn audit_one_generic_bind(
             shield_roots,
             approved_root: None,
             check_sockets: false,
-            allow_cargo_exception,
+            allow_cargo_exception: Some(allow_cargo_exception),
         },
         GenericBindSource::SpecialNode { category, dev, ino } => AuditedDir {
             src: bind.src.clone(),
@@ -1462,7 +1577,7 @@ fn audit_one_generic_bind(
             shield_roots,
             approved_root: None,
             check_sockets: false,
-            allow_cargo_exception,
+            allow_cargo_exception: Some(allow_cargo_exception),
         },
     };
     Ok(Some(record))
@@ -1674,7 +1789,10 @@ fn classify_generic_bind_source(bind: &DirBind) -> Result<GenericBindSource, San
 /// - [`AuditedSourceKind::LegacyDirectory`]: pre-R5 records verify against
 ///   the top-level [`AuditedDir::dev`]/[`AuditedDir::ino`].
 #[allow(clippy::too_many_lines)] // one recorded source's ordered re-verification branches
-pub(crate) fn verify_audited_dir(dir: &AuditedDir) -> Result<(), SandboxError> {
+pub(crate) fn verify_audited_dir(
+    dir: &AuditedDir,
+    allow_cargo_exception: bool,
+) -> Result<(), SandboxError> {
     match &dir.kind {
         AuditedSourceKind::Missing => match std::fs::symlink_metadata(&dir.src) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1721,7 +1839,7 @@ pub(crate) fn verify_audited_dir(dir: &AuditedDir) -> Result<(), SandboxError> {
             }
             if dir.is_gate
                 && let Some(secret_name) =
-                    crate::profile::gate_credential_name_hit(&dir.src, dir.allow_cargo_exception)
+                    crate::profile::gate_credential_name_hit(&dir.src, allow_cargo_exception)
             {
                 return Err(SandboxError::BackendValidation(format!(
                     "gate bind source `{}` (destination `{}`) now contains a credential \
@@ -1764,7 +1882,7 @@ pub(crate) fn verify_audited_dir(dir: &AuditedDir) -> Result<(), SandboxError> {
                     &dir.src,
                     &dir.shield_roots,
                     dir.approved_root.as_deref(),
-                    dir.allow_cargo_exception,
+                    allow_cargo_exception,
                 )?;
             }
             if dir.check_sockets {
@@ -1837,7 +1955,7 @@ pub(crate) fn verify_audited_dir(dir: &AuditedDir) -> Result<(), SandboxError> {
                     &resolved,
                     &dir.shield_roots,
                     dir.approved_root.as_deref().or(Some(&resolved)),
-                    dir.allow_cargo_exception,
+                    allow_cargo_exception,
                 )?;
             }
             if dir.check_sockets {
@@ -1908,7 +2026,7 @@ pub(crate) fn verify_audited_dir(dir: &AuditedDir) -> Result<(), SandboxError> {
             }
             if dir.is_gate
                 && let Some(secret_name) =
-                    crate::profile::gate_credential_name_hit(&dir.src, dir.allow_cargo_exception)
+                    crate::profile::gate_credential_name_hit(&dir.src, allow_cargo_exception)
             {
                 return Err(SandboxError::BackendValidation(format!(
                     "gate bind symlink source `{}` (destination `{}`) now matches a credential \
@@ -2039,7 +2157,7 @@ pub(crate) fn verify_audited_dir(dir: &AuditedDir) -> Result<(), SandboxError> {
             }
             if dir.is_gate
                 && let Some(secret_name) =
-                    crate::profile::gate_credential_name_hit(&dir.src, dir.allow_cargo_exception)
+                    crate::profile::gate_credential_name_hit(&dir.src, allow_cargo_exception)
             {
                 return Err(SandboxError::BackendValidation(format!(
                     "gate bind source `{}` (destination `{}`) now matches a credential entry \
@@ -2088,7 +2206,7 @@ pub(crate) fn verify_audited_dir(dir: &AuditedDir) -> Result<(), SandboxError> {
                     &dir.src,
                     &dir.shield_roots,
                     dir.approved_root.as_deref(),
-                    dir.allow_cargo_exception,
+                    allow_cargo_exception,
                 )?;
             }
             if dir.check_sockets {
@@ -2181,7 +2299,11 @@ fn audit_gate_mount_sources(profile: &SandboxProfile) -> Result<(), SandboxError
             mount,
             MountSpec::RoBind { .. } | MountSpec::RoBindTry { .. }
         );
-        audit_gate_bind_source(src, dst, &shields, allow_cargo_exception)?;
+        // Codex R7 P2-5: `RoBindTry` tolerates a DANGLING symlink source (the
+        // bind is try-semantics and launch verification re-checks the pin); a
+        // strict `RoBind` dangling symlink still fails closed.
+        let is_try = matches!(mount, MountSpec::RoBindTry { .. });
+        audit_gate_bind_source_with_mode(src, dst, &shields, allow_cargo_exception, is_try)?;
     }
     Ok(())
 }
@@ -2228,20 +2350,22 @@ enum SocketWalkEvent {
     Enter(PathBuf),
     /// Leave a directory whose kernel identity was inserted on enter; remove
     /// that identity from the active-ancestor set so a later NON-ancestor
-    /// exposure of the same `(dev, ino)` (a sibling submount or a second
-    /// bind of the same tree) is walked again under its own path.
-    Exit(Option<(u64, u64)>),
+    /// exposure of the same `(mnt_id, dev, ino)` (a sibling submount or a
+    /// second bind of the same tree) is walked again under its own path.
+    Exit(Option<(u64, u64, u64)>),
 }
 
 /// Recursively walk `root` with an explicit event stack (never following
 /// symlink directories) and return the host paths of every Unix domain
 /// socket inode.
 ///
-/// `active` is the DFS active-ancestor identity set `(st_dev, st_ino)`: a
-/// directory identity is inserted on Enter and removed on Exit, so true
-/// ancestor cycles (a directory reached again through a submount loop) are
-/// broken while distinct non-ancestor paths to the same identity within one
-/// bind are ALL visited under every exposed sandbox path (Codex R6 P1-3).
+/// `active` is the DFS active-ancestor identity set `(mnt_id, st_dev,
+/// st_ino)`: a directory identity is inserted on Enter and removed on Exit,
+/// so true ancestor cycles (a directory reached again through a submount loop)
+/// are broken while distinct non-ancestor paths to the same identity within
+/// one bind are ALL visited under every exposed sandbox path (Codex R6 P1-3).
+/// The mount id disambiguates bind mounts that share `(dev, ino)` (Codex R7
+/// P1-2, e.g. an ancestor bind of a directory onto its own descendant).
 /// The returned list is sorted and de-duplicated by path.
 ///
 /// Permission-denied handling (Codex R4 P1-3/P2-1):
@@ -2259,7 +2383,7 @@ enum SocketWalkEvent {
 fn audit_tree_sockets(
     root: &Path,
     etc_subtree: bool,
-    active: &mut BTreeSet<(u64, u64)>,
+    active: &mut BTreeSet<(u64, u64, u64)>,
 ) -> Result<Vec<PathBuf>, SandboxError> {
     let mut found = Vec::new();
     let mut stack: Vec<SocketWalkEvent> = vec![SocketWalkEvent::Enter(root.to_path_buf())];
@@ -2304,11 +2428,64 @@ fn audit_tree_sockets(
     Ok(found)
 }
 
-/// Stat a walked directory and return its kernel `(dev, ino)` identity.
-/// Returns `None` when the path is missing, is not a directory, or the
-/// platform has no kernel identity tracking (non-Unix); the caller then
-/// walks the directory without active-cycle tracking.
-fn audit_directory_identity(current: &Path) -> Result<Option<(u64, u64)>, SandboxError> {
+/// Read the Linux mount ID of the mount that backs `path` (Codex R7 P1-2).
+///
+/// The preferred path is `statx(STATX_MNT_ID)` (kernel >= 5.8); when the
+/// kernel/`statx` mask does not report the mount id (for example kernel
+/// 5.4.143 on the gate host, where `STATX_MNT_ID` is unknown), fall back to an
+/// `O_PATH|O_NOFOLLOW` open and parse `mnt_id:` from `/proc/self/fdinfo/<fd>`.
+/// The fallback uses only safe rustix wrappers (the crate forbids `unsafe`).
+/// Returns `0` when neither source is available; callers still keep the
+/// `(dev, ino)` pair so identity tracking degrades to the R6 behavior.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_directory_mount_id(path: &Path) -> u64 {
+    if let Ok(stx) = rustix::fs::statx(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        rustix::fs::StatxFlags::BASIC_STATS | rustix::fs::StatxFlags::MNT_ID,
+    ) && stx.stx_mask & rustix::fs::StatxFlags::MNT_ID.bits() != 0
+    {
+        return stx.stx_mnt_id;
+    }
+    if let Ok(fd) = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        use std::os::fd::AsRawFd;
+        let raw_fd = fd.as_raw_fd();
+        if let Ok(fdinfo) = std::fs::read_to_string(format!("/proc/self/fdinfo/{raw_fd}")) {
+            for line in fdinfo.lines() {
+                if let Some(value) = line.strip_prefix("mnt_id:")
+                    && let Ok(mount_id) = value.trim().parse::<u64>()
+                {
+                    return mount_id;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Non-Linux platforms have no mount-id source; the triple collapses to
+/// `(0, dev, ino)`.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn linux_directory_mount_id(_path: &Path) -> u64 {
+    0
+}
+
+/// Stat a walked directory and return its kernel identity triple
+/// `(mnt_id, st_dev, st_ino)` (Codex R7 P1-2).
+///
+/// The mount id distinguishes bind mounts that share the same `(dev, ino)`
+/// (an ancestor bind of a directory onto its own descendant, or a sibling
+/// bind of one tree). Returns `None` when the path is missing, is not a
+/// directory, or the platform has no kernel identity tracking (non-Unix); the
+/// caller then walks the directory without active-cycle tracking.
+pub(crate) fn audit_directory_identity(
+    current: &Path,
+) -> Result<Option<(u64, u64, u64)>, SandboxError> {
     match std::fs::symlink_metadata(current) {
         Ok(metadata) => {
             if !metadata.file_type().is_dir() {
@@ -2317,7 +2494,8 @@ fn audit_directory_identity(current: &Path) -> Result<Option<(u64, u64)>, Sandbo
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                Ok(Some((metadata.dev(), metadata.ino())))
+                let mount_id = linux_directory_mount_id(current);
+                Ok(Some((mount_id, metadata.dev(), metadata.ino())))
             }
             #[cfg(not(unix))]
             {
@@ -2527,39 +2705,46 @@ struct ProbeCacheKey {
 }
 
 impl ProbeCacheKey {
-    fn for_path(path: &Path) -> Self {
+    /// Build the identity key for an existing regular program using FOLLOWING
+    /// metadata (Codex R7 P2-2).
+    ///
+    /// Returns `None` when the path cannot be stat'd or is not a regular
+    /// file. Callers must never synthesize a zero-identity `(0, 0, 0)` key
+    /// for a bare/unresolvable launcher: the old `for_path` did that for a
+    /// relative word such as `"systemd-run"` (whose `symlink_metadata` is
+    /// resolved against the test/process CWD and usually fails), after which
+    /// the probe spawned the bare word through the AMBIENT `PATH` and cached
+    /// a key that no real resolved program could share.
+    fn try_for_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
         #[cfg(unix)]
         {
-            match std::fs::symlink_metadata(path) {
-                Ok(meta) => Self {
-                    path: path.to_path_buf(),
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    mtime_nanos: u128::try_from(meta.mtime().max(0)).unwrap_or(0) * 1_000_000_000
-                        + u128::try_from(meta.mtime_nsec().max(0)).unwrap_or(0),
-                },
-                Err(_) => Self {
-                    path: path.to_path_buf(),
-                    dev: 0,
-                    ino: 0,
-                    mtime_nanos: 0,
-                },
-            }
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                path: path.to_path_buf(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime_nanos: u128::try_from(meta.mtime().max(0)).unwrap_or(0) * 1_000_000_000
+                    + u128::try_from(meta.mtime_nsec().max(0)).unwrap_or(0),
+            })
         }
         #[cfg(not(unix))]
         {
-            let mtime_nanos = std::fs::metadata(path)
+            let mtime_nanos = meta
+                .modified()
                 .ok()
-                .and_then(|meta| meta.modified().ok())
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0);
-            Self {
+            Some(Self {
                 path: path.to_path_buf(),
                 dev: 0,
                 ino: 0,
                 mtime_nanos,
-            }
+            })
         }
     }
 }
@@ -2573,19 +2758,34 @@ static SYSTEMD_EXPAND_PROBE_CACHE: OnceLock<Mutex<BTreeMap<ProbeCacheKey, bool>>
 /// Probe whether `program`'s `systemd-run` supports
 /// `--expand-environment=no` (systemd major version >= 254).
 ///
-/// Runs `<program> --version`, parses the first line's leading integer
-/// (`systemd 255.4 ...` or `systemd 241`), and returns `false` on ANY error
-/// (spawn failure, non-zero exit, unparseable output, or major < 254).
+/// Runs `<program> --version` with a CLEARED process environment populated
+/// only from the validated `plan_env` map (Codex R7 P2-2: the probe must use
+/// the same allowlisted environment the launcher will receive, so a stub
+/// discovered through a plan-provided `PATH` is exercised deterministically
+/// and the ambient process environment never influences the result).
+/// Parses the first line's leading integer (`systemd 255.4 ...` or
+/// `systemd 241`), and returns `false` on ANY error (missing/non-file program,
+/// spawn failure, non-zero exit, unparseable output, or major < 254).
 /// Results are cached per program identity for the lifetime of the process.
-pub(crate) fn systemd_expand_environment_supported(program: &Path) -> bool {
-    let key = ProbeCacheKey::for_path(program);
+///
+/// A program word that cannot be resolved to an existing regular file via
+/// [`ProbeCacheKey::try_for_path`] yields `false` immediately WITHOUT spawning
+/// and WITHOUT inserting a cache entry: a bare unresolved word must never be
+/// probed through the ambient `PATH` under a zero identity key.
+pub(crate) fn systemd_expand_environment_supported(
+    program: &Path,
+    plan_env: &BTreeMap<String, OsString>,
+) -> bool {
+    let Some(key) = ProbeCacheKey::try_for_path(program) else {
+        return false;
+    };
     let cache = SYSTEMD_EXPAND_PROBE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Ok(known) = cache.lock()
         && let Some(supported) = known.get(&key)
     {
         return *supported;
     }
-    let supported = probe_systemd_expand_environment(program);
+    let supported = probe_systemd_expand_environment(program, plan_env);
     if let Ok(mut known) = cache.lock() {
         known.insert(key, supported);
     }
@@ -2650,9 +2850,11 @@ pub(crate) fn resolve_program_in_env_path(
 }
 
 /// Uncached probe implementation for [`systemd_expand_environment_supported`].
-fn probe_systemd_expand_environment(program: &Path) -> bool {
+fn probe_systemd_expand_environment(program: &Path, plan_env: &BTreeMap<String, OsString>) -> bool {
     let Ok(output) = std::process::Command::new(program)
         .arg("--version")
+        .env_clear()
+        .envs(plan_env.iter())
         .output()
     else {
         return false;
@@ -2688,6 +2890,14 @@ fn probe_systemd_expand_environment(program: &Path) -> bool {
 /// absolute path so the launch `Command` and the capability probe share one
 /// inode.
 ///
+/// Codex R7 P2-2: when the configured word cannot be resolved to an existing
+/// regular file through `plan_env` (a bare `"systemd-run"` with no usable
+/// `PATH`, or a missing explicit path), the function does NOT probe the raw
+/// word through the ambient process environment and does NOT consult the
+/// probe cache. It emits the scope prefix WITHOUT the expand flag and returns
+/// the raw configured word; the subsequent spawn attempt reports the failure
+/// through the normal launch error path.
+///
 /// Pin `argv_index` values recorded against the inner bwrap vector are
 /// shifted by `prefix.len() + 1` (the prefix words plus the bwrap program
 /// word) so [`crate::backend::ExecutionPlan::prepare_launch`] splices the
@@ -2702,9 +2912,21 @@ fn wrap_with_systemd(
     let Some(cg) = cgroup else {
         return (backend.bwrap_program.clone(), bwrap_args);
     };
-    let resolved_program = resolve_program_in_env_path(&backend.systemd_run_program, plan_env)
-        .unwrap_or_else(|| backend.systemd_run_program.clone());
-    let expand = systemd_expand_environment_supported(&resolved_program);
+    let Some(resolved_program) =
+        resolve_program_in_env_path(&backend.systemd_run_program, plan_env)
+    else {
+        let mut wrapped = systemd_scope_prefix(cg, false);
+        let pin_offset = wrapped.len() + 1;
+        for pin in pinned_mounts.iter_mut() {
+            if let Some(index) = pin.argv_index.as_mut() {
+                *index = index.saturating_add(pin_offset);
+            }
+        }
+        wrapped.push(backend.bwrap_program.as_os_str().to_owned());
+        wrapped.extend(bwrap_args);
+        return (backend.systemd_run_program.clone(), wrapped);
+    };
+    let expand = systemd_expand_environment_supported(&resolved_program, plan_env);
     let mut wrapped = systemd_scope_prefix(cg, expand);
     let pin_offset = wrapped.len() + 1;
     for pin in pinned_mounts.iter_mut() {
@@ -2719,7 +2941,7 @@ fn wrap_with_systemd(
 
 #[cfg(all(test, unix))]
 mod r4_bwrap_audit_tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -2878,32 +3100,50 @@ mod r4_bwrap_audit_tests {
         // Codex R5 P1-6: major >= 254 enables the flag; 253/241 and any
         // spawn/exit/parse failure disable it. Each fake program has a unique
         // path so the process-wide cache cannot cross cases.
+        let empty_env = BTreeMap::new();
         let v255 = r5_fake_systemd_run("v255", "systemd 255.4-1", 0);
-        assert!(super::systemd_expand_environment_supported(&v255));
+        assert!(super::systemd_expand_environment_supported(
+            &v255, &empty_env
+        ));
         // Cached result is stable on a second call.
-        assert!(super::systemd_expand_environment_supported(&v255));
+        assert!(super::systemd_expand_environment_supported(
+            &v255, &empty_env
+        ));
 
         let v254 = r5_fake_systemd_run("v254", "systemd 254", 0);
-        assert!(super::systemd_expand_environment_supported(&v254));
+        assert!(super::systemd_expand_environment_supported(
+            &v254, &empty_env
+        ));
 
         let v253 = r5_fake_systemd_run("v253", "systemd 253.7", 0);
-        assert!(!super::systemd_expand_environment_supported(&v253));
+        assert!(!super::systemd_expand_environment_supported(
+            &v253, &empty_env
+        ));
 
         let v241 = r5_fake_systemd_run("v241", "systemd 241 (241-1)", 0);
-        assert!(!super::systemd_expand_environment_supported(&v241));
+        assert!(!super::systemd_expand_environment_supported(
+            &v241, &empty_env
+        ));
 
         let bad_output = r5_fake_systemd_run("bad", "not-a-version-line", 0);
-        assert!(!super::systemd_expand_environment_supported(&bad_output));
+        assert!(!super::systemd_expand_environment_supported(
+            &bad_output,
+            &empty_env
+        ));
 
         let failing = r5_fake_systemd_run("fail", "systemd 255", 1);
-        assert!(!super::systemd_expand_environment_supported(&failing));
+        assert!(!super::systemd_expand_environment_supported(
+            &failing, &empty_env
+        ));
 
         let missing = std::env::temp_dir().join(format!(
             "n252-pr410-r5-no-such-systemd-run-{}-{}",
             std::process::id(),
             R4_INLINE_NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        assert!(!super::systemd_expand_environment_supported(&missing));
+        assert!(!super::systemd_expand_environment_supported(
+            &missing, &empty_env
+        ));
 
         for p in [v255, v254, v253, v241, bad_output, failing] {
             let _ = fs::remove_dir_all(p.parent().expect("fake parent"));
@@ -3122,12 +3362,13 @@ mod r6_p2_1_resolution_tests {
         let program = probe_dir.join("systemd-run");
 
         r6_write_stub(&program, "systemd 241 (241-1)", 0o755);
+        let empty_env = BTreeMap::new();
         assert!(
-            !systemd_expand_environment_supported(&program),
+            !systemd_expand_environment_supported(&program, &empty_env),
             "v241 stub must probe as unsupported"
         );
         // Second call is served from the identity-keyed cache.
-        assert!(!systemd_expand_environment_supported(&program));
+        assert!(!systemd_expand_environment_supported(&program, &empty_env));
 
         // Replace the file at the identical path with a newer capable stub.
         fs::remove_file(&program).expect("remove v241 stub");
@@ -3135,14 +3376,332 @@ mod r6_p2_1_resolution_tests {
         r6_write_stub(&program, "systemd 255.4-1", 0o755);
 
         assert!(
-            systemd_expand_environment_supported(&program),
+            systemd_expand_environment_supported(&program, &empty_env),
             "replaced same-path v255 stub must re-probe and be supported"
         );
         assert!(
-            systemd_expand_environment_supported(&program),
+            systemd_expand_environment_supported(&program, &empty_env),
             "new identity verdict must be cached and stable"
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r7_p2_2_bare_unresolvable_systemd_run_probes_nothing_and_keeps_raw_word() {
+        // Codex R7 P2-2: a bare `"systemd-run"` with an EMPTY validated env
+        // (no PATH key) cannot be resolved. The old code synthesized a zero
+        // identity cache key from the failed `symlink_metadata` and then
+        // spawned the bare word through the AMBIENT process PATH (which on a
+        // developer/CI host often contains a real systemd-run), producing a
+        // cached verdict under a bogus key and an expand flag the planner did
+        // not earn from the validated env. The new contract:
+        //   * the probe predicate returns false immediately;
+        //   * the process-wide cache gains NO key whose path is the bare word;
+        //   * `wrap_with_systemd` returns the raw bare word as program and
+        //     emits the scope prefix WITHOUT `--expand-environment=no`.
+        let backend = super::BwrapBackend {
+            systemd_run_program: PathBuf::from("systemd-run"),
+            ..super::BwrapBackend::default()
+        };
+        let cg = crate::limits::CgroupV2Plan {
+            scope_name: "r7-bare-unresolvable".to_string(),
+            properties: Vec::new(),
+            delegated: false,
+            slice: None,
+        };
+        let empty_env = BTreeMap::new();
+        assert!(
+            !systemd_expand_environment_supported(Path::new("systemd-run"), &empty_env),
+            "bare unresolvable word must short-circuit to false"
+        );
+
+        let cache = super::SYSTEMD_EXPAND_PROBE_CACHE
+            .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+        let cache_guard = cache.lock().expect("probe cache lock");
+        assert!(
+            !cache_guard
+                .keys()
+                .any(|key| key.path == Path::new("systemd-run")),
+            "no zero-identity cache key may be inserted for the bare word"
+        );
+        drop(cache_guard);
+
+        let mut pins: Vec<super::PinnedMount> = Vec::new();
+        let (program, wrapped) = super::wrap_with_systemd(
+            &backend,
+            Some(&cg),
+            &empty_env,
+            vec![OsString::from("--version")],
+            &mut pins,
+        );
+        assert_eq!(program, PathBuf::from("systemd-run"));
+        let words: Vec<String> = wrapped
+            .iter()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !words.iter().any(|word| word.contains("expand-environment")),
+            "unresolvable bare launcher must not carry the expand flag: {words:?}"
+        );
+        // The raw configured `systemd-run` word is the RETURNED OUTER PROGRAM
+        // (asserted above), not an argv element. The wrapped stream is the
+        // systemd scope prefix, its separator, the configured inner bwrap
+        // program word (`BwrapBackend::default().bwrap_program` = `"bwrap"`),
+        // and the caller's bwrap args.
+        let first_dashdash = words
+            .iter()
+            .position(|word| word == "--")
+            .expect("systemd prefix must end with `--`");
+        assert_eq!(
+            words[first_dashdash + 1],
+            "bwrap",
+            "the inner bwrap program word follows the systemd separator: {words:?}"
+        );
+        assert_eq!(
+            words[first_dashdash + 2..],
+            vec!["--version"],
+            "caller bwrap args follow the inner program word: {words:?}"
+        );
+        assert!(
+            !words.iter().any(|word| word == "systemd-run"),
+            "the bare outer program word must not be duplicated inside argv: {words:?}"
+        );
+    }
+
+    #[test]
+    fn r7_p2_2_bare_name_resolves_through_plan_path_and_probes_with_plan_env() {
+        // Codex R7 P2-2 positive counterpart: when the validated plan env
+        // supplies a PATH whose first entry holds an executable v255 stub,
+        // the bare configured word resolves to the canonical stub, the probe
+        // runs with `env_clear()` + the plan env (the stub's `#!/bin/sh`
+        // shebang needs no ambient PATH), and `wrap_with_systemd` returns
+        // the canonical program with `--expand-environment=no` in the prefix.
+        let root = r6_resolve_scratch("r7-bare-path");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let stub = bin_dir.join("systemd-run");
+        r6_write_stub(&stub, "systemd 255.4-1", 0o755);
+        let env = r6_path_env(&[&bin_dir]);
+
+        let backend = super::BwrapBackend {
+            systemd_run_program: PathBuf::from("systemd-run"),
+            ..super::BwrapBackend::default()
+        };
+        let cg = crate::limits::CgroupV2Plan {
+            scope_name: "r7-bare-resolved".to_string(),
+            properties: Vec::new(),
+            delegated: false,
+            slice: None,
+        };
+
+        let resolved = resolve_program_in_env_path(Path::new("systemd-run"), &env)
+            .expect("bare name must resolve through plan PATH");
+        assert_eq!(resolved, fs::canonicalize(&stub).expect("canonical stub"));
+        assert!(
+            systemd_expand_environment_supported(&resolved, &env),
+            "plan-env probe of v255 stub must be supported"
+        );
+
+        let mut pins: Vec<super::PinnedMount> = Vec::new();
+        let (program, wrapped) = super::wrap_with_systemd(
+            &backend,
+            Some(&cg),
+            &env,
+            vec![
+                OsString::from("--bind"),
+                OsString::from("/a"),
+                OsString::from("/b"),
+            ],
+            &mut pins,
+        );
+        assert_eq!(
+            program,
+            fs::canonicalize(&stub).expect("canonical stub program")
+        );
+        let words: Vec<String> = wrapped
+            .iter()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            words.iter().any(|word| word == "--expand-environment=no"),
+            "resolved v255 launcher must emit the expand flag: {words:?}"
+        );
+        // The inner bwrap program word follows the systemd prefix.
+        let bwrap_pos = words
+            .iter()
+            .position(|word| word == backend.bwrap_program.to_string_lossy().as_ref())
+            .expect("bwrap program word present");
+        assert!(
+            words[bwrap_pos + 1..].iter().any(|word| word == "--bind"),
+            "bwrap args must follow the bwrap program word: {words:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// Codex R7 P1-1 alias parent-anchoring and scoped cycle-guard coverage.
+#[cfg(all(test, unix))]
+mod r7_alias_scope_tests {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        LayoutAlias, alias_anchor_target_forms, check_alias_anchor,
+        resolve_sandbox_path_through_aliases,
+    };
+
+    /// Build a layout alias with explicit precomputed fields.
+    fn r7_alias(
+        idx: usize,
+        link: &str,
+        raw_target: &str,
+        target: &str,
+        link_forms: &[&str],
+    ) -> LayoutAlias {
+        LayoutAlias {
+            idx,
+            link: PathBuf::from(link),
+            link_forms: link_forms.iter().map(PathBuf::from).collect(),
+            target: PathBuf::from(target),
+            raw_target: PathBuf::from(raw_target),
+        }
+    }
+
+    fn set_of(paths: &[&str]) -> BTreeSet<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn r7_p1_1_relative_target_anchors_at_link_parent_only() {
+        // Case 1: `/opt/app/current -> run`. The relative target `run` must
+        // anchor at the LINK PARENT (`/opt/app/run`), never at the root
+        // (`/run`). The old root-anchoring produced `/run`, which the
+        // `/run` runtime-socket shield then falsely rejected as a protected
+        // alias target.
+        let alias = r7_alias(
+            0,
+            "/opt/app/current",
+            "run",
+            "/opt/app/run",
+            &["/opt/app/current"],
+        );
+        let forms = alias_anchor_target_forms(&alias, std::slice::from_ref(&alias));
+        assert_eq!(
+            forms,
+            set_of(&["/opt/app/run"]),
+            "relative target must anchor at the link parent: {forms:?}"
+        );
+        assert!(
+            !forms.contains(Path::new("/run")),
+            "bare root-anchored `/run` must never be a target form: {forms:?}"
+        );
+
+        // The anchor gate must therefore accept a destination stacking over
+        // the alias link (no protected target).
+        check_alias_anchor(
+            0,
+            Path::new("/opt/app/current"),
+            &[PathBuf::from("/opt/app/current")],
+            std::slice::from_ref(&alias),
+            &[],
+        )
+        .expect("`/opt/app/current -> run` must not be rejected as a /run shield alias");
+    }
+
+    #[test]
+    fn r7_p1_1_parentdir_relative_target_resolves_under_var_run() {
+        // Case 2: `/var/app/current -> ../run` folds (after anchoring at the
+        // link parent `/var/app`) to `/var/run`, which IS a runtime socket
+        // root and must be rejected by the anchor gate.
+        let alias = r7_alias(
+            0,
+            "/var/app/current",
+            "../run",
+            "/var/run",
+            &["/var/app/current"],
+        );
+        let forms = alias_anchor_target_forms(&alias, std::slice::from_ref(&alias));
+        assert!(
+            forms.contains(Path::new("/var/run")),
+            "`../run` anchored at `/var/app` must fold to `/var/run`: {forms:?}"
+        );
+        assert_eq!(
+            crate::profile::runtime_shield_covering(Path::new("/var/run")),
+            Some("/var/run")
+        );
+        let err = check_alias_anchor(
+            0,
+            Path::new("/var/app/current"),
+            &[PathBuf::from("/var/app/current")],
+            std::slice::from_ref(&alias),
+            &[],
+        )
+        .expect_err("alias reaching `/var/run` must fail the anchor gate");
+        let message = err.to_string();
+        assert!(
+            message.contains("protected runtime/shield root") || message.contains("/var/run"),
+            "unexpected anchor error: {message}"
+        );
+    }
+
+    #[test]
+    fn r7_p1_1_scoped_guard_releases_after_target_expansion() {
+        // Case 3: `/sub -> /real` walked on `/sub/../sub/secret`. Both
+        // `/sub` spellings must expand: the first expansion's scoped guard
+        // is released by its PopActive marker before the outer `..` and the
+        // second `/sub` are processed, so the clean terminal is
+        // `/real/secret` (not the cycle-blocked literal `/sub/secret`).
+        let alias = r7_alias(0, "/sub", "/real", "/real", &["/sub"]);
+        let resolved = resolve_sandbox_path_through_aliases(
+            Path::new("/sub/../sub/secret"),
+            std::slice::from_ref(&alias),
+        );
+        assert_eq!(
+            resolved,
+            set_of(&["/real/secret"]),
+            "both `/sub` occurrences expand with scoped guard release: {resolved:?}"
+        );
+        assert!(
+            !resolved.contains(Path::new("/sub/secret")),
+            "the second `/sub` must not be left literal: {resolved:?}"
+        );
+    }
+
+    #[test]
+    fn r7_p1_1_alias_chain_through_trailing_link_terminates_clean() {
+        // Case 4: chain `/a -> /b/c` and `/b/c/d -> /a`, walked on `/a/d`.
+        // The trailing `d` resolves through the second alias back to `/a`,
+        // then through the first to the clean directory `/b/c`; the scoped
+        // guards make the nested re-expansion terminate.
+        let a = r7_alias(0, "/a", "/b/c", "/b/c", &["/a"]);
+        let bcd = r7_alias(1, "/b/c/d", "/a", "/a", &["/b/c/d"]);
+        let aliases = [a, bcd];
+        let resolved = resolve_sandbox_path_through_aliases(Path::new("/a/d"), &aliases);
+        assert_eq!(
+            resolved,
+            set_of(&["/b/c"]),
+            "chain must settle at the clean `/b/c` target: {resolved:?}"
+        );
+    }
+
+    #[test]
+    fn r7_p1_1_true_alias_cycle_terminates() {
+        // Case 5: a genuine cycle `/a -> /b`, `/b -> /a` must terminate via
+        // the active-ancestor scoped guard (and the 40-hop bound). The
+        // re-entered link is left literal and the walk yields `/a`.
+        let a = r7_alias(0, "/a", "/b", "/b", &["/a"]);
+        let b = r7_alias(1, "/b", "/a", "/a", &["/b"]);
+        let aliases = [a, b];
+        let resolved = resolve_sandbox_path_through_aliases(Path::new("/a"), &aliases);
+        assert!(
+            resolved.contains(Path::new("/a")),
+            "cyclic walk must terminate and keep the blocked spelling: {resolved:?}"
+        );
+        assert!(
+            resolved.len() <= 2,
+            "cycle must not fan out into an explosion of forms: {resolved:?}"
+        );
     }
 }

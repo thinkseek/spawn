@@ -247,7 +247,22 @@ pub fn is_generic_token_env(key: &str) -> bool {
 
 /// Append `entry` to `entries` unless an identical path is already present
 /// (order-preserving deduplication by native [`OsStr`] bytes).
+///
+/// Codex R7 P2-7: an entry whose native bytes contain a colon is dropped.
+/// `gate_build_path` joins entries with `:` into a single `PATH` value, so a
+/// discovered rustup toolchain directory whose NAME contains `:` (for example
+/// `rustup/toolchains/custom:debug/bin`, which can arise from a custom
+/// toolchain label) would otherwise be split by every `PATH` consumer into two
+/// bogus directories (`.../toolchains/custom` and `debug/bin`). Such an
+/// entry cannot be represented in a colon-separated `PATH` and is omitted
+/// rather than emitted corrupted; colon-free siblings such as
+/// `toolchains/clean/bin` are still added by the glob. Explicit
+/// caller-approved colon-bearing paths are rejected earlier by
+/// `validate_approved_toolchain_path`.
 fn append_path_entry(entries: &mut Vec<OsString>, entry: PathBuf) {
+    if entry.as_os_str().as_encoded_bytes().contains(&b':') {
+        return;
+    }
     let entry_os = entry.into_os_string();
     if !entries
         .iter()
@@ -1255,6 +1270,21 @@ fn check_symlink_target_safe_roots(
     Ok(())
 }
 
+/// Maximum directory depth the credential tree walk descends (Codex R7
+/// P1-2). The `(mnt_id, dev, ino)` active-ancestor set breaks bind-mount
+/// cycles (an ancestor bind of a directory onto its own descendant makes the
+/// tree re-entrant), and this absolute cap is defense-in-depth against
+/// pathological or adversarial deep trees. Exceeding it fails closed.
+const MAX_AUDIT_TREE_DEPTH: usize = 256;
+
+/// One event of the credential-tree explicit-stack walk.
+enum SecretWalkEvent {
+    /// Enter a directory at the given depth from the scan root.
+    Enter { path: PathBuf, depth: usize },
+    /// Leave a directory whose kernel identity was inserted on enter.
+    Exit(Option<(u64, u64, u64)>),
+}
+
 /// Recursively audit an existing directory tree for credential entries.
 ///
 /// The walk is explicit-stack and never follows symlinks: every entry's type
@@ -1268,6 +1298,17 @@ fn check_symlink_target_safe_roots(
 /// `tree/nested/.pgpass`) is caught. Any unreadable directory or entry fails
 /// closed. Returns the offending entry path when one is found.
 ///
+/// Cycle safety (Codex R7 P1-2): each entered directory is identified by the
+/// kernel triple `(mnt_id, st_dev, st_ino)` via
+/// [`crate::bwrap::audit_directory_identity`] and held in an active-ancestor
+/// set for the duration of its subtree (insert on Enter, remove on Exit). A
+/// re-entrant bind topology — e.g. a bind of `root` onto `root/sub/anchor`,
+/// which shares `(dev, ino)` but has a distinct `mnt_id` at the alias and
+/// then loops on the same mount id deeper — therefore terminates: the
+/// re-entered identity is already an active ancestor and that branch is
+/// skipped, while distinct mount aliases of the same tree are still scanned
+/// under their own paths. Depth is bounded by [`MAX_AUDIT_TREE_DEPTH`].
+///
 /// `approved_root` is threaded to the symlink validator (Codex R5 P2-4); pass
 /// `None` when the scan has no single approved bind root (the strict legacy
 /// behavior).
@@ -1277,37 +1318,87 @@ fn scan_tree_for_secret_entries(
     allow_cargo_registry: bool,
     approved_root: Option<&Path>,
 ) -> Result<Option<PathBuf>, SandboxError> {
-    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        let entries = std::fs::read_dir(&current).map_err(|error| {
-            invalid_path(
-                &current,
-                format!("cannot read host directory to audit credential entries: {error}"),
-            )
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                invalid_path(
-                    &current,
-                    format!("cannot read a directory entry while auditing credentials: {error}"),
-                )
-            })?;
-            let path = entry.path();
-            if secret_entry_hit_with_cargo(&path, allow_cargo_registry).is_some() {
-                return Ok(Some(path));
+    let mut active_ancestors: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
+    let mut stack: Vec<SecretWalkEvent> = vec![SecretWalkEvent::Enter {
+        path: dir.to_path_buf(),
+        depth: 0,
+    }];
+    while let Some(event) = stack.pop() {
+        match event {
+            SecretWalkEvent::Exit(identity) => {
+                if let Some(identity) = identity {
+                    active_ancestors.remove(&identity);
+                }
             }
-            let file_type = entry.file_type().map_err(|error| {
-                invalid_path(
-                    &path,
-                    format!("cannot stat directory entry while auditing credentials: {error}"),
-                )
-            })?;
-            if file_type.is_symlink() {
-                check_symlink_target_safe_roots(&path, roots, allow_cargo_registry, approved_root)?;
-                continue;
-            }
-            if file_type.is_dir() {
-                stack.push(path);
+            SecretWalkEvent::Enter {
+                path: current,
+                depth,
+            } => {
+                if depth > MAX_AUDIT_TREE_DEPTH {
+                    return Err(invalid_path(
+                        &current,
+                        format!(
+                            "credential audit tree exceeds maximum depth \
+                             {MAX_AUDIT_TREE_DEPTH}; refusing to walk a potentially cyclic \
+                             bind-mount topology"
+                        ),
+                    ));
+                }
+                let identity = crate::bwrap::audit_directory_identity(&current)?;
+                if let Some(identity) = identity
+                    && !active_ancestors.insert(identity)
+                {
+                    // Same kernel identity is already an active ancestor: a
+                    // re-entrant submount loop; skip this branch (no Exit was
+                    // pushed because this Enter did not insert).
+                    continue;
+                }
+                if identity.is_some() {
+                    stack.push(SecretWalkEvent::Exit(identity));
+                }
+                let entries = std::fs::read_dir(&current).map_err(|error| {
+                    invalid_path(
+                        &current,
+                        format!("cannot read host directory to audit credential entries: {error}"),
+                    )
+                })?;
+                for entry in entries {
+                    let entry = entry.map_err(|error| {
+                        invalid_path(
+                            &current,
+                            format!(
+                                "cannot read a directory entry while auditing credentials: {error}"
+                            ),
+                        )
+                    })?;
+                    let path = entry.path();
+                    if secret_entry_hit_with_cargo(&path, allow_cargo_registry).is_some() {
+                        return Ok(Some(path));
+                    }
+                    let file_type = entry.file_type().map_err(|error| {
+                        invalid_path(
+                            &path,
+                            format!(
+                                "cannot stat directory entry while auditing credentials: {error}"
+                            ),
+                        )
+                    })?;
+                    if file_type.is_symlink() {
+                        check_symlink_target_safe_roots(
+                            &path,
+                            roots,
+                            allow_cargo_registry,
+                            approved_root,
+                        )?;
+                        continue;
+                    }
+                    if file_type.is_dir() {
+                        stack.push(SecretWalkEvent::Enter {
+                            path,
+                            depth: depth + 1,
+                        });
+                    }
+                }
             }
         }
     }
@@ -1563,12 +1654,44 @@ fn credential_tree_error(root: &Path, hit: &Path) -> SandboxError {
 /// `shields` are the normalized non-root Tmpfs destinations already present
 /// in the mount stream. `check_cargo_exception` enables the
 /// `.cargo/registry` cache carve-out for the preset toolchain binds.
-#[allow(clippy::too_many_lines)] // one gate bind's ordered source/credential/shield checks
+/// Audit a gate bind source in strict (`RoBind`/`RwBind`) mode.
+///
+/// Thin compatibility wrapper around [`audit_gate_bind_source_with_mode`]
+/// with `is_try = false`: a dangling symlink target is a hard failure.
+///
+/// The production mount audit calls `_with_mode` directly so it can pass the
+/// per-mount `RoBindTry` bit; this strict entry remains the convenient
+/// default used by the profile unit tests and by future strict callers.
+#[allow(dead_code)]
 pub(crate) fn audit_gate_bind_source(
     src: &Path,
     dst: &Path,
     shields: &[PathBuf],
     check_cargo_exception: bool,
+) -> Result<(), SandboxError> {
+    audit_gate_bind_source_with_mode(src, dst, shields, check_cargo_exception, false)
+}
+
+/// Audit a gate bind source, optionally tolerating a dangling symlink for
+/// `RoBindTry` (Codex R7 P2-5).
+///
+/// `is_try` mirrors bwrap's `--ro-bind-try` semantics: when the bind source
+/// is a symlink whose target does not exist at PLAN time, the link itself is
+/// still a valid mount source for `--ro-bind-try` (bwrap skips the bind when
+/// the source is absent inside the namespace setup). Planning records the
+/// `DanglingSymlink` classification via `classify_generic_bind_source`, and
+/// `verify_pinned_mounts` re-checks the source at launch time, so a target
+/// that appears later is still gated. A dangling link whose lexical target
+/// crosses a protected runtime root is STILL rejected here by
+/// `check_symlink_target_safe_roots` (the safe-roots check runs first and is
+/// mode-independent); only an otherwise-safe dangling target is tolerated.
+#[allow(clippy::too_many_lines)] // one gate bind's ordered source/credential/shield checks
+pub(crate) fn audit_gate_bind_source_with_mode(
+    src: &Path,
+    dst: &Path,
+    shields: &[PathBuf],
+    check_cargo_exception: bool,
+    is_try: bool,
 ) -> Result<(), SandboxError> {
     let src_norm = normalize_abs_path(src)?;
     let dst_norm = normalize_abs_path(dst)?;
@@ -1661,6 +1784,16 @@ pub(crate) fn audit_gate_bind_source(
                     Ok(_) => {
                         // Regular file, socket, FIFO or device target: the
                         // socket audit pass handles socket classification.
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && is_try => {
+                        // Codex R7 P2-5: `--ro-bind-try` on a symlink whose
+                        // target is currently absent is tolerated at plan
+                        // time once the lexical safe-roots check above has
+                        // passed. The planner classifies the source as
+                        // `DanglingSymlink` and `verify_pinned_mounts`
+                        // re-audits at launch; strict `RoBind` (is_try=false)
+                        // keeps failing closed below.
+                        return Ok(());
                     }
                     Err(error) => {
                         return Err(invalid_path(
@@ -1991,5 +2124,185 @@ mod r4_profile_shield_tests {
             None
         );
         assert_eq!(runtime_shield_covering(Path::new("/opt/ok")), None);
+    }
+}
+
+/// Codex R7 P2-5/P2-7 inline coverage for the `RoBindTry` dangling-symlink
+/// mode split and the colon-byte `PATH` entry guard.
+#[cfg(all(test, unix))]
+mod r7_profile_tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{audit_gate_bind_source, audit_gate_bind_source_with_mode, gate_build_path};
+
+    static R7_PROFILE_NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// Create a fresh fixture directory under `/dev/shm`.
+    ///
+    /// The F7 safe-target cases need the dangling symlink TARGET to lie
+    /// outside `RUNTIME_SOCKET_ROOTS` (`/run`, `/var/run`, `/tmp`,
+    /// `/var/tmp`): `check_symlink_target_safe_roots` applies bidirectional
+    /// overlap against those roots for every symlink target candidate, so a
+    /// fixture under `/tmp` pointing at a sibling under `/tmp` is correctly
+    /// rejected as escaping into a runtime root. `/dev/shm` is a standard
+    /// Linux scratch tmpfs outside that set and is available both directly
+    /// and inside the faithful bwrap runner (which supplies a working
+    /// `--dev /dev` device tmpfs).
+    fn r7_safe_scratch(label: &str) -> Option<PathBuf> {
+        let ordinal = R7_PROFILE_NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(format!(
+            "/dev/shm/n252-pr410-r7-profile-{label}-{}-{ordinal}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).ok()?;
+        let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        Some(root)
+    }
+
+    #[test]
+    fn r7_p2_7_colon_named_rustup_toolchain_bin_is_excluded_from_path() {
+        // Codex R7 P2-7: a discovered rustup toolchain directory whose name
+        // contains a colon (`toolchains/custom:debug/bin`) cannot be encoded
+        // in the colon-joined PATH and must be dropped whole; the colon-free
+        // sibling (`toolchains/clean/bin`) is still appended by the glob.
+        let ordinal = R7_PROFILE_NEXT.fetch_add(1, Ordering::Relaxed);
+        let rustup_home = std::env::temp_dir().join(format!(
+            "n252-pr410-r7-rustup-{}-{ordinal}",
+            std::process::id()
+        ));
+        let colon_bin = rustup_home.join("toolchains/custom:debug/bin");
+        let clean_bin = rustup_home.join("toolchains/clean/bin");
+        fs::create_dir_all(&colon_bin).expect("create colon-named toolchain bin");
+        fs::create_dir_all(&clean_bin).expect("create clean toolchain bin");
+
+        let path = gate_build_path(&[], &rustup_home);
+        let text = path.to_string_lossy().into_owned();
+        let segments: Vec<&str> = text.split(':').collect();
+        let clean_segment = clean_bin.to_string_lossy().into_owned();
+        assert!(
+            !text.contains("custom:debug"),
+            "colon-named toolchain entry must be omitted, got PATH={text}"
+        );
+        assert!(
+            segments.contains(&clean_segment.as_str()),
+            "colon-free toolchain bin must be present as one intact segment: {segments:?}"
+        );
+        // The corrupted split halves must not appear as standalone entries.
+        assert!(
+            !segments
+                .iter()
+                .any(|segment| segment.ends_with("/toolchains/custom")),
+            "colon entry must not be split into a bogus `custom` segment: {segments:?}"
+        );
+        assert!(
+            !segments
+                .iter()
+                .any(|segment| *segment == "debug/bin" || segment.ends_with("/debug/bin")),
+            "colon entry must not be split into a bogus `debug/bin` segment: {segments:?}"
+        );
+
+        // An explicitly approved colon-bearing `bin` path is likewise dropped
+        // at the PATH builder (the validator rejects it earlier in production).
+        let approved_colon = PathBuf::from("/data00/rustup/toolchains/custom:debug/bin");
+        let path_with_approved = gate_build_path(&[approved_colon], &rustup_home);
+        assert!(
+            !path_with_approved
+                .to_string_lossy()
+                .contains("custom:debug"),
+            "approved colon path must not be emitted into PATH"
+        );
+
+        let _ = fs::remove_dir_all(&rustup_home);
+    }
+
+    #[test]
+    fn r7_p2_5_ro_bind_try_dangling_safe_target_is_accepted() {
+        // Codex R7 P2-5: a `RoBindTry` source that is itself a symlink to a
+        // currently-absent target in a safe root passes the plan-time audit;
+        // the mode-independent safe-roots check has already succeeded.
+        let Some(root) = r7_safe_scratch("try-ok") else {
+            eprintln!("R7 profile F7 unit: /dev/shm fixture unavailable; skipping");
+            return;
+        };
+        let link = root.join("dangling-link");
+        std::os::unix::fs::symlink(Path::new("absent-target"), &link)
+            .expect("create dangling relative symlink");
+        let dst = Path::new("/r7-profile-p2-5-try-dst");
+
+        audit_gate_bind_source_with_mode(&link, dst, &[], false, true)
+            .expect("RoBindTry dangling symlink with safe target must be tolerated");
+
+        // The strict wrapper (is_try=false) fails closed on the same link.
+        let err = audit_gate_bind_source(&link, dst, &[], false)
+            .expect_err("strict RoBind dangling symlink must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("cannot follow gate bind symlink target"),
+            "unexpected strict-mode error: {message}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r7_p2_5_ro_bind_try_dangling_into_run_is_rejected_by_safe_roots() {
+        // Codex R7 P2-5: the dangling tolerance is NOT a protected-root
+        // bypass. A RoBindTry link whose lexical target sits under `/run`
+        // (even though the target does not exist yet) is rejected by
+        // `check_symlink_target_safe_roots` BEFORE the dangling arm.
+        let Some(root) = r7_safe_scratch("try-run") else {
+            eprintln!("R7 profile F7 unit: /dev/shm fixture unavailable; skipping");
+            return;
+        };
+        let nonce = R7_PROFILE_NEXT.fetch_add(1, Ordering::Relaxed);
+        let protected_target = format!(
+            "/run/n252-pr410-r7-p2-5-protected-{}-{nonce}",
+            std::process::id()
+        );
+        let link = root.join("link-to-run");
+        std::os::unix::fs::symlink(Path::new(&protected_target), &link)
+            .expect("create symlink toward /run");
+        let dst = Path::new("/r7-profile-p2-5-run-dst");
+
+        let err = audit_gate_bind_source_with_mode(&link, dst, &[], false, true)
+            .expect_err("RoBindTry dangling link into /run must still be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("protected root") || message.contains("/run"),
+            "expected protected-root rejection, got: {message}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r7_p2_5_strict_ro_bind_dangling_safe_target_is_rejected() {
+        // Codex R7 P2-5: strict `RoBind` (and the default wrapper) keep the
+        // fail-closed behavior for a dangling symlink even when the target is
+        // in a safe root.
+        let Some(root) = r7_safe_scratch("strict") else {
+            eprintln!("R7 profile F7 unit: /dev/shm fixture unavailable; skipping");
+            return;
+        };
+        let link = root.join("strict-dangling");
+        let target = root.join("never-exists-target");
+        std::os::unix::fs::symlink(&target, &link).expect("create absolute dangling symlink");
+        let dst = Path::new("/r7-profile-p2-5-strict-dst");
+
+        let err = audit_gate_bind_source_with_mode(&link, dst, &[], false, false)
+            .expect_err("strict-mode dangling symlink must fail");
+        assert!(
+            err.to_string()
+                .contains("cannot follow gate bind symlink target"),
+            "{}",
+            err
+        );
+        // The wrapper delegates with is_try=false as well.
+        assert!(audit_gate_bind_source(&link, dst, &[], false).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

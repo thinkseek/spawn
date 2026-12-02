@@ -231,11 +231,17 @@ pub struct AuditedDir {
     #[serde(default = "default_true")]
     pub check_sockets: bool,
     /// Whether the `.cargo/bin` PATH-separator carve-out may apply to this
-    /// bind's credential/source audit (Codex R6 P1-5). `true` only for
+    /// bind's credential/source audit (Codex R6 P1-5). `Some(true)` only for
     /// read-only `RoBind`/`RoBindTry` sources; writable `RwBind` records and
-    /// workspace validation always carry `false`.
+    /// workspace validation always carry `Some(false)`.
+    ///
+    /// Codex R7 P2-6: the field is now `Option<bool>` so records serialized by
+    /// pre-R6 code (which never emitted it) deserialize as `None`; launch
+    /// verification then infers the exception from the plan argv via
+    /// [`ExecutionPlan::effective_cargo_exception`] instead of silently
+    /// defaulting to `false` (which rejected legitimate pre-R6 cargo binds).
     #[serde(default)]
-    pub allow_cargo_exception: bool,
+    pub allow_cargo_exception: Option<bool>,
 }
 
 /// Serde default for [`AuditedDir::check_sockets`]: older records always ran
@@ -448,16 +454,187 @@ fn open_pinned_mask_fd(pin: &PinnedMount) -> Result<std::fs::File, SandboxError>
     Ok(file)
 }
 
+/// Arity-aware scan of the bwrap option prefix inside an [`ExecutionPlan`]
+/// argv vector (Codex R7 P2-4).
+///
+/// The scan walks only the bwrap-owned portion of the vector:
+/// * unscoped plans (`has_cgroup == false`) store the bwrap options directly
+///   in `argv[0..]` (the bwrap program word lives in
+///   [`ExecutionPlan::program`]);
+/// * cgroup-wrapped plans (`has_cgroup == true`) are laid out as
+///   `[systemd-run options…, "--", <bwrap program word>, <bwrap options…>,
+///   "--", <workload…>]`, so the scan starts just after the first `--` and the
+///   bwrap program word.
+///
+/// Arity awareness is essential: an option that consumes `--` as one of its
+/// own value tokens (`--setenv SENTINEL --`, `--chdir --`) must not be mistaken
+/// for the true workload separator. The arity table matches the vendored
+/// bubblewrap `--help` grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BwrapArgvScan {
+    /// `(absolute argv index of the option word, canonical option name)` for
+    /// every recognized bwrap option before the true `--`.
+    pub options: Vec<(usize, &'static str)>,
+    /// Absolute index of the true bwrap `--` workload separator, if present.
+    pub bwrap_dashdash: Option<usize>,
+}
+
+/// Canonical bwrap option grammar: `(canonical option name, number of VALUE
+/// tokens consumed)`, verified against the vendored bubblewrap `--help`
+/// (Codex R7 P2-4). The canonical name is `'static` so scan records never
+/// borrow the argv vector.
+const BWRAP_OPTION_ARITY_TABLE: &[(&str, usize)] = &[
+    // Two value tokens: SRC DST (bind family), FD DEST (fd-bind family),
+    // TARGET LINK (`--symlink`), OCTAL PATH (`--chmod`), FD DEST (`--file`),
+    // and VAR VALUE (`--setenv VAR VALUE` — note `--setenv SENTINEL --`
+    // consumes the embedded `--` as its VALUE).
+    ("--ro-bind", 2),
+    ("--ro-bind-try", 2),
+    ("--bind", 2),
+    ("--bind-try", 2),
+    ("--dev-bind", 2),
+    ("--dev-bind-try", 2),
+    ("--ro-bind-data", 2),
+    ("--bind-data", 2),
+    ("--bind-fd", 2),
+    ("--ro-bind-fd", 2),
+    ("--symlink", 2),
+    ("--chmod", 2),
+    ("--file", 2),
+    ("--setenv", 2),
+    // `--overlay RWSRC WORKDIR DEST`.
+    ("--overlay", 3),
+    // One value token.
+    ("--perms", 1),
+    ("--tmpfs", 1),
+    ("--dir", 1),
+    ("--remount-ro", 1),
+    ("--unsetenv", 1),
+    ("--chdir", 1),
+    ("--seccomp", 1),
+    ("--add-seccomp-fd", 1),
+    ("--info-fd", 1),
+    ("--userns", 1),
+    ("--userns2", 1),
+    ("--pidns", 1),
+    ("--uid", 1),
+    ("--gid", 1),
+    ("--hostname", 1),
+    ("--size", 1),
+    ("--mqueue", 1),
+    ("--dev", 1),
+    ("--proc", 1),
+    ("--argv0", 1),
+    ("--args", 1),
+    ("--lock-file", 1),
+    ("--sync-fd", 1),
+    ("--overlay-src", 1),
+    ("--tmp-overlay", 1),
+    ("--ro-overlay", 1),
+    ("--exec-label", 1),
+    ("--file-label", 1),
+    ("--block-fd", 1),
+    ("--userns-block-fd", 1),
+    ("--json-status-fd", 1),
+    ("--cap-add", 1),
+    ("--cap-drop", 1),
+    // No value tokens.
+    ("--unshare-user", 0),
+    ("--unshare-user-try", 0),
+    ("--unshare-pid", 0),
+    ("--unshare-net", 0),
+    ("--unshare-ipc", 0),
+    ("--unshare-uts", 0),
+    ("--unshare-cgroup", 0),
+    ("--unshare-cgroup-try", 0),
+    ("--unshare-all", 0),
+    ("--share-net", 0),
+    ("--die-with-parent", 0),
+    ("--new-session", 0),
+    ("--clearenv", 0),
+    ("--as-pid-1", 0),
+    ("--disable-userns", 0),
+    ("--assert-userns-disabled", 0),
+    ("--level-prefix", 0),
+    ("--help", 0),
+    ("--version", 0),
+];
+
+/// Look up a bwrap option word in [`BWRAP_OPTION_ARITY_TABLE`], returning the
+/// canonical `'static` name and its value-token arity. Returns `None` for an
+/// unrecognized (or non-UTF-8) option word; callers treat those as unknown
+/// one-token advances (the `--flag=value` form is handled before lookup).
+fn bwrap_option_table_entry(option: &OsStr) -> Option<(&'static str, usize)> {
+    let name = option.to_str()?;
+    BWRAP_OPTION_ARITY_TABLE
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|(name, arity)| (*name, *arity))
+}
+
+/// Scan `argv` for bwrap options using the arity table (Codex R7 P2-4).
+///
+/// See [`BwrapArgvScan`] for the layout rules. The scan stops at the first
+/// `--` that is NOT consumed as an option value; that index is recorded as
+/// [`BwrapArgvScan::bwrap_dashdash`].
+pub(crate) fn bwrap_option_positions(argv: &[OsString], has_cgroup: bool) -> BwrapArgvScan {
+    let start = if has_cgroup {
+        // First `--` is the systemd-run separator; skip it and the bwrap
+        // program word that follows.
+        match argv.iter().position(|w| w == OsStr::new("--")) {
+            Some(dash) => dash + 2,
+            None => 0,
+        }
+    } else {
+        0
+    };
+    let mut options = Vec::new();
+    let mut bwrap_dashdash = None;
+    let mut i = start;
+    while i < argv.len() {
+        let word = &argv[i];
+        if word == OsStr::new("--") {
+            bwrap_dashdash = Some(i);
+            break;
+        }
+        // `--flag=value` is self-contained (one token); record the canonical
+        // static option name when the flag part is a known bwrap option.
+        if word.as_encoded_bytes().contains(&b'=') {
+            if let Some(name) = word.to_str().and_then(|w| w.split('=').next())
+                && let Some((static_name, _)) = bwrap_option_table_entry(OsStr::new(name))
+            {
+                options.push((i, static_name));
+            }
+            i += 1;
+            continue;
+        }
+        match bwrap_option_table_entry(word) {
+            Some((name, arity)) => {
+                options.push((i, name));
+                i += 1 + arity;
+            }
+            None => {
+                // Unknown option word: advance one token. All flags emitted by
+                // this crate and the spawn-host view are in the table; this
+                // keeps the scan linear and bounded for synthetic/foreign argv.
+                i += 1;
+            }
+        }
+    }
+    BwrapArgvScan {
+        options,
+        bwrap_dashdash,
+    }
+}
+
 /// Rewrite one MaskFile path-bind argv triple into the descriptor-passing
-/// five-token form (Codex R5 P1-1; R6 P1-1 rightmost fallback).
+/// five-token form (Codex R5 P1-1; R6 P1-1 rightmost fallback; R7 P2-4
+/// arity-aware scan).
 ///
-/// The exact `(src, dst)` pair is matched as a contiguous
-/// `--ro-bind <src> <dst>` window; the window is replaced with
-/// `--perms 0444 --ro-bind-data <fd> <dst>`. Matching by the full pair (rather
-/// than by source alone) lets two pins that share a source but bind to
-/// distinct destinations each rewrite their own slot with their own FD.
-///
-/// The RIGHTMOST match is chosen for legacy pins without a recorded
+/// The exact `(src, dst)` pair is matched only at a recognized
+/// `--ro-bind <src> <dst>` option position inside the bwrap prefix (the scan
+/// skips the systemd wrapper and never walks the workload argv after the true
+/// `--`). The RIGHTMOST match is chosen for legacy pins without a recorded
 /// [`PinnedMount::argv_index`]: when a generic `RoBind { src: S, dst: D }`
 /// precedes a `MaskFile { empty_file: S, dst: D }` (same pair), the MaskFile
 /// triple is the later window and must be the one rewritten (Codex R6 P1-1).
@@ -467,13 +644,18 @@ fn rewrite_mask_slot_to_fd(
     src: &Path,
     dst: &Path,
     raw_fd: i32,
+    has_cgroup: bool,
 ) -> Result<(), SandboxError> {
     let src_os: &OsStr = src.as_os_str();
     let dst_os: &OsStr = dst.as_os_str();
-    let position = argv.windows(3).rposition(|window| {
-        window[0] == OsStr::new("--ro-bind")
-            && window[1].as_os_str() == src_os
-            && window[2].as_os_str() == dst_os
+    let scan = bwrap_option_positions(argv, has_cgroup);
+    let position = scan.options.iter().rev().find_map(|&(index, name)| {
+        if name != "--ro-bind" {
+            return None;
+        }
+        let matches_pair = argv.get(index + 1).is_some_and(|w| w.as_os_str() == src_os)
+            && argv.get(index + 2).is_some_and(|w| w.as_os_str() == dst_os);
+        matches_pair.then_some(index)
     });
     let Some(index) = position else {
         return Err(SandboxError::BackendValidation(format!(
@@ -533,7 +715,7 @@ fn splice_mask_fd_tokens(argv: &mut Vec<OsString>, index: usize, dst: &Path, raw
 }
 
 /// Rewrite the separate-word `--unit <name>` value in a cloned argv to a fresh
-/// per-launch scope name (Codex R6 P2-3).
+/// per-launch scope name (Codex R6 P2-3; R7 P2-3 prefix bound).
 ///
 /// The compiled [`crate::limits::CgroupV2Plan::scope_name`] stays stable for
 /// plan assertions; every [`ExecutionPlan::prepare_launch`] /
@@ -541,8 +723,18 @@ fn splice_mask_fd_tokens(argv: &mut Vec<OsString>, index: usize, dst: &Path, raw
 /// the SAME [`ExecutionPlan`] never request the same transient systemd scope.
 /// The `--unit` word only ever appears in the systemd prefix as two separate
 /// tokens (the `--slice=`/`--property=` options use `=` forms).
+///
+/// Codex R7 P2-3: the search is bounded to the tokens BEFORE the first `--`
+/// (the systemd-run separator). A workload argument that itself spells
+/// `--unit <value>` after the bwrap `--` (or after the systemd `--` + bwrap
+/// program) is never reminted. Callers additionally invoke this only when
+/// `cgroup` is `Some`.
 fn remint_cgroup_unit(argv: &mut [OsString]) {
-    let Some(position) = argv
+    let prefix_end = argv
+        .iter()
+        .position(|w| w == OsStr::new("--"))
+        .unwrap_or(argv.len());
+    let Some(position) = argv[..prefix_end]
         .windows(2)
         .position(|window| window[0] == OsStr::new("--unit"))
     else {
@@ -584,9 +776,46 @@ impl ExecutionPlan {
     pub fn verify_pinned_mounts(&self) -> Result<(), SandboxError> {
         verify_pinned_mounts_list(&self.pinned_mounts)?;
         for dir in &self.audited_dirs {
-            crate::bwrap::verify_audited_dir(dir)?;
+            let allow_cargo_exception = self.effective_cargo_exception(dir);
+            crate::bwrap::verify_audited_dir(dir, allow_cargo_exception)?;
         }
         Ok(())
+    }
+
+    /// Resolve the `.cargo/bin` PATH-separator carve-out for one audited
+    /// directory record (Codex R7 P2-6 backward-compatible Option).
+    ///
+    /// * Records written by R6+ carry an explicit `Some(flag)` captured at
+    ///   plan time (`true` only for read-only `RoBind`/`RoBindTry` sources).
+    /// * Pre-R6 JSON omits the field and deserializes as `None`. For those
+    ///   records the flag is inferred from the plan argv with the same
+    ///   arity-aware scanner used by mask-slot rewriting: the record's `src`
+    ///   must be the source word of at least one `--ro-bind`/`--ro-bind-try`
+    ///   option BEFORE the true bwrap `--`, and must NOT be the source of any
+    ///   writable `--bind`/`--bind-try`/`--dev-bind`/`--dev-bind-try`. The
+    ///   inference is fail-closed: any ambiguity yields `false`.
+    pub fn effective_cargo_exception(&self, dir: &AuditedDir) -> bool {
+        if let Some(flag) = dir.allow_cargo_exception {
+            return flag;
+        }
+        let scan = bwrap_option_positions(&self.argv, self.cgroup.is_some());
+        let src_os = dir.src.as_os_str();
+        let mut read_only = false;
+        let mut writable = false;
+        for &(index, name) in &scan.options {
+            let Some(source) = self.argv.get(index + 1) else {
+                continue;
+            };
+            if source.as_os_str() != src_os {
+                continue;
+            }
+            match name {
+                "--ro-bind" | "--ro-bind-try" => read_only = true,
+                "--bind" | "--bind-try" | "--dev-bind" | "--dev-bind-try" => writable = true,
+                _ => {}
+            }
+        }
+        read_only && !writable
     }
 
     /// Verify the plan and build a [`PreparedLaunch`].
@@ -659,9 +888,13 @@ impl ExecutionPlan {
             }
         }
         let mut argv = self.argv.clone();
-        // Codex R6 P2-3: mint a fresh per-launch systemd scope unit even when
-        // this same ExecutionPlan is prepared more than once.
-        remint_cgroup_unit(&mut argv);
+        // Codex R6 P2-3 / R7 P2-3: mint a fresh per-launch systemd scope unit
+        // only for cgroup-wrapped plans, and only inside the systemd prefix
+        // (remint itself bounds to the first `--`). Unscoped bwrap plans have
+        // no `--unit` and must leave workload argv untouched.
+        if self.cgroup.is_some() {
+            remint_cgroup_unit(&mut argv);
+        }
         #[cfg(unix)]
         {
             // Indexed slots and legacy index-less pins are partitioned first.
@@ -678,9 +911,15 @@ impl ExecutionPlan {
                 splice_mask_slot_at_index(&mut argv, index, &slot.src, &slot.dst, slot.raw_fd)?;
             }
             // Pre-R6 serialized pins without an index fall back to the
-            // rightmost exact `(src, dst)` window search.
+            // arity-aware rightmost exact `(src, dst)` window search.
             for slot in legacy {
-                rewrite_mask_slot_to_fd(&mut argv, &slot.src, &slot.dst, slot.raw_fd)?;
+                rewrite_mask_slot_to_fd(
+                    &mut argv,
+                    &slot.src,
+                    &slot.dst,
+                    slot.raw_fd,
+                    self.cgroup.is_some(),
+                )?;
             }
         }
         let mut command = std::process::Command::new(&self.program);
@@ -709,10 +948,13 @@ impl ExecutionPlan {
     /// should use [`ExecutionPlan::prepare_launch`] instead.
     pub fn build_command(&self) -> Result<std::process::Command, SandboxError> {
         self.verify_pinned_mounts()?;
-        // Codex R6 P2-3: each command build mints a fresh `--unit` value so
-        // repeated launches of one plan never reuse a transient scope name.
+        // Codex R6 P2-3 / R7 P2-3: each command build mints a fresh `--unit`
+        // value only for cgroup-wrapped plans and only in the systemd prefix;
+        // unscoped plans and workload `--unit` words are left untouched.
         let mut argv = self.argv.clone();
-        remint_cgroup_unit(&mut argv);
+        if self.cgroup.is_some() {
+            remint_cgroup_unit(&mut argv);
+        }
         let mut command = std::process::Command::new(&self.program);
         command.args(&argv);
         command.env_clear();
@@ -728,4 +970,704 @@ pub trait SandboxBackend {
 
     /// Validate `profile` and compile a deterministic [`ExecutionPlan`].
     fn plan(&self, profile: &SandboxProfile) -> Result<ExecutionPlan, SandboxError>;
+}
+
+#[cfg(all(test, unix))]
+mod r7_backend_tests {
+    //! Codex R7 P2-3/P2-4/P2-6 unit coverage: scope-remint gating and prefix
+    //! bound, the arity-aware bwrap argv scanner and index-less mask rewrite,
+    //! and the backward-compatible `Option<bool>` cargo-exception inference
+    //! for pre-R5/R6 serialized plans.
+
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static R7_BACKEND_NEXT: AtomicU64 = AtomicU64::new(1);
+
+    /// Private 0700 scratch tree under `/dev/shm` (outside the runtime socket
+    /// roots and with a root-owned sticky ancestor chain the pin validator
+    /// accepts).
+    fn r7_scratch(label: &str) -> PathBuf {
+        let ordinal = R7_BACKEND_NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!(
+            "/dev/shm/n252-pr410-r7-backend-{label}-{}-{ordinal}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create r7 backend scratch");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod scratch 0700");
+        dir
+    }
+
+    fn os_words(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(|word| OsString::from(*word)).collect()
+    }
+
+    fn arg_strings(command: &std::process::Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn minimal_plan(argv: Vec<OsString>, cgroup: Option<CgroupV2Plan>) -> ExecutionPlan {
+        ExecutionPlan {
+            program: PathBuf::from("/usr/bin/bwrap"),
+            argv,
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup,
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: Vec::new(),
+        }
+    }
+
+    fn cgroup_plan(scope_name: &str) -> CgroupV2Plan {
+        CgroupV2Plan {
+            scope_name: scope_name.to_string(),
+            properties: Vec::new(),
+            delegated: false,
+            slice: None,
+        }
+    }
+
+    /// Create a real empty `0444` mask file and return `(path, identity)`.
+    fn r7_mask_file(scratch: &Path, label: &str) -> (PathBuf, (u64, u64, u32, u32)) {
+        let mask = scratch.join(format!("{label}-empty-mask"));
+        std::fs::write(&mask, b"").expect("create empty mask file");
+        std::fs::set_permissions(&mask, std::fs::Permissions::from_mode(0o444))
+            .expect("chmod mask 0444");
+        let meta = std::fs::symlink_metadata(&mask).expect("lstat mask");
+        assert!(meta.is_file() && meta.len() == 0);
+        assert_eq!(meta.mode() & 0o7777, 0o444);
+        (mask, (meta.dev(), meta.ino(), meta.uid(), meta.mode()))
+    }
+
+    fn mask_pin(
+        src: PathBuf,
+        dst: PathBuf,
+        identity: (u64, u64, u32, u32),
+        argv_index: Option<usize>,
+    ) -> PinnedMount {
+        let (dev, ino, uid, mode) = identity;
+        PinnedMount {
+            kind: PinnedMountKind::MaskFile,
+            src,
+            dst,
+            dev,
+            ino,
+            uid,
+            mode,
+            argv_index,
+        }
+    }
+
+    // ---- F3 (P2-1): scope remint gating + prefix bound --------------------
+
+    #[test]
+    fn r7_p2_3_unscoped_plan_leaves_every_unit_word_untouched() {
+        // An unscoped bwrap plan has no systemd prefix: even argv words that
+        // spell `--unit` (before OR after the workload separator) must survive
+        // both command builders byte-for-byte.
+        let argv = os_words(&[
+            "--unit",
+            "example",
+            "--die-with-parent",
+            "--",
+            "workload",
+            "--unit",
+            "workload-example",
+        ]);
+        let plan = minimal_plan(argv.clone(), None);
+
+        let built = plan.build_command().expect("build_command");
+        assert_eq!(built.get_program(), OsStr::new("/usr/bin/bwrap"));
+        let built_args: Vec<&OsStr> = built.get_args().collect();
+        let expected: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
+        assert_eq!(built_args, expected);
+
+        let prepared = plan.prepare_launch().expect("prepare_launch");
+        let prepared_args: Vec<&OsStr> = prepared.command.get_args().collect();
+        assert_eq!(prepared_args, expected);
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)] // `argv` (input words) vs `args` (launched words) are intentionally parallel
+    fn r7_p2_3_scoped_plan_remints_only_systemd_prefix_unit() {
+        // Layout: [systemd `--unit example` …, first `--`, bwrap program word,
+        // bwrap options, true bwrap `--`, workload … `--unit workload-example`].
+        let argv = os_words(&[
+            "--unit",
+            "example",
+            "--property=Delegate=yes",
+            "--",
+            "/usr/bin/bwrap",
+            "--die-with-parent",
+            "--",
+            "workload",
+            "--unit",
+            "workload-example",
+        ]);
+        let plan = minimal_plan(argv.clone(), Some(cgroup_plan("example")));
+
+        let built = plan.build_command().expect("build_command");
+        let args = arg_strings(&built);
+        assert_eq!(args[0], "--unit");
+        let minted = &args[1];
+        let prefix = format!("example-l{}-", std::process::id());
+        assert!(
+            minted.starts_with(&prefix),
+            "systemd unit must be reminted as `{prefix}<seq>`, got `{minted}`"
+        );
+        assert!(
+            minted[prefix.len()..].parse::<u64>().is_ok(),
+            "remint suffix must be a numeric sequence, got `{minted}`"
+        );
+        assert_ne!(minted, "example");
+        // The systemd separator and the embedded bwrap program word are intact.
+        assert_eq!(args[3], "--");
+        assert_eq!(args[4], "/usr/bin/bwrap");
+        // The workload decoy `--unit workload-example` after the true bwrap
+        // `--` is preserved verbatim and was not reminted.
+        assert_eq!(args[7], "workload");
+        assert_eq!(args[8], "--unit");
+        assert_eq!(args[9], "workload-example");
+        assert_eq!(
+            args.iter()
+                .filter(|word| word.as_str() == "workload-example")
+                .count(),
+            1
+        );
+
+        // Every build mints a fresh sequence (R6 P2-3 behavior preserved).
+        let built_again = plan.build_command().expect("second build_command");
+        let args_again = arg_strings(&built_again);
+        assert_ne!(
+            args_again[1], args[1],
+            "two builds must mint distinct units"
+        );
+        assert_eq!(args_again[9], "workload-example");
+
+        // prepare_launch applies the same gated, prefix-bounded remint.
+        let prepared = plan.prepare_launch().expect("prepare_launch");
+        let prepared_args = arg_strings(&prepared.command);
+        assert!(prepared_args[1].starts_with(&prefix));
+        assert_ne!(prepared_args[1], args[1]);
+        assert_eq!(prepared_args[9], "workload-example");
+
+        // The original compiled argv is never mutated by the builders.
+        assert_eq!(argv[1], OsString::from("example"));
+        assert_eq!(argv[9], OsString::from("workload-example"));
+    }
+
+    #[test]
+    fn r7_p2_3_remint_helper_bounds_search_before_first_dashdash() {
+        // Direct helper coverage: a `--unit` AFTER the first `--` is out of
+        // bounds even if a prefix `--unit` is absent.
+        let mut argv = os_words(&["--", "/usr/bin/bwrap", "--", "workload", "--unit", "late"]);
+        super::remint_cgroup_unit(&mut argv);
+        assert_eq!(argv[5], OsString::from("late"));
+
+        // A prefix unit is reminted in place with the shared mint format.
+        let mut argv = os_words(&["--unit", "scope", "--", "/usr/bin/bwrap"]);
+        super::remint_cgroup_unit(&mut argv);
+        let minted = argv[1].to_string_lossy().into_owned();
+        assert!(minted.starts_with(&format!("scope-l{}-", std::process::id())));
+        assert_eq!(argv[2], OsString::from("--"));
+    }
+
+    // ---- F6 (P2-4): arity-aware scanner + legacy rewrite -------------------
+
+    #[test]
+    fn r7_p2_4_scanner_respects_option_arity_in_unscoped_layout() {
+        // Index map:
+        //  0 --die-with-parent
+        //  1 --setenv 2 FOO 3 BAR
+        //  4 --setenv 5 SENTINEL 6 `--` (consumed as the VAR VALUE)
+        //  7 --ro-bind 8 /src/real 9 /dst/real
+        // 10 --ro-bind-try 11 /src/try 12 /dst/try
+        // 13 --overlay 14 /rw 15 /work 16 /dest
+        // 17 --perms 18 0444
+        // 19 --hostname=r7-host (self-contained = form)
+        // 20 --  (true workload separator)
+        // 21 workload
+        // 22 --ro-bind 23 /src/real 24 /dst/real (workload decoy)
+        let argv = os_words(&[
+            "--die-with-parent",
+            "--setenv",
+            "FOO",
+            "BAR",
+            "--setenv",
+            "SENTINEL",
+            "--",
+            "--ro-bind",
+            "/src/real",
+            "/dst/real",
+            "--ro-bind-try",
+            "/src/try",
+            "/dst/try",
+            "--overlay",
+            "/rw",
+            "/work",
+            "/dest",
+            "--perms",
+            "0444",
+            "--hostname=r7-host",
+            "--",
+            "workload",
+            "--ro-bind",
+            "/src/real",
+            "/dst/real",
+        ]);
+        let scan = super::bwrap_option_positions(&argv, false);
+        let recorded: Vec<(usize, &str)> = scan
+            .options
+            .iter()
+            .map(|(index, name)| (*index, *name))
+            .collect();
+        assert!(recorded.contains(&(0, "--die-with-parent")));
+        assert!(recorded.contains(&(1, "--setenv")));
+        assert!(recorded.contains(&(4, "--setenv")));
+        assert!(recorded.contains(&(7, "--ro-bind")));
+        assert!(recorded.contains(&(10, "--ro-bind-try")));
+        assert!(recorded.contains(&(13, "--overlay")));
+        assert!(recorded.contains(&(17, "--perms")));
+        assert!(recorded.contains(&(19, "--hostname")));
+        assert_eq!(scan.bwrap_dashdash, Some(20));
+        // The embedded `--` at index 6 is a `--setenv` VALUE, not a separator
+        // and not an option position.
+        assert!(!recorded.iter().any(|(index, _)| *index == 6));
+        // Everything at/after the true separator is workload argv.
+        assert!(recorded.iter().all(|(index, _)| *index < 20));
+    }
+
+    #[test]
+    fn r7_p2_4_scanner_starts_after_systemd_separator_in_scoped_layout() {
+        //  0 --unit 1 r7-scope-old 2 -- (systemd separator)
+        //  3 /usr/bin/bwrap (bwrap program word)
+        //  4 --die-with-parent
+        //  5 --setenv 6 SENTINEL 7 `--` (embedded value)
+        //  8 --ro-bind 9 /src/real 10 /dst/real
+        // 11 -- (true bwrap separator)
+        // 12 workload 13 --unit 14 workload-example
+        let argv = os_words(&[
+            "--unit",
+            "r7-scope-old",
+            "--",
+            "/usr/bin/bwrap",
+            "--die-with-parent",
+            "--setenv",
+            "SENTINEL",
+            "--",
+            "--ro-bind",
+            "/src/real",
+            "/dst/real",
+            "--",
+            "workload",
+            "--unit",
+            "workload-example",
+        ]);
+        let scan = super::bwrap_option_positions(&argv, true);
+        let recorded: Vec<(usize, &str)> = scan
+            .options
+            .iter()
+            .map(|(index, name)| (*index, *name))
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![(4, "--die-with-parent"), (5, "--setenv"), (8, "--ro-bind"),]
+        );
+        assert_eq!(scan.bwrap_dashdash, Some(11));
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)] // `argv` (input words) vs `args` (rewritten launched words)
+    fn r7_p2_4_indexless_mask_rewrite_splices_only_real_slot() {
+        let scratch = r7_scratch("f6-unscoped");
+        let (mask, identity) = r7_mask_file(&scratch, "mask");
+        let dst = PathBuf::from("/r7-p2-4/unscoped-masked.sock");
+        let decoy_src = scratch.join("decoy-source");
+        let decoy_dst = PathBuf::from("/r7-p2-4/decoy-destination");
+
+        // Original indices:
+        // 0 --die-with-parent
+        // 1 --setenv 2 SENTINEL 3 `--` (embedded setenv value)
+        // 4 --ro-bind 5 <mask> 6 <dst>            <- the legacy pin slot
+        // 7 --ro-bind 8 <decoy_src> 9 <decoy_dst>  <- unrelated triple
+        // 10 --  11 workload
+        // 12 --ro-bind 13 <mask> 14 <dst>          <- workload decoy triple
+        let argv = os_words(&[
+            "--die-with-parent",
+            "--setenv",
+            "SENTINEL",
+            "--",
+            "--ro-bind",
+            &mask.to_string_lossy(),
+            &dst.to_string_lossy(),
+            "--ro-bind",
+            &decoy_src.to_string_lossy(),
+            &decoy_dst.to_string_lossy(),
+            "--",
+            "workload",
+            "--ro-bind",
+            &mask.to_string_lossy(),
+            &dst.to_string_lossy(),
+        ]);
+        let plan = ExecutionPlan {
+            program: PathBuf::from("/usr/bin/bwrap"),
+            argv,
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: vec![mask_pin(mask.clone(), dst.clone(), identity, None)],
+            audited_dirs: Vec::new(),
+        };
+
+        let prepared = plan
+            .prepare_launch()
+            .expect("prepare rewrites index-less slot");
+        let (command, files) = prepared.into_parts();
+        assert_eq!(files.len(), 1);
+        let raw_fd = files[0].as_raw_fd();
+        let args = arg_strings(&command);
+
+        // The real triple at 4..7 was replaced by the five fd-pin tokens.
+        assert_eq!(args[4], "--perms");
+        assert_eq!(args[5], "0444");
+        assert_eq!(args[6], "--ro-bind-data");
+        assert_eq!(args[7], raw_fd.to_string());
+        assert_eq!(args[8], dst.to_string_lossy());
+        // The `--setenv SENTINEL --` trap survives with its embedded `--` value.
+        assert_eq!(args[1], "--setenv");
+        assert_eq!(args[2], "SENTINEL");
+        assert_eq!(args[3], "--");
+        // The unrelated decoy bind triple is untouched.
+        assert_eq!(args[9], "--ro-bind");
+        assert_eq!(args[10], decoy_src.to_string_lossy());
+        assert_eq!(args[11], decoy_dst.to_string_lossy());
+        // The true separator and the workload decoy triple are untouched.
+        assert_eq!(args[12], "--");
+        assert_eq!(args[13], "workload");
+        assert_eq!(args[14], "--ro-bind");
+        assert_eq!(args[15], mask.to_string_lossy());
+        assert_eq!(args[16], dst.to_string_lossy());
+        // Exactly one slot was spliced; the two surviving `--ro-bind` words
+        // are the unrelated decoy and the workload decoy.
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.as_str() == "--ro-bind-data")
+                .count(),
+            1
+        );
+        assert_eq!(args.iter().filter(|a| a.as_str() == "--ro-bind").count(), 2);
+
+        drop(files);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)] // `argv` (input words) vs `args` (rewritten launched words)
+    fn r7_p2_4_scoped_indexless_mask_rewrite_skips_systemd_prefix() {
+        let scratch = r7_scratch("f6-scoped");
+        let (mask, identity) = r7_mask_file(&scratch, "mask");
+        let dst = PathBuf::from("/r7-p2-4/scoped-masked.sock");
+
+        //  0 --unit 1 r7-scope-old 2 -- (systemd) 3 /usr/bin/bwrap
+        //  4 --die-with-parent
+        //  5 --setenv 6 SENTINEL 7 `--` (embedded value)
+        //  8 --ro-bind 9 <mask> 10 <dst>
+        // 11 -- (bwrap) 12 workload 13 --unit 14 workload-example
+        let argv = os_words(&[
+            "--unit",
+            "r7-scope-old",
+            "--",
+            "/usr/bin/bwrap",
+            "--die-with-parent",
+            "--setenv",
+            "SENTINEL",
+            "--",
+            "--ro-bind",
+            &mask.to_string_lossy(),
+            &dst.to_string_lossy(),
+            "--",
+            "workload",
+            "--unit",
+            "workload-example",
+        ]);
+        let plan = ExecutionPlan {
+            program: PathBuf::from("/usr/bin/systemd-run"),
+            argv,
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: Some(cgroup_plan("r7-scope-old")),
+            notes: Vec::new(),
+            pinned_mounts: vec![mask_pin(mask.clone(), dst.clone(), identity, None)],
+            audited_dirs: Vec::new(),
+        };
+
+        let prepared = plan.prepare_launch().expect("scoped prepare rewrites slot");
+        let (command, files) = prepared.into_parts();
+        let args = arg_strings(&command);
+
+        // The systemd prefix unit was reminted in place (same token count).
+        assert_eq!(args[0], "--unit");
+        assert!(args[1].starts_with(&format!("r7-scope-old-l{}-", std::process::id())));
+        assert_ne!(args[1], "r7-scope-old");
+        assert_eq!(args[2], "--");
+        assert_eq!(args[3], "/usr/bin/bwrap");
+        // The setenv arity trap is intact.
+        assert_eq!(args[5], "--setenv");
+        assert_eq!(args[6], "SENTINEL");
+        assert_eq!(args[7], "--");
+        // The bwrap triple at 8..11 was spliced to fd form at 8..13.
+        assert_eq!(args[8], "--perms");
+        assert_eq!(args[9], "0444");
+        assert_eq!(args[10], "--ro-bind-data");
+        assert_eq!(args[11], files[0].as_raw_fd().to_string());
+        assert_eq!(args[12], dst.to_string_lossy());
+        // Shifted tail: true bwrap `--`, workload, decoy unit preserved.
+        assert_eq!(args[13], "--");
+        assert_eq!(args[14], "workload");
+        assert_eq!(args[15], "--unit");
+        assert_eq!(args[16], "workload-example");
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.as_str() == "--ro-bind-data")
+                .count(),
+            1
+        );
+
+        drop(files);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    // ---- F8 (P2-6): Option<bool> cargo exception backward compat ----------
+
+    /// Build a `.cargo/bin` tree with a nonempty `cargo` shim and return the
+    /// `(cargo_bin_path, dev, ino)` identity of the bin directory.
+    fn r7_cargo_bin_fixture(label: &str) -> (PathBuf, u64, u64) {
+        let scratch = r7_scratch(label);
+        let cargo_bin = scratch.join(".cargo").join("bin");
+        std::fs::create_dir_all(&cargo_bin).expect("create .cargo/bin");
+        std::fs::write(
+            cargo_bin.join("cargo"),
+            b"#!/bin/sh\nexec /data00/spawn-toolchain/bin/cargo \"$@\"\n",
+        )
+        .expect("write cargo shim");
+        let meta = std::fs::symlink_metadata(&cargo_bin).expect("lstat cargo bin");
+        (cargo_bin, meta.dev(), meta.ino())
+    }
+
+    fn plan_json(argv_json: &str, dir_json: &str) -> String {
+        format!(
+            r#"{{
+  "program": "/usr/bin/bwrap",
+  "argv": {argv_json},
+  "env": {{}},
+  "workdir": null,
+  "cgroup": null,
+  "notes": [],
+  "pinned_mounts": [],
+  "audited_dirs": [{dir_json}]
+}}"#
+        )
+    }
+
+    /// Encode an argv vector in the native `Vec<OsString>` serde wire format.
+    ///
+    /// serde 1.0.229 encodes a Unix [`OsString`] as the newtype-variant enum
+    /// `{"Unix":[<raw bytes…>]}` (unlike [`PathBuf`], which deserializes from
+    /// a plain JSON string). The legacy compatibility under test here is the
+    /// missing `kind`/`allow_cargo_exception` fields of `AuditedDir`; the argv
+    /// words use the exact encoding this crate's own `Serialize` derive emits.
+    fn os_argv_json(words: &[&str]) -> String {
+        let elements: Vec<String> = words
+            .iter()
+            .map(|word| serde_json::to_string(&OsString::from(*word)).expect("encode OsString"))
+            .collect();
+        format!("[{}]", elements.join(","))
+    }
+
+    fn dir_json_legacy(cargo_bin: &Path, dev: u64, ino: u64) -> String {
+        format!(
+            r#"{{
+  "src": "{src}",
+  "dst": "/opt/r7-cargo/bin",
+  "dev": {dev},
+  "ino": {ino},
+  "is_gate": true,
+  "known_sockets": [],
+  "shield_roots": [],
+  "approved_root": null,
+  "check_sockets": true
+}}"#,
+            src = cargo_bin.display(),
+            dev = dev,
+            ino = ino
+        )
+    }
+
+    #[test]
+    fn r7_p2_6_pre_r5_json_with_ro_bind_infers_cargo_exception_and_verifies() {
+        // Pre-R5 record: no `kind` (-> LegacyDirectory) and no
+        // `allow_cargo_exception` (-> None). The argv carries a read-only
+        // `--ro-bind` of the same `.cargo/bin` source, so inference grants the
+        // cargo/bin carve-out and launch verification passes.
+        let (cargo_bin, dev, ino) = r7_cargo_bin_fixture("f8-prer5");
+        let src = cargo_bin.to_string_lossy().into_owned();
+        let argv_json = os_argv_json(&[
+            "--ro-bind",
+            &src,
+            "/opt/r7-cargo/bin",
+            "--",
+            "cargo",
+            "build",
+        ]);
+        let json = plan_json(&argv_json, &dir_json_legacy(&cargo_bin, dev, ino));
+        let plan: ExecutionPlan =
+            serde_json::from_str(&json).expect("pre-R5 plan JSON must deserialize");
+        let dir = &plan.audited_dirs[0];
+        assert_eq!(dir.allow_cargo_exception, None);
+        assert_eq!(dir.kind, AuditedSourceKind::LegacyDirectory);
+        assert!(
+            plan.effective_cargo_exception(dir),
+            "ro-bind of .cargo/bin must infer the cargo exception"
+        );
+        plan.verify_pinned_mounts()
+            .expect("unchanged nonempty .cargo/bin verifies under inferred exception");
+        let _ = std::fs::remove_dir_all(
+            cargo_bin
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or(&cargo_bin),
+        );
+    }
+
+    #[test]
+    fn r7_p2_6_r5_json_explicit_directory_kind_without_flag_infers() {
+        // R5 record: explicit `kind: directory` with identity, but the R6
+        // `allow_cargo_exception` field is still absent (None). Same argv
+        // inference must apply.
+        let (cargo_bin, dev, ino) = r7_cargo_bin_fixture("f8-r5");
+        let src = cargo_bin.to_string_lossy().into_owned();
+        let argv_json = os_argv_json(&[
+            "--ro-bind-try",
+            &src,
+            "/opt/r7-cargo/bin",
+            "--",
+            "cargo",
+            "--version",
+        ]);
+        let dir_json = format!(
+            r#"{{
+  "src": "{src}",
+  "dst": "/opt/r7-cargo/bin",
+  "kind": {{"directory": {{"dev": {dev}, "ino": {ino}}}}},
+  "dev": {dev},
+  "ino": {ino},
+  "is_gate": true,
+  "known_sockets": [],
+  "shield_roots": [],
+  "approved_root": null,
+  "check_sockets": true
+}}"#,
+            src = cargo_bin.display(),
+            dev = dev,
+            ino = ino
+        );
+        let json = plan_json(&argv_json, &dir_json);
+        let plan: ExecutionPlan =
+            serde_json::from_str(&json).expect("R5 plan JSON must deserialize");
+        let dir = &plan.audited_dirs[0];
+        assert_eq!(dir.allow_cargo_exception, None);
+        assert!(plan.effective_cargo_exception(dir));
+        plan.verify_pinned_mounts()
+            .expect("R5 directory record with ro-bind-try cargo source verifies");
+        let _ = std::fs::remove_dir_all(
+            cargo_bin
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or(&cargo_bin),
+        );
+    }
+
+    #[test]
+    fn r7_p2_6_pre_r6_json_with_writable_bind_infers_no_exception_and_fails() {
+        // Pre-R6 record whose argv binds the same `.cargo/bin` with a writable
+        // `--bind`: inference must be fail-closed (read_only && !writable is
+        // false), so the credential rescan rejects the `.cargo` tree.
+        let (cargo_bin, dev, ino) = r7_cargo_bin_fixture("f8-prer6-writable");
+        let src = cargo_bin.to_string_lossy().into_owned();
+        let argv_json =
+            os_argv_json(&["--bind", &src, "/opt/r7-cargo/bin", "--", "cargo", "build"]);
+        let json = plan_json(&argv_json, &dir_json_legacy(&cargo_bin, dev, ino));
+        let plan: ExecutionPlan =
+            serde_json::from_str(&json).expect("pre-R6 writable-bind JSON must deserialize");
+        let dir = &plan.audited_dirs[0];
+        assert_eq!(dir.allow_cargo_exception, None);
+        assert!(
+            !plan.effective_cargo_exception(dir),
+            "a writable --bind of .cargo/bin must NOT infer the cargo exception"
+        );
+        let error = plan
+            .verify_pinned_mounts()
+            .expect_err("writable .cargo/bin bind must fail closed");
+        let message = error.to_string();
+        assert!(
+            message.contains("credential"),
+            "expected credential-scan rejection, got: {message}"
+        );
+        assert!(
+            message.contains(".cargo") || message.contains("cargo"),
+            "expected the cargo tree to be named, got: {message}"
+        );
+        let _ = std::fs::remove_dir_all(
+            cargo_bin
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or(&cargo_bin),
+        );
+    }
+
+    #[test]
+    fn r7_p2_6_explicit_some_false_overrides_argv_inference() {
+        // An R6+ record carrying explicit `Some(false)` stays strict even when
+        // the argv happens to use `--ro-bind` (the recorded flag wins).
+        let (cargo_bin, dev, ino) = r7_cargo_bin_fixture("f8-explicit-false");
+        let src = cargo_bin.to_string_lossy().into_owned();
+        let argv_json = os_argv_json(&["--ro-bind", &src, "/opt/r7-cargo/bin", "--", "cargo"]);
+        let dir_json = format!(
+            r#"{{
+  "src": "{src}",
+  "dst": "/opt/r7-cargo/bin",
+  "dev": {dev},
+  "ino": {ino},
+  "is_gate": true,
+  "known_sockets": [],
+  "shield_roots": [],
+  "approved_root": null,
+  "check_sockets": true,
+  "allow_cargo_exception": false
+}}"#,
+            src = cargo_bin.display(),
+            dev = dev,
+            ino = ino
+        );
+        let json = plan_json(&argv_json, &dir_json);
+        let plan: ExecutionPlan = serde_json::from_str(&json).unwrap();
+        assert_eq!(plan.audited_dirs[0].allow_cargo_exception, Some(false));
+        assert!(!plan.effective_cargo_exception(&plan.audited_dirs[0]));
+        assert!(plan.verify_pinned_mounts().is_err());
+        let _ = std::fs::remove_dir_all(
+            cargo_bin
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or(&cargo_bin),
+        );
+    }
 }
