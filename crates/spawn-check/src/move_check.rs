@@ -490,21 +490,6 @@ impl PkgAutoDiscovery {
     }
 }
 
-/// Find the package manifest whose directory prefix is the longest prefix of
-/// `path` (the nearest owning package), and report whether its auto switches
-/// suppress that standard root spelling.
-fn standard_root_suppressed_by_manifest(path: &str, packages: &[PkgAutoDiscovery]) -> bool {
-    let Some(owner) = packages
-        .iter()
-        .filter(|pkg| path.starts_with(&pkg.prefix))
-        .max_by_key(|pkg| pkg.prefix.len())
-    else {
-        return false;
-    };
-    let rel = &path[owner.prefix.len()..];
-    owner.auto_root_suppressed(rel)
-}
-
 /// Extract the complete set of Cargo target source roots from head manifests
 /// and the head tree (Codex High R4 P1-3 / R5 P1-3).
 ///
@@ -588,49 +573,47 @@ pub fn extract_cargo_target_roots(
         packages.push(pkg);
     }
 
-    // Every standard-layout Rust path in the head tree is a candidate root
-    // under the spelling rules, unless its owning package disabled that auto
-    // category. This also covers manifests we could not parse (fail open).
+    // Codex High R7 P1-2: classify every head Rust path in ONE pass against
+    // its NEAREST OWNING package. The previous code ran the repo-global
+    // `is_standard_cargo_target_root` scan unconditionally and then an
+    // additive package-relative scan. The repo-global matcher treats any
+    // `tests`/`examples`/`benches` segment not preceded by a `src` component
+    // as an integration target, which falsely classifies an ordinary module
+    // tree under a custom `[lib] path` — e.g. a repository-root package with
+    // `[lib] path = "misc/lib.rs"` makes `misc/tests/demo.rs` a plain
+    // submodule reached via `misc/tests.rs`, NOT a Cargo target root.
+    //
+    // For a path with an owning package the exact package-relative grammar is
+    // authoritative (with that package's auto-discovery switches and the
+    // non-empty-prefix bare `lib.rs`/`main.rs` guard). The repo-global
+    // grammar is used ONLY for paths outside every known package prefix (no
+    // manifests supplied, or orphan trees outside all package directories),
+    // preserving the fail-open R5 behavior.
     for path in head_rust_paths {
-        if !is_standard_cargo_target_root(path) {
+        let owner = packages
+            .iter()
+            .filter(|pkg| path.starts_with(&pkg.prefix))
+            .max_by_key(|pkg| pkg.prefix.len());
+        let Some(owner) = owner else {
+            if is_standard_cargo_target_root(path) {
+                roots.insert(path.clone());
+            }
+            continue;
+        };
+        let rel = &path[owner.prefix.len()..];
+        if !is_package_relative_standard_target_root(rel) {
             continue;
         }
-        if standard_root_suppressed_by_manifest(path, &packages) {
+        // Bare package-root `lib.rs`/`main.rs` spellings are only honored for
+        // the repository-root package (empty prefix); a member package keeps
+        // its roots under `src/`.
+        if !owner.prefix.is_empty() && (rel == "lib.rs" || rel == "main.rs") {
+            continue;
+        }
+        if owner.auto_root_suppressed(rel) {
             continue;
         }
         roots.insert(path.clone());
-    }
-
-    // Codex High R6 P1-2: package-relative scan. The repo-global matcher above
-    // cannot see a standard target whose package directory prefix itself
-    // contains a `src` component (e.g. member manifest `src/member/Cargo.toml`
-    // with integration target `src/member/tests/check/main.rs`): the global
-    // matcher treats the earlier `src` as the crate source root and the later
-    // `tests` segment as an ordinary module tree. For each package we strip
-    // its directory prefix and classify the remainder with the exact
-    // package-relative grammar, applying that package's own auto-discovery
-    // switches. The strict grammar means nested packages are naturally claimed
-    // by their nearest prefix only. This scan is additive to the global one
-    // (which stays pinned by the R5 matcher tests).
-    for pkg in &packages {
-        for path in head_rust_paths {
-            let Some(rel) = path.strip_prefix(&pkg.prefix) else {
-                continue;
-            };
-            if !is_package_relative_standard_target_root(rel) {
-                continue;
-            }
-            // Bare package-root `lib.rs`/`main.rs` spellings are only honored
-            // for the repository-root package (empty prefix); a member package
-            // keeps its roots under `src/`.
-            if !pkg.prefix.is_empty() && (rel == "lib.rs" || rel == "main.rs") {
-                continue;
-            }
-            if pkg.auto_root_suppressed(rel) {
-                continue;
-            }
-            roots.insert(path.clone());
-        }
     }
 
     // Explicit tree-presence insertion for the two default crate roots (the
@@ -1162,13 +1145,25 @@ fn collect_cfg_attr_nested_cfg_atoms(meta: &Meta, out: &mut BTreeSet<String>) {
                 render_meta_canonical(applied)
             ));
         } else if is_nested_cfg_attr {
-            // Preserve the outer composition as one opaque atom, then recurse
-            // so the inner cfg_attr's own `cfg(...)` atom is recorded too.
-            out.insert(format!(
-                "cfg_attr({pred_render},{})",
-                render_meta_canonical(applied)
-            ));
-            collect_cfg_attr_nested_cfg_atoms(applied, out);
+            // Codex High R7 P1-3: recurse into the inner cfg_attr FIRST into a
+            // temporary set. Only when that inner wrapper actually applies a
+            // nested `cfg(...)` chain do we record the outer composition as
+            // one opaque atom and propagate the inner atoms. An inner
+            // cfg_attr whose payload is an ordinary attribute
+            // (`allow(dead_code)`, `derive(...)`, ...) contributes ZERO cfg
+            // atoms; emitting the composed opaque atom anyway made
+            // `#[cfg_attr(unix, cfg_attr(debug_assertions, allow(dead_code)))]`
+            // poison route atom sets and rejected valid moves of
+            // `#[cfg(unix)]` items behind that edge.
+            let mut nested_atoms = BTreeSet::new();
+            collect_cfg_attr_nested_cfg_atoms(applied, &mut nested_atoms);
+            if !nested_atoms.is_empty() {
+                out.insert(format!(
+                    "cfg_attr({pred_render},{})",
+                    render_meta_canonical(applied)
+                ));
+                out.extend(nested_atoms);
+            }
         }
     }
 }
@@ -1309,26 +1304,36 @@ fn eval_cfg_expr(expr: &Expr) -> Option<bool> {
             match name.as_str() {
                 "not" if args.len() == 1 => eval_cfg_expr(args[0]).map(|v| !v),
                 "all" => {
-                    let result = true;
+                    // Codex High R7 P2-1: evaluate EVERY arm instead of
+                    // returning `None` on the first unknown operand. A
+                    // provably-false arm (e.g. an empty `any()` which is
+                    // `Some(false)`) decides the conjunction as `Some(false)`
+                    // even when an earlier arm is unknown; unknown arms only
+                    // prevent a provable `Some(true)` conclusion.
+                    let mut all_known_true = true;
                     for arg in args {
                         match eval_cfg_expr(arg) {
                             Some(false) => return Some(false),
                             Some(true) => {}
-                            None => return None,
+                            None => all_known_true = false,
                         }
                     }
-                    Some(result)
+                    if all_known_true { Some(true) } else { None }
                 }
                 "any" => {
-                    let result = false;
+                    // Symmetric R7 P2-1 rule: a provably-true arm decides
+                    // `Some(true)`; after all arms, `Some(false)` only when
+                    // every arm is known false (vacuously true for `any()`
+                    // with zero args); any unknown arm yields `None`.
+                    let mut all_known_false = true;
                     for arg in args {
                         match eval_cfg_expr(arg) {
                             Some(true) => return Some(true),
                             Some(false) => {}
-                            None => return None,
+                            None => all_known_false = false,
                         }
                     }
-                    Some(result)
+                    if all_known_false { Some(false) } else { None }
                 }
                 _ => None,
             }
@@ -2649,6 +2654,39 @@ fn format_rank_set(ranks: &BTreeSet<usize>) -> String {
         .join(", ")
 }
 
+/// Build the duplicate-route violation for a live file compiled under more
+/// than one distinct declaration route (Codex High R5 P1-7; extended to every
+/// live reachable file by R7 P1-4 so header-only intermediate routers such
+/// as `router.rs` reached via two `#[path = "router.rs"] mod ...;`
+/// declarations are rejected even when they carry no moved body themselves).
+fn duplicate_route_violation(path: &str, routes: &[ModRoute]) -> MoveViolation {
+    let route_desc = routes
+        .iter()
+        .map(|route| {
+            let path_note = route
+                .path_attr
+                .as_deref()
+                .map(|p| format!(" #[path = \"{p}\"]"))
+                .unwrap_or_default();
+            format!(
+                "`mod {}{}` declared in `{}`",
+                route.mod_name, path_note, route.declaring_file
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    MoveViolation {
+        location: path.to_string(),
+        message: format!(
+            "same added file `{path}` is compiled under {} distinct mod declaration \
+             routes ({route_desc}); a pure move target must be wired by exactly one \
+             declaration, otherwise the moved items are compiled under multiple module \
+             paths and scopes",
+            routes.len()
+        ),
+    }
+}
+
 /// Codex High R3 P1-8 + R4 P2-1/P1-5 tree gates: declaration-scoped ambiguous
 /// layout, new-mod-activation of unreviewed files, and reachability of every
 /// consumed added file in the live tree.
@@ -2717,40 +2755,21 @@ fn head_tree_gate_violations(
                      be a pure move target"
                 ),
             });
-            continue;
         }
-        // R5 P1-7: a consumed added file must be compiled under exactly one
-        // distinct declaration route. Two declarations (`mod a;` and
-        // `#[path = "a.rs"] mod b;`) compiling the same file change the
-        // module path / scope the moved items see.
+    }
+
+    // Codex High R7 P1-4: the exactly-one-distinct-route rule applies to
+    // EVERY live reachable file, not only consumed (body-bearing) added
+    // files. A header-only intermediate added router such as `router.rs`
+    // reached by two `#[path = "router.rs"] mod left;` / `mod right;`
+    // declarations collapses into one BFS state and carries no moved body, so
+    // the old consumed-only check never inspected its route count even though
+    // every body below it is compiled under two module paths/scopes.
+    for path in &reach.live {
         if let Some(routes) = reach.routes.get(path)
             && routes.len() > 1
         {
-            let route_desc = routes
-                .iter()
-                .map(|route| {
-                    let path_note = route
-                        .path_attr
-                        .as_deref()
-                        .map(|p| format!(" #[path = \"{p}\"]"))
-                        .unwrap_or_default();
-                    format!(
-                        "`mod {}{}` declared in `{}`",
-                        route.mod_name, path_note, route.declaring_file
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            violations.push(MoveViolation {
-                location: path.to_string(),
-                message: format!(
-                    "same added file `{path}` is compiled under {} distinct mod declaration \
-                     routes ({route_desc}); a pure move target must be wired by exactly one \
-                     declaration, otherwise the moved items are compiled under multiple module \
-                     paths and scopes",
-                    routes.len()
-                ),
-            });
+            violations.push(duplicate_route_violation(path, routes));
         }
     }
 
@@ -3022,6 +3041,12 @@ fn new_mod_activation_violations(
         if matched_head_mod_slots.contains(&idx) || claimed_head_mod_slots.contains(&idx) {
             continue;
         }
+        // Codex High R7 P2-1: a provably-dead head declaration such as
+        // `#[cfg(any())] mod helper;` is compiled out in every configuration
+        // and therefore cannot activate its resolved file.
+        if decl.cfg_provably_false {
+            continue;
+        }
         // The head source is the declared root file: its own pathless
         // declarations always use the ordinary stem-directory rule.
         check_declaration(
@@ -3065,6 +3090,14 @@ fn scan_activation_file(
     check_declaration: &mut impl FnMut(&str, &str, Option<&str>, bool, &str),
 ) {
     for item in items {
+        // Codex High R7 P2-1: a top-level item whose own `#[cfg(...)]` is
+        // provably false (including `#[cfg(all(unix, any()))]` once the
+        // evaluator handles full-arg `all`/`any`) is compiled out and cannot
+        // activate a module file. This covers both `HeaderModDecl` and
+        // `InlineMod` variants because the flag lives on `ParsedItem`.
+        if item.cfg_provably_false {
+            continue;
+        }
         match &item.kind {
             ItemKind::HeaderModDecl {
                 name, path_attr, ..
@@ -3117,6 +3150,11 @@ fn scan_activation_tree_level(
     check_declaration: &mut impl FnMut(&str, &str, Option<&str>, bool, &str),
 ) {
     for child in children {
+        // Codex High R7 P2-1: a dead out-of-line child declaration
+        // (`#[cfg(any())] mod helper;`) activates nothing.
+        if child.cfg_provably_false {
+            continue;
+        }
         check_declaration(
             declaring,
             &child.name,
@@ -3126,6 +3164,12 @@ fn scan_activation_tree_level(
         );
     }
     for node in nested {
+        // Codex High R7 P2-1: a provably-dead nested inline module is skipped
+        // as a whole — neither its own declaration nor its children activate
+        // any file.
+        if node.cfg_provably_false {
+            continue;
+        }
         let next = inline_virtual_declaring(
             declaring,
             &node.name,
@@ -3303,23 +3347,40 @@ fn check_moved_body_macro_ranks(
                 });
                 continue;
             };
-            let expected: BTreeSet<usize> = [pair.base_rank].into_iter().collect();
-            if ranks != &expected {
+            // Codex High R7 P1-5: for a target with NO co-moved macro rule,
+            // the head root rank set must contain the item's RETAINED rank —
+            // the number of `macro_rules!` definitions that stayed in the
+            // base source before it. Comparing against the full `base_rank`
+            // wrongly rejected a valid cumulative chain where a macro was
+            // co-moved into an intermediate added module: e.g. `macro_rules! m`
+            // moved into `outer.rs` ahead of `mod child;` and `fn f` moved
+            // alone into `outer/child.rs` has `base_rank = 1` (m precedes
+            // f in the base) but `base_retained_rank = 0` (m did not stay),
+            // head root rank `{0}`, cumulative added rank `1`, candidate rank
+            // `0`; the chain equation below (`0 + 1 + 0 == 1`) accepts the
+            // ordering while the retained-root containment check verifies the
+            // position relative to macros left in the source.
+            if !ranks.contains(&pair.base_retained_rank) {
                 violations.push(MoveViolation {
                     location: pair.target_path.clone(),
                     message: format!(
-                        "moved item `{}` crossed a `macro_rules!` boundary (base rank {}, head \
-                         module rank(s) [{}]); the `mod` declaration reaching `{target}` sits at \
-                         a different textual macro scope than the item occupied in the base source",
+                        "moved item `{}` crossed a `macro_rules!` boundary ({} retained \
+                         `macro_rules!` definition(s) precede it in the base source, retained rank \
+                         {}; head `mod` root rank(s) reaching `{target}` are [{}]); the `mod` \
+                         declaration must preserve the item's position relative to every macro \
+                         that stayed in the source; macros co-moved into intermediate added \
+                         modules are checked by the cumulative chain equation",
                         pair.label,
-                        pair.base_rank,
+                        pair.base_retained_rank,
+                        pair.base_retained_rank,
                         format_rank_set(ranks),
                     ),
                 });
             }
             // R6 P1-6: cumulative equation across intermediate added
-            // modules (the strict root-set check above covers the direct
-            // head-root case; this covers multi-level chains).
+            // modules (the retained-root containment check above covers the
+            // macros left in the source; this covers the full chain including
+            // co-moved intermediate macros).
             if let Some(violation) = cumulative_rank_equation_violation(pair, reach) {
                 violations.push(violation);
             }
@@ -5698,5 +5759,214 @@ mod r6_move_check_unit_tests {
             file_force_parents: BTreeMap::new(),
         };
         assert!(cumulative_rank_equation_violation(&pair(1, 0, "x"), &empty).is_none());
+    }
+}
+
+#[cfg(test)]
+mod r7_move_check_unit_tests {
+    //! Codex High R7 (PR #409 round R8) unit tests for the cfg evaluator
+    //! (P2-1), nested cfg_attr atom collection (P1-3), and nearest-owning
+    //! package target-root classification (P1-2).
+    use super::*;
+
+    /// Parse a cfg predicate source (e.g. `all(unix, any())`) as an
+    /// expression and evaluate it with the restricted static evaluator.
+    fn eval_predicate(src: &str) -> Option<bool> {
+        let expr: Expr = syn::parse_str(src).expect("parse cfg predicate");
+        eval_cfg_expr(&expr)
+    }
+
+    /// Parse one fixture item and return its outer attributes.
+    fn attrs_of(src: &str) -> Vec<Attribute> {
+        let file = syn::parse_file(src).expect("parse r7 fixture file");
+        let Some(item) = file.items.into_iter().next() else {
+            panic!("fixture has one item");
+        };
+        match item {
+            Item::Fn(item) => item.attrs,
+            Item::Struct(item) => item.attrs,
+            Item::Mod(item) => item.attrs,
+            Item::Enum(item) => item.attrs,
+            Item::Use(item) => item.attrs,
+            Item::Const(item) => item.attrs,
+            Item::Static(item) => item.attrs,
+            Item::Trait(item) => item.attrs,
+            Item::Impl(item) => item.attrs,
+            Item::Type(item) => item.attrs,
+            Item::Macro(item) => item.attrs,
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn r7_p2_1_eval_all_any_evaluate_every_arm() {
+        // The exact Codex regression: an unknown first arm must not hide a
+        // provably-false nested `any()`.
+        assert_eq!(eval_predicate("all(unix, any())"), Some(false));
+        assert_eq!(eval_predicate("any()"), Some(false));
+        assert_eq!(eval_predicate("all()"), Some(true));
+        assert_eq!(eval_predicate("any(unix, all())"), Some(true));
+
+        // A deciding arm anywhere in the list wins.
+        assert_eq!(eval_predicate("all(false, unix)"), Some(false));
+        assert_eq!(eval_predicate("all(unix, false)"), Some(false));
+        assert_eq!(eval_predicate("any(true, unix)"), Some(true));
+        assert_eq!(eval_predicate("any(unix, true)"), Some(true));
+        assert_eq!(eval_predicate("all(unix, any(false))"), Some(false));
+        // An unknown arm in `any` blocks a provable `Some(false)` even when
+        // every known arm is false (brief P2-1 symmetric rule).
+        assert_eq!(eval_predicate("any(unix, all(false))"), None);
+        assert_eq!(eval_predicate("any(false, all(false))"), Some(false));
+        assert_eq!(eval_predicate("any(all(false), any())"), Some(false));
+
+        // Unknown arms still prevent a provable verdict when no arm decides.
+        assert_eq!(eval_predicate("all(unix, test)"), None);
+        assert_eq!(eval_predicate("any(unix, any())"), None);
+        assert_eq!(eval_predicate("all(unix, any(windows))"), None);
+        // Negation maps the inner verdict.
+        assert_eq!(eval_predicate("not(any())"), Some(true));
+        assert_eq!(eval_predicate("not(all())"), Some(false));
+    }
+
+    #[test]
+    fn r7_p1_3_ordinary_nested_cfg_attr_chain_emits_zero_atoms() {
+        // Exact P1-3 bug shape: the inner cfg_attr applies an ordinary
+        // attribute, so the whole chain contributes NO cfg atom.
+        for src in [
+            "#[cfg_attr(unix, cfg_attr(debug_assertions, allow(dead_code)))]\nfn x() {}\n",
+            "#[cfg_attr(unix, cfg_attr(debug_assertions, derive(Debug)))]\nstruct X;\n",
+            "#[cfg_attr(test, cfg_attr(feature = \"x\", allow(unused)))]\nuse std::fs;\n",
+        ] {
+            let atoms = cfg_atom_set(&attrs_of(src));
+            assert!(
+                atoms.is_empty(),
+                "ordinary nested cfg_attr must yield no atoms for {src}: {atoms:?}"
+            );
+        }
+
+        // Control: when the inner wrapper really applies a nested cfg, the
+        // outer composition atom AND the compact inner cfg_attr atom are both
+        // recorded. The outer composition renders the whole inner meta through
+        // the token normalizer (spacing is canonical but not compact); lock the
+        // stable prefix rather than the whitespace.
+        let atoms = cfg_atom_set(&attrs_of(
+            "#[cfg_attr(unix, cfg_attr(debug_assertions, cfg(windows)))]\nfn x() {}\n",
+        ));
+        assert!(
+            atoms
+                .iter()
+                .any(|atom| atom.starts_with("cfg_attr(unix,cfg_attr(debug_assertions")),
+            "outer composition atom expected: {atoms:?}"
+        );
+        assert!(
+            atoms.contains("cfg_attr(debug_assertions,cfg(windows))"),
+            "inner cfg_attr composition atom expected: {atoms:?}"
+        );
+        assert!(
+            atoms.iter().any(|atom| atom.contains("cfg(windows)")),
+            "the nested cfg(windows) chain must be represented: {atoms:?}"
+        );
+    }
+
+    #[test]
+    fn r7_p1_2_custom_lib_path_owner_grammar_classifies_misc_tree() {
+        // Repository-root package with a custom [lib] path: the package prefix
+        // is empty and the package-relative grammar is authoritative.
+        let manifests = [(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"misc/lib.rs\"\n",
+        )];
+        let paths: Vec<String> = [
+            "misc/lib.rs",
+            "misc/tests.rs",
+            "misc/tests/demo.rs",
+            "misc/tests/demo/helper.rs",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let roots = extract_cargo_target_roots(&manifests, &paths);
+        assert!(
+            roots.contains("misc/lib.rs"),
+            "the explicit [lib] path is always a target root: {roots:?}"
+        );
+        assert!(
+            !roots.contains("misc/tests/demo.rs"),
+            "misc/tests/demo.rs is an ordinary submodule of the custom lib \
+             (reached via misc/tests.rs), not an integration target: {roots:?}"
+        );
+        assert!(
+            !roots.contains("misc/tests.rs"),
+            "misc/tests.rs is a module declaration file, not a target root: {roots:?}"
+        );
+        assert!(
+            !roots.contains("misc/tests/demo/helper.rs"),
+            "deep ordinary module stays out of the root set: {roots:?}"
+        );
+    }
+
+    #[test]
+    fn r7_p1_2_paths_without_owner_keep_repo_global_grammar() {
+        // No manifests / no owning package: the repo-global standard grammar
+        // remains the fail-open classifier.
+        let paths: Vec<String> = [
+            "tests/demo.rs",
+            "examples/tool/main.rs",
+            "crates/x/src/lib.rs",
+            "some/ordinary/module.rs",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let roots = extract_cargo_target_roots(&[], &paths);
+        assert!(
+            roots.contains("tests/demo.rs"),
+            "global grammar keeps tests root: {roots:?}"
+        );
+        assert!(
+            roots.contains("examples/tool/main.rs"),
+            "global grammar keeps examples tool root: {roots:?}"
+        );
+        assert!(
+            roots.contains("crates/x/src/lib.rs"),
+            "global grammar keeps src lib root: {roots:?}"
+        );
+        assert!(
+            !roots.contains("some/ordinary/module.rs"),
+            "ordinary path is not a target root: {roots:?}"
+        );
+    }
+
+    #[test]
+    fn r7_p1_2_member_package_prefix_uses_package_relative_grammar() {
+        // A member manifest at crates/demo/Cargo.toml owns its prefix; a
+        // package-relative tests/ root is discovered even though the repo
+        // global grammar would also match, while a custom misc tree under the
+        // member is not.
+        let manifests = [(
+            "crates/demo/Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"custom/lib.rs\"\n",
+        )];
+        let paths: Vec<String> = [
+            "crates/demo/custom/lib.rs",
+            "crates/demo/tests/it.rs",
+            "crates/demo/custom/tests/deep.rs",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let roots = extract_cargo_target_roots(&manifests, &paths);
+        assert!(
+            roots.contains("crates/demo/custom/lib.rs"),
+            "explicit member [lib] path kept: {roots:?}"
+        );
+        assert!(
+            roots.contains("crates/demo/tests/it.rs"),
+            "package-relative tests/it.rs is an integration target: {roots:?}"
+        );
+        assert!(
+            !roots.contains("crates/demo/custom/tests/deep.rs"),
+            "custom lib's internal tests/ subtree is ordinary modules: {roots:?}"
+        );
     }
 }
