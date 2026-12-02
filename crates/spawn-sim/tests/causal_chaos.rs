@@ -345,3 +345,72 @@ fn cli_unknown_argument_exits_2() {
         .expect("run spawn-sim");
     assert_eq!(output.status.code(), Some(2));
 }
+
+#[test]
+fn cli_seed_range_overflow_exits_2_with_diagnostic() {
+    let exe = env!("CARGO_BIN_EXE_spawn-sim");
+    // start_seed = u64::MAX and seeds = 2 would compute end = MAX + 1,
+    // which must be a clean usage error (exit 2) before any sweep runs,
+    // rather than silently wrapping to a duplicate u64::MAX seed.
+    let output = Command::new(exe)
+        .args([
+            "--start-seed",
+            "18446744073709551615",
+            "--seeds",
+            "2",
+            "--steps",
+            "1",
+        ])
+        .output()
+        .expect("run spawn-sim binary");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "overflow seed range must exit 2; stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("spawn-sim: seed range overflows u64"),
+        "expected overflow diagnostic on stderr, got: {stderr}"
+    );
+    // The error is a usage failure: no summary is printed to stdout.
+    assert!(
+        output.stdout.is_empty(),
+        "overflow must fail before producing a summary, got stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn cli_single_max_seed_is_valid_range() {
+    let exe = env!("CARGO_BIN_EXE_spawn-sim");
+    // seeds=1 with start=u64::MAX computes end=start (no overflow) and the
+    // single-seed smoke run completes successfully at --steps 1.
+    let output = Command::new(exe)
+        .args([
+            "--start-seed",
+            "18446744073709551615",
+            "--seeds",
+            "1",
+            "--steps",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("run spawn-sim binary");
+    assert!(
+        output.status.success(),
+        "single u64::MAX seed should be valid: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout is pretty JSON");
+    assert_eq!(value["passed"], true);
+    assert_eq!(value["seeds_completed"], 1);
+    assert_eq!(
+        value["start_seed"].as_u64(),
+        Some(18_446_744_073_709_551_615u64)
+    );
+}
