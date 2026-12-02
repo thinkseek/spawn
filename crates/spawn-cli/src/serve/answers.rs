@@ -38,6 +38,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -362,8 +363,34 @@ struct SlotState {
     active_loads: usize,
 }
 
-/// One key's state, shared by every request for that key.
-type Slot = Arc<Mutex<SlotState>>;
+/// One key's pinned entry: its mutable [`SlotState`] plus the count of live
+/// [`SlotPin`] guards. The pin count is serialized against the sweep in
+/// [`Answers::pin_slot`] (both run under `Answers::slots`), so an entry with
+/// a live pin can never be removed from the map — a waiter keeps observing
+/// the same state across `flight.wait()` and its post-wake recheck (R2-2).
+#[derive(Default)]
+struct SlotEntry {
+    state: Mutex<SlotState>,
+    pins: AtomicUsize,
+}
+
+/// One key's entry, shared by every request for that key.
+type Slot = Arc<SlotEntry>;
+
+/// A non-`Clone` RAII pin on a [`Slot`] entry. [`Answers::pin_slot`]
+/// increments `pins` while holding the map mutex; the sweep's `retain` reads
+/// the same count under that mutex and keeps any pinned entry. Dropping the
+/// guard decrements the count, so the entry becomes sweep-eligible again as
+/// soon as the owning `get` call returns (including during a panic unwind).
+struct SlotPin {
+    slot: Slot,
+}
+
+impl Drop for SlotPin {
+    fn drop(&mut self) {
+        self.slot.pins.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// The decision a request makes under its key's lock. A young kept answer
 /// returns directly inside the lock; only waiting and leading reach the
@@ -409,7 +436,11 @@ impl AnswerLanding {
 
     fn finish(&self, given: Option<Arc<Answer>>) {
         {
-            let mut state = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             // Exactly once per landing: `publish` marks `landed` and calls
             // finish, while the panic `Drop` calls finish(None) only when
             // `landed` is still false.
@@ -463,11 +494,20 @@ impl Answers {
         accepted: Duration,
         compute: impl FnOnce() -> Answer,
     ) -> Arc<Answer> {
-        let slot = self.slot(key);
+        // Pin the key's entry for the whole invocation. The guard is bound
+        // before `AnswerLanding` (a local of the lead arm), so if `compute()`
+        // panics the landing's `Drop` runs first — releasing `active_loads`
+        // and the flight — while this pin still counts; `SlotPin::drop` then
+        // decrements the pin during the unwind. Because the pin makes the
+        // sweep retain this exact entry, the post-wake generation recheck and
+        // every retry loop observe the same slot a newer `no-cache` read may
+        // have published into (R2-2).
+        let pin = self.pin_slot(key);
+        let slot = &pin.slot;
         let mut compute = Some(compute);
         loop {
             let decision = {
-                let mut state = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if accepted.is_zero() {
                     // A no-cache read never takes or joins: it computes its
                     // own fresh generation and publishes in order.
@@ -518,7 +558,7 @@ impl Answers {
                         let flight_gen = flight.generation();
                         let now = Instant::now();
                         let handed = {
-                            let state = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                            let state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
                             if state.published <= flight_gen {
                                 // This flight's own publication is still the
                                 // newest (or its leader is the one that just
@@ -554,7 +594,7 @@ impl Answers {
                         .take()
                         .expect("each get leads at most once with its compute");
                     let landing = AnswerLanding {
-                        slot: Arc::clone(&slot),
+                        slot: Arc::clone(slot),
                         generation,
                         at,
                         flight,
@@ -567,29 +607,51 @@ impl Answers {
         }
     }
 
-    /// `key`'s slot, made when it has none. Past [`SWEEP_PAST`] keys, the
-    /// ones whose answer expired (and that have no computation in flight)
-    /// go.
-    fn slot(&self, key: &str) -> Slot {
+    /// Pin `key`'s entry for the caller's whole `get` invocation, creating
+    /// it when absent. Past [`SWEEP_PAST`] keys, expired entries with no
+    /// live load and no pin are swept first. The pin count is incremented
+    /// under the same `slots` mutex that runs the sweep's `retain`, so the
+    /// returned [`SlotPin`] guarantees its entry stays in the map and keeps
+    /// its identity until the guard drops — across `flight.wait()`, the
+    /// post-wake generation recheck, and retry loops (R2-2).
+    fn pin_slot(&self, key: &str) -> SlotPin {
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         if slots.len() > SWEEP_PAST && !slots.contains_key(key) {
-            slots.retain(|_, slot| match slot.try_lock() {
-                Ok(state) => {
-                    let young = state
-                        .kept
-                        .as_ref()
-                        .is_some_and(|kept| kept.at.elapsed() <= SHARE_FOR);
-                    // A slot with a lead still running (shared flight or a
-                    // no-cache load that has `flight: None`) must survive:
-                    // its landing publishes into this exact slot (R2-2 P2).
-                    young || state.flight.is_some() || state.active_loads > 0
+            slots.retain(|_, slot| {
+                // A live pin means a `get` is still using this exact entry —
+                // it may be parked in `flight.wait()` or about to run its
+                // post-wake recheck, in the window after the leader's landing
+                // cleared `flight`/`active_loads` and before the waiter wakes.
+                // Never sweep a pinned entry, however old or idle it looks.
+                if slot.pins.load(Ordering::Acquire) > 0 {
+                    return true;
                 }
-                // A lock is held only across a short decision/publication;
-                // never remove a slot a request is actively touching.
-                Err(_) => true,
+                match slot.state.try_lock() {
+                    Ok(state) => {
+                        let young = state
+                            .kept
+                            .as_ref()
+                            .is_some_and(|kept| kept.at.elapsed() <= SHARE_FOR);
+                        // A slot with a lead still running (shared flight or a
+                        // no-cache load that has `flight: None`) must survive:
+                        // its landing publishes into this exact slot (R2-2 P2).
+                        young || state.flight.is_some() || state.active_loads > 0
+                    }
+                    // A lock is held only across a short decision/publication;
+                    // never remove a slot a request is actively touching.
+                    Err(_) => true,
+                }
             });
         }
-        Arc::clone(slots.entry(key.to_string()).or_default())
+        let slot = Arc::clone(slots.entry(key.to_string()).or_default());
+        // Increment while still holding `slots`: this serializes the fetch_add
+        // against the retain above and every later sweep, so the entry is
+        // pinned before the map mutex is released. `Relaxed` suffices because
+        // the mutex itself orders this write against the sweep's `Acquire`
+        // load in the same critical section.
+        slot.pins.fetch_add(1, Ordering::Relaxed);
+        drop(slots);
+        SlotPin { slot }
     }
 
     /// How many keys are kept (for tests).
@@ -601,6 +663,16 @@ impl Answers {
             .len()
     }
 
+    /// How many live [`SlotPin`] guards `key`'s entry currently has (for
+    /// R2-2 pin-sweep teeth and unwind-cleanup tests). A missing key reads 0.
+    #[cfg(test)]
+    fn pin_count(&self, key: &str) -> usize {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots
+            .get(key)
+            .map_or(0, |slot| slot.pins.load(Ordering::Acquire))
+    }
+
     /// How many lead decisions `key`'s slot has taken (for transport
     /// coalescing tests): a burst of same-query shared reads must lead
     /// exactly once and let every other request wait on / take that answer.
@@ -608,7 +680,10 @@ impl Answers {
     pub(super) fn lead_count(&self, key: &str) -> u64 {
         let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         slots.get(key).map_or(0, |slot| {
-            slot.lock().unwrap_or_else(PoisonError::into_inner).leads
+            slot.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .leads
         })
     }
 
@@ -618,7 +693,8 @@ impl Answers {
     fn active_loads(&self, key: &str) -> usize {
         let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         slots.get(key).map_or(0, |slot| {
-            slot.lock()
+            slot.state
+                .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .active_loads
         })
@@ -1035,8 +1111,9 @@ mod tests {
 
     use super::{
         Answer, Answers, GZIP_CACHE_MAX_ENTRY_BYTES, GZIP_CACHE_MAX_TOTAL_BYTES, GzipCache,
-        SHARE_FOR, SWEEP_PAST, accepted_age, answer, cached_gzip, excerpt, file_cache_control, key,
-        not_modified, shared, slim_board, slim_rsi, summary_board, trim_texts,
+        PoisonError, SHARE_FOR, SWEEP_PAST, accepted_age, answer, cached_gzip, excerpt,
+        file_cache_control, key, not_modified, shared, slim_board, slim_rsi, summary_board,
+        trim_texts,
     };
 
     #[test]
@@ -1691,6 +1768,195 @@ mod tests {
             panic!("the no-cache answer published into the retained slot is kept")
         });
         assert_eq!(kept.body, "nc-done");
+    }
+
+    /// R2-2 exact race regression for the Round 3 pin fix (Mac24 Codex
+    /// High CR R2-Part1 `R2-2`). The deterministic sequence reproduces the
+    /// reviewed interleaving with no timing threads:
+    ///
+    /// 1. 64 expired filler keys put the map past `SWEEP_PAST`;
+    /// 2. shared leader A publishes generation 1 for K and is then aged past
+    ///    `SHARE_FOR` (its `AnswerLanding::finish` has cleared `flight` and
+    ///    decremented `active_loads` to zero);
+    /// 3. waiter W holds its `SlotPin` for K — the first local `get` binds,
+    ///    kept across `flight.wait()` and the post-wake recheck — here the
+    ///    live guard itself stands in for W's whole call;
+    /// 4. a sweep triggered by a fresh absent key must retain K solely on the
+    ///    pin, although K is otherwise exactly sweep-eligible (old kept A,
+    ///    no flight, zero loads);
+    /// 5. the `no-cache` B read on K must publish into the SAME entry the
+    ///    pinned waiter rechecks, so that recheck observes generation 2 >
+    ///    A's flight generation 1 and can never hand back stale A;
+    /// 6. after W drops its pin `pin_count` returns to zero and a later
+    ///    sweep evicts K cleanly (zero leak).
+    ///
+    /// Removing the `slot.pins.load(...) > 0` arm from `pin_slot`'s retain
+    /// makes this test fail at the first `pin_count == 1` assertion (K is
+    /// swept while the guard is alive).
+    #[test]
+    fn r2_2_pinned_entry_survives_sweep_and_keeps_one_slot_identity() {
+        use std::sync::Arc;
+
+        let answers = Answers::default();
+        let count = AtomicUsize::new(0);
+        let key = "r2-2-pin-race";
+
+        // 1. Sixty-four filler keys with instant 1 ms answers, then A's key.
+        for index in 0..SWEEP_PAST {
+            answers.get(&format!("fill{index}"), Duration::from_millis(1), || {
+                computed(&count, "fill")
+            });
+        }
+        // 2. Shared leader A publishes generation 1 for K immediately.
+        let a = answers.get(key, SHARE_FOR, || Answer {
+            status: 200,
+            body: "A".to_string(),
+            etag: None,
+        });
+        assert_eq!(a.body, "A");
+        assert_eq!(answers.lead_count(key), 1);
+
+        // Age every kept answer past the shared window — the state the race
+        // scenario reaches when A lands only after > SHARE_FOR.
+        std::thread::sleep(SHARE_FOR + Duration::from_millis(150));
+
+        // 3. W's pin: the guard `get` binds before its decision loop and
+        // keeps it until the call returns (across `flight.wait`/recheck).
+        let waiter_pin = answers.pin_slot(key);
+        assert_eq!(answers.pin_count(key), 1);
+        // A's landing has already cleared the flight and the load count.
+        assert_eq!(answers.active_loads(key), 0);
+
+        // 4. A fresh absent key past SWEEP_PAST triggers the sweep. The 64
+        // fillers are expired with no loads; K is expired/idle too but is
+        // pinned, so the pin predicate must retain it.
+        answers.get("sweep-trigger", SHARE_FOR, || computed(&count, "trigger"));
+        assert_eq!(
+            answers.pin_count(key),
+            1,
+            "the pinned K entry survives the sweep (the map still sees its pin)"
+        );
+        assert_eq!(
+            answers.len(),
+            2,
+            "K and the trigger remain; the 64 expired fillers are swept"
+        );
+
+        // The map now returns the exact same entry the waiter pinned.
+        let re_pin = answers.pin_slot(key);
+        assert!(
+            Arc::ptr_eq(&waiter_pin.slot, &re_pin.slot),
+            "pin_slot returns the same Arc<SlotEntry> for the pinned key"
+        );
+        assert_eq!(answers.pin_count(key), 2);
+        drop(re_pin);
+        assert_eq!(answers.pin_count(key), 1);
+
+        // 5. The no-cache B read publishes into K's canonical (pinned) entry.
+        let b = answers.get(key, Duration::ZERO, || Answer {
+            status: 200,
+            body: "B".to_string(),
+            etag: None,
+        });
+        assert_eq!(b.body, "B");
+
+        // W's post-wake recheck against its OWN pinned slot: A's flight
+        // carried generation 1; B is generation 2 in the same state. The
+        // pre-fix disconnected old slot would still read published == 1 and
+        // hand W stale A (`published <= flight_gen`).
+        let flight_gen = 1u64;
+        let (published, kept_body) = {
+            let state = waiter_pin
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                state.published,
+                state.kept.as_ref().map(|kept| kept.answer.body.clone()),
+            )
+        };
+        assert!(
+            published > flight_gen,
+            "the pinned waiter's recheck sees the newer B generation ({published} > {flight_gen})"
+        );
+        assert_eq!(kept_body.as_deref(), Some("B"));
+
+        // 6. W exits: its pin drops and the counter is back to zero.
+        drop(waiter_pin);
+        assert_eq!(
+            answers.pin_count(key),
+            0,
+            "SlotPin::drop decremented the pin exactly once"
+        );
+
+        // A later sweep with freshly aged keys evicts the now-unpinned,
+        // expired K cleanly (zero leak).
+        for index in 0..SWEEP_PAST {
+            answers.get(&format!("again{index}"), Duration::from_millis(1), || {
+                computed(&count, "again")
+            });
+        }
+        std::thread::sleep(SHARE_FOR + Duration::from_millis(150));
+        answers.get("sweep-final", SHARE_FOR, || computed(&count, "final"));
+        assert_eq!(
+            answers.len(),
+            1,
+            "only the final trigger survives the sweep"
+        );
+        assert_eq!(
+            answers.pin_count(key),
+            0,
+            "K was evicted cleanly after its pin was released"
+        );
+    }
+
+    /// R2-2 pin cleanup teeth: if `compute()` panics while `get` holds the
+    /// key's `SlotPin`, the lead arm's `AnswerLanding` drops first (releasing
+    /// `active_loads` and failing/clearing the flight) and the pin's `Drop`
+    /// then returns the pin count to zero during the unwind. Neither counter
+    /// may leak, and the slot stays usable for a recovered read.
+    #[test]
+    fn r2_2_pin_and_active_loads_are_released_when_compute_panics() {
+        let answers = Answers::default();
+        let key = "r2-2-panic-unwind";
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            answers.get(key, SHARE_FOR, || {
+                panic!("compute boom while the slot pin is held");
+            });
+        }));
+        assert!(
+            panicked.is_err(),
+            "the compute panic propagates through get"
+        );
+
+        assert_eq!(
+            answers.pin_count(key),
+            0,
+            "the SlotPin was dropped during the panic unwind"
+        );
+        assert_eq!(
+            answers.active_loads(key),
+            0,
+            "AnswerLanding::drop ran finish(None) and decremented active_loads"
+        );
+        assert_eq!(
+            answers.lead_count(key),
+            1,
+            "the lead decision was taken once"
+        );
+
+        // The entry remains reachable and its flight was cleared, so a later
+        // shared read leads a fresh successful load and shares its answer.
+        let recovered = answers.get(key, SHARE_FOR, || Answer {
+            status: 200,
+            body: "recovered".to_string(),
+            etag: None,
+        });
+        assert_eq!(recovered.body, "recovered");
+        assert_eq!(answers.pin_count(key), 0);
+        assert_eq!(answers.active_loads(key), 0);
     }
 
     /// Many same-key shared requests released together coalesce onto one
