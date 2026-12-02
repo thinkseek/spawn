@@ -583,6 +583,40 @@ gate_root=$(cd "$(dirname "$0")/../.." && pwd) || {
     echo "gate: cannot resolve the directory of $0" >&2
     exit 3
 }
+# Resolve the spawn-gate binary that runs the static stages. There is
+# deliberately NO `command -v spawn-gate` fallback: the parity strings and
+# stage contract live in this checkout's crate, and an ambient binary from
+# another checkout could reject or accept differently. Only an explicit
+# SPAWN_GATE_BIN, a build output under CARGO_TARGET_DIR (or the tree's own
+# target/), or an offline locked build of this manifest is accepted.
+gate_rust_bin() {
+    if [ -n "${SPAWN_GATE_BIN:-}" ] && [ -x "${SPAWN_GATE_BIN}" ]; then
+        printf '%s\n' "${SPAWN_GATE_BIN}"
+        return 0
+    fi
+    target_dir=${CARGO_TARGET_DIR:-$gate_root/target}
+    for candidate_bin in \
+        "$target_dir/release/spawn-gate" \
+        "$target_dir/debug/spawn-gate" \
+        "$gate_root/target/release/spawn-gate" \
+        "$gate_root/target/debug/spawn-gate"; do
+        if [ -x "$candidate_bin" ]; then
+            printf '%s\n' "$candidate_bin"
+            return 0
+        fi
+    done
+    if [ -f "$gate_root/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+        if cargo build --offline --locked --quiet --manifest-path "$gate_root/Cargo.toml" \
+            -p spawn-gate >&2; then
+            built_bin="$target_dir/debug/spawn-gate"
+            if [ -x "$built_bin" ]; then
+                printf '%s\n' "$built_bin"
+                return 0
+            fi
+        fi
+    fi
+    return 1
+}
 masked_root() {
     printf 'gate: refusing to run from %s: %s; the gate could not read its own scripts there (scripts/pg-url.sh) inside the sandbox, so its toolchain block would say "server: unreadable" and every base key it computed would be one no other host matches\n' "$gate_root" "$1" >&2
     exit 3
@@ -2811,74 +2845,42 @@ phase_time() {
         "(their own time: $((phase_runs_ms / 1000)) s)"
 }
 
+run_static_check() {
+    rust_gate=$(gate_rust_bin) || {
+        echo "gate: spawn-gate binary is required for static checks (set SPAWN_GATE_BIN or build from $gate_root)" >&2
+        exit 3
+    }
+    rc=0
+    "$rust_gate" static-check "$@" --reason-file "$work/static.reason" || rc=$?
+    case "$rc" in
+    0) return 0 ;;
+    1)
+        verdict rejected "$(cat "$work/static.reason")"
+        exit 0
+        ;;
+    *)
+        echo "gate: spawn-gate static-check failed (exit $rc)" >&2
+        exit 3
+        ;;
+    esac
+}
+
 # The changed paths, as they are: no rename detection (a move lists the old
 # path too, so a protected file cannot be moved away), no quoting
 # (core.quotePath would print "scripts/\303\251.sh", quotes included, and a
-# quoted path matches no prefix), NUL-separated. A path holding a newline is
-# refused: one line per path is what the checks below read.
+# quoted path matches no prefix), NUL-separated. Static checks run through
+# `spawn-gate static-check` (`crates/spawn-gate/src/static_checks.rs`).
 git -c core.quotePath=false --git-dir="$repo" diff --no-renames --no-ext-diff --name-only -z \
-    "$base_commit" "$candidate_commit" | tr '\n\000' '\001\n' >"$work/changed"
-if grep -q "$(printf '\001')" "$work/changed"; then
-    echo "| a changed path holds a newline: $(grep "$(printf '\001')" "$work/changed" | tr '\001' '?' | head -n 3 | tr '\n' ' ')"
-    verdict rejected "a changed path holds a newline"
-    exit 0
-fi
+    "$base_commit" "$candidate_commit" >"$work/changed.nul"
+run_static_check --stage paths --changed-nul "$work/changed.nul" --protected "$scenarios/protected"
+tr '\000' '\n' <"$work/changed.nul" >"$work/changed"
 changed=$(cat "$work/changed")
-
-# Without a protected list nothing is protected, which is never meant: a
-# controller that lost its list (a candidate that moved it away once) judges
-# nothing. An owner who means "nothing protected" gives an empty list.
-if [ ! -f "$scenarios/protected" ]; then
-    verdict rejected "the scenarios directory has no protected list"
-    exit 0
-fi
-# A line `!<prefix>` excepts paths under it from the prefixes above it, so
-# the owner can protect a directory but its sources (`web/`, `!web/src/`).
-touched=$(printf '%s\n' "$changed" | awk -v list="$scenarios/protected" '
-    BEGIN { while ((getline line < list) > 0) if (line != "" && line !~ /^#/) {
-        if (substr(line, 1, 1) == "!") allowed[++a] = substr(line, 2); else prefix[++n] = line } }
-    { for (i = 1; i <= a; i++) if (index($0, allowed[i]) == 1) next
-      for (i = 1; i <= n; i++) if (index($0, prefix[i]) == 1) { print; break } }')
-if [ -n "$touched" ]; then
-    echo "| candidate touches protected paths:$(echo "$touched" | tr '\n' ' ')"
-    verdict rejected "candidate touches protected paths"
-    exit 0
-fi
-
-# Build scripts and cargo configuration run code at build time, before any
-# scenario judges the candidate. No task needs them; refuse them.
-buildtime=$(printf '%s\n' "$changed" | grep -E '(^|/)build\.rs$|(^|/)\.cargo/' || true)
-if [ -n "$buildtime" ]; then
-    echo "| candidate adds build-time code: $(echo "$buildtime" | tr '\n' ' ')"
-    verdict rejected "candidate adds build-time code (build.rs or .cargo/)"
-    exit 0
-fi
-
-# Nothing under a node_modules/ or target/ directory: both are gitignored,
-# and git overwrites an ignored file with a committed one when it checks out
-# or merges, so a committed web/node_modules/.bin/tsc or target/ file would
-# replace the owner's build tools (deploy.sh runs them, and the sandbox
-# binds the controller's web/node_modules).
-planted=$(printf '%s\n' "$changed" | grep -E '(^|/)(node_modules|target)/' || true)
-if [ -n "$planted" ]; then
-    echo "| candidate commits build output or installed packages: $(echo "$planted" | head -n 5 | tr '\n' ' ')"
-    verdict rejected "candidate changes a path under node_modules/ or target/"
-    exit 0
-fi
 
 extract "$baseline" "$work/baseline"
 extract "$candidate" "$work/candidate"
 
 # `[package] build = "tools/gen.rs"` names a build script by another name.
-# Any `build` key in any Cargo.toml is refused, quoted or dotted, in a
-# comment or not: a false refusal costs a human a look, a miss runs code.
-buildkey=$(cd "$work/candidate" && find . -name Cargo.toml -type f -exec \
-    grep -lE '(^|[^A-Za-z0-9_-])["'\'']?build["'\'']?[[:space:]]*=' {} + || true)
-if [ -n "$buildkey" ]; then
-    echo "| candidate names a build script in: $(echo "$buildkey" | sed 's|^\./||' | tr '\n' ' ')"
-    verdict rejected "candidate adds build-time code (a build key in Cargo.toml)"
-    exit 0
-fi
+run_static_check --stage build-keys --candidate-dir "$work/candidate"
 # What the text check cannot see (an escaped key, a `build.rs` the base
 # already had), cargo's own reading of the manifests does: no workspace
 # member may have a build script. `cargo metadata --no-deps` reads manifests
@@ -2973,214 +2975,8 @@ if [ -f "$work/candidate/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
     fi
 fi
 
-# The candidate's own lints judge it (check-clippy): it may not relax them
-# (the rules are in the header). Text only, on the exported trees, before
-# anything is built. The test ratchet runs after the build, below.
-
-# lint_config <tree>: every [lints]/[workspace.lints] line (and `lints.`
-# key) of every Cargo.toml, and every clippy.toml, one fact per line.
-lint_config() {
-    (
-        cd "$1" || exit 1
-        find . -name Cargo.toml -type f | sort | while IFS= read -r manifest; do
-            awk -v file="$manifest" '
-                { sub(/#.*/, "") }
-                /^[[:space:]]*\[/ { inlints = ($0 ~ /^[[:space:]]*\[(workspace\.)?lints([].])/) }
-                inlints || /^[[:space:]]*(workspace\.)?lints[[:space:]]*[.=]/ {
-                    gsub(/[[:space:]]+/, "")
-                    if ($0 != "") print file ": " $0
-                }' "$manifest"
-        done
-        find . \( -name clippy.toml -o -name .clippy.toml \) -type f | sort | while IFS= read -r file; do
-            sed "s|^|$file: |" "$file"
-        done
-    )
-}
-# A crate new in the candidate that only inherits the workspace's lints
-# relaxes nothing: its inheritance, in any of the forms Cargo reads the same
-# (`[lints]` with `workspace = true` under it, the dotted
-# `lints.workspace = true`, the inline `lints = { workspace = true }`, any
-# spacing: lint_config drops whitespace), is left out of the comparison for
-# a manifest the base does not have.
-# Without this a new crate that inherits the lints was refused while one with
-# no [lints] table at all (lint-free) passed (spawn-kdf, 2026-11-09).
-lint_config_inherits_new() { # <base tree> <candidate tree>
-    (cd "$1" && find . -name Cargo.toml -type f | sort) >"$work/lint-base-manifests"
-    lint_config "$2" | awk -v known="$work/lint-base-manifests" '
-        BEGIN { while ((getline line < known) > 0) base[line] = 1 }
-        { split($0, part, ": "); file = part[1]; rest = substr($0, length(file) + 3) }
-        !(file in base) && (rest == "[lints]" || rest == "workspace=true" ||
-                            rest == "lints.workspace=true" || rest == "lints={workspace=true}") { next }
-        { print }'
-}
-if [ "$(lint_config "$work/baseline")" != "$(lint_config_inherits_new "$work/baseline" "$work/candidate")" ]; then
-    echo "| candidate changes lint configuration ([lints] tables or clippy.toml)"
-    verdict rejected "candidate changes lint configuration"
-    exit 0
-fi
-# lint_free_new <base tree> <candidate tree>: every crate new in the
-# candidate (a Cargo.toml with a [package] table the base does not have)
-# that does not inherit the workspace's lints (`[lints]` with
-# `workspace = true`, or the dotted or inline form of it), one manifest per
-# line. A crate with no [lints] table
-# gets no lints at all: neither the workspace's nor any of its own, so every
-# check-clippy rule passes over it unread. Inheriting is required, not only
-# allowed (77fc38ae allowed it).
-lint_free_new() {
-    new_lints=$(lint_config "$2")
-    (
-        cd "$2" || exit 1
-        find . -name Cargo.toml -type f | sort | while IFS= read -r manifest; do
-            [ -f "$1/$manifest" ] && continue
-            awk '{ sub(/#.*/, "") } /^[[:space:]]*\[package\][[:space:]]*$/ { found = 1 }
-                 END { exit !found }' "$manifest" || continue
-            if printf '%s\n' "$new_lints" | grep -qxF -- "$manifest: [lints]" &&
-                printf '%s\n' "$new_lints" | grep -qxF -- "$manifest: workspace=true"; then
-                continue
-            fi
-            if printf '%s\n' "$new_lints" | grep -qxF -e "$manifest: lints.workspace=true" \
-                -e "$manifest: lints={workspace=true}"; then
-                continue
-            fi
-            echo "$manifest"
-        done
-    )
-}
-lint_free=$(lint_free_new "$work/baseline" "$work/candidate")
-if [ -n "$lint_free" ]; then
-    echo "| crates new in the candidate without [lints] workspace = true: $(echo "$lint_free" | tr '\n' ' ')"
-    # The reason says the fix: it is where the agent meets the rule.
-    reason=$(echo "$lint_free" | sed 's|^\./||; s|^Cargo\.toml$|.|; s|/Cargo\.toml$||' | while IFS= read -r crate; do
-        printf '%s; ' "crate ${crate:-.} is new and lacks \`[lints] workspace = true\` in its Cargo.toml; add it"
-    done | sed 's/; $//')
-    verdict rejected "$reason (a crate new in the candidate must inherit the workspace's lints)"
-    exit 0
-fi
-
-# crate_lints <tree>: crate-level lint attributes, `file|attribute`, with
-# whitespace removed and a multi-line attribute joined.
-crate_lints() {
-    (
-        cd "$1" || exit 1
-        find . -name '*.rs' -type f -exec awk '
-            FNR == 1 { open = 0 }
-            {
-                line = $0
-                if (!open && match(line, /#![[:space:]]*\[/)) { open = 1; text = ""; line = substr(line, RSTART) }
-                if (open) {
-                    text = text line
-                    if (index(line, "]")) {
-                        open = 0
-                        gsub(/[[:space:]]+/, "", text)
-                        text = substr(text, 1, index(text, "]"))
-                        if (text ~ /^#!\[(allow|expect|warn|deny|forbid|cfg_attr)\(/) print FILENAME "|" text
-                    }
-                }
-            }' {} + | sort -u
-    )
-}
-crate_lints "$work/baseline" >"$work/lints.base"
-crate_lints "$work/candidate" >"$work/lints.candidate"
-relaxed=$( {
-    comm -13 "$work/lints.base" "$work/lints.candidate" | grep -E '\|#!\[(allow|expect|cfg_attr)\(' || true
-    comm -23 "$work/lints.base" "$work/lints.candidate" | grep -E '\|#!\[(warn|deny|forbid|cfg_attr)\(' || true
-})
-if [ -n "$relaxed" ]; then
-    echo "| candidate relaxes crate-level lints: $(echo "$relaxed" | sed 's|^\./||' | tr '\n' ' ')"
-    verdict rejected "candidate relaxes crate-level lints"
-    exit 0
-fi
-
-# A test function the diff adds or edits may not have an empty body: `{}`,
-# or nothing but comments, `;` and `()`. Text only, on the candidate's
-# files the diff touches, with comments and string literals blanked first
-# (a `"#[test] fn x() {}"` string is not a test). A test is any function
-# under an attribute whose last path segment is `test` (#[test],
-# #[tokio::test(..)], #[sqlx::test]). What it cannot see: a body that does
-# something and asserts nothing, `assert!(true)`, a test that returns
-# before its assertions; the base's own empty tests, untouched.
-#
-# rust_code <file>: the file with comments and the contents of string and
-# char literals replaced by spaces, line for line.
-rust_code() {
-    LC_ALL=C awk '
-        {
-            line = $0; out = ""; n = length(line); i = 1
-            while (i <= n) {
-                c = substr(line, i, 1)
-                if (depth > 0) {
-                    two = substr(line, i, 2)
-                    if (two == "/*") { depth++; out = out "  "; i += 2 }
-                    else if (two == "*/") { depth--; out = out "  "; i += 2 }
-                    else { out = out " "; i++ }
-                    continue
-                }
-                if (quote != "") {
-                    if (raw < 0 && c == "\\") { out = out "  "; i += 2; continue }
-                    if (c == "\"" && (raw < 0 || substr(line, i + 1, raw) == hashes)) {
-                        out = out "\"" hashes; i += 1 + (raw < 0 ? 0 : raw); quote = ""; continue
-                    }
-                    out = out " "; i++
-                    continue
-                }
-                two = substr(line, i, 2)
-                if (two == "//") break
-                if (two == "/*") { depth = 1; out = out "  "; i += 2; continue }
-                # A raw string starts at `r` (or `br`) that ends no identifier.
-                prev = i > 1 ? substr(line, i - 1, 1) : ""
-                if (prev == "b") prev = i > 2 ? substr(line, i - 2, 1) : ""
-                if (c == "r" && prev !~ /[A-Za-z0-9_]/ && match(substr(line, i), /^r#*"/)) {
-                    raw = RLENGTH - 2; hashes = substr(line, i + 1, raw)
-                    out = out substr(line, i, RLENGTH); i += RLENGTH; quote = "\""
-                    continue
-                }
-                if (c == "\"") { raw = -1; hashes = ""; quote = "\""; out = out c; i++; continue }
-                # A char literal (an escaped one, or one byte); else a lifetime.
-                if (c == "'\''") {
-                    if (substr(line, i + 1, 1) == "\\" && match(substr(line, i + 3), /'\''/)) {
-                        out = out "'\'' '\''"; i += 3 + RSTART; continue
-                    }
-                    if (substr(line, i + 2, 1) == "'\''") { out = out "'\'' '\''"; i += 3; continue }
-                }
-                out = out c; i++
-            }
-            print out
-        }' "$1"
-}
-# empty_tests <file> <touched ranges>: `<line> <name>` of each test with an
-# empty body whose lines (attribute to closing brace) meet a touched range
-# (`first-last`, space-separated).
-empty_tests() {
-    rust_code "$1" | LC_ALL=C awk -v ranges="$2" '
-        { code = code $0 "\n" }
-        END {
-            count = split(ranges, range, " ")
-            rest = code; offset = 0
-            attribute = "#[[:space:]]*\\[[[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]*::[[:space:]]*)*test[[:space:]]*[](]"
-            while (match(rest, attribute)) {
-                start = offset + RSTART
-                after = start + RLENGTH - 1
-                tail = substr(code, after + 1)
-                offset = after; rest = tail
-                if (!match(tail, /(^|[^A-Za-z0-9_])fn[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/)) continue
-                name = substr(tail, RSTART, RLENGTH); sub(/^.*fn[[:space:]]+/, "", name)
-                fn_end = RSTART + RLENGTH - 1
-                open = index(substr(tail, fn_end + 1), "{")
-                if (!open) continue
-                body = substr(tail, fn_end + open + 1)
-                if (!match(body, /[^[:space:];()]/) || substr(body, RSTART, 1) != "}") continue
-                first = lines(substr(code, 1, start))
-                last = lines(substr(code, 1, after + fn_end + open + RSTART))
-                for (r = 1; r <= count; r++) {
-                    split(range[r], bound, "-")
-                    if (bound[1] <= last && bound[2] >= first) { print first " " name; break }
-                }
-            }
-        }
-        function lines(text) { return gsub(/\n/, "", text) + 1 }'
-}
-# The candidate's added and changed lines per .rs file, from the diff (a
-# deletion touches the lines on both sides of it).
+# The candidate's lint config, crate-level lint attributes, and touched Rust
+# tests (empty-body + spawn-check AST audit) run through `spawn-gate`.
 git -c core.quotePath=false --git-dir="$repo" diff -U0 --no-renames --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ \
     "$base_commit" "$candidate_commit" -- '*.rs' | awk '
     /^\+\+\+ / { file = ($0 == "+++ /dev/null") ? "" : substr($0, 7); next }
@@ -3192,18 +2988,7 @@ git -c core.quotePath=false --git-dir="$repo" diff -U0 --no-renames --no-color -
         touched[file] = touched[file] " " first "-" last
     }
     END { for (file in touched) print file "\t" substr(touched[file], 2) }' >"$work/touched-rust"
-empty=""
-while IFS='	' read -r file ranges; do
-    [ -f "$work/candidate/$file" ] || continue
-    found=$(empty_tests "$work/candidate/$file" "$ranges" | sed "s|^|$file:|")
-    [ -n "$found" ] && empty="$empty$found
-"
-done <"$work/touched-rust"
-if [ -n "$empty" ]; then
-    echo "| tests with an empty body the candidate adds or edits: $(printf '%s' "$empty" | tr '\n' ' ')"
-    verdict rejected "candidate adds or edits a test with an empty body ($(printf '%s' "$empty" | head -n 1))"
-    exit 0
-fi
+run_static_check --stage lints-and-tests --base-dir "$work/baseline" --candidate-dir "$work/candidate" --touched-rust "$work/touched-rust"
 
 # The base's result for each objective scenario and for the task scenario,
 # decided before any candidate code runs: the base shares the test server
