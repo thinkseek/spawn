@@ -16,8 +16,8 @@
       "stmts": [
         {
           "op": "submit",
-          "agent": "claude",
-          "session": "s1",
+          "agent": "agent_040_queue_core",
+          "session": "session_040_queue_core",
           "action": "{\"type\":\"input\",\"text\":\"check queue\"}",
           "span": {
             "line": 5,
@@ -30,12 +30,12 @@
           "op": "tick_until",
           "state": "working",
           "timeout_s": 10,
-          "session": "s1",
+          "session": "session_040_queue_core",
           "span": {
             "line": 6,
             "col": 9,
-            "start": 196,
-            "end": 206
+            "start": 230,
+            "end": 240
           }
         },
         {
@@ -47,8 +47,8 @@
           "span": {
             "line": 7,
             "col": 9,
-            "start": 258,
-            "end": 261
+            "start": 312,
+            "end": 315
           }
         },
         {
@@ -57,8 +57,8 @@
           "span": {
             "line": 8,
             "col": 9,
-            "start": 294,
-            "end": 305
+            "start": 348,
+            "end": 359
           }
         },
         {
@@ -67,8 +67,8 @@
           "span": {
             "line": 9,
             "col": 9,
-            "start": 317,
-            "end": 339
+            "start": 371,
+            "end": 393
           }
         }
       ]

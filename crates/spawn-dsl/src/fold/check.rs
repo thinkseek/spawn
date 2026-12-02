@@ -11,11 +11,54 @@ use crate::span::{DslError, Span};
 /// Validate types, references, and causal invariants in `spec`.
 pub fn check_fold_spec(spec: &ProtocolSpec) -> Result<(), DslError> {
     validate_safe_integers(spec)?;
+    check_no_nested_option_types(spec)?;
+    check_rust_identifier_collisions(spec)?;
     let enums = collect_enums(spec)?;
     let events = collect_events(spec, &enums)?;
     let state_fields = collect_state_fields(spec, &enums)?;
     check_folds(spec, &events, &state_fields, &enums)?;
     check_invariants(spec, &events, &state_fields, &enums)
+}
+
+/// Reject `Option<Option<T>>` (and `Option` nested anywhere inside a
+/// container, e.g. `List<Option<Option<T>>>`). The three wire targets only
+/// model one nullable layer: the Rust presence-deserialization helpers, the
+/// SQL `?`/`nullif` extraction, and the TS three-way presence check all assume
+/// a single `Option`. A nested wrapper would generate unrepresentable or
+/// silently mis-decoded shapes.
+fn check_no_nested_option_types(spec: &ProtocolSpec) -> Result<(), DslError> {
+    for sf in &spec.state.fields {
+        reject_nested_option(&sf.ty, sf.span, &format!("state field `{}`", sf.name))?;
+    }
+    for ev in &spec.events {
+        for f in &ev.fields {
+            reject_nested_option(
+                &f.ty,
+                f.span,
+                &format!("event `{}` field `{}`", ev.name, f.name),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn reject_nested_option(ty: &TypeExpr, span: Span, context: &str) -> Result<(), DslError> {
+    match ty {
+        TypeExpr::Option(inner) => {
+            if matches!(inner.as_ref(), TypeExpr::Option(_)) {
+                return Err(DslError::new(
+                    span,
+                    format!(
+                        "{context} declares a nested `Option<Option<T>>`; only one nullable \
+                         layer is supported (use `Option<T>` with an explicit `null` wire value)"
+                    ),
+                ));
+            }
+            reject_nested_option(inner, span, context)
+        }
+        TypeExpr::List(inner) => reject_nested_option(inner, span, context),
+        _ => Ok(()),
+    }
 }
 
 /// Walk every expression in the spec and reject integer literals outside the
@@ -136,6 +179,23 @@ fn collect_events<'a>(
                 return Err(DslError::new(
                     f.span,
                     format!("duplicate field `{}` in event `{}`", f.name, ev.name),
+                ));
+            }
+            // `name: Option<T> optional` would lower to `Option<Option<T>>`
+            // in Rust (the `optional` keyword adds the outer wrapper plus
+            // `#[serde(default)]`), which the wire contract does not model.
+            // The explicit `Option<T>` type already means "key required,
+            // value may be null"; use the `optional` keyword alone (with a
+            // concrete inner type) for "key may be absent".
+            if f.optional && matches!(f.ty, TypeExpr::Option(_)) {
+                return Err(DslError::new(
+                    f.span,
+                    format!(
+                        "event `{}` field `{}` combines `optional` with an explicit `Option<T>` \
+                         type; choose either `{}: T optional` (absent key allowed) or \
+                         `{}: Option<T>` (key required, null allowed)",
+                        ev.name, f.name, f.name, f.name
+                    ),
                 ));
             }
             check_type(&f.ty, enums, f.span)?;
@@ -500,12 +560,137 @@ fn check_type(
     span: Span,
 ) -> Result<(), DslError> {
     match ty {
-        TypeExpr::Option(inner) | TypeExpr::List(inner) => check_type(inner, enums, span),
+        TypeExpr::Option(inner) => {
+            if matches!(inner.as_ref(), TypeExpr::Option(_)) {
+                return Err(DslError::new(
+                    span,
+                    "nested `Option<Option<T>>` types are not supported; use a single \
+                     `Option<T>` layer (explicit JSON `null` expresses absence)",
+                ));
+            }
+            check_type(inner, enums, span)
+        }
+        TypeExpr::List(inner) => check_type(inner, enums, span),
         TypeExpr::Named(name) if !enums.contains_key(name.as_str()) => {
             Err(DslError::new(span, format!("unknown type `{name}`")))
         }
         _ => Ok(()),
     }
+}
+
+/// Audit the normalized Rust identifier namespace of the generated artifact.
+///
+/// The Rust codegen renders every DSL field through `rust_field_ident`
+/// (raw spelling → snake_case, keyword escaping) and every event/enum variant
+/// through `to_pascal`. Two distinct DSL spellings that normalize to the same
+/// Rust identifier (e.g. state fields `taskId` and `task_id`, or event names
+/// `taskUpdated` and `task_updated`) would produce a duplicate struct field or
+/// enum variant and fail the generated crate's compile. The SQL and TS
+/// targets keep the RAW spelling as the wire/column name, so this audit is
+/// the only place that catches the Rust-side collision.
+fn check_rust_identifier_collisions(spec: &ProtocolSpec) -> Result<(), DslError> {
+    use crate::fold::codegen_rust::{rust_field_ident, to_pascal};
+
+    // Top-level generated type names: the state struct uses `state.name`
+    // verbatim, the event enum uses `{protocol.name}Event`, and each enum
+    // declaration uses its raw name as `pub enum <name>`.
+    let mut type_names: BTreeMap<String, Span> = BTreeMap::new();
+    let mut note_type = |name: &str, span: Span, kind: &str| -> Result<(), DslError> {
+        if let Some(prev_span) = type_names.get(name) {
+            return Err(DslError::new(
+                span,
+                format!(
+                    "{kind} type name `{name}` collides with an earlier generated Rust type \
+                     (span {prev_span:?}); rename the declaration so the generated Rust types \
+                     are unique"
+                ),
+            ));
+        }
+        type_names.insert(name.to_string(), span);
+        Ok(())
+    };
+    note_type(&spec.state.name, spec.state.span, "state")?;
+    note_type(
+        &format!("{}Event", spec.name),
+        spec.span,
+        "protocol event enum",
+    )?;
+    for en in &spec.enums {
+        note_type(&en.name, en.span, "enum")?;
+    }
+
+    // State struct fields share one namespace.
+    let mut state_idents: BTreeMap<String, Span> = BTreeMap::new();
+    for sf in &spec.state.fields {
+        let ident = rust_field_ident(&sf.name);
+        if let Some(prev) = state_idents.get(&ident) {
+            return Err(DslError::new(
+                sf.span,
+                format!(
+                    "state field `{}` normalizes to Rust identifier `{ident}`, which collides \
+                     with an earlier state field (span {prev:?}); use distinct spellings such as \
+                     `taskId` and `task_id` only when their normalized idents differ",
+                    sf.name
+                ),
+            ));
+        }
+        state_idents.insert(ident, sf.span);
+    }
+
+    // Each event is a struct variant; its fields share that variant's
+    // namespace. Across events the variant NAMES share the `{Proto}Event`
+    // enum namespace.
+    let mut event_variants: BTreeMap<String, Span> = BTreeMap::new();
+    for ev in &spec.events {
+        let variant = to_pascal(&ev.name);
+        if let Some(prev) = event_variants.get(&variant) {
+            return Err(DslError::new(
+                ev.span,
+                format!(
+                    "event `{}` normalizes to Rust enum variant `{variant}`, which collides \
+                     with an earlier event (span {prev:?}); distinct wire names must map to \
+                     distinct PascalCase variant names",
+                    ev.name
+                ),
+            ));
+        }
+        event_variants.insert(variant, ev.span);
+
+        let mut field_idents: BTreeMap<String, Span> = BTreeMap::new();
+        for f in &ev.fields {
+            let ident = rust_field_ident(&f.name);
+            if let Some(prev) = field_idents.get(&ident) {
+                return Err(DslError::new(
+                    f.span,
+                    format!(
+                        "event `{}` field `{}` normalizes to Rust identifier `{ident}`, which \
+                         collides with an earlier field in the same event (span {prev:?})",
+                        ev.name, f.name
+                    ),
+                ));
+            }
+            field_idents.insert(ident, f.span);
+        }
+    }
+
+    // Variants within one enum share that enum's namespace.
+    for en in &spec.enums {
+        let mut variant_idents: BTreeSet<String> = BTreeSet::new();
+        for v in &en.variants {
+            let pascal = to_pascal(v);
+            if !variant_idents.insert(pascal.clone()) {
+                return Err(DslError::new(
+                    en.span,
+                    format!(
+                        "enum `{}` variants `{v}` and another spelling normalize to the same Rust \
+                         variant `{pascal}`; rename one so generated variants are unique",
+                        en.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_expr(

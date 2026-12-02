@@ -13,6 +13,9 @@ import {
 
 // Raw wire fixtures use the DSL's CamelCase spellings on every target
 // (Rust `#[serde(rename = "workStarted")]`, SQL `payload ->> E'taskId'`).
+const DOLLAR_PROBE_LITERAL =
+  "@@SPAWN_DSL_DOLLAR_TAG@@ | $dsl_0$ | $dsl_1$ | $spawn_dsl_0$";
+
 const workStartedFull = {
   kind: "workStarted",
   taskId: 42,
@@ -55,6 +58,28 @@ test("r1_wire_edge validator accepts every well-formed camelCase variant", () =>
     { kind: "noteSeen", note: null },
     { kind: "relabel", newLabel: "new" },
     { kind: "clearLabel" },
+    // R3 F6/F10 variants: the `prev` field name, every numeric shape, and
+    // the required Option<List<Int>> presence contract.
+    { kind: "prevProbe", prev: "p", taskId: 7 },
+    {
+      kind: "intListProbe",
+      nums: [1, 2],
+      when_ms: 1_780_000_000_000,
+      maybe_ms: null,
+      maybe_count: -5,
+      maybe_extra: 42,
+      stamps: [10],
+    },
+    {
+      kind: "intListProbe",
+      nums: [],
+      when_ms: 0,
+      maybe_ms: null,
+      maybe_count: null,
+      stamps: [],
+    },
+    { kind: "optListProbe", maybe_nums: [1, 2, 3] },
+    { kind: "optListProbe", maybe_nums: null },
   ];
   for (const event of valid) {
     assert.equal(isR1WireEdgeEvent(event), true, `accepted ${JSON.stringify(event)}`);
@@ -179,7 +204,16 @@ test("defaultWireBoard coerces concrete defaults into the Option-shaped state", 
     count: 0,
     order: 0,
     tag_list: null,
-    dollar_probe: "$spawn_dsl_0$",
+    dollar_probe: DOLLAR_PROBE_LITERAL,
+    taskIdMirror: 0,
+    optional_str: null,
+    required_str: "base",
+    prev_echo: "",
+    last_ms: 0,
+    num_list: null,
+    stamp_list: null,
+    maybe_ms_state: null,
+    opt_count: null,
   });
   // Every call yields an independent mutable state object.
   assert.notEqual(defaultWireBoard(), defaultWireBoard());
@@ -228,7 +262,16 @@ test("workStarted applies the full simultaneous assignment sequence once", () =>
     count: 42,
     order: 42,
     tag_list: ["a", "b"],
-    dollar_probe: "$spawn_dsl_0$",
+    dollar_probe: DOLLAR_PROBE_LITERAL,
+    taskIdMirror: 0,
+    optional_str: null,
+    required_str: "base",
+    prev_echo: "",
+    last_ms: 0,
+    num_list: null,
+    stamp_list: null,
+    maybe_ms_state: null,
+    opt_count: null,
   });
   // The input state is not mutated.
   assert.equal(initial.label, "ready");
@@ -374,4 +417,161 @@ test("relabel reads the prev snapshot and clearLabel fires only on null label", 
   assert.equal(blockedBySnapshot, noted);
   assert.equal(blockedBySnapshot.p_count, 5, "workStarted taskId column untouched");
   assert.equal(blockedBySnapshot.order, 5);
+});
+
+test("r1_wire_edge dollar_probe default preserves the raw F9 literal verbatim", () => {
+  assert.equal(defaultWireBoard().dollar_probe, DOLLAR_PROBE_LITERAL);
+});
+
+test("r1_wire_edge prevProbe keeps the event `prev` binding and snapshot ordering", () => {
+  // TS apply is immutable: the fold builds the next state from the OLD state,
+  // so prev_echo captures the pre-assignment required_str exactly like the
+  // Rust `_dsl_prev` snapshot and the SQL `_p11` copy.
+  const fresh = defaultWireBoard();
+  const blocked = applyR1WireEdgeEvent(fresh, {
+    kind: "prevProbe",
+    prev: "new-prev",
+    taskId: 7,
+  });
+  assert.equal(blocked, fresh, "optional_str=null != required_str='base' → guard out");
+  assert.equal(blocked.required_str, "base");
+  assert.equal(blocked.prev_echo, "");
+  assert.equal(blocked.taskIdMirror, 0);
+
+  const aligned: WireBoard = { ...fresh, optional_str: "base" };
+  const fired = applyR1WireEdgeEvent(aligned, {
+    kind: "prevProbe",
+    prev: "new-prev",
+    taskId: 7,
+  });
+  assert.notEqual(fired, aligned);
+  assert.equal(fired.prev_echo, "base", "prev_echo captures the old required_str");
+  assert.equal(fired.required_str, "new-prev");
+  assert.equal(fired.taskIdMirror, 7);
+  assert.equal(fired.optional_str, "base", "the fold never rewrites optional_str");
+
+  // Guard is now false (optional_str "base" !== required_str "new-prev").
+  const replayed = applyR1WireEdgeEvent(fired, {
+    kind: "prevProbe",
+    prev: "again",
+    taskId: 8,
+  });
+  assert.equal(replayed, fired);
+  assert.equal(replayed.prev_echo, "base");
+  assert.equal(replayed.required_str, "new-prev");
+  assert.equal(replayed.taskIdMirror, 7);
+
+  // Re-align to the new required_str; the next snapshot carries "new-prev".
+  const realigned: WireBoard = { ...fired, optional_str: "new-prev" };
+  const third = applyR1WireEdgeEvent(realigned, {
+    kind: "prevProbe",
+    prev: "third",
+    taskId: 9,
+  });
+  assert.equal(third.prev_echo, "new-prev");
+  assert.equal(third.required_str, "third");
+  assert.equal(third.taskIdMirror, 9);
+});
+
+test("r1_wire_edge intListProbe enforces the safe-integer domain at every shape", () => {
+  const B = Number.MAX_SAFE_INTEGER;
+  const NB = Number.MIN_SAFE_INTEGER;
+  const boundary = {
+    kind: "intListProbe" as const,
+    nums: [B, NB],
+    when_ms: B,
+    maybe_ms: null as number | null,
+    maybe_count: NB,
+    maybe_extra: B,
+    stamps: [B],
+  };
+  assert.equal(isR1WireEdgeEvent(boundary), true, "both boundaries accepted");
+  assert.equal(
+    isR1WireEdgeEvent({ ...boundary, maybe_extra: undefined }),
+    true,
+    "optional numeric field may be absent",
+  );
+
+  const tooBig = B + 1;
+  assert.equal(isR1WireEdgeEvent({ ...boundary, when_ms: tooBig }), false, "scalar upper");
+  assert.equal(isR1WireEdgeEvent({ ...boundary, nums: [1, tooBig] }), false, "list element upper");
+  assert.equal(isR1WireEdgeEvent({ ...boundary, stamps: [tooBig] }), false, "timestamp list upper");
+  assert.equal(isR1WireEdgeEvent({ ...boundary, maybe_ms: tooBig }), false, "Option scalar upper");
+  assert.equal(
+    isR1WireEdgeEvent({ ...boundary, maybe_count: NB - 1 }),
+    false,
+    "Option scalar lower",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ ...boundary, maybe_extra: -tooBig }),
+    false,
+    "optional numeric lower",
+  );
+  assert.equal(isR1WireEdgeEvent({ ...boundary, nums: [1.5] }), false, "float list element");
+  assert.equal(isR1WireEdgeEvent({ ...boundary, stamps: [Number.NaN] }), false, "NaN list element");
+  assert.equal(isR1WireEdgeEvent({ ...boundary, when_ms: "1" }), false, "numeric string");
+
+  // Required explicit Option keys must be present even when null.
+  const missingMaybeMs = { ...boundary };
+  delete (missingMaybeMs as Record<string, unknown>).maybe_ms;
+  assert.equal(isR1WireEdgeEvent(missingMaybeMs), false, "missing maybe_ms rejected");
+  const missingMaybeCount = { ...boundary };
+  delete (missingMaybeCount as Record<string, unknown>).maybe_count;
+  assert.equal(isR1WireEdgeEvent(missingMaybeCount), false, "missing maybe_count rejected");
+});
+
+test("r1_wire_edge intListProbe apply mirrors every numeric state field", () => {
+  const board = applyR1WireEdgeEvent(defaultWireBoard(), {
+    kind: "intListProbe",
+    nums: [1, 2, 3],
+    when_ms: 1_780_000_000_000,
+    maybe_ms: 123,
+    maybe_count: -5,
+    maybe_extra: 42,
+    stamps: [10, 20],
+  });
+  assert.equal(board.last_ms, 1_780_000_000_000);
+  assert.equal(board.maybe_ms_state, 123);
+  assert.equal(board.opt_count, -5);
+  assert.deepEqual(board.stamp_list, [10, 20]);
+  assert.deepEqual(board.num_list, [1, 2, 3]);
+
+  const cleared = applyR1WireEdgeEvent(board, {
+    kind: "intListProbe",
+    nums: [],
+    when_ms: 0,
+    maybe_ms: null,
+    maybe_count: null,
+    stamps: [],
+  });
+  assert.equal(cleared.maybe_ms_state, null);
+  assert.equal(cleared.opt_count, null);
+  assert.deepEqual(cleared.stamp_list, []);
+  assert.deepEqual(cleared.num_list, []);
+});
+
+test("r1_wire_edge optListProbe enforces key presence and safe list elements", () => {
+  assert.equal(isR1WireEdgeEvent({ kind: "optListProbe", maybe_nums: [1, 2, 3] }), true);
+  assert.equal(isR1WireEdgeEvent({ kind: "optListProbe", maybe_nums: null }), true);
+  assert.equal(isR1WireEdgeEvent({ kind: "optListProbe" }), false, "missing key rejected");
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "optListProbe", maybe_nums: undefined }),
+    false,
+    "explicit undefined rejected for required Option key",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "optListProbe", maybe_nums: [Number.MAX_SAFE_INTEGER + 1] }),
+    false,
+    "unsafe list element rejected",
+  );
+  assert.equal(isR1WireEdgeEvent({ kind: "optListProbe", maybe_nums: ["x"] }), false);
+  assert.equal(isR1WireEdgeEvent({ kind: "optListProbe", maybe_nums: {} }), false);
+
+  let board = applyR1WireEdgeEvent(defaultWireBoard(), {
+    kind: "optListProbe",
+    maybe_nums: [7, 8, 9],
+  });
+  assert.deepEqual(board.num_list, [7, 8, 9]);
+  board = applyR1WireEdgeEvent(board, { kind: "optListProbe", maybe_nums: null });
+  assert.equal(board.num_list, null);
 });

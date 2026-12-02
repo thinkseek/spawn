@@ -9,6 +9,25 @@ last_out=""
 last_err_file=$(mktemp "${TMPDIR:-/tmp}/spawn-dsl-gate-err.XXXXXX")
 trap 'rm -f "$last_err_file"' EXIT
 last_err=""
+DSL_CONTAINS_PY='
+import os
+import sys
+
+needle = os.environ.get("DSL_CONTAINS_NEEDLE", "")
+out = os.environ.get("DSL_LAST_OUT", "")
+last_err = os.environ.get("DSL_LAST_ERR", "")
+
+if needle in out:
+    sys.exit(0)
+
+sys.stderr.write("assert_stdout_contains: needle not found in stdout: %s\n" % needle)
+if last_err:
+    sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
+sys.exit(1)
+'
+dsl_stdout_contains() {
+    DSL_CONTAINS_NEEDLE="$1" DSL_LAST_OUT="$last_out" DSL_LAST_ERR="$last_err" python3 -I -c "$DSL_CONTAINS_PY"
+}
 # step: version output
 set +e
 last_out=$("$SPAWN_BIN" 'version' 2>"$last_err_file")
@@ -20,11 +39,5 @@ last_err=$(cat "$last_err_file" 2>/dev/null || true)
     printf '%s\n' "$last_err" >&2
     exit 1
 }
-if printf '%s\n' "$last_out" | grep -Fq -e 'spawn ' --; then
-    :
-else
-    printf 'assert_stdout_contains: needle not found in stdout: %s\n' 'spawn ' >&2
-    printf '%s\n' "$last_err" >&2
-    exit 1
-fi
+dsl_stdout_contains 'spawn '
 exit 0

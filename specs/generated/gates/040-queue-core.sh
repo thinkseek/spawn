@@ -15,10 +15,27 @@ import subprocess
 import sys
 import time
 
+# DSL `tick_until state=` vocabulary -> the uppercase wire states emitted by
+# `spawn status --json` (SemanticState::key).
+WIRE_STATES = {
+    "working": "WORKING",
+    "waiting": "WAITING",
+    "blocked": "BLOCKED",
+    "completed": "COMPLETED",
+}
+
 state = os.environ.get("DSL_TICK_STATE", "")
 session = os.environ.get("DSL_TICK_SESSION", "")
 timeout_text = os.environ.get("DSL_TICK_TIMEOUT_S", "")
 spawn_bin = os.environ.get("DSL_TICK_SPAWN_BIN", "")
+
+wire_state = WIRE_STATES.get(state)
+if wire_state is None:
+    sys.stderr.write(
+        "tick_until: unsupported state `%s` (expected one of working, waiting, blocked, completed)\n"
+        % state
+    )
+    sys.exit(2)
 
 try:
     timeout_s = float(timeout_text)
@@ -35,7 +52,9 @@ def remaining():
     return max(0.0, deadline - time.monotonic())
 
 def run_cli(args, timeout):
-    if timeout <= 0.0:
+    # The timeout is always the exact remaining monotonic budget (or a smaller
+    # caller-provided cap); never pass a non-positive timeout to subprocess.
+    if timeout is None or timeout <= 0.0:
         return None
     try:
         return subprocess.run(
@@ -55,7 +74,8 @@ def state_reached():
     rem = remaining()
     if rem <= 0.0:
         return False
-    proc = run_cli(["status", "--json"], min(rem, 5.0))
+    # Structured status probe; its timeout is clamped to the exact budget left.
+    proc = run_cli(["status", "--json"], rem)
     if proc is None or proc.returncode != 0:
         return False
     try:
@@ -68,7 +88,9 @@ def state_reached():
     for row in sessions:
         if not isinstance(row, dict):
             continue
-        if row.get("state") != state:
+        # Compare the normalized uppercase wire state and, when given, the
+        # exact target session id (real IDs carry `session_`/`agent_` prefixes).
+        if row.get("state") != wire_state:
             continue
         if session and row.get("session_id") != session:
             continue
@@ -76,16 +98,20 @@ def state_reached():
     return False
 
 while True:
-    if remaining() <= 0.0:
-        break
-    if state_reached():
-        sys.exit(0)
     rem = remaining()
     if rem <= 0.0:
         break
-    # Drive the queue forward; the tick call is clamped to the deadline.
+    # 1) Drive the queue forward; the tick call is clamped to the whole budget.
     run_cli(["tick"], rem)
-    sleep_for = min(0.25, remaining())
+    # 2) Check the structured state IMMEDIATELY while budget remains, before
+    #    any sleep, so a transition caused by this tick is observed at once.
+    if state_reached():
+        sys.exit(0)
+    # 3) Wait only the smaller of the poll interval and the remaining budget.
+    rem = remaining()
+    if rem <= 0.0:
+        break
+    sleep_for = min(0.25, rem)
     if sleep_for > 0.0:
         time.sleep(sleep_for)
 
@@ -102,9 +128,28 @@ sys.exit(1)
 dsl_tick_until() {
     DSL_TICK_STATE="$1" DSL_TICK_TIMEOUT_S="$2" DSL_TICK_SESSION="${3:-}" DSL_TICK_SPAWN_BIN="${SPAWN_BIN:-}" python3 -I -c "$DSL_TICK_PY"
 }
+DSL_CONTAINS_PY='
+import os
+import sys
+
+needle = os.environ.get("DSL_CONTAINS_NEEDLE", "")
+out = os.environ.get("DSL_LAST_OUT", "")
+last_err = os.environ.get("DSL_LAST_ERR", "")
+
+if needle in out:
+    sys.exit(0)
+
+sys.stderr.write("assert_stdout_contains: needle not found in stdout: %s\n" % needle)
+if last_err:
+    sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
+sys.exit(1)
+'
+dsl_stdout_contains() {
+    DSL_CONTAINS_NEEDLE="$1" DSL_LAST_OUT="$last_out" DSL_LAST_ERR="$last_err" python3 -I -c "$DSL_CONTAINS_PY"
+}
 # step: enqueue user prompt
-"$SPAWN_BIN" submit --agent 'claude' --session 's1' --action '{"type":"input","text":"check queue"}' >/dev/null || exit 1
-dsl_tick_until 'working' 10 's1' || exit 1
+"$SPAWN_BIN" submit --agent 'agent_040_queue_core' --session 'session_040_queue_core' --action '{"type":"input","text":"check queue"}' >/dev/null || exit 1
+dsl_tick_until 'working' 10 'session_040_queue_core' || exit 1
 set +e
 last_out=$("$SPAWN_BIN" 'version' 2>"$last_err_file")
 last_rc=$?
@@ -115,11 +160,5 @@ last_err=$(cat "$last_err_file" 2>/dev/null || true)
     printf '%s\n' "$last_err" >&2
     exit 1
 }
-if printf '%s\n' "$last_out" | grep -Fq -e 'spawn ' --; then
-    :
-else
-    printf 'assert_stdout_contains: needle not found in stdout: %s\n' 'spawn ' >&2
-    printf '%s\n' "$last_err" >&2
-    exit 1
-fi
+dsl_stdout_contains 'spawn '
 exit 0

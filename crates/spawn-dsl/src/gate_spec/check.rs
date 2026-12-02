@@ -91,7 +91,14 @@ fn check_stmt(stmt: &StepStmt, has_assertion: &mut bool) -> Result<(), DslError>
                 return Err(DslError::new(*span, "`run` requires at least a command"));
             }
         }
-        StepStmt::Submit { action, span, .. } => {
+        StepStmt::Submit {
+            agent,
+            session,
+            action,
+            span,
+        } => {
+            check_wire_id(agent, "agent_", "submit `agent`", *span)?;
+            check_wire_id(session, "session_", "submit `session`", *span)?;
             if serde_json::from_str::<serde_json::Value>(action).is_err() {
                 return Err(DslError::new(*span, "`submit` action must be valid JSON"));
             }
@@ -114,13 +121,8 @@ fn check_stmt(stmt: &StepStmt, has_assertion: &mut bool) -> Result<(), DslError>
                     format!("unknown semantic state `{state}` in tick_until"),
                 ));
             }
-            if let Some(session) = session
-                && has_control_char(session)
-            {
-                return Err(DslError::new(
-                    *span,
-                    "tick_until `session` must not contain newlines or control characters",
-                ));
+            if let Some(session) = session {
+                check_wire_id(session, "session_", "tick_until `session`", *span)?;
             }
         }
         StepStmt::AssertExit { .. } | StepStmt::AssertStdoutContains { .. } => {
@@ -198,4 +200,56 @@ fn is_shell_var_name(name: &str) -> bool {
 /// interpolated into generated shell comments, so control chars are rejected.
 fn has_control_char(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Validate a `spawn` wire identifier against the same contract as
+/// `spawn_core::id::validate`: a required `prefix` (`agent_`/`session_`), a
+/// non-empty body of `[A-Za-z0-9_-]`, and at most 256 bytes. Gate specs drive
+/// the real CLI, so an unprefixed value such as `agent="claude"` or
+/// `session="s1"` must be rejected at compile time rather than failing inside
+/// `spawn submit`/`spawn status` at run time.
+fn check_wire_id(
+    value: &str,
+    prefix: &str,
+    field: &str,
+    span: crate::span::Span,
+) -> Result<(), DslError> {
+    if value.is_empty() {
+        return Err(DslError::new(
+            span,
+            format!("{field} must not be empty (expected the `{prefix}` prefix)"),
+        ));
+    }
+    if value.len() > 256 {
+        return Err(DslError::new(
+            span,
+            format!("{field} `{value}` exceeds the 256-byte identifier limit"),
+        ));
+    }
+    let Some(body) = value.strip_prefix(prefix) else {
+        return Err(DslError::new(
+            span,
+            format!(
+                "{field} `{value}` must use the `{prefix}` prefix (the spawn CLI rejects bare ids)"
+            ),
+        ));
+    };
+    if body.is_empty() {
+        return Err(DslError::new(
+            span,
+            format!("{field} `{value}` must have a non-empty body after `{prefix}`"),
+        ));
+    }
+    if !body
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(DslError::new(
+            span,
+            format!(
+                "{field} `{value}` may only contain ASCII letters, digits, `_`, and `-` after `{prefix}`"
+            ),
+        ));
+    }
+    Ok(())
 }
