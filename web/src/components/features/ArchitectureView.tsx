@@ -95,12 +95,25 @@ export function ArchitectureView({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 text-micro text-muted-foreground">
-            <span className="tnum rounded-chip bg-muted px-2 py-0.5">
-              {tr(locale, `${model.layers.length} 个架构组`, `${model.layers.length} layers`)}
-            </span>
-            <span className="tnum rounded-chip bg-muted px-2 py-0.5">
-              {tr(locale, `${totalEntities} 个核心实体`, `${totalEntities} entities`)}
-            </span>
+            {model.mode === "canonical" ? (
+              <>
+                <span className="tnum rounded-chip bg-muted px-2 py-0.5">
+                  {tr(locale, `${model.runtimeLayerCount} 个运行层`, `${model.runtimeLayerCount} layers`)}
+                </span>
+                <span className="tnum rounded-chip bg-muted px-2 py-0.5">
+                  {tr(locale, `${model.runtimeEntityCount} 个核心实体`, `${model.runtimeEntityCount} runtime entities`)}
+                </span>
+                {model.foundationEntityCount > 0 && (
+                  <span className="tnum rounded-chip bg-muted px-2 py-0.5">
+                    {tr(locale, `另含 ${model.foundationEntityCount} 组工程底座`, `+${model.foundationEntityCount} foundation`)}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="tnum rounded-chip bg-muted px-2 py-0.5">
+                {tr(locale, `${totalEntities} 个领域实体`, `${totalEntities} entities`)}
+              </span>
+            )}
             <span className="tnum rounded-chip bg-muted px-2 py-0.5">
               {tr(locale, `${model.totalMappedFeatures} 项子能力`, `${model.totalMappedFeatures} capabilities`)}
             </span>

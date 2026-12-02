@@ -3,308 +3,308 @@
   "entries": {
     "82c6cb808da42569": {
       "id": "domain-core-runtime",
-      "title_zh": "核心域模型、Bridge 与事件引擎",
-      "summary_zh": "纯领域类型、事件归一化、Bridge 编排、CLI 入口与同步运行时主循环。",
+      "title_zh": "控制核心、事件桥接与主循环",
+      "summary_zh": "承接核心领域模型、事件归一化、控制命令分发与同步主循环调度。",
       "source": "seed"
     },
     "c377bfbbfd8cd8dd": {
       "id": "domain-storage-postgres",
-      "title_zh": "PostgreSQL 事件存储、角色密钥派生与存储生命周期",
-      "summary_zh": "只追加 PostgreSQL 事件日志、命令队列、角色 KDF 派生、磁盘与 Extent 统计、提交映射及临时区租约管理。",
+      "title_zh": "事件账本存储、权限派生与空间治理",
+      "summary_zh": "持久化只追加事件日志、串行命令队列、受限角色口令派生与磁盘空间回收。",
       "source": "seed"
     },
     "f9dd4e32b70d235a": {
       "id": "domain-host-execution",
-      "title_zh": "宿主机执行、Git 工作区、终端与会话归档",
-      "summary_zh": "宿主机 Git 工作区分支/合并/暂存、内嵌 herdr-core 终端生命周期与持久化会话日志归档。",
+      "title_zh": "执行环境、内容寻址工作区与终端归档",
+      "summary_zh": "提供内容寻址写时复制隔离工作区、外部仓库边界投影、独立终端生命周期与会话归档。",
       "source": "seed"
     },
     "b9ec356cad494c1a": {
       "id": "domain-observer-jev",
-      "title_zh": "语义观测器、屏幕解析与 Jev 裁判中继",
-      "summary_zh": "终端尾屏状态解析、分层语义观测规则，以及 Jev 与小模型 HTTP 裁判中继。",
+      "title_zh": "语义观测器、尾屏解析与裁判中继",
+      "summary_zh": "优先通过确定性规则解析终端尾屏状态，模糊边界经隔离代理请求裁判模型判定。",
       "source": "seed"
     },
     "a89a98b06de30225": {
       "id": "domain-missions-fleet",
-      "title_zh": "任务编排、机群调度、验收验证与 RSI 门禁",
-      "summary_zh": "任务与常驻 Agent 生命周期、监管与卡顿升级、验证记录及自主 RSI 集成门禁。",
+      "title_zh": "任务编排、机群调度与黑盒验收门禁",
+      "summary_zh": "统筹任务与常驻智能体调度、工作窃取与卡顿升级、分级路由及自主黑盒门禁集成。",
       "source": "seed"
     },
     "6e5295317fd6d472": {
       "id": "domain-observability-ops",
-      "title_zh": "评分卡、成本核算、告警安全、备份与运维部署",
-      "summary_zh": "机群评分卡、Token 成本核算、告警与确认、密钥脱敏、备份恢复演练、systemd 服务及主机部署。",
+      "title_zh": "质量治理、成本核算、脱敏与运维部署",
+      "summary_zh": "覆盖八维工程评分卡、Token 成本计量、告警确认、密钥脱敏、备份恢复演练与部署运维。",
       "source": "seed"
     },
     "90ade761ee63a3e0": {
       "id": "domain-dashboard-web",
-      "title_zh": "Observer HTTP 服务与 Web 控制台",
-      "summary_zh": "带认证与 ETag 的 Observer HTTP 服务（spawn serve）、能力地图、设计系统及各控制台视图。",
+      "title_zh": "控制面服务接口与网页控制台",
+      "summary_zh": "提供只读观测接口、安全认证守卫、实时事件流推送及全套多端 Web 控制台视图。",
       "source": "seed"
     },
     "c532fde1dc177134": {
       "id": "domain-workspace-foundation",
-      "title_zh": "工作区工具链与项目总览文档",
-      "summary_zh": "顶层 Rust 工作区构建清单、固定工具链与格式化配置及项目全局说明文档。",
+      "title_zh": "工程工具链与系统总览文档",
+      "summary_zh": "统一锁定工作区构建工具链、代码风格检查基线与跨模块系统设计总览文档。",
       "source": "seed"
     },
     "8c3d9aa74799deb8": {
       "id": "cap-workspace-toolchain",
-      "title_zh": "Cargo 工作区清单与工具链版本锁定",
-      "summary_zh": "工作区 Cargo.toml、依赖锁文件、Rust 工具链锁定、rustfmt 配置与 .gitignore。",
+      "title_zh": "工作区构建清单与工具链版本锁定",
+      "summary_zh": "定义工作区包依赖、锁文件与固定编译器与格式化工具版本，确保构建结果可复现。",
       "source": "seed"
     },
     "4df0fc3894cf4f62": {
       "id": "cap-project-documentation",
       "title_zh": "项目总览与跨模块架构文档",
-      "summary_zh": "仓库级双语 README 及跨模块系统架构与设计规范文档。",
+      "summary_zh": "维护仓库中英文总览及控制流、存储、安全、升级与视图层等核心架构规范文档。",
       "source": "seed"
     },
     "d0ba90bfea8ea217": {
       "id": "cap-bridge-events",
-      "title_zh": "Bridge、事件归一化与同步运行时",
-      "summary_zh": "纯领域事件、控制命令、幂等键、事件入库、Bridge 状态机、内存一致性测试及运行时公共记录类型。",
+      "title_zh": "领域事件模型、Bridge 状态机与同步主循环",
+      "summary_zh": "定义控制记录与强类型事件契约，驱动事件归并入库、幂等去重与同步控制循环。",
       "source": "seed"
     },
     "e656b4b9160c4d4a": {
       "id": "cap-cli-entrypoint",
-      "title_zh": "Spawn CLI 命令入口与配置分发",
-      "summary_zh": "顶层 spawn CLI 参数解析、用法契约、进程防转储加固、模块组装根与全局环境配置读取。",
+      "title_zh": "Spawn 命令行入口与全局配置分发",
+      "summary_zh": "承接顶层命令参数解析、全局环境变量读取、进程安全加固与各子模块组装入口。",
       "source": "seed"
     },
     "134a3758e43aa064": {
       "id": "cap-postgres-event-log",
-      "title_zh": "PostgreSQL Schema、事件日志与角色 KDF",
-      "summary_zh": "PostgreSQL 16 表结构与 SQL 函数、受限 RBAC 角色、passfile 认证、PBKDF2 角色密钥派生及数据库集成测试。",
+      "title_zh": "PostgreSQL 事件账本、命令队列与角色密钥派生",
+      "summary_zh": "提供只追加事件账本、单会话串行命令租约、受限角色隔离与 PBKDF2 口令派生。",
       "source": "seed"
     },
     "08e36e296e20d490": {
       "id": "cap-storage-lifecycle",
-      "title_zh": "存储计量、提交映射与临时区治理",
-      "summary_zh": "磁盘预算限制、btrfs Extent 巡检、提交溯源映射、Schema 清理回收、核心水位存储指标与租约式临时目录清理。",
+      "title_zh": "磁盘配额计量、提交溯源与临时区回收",
+      "summary_zh": "实时监测磁盘水位并执行预算上限，维护提交溯源映射与租约式临时目录清理。",
       "source": "seed"
     },
     "f12fcfd50b809294": {
       "id": "cap-git-workspaces",
-      "title_zh": "Git 工作区、分支检查点、合并与暂存",
-      "summary_zh": "标准工作区根路径解析、描述符安全文件访问、任务工作区物化、Git 检查点、主干合并与后台推送。",
+      "title_zh": "外部仓库裸镜像边界、分支检查点与主干合入",
+      "summary_zh": "解析标准工作区根路径，完成描述符安全文件访问、主干合入校验与外部裸镜像同步。",
       "source": "seed"
     },
     "f082b8910e20d581": {
       "id": "cap-herdr-runner",
-      "title_zh": "内嵌 herdr-core 终端适配与进程生命周期",
-      "summary_zh": "单一内嵌 spawn-hc（herdr-core）终端后端、spawn run 封装、脱离循环的进程树清理、僵尸进程检测及沙箱文件系统视图。",
+      "title_zh": "独立终端守护适配、执行包装与沙箱隔离视图",
+      "summary_zh": "经独立进程终端守护创建会话并抓取尾屏，配合沙箱文件系统隔离、僵尸检测与进程树清理。",
       "source": "seed"
     },
     "955de1f3d3ffabc9": {
       "id": "cap-transcript-archive",
       "title_zh": "持久化会话记录归档与断点恢复",
-      "summary_zh": "宿主机只追加会话日志归档、进度追踪、归档脱敏及恢复运行时的安全回放。",
+      "summary_zh": "只追加归档终端与模型交互记录，实时脱敏敏感输出并支持执行会话安全断点恢复。",
       "source": "seed"
     },
     "958ba484e4f8fdc0": {
       "id": "cap-resource-envelopes",
-      "title_zh": "执行与门禁的 systemd 资源隔离配额",
-      "summary_zh": "按次执行与门禁运行放入独立的 systemd 用户级 Slice 资源配额内，内存超限可恢复并区分宿主故障与准入排队。",
+      "title_zh": "单次执行与门禁的资源隔离配额",
+      "summary_zh": "为每次智能体执行与门禁验证分配独立用户级资源配额，隔离内存超限与宿主故障。",
       "source": "seed"
     },
     "ad2bedab535156cb": {
       "id": "cap-cow-cas-workspaces",
-      "title_zh": "D6 内容寻址 Merkle 存储与工作区引擎",
-      "summary_zh": "spawn-cas 统一内容寻址与 FastCDC 分块、Git OID 兼容的 Merkle 树/快照存储，驱动纯 Rust D6 工作区与 CoW 合并。",
+      "title_zh": "内容寻址 Merkle 存储与写时复制工作区",
+      "summary_zh": "基于分块去重存储与 Merkle 快照树驱动隔离工作区与高效写时复制合并。",
       "source": "seed"
     },
     "01805fc334e92b72": {
       "id": "cap-workspace-storage",
-      "title_zh": "统一本地工作区存储与后端选择契约",
-      "summary_zh": "默认使用纯 Rust D6 工作区后端的 LocalWorkspaceStore 契约，并在检测到已退役后端标记时安全拒止。",
+      "title_zh": "统一本地工作区存储契约与后端选择",
+      "summary_zh": "统一封装本地写时复制工作区读写接口，显式拒绝已退役旧存储后端标记，确保安全 fail-closed。",
       "source": "seed"
     },
     "5b8bf114b6ccec29": {
       "id": "cap-semantic-observer",
-      "title_zh": "语义观测器与终端尾屏解析器",
-      "summary_zh": "严格尾屏状态解析器、分层确定性状态分类、语义观测循环及裁判上下文组装。",
+      "title_zh": "语义观测器与终端尾屏规则解析",
+      "summary_zh": "提取严格尾屏状态信号，按分层确定性规则自动分类会话进度并组装裁判上下文。",
       "source": "seed"
     },
     "4a6b923e5a3d3b95": {
       "id": "cap-jev-judge-relay",
-      "title_zh": "Jev 裁判客户端、模型中继与 Agent 在线状态",
-      "summary_zh": "零外部依赖 HTTP/1.1 Jev 裁判客户端（spawn-jev）、凭据隔离的模型与裁判中继、健康巡检及在线工具。",
+      "title_zh": "隔离裁判客户端、模型中继与在线巡检",
+      "summary_zh": "通过纯同步客户端与凭据隔离的私有出站代理调用裁判与辅助模型，执行健康探针检测。",
       "source": "seed"
     },
     "f26d0ccc7db1ca87": {
       "id": "cap-mission-dispatch",
-      "title_zh": "任务派发、监管升级与成果验证",
-      "summary_zh": "任务与常驻 Agent 的 CLI/PG 视图、章程与摘要派发、消息重试、卡顿检测、工作窃取与 spawn verify 验证。",
+      "title_zh": "任务派发、监管升级与成果核验",
+      "summary_zh": "调度任务目标与常驻智能体，自动检测卡顿与重试，执行跨机工作窃取与独立验证记录。",
       "source": "seed"
     },
     "47494eb3cf149f8d": {
       "id": "cap-rsi-integration-gate",
-      "title_zh": "RSI 集成器、黑盒门禁与耗时压测工具",
-      "summary_zh": "自主 spawn integrate 集成循环、本地与远程门禁执行、CAS 主干落地、场景校验门禁与时间桩工具。",
+      "title_zh": "自主集成循环与黑盒门禁引擎",
+      "summary_zh": "在隔离环境并行跑通本地与远端黑盒门禁场景，通过后自动提交主干并推进内容寻址基线。",
       "source": "seed"
     },
     "0e1608d4dc7a7c19": {
       "id": "cap-agent-grading",
-      "title_zh": "Agent 分级考核、路由分配与 28 天校准",
-      "summary_zh": "T1/T2/T3 三级能力分级与入职评测、只能向上回退的安全路由机制、返工升级及 28 天效果校准视图。",
+      "title_zh": "智能体分级考核、安全路由与长期校准",
+      "summary_zh": "基于三级能力考核与 28 天统计窗口，按难度安全分配执行档位并在失败时只升不降。",
       "source": "seed"
     },
     "6e0b8808a9343f9b": {
       "id": "cap-node-registry",
-      "title_zh": "计算节点注册中心、心跳与优雅排空",
-      "summary_zh": "分布式节点注册/吊销/低电量软排空、spawn-node-proto 签名协议、异步网关及远程门禁与远程 Agent 调度执行。",
+      "title_zh": "多机节点注册、签名网关与优雅排空",
+      "summary_zh": "通过签名节点网关管理多机注册、心跳探活、低电量软排空及远端沙箱智能体与门禁派发。",
       "source": "seed"
     },
     "e81b1f50a80c88bb": {
       "id": "cap-scorecard-and-cost",
-      "title_zh": "机群评分卡、核心水位线与成本核算",
-      "summary_zh": "八维机群健康评分卡、模型定价与会话归档 Token 成本统计及核心水位趋势采样。",
+      "title_zh": "机群质量评分卡、北极星指标与成本核算",
+      "summary_zh": "度量化统计吞吐、自主率、一次通过率与各模型 Token 开销，跟踪长期工程趋势。",
       "source": "seed"
     },
     "35620ae1cd8a3aeb": {
       "id": "cap-alerts-and-acks",
-      "title_zh": "机群告警、护栏检查与人工确认",
-      "summary_zh": "告警推导、归档与通知折叠、凭据健康巡检告警、人工裁决反馈（准确/误报/过时/重复）及指令确认。",
+      "title_zh": "机群异常告警、护栏巡检与人工裁决",
+      "summary_zh": "自动聚合异常与凭据健康告警，折叠重复噪音并记录人工确认与误报反馈闭环。",
       "source": "seed"
     },
     "8218cd0dc5a86e0f": {
       "id": "cap-secrets-and-masking",
-      "title_zh": "密钥生命周期管理、输出脱敏与遮罩",
-      "summary_zh": "密钥生成与轮换、凭据健康检查、HMAC 指纹校验、控制流与会话记录敏感信息脱敏。",
+      "title_zh": "凭据生命周期、HMAC 校验与敏感脱敏",
+      "summary_zh": "负责口令生成轮换与凭据健康巡检，在控制流、日志和归档入口统一脱敏敏感凭据。",
       "source": "seed"
     },
     "17cd4900d7012d5c": {
       "id": "cap-backup-and-drills",
-      "title_zh": "异地备份包、块存储归档与恢复演练",
-      "summary_zh": "异地数据库转储与打包校验、会话分块归档、systemd 定时备份及自动化恢复演练。",
+      "title_zh": "异地加密备份、分块归档与恢复演练",
+      "summary_zh": "定时打包校验数据库与会话记录增量分块，在隔离临时环境中定期演练完整恢复。",
       "source": "seed"
     },
     "6a8657aa7db94027": {
       "id": "cap-deploy-and-systemd",
-      "title_zh": "宿主机发布部署、systemd 单元与日常维护",
-      "summary_zh": "中控编译发布与落地自动滚动升级、隔离构建沙箱、systemd 服务与定时器清单及每小时维护脚本。",
+      "title_zh": "宿主机发布、服务单元管控与日常维护",
+      "summary_zh": "负责隔离构建、主控与执行节点滚动升级、系统服务编排与每小时例行巡检清理。",
       "source": "seed"
     },
     "05bfee8ea1a8b198": {
       "id": "cap-serve-http-api",
-      "title_zh": "Observer HTTP API 服务与鉴权守卫",
-      "summary_zh": "只读观测接口、弱 ETag/304 协商缓存、面板共享缓存、宿主机内存磁盘指标、令牌与 CIDR 守卫及 spawn-ipc-v1 服务。",
+      "title_zh": "控制面 HTTP / IPC 接口与鉴权守卫",
+      "summary_zh": "提供只读看板投影接口、强弱 ETag 缓存、人工受控写入及令牌与内网网段访问守卫。",
       "source": "seed"
     },
     "41b39d2aa1e3bf09": {
       "id": "cap-web-dashboard",
-      "title_zh": "控制台：实时事件流、主控交互、审批、上下文摘要与 PWA 外壳（issue 91 P1a 后端、P1b 前端）",
-      "summary_zh": "issue 91 控制台的 Rust 后端：GET /api/stream（独立槽位的 SSE、单一 LISTEN spawn_events 监听、Last-Event-ID / ?after= 补发）、POST /api/master/message（发给监管者并自动唤醒，支持 auto/steer/queue/restart 模式）、无 ACP 审批检测 GET /api/approvals 及一键应答 POST /api/approvals/<session_id>/act，以及节省 Token 的 GET /api/context/digest。前端（P1b）：stream.ts 以 fetch 与 ReadableStream 读取事件流（Bearer 头，URL 中不带 Token），支持断点续传、ready 与 resync、抖动退避重连、页面重新可见时补发，并借助 Web Lock 与 BroadcastChannel 在多标签页间共享；事件会使首页轮询失效。首页把审批队列并入唯一的「需要处理」卡片（一次点击应答，带 approval_id 与幂等键），主控交互位于全局抽屉（auto/steer/queue/restart、本地化，带 IndexedDB 离线发件箱，幂等重放）。节点显示电源与低电量软排空。无依赖 PWA 外壳（manifest、图标、从不缓存 /api/* 与 Token 的 Service Worker）内嵌于二进制，由 spawn serve 以 no-cache 方式提供。应答携带所点选项（choice_id），服务端只按下该选项；审批的按键仅在其显示时才会发送。",
+      "title_zh": "实时事件流、主控交互、审批与多端外壳",
+      "summary_zh": "通过实时事件推送与多标签页协同刷新首页待办、一键审批应答、主控抽屉指令及离线多端外壳。",
       "source": "seed"
     },
     "c65b6dbd8e387bde": {
       "id": "cap-feature-map-status",
-      "title_zh": "能力状态地图（/api/features、#/features）",
-      "summary_zh": "依据证据推导的四态能力地图（规划、已实现、已验证、已上线），附带来源、缺口、阻塞与发布锚点（PR #82）；其覆盖率标签页（#/features/coverage）提供文件覆盖与依赖检查。",
+      "title_zh": "全项目能力地图与四态交付追踪",
+      "summary_zh": "基于真实交付、验证与部署事件推导四态进度，集中暴露阻塞、缺口与能力架构视图。",
       "source": "seed"
     },
     "39ed6a98c63a218e": {
       "id": "cap-web-shell-design-system",
-      "title_zh": "Web 外壳、路由、认证 Token 与设计系统",
-      "summary_zh": "React/Vite/Tailwind 应用外壳、路由（七个列出的视图，已退役路由自动重定向）、侧边栏与移动端导航、设计 Token、affectUI 与可复用 UI 组件（含 useNow）、ETag 请求客户端、pnpm 锁定安装及对比度校验。",
+      "title_zh": "网页外壳、路由导航、加密与视觉设计系统",
+      "summary_zh": "统一维护多视图路由、响应式导航栏、深浅双主题对比度规范、端到端加密与网络缓存客户端。",
       "source": "seed"
     },
     "db12e510a4695dd0": {
       "id": "cap-web-home-core-lines",
-      "title_zh": "Web 首页、「需要你」分流与核心水位卡片",
-      "summary_zh": "首页的聚焦读模型（「需要你」分流、任务进度、系统状态、当前 Agent、监管者备注）以及核心北极星与护栏卡片（现为计分板底部的折叠区块）；保留应答与收口模型，以及首页数据单元测试。",
+      "title_zh": "控制台总览、「需要你」待办与北极星水位",
+      "summary_zh": "聚焦呈现在途阻塞、待批事项与任务进展，帮助值班人一眼定位需要人工介入的动作。",
       "source": "seed"
     },
     "e9ef6360a6c5b6fe": {
       "id": "cap-web-fleet-board",
-      "title_zh": "Web 机群看板、Agent 详情与操作员控制",
-      "summary_zh": "总览页（FleetView）、Agent 详情页、关注模型与人工输入/按键框；常驻表格、健康条带、节点行、看板与干预历史已在第一波精简中移出首页（相应信息见 Agents、硬件与计分板页面）。",
+      "title_zh": "在线智能体看板、详情抽屉与即时控制",
+      "summary_zh": "实时展示活跃智能体执行详情、历史判决、实时终端窗格，并提供原地发送输入与按键控制。",
       "source": "seed"
     },
     "732920869929fe90": {
       "id": "cap-web-alerts-view",
-      "title_zh": "Web 通知折叠",
-      "summary_zh": "通知折叠前端逻辑（notices.ts：当前通知、源主干推进）。告警日志页已退役（#/alerts 重定向到总览，其「需要处理」卡片承载需要负责人处理的未关闭告警）。",
+      "title_zh": "控制台通知折叠与状态提示",
+      "summary_zh": "归并展示系统通知与主干推进摘要，保持界面安静不刷屏、重要变更不遗漏。",
       "source": "seed"
     },
     "de41e939429368dc": {
       "id": "cap-web-scorecard-cost",
-      "title_zh": "评分卡与 Token 成本分析看板",
-      "summary_zh": "机群评分卡、决策分布拆解、Token 成本与单次落地投入分析面板及前端契约测试。",
+      "title_zh": "工程质量评分卡与 Token 费用看板",
+      "summary_zh": "可视化呈现多日自治评分指标、机群决策分布及按模型与落地任务的成本消耗构成。",
       "source": "seed"
     },
     "c9145145246db7a8": {
       "id": "cap-web-show-view",
-      "title_zh": "大屏投屏模式（Show 视图）",
-      "summary_zh": "适合全天候大屏展示的氛围监控画布、自动布局引擎与实时数据流钩子。",
+      "title_zh": "全景监控投屏与事件回放视图",
+      "summary_zh": "面向大屏轮播与值班巡检的实时运行动态画布，支持按倍速平滑回放历史事件流。",
       "source": "seed"
     },
     "064e0e738984caec": {
       "id": "cap-web-missions-view",
-      "title_zh": "Web 任务时间线、目标与任务面板",
-      "summary_zh": "任务页（#/missions，已并入 RSI 页）：所有任务的统一时间线与任务面板（停机守卫标签、按需门禁检查及其日志），当前聚焦任务及其信息、恢复与源保持操作，来自 /api/objectives 的目标与指标趋势，常驻 Agent 抽屉以及 Worker 任务活动。",
+      "title_zh": "任务时间线、目标拆解与执行面板",
+      "summary_zh": "统一追踪全部任务时间线、目标清单、门禁状态、暂停与恢复操作及常驻智能体详情。",
       "source": "seed"
     },
     "2235283a8e432f21": {
       "id": "cap-web-rsi-view",
-      "title_zh": "Web RSI 读模型、指标曲线与门禁日志",
-      "summary_zh": "RSI 读模型（rsi.ts：/api/objectives、/api/tasks/<n>/gate、窗格与完整提示词；rsiProgress.ts）以及任务页据此绘制的组件：指标棘轮曲线、门禁日志与裁决徽章。RSI 页本身已并入任务页（#/rsi 重定向至此）。",
+      "title_zh": "自主演进指标曲线与门禁裁决日志",
+      "summary_zh": "展示任务目标下的指标演变曲线、按需验证门禁运行记录、裁决徽章与完整提示词审计。",
       "source": "seed"
     },
     "0b9878ca0c6421fa": {
       "id": "cap-web-session-trace-views",
-      "title_zh": "Web 会话时间线、终端窗格与 Trace Span 视图",
-      "summary_zh": "会话事件时间线、终端尾屏视图、可折叠详情侧栏、执行事实、时间轴窗口拖动筛选、Trace Span 检查器，以及会话视图中可搜索的会话选择器。",
+      "title_zh": "会话时间线、终端窗格与调用链追踪",
+      "summary_zh": "支持逐条回看会话执行事件、实时抓取终端尾屏、拖动时间窗口定位耗时片段与调用链。",
       "source": "seed"
     },
     "878ee6f2f62283d2": {
       "id": "t559u-feature-map-initiative",
-      "title_zh": "全项目能力地图总计划（t559u）",
-      "summary_zh": "统筹交互式思维导图（Slice A）、文件覆盖率与野文件扫描（Slice B / t565u）及内容寻址存储键（Slice C）。",
+      "title_zh": "全项目能力地图体系演进",
+      "summary_zh": "统筹交互式架构与导图可视化、源码文件覆盖审计、依赖真值校验及内容寻址清单能力。",
       "source": "seed"
     },
     "2eafbefbec2d237a": {
       "id": "t559u-slice-a-mindmap",
-      "title_zh": "Slice A：交互式能力思维导图与依赖图谱",
-      "summary_zh": "基于能力注册表拓扑与实时状态推导的交互式思维导图、关系边高亮与主心骨依赖视图。",
+      "title_zh": "交互式架构视图、能力导图与主心骨",
+      "summary_zh": "提供系统架构实体、依赖主心骨、分支思维导图及分域聚合连线与详情侧栏联动浏览。",
       "source": "seed"
     },
     "4706af74ad6c9afe": {
       "id": "t559u-slice-b-coverage",
-      "title_zh": "Slice B：纯覆盖率核心、注册表、CLI/API 与游离文件界面",
-      "summary_zh": "可复用的纯 Rust 覆盖率/一致性核心（spawn-core::feature_coverage）、IO/CLI/HTTP 适配器、经语义审计的仓库注册表、库抽取分析，以及能力地图的覆盖率标签页（#/features/coverage）。",
+      "title_zh": "源码覆盖率审计引擎与游离文件视图",
+      "summary_zh": "提供纯内存注册表一致性校验、接口装配及控制台文件覆盖率排查标签页。",
       "source": "seed"
     },
     "4a18862bba08bd88": {
       "id": "t565u-wild-file-scan",
-      "title_zh": "一键未归属野文件扫描与多对多关联（t565u）",
-      "summary_zh": "一键扫描仓库内未关联到任何能力的野文件并智能推荐归属，严格隔离失效引用与排除规则，支持无损多对多绑定。",
+      "title_zh": "一键未归属文件扫描与多对多绑定",
+      "summary_zh": "一键识别仓库内尚未归属任何能力的游离源码文件，智能推荐所属模块并安全写入绑定。",
       "source": "seed"
     },
     "d178d26685ad35d4": {
       "id": "cap-feature-dependency-truth",
-      "title_zh": "能力地图代码依赖真实性校验（Issue #100）",
-      "summary_zh": "对比能力声明的 depends_on 与实际代码导入图，检测漏声明、幽灵依赖、反向依赖、静态环路及入口豁免。",
+      "title_zh": "能力依赖声明与代码导入真值校验",
+      "summary_zh": "基于跨语言源码导入图比对能力声明依赖，自动检出漏声明、幽灵依赖、反向引用与静态环路。",
       "source": "seed"
     },
     "ee7b923c60dd134a": {
       "id": "t559u-slice-c-storage-keys",
-      "title_zh": "Slice C：内容寻址存储键与快照清单（fm-cas/v1）",
-      "summary_zh": "基于内容哈希的确定性存储键与可验证快照清单规范（fm-cas/v1）。",
+      "title_zh": "内容寻址快照清单与存储键规范",
+      "summary_zh": "定义按内容哈希派生的确定性快照存储键与可校验清单格式。",
       "source": "seed"
     },
     "491b2ca4c02c6801": {
       "id": "t567u-multi-machine-distributed",
-      "title_zh": "多机分布式计算与存储架构预研（t567u/t568u）",
-      "summary_zh": "分阶段多机协同故障模型、成熟共识方案选型与 PoC 技术论证文档，仅作方案研究（非生产实现）。",
+      "title_zh": "多机分布式协同与存储架构预研",
+      "summary_zh": "针对跨主机故障模型、共识方案选型与分阶段落地的系统架构技术预研文档。",
       "source": "seed"
     },
     "082b496823ea20de": {
       "id": "cap-web-e2e-journeys",
-      "title_zh": "Web UI 蓝图与真实浏览器旅程测试",
-      "summary_zh": "控制台信息架构与四层断点审计标准（`docs/ui-blueprint.md`），以及零依赖的浏览器旅程 J-UI-01 至 J-UI-08（`scripts/web-e2e.sh`、`web/e2e/`）：经 DevTools 协议驱动无头 Chrome，在桌面 1440x900 与移动 390x844 下，对已构建的 UI 和可切换场景的模拟 `spawn serve`（远程操作者、只读查看者、本机操作者）逐一验证。",
+      "title_zh": "控制台视觉蓝图与真实浏览器验收旅程",
+      "summary_zh": "约定四层界面信息密度标准，并在桌面与手机真机尺寸下以无头浏览器端到端验证八条关键操作路径。",
       "source": "seed"
     }
   }

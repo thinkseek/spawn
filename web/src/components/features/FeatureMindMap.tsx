@@ -51,7 +51,6 @@ import {
   allBranchIds,
   ancestorsOf,
   defaultExpandedIds,
-  focusedRelationEdges,
   gestureEnd,
   gesturePointerDown,
   gesturePointerMove,
@@ -61,6 +60,7 @@ import {
   mindMapGraphIdentity,
   mindMapNodeTitle,
   moveViewport,
+  prepareVisibleRelationEdges,
   reconcileExpandedIds,
   revealViewport,
   selectVisibleRelationLabels,
@@ -127,7 +127,13 @@ export function FeatureMindMap({
 }: FeatureMindMapProps) {
   const { locale } = useLocale();
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => defaultExpandedIds(tree));
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => {
+    const init = defaultExpandedIds(tree);
+    if (selectedNodeId && tree.nodes[selectedNodeId]) {
+      for (const id of ancestorsOf(tree, selectedNodeId)) init.add(id);
+    }
+    return init;
+  });
   const [searchQuery, setSearchQuery] = useState("");
   const [activeRelations, setActiveRelations] = useState<Set<RelationKind>>(
     () => new Set<RelationKind>(RELATION_KINDS),
@@ -154,8 +160,8 @@ export function FeatureMindMap({
 
   const graphIdentity = mindMapGraphIdentity(mission, tree);
   const prevGraphIdentityRef = useRef<string | null>(graphIdentity);
-  const userTransformedRef = useRef(false);
-  const [fitRequest, setFitRequest] = useState(1);
+  const userTransformedRef = useRef(focusTrigger > 0 && selectedNodeId !== null);
+  const [fitRequest, setFitRequest] = useState(() => (focusTrigger > 0 && selectedNodeId ? 0 : 1));
 
   // Preserve expansion, search, and zoom/pan across live poll/data refreshes of
   // the same graph; reset only when graph identity genuinely changes (mission,
@@ -250,7 +256,9 @@ export function FeatureMindMap({
       last = { width: box.width, height: box.height };
       if (!shouldAutoFitOnInspectorToggle(userTransformedRef.current)) return;
       window.cancelAnimationFrame(raf);
-      raf = window.requestAnimationFrame(() => fitToView());
+      raf = window.requestAnimationFrame(() => {
+        if (!userTransformedRef.current) fitToView();
+      });
     });
     observer.observe(el);
     return () => {
@@ -288,27 +296,41 @@ export function FeatureMindMap({
     );
   }, []);
 
-  // Center on focused node when triggered explicitly (e.g. clicking a link in
-  // Inspector or Architecture view), in the part of the canvas the inspector leaves in view.
-  useEffect(() => {
-    if (focusTrigger === 0 || !selectedNodeId) return;
-    const pos = layout.nodeMap[selectedNodeId];
-    const visible = visibleRect();
-    if (!pos || !visible) return;
-    userTransformedRef.current = true;
-    setViewport(revealViewport(transformRef.current, pos, visible, "center"));
-  }, [focusTrigger, selectedNodeId, layout.nodeMap, setViewport, visibleRect]);
-
   // A node newly selected (a click on the map) stays in view beside the
   // inspector that opens for it: pan it in at the same zoom if the inspector
   // would cover it, once its card is laid out (a jump expands its branch
   // first). Nothing moves when it is already in view.
   const revealRef = useRef<string | null>(null);
   const lastSelectedRef = useRef(selectedNodeId);
+  const lastFocusTriggerRef = useRef(0);
+  const nodeMapRef = useRef(layout.nodeMap);
+  nodeMapRef.current = layout.nodeMap;
+
+  // Center on focused node when triggered explicitly (e.g. clicking a link in
+  // Inspector or Architecture view), one frame after mount/layout so the
+  // overlay drawer's real mobile/desktop bounding box is measured cleanly.
+  useEffect(() => {
+    if (focusTrigger === 0 || !selectedNodeId) return;
+    if (focusTrigger === lastFocusTriggerRef.current) return;
+    const pos = layout.nodeMap[selectedNodeId];
+    if (!pos) return;
+    userTransformedRef.current = true;
+    revealRef.current = null;
+    const raf = window.requestAnimationFrame(() => {
+      const latestPos = nodeMapRef.current[selectedNodeId] ?? pos;
+      const visible = visibleRect();
+      if (!latestPos || !visible) return;
+      lastFocusTriggerRef.current = focusTrigger;
+      setViewport(revealViewport(transformRef.current, latestPos, visible, "center"));
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [focusTrigger, selectedNodeId, layout.nodeMap, setViewport, visibleRect]);
+
   useEffect(() => {
     if (selectedNodeId !== lastSelectedRef.current) {
       lastSelectedRef.current = selectedNodeId;
-      revealRef.current = selectedNodeId;
+      revealRef.current =
+        focusTrigger > lastFocusTriggerRef.current ? null : selectedNodeId;
     }
     const id = revealRef.current;
     if (id === null || !layout.nodeMap[id]) return;
@@ -322,9 +344,14 @@ export function FeatureMindMap({
       if (next !== transformRef.current) setViewport(next);
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [selectedNodeId, layout.nodeMap, setViewport, visibleRect]);
+  }, [focusTrigger, selectedNodeId, layout.nodeMap, setViewport, visibleRect]);
 
   const activeFocusId = hoveredNodeId ?? selectedNodeId;
+
+  const visibleRelationEdges = useMemo(
+    () => prepareVisibleRelationEdges(tree, layout, activeFocusId, showAllRelations),
+    [tree, layout, activeFocusId, showAllRelations],
+  );
 
   const connectedNodeIds = useMemo(() => {
     const set = new Set<string>();
@@ -334,12 +361,16 @@ export function FeatureMindMap({
       if (edge.sourceId === activeFocusId) set.add(edge.targetId);
       if (edge.targetId === activeFocusId) set.add(edge.sourceId);
     }
+    for (const edge of visibleRelationEdges) {
+      if (edge.sourceId === activeFocusId) set.add(edge.targetId);
+      if (edge.targetId === activeFocusId) set.add(edge.sourceId);
+    }
     for (const edge of layout.hierarchyEdges) {
       if (edge.sourceId === activeFocusId) set.add(edge.targetId);
       if (edge.targetId === activeFocusId) set.add(edge.sourceId);
     }
     return set;
-  }, [activeFocusId, layout.relationEdges, layout.hierarchyEdges]);
+  }, [activeFocusId, layout.relationEdges, visibleRelationEdges, layout.hierarchyEdges]);
 
   const toggleExpand = useCallback((nodeId: string) => {
     setExpandedIds((prev) => {
@@ -825,13 +856,13 @@ export function FeatureMindMap({
           <MindMapScene
             layout={layout}
             tree={tree}
+            relationEdges={visibleRelationEdges}
             selectedNodeId={selectedNodeId}
             activeFocusId={activeFocusId}
             connectedNodeIds={connectedNodeIds}
             relationIndex={relationIndex}
             locale={locale}
             missionHeading={missionText(mission, locale)}
-            showAllRelations={showAllRelations}
             onSelectNode={onSelectNode}
             onToggleExpand={toggleExpand}
             onHoverNode={setHoveredNodeId}
@@ -839,11 +870,11 @@ export function FeatureMindMap({
         </div>
 
         {(narrowed || focusSummary) && (
-          <div className="pointer-events-none absolute bottom-3 left-3 flex flex-col items-start gap-1.5">
+          <div className="pointer-events-none absolute top-3 left-3 z-10 flex max-w-[calc(100%-1.5rem)] flex-col items-start gap-1.5 sm:max-w-[calc(100%-26rem)]">
             {focusSummary && (
               <div
                 data-mindmap-focus-summary="true"
-                className="tnum rounded-chip border border-surface-border bg-surface/95 px-2.5 py-1 text-micro text-foreground shadow-card"
+                className="tnum max-w-full truncate rounded-chip border border-surface-border bg-surface/95 px-2.5 py-1 text-micro text-foreground shadow-card"
               >
                 <span className="font-medium">{focusSummary.title}</span>
                 <span className="text-muted-foreground">
@@ -930,31 +961,30 @@ export function FeatureMindMap({
 const MindMapScene = memo(function MindMapScene({
   layout,
   tree,
+  relationEdges,
   selectedNodeId,
   activeFocusId,
   connectedNodeIds,
   relationIndex,
   locale,
   missionHeading,
-  showAllRelations,
   onSelectNode,
   onToggleExpand,
   onHoverNode,
 }: {
   layout: MindMapLayout;
   tree: FeatureMindMapTree;
+  relationEdges: readonly MindMapRelationEdge[];
   selectedNodeId: string | null;
   activeFocusId: string | null;
   connectedNodeIds: ReadonlySet<string>;
   relationIndex: RelationIndex;
   locale: FeatureLocale;
   missionHeading: string;
-  showAllRelations: boolean;
   onSelectNode: (nodeId: string) => void;
   onToggleExpand: (nodeId: string) => void;
   onHoverNode: (nodeId: string | null) => void;
 }) {
-  const relationEdges = focusedRelationEdges(layout.relationEdges, activeFocusId, showAllRelations);
   const visibleLabelIds = useMemo(
     () => selectVisibleRelationLabels(relationEdges, activeFocusId),
     [relationEdges, activeFocusId],
@@ -1061,11 +1091,22 @@ function RelationArc({
     isIncoming && !isOutgoing,
   );
   const dimmed = activeFocusId !== null && !connected;
-  const labelText = edge.label ? `${kindLabel}: ${edge.label}` : kindLabel;
+  const labelText =
+    edge.bundleCount && edge.bundleCount > 1
+      ? `${kindLabel} ×${edge.bundleCount}`
+      : edge.label
+        ? `${kindLabel}: ${edge.label}`
+        : kindLabel;
+  const shownLabel = labelText.length > 30 ? `${labelText.slice(0, 29)}…` : labelText;
+  let textPx = 0;
+  for (const ch of shownLabel) {
+    textPx += ch.charCodeAt(0) > 0xff ? 11 : 6.4;
+  }
+  const pillWidth = Math.min(220, Math.max(40, Math.ceil(textPx) + 18));
   const dashArray = isIncoming && !isOutgoing ? (meta.dashArray ?? "4 3") : meta.dashArray;
 
   return (
-    <g opacity={dimmed ? 0.08 : connected ? (isOutgoing ? 0.96 : 0.78) : 0.22}>
+    <g opacity={dimmed ? 0.08 : connected ? (isOutgoing ? 0.96 : 0.78) : 0.2}>
       <path
         d={edge.path}
         fill="none"
@@ -1077,9 +1118,9 @@ function RelationArc({
       {connected && showLabel && (
         <g transform={`translate(${edge.labelX}, ${edge.labelY})`}>
           <rect
-            x={-Math.min(110, labelText.length * 3.4 + 10)}
+            x={-pillWidth / 2}
             y={-10}
-            width={Math.min(220, labelText.length * 6.8 + 20)}
+            width={pillWidth}
             height={19}
             rx={6}
             fill="var(--surface)"
@@ -1093,7 +1134,7 @@ function RelationArc({
             fontSize="10.5"
             fontFamily="var(--font-sans)"
           >
-            {labelText.length > 30 ? `${labelText.slice(0, 29)}…` : labelText}
+            {shownLabel}
           </text>
         </g>
       )}
@@ -1349,31 +1390,33 @@ function MindMapNodeCard({
                 {displayTitle}
               </span>
             </div>
-            <div className="flex items-center gap-2 text-micro text-muted-foreground">
-              <StateMiniBar counts={node.stateCounts} total={node.totalFeatures} />
-              <span className="tnum font-medium">
-                {tr(locale, `${node.totalFeatures} 项`, `${node.totalFeatures}`)}
-              </span>
-              {node.totalFiles > 0 && (
-                <span className="tnum inline-flex items-center gap-0.5 text-faint-foreground">
-                  <FileCode size={10} aria-hidden="true" />
-                  {node.totalFiles}
+            <div className="flex flex-col gap-1 text-micro text-muted-foreground">
+              <div className="flex items-center gap-2">
+                <StateMiniBar counts={node.stateCounts} total={node.totalFeatures} />
+                <span className="tnum font-medium">
+                  {tr(locale, `${node.totalFeatures} 项能力`, `${node.totalFeatures} capabilities`)}
                 </span>
-              )}
-              <span className="ml-auto flex items-center gap-1.5">
+                {node.totalFiles > 0 && (
+                  <span className="tnum ml-auto inline-flex items-center gap-0.5 text-faint-foreground">
+                    <FileCode size={10} aria-hidden="true" />
+                    {node.totalFiles}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
                 {STATES.map((state) =>
                   node.stateCounts[state] > 0 ? (
                     <span
                       key={state}
                       title={`${node.stateCounts[state]} ${stateLabel(state, locale)}`}
-                      className="tnum inline-flex items-center gap-0.5"
+                      className="tnum inline-flex items-center gap-1"
                     >
                       <span className={cx("size-1.5 rounded-full", STATE_INFO[state].dot)} />
                       {node.stateCounts[state]}
                     </span>
                   ) : null,
                 )}
-              </span>
+              </div>
             </div>
           </>
         )}
