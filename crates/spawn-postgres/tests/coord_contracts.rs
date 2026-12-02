@@ -406,3 +406,45 @@ fn a_task_delivered_to_a_remote_node_takes_no_new_contract() {
     store.task_delivered(local, 301).expect("delivered here");
     hold(&store, m, local, &[lease("src/l/", Exclusive)]).expect("a task delivered here takes one");
 }
+
+/// A task sent back from a node's work (AR-5C) takes no contract (22023):
+/// its revision goes to a node too, which seals no handoff, and is never
+/// delivered here, so a contract would strand it.
+#[test]
+fn a_task_sent_back_from_a_remote_node_takes_no_contract() {
+    let (store, schema) = store("coord_remote_revise_contract");
+    let m = mission(&store, "remote revise");
+    let remote = task(&store, m, "r");
+    let worker = store
+        .task_remote_facts(remote)
+        .expect("the facts")
+        .expect("the task");
+    let fence = DeliveryFence {
+        revisions: 0,
+        agent_id: worker["agent_id"].as_str().expect("an agent"),
+        session_id: worker["session_id"].as_str().expect("a session"),
+    };
+    let job = agent_job(remote, m);
+    assert!(
+        store
+            .task_delivered_remote(remote, &fence, &job)
+            .expect("delivered to a node")
+    );
+    assert!(
+        store
+            .task_reported_remote(remote, &job.job_id, "done", &"c".repeat(40))
+            .expect("reported")
+    );
+    store
+        .task_review(remote, false, "tests fail", None)
+        .expect("sent back");
+    let mut client = admin(&schema);
+    let revised = contract(remote, m, SOURCE, 1, &[lease("src/r/", Exclusive)]);
+    let (code, message) = refusal(&contract_on(&mut client, &revised).expect_err("refused"));
+    assert_eq!(code, "22023", "{message}");
+    assert!(
+        message.contains("sent back from a remote node"),
+        "{message}"
+    );
+    assert!(leases_of(&schema, remote).is_empty(), "no lease taken");
+}

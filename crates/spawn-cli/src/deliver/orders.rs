@@ -371,7 +371,7 @@ pub(crate) fn orders(work: &Work, rows: &[Facts], now_ms: i64) -> Vec<Order> {
 /// taken over from a node's work (AR-5C) waits for nothing here: no worker
 /// here ran it, and none is stopped for it.
 pub(super) fn reassign_held(task: &TaskRow, facts: &BTreeMap<&str, &Facts>) -> bool {
-    if task.reassign_from_remote {
+    if task.reassign_from_job.is_some() {
         return false;
     }
     let Ok(Some(Predecessor::Reassign {

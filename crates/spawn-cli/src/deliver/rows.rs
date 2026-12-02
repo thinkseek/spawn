@@ -125,11 +125,11 @@ pub(crate) struct TaskRow {
     /// worker here is neither restarted, stopped nor retired for it.
     #[serde(default)]
     pub(crate) remote_job: Option<String>,
-    /// A reassigned task whose predecessor's latest delivery went to a
-    /// node (AR-5C): no worker here ran that one, so the replacement waits
-    /// for none ([`reassign_held`](super::orders::reassign_held)).
+    /// A reassigned task's predecessor's agent job, when that task's latest
+    /// delivery went to a node (AR-5C): no worker here ran it, so the
+    /// replacement waits for none ([`reassign_held`](super::orders::reassign_held)).
     #[serde(default)]
-    pub(crate) reassign_from_remote: bool,
+    pub(crate) reassign_from_job: Option<String>,
 }
 
 /// A resident of the roster (objective 239): its state and pool.

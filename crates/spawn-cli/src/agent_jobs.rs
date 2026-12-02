@@ -56,12 +56,12 @@ use spawn_core::node_proto::result::{
 use spawn_core::port::StoreError;
 use spawn_postgres::{
     DeliveryFence, FaultNext, NodeReturn, PostgresStore, Publication, RemoteAgentCompleted,
-    RemoteJobKind, RemoteJobSpec,
+    RemoteJobKind, RemoteJobSpec, Reservation, ReturnWriter,
 };
 
 use crate::Flags;
 use crate::integrate::{AgentResultUnread, AgentResults};
-use crate::push::Pushed;
+use crate::push::{Pushed, TimedOut};
 
 /// The engine a remote agent runs unless `--engine` names another.
 pub(crate) const DEFAULT_ENGINE: &str = "claude";
@@ -348,9 +348,16 @@ impl TaskFacts {
     }
 }
 
+/// What stands for the middle of a review note cut to the prompt's bound
+/// ([`bounded_note`]).
+const NOTE_CUT: &str = "\n[... review note truncated to fit remote prompt budget ...]\n";
+
 /// Task `task`'s brief as its remote session's prompt ([`prompt`], within
 /// its bound): a task sent back carries the review that sent it back, as a
-/// worker here is told it, and finds its earlier work on its branch.
+/// worker here is told it, and finds its earlier work on its branch. The
+/// brief is never cut (one too long fails, named); the review takes what
+/// is left of the bound, cut in the middle when longer ([`bounded_note`]):
+/// a gate's traceback keeps its first diagnosis and its last summary.
 fn task_prompt(task: i64, facts: &TaskFacts) -> Result<String, String> {
     if facts.state != "revise" {
         return prompt(&facts.brief);
@@ -361,11 +368,37 @@ fn task_prompt(task: i64, facts: &TaskFacts) -> Result<String, String> {
         .map(str::trim)
         .filter(|note| !note.is_empty())
         .unwrap_or("see the review");
-    prompt(&format!(
-        "{}\n\nTask #{task} was sent back by the supervisor: {note}\nFix it: your earlier work \
-         is on your branch, where this session starts.",
-        facts.brief.trim_end()
-    ))
+    let compose = |note: &str| {
+        format!(
+            "{}\n\nTask #{task} was sent back by the supervisor: {note}\nFix it: your earlier \
+             work is on your branch, where this session starts.",
+            facts.brief.trim_end()
+        )
+    };
+    let bare = prompt(&compose(""))?;
+    prompt(&compose(&bounded_note(note, MAX_PROMPT_BYTES - bare.len())))
+}
+
+/// `note` within `room` bytes: whole when it fits; otherwise about the
+/// first three fifths of what [`NOTE_CUT`] leaves and the last two fifths,
+/// each cut on a character's boundary, around [`NOTE_CUT`]; nothing when
+/// not even that fits.
+fn bounded_note(note: &str, room: usize) -> String {
+    if note.len() <= room {
+        return note.to_string();
+    }
+    let Some(kept) = room.checked_sub(NOTE_CUT.len()) else {
+        return String::new();
+    };
+    let mut head = kept * 3 / 5;
+    while !note.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = note.len() - (kept - head);
+    while !note.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}{NOTE_CUT}{}", &note[..head], &note[tail..])
 }
 
 /// `spawn task remote`: deliver `remote.task` to an agent on a node, with
@@ -420,7 +453,7 @@ pub(crate) fn dispatch(
         return Err(format!(
             "task {task} was not delivered: it is no longer assigned or sent back as it was read \
              (a review or a reassign came meanwhile), or a delivery to its session on this host is \
-             under way"
+             under way, or a command of that session here is still outstanding"
         ));
     }
     Ok(json!({
@@ -659,13 +692,16 @@ pub(crate) fn collect(
             // Completed, its result lost (the gateway writes it before the
             // ledger completes the job): the node's, never waited for.
             // Unless the spool went away since it was looked at.
+            // A publication an earlier pass left reserved is settled first.
             Err(AgentResultUnread::Unreadable(why)) => match results.live() {
-                Ok(()) => fault(
-                    store,
-                    results,
-                    &job,
-                    Failure::node("unreadable_result", why),
-                ),
+                Ok(()) => settle_reserved(store, root, results, &job).unwrap_or_else(|| {
+                    fault(
+                        store,
+                        results,
+                        &job,
+                        Failure::node("unreadable_result", why),
+                    )
+                }),
                 Err(spool) => Collected::Later(spool),
             },
         };
@@ -745,7 +781,10 @@ fn collect_one(
         // Read as missing or wrong while the spool went away meanwhile (a
         // mount dropped since it was looked at): its trouble, not the node's.
         Err(Stop::Fault(failure)) => match results.live() {
-            Ok(()) => return fault(store, results, job, failure),
+            Ok(()) => {
+                return settle_reserved(store, root, results, job)
+                    .unwrap_or_else(|| fault(store, results, job, failure));
+            }
             Err(why) => return Collected::Later(why),
         },
     };
@@ -780,7 +819,8 @@ fn collect_one(
     };
     if facts.state != "delivered" || facts.remote_job.as_deref() != Some(job.job_id.as_str()) {
         let why = format!("task {task} is {} and no longer waits for it", facts.state);
-        return valid(store, results, job, Collected::Unclaimed(why));
+        return settle_reserved(store, root, results, job)
+            .unwrap_or_else(|| valid(store, results, job, Collected::Unclaimed(why)));
     }
     let Some(source) = facts.source.as_deref() else {
         let why = format!("task {task}'s mission has no source");
@@ -807,30 +847,106 @@ fn collect_one(
         Err(Stop::Fault(failure)) => return fault(store, results, job, failure),
         Err(Stop::Later(why)) => return Collected::Later(why),
     };
-    report(store, results, job, task, returned, reported)
+    report(store, results, job, task, returned.head, reported)
 }
 
-/// What the report of `returned` came to (`reported`, recorded with its
-/// publication by [`deliver_work`]: only while the task is still delivered
-/// as `job`), then the run judged valid.
+/// A publication of `job`'s return that an earlier pass reserved and left
+/// unsettled (it stopped after its push, or could not tell whether its push
+/// landed), settled before the job is judged another way: its result
+/// missing, or its task moved on. Taken over for this collector first
+/// ([`PostgresStore::remote_return_reserve`]), which another collector's
+/// live hold refuses (a later pass), and which a return no longer current
+/// answers by dropping the reservation (past its hold, of a task moved on).
+/// `None` when there is nothing left to settle, nothing published: no
+/// reservation of the job, dropped, or released now because the branch
+/// does not hold its head. Otherwise what the job came to: recorded with
+/// its report and judged valid when the branch holds the head (the report
+/// itself lost with the result), or a later pass while the branch cannot be
+/// read, the reservation kept.
+fn settle_reserved(
+    store: &PostgresStore,
+    root: &Path,
+    results: &AgentResults,
+    job: &RemoteAgentCompleted,
+) -> Option<Collected> {
+    let task = job.task_id?;
+    let later = |what: &str, error: &dyn std::fmt::Display| {
+        Some(Collected::Later(format!(
+            "{what} task {task}'s publication: {error}"
+        )))
+    };
+    let held = match store.remote_return_reservation(task) {
+        Ok(Some(held)) if held.job_id == job.job_id => held,
+        Ok(_) => return None,
+        Err(error) => return later("read", &error),
+    };
+    let writer = return_writer();
+    match store.remote_return_reserve(task, &job.job_id, job.lease_epoch, &held.head, writer) {
+        Ok(Reservation::Reserved) => {}
+        Ok(Reservation::Stale) => return None,
+        Ok(Reservation::Busy) => return Some(stopped(busy(task))),
+        Err(error) => return later("take over", &error),
+    }
+    let release = || match store.remote_return_release(task, &job.job_id, job.lease_epoch, writer) {
+        Ok(_) => None,
+        Err(error) => later("release", &error),
+    };
+    let facts = match TaskFacts::read(store, task) {
+        Ok(facts) => facts,
+        Err(error) => return Some(Collected::Later(error)),
+    };
+    let Some(source) = facts.source.as_deref() else {
+        return release();
+    };
+    let mirror = match crate::sources::ensure_mirror(root, Some(source)) {
+        Ok(mirror) => mirror,
+        Err(error) => return Some(Collected::Later(error.to_string())),
+    };
+    match branch_holds(&mirror, source, &facts.agent_id, &job.job_id, &held.head) {
+        Ok(true) => {
+            let lost = "(the remote agent's report was lost with its result; its work is on the \
+                        agent's branch)";
+            match record(store, &mirror, job, &facts, &held.head, lost) {
+                Ok(Some(reported)) => Some(report(store, results, job, task, held.head, reported)),
+                Ok(None) => None,
+                Err(stop) => Some(stopped(stop)),
+            }
+        }
+        Ok(false) => release(),
+        Err(unread) => Some(Collected::Later(format!(
+            "spawn/{} unread ({unread}): task {task}'s publication stays reserved",
+            facts.agent_id
+        ))),
+    }
+}
+
+/// A [`Stop`] on the way to a job's settling, as a later pass: the node's
+/// fault is never judged on the way.
+fn stopped(stop: Stop) -> Collected {
+    match stop {
+        Stop::Later(why) => Collected::Later(why),
+        Stop::Fault(failure) => Collected::Later(failure.reason),
+    }
+}
+
+/// What the report of the returned `head` came to (`reported`, recorded
+/// with its publication by [`deliver_work`] or [`settle_reserved`]: only
+/// while the task is still delivered as `job`), then the run judged valid.
 fn report(
     store: &PostgresStore,
     results: &AgentResults,
     job: &RemoteAgentCompleted,
     task: i64,
-    returned: AgentReturn,
+    head: String,
     reported: Result<bool, StoreError>,
 ) -> Collected {
     match reported {
-        Ok(true) => {
-            let head = returned.head;
-            valid(store, results, job, Collected::Reported { task, head })
-        }
+        Ok(true) => valid(store, results, job, Collected::Reported { task, head }),
         Ok(false) => {
             let why = format!(
                 "task {task} took no report: it is no longer delivered as {} (its work is on \
-                 the agent's branch at {})",
-                job.job_id, returned.head
+                 the agent's branch at {head})",
+                job.job_id
             );
             valid(store, results, job, Collected::Unclaimed(why))
         }
@@ -841,8 +957,8 @@ fn report(
         // it before the result goes.
         Err(error) if refused_for_good(&error) => {
             let why = format!(
-                "task {task} refused the report ({error}); the work is on the agent's branch at {}",
-                returned.head
+                "task {task} refused the report ({error}); the work is on the agent's branch at \
+                 {head}"
             );
             match alert_unreported(store, &job.job_id, task, &why) {
                 Ok(()) => valid(store, results, job, Collected::Unclaimed(why)),
@@ -956,17 +1072,21 @@ fn deliver_work(
 }
 
 /// `returned.head` published for the task (`facts`) in three steps, no git
-/// run while a transaction or a lock is held: its publication reserved
-/// ([`PostgresStore::remote_return_reserve`]: the task still delivered as
-/// `job`; a cancel or a reassign waits meanwhile), pushed without force to
-/// `spawn/<agent>` within [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`]
-/// ([`push_head`]), then recorded with its report and the reservation
-/// released ([`PostgresStore::remote_return_commit`]): what the report came
-/// to, or `None` when the task moved on first. A push that failed is
-/// judged by the branch ([`branch_holds`]): holding the head, it is
-/// recorded; not holding it, the reservation is released (the push is
-/// dead, its process group killed and reaped); unread, the reservation is
-/// kept for the next pass, which reserves the same publication again.
+/// run while a transaction or a lock is held: its publication reserved for
+/// this collector ([`PostgresStore::remote_return_reserve`] as
+/// [`return_writer`]: the return still current; a cancel, a reassign, a
+/// close or a retirement waits meanwhile; another collector's live hold
+/// leaves it for a later pass), pushed without force to `spawn/<agent>`
+/// within [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`] ([`push_head`]), then
+/// recorded with its report and the reservation released ([`record`]):
+/// what the report came to, or `None` when the task moved on first. A push
+/// that failed is judged by the branch ([`branch_holds`], [`afterwards`]):
+/// holding the head, it is recorded; not holding it, the reservation is
+/// released when the push is known dead (killed here with all it started,
+/// or refused), and kept when a push to a source elsewhere ran past its
+/// time (that source may take it still); unread, it is kept. A kept
+/// reservation is settled by this collector's next pass, or by another
+/// past its hold.
 fn publish(
     store: &PostgresStore,
     mirror: &Path,
@@ -977,51 +1097,139 @@ fn publish(
     scratch: Option<&str>,
 ) -> Result<Option<Result<bool, StoreError>>, Stop> {
     let agent = facts.agent_id.as_str();
-    let ledger = |what: &str, error: StoreError| {
-        Stop::Later(format!("{what} the return of {}: {error}", job.job_id))
-    };
+    let writer = return_writer();
     let reserved = store
-        .remote_return_reserve(facts.id, &job.job_id, job.lease_epoch, &returned.head)
-        .map_err(|error| ledger("reserve", error))?;
-    if !reserved {
-        return Ok(None);
+        .remote_return_reserve(
+            facts.id,
+            &job.job_id,
+            job.lease_epoch,
+            &returned.head,
+            writer,
+        )
+        .map_err(|error| ledger("reserve", job, &error))?;
+    match reserved {
+        Reservation::Reserved => {}
+        Reservation::Busy => return Err(busy(facts.id)),
+        Reservation::Stale => return Ok(None),
     }
     let release = || {
         store
-            .remote_return_release(facts.id, &job.job_id, job.lease_epoch)
-            .map_err(|error| ledger("release", error))
+            .remote_return_release(facts.id, &job.job_id, job.lease_epoch, writer)
+            .map_err(|error| ledger("release", job, &error))
     };
-    match push_head(mirror, source, job, facts, returned, scratch) {
-        Ok(()) => {}
-        Err(Stop::Fault(failure)) => {
+    let (why, elsewhere) = match push_head(mirror, source, job, facts, returned, scratch) {
+        Ok(()) => return record(store, mirror, job, facts, &returned.head, &returned.report),
+        Err(Unpushed::Stop(Stop::Fault(failure))) => {
             release()?;
             return Err(Stop::Fault(failure));
         }
-        Err(Stop::Later(why)) => {
-            match branch_holds(mirror, source, agent, &job.job_id, &returned.head) {
-                Ok(true) => {}
-                Ok(false) => {
-                    release()?;
-                    return Err(Stop::Later(why));
-                }
-                Err(unread) => {
-                    return Err(Stop::Later(format!(
-                        "{why}; spawn/{agent} unread ({unread}): the publication stays reserved"
-                    )));
-                }
-            }
+        Err(Unpushed::Stop(Stop::Later(why))) => (why, false),
+        Err(Unpushed::TimedOut(why)) => (why, true),
+    };
+    let holds = branch_holds(mirror, source, agent, &job.job_id, &returned.head);
+    match afterwards(elsewhere, &holds) {
+        Afterwards::Record => record(store, mirror, job, facts, &returned.head, &returned.report),
+        Afterwards::Release => {
+            release()?;
+            Err(Stop::Later(why))
         }
+        Afterwards::Keep => Err(Stop::Later(match holds {
+            Err(unread) => {
+                format!("{why}; spawn/{agent} unread ({unread}): the publication stays reserved")
+            }
+            Ok(_) => format!(
+                "{why}; spawn/{agent} does not hold it yet, and {source} may take it still: the \
+                 publication stays reserved"
+            ),
+        })),
     }
+}
+
+/// What a publication whose push did not land comes to by the source's
+/// branch (`holds`, [`branch_holds`]): recorded when the branch holds the
+/// head; released when it does not and the push is known dead (killed here
+/// with everything it started, or failed); kept when the branch is unread,
+/// or when the push went to a source `elsewhere` (ssh, https) and ran past
+/// its time, since that source may take what it was sent still.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Afterwards {
+    Record,
+    Release,
+    Keep,
+}
+
+/// [`Afterwards`] of a push that did not land.
+fn afterwards(elsewhere: bool, holds: &Result<bool, String>) -> Afterwards {
+    match holds {
+        Ok(true) => Afterwards::Record,
+        Ok(false) if !elsewhere => Afterwards::Release,
+        Ok(false) | Err(_) => Afterwards::Keep,
+    }
+}
+
+/// The ledger's trouble with `what` (reserve, release, record) for `job`'s
+/// return: a later pass.
+fn ledger(what: &str, job: &RemoteAgentCompleted, error: &StoreError) -> Stop {
+    Stop::Later(format!("{what} the return of {}: {error}", job.job_id))
+}
+
+/// Another collector's live hold on task `task`'s publication: a later pass.
+fn busy(task: i64) -> Stop {
+    Stop::Later(format!(
+        "another collector is publishing task {task}'s return: settled once its hold ends"
+    ))
+}
+
+/// This process's hold on the publications it reserves (AR-5C): named by
+/// its pid, fenced by a token of its own (random bytes, besides its pid and
+/// start, so two collectors never share one), held for
+/// [`crate::push::REMOTE_RETURN_HOLD`]. One for the life of the process, so
+/// a pass settles what an earlier pass of the same process left reserved.
+fn return_writer() -> &'static ReturnWriter {
+    static WRITER: std::sync::OnceLock<ReturnWriter> = std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        use std::fmt::Write as _;
+        let pid = std::process::id();
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let mut entropy = [0_u8; 16];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut entropy);
+        let mut fence = format!("{pid}-{started}-");
+        for byte in entropy {
+            let _ = write!(fence, "{byte:02x}");
+        }
+        ReturnWriter {
+            writer: format!("spawn-integrate pid {pid}"),
+            fence,
+            hold: crate::push::REMOTE_RETURN_HOLD,
+        }
+    })
+}
+
+/// `head` (on the agent's branch already) recorded as the agent's
+/// checkpoint with `report` and the task reported, the reservation
+/// released ([`PostgresStore::remote_return_commit`]): what the report
+/// came to, `None` when the return is no longer current, or a later pass
+/// when another collector took the publication over.
+fn record(
+    store: &PostgresStore,
+    mirror: &Path,
+    job: &RemoteAgentCompleted,
+    facts: &TaskFacts,
+    head: &str,
+    report: &str,
+) -> Result<Option<Result<bool, StoreError>>, Stop> {
+    let agent = facts.agent_id.as_str();
     let artifact = ArtifactRef {
         project: crate::integrate::mirror_repo(mirror),
         branch: BranchName::new(agent).map_err(|error| Stop::Later(error.to_string()))?,
-        commit: CommitId::new(returned.head.as_str())
-            .map_err(|error| Stop::Later(error.to_string()))?,
+        commit: CommitId::new(head).map_err(|error| Stop::Later(error.to_string()))?,
     };
-    let text = if returned.report.trim().is_empty() {
+    let text = if report.trim().is_empty() {
         "(the remote agent wrote no report)"
     } else {
-        returned.report.as_str()
+        report
     };
     let committed = store
         .remote_return_commit(NodeReturn {
@@ -1032,12 +1240,14 @@ fn publish(
             lease_epoch: job.lease_epoch,
             artifact,
             report: text,
+            writer: return_writer(),
         })
-        .map_err(|error| ledger("record", error))?;
-    Ok(match committed {
-        Publication::Stale => None,
-        Publication::Recorded(reported) => Some(reported),
-    })
+        .map_err(|error| ledger("record", job, &error))?;
+    match committed {
+        Publication::Stale => Ok(None),
+        Publication::Busy => Err(busy(facts.id)),
+        Publication::Recorded(reported) => Ok(Some(reported)),
+    }
 }
 
 /// Whether `head` is work on `base` in `mirror`: a commit (never a tag,
@@ -1092,12 +1302,25 @@ pub(crate) fn is_ancestor(mirror: &str, ancestor: &str, of: &str) -> Result<bool
     }
 }
 
+/// Why a returned head was not pushed ([`push_head`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unpushed {
+    /// The node's fault, or the integrator's own trouble, as [`Stop`] says.
+    Stop(Stop),
+    /// A push to a source elsewhere (ssh, https) ran past its time and was
+    /// killed here: that source may take what it was sent still, so only
+    /// its branch tells, and a branch without the head proves nothing yet.
+    TimedOut(String),
+}
+
 /// `returned.head` pushed without force to the source's `spawn/<agent>`,
-/// within [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`] (past it the push is
-/// killed and reaped: a failure, a later pass). A refusal is no refusal when the branch holds the head already (a pass
-/// that pushed it and stopped before its judgement); otherwise the branch
-/// moved on, and the job is dead-lettered with its work kept in the mirror
-/// at `scratch` for a person.
+/// within [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`]: past it the push is
+/// killed and reaped, a later pass; to a source elsewhere it is
+/// [`Unpushed::TimedOut`] ([`may_land_after_timeout`]). A refusal is no
+/// refusal when the branch holds the head already (a pass that pushed it
+/// and stopped before its judgement); otherwise the branch moved on, and
+/// the job is dead-lettered with its work kept in the mirror at `scratch`
+/// for a person.
 fn push_head(
     mirror: &Path,
     source: &str,
@@ -1105,7 +1328,7 @@ fn push_head(
     facts: &TaskFacts,
     returned: &AgentReturn,
     scratch: Option<&str>,
-) -> Result<(), Stop> {
+) -> Result<(), Unpushed> {
     let agent = facts.agent_id.as_str();
     let pushed = crate::push::push_commit_bounded(
         mirror,
@@ -1114,26 +1337,40 @@ fn push_head(
         agent,
         crate::push::REMOTE_RETURN_PUSH_TIMEOUT,
     );
+    let later = |why: String| Unpushed::Stop(Stop::Later(why));
     match pushed {
-        Pushed::Done => Ok(()),
-        Pushed::Rejected(why) => {
+        Ok(Pushed::Done) => Ok(()),
+        Ok(Pushed::Rejected(why)) => {
             match branch_holds(mirror, source, agent, &job.job_id, &returned.head) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 // The branch not read: nothing known against the work.
-                Err(error) => return Err(Stop::Later(error)),
+                Err(error) => return Err(later(error)),
             }
             let kept = scratch.unwrap_or("its base");
-            Err(Stop::Fault(Failure::dead(
+            Err(Unpushed::Stop(Stop::Fault(Failure::dead(
                 "non_fast_forward",
                 format!(
                     "spawn/{agent} refused {} ({why}); kept at {kept}",
                     returned.head
                 ),
-            )))
+            ))))
         }
-        Pushed::Failed(why) => Err(Stop::Later(format!("push to {source}: {why}"))),
+        Ok(Pushed::Failed(why)) => Err(later(format!("push to {source}: {why}"))),
+        Err(TimedOut(why)) if may_land_after_timeout(source) => {
+            Err(Unpushed::TimedOut(format!("push to {source}: {why}")))
+        }
+        Err(TimedOut(why)) => Err(later(format!("push to {source}: {why}"))),
     }
+}
+
+/// Whether a push to `source` killed past its time may land all the same:
+/// a source elsewhere (an ssh or https URL, ssh's `user@host:path`) runs
+/// its own receiving side, which the kill never reaches; a directory on
+/// this host is pushed by a `receive-pack` in the push's own process
+/// group, killed and reaped with it.
+fn may_land_after_timeout(source: &str) -> bool {
+    !source.starts_with('/')
 }
 
 /// Whether the source's `spawn/<agent>` holds `head` (at it, or behind
@@ -1393,8 +1630,10 @@ const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 /// pack cut short or corrupt. Matched without case, against git's words
 /// alone (the caller removes the paths it named, which a job id could make
 /// look like one). Not `index-pack died` or `failed`: git says so of any
-/// index-pack that ended, its host's trouble included.
-const BUNDLE_DEFECTS: [&str; 31] = [
+/// index-pack that ended, its host's trouble included. A pack's version is
+/// matched only in git's own sentences ([`PACK_VERSION_DEFECT`]), never as
+/// the bare words a configuration key could hold.
+const BUNDLE_DEFECTS: [&str; 33] = [
     "does not look like a v2 or v3 bundle file",
     "does not look like a git bundle",
     "is not a git bundle",
@@ -1408,7 +1647,9 @@ const BUNDLE_DEFECTS: [&str; 31] = [
     "unexpected EOF",
     "premature end of pack file",
     "pack signature mismatch",
-    "pack version",
+    "cannot handle pack version",
+    "unknown pack file version",
+    "packfile version",
     "serious inflate inconsistency",
     "unknown capability",
     "unrecognized bundle hash algorithm",
@@ -1429,10 +1670,11 @@ const BUNDLE_DEFECTS: [&str; 31] = [
 ];
 
 /// What git says when this host failed it, whatever else it says: a full,
-/// read-only or refused disk, an I/O error, no file or memory left. Matched
+/// read-only or refused disk, an I/O error, no file or memory left, a
+/// configuration it could not read. Matched
 /// without case, before [`BUNDLE_DEFECTS`]: a write that failed cuts the
 /// pack short too.
-const HOST_ERRORS: [&str; 10] = [
+const HOST_ERRORS: [&str; 12] = [
     "no space left on device",
     "disk quota exceeded",
     "read-only file system",
@@ -1443,10 +1685,16 @@ const HOST_ERRORS: [&str; 10] = [
     "cannot write",
     "too many open files",
     "cannot allocate memory",
+    "unable to parse command-line config",
+    "invalid key:",
 ];
 
+/// git's index-pack on a pack of a version it does not read
+/// (`pack version <n> unsupported`): both words on one line.
+const PACK_VERSION_DEFECT: (&str, &str) = ("pack version", "unsupported");
+
 /// Whether git's `error` says the bundle's own data is unsound
-/// ([`BUNDLE_DEFECTS`]) and nothing of this host's failing
+/// ([`BUNDLE_DEFECTS`], [`PACK_VERSION_DEFECT`]) and nothing of this host's failing
 /// ([`HOST_ERRORS`]): only then is a refusal the node's. Anything else (a
 /// full or read-only disk, a permission, a hook, a lock) is this host's.
 fn is_bundle_defect(error: &str) -> bool {
@@ -1455,7 +1703,11 @@ fn is_bundle_defect(error: &str) -> bool {
         list.iter()
             .any(|words| error.contains(&words.to_lowercase()))
     };
-    !says(&HOST_ERRORS) && says(&BUNDLE_DEFECTS)
+    let (pack, version) = PACK_VERSION_DEFECT;
+    let pack_version = error
+        .lines()
+        .any(|line| line.contains(pack) && line.contains(version));
+    !says(&HOST_ERRORS) && (says(&BUNDLE_DEFECTS) || pack_version)
 }
 
 /// A throwaway bare repository under `probes` that borrows a mirror's

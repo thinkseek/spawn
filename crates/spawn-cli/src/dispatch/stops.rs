@@ -11,7 +11,9 @@
 //! command queue ([`Facts::stops`]), and while the latest one failed:
 //!
 //! - it sends the same action again under a key of its own
-//!   (`stop-<execution>-retry-<n>`), once the wait after that failure is
+//!   (`stop-<execution>-retry-<n>`; a pause's keeps its prefix,
+//!   `pause-stop-<execution>-retry-<n>`, so a session serving a node is
+//!   sent no retry of a pause it was never sent), once the wait after that failure is
 //!   over (a minute, doubling: [`crate::deliver::retry_wait_ms`]), up to
 //!   [`DELIVERY_RETRIES`] times. A failed Stop changed nothing on the
 //!   worker, so a retry does not wait for a fresh judgement of it: the
@@ -114,11 +116,12 @@ pub(super) fn pursue(facts: &Facts, now_ms: i64) -> Decision {
     } else {
         CommandAction::Stop
     };
-    Decision::Act(Order::to(
-        facts,
-        format!("stop-{execution}-retry-{failures}"),
-        action,
-    ))
+    let key = if first.key.starts_with("pause-") {
+        format!("pause-stop-{execution}-retry-{failures}")
+    } else {
+        format!("stop-{execution}-retry-{failures}")
+    };
+    Decision::Act(Order::to(facts, key, action))
 }
 
 /// When the dispatcher's next step is due for a failed Stop: the wait after

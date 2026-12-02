@@ -7,7 +7,7 @@
 //! in a schema of its own.
 
 use serde_json::{Value, json};
-use spawn_core::command::{CommandAction, Submission};
+use spawn_core::command::{CommandAction, Outcome, Submission};
 use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
 use spawn_core::id::{AgentId, BranchName, CommitId, IdempotencyKey, Principal, SessionId};
 use spawn_core::port::{CommandQueue, EventLog};
@@ -79,8 +79,16 @@ fn delivered(store: &PostgresStore, mission: i64, brief: &str) -> i64 {
     task
 }
 
-/// The resident's task, delivered to a node as agent job `job` (AR-5C).
+/// The resident's task, delivered to a node as agent job `job` (AR-5C),
+/// once its session's earlier commands here were typed: a node takes no
+/// task while a command of its session is outstanding.
 fn delivered_remote(store: &PostgresStore, mission: i64, brief: &str, job: &str) -> i64 {
+    while let Some(claimed) = store
+        .claim("typist", std::time::Duration::from_mins(1))
+        .expect("claim")
+    {
+        store.finish(&claimed, &Outcome::Succeeded).expect("typed");
+    }
     let task = store
         .task_assign(mission, "resident", "core", brief, "default")
         .expect("assign");
