@@ -109,8 +109,8 @@ jobs:
           # SHA is already present locally and no extra `git fetch` is needed.
           case "$EVENT_NAME" in
             pull_request)
-              # Direct base..head diff is exactly the PR's introduced changes.
-              git diff --check "$PR_BASE_SHA..$PR_HEAD_SHA"
+              # Three-dot base...head diff checks only changes introduced by the PR branch.
+              git diff --check "$PR_BASE_SHA...$PR_HEAD_SHA"
               ;;
             push)
               if [[ "$PUSH_BEFORE" =~ ^0+$ ]]; then
