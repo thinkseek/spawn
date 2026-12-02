@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use spawn_postgres::ActiveRemoteJobRefs;
+use spawn_postgres::{ActiveRemoteJobRefs, NodeRelease};
 
 use super::paths::{
     age_exceeds, age_within, canonical_real_dir, max_dir_mtime_no_follow, remove_verified_entry,
@@ -49,6 +49,18 @@ pub(super) fn protect_registry_manifest(
     };
     collect_digests_from_text(&raw, protected);
     Ok(true)
+}
+
+/// Keep every content-addressed blob referenced by the active fleet release
+/// ledger row (Issue #350): the staged `spawn-node-linux-*` binaries live at
+/// `sha256/<shard>/<hex>` and their asset values are already the exact
+/// `sha256:<64hex>` protected-set keys `prune_artifact_blobs` compares.
+/// A release that is armed but whose blobs were somehow missing must not be
+/// GC'd into a broken offer; the owner republishes to restage.
+pub(super) fn protect_node_release(release: &NodeRelease, protected: &mut BTreeSet<String>) {
+    for digest in release.asset_digests() {
+        protected.insert(digest.to_string());
+    }
 }
 
 pub(super) struct ArtifactSweepCtx<'a> {

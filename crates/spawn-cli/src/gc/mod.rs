@@ -29,7 +29,7 @@ use host::{HostFacts, Mounts, sweep_host};
 use options::{GcOptions, GcScope, parse_args, resolve_optional_dir};
 use releases::sweep_releases;
 use report::{ArtifactGcOutcome, GcReport, ReleaseGcOutcome, print_human_report};
-use spawn_postgres::GcSweepOutcome;
+use spawn_postgres::{GcSweepOutcome, NodeRelease};
 
 use crate::config::open_store;
 
@@ -99,6 +99,10 @@ fn standard_sweeps(
     warnings: &mut Vec<String>,
 ) -> Result<(Option<GcSweepOutcome>, ReleaseGcOutcome, ArtifactGcOutcome), String> {
     let db_only = matches!(options.scope, GcScope::DbOnly);
+    // The active fleet release (Issue #350) adds its staged node binaries to
+    // the blob protected set. A read failure degrades to the job-refs and
+    // manifest protection rather than failing the whole GC run.
+    let mut node_release: Option<NodeRelease> = None;
     let (db_outcome, active_refs, artifact_skip_fallback) = if matches!(
         options.scope,
         GcScope::DiskOnly
@@ -113,6 +117,12 @@ fn standard_sweeps(
         if db_only {
             (Some(sweep), None, Some("db_only_mode".to_string()))
         } else {
+            match store.node_release() {
+                Ok(release) => node_release = release,
+                Err(err) => warnings.push(format!(
+                    "failed to read active node release; release blobs rely on other protection: {err}"
+                )),
+            }
             match store.active_remote_job_refs() {
                 Ok(refs) => (Some(sweep), Some(refs), None),
                 Err(err) => {
@@ -156,6 +166,7 @@ fn standard_sweeps(
             options.artifact_retention_days,
             options.apply,
             active_refs.as_ref(),
+            node_release.as_ref(),
             now,
             warnings,
         )?

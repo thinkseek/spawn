@@ -144,10 +144,10 @@ A node coalesces edges closer than 500 ms into one beat. Leases follow the datab
 
 ### 3.1 Heartbeat
 
-The request (at most 4096 bytes) contains `v`, `cell_id`, `state` (`idle|active|draining`), `spec_sha256`, `capacities` (pool → `{free,total}`), `tmpfs_budget_mb`, `leases` (`{job_id, lease_epoch, phase?, elapsed_s?}`), `lease_results_pending`, `warm_bases` (at most 4), optionally `load1_milli` and `mem_available_mb`, and `edge` (`boot|timer|slot_free|completed|grant|sync`).
+The request (at most 4096 bytes) contains `v`, `cell_id`, `state` (`idle|active|draining`), `spec_sha256`, `capacities` (pool → `{free,total}`), `tmpfs_budget_mb`, `leases` (`{job_id, lease_epoch, phase?, elapsed_s?}`), `lease_results_pending`, `warm_bases` (at most 4), optionally `load1_milli`, `mem_available_mb`, `build_sha` (the daemon's embedded commit, 7–64 lowercase hex) and `node_version`, and `edge` (`boot|timer|slot_free|completed|grant|sync`). A beat may also carry the optional `upgrade` progress block described in [§3.1.1](#node-auto-upgrade-offer-and-progress-issue-350).
 A beat over 4 KB drops the leases' `phase` and `elapsed_s` first; one that still does not fit is refused locally.
 
-The answer (`200`, signed) contains `v`, `server_time_ms`, `next_beat_ms`, `lease_ttl_s`, `need_spec`, `need_sync`, `renewed`, `fenced` (`{job_id, lease_epoch, reason}`), `acked_results`, `grants` (at most 2) and `drain`.
+The answer (`200`, signed) contains `v`, `server_time_ms`, `next_beat_ms`, `lease_ttl_s`, `need_spec`, `need_sync`, `renewed`, `fenced` (`{job_id, lease_epoch, reason}`), `acked_results`, `grants` (at most 2) and `drain`. It may additionally carry the optional `release` offer object described in [§3.1.1](#node-auto-upgrade-offer-and-progress-issue-350); older nodes ignore the unknown key, and a missing key means no offer.
 
 A new boot counter fences every lease of the old boot at once. A lease granted earlier but missing from a later beat was never received, so it is given back along with its attempt (`grant_lost`).
 
@@ -164,6 +164,26 @@ spawn-node-grant-v1
 On the wire a grant is `{"grant":"<b64u bytes>","sig":"<b64u>"}`, at most 8 KiB of grant.
 The node verifies the signature, then parses those same bytes. It refuses a grant for another node, an expired one, or one whose `env` names a variable the node sets itself (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`).
 The gateway drops a lease whose grant cannot be built, and logs it. The node never holds that lease, so its next beat gives it back.
+
+#### Node auto-upgrade offer and progress (Issue #350)
+
+The control plane owns a singleton fleet release row (`spawn_node_release`, written only by the owner-only `spawn node release <tag> [--dir <path>] [--build-sha <sha>]` / `spawn node release off`; the gateway role never holds the setter). A publish stages each canonical node binary as a content-addressed blob under `SPAWN_NODE_ARTIFACTS/sha256/<2-hex shard>/<64-hex>` (atomic temp-file + fsync + rename, exact SHA-256 verified) and records `seq` (monotonic, never reused even after `off`), `tag` (`^v?[A-Za-z0-9._-]{1,64}$` with the optional leading `v` outside the 1–64 body), `build_sha` (7–64 lowercase hex) and `assets` (`{"linux/amd64":"sha256:<64 hex>", "linux/arm64":"sha256:<64 hex>"}`, at most 16 entries). GC keeps every release asset digest alongside active-job digests and `registry-manifest.json`.
+
+The signed heartbeat answer carries an optional `release` object with exactly that shape (`seq`, `tag`, `build_sha`, `assets`), copied by the gateway from the ledger answer and strictly validated by `Release::validate`; the key is `skip_serializing_if`-omitted when no offer applies, so the frozen golden `heartbeat.resp.json` is byte-identical. The ledger's `spawn_node_gw_beat` adds `release` to the answer **only when all** hold:
+
+1. an active release row exists and its `assets` has an entry for the node's platform, derived from `spec->'labels'` via `spawn_node_platform` (canonical `linux/amd64` / `linux/arm64`);
+2. the node's latest beat reported `build_sha` differs from the release `build_sha` under `spawn_build_sha_same`: both are 7–64 lowercase hex and they are equal or a prefix of one another in either direction (so a daemon reporting a 12-char prefix still counts as the target build);
+3. no node's latest beat reports `upgrade.state = "upgrading"` — the fleet upgrades strictly one node at a time;
+4. no node's latest beat reports `upgrade.state = "rolled_back"` for this release's `seq` (a rollback of the active release pauses the offer until the owner republishes a new seq).
+
+A beat may carry an optional `upgrade` block reporting the node's own progress:
+
+```json
+{ "seq": 7, "state": "upgrading", "build_sha": "0123456789abcdef0123456789abcdef01234567" }
+{ "seq": 7, "state": "rolled_back", "build_sha": "0123456789abcdef0123456789abcdef01234567", "reason": "no_beat" }
+```
+
+`seq` is `1..=9007199254740991` (`2^53 - 1`); `state` is the closed vocabulary `upgrading|rolled_back` (snake_case on the wire); `build_sha` follows the same 7–64 lowercase-hex grammar; `reason` is one of the closed words `fetch_failed|verify_failed|crash_loop|no_beat` and is **required** for `rolled_back` (optional for `upgrading`). The gateway validates the block with `Upgrade::validate` and the ledger's `spawn_node_beat_valid` applies the same grammar; a malformed block is dropped from the projection rather than failing the beat. The control plane derives one closed rollout verdict per node for `spawn node list`, `/api/nodes`, `/api/hardware` and the Web UI, with the exact wording `current`, `upgrading to <tag>` (for a stale-seq upgrading block whose seq is not the active release's, the target's 12-hex prefix names it), `rolled back from <tag>: <reason>` where the reasons read `fetch failed`, `verify failed`, `crash loop` and `no beat within 120 s`, and `behind`. Stale blocks for older monotonic seqs do not dominate the active release: a stale `rolled_back` (or one missing its reason) falls through to the build-prefix comparison.
 
 ### 3.2 Backoff and timeouts
 

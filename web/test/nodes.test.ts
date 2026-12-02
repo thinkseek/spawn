@@ -13,6 +13,9 @@ import {
   powerText,
   powerTone,
   reachText,
+  rolloutOf,
+  rolloutText,
+  rolloutTone,
   shortBuildSha,
   viaText,
 } from "../src/nodes.ts";
@@ -86,6 +89,7 @@ test("the server's nodes become rows by name, each with its state and sample as 
       schedulable: null,
       build_sha: null,
       node_version: null,
+      rollout: null,
     },
     {
       name: "runner",
@@ -117,6 +121,7 @@ test("the server's nodes become rows by name, each with its state and sample as 
       schedulable: null,
       build_sha: null,
       node_version: null,
+      rollout: null,
     },
   ]);
   assert.deepEqual(normalizeNodes({ nodes: [] }), []);
@@ -445,4 +450,139 @@ test("enrolled v1 nodes from PR #203 /api/nodes normalize state, last_beat_ms, d
   assert.equal(rows["n-lost-drained"]?.effective_drained, true);
 
   assert.equal(rows["n-revoked"], undefined);
+});
+
+test("rolloutOf parses every closed state and rolloutText mirrors the Rust contract", () => {
+  const target = "0123456789abcdef0123456789abcdef01234567";
+
+  const current = rolloutOf({ state: "current", tag: "v0.8.0", text: "server-text-ignored" });
+  assert.deepEqual(current, { state: "current", tag: "v0.8.0" });
+  assert.equal(rolloutText(current!), "current");
+  assert.equal(rolloutTone(current!), "ok");
+
+  const behind = rolloutOf({ state: "behind", tag: "v0.8.0" });
+  assert.deepEqual(behind, { state: "behind", tag: "v0.8.0" });
+  assert.equal(rolloutText(behind!), "behind");
+  assert.equal(rolloutTone(behind!), "warn");
+
+  const upgradingTag = rolloutOf({
+    state: "upgrading",
+    seq: 7,
+    tag: "v0.8.0",
+    build_sha: target,
+  });
+  assert.deepEqual(upgradingTag, { state: "upgrading", seq: 7, tag: "v0.8.0", build_sha: target });
+  assert.equal(rolloutText(upgradingTag!), "upgrading to v0.8.0");
+  assert.equal(rolloutTone(upgradingTag!), "info");
+
+  // A stale-seq upgrading block has tag null and names the 12-char prefix.
+  const upgradingSha = rolloutOf({
+    state: "upgrading",
+    seq: 4,
+    tag: null,
+    build_sha: target,
+  });
+  assert.equal(rolloutText(upgradingSha!), "upgrading to 0123456789ab");
+
+  const reasons: Array<[string, string]> = [
+    ["fetch_failed", "rolled back from v0.8.0: fetch failed"],
+    ["verify_failed", "rolled back from v0.8.0: verify failed"],
+    ["crash_loop", "rolled back from v0.8.0: crash loop"],
+    ["no_beat", "rolled back from v0.8.0: no beat within 120 s"],
+  ];
+  for (const [reason, expected] of reasons) {
+    const rolledBack = rolloutOf({
+      state: "rolled_back",
+      seq: 2,
+      tag: "v0.8.0",
+      build_sha: target,
+      reason,
+      reason_text: "ignored-server-text",
+    });
+    assert.ok(rolledBack, `expected parse for ${reason}`);
+    assert.equal(rolledBack?.state, "rolled_back");
+    if (rolledBack?.state === "rolled_back") assert.equal(rolledBack.reason, reason);
+    assert.equal(rolloutText(rolledBack!), expected, reason);
+    assert.equal(rolloutTone(rolledBack!), "bad");
+  }
+});
+
+test("rolloutOf fails closed on malformed or unknown projections", () => {
+  const bad = [
+    null,
+    undefined,
+    "current",
+    {},
+    { state: "nope" },
+    { state: "current" },
+    { state: "current", tag: "" },
+    { state: "current", tag: 7 },
+    { state: "upgrading", seq: 0, tag: "v1", build_sha: "0123456789abcdef" },
+    { state: "upgrading", seq: 1.5, tag: "v1", build_sha: "0123456789abcdef" },
+    { state: "upgrading", seq: Number.MAX_SAFE_INTEGER + 1, tag: "v1", build_sha: "0123456789abcdef" },
+    { state: "upgrading", seq: 1, tag: "v1", build_sha: "012345" }, // too short
+    { state: "upgrading", seq: 1, tag: "v1", build_sha: "g".repeat(40) }, // non-hex
+    { state: "upgrading", seq: 1, tag: 0, build_sha: "0123456789abcdef" },
+    { state: "upgrading", seq: 1, tag: "", build_sha: "0123456789abcdef" },
+    { state: "rolled_back", seq: 1, tag: "v1", build_sha: "0123456789abcdef" }, // missing reason
+    {
+      state: "rolled_back",
+      seq: 1,
+      tag: "v1",
+      build_sha: "0123456789abcdef",
+      reason: "timeout",
+    },
+    {
+      state: "rolled_back",
+      seq: 1,
+      tag: "",
+      build_sha: "0123456789abcdef",
+      reason: "no_beat",
+    },
+  ];
+  for (const raw of bad) assert.equal(rolloutOf(raw), null, `should reject ${JSON.stringify(raw)}`);
+});
+
+test("normalizeNodeList carries rollout and mergeNodeRows fills it from the peer", () => {
+  const answer = {
+    nodes: [
+      {
+        name: "a",
+        state: "active",
+        rollout: { state: "current", tag: "v0.8.0" },
+      },
+      {
+        name: "b",
+        state: "active",
+        rollout: {
+          state: "rolled_back",
+          seq: 3,
+          tag: "v0.8.0",
+          build_sha: "0123456789abcdef0123456789abcdef01234567",
+          reason: "no_beat",
+        },
+      },
+      { name: "c", state: "active" },
+    ],
+  };
+  const rows = normalizeNodes(answer);
+  assert.equal(rows[0]?.rollout?.state, "current");
+  assert.equal(rolloutText(rows[0]!.rollout!), "current");
+  assert.equal(rows[1]?.rollout?.state, "rolled_back");
+  assert.equal(rolloutText(rows[1]!.rollout!), "rolled back from v0.8.0: no beat within 120 s");
+  assert.equal(rows[2]?.rollout, null);
+
+  // Primary row lacks rollout; the /api/fleet peer supplies it.
+  const primary = normalizeNodes({ nodes: [{ name: "a", state: "active" }] });
+  const fallback = normalizeNodeList([
+    { name: "a", state: "active", rollout: { state: "behind", tag: "v0.9.0" } },
+  ]);
+  const merged = mergeNodeRows(primary, fallback);
+  assert.equal(merged[0]?.rollout?.state, "behind");
+  assert.equal(rolloutText(merged[0]!.rollout!), "behind");
+
+  // A primary rollout wins over the peer's.
+  const mergedWins = mergeNodeRows(rows, fallback);
+  const a = mergedWins.find((r) => r.name === "a");
+  assert.equal(a?.rollout?.state, "current");
 });

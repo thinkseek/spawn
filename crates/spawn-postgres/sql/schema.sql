@@ -10150,6 +10150,135 @@ begin
     );
 end $$;
 
+-- Issue #350: the control-plane half of fleet node auto-upgrade. Exactly one
+-- ledger row (id = 1) names the active release; no row means release off.
+-- `seq` comes from a monotonic sequence that survives `off` (the row is
+-- deleted on clear), so a stale `rolled_back` beat carrying an old seq can
+-- never halt a later release that reuses a small ordinal. `assets` maps the
+-- spawn-node release's GOOS/GOARCH platform keys (`linux/amd64`,
+-- `linux/arm64` — see thinkseek/spawn-node scripts/build-release.sh) to the
+-- content-addressed digest `sha256:<64 lowercase hex>` staged under
+-- `SPAWN_NODE_ARTIFACTS/sha256/<shard>/<hex>`.
+create sequence if not exists spawn_node_release_seq;
+
+create table if not exists spawn_node_release (
+    id integer primary key check (id = 1),
+    seq bigint not null check (seq >= 1),
+    tag text not null check (tag ~ '^v?[A-Za-z0-9._-]{1,64}$'),
+    build_sha text not null check (build_sha ~ '^[0-9a-f]{7,64}$'),
+    assets jsonb not null default '{}'::jsonb
+        check (jsonb_typeof(assets) = 'object'),
+    updated_at_ms bigint not null default 0
+);
+revoke all on spawn_node_release from public;
+
+-- Owner side (never granted to the gateway): arm the active fleet release.
+-- The CLI stages every asset blob and writes this row LAST, so a failure
+-- while staging leaves the previous release (or no release) active.
+create or replace function spawn_node_set_release(
+    p_tag text, p_build_sha text, p_assets jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_seq bigint;
+    v_key text;
+    v_value text;
+    v_count integer := 0;
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner sets the node release; % may not', session_user
+            using errcode = '42501';
+    end if;
+    if p_tag is null or p_tag !~ '^v?[A-Za-z0-9._-]{1,64}$' then
+        raise exception 'tag must match ^v?[A-Za-z0-9._-]{1,64}$' using errcode = '22023';
+    end if;
+    if p_build_sha is null or p_build_sha !~ '^[0-9a-f]{7,64}$' then
+        raise exception 'build_sha must be 7..64 lowercase hex' using errcode = '22023';
+    end if;
+    if jsonb_typeof(p_assets) is distinct from 'object' then
+        raise exception 'assets must be a JSON object of platform -> sha256:<hex>'
+            using errcode = '22023';
+    end if;
+    for v_key, v_value in select key, value from jsonb_each_text(p_assets) loop
+        v_count := v_count + 1;
+        if v_key !~ '^[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,64}$'
+           or v_value !~ '^sha256:[0-9a-f]{64}$' then
+            raise exception 'asset % must be platform/arch -> sha256:<64 lowercase hex>', v_key
+                using errcode = '22023';
+        end if;
+    end loop;
+    if v_count not between 1 and 16 then
+        raise exception 'assets must contain 1..=16 platform entries (got %)', v_count
+            using errcode = '22023';
+    end if;
+    v_seq := nextval('spawn_node_release_seq');
+    insert into spawn_node_release (id, seq, tag, build_sha, assets, updated_at_ms)
+    values (1, v_seq, p_tag, p_build_sha, p_assets, v_now)
+    on conflict (id) do update
+       set seq = excluded.seq,
+           tag = excluded.tag,
+           build_sha = excluded.build_sha,
+           assets = excluded.assets,
+           updated_at_ms = excluded.updated_at_ms;
+    return jsonb_build_object(
+        'seq', v_seq, 'tag', p_tag, 'build_sha', p_build_sha,
+        'assets', p_assets, 'updated_at_ms', v_now);
+end $$;
+
+-- Owner side: disarm the active release. Idempotent: with no row it returns
+-- cleared = true and seq = null. The monotonic sequence is not reset.
+create or replace function spawn_node_clear_release() returns jsonb
+language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_seq bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner clears the node release; % may not', session_user
+            using errcode = '42501';
+    end if;
+    select seq into v_seq from spawn_node_release where id = 1;
+    delete from spawn_node_release where id = 1;
+    return jsonb_build_object('cleared', true, 'seq', v_seq, 'server_time_ms', v_now);
+end $$;
+
+-- The canonical release platform for a node's spec labels. NodeSpec carries
+-- no arch field; the labels are the same markers spawn-cli's
+-- `known_os`/`known_arch` read (serve/hardware.rs), canonicalized to the
+-- spawn-node release's GOOS/GOARCH keys. Null when no linux/amd64 or
+-- linux/arm64 marker pair is present, so the offer never matches.
+create or replace function spawn_node_platform(p_labels jsonb) returns text
+language sql immutable as $$
+    select case when jsonb_typeof(p_labels) = 'array' then
+        case
+            when exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('linux', 'os:linux'))
+             and exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('amd64', 'x86_64', 'arch:amd64', 'arch:x86_64'))
+                then 'linux/amd64'
+            when exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('linux', 'os:linux'))
+             and exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('arm64', 'aarch64', 'arch:arm64', 'arch:aarch64'))
+                then 'linux/arm64'
+        end
+    end
+$$;
+
+-- Whether a node-reported build SHA is the release target. Both must be
+-- 7..=64 lowercase hex; equality or a prefix in either direction accepts a
+-- short SHA against a full one (mirrors spawn-cli nodes/rollout.rs).
+create or replace function spawn_build_sha_same(p_reported text, p_target text)
+returns boolean language sql immutable as $$
+    select p_reported is not null and p_target is not null
+       and p_reported ~ '^[0-9a-f]{7,64}$' and p_target ~ '^[0-9a-f]{7,64}$'
+       and (p_reported = p_target
+            or p_target like p_reported || '%'
+            or p_reported like p_target || '%')
+$$;
+
 -- AR-5C placement (docs/ar-5b-remote-agent-contract.md §4). Pure helpers
 -- of spawn_node_gw_beat: closed to public, run as their caller's owner.
 
@@ -10289,6 +10418,25 @@ begin
             v_prev := v #>> '{}';
         end loop;
     end if;
+    -- Issue #350: the node's auto-upgrade progress (spawn-node-proto
+    -- `Upgrade`). Absent on older daemons. Strictly closed: one of two
+    -- states, a seq in 1..=2^53-1, a 7..64 lowercase-hex target SHA, and
+    -- the four closed reason words; `rolled_back` must carry a reason.
+    if p_beat ? 'upgrade' then
+        if jsonb_typeof(p_beat -> 'upgrade') is distinct from 'object'
+           or jsonb_typeof(p_beat -> 'upgrade' -> 'seq') is distinct from 'number'
+           or (p_beat -> 'upgrade' ->> 'seq') !~ '^[0-9]{1,16}$'
+           or (p_beat -> 'upgrade' ->> 'seq')::numeric not between 1 and c_max
+           or (p_beat -> 'upgrade' ->> 'state') not in ('upgrading', 'rolled_back')
+           or (p_beat -> 'upgrade' ->> 'build_sha') !~ '^[0-9a-f]{7,64}$'
+           or (p_beat -> 'upgrade' ? 'reason'
+               and (p_beat -> 'upgrade' ->> 'reason') not in
+                   ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat'))
+           or ((p_beat -> 'upgrade' ->> 'state') = 'rolled_back'
+               and not (p_beat -> 'upgrade' ? 'reason')) then
+            return false;
+        end if;
+    end if;
     return true;
 end $$;
 
@@ -10417,6 +10565,7 @@ declare
     v_granted integer := 0;
     v_need_sync jsonb := '{}'::jsonb;
     v_facts jsonb := '[]'::jsonb;
+    v_release jsonb;
 begin
     perform spawn_lock_migrate_shared();
     select coalesce(p.lease_ttl_ms, 30000), coalesce(p.grace_ms, 30000)
@@ -10611,6 +10760,34 @@ begin
            warm_bases = v_warm
      where name = v_n.name;
 
+    -- Issue #350 offer rule, evaluated AFTER this node's beat row is fresh so
+    -- the one-at-a-time and rollback halts see its own just-reported
+    -- `upgrade`. The release is offered only when ALL hold:
+    --   (a) an active release row exists with an asset for this node's
+    --       canonical platform (a node without readable platform never
+    --       matches);
+    --   (b) the node's reported build SHA is not the release target
+    --       (absent/unreadable SHA counts as different: old daemons simply
+    --       ignore the unknown `release` answer key);
+    --   (c) no node's latest beat reports `upgrade.state = upgrading`
+    --       (strictly one upgrade at a time, fleet-wide);
+    --   (d) no node's latest beat reports `rolled_back` for THIS release
+    --       seq (a rollback anywhere halts that release's rollout; a later
+    --       release gets a fresh monotonic seq and can roll out).
+    select jsonb_build_object('seq', r.seq, 'tag', r.tag,
+                              'build_sha', r.build_sha, 'assets', r.assets)
+      into v_release
+      from spawn_node_release r
+     where r.id = 1
+       and r.assets ? spawn_node_platform(v_n.spec -> 'labels')
+       and not spawn_build_sha_same(p_beat ->> 'build_sha', r.build_sha)
+       and not exists (select 1 from spawn_node_state o
+                        where o.beat -> 'upgrade' ->> 'state' = 'upgrading')
+       and not exists (select 1 from spawn_node_state o
+                        where o.beat -> 'upgrade' ->> 'state' = 'rolled_back'
+                          and (o.beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+                          and (o.beat -> 'upgrade' ->> 'seq')::bigint = r.seq);
+
     -- Rows are done: the recorded transitions, under the append lock, last.
     if v_n.lost_recorded then
         v_facts := v_facts || jsonb_build_array(jsonb_build_object(
@@ -10648,7 +10825,12 @@ begin
         'next_beat_ms', 5000,
         'lease_ttl_s', v_ttl_ms / 1000, 'need_spec', v_need_spec, 'need_sync', v_need_sync,
         'renewed', v_renewed, 'fenced', v_fenced, 'acked_results', v_acked,
-        'grants', v_grants, 'drain', v_n.drained);
+        'grants', v_grants, 'drain', v_n.drained)
+        -- Absent key (not a null) when no offer: the golden heartbeat answer
+        -- and old-node parsers stay byte/shape stable.
+        || case when v_release is not null
+                then jsonb_build_object('release', v_release)
+                else '{}'::jsonb end;
 end $$;
 
 -- 3 of 4. POST /node/v1/spec: the node's labels, totals and what it holds.
@@ -11716,6 +11898,9 @@ begin
         'spawn_node_gw_result_preflight(text, text, bigint, text)',
         'spawn_node_gw_agent_events(text, text, text, jsonb)',
         'spawn_node_set_failover_policy(bigint, bigint, bigint)',
+        'spawn_node_set_release(text, text, jsonb)',
+        'spawn_node_clear_release()',
+        'spawn_node_platform(jsonb)', 'spawn_build_sha_same(text, text)',
         'spawn_node_sweep()', 'spawn_node_enroll_token(text, text, bytea, bigint)',
         'spawn_node_admin(text, text)', 'spawn_remote_job_enqueue(jsonb)',
         'spawn_remote_job_take_local(text, bigint)',
@@ -11738,9 +11923,11 @@ begin
         'spawn_node_gw_agent_events(text, text, text, jsonb)'] loop
         execute format('grant execute on function %s to %I', v_function, v_role);
     end loop;
-    revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy from public;
-    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy from %I', v_role);
+    revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy,
+        spawn_node_release from public;
+    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy, spawn_node_release from %I', v_role);
     execute format('grant select on spawn_node_failover_policy to %I', spawn_login_role('spawn_reader'));
+    execute format('grant select on spawn_node_release to %I', spawn_login_role('spawn_reader'));
 end
 $$;
 -- spawn-node v1 ledger: end (PR S1).

@@ -5,10 +5,10 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use spawn_postgres::ActiveRemoteJobRefs;
+use spawn_postgres::{ActiveRemoteJobRefs, NodeRelease};
 
 use super::blobs::{
-    ArtifactSweepCtx, protect_registry_manifest, prune_artifact_blobs,
+    ArtifactSweepCtx, protect_node_release, protect_registry_manifest, prune_artifact_blobs,
     sweep_artifacts_cache_and_tmp,
 };
 use super::paths::{
@@ -76,6 +76,7 @@ fn prune_node_results(
 fn prune_node_artifacts(
     ctx: &ArtifactSweepCtx<'_>,
     artifacts_dir: &Path,
+    release: Option<&NodeRelease>,
     out: &mut ArtifactGcOutcome,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -96,6 +97,9 @@ fn prune_node_artifacts(
         warnings.push("unreadable registry-manifest.json; skipping node-artifacts GC".to_string());
         out.skipped_reason = Some("corrupt_registry_manifest".to_string());
         return Ok(());
+    }
+    if let Some(release) = release {
+        protect_node_release(release, &mut protected);
     }
 
     sweep_artifacts_cache_and_tmp(
@@ -141,12 +145,14 @@ fn prune_node_artifacts(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // sweep inputs are independent and passed positionally by the GC orchestrator/tests
 pub(super) fn sweep_artifacts(
     artifacts_dir: &Path,
     results_dir: &Path,
     artifact_retention_days: u64,
     apply: bool,
     active_refs: Option<&ActiveRemoteJobRefs>,
+    release: Option<&NodeRelease>,
     now: SystemTime,
     warnings: &mut Vec<String>,
 ) -> Result<ArtifactGcOutcome, String> {
@@ -164,7 +170,7 @@ pub(super) fn sweep_artifacts(
     };
     let mut out = ArtifactGcOutcome::default();
     prune_node_results(&ctx, results_dir, &mut out, warnings)?;
-    prune_node_artifacts(&ctx, artifacts_dir, &mut out, warnings)?;
+    prune_node_artifacts(&ctx, artifacts_dir, release, &mut out, warnings)?;
     out.pruned_results.sort();
     out.pruned_artifacts.sort();
     Ok(out)

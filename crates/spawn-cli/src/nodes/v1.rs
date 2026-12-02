@@ -21,8 +21,11 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use spawn_node_proto::PublicKey;
 use spawn_node_proto::enroll::EnrollToken;
-use spawn_postgres::{DEFAULT_NODE_LOST_MS, NodeAction, NodeStatus, NodeV1, PostgresStore};
+use spawn_postgres::{
+    DEFAULT_NODE_LOST_MS, NodeAction, NodeRelease, NodeStatus, NodeV1, PostgresStore,
+};
 
+use super::rollout::{rollout_for, rollout_json, rollout_text};
 use super::{USAGE, name_word, now_ms, open_store, power};
 
 /// An enrollment token's life (the store refuses more than 10 minutes).
@@ -243,8 +246,17 @@ fn is_lost(node: &NodeV1, now: i64, lost_after_ms: i64) -> bool {
             .is_none_or(|beat| now.saturating_sub(beat) > lost_after_ms)
 }
 
-/// A v1 node as `spawn node list --json` gives it.
-pub(super) fn json_of(node: &NodeV1, now: i64, lost_after_ms: i64) -> Value {
+/// A v1 node as `spawn node list --json` gives it. `release` is the active
+/// fleet release ledger row (or `None` after `spawn node release off`); the
+/// `rollout` object is the single Issue #350 status derivation shared with
+/// `/api/nodes` and `/api/hardware`.
+pub(super) fn json_of(
+    node: &NodeV1,
+    now: i64,
+    lost_after_ms: i64,
+    release: Option<&NodeRelease>,
+) -> Value {
+    let rollout = rollout_for(node, release);
     json!({
         "name": node.name,
         "proto": "node-v1",
@@ -262,6 +274,8 @@ pub(super) fn json_of(node: &NodeV1, now: i64, lost_after_ms: i64) -> Value {
         "power": node.power,
         "build_sha": node.build_sha,
         "node_version": node.node_version,
+        "upgrade": node.upgrade,
+        "rollout": rollout_json(rollout.as_ref()),
     })
 }
 
@@ -309,15 +323,22 @@ pub(super) fn lines(nodes: &[NodeV1], now: i64) -> Vec<String> {
         now,
         power::low_battery_from_env(),
         DEFAULT_NODE_LOST_MS,
+        None,
     )
 }
 
 #[cfg(test)]
 fn lines_with_threshold(nodes: &[NodeV1], now: i64, threshold: u8) -> Vec<String> {
-    lines_with_policy(nodes, now, threshold, DEFAULT_NODE_LOST_MS)
+    lines_with_policy(nodes, now, threshold, DEFAULT_NODE_LOST_MS, None)
 }
 
-fn lines_with_policy(nodes: &[NodeV1], now: i64, threshold: u8, lost_after_ms: i64) -> Vec<String> {
+fn lines_with_policy(
+    nodes: &[NodeV1],
+    now: i64,
+    threshold: u8,
+    lost_after_ms: i64,
+    release: Option<&NodeRelease>,
+) -> Vec<String> {
     if nodes.is_empty() {
         return Vec::new();
     }
@@ -348,6 +369,14 @@ fn lines_with_policy(nodes: &[NodeV1], now: i64, threshold: u8, lost_after_ms: i
             beat.push_str("  ");
             beat.push_str(&build);
         }
+        // Issue #350: the rollout verdict is the last BEAT cell segment so
+        // the exact contract wording (`current`, `upgrading to X`,
+        // `rolled back from X: <reason>`, `behind`) is greppable in the
+        // table and mirrored by the web UI.
+        if let Some(rollout) = rollout_for(node, release) {
+            beat.push_str("  ");
+            beat.push_str(&rollout_text(&rollout));
+        }
         let id: String = node
             .node_id
             .as_deref()
@@ -372,6 +401,7 @@ fn v1_json_with_soft_drain(
     now: i64,
     threshold: u8,
     lost_after_ms: i64,
+    release: Option<&NodeRelease>,
 ) -> Vec<Value> {
     let originals: Vec<String> = v1
         .iter()
@@ -381,7 +411,7 @@ fn v1_json_with_soft_drain(
         v1.iter()
             .zip(&originals)
             .map(|(node, original_state)| {
-                let mut obj = json_of(node, now, lost_after_ms);
+                let mut obj = json_of(node, now, lost_after_ms, release);
                 let mapped = if node.drained {
                     "drained"
                 } else if node.status == NodeStatus::Active
@@ -422,6 +452,7 @@ pub(super) fn merged_json(p1: Value, v1: &[NodeV1], now: i64) -> Value {
         now,
         power::low_battery_from_env(),
         DEFAULT_NODE_LOST_MS,
+        None,
     )
 }
 
@@ -432,7 +463,7 @@ pub(super) fn merged_json_with_threshold(
     now: i64,
     threshold: u8,
 ) -> Value {
-    merged_json_with_policy(p1, v1, now, threshold, DEFAULT_NODE_LOST_MS)
+    merged_json_with_policy(p1, v1, now, threshold, DEFAULT_NODE_LOST_MS, None)
 }
 
 pub(super) fn merged_json_with_policy(
@@ -441,14 +472,34 @@ pub(super) fn merged_json_with_policy(
     now: i64,
     threshold: u8,
     lost_after_ms: i64,
+    release: Option<&NodeRelease>,
 ) -> Value {
     let mut all = match p1 {
         Value::Array(nodes) => nodes,
         Value::Null => Vec::new(),
         other => vec![other],
     };
-    all.extend(v1_json_with_soft_drain(v1, now, threshold, lost_after_ms));
+    all.extend(v1_json_with_soft_drain(
+        v1,
+        now,
+        threshold,
+        lost_after_ms,
+        release,
+    ));
     Value::Array(all)
+}
+
+/// Read the active fleet release ledger row for the rollout views. A missing
+/// table/schema (older deployments) or a read error degrades to `None` with a
+/// warning, exactly like the v1 nodes' own tolerance.
+fn active_release(store: &PostgresStore) -> Option<NodeRelease> {
+    match store.node_release() {
+        Ok(release) => release,
+        Err(error) => {
+            eprintln!("spawn node list: active node release not read: {error}");
+            None
+        }
+    }
 }
 
 /// `spawn node list [--json]`: the P1 nodes as before, then the v1 ones.
@@ -472,12 +523,13 @@ pub(super) fn list_command(words: &[String]) -> Result<i32, String> {
     } else {
         lost_after_ms(&store)
     };
+    let release = active_release(&store);
     let now = now_ms();
     if json {
         let nodes = if v1.is_empty() {
             nodes
         } else {
-            merged_json_with_policy(nodes, &v1, now, threshold, lost_ms)
+            merged_json_with_policy(nodes, &v1, now, threshold, lost_ms, release.as_ref())
         };
         println!(
             "{}",
@@ -491,7 +543,7 @@ pub(super) fn list_command(words: &[String]) -> Result<i32, String> {
                 println!("{line}");
             }
         }
-        for line in lines_with_policy(&v1, now, threshold, lost_ms) {
+        for line in lines_with_policy(&v1, now, threshold, lost_ms, release.as_ref()) {
             println!("{line}");
         }
     }
@@ -543,6 +595,7 @@ mod tests {
             scratch_total_mb: None,
             ephemeral_ram_budget_bytes: None,
             disks: Vec::new(),
+            upgrade: None,
         }
     }
 
@@ -884,18 +937,31 @@ mod tests {
         assert_eq!(lost_after_ms(&reader), 30_000);
         let sample = [node("n1")];
         // Silent 20s -> active under 30s default; silent 35s -> lost.
-        let at_20s =
-            merged_json_with_policy(json!([]), &sample, 1_020_000, 0, lost_after_ms(&reader));
+        let at_20s = merged_json_with_policy(
+            json!([]),
+            &sample,
+            1_020_000,
+            0,
+            lost_after_ms(&reader),
+            None,
+        );
         assert_eq!(at_20s[0]["state"], "active");
         assert_eq!(at_20s[0]["lost"], false);
         assert_eq!(at_20s[0]["schedulable"], true);
-        let at_35s =
-            merged_json_with_policy(json!([]), &sample, 1_035_000, 0, lost_after_ms(&reader));
+        let at_35s = merged_json_with_policy(
+            json!([]),
+            &sample,
+            1_035_000,
+            0,
+            lost_after_ms(&reader),
+            None,
+        );
         assert_eq!(at_35s[0]["state"], "lost");
         assert_eq!(at_35s[0]["lost"], true);
         assert_eq!(at_35s[0]["schedulable"], false);
         assert!(
-            lines_with_policy(&sample, 1_035_000, 0, lost_after_ms(&reader))[3].contains("lost")
+            lines_with_policy(&sample, 1_035_000, 0, lost_after_ms(&reader), None)[3]
+                .contains("lost")
         );
 
         // Owner tunes lost_ms down to 15s -> 20s silent now displays lost via reader.
@@ -904,7 +970,7 @@ mod tests {
             .unwrap();
         let policy_15s = lost_after_ms(&reader);
         assert_eq!(policy_15s, 15_000);
-        let tuned_15s = merged_json_with_policy(json!([]), &sample, 1_020_000, 0, policy_15s);
+        let tuned_15s = merged_json_with_policy(json!([]), &sample, 1_020_000, 0, policy_15s, None);
         assert_eq!(tuned_15s[0]["state"], "lost");
         assert_eq!(tuned_15s[0]["lost"], true);
         assert_eq!(tuned_15s[0]["schedulable"], false);
@@ -915,9 +981,90 @@ mod tests {
             .unwrap();
         let policy_120s = lost_after_ms(&reader);
         assert_eq!(policy_120s, 120_000);
-        let tuned_120s = merged_json_with_policy(json!([]), &sample, 1_050_000, 0, policy_120s);
+        let tuned_120s =
+            merged_json_with_policy(json!([]), &sample, 1_050_000, 0, policy_120s, None);
         assert_eq!(tuned_120s[0]["state"], "active");
         assert_eq!(tuned_120s[0]["lost"], false);
         assert_eq!(tuned_120s[0]["schedulable"], true);
+    }
+
+    /// Issue #350: with an active release, the table BEAT cell and the JSON
+    /// `rollout` object carry the exact contract wording for every state.
+    #[test]
+    fn rollout_status_renders_in_the_v1_table_and_json() {
+        use spawn_postgres::{NodeUpgrade, NodeUpgradeReason, NodeUpgradeState};
+        use std::collections::BTreeMap;
+
+        let now = 1_020_000;
+        let target = "0123456789abcdef0123456789abcdef01234567";
+        let old = "fedcba9876543210fedcba9876543210fedcba98";
+        let release = NodeRelease {
+            seq: 3,
+            tag: "v0.8.0".into(),
+            build_sha: target.into(),
+            assets: BTreeMap::from([(
+                "linux/amd64".to_string(),
+                format!("sha256:{}", "a".repeat(64)),
+            )]),
+            updated_at_ms: 1,
+        };
+
+        let mut current = node("cur");
+        current.build_sha = Some(target[..12].to_string());
+        let mut behind = node("behind");
+        behind.build_sha = Some(old.into());
+        let mut upgrading = node("up");
+        upgrading.build_sha = Some(old.into());
+        upgrading.upgrade = Some(NodeUpgrade {
+            seq: 3,
+            state: NodeUpgradeState::Upgrading,
+            build_sha: target.into(),
+            reason: None,
+        });
+        let mut rolled_back = node("rb");
+        rolled_back.build_sha = Some(old.into());
+        rolled_back.upgrade = Some(NodeUpgrade {
+            seq: 3,
+            state: NodeUpgradeState::RolledBack,
+            build_sha: target.into(),
+            reason: Some(NodeUpgradeReason::NoBeat),
+        });
+        let v1 = vec![current, behind, upgrading, rolled_back];
+
+        let table = lines_with_policy(&v1, now, 0, DEFAULT_NODE_LOST_MS, Some(&release));
+        // Rows start at index 3 (blank, header, then one per node).
+        assert!(table[3].ends_with("current"), "{}", table[3]);
+        assert!(table[4].ends_with("behind"), "{}", table[4]);
+        assert!(table[5].ends_with("upgrading to v0.8.0"), "{}", table[5]);
+        assert!(
+            table[6].ends_with("rolled back from v0.8.0: no beat within 120 s"),
+            "{}",
+            table[6]
+        );
+
+        let merged =
+            merged_json_with_policy(json!([]), &v1, now, 0, DEFAULT_NODE_LOST_MS, Some(&release));
+        let rows = merged.as_array().unwrap();
+        assert_eq!(rows[0]["rollout"]["state"], "current");
+        assert_eq!(rows[0]["rollout"]["text"], "current");
+        assert_eq!(rows[1]["rollout"]["state"], "behind");
+        assert_eq!(rows[2]["rollout"]["state"], "upgrading");
+        assert_eq!(rows[2]["rollout"]["tag"], "v0.8.0");
+        assert_eq!(rows[2]["upgrade"]["state"], "upgrading");
+        assert_eq!(rows[3]["rollout"]["state"], "rolled_back");
+        assert_eq!(rows[3]["rollout"]["reason"], "no_beat");
+        assert_eq!(
+            rows[3]["rollout"]["text"],
+            "rolled back from v0.8.0: no beat within 120 s"
+        );
+
+        // Without an active release every rollout is null and the table has
+        // no rollout suffix (the pre-#350 rendering is unchanged).
+        let bare = merged_json_with_policy(json!([]), &v1, now, 0, DEFAULT_NODE_LOST_MS, None);
+        for row in bare.as_array().unwrap() {
+            assert_eq!(row["rollout"], Value::Null);
+        }
+        let table_bare = lines_with_policy(&v1, now, 0, DEFAULT_NODE_LOST_MS, None);
+        assert!(!table_bare[5].contains("upgrading"));
     }
 }
