@@ -1327,6 +1327,7 @@
         "crates/spawn-cli/src/rewrite_guard.rs",
         "crates/spawn-cli/src/set_aside.rs",
         "crates/spawn-cli/src/sources.rs",
+        "crates/spawn-cli/src/sources/pinned.rs",
         "crates/spawn-core/tests/branches.rs",
         "crates/spawn-host/Cargo.toml",
         "crates/spawn-host/examples/storage_benchmark.rs",

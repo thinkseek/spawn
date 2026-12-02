@@ -992,12 +992,12 @@ fn settle_unlanded(
     let path = mirror.to_string_lossy().to_string();
     // Read under a hold of the mirror of its own ([`probe_deadline`]),
     // which ends before the push takes its own.
-    let held = {
+    let present = {
         let _hold = crate::sources::hold_safe_mirror_within(mirror, probe_deadline())
             .map_err(|error| error.to_string())?;
         mirror_holds(&path, head)?
     };
-    if !held {
+    if !present {
         return Err(format!(
             "an uncertain push of {head} to {source} is not settled, and {path} does not hold \
              it to push it again: a person settles it"
