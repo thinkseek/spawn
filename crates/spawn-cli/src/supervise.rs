@@ -1231,6 +1231,8 @@ work.",
             root_disk_misuse: false,
             scratch_free_mb: None,
             scratch_total_mb: None,
+            ephemeral_ram_budget_bytes: None,
+            disks: Vec::new(),
         }
     }
 

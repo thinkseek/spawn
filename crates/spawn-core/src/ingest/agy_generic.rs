@@ -7,7 +7,7 @@ use super::agy_end::{agy_exit_code_end, agy_generic_body_indicates_failure};
 use super::agy_ids::{agy_subagent, agy_task_id};
 use super::agy_pending::agy_completed;
 use super::agy_tracked::{agy_close_tracked_id, agy_explicit_named_ends, agy_tracked_ids_in};
-use super::normalized::{Normalized, keyed};
+use super::normalized::{Normalized, keyed, output_preview_str};
 use crate::event::{BackgroundJobKind, EventKind, JobEnd};
 
 /// An agy `GENERIC` step ([`agy_line`](super::agy::agy_line)): the result of the oldest call
@@ -33,7 +33,8 @@ pub(super) fn agy_generic(
     let mut cancel_intent = None;
     if !cursor.pending_tools.is_empty() {
         let (made, index) = cursor.pending_tools.remove(0);
-        events.push(agy_completed(&native, made, index));
+        let output_preview = output_preview_str(content).or_else(|| output_preview_str(error));
+        events.push(agy_completed(&native, made, index, output_preview));
         cancel_intent = cursor.pending_cancels.remove(&(made, index));
     }
     if let Some(intent) = cancel_intent {
