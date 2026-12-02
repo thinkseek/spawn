@@ -82,7 +82,21 @@ pub struct GoldenDataset {
 
 impl GoldenDataset {
     /// Parse and validate a golden dataset from JSON text.
+    ///
+    /// R7 P2-3: the ENTIRE outer fixture is first walked by the shared
+    /// streaming duplicate-key probe (`crate::runner::check_no_duplicate_json_keys`)
+    /// so repeated keys in unknown/ignored fields are rejected as
+    /// [`EvalError::Json`] (the CLI maps this to exit `1`, a candidate
+    /// verdict) instead of being silently collapsed by `serde_json`'s
+    /// last-value-wins map. This covers a repeated unknown top-level key, a
+    /// duplicate inside a nested unknown object, a duplicate within
+    /// `cases[i]`, and a key written with `\uXXXX` escapes that collides with
+    /// its literal spelling (keys are Unicode-decoded before comparison).
+    /// Ordinary syntax errors from the same parse also surface as
+    /// [`EvalError::Json`]. Only after the unique-key walk succeeds is the
+    /// typed [`GoldenDataset`] deserialized and semantically validated.
     pub fn from_json_str(json: &str) -> Result<Self, EvalError> {
+        crate::runner::check_no_duplicate_json_keys(json)?;
         let dataset: Self = serde_json::from_str(json)?;
         dataset.validate()?;
         Ok(dataset)
@@ -197,5 +211,122 @@ mod tests {
             matches!(error, EvalError::Io(_)),
             "missing dataset must remain EvalError::Io, got {error:?}"
         );
+    }
+
+    /// R7 P2-3 (finding 1): a repeated UNKNOWN top-level key in the outer
+    /// dataset fixture must be rejected as [`EvalError::Json`] (CLI exit 1),
+    /// even though the typed `GoldenDataset` struct ignores unknown fields and
+    /// `serde_json` would otherwise keep only the last value. The streaming
+    /// probe names the duplicate-key violation and the decoded key.
+    #[test]
+    fn r7_p2_3_outer_duplicate_unknown_top_level_key_rejected() {
+        let json = r#"{"version":1,"cases":[],"extra":1,"extra":2}"#;
+        let error = GoldenDataset::from_json_str(json)
+            .expect_err("a duplicate unknown top-level key must be rejected");
+        match error {
+            EvalError::Json(err) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains("duplicate JSON key"),
+                    "error must name the duplicate-key violation, got: {message}"
+                );
+                assert!(
+                    message.contains("extra"),
+                    "error must name the duplicated key 'extra', got: {message}"
+                );
+            }
+            other => panic!("expected EvalError::Json, got {other:?}"),
+        }
+    }
+
+    /// R7 P2-3 (finding 2): duplicate keys inside a nested UNKNOWN object, a
+    /// `\uXXXX`-escaped key colliding with its literal spelling, and a
+    /// duplicate key inside `cases[i]` are all rejected at the outer-fixture
+    /// layer as [`EvalError::Json`].
+    #[test]
+    fn r7_p2_3_outer_duplicate_nested_unknown_key_rejected() {
+        // Duplicate key inside an unknown nested object `meta`.
+        let nested_unknown = r#"{"version":1,"meta":{"note":"a","note":"b"}}"#;
+        let error = GoldenDataset::from_json_str(nested_unknown)
+            .expect_err("a duplicate key in a nested unknown object must be rejected");
+        let message = match error {
+            EvalError::Json(err) => err.to_string(),
+            other => panic!("expected EvalError::Json for nested duplicate, got {other:?}"),
+        };
+        assert!(
+            message.contains("duplicate JSON key"),
+            "nested duplicate must report the violation, got: {message}"
+        );
+        assert!(
+            message.contains("meta.note") && message.contains("note"),
+            "nested duplicate must name path 'meta.note', got: {message}"
+        );
+
+        // `"extra"` decodes to `"extra"` (`r` == 'r'); the literal
+        // `"extra"` key repeats the same decoded key.
+        let escaped_collision = "{\"version\":1,\"ext\\u0072a\":1,\"extra\":2}";
+        let error = GoldenDataset::from_json_str(escaped_collision)
+            .expect_err("an escaped/literal duplicate key collision must be rejected");
+        let message = match error {
+            EvalError::Json(err) => err.to_string(),
+            other => panic!("expected EvalError::Json for escaped collision, got {other:?}"),
+        };
+        assert!(
+            message.contains("duplicate JSON key"),
+            "escaped collision must report the violation, got: {message}"
+        );
+        assert!(
+            message.contains("extra"),
+            "the escaped key must decode to 'extra', got: {message}"
+        );
+
+        // A repeated key inside a real `cases[i]` object is covered too.
+        let case_duplicate = r#"{"version":1,"cases":[{"id":"a","id":"b"}]}"#;
+        let error = GoldenDataset::from_json_str(case_duplicate)
+            .expect_err("a duplicate key inside cases[i] must be rejected");
+        let message = match error {
+            EvalError::Json(err) => err.to_string(),
+            other => panic!("expected EvalError::Json for a cases duplicate, got {other:?}"),
+        };
+        assert!(
+            message.contains("duplicate JSON key"),
+            "cases duplicate must report the violation, got: {message}"
+        );
+        assert!(
+            message.contains("cases[0].id") && message.contains("id"),
+            "cases duplicate must name path 'cases[0].id', got: {message}"
+        );
+    }
+
+    /// R7 P2-3 (positive control): a SINGLE unique unknown top-level field is
+    /// still ignored by the typed deserializer and the dataset parses. The
+    /// production curated fixture `evals/observer/golden_cases.json` also
+    /// passes the new outer unique-key walk unchanged.
+    #[test]
+    fn r7_p2_3_valid_dataset_with_single_unknown_field_still_parses() {
+        let golden_path = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../evals/observer/golden_cases.json"
+        ));
+        let raw = fs::read_to_string(&golden_path).expect("read the real golden fixture");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&raw).expect("the real golden fixture is valid JSON");
+        value
+            .as_object_mut()
+            .expect("the golden root is a JSON object")
+            .insert(
+                "r7_p2_3_unknown_top_level".to_string(),
+                serde_json::json!(1),
+            );
+        let with_unknown = serde_json::to_string(&value).expect("re-serialize the mutated fixture");
+        let dataset = GoldenDataset::from_json_str(&with_unknown)
+            .expect("a single unique unknown field must not break dataset parsing");
+        assert_eq!(dataset.version, 1);
+        assert!(!dataset.cases.is_empty());
+
+        // The unmodified production fixture must still load through the new
+        // outer duplicate-key enforcement (it has unique keys at every level).
+        let real = GoldenDataset::load(&golden_path).expect("the real golden dataset loads");
+        assert_eq!(real.cases.len(), dataset.cases.len());
     }
 }
