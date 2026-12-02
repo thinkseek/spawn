@@ -56,7 +56,14 @@
 //!    is a check main is red on, for the tests main fails (the gate runs with
 //!    SPAWN_GATE_RED_UNSOLVED; a test the candidate newly fails in it is a
 //!    regression), so the push is not rejected or held for them, only for
-//!    the checks, tests and scenarios M solves. Accepted, main moves by a compare-and-swap push
+//!    the checks, tests and scenarios M solves. The same red-unsolved
+//!    semantics judge a ready task's probe when its candidate is on a main
+//!    the store folds as red on a check (issue #373): a candidate SHA not
+//!    yet in the red row's `probed_candidates` ledger probes immediately
+//!    instead of waiting the hourly `MAIN_RED_PROBE_MS` interval, the probe
+//!    record appends the SHA, and a SHA already probed keeps the backoff;
+//!    a red row naming a main that moved still gets the base `BASE_CHECK`
+//!    confirmation. Accepted, main moves by a compare-and-swap push
 //!    under the landing hold and `source.moved` names the `verdict`;
 //!    rejected: `source.push_refused` with the `verdict` and the `log`,
 //!    counted by no mission; no verdict (the host's fault, an abort, no
@@ -1209,12 +1216,16 @@ impl<'de> Deserialize<'de> for Mission {
 }
 
 /// Main of a source red on a check (docs/fleet-architecture.md §10.3, "Main
-/// is red"): the store's fold of its `source.main_red` records less the
-/// `source.main_green` that ends it. `main` is the main last found red,
-/// `scenario` the check, `since_ms` the first red record's time, `latest_ms`
+/// is red"; issue #373): the store's fold of its `source.main_red` records
+/// less the `source.main_green` that ends it. `main` is the main last found
+/// red, `scenario` the check, `since_ms` the first red record's time, `latest_ms`
 /// the latest's and `probed_ms` the latest probe gate's (the store's
 /// `clock_timestamp()` wall clock all three, so ordering is not monotonic
-/// and consumers use saturating arithmetic).
+/// and consumers use saturating arithmetic). `probed_candidates` is the
+/// append-only ledger of candidate SHAs a probe gate has already spent on
+/// this red main: a task whose candidate SHA is absent probes immediately
+/// (the fresh-SHA bypass of the one-hour `MAIN_RED_PROBE_MS` wait), while a
+/// SHA present in the ledger keeps the interval backoff.
 #[derive(Debug, Clone)]
 pub(crate) struct Red {
     pub(crate) main: String,
@@ -1222,6 +1233,7 @@ pub(crate) struct Red {
     pub(crate) since_ms: i64,
     pub(crate) latest_ms: i64,
     pub(crate) probed_ms: Option<i64>,
+    pub(crate) probed_candidates: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1232,6 +1244,8 @@ struct RawRed {
     latest_ms: i64,
     #[serde(default)]
     probed_ms: Option<i64>,
+    #[serde(default)]
+    probed_candidates: Vec<String>,
 }
 
 impl<'de> Deserialize<'de> for Red {
@@ -1252,6 +1266,7 @@ impl<'de> Deserialize<'de> for Red {
             since_ms: raw.since_ms,
             latest_ms: raw.latest_ms,
             probed_ms: raw.probed_ms,
+            probed_candidates: raw.probed_candidates,
         })
     }
 }
@@ -1466,11 +1481,17 @@ impl Mission {
                     && task.state == TaskState::Reported))
     }
 
-    /// The task the gate judges next: one the supervisor accepted, or, when
-    /// the gate alone accepts, also one just reported; never one whose
-    /// report is not sealed under its latest contract ([`Task::unsealed`]).
-    fn ready(&self) -> Option<&Task> {
-        self.tasks.iter().find(|task| {
+    /// Every task the gate may judge, in mission order (the gated-missions
+    /// SQL orders tasks by id, so the oldest ready task comes first): one the
+    /// supervisor accepted, or, when the gate alone accepts, also one just
+    /// reported; never one whose report is not sealed under its latest
+    /// contract ([`Task::unsealed`]), and never one the load-sensitive bound
+    /// parked. The caller scans the whole iterator because a task that is
+    /// ready by state can still be in a per-task backoff or red-probe hold;
+    /// skipping only that task must not starve a newer ready task with a
+    /// fresh candidate SHA (Codex High CR R2 P1).
+    fn ready_tasks(&self) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(|task| {
             // A task the load-sensitive bound parked is not judged; the
             // mission's next one is ([`Integrator::parked`] says it once).
             !matches!(
@@ -1478,6 +1499,14 @@ impl Mission {
                 Ok(LoadSensitiveState::Parked { .. })
             ) && self.can_judge(task)
         })
+    }
+
+    /// The oldest task the gate judges next. Production selection scans
+    /// [`Self::ready_tasks`] so a held older task can be skipped; this
+    /// one-element view stays for the ordering unit tests.
+    #[cfg(test)]
+    fn ready(&self) -> Option<&Task> {
+        self.ready_tasks().next()
     }
 
     /// Its tasks the load-sensitive bound parked that would be judged
@@ -1842,6 +1871,108 @@ fn first_stale(task: i64, revision: i32, reason: &str) -> bool {
         .insert((task, revision, reason.to_string()))
 }
 
+/// Run the exact freshness chain the judge's unpinned candidate resolution
+/// uses against an already-fetched pushed head: the task report's commit
+/// must equal or be descended from the pushed head, the pushed head must
+/// pass [`freshness`] against the agent's latest checkpoint, and a stale
+/// verdict is then named by [`name_unknown`] (objective 177) and
+/// [`name_old`] (objective 194).
+///
+/// Shared by [`Judge::pushed_candidate`] (which owns the `PUSH_WAIT` retry
+/// and the lost-checkpoint re-push loop) and
+/// [`Integrator::red_probe_decision`] (which must validate the red-probe
+/// pin BEFORE the `source.main_probe` record spends the SHA in
+/// `probed_candidates`): a pin that skips this chain could spend and land
+/// older branch head A under a report naming newer commit B (Codex High CR
+/// R3 P1).
+fn validate_pushed_freshness(
+    store: &PostgresStore,
+    mirror: &Path,
+    task: &Task,
+    pushed: Option<&str>,
+) -> Result<Freshness, String> {
+    let agent = task.agent_id.as_str();
+    let checkpoint = store
+        .latest_checkpoint(agent)
+        .map_err(|error| error.to_string())?;
+    let reported = store
+        .reported_commit(task.id)
+        .map_err(|error| error.to_string())?;
+    let mirror_path = mirror.to_string_lossy().to_string();
+    let contains = |ancestor: &str, commit: &str| {
+        git(&[
+            "--git-dir",
+            &mirror_path,
+            "merge-base",
+            "--is-ancestor",
+            ancestor,
+            commit,
+        ])
+        .is_ok()
+    };
+    let verdict = report_freshness(reported.as_deref(), checkpoint.as_deref(), pushed, contains);
+    // A checkpoint the mirror lacks is named so (objective 177).
+    let named = name_unknown(
+        verdict.clone(),
+        reported.as_deref(),
+        checkpoint.as_deref(),
+        |commit| {
+            git(&[
+                "--git-dir",
+                &mirror_path,
+                "cat-file",
+                "-e",
+                &format!("{commit}^{{commit}}"),
+            ])
+            .is_ok()
+        },
+    );
+    if named != verdict {
+        return Ok(named);
+    }
+    // One built on the history before a rewrite too (objective 194).
+    Ok(name_old(
+        verdict,
+        reported.as_deref(),
+        checkpoint.as_deref(),
+        |commit| {
+            crate::rewrite_guard::why_old(store, &mirror_path, commit).unwrap_or_else(|error| {
+                eprintln!("integrate: task {}: {error}", task.id);
+                None
+            })
+        },
+    ))
+}
+
+/// Record a stale pushed branch exactly as the judge's unpinned path does:
+/// a pre-rewrite reason is said once per task/revision/reason in this
+/// integrator's life ([`first_stale`]); every other stale verdict writes a
+/// `task.gated` `verdict:"stale"` control record and a line to stdout.
+/// Returns `Ok(())` when the skip is accounted for (recorded or suppressed
+/// by the once-guard); the caller runs no gate and spends no probe.
+fn record_stale_push(
+    store: &PostgresStore,
+    main: &str,
+    task: &Task,
+    reason: &str,
+) -> Result<(), String> {
+    // Said once in this integrator's life (objective 194).
+    if reason.contains("checkpoint is from before the rewrite: ")
+        && !first_stale(task.id, task.revisions, reason)
+    {
+        return Ok(());
+    }
+    // Not a verdict on the work: the pusher has not caught up.
+    record(
+        store,
+        &json!({"type": "task.gated", "id": task.id, "verdict": "stale",
+                "revision": task.revisions, "reason": reason,
+                "inputs": inputs::known(Some(main), None), "env": null}),
+    )?;
+    println!("integrate: task {} stale: {reason}", task.id);
+    Ok(())
+}
+
 /// The re-push of `task`'s agent's lost checkpoint `checkpoint` from this
 /// host's mirror ([`sources::push_recorded`]), unless it is from before a
 /// history rewrite ([`crate::rewrite_guard::why_old`], objective 177): then
@@ -1875,6 +2006,39 @@ fn push_again(store: &PostgresStore, mirror: &Path, source: &str, task: &Task, c
             task.id
         );
     }
+}
+
+/// One issue-#8 lost-push recovery round for a stale candidate: re-push the
+/// agent's latest recorded checkpoint from this host's mirror through the
+/// guarded [`push_again`] (the rewrite refusal and
+/// [`sources::push_recorded`]'s head-equality guard run inside it), then
+/// re-fetch the agent's `spawn/<agent>` branch into the mirror and run the
+/// shared [`validate_pushed_freshness`] chain again.
+///
+/// The selection-time red-probe decision runs this once before recording a
+/// stale skip (Codex High CR R4 P1): when the pusher died after recording
+/// checkpoint B while `spawn/<agent>` still points at older ancestor A, the
+/// guarded re-push republishes B synchronously and the probe can spend B in
+/// the same pass instead of recording `stale` forever and stranding the
+/// repair while main stays red. [`Judge::pushed_candidate`]'s wait loop runs
+/// the same round for its one recovery attempt, so the selection and judge
+/// paths share one recovery truth and cannot drift.
+fn recover_stale_candidate(
+    store: &PostgresStore,
+    mirror: &Path,
+    source: &str,
+    task: &Task,
+) -> Result<Freshness, String> {
+    let agent = task.agent_id.as_str();
+    let checkpoint = store
+        .latest_checkpoint(agent)
+        .map_err(|error| error.to_string())?;
+    if let Some(checkpoint) = checkpoint.as_deref() {
+        push_again(store, mirror, source, task, checkpoint);
+    }
+    let pushed = sources::fetch_pushed_into(mirror, source, agent, &integrator_ref(agent))
+        .map_err(|error| error.to_string())?;
+    validate_pushed_freshness(store, mirror, task, pushed.as_deref())
 }
 
 /// The mirror's own copy of an agent's pushed branch: never
@@ -2977,6 +3141,16 @@ struct Ready {
     /// the red scenario when probing; its `source.main_probe` is written when
     /// its gate starts, never before.
     probe: Option<String>,
+    /// The candidate SHA this pass resolved from the task's pushed
+    /// `spawn/<agent>` branch via [`sources::fetch_pushed_into`] during
+    /// selection, used as the identity for the red's
+    /// `probed_candidates` ledger and — for a probe judging — pinned as the
+    /// judge's branch identity so the ledger record and the gate judge the
+    /// exact same resolved SHA even if the branch is pushed again between
+    /// recording and judging (Codex R2 P2). The board's `Task.candidate`
+    /// column is only set by an accepted verdict, so it is null for a first
+    /// report and cannot drive the fresh-SHA bypass.
+    candidate: Option<String>,
 }
 
 /// What a source's red main means for one ready task's gate
@@ -3587,15 +3761,33 @@ impl Integrator {
 
     /// Whether `task`'s gate waits because main of `source` is red on a
     /// check and has not moved (`main` is the red one), said when it does.
-    /// Once [`Self::red_probe_ms`] has passed since the last red gate or
-    /// probe on it, the gate may run anyway, a probe. Nothing is written
-    /// here: the probe's `source.main_probe` is written when its gate
-    /// starts ([`Self::start_judging`]), so a ready task that gets no gate
-    /// this pass (another on its source, no gate free, no CPU room) spends
-    /// no probe, and the store takes one probe per interval per source, so
-    /// two missions on it never both probe. A main that moved is judged as
+    /// A gate runs as a probe in either of two cases: once
+    /// [`Self::red_probe_ms`] has passed since the last red gate or probe on
+    /// it (the interval backoff), or `candidate` — the SHA resolved from the
+    /// task's pushed `spawn/<agent>` branch for this pass — is absent from
+    /// `red.probed_candidates` (a fresh candidate for this red main, issue
+    /// #373), which is the repair the red is waiting for and must not sit
+    /// behind the hourly wait. `candidate` is the pushed head the gate will
+    /// judge, not the board's `Task.candidate` column (null until an accepted
+    /// verdict). The probe is judged under
+    /// `SPAWN_GATE_RED_UNSOLVED` diff semantics (see
+    /// [`Judge::judge_pushed_using`]); its `source.main_probe` record names
+    /// the candidate and the store appends it to the ledger, so the same
+    /// SHA's next probe is back on the interval. Nothing is written here:
+    /// the probe's record is written when its gate starts
+    /// ([`Self::start_judging`]), so a ready task that gets no gate this
+    /// pass (another on its source, no gate free, no CPU room) spends no
+    /// probe, and the store takes one probe per interval per source, so two
+    /// missions on it never both probe. A main that moved is judged as
     /// usual (with the red check run on its base first).
-    fn red_holds(&self, mission: &Mission, source: &str, main: &str, task: &Task) -> RedHold {
+    fn red_holds(
+        &self,
+        mission: &Mission,
+        source: &str,
+        main: &str,
+        task: &Task,
+        candidate: Option<&str>,
+    ) -> RedHold {
         let Some(red) = mission.red.as_ref().filter(|red| red.main == main) else {
             return RedHold::No;
         };
@@ -3603,10 +3795,19 @@ impl Integrator {
         let Some(now) = mission.now_ms else {
             return RedHold::No;
         };
+        // Issue #373: a candidate SHA this red main's ledger has never
+        // probed bypasses the interval once. A pass with no resolvable
+        // pushed head (no branch yet, read failure) keeps interval-only
+        // behavior, as does a SHA already in the ledger.
+        let fresh_candidate = candidate.is_some_and(|candidate| {
+            !red.probed_candidates
+                .iter()
+                .any(|probed| probed == candidate)
+        });
         let last = red
             .probed_ms
             .map_or(red.latest_ms, |probed| probed.max(red.latest_ms));
-        if now.saturating_sub(last) >= self.red_probe_ms {
+        if fresh_candidate || now.saturating_sub(last) >= self.red_probe_ms {
             return RedHold::Probe {
                 scenario: red.scenario.clone(),
             };
@@ -3614,15 +3815,133 @@ impl Integrator {
         if self.waiting.borrow_mut().insert((task.id, Wait::Red)) {
             println!(
                 "integrate: mission {}: main of {source} ({}) is red on {} for {}; task {} \
-                 waits until main moves (or the next probe)",
+                 waits until main moves (or the next probe){}",
                 mission.id,
                 main.get(..12).unwrap_or(main),
                 red.scenario,
                 red_for(now.saturating_sub(red.since_ms)),
-                task.id
+                task.id,
+                candidate
+                    .map(|candidate| format!(
+                        "; candidate {} was already probed on this red main",
+                        candidate.get(..12).unwrap_or(candidate)
+                    ))
+                    .unwrap_or_default()
             );
         }
         RedHold::Held
+    }
+
+    /// Resolve the candidate SHA the gate will judge for a red matching
+    /// main and decide the red hold (issue #373). The SHA is the head of
+    /// the task's pushed `spawn/<agent>` branch, which is what the gate
+    /// resolves and judges; the board's `Task.candidate` column is null
+    /// before the first accepted verdict (the `task.reported` fold stores
+    /// the checkpoint only in the event), so it cannot identify a first
+    /// probe. Returns `(probe scenario, candidate SHA)`; `Err(())` is
+    /// [`RedHold::Held`] or a candidate that failed the same report/checkpoint
+    /// freshness checks [`Judge::pushed_candidate`] applies: the caller
+    /// skips this task this pass and no probe is spent.
+    ///
+    /// Codex High CR R3 P1: the fetched SHA is validated by
+    /// [`validate_pushed_freshness`] BEFORE it becomes `Ready.candidate`
+    /// (and thus the `source.main_probe`/ledger identity and the judge's
+    /// pinned branch). The R2 pin path skipped `pushed_candidate` entirely,
+    /// so a task reporting newer commit B while the remote branch still
+    /// pointed at older A could spend A, judge A and land A under B's
+    /// report. A stale/mismatched push first gets the same guarded issue-#8
+    /// recovery [`recover_stale_candidate`] the judge's unpinned path runs:
+    /// if the recorded checkpoint B is republished and re-validates Fresh,
+    /// B is the pin and probe candidate; only an unrecoverable stale head
+    /// is recorded exactly as the judge's stale arm does and the task is
+    /// skipped. A missing branch or a read failure falls back to no
+    /// candidate, i.e. the legacy interval-only probe whose unpinned judge
+    /// path owns the `PUSH_WAIT` retry and full validation.
+    fn red_probe_decision(
+        &self,
+        store: &PostgresStore,
+        mission: &Mission,
+        source: &str,
+        main: &str,
+        task: &Task,
+        mirror: &Path,
+    ) -> Result<(Option<String>, Option<String>), ()> {
+        let pushed_candidate = if mission.red.as_ref().is_some_and(|red| red.main == main) {
+            match sources::fetch_pushed_into(
+                mirror,
+                source,
+                &task.agent_id,
+                &integrator_ref(&task.agent_id),
+            ) {
+                Ok(Some(sha)) => {
+                    match validate_pushed_freshness(store, mirror, task, Some(&sha)) {
+                        Ok(Freshness::Fresh(validated)) => Some(validated),
+                        Ok(Freshness::Stale(_reason)) => {
+                            // Codex High CR R4 P1: the stale head may be the
+                            // issue-#8 lost push of the agent's recorded
+                            // checkpoint (the pusher died after recording B
+                            // while the branch stays at older A). Run the
+                            // exact guarded recovery the judge's unpinned
+                            // path uses; a recovered Fresh B is spent and
+                            // pinned in this same pass.
+                            match recover_stale_candidate(store, mirror, source, task) {
+                                Ok(Freshness::Fresh(validated)) => Some(validated),
+                                Ok(Freshness::Stale(reason)) => {
+                                    if let Err(error) =
+                                        record_stale_push(store, main, task, &reason)
+                                    {
+                                        eprintln!(
+                                            "integrate: mission {}: record task {} stale push: {error}",
+                                            mission.id, task.id
+                                        );
+                                    }
+                                    // Skip this task: no source.main_probe
+                                    // record, no ledger append, no gate, no
+                                    // landing on the unrecovered stale A.
+                                    return Err(());
+                                }
+                                // The post-recovery re-fetch started from a
+                                // Some(sha) branch; Nothing is defensive.
+                                Ok(Freshness::Nothing) => Some(sha),
+                                Err(error) => {
+                                    eprintln!(
+                                        "integrate: mission {}: recover task {} stale push: {error}",
+                                        mission.id, task.id
+                                    );
+                                    return Err(());
+                                }
+                            }
+                        }
+                        // `Some(sha)` input cannot yield Nothing; keep the
+                        // fetched SHA on the defensive arm.
+                        Ok(Freshness::Nothing) => Some(sha),
+                        Err(error) => {
+                            eprintln!(
+                                "integrate: mission {}: validate task {} pushed candidate: {error}",
+                                mission.id, task.id
+                            );
+                            return Err(());
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!(
+                        "integrate: mission {}: read task {} pushed candidate: {error}",
+                        mission.id, task.id
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let probe = match self.red_holds(mission, source, main, task, pushed_candidate.as_deref()) {
+            RedHold::Held => return Err(()),
+            RedHold::No => None,
+            RedHold::Probe { scenario } => Some(scenario),
+        };
+        Ok((probe, pushed_candidate))
     }
 
     /// This integrator with the host's cores shared among its gates.
@@ -4251,6 +4570,10 @@ impl Integrator {
                             count,
                             &task,
                             jobs,
+                            // An adopted judging has no selection-resolved
+                            // SHA to pin: keep the judge's own freshness
+                            // resolution of the pushed head.
+                            None,
                         )
                     });
                 });
@@ -4455,6 +4778,11 @@ impl Integrator {
     /// `missions` is every mission of the pass, for the landings on a
     /// shared source; `pending`, the sources with an owner's landing
     /// pending.
+    // The per-mission step is one linear guard chain (halt, budget, landing,
+    // main read, assignment, backoff, red probe, holds) ending in the Ready
+    // the gates start; splitting the chain would separate a guard from the
+    // decision it protects.
+    #[allow(clippy::too_many_lines)]
     fn mission(
         &self,
         store: &Arc<PostgresStore>,
@@ -4552,34 +4880,54 @@ impl Integrator {
         if let Some((mirror, _)) = judgeable.as_ref() {
             self.parked(store, mission, source, mirror)?;
         }
-        if let (Some((mirror, main)), Some(task)) = (judgeable, mission.ready()) {
-            if self.backs_off(mission, task).is_some() {
-                return Ok(false);
+        if let Some((mirror, main)) = judgeable {
+            // Codex High CR R2 P1: iterate ALL ready tasks in mission order
+            // instead of judging only the oldest. An older ready task can be
+            // in a per-task host/room backoff or held by the red ledger
+            // (its resolved SHA is already probed within the interval);
+            // skipping just that task lets a newer ready task with a fresh
+            // candidate SHA (absent from probed_candidates) be selected on
+            // the same pass. The mission/source-global guards below still
+            // end the pass for the whole mission, exactly as before.
+            let mut selected: Option<Ready> = None;
+            for task in mission.ready_tasks() {
+                if self.backs_off(mission, task).is_some() {
+                    continue;
+                }
+                // `Err(())` is RedHold::Held for this task's resolved SHA,
+                // or a stale/mismatched pushed candidate that was recorded
+                // and skipped (Codex R3 P1); a resolution read failure fell
+                // back to no SHA.
+                let Ok((probe, pushed_candidate)) =
+                    self.red_probe_decision(store, mission, source, &main, task, &mirror)
+                else {
+                    continue;
+                };
+                if self.controller_behind(store, mission, task, source, &mirror, &scenarios)? {
+                    return Ok(false);
+                }
+                if self.nightly_holds(mission, task, source) {
+                    return Ok(false);
+                }
+                let mut gated = mission.clone();
+                gated.gate = scenarios.to_string_lossy().into_owned();
+                gated.scenarios_now = Some(names.clone());
+                selected = Some(Ready {
+                    mission: mission.id,
+                    source: source.to_string(),
+                    mirror,
+                    main,
+                    gated,
+                    count,
+                    task: task.clone(),
+                    probe,
+                    candidate: pushed_candidate,
+                });
+                break;
             }
-            let probe = match self.red_holds(mission, source, &main, task) {
-                RedHold::Held => return Ok(false),
-                RedHold::No => None,
-                RedHold::Probe { scenario } => Some(scenario),
-            };
-            if self.controller_behind(store, mission, task, source, &mirror, &scenarios)? {
-                return Ok(false);
+            if let Some(ready_one) = selected {
+                ready.push(ready_one);
             }
-            if self.nightly_holds(mission, task, source) {
-                return Ok(false);
-            }
-            let mut gated = mission.clone();
-            gated.gate = scenarios.to_string_lossy().into_owned();
-            gated.scenarios_now = Some(names.clone());
-            ready.push(Ready {
-                mission: mission.id,
-                source: source.to_string(),
-                mirror,
-                main,
-                gated,
-                count,
-                task: task.clone(),
-                probe,
-            });
         }
         Ok(false)
     }
@@ -4686,15 +5034,27 @@ impl Integrator {
             count,
             task,
             probe,
+            candidate,
         } = candidate;
+        // P2 (Codex R2): bind the probe ledger record and the judge to the
+        // exact SHA resolved during selection. The record below takes
+        // `candidate`; the judging thread gets this clone as the pinned
+        // branch so `Judge::judge` does not re-resolve the pushed head and
+        // judge a concurrent newer push while the ledger recorded this SHA.
+        let pinned_candidate = candidate.clone();
         // A probe of a red main is spent here, as its gate starts: the
         // store refuses one that is not due (another mission's on the same
-        // source took it), and then the gate does not start.
+        // source took it), and then the gate does not start. The resolved
+        // pushed candidate SHA rides the record so the fold appends it to
+        // `mission_source_reds.probed_candidates`: the fresh-SHA bypass in
+        // `red_holds` is then backed by the store's own due guard and the
+        // same SHA cannot bypass the interval twice (issue #373).
         if let Some(red) = probe.as_deref() {
             if let Err(error) = store.integrator_record(&json!({
                 "type": "source.main_probe", "source": source, "main": main,
                 "scenario": red, "task": task.id, "mission": mission_id,
                 "probe_ms": self.red_probe_ms,
+                "candidate": candidate,
             })) {
                 println!(
                     "integrate: mission {mission_id}: no probe of {source}'s red main now: {error}"
@@ -4744,6 +5104,7 @@ impl Integrator {
                             count,
                             &task,
                             jobs,
+                            pinned_candidate.as_deref(),
                         )
                     });
                 });
@@ -4916,8 +5277,11 @@ impl Judge {
 
     /// The agent's pushed branch, fetched into the mirror, checked against
     /// the checkpoint the task's report names and the agent's latest
-    /// checkpoint ([`report_freshness`]). A lagging push is fetched again for
-    /// up to [`PUSH_WAIT`] before it counts as stale.
+    /// checkpoint ([`validate_pushed_freshness`] / [`report_freshness`]). A
+    /// lagging push is fetched again for up to [`PUSH_WAIT`] before it
+    /// counts as stale; the one issue-#8 lost-checkpoint re-push runs the
+    /// shared [`recover_stale_candidate`] round - the same guarded recovery
+    /// the selection-time red-probe decision runs (Codex High CR R4).
     fn pushed_candidate(
         store: &PostgresStore,
         mirror: &Path,
@@ -4925,76 +5289,26 @@ impl Judge {
         task: &Task,
     ) -> Result<Freshness, String> {
         let agent = task.agent_id.as_str();
-        let checkpoint = store
-            .latest_checkpoint(agent)
-            .map_err(|error| error.to_string())?;
-        let reported = store
-            .reported_commit(task.id)
-            .map_err(|error| error.to_string())?;
-        let mirror_path = mirror.to_string_lossy().to_string();
-        let contains = |ancestor: &str, commit: &str| {
-            git(&[
-                "--git-dir",
-                &mirror_path,
-                "merge-base",
-                "--is-ancestor",
-                ancestor,
-                commit,
-            ])
-            .is_ok()
-        };
         let deadline = std::time::Instant::now() + PUSH_WAIT;
-        let mut pushed_again = false;
+        let mut recovered = false;
         loop {
             let pushed = sources::fetch_pushed_into(mirror, source, agent, &integrator_ref(agent))
                 .map_err(|error| error.to_string())?;
-            let verdict = report_freshness(
-                reported.as_deref(),
-                checkpoint.as_deref(),
-                pushed.as_deref(),
-                contains,
-            );
+            let verdict = validate_pushed_freshness(store, mirror, task, pushed.as_deref())?;
             if !matches!(verdict, Freshness::Stale(_)) || std::time::Instant::now() >= deadline {
-                // A checkpoint the mirror lacks is named so (objective 177).
-                let named = name_unknown(
-                    verdict.clone(),
-                    reported.as_deref(),
-                    checkpoint.as_deref(),
-                    |commit| {
-                        git(&[
-                            "--git-dir",
-                            &mirror_path,
-                            "cat-file",
-                            "-e",
-                            &format!("{commit}^{{commit}}"),
-                        ])
-                        .is_ok()
-                    },
-                );
-                if named != verdict {
-                    return Ok(named);
-                }
-                // One built on the history before a rewrite too (objective
-                // 194).
-                return Ok(name_old(
-                    verdict,
-                    reported.as_deref(),
-                    checkpoint.as_deref(),
-                    |commit| {
-                        crate::rewrite_guard::why_old(store, &mirror_path, commit).unwrap_or_else(
-                            |error| {
-                                eprintln!("integrate: task {}: {error}", task.id);
-                                None
-                            },
-                        )
-                    },
-                ));
+                return Ok(verdict);
             }
-            // A recorded checkpoint whose push was lost (issue #8) is pushed
-            // again from this host's mirror, once a pass.
-            if !pushed_again && let Some(checkpoint) = checkpoint.as_deref() {
-                pushed_again = true;
-                push_again(store, mirror, source, task, checkpoint);
+            // A recorded checkpoint whose push was lost (issue #8) is
+            // pushed again from this host's mirror, once per resolution:
+            // the shared guarded round re-pushes and immediately re-checks.
+            // A Fresh recheck is the answer; otherwise keep polling until
+            // the deadline for a still-alive pusher.
+            if !recovered {
+                recovered = true;
+                let rechecked = recover_stale_candidate(store, mirror, source, task)?;
+                if !matches!(rechecked, Freshness::Stale(_)) {
+                    return Ok(rechecked);
+                }
             }
             std::thread::sleep(PUSH_POLL);
         }
@@ -5002,6 +5316,14 @@ impl Judge {
 
     /// Judge one task from its pushed branch, on its own thread. True when
     /// the gate ran; a stale push runs none.
+    ///
+    /// `pinned_branch` is the pushed head SHA the selection pass resolved
+    /// and (for a red probe) recorded in `source.main_probe` and the red
+    /// ledger. When given, the judge binds to that exact SHA instead of
+    /// re-resolving the branch: a concurrent push between the probe record
+    /// and this thread must not make the ledger name SHA A while the gate
+    /// judges SHA B (Codex High CR R2 P2). `None` keeps the normal
+    /// freshness-checked resolution ([`Self::pushed_candidate`]).
     #[allow(clippy::too_many_arguments)]
     fn judge(
         &self,
@@ -5013,6 +5335,7 @@ impl Judge {
         count: u32,
         task: &Task,
         jobs: Option<usize>,
+        pinned_branch: Option<&str>,
     ) -> Result<bool, String> {
         if gate::validate_revision("base", main).is_err() {
             // judge_pushed records the parameter abort before it reads a
@@ -5040,25 +5363,21 @@ impl Judge {
                 )
                 .map(|()| true);
         }
-        let branch = match Self::pushed_candidate(store, mirror, source, task)? {
-            Freshness::Fresh(branch) => Some(branch),
-            Freshness::Nothing => None,
-            Freshness::Stale(reason) => {
-                // Said once in this integrator's life (objective 194).
-                if reason.contains("checkpoint is from before the rewrite: ")
-                    && !first_stale(task.id, task.revisions, &reason)
-                {
+        let branch = if let Some(pinned) = pinned_branch {
+            // The selection-resolved SHA is already fetched into the mirror
+            // and is the one the probe ledger record names; judge it.
+            Some(pinned.to_string())
+        } else {
+            match Self::pushed_candidate(store, mirror, source, task)? {
+                Freshness::Fresh(branch) => Some(branch),
+                Freshness::Nothing => None,
+                Freshness::Stale(reason) => {
+                    // Same accounting as the selection-time validation in
+                    // red_probe_decision (once-guard for pre-rewrite reasons,
+                    // the task.gated stale record, the stdout line).
+                    record_stale_push(store, main, task, &reason)?;
                     return Ok(false);
                 }
-                // Not a verdict on the work: the pusher has not caught up.
-                record(
-                    store,
-                    &json!({"type": "task.gated", "id": task.id, "verdict": "stale",
-                            "revision": task.revisions, "reason": reason,
-                            "inputs": inputs::known(Some(main), None), "env": null}),
-                )?;
-                println!("integrate: task {} stale: {reason}", task.id);
-                return Ok(false);
             }
         };
         self.judge_pushed(
@@ -5898,19 +6217,37 @@ impl Judge {
         // already and the probe is one `cat-file`.
         materialize_candidate(store, &self.root, mirror, &candidate)?;
         let mut gate_env = self.judging_env(scenarios, jobs);
-        // Main of the source is red on a check: the gate runs it on the base
-        // before the candidate, so a main that is green on it again says so
-        // (`base_check`) and one still red stops there (`main_red`).
-        gate_env.retain(|(name, _)| name != "SPAWN_GATE_BASE_CHECK");
-        if let Some(red) = &mission.red {
+        // Main of the source is red on a check and this judging is of a
+        // candidate on that same red main (the `RedHold::Probe` path,
+        // issue #373): the candidate is judged under RED_UNSOLVED diff
+        // semantics exactly like an owner's push during a red main — the
+        // red's own shared failures are the diff baseline and are excused,
+        // while a test the candidate newly fails is a regression. We do NOT
+        // set SPAWN_GATE_BASE_CHECK here: the base pre-check would stop at
+        // the red before building the candidate (exit 6 `main_red`), which is
+        // precisely the #373 dead end where a fix for main's red can never be
+        // judged. When the red row names a main that has since moved, the
+        // candidate's base is the new main and the red scenario is instead
+        // run as the BASE_CHECK confirmation: green writes `base_check` and
+        // clears the row (`source.main_green`), still red folds a new
+        // `source.main_red` forward.
+        gate_env.retain(|(name, _)| {
+            name != "SPAWN_GATE_BASE_CHECK" && name != "SPAWN_GATE_RED_UNSOLVED"
+        });
+        if probe {
+            gate_env.push(("SPAWN_GATE_RED_UNSOLVED".to_string(), "1".to_string()));
+        } else if let Some(red) = &mission.red {
             gate_env.push(("SPAWN_GATE_BASE_CHECK".to_string(), red.scenario.clone()));
         }
         let gate_path = pinned(&resolve_gate_script(&self.gate, scenarios));
         // The head's re-judgings ([`rejection`]) run on an older base, where
-        // the red check says nothing about main: they are not given it.
+        // neither the red check on main nor the red-unsolved diff says
+        // anything about that base: strip both flags for the head run.
         let head_env: Vec<(String, String)> = gate_env
             .iter()
-            .filter(|(name, _)| name != "SPAWN_GATE_BASE_CHECK")
+            .filter(|(name, _)| {
+                name != "SPAWN_GATE_BASE_CHECK" && name != "SPAWN_GATE_RED_UNSOLVED"
+            })
             .cloned()
             .collect();
         // Only a gate that runs on the test database can fail because it
@@ -6387,11 +6724,14 @@ impl Judge {
                 return Some(refused(remote::remote_required(why)));
             }
         };
-        // A red main's check runs on the base before the candidate
-        // (SPAWN_GATE_BASE_CHECK). A route that judges here keeps judging
-        // such a gate here, as before; under node-required the grant
-        // carries the check (remote::GATE_FLAGS), and a believed node's
-        // pass on the base says main is green again (`base_check`).
+        // A red row naming the current main's predecessor runs its check on
+        // the base before the candidate (SPAWN_GATE_BASE_CHECK), to confirm
+        // green and clear the row. A route that judges here keeps such a gate
+        // judging here, as before; under node-required the grant carries the
+        // check (remote::GATE_FLAGS), and a believed node's pass on the base
+        // says main is green again (`base_check`). A matching-main probe
+        // instead carries SPAWN_GATE_RED_UNSOLVED (issue #373), which is
+        // node-routable exactly like an owner push's red-unsolved gate.
         if self.remote.judges_here()
             && let Some((_, check)) = gate_env
                 .iter()
@@ -7743,7 +8083,7 @@ mod adt_tests {
             1,
         );
         assert_eq!(
-            integrator.red_holds(mission, "/srv/repo.git", "deadbeefdeadbeef", &task),
+            integrator.red_holds(mission, "/srv/repo.git", "deadbeefdeadbeef", &task, None),
             RedHold::Held
         );
         assert_eq!(red_for(500i64.saturating_sub(3000)), "0 min");
@@ -7751,7 +8091,7 @@ mod adt_tests {
         // Once the database clock advances past latest_ms + red_probe_ms, probing resumes normally.
         mission.now_ms = Some(1000 + integrator.red_probe_ms);
         assert_eq!(
-            integrator.red_holds(mission, "/srv/repo.git", "deadbeefdeadbeef", &task),
+            integrator.red_holds(mission, "/srv/repo.git", "deadbeefdeadbeef", &task, None),
             RedHold::Probe {
                 scenario: "01.sh".to_string()
             }
@@ -7762,5 +8102,177 @@ mod adt_tests {
         mission.gate_room_last_ms = Some(i64::MIN);
         assert_eq!(room_wait(mission, 7, i64::MAX), None);
         assert_eq!(red_for(i64::MIN.saturating_sub(i64::MAX)), "0 min");
+    }
+
+    /// Fixture for the issue #373 ledger truth table: a red row on
+    /// `red_main` whose append-only ledger already holds `probed_sha`, with
+    /// the clock well inside the one-hour `MAIN_RED_PROBE_MS` backoff after
+    /// the last red/probe times.
+    fn red_ledger_fixture() -> (Mission, Integrator, &'static str, &'static str) {
+        let red_main: &'static str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let probed_sha: &'static str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut row = base_mission_json();
+        let obj = row.as_object_mut().expect("object");
+        obj.insert("source".to_string(), json!("/srv/repo.git"));
+        obj.insert("now_ms".to_string(), json!(2_000));
+        obj.insert(
+            "red".to_string(),
+            json!({
+                "main": red_main,
+                "scenario": "check-tests.sh",
+                "since_ms": 3000,
+                "latest_ms": 1000,
+                "probed_ms": 1000,
+                "probed_candidates": [probed_sha],
+            }),
+        );
+        let mut missions = parse_gated_missions(json!([row])).expect("mission with a red ledger");
+        let mission = missions.pop().expect("one mission");
+        let mut integrator = Integrator::new(
+            PathBuf::from("/tmp/fix-pr373-fresh-sha-unused"),
+            PathBuf::from("/tmp/fix-pr373-fresh-sha-gate.sh"),
+            Vec::new(),
+            crate::gate::Room::from_env(|_| None),
+            1,
+        );
+        integrator.red_probe_ms = 3_600_000;
+        (mission, integrator, red_main, probed_sha)
+    }
+
+    #[test]
+    fn fresh_candidate_sha_bypasses_red_probe_interval_but_ledger_sha_waits() {
+        // Issue #373 Option (a): a candidate SHA the red ledger has never
+        // probed bypasses the hourly interval once; a SHA already in the
+        // ledger keeps the backoff; a task with no resolvable candidate is
+        // interval-only.
+        let (mission, integrator, red_main, probed_sha) = red_ledger_fixture();
+
+        // The SHA already in the ledger keeps the interval backoff.
+        let probed = parse_task(&[("id", json!(1)), ("candidate", json!(probed_sha))])
+            .expect("a task whose candidate was already probed");
+        assert_eq!(
+            integrator.red_holds(
+                &mission,
+                "/srv/repo.git",
+                red_main,
+                &probed,
+                probed.candidate.as_deref(),
+            ),
+            RedHold::Held,
+            "a candidate SHA already probed on this red main must not bypass the wait"
+        );
+
+        // A brand-new SHA on the same red main probes immediately, hour or no hour.
+        let fresh = parse_task(&[
+            ("id", json!(2)),
+            (
+                "candidate",
+                json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            ),
+        ])
+        .expect("a task with a fresh candidate");
+        assert_eq!(
+            integrator.red_holds(
+                &mission,
+                "/srv/repo.git",
+                red_main,
+                &fresh,
+                fresh.candidate.as_deref(),
+            ),
+            RedHold::Probe {
+                scenario: "check-tests.sh".to_string()
+            },
+            "a never-probed candidate SHA is the repair the red waits for"
+        );
+
+        // Every distinct fresh SHA gets its own immediate probe.
+        let another = parse_task(&[
+            ("id", json!(3)),
+            (
+                "candidate",
+                json!("cccccccccccccccccccccccccccccccccccccccc"),
+            ),
+        ])
+        .expect("a second fresh candidate");
+        assert!(matches!(
+            integrator.red_holds(
+                &mission,
+                "/srv/repo.git",
+                red_main,
+                &another,
+                another.candidate.as_deref(),
+            ),
+            RedHold::Probe { .. }
+        ));
+
+        // A task with no candidate keeps the legacy interval-only behavior.
+        let no_candidate = parse_task(&[("id", json!(4))]).expect("a task without a candidate");
+        assert_eq!(
+            integrator.red_holds(
+                &mission,
+                "/srv/repo.git",
+                red_main,
+                &no_candidate,
+                no_candidate.candidate.as_deref(),
+            ),
+            RedHold::Held
+        );
+    }
+
+    #[test]
+    fn red_probe_interval_repeats_ledger_sha_and_moved_main_is_not_held() {
+        let (mut mission, integrator, red_main, probed_sha) = red_ledger_fixture();
+        let probed = parse_task(&[("id", json!(1)), ("candidate", json!(probed_sha))])
+            .expect("a task whose candidate was already probed");
+        let fresh = parse_task(&[
+            ("id", json!(2)),
+            (
+                "candidate",
+                json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            ),
+        ])
+        .expect("a task with a fresh candidate");
+        let no_candidate = parse_task(&[("id", json!(4))]).expect("a task without a candidate");
+
+        // Once the interval elapses, both the no-candidate task and the
+        // ledger-known SHA probe again (the backoff is the bound for repeats).
+        mission.now_ms = Some(1_000 + integrator.red_probe_ms);
+        assert_eq!(
+            integrator.red_holds(
+                &mission,
+                "/srv/repo.git",
+                red_main,
+                &no_candidate,
+                no_candidate.candidate.as_deref(),
+            ),
+            RedHold::Probe {
+                scenario: "check-tests.sh".to_string()
+            }
+        );
+        assert_eq!(
+            integrator.red_holds(
+                &mission,
+                "/srv/repo.git",
+                red_main,
+                &probed,
+                probed.candidate.as_deref(),
+            ),
+            RedHold::Probe {
+                scenario: "check-tests.sh".to_string()
+            }
+        );
+
+        // A red row naming a main that has since moved does not hold the new
+        // main: the usual BASE_CHECK confirmation path judges it.
+        assert_eq!(
+            integrator.red_holds(
+                &mission,
+                "/srv/repo.git",
+                "0123456789012345678901234567890123456789",
+                &fresh,
+                fresh.candidate.as_deref(),
+            ),
+            RedHold::No
+        );
     }
 }

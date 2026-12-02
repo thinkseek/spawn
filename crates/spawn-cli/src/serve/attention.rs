@@ -77,11 +77,14 @@
 //! judge's opinions (`state`, `needs_human`, `attention`) are no such fact:
 //! a turn that ended on an ordinary report asks nothing, whatever the judge
 //! made of it. Its words come from its transcript (the engine's own
-//! record, by role), read with the Observer's reader ([`Reply`]) over the
-//! transcript's end; the log names the transcript
-//! (`session.native_started`). When the transcript cannot be read, the
-//! screen tail stored with the judgement stands in. `human` is the last
-//! `HUMAN:` line it wrote since a prompt that was not a dispatcher digest.
+//! record, by role), parsed line by line with
+//! [`spawn_core::observe::reply::claude_reply`] over the transcript's end;
+//! the log names the transcript
+//! (`session.native_started`). The latest turn's reply is kept whole until
+//! the projection redacts it and caps the redacted tail. When the
+//! transcript cannot be read, the screen tail stored with the judgement
+//! stands in. `human` is the last `HUMAN:` line it wrote since a prompt
+//! that was not a dispatcher digest.
 //!
 //! A `For the owner:` line is no question. The supervisor's charter
 //! (`supervise::charter`) has it decide what its grants allow and name what
@@ -138,7 +141,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use spawn_core::id::WorkspaceId;
 use spawn_core::observation::Observation;
-use spawn_core::observe::reply::{Reply, ReplyPart, claude_reply};
+use spawn_core::observe::reply::{ReplyPart, claude_reply};
 use spawn_core::port::TerminalHost;
 
 use crate::dispatch::{self, Escalation, Facts, Plan};
@@ -210,10 +213,14 @@ pub(super) fn attention() -> Result<Value, String> {
     // line, so the `for_owner` JSON below never carries raw transcript
     // secrets (issue #433).
     let read = select_supervisor_said(transcript_said.clone(), &turn, supervisor);
-    // The question keeps reading the transcript Said directly (its reply
-    // and `HUMAN:` line), exactly as before: with no readable transcript
+    // The question reads the transcript Said directly (its reply and
+    // `HUMAN:` line); `question` runs both through the same redactor the
+    // owner lines use (issue #436), because the transcript tail is read
+    // straight from the engine's file at serve time and bypasses the
+    // append-time `redact_event` pass. With no readable transcript
     // `transcript_said` is `None` and `question` falls back to the
-    // judgement's screen tail and Observer question.
+    // judgement's screen tail and Observer question, which were redacted
+    // when the observation was appended.
     let question = supervisor
         .and_then(|facts| {
             asks(facts)
@@ -515,13 +522,44 @@ fn asks(facts: &Facts) -> Option<&Observation> {
 /// when it could not be read) or else the screen tail stored with its
 /// judgement; asked when its latest turn ended (`turn`, from
 /// `PostgresStore::latest_turn`), else when it was judged.
+///
+/// On the transcript branch the reply and the last `HUMAN:` line are the
+/// engine's own words read from the transcript file at serve time, so they
+/// pass through [`spawn_core::redact::redact`] here (issue #436): a reply
+/// that repeats a `For the owner:` secret or a credential flag must not
+/// reach `supervisor.question.text` / `human.text` raw while the owner
+/// lines are masked. Redaction replaces only credential spans and leaves
+/// ordinary prose, line breaks and the web/Home last-paragraph selection
+/// intact. The reply is redacted over the whole latest turn first and only
+/// then capped to [`spawn_core::observe::reply::REPLY_CHARS`] with
+/// [`spawn_core::observe::reply::tail_chars`] (issue #443 R4): the cap is
+/// the tail of the already-clean text, so a credential split by the cut
+/// cannot survive as a fragment the redactor no longer sees whole. The
+/// `HUMAN:` line is one line and needs redaction only. The screen branch
+/// reads strings the store redacted at append time (`redact_event` on
+/// `ObservationRecorded`).
 fn question(facts: &Facts, observation: &Observation, turn: &Value, said: Option<&Said>) -> Value {
     let asked_at = turn["turn_ended_at_ms"]
         .as_i64()
         .or(facts.observation_at_ms);
     let said = said.filter(|said| said.reply.is_some());
     let (text, source, human) = if let Some(said) = said {
-        (said.reply.clone(), Some("transcript"), said.human.clone())
+        // The filter above keeps only a `Said` whose `reply` is `Some`, so
+        // map the `Option<&str>` through the redactor directly; there is no
+        // empty-string fallback to reach. Redact the full latest turn, then
+        // keep the last REPLY_CHARS characters of the redacted text.
+        let reply = said.reply.as_deref().map(|text| {
+            let redacted = spawn_core::redact::redact(text);
+            spawn_core::observe::reply::tail_chars(
+                &redacted,
+                spawn_core::observe::reply::REPLY_CHARS,
+            )
+        });
+        let human = said
+            .human
+            .as_ref()
+            .map(|(text, at_ms)| (spawn_core::redact::redact(text), *at_ms));
+        (reply, Some("transcript"), human)
     } else {
         let screen = observation
             .evidence
@@ -775,7 +813,10 @@ fn review_ask(line: &str) -> bool {
 /// What the end of a transcript says the model wrote last.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Said {
-    /// Its reply since the last prompt, as the Observer reads it ([`Reply`]).
+    /// Its reply since the last prompt, collected unclipped from the
+    /// transcript's assistant text blocks (the read tail is bounded by
+    /// [`TRANSCRIPT_TAIL`]); the projection redacts first and only then
+    /// caps to [`spawn_core::observe::reply::REPLY_CHARS`].
     reply: Option<String>,
     /// The last `HUMAN:` line it wrote since a prompt that was not a
     /// dispatcher digest, and that line's time.
@@ -792,14 +833,17 @@ struct Said {
 /// Read `bytes`, the end of a Claude Code transcript. A first line cut by
 /// where the read started is not JSON and counts nothing.
 fn said(bytes: &[u8]) -> Said {
-    let mut reply = Reply::default();
-    reply.feed(bytes);
     let whole = bytes
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(&[][..], |end| &bytes[..end]);
     let mut human = None;
     let mut notes = Vec::new();
+    // The latest turn's reply, assembled from its assistant text blocks in
+    // order. It is deliberately NOT clipped here: `question()` redacts the
+    // whole turn first and caps the redacted tail afterwards, so a secret
+    // split by the 16 KiB cut cannot survive as an unredacted fragment.
+    let mut reply_text = String::new();
     // The turn each line is of: a prompt, a digest included, begins one.
     let mut turn = 0_usize;
     for line in whole.split(|byte| *byte == b'\n') {
@@ -807,11 +851,16 @@ fn said(bytes: &[u8]) -> Said {
         match claude_reply(&line) {
             Some(ReplyPart::Prompt) => {
                 turn += 1;
+                reply_text.clear();
                 if !is_digest(&line) {
                     human = None;
                 }
             }
             Some(ReplyPart::Text(text)) => {
+                if !reply_text.is_empty() {
+                    reply_text.push('\n');
+                }
+                reply_text.push_str(&text);
                 if let Some(question) = text
                     .lines()
                     .rev()
@@ -845,7 +894,7 @@ fn said(bytes: &[u8]) -> Said {
         }
     }
     Said {
-        reply: reply.text().map(str::to_string),
+        reply: (!reply_text.is_empty()).then_some(reply_text),
         human,
         for_owner,
         current,
@@ -2934,5 +2983,674 @@ Baked for 41s · done 8:53 PM";
         qa_assert_no_secret_fragment(&rendered_owner, "qa_434 collision answer for_owner");
         assert_eq!(view["supervisor"]["for_owner"][0]["text"], json!(collision));
         assert_eq!(view["supervisor"]["for_owner"][1]["text"], json!(collision));
+    }
+
+    // --- Independent contract acceptance suite for PR #443 / issue #436 ---
+    //
+    // QA-authored against the #436 contract, independently of the fix: on the
+    // transcript branch `question()` must run BOTH the latest reply
+    // (`supervisor.question.text`) and the last `HUMAN:` line
+    // (`supervisor.question.human.text`) through `spawn_core::redact::redact`,
+    // because the transcript tail is read straight from the engine file at
+    // serve time and bypasses the append-time redaction pass. Secrets in a
+    // `For the owner:` collision line, in main prose/flags/header shapes and
+    // in the HUMAN line must all be masked while ordinary prose and the
+    // paragraph structure survive. The tests drive the real `said` reader,
+    // the real `question()` projection and the same `answer(...)` wiring the
+    // `GET /api/attention` handler uses — no live engine or database.
+
+    /// Every raw secret the qa_443 attention fixtures embed must be absent
+    /// from any projected JSON.
+    fn qa_443_assert_no_secret(rendered: &str) {
+        for fragment in [
+            "ghp_0123456789abcdefABCDEF0123",
+            "0123456789abcdefABCDEF0123",
+            "qaSecretPass123",
+            "lettersonly",
+            "sk-ant-api03-AbCdEf0123456789xyz",
+            "AbCdEf0123456789xyz",
+            "directPass42",
+        ] {
+            assert!(
+                !rendered.contains(fragment),
+                "qa_443: raw credential fragment {fragment:?} leaked into question/attention JSON: {rendered}"
+            );
+        }
+    }
+
+    /// The fixed timestamp of the qa_443 transcript.
+    fn qa_443_at_ms() -> i64 {
+        crate::scorecard::time::parse_rfc3339("2026-12-02T12:00:00.000Z")
+            .expect("a fixed RFC3339 timestamp")
+    }
+
+    /// The #436 transcript: one newest assistant turn whose reply carries
+    /// (1) a `HUMAN:` question embedding the shared GitHub token, (2) a
+    /// `For the owner:` line repeating that same token (the collision the
+    /// issue names), (3) main question prose with a `--password=` flag and
+    /// the #437 `X-Api-Key: lettersonly more` header shape plus a third
+    /// repeat of the token, and (4) a blank-line-separated ordinary
+    /// paragraph that must survive.
+    fn qa_443_transcript() -> String {
+        let at = "2026-12-02T12:00:00.000Z";
+        [
+            line("user", &json!("supervisor, status?"), at),
+            line(
+                "assistant",
+                &json!(concat!(
+                    "HUMAN: Should I rotate the owner token ghp_0123456789abcdefABCDEF0123 before the window closes?\n",
+                    "For the owner: rotate the GitHub token ghp_0123456789abcdefABCDEF0123 now\n",
+                    "Main question: the deploy command uses --password=qaSecretPass123 and sends header X-Api-Key: lettersonly more; confirm the rollout with the same token ghp_0123456789abcdefABCDEF0123.\n",
+                    "\n",
+                    "Paragraph two preserves ordinary prose, blank lines and the HUMAN paragraph shape."
+                )),
+                at,
+            ),
+        ]
+        .concat()
+    }
+
+    /// The exact redacted reply `question().text` must project for
+    /// [`qa_443_transcript`] under the R2 contract (`acd95438`): every
+    /// credential span becomes `[redacted]`, the `HUMAN:`/`For the owner:`/
+    /// `Main question:` labels, the `--password=` and `X-Api-Key:` names,
+    /// the semicolon after the header value, and the blank paragraph break
+    /// are all preserved. The frozen R1 pin kept the second header word
+    /// (`X-Api-Key: [redacted] more`); R2's `BareValue` two-token collapse
+    /// swallows `lettersonly more` into ONE marker, so the line reads
+    /// `X-Api-Key: [redacted]; confirm …`. The marker count stays five:
+    /// three `ghp_` collisions + one password flag + one collapsed header
+    /// span (the collapse is a single marker, not two).
+    fn qa_443_expected_reply() -> &'static str {
+        concat!(
+            "HUMAN: Should I rotate the owner token [redacted] before the window closes?\n",
+            "For the owner: rotate the GitHub token [redacted] now\n",
+            "Main question: the deploy command uses --password=[redacted] and sends header X-Api-Key: [redacted]; confirm the rollout with the same token [redacted].\n",
+            "\n",
+            "Paragraph two preserves ordinary prose, blank lines and the HUMAN paragraph shape."
+        )
+    }
+
+    /// #436 unit contract on the transcript branch: the raw transcript
+    /// `Said` really contains the secrets (fixture sanity), and the real
+    /// `question()` projection masks `text` and `human.text` byte-for-byte
+    /// while keeping source/time and the prose/paragraph structure.
+    #[test]
+    fn qa_443_question_transcript_masks_reply_and_human_every_secret() {
+        let at_ms = qa_443_at_ms();
+        let transcript = qa_443_transcript();
+        let turn = json!({"transcript": "/qa-443/supervisor.jsonl", "workspace": "qa:/w",
+                          "turn_ended_at_ms": at_ms});
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        assert!(
+            asks(supervisor).is_some(),
+            "the fixture supervisor asks this turn"
+        );
+
+        // The reader sees the engine's raw words: the fixture is genuinely
+        // secret-bearing, so a no-redaction regression cannot pass silently.
+        let raw = said(transcript.as_bytes());
+        let raw_reply = raw.reply.clone().expect("the latest reply");
+        for secret in [
+            "ghp_0123456789abcdefABCDEF0123",
+            "qaSecretPass123",
+            "lettersonly",
+        ] {
+            assert!(raw_reply.contains(secret), "raw reply carries {secret}");
+        }
+        assert_eq!(
+            raw.human.as_ref().map(|(text, _)| text.as_str()),
+            Some(
+                "Should I rotate the owner token ghp_0123456789abcdefABCDEF0123 before the window closes?"
+            )
+        );
+        assert_eq!(raw.human.as_ref().and_then(|(_, at)| *at), Some(at_ms));
+
+        // The exact call `attention()` makes on the RAW transcript Said;
+        // `question()` itself owns the #436 redaction pass.
+        let question = question(supervisor, observation, &turn, Some(&raw));
+        assert_eq!(question["source"], json!("transcript"));
+        assert_eq!(question["asked_at_ms"], json!(at_ms));
+        assert_eq!(
+            question["text"].as_str(),
+            Some(qa_443_expected_reply()),
+            "supervisor.question.text must be the fully redacted reply with structure intact"
+        );
+        assert_eq!(
+            question["human"]["text"].as_str(),
+            Some("Should I rotate the owner token [redacted] before the window closes?"),
+            "supervisor.question.human.text must mask the HUMAN-line token"
+        );
+        assert_eq!(question["human"]["at_ms"], json!(at_ms));
+
+        // Whole-question security scan plus explicit structural preservation.
+        qa_443_assert_no_secret(&question.to_string());
+        let text = question["text"].as_str().expect("text");
+        assert!(
+            text.contains("\n\n"),
+            "the blank paragraph break survives: {text:?}"
+        );
+        assert!(text.starts_with("HUMAN: Should I rotate the owner token [redacted]"));
+        assert!(text.contains(
+            "Paragraph two preserves ordinary prose, blank lines and the HUMAN paragraph shape."
+        ));
+        assert!(text.contains("For the owner: rotate the GitHub token [redacted] now"));
+        assert!(text.contains("--password=[redacted]"));
+        // R2: `lettersonly more` collapses to one header marker; the
+        // semicolon and the following clause survive, and the old R1
+        // one-token rendering with a surviving ` more` is gone.
+        assert!(text.contains("X-Api-Key: [redacted]; confirm the rollout"));
+        assert!(!text.contains("X-Api-Key: [redacted] more"));
+        assert_eq!(
+            text.matches("[redacted]").count(),
+            5,
+            "three ghp collisions + password + one collapsed header span = five markers"
+        );
+    }
+
+    /// #436 handler-wiring projection: replicate `attention()`'s exact
+    /// sequence — raw `transcript_said` into `question(...)`, the cloned
+    /// `transcript_said` through `select_supervisor_said` (the shared owner
+    /// redaction pass) and the per-line `owner_note` shaping the handler
+    /// uses, then `answer(...)` — and prove the `supervisor.question` object
+    /// in the returned view is fully masked alongside the collision
+    /// `for_owner` line, with zero secret fragments in the whole answer.
+    #[test]
+    fn qa_443_attention_wiring_projects_masked_question_through_answer() {
+        let at_ms = qa_443_at_ms();
+        let transcript = qa_443_transcript();
+        let turn = json!({"transcript": "/qa-443/wiring.jsonl", "workspace": "qa:/w",
+                          "turn_ended_at_ms": at_ms});
+        let (rows, work, host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+
+        // `attention()`: `let parsed = transcript_tail(&turn).map(|b| said(&b));`
+        // then `question(..., transcript_said.as_ref())` and
+        // `select_supervisor_said(transcript_said.clone(), ...)`.
+        let transcript_said = said(transcript.as_bytes());
+        let question_value = question(supervisor, observation, &turn, Some(&transcript_said));
+        let selected =
+            select_supervisor_said(Some(transcript_said.clone()), &turn, Some(supervisor))
+                .expect("a readable transcript selects a Said");
+        assert_eq!(
+            selected.current, 1,
+            "the single newest turn wrote one owner line"
+        );
+        assert_eq!(selected.for_owner.len(), 1);
+        assert_eq!(
+            selected.for_owner[0].0, "rotate the GitHub token [redacted] now",
+            "the For-the-owner collision line is masked by the shared selector"
+        );
+        // The same per-line shaping `owner_notes` applies (empty task board:
+        // the line names no task id).
+        let for_owner = qa_for_owner_json(&selected.for_owner, selected.current, &BTreeMap::new());
+
+        let plan = decide_with(&rows, &work, &host, true, NOW, "spawn");
+        let view = answer(
+            &rows,
+            &plan,
+            &Value::Null,
+            &question_value,
+            &for_owner,
+            &[],
+            NOW,
+        );
+
+        // The handler's `supervisor.question` is the redacted projection.
+        let question = &view["supervisor"]["question"];
+        assert_eq!(question["source"], json!("transcript"));
+        assert_eq!(
+            question["text"].as_str(),
+            Some(qa_443_expected_reply()),
+            "end-to-end supervisor.question.text is masked"
+        );
+        assert_eq!(
+            question["human"]["text"].as_str(),
+            Some("Should I rotate the owner token [redacted] before the window closes?"),
+            "end-to-end supervisor.question.human.text is masked"
+        );
+        assert_eq!(question["human"]["at_ms"], json!(at_ms));
+        // The collision owner line sits beside the question, also masked.
+        assert_eq!(
+            view["supervisor"]["for_owner"][0]["text"],
+            json!("rotate the GitHub token [redacted] now")
+        );
+        assert_eq!(view["supervisor"]["for_owner"][0]["current"], json!(true));
+        // The complete attention-style answer (queues, supervisor, owner
+        // lines) carries no raw secret anywhere.
+        qa_443_assert_no_secret(&view.to_string());
+        // And the projected question strings are stable under another pass.
+        assert_eq!(
+            spawn_core::redact::redact(question["text"].as_str().expect("text")),
+            question["text"].as_str().expect("text")
+        );
+        assert_eq!(
+            spawn_core::redact::redact(question["human"]["text"].as_str().expect("human")),
+            question["human"]["text"].as_str().expect("human")
+        );
+    }
+
+    /// #436 second shape: a hand-built transcript-branch `Said` carrying an
+    /// Anthropic prefix key in the reply prose and a `--password=` flag in a
+    /// later paragraph, plus a key inside the `HUMAN:` line. Pins exact
+    /// redaction and the preservation of the blank-line paragraph break and
+    /// the surrounding prose; complements the transcript-reader fixture so a
+    /// parser change cannot hide a `question()` redaction gap.
+    #[test]
+    fn qa_443_question_direct_said_masks_human_key_and_keeps_paragraphs() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+        let reply = "First paragraph with sk-ant-api03-AbCdEf0123456789xyz in prose.\n\n\
+                     Second paragraph: ordinary words and a --password=directPass42 flag.\n\
+                     End.";
+        let said = super::Said {
+            reply: Some(reply.to_string()),
+            human: Some((
+                "Paste sk-ant-api03-AbCdEf0123456789xyz here?".to_string(),
+                Some(NOW - 5_000),
+            )),
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let question = question(supervisor, observation, &turn, Some(&said));
+        assert_eq!(question["source"], json!("transcript"));
+        assert_eq!(
+            question["text"].as_str(),
+            Some(
+                "First paragraph with [redacted] in prose.\n\n\
+                 Second paragraph: ordinary words and a --password=[redacted] flag.\n\
+                 End."
+            )
+        );
+        assert_eq!(
+            question["human"]["text"].as_str(),
+            Some("Paste [redacted] here?")
+        );
+        assert_eq!(question["human"]["at_ms"], json!(NOW - 5_000));
+        qa_443_assert_no_secret(&question.to_string());
+        assert!(
+            question["text"]
+                .as_str()
+                .expect("text")
+                .contains("\n\nSecond paragraph"),
+            "paragraph structure preserved"
+        );
+    }
+
+    /// R2 acceptance through the real `question()` projection: a hand-built
+    /// transcript-branch `Said` whose reply carries all three Mac Fable R1
+    /// P1 bare-header leaks (`PRIVATE-TOKEN: Basic …`,
+    /// `X-Api-Key: Token …`, `X-Auth-Token: Bearer …`), the mixed
+    /// alphanumeric first-token edge, a lone token, and the
+    /// `Authorization: Basic …` SchemeCarrying contrast must project the
+    /// exact R2 renderings. This exercises the R2 production change in
+    /// `question()` (`said.reply.as_deref().map(redact)` — the filtered
+    /// `Option<&str>` mapped directly, no empty-string fallback).
+    #[test]
+    fn qa_443_r2_question_bare_header_two_token_collapse_through_projection() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+        let reply = concat!(
+            "PRIVATE-TOKEN: Basic dXNlcjpwYXNz\n",
+            "X-Api-Key: Token 0123456789abcdef0123\n",
+            "X-Auth-Token: Bearer abc123\n",
+            "X-Api-Key: abc123xyz more\n",
+            "X-Api-Key: lettersonly\n",
+            "Authorization: Basic dXNlcjpwYXNz"
+        );
+        let said = super::Said {
+            reply: Some(reply.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let question = question(supervisor, observation, &turn, Some(&said));
+        assert_eq!(question["source"], json!("transcript"));
+        let expected = concat!(
+            "PRIVATE-TOKEN: [redacted]\n",
+            "X-Api-Key: [redacted]\n",
+            "X-Auth-Token: [redacted]\n",
+            "X-Api-Key: [redacted] more\n",
+            "X-Api-Key: [redacted]\n",
+            "Authorization: Basic [redacted]"
+        );
+        assert_eq!(
+            question["text"].as_str(),
+            Some(expected),
+            "R2 two-token collapse must project byte-for-byte through question()"
+        );
+
+        // The whole projected question JSON carries none of the raw R2
+        // fragments, including the scheme-shaped first tokens that the R1
+        // rendering left standing on BareValue headers.
+        let rendered = question.to_string();
+        for fragment in [
+            "dXNlcjpwYXNz",
+            "0123456789abcdef0123",
+            "abc123",
+            "abc123xyz",
+            "lettersonly",
+            "Basic dXNlc",
+            "Token 0123",
+            "Bearer abc123",
+        ] {
+            assert!(
+                !rendered.contains(fragment),
+                "qa_443 r2 attention: raw fragment {fragment:?} leaked into question JSON: {rendered}"
+            );
+        }
+
+        // The projected text is a strict redaction fixed point, and a Said
+        // without a HUMAN line projects a null human object.
+        let text = question["text"].as_str().expect("text");
+        assert_eq!(
+            spawn_core::redact::redact(text),
+            text,
+            "projected R2 question text must be idempotent"
+        );
+        assert!(
+            question["human"].is_null(),
+            "a Said with no human line projects null human: {question}"
+        );
+    }
+
+    /// R4 acceptance (issue #443 round 4, tail-cap ordering): a latest-turn
+    /// reply longer than [`spawn_core::observe::reply::REPLY_CHARS`] where
+    /// the `X-Api-Key: demotail` header straddles the 16 KiB boundary from
+    /// the end (the raw last-16384 cut would start exactly at the secret's
+    /// first byte, dropping the header name and leaving `demotail` as a
+    /// bare word the redactor no longer recognizes). `question()` must
+    /// redact the WHOLE turn first and only then tail-cap, so the raw secret
+    /// never reaches `supervisor.question.text`.
+    #[test]
+    fn qa_r4_question_redacts_before_16k_tail_straddle() {
+        use spawn_core::observe::reply::REPLY_CHARS;
+        let at = "2026-12-02T12:00:00.000Z";
+        // `X-Api-Key: ` is 11 chars; placing the cut (len - 16384) at index
+        // 11 puts it exactly on the `d` of `demotail`. The newline separates
+        // the header line from the long ordinary padding.
+        let header = "X-Api-Key: demotail";
+        let padding = "Q".repeat(16_375);
+        let reply = format!("{header}\n{padding}");
+        assert_eq!(reply.chars().count(), 16_395);
+        assert_eq!(reply.chars().count() - REPLY_CHARS, 11);
+
+        let transcript = [
+            line("user", &json!("supervisor, status?"), at),
+            line("assistant", &json!(reply.clone()), at),
+        ]
+        .concat();
+        let parsed = said(transcript.as_bytes());
+        // The new `said()` accumulates the whole latest turn unclipped.
+        let raw_reply = parsed.reply.clone().expect("the latest reply");
+        assert_eq!(
+            raw_reply.chars().count(),
+            16_395,
+            "said() must not pre-clip"
+        );
+        assert!(
+            raw_reply.contains("demotail"),
+            "fixture must genuinely carry the secret"
+        );
+
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let question = question(supervisor, observation, &turn, Some(&parsed));
+        let text = question["text"].as_str().expect("question text");
+
+        // The mandated invariant: the straddling secret is absent from the
+        // projected (tail-capped, already-redacted) text and from the whole
+        // question JSON.
+        assert!(
+            !text.contains("demotail"),
+            "straddling secret survived in question text: {text:?}"
+        );
+        assert!(
+            !question.to_string().contains("demotail"),
+            "straddling secret survived in question JSON: {question}"
+        );
+        assert!(
+            text.chars().count() <= REPLY_CHARS,
+            "projected text must stay within REPLY_CHARS: {}",
+            text.chars().count()
+        );
+        assert_eq!(
+            spawn_core::redact::redact(text),
+            text,
+            "R4 tail projection must be a redaction fixed point"
+        );
+    }
+
+    /// R4 acceptance: a latest-turn reply of exactly REPLY_CHARS ASCII
+    /// chars containing `X-Api-Key: a` expands by `[redacted]` (+9 chars)
+    /// during redaction. The projection caps the REDACTED text with
+    /// `tail_chars`, so `question().text` never overflows 16_384 chars (the
+    /// pre-R4 cap-first path projected 16_393 chars).
+    #[test]
+    fn qa_r4_question_exact_16k_reply_never_overflows_after_redaction() {
+        use spawn_core::observe::reply::REPLY_CHARS;
+        let at = "2026-12-02T12:00:00.000Z";
+        // `X-Api-Key: a\n` is 13 chars; the padding brings the reply to
+        // exactly 16_384 chars with the header value a distinct token.
+        let reply = format!("X-Api-Key: a\n{}", "Q".repeat(16_371));
+        assert_eq!(reply.chars().count(), REPLY_CHARS);
+
+        let transcript = [
+            line("user", &json!("supervisor, status?"), at),
+            line("assistant", &json!(reply), at),
+        ]
+        .concat();
+        let parsed = said(transcript.as_bytes());
+        assert_eq!(
+            parsed.reply.as_ref().expect("reply").chars().count(),
+            REPLY_CHARS,
+            "fixture reply is exactly REPLY_CHARS"
+        );
+
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let question = question(supervisor, observation, &turn, Some(&parsed));
+        let text = question["text"].as_str().expect("question text");
+
+        assert!(
+            text.chars().count() <= REPLY_CHARS,
+            "redaction expansion must not overflow REPLY_CHARS: {} chars",
+            text.chars().count()
+        );
+        assert!(
+            text.contains("[redacted]"),
+            "the header value must be redacted: {text:?}"
+        );
+        assert_eq!(
+            spawn_core::redact::redact(text),
+            text,
+            "R4 exact-cap projection must be a fixed point"
+        );
+    }
+
+    /// R4 projection-layer check for the B4 bearer/flag edge: the mandated
+    /// `X-Api-Key: demo Bearer --password <value>` shape must project with
+    /// the flag password masked through the real `question()` path (the
+    /// core redact gate pins the same contract).
+    #[test]
+    fn qa_r4_question_bearer_password_flag_projection_masks_value() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+        let reply = "X-Api-Key: demo Bearer --password hunter2";
+        let said = super::Said {
+            reply: Some(reply.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let question = question(supervisor, observation, &turn, Some(&said));
+        let text = question["text"].as_str().expect("text");
+        assert!(
+            !text.contains("hunter2"),
+            "R4 bearer/flag password leaked through question(): {text:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text), text);
+    }
+
+    /// R7 re-pin of the R6 tab projection test after the mandated P2#4
+    /// contract reversal: TAB is a TSV/`sort` field separator, so a
+    /// tab-separated credential flag is not consumed by `flags()` and a
+    /// `sort -u\tlogs:today` line reaches the question text byte-for-byte.
+    /// `question()` still projects the shared `spawn_core::redact::redact`
+    /// output exactly (redact-before-16KiB-tail) and the projection is a
+    /// strict redaction fixed point.
+    #[test]
+    fn qa_r7_question_tab_tsv_contract_projection() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+
+        // (a) A TSV/sort line with a tab-separated `-u` field survives
+        // question() unchanged, tab and `logs:today` field included.
+        let tsv = "sort -u\tlogs:today";
+        let said_tsv = super::Said {
+            reply: Some(tsv.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let q_tsv = question(supervisor, observation, &turn, Some(&said_tsv));
+        let text_tsv = q_tsv["text"].as_str().expect("text");
+        assert_eq!(
+            text_tsv, tsv,
+            "R7 TSV sort line must survive question(): {text_tsv:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text_tsv), text_tsv);
+
+        // (b) The R6 combined tab-flag reply follows the reverted contract:
+        // the X-Api-Key header value (including the collapsed `demo Bearer`
+        // span) is redacted by the headers pass, but the tab-separated
+        // `--password\thunter2` shape is not a supported flags gap and
+        // survives verbatim. question() must project redact() exactly.
+        let reply = "X-Api-Key: demo Bearer --password\thunter2";
+        let said = super::Said {
+            reply: Some(reply.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let q = question(supervisor, observation, &turn, Some(&said));
+        let text = q["text"].as_str().expect("text");
+        let expected = spawn_core::redact::redact(reply);
+        assert_eq!(
+            text, expected,
+            "R7 question() must project the full redacted reply"
+        );
+        assert_eq!(
+            text, "X-Api-Key: [redacted] --password\thunter2",
+            "R7 combined tab arrow rendering changed: {text:?}"
+        );
+        assert!(
+            text.contains("--password\thunter2"),
+            "R7 tab field must survive as a TSV separator: {text:?}"
+        );
+        assert!(
+            !text.contains("demo"),
+            "header BareValue span must still collapse demo+Bearer: {text:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text), text);
+    }
+
+    /// R8 projection-layer check: the two R8 P1 shapes that travel through
+    /// supervisor question strings — the RFC 7235 comma-list `Digest`
+    /// challenge and the JSON-escaped `Custom proof=\"…\"` parameter —
+    /// project through the real `question()` path with the core redact
+    /// contract byte-exact and remain strict redaction fixed points.
+    #[test]
+    fn qa_r8_question_digest_escaped_projection() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+
+        let digest =
+            "Authorization: Digest username=\"Mufasa\", realm=\"test\", response=\"6629fae4\"";
+        let said_digest = super::Said {
+            reply: Some(digest.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let q_digest = question(supervisor, observation, &turn, Some(&said_digest));
+        let text_digest = q_digest["text"].as_str().expect("text");
+        assert_eq!(
+            text_digest, "Authorization: Digest [redacted]",
+            "R8 Digest comma-list projection changed: {text_digest:?}"
+        );
+        assert!(
+            !text_digest.contains("Mufasa") && !text_digest.contains("6629fae4"),
+            "R8 Digest secrets leaked through question(): {text_digest:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text_digest), text_digest);
+
+        let escaped = r#"{"Authorization":"Custom proof=\"sample\""}"#;
+        let said_escaped = super::Said {
+            reply: Some(escaped.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let q_escaped = question(supervisor, observation, &turn, Some(&said_escaped));
+        let text_escaped = q_escaped["text"].as_str().expect("text");
+        assert_eq!(
+            text_escaped, r#"{"Authorization":"Custom [redacted]"}"#,
+            "R8 escaped-quote JSON projection changed: {text_escaped:?}"
+        );
+        assert!(
+            !text_escaped.contains("sample"),
+            "R8 escaped param secret leaked through question(): {text_escaped:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text_escaped), text_escaped);
+    }
+
+    /// R9 projection-layer check for the backslash-parity P1: the k=3
+    /// embedded escaped quote (`left\\\"suffixSecrets`) must keep scanning
+    /// through the value and collapse the whole Custom parameter through the
+    /// real `question()` path, with the sibling JSON user key preserved and
+    /// the projection a strict redaction fixed point.
+    #[test]
+    fn qa_r9_question_backslash_parity_projection() {
+        let (rows, _work, _host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        let turn = json!({"turn_ended_at_ms": NOW - 5_000});
+
+        let parity = r#"{"Authorization":"Custom proof=\"left\\\"suffixSecrets\"","user":"u"}"#;
+        let said = super::Said {
+            reply: Some(parity.to_string()),
+            human: None,
+            for_owner: Vec::new(),
+            current: 0,
+        };
+        let q = question(supervisor, observation, &turn, Some(&said));
+        let text = q["text"].as_str().expect("text");
+        assert_eq!(
+            text, r#"{"Authorization":"Custom [redacted]","user":"u"}"#,
+            "R9 k=3 backslash-parity projection changed: {text:?}"
+        );
+        assert!(
+            !text.contains("suffixSecrets") && !text.contains("left"),
+            "R9 parity secret leaked through question(): {text:?}"
+        );
+        assert_eq!(spawn_core::redact::redact(text), text);
     }
 }

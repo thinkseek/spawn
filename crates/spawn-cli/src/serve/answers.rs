@@ -535,7 +535,38 @@ pub(super) fn respond(
         response.add_header(link);
     }
     response.add_header(super::no_referrer());
+    if answer.status >= 500 {
+        // Issue #444: a board/read answer that failed with 5xx is captured
+        // through the same redacted spool as the JSON API's `json_response`
+        // errors. The route prefers the canonical attribution set by
+        // `serve::handle`; the request URL is the fallback in direct tests.
+        let route = spawn_core::server_error::current_route()
+            .or_else(|| Some(request.url().to_owned()))
+            .unwrap_or_else(|| "/".to_owned());
+        spawn_core::server_error::capture_http(
+            spawn_core::server_error::Service::SpawnServe,
+            &route,
+            answer.status,
+            &error_summary(&answer.body),
+        );
+    }
     request.respond(response).map_err(|error| error.to_string())
+}
+
+/// Pull the person-facing `error` message out of a JSON answer body for the
+/// server-error summary; a body that is not the `{"error": ...}` shape is
+/// passed through verbatim. The core spool applies redaction and the
+/// character bound, so no secret can be serialized here.
+fn error_summary(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| body.to_owned())
 }
 
 /// `Cache-Control` of a static file: the build's `assets/` are named by

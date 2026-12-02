@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::config::FeatureCoverageSource;
 use crate::serve::{BAD_REQUEST, objective_missions, open_store};
 
 fn query_param_presence<'a>(query: &'a str, name: &str) -> Option<&'a str> {
@@ -73,9 +74,13 @@ fn default_project_paths() -> (PathBuf, PathBuf) {
     (root, registry)
 }
 
+/// The project root and registry a truth request reads: `?mission=<id>`'s
+/// ([`mission_truth_target`]), `?project=<name>`'s, or the default
+/// project's. Every path is a read: none goes through the write helper a
+/// `POST /api/features/associate` takes.
 pub(super) fn resolve_truth_target(query: &str) -> Result<(PathBuf, PathBuf), (u16, Value)> {
     if query_param_presence(query, "mission").is_some() {
-        return crate::serve::feature_paths(query);
+        return mission_truth_target(crate::serve::feature_coverage_source_for_query(query)?);
     }
     if let Some(raw_project) = query_param_presence(query, "project") {
         let decoded = decode_query_component(raw_project).unwrap_or_default();
@@ -91,6 +96,27 @@ pub(super) fn resolve_truth_target(query: &str) -> Result<(PathBuf, PathBuf), (u
         }
         return resolve_named_project(trimmed);
     }
+    default_truth_target()
+}
+
+/// A mission's truth target, from the coverage source its project has
+/// (`feature_coverage_source_for_query`'s read-only resolution): a live
+/// repository is read in place; a precomputed snapshot ships no source
+/// tree, so the mission reads what the deployment's own project does (the
+/// unscoped route's target). A read never answers the registry's
+/// read-only refusal: that is the association write's answer.
+pub(super) fn mission_truth_target(
+    source: FeatureCoverageSource,
+) -> Result<(PathBuf, PathBuf), (u16, Value)> {
+    match source {
+        FeatureCoverageSource::LiveRepo { root, registry } => Ok((root, registry)),
+        FeatureCoverageSource::PrecomputedSnapshot { .. } => default_truth_target(),
+    }
+}
+
+/// The default project's root and registry; 404 when the registry is not
+/// there.
+fn default_truth_target() -> Result<(PathBuf, PathBuf), (u16, Value)> {
     let (root, registry) = default_project_paths();
     if !registry.exists() {
         return Err((

@@ -515,8 +515,11 @@ pub(crate) enum Why {
     /// ran ([`digest::base_disagrees_alerts`], objective 033).
     GateBaseDisagrees,
     /// Main of a source is red on a check: it failed twice on the base with
-    /// the same failing tests, so its gates wait until main moves
-    /// ([`digest::main_red_news`], told once a red).
+    /// the same failing tests. Matching-main task probes now judge candidates
+    /// under RED_UNSOLVED diff semantics (issue #373; a fresh candidate SHA
+    /// bypasses the hourly interval via the red row's `probed_candidates`
+    /// ledger), and the supervisor's charter dispatches a "Make main green"
+    /// repair; the digest tells the red once ([`digest::main_red_news`]).
     MainRed,
     /// Main of a source that was red on a check passes it again
     /// ([`digest::main_red_news`]).
