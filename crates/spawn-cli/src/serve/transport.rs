@@ -629,6 +629,72 @@ pub(super) struct Client {
     pub(super) abort: TransportAbort,
 }
 
+#[cfg(test)]
+impl Client {
+    /// Build a [`Client`] whose [`TransportAbort::begin_upgrade`] refuses
+    /// without a live relay. `Severed` is produced by a pre-severed gate
+    /// (the gate check runs before the door ask); `Draining` is produced by
+    /// a one-shot door thread that answers the first embedded
+    /// [`Ask::BeginUpgrade`] with `Err(UpgradeRefused::Draining)`. The
+    /// attach session tests drive the real 502/503 JSON branches and the
+    /// #444 route-scope spool chain with this double. `Missing` has no
+    /// deterministic immediate double here (it is the timeout/disconnect
+    /// arm) and is not needed by the attach route tests.
+    pub(super) fn test_refusing_upgrade(reason: UpgradeRefused) -> Self {
+        let (wake, wake_peer) = UnixStream::pair().expect("test door wake pair");
+        let gate = Arc::new(Gate::new());
+        let door = Arc::new(Door {
+            wake,
+            asks: Mutex::new(Vec::new()),
+            halt: OnceLock::new(),
+            until: OnceLock::new(),
+        });
+        match reason {
+            UpgradeRefused::Severed => gate.sever(),
+            UpgradeRefused::Draining => {
+                let door_for_thread = Arc::clone(&door);
+                // Own the wake peer for the life of the one-shot answer so
+                // the door's wake write keeps a valid peer; it drops when
+                // the thread returns after answering.
+                std::thread::spawn(move || {
+                    let _wake_peer = wake_peer;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while Instant::now() < deadline {
+                        let begin_ask = {
+                            let mut asks = door_for_thread
+                                .asks
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            asks.iter()
+                                .position(|(_, ask)| matches!(ask, Ask::BeginUpgrade { .. }))
+                                .map(|index| asks.remove(index).1)
+                        };
+                        if let Some(Ask::BeginUpgrade { begin, .. }) = begin_ask {
+                            let _ = begin.send(Err(UpgradeRefused::Draining));
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    panic!("test draining door never received BeginUpgrade");
+                });
+            }
+            UpgradeRefused::Missing => {
+                panic!("test_refusing_upgrade does not double the Missing arm");
+            }
+        }
+        Client {
+            peer: "127.0.0.1:0"
+                .parse()
+                .expect("valid loopback socket address"),
+            abort: TransportAbort {
+                connection: 0,
+                gate,
+                door,
+            },
+        }
+    }
+}
+
 /// The clients of one [`BoundServer`], by their bridge's loopback address
 /// (module doc).
 pub(super) struct PeerTable {
@@ -1128,27 +1194,71 @@ fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-/// Classify the request line for the two routing hints the relay needs.
+/// Parsed request-line facts the relay needs for routing and close parity
+/// with tiny_http 0.12.
 ///
-/// `is_head` follows the R6 work order: skip leading ASCII spaces and
-/// compare the first space-delimited token exactly to `HEAD` (HTTP methods
-/// are case-sensitive in tiny_http's `Method::from_str`). `http10` mirrors
+/// `is_head` follows the R6/R7 work order: trim both ends with the HTTP
+/// ASCII-whitespace/control set (SP, HT, LF, VT, FF, CR) and compare the
+/// first space-delimited token exactly to `HEAD` (HTTP methods are
+/// case-sensitive in tiny_http's `Method::from_str`). `http10` mirrors
 /// `parse_request_line`'s literal `split(' ')` third token
-/// (client.rs:284-294) compared to `HTTP/1.0`. The request line is NOT
-/// control-scanned here (Fix A leniency for the hostile-legacy test), so a
-/// bare CR/LF inside the target does not disturb these token positions.
-fn classify_request_line(line: &[u8]) -> (bool, bool) {
-    let leading_spaces = line.iter().position(|b| *b != b' ').unwrap_or(line.len());
-    let method_token = line[leading_spaces..]
-        .split(|b| *b == b' ')
-        .next()
-        .unwrap_or(&[]);
-    let is_head = method_token == b"HEAD";
-    let http10 = line
-        .split(|b| *b == b' ')
-        .nth(2)
-        .is_some_and(|token| token == b"HTTP/1.0");
-    (is_head, http10)
+/// (client.rs:284-294) compared to `HTTP/1.0`. `tiny_http_rejects` mirrors
+/// tiny_http's `WrongRequestLine` → 400 + terminate path
+/// (client.rs:112-115,188-196): a non-ASCII line, a missing path token, or
+/// an unsupported version token. The request line is NOT control-scanned for
+/// embedded CR/LF (Fix A leniency for the hostile-legacy test), so a bare
+/// CR/LF inside the target does not disturb the three space tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RequestLineInfo {
+    is_head: bool,
+    http10: bool,
+    tiny_http_rejects: bool,
+}
+
+impl RequestLineInfo {
+    fn parse(line: &[u8]) -> Self {
+        // tiny_http reads the request line as ASCII; a non-ASCII byte makes
+        // the line invalid (WrongRequestLine -> 400 + terminate). Trust no
+        // token facts from such a line.
+        if line.iter().any(|byte| *byte >= 0x80) {
+            return Self {
+                is_head: false,
+                http10: false,
+                tiny_http_rejects: true,
+            };
+        }
+        // Trim both ends with the exact byte set the R7 parity order pins:
+        // SP, HT, LF, VT (0x0b), FF (0x0c), CR. Embedded controls (the
+        // hostile-legacy bare CR/LF in the target) are preserved.
+        let is_line_trim = |byte: u8| matches!(byte, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ');
+        let start = line
+            .iter()
+            .position(|byte| !is_line_trim(*byte))
+            .unwrap_or(line.len());
+        let end = line
+            .iter()
+            .rposition(|byte| !is_line_trim(*byte))
+            .map_or(start, |index| index + 1);
+        let trimmed = &line[start..end];
+        let mut tokens = trimmed.split(|byte| *byte == b' ');
+        let method = tokens.next();
+        let path = tokens.next();
+        let version = tokens.next();
+        let is_head = method == Some(b"HEAD");
+        let http10 = version == Some(b"HTTP/1.0");
+        // tiny_http 0.12's accepted version set (request.rs / client.rs
+        // parse_request_line match arms).
+        let version_supported = matches!(
+            version,
+            Some(b"HTTP/0.9" | b"HTTP/1.0" | b"HTTP/1.1" | b"HTTP/2.0" | b"HTTP/3.0")
+        );
+        let tiny_http_rejects = path.is_none() || !version_supported;
+        Self {
+            is_head,
+            http10,
+            tiny_http_rejects,
+        }
+    }
 }
 
 /// Mirror tiny_http 0.12's `ClientConnection::next` connection-close decision
@@ -1206,7 +1316,10 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
     let mut routing = HeaderRouting::default();
     let mut cl_values: Vec<&[u8]> = Vec::new();
     let mut first_connection: Option<&[u8]> = None;
-    let mut request_http10 = false;
+    // R7 P1-1: only the FIRST Expect header counts, mirroring tiny_http's
+    // `header.field.equiv("Expect")` lookup (request.rs:162-170).
+    let mut first_expect: Option<&[u8]> = None;
+    let mut request_line = RequestLineInfo::parse(b"");
 
     let mut cursor = block;
     let mut line_index = 0usize;
@@ -1216,9 +1329,8 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
             None => (cursor, &[][..]),
         };
         if line_index == 0 {
-            let (is_head, http10) = classify_request_line(line);
-            routing.is_head = is_head;
-            request_http10 = http10;
+            request_line = RequestLineInfo::parse(line);
+            routing.is_head = request_line.is_head;
         } else {
             // R6 P1-1: strict header-line byte grammar. TAB (0x09) is the
             // only C0 control permitted (OWS / obs-fold-adjacent); every
@@ -1234,7 +1346,13 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
                 // A later empty segment is a blank line inside the block.
                 return Err(FrameError::BadRequest);
             }
-            parse_header_field(line, &mut routing, &mut cl_values, &mut first_connection)?;
+            parse_header_field(
+                line,
+                &mut routing,
+                &mut cl_values,
+                &mut first_connection,
+                &mut first_expect,
+            )?;
         }
         if line_index == 0 && line.is_empty() {
             // The request line is the first segment and must be non-empty.
@@ -1244,13 +1362,22 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
         cursor = rest;
     }
 
-    if let Some(connection) = first_connection {
+    // R7 P1-1/P2-4: tiny_http terminates the connection after a 417 for a
+    // non-`100-continue` first Expect (request.rs:162-170, client.rs:216-220)
+    // and after a 400 for a WrongRequestLine (client.rs:112-115,188-196,
+    // 284-294). Latching connection_close here makes the Open error table
+    // take branch 4 for a pipelined later malformed block: the backend's own
+    // 417/400 owns the response and no relay-appended refusal is doubled.
+    let expect_fails =
+        first_expect.is_some_and(|value| !value.eq_ignore_ascii_case(b"100-continue"));
+    let connection_closes = if let Some(connection) = first_connection {
         let lower = connection.to_ascii_lowercase();
         routing.first_connection_upgrade = bytes_contains(&lower, b"upgrade");
-        routing.connection_close = tiny_http_connection_closes(request_http10, Some(&lower));
+        tiny_http_connection_closes(request_line.http10, Some(&lower))
     } else {
-        routing.connection_close = tiny_http_connection_closes(request_http10, None);
-    }
+        tiny_http_connection_closes(request_line.http10, None)
+    };
+    routing.connection_close = request_line.tiny_http_rejects || expect_fails || connection_closes;
     // CL.CL smuggle guard: duplicate CL headers whose trimmed values differ
     // are ambiguous between tiny_http's first-CL-wins and an intermediary's
     // last-CL-wins; refuse before forwarding either request byte.
@@ -1297,6 +1424,7 @@ fn parse_header_field<'a>(
     routing: &mut HeaderRouting,
     cl_values: &mut Vec<&'a [u8]>,
     first_connection: &mut Option<&'a [u8]>,
+    first_expect: &mut Option<&'a [u8]>,
 ) -> Result<(), FrameError> {
     // R6 P1-1: tiny_http trims the whole line (`line.as_str().trim()`)
     // before `Header::from_str` splits on the first colon, and
@@ -1319,6 +1447,11 @@ fn parse_header_field<'a>(
         routing.has_te = true;
     } else if field.eq_ignore_ascii_case(b"connection") && first_connection.is_none() {
         *first_connection = Some(value);
+    } else if field.eq_ignore_ascii_case(b"expect") && first_expect.is_none() {
+        // R7 P1-1: tiny_http's request.rs:162 looks up the FIRST Expect
+        // header via `header.field.equiv("Expect")`; a second Expect is
+        // ignored for the 417 decision (but still forwarded verbatim).
+        *first_expect = Some(value);
     } else if field.eq_ignore_ascii_case(b"content-length") {
         cl_values.push(value);
     }
@@ -1586,53 +1719,60 @@ impl ClientFraming {
                 Ok(take)
             }
             ClientFraming::ChunkedChunkCrlf { seen_cr } => {
+                // R7 P2-5: the CRLF is emitted ATOMICALLY — never append the
+                // CR before its LF is validated. A lone leading CR is held in
+                // `seen_cr` with zero bytes appended until the next slice
+                // supplies the LF; a two-byte `\rX` is a BadRequest with
+                // zero malformed bytes in `out`.
                 if *seen_cr {
-                    // The CR was consumed on the previous slice; this byte
-                    // must be the LF completing the chunk's CRLF.
+                    // The deferred CR is paired with this byte, which must
+                    // be the LF completing the chunk's CRLF.
                     if input[0] != b'\n' {
                         return Err(FrameError::BadRequest);
                     }
-                    out.push(b'\n');
+                    out.extend_from_slice(b"\r\n");
                     *self = ClientFraming::ChunkedSize { line: Vec::new() };
                     Ok(1)
+                } else if input[0] != b'\r' || (input.len() >= 2 && input[1] != b'\n') {
+                    // Any first byte other than CR, or a two-byte `\rX`
+                    // with X != LF, is a malformed CRLF: reject before any
+                    // CRLF byte is forwarded.
+                    Err(FrameError::BadRequest)
+                } else if input.len() >= 2 {
+                    // input[1] == b'\n': validate-then-emit the whole CRLF.
+                    out.extend_from_slice(b"\r\n");
+                    *self = ClientFraming::ChunkedSize { line: Vec::new() };
+                    Ok(2)
                 } else {
-                    if input[0] != b'\r' {
-                        return Err(FrameError::BadRequest);
-                    }
-                    out.push(b'\r');
-                    if input.len() >= 2 && input[1] == b'\n' {
-                        out.push(b'\n');
-                        *self = ClientFraming::ChunkedSize { line: Vec::new() };
-                        return Ok(2);
-                    }
+                    // Lone CR at the slice boundary: defer the byte and emit
+                    // nothing until the LF arrives.
                     *seen_cr = true;
                     Ok(1)
                 }
             }
             ClientFraming::ChunkedFinalCrlf { seen_cr } => {
-                // R6 P1-3: the zero chunk has no trailer section in the
-                // chunked_transfer decoder tiny_http uses. Require the
-                // literal final CRLF with the same cross-slice pattern as
-                // ChunkedChunkCrlf; any other first byte (a trailer field,
-                // whitespace-only line, bare control) is BadRequest BEFORE
-                // that byte is forwarded.
+                // R6 P1-3 / R7 P2-5: the zero chunk has no trailer section
+                // in the chunked_transfer decoder tiny_http uses. Require the
+                // literal final CRLF with the same atomic cross-slice
+                // pattern as ChunkedChunkCrlf; any other first byte (a
+                // trailer field, whitespace-only line, bare control) is
+                // BadRequest BEFORE any CRLF byte is forwarded.
                 if *seen_cr {
                     if input[0] != b'\n' {
                         return Err(FrameError::BadRequest);
                     }
-                    out.push(b'\n');
+                    out.extend_from_slice(b"\r\n");
                     *self = ClientFraming::Headers { buf: Vec::new() };
                     Ok(1)
+                } else if input[0] != b'\r' || (input.len() >= 2 && input[1] != b'\n') {
+                    // Malformed final CRLF (same atomic grammar as the chunk
+                    // CRLF state): reject before forwarding any byte.
+                    Err(FrameError::BadRequest)
+                } else if input.len() >= 2 {
+                    out.extend_from_slice(b"\r\n");
+                    *self = ClientFraming::Headers { buf: Vec::new() };
+                    Ok(2)
                 } else {
-                    if input[0] != b'\r' {
-                        return Err(FrameError::BadRequest);
-                    }
-                    out.push(b'\r');
-                    if input.len() >= 2 && input[1] == b'\n' {
-                        out.push(b'\n');
-                        *self = ClientFraming::Headers { buf: Vec::new() };
-                        return Ok(2);
-                    }
                     *seen_cr = true;
                     Ok(1)
                 }
@@ -2344,6 +2484,16 @@ struct Upgrading {
     done: mpsc::Sender<UpgradeOutcome>,
     /// When this state was entered (safety timeout).
     started: Instant,
+}
+
+impl Upgrading {
+    /// R7 P2-6: the ordered upgrade handoff has outlived
+    /// [`UPGRADE_HANDSHAKE_TIMEOUT`]. Evaluated against the turn's fresh
+    /// clock at every grant-relevant point so a stalled 101 stream cannot
+    /// reach the grant just because the timeout was only checked after it.
+    fn handshake_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= UPGRADE_HANDSHAKE_TIMEOUT
+    }
 }
 
 /// One connection, as far as it has got.
@@ -3364,6 +3514,12 @@ impl Relay {
         bridge_ready: bool,
         now: Instant,
     ) -> Option<Connection> {
+        // R7 P2-6 point (1): the 10 s handshake budget already elapsed before
+        // this turn does anything. Refuse Missing (the grant never happened)
+        // before any filtered byte is written.
+        if up.handshake_expired(now) {
+            return self.upgrade_fail(up, UpgradeRefused::Missing);
+        }
         // R6 P2-1: a tokenized abort deadline (or the bound stream deadline)
         // already expired before this turn does anything: refuse the handoff
         // Severed immediately, before any filtered byte is written.
@@ -3437,6 +3593,12 @@ impl Relay {
                     if up.open.any_deadline_expired(Clocks::now()) {
                         return self.upgrade_fail(up, UpgradeRefused::Severed);
                     }
+                    // R7 P2-6 point (2): re-check the handshake budget on the
+                    // fresh turn clock immediately before writing filtered
+                    // 101 bytes to the client.
+                    if up.handshake_expired(now) {
+                        return self.upgrade_fail(up, UpgradeRefused::Missing);
+                    }
                     match send(&up.open.client, &filtered) {
                         Ok(sent) => up.open.down.keep(&filtered[sent..]),
                         Err(_) => return self.upgrade_fail(up, UpgradeRefused::Severed),
@@ -3445,6 +3607,12 @@ impl Relay {
                 Err(error) if not_now(&error) => {}
                 Err(_) => return self.upgrade_fail(up, UpgradeRefused::Missing),
             }
+        }
+        // R7 P2-6 point (3): the handshake budget may have elapsed while the
+        // bridge read/filter/send above ran; fail before flushing a partial
+        // 101 tail to the client.
+        if up.handshake_expired(now) {
+            return self.upgrade_fail(up, UpgradeRefused::Missing);
         }
         // Flush the tail a partial direct write left, again with a fresh
         // deadline check before the write (R6 P2-1: tokenized aborts too).
@@ -3458,6 +3626,12 @@ impl Relay {
         // filtered block was completing/flushing.
         if up.open.any_deadline_expired(Clocks::now()) {
             return self.upgrade_fail(up, UpgradeRefused::Severed);
+        }
+        // R7 P2-6 point (4): final handshake-budget verdict immediately
+        // before the grant. The post-grant check below remains as a backstop
+        // for the clock value carried into the turn.
+        if up.handshake_expired(now) {
+            return self.upgrade_fail(up, UpgradeRefused::Missing);
         }
         // Grant once the filter has passed the whole header block (grant
         // line stripped, empty line forwarded) and every filtered byte is

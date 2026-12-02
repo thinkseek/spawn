@@ -48,6 +48,19 @@ const MAX_WIRE_PAYLOAD: usize = 16 << 20;
 const MAX_PAINT_BYTES: usize = 2 << 20;
 const MAX_HELLO_LINE_BYTES: usize = 64 * 1024;
 
+/// R7 P2-7: bounded blocking write budget for the Drop-time tail + WIRE_CLOSE
+/// flush. A peer that never reads must not pin the session thread (or the
+/// test runner) in an unbounded blocking `write_all`; the helper honors this
+/// deadline via per-write `SO_SNDTIMEO` and a remaining-time check.
+const DROP_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// R7 P2-8: once the write cursor has advanced past this many bytes and the
+/// unsent remainder is at most half of the accumulated outbound buffer,
+/// compact the written prefix out of `outbound` so sustained partial writes
+/// (many queue_credit calls interleaved with slow flushes) cannot grow the
+/// buffer without bound.
+const OUTBOUND_COMPACT_THRESHOLD: usize = 4096;
+
 /// Maximum number of UTF-8 chars copied from an untrusted attach reply or
 /// core refusal into a [`GlobalHerdrError`] message. Error strings are logged
 /// and may be forwarded to the browser, so malformed/oversized replies must
@@ -1426,13 +1439,43 @@ impl HerdrAttachStream {
                 }
                 Ok(n) => self.out_sent += n,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    // R7 P2-8: drop the already-written prefix so a queue that
+                    // has accumulated many frames under slow consumption does
+                    // not retain the whole history in `outbound`.
+                    self.compact_outbound();
+                    return Ok(false);
+                }
                 Err(err) => return Err(classify_io_error(&err, "herdr attach outbound write")),
             }
         }
         self.outbound.clear();
         self.out_sent = 0;
         Ok(true)
+    }
+
+    /// R7 P2-8: reclaim the written prefix of [`HerdrAttachStream::outbound`].
+    ///
+    /// - If nothing has been sent, there is nothing to reclaim.
+    /// - If the whole buffer has been sent, reset both cursors.
+    /// - Otherwise compact only when the cursor is past
+    ///   [`OUTBOUND_COMPACT_THRESHOLD`] AND at least half the buffer is
+    ///   already written (`out_sent * 2 >= outbound.len()`); the threshold
+    ///   avoids a `drain` copy on every small partial write. After compaction
+    ///   `out_sent` is zero and the unsent tail is the whole buffer.
+    fn compact_outbound(&mut self) {
+        if self.out_sent == 0 {
+            return;
+        }
+        if self.out_sent >= self.outbound.len() {
+            self.outbound.clear();
+            self.out_sent = 0;
+            return;
+        }
+        if self.out_sent >= OUTBOUND_COMPACT_THRESHOLD && self.out_sent * 2 >= self.outbound.len() {
+            self.outbound.drain(..self.out_sent);
+            self.out_sent = 0;
+        }
     }
 
     /// Return the next complete frame addressed to this channel.
@@ -1478,6 +1521,10 @@ impl HerdrAttachStream {
     }
 
     fn queue_frame(&mut self, kind: u8, payload: &[u8]) {
+        // R7 P2-8: reclaim a written prefix before appending so a long run of
+        // small CREDIT frames against a slow peer cannot retain the full
+        // history alongside the unsent tail.
+        self.compact_outbound();
         // Callers queue only 4-byte CREDIT and empty CLOSE payloads.
         let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
         self.outbound.extend_from_slice(&self.channel.to_le_bytes());
@@ -1561,60 +1608,67 @@ impl AsFd for HerdrAttachStream {
     }
 }
 
-impl HerdrAttachStream {
-    /// Blocking best-effort flush of the partially written outbound tail
-    /// during drop. The socket is switched to blocking mode by the caller.
-    /// Returns `true` when there was no unsent tail or the whole tail was
-    /// written (and the queue cursors were reset); returns `false` when the
-    /// write failed because the core end is gone. A failed tail means the
-    /// connection is dead and a subsequent WIRE_CLOSE write would be
-    /// pointless, so [`Drop`] skips it.
-    fn write_outbound_tail_blocking(&mut self) -> bool {
-        if self.out_sent >= self.outbound.len() {
-            return true;
+/// R7 P2-7: write every byte of `bytes` to `stream` before `deadline`,
+/// advancing through the slice as writes accept bytes. The caller switches
+/// the stream to blocking mode (the Drop impl does); each write gets a fresh
+/// `SO_SNDTIMEO` equal to the remaining budget so a peer that never reads
+/// cannot stall the dropping thread beyond [`DROP_CLOSE_TIMEOUT`].
+///
+/// Returns `true` only when the whole slice was written. Returns `false` at
+/// zero remaining budget, a timeout/`WouldBlock`, `Ok(0)`, or any
+/// non-`Interrupted` I/O error. `Interrupted` retries with a fresh deadline
+/// check.
+fn write_all_until(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> bool {
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err() {
+            return false;
         }
-        match self.stream.write_all(&self.outbound[self.out_sent..]) {
-            Ok(()) => {
-                self.outbound.clear();
-                self.out_sent = 0;
-                true
-            }
-            Err(_) => false,
+        match stream.write(&bytes[written..]) {
+            Ok(0) => return false,
+            Ok(n) => written += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
         }
     }
-
-    /// Write the detached WIRE_CLOSE frame once, best-effort, at the current
-    /// wire boundary (it is always a standalone 9-byte frame). Idempotent via
-    /// [`HerdrAttachStream::close_queued`].
-    fn write_wire_close_blocking(&mut self) {
-        if self.close_queued {
-            return;
-        }
-        self.close_queued = true;
-        let mut frame = Vec::with_capacity(WIRE_HEADER_LEN);
-        frame.extend_from_slice(&self.channel.to_le_bytes());
-        frame.push(WIRE_CLOSE);
-        frame.extend_from_slice(&0_u32.to_le_bytes());
-        let _ = self.stream.write_all(&frame);
-    }
+    true
 }
 
 impl Drop for HerdrAttachStream {
     fn drop(&mut self) {
-        // Detach at a clean wire-frame boundary. Any queued frame that was
-        // only partially written (the socket was non-blocking and `flush`
-        // returned WouldBlock) is completed with blocking writes first; the
-        // CLOSE frame is always queued AFTER the preceding frames, so it can
-        // never be appended in the middle of a CREDIT/DATA frame. If the
-        // tail write fails (the core already closed the socket), skip the
+        // R7 P2-7: detach at a clean wire-frame boundary with a BOUNDED
+        // blocking flush. Any queued frame that was only partially written
+        // (the socket was non-blocking and `flush` returned WouldBlock) is
+        // completed first; the CLOSE frame is always queued AFTER the
+        // preceding frames, so it can never be appended in the middle of a
+        // CREDIT/DATA frame. If the tail write fails or exceeds the 200 ms
+        // budget (the core closed the socket or stopped reading), skip the
         // standalone CLOSE: the fd close detaches the viewer regardless.
         // All errors are ignored.
+        if !self.outbound_pending() && self.close_queued {
+            return;
+        }
         let _ = self.stream.set_nonblocking(false);
-        let tail_ok = self.write_outbound_tail_blocking();
+        let deadline = Instant::now() + DROP_CLOSE_TIMEOUT;
+        let tail_ok = write_all_until(&mut self.stream, &self.outbound[self.out_sent..], deadline);
+        if tail_ok {
+            self.outbound.clear();
+            self.out_sent = 0;
+        }
         if !tail_ok || self.close_queued {
             return;
         }
-        self.write_wire_close_blocking();
+        // No CLOSE was queued yet: emit the standalone 9-byte WIRE_CLOSE at
+        // the current wire boundary, under the same deadline budget.
+        self.close_queued = true;
+        let mut frame = [0_u8; WIRE_HEADER_LEN];
+        frame[0..4].copy_from_slice(&self.channel.to_le_bytes());
+        frame[4] = WIRE_CLOSE;
+        frame[5..9].copy_from_slice(&0_u32.to_le_bytes());
+        let _ = write_all_until(&mut self.stream, &frame, deadline);
     }
 }
 
@@ -4028,12 +4082,19 @@ time.sleep(30)
         att.out_sent = 3;
         assert!(!att.close_queued);
 
-        // The core end vanishes: the blocking tail write fails with
+        // The core end vanishes: the bounded tail write fails with
         // BrokenPipe. The extracted helper reports failure and must not arm
         // close_queued (the standalone CLOSE is skipped on a dead socket).
+        // R7 P2-7: the old `write_outbound_tail_blocking` method is replaced
+        // by the deadline-bounded free helper the Drop impl now uses.
         drop(peer);
+        let tail_deadline = Instant::now() + DROP_CLOSE_TIMEOUT;
         assert!(
-            !att.write_outbound_tail_blocking(),
+            !write_all_until(
+                &mut att.stream,
+                &att.outbound[att.out_sent..],
+                tail_deadline
+            ),
             "tail write to a closed peer must fail"
         );
         assert!(
@@ -4047,6 +4108,213 @@ time.sleep(30)
 
         // Dropping the stream runs the same guarded path and must not panic.
         drop(att);
+    }
+
+    /// R7 P2-7: the Drop-time tail/close flush is bounded by
+    /// [`DROP_CLOSE_TIMEOUT`]. A peer that never reads keeps the kernel send
+    /// buffer full; even with a 10 s send timeout configured on the socket,
+    /// `drop` must return well under 600 ms (the helper overrides the timeout
+    /// with the 200 ms remaining budget before each write).
+    #[test]
+    fn r7_herdr_attach_stream_drop_bounds_blocking_flush_to_timeout() {
+        let (mut att, _peer) = attach_stream_pair(32);
+        att.stream
+            .set_nonblocking(true)
+            .expect("fixture socket starts nonblocking");
+
+        // Fill the kernel send buffer with direct writes until WouldBlock;
+        // the peer (`_peer`) is never read and stays alive until test end.
+        let fill_bytes = vec![0xAB_u8; 1 << 20];
+        let mut accepted_bytes = 0usize;
+        loop {
+            match att.stream.write(&fill_bytes) {
+                Ok(n) => accepted_bytes += n,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("filling the send buffer must succeed until full: {err}"),
+            }
+            assert!(accepted_bytes < 16 << 20, "send buffer never filled");
+        }
+        assert!(accepted_bytes > 0, "at least one filler byte was accepted");
+
+        // A large unsent userspace tail awaits the Drop flush.
+        att.outbound = vec![0xCD_u8; 8 << 20];
+        att.out_sent = 0;
+        att.close_queued = false;
+        // The test's own long timeout must be overridden by the Drop budget.
+        att.stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .expect("set a long write timeout");
+
+        let started = Instant::now();
+        drop(att);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "Drop blocking flush was not bounded: elapsed={elapsed:?}"
+        );
+    }
+
+    /// R7 P2-7: the deadline helper's pure control flow: empty slices are
+    /// trivially complete; an already-expired deadline fails; a dead peer
+    /// fails fast with a non-Interrupted error.
+    #[test]
+    fn r7_write_all_until_deadline_control_flow() {
+        let (mut att, peer) = attach_stream_pair(33);
+        assert!(write_all_until(
+            &mut att.stream,
+            &[],
+            Instant::now() + Duration::from_secs(1)
+        ));
+        assert!(!write_all_until(
+            &mut att.stream,
+            b"not-empty",
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .expect("the monotonic clock is at least 1 ms past its epoch")
+        ));
+        drop(peer);
+        let payload = vec![0xEF_u8; 64 * 1024];
+        assert!(
+            !write_all_until(
+                &mut att.stream,
+                &payload,
+                Instant::now() + DROP_CLOSE_TIMEOUT
+            ),
+            "write to a closed peer must report failure"
+        );
+    }
+
+    /// R7 P2-8: the compaction predicate table.
+    #[test]
+    fn r7_compact_outbound_table_reclaims_written_prefix() {
+        // (buffer len, out_sent, expected len after compact, expected sent)
+        let cases: &[(usize, usize, usize, usize)] = &[
+            (0, 0, 0, 0),
+            (100, 0, 100, 0),             // nothing written
+            (100, 100, 0, 0),             // whole buffer sent -> reset
+            (4095, 4095, 0, 0),           // cursor at end -> reset
+            (10_000, 4000, 10_000, 4000), // below threshold
+            (10_000, 4096, 10_000, 4096), // threshold met but < half
+            (8192, 4096, 4096, 0),        // exactly half + threshold
+            (10_000, 5000, 5000, 0),      // at least half -> drain prefix
+            (20_000, 12_000, 8000, 0),    // majority written -> drain
+        ];
+        for &(len, sent, exp_len, exp_sent) in cases {
+            let (mut att, _peer) = attach_stream_pair(1);
+            att.outbound = vec![0_u8; len];
+            att.out_sent = sent;
+            att.compact_outbound();
+            assert_eq!(att.outbound.len(), exp_len, "len for ({len},{sent})");
+            assert_eq!(att.out_sent, exp_sent, "sent for ({len},{sent})");
+        }
+
+        // Compaction preserves exactly the unsent suffix byte-for-byte.
+        let (mut att, _peer) = attach_stream_pair(2);
+        att.outbound = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let original = att.outbound.clone();
+        att.out_sent = 5000;
+        att.compact_outbound();
+        assert_eq!(att.outbound, original[5000..]);
+        assert_eq!(att.out_sent, 0);
+    }
+
+    /// R7 P2-8: `queue_frame` compacts a qualifying written prefix BEFORE
+    /// appending the new frame, preserving wire order.
+    #[test]
+    fn r7_queue_frame_compacts_before_append() {
+        let (mut att, _peer) = attach_stream_pair(7);
+        att.outbound = vec![0xAA_u8; 10_000];
+        att.out_sent = 5000;
+        att.queue_credit(0x0102_0304);
+
+        assert_eq!(att.out_sent, 0);
+        assert_eq!(att.outbound.len(), 5000 + WIRE_HEADER_LEN + 4);
+        assert!(
+            att.outbound[..5000].iter().all(|&byte| byte == 0xAA),
+            "the unsent prefix tail is retained"
+        );
+        let frame = &att.outbound[5000..];
+        assert_eq!(frame[0..4], 7_u32.to_le_bytes());
+        assert_eq!(frame[4], WIRE_CREDIT);
+        assert_eq!(frame[5..9], 4_u32.to_le_bytes());
+        assert_eq!(frame[9..13], 0x0102_0304_u32.to_le_bytes());
+    }
+
+    /// R7 P2-8: the real `flush_outbound` WouldBlock arm compacts a
+    /// qualifying queue against a genuinely full kernel send buffer.
+    #[test]
+    fn r7_flush_outbound_wouldblock_compacts_qualifying_state() {
+        let (mut att, _peer) = attach_stream_pair(9);
+        att.stream.set_nonblocking(true).expect("nonblocking");
+
+        // Fill the kernel send buffer with direct writes.
+        let fill_bytes = vec![0x55_u8; 1 << 20];
+        let mut accepted_bytes = 0usize;
+        loop {
+            match att.stream.write(&fill_bytes) {
+                Ok(n) => accepted_bytes += n,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("fill: {err}"),
+            }
+            assert!(accepted_bytes < 16 << 20);
+        }
+
+        // A qualifying partial-write state: 5000 of 10000 queued bytes were
+        // accepted (cursor simulated exactly as a successful write advances
+        // it); the next flush hits the full buffer immediately.
+        att.outbound = vec![0x77_u8; 10_000];
+        att.out_sent = 5000;
+        let flushed = att
+            .flush_outbound()
+            .expect("WouldBlock is Ok(false), not an error");
+        assert!(!flushed);
+        assert_eq!(att.out_sent, 0, "WouldBlock arm compacts the prefix");
+        assert_eq!(att.outbound.len(), 5000, "only the unsent tail remains");
+        assert!(att.outbound.iter().all(|&byte| byte == 0x77));
+    }
+
+    /// R7 P2-8: sustained cycles of many CREDIT queueings plus simulated
+    /// partial-write progress leave `outbound.len()` bounded by the
+    /// compaction threshold rather than retaining every round's history
+    /// (the pre-fix buffer would grow to 200 * 64 * 13 = 166_400 bytes).
+    #[test]
+    fn r7_sustained_partial_writes_and_credits_keep_outbound_bounded() {
+        const CREDITS_PER_CYCLE: usize = 64;
+        const FRAME_BYTES: usize = WIRE_HEADER_LEN + 4;
+        let (mut att, _peer) = attach_stream_pair(5);
+        let batch_bytes = CREDITS_PER_CYCLE * FRAME_BYTES;
+        let mut max_after_compact = 0usize;
+        let mut saw_drain_shrink = false;
+
+        for cycle in 0..200u32 {
+            for _ in 0..CREDITS_PER_CYCLE {
+                att.queue_credit(cycle);
+            }
+            // Simulate a non-blocking flush that accepted a 3/4 prefix and
+            // then hit WouldBlock; run the exact compaction the flush arm
+            // runs. Early small queues do not meet the threshold and keep
+            // their cursor; once the predicate fires the prefix is drained
+            // and the cursor resets.
+            att.out_sent = (att.outbound.len() * 3 / 4).max(att.out_sent);
+            let before = att.outbound.len();
+            att.compact_outbound();
+            if att.outbound.len() < before {
+                saw_drain_shrink = true;
+            }
+            max_after_compact = max_after_compact.max(att.outbound.len());
+            assert!(att.out_sent <= att.outbound.len());
+        }
+
+        assert!(
+            saw_drain_shrink,
+            "the drain branch must reclaim a qualifying prefix at least once"
+        );
+        assert!(
+            max_after_compact <= OUTBOUND_COMPACT_THRESHOLD + 2 * batch_bytes,
+            "outbound retained written history: max_after_compact={max_after_compact}"
+        );
+        // Sanity: the raw queue volume this simulation generated is large.
+        assert_eq!(200 * batch_bytes, 166_400);
     }
 
     #[test]
