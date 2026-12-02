@@ -10164,7 +10164,14 @@ create sequence if not exists spawn_node_release_seq;
 create table if not exists spawn_node_release (
     id integer primary key check (id = 1),
     seq bigint not null check (seq >= 1),
-    tag text not null check (tag ~ '^v?[A-Za-z0-9._-]{1,64}$'),
+    tag text not null,
+    -- R3 P2 parity with Rust `is_release_tag`/`valid_tag`
+    -- (crates/spawn-node-proto/src/heartbeat.rs): one optional leading
+    -- lowercase `v`, then 1..=64 chars of [A-Za-z0-9._-]. The bare literal
+    -- "v" must be rejected: the regex alone accepts it by backtracking
+    -- (the optional `v?` matches empty and the body class consumes the v).
+    constraint spawn_node_release_tag_grammar_chk check (
+        tag <> 'v' and tag ~ '^v?[A-Za-z0-9._-]{1,64}$'),
     build_sha text not null check (build_sha ~ '^[0-9a-f]{7,64}$'),
     assets jsonb not null default '{}'::jsonb
         check (jsonb_typeof(assets) = 'object'),
@@ -10179,6 +10186,16 @@ create table if not exists spawn_node_release (
     offer_node_id text,
     offer_seq bigint,
     offer_at_ms bigint,
+    -- Issue #350 R3 P1#1: release-scoped per-node unacked-offer cooldown
+    -- map: `node_id -> cooldown_expiry_ms`. When a reserved holder's offer
+    -- ages past the 180 s TTL WITHOUT a matching fresh `upgrading` beat,
+    -- that holder (a legacy node that claims but ignores `release`) is
+    -- entered here for another TTL and the slot is freed; cooldown-active
+    -- claimers are skipped unless their beat reports matching active
+    -- upgrade progress (which also clears their entry). Pruned on every
+    -- update; reset to `{}` by set_release/clear_release semantics.
+    offer_cooldowns jsonb not null default '{}'::jsonb
+        check (jsonb_typeof(offer_cooldowns) = 'object'),
     constraint spawn_node_release_offer_triplet_chk check (
         (offer_node_id is null and offer_seq is null and offer_at_ms is null)
         or (offer_node_id is not null and offer_seq is not null and offer_at_ms is not null
@@ -10206,6 +10223,31 @@ begin
     end if;
 end $$;
 
+-- R3 idempotent migration: the per-node offer cooldown map and the tightened
+-- tag grammar. Pre-R3 tables carry the inline tag CHECK under Postgres'
+-- auto-generated name `spawn_node_release_tag_check` (whose regex accepts
+-- the bare literal "v" via backtracking); replace it with the named
+-- parity constraint. Fresh CREATEs already carry
+-- `spawn_node_release_tag_grammar_chk` and have no legacy constraint.
+alter table spawn_node_release add column if not exists offer_cooldowns jsonb
+    not null default '{}'::jsonb;
+do $$
+begin
+    if not exists (select 1 from pg_constraint
+                    where conname = 'spawn_node_release_tag_grammar_chk'
+                      and conrelid = 'spawn_node_release'::regclass) then
+        if exists (select 1 from pg_constraint
+                    where conname = 'spawn_node_release_tag_check'
+                      and conrelid = 'spawn_node_release'::regclass) then
+            alter table spawn_node_release
+                drop constraint spawn_node_release_tag_check;
+        end if;
+        alter table spawn_node_release
+            add constraint spawn_node_release_tag_grammar_chk check (
+                tag <> 'v' and tag ~ '^v?[A-Za-z0-9._-]{1,64}$');
+    end if;
+end $$;
+
 -- Owner side (never granted to the gateway): arm the active fleet release.
 -- The CLI stages every asset blob and writes this row LAST, so a failure
 -- while staging leaves the previous release (or no release) active.
@@ -10224,8 +10266,12 @@ begin
         raise exception 'only the owner sets the node release; % may not', session_user
             using errcode = '42501';
     end if;
-    if p_tag is null or p_tag !~ '^v?[A-Za-z0-9._-]{1,64}$' then
-        raise exception 'tag must match ^v?[A-Za-z0-9._-]{1,64}$' using errcode = '22023';
+    -- R3 P2: reject the bare literal "v" so the RPC matches the table
+    -- CHECK and the Rust `is_release_tag` (strip one leading v, require a
+    -- 1..=64 body). The regex alone accepts "v" by backtracking.
+    if p_tag is null or p_tag = 'v' or p_tag !~ '^v?[A-Za-z0-9._-]{1,64}$' then
+        raise exception 'tag must be one optional leading v plus 1..=64 [A-Za-z0-9._-] chars (bare "v" is invalid)'
+            using errcode = '22023';
     end if;
     if p_build_sha is null or p_build_sha !~ '^[0-9a-f]{7,64}$' then
         raise exception 'build_sha must be 7..64 lowercase hex' using errcode = '22023';
@@ -10261,11 +10307,13 @@ begin
            build_sha = excluded.build_sha,
            assets = excluded.assets,
            updated_at_ms = excluded.updated_at_ms,
-           -- A new release invalidates every outstanding offer slot: the
-           -- old holder's reservation belongs to the previous seq.
+           -- A new release invalidates every outstanding offer slot and
+           -- every per-node cooldown: the old holder's reservation and
+           -- cooldown entries belong to the previous seq.
            offer_node_id = null,
            offer_seq = null,
-           offer_at_ms = null;
+           offer_at_ms = null,
+           offer_cooldowns = '{}'::jsonb;
     return jsonb_build_object(
         'seq', v_seq, 'tag', p_tag, 'build_sha', p_build_sha,
         'assets', p_assets, 'updated_at_ms', v_now);
@@ -10624,6 +10672,11 @@ declare
     v_facts jsonb := '[]'::jsonb;
     v_release jsonb;
     v_rel spawn_node_release;
+    -- R3 P1#1: progress-gated offer liveness and the release-scoped
+    -- per-node cooldown map (node_id -> expiry_ms).
+    v_progress boolean := false;
+    v_holder_progress boolean := false;
+    v_cooldowns jsonb := '{}'::jsonb;
 begin
     perform spawn_lock_migrate_shared();
     select coalesce(p.lease_ttl_ms, 30000), coalesce(p.grace_ms, 30000)
@@ -10818,8 +10871,8 @@ begin
            warm_bases = v_warm
      where name = v_n.name;
 
-    -- Issue #350 R2 offer rule with an ATOMIC fleet slot. This node's beat
-    -- row was persisted just above, so its own fresh `upgrade` block is
+    -- Issue #350 R2/R3 offer rule with an ATOMIC fleet slot. This node's
+    -- beat row was persisted just above, so its own fresh `upgrade` block is
     -- visible to every predicate below. The singleton ledger row is locked
     -- FOR UPDATE: concurrent beats first lock their own distinct node rows
     -- and then serialize on this row; under READ COMMITTED the loser's
@@ -10847,6 +10900,85 @@ begin
             end if;
         end if;
 
+        -- R3 P1#1: does THIS beat report active matching upgrade progress
+        -- for the live seq? The exact wire state is
+        -- `upgrade.state = 'upgrading'` (spawn-node-proto UpgradeState) and
+        -- the seq uses the same 1..=16-digit guard as beat validation.
+        -- ONLY this progress may advance offer_at_ms: an ordinary heartbeat
+        -- from the reserved holder (a legacy node that claims the offer but
+        -- ignores `release`) must not refresh the TTL, or the 180 s slot
+        -- never expires and upgrade-capable nodes are starved forever.
+        v_progress := jsonb_typeof(p_beat -> 'upgrade') = 'object'
+            and (p_beat -> 'upgrade' ->> 'state') = 'upgrading'
+            and (p_beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+            and (p_beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq;
+
+        -- R3 P1#1: an aged current-seq slot whose holder has no FRESH
+        -- matching upgrading progress expires into a release-scoped
+        -- per-node cooldown. The old holder is recorded for one more TTL
+        -- (so a legacy node beating first after expiry cannot immediately
+        -- re-claim ahead of a capable node), the triplet is freed, and
+        -- cooldown entries at or past v_now are pruned. A holder that IS
+        -- actively upgrading this seq keeps the slot; the progress branch
+        -- below extends its timestamp instead.
+        if v_rel.offer_node_id is not null
+           and v_rel.offer_seq = v_rel.seq
+           and v_rel.offer_at_ms is not null
+           and v_now - v_rel.offer_at_ms >= c_offer_ttl_ms then
+            select exists (
+                select 1 from spawn_node_state o
+                 where o.node_id = v_rel.offer_node_id
+                   and o.status = 'active'
+                   and not o.lost_recorded
+                   and o.beat -> 'upgrade' ->> 'state' = 'upgrading'
+                   and (o.beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+                   and (o.beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq
+                   and o.last_beat_ms >= v_now - c_offer_ttl_ms
+            ) into v_holder_progress;
+            if not v_holder_progress then
+                select coalesce(jsonb_object_agg(k, val), '{}'::jsonb)
+                  into v_cooldowns
+                  from jsonb_each(coalesce(v_rel.offer_cooldowns, '{}'::jsonb)) e(k, val)
+                 where (val #>> '{}') ~ '^[0-9]+$'
+                   and (val #>> '{}')::bigint > v_now;
+                v_cooldowns := v_cooldowns
+                    || jsonb_build_object(v_rel.offer_node_id, v_now + c_offer_ttl_ms);
+                update spawn_node_release r
+                   set offer_node_id = null,
+                       offer_seq = null,
+                       offer_at_ms = null,
+                       offer_cooldowns = v_cooldowns
+                 where r.id = 1;
+                v_rel.offer_node_id := null;
+                v_rel.offer_seq := null;
+                v_rel.offer_at_ms := null;
+                v_rel.offer_cooldowns := v_cooldowns;
+            end if;
+        end if;
+
+        -- R3 P1#1: a matching `upgrading` beat is real upgrade progress. It
+        -- alone refreshes the reservation timestamp (retaining the slot)
+        -- and clears the beating node's cooldown entry (a progress beat
+        -- proves the node is upgrade-capable). This runs after the expiry
+        -- reconciliation, so a backdated slot held by the progressing node
+        -- is extended rather than cooled.
+        if v_progress then
+            select coalesce(jsonb_object_agg(k, val), '{}'::jsonb)
+              into v_cooldowns
+              from jsonb_each(v_rel.offer_cooldowns) e(k, val)
+             where k <> p_node_id;
+            update spawn_node_release r
+               set offer_at_ms = case
+                       when r.offer_node_id = p_node_id and r.offer_seq = r.seq
+                       then v_now else r.offer_at_ms end,
+                   offer_cooldowns = v_cooldowns
+             where r.id = 1;
+            v_rel.offer_cooldowns := v_cooldowns;
+            if v_rel.offer_node_id = p_node_id and v_rel.offer_seq = v_rel.seq then
+                v_rel.offer_at_ms := v_now;
+            end if;
+        end if;
+
         -- Evaluate the offer. All gates must hold:
         --   (a) an asset exists for this node's canonical platform;
         --   (b) the reported build SHA is not the release target;
@@ -10858,8 +10990,11 @@ begin
         --   (e) no FRESH reservation is held by a DIFFERENT live node — the
         --       explicit one-slot claim that closes the concurrent race
         --       before either racer persists `upgrading`. A slot held by
-        --       this same node does not block (it is re-offered and its
-        --       liveness refreshed by the claim update below).
+        --       this same node does not block (it is re-offered; R3 stops
+        --       refreshing its timestamp on ordinary beats);
+        --   (f) R3 P1#1: this node has no ACTIVE cooldown for the release
+        --       unless its beat reports matching upgrade progress (the
+        --       progress branch above already cleared its entry).
         select jsonb_build_object('seq', v_rel.seq, 'tag', v_rel.tag,
                                   'build_sha', v_rel.build_sha, 'assets', v_rel.assets)
           into v_release
@@ -10887,17 +11022,40 @@ begin
                                             where o.node_id = h.offer_node_id
                                               and o.status = 'active'
                                               and not o.lost_recorded
-                                              and o.last_beat_ms >= v_now - c_offer_ttl_ms));
+                                              and o.last_beat_ms >= v_now - c_offer_ttl_ms))
+           and (v_progress
+                or not (coalesce(v_rel.offer_cooldowns ->> p_node_id, '') ~ '^[0-9]+$'
+                        and (v_rel.offer_cooldowns ->> p_node_id)::bigint > v_now));
 
-        -- Atomic claim / same-holder refresh. The singleton row lock held
+        -- Atomic claim / same-holder re-offer. The singleton row lock held
         -- since the SELECT FOR UPDATE makes this check-then-write serial
         -- with every other beat; exactly one node per seq can arm the slot.
         if v_release is not null then
-            update spawn_node_release
-               set offer_node_id = p_node_id,
-                   offer_seq = v_rel.seq,
-                   offer_at_ms = v_now
-             where id = 1;
+            if v_rel.offer_node_id is distinct from p_node_id
+               or v_rel.offer_seq is distinct from v_rel.seq then
+                -- Fresh claim (an empty slot, an expired-and-cooled slot, a
+                -- lost/revoked-cleared slot or a new seq): arm the triplet
+                -- at v_now and drop the claimer's cooldown entry — a
+                -- successful claim is itself a cooldown reset.
+                update spawn_node_release
+                   set offer_node_id = p_node_id,
+                       offer_seq = v_rel.seq,
+                       offer_at_ms = v_now,
+                       offer_cooldowns = v_rel.offer_cooldowns - p_node_id
+                 where id = 1;
+                v_rel.offer_node_id := p_node_id;
+                v_rel.offer_seq := v_rel.seq;
+                v_rel.offer_at_ms := v_now;
+                v_rel.offer_cooldowns := v_rel.offer_cooldowns - p_node_id;
+            else
+                -- Same holder + same seq on an ordinary beat: the answer
+                -- still carries `release` (the guard passed), but the
+                -- reservation timestamp is NOT advanced. Only the
+                -- `v_progress` branch refreshes offer_at_ms; otherwise a
+                -- release-ignoring legacy holder would re-arm the TTL on
+                -- every heartbeat and stall the rollout indefinitely.
+                null;
+            end if;
         end if;
     end if;
 

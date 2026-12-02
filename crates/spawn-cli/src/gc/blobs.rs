@@ -63,6 +63,47 @@ pub(super) fn protect_node_release(release: &NodeRelease, protected: &mut BTreeS
     }
 }
 
+/// R3 P1#2: the dedicated OS advisory lock serializing release publish
+/// (CAS reuse/presence check + staging through the ledger commit) against
+/// GC blob pruning (protected-digest read from Postgres through unlink).
+///
+/// The file lives at the artifacts root as `<cas_root>/.release-gc.lock`.
+/// The top-level root walk skips every dot-prefixed entry and the blob
+/// sweeps only descend into `sha256/`/`blake3/`, so the lock file is never
+/// treated as a blob; [`prune_artifact_blobs`] additionally matches the name
+/// explicitly for defense in depth. Both production paths acquire this lock
+/// BEFORE opening/querying Postgres (file lock -> DB), so the lock order is
+/// uniform and no deadlock is possible.
+pub(crate) const RELEASE_GC_LOCK_FILE: &str = ".release-gc.lock";
+
+/// A held exclusive `flock` on [`RELEASE_GC_LOCK_FILE`]. The guard covers the
+/// whole critical section — publish's CAS check/stage and
+/// `spawn_node_set_release` commit, or GC's ledger read and every unlink —
+/// and releases the advisory lock on drop (the `File` closes).
+pub(crate) struct ReleaseGcLock {
+    _file: fs::File,
+}
+
+/// Acquire the blocking exclusive release/GC serialization lock under
+/// `cas_root`. The lock file is created if absent and opened with `O_NOFOLLOW`
+/// so a symlink planted at the lock path cannot redirect the flock.
+pub(crate) fn acquire_release_gc_lock(cas_root: &Path) -> Result<ReleaseGcLock, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    fs::create_dir_all(cas_root)
+        .map_err(|err| format!("create artifacts root {}: {err}", cas_root.display()))?;
+    let lock_path = cas_root.join(RELEASE_GC_LOCK_FILE);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW).bits().cast_signed())
+        .open(&lock_path)
+        .map_err(|err| format!("open release-gc lock {}: {err}", lock_path.display()))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|err| format!("flock release-gc lock {}: {err}", lock_path.display()))?;
+    Ok(ReleaseGcLock { _file: file })
+}
+
 pub(super) struct ArtifactSweepCtx<'a> {
     pub(super) retention: Duration,
     pub(super) apply: bool,

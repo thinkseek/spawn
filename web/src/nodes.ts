@@ -381,14 +381,18 @@ export function rolloutReasonText(reason: RolloutReason): string {
 
 const LOWER_HEX_SHA_7_TO_64 = /^[0-9a-f]{7,64}$/;
 
-/** Release tag grammar, identical to the SQL CHECK on
- * `spawn_node_release.tag` (`^v?[A-Za-z0-9._-]{1,64}$`) and the Rust
- * `valid_tag`: one optional leading `v`, then 1..=64 characters from
- * `[A-Za-z0-9._-]`. Whitespace, control characters, `/`, `\\`, `!` and
+/** Release tag grammar, aligned with the R3 SQL CHECK on
+ * `spawn_node_release.tag` (`tag <> 'v' and tag ~ '^v?[A-Za-z0-9._-]{1,64}$'`)
+ * and the Rust `valid_tag`/`is_release_tag` (strip exactly one optional
+ * leading lowercase `v`, then 1..=64 chars from `[A-Za-z0-9._-]`). The
+ * bare literal `"v"` is rejected by all three: the plain regex alone
+ * accepts it by backtracking (the optional `v?` matches empty and the body
+ * class consumes the `v`), hence the `(?!v$)` guard here and the explicit
+ * `tag <> 'v'` in SQL. Whitespace, control characters, `/`, `\\`, `!` and
  * overlong tags fail closed. The RAW value is tested (the `text()` helper
  * does not trim), so `"v0.7.0\n"` or `"v0.7.0 "` is rejected instead of
  * being silently normalized into a chip label. */
-const ROLLOUT_TAG_GRAMMAR = /^v?[A-Za-z0-9._-]{1,64}$/;
+const ROLLOUT_TAG_GRAMMAR = /^(?!v$)v?[A-Za-z0-9._-]{1,64}$/;
 
 function rolloutTag(value: unknown): string | null {
   return typeof value === "string" && ROLLOUT_TAG_GRAMMAR.test(value) ? value : null;

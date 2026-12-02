@@ -8,9 +8,9 @@ use std::time::{Duration, SystemTime};
 use spawn_postgres::NodeRelease;
 
 use super::{
-    ActiveRemoteJobRefs, ArtifactGcOutcome, ArtifactSweepCtx, TempDir,
-    confirm_still_expired_before_delete, prune_artifact_blobs, set_old_mtime, sweep_artifacts,
-    write_file,
+    ActiveRemoteJobRefs, ArtifactGcOutcome, ArtifactSweepCtx, RELEASE_GC_LOCK_FILE, TempDir,
+    acquire_release_gc_lock, confirm_still_expired_before_delete, prune_artifact_blobs,
+    set_old_mtime, sweep_artifacts, write_file,
 };
 
 #[test]
@@ -353,4 +353,83 @@ fn old_release_referenced_blob_spared_at_unlink_site() {
         direct_warnings.is_empty(),
         "unexpected warnings: {direct_warnings:?}"
     );
+}
+
+/// R3 P1#2: the dedicated `.release-gc.lock` flock is an exclusive
+/// serialization point between publish (`nodes::release`) and GC blob
+/// pruning. A second acquire on an independent open file description (the
+/// way a concurrent thread/process opens the lock) must block while the
+/// first guard is held, then succeed after release; and the lock file at
+/// the CAS root must never be swept as a blob or top-level artifact.
+#[test]
+fn release_gc_lock_serializes_holders_and_survives_a_sweep() {
+    use std::sync::mpsc;
+    use std::thread;
+
+    let tmp = TempDir::new("release_gc_lock");
+    let art = tmp.0.join("node-artifacts");
+    let res = tmp.0.join("node-results");
+    fs::create_dir_all(&art).expect("create artifacts root");
+
+    // The helper creates the lock file and takes an exclusive flock.
+    let guard = acquire_release_gc_lock(&art).expect("first release-gc lock");
+    let lock_path = art.join(RELEASE_GC_LOCK_FILE);
+    assert!(
+        lock_path.is_file(),
+        "the lock file is created at the CAS root"
+    );
+
+    // A second blocking acquire on another open description must wait while
+    // `guard` lives (flock locks are tied to the open file description, so
+    // two opens in one process/thread group still conflict).
+    let (tx, rx) = mpsc::channel::<()>();
+    let art_for_thread = art.clone();
+    let waiter = thread::spawn(move || {
+        let _second =
+            acquire_release_gc_lock(&art_for_thread).expect("second lock after the first drops");
+        tx.send(()).expect("report acquisition");
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the second flock must block while the first guard is held"
+    );
+
+    // Releasing the first guard hands the lock to the waiter.
+    drop(guard);
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("the waiter acquires the lock after release");
+    waiter.join().expect("lock waiter thread");
+
+    // A real apply-sweep over the root with an aged orphan blob removes only
+    // that blob; the dot-prefixed lock file is skipped at every walk level.
+    let orphan_hex = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
+    write_file(
+        &art.join("sha256/f0").join(orphan_hex),
+        b"orphan-under-release-gc-lock-test",
+        Some(30 * 86_400),
+    );
+    let job_refs = ActiveRemoteJobRefs::default();
+    let mut warnings = Vec::new();
+    let outcome = sweep_artifacts(
+        &art,
+        &res,
+        7,
+        true,
+        Some(&job_refs),
+        None,
+        SystemTime::now(),
+        &mut warnings,
+    )
+    .expect("sweep with the release-gc lock present");
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    assert!(
+        lock_path.is_file(),
+        ".release-gc.lock must survive the artifact sweep"
+    );
+    assert_eq!(
+        outcome.pruned_artifacts,
+        vec![format!("sha256/f0/{orphan_hex}")],
+        "only the aged orphan blob is pruned"
+    );
+    assert!(!art.join("sha256/f0").join(orphan_hex).exists());
 }
