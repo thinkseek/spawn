@@ -2143,7 +2143,14 @@ sandbox_run "$export_dir" cargo build --release -q
 # and only the protected vite.config.ts: named explicitly, so a
 # vite.config.js or .mjs in the tree is never looked for (its postcss
 # config is inline for the same reason).
-sandbox_run "$export_dir/web" sh -c './node_modules/.bin/tsc --noEmit &&
+# ADR-003 Finding 7: the Rust-to-web contract test runs on this build path
+# too, not only in the owner gate (rsi/scenarios/check-web.sh runs the
+# whole web suite). It pins the live-topic graph against the Rust event
+# names, control-record kinds and board reads; a drift that passes tsc and
+# Vite fails the deploy here. Node strips the test's types itself
+# (Node 22.23+, the same requirement check-web.sh documents).
+sandbox_run "$export_dir/web" sh -c 'node --test test/liveTopics.test.ts &&
+  ./node_modules/.bin/tsc --noEmit &&
   ./node_modules/.bin/vite build --config vite.config.ts --configLoader runner --logLevel warn --outDir "$1" --emptyOutDir' \
   sh "$export_dir/web-dist"
 # Staged, not installed: the live binary and UI change only once every
