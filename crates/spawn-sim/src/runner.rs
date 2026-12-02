@@ -638,6 +638,26 @@ fn recover_unlogged_landing(
             landing.commit
         );
     }
+    // A pending slot belongs to exactly one task window. If the active
+    // projection has already moved to another task (a stale slot surviving a
+    // lost transition), recovery must not mutate the active task's landed flag
+    // or advance its id: that would mark task 2 landed while reconciling task
+    // 1's landing. Retain the slot as evidence; the LatestState invariant
+    // checker rejects the cross-window contradiction after this step.
+    if landing.task_id != world.task.task_id {
+        let stale_task_id = landing.task_id;
+        let active_task_id = world.task.task_id;
+        world.unlogged_cas_landing = Some(landing);
+        fault_log.push(FaultEvent {
+            step,
+            detail: format!(
+                "recovery: stale unlogged CAS landing for task {stale_task_id} while active task is {active_task_id}; active projection untouched"
+            ),
+        });
+        return format!(
+            "recovery: stale pending landing for task {stale_task_id} ignored while active task is {active_task_id}; evidence retained"
+        );
+    }
     if world.git.is_ancestor(&landing.commit, &world.git.main_sha) {
         world.task.landed = true;
         world.landings_completed += 1;
@@ -840,4 +860,137 @@ fn step_owner(
         }
     }
     "owner idle".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::faults::FaultConfig;
+    use crate::invariants::{InvariantId, check_all_invariants};
+    use crate::world::{CasLanding, GateRecord, SimEvent, WorldState};
+
+    fn recovery_config() -> SimConfig {
+        SimConfig {
+            seed: 1,
+            max_steps: 1,
+            faults: FaultConfig::default(),
+            bug_injection: None,
+        }
+    }
+
+    /// R2 finding 3 (runner side): a stale pending slot owned by task 1 while
+    /// the active projection is task 2 must not mark task 2 landed, must not
+    /// log task 1's `TaskLanded` through the active projection, and must not
+    /// advance the active task id. The retained evidence is then caught by the
+    /// LatestState invariant checker.
+    #[test]
+    fn stale_pending_recovery_does_not_mutate_active_task() {
+        let mut world = WorldState::default();
+        let c1 = world.git.mint_commit("c0");
+        assert!(world.git.cas_push("c0", &c1));
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1.clone(),
+        });
+        // The active projection already moved to task 2 without a landing.
+        world.task.task_id = 2;
+        let landing = CasLanding {
+            task_id: 1,
+            revision: 1,
+            commit: c1,
+        };
+        let mut fault_log = Vec::new();
+
+        let summary = recover_unlogged_landing(
+            0,
+            &recovery_config(),
+            &mut world,
+            &mut fault_log,
+            landing.clone(),
+        );
+
+        assert!(
+            summary.contains("stale"),
+            "stale ownership must be reported, got: {summary}"
+        );
+        // The active task-2 projection is untouched.
+        assert_eq!(world.task.task_id, 2);
+        assert!(!world.task.landed);
+        assert_eq!(world.landings_completed, 0);
+        assert_eq!(world.crash_recoveries, 0);
+        // No cross-task TaskLanded record was appended.
+        assert!(
+            !world
+                .log
+                .iter()
+                .any(|e| matches!(e, SimEvent::TaskLanded { .. })),
+            "stale recovery must not log a TaskLanded for the prior task"
+        );
+        // The stale slot is retained as evidence for the invariant checker.
+        assert_eq!(world.unlogged_cas_landing.as_ref(), Some(&landing));
+        assert_eq!(
+            check_all_invariants(0, &world).map(|v| v.invariant),
+            Some(InvariantId::LatestStateIsNotEvidence)
+        );
+    }
+
+    /// The legitimate crash-window shape (pending owned by the active task)
+    /// still reconciles exactly one `TaskLanded` and advances to the next task.
+    #[test]
+    fn owned_pending_recovery_still_records_landing_and_advances() {
+        let mut world = WorldState::default();
+        let c1 = world.git.mint_commit("c0");
+        assert!(world.git.cas_push("c0", &c1));
+        // The crash happened after the full checkpoint/report/gate chain.
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 1,
+            revision: 1,
+            turn_seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::TaskGated {
+            task_id: 1,
+            revision: 1,
+            checkpoint_seq: 1,
+            commit: c1.clone(),
+            accepted: true,
+        });
+        world.task.task_id = 1;
+        world.task.gated = Some(GateRecord {
+            revision: 1,
+            checkpoint_seq: 1,
+            commit: c1.clone(),
+            accepted: true,
+        });
+        let landing = CasLanding {
+            task_id: 1,
+            revision: 1,
+            commit: c1.clone(),
+        };
+        let mut fault_log = Vec::new();
+
+        let summary =
+            recover_unlogged_landing(0, &recovery_config(), &mut world, &mut fault_log, landing);
+
+        assert!(summary.contains("TaskLanded"), "summary: {summary}");
+        // start_next_task replaces the projection with task 2 (landed=false
+        // for the fresh task); the landing evidence is in the log/counters.
+        assert_eq!(world.task.task_id, 2);
+        assert_eq!(world.landings_completed, 1);
+        assert_eq!(world.crash_recoveries, 1);
+        assert!(
+            world
+                .log
+                .iter()
+                .any(|e| matches!(e, SimEvent::TaskLanded { task_id: 1, .. }))
+        );
+        assert_eq!(world.unlogged_cas_landing, None);
+        assert_eq!(check_all_invariants(0, &world), None);
+    }
 }
