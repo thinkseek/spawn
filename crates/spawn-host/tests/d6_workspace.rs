@@ -3574,3 +3574,299 @@ fn pr399_r3_two_turn_unlinked_snap_survives_two_gc_sweeps() {
         7
     );
 }
+
+/// PR#399 R5 P1-3 DR acceptance (mandated host regression): the real
+/// `spawn_node_gw_checkpoint` transaction persists the gateway-projected
+/// canonical 40-hex Git OID carried in the checkpoint payload (the R5 SQL arm
+/// validates `^[0-9a-f]{40}$`, stores it on `spawn_snapshots`, re-selects it
+/// after the upsert and returns it), and the matching `refs.journal` entry
+/// records that exact OID.
+///
+/// A PostgreSQL ledger loss is then recovered by `reconcile_refs_journal`.
+/// The D6 ledger tables are deliberately immutable: `spawn_snapshots` has a
+/// BEFORE DELETE trigger that always raises `42501` and `spawn_ref_log` is
+/// append-only, so a real backup-restore/DR event presents an EMPTY migrated
+/// ledger schema rather than rows removed through the guarded API. The test
+/// therefore opens a second isolated (empty) schema as the restored PG ledger
+/// while the CAS root and its `refs.journal` survive untouched. Reconcile must
+/// re-project the canonical OID from the surviving CAS commit object,
+/// re-record the snapshot with that same OID (zero `OidMismatch`), and replay
+/// the `remote-ckpt/<job>` wip ref to the checkpoint snapshot. The restored
+/// row's git_oid equals the canonical projection — never the historical
+/// `substr(snapshot_digest, 8, 40)` sha256-prefix default.
+#[test]
+#[expect(clippy::too_many_lines)]
+fn pr399_r5_canonical_git_oid_dr_replay_restores_remote_ckpt() {
+    let scratch = Scratch::new("pr399_r5_dr_oid");
+    let cas = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open cas"));
+    let ledger = Arc::new(PgRefLedger::connect_isolated("r5_dr_primary"));
+    let pg = &ledger.pg;
+
+    // One parentless V1 checkpoint snapshot: a single blob/tree plus a fixed
+    // commit body, so the canonical SHA-1 commit OID is deterministic and does
+    // not depend on parent-OID resolution.
+    let file_bytes = b"pr399-r5-dr canonical git oid payload\n".to_vec();
+    let (file_id, file_len) = cas.put_bytes_blob(&file_bytes).expect("dr file blob");
+    let tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![TreeEntry::file(
+                b"dr.txt".to_vec(),
+                &file_id,
+                file_len,
+            )])
+            .expect("dr tree"),
+        )
+        .expect("put dr tree");
+    let snap = Snapshot {
+        tree: tree.clone(),
+        parents: Vec::new(),
+        commit_body: format_commit_body(
+            "Spawn <spawn@localhost> 1700000500 +0000",
+            "Spawn <spawn@localhost> 1700000500 +0000",
+            "pr399 r5 canonical git oid DR checkpoint\n",
+        ),
+    };
+    let snap_digest = cas
+        .cas()
+        .put_merkle_snapshot(&snap)
+        .expect("put dr snapshot");
+    cas.cas().sync_store().expect("sync dr graph");
+
+    // The canonical OID projected through the SAME CasMerkleStore path the
+    // gateway's resolver and the reconciler use (V1 snapshot, no parents).
+    let commit = cas
+        .cas()
+        .get_commit_object(&snap_digest)
+        .expect("read dr commit object");
+    let canonical_oid = cas
+        .project_commit_object_oid(&commit, &[])
+        .expect("project canonical dr git oid");
+    let canonical_hex = canonical_oid.to_hex();
+    // The SQL historical default is `substr(v_snapshot, 8, 40)` (1-indexed):
+    // the `sha256:` prefix is 7 chars, so in Rust byte indices that is [7..47].
+    let snap_str = snap_digest.to_string();
+    assert!(
+        snap_str.starts_with("sha256:"),
+        "digest carries the sha256: prefix"
+    );
+    let fallback_hex = &snap_str[7..47];
+    assert_eq!(fallback_hex.len(), 40);
+    assert_ne!(
+        canonical_hex, fallback_hex,
+        "the projected SHA-1 must differ from the sha256-hex-prefix default"
+    );
+
+    // --- Real PG enrollment + job grant (same sequence as the R2/R3 template) --
+    let node_name = "n_r5_dr_oid";
+    let boot_id = format!("{:016x}a599000000000005", 5_u64);
+    let spec_sha = "d".repeat(64);
+    let token = [93_u8; 32];
+    let pubkey = [94_u8; 32];
+    pg.node_enroll_token(node_name, None, &token, 600_000)
+        .expect("enroll token");
+    let enrolled = pg
+        .node_gw_enroll(
+            &NodeEnroll {
+                token_sha256: &token,
+                pubkey: &pubkey,
+                boot_id: &boot_id,
+                spec_sha256: &spec_sha,
+                spec: &json!({"v": 1, "name": node_name, "holds": {}}),
+            },
+            |answer| answer["ok"] == true,
+        )
+        .expect("node enroll");
+    assert!(
+        enrolled.committed,
+        "enroll must commit: {}",
+        enrolled.answer
+    );
+    let node_id = enrolled.answer["node_id"]
+        .as_str()
+        .expect("node id")
+        .to_string();
+
+    pg.node_gw_beat(
+        &node_id,
+        &boot_id,
+        1,
+        &json!({
+            "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
+            "capacities": {"gate_sandbox": {"free": 0, "total": 0}},
+            "tmpfs_budget_mb": {"free": 0, "total": 0},
+            "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+        }),
+        |_| true,
+    )
+    .expect("warm beat");
+
+    let job_id = "job-r5-dr-oid-01";
+    pg.remote_job_enqueue(&RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Gate,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({"inputs": {}}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::new(),
+        base_commit: None,
+        max_attempts: Some(1),
+        queue_wait_ms: None,
+        attended_on: None,
+    })
+    .expect("enqueue dr job");
+
+    let grant = pg
+        .node_gw_beat(
+            &node_id,
+            &boot_id,
+            2,
+            &json!({
+                "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
+                "capacities": {"gate_sandbox": {"free": 1, "total": 1}},
+                "tmpfs_budget_mb": {"free": 1000, "total": 1000},
+                "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+            }),
+            |_| true,
+        )
+        .expect("grant beat");
+    let epoch = grant.answer["grants"]
+        .as_array()
+        .expect("grants array")
+        .iter()
+        .find(|g| g["job_id"].as_str() == Some(job_id))
+        .map(|g| g["lease_epoch"].as_i64().expect("lease epoch"))
+        .expect("dr job granted");
+    assert_eq!(epoch, 1, "first grant advances the job epoch to 1");
+
+    // --- Checkpoint carrying the canonical projected git_oid + journal append --
+    let ckpt_body = json!({
+        "turn_seq": 1,
+        "snapshot_digest": snap_digest.to_string(),
+        "tree_digest": tree.to_string(),
+        "git_oid": canonical_hex,
+        "native_session_id": "sess-r5-dr-01",
+        "source_event_id": "evt-r5-dr-1",
+        "idempotency_key": "idem-r5-dr-1",
+        "reason": "turn_end",
+        "summary": "pr399 r5 canonical git oid DR checkpoint",
+        "delta_bytes": file_len,
+    });
+    let jlock = cas.cas().lock_refs_journal().expect("refs journal lock");
+    let ck = pg
+        .node_gw_checkpoint(&node_id, &boot_id, job_id, epoch, &ckpt_body, |v| {
+            v["ok"] == true
+        })
+        .expect("r5 dr checkpoint");
+    assert!(ck.committed, "checkpoint must commit: {}", ck.answer);
+    assert_eq!(ck.answer["dedup"], false);
+    assert_eq!(
+        ck.answer["git_oid"].as_str(),
+        Some(canonical_hex.as_str()),
+        "SQL must persist and return the canonical projected git_oid, \
+         not the sha256-prefix fallback: {}",
+        ck.answer
+    );
+    assert_eq!(ck.answer["ref_project"], "_remote_checkpoints");
+    assert_eq!(ck.answer["ref_name"], format!("remote-ckpt/{job_id}"));
+    let entry = r3_journal_entry_from_checkpoint_answer(
+        &ck.answer,
+        &snap_digest,
+        ck.answer["recorded_at_ms"].as_i64().unwrap_or(0),
+    )
+    .expect("dr journal entry");
+    assert_eq!(entry.git_oid.to_hex(), canonical_hex);
+    cas.cas()
+        .append_ref_journal(&entry)
+        .expect("append dr journal entry");
+    drop(jlock);
+
+    // Pre-loss ledger already records the canonical OID and the remote ref.
+    let before = ledger
+        .get_snapshot(&snap_digest)
+        .expect("get snapshot pre-loss")
+        .expect("checkpoint snapshot row present");
+    assert_eq!(before.git_oid.to_hex(), canonical_hex);
+    let refs_before = ledger.list_refs(None).expect("list refs pre-loss");
+    assert!(
+        refs_before.iter().any(|r| {
+            r.project == "_remote_checkpoints"
+                && r.name == format!("remote-ckpt/{job_id}")
+                && r.kind == D6RefKind::Wip
+                && r.snapshot == snap_digest
+        }),
+        "remote-ckpt ref present before DR: {refs_before:?}"
+    );
+    assert_eq!(
+        pg.latest_ref_log_seq().expect("ref log seq"),
+        entry.seq,
+        "the primary schema's ref_log seq aligns with the journal entry"
+    );
+
+    // --- PostgreSQL ledger loss: a fresh empty migrated schema is the DR
+    // restore state (the guarded immutable tables cannot be DELETE'd). The CAS
+    // root and refs.journal are outside PG and survive. -----------------------
+    let restored = PgRefLedger::connect_isolated("r5_dr_restore");
+    assert!(
+        restored
+            .list_refs(None)
+            .expect("empty restored refs")
+            .is_empty(),
+        "the restored ledger starts with no refs"
+    );
+    assert!(
+        restored
+            .get_snapshot(&snap_digest)
+            .expect("restored snapshot lookup")
+            .is_none(),
+        "the restored ledger has no snapshot rows"
+    );
+
+    // --- Reconcile replays the surviving journal into the empty ledger ------
+    let report = match reconcile_refs_journal(&cas, &restored, 0, "pr399-r5-dr-restore") {
+        Ok(report) => report,
+        Err(D6StoreError::OidMismatch {
+            expected, actual, ..
+        }) => panic!(
+            "canonical git_oid must replay with zero OidMismatch: journal={expected} ledger={actual}"
+        ),
+        Err(other) => panic!("reconcile after DR failed: {other}"),
+    };
+    assert_eq!(report.entries_considered, 1, "{report:?}");
+    assert_eq!(report.entries_replayed, 1, "{report:?}");
+    assert_eq!(report.already_applied, 0, "{report:?}");
+    assert_eq!(report.last_journal_seq, entry.seq);
+    assert!(report.last_ledger_seq >= entry.seq, "{report:?}");
+
+    // The remote-ckpt/<job> wip ref is restored to the exact checkpoint snap.
+    let refs_after = restored.list_refs(None).expect("list refs after reconcile");
+    assert!(
+        refs_after.iter().any(|r| {
+            r.project == "_remote_checkpoints"
+                && r.name == format!("remote-ckpt/{job_id}")
+                && r.kind == D6RefKind::Wip
+                && r.snapshot == snap_digest
+        }),
+        "remote-ckpt/<job> must be restored to the checkpoint snapshot: {refs_after:?}"
+    );
+
+    // The re-recorded snapshot carries the EQUAL canonical git_oid that the
+    // reconciler re-projected from the CAS commit object and matched against
+    // the journal entry; it is still not the sha256-prefix fallback.
+    let after = restored
+        .get_snapshot(&snap_digest)
+        .expect("get snapshot post-replay")
+        .expect("snapshot re-recorded by reconcile");
+    assert_eq!(after.git_oid.to_hex(), canonical_hex);
+    assert_eq!(after.git_oid.to_hex(), entry.git_oid.to_hex());
+    assert_ne!(after.git_oid.to_hex(), fallback_hex);
+
+    // A second reconcile at the journal's own seq has no suffix: the DR
+    // replay is stable and idempotent.
+    let again = reconcile_refs_journal(&cas, &restored, entry.seq, "pr399-r5-dr-rerun")
+        .expect("second reconcile at current seq is a no-op suffix");
+    assert_eq!(again.entries_considered, 0, "{again:?}");
+}

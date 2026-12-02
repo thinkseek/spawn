@@ -476,22 +476,30 @@ impl Store {
         let mut whole_hasher = Hasher::from_sha256();
         let mut written: u64 = 0;
         for chunk in &index.chunks {
-            // PR#399 R3 F1a: fstat-open the chunk and require its on-disk
-            // length to equal the index entry BEFORE allocating a buffer or
-            // reading it. A lying/corrupt index must not drive an unbounded
-            // read of a huge object. Objects are immutable content-addressed
-            // files (replacement is a rename over the path), so the later
-            // hash-verified read is the authoritative content check.
-            let chunk_file = self.open_object(&chunk.id)?;
-            let on_disk_len = chunk_file.metadata()?.len();
-            drop(chunk_file);
-            if on_disk_len != u64::from(chunk.len) {
-                return Err(CasError::CorruptIndex {
-                    want: digest.clone(),
-                    reason: "chunk on-disk length mismatches index entry",
-                });
-            }
-            let bytes = self.read_with(&chunk.id, on_damage)?;
+            // PR#399 R5 P2: one bounded, hash-verified read replaces the
+            // previous double-open (`open_object` + `metadata().len()` +
+            // drop + `read_with`). The read is capped at the index-declared
+            // chunk length, so a lying index or an oversized/corrupt chunk
+            // cannot drive an unbounded allocation; `TooLarge` (on-disk
+            // length above the declared entry) is reported as a corrupt
+            // index rather than a store-size error. Objects are
+            // content-addressed files replaced only by rename, and the
+            // hash check below is the authoritative content verification.
+            let bytes = match self.read_with_bounded(&chunk.id, on_damage, u64::from(chunk.len)) {
+                Ok(bytes) => bytes,
+                Err(CasError::TooLarge { .. }) => {
+                    // The bounded reader's fstat/cap guard trips when the
+                    // physical object is longer than the index entry, before
+                    // any buffer allocation or hash read. Keep the exact R3
+                    // reason substring pinned by
+                    // `verify_chunk_index_rejects_oversized_on_disk_chunk_before_alloc`.
+                    return Err(CasError::CorruptIndex {
+                        want: digest.clone(),
+                        reason: "chunk on-disk length mismatches index entry",
+                    });
+                }
+                Err(error) => return Err(error),
+            };
             if u64::try_from(bytes.len()).ok() != Some(u64::from(chunk.len)) {
                 return Err(CasError::CorruptIndex {
                     want: digest.clone(),

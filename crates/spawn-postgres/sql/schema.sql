@@ -11162,9 +11162,21 @@ begin
          where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
     ) authorized(d);
 
+    -- PR#399 R5 P1-3: canonical projected git OIDs for the authorized roots
+    -- that already have a ledger row. The gateway resolves checkpoint OIDs
+    -- 1:1 with CasMerkleStore's projection, but an authoritative
+    -- spawn_snapshots.git_oid row (e.g. a host-landed main or a prior
+    -- checkpoint) wins over recursive projection so the journal entry and
+    -- the ledger never disagree. Only canonical 40-hex OIDs are exported.
     return jsonb_build_object(
         'ok', true, 'pubkey', v_pub, 'server_time_ms', v_now,
-        'authorized_roots', v_roots
+        'authorized_roots', v_roots,
+        'known_snapshot_oids', coalesce((
+            select jsonb_object_agg(s.id, s.git_oid)
+              from spawn_snapshots s
+             where s.git_oid ~ '^[0-9a-f]{40}$'
+               and s.id in (select jsonb_array_elements_text(v_roots))
+        ), '{}'::jsonb)
     );
 end $$;
 
@@ -11195,6 +11207,7 @@ declare
     v_project text;
     v_old_snapshot text;
     v_ref_seq bigint;
+    v_git_oid text;
 begin
     perform spawn_lock_migrate_shared();
     select * into v_n from spawn_node_state where node_id = p_node_id for share;
@@ -11236,18 +11249,25 @@ begin
     v_idem := p_checkpoint ->> 'idempotency_key';
     v_reason := coalesce(p_checkpoint ->> 'reason', 'turn_end');
     v_summary := p_checkpoint ->> 'summary';
+    -- PR#399 R5 P1-3: the gateway projects the canonical Git OID 1:1 with
+    -- CasMerkleStore and carries it here. A malformed value is a client
+    -- bad_request; when absent we keep the historical sha256-hex prefix
+    -- default so older nodes keep working.
+    v_git_oid := nullif(btrim(p_checkpoint ->> 'git_oid'), '');
     if v_turn_seq < 1
        or coalesce(v_snapshot, '') !~ '^sha256:[0-9a-f]{64}$'
        or coalesce(v_tree, '') !~ '^sha256:[0-9a-f]{64}$'
        or (v_parent is not null and v_parent !~ '^sha256:[0-9a-f]{64}$')
        or (v_bundle is not null and v_bundle !~ '^sha256:[0-9a-f]{64}$')
        or (v_tail is not null and v_tail !~ '^sha256:[0-9a-f]{64}$')
+       or (v_git_oid is not null and v_git_oid !~ '^[0-9a-f]{40}$')
        or coalesce(v_src_ev, '') = '' or octet_length(v_src_ev) > 256
        or coalesce(v_idem, '') = '' or octet_length(v_idem) > 256
        or v_reason not in ('periodic', 'pre_drain', 'preempt', 'turn_end', 'final', 'manual') then
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
                                   'server_time_ms', v_now);
     end if;
+    v_git_oid := coalesce(v_git_oid, substr(v_snapshot, 8, 40));
     if p_checkpoint ? 'delta_bytes' and (p_checkpoint -> 'delta_bytes') <> 'null'::jsonb then
         if coalesce(p_checkpoint ->> 'delta_bytes', '') !~ '^[0-9]{1,16}$' then
             return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
@@ -11338,7 +11358,7 @@ begin
     insert into spawn_snapshots (id, git_oid, tree, parents, project, state, created_at_ms)
     values (
         v_snapshot,
-        substr(v_snapshot, 8, 40),
+        v_git_oid,
         v_tree,
         case when v_parent is null then '{}'::text[] else array[v_parent] end,
         v_project,
@@ -11346,6 +11366,13 @@ begin
         v_now
     )
     on conflict do nothing;
+
+    -- An existing ledger row (host-landed main or an earlier checkpoint with
+    -- the same snapshot id) is authoritative: re-read its git_oid so the
+    -- gateway's journal entry records exactly what the ledger replays.
+    select s.git_oid into v_git_oid
+      from spawn_snapshots s
+     where s.id = v_snapshot;
 
     select s.snapshot into v_old_snapshot
       from spawn_refs s
@@ -11388,7 +11415,7 @@ begin
         'ref_project', v_project,
         'ref_name', 'remote-ckpt/' || p_job_id,
         'old_snapshot', v_old_snapshot,
-        'git_oid', substr(v_snapshot, 8, 40)
+        'git_oid', v_git_oid
     );
 end $$;
 
