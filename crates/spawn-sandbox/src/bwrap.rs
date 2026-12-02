@@ -2980,11 +2980,25 @@ fn resolve_bare_name_in_byte_dirs<'a>(
 /// libc `_PATH_DEFPATH` and is a compile-time constant: production code never
 /// reads the process environment (the env-boundary guard ratchets
 /// `std::env`).
-#[cfg(unix)]
+#[allow(dead_code)] // named by the cross-platform wrapper; consumed by the Unix resolver
 const BARE_PROGRAM_DEFPATH_DIRS: [&[u8]; 2] = [b"/bin", b"/usr/bin"];
 
 /// Resolve a configured launcher name against the validated outer
 /// environment's `PATH` (Codex R6 P2-1; R8 P1-2 defpath fallback).
+///
+/// This is the production entry point: an omitted `PATH` falls back to the
+/// hardcoded [`BARE_PROGRAM_DEFPATH_DIRS`] (`/bin`, `/usr/bin`). The
+/// injectable variant [`resolve_program_in_env_path_with_defpath`] shares the
+/// exact same semantics with a test-supplied defpath list (Codex R9 F4).
+pub(crate) fn resolve_program_in_env_path(
+    program: &Path,
+    plan_env: &BTreeMap<String, OsString>,
+) -> Option<PathBuf> {
+    resolve_program_in_env_path_with_defpath(program, plan_env, &BARE_PROGRAM_DEFPATH_DIRS)
+}
+
+/// Resolve a bare program word with an injectable hardcoded fallback directory
+/// list (Codex R9 F4).
 ///
 /// The planner never reads the process environment (the env-boundary guard
 /// forbids production `std::env` lookups); the only `PATH` consulted is the
@@ -2997,48 +3011,58 @@ const BARE_PROGRAM_DEFPATH_DIRS: [&[u8]; 2] = [b"/bin", b"/usr/bin"];
 /// - A bare name with an explicit `PATH` entry in `plan_env` (including an
 ///   empty string) is looked up LEFT-TO-RIGHT in that value ALONE: the
 ///   validated env is authoritative and `PATH=""` / `PATH="/empty"` must not
-///   fall back to the system default directories.
-/// - A bare name with NO `PATH` key in `plan_env` is searched in the hardcoded
-///   [`BARE_PROGRAM_DEFPATH_DIRS`] (`/bin`, `/usr/bin`) so the default backend
-///   can resolve the host `systemd-run` without an ambient environment read.
-/// - The first entry that is a regular file with any execute bit set wins and
-///   is canonicalized so the [`std::process::Command`] and the version probe
-///   hit the exact same inode.
+///   fall back to `defpath_dirs`.
+/// - A bare name with NO `PATH` key in `plan_env` is searched in
+///   `defpath_dirs` left-to-right (production passes
+///   [`BARE_PROGRAM_DEFPATH_DIRS`]); the first entry that is a regular file
+///   with any execute bit set wins and is canonicalized so the
+///   [`std::process::Command`] and the version probe hit the exact same inode.
 ///
 /// Returns `None` when no usable executable is found; the caller then keeps
 /// the configured program word (preserving the R5/R7 fallback behavior and
 /// letting the launch guard reject an unresolved scoped bare launcher).
-pub(crate) fn resolve_program_in_env_path(
+#[cfg(unix)]
+pub(crate) fn resolve_program_in_env_path_with_defpath(
     program: &Path,
     plan_env: &BTreeMap<String, OsString>,
+    defpath_dirs: &[&[u8]],
 ) -> Option<PathBuf> {
     if program.components().count() > 1 {
         return Some(std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf()));
     }
-    #[cfg(unix)]
-    {
-        match plan_env.get("PATH") {
-            Some(path_value) => resolve_bare_name_in_byte_dirs(
-                program,
-                path_value.as_encoded_bytes().split(|&byte| byte == b':'),
-            ),
-            None => resolve_bare_name_in_byte_dirs(program, BARE_PROGRAM_DEFPATH_DIRS.into_iter()),
+    match plan_env.get("PATH") {
+        Some(path_value) => resolve_bare_name_in_byte_dirs(
+            program,
+            path_value.as_encoded_bytes().split(|&byte| byte == b':'),
+        ),
+        None => resolve_bare_name_in_byte_dirs(program, defpath_dirs.iter().copied()),
+    }
+}
+
+/// Non-Unix counterpart of [`resolve_program_in_env_path_with_defpath`]: the
+/// byte-dir walker and the byte defpath grammar are Unix-only, so on other
+/// platforms an explicit `PATH` is the only search list and the injected
+/// defpath is ignored (production targets Linux).
+#[cfg(not(unix))]
+pub(crate) fn resolve_program_in_env_path_with_defpath(
+    program: &Path,
+    plan_env: &BTreeMap<String, OsString>,
+    _defpath_dirs: &[&[u8]],
+) -> Option<PathBuf> {
+    if program.components().count() > 1 {
+        return Some(std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf()));
+    }
+    let path_value = plan_env.get("PATH")?;
+    for dir in path_value.to_string_lossy().split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = PathBuf::from(dir).join(program);
+        if std::fs::metadata(&candidate).is_ok_and(|meta| meta.is_file()) {
+            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
         }
     }
-    #[cfg(not(unix))]
-    {
-        let path_value = plan_env.get("PATH")?;
-        for dir in path_value.to_string_lossy().split(':') {
-            if dir.is_empty() {
-                continue;
-            }
-            let candidate = PathBuf::from(dir).join(program);
-            if std::fs::metadata(&candidate).is_ok_and(|meta| meta.is_file()) {
-                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
-            }
-        }
-        None
-    }
+    None
 }
 
 /// Uncached probe implementation for [`systemd_expand_environment_supported`].
@@ -3162,6 +3186,19 @@ mod r4_bwrap_audit_tests {
     impl Drop for R4ModeRestore {
         fn drop(&mut self) {
             let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    /// RAII `remove_dir_all` guard for a scratch tree (Codex R9 F5). The guard
+    /// is installed BEFORE the fixture tree is created so a panic while
+    /// building a deep chain cannot leak hundreds of directories.
+    struct R4RemoveDirGuard {
+        path: PathBuf,
+    }
+
+    impl Drop for R4RemoveDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 
@@ -3337,16 +3374,32 @@ mod r4_bwrap_audit_tests {
 
     #[test]
     fn r8_p1_1_socket_walk_rejects_tree_beyond_shared_depth_cap() {
-        // Codex R8 P1-1: the socket walk carries an explicit depth (root 0,
-        // child +1) and fails closed at `depth > MAX_AUDIT_TREE_DEPTH`
-        // (256), the SAME constant the credential scan uses. Build a chain
-        // of MAX+5 real nested directories; the directory at depth 257 trips
+        // Codex R8 P1-1 / R9 F5: the socket walk carries an explicit depth
+        // (root 0, child +1) and fails closed at `depth > MAX_AUDIT_TREE_DEPTH`
+        // (256), the SAME constant the credential scan uses. Build a chain of
+        // MAX+2 (258) real nested directories; the directory at depth 257 trips
         // the bound before enumeration.
-        let root = r4_inline_scratch("r8-depth");
+        //
+        // Portability (R9 F5): use a SHORT scratch name (`s8d-<pid>-<ord>`)
+        // directly under `std::env::temp_dir()` and ONE-BYTE segment names
+        // (`a`) created with plain `fs::create_dir`. The old fixture used the
+        // long `n252-pr410-r4-inline-r8-depth-...` prefix plus `d{index:03}`
+        // segments and `create_dir_all`, which grows to ~1400 bytes and fails
+        // with ENAMETOOLONG while BUILDING the tree on macOS (PATH_MAX 1024)
+        // around depth ~180. The short form stays ~550-600 bytes even on macOS.
+        let ordinal = R4_INLINE_NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("s8d-{}-{ordinal}", std::process::id()));
+        // RAII cleanup is armed BEFORE any creation so a build panic leaks
+        // nothing.
+        let _guard = R4RemoveDirGuard { path: root.clone() };
+        fs::create_dir_all(&root).expect("create short depth-cap scratch root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            .expect("chmod depth scratch 0700");
+
         let mut chain = root.clone();
-        for index in 0..(crate::profile::MAX_AUDIT_TREE_DEPTH + 5) {
-            chain = chain.join(format!("d{index:03}"));
-            fs::create_dir_all(&chain).expect("create nested depth fixture directory");
+        for _ in 0..(crate::profile::MAX_AUDIT_TREE_DEPTH + 2) {
+            chain.push("a");
+            fs::create_dir(&chain).expect("create one-byte nested depth segment");
         }
         let err = audit_tree_sockets(&root, false, &mut ActiveAncestorDirs::new())
             .expect_err("nesting beyond MAX_AUDIT_TREE_DEPTH must fail closed");
@@ -3359,7 +3412,7 @@ mod r4_bwrap_audit_tests {
             message.contains(&crate::profile::MAX_AUDIT_TREE_DEPTH.to_string()),
             "error must name the shared cap: {message}"
         );
-        let _ = fs::remove_dir_all(&root);
+        // The R4RemoveDirGuard drops the whole short tree at scope end.
     }
 
     fn r5_cg_plan() -> crate::limits::CgroupV2Plan {
@@ -3500,11 +3553,14 @@ mod r6_p2_1_resolution_tests {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{resolve_program_in_env_path, systemd_expand_environment_supported};
+    use super::{
+        resolve_program_in_env_path, resolve_program_in_env_path_with_defpath,
+        systemd_expand_environment_supported,
+    };
 
     static R6_RESOLVE_NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -3891,18 +3947,43 @@ mod r6_p2_1_resolution_tests {
 
     #[test]
     fn r8_p1_2_omitted_path_resolves_defpath_systemd_run_and_matches_probe() {
-        // Codex R8 P1-2: when plan_env has NO PATH key, a bare
+        // Codex R8 P1-2 / R9 F4: when plan_env has NO PATH key, a bare
         // `systemd-run` resolves through the hardcoded `/bin:/usr/bin`
-        // defpath to the real host binary (canonicalized), and the cached
-        // capability verdict equals the major version parsed directly from
-        // that same binary's `--version`.
+        // defpath to the first existing executable candidate, canonicalized,
+        // and the cached capability verdict equals the major version parsed
+        // directly from that same binary's `--version`.
+        //
+        // Skip-safe on hosts without systemd-run (e.g. macOS CI or a minimal
+        // container): if neither defpath candidate is an executable regular
+        // file, the resolver must return `None` and the test returns cleanly
+        // instead of panicking on `.expect`.
         let empty_env = BTreeMap::new();
+        let candidate = [
+            Path::new("/bin/systemd-run"),
+            Path::new("/usr/bin/systemd-run"),
+        ]
+        .into_iter()
+        .find(|path| {
+            fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+        });
+        let Some(candidate) = candidate else {
+            eprintln!(
+                "skipping r8_p1_2 defpath systemd-run host test: no executable regular \
+                 systemd-run under /bin or /usr/bin"
+            );
+            return;
+        };
+
         let resolved = resolve_program_in_env_path(Path::new("systemd-run"), &empty_env)
-            .expect("omitted PATH must fall back to /bin:/usr/bin and find systemd-run");
-        assert!(
-            resolved == Path::new("/bin/systemd-run")
-                || resolved == Path::new("/usr/bin/systemd-run"),
-            "defpath resolution must be canonical under /bin or /usr/bin: {resolved:?}"
+            .expect("omitted PATH must resolve the existing defpath systemd-run");
+        // Exact equality with the canonical form of the FIRST existing
+        // candidate; do NOT assert the canonical path stays under `/bin` or
+        // `/usr/bin` (usrmerge hosts canonicalize `/bin` to `/usr/bin`, and
+        // the defpath order is what selects the candidate).
+        let expected = fs::canonicalize(candidate).expect("canonicalize the defpath candidate");
+        assert_eq!(
+            resolved, expected,
+            "resolver must return the canonicalized first existing defpath candidate"
         );
         assert!(
             resolved.ends_with("systemd-run"),
@@ -3932,6 +4013,107 @@ mod r6_p2_1_resolution_tests {
             expected_supported,
             "probe verdict must match the real systemd major {major}"
         );
+    }
+
+    #[test]
+    fn r9_f4_custom_defpath_falls_through_non_exec_a_to_symlink_b_external_target() {
+        // Codex R9 F4: the injectable defpath list must (a) skip a
+        // non-executable `systemd-run` in defpath_a and fall through to
+        // defpath_b, (b) return the CANONICAL target of defpath_b's symlink
+        // even though that target lives in an external directory outside both
+        // defpath entries, and (c) let the version probe accurately classify
+        // a v255 stub reached through that canonical target. An explicit PATH
+        // (empty, missing, or naming only the non-exec dir) stays exclusive
+        // and never falls back to the injected defpath list.
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = r6_resolve_scratch("r9-f4-defpath");
+        let defpath_a = root.join("defpath-a");
+        let defpath_b = root.join("defpath-b");
+        let external = root.join("external-targets");
+        fs::create_dir_all(&defpath_a).expect("create defpath-a");
+        fs::create_dir_all(&defpath_b).expect("create defpath-b");
+        fs::create_dir_all(&external).expect("create external target dir");
+
+        // defpath_a holds a NON-executable systemd-run: the resolver must
+        // skip it (the any-execute-bit contract) and continue to defpath_b.
+        let non_exec_a = defpath_a.join("systemd-run");
+        r6_write_stub(&non_exec_a, "systemd 241", 0o644);
+
+        // The winner is a v255 stub in an EXTERNAL directory that is not one
+        // of the defpath entries; defpath_b contains only a symlink to it.
+        let external_stub = external.join("systemd-run");
+        r6_write_stub(&external_stub, "systemd 255.0", 0o755);
+        let link_b = defpath_b.join("systemd-run");
+        std::os::unix::fs::symlink(&external_stub, &link_b)
+            .expect("symlink defpath_b/systemd-run -> external stub");
+
+        let defpaths: [&[u8]; 2] = [
+            defpath_a.as_os_str().as_bytes(),
+            defpath_b.as_os_str().as_bytes(),
+        ];
+        let omitted_path = BTreeMap::new();
+        let resolved = resolve_program_in_env_path_with_defpath(
+            Path::new("systemd-run"),
+            &omitted_path,
+            &defpaths,
+        )
+        .expect("omitted PATH must fall through defpath_a to the defpath_b symlink");
+        let expected_canonical =
+            fs::canonicalize(&external_stub).expect("canonicalize the external v255 stub");
+        assert_eq!(
+            resolved, expected_canonical,
+            "resolver must return the canonical EXTERNAL target rather than the defpath_b link"
+        );
+        assert!(
+            !resolved.starts_with(&defpath_a) && !resolved.starts_with(&defpath_b),
+            "canonical target must live outside both defpath directories: {resolved:?}"
+        );
+
+        // The cached capability probe runs the canonical stub (env-cleared;
+        // the `#!/bin/sh` shebang is absolute and `printf` is a dash builtin)
+        // and parses major 255 as expand-environment supported.
+        assert!(
+            systemd_expand_environment_supported(&resolved, &omitted_path),
+            "the v255 stub reached via the canonical external target must probe supported"
+        );
+
+        // Explicit PATH states are exclusive: none may fall back to the
+        // injected defpath list (which contains the winning symlink).
+        let empty_path = BTreeMap::from([("PATH".to_string(), OsString::new())]);
+        assert_eq!(
+            resolve_program_in_env_path_with_defpath(
+                Path::new("systemd-run"),
+                &empty_path,
+                &defpaths,
+            ),
+            None,
+            "PATH=\"\" must not fall back to the injected defpath"
+        );
+
+        let missing_dir = root.join("r9-f4-missing-path");
+        let missing_path =
+            BTreeMap::from([("PATH".to_string(), OsString::from(missing_dir.as_os_str()))]);
+        assert_eq!(
+            resolve_program_in_env_path_with_defpath(
+                Path::new("systemd-run"),
+                &missing_path,
+                &defpaths,
+            ),
+            None,
+            "PATH=/missing must not fall back to the injected defpath"
+        );
+
+        // An explicit PATH naming defpath_a alone stops at its non-executable
+        // entry; the exclusive list never continues left-to-right into b.
+        let only_a = r6_path_env(&[&defpath_a]);
+        assert_eq!(
+            resolve_program_in_env_path_with_defpath(Path::new("systemd-run"), &only_a, &defpaths,),
+            None,
+            "explicit PATH=defpath_a must not fall through to defpath_b"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

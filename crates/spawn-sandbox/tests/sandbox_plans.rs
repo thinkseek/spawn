@@ -2858,7 +2858,11 @@ fn r4_p1_4_prepare_launch_opens_mask_fds_and_preserves_identity() {
     let prepared = plan
         .prepare_launch()
         .expect("prepare_launch verifies pins and opens the mask FD");
-    let (command, pinned_files) = prepared.into_parts();
+    // R9 F6: PreparedLaunch encapsulates the Command and the pinned Files;
+    // borrow both for inspection while the launch stays alive (CLOEXEC is set
+    // at rest and only cleared inside PreparedLaunch::spawn's guarded window).
+    let command = prepared.command();
+    let pinned_files = prepared.pinned_files();
     assert_eq!(pinned_files.len(), 1, "the mask File FD is carried");
     let fd_meta = pinned_files[0]
         .metadata()
@@ -2873,8 +2877,7 @@ fn r4_p1_4_prepare_launch_opens_mask_fds_and_preserves_identity() {
     let command_args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
     // R5 P1-1: prepare_launch rewrites the mask path triple into the
     // descriptor-passing five-token slot `--perms 0444 --ro-bind-data <fd>
-    // <dst>`, and the embedded FD number is exactly the carried File's raw FD
-    // (CLOEXEC cleared by the planner).
+    // <dst>`, and the embedded FD number is exactly the carried File's raw FD.
     let pinned_fd = pinned_files[0].as_raw_fd();
     let fd_token = OsString::from(pinned_fd.to_string());
     assert!(
@@ -3361,12 +3364,14 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
     assert_eq!(pin.kind, PinnedMountKind::MaskFile);
     assert_eq!(pin.dst, PathBuf::from("/mask"));
 
-    // prepare_launch verifies the pin, opens its own O_RDONLY|O_NOFOLLOW FD,
-    // clears CLOEXEC, and rewrites the slot to --ro-bind-data.
-    let mut prepared = plan
+    // prepare_launch verifies the pin, opens its own O_RDONLY|O_NOFOLLOW|
+    // O_CLOEXEC FD, and rewrites the slot to --ro-bind-data. R9 F6: CLOEXEC
+    // stays set at rest; PreparedLaunch::output clears it only inside the
+    // serialized spawn window and restores it afterwards.
+    let prepared = plan
         .prepare_launch()
         .expect("prepare_launch opens and pins the mask FD");
-    let args: Vec<OsString> = prepared.command.get_args().map(OsStr::to_owned).collect();
+    let args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
     let fd_window = args
         .windows(5)
         .find(|w| {
@@ -3396,11 +3401,10 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
         "post-replace identity re-verification must fail closed: {recheck:?}"
     );
 
-    prepared.command.stdin(std::process::Stdio::null());
-    prepared.command.stdout(std::process::Stdio::piped());
-    prepared.command.stderr(std::process::Stdio::piped());
+    // `output()` attaches stdin=/dev/null and pipes stdout/stderr, then runs
+    // the command through PreparedLaunch's CLOEXEC serialization window so the
+    // pinned mask descriptor reaches the real bwrap via --ro-bind-data.
     let output = prepared
-        .command
         .output()
         .expect("spawn the FD-pinned real bwrap workload");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -3450,14 +3454,16 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
 #[test]
 #[allow(clippy::too_many_lines)] // full systemd-scope + nested bwrap FD-pin chain with capability gate
 fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
-    // Codex R5 P1-1 item 5 empirical regression (n252 ships systemd 241):
-    // a real `systemd-run --user --scope` wrapper must carry the
-    // cleared-CLOEXEC mask pin FD through to the nested bwrap, so
-    // `--perms 0444 --ro-bind-data <fd> /mask` mounts the verified 0444
-    // 0-byte inode even after the host path is unlinked and replaced.
-    // The host `BwrapView::prepare_launch` path does not wrap with systemd
-    // (cgroup plan is None there), but the sandbox planner's systemd+cgroup
-    // path can combine the two; the bounded shell probe
+    // Codex R5 P1-1 item 5 empirical regression (n252 ships systemd 241);
+    // Codex R9 F6 rework: a REAL cgroup-scoped plan compiled by
+    // `BwrapBackend` (pids_max=64 -> `systemd-run --user --scope` wrapper)
+    // carries the pinned mask FD through PreparedLaunch's CLOEXEC serialization
+    // window to the nested bwrap, so `--perms 0444 --ro-bind-data <fd> /mask`
+    // mounts the verified 0444 0-byte inode even after the host path is
+    // unlinked and replaced. The test no longer extracts the bwrap Command
+    // and hand-wraps a separate systemd-run (that would bypass the F6 window
+    // and the encapsulated FD ownership); it spawns the production
+    // `prepared.output()` chain directly. The bounded shell probe
     // (`/tmp/pr410-r5-emp/r5-sd-fd-probe.sh` case A2) proved the chain on
     // n252 and this test locks the behavior into the committed suite.
     use std::os::fd::AsRawFd;
@@ -3560,24 +3566,51 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
         ],
         env: EnvPolicy::default(),
         isolation: r4_isolation(false, NetworkPolicy::Inherited),
-        limits: ResourceLimits::default(),
+        // R9 F6: request a real cgroup v2 plan (TasksMax=64) so the planner
+        // compiles the systemd-run --user --scope wrapper instead of the test
+        // hand-building it. The workload spawns only a handful of short-lived
+        // processes (stat/cat/wc/one write-probe shell), well under 64 tasks.
+        limits: ResourceLimits {
+            pids_max: Some(64),
+            ..ResourceLimits::default()
+        },
         command: vec!["/bin/sh".to_string(), "-c".to_string(), workload],
     };
+    let user_env = r4_systemd_user_env();
     let backend = BwrapBackend {
+        // Pin BOTH outer programs to the resolved absolute host binaries so
+        // the R9 F3 bare-scoped-launcher guard passes and the FD hand-off is
+        // deterministic; the allowlisted user env gives the env-cleared outer
+        // systemd-run its XDG_RUNTIME_DIR / DBUS user-bus address and PATH.
         bwrap_program: bwrap.clone(),
-        ..BwrapBackend::default()
+        systemd_run_program: systemd_run.clone(),
+        ..BwrapBackend::default().with_systemd_user_env(user_env)
     };
     let plan = backend
         .plan(&profile)
-        .expect("r5 p1-1 systemd plan compiles");
+        .expect("r5 p1-1 systemd+cgroup plan compiles");
     assert_eq!(plan.pinned_mounts.len(), 1);
+    assert!(
+        plan.cgroup.is_some(),
+        "pids_max=64 must compile a cgroup/systemd-scope plan"
+    );
+    assert!(
+        plan.program.is_absolute(),
+        "the outer systemd-run program must be resolved absolute: {}",
+        plan.program.display()
+    );
+    assert_eq!(plan.program.file_name(), Some(OsStr::new("systemd-run")));
 
-    // prepare_launch verifies the pin, opens its own O_RDONLY|O_NOFOLLOW FD,
-    // clears CLOEXEC, and rewrites the slot to --ro-bind-data.
+    // prepare_launch verifies the pin, opens its own O_RDONLY|O_NOFOLLOW|
+    // O_CLOEXEC FD, remints the scope unit, and rewrites the slot to
+    // --ro-bind-data. CLOEXEC stays set at rest (R9 F6).
     let prepared = plan
         .prepare_launch()
         .expect("prepare_launch opens and pins the mask FD");
-    let args: Vec<OsString> = prepared.command.get_args().map(OsStr::to_owned).collect();
+    let args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
+    // The per-launch reminted scope unit is the one the spawned systemd-run
+    // actually creates; capture it for best-effort cleanup.
+    let launch_unit = r6_unit_value(&args);
     let fd_window = args
         .windows(5)
         .find(|w| {
@@ -3588,8 +3621,13 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
         })
         .expect("rewritten --perms 0444 --ro-bind-data <fd> /mask slot");
     let pinned_fd_token = fd_window[3].clone();
+    assert_eq!(
+        pinned_fd_token.to_string_lossy().as_ref(),
+        prepared.pinned_files()[0].as_raw_fd().to_string(),
+        "argv FD token must name the retained pin File descriptor"
+    );
     eprintln!(
-        "R5_P1_1_SD_RO_BIND_DATA_FD={}",
+        "R5_P1_1_SD_RO_BIND_DATA_FD={} LAUNCH_UNIT={launch_unit}",
         pinned_fd_token.to_string_lossy()
     );
 
@@ -3606,39 +3644,22 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
         "post-replace identity re-verification must fail closed"
     );
 
-    // Split the PreparedLaunch: the bwrap Command carries the rewritten argv;
-    // the owned File handles keep the pin descriptors open across exec.
-    let (bwrap_command, pin_files) = prepared.into_parts();
-    assert_eq!(pin_files.len(), 1, "one distinct File per MaskFile pin");
-    assert_eq!(
-        pinned_fd_token.to_string_lossy().as_ref(),
-        pin_files[0].as_raw_fd().to_string(),
-        "argv FD token must name the retained pin File descriptor"
-    );
-    let bwrap_program = bwrap_command.get_program().to_owned();
-    let bwrap_args: Vec<OsString> = bwrap_command.get_args().map(OsStr::to_owned).collect();
-
-    // Wrap the FD-pinned bwrap in a real `systemd-run --user --scope`.
-    // `--expand-environment=no` is intentionally omitted: systemd 241 rejects
-    // the option (empirically `unrecognized option`), and this argv has no
-    // `$` expansions. Production emits the flag only after the >=254 probe.
-    let unit = format!("pr410r5p11sd-{}", r5_nonce("u"));
-    let mut sd = std::process::Command::new(&systemd_run);
-    sd.args(["--user", "--scope", "--collect", "--unit", &unit, "--"]);
-    sd.arg(&bwrap_program);
-    sd.args(&bwrap_args);
-    sd.stdin(std::process::Stdio::null());
-    sd.stdout(std::process::Stdio::piped());
-    sd.stderr(std::process::Stdio::piped());
-
-    let output = sd
+    // R9 F6: spawn the PRODUCTION prepared command — the planner's own
+    // `systemd-run --user --scope ... -- <absolute bwrap> <rewritten args>`
+    // chain — through `PreparedLaunch::output`. It configures stdin=/dev/null
+    // and piped stdio and spawns inside the CLOEXEC clear/restore window, so
+    // the pin FD (the number in the `--ro-bind-data` token) is inherited by
+    // systemd-run and then bwrap exactly as in the old manually wrapped chain.
+    // `--expand-environment=no` presence is decided by the planner's >=254
+    // probe (omitted on this host's systemd 241).
+    let output = prepared
         .output()
-        .expect("spawn systemd-run --scope wrapping the FD-pinned bwrap");
+        .expect("spawn the production systemd-run scope wrapping the FD-pinned bwrap");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     eprintln!("R5_P1_1_SD_STDOUT_BEGIN\n{stdout}R5_P1_1_SD_STDOUT_END");
     eprintln!("R5_P1_1_SD_STDERR_BEGIN\n{stderr}R5_P1_1_SD_STDERR_END");
-    r5_best_effort_stop_user_unit(&systemd_run, &format!("{unit}.scope"));
+    r5_best_effort_stop_user_unit(&systemd_run, &format!("{launch_unit}.scope"));
 
     assert!(
         output.status.success(),
@@ -5119,7 +5140,8 @@ fn r6_p1_1_indexed_slot_splice_rewrites_only_second_colliding_pair() {
     let prepared = plan
         .prepare_launch()
         .expect("prepare_launch opens the pin FD and splices the indexed slot");
-    let (command, files) = prepared.into_parts();
+    let command = prepared.command();
+    let files = prepared.pinned_files();
     assert_eq!(files.len(), 1, "one retained File per MaskFile pin");
     let args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
 
@@ -5285,7 +5307,10 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
     let prepared = plan
         .prepare_launch()
         .expect("prepare rewrites the wrapped slot and remints the unit");
-    let (command, files) = prepared.into_parts();
+    // R9 F6: PreparedLaunch encapsulates the Command and the pinned mask FDs;
+    // borrow accessors keep the pin files alive for the whole inspection.
+    let command = prepared.command();
+    let files = prepared.pinned_files();
     assert_eq!(
         command.get_program(),
         Path::new("/usr/bin/systemd-run"),
@@ -6487,12 +6512,14 @@ fn r6_p2_3_one_plan_two_prepares_distinct_units() {
         .expect("the MaskFile pin's colliding slot");
 
     let prepared_one = plan.prepare_launch().expect("first prepare");
-    let (command_one, files_one) = prepared_one.into_parts();
+    let command_one = prepared_one.command();
+    let files_one = prepared_one.pinned_files();
     let args_one: Vec<OsString> = command_one.get_args().map(OsStr::to_owned).collect();
     let unit_one = r6_unit_value(&args_one);
 
     let prepared_two = plan.prepare_launch().expect("second prepare");
-    let (command_two, files_two) = prepared_two.into_parts();
+    let command_two = prepared_two.command();
+    let files_two = prepared_two.pinned_files();
     let args_two: Vec<OsString> = command_two.get_args().map(OsStr::to_owned).collect();
     let unit_two = r6_unit_value(&args_two);
 
@@ -6919,7 +6946,7 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
     let prepared = plan
         .prepare_launch()
         .expect("prepare_launch verifies and pins the mask FD");
-    let prepared_args: Vec<OsString> = prepared.command.get_args().map(OsStr::to_owned).collect();
+    let prepared_args: Vec<OsString> = prepared.command().get_args().map(OsStr::to_owned).collect();
     let launch_unit = r6_unit_value(&prepared_args);
     assert_ne!(
         launch_unit, compiled_unit,
@@ -6973,18 +7000,17 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         "post-replace identity re-verification must fail closed"
     );
 
-    // ---- Spawn the PRODUCTION systemd command; retain the pin FDs ----
-    let (mut command, pin_files) = prepared.into_parts();
+    // ---- Spawn the PRODUCTION systemd command through the guarded
+    // PreparedLaunch window; the pin FDs stay owned by `prepared` and are
+    // cleared of CLOEXEC only for the serialized spawn window (R9 F6). ----
+    let pin_files = prepared.pinned_files();
     assert_eq!(pin_files.len(), 1, "one retained File per MaskFile pin");
     assert_eq!(
         fd_token.to_string_lossy().as_ref(),
         pin_files[0].as_raw_fd().to_string(),
         "the argv FD token must name the retained pin File descriptor"
     );
-    command.stdin(std::process::Stdio::null());
-    command.stdout(std::process::Stdio::piped());
-    command.stderr(std::process::Stdio::piped());
-    let output = command
+    let output = prepared
         .output()
         .expect("spawn the production systemd-run -> bwrap FD-pin chain");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -7343,38 +7369,58 @@ impl Drop for R8PortableScratchGuard {
 
 #[cfg(unix)]
 #[test]
-#[allow(clippy::too_many_lines)] // three-case GateBuild contract matrix with real plan/verify
 fn r7_p2_5_gate_build_ro_bind_try_dangling_symlink_integration() {
-    let ordinal = R7_INTEG_F7_NEXT.fetch_add(1, Ordering::Relaxed);
-    // Codex R8 P2-4: place the unique scratch under the test executable's
-    // parent directory (`target/<profile>/deps/`) instead of a hardcoded
-    // `/dev/shm/...` path. That directory is tiger-owned on the gate host and
-    // is bind-mounted into the faithful rootless runner via the `/data01`
-    // descriptor, so the fixture is writable in every verification topology;
-    // the RAII guard guarantees teardown on both success and panic.
+    // Codex R9 F2: run the full three-case GateBuild matrix against TWO
+    // scratch roots. The first is next to the test executable (the gate's
+    // shared `CARGO_TARGET_DIR/debug/deps` tree); the second is
+    // `std::env::temp_dir()` (typically `/tmp`), reproducing the topology in
+    // which `CARGO_TARGET_DIR` lives under a protected runtime root. Every
+    // dangling target is now an ABSOLUTE path outside all protected roots, so
+    // the verdicts must be identical in both locations.
     let exe_dir = std::env::current_exe()
         .expect("current_exe for portable scratch location")
         .parent()
         .expect("test executable always has a parent directory")
         .to_path_buf();
-    let scratch = exe_dir.join(format!(
-        "n252-pr410-r8-integ-f7-{}-{ordinal}",
+    run_f7_dangling_integration_in(&exe_dir);
+    run_f7_dangling_integration_in(&std::env::temp_dir());
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)] // three-case GateBuild contract matrix with real plan/verify
+fn run_f7_dangling_integration_in(scratch_root: &Path) {
+    let ordinal = R7_INTEG_F7_NEXT.fetch_add(1, Ordering::Relaxed);
+    // Codex R8 P2-4 / R9 F2: the unique scratch lives under the supplied root
+    // instead of a hardcoded `/dev/shm` path. The RAII guard is installed
+    // BEFORE any filesystem mutation (create_dir_all/set_permissions) so a
+    // panic in those calls still removes the unique directory.
+    let scratch = scratch_root.join(format!(
+        "n252-pr410-r9-integ-f7-{}-{ordinal}",
         std::process::id()
     ));
-    std::fs::create_dir_all(&scratch).expect("create R8 F7 portable scratch next to test exe");
-    std::fs::set_permissions(&scratch, PermissionsExt::from_mode(0o700))
-        .expect("chmod 0700 F7 scratch");
     let _scratch_guard = R8PortableScratchGuard {
         path: scratch.clone(),
     };
+    std::fs::create_dir_all(&scratch).expect("create R9 F7 portable scratch");
+    std::fs::set_permissions(&scratch, PermissionsExt::from_mode(0o700))
+        .expect("chmod 0700 F7 scratch");
+
+    // R9 F2: the Case 1 and Case 3 dangling targets are ABSOLUTE, currently
+    // non-existent paths at the filesystem root, outside every protected root
+    // (`$HOME`, `/run`, `/var/run`, `/tmp`, `/var/tmp` in lexical and
+    // canonical spellings). They are never created: the symlinks stay
+    // dangling. Using targets outside the scratch tree makes the matrix
+    // independent of whether `scratch_root` is the target-deps dir or `/tmp`.
+    let external_parent = format!("/nonexistent-spawn-r9-f7-{}-{ordinal}", std::process::id());
+    let safe_target = PathBuf::from(format!("{external_parent}/absent-safe-target"));
+    let strict_target = PathBuf::from(format!("{external_parent}/absent-strict-target"));
 
     // 1) Permitted: RoBindTry source is a dangling symlink with a safe
-    //    relative target. Plan Ok, a DanglingSymlink record is stored with
-    //    the read-only cargo flag, and launch verification passes while the
-    //    target remains absent.
+    //    ABSOLUTE target outside the protected roots. Plan Ok, a
+    //    DanglingSymlink record is stored with the read-only cargo flag, and
+    //    launch verification passes while the target remains absent.
     let safe_link = scratch.join("try-dangling-link");
-    std::os::unix::fs::symlink(Path::new("absent-sibling-target"), &safe_link)
-        .expect("create safe dangling symlink");
+    std::os::unix::fs::symlink(&safe_target, &safe_link).expect("create safe dangling symlink");
     let profile_ok = r5_gate_profile(
         "r7-p2-5-gate-try-dangling-ok",
         vec![
@@ -7442,10 +7488,11 @@ fn r7_p2_5_gate_build_ro_bind_try_dangling_symlink_integration() {
         "expected protected-root rejection, got: {msg_run}"
     );
 
-    // 3) Strict RoBind on the same safe dangling shape keeps fail-closed
-    //    behavior (the F7 tolerance is RoBindTry-only).
+    // 3) Strict RoBind on the same safe-shape ABSOLUTE dangling target keeps
+    //    fail-closed behavior (the F7 tolerance is RoBindTry-only). The
+    //    safe-roots check passes for the external target, so the rejection is
+    //    the strict follow failure rather than a protected-root error.
     let strict_link = scratch.join("strict-dangling-link");
-    let strict_target = scratch.join("never-exists-strict-target");
     std::os::unix::fs::symlink(&strict_target, &strict_link)
         .expect("create strict dangling symlink");
     let profile_strict = r5_gate_profile(
@@ -7464,14 +7511,21 @@ fn r7_p2_5_gate_build_ro_bind_try_dangling_symlink_integration() {
     let err_strict = BwrapBackend::default()
         .plan(&profile_strict)
         .expect_err("strict RoBind dangling symlink must still fail closed");
+    let msg_strict = err_strict.to_string();
     assert!(
-        err_strict
-            .to_string()
-            .contains("cannot follow gate bind symlink target"),
-        "unexpected strict-mode error: {err_strict}"
+        msg_strict.contains("cannot follow gate bind symlink target"),
+        "expected the strict dangling-target follow error after safe-roots pass, got: {msg_strict}"
+    );
+    assert!(
+        !msg_strict.contains("protected root"),
+        "the external strict target must pass the protected-root check first: {msg_strict}"
     );
 
     // The R8PortableScratchGuard drops here (end of scope) and removes the
     // portable scratch tree, including on any earlier assertion panic.
-    eprintln!("R7_P2_5_GATEBUILD_DANGLING_INTEGRATION_OK");
+    eprintln!(
+        "R7_P2_5_GATEBUILD_DANGLING_INTEGRATION_OK root={} scratch={}",
+        scratch_root.display(),
+        scratch.display()
+    );
 }
