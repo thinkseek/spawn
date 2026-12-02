@@ -841,7 +841,15 @@ class CheckStaticAstResolverExtractionTests(unittest.TestCase):
         # /usr/bin/readlink is directly under /usr and /bin/readlink
         # physicalizes through the /bin -> usr/bin symlink to /usr/bin.
         outside_bin = self.tmp / "outsidebin"
-        make_executable(outside_bin / "readlink")
+        # R11 F7: the outside candidate is a readlink, so the strengthened
+        # `_rtu_accept` stdout probe (`readlink -f -- /` must print `/`)
+        # requires a FUNCTIONAL mock; a silent `exit 0` placeholder is now
+        # correctly rejected and would make the resolver fail closed. The
+        # wrapper delegates to the genuine host readlink.
+        make_executable(
+            outside_bin / "readlink",
+            body="#!/bin/sh\nexec /usr/bin/readlink \"$@\"\n",
+        )
         rc, out = self.run_resolver("/usr", str(outside_bin), "readlink")
         self.assertEqual(rc, 0, "an outside PATH readlink must be accepted")
         self.assertEqual(Path(out).resolve(), (outside_bin / "readlink").resolve())
@@ -1239,9 +1247,15 @@ class CheckStaticAstResolverExtractionTests(unittest.TestCase):
         # readlink. The resolved good readlink must then canonicalize a
         # symlinked python3-style entry end to end.
         self.assertIn('if [ "$_rtu_name" = "readlink" ]; then', self.fn_src)
-        self.assertIn('"$_ra_canon" -f / >/dev/null 2>&1', self.fn_src)
+        # Codex High R11 Finding 7: the accept probe uses the exact canonical
+        # argv (`-f -- /`) and requires non-empty `/` stdout, not rc-only.
+        self.assertIn('"$_ra_canon" -f -- /', self.fn_src)
+        self.assertIn('case "$_rl_probe" in', self.fn_src)
         self.assertIn("*realpath)", self.fn_src)
         self.assertIn('"$_rc_seed" -- "$_rc_path"', self.fn_src)
+        # The top-level READLINK_BIN discovery carries the same strengthened
+        # stdout probe in the full script source.
+        self.assertIn('"$READLINK_BIN" -f -- /', self.shell_src)
 
         bad_bin = self.tmp / "badbin"
         good_bin = self.tmp / "goodbin"
@@ -1324,9 +1338,24 @@ class CheckStaticAstResolverExtractionTests(unittest.TestCase):
         real_dir.mkdir(parents=True)
         ext_bin.mkdir(parents=True)
         cand.mkdir(parents=True)
-        # The symlink target is the candidate tool the accept probe executes;
-        # a plain `exit 0` script is enough for the `-f /` liveness probe.
-        target = make_executable(real_dir / "readlink", body="#!/bin/sh\nexit 0\n")
+        # The symlink target is the candidate tool the accept probe executes.
+        # Codex High R11 Finding 7: the probe now runs `-f -- /` and requires
+        # non-empty stdout equal to `/`; a bare `exit 0` silent mock would be
+        # rejected (correctly) and the canary would no longer reach RC=0. Give
+        # the target a minimal correct root-probe answer while it remains a
+        # plain script (the realpath seed still canonicalizes the symlink to
+        # this target before the accept probe runs).
+        target = make_executable(
+            real_dir / "readlink",
+            body=(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-f" ]; then\n'
+                "  echo /\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n"
+            ),
+        )
         link = ext_bin / "readlink"
         link.symlink_to(target)
 
@@ -1394,6 +1423,79 @@ class CheckStaticAstResolverExtractionTests(unittest.TestCase):
         )
         self.assertNotEqual(out, str(link), "the symlink pathname must not be returned")
         self.assertFalse(Path(out).is_symlink(), "printed target must be a non-symlink regular file")
+
+    # ---- Codex High R11 Finding 7: silent exit-0 readlink mock must fail the
+    #      stdout probe and the resolver must resume to a later working one ----
+
+    def test_r11_p2_silent_exit0_readlink_skipped_for_later_working(self) -> None:
+        # A mock readlink that exits 0 but prints NOTHING used to pass the old
+        # exit-code-only `-f / >/dev/null` accept probe. It was then adopted
+        # as READLINK_BIN and every canonical_path call failed on empty
+        # stdout. The strengthened probe runs the exact canonical argv
+        # (`-f -- /`), requires non-empty stdout equal to `/`, rejects the
+        # silent mock inside `_rtu_accept`, and resumes the PATH search to the
+        # later wrapper that execs the host readlink.
+        bad_bin = self.tmp / "r11-silent-bad"
+        good_bin = self.tmp / "r11-good"
+        bad_rl = make_executable(bad_bin / "readlink", body="#!/bin/sh\nexit 0\n")
+        good_rl = make_executable(
+            good_bin / "readlink",
+            body="#!/bin/sh\nexec /usr/bin/readlink \"$@\"\n",
+        )
+
+        rc, out = self.run_resolver("/usr", f"{bad_bin}:{good_bin}", "readlink")
+        self.assertEqual(
+            rc, 0,
+            f"the later working readlink must be adopted after the silent mock fails its stdout probe: {out!r}",
+        )
+        self.assertTrue(out, "resolver must print the accepted readlink path")
+        self.assertEqual(
+            Path(out).resolve(), good_rl.resolve(),
+            f"expected the later good readlink {good_rl}, got {out!r}",
+        )
+        self.assertNotIn(str(bad_bin), out, "the silent mock must never be returned")
+        self.assertNotEqual(Path(out).resolve(), bad_rl.resolve())
+
+        # End-to-end: the adopted wrapper canonicalizes a symlinked entry via
+        # the host readlink (the exact operation the silent mock broke).
+        py_real_dir = self.tmp / "r11-pyreal"
+        py_link_dir = self.tmp / "r11-pylink"
+        py_target = make_executable(py_real_dir / "python3", body="#!/bin/sh\nexit 0\n")
+        py_link_dir.mkdir(parents=True, exist_ok=True)
+        py_link = py_link_dir / "python3"
+        py_link.symlink_to(py_target)
+        cp_rc, cp_out = self.run_canonical_path(str(py_link), out)
+        self.assertEqual(cp_rc, 0, f"adopted readlink must canonicalize the symlink: {cp_out!r}")
+        self.assertEqual(
+            Path(cp_out).resolve(), py_target.resolve(),
+            f"symlinked python3 must resolve to its real target, got {cp_out!r}",
+        )
+
+    def test_r11_p2_garbage_stdout_readlink_rejected(self) -> None:
+        # A mock that exits 0 but prints a non-root garbage answer for the `/`
+        # probe must also be rejected (the probe requires exactly `/`).
+        bad_bin = self.tmp / "r11-garbage-bad"
+        good_bin = self.tmp / "r11-good2"
+        make_executable(
+            bad_bin / "readlink",
+            body="#!/bin/sh\necho /nonexistent/garbage\nexit 0\n",
+        )
+        good_rl = make_executable(
+            good_bin / "readlink",
+            body="#!/bin/sh\nexec /usr/bin/readlink \"$@\"\n",
+        )
+        rc, out = self.run_resolver("/usr", f"{bad_bin}:{good_bin}", "readlink")
+        self.assertEqual(rc, 0, f"garbage probe answer must reject the mock and resume: {out!r}")
+        self.assertEqual(Path(out).resolve(), good_rl.resolve())
+
+    def test_r11_p2_top_level_readlink_probe_requires_root_stdout(self) -> None:
+        # Static guard for the top-level READLINK_BIN discovery strengthening:
+        # the old rc-only probe string must be gone and the new stdout-aware
+        # guard must be present in the shipped script.
+        self.assertNotIn('"$READLINK_BIN" -f / >/dev/null 2>&1', self.shell_src)
+        self.assertNotIn('"$_ra_canon" -f / >/dev/null 2>&1', self.shell_src)
+        self.assertIn('_rl_top_probe=$("$READLINK_BIN" -f -- / 2>/dev/null)', self.shell_src)
+        self.assertIn('[ "$_rl_top_probe" != "/" ]', self.shell_src)
 
 
 def sh_quote(value: str) -> str:

@@ -914,21 +914,20 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         .filter(|key| !prod_reachable.contains(*key) && !test_tree.contains(*key))
         .cloned()
         .collect();
-    let mut incoming_explicit: BTreeMap<String, BTreeSet<bool>> = BTreeMap::new();
-    for key in &phase2 {
-        // Explicit-`#[path]` edges carry `target_force` from the edge's own
-        // path attribute and resolve their named target independently of the
-        // declarer's scan mode, so the default `force=false` scan is enough to
-        // discover incoming explicit forces.
-        for edge in collect_audit_state_edges(key, false, &parsed, &root_for) {
-            if edge.target_force && phase2.contains(&edge.target) {
-                incoming_explicit
-                    .entry(edge.target.clone())
-                    .or_default()
-                    .insert(true);
-            }
-        }
-    }
+    // Codex High R11 (Finding 4): discover the incoming force-parent modes of
+    // phase-2 orphans with a STATE WORKLIST that propagates upgraded
+    // `target_force=true` states across MULTI-HOP explicit-`#[path]` chains.
+    // The R10 single-pass scan only evaluated every orphan under
+    // `force=false` and recorded direct explicit-true edges; a chain
+    // `orphan.rs --#[path=custom/loader.rs]--> loader.rs --inline mod inner {
+    // #[path="leaf.rs"] }--> custom/inner/leaf.rs` never re-scanned the
+    // loader under `force=true`, so the nested explicit leaf resolved against
+    // the wrong stem directory (`custom/loader/inner/leaf.rs`, absent) and
+    // the inner-`#![cfg(test)]` leaf was seeded under `force=false`, which
+    // expanded its pathless `mod helper;` to the stem decoy
+    // `custom/inner/leaf/helper.rs` while missing the real
+    // `custom/inner/helper.rs`.
+    let incoming_explicit = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
     // (a) Inner-`#![cfg(test)]` orphan keys enter the test tree as their own
     // seed state under a single resolved force mode.
     for key in &phase2 {
@@ -986,6 +985,50 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         .into_iter()
         .filter(|key| !prod_reachable.contains(key))
         .collect()
+}
+
+/// Discover the force-parent modes under which phase-2 orphan files are
+/// reached by incoming module edges, following multi-hop explicit
+/// `#[path]` chains (Codex High R11 Finding 4).
+///
+/// The worklist seeds `(key, false)` for EVERY phase-2 key (the R5 default
+/// stem/`mod.rs` scan that the old single-pass loop performed) with a
+/// `(key, force)` seen-set. Whenever an emitted edge targets another phase-2
+/// key, the edge's own `target_force` is recorded as one of that target's
+/// incoming modes and the target is enqueued under that state so its outgoing
+/// edges are re-scanned with the correct resolution rule. This propagates
+/// `force=true` through arbitrary chains of explicit-loaded loaders and
+/// nested inline modules; a pathless edge (`target_force=false`) only
+/// re-enters the already-seeded default state.
+fn discover_phase2_incoming_forces(
+    phase2: &BTreeSet<String>,
+    parsed: &BTreeMap<String, syn::File>,
+    root_for: &BTreeMap<String, PathBuf>,
+) -> BTreeMap<String, BTreeSet<bool>> {
+    let mut incoming: BTreeMap<String, BTreeSet<bool>> = BTreeMap::new();
+    let mut seen: BTreeSet<(String, bool)> = BTreeSet::new();
+    let mut queue: VecDeque<(String, bool)> = VecDeque::new();
+    for key in phase2 {
+        if seen.insert((key.clone(), false)) {
+            queue.push_back((key.clone(), false));
+        }
+    }
+    while let Some((from, force)) = queue.pop_front() {
+        for edge in collect_audit_state_edges(&from, force, parsed, root_for) {
+            if !phase2.contains(&edge.target) {
+                continue;
+            }
+            incoming
+                .entry(edge.target.clone())
+                .or_default()
+                .insert(edge.target_force);
+            let state = (edge.target.clone(), edge.target_force);
+            if seen.insert(state.clone()) {
+                queue.push_back(state);
+            }
+        }
+    }
+    incoming
 }
 
 /// Drain a test-tree seed queue to completion over ALL module edges. A
@@ -2774,5 +2817,262 @@ mod r10_main_tests {
             "exactly the loader, its force-parent test twin, and the \
              standalone orphan are excluded: {excluded:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod r11_main_tests {
+    //! Codex High R11 Finding 4 bin-local regressions: phase-2 orphan force
+    //! propagation must cross MULTI-HOP explicit `#[path]` chains. The R10
+    //! single-pass scan evaluated every phase-2 orphan under `force=false`,
+    //! so a nested explicit leaf reached through an inline module block
+    //! resolved against the wrong stem directory; the inner-`#![cfg(test)]`
+    //! leaf then expanded its pathless `mod helper;` to the stem decoy
+    //! (`custom/inner/leaf/helper.rs`) instead of the real parent-twin
+    //! (`custom/inner/helper.rs`). The R11 worklist propagates upgraded
+    //! `target_force=true` states across the whole chain.
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static R11_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct R11MainTempDir {
+        path: PathBuf,
+    }
+
+    impl R11MainTempDir {
+        fn new(label: &str) -> Self {
+            let seq = R11_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pr409-r11-main-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create r11 main scratch dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for R11MainTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn excluded_keys(root: &Path) -> BTreeSet<String> {
+        let mut files = Vec::new();
+        collect_rust_files_strict(root, &mut files).expect("strict collect");
+        let roots = vec![root.to_path_buf()];
+        cfg_test_excluded_paths(&files, &roots)
+    }
+
+    fn abs_key(path: &Path) -> String {
+        audit_abs_key(path)
+    }
+
+    /// The unrelated stem-resolution decoy must remain in the audited set and
+    /// its host-IO call must still produce the canonical `std::fs` path
+    /// diagnostic through the real purity checker.
+    fn decoy_still_audited(decoy: &Path) {
+        let src = fs::read_to_string(decoy).expect("read decoy source");
+        let diags = spawn_check::invariants::audit_core_purity(
+            "crates/spawn-core/src/r11_f4_decoy.rs",
+            &src,
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("disallowed host IO/clock path")
+                    && d.message.contains("`std::fs`")),
+            "the stem decoy keeps its std::fs host-IO diagnostic: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn r11_f4_exact_orphan_nested_inline_path_chain_excludes_real_helper() {
+        let tmp = R11MainTempDir::new("exact-orphan-nested-chain");
+        let root = tmp.path().join("ws/src");
+        fs::create_dir_all(root.join("custom/inner/leaf")).expect("create chain dirs");
+
+        // Crate root stays a plain production root and does NOT reference the
+        // orphan chain, so every chain file is a phase-2 true orphan.
+        fs::write(root.join("lib.rs"), "pub fn r11_f4_lib_root() {}\n").expect("lib.rs");
+
+        // Phase-2 orphan: explicit #[path] to the loader.
+        fs::write(
+            root.join("orphan.rs"),
+            r#"#[path = "custom/loader.rs"]
+mod loader;
+"#,
+        )
+        .expect("orphan.rs");
+
+        // Loader reaches the leaf through an INLINE module block whose
+        // #[path] is relative to the virtual `custom/inner/mod.rs` parent.
+        fs::write(
+            root.join("custom/loader.rs"),
+            r#"mod inner {
+    #[path = "leaf.rs"]
+    mod leaf;
+}
+"#,
+        )
+        .expect("custom/loader.rs");
+
+        // The leaf carries the file-level inner test marker and a pathless
+        // child `mod helper;`.
+        fs::write(
+            root.join("custom/inner/leaf.rs"),
+            "#![cfg(test)]\n\nmod helper;\n",
+        )
+        .expect("custom/inner/leaf.rs");
+
+        // Correct force-parent resolution target: custom/inner/helper.rs.
+        fs::write(
+            root.join("custom/inner/helper.rs"),
+            "pub fn r11_f4_real_helper() {}\n",
+        )
+        .expect("custom/inner/helper.rs");
+
+        // Wrong force=false STEM resolution: custom/inner/leaf/helper.rs,
+        // carrying host IO that must remain audited.
+        fs::write(
+            root.join("custom/inner/leaf/helper.rs"),
+            "pub fn r11_f4_stem_decoy() -> u32 {\n\
+             let _ = std::fs::metadata(\"x\");\n\
+             9\n\
+             }\n",
+        )
+        .expect("custom/inner/leaf/helper.rs decoy");
+
+        let excluded = excluded_keys(&root);
+        let leaf_key = abs_key(&root.join("custom/inner/leaf.rs"));
+        let real_helper = abs_key(&root.join("custom/inner/helper.rs"));
+        let decoy_key = abs_key(&root.join("custom/inner/leaf/helper.rs"));
+        let loader_key = abs_key(&root.join("custom/loader.rs"));
+        let orphan_key = abs_key(&root.join("orphan.rs"));
+        let lib_key = abs_key(&root.join("lib.rs"));
+
+        assert_eq!(
+            excluded,
+            BTreeSet::from([leaf_key.clone(), real_helper.clone()]),
+            "R11 F4 exact chain must exclude only the inner-test leaf and its \
+             force-parent helper: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&decoy_key),
+            "the stem decoy custom/inner/leaf/helper.rs must stay audited: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&loader_key),
+            "the loader itself is not inner-test marked and stays audited: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&orphan_key),
+            "the orphan root is not inner-test marked and stays audited: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&lib_key),
+            "the crate root stays audited: {excluded:?}"
+        );
+        decoy_still_audited(&root.join("custom/inner/leaf/helper.rs"));
+    }
+
+    #[test]
+    fn r11_f4_arbitrary_depth_four_hop_chain_propagates_force() {
+        let tmp = R11MainTempDir::new("deep-four-hop-chain");
+        let root = tmp.path().join("ws/src");
+        fs::create_dir_all(root.join("deep/inner/leaf")).expect("create deep chain dirs");
+
+        fs::write(root.join("lib.rs"), "pub fn r11_f4_deep_lib_root() {}\n").expect("lib.rs");
+
+        // Hop 0: orphan -> explicit #[path] loader1.
+        fs::write(
+            root.join("deep_orphan.rs"),
+            r#"#[path = "deep/loader1.rs"]
+mod loader1;
+"#,
+        )
+        .expect("deep_orphan.rs");
+
+        // Hop 1: loader1 contains an inline `mod inner` with an explicit
+        // #[path] loader2 resolved via the virtual deep/inner/mod.rs parent.
+        fs::write(
+            root.join("deep/loader1.rs"),
+            r#"mod inner {
+    #[path = "loader2.rs"]
+    mod loader2;
+}
+"#,
+        )
+        .expect("deep/loader1.rs");
+
+        // Hop 2: loader2 explicitly loads leaf.
+        fs::write(
+            root.join("deep/inner/loader2.rs"),
+            r#"#[path = "leaf.rs"]
+mod leaf;
+"#,
+        )
+        .expect("deep/inner/loader2.rs");
+
+        // Hop 3: inner-test leaf with a pathless helper.
+        fs::write(
+            root.join("deep/inner/leaf.rs"),
+            "#![cfg(test)]\n\nmod helper;\n",
+        )
+        .expect("deep/inner/leaf.rs");
+
+        // Real force-parent helper.
+        fs::write(
+            root.join("deep/inner/helper.rs"),
+            "pub fn r11_f4_deep_real_helper() {}\n",
+        )
+        .expect("deep/inner/helper.rs");
+
+        // Stem decoy with host IO.
+        fs::write(
+            root.join("deep/inner/leaf/helper.rs"),
+            "pub fn r11_f4_deep_stem_decoy() -> u32 {\n\
+             let _ = std::fs::metadata(\"x\");\n\
+             9\n\
+             }\n",
+        )
+        .expect("deep/inner/leaf/helper.rs decoy");
+
+        let excluded = excluded_keys(&root);
+        let leaf_key = abs_key(&root.join("deep/inner/leaf.rs"));
+        let real_helper = abs_key(&root.join("deep/inner/helper.rs"));
+        let decoy_key = abs_key(&root.join("deep/inner/leaf/helper.rs"));
+        let loader1_key = abs_key(&root.join("deep/loader1.rs"));
+        let loader2_key = abs_key(&root.join("deep/inner/loader2.rs"));
+        let orphan_key = abs_key(&root.join("deep_orphan.rs"));
+
+        assert_eq!(
+            excluded,
+            BTreeSet::from([leaf_key.clone(), real_helper.clone()]),
+            "R11 F4 arbitrary-depth chain must propagate force through every \
+             hop and exclude only leaf + real helper: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&decoy_key),
+            "the deep stem decoy must stay audited: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&loader1_key),
+            "loader1 stays audited: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&loader2_key),
+            "loader2 stays audited: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&orphan_key),
+            "the deep orphan stays audited: {excluded:?}"
+        );
+        decoy_still_audited(&root.join("deep/inner/leaf/helper.rs"));
     }
 }
