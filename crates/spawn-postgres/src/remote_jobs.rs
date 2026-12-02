@@ -1704,17 +1704,34 @@ impl PostgresStore {
         fence: &DeliveryFence<'_>,
         job: &RemoteJobSpec,
     ) -> Result<bool, StoreError> {
+        self.task_delivered_remote_fenced(task, fence, job, None)
+    }
+
+    /// [`Self::task_delivered_remote`], fenced on the agent's work returned
+    /// from a node too (AR-5C): false, with nothing queued, while a
+    /// publication of such work of the agent's is reserved, or when
+    /// `expected_remote_gen` (its [`Self::agent_remote_return_gen`] read
+    /// before the job's base was published) is no longer current, since the
+    /// base would be behind that work. `None` asks only the first.
+    pub fn task_delivered_remote_fenced(
+        &self,
+        task: i64,
+        fence: &DeliveryFence<'_>,
+        job: &RemoteJobSpec,
+        expected_remote_gen: Option<i64>,
+    ) -> Result<bool, StoreError> {
         let job =
             serde_json::to_value(job).map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(self
             .query_one(
-                "select spawn_task_delivered_remote($1, $2, $3, $4, $5)",
+                "select spawn_task_delivered_remote($1, $2, $3, $4, $5, $6)",
                 &[
                     &task,
                     &fence.revisions,
                     &fence.agent_id,
                     &fence.session_id,
                     &job,
+                    &expected_remote_gen,
                 ],
             )?
             .get(0))
@@ -1948,6 +1965,36 @@ impl PostgresStore {
         Ok(self
             .query_one("select spawn_agent_remote_return_gen($1)", &[&agent])?
             .get(0))
+    }
+
+    /// `agent`'s newest work returned from a node and recorded here
+    /// (AR-5C): the id of its `artifact.committed` with reason
+    /// `node_returned` (its generation, as [`Self::agent_remote_return_gen`]
+    /// reads it) and the commit it names, or `None` when it has none. A
+    /// branch here brought up to the agent's collected work must hold that
+    /// commit before local work is admitted onto it.
+    pub fn agent_remote_return_head(
+        &self,
+        agent: &str,
+    ) -> Result<Option<(i64, String)>, StoreError> {
+        let rows = self.query(
+            "select e.id, e.kind -> 'detail' -> 'artifact' ->> 'commit'
+               from spawn_events e
+              where e.agent_id = $1 and e.event_name = 'artifact.committed'
+                and e.kind -> 'detail' ->> 'reason' = 'node_returned'
+              order by e.id desc limit 1",
+            &[&agent],
+        )?;
+        rows.first()
+            .map(|row| {
+                let commit: Option<String> = row.get(1);
+                commit.map(|commit| (row.get(0), commit)).ok_or_else(|| {
+                    StoreError::Backend(format!(
+                        "{agent}'s work returned from a node names no commit"
+                    ))
+                })
+            })
+            .transpose()
     }
 
     /// The publication reservation `task` holds, or `None` (owner only,

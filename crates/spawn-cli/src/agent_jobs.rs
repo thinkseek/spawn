@@ -432,7 +432,13 @@ pub(crate) fn dispatch(
     let source = facts.source.as_deref().ok_or_else(|| {
         format!("task {task}'s mission has no source: a remote agent works on a repository")
     })?;
+    bound_to(store, task, &facts.agent_id, source)?;
     let initial = task_prompt(task, &facts)?;
+    // Read before the base is published: a return of the agent's recorded
+    // after it makes the base stale, and the delivery is refused.
+    let expected_gen = store
+        .agent_remote_return_gen(&facts.agent_id)
+        .map_err(|error| format!("task {task}: {error}"))?;
     let base = crate::integrate::publish_agent_base(root, source, &facts.agent_id, revise, lookup)?;
     let job_id = crate::integrate::agent_job_id(&base.base);
     let spec = job_spec(&Job {
@@ -447,14 +453,15 @@ pub(crate) fn dispatch(
     });
     check_inputs(&spec)?;
     let delivered = store
-        .task_delivered_remote(task, &facts.fence(), &spec)
+        .task_delivered_remote_fenced(task, &facts.fence(), &spec, Some(expected_gen))
         .map_err(|error| format!("task {task}: {error}"))?;
     if !delivered {
         return Err(format!(
             "task {task} was not delivered: it is no longer assigned or sent back as it was read \
              (a review or a reassign came meanwhile), or a delivery to its session on this host is \
              under way, or a command of that session here is still outstanding, or another task \
-             of that session is delivered"
+             of that session is delivered, or work of its agent returned from a node is being \
+             published or was recorded after its base was read"
         ));
     }
     Ok(json!({
@@ -467,6 +474,26 @@ pub(crate) fn dispatch(
         "attended_on": remote.attended_on,
         "prompt_mode": spec.spec["inputs"]["prompt_mode"],
     }))
+}
+
+/// Refuse to deliver task `task` to a node when its agent's workspace is
+/// bound to another source than the task's mission (`source`): the agent's
+/// first task decides where its workspace comes from
+/// (`PostgresStore::agent_source`), so a resident on another repository, or
+/// on a scratch workspace, would have its node's return published to a
+/// repository its workspace never reads.
+fn bound_to(store: &PostgresStore, task: i64, agent: &str, source: &str) -> Result<(), String> {
+    match store
+        .agent_source(agent)
+        .map_err(|error| format!("task {task}: {error}"))?
+    {
+        Some(bound) if bound.as_deref() != Some(source) => Err(format!(
+            "task {task}'s agent {agent} works on {}, not on its mission's source {source}: \
+             deliver it to a session on this host",
+            bound.as_deref().unwrap_or("a scratch workspace")
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Why a node's agent result is the node's fault: the evidence the ledger

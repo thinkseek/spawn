@@ -80,21 +80,87 @@ const MOUNT_SUBDIR: &str = "mount";
 const NEAREST_POINTER_FILE: &str = ".nearest";
 const PENDING_TAG: &str = "pending-merge";
 /// The first field of a fast-forward marker ([`FastForward`]).
-const FAST_FORWARD_TAG: &str = "fast-forward-v1";
-/// What names a file `write_entry_from_cas` writes before renaming it into
-/// place ([`write_temp_path`]).
-const WRITE_TEMP_TAG: &str = "spawn-d6-write";
+const FAST_FORWARD_TAG: &str = "fast-forward-v2";
+/// How the name of a file `write_entry_from_cas` writes before renaming it
+/// into place starts, its run and a count after it ([`write_temp_path`]):
+/// short and fixed, never the target's own name, so a name at the
+/// filesystem's limit still has room.
+const WRITE_TEMP_PREFIX: &str = ".spawn-d6-tmp-";
 
 /// A fast-forward of a mounted branch under way
-/// ([`D6Workspace::fast_forward_branch`]): the head and its tree it was
-/// written over, and the target and its tree, recorded before the
-/// workspace changes.
+/// ([`D6Workspace::fast_forward_branch`]), recorded before the workspace
+/// changes: the head and its tree it was written over, the target and its
+/// tree, the run its temporary files are named after ([`write_temp_path`]),
+/// and what earlier fast-forwards over the same head that a crash cut short
+/// may have left in the workspace: the trees they were bringing it to and
+/// their runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FastForward {
     from_head: Digest,
     from_tree: Digest,
     target_head: Digest,
     target_tree: Digest,
+    run_id: String,
+    prior_trees: Vec<Digest>,
+    prior_run_ids: Vec<String>,
+}
+
+impl FastForward {
+    /// The marker of a fast-forward of `head` to `target` written by run
+    /// `run_id`, taking over what `resumed` (an earlier one over the same
+    /// head a crash cut short) may have left: its target and earlier trees,
+    /// and its runs, so a second crash before this one ends leaves them
+    /// still accounted for.
+    fn over(
+        head: &LedgerSnapshot,
+        target: &LedgerSnapshot,
+        run_id: String,
+        resumed: Option<&Self>,
+    ) -> Self {
+        let mut prior_trees: Vec<Digest> = Vec::new();
+        let mut prior_run_ids: Vec<String> = Vec::new();
+        if let Some(resumed) = resumed {
+            // Oldest first: the earlier ones, then the one cut short last.
+            let trees = resumed.prior_trees.iter().chain([&resumed.target_tree]);
+            for tree in trees {
+                if *tree != head.tree && *tree != target.tree && !prior_trees.contains(tree) {
+                    prior_trees.push(tree.clone());
+                }
+            }
+            let runs = resumed.prior_run_ids.iter().chain([&resumed.run_id]);
+            for run in runs {
+                if *run != run_id && !prior_run_ids.contains(run) {
+                    prior_run_ids.push(run.clone());
+                }
+            }
+        }
+        Self {
+            from_head: head.id.clone(),
+            from_tree: head.tree.clone(),
+            target_head: target.id.clone(),
+            target_tree: target.tree.clone(),
+            run_id,
+            prior_trees,
+            prior_run_ids,
+        }
+    }
+
+    /// The trees the fast-forwards it records were bringing the workspace
+    /// to: its target's, then the earlier ones'.
+    fn targets(&self) -> impl Iterator<Item = &Digest> {
+        std::iter::once(&self.target_tree).chain(&self.prior_trees)
+    }
+
+    /// Every tree whose entries the workspace may hold: the head's, then
+    /// [`Self::targets`].
+    fn trees(&self) -> impl Iterator<Item = &Digest> {
+        std::iter::once(&self.from_tree).chain(self.targets())
+    }
+
+    /// The runs whose temporary files it may have left.
+    fn runs(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.run_id.as_str()).chain(self.prior_run_ids.iter().map(String::as_str))
+    }
 }
 const COPIES_TAG: &str = "main-copies";
 const CONFLICT_READ_LIMIT: u64 = 64 << 20;
@@ -1006,12 +1072,15 @@ impl<L: RefLedger> D6Workspace<L> {
     /// from the head read under the lock. `true` once moved.
     ///
     /// Crash-safe: before the workspace changes, a marker
-    /// (`.fast-forward/<branch>`, [`FastForward`]) records the head and the
-    /// target, synced; it goes once the ref moved (or the head already
-    /// reaches its target). A fast-forward a crash cut short (the workspace
-    /// wholly or partly at the target, the ref still at the head) is taken
-    /// up again when every path of the workspace is the head's or the
-    /// marked target's; anything else in it fails closed as before.
+    /// (`.fast-forward/<branch>`, [`FastForward`]) records the head, the
+    /// target and the run its temporary files are named after, synced; it
+    /// goes once the ref moved (or the head already reaches its target). A
+    /// fast-forward a crash cut short (the workspace wholly or partly at
+    /// the target, the ref still at the head) is taken up again when every
+    /// path of the workspace is the head's or a marked target's (one an
+    /// earlier attempt toward a target that has moved on since was
+    /// bringing it to included); anything else in it fails closed as
+    /// before.
     pub fn fast_forward_branch(
         &self,
         branch: &str,
@@ -1117,33 +1186,39 @@ impl<L: RefLedger> D6Workspace<L> {
             self.sweep_fast_forward_temps(directory, marker)?;
             self.invalidate_stat_cache(branch, Some(directory));
         }
-        let (work_tree, _) = self.mounted_work_tree(directory, &head.tree)?;
+        // What an earlier attempt wrote is read as what it is, though an
+        // ignore rule matches it (a target may track such a file).
+        let tracked: Vec<&Digest> =
+            resumed.map_or_else(Vec::new, |marker| marker.targets().collect());
+        let (work_tree, _) = self.mounted_work_tree_tracking(directory, &head.tree, &tracked)?;
         if work_tree != head.tree && !self.interrupted_fast_forward(resumed, &work_tree)? {
             return Err(WorkspaceError::Unavailable(format!(
                 "{branch}'s workspace holds changes no checkpoint took: not fast-forwarded to {}",
                 target.git_oid
             )));
         }
-        self.write_fast_forward(
-            branch,
-            &FastForward {
-                from_head: head.id.clone(),
-                from_tree: head.tree.clone(),
-                target_head: target.id.clone(),
-                target_tree: target.tree.clone(),
-            },
-        )?;
+        let next = FastForward::over(head, target, write_run_id(), resumed);
+        self.write_fast_forward(branch, &next)?;
         self.invalidate_stat_cache(branch, Some(directory));
-        apply_two_tree_update(&self.store, directory, &work_tree, &target.tree)?;
+        apply_two_tree_update_as(
+            &self.store,
+            directory,
+            &work_tree,
+            &target.tree,
+            &next.run_id,
+        )?;
         Ok(())
     }
 
     /// Whether `work_tree`, a mounted workspace's tree that is not its
-    /// head's, is what a fast-forward `marker` written over that head left
-    /// when a crash cut it short: every path is the head's entry or the
-    /// marked target's (an entry written or removed, or not yet). Any
-    /// other change (an edit, an untracked file) is work no checkpoint
-    /// took. No marker for this head: `false`.
+    /// head's, is what fast-forwards `marker` records over that head left
+    /// when a crash cut them short: every path is the head's entry or a
+    /// marked target's ([`FastForward::trees`]: an entry written or
+    /// removed, or not yet), or is missing where one of those trees has a
+    /// directory (a gitlink) and another a file or a link (the write
+    /// removes the old before it makes the new). Any other change (an
+    /// edit, an untracked file, a file missing between two files) is work
+    /// no checkpoint took. No marker for this head: `false`.
     fn interrupted_fast_forward(
         &self,
         marker: Option<&FastForward>,
@@ -1152,25 +1227,21 @@ impl<L: RefLedger> D6Workspace<L> {
         let Some(marker) = marker else {
             return Ok(false);
         };
-        let from = self
-            .store
-            .flatten_tree(&marker.from_tree)
-            .map_err(map_store_err)?;
-        let to = self
-            .store
-            .flatten_tree(&marker.target_tree)
-            .map_err(map_store_err)?;
+        let trees = marker
+            .trees()
+            .map(|tree| self.store.flatten_tree(tree).map_err(map_store_err))
+            .collect::<Result<Vec<_>, _>>()?;
         let work = self.store.flatten_tree(work_tree).map_err(map_store_err)?;
-        Ok(from
-            .keys()
-            .chain(to.keys())
+        let keys: BTreeSet<&Vec<u8>> = trees
+            .iter()
+            .flat_map(BTreeMap::keys)
             .chain(work.keys())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .all(|key| {
-                let now = work.get(key);
-                now == from.get(key) || now == to.get(key)
-            }))
+            .collect();
+        Ok(keys.into_iter().all(|key| {
+            let now = work.get(key);
+            let marked: Vec<Option<&TreeEntry>> = trees.iter().map(|tree| tree.get(key)).collect();
+            marked.contains(&now) || (now.is_none() && replaces_a_directory(&marked))
+        }))
     }
 
     /// Resolve `rev` (40-hex commit OID, `refs/heads/<branch>`, or `<branch>`) to its [`LedgerSnapshot`].
@@ -1277,6 +1348,19 @@ impl<L: RefLedger> D6Workspace<L> {
             }
         }
         Ok(marked)
+    }
+
+    /// Whether `branch`'s head is the commit `rev` (one this root's ledger
+    /// holds, [`Self::try_resolve_snapshot`]) or descends from it: `false`
+    /// when the branch does not exist or `rev` is not this project's.
+    pub fn branch_reaches(&self, branch: &str, rev: &str) -> Result<bool, WorkspaceError> {
+        let Some(head) = self.branch_snapshot(branch)? else {
+            return Ok(false);
+        };
+        let Some(commit) = self.try_resolve_snapshot(rev)? else {
+            return Ok(false);
+        };
+        self.is_ancestor(&commit.id, &head.id)
     }
 
     /// Look up the current [`LedgerSnapshot`] of `branch` (any ref matching `name = branch`).
@@ -3508,6 +3592,18 @@ impl<L: RefLedger> D6Workspace<L> {
         directory: &Path,
         head_tree: &Digest,
     ) -> Result<(Digest, Vec<(TreePath, u64)>), WorkspaceError> {
+        self.mounted_work_tree_tracking(directory, head_tree, &[])
+    }
+
+    /// [`Self::mounted_work_tree`], every path of the `tracked` trees taken
+    /// as tracked too ([`CasMerkleStore::scan_workspace_tree_tracking`]):
+    /// read though an ignore rule matches it, and never taken for a leak.
+    fn mounted_work_tree_tracking(
+        &self,
+        directory: &Path,
+        head_tree: &Digest,
+        tracked: &[&Digest],
+    ) -> Result<(Digest, Vec<(TreePath, u64)>), WorkspaceError> {
         let main_tree = self.main_snapshot()?.map(|m| m.tree);
         let policy = TrackedSetPolicy {
             base_tree: Some(head_tree),
@@ -3516,7 +3612,7 @@ impl<L: RefLedger> D6Workspace<L> {
         };
         let scanned = self
             .store
-            .scan_workspace_tree(directory, &policy)
+            .scan_workspace_tree_tracking(directory, &policy, tracked)
             .map_err(map_store_err)?;
         let (filtered, oversized) =
             self.filter_oversized(directory, scanned, main_tree.as_ref(), None)?;
@@ -3526,7 +3622,7 @@ impl<L: RefLedger> D6Workspace<L> {
             .apply_mutations(head_tree, &mutations)
             .map_err(map_store_err)?;
         self.store
-            .verify_no_ignored_untracked_leaks(directory, &work_tree, &policy)
+            .verify_no_ignored_untracked_leaks_tracking(directory, &work_tree, &policy, tracked)
             .map_err(map_store_err)?;
         Ok((work_tree, oversized))
     }
@@ -4037,19 +4133,38 @@ impl<L: RefLedger> D6Workspace<L> {
         if fields.next() != Some(FAST_FORWARD_TAG.as_bytes()) {
             return Err(corrupt());
         }
-        let mut digest = || {
-            fields
-                .next()
+        let digest = |field: Option<&[u8]>| {
+            field
                 .and_then(|field| std::str::from_utf8(field).ok())
                 .and_then(|text| Digest::parse(text).ok())
                 .ok_or_else(corrupt)
         };
-        Ok(Some(FastForward {
-            from_head: digest()?,
-            from_tree: digest()?,
-            target_head: digest()?,
-            target_tree: digest()?,
-        }))
+        let run = |field: Option<&[u8]>| {
+            field
+                .and_then(|field| std::str::from_utf8(field).ok())
+                .filter(|run| is_run_id(run))
+                .map(str::to_string)
+                .ok_or_else(corrupt)
+        };
+        let mut marker = FastForward {
+            from_head: digest(fields.next())?,
+            from_tree: digest(fields.next())?,
+            target_head: digest(fields.next())?,
+            target_tree: digest(fields.next())?,
+            run_id: run(fields.next().and_then(|field| field.strip_prefix(b"run:")))?,
+            prior_trees: Vec::new(),
+            prior_run_ids: Vec::new(),
+        };
+        for field in fields {
+            if let Some(tree) = field.strip_prefix(b"tree:") {
+                marker.prior_trees.push(digest(Some(tree))?);
+            } else if let Some(prior) = field.strip_prefix(b"prior-run:") {
+                marker.prior_run_ids.push(run(Some(prior))?);
+            } else {
+                return Err(corrupt());
+            }
+        }
+        Ok(Some(marker))
     }
 
     /// Write `branch`'s fast-forward marker, synced to disk before it is
@@ -4066,10 +4181,25 @@ impl<L: RefLedger> D6Workspace<L> {
                 WorkspaceError::Unavailable(format!("create {}: {err}", parent.display()))
             })?;
         }
-        let payload = format!(
-            "{FAST_FORWARD_TAG}\0{}\0{}\0{}\0{}\0",
-            marker.from_head, marker.from_tree, marker.target_head, marker.target_tree
-        );
+        let fields: Vec<String> = [
+            FAST_FORWARD_TAG.to_string(),
+            marker.from_head.to_string(),
+            marker.from_tree.to_string(),
+            marker.target_head.to_string(),
+            marker.target_tree.to_string(),
+            format!("run:{}", marker.run_id),
+        ]
+        .into_iter()
+        .chain(marker.prior_trees.iter().map(|tree| format!("tree:{tree}")))
+        .chain(
+            marker
+                .prior_run_ids
+                .iter()
+                .map(|run| format!("prior-run:{run}")),
+        )
+        .collect();
+        let mut payload = fields.join("\0");
+        payload.push('\0');
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         let written = fs::File::create(&tmp).and_then(|mut file| {
             io::Write::write_all(&mut file, payload.as_bytes())?;
@@ -4091,40 +4221,53 @@ impl<L: RefLedger> D6Workspace<L> {
         }
     }
 
-    /// Remove what a write a crash cut short left beside the entries a
-    /// fast-forward `marker` changes ([`write_temp_path`]'s names), so the
-    /// workspace is read for what it holds.
+    /// Remove what a write a crash cut short left beside the entries the
+    /// fast-forwards `marker` records change: only files and links named
+    /// after one of its runs ([`write_temp_path`], [`FastForward::runs`]),
+    /// never a directory, never anything else, and only in directories of
+    /// the workspace reached through no link ([`real_directory_within`]),
+    /// so the workspace is read for what it holds.
     fn sweep_fast_forward_temps(
         &self,
         directory: &Path,
         marker: &FastForward,
     ) -> Result<(), WorkspaceError> {
-        let from = self
-            .store
-            .flatten_tree(&marker.from_tree)
-            .map_err(map_store_err)?;
-        let to = self
-            .store
-            .flatten_tree(&marker.target_tree)
-            .map_err(map_store_err)?;
+        let trees = marker
+            .trees()
+            .map(|tree| self.store.flatten_tree(tree).map_err(map_store_err))
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some((from, others)) = trees.split_first() else {
+            return Ok(());
+        };
         let mut parents = BTreeSet::new();
-        for key in from.keys().chain(to.keys()) {
-            if from.get(key) == to.get(key) {
+        for key in trees.iter().flat_map(BTreeMap::keys) {
+            if others.iter().all(|tree| tree.get(key) == from.get(key)) {
                 continue;
             }
             let path = TreePath::from_bytes(key.clone());
             if path.is_safe()
-                && let Some(parent) = directory.join(path.as_path()).parent()
+                && let Some(parent) = path.as_path().parent()
             {
                 parents.insert(parent.to_path_buf());
             }
         }
+        let prefixes: Vec<String> = marker.runs().map(write_temp_prefix).collect();
         for parent in parents {
+            let Some(parent) = real_directory_within(directory, &parent) else {
+                continue;
+            };
             let Ok(entries) = fs::read_dir(&parent) else {
                 continue;
             };
             for entry in entries.flatten() {
-                if is_write_temp(entry.file_name().as_bytes()) {
+                let name = entry.file_name();
+                let ours = prefixes
+                    .iter()
+                    .any(|prefix| name.as_bytes().starts_with(prefix.as_bytes()));
+                let leaf = entry
+                    .file_type()
+                    .is_ok_and(|kind| kind.is_file() || kind.is_symlink());
+                if ours && leaf {
                     let _ = fs::remove_file(entry.path());
                 }
             }
@@ -5192,6 +5335,20 @@ fn apply_two_tree_update(
     from_tree: &Digest,
     to_tree: &Digest,
 ) -> Result<Vec<String>, WorkspaceError> {
+    apply_two_tree_update_as(store, directory, from_tree, to_tree, &write_run_id())
+}
+
+/// [`apply_two_tree_update`] by run `run`: the temporary files it writes
+/// before renaming them into place are named after it
+/// ([`write_temp_path`]), so a fast-forward that records the run removes
+/// what a crash left of them, and nothing else.
+fn apply_two_tree_update_as(
+    store: &CasMerkleStore,
+    directory: &Path,
+    from_tree: &Digest,
+    to_tree: &Digest,
+    run: &str,
+) -> Result<Vec<String>, WorkspaceError> {
     if from_tree == to_tree {
         return Ok(Vec::new());
     }
@@ -5265,7 +5422,7 @@ fn apply_two_tree_update(
             continue;
         };
         let full = directory.join(path.as_path());
-        write_entry_from_cas(store, directory, &full, path, target)?;
+        write_entry_from_cas(store, directory, &full, path, target, run)?;
     }
 
     Ok(diff_paths.into_iter().map(|(p, _, _)| p.shown()).collect())
@@ -5452,6 +5609,7 @@ fn write_entry_from_cas(
     full: &Path,
     rel: &TreePath,
     entry: &TreeEntry,
+    run: &str,
 ) -> Result<(), WorkspaceError> {
     if let Some(parent) = full.parent()
         && parent != directory
@@ -5477,7 +5635,7 @@ fn write_entry_from_cas(
                 WorkspaceError::Unavailable(format!("symlink {rel} missing digest"))
             })?;
             let bytes = store.cas().read_blob(&digest).map_err(map_cas_err)?;
-            let tmp = write_temp_path(full);
+            let tmp = write_temp_path(full, run);
             std::os::unix::fs::symlink(OsStr::from_bytes(&bytes), &tmp)
                 .map_err(|err| WorkspaceError::Unavailable(format!("symlink {rel}: {err}")))?;
             rename_over(&tmp, full, rel)?;
@@ -5491,7 +5649,7 @@ fn write_entry_from_cas(
             let digest = entry
                 .digest()
                 .ok_or_else(|| WorkspaceError::Unavailable(format!("file {rel} missing digest")))?;
-            let tmp = write_temp_path(full);
+            let tmp = write_temp_path(full, run);
             if let Err(err) = write_blob_file(store, &tmp, &digest, mode, rel) {
                 let _ = fs::remove_file(&tmp);
                 return Err(err);
@@ -5503,27 +5661,74 @@ fn write_entry_from_cas(
     Ok(())
 }
 
-/// A fresh name beside `full` for its replacement to be made under before
-/// it is renamed over `full` (`.<name>.spawn-d6-write.<pid>.<n>`).
-fn write_temp_path(full: &Path) -> PathBuf {
+/// A fresh name beside `full` for its replacement to be made under by run
+/// `run` before it is renamed over `full` (`.spawn-d6-tmp-<run>-<n>`):
+/// short and of a fixed form, never `full`'s own name, so a name at the
+/// filesystem's limit (255 bytes) is written as any other.
+fn write_temp_path(full: &Path, run: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut name = std::ffi::OsString::from(".");
-    name.push(full.file_name().unwrap_or_default());
-    name.push(format!(
-        ".{WRITE_TEMP_TAG}.{}.{}",
-        std::process::id(),
+    full.with_file_name(format!(
+        "{}{}",
+        write_temp_prefix(run),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    full.with_file_name(name)
+    ))
 }
 
-/// Whether `name` is one [`write_temp_path`] gives.
-fn is_write_temp(name: &[u8]) -> bool {
-    let tag = format!(".{WRITE_TEMP_TAG}.");
-    name.starts_with(b".")
-        && name
-            .windows(tag.len())
-            .any(|window| window == tag.as_bytes())
+/// How the name of every temporary file run `run` writes starts
+/// ([`write_temp_path`]).
+fn write_temp_prefix(run: &str) -> String {
+    format!("{WRITE_TEMP_PREFIX}{run}-")
+}
+
+/// A run's id, which its temporary files are named after
+/// ([`write_temp_path`]): hex digits of the time, this process and a
+/// count, so no two runs share one.
+fn write_run_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format!(
+        "{:x}{:08x}{:08x}{:x}",
+        now.as_secs(),
+        now.subsec_nanos(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Whether `run` is a run id a marker may name: letters and digits only
+/// (it starts names the sweep matches, [`write_temp_prefix`]).
+fn is_run_id(run: &str) -> bool {
+    !run.is_empty() && run.len() <= 64 && run.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// `directory` joined with the relative `parent` when each of its
+/// components there is a directory and none a link, so a sweep never
+/// leaves the workspace through one; `None` otherwise.
+fn real_directory_within(directory: &Path, parent: &Path) -> Option<PathBuf> {
+    let mut at = directory.to_path_buf();
+    for component in parent.components() {
+        let std::path::Component::Normal(name) = component else {
+            return None;
+        };
+        at.push(name);
+        let meta = fs::symlink_metadata(&at).ok()?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    Some(at)
+}
+
+/// Whether the entries trees hold at one path (`entries`) go between one
+/// backed by a directory (a gitlink, a directory) and one that is not: a
+/// write between them removes the old before it makes the new, so a crash
+/// may leave neither.
+fn replaces_a_directory(entries: &[Option<&TreeEntry>]) -> bool {
+    let backed =
+        |entry: &&TreeEntry| matches!(entry.kind, TreeEntryKind::Gitlink | TreeEntryKind::Dir);
+    entries.iter().flatten().any(backed) && entries.iter().flatten().any(|entry| !backed(entry))
 }
 
 /// The blob `digest` written to the new file `path` with `mode`, never
@@ -5865,9 +6070,10 @@ mod tests {
     }
 
     /// A branch `agent_ff` mounted at a checkpoint of its own (C1:
-    /// `README.md`, `gone.txt`, `kept.txt`), and a target descending from it
-    /// (branch `ff_target`, C2: `README.md` edited, `added.txt` added,
-    /// `gone.txt` removed): the workspace, its directory, C1 and C2.
+    /// `README.md`, `gone.txt`, `kept.txt`, `sub/inner.txt`), and a target
+    /// descending from it (branch `ff_target`, C2: `README.md` and
+    /// `sub/inner.txt` edited, `added.txt` added, `gone.txt` removed): the
+    /// workspace, its directory, C1 and C2.
     fn fast_forward_fixture(
         store: &D6Workspace<InMemoryRefLedger>,
     ) -> (WorkspaceId, PathBuf, LedgerSnapshot, LedgerSnapshot) {
@@ -5878,6 +6084,8 @@ mod tests {
         fs::write(dir.join("README.md"), "C1\n").expect("write");
         fs::write(dir.join("gone.txt"), "going\n").expect("write");
         fs::write(dir.join("kept.txt"), "kept\n").expect("write");
+        fs::create_dir_all(dir.join("sub")).expect("sub");
+        fs::write(dir.join("sub/inner.txt"), "inner C1\n").expect("write");
         assert!(matches!(
             store.checkpoint(&ws, "C1").expect("checkpoint"),
             Commit::Created(_)
@@ -5895,6 +6103,7 @@ mod tests {
         fs::write(hdir.join("README.md"), "C2\n").expect("write");
         fs::write(hdir.join("added.txt"), "added\n").expect("write");
         fs::remove_file(hdir.join("gone.txt")).expect("remove");
+        fs::write(hdir.join("sub/inner.txt"), "inner C2\n").expect("write");
         assert!(matches!(
             store.checkpoint(&hw, "C2").expect("checkpoint"),
             Commit::Created(_)
@@ -5906,15 +6115,44 @@ mod tests {
         (ws, dir, head, target)
     }
 
-    /// The marker a fast-forward of `agent_ff` from `head` to `target`
-    /// writes before it changes the workspace.
+    /// The marker a fast-forward of `agent_ff` from `head` to `target`, run
+    /// `r1`, writes before it changes the workspace.
     fn fast_forward_marker_of(head: &LedgerSnapshot, target: &LedgerSnapshot) -> FastForward {
-        FastForward {
-            from_head: head.id.clone(),
-            from_tree: head.tree.clone(),
-            target_head: target.id.clone(),
-            target_tree: target.tree.clone(),
-        }
+        FastForward::over(head, target, "r1".to_string(), None)
+    }
+
+    /// A branch `name` forked from `from`, changed by `change` in its
+    /// mounted workspace and checkpointed: its head.
+    fn target_from(
+        store: &D6Workspace<InMemoryRefLedger>,
+        from: &str,
+        name: &str,
+        change: impl FnOnce(&Path),
+    ) -> LedgerSnapshot {
+        let branch = BranchName::new(name).expect("branch");
+        store.ensure_branch(&branch, Some(from)).expect("fork");
+        let ws = store.mount(&branch).expect("mount");
+        change(Path::new(ws.path()));
+        assert!(matches!(
+            store.checkpoint(&ws, name).expect("checkpoint"),
+            Commit::Created(_)
+        ));
+        store.branch_snapshot(name).expect("read").expect("a head")
+    }
+
+    /// The temporary files of any write run left in `directory`.
+    fn write_temps_in(directory: &Path) -> Vec<PathBuf> {
+        fs::read_dir(directory)
+            .expect("list")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .as_bytes()
+                    .starts_with(WRITE_TEMP_PREFIX.as_bytes())
+            })
+            .map(|entry| entry.path())
+            .collect()
     }
 
     /// `agent_ff` and its workspace at the target, its marker gone.
@@ -5942,16 +6180,18 @@ mod tests {
             "kept\n"
         );
         assert_eq!(
+            fs::read_to_string(dir.join("sub/inner.txt")).expect("inner"),
+            "inner C2\n"
+        );
+        assert_eq!(
             store.fast_forward_marker("agent_ff").expect("read"),
             None,
             "the marker gone"
         );
-        let leftovers: Vec<_> = fs::read_dir(dir)
-            .expect("list")
-            .flatten()
-            .filter(|entry| is_write_temp(entry.file_name().as_bytes()))
-            .collect();
-        assert!(leftovers.is_empty(), "{leftovers:?}");
+        for directory in [dir.to_path_buf(), dir.join("sub")] {
+            let leftovers = write_temps_in(&directory);
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        }
     }
 
     /// A fast-forward a crash cut short after the workspace was brought to
@@ -5987,8 +6227,7 @@ mod tests {
             .expect("marker");
         fs::write(dir.join("README.md"), "C2\n").expect("written");
         fs::remove_file(dir.join("gone.txt")).expect("removed");
-        fs::write(dir.join(format!(".added.txt.{WRITE_TEMP_TAG}.1.0")), "add")
-            .expect("a write cut short");
+        fs::write(write_temp_path(&dir.join("added.txt"), "r1"), "add").expect("a write cut short");
         store.invalidate_stat_cache("agent_ff", Some(&dir));
         assert!(
             store
@@ -6063,6 +6302,293 @@ mod tests {
                 .expect("taken up")
         );
         assert_fast_forwarded(&store, &dir, &target);
+    }
+
+    /// A name at the filesystem's limit (255 bytes) the target adds is
+    /// written as any other: its temporary file's name is short and never
+    /// its own.
+    #[test]
+    fn a_fast_forward_writes_a_name_at_the_filesystems_limit() {
+        let (_scratch, _cas, _ledger, store, _clock) = test_workspace();
+        let (ws, dir, _head, _target) = fast_forward_fixture(&store);
+        let long = format!("{}.txt", "n".repeat(251));
+        assert_eq!(long.len(), 255);
+        let target = target_from(&store, "ff_target", "ff_long", |hdir| {
+            fs::write(hdir.join(&long), "long\n").expect("write");
+        });
+        assert!(
+            store
+                .fast_forward_branch("agent_ff", "ff_long", Some(&ws), &|| Ok(()))
+                .expect("moved")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(&long)).expect("the long name"),
+            "long\n"
+        );
+        let now = store
+            .branch_snapshot("agent_ff")
+            .expect("read")
+            .expect("head");
+        assert_eq!(now.id, target.id);
+        assert!(write_temps_in(&dir).is_empty());
+    }
+
+    /// Taking a fast-forward up again removes only its own runs' temporary
+    /// files: a hidden file of another form, or of another run, stays and
+    /// is work no checkpoint took (fail closed); a link where the workspace
+    /// has a directory is never followed out of it.
+    #[test]
+    fn a_fast_forward_sweeps_only_its_own_temporary_files() {
+        let (scratch, _cas, _ledger, store, _clock) = test_workspace();
+        let (ws, dir, head, target) = fast_forward_fixture(&store);
+        store
+            .write_fast_forward("agent_ff", &fast_forward_marker_of(&head, &target))
+            .expect("marker");
+        fs::write(dir.join("README.md"), "C2\n").expect("half updated");
+        let attempt = || {
+            store.invalidate_stat_cache("agent_ff", Some(&dir));
+            store.fast_forward_branch("agent_ff", "ff_target", Some(&ws), &|| Ok(()))
+        };
+        for stranger in [".foo.spawn-d6-write.1.0", ".spawn-d6-tmp-other-0"] {
+            fs::write(dir.join(stranger), "not ours\n").expect("a stranger");
+            let refused = attempt();
+            assert!(
+                matches!(&refused, Err(error) if error.to_string().contains("no checkpoint took")),
+                "{stranger}: {refused:?}"
+            );
+            assert!(dir.join(stranger).exists(), "{stranger} kept");
+            fs::remove_file(dir.join(stranger)).expect("remove");
+        }
+
+        let outside = scratch.join("outside");
+        fs::create_dir_all(&outside).expect("outside");
+        let theirs = outside.join(format!("{WRITE_TEMP_PREFIX}r1-0"));
+        fs::write(&theirs, "outside\n").expect("a file outside");
+        fs::remove_dir_all(dir.join("sub")).expect("remove sub");
+        std::os::unix::fs::symlink(&outside, dir.join("sub")).expect("a link for sub");
+        let refused = attempt();
+        assert!(refused.is_err(), "a link for sub: {refused:?}");
+        assert!(theirs.exists(), "nothing removed through the link");
+        fs::remove_file(dir.join("sub")).expect("unlink");
+        fs::create_dir_all(dir.join("sub")).expect("sub");
+        fs::write(dir.join("sub/inner.txt"), "inner C1\n").expect("restore");
+
+        fs::write(write_temp_path(&dir.join("sub/inner.txt"), "r1"), "cut").expect("ours");
+        store.invalidate_stat_cache("agent_ff", Some(&dir));
+        assert!(
+            store
+                .fast_forward_branch("agent_ff", "ff_target", Some(&ws), &|| Ok(()))
+                .expect("taken up")
+        );
+        assert_fast_forwarded(&store, &dir, &target);
+    }
+
+    /// A fast-forward toward B cut short with the workspace at B, then one
+    /// toward C (the source moved on) cut short right after its marker,
+    /// the workspace still at B: the second marker carries B and the first
+    /// run, so the last attempt takes the workspace from B to C. Without
+    /// them, B's entries would be work no checkpoint took.
+    #[test]
+    fn a_fast_forward_cut_short_twice_toward_a_moving_target_converges() {
+        let (_scratch, _cas, _ledger, store, _clock) = test_workspace();
+        let (ws, dir, head, b) = fast_forward_fixture(&store);
+        let c = target_from(&store, "ff_target", "ff_next", |hdir| {
+            fs::write(hdir.join("README.md"), "C3\n").expect("write");
+            fs::write(hdir.join("third.txt"), "third\n").expect("write");
+        });
+        let first = fast_forward_marker_of(&head, &b);
+        store
+            .write_fast_forward("agent_ff", &first)
+            .expect("marker");
+        apply_two_tree_update_as(&store.store, &dir, &head.tree, &b.tree, &first.run_id)
+            .expect("the workspace at B");
+
+        let second = FastForward::over(&head, &c, "r2".to_string(), Some(&first));
+        assert_eq!(second.prior_trees, vec![b.tree.clone()]);
+        assert_eq!(second.prior_run_ids, vec!["r1".to_string()]);
+        assert_eq!(
+            FastForward::over(&head, &c, "r3".to_string(), Some(&second)).prior_run_ids,
+            vec!["r1".to_string(), "r2".to_string()],
+            "carried again by a third"
+        );
+
+        let bare = FastForward::over(&head, &c, "r2".to_string(), None);
+        store.write_fast_forward("agent_ff", &bare).expect("marker");
+        store.invalidate_stat_cache("agent_ff", Some(&dir));
+        let refused = store.fast_forward_branch("agent_ff", "ff_next", Some(&ws), &|| Ok(()));
+        assert!(
+            matches!(&refused, Err(error) if error.to_string().contains("no checkpoint took")),
+            "{refused:?}"
+        );
+
+        store
+            .write_fast_forward("agent_ff", &second)
+            .expect("marker");
+        assert_eq!(
+            store.fast_forward_marker("agent_ff").expect("read"),
+            Some(second.clone()),
+            "read back as written"
+        );
+        fs::write(write_temp_path(&dir.join("third.txt"), "r1"), "cut")
+            .expect("the first run's write cut short");
+        store.invalidate_stat_cache("agent_ff", Some(&dir));
+        assert!(
+            store
+                .fast_forward_branch("agent_ff", "ff_next", Some(&ws), &|| Ok(()))
+                .expect("taken up")
+        );
+        let now = store
+            .branch_snapshot("agent_ff")
+            .expect("read")
+            .expect("head");
+        assert_eq!(now.id, c.id, "the branch at C");
+        for (path, body) in [
+            ("README.md", "C3\n"),
+            ("third.txt", "third\n"),
+            ("added.txt", "added\n"),
+            ("sub/inner.txt", "inner C2\n"),
+        ] {
+            assert_eq!(fs::read_to_string(dir.join(path)).expect(path), body);
+        }
+        assert!(!dir.join("gone.txt").exists());
+        assert_eq!(store.fast_forward_marker("agent_ff").expect("read"), None);
+        assert!(write_temps_in(&dir).is_empty());
+    }
+
+    /// A fast-forward replacing a gitlink's directory with a file, cut
+    /// short between the directory's removal and the file's rename (the
+    /// path missing), is taken up again and ends at the target.
+    #[test]
+    fn a_fast_forward_cut_short_between_a_gitlink_and_a_file_converges() {
+        let (_scratch, cas, _ledger, store, _clock) = test_workspace();
+        let seed = BranchName::new("agent_seed").expect("branch");
+        store.ensure_branch(&seed, None).expect("ensure_branch");
+        let (readme, readme_len) = cas.put_bytes_blob(b"base\n").expect("put blob");
+        let tree = cas
+            .put_tree_cached(
+                &Tree::from_entries(vec![
+                    TreeEntry::file(b"README.md".to_vec(), &readme, readme_len),
+                    TreeEntry::gitlink(b"module".to_vec(), &[0xAB_u8; 20]).expect("gitlink"),
+                ])
+                .expect("tree"),
+            )
+            .expect("put tree");
+        let main0 = store.main_snapshot().expect("main").expect("present");
+        let body = format_commit_body(
+            "spawn <s@l> 1700000010 +0000",
+            "spawn <s@l> 1700000010 +0000",
+            "a module\n",
+        );
+        let snap = cas
+            .cas()
+            .put_merkle_snapshot(&Snapshot {
+                tree,
+                parents: vec![main0.id.clone()],
+                commit_body: body,
+            })
+            .expect("put snap");
+        store
+            .land_main_snapshot(Some(&main0.id), &snap, Some(1), "test seed")
+            .expect("land main");
+        let branch = BranchName::new("agent_gl").expect("branch");
+        store.ensure_branch(&branch, None).expect("ensure_branch");
+        let ws = store.mount(&branch).expect("mount");
+        let dir = PathBuf::from(ws.path());
+        assert!(dir.join("module").is_dir(), "the gitlink's directory");
+        let head = store
+            .branch_snapshot("agent_gl")
+            .expect("read")
+            .expect("head");
+        let target = target_from(&store, "agent_gl", "gl_target", |hdir| {
+            fs::remove_dir_all(hdir.join("module")).expect("remove");
+            fs::write(hdir.join("module"), "a file now\n").expect("write");
+        });
+        let flat = cas.flatten_tree(&target.tree).expect("flatten");
+        assert_eq!(flat[b"module".as_slice()].kind, TreeEntryKind::File);
+
+        store
+            .write_fast_forward(
+                "agent_gl",
+                &FastForward::over(&head, &target, "r1".to_string(), None),
+            )
+            .expect("marker");
+        fs::remove_dir_all(dir.join("module")).expect("removed, the file not renamed in yet");
+        store.invalidate_stat_cache("agent_gl", Some(&dir));
+        assert!(
+            store
+                .fast_forward_branch("agent_gl", "gl_target", Some(&ws), &|| Ok(()))
+                .expect("taken up")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("module")).expect("the file"),
+            "a file now\n"
+        );
+        let now = store
+            .branch_snapshot("agent_gl")
+            .expect("read")
+            .expect("head");
+        assert_eq!(now.id, target.id);
+        assert_eq!(store.fast_forward_marker("agent_gl").expect("read"), None);
+    }
+
+    /// A fast-forward whose target tracks a file an ignore rule matches
+    /// (tracked before the rule came back), cut short after the file was
+    /// written and before the ref moved, is taken up again: the file is
+    /// read as the target's, not refused as an untracked one in the way.
+    #[test]
+    fn a_fast_forward_cut_short_after_writing_a_tracked_ignored_file_converges() {
+        let (_scratch, _cas, _ledger, store, _clock) = test_workspace();
+        let branch = BranchName::new("agent_ig").expect("branch");
+        store.ensure_branch(&branch, None).expect("ensure_branch");
+        let ws = store.mount(&branch).expect("mount");
+        let dir = PathBuf::from(ws.path());
+        fs::write(dir.join(".gitignore"), "*.log\n").expect("write");
+        fs::write(dir.join("README.md"), "C1\n").expect("write");
+        assert!(matches!(
+            store.checkpoint(&ws, "C1").expect("checkpoint"),
+            Commit::Created(_)
+        ));
+        let head = store
+            .branch_snapshot("agent_ig")
+            .expect("read")
+            .expect("C1");
+        target_from(&store, "agent_ig", "ig_unruled", |hdir| {
+            fs::remove_file(hdir.join(".gitignore")).expect("remove");
+            fs::write(hdir.join("forced.log"), "forced\n").expect("write");
+        });
+        let target = target_from(&store, "ig_unruled", "ig_target", |hdir| {
+            fs::write(hdir.join(".gitignore"), "*.log\n").expect("write");
+        });
+        let flat = store.store.flatten_tree(&target.tree).expect("flatten");
+        assert!(
+            flat.contains_key(b"forced.log".as_slice()),
+            "tracked though ignored"
+        );
+        assert!(flat.contains_key(b".gitignore".as_slice()));
+
+        store
+            .write_fast_forward(
+                "agent_ig",
+                &FastForward::over(&head, &target, "r1".to_string(), None),
+            )
+            .expect("marker");
+        fs::write(dir.join("forced.log"), "forced\n").expect("written, the ref not moved yet");
+        store.invalidate_stat_cache("agent_ig", Some(&dir));
+        assert!(
+            store
+                .fast_forward_branch("agent_ig", "ig_target", Some(&ws), &|| Ok(()))
+                .expect("taken up")
+        );
+        let now = store
+            .branch_snapshot("agent_ig")
+            .expect("read")
+            .expect("head");
+        assert_eq!(now.id, target.id);
+        assert_eq!(
+            fs::read_to_string(dir.join("forced.log")).expect("the file"),
+            "forced\n"
+        );
+        assert_eq!(store.fast_forward_marker("agent_ig").expect("read"), None);
     }
 
     #[test]

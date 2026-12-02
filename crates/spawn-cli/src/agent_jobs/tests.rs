@@ -873,6 +873,44 @@ fn a_delivery_refuses_a_long_brief_and_an_unknown_task_and_publishes_nothing() {
     assert!(refused.contains("no task"), "{refused}");
 }
 
+/// A resident whose workspace is bound to another source than the task's
+/// mission (its first task was on a mission without one: a scratch
+/// workspace) is never delivered to a node: the node's return would be
+/// published to a repository its workspace never reads. Nothing is
+/// published or queued.
+#[test]
+fn a_remote_delivery_refuses_an_agent_bound_to_another_source() {
+    let world = World::new("deliver_other_source", "Fix the parser.");
+    world
+        .store
+        .resident_propose("core", "Owns it")
+        .expect("propose");
+    world.store.resident_approve("core").expect("approve");
+    let scratch = world
+        .store
+        .mission_add("scratch work", &json!([]), "human")
+        .expect("a mission");
+    world
+        .store
+        .task_assign(scratch, "resident", "core", "first", "default")
+        .expect("its first task");
+    let mission = world.facts().mission_id;
+    let task = world
+        .store
+        .task_assign(mission, "resident", "core", "Fix the parser.", "default")
+        .expect("a task on the source");
+    let remote = Remote {
+        task,
+        ..world.remote()
+    };
+    let refused = dispatch(&world.store, &world.root(), &remote, &world.lookup())
+        .expect_err("bound to a scratch workspace");
+    assert!(refused.contains("not on its mission's source"), "{refused}");
+    assert!(world.queued_agents().is_empty());
+    let published = std::fs::read_dir(world.artifacts()).map_or(0, Iterator::count);
+    assert_eq!(published, 0, "nothing is published for a task refused");
+}
+
 #[test]
 fn a_returned_head_is_pushed_recorded_and_reported_then_judged_valid() {
     let world = World::new("collect", "Fix the parser.");

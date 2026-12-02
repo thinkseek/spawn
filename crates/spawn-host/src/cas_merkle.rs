@@ -1302,6 +1302,21 @@ impl CasMerkleStore {
         }
     }
 
+    /// The entries of all `trees`, merged (the first tree holding a path
+    /// gives its entry).
+    fn flatten_trees(
+        &self,
+        trees: &[&Digest],
+    ) -> Result<BTreeMap<Vec<u8>, TreeEntry>, D6StoreError> {
+        let mut merged = BTreeMap::new();
+        for tree in trees {
+            for (path, entry) in self.flatten_tree(tree)? {
+                merged.entry(path).or_insert(entry);
+            }
+        }
+        Ok(merged)
+    }
+
     /// Scan `workspace_dir` under `policy`, failing closed on malformed ignore files or special files.
     pub fn scan_workspace_tree(
         &self,
@@ -1317,8 +1332,22 @@ impl CasMerkleStore {
         policy: &TrackedSetPolicy<'_>,
         pending_main_tree: Option<&Digest>,
     ) -> Result<Vec<ScannedEntry>, D6StoreError> {
+        self.scan_workspace_tree_tracking(workspace_dir, policy, pending_main_tree.as_slice())
+    }
+
+    /// [`Self::scan_workspace_tree`], every path of the `tracked` trees
+    /// taken as tracked too, as the base's are: scanned (and descended
+    /// into) though an ignore rule matches it. A pending merge of main
+    /// tracks main's tree so; a fast-forward taken up again after a crash
+    /// tracks the trees it was bringing the workspace to.
+    pub(crate) fn scan_workspace_tree_tracking(
+        &self,
+        workspace_dir: &Path,
+        policy: &TrackedSetPolicy<'_>,
+        tracked: &[&Digest],
+    ) -> Result<Vec<ScannedEntry>, D6StoreError> {
         let base_map = self.flatten_opt_tree(policy.base_tree)?;
-        let pending_map = self.flatten_opt_tree(pending_main_tree)?;
+        let pending_map = self.flatten_trees(tracked)?;
         let main_map = self.flatten_opt_tree(policy.main_tree)?;
         let matcher = IgnoreMatcher::for_workspace(workspace_dir, &policy.extra_exclude_files)?;
         let mut scanner = WorkspaceScanner {
@@ -1358,8 +1387,27 @@ impl CasMerkleStore {
         policy: &TrackedSetPolicy<'_>,
         pending_main_tree: Option<&Digest>,
     ) -> Result<(), D6StoreError> {
+        self.verify_no_ignored_untracked_leaks_tracking(
+            workspace_dir,
+            candidate_tree,
+            policy,
+            pending_main_tree.as_slice(),
+        )
+    }
+
+    /// [`Self::verify_no_ignored_untracked_leaks`], every path of the
+    /// `tracked` trees taken as tracked too
+    /// ([`Self::scan_workspace_tree_tracking`]): never a leak, though an
+    /// ignore rule matches it.
+    pub(crate) fn verify_no_ignored_untracked_leaks_tracking(
+        &self,
+        workspace_dir: &Path,
+        candidate_tree: &Digest,
+        policy: &TrackedSetPolicy<'_>,
+        tracked: &[&Digest],
+    ) -> Result<(), D6StoreError> {
         let base_map = self.flatten_opt_tree(policy.base_tree)?;
-        let pending_map = self.flatten_opt_tree(pending_main_tree)?;
+        let pending_map = self.flatten_trees(tracked)?;
         let main_map = self.flatten_opt_tree(policy.main_tree)?;
         let matcher = IgnoreMatcher::for_workspace(workspace_dir, &policy.extra_exclude_files)?;
         let candidate_map = self.flatten_tree(candidate_tree)?;

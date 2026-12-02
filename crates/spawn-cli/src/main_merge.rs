@@ -327,24 +327,37 @@ pub(crate) fn merge_main_with_settings(
 /// error (the delivery waits for a later pass) when it could not be done
 /// now: a busy worker, a workspace with changes no checkpoint took, a
 /// branch diverged from the collected work, a source that cannot be read.
+/// `returned` names the commit of the agent's newest work returned from a
+/// node recorded here (`PostgresStore::agent_remote_return_head`): the
+/// branch must hold it afterwards, and an agent with no source to take it
+/// from is an error too, never "nothing to do".
 pub(crate) fn reconcile_remote_work(
     store: &Arc<PostgresStore>,
     root: &Path,
     agent: &str,
     session: &str,
+    returned: Option<&str>,
 ) -> Result<bool, String> {
-    let settings = crate::config::WorkspaceSettings::from_env(root)?;
     let source = match store.agent_source(agent) {
         Ok(Some(Some(source))) => source,
-        Ok(_) => return Ok(false),
+        Ok(_) => {
+            return match returned {
+                Some(commit) => Err(format!(
+                    "{agent} has work returned from a node ({commit}) but no mission source to \
+                     take it from"
+                )),
+                None => Ok(false),
+            };
+        }
         Err(error) => return Err(format!("mission source of {agent}: {error}")),
     };
+    let settings = crate::config::WorkspaceSettings::from_env(root)?;
     let mirror = sources::mirror_path(root, Some(&source)).map_err(|error| error.to_string())?;
     let workspaces = settings.one_shot(&mirror, root, Arc::clone(store));
     let workspace = mounted_for_settings(Some(&settings), root, agent);
     let ready = || ready_to_merge(store, session);
     workspaces
-        .reconcile_published(agent, workspace.as_ref(), &ready)
+        .reconcile_published(agent, workspace.as_ref(), &ready, returned)
         .map_err(|error| format!("{agent}'s branch to its collected work: {error}"))
 }
 
@@ -1417,6 +1430,46 @@ mod tests {
             "notes, revised\n"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An agent with work returned from a node recorded but no mission
+    /// source to take it from (no mission owns it, or its mission is a
+    /// scratch workspace) is never told there is nothing to reconcile
+    /// (AR-5C): its local delivery waits. Without a return, nothing is.
+    #[test]
+    fn a_return_with_no_source_to_take_it_from_holds_local_work() {
+        let db = Db::new("mm_return_no_source");
+        let root = std::env::temp_dir().join(format!(
+            "spawn-mm-return-no-source-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let returned = "0123456789abcdef0123456789abcdef01234567";
+        let reconcile = |agent: &str, returned: Option<&str>| {
+            super::reconcile_remote_work(&db.store, &root, agent, "session_nowhere", returned)
+        };
+        let held = reconcile("agent_nowhere", Some(returned)).expect_err("no mission");
+        assert!(held.contains("no mission source"), "{held}");
+        assert!(!reconcile("agent_nowhere", None).expect("nothing to reconcile"));
+
+        let mission = db
+            .store
+            .mission_add("scratch", &serde_json::json!([]), "human")
+            .expect("mission");
+        let task = db
+            .store
+            .task_assign(mission, "ephemeral", "scratch", "brief", "default")
+            .expect("task");
+        let facts = db
+            .store
+            .task_remote_facts(task)
+            .expect("read")
+            .expect("the task");
+        let agent = facts["agent_id"].as_str().expect("an agent");
+        let held = reconcile(agent, Some(returned)).expect_err("a scratch workspace");
+        assert!(held.contains("no mission source"), "{held}");
+        assert!(!reconcile(agent, None).expect("nothing to reconcile"));
+        assert!(!root.exists(), "nothing was made under the root");
     }
 
     /// A schema of its own in the test database, dropped afterwards.

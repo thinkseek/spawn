@@ -150,7 +150,7 @@ pub(crate) fn git_bounded(arguments: &[&str], timeout: Duration) -> Result<Strin
 /// `--git-dir <dir>`, for what a failure says.
 fn git_verb<'a>(arguments: &[&'a str]) -> &'a str {
     match arguments {
-        ["--git-dir", _, verb, ..] | [verb, ..] => *verb,
+        ["--git-dir", _, verb, ..] | [verb, ..] => verb,
         [] => "",
     }
 }
