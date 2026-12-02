@@ -25,15 +25,30 @@ pub struct Holds {
     /// The gate's PostgreSQL major version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pg: Option<String>,
+    /// The node's CPU architecture in the `std::env::consts::ARCH` grammar
+    /// (`x86_64`, `aarch64`, …). A gate controller packs one concrete
+    /// `bin/spawn-gate` for one architecture; the queue's
+    /// `requires <@ holds` placement rule admits only nodes advertising
+    /// the matching value. Absent on older agents, which then do not
+    /// admit arch-constrained gate jobs (fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// The node's operating system in the `std::env::consts::OS` grammar
+    /// (`linux`, `macos`, …), matched against the packaged gate binary's
+    /// format (ELF → `linux`, Mach-O → `macos`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
 }
 
 impl Holds {
-    fn pairs(&self) -> [(&'static str, Option<&str>); 4] {
+    fn pairs(&self) -> [(&'static str, Option<&str>); 6] {
         [
             ("registry", self.registry.as_deref()),
             ("web_lock", self.web_lock.as_deref()),
             ("toolchain", self.toolchain.as_deref()),
             ("pg", self.pg.as_deref()),
+            ("arch", self.arch.as_deref()),
+            ("os", self.os.as_deref()),
         ]
     }
 
@@ -149,5 +164,34 @@ mod tests {
         }));
         assert!(Holds::default().is_empty());
         assert_eq!(json::to_vec(&Holds::default()), b"{}");
+    }
+
+    #[test]
+    fn platform_holds_match_the_packed_gate_requirements() {
+        let node = Holds {
+            arch: Some("x86_64".into()),
+            os: Some("linux".into()),
+            ..Holds::default()
+        };
+        let wanted = Holds {
+            arch: Some("x86_64".into()),
+            os: Some("linux".into()),
+            ..Holds::default()
+        };
+        assert!(node.satisfies(&wanted));
+        // A different architecture is a value mismatch, not a missing key.
+        let arm = Holds {
+            arch: Some("aarch64".into()),
+            os: Some("linux".into()),
+            ..Holds::default()
+        };
+        assert!(!arm.satisfies(&wanted));
+        // An older agent that never advertised a platform holds no arch/os.
+        assert!(!Holds::default().satisfies(&wanted));
+        // The serialized shape is exactly the JSONB the SQL containment
+        // (`requires <@ spec->'holds'`) compares.
+        let value = serde_json::to_value(&node).unwrap();
+        assert_eq!(value["arch"], "x86_64");
+        assert_eq!(value["os"], "linux");
     }
 }

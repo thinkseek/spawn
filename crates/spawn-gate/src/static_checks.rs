@@ -14,7 +14,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use spawn_check::{CheckKind, Diagnostic, Severity, audit_rust_tests_in_ranges};
@@ -392,10 +393,14 @@ fn check_lints_stage(
         return Ok(Some(lint_config_rejection()));
     }
 
-    // Cargo lint configuration is compared as a structural TOML projection,
-    // so `[lints]` + `workspace = true`, the dotted `lints.workspace = true`,
-    // the inline `lints = { workspace = true }`, and the quoted
-    // `["lints"]` spellings all desugar to the same value.
+    // Cargo lint configuration is compared as a structural TOML projection.
+    // Codex R2 finding 5: only the ROOT-level `[lints]` table is a real Cargo
+    // lint configuration. A `lints` key nested under `[package]` (written as
+    // `[package]` followed by `lints.workspace = true` or
+    // `lints = { workspace = true }`, or as `package.lints = ...`) is ignored
+    // by Cargo and must NOT be promoted to the root projection. The accepted
+    // inheritance spellings therefore place the dotted/inline root key BEFORE
+    // any `[package]` header (or use a top-level `[lints]` table).
     let base_collection = collect_manifest_lint_configs(base_dir)?;
     let cand_collection = collect_manifest_lint_configs(candidate_dir)?;
     if !cand_collection.malformed.is_empty() {
@@ -414,30 +419,44 @@ fn check_lints_stage(
     let base_manifests = base_collection.configs;
     let cand_manifests = cand_collection.configs;
 
+    // Manifests that impose the new-crate inheritance obligation: paths new
+    // in the candidate, AND same-path manifests that transition from a
+    // virtual/workspace-only manifest (no `[package]` on the base) to a real
+    // package in the candidate.
+    let mut lint_free: Vec<String> = Vec::new();
     for (rel, cand_cfg) in &cand_manifests {
-        if let Some(base_cfg) = base_manifests.get(rel) {
+        let transitioned_to_package = base_manifests
+            .get(rel)
+            .is_some_and(|base_cfg| !base_cfg.has_package)
+            && cand_cfg.has_package;
+        if let Some(base_cfg) = base_manifests.get(rel)
+            && !transitioned_to_package
+        {
             if base_cfg.lints != cand_cfg.lints
                 || base_cfg.workspace_lints != cand_cfg.workspace_lints
             {
                 return Ok(Some(lint_config_rejection()));
             }
+            continue;
+        }
+
+        // New manifest or virtual→package transition: a package manifest
+        // must carry the root `[lints] workspace = true` inheritance (or a
+        // complete root lint projection). A virtual/workspace-only manifest
+        // (`[workspace]` without `[package]`) carries no crate obligation.
+        if !cand_cfg.has_package {
+            continue;
+        }
+        if is_pure_workspace_inheritance(cand_cfg) {
+            continue;
+        }
+        if cand_cfg.lints.is_none() && cand_cfg.workspace_lints.is_none() {
+            lint_free.push(rel.clone());
         } else {
-            // A manifest new in the candidate. Virtual/workspace-only
-            // manifests (no `[package]`, however spelled) are not crates
-            // and carry no inheritance obligation.
-            if !cand_cfg.has_package {
-                continue;
-            }
-            if is_pure_workspace_inheritance(cand_cfg) {
-                continue;
-            }
-            if cand_cfg.lints.is_none() && cand_cfg.workspace_lints.is_none() {
-                // Collected below into the exact new-crate rejection.
-                continue;
-            }
-            // Any other lint projection on a brand-new package manifest
-            // (e.g. a `[lints.clippy]` table without the inheritance
-            // marker) changes the lint configuration relative to the base.
+            // Any other root lint projection on a new/transitioned package
+            // (e.g. a `[lints.clippy]` table without the inheritance marker)
+            // is a lint-configuration decision the gate does not accept for
+            // a new crate.
             return Ok(Some(lint_config_rejection()));
         }
     }
@@ -452,23 +471,8 @@ fn check_lints_stage(
         }
     }
 
-    let lint_free: Vec<String> = cand_manifests
-        .iter()
-        .filter_map(|(rel, cfg)| {
-            if base_manifests.contains_key(rel) || !cfg.has_package {
-                return None;
-            }
-            if is_pure_workspace_inheritance(cfg) {
-                return None;
-            }
-            if cfg.lints.is_none() && cfg.workspace_lints.is_none() {
-                Some(rel.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
     if !lint_free.is_empty() {
+        lint_free.sort();
         let joined = lint_free.join(" ");
         let reasons: Vec<String> = lint_free
             .iter()
@@ -499,22 +503,22 @@ fn check_lints_stage(
     let cand_crate_lints = collect_crate_lints(candidate_dir)?;
     let mut relaxed = Vec::new();
     for entry in cand_crate_lints.difference(&base_crate_lints) {
-        if let Some((_, attr)) = entry.split_once('|')
+        if let Some((_, _, attr)) = parse_lint_key(entry)
             && (attr.starts_with("#![allow(")
                 || attr.starts_with("#![expect(")
                 || attr.starts_with("#![cfg_attr("))
         {
-            relaxed.push(entry.strip_prefix("./").unwrap_or(entry).to_string());
+            relaxed.push(format_lint_key(entry));
         }
     }
     for entry in base_crate_lints.difference(&cand_crate_lints) {
-        if let Some((_, attr)) = entry.split_once('|')
+        if let Some((_, _, attr)) = parse_lint_key(entry)
             && (attr.starts_with("#![warn(")
                 || attr.starts_with("#![deny(")
                 || attr.starts_with("#![forbid(")
                 || attr.starts_with("#![cfg_attr("))
         {
-            relaxed.push(entry.strip_prefix("./").unwrap_or(entry).to_string());
+            relaxed.push(format_lint_key(entry));
         }
     }
     if !relaxed.is_empty() {
@@ -549,7 +553,8 @@ struct ManifestLintConfig {
     /// Whether the manifest defines a `[package]` table (any spelling,
     /// including the quoted `["package"]` and dotted `package = { ... }`).
     has_package: bool,
-    /// The top-level `[lints]` value (`None` when absent).
+    /// The top-level root `[lints]` value (`None` when absent; a
+    /// `[package]`-scoped `lints` key is intentionally not projected).
     lints: Option<toml::Value>,
     /// The `[workspace.lints]` value (`None` when absent).
     workspace_lints: Option<toml::Value>,
@@ -657,27 +662,19 @@ fn collect_clippy_lines(root: &Path) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// Canonicalize the lint projection of one parsed manifest.
+/// Project the ROOT-level lint configuration of one parsed manifest.
 ///
-/// The canonical Cargo location is the top-level `[lints]` table (and the
-/// top-level dotted/inline spellings that parse there). The gate's spelling
-/// contract (test-gate.sh `lints-new-dotted` / `lints-new-inline`) also
-/// accepts the key spellings `lints.workspace = true` and
-/// `lints = { workspace = true }` when they are written *after* a
-/// `[package]` header: TOML then scopes those dotted/inline keys under
-/// `package` (`package.lints`). Hoist that projection to the same canonical
-/// value so all spellings normalize to `lints = { workspace = true }` and
-/// compare equal. A `[dependencies] workspace = true` fixture has no `lints`
-/// table at either scope and is correctly not inherited.
+/// Codex R2 finding 5: Cargo only honors a top-level `[lints]` table (and the
+/// top-level dotted/inline spellings `lints.workspace = true` /
+/// `lints = { workspace = true }` that parse into the root table). A `lints`
+/// key nested inside `[package]` — produced by writing those dotted/inline
+/// keys AFTER a `[package]` header, or by `package.lints = ...` — is not a
+/// Cargo lint configuration and must not be hoisted. The shell parity
+/// fixtures therefore place the positive dotted/inline spellings before the
+/// `[package]` header; package-scoped spellings are negative cases that must
+/// fail the new-crate inheritance obligation.
 fn normalized_lints_projection(table: &toml::Table) -> Option<toml::Value> {
-    if let Some(lints) = table.get("lints") {
-        return Some(lints.clone());
-    }
-    table
-        .get("package")
-        .and_then(|package| package.as_table())
-        .and_then(|package| package.get("lints"))
-        .cloned()
+    table.get("lints").cloned()
 }
 
 /// True when a new package manifest only inherits workspace lints through
@@ -705,13 +702,44 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
 }
 
 /// Insert every gate-relevant inner attribute of `content` into `out` as
-/// `"<rel>|<compact-attr>"`. Extraction is lexer-aware so attributes that
-/// only appear in comments or literals are never counted.
+/// `"<rel>|<scope>|<compact-attr>"`. Extraction is lexer-aware so attributes
+/// that only appear in comments or literals are never counted, and the scope
+/// key makes moves between the crate root and nested modules visible to the
+/// base/candidate diff (Codex R2 finding 6).
 fn extract_crate_lints_into(rel: &str, content: &str, out: &mut BTreeSet<String>) {
-    for compact in extract_inner_attrs(content) {
+    for (scope, compact) in extract_scoped_inner_attrs(content) {
         if is_crate_lint_attr(&compact) {
-            out.insert(format!("{rel}|{compact}"));
+            out.insert(format!("{rel}|{scope}|{compact}"));
         }
+    }
+}
+
+/// Split a `collect_crate_lints` key (`"<rel>|<scope>|<compact-attr>"`) into
+/// its three components. `splitn(3, '|')` keeps any `|` that may appear inside
+/// the compact attribute text in the final component.
+fn parse_lint_key(key: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = key.splitn(3, '|');
+    let rel = parts.next()?;
+    let scope = parts.next()?;
+    let attr = parts.next()?;
+    Some((rel, scope, attr))
+}
+
+/// Render a lint key for rejection output: `"<rel> [<scope>] <attr>"`. The
+/// crate-root scope is rendered as `[crate root]` so the message stays
+/// readable while module moves remain visible.
+fn format_lint_key(key: &str) -> String {
+    match parse_lint_key(key) {
+        Some((rel, scope, attr)) => {
+            let rel = rel.strip_prefix("./").unwrap_or(rel);
+            let scope_label = if scope == "<crate>" {
+                "crate root"
+            } else {
+                scope
+            };
+            format!("{rel} [{scope_label}] {attr}")
+        }
+        None => key.strip_prefix("./").unwrap_or(key).to_string(),
     }
 }
 
@@ -729,39 +757,205 @@ fn is_crate_lint_attr(attr: &str) -> bool {
 /// ordinary strings with escapes, raw strings (`r#"..."#` and `r##"..."##`),
 /// byte strings (`b"..."` / `br#"..."#`), and char literals are skipped so
 /// that commented or stringified attributes cannot influence the diff.
+///
+/// Trivia (whitespace and comments) is also accepted between `#` and `!` and
+/// between `!` and `[`, so `# ! [allow(dead_code)]` and
+/// `#/* c */!\n[allow(dead_code)]` extract exactly like the canonical
+/// `#![allow(dead_code)]`.
+///
+/// Production lint collection uses [`extract_scoped_inner_attrs`] directly so
+/// scope keys are available; this flat wrapper is retained for the lexer
+/// unit tests and the stable `Vec<String>` extraction contract.
+#[cfg(test)]
 fn extract_inner_attrs(content: &str) -> Vec<String> {
+    extract_scoped_inner_attrs(content)
+        .into_iter()
+        .map(|(_, compact)| compact)
+        .collect()
+}
+
+/// One lexical scope frame while scanning a Rust source file.
+#[derive(Debug)]
+struct AttrScopeFrame {
+    /// Full scope label: `<crate>`, `mod foo`, `mod foo::bar`, or
+    /// `block#<n>` for a non-module brace.
+    label: String,
+}
+
+/// Extract inner attributes together with the lexical scope in which they
+/// appear. The scope tracker walks braces while ignoring comments and
+/// literals; a `mod <path> {` brace pushes a `mod ...` frame (nested module
+/// paths compose with `::`), every other brace pushes an anonymous
+/// `block#<n>` frame with a per-file ordinal.
+fn extract_scoped_inner_attrs(content: &str) -> Vec<(String, String)> {
     let bytes = content.as_bytes();
     let n = bytes.len();
-    let mut attrs = Vec::new();
+    let mut found = Vec::new();
+    let mut stack: Vec<AttrScopeFrame> = vec![AttrScopeFrame {
+        label: "<crate>".to_string(),
+    }];
+    let mut block_seq = 0usize;
+    // Path of a `mod` declaration whose opening brace is the next
+    // significant token; cancelled by a terminating `;`.
+    let mut pending_mod: Option<String> = None;
+
     let mut pos = 0usize;
     while pos < n {
+        // Skip whole comments and literals first so their bytes never move
+        // the scope tracker or start a fake attribute.
         if let Some(next) = skip_lexed_token(bytes, pos) {
             pos = next;
             continue;
         }
-        if bytes[pos] == b'#' && pos + 1 < n && bytes[pos + 1] == b'!' {
-            let mut j = pos + 2;
-            while j < n && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                j += 1;
-            }
-            if j < n
-                && bytes[j] == b'['
-                && let Some(end) = scan_balanced_attr(bytes, j)
-                && let Ok(text) = std::str::from_utf8(&bytes[pos..=end])
+        let b = bytes[pos];
+
+        if b == b'#' {
+            let after_hash = skip_trivia(bytes, pos + 1);
+            if after_hash < n && bytes[after_hash] == b'!' {
+                // Inner attribute: `#` trivia `!` trivia `[ ... ]`.
+                let after_bang = skip_trivia(bytes, after_hash + 1);
+                if after_bang < n
+                    && bytes[after_bang] == b'['
+                    && let Some(end) = scan_balanced_attr(bytes, after_bang)
+                    && let Ok(text) = std::str::from_utf8(&bytes[pos..=end])
+                {
+                    let compact = compact_attr_text(text);
+                    let scope = stack
+                        .last()
+                        .map_or_else(|| "<crate>".to_string(), |frame| frame.label.clone());
+                    found.push((scope, compact));
+                    pos = end + 1;
+                    continue;
+                }
+            } else if after_hash < n
+                && bytes[after_hash] == b'['
+                && let Some(end) = scan_balanced_attr(bytes, after_hash)
             {
-                // Whitespace AND comments are removed (so
-                // `#![allow /* reason */ (dead_code)]` compacts to
-                // `#![allow(dead_code)]`), while literals are copied verbatim
-                // so spaces or comment-like text inside strings survive.
-                let compact = compact_attr_text(text);
-                attrs.push(compact);
+                // Outer attribute `#[...]`: skip the entire balanced span so
+                // braces inside its meta tokens cannot open scope frames.
                 pos = end + 1;
                 continue;
             }
         }
-        pos += 1;
+
+        // Detect the `mod` keyword at an identifier boundary (so `module`
+        // and `r#mod` do not trigger a module frame).
+        if is_ident_start_byte(b)
+            && keyword_matches_at(bytes, pos, b"mod")
+            && is_ident_boundary(bytes, pos + 3)
+            && let Some((path, terminator)) = parse_mod_path(bytes, pos + 3)
+        {
+            pending_mod = Some(path);
+            pos = terminator;
+            continue;
+        }
+
+        match b {
+            b'{' => {
+                let label = if let Some(path) = pending_mod.take() {
+                    let parent = stack
+                        .last()
+                        .map_or_else(|| "<crate>".to_string(), |frame| frame.label.clone());
+                    if parent == "<crate>" {
+                        format!("mod {path}")
+                    } else {
+                        format!("{parent}::{path}")
+                    }
+                } else {
+                    block_seq += 1;
+                    format!("block#{block_seq}")
+                };
+                stack.push(AttrScopeFrame { label });
+                pos += 1;
+            }
+            b'}' => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                pos += 1;
+            }
+            b';' => {
+                // A path-less `mod foo;` declaration has no body brace.
+                pending_mod = None;
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
     }
-    attrs
+    found
+}
+
+/// Skip ASCII whitespace and Rust comments (line and nested block) starting
+/// at `pos`. Returns the first index that is neither trivia nor inside a
+/// comment.
+fn skip_trivia(bytes: &[u8], mut pos: usize) -> usize {
+    let n = bytes.len();
+    loop {
+        while pos < n && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | 0x0c) {
+            pos += 1;
+        }
+        if pos + 1 < n && bytes[pos] == b'/' && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+            pos = skip_lexed_token(bytes, pos).unwrap_or(n);
+            continue;
+        }
+        break;
+    }
+    pos
+}
+
+/// True when `b` can start a Rust identifier (ASCII letter/underscore or the
+/// lead byte of a multi-byte UTF-8 sequence).
+fn is_ident_start_byte(b: u8) -> bool {
+    b == b'_' || b.is_ascii_alphabetic() || b >= 0x80
+}
+
+/// True when `b` can continue a Rust identifier.
+fn is_ident_continue_byte(b: u8) -> bool {
+    b == b'_' || b.is_ascii_alphanumeric() || b >= 0x80
+}
+
+/// True when the byte at `pos` is not an identifier-continuation byte (end
+/// of an identifier token).
+fn is_ident_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos >= bytes.len() || !is_ident_continue_byte(bytes[pos])
+}
+
+/// Compare the ASCII keyword `kw` against `bytes[pos..pos+kw.len()]`.
+fn keyword_matches_at(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
+    bytes
+        .get(pos..pos + kw.len())
+        .is_some_and(|slice| slice == kw)
+}
+
+/// Parse a `mod` path after the keyword: one or more identifier segments
+/// joined by `::`. Returns the joined path and the index of the next
+/// significant token (the opening `{` of a module body or the `;` of a
+/// declaration).
+fn parse_mod_path(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let n = bytes.len();
+    let mut pos = skip_trivia(bytes, start);
+    let mut segments: Vec<String> = Vec::new();
+    loop {
+        let seg_start = pos;
+        while pos < n && is_ident_continue_byte(bytes[pos]) {
+            pos += 1;
+        }
+        if pos == seg_start {
+            return None;
+        }
+        segments.push(String::from_utf8_lossy(&bytes[seg_start..pos]).into_owned());
+        pos = skip_trivia(bytes, pos);
+        if pos + 1 < n && bytes[pos] == b':' && bytes[pos + 1] == b':' {
+            pos += 2;
+            pos = skip_trivia(bytes, pos);
+            continue;
+        }
+        break;
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some((segments.join("::"), pos))
 }
 
 /// Compact an inner-attribute source slice (`#![...]`): drop all whitespace
@@ -1036,34 +1230,176 @@ pub struct TouchedEntry {
 /// `+++ /dev/null` header (a pure deletion) produces no entry. Malformed
 /// hunk headers or range specs are an [`Err`] so the caller fails closed
 /// (CLI exit 2) instead of auditing an incomplete touched set.
+///
+/// Codex R2 finding 7: the parser is an explicit hunk state machine. The
+/// remaining old/new line counts come from each `@@ -old[,n] +new[,n] @@`
+/// header (a omitted count defaults to 1; `\ No newline at end of file`
+/// consumes nothing; `-`/`+` lines decrement one side and context lines
+/// decrement both). `diff --git` / `--- ` / `+++ ` headers are recognized
+/// ONLY while no hunk body is active (`old_remaining == 0 &&
+/// new_remaining == 0`), so a hunk body line that renders as
+/// `+++ b/fake.rs` (an added Rust line `++ b/fake.rs`) can never be
+/// mistaken for a file header.
 pub fn parse_touched_diff(bytes: &[u8]) -> Result<Vec<TouchedEntry>, String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|err| format!("touched diff is not valid UTF-8: {err}"))?;
     let mut entries: Vec<TouchedEntry> = Vec::new();
     let mut path: Option<String> = None;
     let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut counts = HunkCounts::IDLE;
 
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.starts_with("diff --git ") {
-            push_touched_entry(&mut path, &mut ranges, &mut entries);
-            path = None;
-            ranges.clear();
-        } else if let Some(rest) = line.strip_prefix("+++ ") {
-            push_touched_entry(&mut path, &mut ranges, &mut entries);
-            ranges.clear();
-            path = parse_diff_target_path(rest)?;
-        } else if line.starts_with("@@") {
-            if path.is_none() {
-                continue;
-            }
-            if let Some(range) = parse_hunk_new_range(line)? {
+
+        if line.starts_with("@@") {
+            let hunk = parse_hunk_header(line)?;
+            // Hunk headers belong to the current `+++` target. With no
+            // target (e.g. a `+++ /dev/null` deletion) the counts are still
+            // tracked so body lines are classified, but no range is kept.
+            counts = HunkCounts {
+                old_remaining: hunk.old_count,
+                new_remaining: hunk.new_count,
+            };
+            if path.is_some()
+                && let Some(range) = hunk.new_range
+            {
                 ranges.push(range);
             }
+            continue;
+        }
+
+        if counts.is_idle() {
+            if line.starts_with("diff --git ") {
+                push_touched_entry(&mut path, &mut ranges, &mut entries);
+                path = None;
+                ranges.clear();
+                counts = HunkCounts::IDLE;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("+++ ") {
+                push_touched_entry(&mut path, &mut ranges, &mut entries);
+                ranges.clear();
+                path = parse_diff_target_path(rest)?;
+                counts = HunkCounts::IDLE;
+                continue;
+            }
+            if line.starts_with("--- ") {
+                // The old-side header names the pre-image; the candidate
+                // target comes from `+++ `. Accepted only between hunks.
+                continue;
+            }
+        }
+
+        // Inside a hunk body (or pre-hunk metadata such as `index ..`):
+        // count the line toward the hunk's remaining totals. Counts are
+        // saturating so a synthetic/short fixture cannot underflow; real
+        // `git diff` bodies always match the header counts exactly.
+        if line.starts_with("\\ No newline") {
+            continue;
+        }
+        match line.as_bytes().first() {
+            Some(b' ') => {
+                counts.consume_old();
+                counts.consume_new();
+            }
+            Some(b'-') => counts.consume_old(),
+            Some(b'+') => counts.consume_new(),
+            _ => {}
         }
     }
     push_touched_entry(&mut path, &mut ranges, &mut entries);
     Ok(entries)
+}
+
+/// Remaining body lines for the hunk currently being parsed.
+#[derive(Debug, Clone, Copy)]
+struct HunkCounts {
+    old_remaining: usize,
+    new_remaining: usize,
+}
+
+impl HunkCounts {
+    const IDLE: Self = Self {
+        old_remaining: 0,
+        new_remaining: 0,
+    };
+
+    fn is_idle(self) -> bool {
+        self.old_remaining == 0 && self.new_remaining == 0
+    }
+
+    fn consume_old(&mut self) {
+        self.old_remaining = self.old_remaining.saturating_sub(1);
+    }
+
+    fn consume_new(&mut self) {
+        self.new_remaining = self.new_remaining.saturating_sub(1);
+    }
+}
+
+/// Parsed `@@ -old[,count] +new[,count] @@` header.
+struct HunkHeader {
+    old_count: usize,
+    new_count: usize,
+    /// Inclusive 1-based new-side range, `None` for a zero-count deletion.
+    new_range: Option<(usize, usize)>,
+}
+
+/// Parse both range specs of a unified-diff hunk header and the new-side
+/// inclusive range. Omitted counts default to 1.
+fn parse_hunk_header(line: &str) -> Result<HunkHeader, String> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let at = tokens
+        .iter()
+        .position(|token| *token == "@@")
+        .ok_or_else(|| format!("malformed hunk header (no @@): {line:?}"))?;
+    let old_token = tokens
+        .get(at + 1)
+        .ok_or_else(|| format!("malformed hunk header (missing old range): {line:?}"))?;
+    let new_token = tokens
+        .get(at + 2)
+        .ok_or_else(|| format!("malformed hunk header (missing new range): {line:?}"))?;
+    let old_spec = old_token
+        .strip_prefix('-')
+        .ok_or_else(|| format!("malformed hunk old range `{old_token}` in {line:?}"))?;
+    let new_spec = new_token
+        .strip_prefix('+')
+        .ok_or_else(|| format!("malformed hunk new range `{new_token}` in {line:?}"))?;
+    let (_old_start, old_count) = parse_hunk_range_spec(old_spec, line, "old")?;
+    let (new_start, new_count) = parse_hunk_range_spec(new_spec, line, "new")?;
+    let new_range = if new_count == 0 {
+        None
+    } else {
+        if new_start == 0 {
+            return Err(format!(
+                "hunk new range starts at 0 with count {new_count} in {line:?}"
+            ));
+        }
+        Some((new_start, new_start + new_count - 1))
+    };
+    Ok(HunkHeader {
+        old_count,
+        new_count,
+        new_range,
+    })
+}
+
+/// Parse a `start[,count]` hunk range spec; an omitted count means 1.
+fn parse_hunk_range_spec(spec: &str, line: &str, side: &str) -> Result<(usize, usize), String> {
+    let (start_s, count_s) = match spec.split_once(',') {
+        Some((start, count)) => (start, Some(count)),
+        None => (spec, None),
+    };
+    let start = start_s
+        .parse::<usize>()
+        .map_err(|_| format!("bad hunk {side} start `{start_s}` in {line:?}"))?;
+    let count = match count_s {
+        Some(count_s) => count_s
+            .parse::<usize>()
+            .map_err(|_| format!("bad hunk {side} count `{count_s}` in {line:?}"))?,
+        None => 1,
+    };
+    Ok((start, count))
 }
 
 fn push_touched_entry(
@@ -1111,7 +1447,13 @@ fn parse_diff_target_path(rest: &str) -> Result<Option<String>, String> {
         String::from_utf8(decoded_bytes)
             .map_err(|err| format!("C-quoted diff path is not valid UTF-8: {err}"))?
     } else {
-        rest.to_string()
+        // Unquoted header payload. A tab terminates the path in some diff
+        // producers and may be followed by an optional timestamp/delimiter;
+        // Git C-quotes any path that itself contains a tab even with
+        // core.quotePath=false, so splitting at the first tab cannot cut a
+        // real unquoted path.
+        let path_part = rest.split('\t').next().unwrap_or(rest);
+        path_part.to_string()
     };
     // The gate passes --dst-prefix=b/; strip exactly that prefix. A real
     // directory named `b` at the repo root is indistinguishable in the raw
@@ -1204,45 +1546,6 @@ pub fn decode_git_c_quoted(inner: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Parse the new-side range of one unified-diff hunk header:
-/// `@@ -old[,count] +new[,count] @@ [context]`. Returns `Ok(None)` when the
-/// new-side count is zero (a pure deletion hunk contributes no lines).
-fn parse_hunk_new_range(line: &str) -> Result<Option<(usize, usize)>, String> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    let at = tokens
-        .iter()
-        .position(|token| *token == "@@")
-        .ok_or_else(|| format!("malformed hunk header (no @@): {line:?}"))?;
-    let new_token = tokens
-        .get(at + 2)
-        .ok_or_else(|| format!("malformed hunk header (missing new range): {line:?}"))?;
-    let spec = new_token
-        .strip_prefix('+')
-        .ok_or_else(|| format!("malformed hunk new range `{new_token}` in {line:?}"))?;
-    let (start_s, count_s) = match spec.split_once(',') {
-        Some((start, count)) => (start, Some(count)),
-        None => (spec, None),
-    };
-    let start = start_s
-        .parse::<usize>()
-        .map_err(|_| format!("bad hunk new start `{start_s}` in {line:?}"))?;
-    let count = match count_s {
-        Some(count_s) => count_s
-            .parse::<usize>()
-            .map_err(|_| format!("bad hunk new count `{count_s}` in {line:?}"))?,
-        None => 1,
-    };
-    if count == 0 {
-        return Ok(None);
-    }
-    if start == 0 {
-        return Err(format!(
-            "hunk new range starts at 0 with count {count} in {line:?}"
-        ));
-    }
-    Ok(Some((start, start + count - 1)))
-}
-
 /// Parse the strict TSV touched-rust protocol: each non-empty line is
 /// `<rel-path>\t<s-e> [<s-e> ...]` with inclusive 1-based ranges and
 /// `start >= 1`, `end >= start`. Any malformed line is an [`Err`].
@@ -1296,11 +1599,30 @@ pub fn parse_touched_tsv(text: &str) -> Result<Vec<TouchedEntry>, String> {
 
 /// Lexically confine a candidate-relative path inside `root`. Rejects empty
 /// paths, NUL/CR/LF control bytes, absolute paths (Unix `RootDir` or Windows
-/// `Prefix`), and any `ParentDir` (`..`) component. `CurDir` (`.`) and
-/// `Normal` components are joined verbatim. The returned path is not
-/// canonicalized: the caller uses [`fs::symlink_metadata`] so a symlink is
-/// never followed.
+/// `Prefix`), any `ParentDir` (`..`) component, AND any `CurDir` (`.`)
+/// component (Codex R2 finding 8: every component must be a plain normal
+/// segment so the fd-walking opener can address each one by name). The
+/// returned path is a lexical join only; [`open_confined_regular_file`]
+/// performs the symlink-safe component walk and returns the verified handle.
 pub fn confine_relative(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let components = normal_relative_components(rel)?;
+    let mut joined = PathBuf::from(root);
+    for part in components {
+        joined.push(part);
+    }
+    Ok(joined)
+}
+
+/// Validate `rel` and return its normal path components as owned strings.
+/// Every raw `/`-separated segment must be a plain file-name component:
+/// empty segments (leading `/` = absolute, `//`, trailing `/`), `.`
+/// (`CurDir`) and `..` (`ParentDir`) are rejected fail-closed. The split is
+/// done on the raw string rather than via [`Path::components`] because that
+/// iterator silently drops inner `.` segments (`src/./lib.rs` would look
+/// like `src/lib.rs`), which would defeat the no-follow component walk.
+/// The gate runs on Linux where `/` is the only path separator; a backslash
+/// is a legal file-name byte and is kept as part of a component.
+fn normal_relative_components(rel: &str) -> Result<Vec<String>, String> {
     if rel.is_empty() {
         return Err("touched path is empty".to_string());
     }
@@ -1310,19 +1632,191 @@ pub fn confine_relative(root: &Path, rel: &str) -> Result<PathBuf, String> {
             rel.escape_debug()
         ));
     }
-    let mut joined = PathBuf::from(root);
-    for component in Path::new(rel).components() {
-        match component {
-            std::path::Component::Normal(part) => joined.push(part),
-            std::path::Component::CurDir => {}
-            std::path::Component::RootDir
-            | std::path::Component::Prefix(_)
-            | std::path::Component::ParentDir => {
-                return Err(format!("touched path `{rel}` escapes the candidate root"));
+    let mut parts = Vec::new();
+    for segment in rel.split('/') {
+        if segment.is_empty() {
+            return Err(format!(
+                "touched path `{rel}` has an empty path segment (absolute, doubled or trailing slash)"
+            ));
+        }
+        if segment == "." {
+            return Err(format!(
+                "touched path `{rel}` contains a `.` component; only normal components are allowed"
+            ));
+        }
+        if segment == ".." {
+            return Err(format!("touched path `{rel}` escapes the candidate root"));
+        }
+        parts.push(segment.to_string());
+    }
+    if parts.is_empty() {
+        return Err(format!("touched path `{rel}` has no normal component"));
+    }
+    Ok(parts)
+}
+
+/// Open `rel` beneath `root` through a component-wise walk that never follows
+/// a symbolic link at any level, and return the opened handle after verifying
+/// it is a regular file. The caller reads source bytes from this exact `File`
+/// so the path is never re-resolved (Codex R2 finding 8).
+fn open_confined_regular_file(root: &Path, rel: &str) -> Result<File, String> {
+    let parts = normal_relative_components(rel)?;
+    #[cfg(target_os = "linux")]
+    {
+        open_confined_linux(root, &parts, rel)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        open_confined_portable(root, &parts, rel)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_open_flags {
+    //! Raw Linux `fcntl.h` flag values per target architecture. `spawn-gate`
+    //! has no `libc`/`rustix` dependency and must not add one (R2 finding 8).
+    //! Values cross-checked against `linux-raw-sys` 0.12 and the kernel UAPI
+    //! (`python3 -c 'import os; ...'` on the x86_64 build host).
+    #[cfg(target_arch = "x86_64")]
+    pub const O_DIRECTORY: i32 = 0o200_000; // 0x10000
+    #[cfg(target_arch = "x86_64")]
+    pub const O_NOFOLLOW: i32 = 0o400_000; // 0x20000
+    #[cfg(target_arch = "aarch64")]
+    pub const O_DIRECTORY: i32 = 0o40_000; // 0x4000
+    #[cfg(target_arch = "aarch64")]
+    pub const O_NOFOLLOW: i32 = 0o100_000; // 0x8000
+    // O_CLOEXEC is 0o2000000 (0x80000) on every Linux architecture.
+    pub const O_CLOEXEC: i32 = 0o2_000_000;
+}
+
+/// Linux opener: open the root directory, then address each component through
+/// `/proc/self/fd/<parent-fd>/<component>` with `O_NOFOLLOW` (and
+/// `O_DIRECTORY` for intermediate directories). The final leaf is opened
+/// with `O_NOFOLLOW` only and then `fstat`-verified as a regular file.
+#[cfg(target_os = "linux")]
+fn open_confined_linux(root: &Path, parts: &[String], rel: &str) -> Result<File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let flags = linux_open_flags::O_DIRECTORY | linux_open_flags::O_CLOEXEC;
+    let mut parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(root)
+        .map_err(|err| {
+            format!(
+                "touched file `{rel}`: cannot open candidate root `{}`: {err}",
+                root.display()
+            )
+        })?;
+
+    let last = parts.len() - 1;
+    for (idx, component) in parts.iter().enumerate() {
+        let proc_path = format!("/proc/self/fd/{}/{component}", fd_of(&parent));
+        let is_leaf = idx == last;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        let extra = if is_leaf {
+            linux_open_flags::O_NOFOLLOW | linux_open_flags::O_CLOEXEC
+        } else {
+            linux_open_flags::O_NOFOLLOW
+                | linux_open_flags::O_DIRECTORY
+                | linux_open_flags::O_CLOEXEC
+        };
+        options.custom_flags(extra);
+        let opened = options.open(&proc_path).map_err(|err| {
+            format!("touched file `{rel}`: confined open failed at component `{component}`: {err}")
+        })?;
+        if is_leaf {
+            let metadata = opened
+                .metadata()
+                .map_err(|err| format!("touched file `{rel}`: cannot fstat opened leaf: {err}"))?;
+            if !metadata.file_type().is_file() {
+                return Err(format!(
+                    "touched path `{rel}` is not a regular file (opened via a no-follow walk)"
+                ));
             }
+            return Ok(opened);
+        }
+        parent = opened;
+    }
+    unreachable!("parts is non-empty by normal_relative_components")
+}
+
+/// Return the raw file descriptor of an open [`File`] for `/proc/self/fd`
+/// path construction.
+#[cfg(target_os = "linux")]
+fn fd_of(file: &File) -> std::os::unix::io::RawFd {
+    use std::os::unix::io::AsRawFd;
+    file.as_raw_fd()
+}
+
+/// Non-Linux Unix / portable fallback: lstat every prefix component and reject
+/// any symlink or non-directory intermediate; open the leaf with `O_NOFOLLOW`
+/// where available and verify the handle is a regular file whose `dev`/`ino`
+/// matches the lstat of the lexical leaf.
+#[cfg(not(target_os = "linux"))]
+fn open_confined_portable(root: &Path, parts: &[String], rel: &str) -> Result<File, String> {
+    let mut prefix = PathBuf::from(root);
+    let last = parts.len() - 1;
+    for (idx, component) in parts.iter().enumerate() {
+        prefix.push(component);
+        let meta = fs::symlink_metadata(&prefix).map_err(|err| {
+            format!("touched file `{rel}`: path component `{component}` is not accessible: {err}")
+        })?;
+        if idx < last {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "touched path `{rel}` traverses a non-directory or symlinked component `{component}`"
+                ));
+            }
+        } else if meta.file_type().is_symlink() {
+            return Err(format!(
+                "touched path `{rel}` is a symlink; symlinks are not accepted"
+            ));
         }
     }
-    Ok(joined)
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // macOS has no O_DIRECTORY; O_NOFOLLOW (0x100) and O_CLOEXEC
+        // (0x0100_0000) are the Darwin values. Other Unix targets use the
+        // generic values via the same cfg chain where known; the lstat walk
+        // above is the primary confinement guarantee.
+        #[cfg(target_os = "macos")]
+        let flags = 0x0000_0100 | 0x0100_0000; // O_NOFOLLOW | O_CLOEXEC
+        #[cfg(not(target_os = "macos"))]
+        let flags = 0o400_000 | 0o2_000_000; // O_NOFOLLOW | O_CLOEXEC (generic)
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(&prefix)
+            .map_err(|err| format!("touched file `{rel}`: open failed: {err}"))?;
+        let metadata = file
+            .metadata()
+            .map_err(|err| format!("touched file `{rel}`: cannot fstat: {err}"))?;
+        if !metadata.file_type().is_file() {
+            return Err(format!("touched path `{rel}` is not a regular file"));
+        }
+        let lstat = fs::symlink_metadata(&prefix)
+            .map_err(|err| format!("touched file `{rel}`: lstat failed: {err}"))?;
+        use std::os::unix::fs::MetadataExt;
+        if metadata.dev() != lstat.dev() || metadata.ino() != lstat.ino() {
+            return Err(format!(
+                "touched path `{rel}`: opened file identity disagrees with lstat"
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let file = File::open(&prefix)
+            .map_err(|err| format!("touched file `{rel}`: open failed: {err}"))?;
+        if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
+            return Err(format!("touched path `{rel}` is not a regular file"));
+        }
+        Ok(file)
+    }
 }
 
 /// Confine and audit every touched entry under `root`, aggregating the exact
@@ -1338,21 +1832,13 @@ pub fn audit_touched_entries(
     let mut ast_failures: Vec<Diagnostic> = Vec::new();
 
     for entry in entries {
-        let full_path = confine_relative(root, &entry.rel_path)?;
-        let metadata = fs::symlink_metadata(&full_path).map_err(|err| {
-            format!(
-                "touched file `{}` is not accessible under the candidate root: {err}",
-                entry.rel_path
-            )
-        })?;
-        if !metadata.file_type().is_file() {
-            return Err(format!(
-                "touched path `{}` is not a regular file",
-                entry.rel_path
-            ));
-        }
-        let source = fs::read_to_string(&full_path)
-            .map_err(|err| format!("cannot read `{}`: {err}", full_path.display()))?;
+        // Component-wise no-follow open: a symlinked intermediate directory
+        // (or leaf) fails here, and the source is read from the verified
+        // descriptor rather than re-resolving the path.
+        let mut file = open_confined_regular_file(root, &entry.rel_path)?;
+        let mut source = String::new();
+        file.read_to_string(&mut source)
+            .map_err(|err| format!("cannot read touched file `{}`: {err}", entry.rel_path))?;
         for diag in audit_rust_tests_in_ranges(&entry.rel_path, &source, &entry.ranges) {
             if diag.severity != Severity::Error {
                 continue;
@@ -1599,6 +2085,124 @@ mod lexer_tests {
     }
 
     #[test]
+    fn inner_attr_accepts_trivia_between_hash_bang_and_bracket() {
+        // Codex R2 finding 6: whitespace and comments are legal trivia between
+        // `#`/`!`/`[`; the lexer must not require adjacent `#!` / `![`.
+        let spaced = "# ! [allow(dead_code)]\n";
+        assert_eq!(
+            extract_inner_attrs(spaced),
+            vec!["#![allow(dead_code)]".to_string()],
+            "spaces around the inner-attr punctuation must normalize"
+        );
+
+        let commented = "#/*c*/!\n[allow(dead_code)]\n";
+        assert_eq!(
+            extract_inner_attrs(commented),
+            vec!["#![allow(dead_code)]".to_string()],
+            "block comment + newline between #/!/[ must normalize"
+        );
+
+        let line_comment = "# // x\n! // y\n[allow(unused_variables)]\n";
+        assert_eq!(
+            extract_inner_attrs(line_comment),
+            vec!["#![allow(unused_variables)]".to_string()],
+            "line comments and newlines between punctuation must normalize"
+        );
+
+        // A `#` followed by trivia but NOT `!`/`[` is ordinary code and must
+        // not panic or produce a phantom attribute.
+        let ordinary = "let x = 1;\n#\n";
+        assert!(extract_inner_attrs(ordinary).is_empty());
+    }
+
+    #[test]
+    fn scoped_inner_attrs_track_module_paths_and_anonymous_blocks() {
+        let src = "#![allow(root_lint)]\n\
+                   mod a {\n\
+                   #![allow(in_mod_a)]\n\
+                   mod b {\n\
+                   #![deny(in_mod_a_b)]\n\
+                   }\n\
+                   }\n\
+                   fn f() {\n\
+                   #![allow(in_function_block)]\n\
+                   }\n";
+        let scoped = extract_scoped_inner_attrs(src);
+        assert_eq!(
+            scoped,
+            vec![
+                ("<crate>".to_string(), "#![allow(root_lint)]".to_string()),
+                ("mod a".to_string(), "#![allow(in_mod_a)]".to_string()),
+                ("mod a::b".to_string(), "#![deny(in_mod_a_b)]".to_string()),
+                (
+                    "block#1".to_string(),
+                    "#![allow(in_function_block)]".to_string()
+                ),
+            ],
+            "scope tracker must compose nested module paths and number \
+             non-module braces: {scoped:?}"
+        );
+    }
+
+    #[test]
+    fn scope_tracker_ignores_braces_in_comments_and_literals() {
+        let src = "#![allow(root)]\n\
+                   // comment with { brace }\n\
+                   /* block { nested } */\n\
+                   const S: &str = \"{ not a scope }\";\n\
+                   const R: &str = r#\"{ raw }\"#;\n\
+                   mod m {\n\
+                   #![allow(in_m)]\n\
+                   let _c = '{';\n\
+                   }\n";
+        let scoped = extract_scoped_inner_attrs(src);
+        assert_eq!(
+            scoped,
+            vec![
+                ("<crate>".to_string(), "#![allow(root)]".to_string()),
+                ("mod m".to_string(), "#![allow(in_m)]".to_string()),
+            ],
+            "braces in comments/literals/char literals must not move scope: {scoped:?}"
+        );
+    }
+
+    #[test]
+    fn crate_lint_diff_keys_detect_attr_moves_between_scopes() {
+        // Codex R2 finding 6: moving an inner lint attr between modules or
+        // between a module and the crate root changes the scoped key, so the
+        // base/candidate set diff sees both the disappearance and the new
+        // relaxation.
+        let base_mod_a = "mod a {\n#![allow(dead_code)]\n}\n";
+        let cand_mod_b = "mod b {\n#![allow(dead_code)]\n}\n";
+        let cand_root = "#![allow(dead_code)]\nmod a {}\n";
+
+        let mut base = BTreeSet::new();
+        extract_crate_lints_into("src/lib.rs", base_mod_a, &mut base);
+        let mut moved_b = BTreeSet::new();
+        extract_crate_lints_into("src/lib.rs", cand_mod_b, &mut moved_b);
+        assert_ne!(base, moved_b);
+        let new_key = moved_b
+            .difference(&base)
+            .next()
+            .expect("candidate-only key");
+        let (rel, scope, attr) = parse_lint_key(new_key).expect("3-part key");
+        assert_eq!(rel, "src/lib.rs");
+        assert_eq!(scope, "mod b");
+        assert_eq!(attr, "#![allow(dead_code)]");
+
+        let mut root = BTreeSet::new();
+        extract_crate_lints_into("src/lib.rs", cand_root, &mut root);
+        let root_key = root.difference(&base).next().expect("root move key");
+        let (_, scope, _) = parse_lint_key(root_key).expect("3-part key");
+        assert_eq!(scope, "<crate>");
+
+        // Same scope + same compact attr is still a stable match.
+        let mut same = BTreeSet::new();
+        extract_crate_lints_into("src/lib.rs", base_mod_a, &mut same);
+        assert!(base == same);
+    }
+
+    #[test]
     fn build_key_detection_is_structural() {
         let parse = |s: &str| toml::from_str::<toml::Table>(s).expect("valid TOML");
         assert!(table_contains_build_key(&parse(
@@ -1750,8 +2354,14 @@ mod diff_audit_tests {
         assert!(confine_relative(root, "a\0b").is_err());
         assert!(confine_relative(root, "a\rb").is_err());
         assert!(confine_relative(root, "a\nb").is_err());
-        let ok = confine_relative(root, "./src/./lib.rs").unwrap();
-        assert_eq!(ok, root.join("src/lib.rs"));
+        // Codex R2 finding 8: every path component must be a normal
+        // component; `.` (CurDir) is rejected rather than normalized away.
+        assert!(
+            confine_relative(root, "./src/./lib.rs").is_err(),
+            "`.` components must be rejected fail-closed"
+        );
+        assert!(confine_relative(root, "src/./lib.rs").is_err());
+        assert!(confine_relative(root, "src/../lib.rs").is_err());
     }
 
     #[test]
@@ -1857,20 +2467,257 @@ mod diff_audit_tests {
     }
 
     #[test]
+    fn audit_rejects_symlinked_intermediate_directory_escape() {
+        // Codex R2 finding 8: a regular file reached through a symlinked
+        // intermediate directory under the candidate root must be rejected
+        // by the component-wise no-follow open (never read outside).
+        let root = scratch("symlink-intermediate");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("secret.rs");
+        fs::write(&outside_file, "pub fn secret() {}\n").unwrap();
+
+        let candidate = root.join("candidate");
+        fs::create_dir_all(&candidate).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, candidate.join("sub_link")).unwrap();
+            let escaped = vec![TouchedEntry {
+                rel_path: "sub_link/secret.rs".to_string(),
+                ranges: vec![(1, 1)],
+            }];
+            assert!(
+                audit_touched_entries(&candidate, &escaped).is_err(),
+                "a symlinked intermediate directory must fail closed"
+            );
+            assert!(
+                open_confined_regular_file(&candidate, "sub_link/secret.rs").is_err(),
+                "the fd walk must refuse the symlinked component"
+            );
+            // The escape target really exists on disk — the rejection is the
+            // gate's confinement, not a missing file.
+            assert!(outside_file.exists());
+
+            // Positive control: a real intermediate directory and regular
+            // leaf open and read through the verified descriptor.
+            fs::create_dir_all(candidate.join("src")).unwrap();
+            let ok_file = candidate.join("src/ok.rs");
+            fs::write(&ok_file, "pub fn ok() {}\n").unwrap();
+            let mut opened =
+                open_confined_regular_file(&candidate, "src/ok.rs").expect("real path opens");
+            let mut buf = String::new();
+            std::io::Read::read_to_string(&mut opened, &mut buf).unwrap();
+            assert!(buf.contains("pub fn ok"), "read from verified fd: {buf}");
+            let ok_entry = vec![TouchedEntry {
+                rel_path: "src/ok.rs".to_string(),
+                ranges: vec![(1, 1)],
+            }];
+            assert!(
+                audit_touched_entries(&candidate, &ok_entry).is_ok(),
+                "a genuine in-root file audits fine"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(confine_relative(&candidate, "sub_link/../secret.rs").is_err());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unquoted_diff_header_trailing_tab_timestamp_is_stripped() {
+        // Codex R2 finding 7: an unquoted `+++` payload may carry a tab
+        // delimiter and optional timestamp after the path.
+        let parsed =
+            parse_diff_target_path("b/src/space name.rs\t1733400000 1234").expect("header parses");
+        assert_eq!(parsed.as_deref(), Some("src/space name.rs"));
+        let tab_only = parse_diff_target_path("b/src/x.rs\t").expect("header parses");
+        assert_eq!(tab_only.as_deref(), Some("src/x.rs"));
+        // A quoted path ends at its closing quote; trailing tab junk is ignored.
+        let quoted = parse_diff_target_path("\"b/src/ta\\tb.rs\"\t1733").expect("header parses");
+        assert_eq!(quoted.as_deref(), Some("src/ta\tb.rs"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parse_touched_diff_real_git_subprocess_spaces_quotes_and_spoof() {
+        // Codex R2 finding 7: drive a REAL `git diff -U0` in a temp repo with
+        // (a) a path containing spaces, (b) paths containing quote/backslash
+        // (Git C-quotes them even with core.quotePath=false), and (c) an
+        // added block-comment line `++ b/fake.rs` whose raw diff body line is
+        // `+++ b/fake.rs` — the parser must keep it as a hunk body line and
+        // must not invent a `fake.rs` entry or corrupt the real ranges.
+        let dir = scratch("real-git-u0");
+        // The mandated test environment puts the N252 toolchain git 2.52 on
+        // PATH first; system git 2.20 also supports every flag used here.
+        let git = "git";
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new(git)
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_PAGER", "cat")
+                .env("PAGER", "cat")
+                .output()
+                .expect("git subprocess spawns");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "t"]);
+        run_git(&["config", "user.email", "t@localhost"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        fs::write(dir.join("base.rs"), "fn base() {}\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-qm", "base"]);
+        let base_sha = String::from_utf8(run_git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        fs::create_dir_all(dir.join("dir with space")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("dir with space/mod.rs"),
+            "pub fn spaced() {\n    let x = 1;\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/quote\"x.rs"), "pub fn quoted() {}\n").unwrap();
+        fs::write(dir.join("src/back\\slash.rs"), "pub fn backslash() {}\n").unwrap();
+        // The spoof line is a real Rust block-comment line; as an added line
+        // in a new file Git prefixes it with `+`, yielding `+++ b/fake.rs`.
+        fs::write(
+            dir.join("src/spoof.rs"),
+            "fn spoof_marker() {}\n/*\n++ b/fake.rs\n*/\n",
+        )
+        .unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-qm", "candidate"]);
+
+        // Mirror scripts/rsi/gate.sh's exact touched-diff invocation.
+        let diff = std::process::Command::new(git)
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "-U0",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                &base_sha,
+                "HEAD",
+                "--",
+                "*.rs",
+            ])
+            .current_dir(&dir)
+            .env("GIT_PAGER", "cat")
+            .env("PAGER", "cat")
+            .output()
+            .expect("git diff subprocess spawns");
+        assert!(
+            diff.status.success(),
+            "git diff failed: {}",
+            String::from_utf8_lossy(&diff.stderr)
+        );
+        let raw = String::from_utf8_lossy(&diff.stdout);
+        assert!(
+            raw.contains("+++ b/fake.rs"),
+            "the fixture must place the spoof header-shaped line in the hunk body:\n{raw}"
+        );
+
+        let entries = parse_touched_diff(&diff.stdout).expect("real git diff parses");
+        let paths: Vec<&str> = entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert!(
+            paths.contains(&"dir with space/mod.rs"),
+            "space path decoded: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"src/quote\"x.rs"),
+            "quote path decoded: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"src/back\\slash.rs"),
+            "backslash path decoded: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"src/spoof.rs"),
+            "the real spoof file is an entry: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"fake.rs"),
+            "the hunk-body `+++ b/fake.rs` must not create a fake entry: {paths:?}"
+        );
+        let spoof = entries
+            .iter()
+            .find(|e| e.rel_path == "src/spoof.rs")
+            .expect("spoof entry");
+        assert_eq!(
+            spoof.ranges,
+            vec![(1, 4)],
+            "spoof ranges: {:?}",
+            spoof.ranges
+        );
+        let spaced = entries
+            .iter()
+            .find(|e| e.rel_path == "dir with space/mod.rs")
+            .expect("space entry");
+        assert_eq!(
+            spaced.ranges,
+            vec![(1, 3)],
+            "space ranges: {:?}",
+            spaced.ranges
+        );
+
+        // The parsed entries survive the real confinement + AST audit over
+        // the checked-out candidate tree (all fixtures are benign Rust).
+        let audit = audit_touched_entries(&dir, &entries).expect("audit fails closed cleanly");
+        assert!(
+            audit.is_none(),
+            "benign real-git fixtures must pass: {audit:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn lint_projections_are_structurally_equal_across_spellings() {
         let dir = scratch("toml-spell");
+        // Codex R2 finding 5: only ROOT-level `lints` is a Cargo lint
+        // configuration. The positive spellings therefore place the lints
+        // key BEFORE any table header (dotted/inline root keys) or use a
+        // root-absolute `[lints]` table header.
         let cases = [
             (
                 "a",
-                "[\"package\"]\nname = \"a\"\n[lints]\nworkspace = true\n",
+                "[lints]\nworkspace = true\n\n[\"package\"]\nname = \"a\"\n",
             ),
-            ("b", "[package]\nname = \"b\"\nlints.workspace = true\n"),
+            ("b", "lints.workspace = true\n\n[package]\nname = \"b\"\n"),
             (
                 "c",
-                "[package]\nname = \"c\"\nlints = { workspace = true }\n",
+                "lints = { workspace = true }\n\n[package]\nname = \"c\"\n",
             ),
         ];
         for (name, manifest) in cases {
+            let sub = dir.join(name);
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("Cargo.toml"), manifest).unwrap();
+        }
+        // Package-scoped `lints` keys are NOT root lint configuration:
+        // dotted and inline spellings nested under `[package]` must project
+        // no root `lints` value and must not count as workspace inheritance.
+        let negatives = [
+            ("d", "[package]\nname = \"d\"\nlints.workspace = true\n"),
+            (
+                "e",
+                "[package]\nname = \"e\"\nlints = { workspace = true }\n",
+            ),
+        ];
+        for (name, manifest) in negatives {
             let sub = dir.join(name);
             fs::create_dir_all(&sub).unwrap();
             fs::write(sub.join("Cargo.toml"), manifest).unwrap();
@@ -1907,6 +2754,21 @@ mod diff_audit_tests {
         assert!(is_pure_workspace_inheritance(b));
         assert!(is_pure_workspace_inheritance(c));
 
+        for name in ["d", "e"] {
+            let key = format!("./{name}/Cargo.toml");
+            let cfg = &collection.configs[&key];
+            assert!(cfg.has_package, "{name} still has a package table");
+            assert!(
+                cfg.lints.is_none(),
+                "package-scoped lints must not be projected as root lints for {name}: {:?}",
+                cfg.lints
+            );
+            assert!(
+                !is_pure_workspace_inheritance(cfg),
+                "package-scoped lints is not workspace inheritance for {name}"
+            );
+        }
+
         let ws_cfg = &collection.configs["./wsroot/Cargo.toml"];
         assert!(
             !ws_cfg.has_package,
@@ -1933,11 +2795,14 @@ mod diff_audit_tests {
         let base_toml = "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\
                          [lints]\nworkspace = true\n";
         fs::write(base.join("Cargo.toml"), base_toml).unwrap();
-        // Candidate only re-spells the same inheritance projection.
+        // Candidate only re-spells the same inheritance projection: the
+        // dotted root key must appear BEFORE any table header (Codex R2
+        // finding 5 — a `lints.workspace` key after `[package]` is
+        // package-scoped and ignored by Cargo).
         fs::write(
             cand_ok.join("Cargo.toml"),
-            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\
-             lints.workspace = true\n",
+            "lints.workspace = true\n\
+             [package]\nname = \"root\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
         let ok_input = StaticCheckInput {
@@ -2056,22 +2921,64 @@ mod diff_audit_tests {
             run_static_checks(StaticCheckStage::LintsAndTests, &input)
         };
 
-        // Dotted key spelling placed after [package] (TOML-scoped under
-        // package) still normalizes to pure workspace inheritance.
+        // Dotted key spelling at the ROOT (before any table header)
+        // normalizes to pure workspace inheritance.
+        fs::write(
+            kdf.join("Cargo.toml"),
+            "lints.workspace=true\n\
+             [package]\nname = \"kdf\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(run().unwrap(), None, "root dotted spelling must inherit");
+
+        // Inline table spelling at the root with arbitrary spacing likewise.
+        fs::write(
+            kdf.join("Cargo.toml"),
+            "lints = {  workspace =true }\n\
+             [package]\nname = \"kdf\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(run().unwrap(), None, "root inline spelling must inherit");
+
+        // A dotted `lints.workspace` key placed AFTER `[package]` is
+        // package-scoped: Cargo ignores it as a lint configuration, so the
+        // new crate fails the root-inheritance obligation (Codex R2 f5).
         fs::write(
             kdf.join("Cargo.toml"),
             "[package]\nname = \"kdf\"\nversion = \"0.1.0\"\n\nlints.workspace=true\n",
         )
         .unwrap();
-        assert_eq!(run().unwrap(), None, "dotted spelling must inherit");
+        let rej = run()
+            .unwrap()
+            .expect("package-scoped dotted lints must reject");
+        assert!(
+            rej.reason
+                .contains("crate crates/kdf is new and lacks `[lints] workspace = true`"),
+            "reason: {}",
+            rej.reason
+        );
+        assert!(
+            rej.stdout_lines[0].contains("./crates/kdf/Cargo.toml"),
+            "stdout: {:?}",
+            rej.stdout_lines
+        );
 
-        // Inline table spelling with arbitrary spacing likewise.
+        // The inline-table spelling nested under `[package]` is likewise not
+        // a root lint configuration.
         fs::write(
             kdf.join("Cargo.toml"),
             "[package]\nname = \"kdf\"\n\nlints = {  workspace =true }\n",
         )
         .unwrap();
-        assert_eq!(run().unwrap(), None, "inline spelling must inherit");
+        let rej = run()
+            .unwrap()
+            .expect("package-scoped inline lints must reject");
+        assert!(
+            rej.reason
+                .contains("crate crates/kdf is new and lacks `[lints] workspace = true`"),
+            "reason: {}",
+            rej.reason
+        );
 
         // `workspace = true` under [dependencies] is NOT a lint inheritance.
         fs::write(
@@ -2090,6 +2997,73 @@ mod diff_audit_tests {
             rej.stdout_lines[0].contains("./crates/kdf/Cargo.toml"),
             "stdout: {:?}",
             rej.stdout_lines
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn virtual_manifest_transition_to_package_requires_root_lints() {
+        // Codex R2 finding 5: a manifest that was virtual (no [package]) in
+        // the base and gains [package] in the candidate is a NEW crate and
+        // must satisfy the root [lints] workspace=true obligation.
+        let root = scratch("virtual-package");
+        let base = root.join("base");
+        let cand_bad = root.join("cand-bad");
+        let cand_ok = root.join("cand-ok");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(cand_bad.join("src")).unwrap();
+        fs::create_dir_all(cand_ok.join("src")).unwrap();
+        fs::write(
+            base.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n",
+        )
+        .unwrap();
+
+        // Candidate gains [package] but no root lints: reject as new crate.
+        fs::write(
+            cand_bad.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(cand_bad.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        let bad_input = StaticCheckInput {
+            base_dir: Some(&base),
+            candidate_dir: Some(&cand_bad),
+            ..StaticCheckInput::default()
+        };
+        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &bad_input)
+            .unwrap()
+            .expect("virtual->package without root lints rejects");
+        assert!(
+            rej.stdout_lines[0].contains(
+                "crates new in the candidate without [lints] workspace = true: ./Cargo.toml "
+            ),
+            "stdout: {:?}",
+            rej.stdout_lines
+        );
+        assert!(
+            rej.reason.contains("crate . is new and lacks"),
+            "reason: {}",
+            rej.reason
+        );
+
+        // Same transition but with a proper root [lints] workspace=true:
+        // accepted (the inheritance projection matches the obligation).
+        fs::write(
+            cand_ok.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[lints]\nworkspace = true\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(cand_ok.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        let ok_input = StaticCheckInput {
+            base_dir: Some(&base),
+            candidate_dir: Some(&cand_ok),
+            ..StaticCheckInput::default()
+        };
+        assert_eq!(
+            run_static_checks(StaticCheckStage::LintsAndTests, &ok_input).unwrap(),
+            None,
+            "virtual->package with root workspace lints must pass"
         );
         fs::remove_dir_all(&root).unwrap();
     }

@@ -65,8 +65,13 @@ use super::{
 use crate::backup::{Settings, sha256_file};
 
 /// What deploy/controller.sh adds to a controller and git does not hold:
-/// never compared (a directory's whole subtree).
-pub(super) const LEFT_OUT: [&str; 3] = [".controller", ".deps", "web/node_modules"];
+/// never compared (a directory's whole subtree). `bin/spawn-gate` is the
+/// generated gate binary installed by `controller.sh build`'s fifth
+/// argument; [`entries`] only skips it when it is the regular non-symlink
+/// artifact the installer creates, so a symlink or other entry at that path
+/// is still compared and reported as drift (Codex R2 finding 3).
+pub(super) const LEFT_OUT: [&str; 4] =
+    [".controller", ".deps", "web/node_modules", "bin/spawn-gate"];
 
 /// `--only`'s value for this drill.
 pub(super) const CONTROLLERS: &str = "controllers";
@@ -745,7 +750,7 @@ fn archive(source: &str, commit: &str, into: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `path` (relative) is left out of the compare.
+/// Whether `path` (relative) is left out of the compare by path alone.
 fn left_out(path: &str) -> bool {
     LEFT_OUT.iter().any(|left| {
         path == *left
@@ -753,6 +758,22 @@ fn left_out(path: &str) -> bool {
                 .strip_prefix(left)
                 .is_some_and(|rest| rest.starts_with('/'))
     })
+}
+
+/// The generated `bin/spawn-gate` artifact is allowlisted only when the
+/// live entry is the regular non-symlink file `controller.sh` installs
+/// (`install -m 0755` always produces a regular file). A symlink, FIFO,
+/// socket or directory at that path must still be compared (and therefore
+/// reported as drift against the commit's tree); an unreadable entry is
+/// left to the normal `symlink_metadata` error path.
+fn generated_gate_needs_compare(relative: &str, path: &Path) -> bool {
+    if relative != "bin/spawn-gate" {
+        return false;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => !meta.file_type().is_file(),
+        Err(_) => false,
+    }
 }
 
 /// Every file, symlink and other non-directory under `root`, by its path
@@ -771,10 +792,10 @@ fn entries(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
             } else {
                 format!("{prefix}/{name}")
             };
-            if left_out(&relative) {
+            let path = item.path();
+            if left_out(&relative) && !generated_gate_needs_compare(&relative, &path) {
                 continue;
             }
-            let path = item.path();
             let meta = fs::symlink_metadata(&path)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             let kind = meta.file_type();
@@ -925,6 +946,56 @@ mod tests {
                 "kind: a file live, a symlink in the commit".to_string(),
                 "rsi/scenarios/001.sh: the executable bit differs".to_string(),
             ]
+        );
+        fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    #[test]
+    fn generated_spawn_gate_binary_is_allowlisted_but_a_symlink_is_compared() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-198-gate-allow-{}-{}",
+            std::process::id(),
+            super::super::super::random_hex(4).expect("random")
+        ));
+        let live = base.join("live");
+        let archived = base.join("archived");
+        fs::create_dir_all(&live).expect("live dir");
+        fs::create_dir_all(&archived).expect("archived dir");
+        write(&live, "README.md", "readme\n", 0o644);
+        write(&archived, "README.md", "readme\n", 0o644);
+
+        // The generated controller gate is the regular executable artifact
+        // deploy/controller.sh installs: path-allowlisted and skipped.
+        write(&live, "bin/spawn-gate", "#!/bin/sh\necho gate\n", 0o755);
+        assert!(left_out("bin/spawn-gate"));
+        assert!(left_out("bin/spawn-gate/anything"));
+        let live_entries = entries(&live).expect("live entries");
+        assert!(
+            !live_entries.contains_key("bin/spawn-gate"),
+            "the regular generated binary must be left out of the compare"
+        );
+        let archived_entries = entries(&archived).expect("archived entries");
+        assert!(
+            differences(&live_entries, &archived_entries).is_empty(),
+            "the generated binary alone must not be drift"
+        );
+
+        // A symlink (or any non-regular entry) at the same path is NOT the
+        // installed artifact: it stays in the compare and is reported as
+        // drift against the commit's tree (fail-closed).
+        fs::remove_file(live.join("bin/spawn-gate")).expect("remove regular gate");
+        symlink("../../etc/hosts", live.join("bin/spawn-gate")).expect("symlink at bin/spawn-gate");
+        let live_entries = entries(&live).expect("live entries with symlink");
+        assert!(
+            live_entries.contains_key("bin/spawn-gate"),
+            "a symlink at bin/spawn-gate must be compared, not allowlisted"
+        );
+        let differing = differences(&live_entries, &archived_entries);
+        assert!(
+            differing
+                .iter()
+                .any(|line| line == "bin/spawn-gate: not in the commit"),
+            "expected bin/spawn-gate drift, got {differing:?}"
         );
         fs::remove_dir_all(&base).expect("clean up");
     }

@@ -583,70 +583,17 @@ gate_root=$(cd "$(dirname "$0")/../.." && pwd) || {
     echo "gate: cannot resolve the directory of $0" >&2
     exit 3
 }
-# Resolve the spawn-gate binary that runs the static stages. The trust chain
-# is strict on purpose: SPAWN_GATE_BIN is the one environment path by which a
-# caller could point the gate at another binary, so an explicit value must be
-# an absolute, regular, executable file — never a relative word or a PATH
-# lookup. There is deliberately NO `command -v spawn-gate` fallback: the
-# parity strings and stage contract live in this checkout's crate, and an
-# ambient binary from another checkout could reject or accept differently.
-# Accepted in order: a valid explicit SPAWN_GATE_BIN; the controller-installed
-# $gate_root/bin/spawn-gate (deployed controllers and unpacked remote
-# controller tarballs); an absolute CARGO_TARGET_DIR's release/debug outputs;
-# the tree's own target/{release,debug}; or an offline locked build of this
-# manifest inside the trusted target directory.
-gate_rust_bin() {
-    if [ -n "${SPAWN_GATE_BIN:-}" ]; then
-        case "$SPAWN_GATE_BIN" in
-        /*) ;;
-        *)
-            echo "gate: SPAWN_GATE_BIN must be an absolute path, got: $SPAWN_GATE_BIN" >&2
-            return 1
-            ;;
-        esac
-        if [ ! -f "$SPAWN_GATE_BIN" ] || [ ! -x "$SPAWN_GATE_BIN" ]; then
-            echo "gate: SPAWN_GATE_BIN must be a regular executable file: $SPAWN_GATE_BIN" >&2
-            return 1
-        fi
-        printf '%s\n' "$SPAWN_GATE_BIN"
-        return 0
-    fi
-    if [ -x "$gate_root/bin/spawn-gate" ]; then
-        printf '%s\n' "$gate_root/bin/spawn-gate"
-        return 0
-    fi
-    trusted_target=$gate_root/target
-    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-        case "$CARGO_TARGET_DIR" in
-        /*) trusted_target=$CARGO_TARGET_DIR ;;
-        *)
-            echo "gate: CARGO_TARGET_DIR must be an absolute path, got: $CARGO_TARGET_DIR" >&2
-            return 1
-            ;;
-        esac
-    fi
-    for candidate_bin in \
-        "$trusted_target/release/spawn-gate" \
-        "$trusted_target/debug/spawn-gate" \
-        "$gate_root/target/release/spawn-gate" \
-        "$gate_root/target/debug/spawn-gate"; do
-        if [ -x "$candidate_bin" ]; then
-            printf '%s\n' "$candidate_bin"
-            return 0
-        fi
-    done
-    if [ -f "$gate_root/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
-        if ( cd "$gate_root" && CARGO_TARGET_DIR="$trusted_target" \
-            cargo build --offline --locked --quiet --manifest-path "$gate_root/Cargo.toml" -p spawn-gate ) >&2; then
-            built_bin="$trusted_target/debug/spawn-gate"
-            if [ -x "$built_bin" ]; then
-                printf '%s\n' "$built_bin"
-                return 0
-            fi
-        fi
-    fi
-    return 1
-}
+# Resolve the spawn-gate binary that runs the static stages. The strict
+# trust chain (absolute + regular + non-symlink + executable on every
+# source; immutable-controller precedence; build-first provenance for dev
+# checkouts; fail-closed errors) lives in scripts/rsi/gate-bin.sh, shared
+# with scripts/rsi/test-gate.sh and its regression suite
+# test-gate-bin.sh (Codex R2 finding 4). There is deliberately NO
+# `command -v spawn-gate` fallback: the parity strings and stage contract
+# live in this checkout's crate, and an ambient binary from another checkout
+# could reject or accept differently.
+# shellcheck source=scripts/rsi/gate-bin.sh
+. "$(dirname "$0")/gate-bin.sh"
 masked_root() {
     printf 'gate: refusing to run from %s: %s; the gate could not read its own scripts there (scripts/pg-url.sh) inside the sandbox, so its toolchain block would say "server: unreadable" and every base key it computed would be one no other host matches\n' "$gate_root" "$1" >&2
     exit 3
@@ -2902,6 +2849,16 @@ run_static_check() {
 # `spawn-gate static-check` (`crates/spawn-gate/src/static_checks.rs`).
 git -c core.quotePath=false --git-dir="$repo" diff --no-renames --no-ext-diff --name-only -z \
     "$base_commit" "$candidate_commit" >"$work/changed.nul"
+# Resolve the static-check binary once in this process and export it: the
+# run_static_check captures below and the cache-key block later then take the
+# strict explicit-source branch of gate_rust_bin() and hash the very same
+# file (finding 12 includes its SHA-256 in gate_key). A resolution failure is
+# a harness/setup error (exit 3), never a verdict.
+gate_resolved_bin=$(gate_rust_bin) || {
+    echo "gate: spawn-gate binary is required for static checks (set SPAWN_GATE_BIN or build from $gate_root)" >&2
+    exit 3
+}
+export SPAWN_GATE_BIN="$gate_resolved_bin"
 run_static_check --stage paths --changed-nul "$work/changed.nul" --protected "$scenarios/protected"
 tr '\000' '\n' <"$work/changed.nul" >"$work/changed"
 changed=$(cat "$work/changed")
@@ -3084,6 +3041,31 @@ blob() { git hash-object --no-filters -- "$1"; }
 gate_key="gate $(blob "$0")"
 [ -f "$(dirname "$0")/../pg-url.sh" ] && gate_key="$gate_key $(blob "$(dirname "$0")/../pg-url.sh")"
 [ -f "$(dirname "$0")/gate-pg.sh" ] && gate_key="$gate_key $(blob "$(dirname "$0")/gate-pg.sh")"
+# The trust-chain library is gate behavior too, and the resolved spawn-gate
+# binary decides the static stages' verdicts: both belong to the cache
+# identity, so a gate-bin.sh edit or a different gate binary (the immutable
+# controller's packaged bin, an injected SPAWN_GATE_BIN, or a freshly built
+# dev target) must not reuse a base/listing cache entry computed by another.
+# SPAWN_GATE_BIN was resolved and exported before the static stages above.
+gate_bin_lib=$(dirname "$0")/gate-bin.sh
+gate_key="$gate_key gate-bin-lib $(blob "$gate_bin_lib")"
+gate_bin_sha=$(gate_binary_sha256 "$SPAWN_GATE_BIN") || {
+    echo "gate: cannot sha256 the resolved spawn-gate binary: $SPAWN_GATE_BIN" >&2
+    exit 3
+}
+case "$gate_bin_sha" in
+'' | *[!0-9a-f]*)
+    echo "gate: bad sha256 for resolved spawn-gate binary: $SPAWN_GATE_BIN" >&2
+    exit 3
+    ;;
+esac
+gate_key="$gate_key gate-bin-sha256 $gate_bin_sha"
+# Deliberately NOT keyed on rsi/scenarios/protected: that list drives only
+# the one-shot `static-check --stage paths --protected` rejection (a changed
+# protected path fails the candidate before any objective runs); it never
+# decides an objective's base result or the test listing. Hashing it into
+# gate_key would invalidate every objective/listing cache on a protected-list
+# edit (Codex R2 finding 12 conditioning note).
 scenarios_key=$(cd "$scenarios" && find . -type f ! -path './protected' ! -path './retired-tests' ! -path './serial' \
     ! -path './quarantined' |
     grep -vE '^\./[^/]*\.sh$' | LC_ALL=C sort |

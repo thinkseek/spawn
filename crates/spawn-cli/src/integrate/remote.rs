@@ -2337,6 +2337,319 @@ const GATE_BIN: [&str; 2] = ["bin", "spawn-gate"];
 /// The controller's web lockfile, as [`open_regular_within`] names it.
 const WEB_LOCK: [&str; 2] = ["web", "package-lock.json"];
 
+/// The operating system a packaged `bin/spawn-gate` was built for, read
+/// from its executable header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateTargetOs {
+    /// A Linux ELF executable.
+    Linux,
+    /// A macOS Mach-O executable.
+    MacOs,
+}
+
+impl GateTargetOs {
+    /// The value a node advertises in `spec.holds.os`
+    /// (`std::env::consts::OS` grammar) and the queue requires.
+    fn holds_value(self) -> &'static str {
+        match self {
+            GateTargetOs::Linux => "linux",
+            GateTargetOs::MacOs => "macos",
+        }
+    }
+}
+
+/// The CPU architecture a packaged `bin/spawn-gate` was built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateTargetArch {
+    /// x86-64 / AMD64 (`EM_X86_64`, Mach-O `CPU_TYPE_X86_64`).
+    X86_64,
+    /// 64-bit Arm / AArch64 (`EM_AARCH64`, Mach-O `CPU_TYPE_ARM64`).
+    Aarch64,
+}
+
+impl GateTargetArch {
+    /// The value a node advertises in `spec.holds.arch`
+    /// (`std::env::consts::ARCH` grammar) and the queue requires.
+    fn holds_value(self) -> &'static str {
+        match self {
+            GateTargetArch::X86_64 => "x86_64",
+            GateTargetArch::Aarch64 => "aarch64",
+        }
+    }
+}
+
+/// The single platform a controller's packaged `bin/spawn-gate` runs on.
+/// A controller ships one gate binary at that path; the remote queue's
+/// `requires <@ spec->'holds'` placement rule constrains the job to nodes
+/// advertising the same OS and architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PackedGateTarget {
+    /// The binary's operating system/format.
+    pub(crate) os: GateTargetOs,
+    /// The binary's CPU architecture.
+    pub(crate) arch: GateTargetArch,
+}
+
+/// Bytes probed from the gate binary: enough for the ELF header through
+/// `e_machine` (offset 18, two bytes), the full thin Mach-O 64-bit header
+/// (32 bytes) and the first fat Mach-O slice entry (offset 8 + 20).
+const GATE_HEADER_PROBE: usize = 64;
+
+/// ELF `EI_CLASS` values.
+const ELFCLASS32: u8 = 1;
+const ELFCLASS64: u8 = 2;
+/// ELF `EI_DATA` values.
+const ELFDATA2LSB: u8 = 1;
+const ELFDATA2MSB: u8 = 2;
+/// ELF machine numbers (`e_machine`, little-endian on the supported hosts).
+const EM_386: u16 = 3;
+const EM_ARM: u16 = 40;
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+
+/// Thin Mach-O magic words as they read as a little-endian `u32` on disk.
+/// The `CIGAM` forms are the byte-swapped variants (a big-endian header).
+const MH_MAGIC: u32 = 0x_feed_face;
+const MH_CIGAM: u32 = 0x_face_feed;
+const MH_MAGIC_64: u32 = 0x_feed_facf;
+const MH_CIGAM_64: u32 = 0xcffa_edfe;
+/// Fat/universal Mach-O magic, stored big-endian on disk (`0xcafebabe`).
+const FAT_MAGIC_BE: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
+/// Mach-O CPU types (`cputype`).
+const CPU_TYPE_X86: u32 = 7;
+const CPU_TYPE_X86_64: u32 = 0x_0100_0007;
+const CPU_TYPE_ARM: u32 = 12;
+const CPU_TYPE_ARM64: u32 = 0x_0100_000c;
+
+/// Parse the target platform of the packaged gate binary from its leading
+/// bytes. Truncation, unknown magic, unsupported class/endian/machine and
+/// fat/universal Mach-O binaries are errors (fail closed): a gate whose
+/// target cannot be established must never be queued for a worker that
+/// cannot execute it.
+pub(crate) fn parse_packed_gate_target(header: &[u8]) -> Result<PackedGateTarget, String> {
+    if header.len() < 20 {
+        return Err(format!(
+            "packed spawn-gate header is only {} bytes; need at least 20",
+            header.len()
+        ));
+    }
+    if header[..4] == [0x7f, b'E', b'L', b'F'] {
+        return parse_elf_gate_target(header);
+    }
+    parse_macho_gate_target(header)
+}
+
+/// Parse an ELF header probed by [`parse_packed_gate_target`].
+fn parse_elf_gate_target(h: &[u8]) -> Result<PackedGateTarget, String> {
+    let class = h[4];
+    if class != ELFCLASS64 {
+        return Err(match class {
+            ELFCLASS32 => "a 32-bit ELF spawn-gate is not a supported remote target".into(),
+            other => format!("unsupported ELF class {other} in packed spawn-gate"),
+        });
+    }
+    let data = h[5];
+    if data != ELFDATA2LSB {
+        return Err(match data {
+            ELFDATA2MSB => "a big-endian ELF spawn-gate is not a supported remote target".into(),
+            other => format!("unsupported ELF data encoding {other} in packed spawn-gate"),
+        });
+    }
+    let machine = u16::from_le_bytes([h[18], h[19]]);
+    let arch = match machine {
+        EM_X86_64 => GateTargetArch::X86_64,
+        EM_AARCH64 => GateTargetArch::Aarch64,
+        EM_386 => {
+            return Err("a 32-bit x86 (EM_386) spawn-gate is not a supported remote target".into());
+        }
+        EM_ARM => {
+            return Err("a 32-bit Arm (EM_ARM) spawn-gate is not a supported remote target".into());
+        }
+        other => {
+            return Err(format!(
+                "unsupported ELF machine {other} in packed spawn-gate"
+            ));
+        }
+    };
+    Ok(PackedGateTarget {
+        os: GateTargetOs::Linux,
+        arch,
+    })
+}
+
+/// Read a `u32` field at `at` from a Mach-O header in the header's byte order.
+fn macho_u32(h: &[u8], at: usize, big_endian: bool) -> u32 {
+    let bytes = [h[at], h[at + 1], h[at + 2], h[at + 3]];
+    if big_endian {
+        u32::from_be_bytes(bytes)
+    } else {
+        u32::from_le_bytes(bytes)
+    }
+}
+
+/// Parse a thin (non-fat) Mach-O header probed by [`parse_packed_gate_target`].
+fn parse_macho_gate_target(h: &[u8]) -> Result<PackedGateTarget, String> {
+    if h.len() < 8 {
+        return Err("packed spawn-gate is neither ELF nor a complete Mach-O header".into());
+    }
+    if h[..4] == FAT_MAGIC_BE {
+        return parse_fat_macho_gate_target(h);
+    }
+    let magic_le = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
+    // The magic word identifies both the format width and the header byte
+    // order: the native forms read as MH_MAGIC(_64) on a little-endian
+    // host; the swapped forms read as MH_CIGAM(_64) and need byte swapping.
+    let (big_endian, is_64) = match magic_le {
+        MH_MAGIC_64 => (false, true),
+        MH_MAGIC => (false, false),
+        MH_CIGAM_64 => (true, true),
+        MH_CIGAM => (true, false),
+        other => {
+            return Err(format!(
+                "packed spawn-gate has unknown executable magic 0x{other:08x} \
+                 (not an ELF or Mach-O header)"
+            ));
+        }
+    };
+    let header_len = if is_64 { 32 } else { 28 };
+    if h.len() < header_len {
+        return Err(format!(
+            "Mach-O spawn-gate header is truncated: {} bytes, need {header_len}",
+            h.len()
+        ));
+    }
+    let cputype = macho_u32(h, 4, big_endian);
+    let arch = match cputype {
+        CPU_TYPE_X86_64 => GateTargetArch::X86_64,
+        CPU_TYPE_ARM64 => GateTargetArch::Aarch64,
+        CPU_TYPE_X86 => {
+            return Err("a 32-bit x86 Mach-O spawn-gate is not a supported remote target".into());
+        }
+        CPU_TYPE_ARM => {
+            return Err("a 32-bit Arm Mach-O spawn-gate is not a supported remote target".into());
+        }
+        other => {
+            return Err(format!(
+                "unsupported Mach-O cputype 0x{other:08x} in packed spawn-gate"
+            ));
+        }
+    };
+    Ok(PackedGateTarget {
+        os: GateTargetOs::MacOs,
+        arch,
+    })
+}
+
+/// Parse a fat/universal Mach-O header. A fat binary whose slices all name
+/// one supported architecture is accepted as that target; a universal
+/// binary spanning both 64-bit architectures is refused because the single
+/// `bin/spawn-gate` slot cannot express an OR constraint — ship
+/// `bin/spawn-gate-<os>-<arch>` with per-arch selection instead.
+fn parse_fat_macho_gate_target(h: &[u8]) -> Result<PackedGateTarget, String> {
+    if h.len() < 8 {
+        return Err("a fat Mach-O spawn-gate header is truncated".into());
+    }
+    let nfat = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as usize;
+    if nfat == 0 {
+        return Err("a fat Mach-O spawn-gate declares zero slices".into());
+    }
+    let slice_bytes = nfat
+        .checked_mul(20)
+        .ok_or("fat Mach-O slice count overflow")?;
+    let needed = 8usize
+        .checked_add(slice_bytes)
+        .ok_or("fat Mach-O header length overflow")?;
+    if h.len() < needed {
+        return Err(format!(
+            "fat Mach-O spawn-gate header is truncated: {} bytes, need {needed} for {nfat} slices",
+            h.len()
+        ));
+    }
+    let mut arch: Option<GateTargetArch> = None;
+    for i in 0..nfat {
+        let at = 8 + i * 20;
+        let cputype = u32::from_be_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]);
+        let slice = match cputype {
+            CPU_TYPE_X86_64 => GateTargetArch::X86_64,
+            CPU_TYPE_ARM64 => GateTargetArch::Aarch64,
+            CPU_TYPE_X86 | CPU_TYPE_ARM => {
+                return Err("a fat Mach-O spawn-gate contains a 32-bit slice; unsupported".into());
+            }
+            other => return Err(format!("unsupported fat Mach-O cputype 0x{other:08x}")),
+        };
+        if let Some(seen) = arch
+            && seen != slice
+        {
+            return Err(
+                "a universal (multi-arch) spawn-gate cannot be constrained by the single \
+                 bin/spawn-gate slot; ship bin/spawn-gate-<os>-<arch> with selection"
+                    .to_string(),
+            );
+        }
+        arch = Some(slice);
+    }
+    Ok(PackedGateTarget {
+        os: GateTargetOs::MacOs,
+        arch: arch.expect("nfat is non-zero"),
+    })
+}
+
+/// Whether a registered worker node can execute a controller whose packaged
+/// gate is `target`: its `spec.holds` must advertise the exact OS and
+/// architecture. This is the Rust mirror of the SQL placement test
+/// `p_job.requires <@ coalesce(p_spec -> 'holds', '{}'::jsonb)` in
+/// `spawn_node_place`; [`gate_target_requires`] emits exactly these keys.
+/// A node that does not advertise a platform (an older agent) is
+/// ineligible — the constraint is fail-closed.
+///
+/// Production enforcement is the `os`/`arch` entries merged into the job's
+/// `requires` map in [`Primary::requires_of`] (the queue's JSONB containment
+/// placement plus [`spawn_core::node_proto::spec::Holds`]); this predicate is
+/// the unit-test oracle pinning the same matching semantics against
+/// [`spawn_core::node_proto::spec::NodeSpec`].
+#[cfg(test)]
+pub(crate) fn node_matches_packed_gate(
+    spec: &spawn_core::node_proto::spec::NodeSpec,
+    target: PackedGateTarget,
+) -> bool {
+    spec.holds.os.as_deref() == Some(target.os.holds_value())
+        && spec.holds.arch.as_deref() == Some(target.arch.holds_value())
+}
+
+/// The `requires` entries a packaged gate target imposes. The keys are the
+/// serialized [`spawn_core::node_proto::spec::Holds`] field names (`os`,
+/// `arch`), so the existing JSONB containment placement enforces the
+/// constraint without a schema or protocol-version change.
+fn gate_target_requires(target: PackedGateTarget) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("os".to_string(), target.os.holds_value().to_string()),
+        ("arch".to_string(), target.arch.holds_value().to_string()),
+    ])
+}
+
+/// Read the controller's packaged `bin/spawn-gate` through the no-follow
+/// regular-file opener and return the scheduling requirements its target
+/// imposes. `None` when the controller ships no gate binary (older
+/// controllers keep the pre-R2 requirement set); a present but
+/// unidentifiable or corrupt binary is an error so the judging fails
+/// before any job is queued for a worker that cannot execute the gate.
+fn packaged_gate_requires(controller: &Path) -> Result<Option<BTreeMap<String, String>>, String> {
+    let Some(mut gate) = open_regular_within(controller, &GATE_BIN)? else {
+        return Ok(None);
+    };
+    let mut header = [0u8; GATE_HEADER_PROBE];
+    let read = gate
+        .read(&mut header)
+        .map_err(|error| format!("{}: {error}", controller.join("bin/spawn-gate").display()))?;
+    let target = parse_packed_gate_target(&header[..read]).map_err(|why| {
+        format!(
+            "{}: cannot determine the packaged spawn-gate target: {why}",
+            controller.join("bin/spawn-gate").display()
+        )
+    })?;
+    Ok(Some(gate_target_requires(target)))
+}
+
 /// The sha256 of the controller's `web/package-lock.json`, when it has one
 /// ([`open_regular_within`]: a symlink is an error, never followed): what
 /// `requires.web_lock` names ([`Primary::requires_of`] publishes it).
@@ -3939,7 +4252,10 @@ impl Primary {
     /// What a node must hold for a gate of `controller`: the registry, the
     /// gate's PostgreSQL, the web lockfile (published for the node to
     /// fetch by its digest) and the toolchain, when the controller names
-    /// them.
+    /// them. When the controller packages `bin/spawn-gate`, its parsed
+    /// OS/architecture are added as `os`/`arch` holds requirements so the
+    /// queue places the job only on a worker that can execute that exact
+    /// binary; an unparseable packaged gate fails the judging here.
     fn requires_of(
         &self,
         controller: &Path,
@@ -3959,6 +4275,9 @@ impl Primary {
         }
         if let Some(channel) = toolchain_channel(controller)? {
             requires.insert("toolchain".to_string(), channel);
+        }
+        if let Some(gate_requires) = packaged_gate_requires(controller)? {
+            requires.extend(gate_requires);
         }
         Ok(requires)
     }
@@ -4593,7 +4912,8 @@ pub(super) mod tests {
     use spawn_core::node_proto::grant::{Grant, JobKind};
     use spawn_core::node_proto::json::OrderedMap;
     use spawn_core::node_proto::result::ResultInputs;
-    use spawn_core::node_proto::{check_target, is_job_id};
+    use spawn_core::node_proto::spec::{Holds, NodeSpec, Resources};
+    use spawn_core::node_proto::{VERSION, check_target, is_job_id};
     use spawn_postgres::{FaultStrike, NodeEnroll};
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -6955,5 +7275,261 @@ pub(super) mod tests {
             assert!(route.refusal("a gate").is_some());
         }
         assert!(nodes(Fallback::FallbackLocal).refusal("a gate").is_none());
+    }
+
+    // --- R2 finding 2: packaged gate target parsing and arch eligibility ---
+
+    /// A 64-byte ELF header probe with the given class, data encoding and
+    /// `e_machine` (all multi-byte fields little-endian, as on Linux).
+    fn elf_header(machine: u16, class: u8, data: u8) -> Vec<u8> {
+        let mut h = vec![0u8; GATE_HEADER_PROBE];
+        h[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        h[4] = class;
+        h[5] = data;
+        h[18..20].copy_from_slice(&machine.to_le_bytes());
+        h
+    }
+
+    /// A thin Mach-O header with the given on-disk magic word and cputype.
+    /// `fields_big_endian` picks the cputype byte order (the magic word
+    /// itself is always written as the raw `u32` the parser reads).
+    fn macho_header(magic_le: u32, cputype: u32, fields_big_endian: bool, is_64: bool) -> Vec<u8> {
+        let mut h = vec![0u8; if is_64 { 32 } else { 28 }];
+        h[0..4].copy_from_slice(&magic_le.to_le_bytes());
+        h[4..8].copy_from_slice(&if fields_big_endian {
+            cputype.to_be_bytes()
+        } else {
+            cputype.to_le_bytes()
+        });
+        h
+    }
+
+    /// A registered worker node advertising the given platform holds.
+    fn worker_spec(arch: Option<&str>, os: Option<&str>) -> NodeSpec {
+        NodeSpec {
+            v: VERSION,
+            name: "worker-arch-test".into(),
+            cell_id: "cell-arch-test".into(),
+            labels: vec![],
+            resources_total: Resources {
+                cores: 2,
+                mem_mb: 4096,
+                disk_mb: 65_536,
+            },
+            capacities_total: OrderedMap::default(),
+            tmpfs_budget_mb: 8192,
+            holds: Holds {
+                arch: arch.map(str::to_owned),
+                os: os.map(str::to_owned),
+                ..Holds::default()
+            },
+            versions: None,
+        }
+    }
+
+    #[test]
+    fn parses_elf_gate_targets_for_x86_64_and_aarch64() {
+        let x86 = parse_packed_gate_target(&elf_header(EM_X86_64, ELFCLASS64, ELFDATA2LSB))
+            .expect("x86_64 ELF");
+        assert_eq!(
+            x86,
+            PackedGateTarget {
+                os: GateTargetOs::Linux,
+                arch: GateTargetArch::X86_64,
+            }
+        );
+        assert_eq!(gate_target_requires(x86)["arch"], "x86_64");
+        assert_eq!(gate_target_requires(x86)["os"], "linux");
+
+        let arm = parse_packed_gate_target(&elf_header(EM_AARCH64, ELFCLASS64, ELFDATA2LSB))
+            .expect("aarch64 ELF");
+        assert_eq!(
+            arm,
+            PackedGateTarget {
+                os: GateTargetOs::Linux,
+                arch: GateTargetArch::Aarch64,
+            }
+        );
+        assert_eq!(gate_target_requires(arm)["arch"], "aarch64");
+    }
+
+    #[test]
+    fn parses_macho_gate_targets_in_both_header_byte_orders() {
+        // Little-endian thin MH_MAGIC_64 with CPU_TYPE_X86_64.
+        let x86 =
+            parse_packed_gate_target(&macho_header(MH_MAGIC_64, CPU_TYPE_X86_64, false, true))
+                .expect("x86_64 Mach-O");
+        assert_eq!(x86.os, GateTargetOs::MacOs);
+        assert_eq!(x86.arch, GateTargetArch::X86_64);
+
+        // Apple Silicon: MH_MAGIC_64 + CPU_TYPE_ARM64.
+        let arm = parse_packed_gate_target(&macho_header(MH_MAGIC_64, CPU_TYPE_ARM64, false, true))
+            .expect("arm64 Mach-O");
+        assert_eq!(arm.arch, GateTargetArch::Aarch64);
+
+        // A big-endian-header Mach-O (MH_CIGAM_64 on disk) with a
+        // byte-swapped cputype must parse to the same target.
+        let swapped =
+            parse_packed_gate_target(&macho_header(MH_CIGAM_64, CPU_TYPE_ARM64, true, true))
+                .expect("byte-swapped arm64 Mach-O");
+        assert_eq!(swapped, arm);
+
+        // 32-bit thin Mach-O magics are recognized but refused.
+        let x86_32 = macho_header(MH_MAGIC, CPU_TYPE_X86, false, false);
+        assert!(
+            parse_packed_gate_target(&x86_32)
+                .unwrap_err()
+                .contains("32-bit x86")
+        );
+        let arm_32 = macho_header(MH_CIGAM, CPU_TYPE_ARM, true, false);
+        assert!(
+            parse_packed_gate_target(&arm_32)
+                .unwrap_err()
+                .contains("32-bit Arm")
+        );
+    }
+
+    #[test]
+    fn fat_macho_single_slice_is_accepted_but_universal_is_refused() {
+        // One big-endian fat slice: x86_64 at entry offset 8.
+        let mut fat = vec![0u8; 48];
+        fat[0..4].copy_from_slice(&FAT_MAGIC_BE);
+        fat[4..8].copy_from_slice(&1u32.to_be_bytes());
+        fat[8..12].copy_from_slice(&CPU_TYPE_X86_64.to_be_bytes());
+        let one = parse_packed_gate_target(&fat).expect("single-slice fat Mach-O");
+        assert_eq!(one.arch, GateTargetArch::X86_64);
+
+        // Two slices (x86_64 then arm64): a universal binary the single
+        // bin/spawn-gate slot cannot constrain.
+        let mut universal = vec![0u8; 64];
+        universal[0..4].copy_from_slice(&FAT_MAGIC_BE);
+        universal[4..8].copy_from_slice(&2u32.to_be_bytes());
+        universal[8..12].copy_from_slice(&CPU_TYPE_X86_64.to_be_bytes());
+        universal[28..32].copy_from_slice(&CPU_TYPE_ARM64.to_be_bytes());
+        let err = parse_packed_gate_target(&universal).unwrap_err();
+        assert!(err.contains("universal"), "{err}");
+        assert!(err.contains("bin/spawn-gate-<os>-<arch>"), "{err}");
+    }
+
+    #[test]
+    fn gate_target_parser_fails_closed_on_truncated_or_unknown_bytes() {
+        assert!(parse_packed_gate_target(&[0x7f, b'E', b'L']).is_err());
+        let garbage = b"#!/bin/sh\necho not an executable\n";
+        assert!(parse_packed_gate_target(garbage).is_err());
+        // ELF magic but 32-bit class.
+        assert!(
+            parse_packed_gate_target(&elf_header(EM_X86_64, ELFCLASS32, ELFDATA2LSB))
+                .unwrap_err()
+                .contains("32-bit ELF")
+        );
+        // ELF64 but big-endian encoding.
+        assert!(
+            parse_packed_gate_target(&elf_header(EM_X86_64, ELFCLASS64, ELFDATA2MSB))
+                .unwrap_err()
+                .contains("big-endian")
+        );
+        // ELF64 little-endian with an unknown machine number.
+        assert!(
+            parse_packed_gate_target(&elf_header(999, ELFCLASS64, ELFDATA2LSB))
+                .unwrap_err()
+                .contains("unsupported ELF machine 999")
+        );
+        // Mach-O magic with an unknown cputype.
+        let weird = macho_header(MH_MAGIC_64, 0x_dead_beef, false, true);
+        assert!(
+            parse_packed_gate_target(&weird)
+                .unwrap_err()
+                .contains("unsupported Mach-O cputype")
+        );
+    }
+
+    #[test]
+    fn incompatible_arch_worker_is_ineligible_for_a_single_arch_packed_gate() {
+        let x86_gate = PackedGateTarget {
+            os: GateTargetOs::Linux,
+            arch: GateTargetArch::X86_64,
+        };
+        // The matching worker is eligible.
+        assert!(node_matches_packed_gate(
+            &worker_spec(Some("x86_64"), Some("linux")),
+            x86_gate
+        ));
+        // An aarch64 worker is NOT eligible for the x86_64 controller.
+        assert!(!node_matches_packed_gate(
+            &worker_spec(Some("aarch64"), Some("linux")),
+            x86_gate
+        ));
+        // Architecture match alone is insufficient: the OS must match too.
+        assert!(!node_matches_packed_gate(
+            &worker_spec(Some("x86_64"), Some("macos")),
+            x86_gate
+        ));
+        // An older agent that never advertised platform holds is fail-closed.
+        assert!(!node_matches_packed_gate(
+            &worker_spec(None, None),
+            x86_gate
+        ));
+
+        // The symmetric case for an aarch64-packed controller.
+        let arm_gate = PackedGateTarget {
+            os: GateTargetOs::Linux,
+            arch: GateTargetArch::Aarch64,
+        };
+        assert!(node_matches_packed_gate(
+            &worker_spec(Some("aarch64"), Some("linux")),
+            arm_gate
+        ));
+        assert!(!node_matches_packed_gate(
+            &worker_spec(Some("x86_64"), Some("linux")),
+            arm_gate
+        ));
+
+        // The requirement map the queue enforces is exactly the node holds
+        // shape the predicate reads.
+        let requires = gate_target_requires(x86_gate);
+        let held = serde_json::to_value(&worker_spec(Some("x86_64"), Some("linux")).holds).unwrap();
+        for (key, value) in &requires {
+            assert_eq!(held[key], *value, "holds.{key} must equal requires.{key}");
+        }
+    }
+
+    #[test]
+    fn packaged_gate_requires_reads_the_controller_binary_and_fails_closed() {
+        let dir = Scratch::new("gate-arch-requires");
+        let ctl = dir.0.join("ctl");
+        std::fs::create_dir_all(ctl.join("bin")).unwrap();
+
+        // No packaged gate: no arch requirements (older controller layout).
+        assert_eq!(packaged_gate_requires(&ctl).unwrap(), None);
+
+        // A real crafted x86_64 ELF probe at bin/spawn-gate wires the keys.
+        std::fs::write(
+            ctl.join("bin/spawn-gate"),
+            elf_header(EM_X86_64, ELFCLASS64, ELFDATA2LSB),
+        )
+        .unwrap();
+        let requires = packaged_gate_requires(&ctl)
+            .unwrap()
+            .expect("a present gate yields requirements");
+        assert_eq!(requires.get("os").map(String::as_str), Some("linux"));
+        assert_eq!(requires.get("arch").map(String::as_str), Some("x86_64"));
+
+        // A present but unparseable binary fails closed instead of dropping
+        // the constraint.
+        std::fs::write(
+            ctl.join("bin/spawn-gate"),
+            b"this is not an executable header",
+        )
+        .unwrap();
+        let err = packaged_gate_requires(&ctl).unwrap_err();
+        assert!(
+            err.contains("cannot determine the packaged spawn-gate target"),
+            "{err}"
+        );
+
+        // A symlink at bin/spawn-gate is refused by the no-follow opener.
+        std::fs::remove_file(ctl.join("bin/spawn-gate")).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", ctl.join("bin/spawn-gate")).unwrap();
+        assert!(packaged_gate_requires(&ctl).is_err());
     }
 }

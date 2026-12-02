@@ -336,6 +336,25 @@ deps_prune() {
   done
 }
 
+# gate_sha <path>: the SHA-256 of a gate binary's bytes (sha256sum follows
+# a symlink for the source argument; the installed gate is checked strict).
+gate_sha() {
+  sha256sum -- "$1" | awk '{print $1}'
+}
+
+# installed_gate_matches <final> <gate-bin>: the already-built controller's
+# bin/spawn-gate is a NON-symlink regular executable whose bytes are exactly
+# the supplied gate binary's. Returns 0 only on that strict hash match; a
+# missing gate, a symlink or other non-regular entry, a non-executable file
+# or any byte difference returns 1 so build rebuilds the revision.
+installed_gate_matches() {
+  local final=$1 gate_bin=$2 installed=$1/bin/spawn-gate want have
+  [ ! -L "$installed" ] && [ -f "$installed" ] && [ -x "$installed" ] || return 1
+  want=$(gate_sha "$gate_bin") || return 1
+  have=$(gate_sha "$installed") || return 1
+  [ -n "$want" ] && [ "$want" = "$have" ]
+}
+
 # build <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>]: prints the directory.
 build() {
   local name=$1 git_dir=$2 commit=$3 modules=${4-} gate_bin=${5-}
@@ -352,12 +371,29 @@ build() {
     die "no commit $3 in $git_dir"
   local final=$dir/$name-$commit
   lock "$name"
+  local rebuild_existing=0
   if [ -f "$final/.controller" ] && [ "$(cat "$final/.controller")" = "$commit" ]; then
-    say "$name-$commit is already built"
-    printf '%s\n' "$final"
-    return
+    if [ -z "$gate_bin" ]; then
+      say "$name-$commit is already built"
+      printf '%s\n' "$final"
+      return
+    fi
+    # A same-commit build that now supplies <gate-bin> must not take the
+    # plain "already built" return: a first 4-arg build (or an older deploy)
+    # has no bin/spawn-gate, and a rebuilt binary for the same commit may
+    # differ. Reuse only when the installed gate is the strict regular
+    # non-symlink file with the exact supplied SHA-256; otherwise rebuild
+    # the whole revision into a fresh stage and swap it atomically below.
+    if installed_gate_matches "$final" "$gate_bin"; then
+      say "$name-$commit is already built with the supplied bin/spawn-gate"
+      printf '%s\n' "$final"
+      return
+    fi
+    say "$name-$commit exists but its bin/spawn-gate is missing, not a regular non-symlink executable, or differs from the supplied gate: rebuilding it atomically"
+    rebuild_existing=1
+  else
+    [ ! -e "$final" ] || die "$final exists but is not a complete controller (no .controller naming $commit): look at it and remove it"
   fi
-  [ ! -e "$final" ] || die "$final exists but is not a complete controller (no .controller naming $commit): look at it and remove it"
   local sha
   sha=$(deps_sha "$git_dir" "$commit")
   if [ -n "$sha" ] && { [ ! -f "$deps/$name/$sha/.deps" ] || [ "$(cat "$deps/$name/$sha/.deps")" != "$sha" ]; }; then
@@ -392,10 +428,32 @@ build() {
   if [ -n "$sha" ]; then printf '%s\n' "$sha" >"$tmp/.deps"; fi
   set_mode "$tmp" a-w
   chmod u+w "$tmp" # the rename below needs only the parent; this keeps rm simple
-  mv -T "$tmp" "$final"
-  chmod a-w "$final"
-  trap - EXIT
-  say "built $name-$commit"
+  if [ "$rebuild_existing" = 1 ]; then
+    # Atomic replacement of the complete same-commit tree. The old tree is
+    # renamed aside to a unique rebuild-temp name (which switch's cleanup
+    # also reaps if this process is killed mid-swap), the fresh stage takes
+    # the final name, and the old tree is removed. A failed install rolls the
+    # old tree back; the EXIT trap still removes only the unfinished stage.
+    local backup
+    backup=$(mktemp -d "$dir/.$name-$commit.rebuild.tmp.XXXXXX") && rmdir "$backup" ||
+      die "cannot allocate a rebuild backup name under $dir"
+    mv -T "$final" "$backup" || die "cannot move the existing controller aside: $final"
+    if ! mv -T "$tmp" "$final"; then
+      if mv -T "$backup" "$final" 2>/dev/null; then
+        die "cannot install the rebuilt controller at $final; the previous tree was restored"
+      fi
+      die "cannot install the rebuilt controller at $final and rollback failed; the previous tree is kept at $backup"
+    fi
+    trap - EXIT
+    chmod a-w "$final"
+    remove_tree "$backup"
+    say "rebuilt $name-$commit with the supplied bin/spawn-gate"
+  else
+    mv -T "$tmp" "$final"
+    chmod a-w "$final"
+    trap - EXIT
+    say "built $name-$commit"
+  fi
   printf '%s\n' "$final"
 }
 

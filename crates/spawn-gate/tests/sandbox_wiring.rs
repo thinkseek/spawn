@@ -11,18 +11,24 @@
 //! plain run on such a polluted host the test emits a loud `SANDBOX_WIRING_
 //! PLAN_SKIP` marker and returns; under the hide runner (or on a clean host)
 //! every assertion below executes and `SANDBOX_WIRING_PLAN_SHAPE_OK` prints.
-//! The real bwrap execution test is `#[ignore]` and is exercised manually
-//! with `cargo test -p spawn-gate --test sandbox_wiring -- --ignored`.
+//! The real bwrap execution tests are `#[ignore]` and are exercised manually
+//! with `cargo test -p spawn-gate --test sandbox_wiring -- --ignored` under
+//! the r4 hide-overlay runner.
+//!
+//! Startup readiness is carried by a dedicated FIFO ack channel
+//! (`StartupAck`), never by a stderr marker: the wrapper acknowledges only
+//! after opening the scenario on FD 3.
 
 #![allow(missing_docs)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use spawn_gate::{
-    ProcessExecutor, RunTree, SCENARIO_START_MARKER, ScenarioExecutor, build_scenario_profile,
-    stderr_has_start_marker, validate_scenario_basename,
+    ProcessExecutor, RunTree, ScenarioExecutor, StartupAck, build_scenario_profile,
+    validate_scenario_basename,
 };
 use spawn_sandbox::{BwrapBackend, MountSpec, SandboxBackend, SandboxError, SandboxProfile};
 
@@ -96,6 +102,31 @@ fn absolute_bwrap() -> PathBuf {
         }
     }
     panic!("no absolute bwrap executable found in the standard locations")
+}
+
+/// Build a real-bwrap [`ProcessExecutor`] over fresh temp tree/home/scenarios
+/// directories, mirroring production injection of an absolute bwrap path.
+fn live_executor(tmp: &TempDir) -> (ProcessExecutor, PathBuf, PathBuf) {
+    let tree = tmp.path().join("tree");
+    let home = tmp.path().join("home");
+    let scenarios = tmp.path().join("scenarios");
+    fs::create_dir_all(&tree).expect("tree dir");
+    fs::create_dir_all(&home).expect("home dir");
+    fs::create_dir_all(&scenarios).expect("scenarios dir");
+    let backend = BwrapBackend {
+        bwrap_program: absolute_bwrap(),
+        ..BwrapBackend::default()
+    };
+    let executor = ProcessExecutor {
+        base_dir: tree.clone(),
+        candidate_dir: tree.clone(),
+        scenarios_dir: scenarios.clone(),
+        pg_socket: None,
+        host_home: home,
+        approved_toolchain_paths: Vec::new(),
+        backend,
+    };
+    (executor, tree, scenarios)
 }
 
 #[test]
@@ -174,15 +205,10 @@ fn gate_scenario_plan_carries_chdir_and_command_tail() {
 }
 
 #[test]
-#[ignore = "runs a real nested bwrap; run with -- --ignored"]
+#[ignore = "runs a real nested bwrap; run with -- --ignored under the r4 runner"]
 fn process_executor_runs_controller_scenario_through_bwrap() {
     let tmp = TempDir::new("live");
-    let tree = tmp.path().join("tree");
-    let home = tmp.path().join("home");
-    let scenarios = tmp.path().join("scenarios");
-    fs::create_dir_all(&tree).expect("tree dir");
-    fs::create_dir_all(&home).expect("home dir");
-    fs::create_dir_all(&scenarios).expect("scenarios dir");
+    let (mut executor, tree, scenarios) = live_executor(&tmp);
 
     // The controller-owned scenario lives in the read-only scenarios dir and
     // prints its own stdout marker plus exits 0.
@@ -205,23 +231,9 @@ fn process_executor_runs_controller_scenario_through_bwrap() {
           exit 99\n",
     );
 
-    let backend = BwrapBackend {
-        bwrap_program: absolute_bwrap(),
-        ..BwrapBackend::default()
-    };
-    let mut executor = ProcessExecutor {
-        base_dir: tree.clone(),
-        candidate_dir: tree.clone(),
-        scenarios_dir: scenarios.clone(),
-        pg_socket: None,
-        host_home: home,
-        approved_toolchain_paths: Vec::new(),
-        backend,
-    };
-
     let outcome = executor
         .run(RunTree::Candidate, "probe.sh")
-        .expect("scenario execution infrastructure works");
+        .expect("scenario execution infrastructure works (ack must arrive)");
     assert_eq!(
         outcome.exit_code, 0,
         "controller probe must exit 0 (tree spoof must not run); stderr: {}",
@@ -239,15 +251,91 @@ fn process_executor_runs_controller_scenario_through_bwrap() {
         "candidate-tree spoof scenario was executed: {}",
         outcome.stdout
     );
+    // Finding 10: readiness is the FIFO ack, not a stderr marker. The captured
+    // stderr must carry no legacy marker noise and (for this quiet scenario)
+    // be empty.
     assert!(
-        outcome.stderr.contains(SCENARIO_START_MARKER),
-        "wrapper start marker must be on stderr: {}",
+        !outcome
+            .stderr
+            .contains("spawn-gate-scenario-started-7f3a9c"),
+        "stderr must not carry the legacy start marker: {}",
+        outcome.stderr
+    );
+    assert!(
+        outcome.stderr.trim().is_empty(),
+        "successful acked run must have clean stderr, got: {}",
         outcome.stderr
     );
     eprintln!(
-        "SANDBOX_WIRING_LIVE_OK exit={} stdout_marker=present start_marker=present duration_ms={}",
-        outcome.exit_code, outcome.duration_ms
+        "SANDBOX_WIRING_LIVE_OK exit={} stdout_marker=present ack=ok stderr_len={} duration_ms={}",
+        outcome.exit_code,
+        outcome.stderr.len(),
+        outcome.duration_ms
     );
+}
+
+#[test]
+#[ignore = "runs a real nested bwrap; run with -- --ignored under the r4 runner"]
+fn process_executor_missing_scenario_returns_sandbox_never_started() {
+    let tmp = TempDir::new("live-missing");
+    let (mut executor, _tree, _scenarios) = live_executor(&tmp);
+    // Deliberately do not create `missing.sh` in the scenarios dir.
+
+    let err = executor
+        .run(RunTree::Candidate, "missing.sh")
+        .expect_err("a missing scenario must be an infrastructure Err, not an outcome");
+    assert!(
+        err.contains("sandbox_never_started"),
+        "missing scenario must surface as sandbox_never_started: {err}"
+    );
+    assert!(
+        err.contains("missing.sh"),
+        "launch error must name the scenario: {err}"
+    );
+    eprintln!("SANDBOX_WIRING_MISSING_OK err={err}");
+}
+
+#[test]
+#[ignore = "runs a real nested bwrap; run with -- --ignored under the r4 runner"]
+fn process_executor_unreadable_scenario_returns_sandbox_never_started() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("live-unreadable");
+    let (mut executor, _tree, scenarios) = live_executor(&tmp);
+    let probe = scenarios.join("unreadable.sh");
+    write_file(&scenarios, "unreadable.sh", b"#!/bin/sh\nexit 0\n");
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    // Restore the mode even if the assertions panic; TempDir cleanup can
+    // unlink via the writable parent regardless, but leave the host tidy.
+    let restore = PermRestore {
+        path: probe.clone(),
+    };
+
+    let err = executor
+        .run(RunTree::Candidate, "unreadable.sh")
+        .expect_err("a mode-000 scenario must be an infrastructure Err, not an outcome");
+    assert!(
+        err.contains("sandbox_never_started"),
+        "unreadable scenario must surface as sandbox_never_started: {err}"
+    );
+    assert!(
+        err.contains("unreadable.sh"),
+        "launch error must name the scenario: {err}"
+    );
+    drop(restore);
+    eprintln!("SANDBOX_WIRING_UNREADABLE_OK err={err}");
+}
+
+/// Restores `0o644` permissions on a path when dropped.
+struct PermRestore {
+    path: PathBuf,
+}
+
+impl Drop for PermRestore {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o644));
+    }
 }
 
 #[test]
@@ -279,16 +367,36 @@ fn scenario_basename_validator_rejects_unsafe_names() {
 }
 
 #[test]
-fn start_marker_detection_is_substring() {
-    assert!(stderr_has_start_marker(&format!(
-        "noise\n{SCENARIO_START_MARKER}\n"
-    )));
-    assert!(!stderr_has_start_marker("bwrap: Can't mount proc"));
-    assert!(!stderr_has_start_marker(""));
+#[cfg(unix)]
+fn startup_ack_round_trips_exact_token_over_fifo() {
+    use std::io::Write;
+
+    let ack = StartupAck::start().expect("StartupAck starts and creates a FIFO");
+    assert_eq!(ack.token().len(), 64, "token is a 64-hex SHA-256 digest");
+    assert!(
+        ack.token().chars().all(|c| c.is_ascii_hexdigit()),
+        "token must be lowercase hex: {}",
+        ack.token()
+    );
+    assert!(ack.fifo_path().exists(), "fifo path exists");
+
+    // Simulate the trusted wrapper: open the FIFO write end and emit the
+    // exact token followed by newline.
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .open(ack.fifo_path())
+        .expect("open ack fifo for writing");
+    writeln!(writer, "{}", ack.token()).expect("write token");
+    drop(writer);
+
+    let received = ack
+        .wait_for_token(Duration::from_secs(5))
+        .expect("reader forwards the token");
+    assert_eq!(received, ack.token(), "exact token must round-trip");
 }
 
 #[test]
-fn build_scenario_profile_stacks_ro_scenarios_and_marker_wrapper() {
+fn build_scenario_profile_without_ack_uses_plain_exec_wrapper() {
     let tmp = TempDir::new("profile");
     let tree = tmp.path().join("tree");
     let home = tmp.path().join("home");
@@ -298,12 +406,12 @@ fn build_scenario_profile_stacks_ro_scenarios_and_marker_wrapper() {
     fs::create_dir_all(&scenarios).expect("scenarios dir");
     write_file(&scenarios, "probe.sh", b"#!/bin/sh\nexit 0\n");
 
-    let profile = build_scenario_profile(&tree, &scenarios, &home, &[], None, "probe.sh")
+    let profile = build_scenario_profile(&tree, &scenarios, &home, &[], None, "probe.sh", None)
         .expect("profile builds for a safe basename");
 
-    // The scenarios RoBind is the LAST mount and binds src==dst at the
-    // controller scenarios absolute path (stacked over the profile's tmpfs
-    // layout when scenarios live under /tmp).
+    // Without an ack the scenarios RoBind is the LAST mount and binds
+    // src==dst at the controller scenarios absolute path (stacked over the
+    // profile's tmpfs layout when scenarios live under /tmp).
     match profile.mounts.last() {
         Some(MountSpec::RoBind { src, dst }) => {
             assert_eq!(src, &scenarios);
@@ -312,18 +420,11 @@ fn build_scenario_profile_stacks_ro_scenarios_and_marker_wrapper() {
         other => panic!("last mount must be RoBind(scenarios, scenarios), got {other:?}"),
     }
 
-    // The command tail is the marker wrapper with the scenario path as $1.
+    // The command tail is the plain wrapper with the scenario path as $1.
     assert_eq!(profile.command[0], "sh");
     assert_eq!(profile.command[1], "-c");
     let wrapper = &profile.command[2];
-    assert!(
-        wrapper.contains(SCENARIO_START_MARKER),
-        "wrapper must print the start marker: {wrapper}"
-    );
-    assert!(
-        wrapper.contains("exec sh \"$1\""),
-        "wrapper must exec the $1 scenario path: {wrapper}"
-    );
+    assert_eq!(wrapper, "exec sh \"$1\"");
     assert_eq!(profile.command[3], "spawn-gate-start");
     assert_eq!(
         profile.command[4],
@@ -334,12 +435,89 @@ fn build_scenario_profile_stacks_ro_scenarios_and_marker_wrapper() {
     assert_eq!(profile.workdir.as_deref(), Some(tree.as_path()));
 
     // Unsafe names fail at profile construction before any mount planning.
-    assert!(build_scenario_profile(&tree, &scenarios, &home, &[], None, "../x.sh").is_err());
-    assert!(build_scenario_profile(&tree, &scenarios, &home, &[], None, "a/b.sh").is_err());
+    assert!(build_scenario_profile(&tree, &scenarios, &home, &[], None, "../x.sh", None).is_err());
+    assert!(build_scenario_profile(&tree, &scenarios, &home, &[], None, "a/b.sh", None).is_err());
 }
 
 #[test]
-fn scenario_profile_plan_argv_carries_wrapper_tail() {
+#[cfg(unix)]
+fn build_scenario_profile_with_ack_carries_fifo_token_and_last_rwbind() {
+    let tmp = TempDir::new("ack-profile");
+    let tree = tmp.path().join("tree");
+    let home = tmp.path().join("home");
+    let scenarios = tmp.path().join("scenarios");
+    fs::create_dir_all(&tree).expect("tree dir");
+    fs::create_dir_all(&home).expect("home dir");
+    fs::create_dir_all(&scenarios).expect("scenarios dir");
+    write_file(&scenarios, "probe.sh", b"#!/bin/sh\nexit 0\n");
+
+    let ack = StartupAck::start().expect("ack starts");
+    let ack_dir = ack
+        .fifo_path()
+        .parent()
+        .expect("fifo lives in its private dir")
+        .to_path_buf();
+
+    let profile =
+        build_scenario_profile(&tree, &scenarios, &home, &[], None, "probe.sh", Some(&ack))
+            .expect("profile with ack builds");
+
+    // The ack private directory is appended LAST as a read-write bind at its
+    // absolute path, stacking over the gate profile's private /tmp tmpfs.
+    match profile.mounts.last() {
+        Some(MountSpec::RwBind { src, dst }) => {
+            assert_eq!(src, &ack_dir, "ack dir src");
+            assert_eq!(dst, &ack_dir, "ack dir dst");
+        }
+        other => panic!("last mount must be RwBind(ack_dir, ack_dir), got {other:?}"),
+    }
+    // The scenarios RoBind precedes the ack RwBind.
+    match profile.mounts[profile.mounts.len() - 2] {
+        MountSpec::RoBind { ref src, ref dst } => {
+            assert_eq!(src, &scenarios);
+            assert_eq!(dst, &scenarios);
+        }
+        ref other => panic!("penultimate mount must be RoBind(scenarios), got {other:?}"),
+    }
+
+    // argv: sh -c <ack-wrapper> spawn-gate-start <scenario> <fifo> <token>.
+    assert_eq!(profile.command.len(), 7, "ack command carries $1/$2/$3");
+    assert_eq!(profile.command[0], "sh");
+    assert_eq!(profile.command[1], "-c");
+    let wrapper = &profile.command[2];
+    assert!(
+        wrapper.contains("exec 3<\"$spawn_gate_scenario\""),
+        "wrapper must open the scenario on FD 3 before ack: {wrapper}"
+    );
+    assert!(
+        wrapper.contains("exec 4>\"$spawn_gate_ack_fifo\""),
+        "wrapper must open the ack FIFO write end: {wrapper}"
+    );
+    assert!(
+        wrapper.contains("printf '%s\\n' \"$spawn_gate_ack_token\" >&4"),
+        "wrapper must write the exact token to the FIFO: {wrapper}"
+    );
+    assert!(
+        wrapper.contains("exec sh \"$spawn_gate_scenario\""),
+        "wrapper must exec the scenario after ack: {wrapper}"
+    );
+    assert_eq!(profile.command[3], "spawn-gate-start");
+    assert_eq!(
+        profile.command[4],
+        scenarios.join("probe.sh").to_string_lossy(),
+        "$1 is the absolute scenario path"
+    );
+    assert_eq!(
+        profile.command[5],
+        ack.fifo_path().to_string_lossy(),
+        "$2 is the ack FIFO path"
+    );
+    assert_eq!(profile.command[6], ack.token(), "$3 is the exact ack token");
+    assert_eq!(profile.workdir.as_deref(), Some(tree.as_path()));
+}
+
+#[test]
+fn scenario_profile_plan_argv_carries_plain_wrapper_tail() {
     let tmp = TempDir::new("argv");
     let tree = tmp.path().join("tree");
     let home = tmp.path().join("home");
@@ -349,7 +527,7 @@ fn scenario_profile_plan_argv_carries_wrapper_tail() {
     fs::create_dir_all(&scenarios).expect("scenarios dir");
     write_file(&scenarios, "001.sh", b"exit 1\n");
 
-    let profile = build_scenario_profile(&tree, &scenarios, &home, &[], None, "001.sh")
+    let profile = build_scenario_profile(&tree, &scenarios, &home, &[], None, "001.sh", None)
         .expect("profile builds");
     let backend = BwrapBackend::default();
     let plan = match backend.plan(&profile) {
@@ -373,16 +551,16 @@ fn scenario_profile_plan_argv_carries_wrapper_tail() {
     assert_eq!(
         tail.len(),
         5,
-        "wrapper command is exactly sh -c <w> <name> <path>"
+        "plain wrapper command is exactly sh -c <w> <name> <path>"
     );
     assert_eq!(tail[0], "sh");
     assert_eq!(tail[1], "-c");
-    assert!(tail[2].contains(SCENARIO_START_MARKER));
+    assert_eq!(tail[2], "exec sh \"$1\"");
     assert_eq!(tail[3], "spawn-gate-start");
     assert_eq!(tail[4], scenarios.join("001.sh").to_string_lossy());
     assert_eq!(plan.workdir.as_deref(), Some(tree.as_path()));
 
     let prepared = plan.prepare_launch().expect("prepare_launch");
     drop(prepared);
-    eprintln!("SANDBOX_WIRING_PROFILE_ARGV_OK tail_len=5");
+    eprintln!("SANDBOX_WIRING_PROFILE_ARGV_OK tail_len=5 plain_wrapper");
 }

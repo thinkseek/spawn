@@ -237,11 +237,17 @@ fn build_keys_and_workspace_lint_inheritance_contracts() {
     );
     assert!(rej.stdout_lines[0].contains("crates/x/Cargo.toml"));
 
-    for valid in [
-        b"[package]\nname = \"kdf\"\n\n[lints]\nworkspace = true # strict\n".as_slice(),
-        b"[package]\nname = \"kdf\"\n\nlints.workspace=true\n".as_slice(),
-        b"[package]\nname = \"kdf\"\n\nlints = {  workspace =true }\n".as_slice(),
-    ] {
+    // Codex R2 finding 5: positive inheritance spellings must project to the
+    // ROOT `lints` table. A `[lints]` table header is root-absolute anywhere;
+    // dotted/inline `lints.*` keys only stay at the root when written BEFORE
+    // the `[package]` header — after it, TOML nests them under `package` and
+    // Cargo does not treat them as lint configuration.
+    let valid_root_spellings: &[&[u8]] = &[
+        b"[package]\nname = \"kdf\"\n\n[lints]\nworkspace = true # strict\n",
+        b"lints.workspace=true\n\n[package]\nname = \"kdf\"\n",
+        b"lints = {  workspace =true }\n\n[package]\nname = \"kdf\"\n",
+    ];
+    for valid in valid_root_spellings {
         write_file(&cand_dir, "crates/x/Cargo.toml", valid);
         assert_eq!(
             run_static_checks(
@@ -255,8 +261,37 @@ fn build_keys_and_workspace_lint_inheritance_contracts() {
                     touched_diff_path: None,
                 },
             )
-            .expect("valid inheritance"),
+            .expect("valid root inheritance spelling"),
             None
+        );
+    }
+
+    // Package-scoped spellings (dotted/inline keys after `[package]`) are not
+    // root lint configuration: the new crate fails the inheritance duty.
+    let package_scoped_spellings: &[&[u8]] = &[
+        b"[package]\nname = \"kdf\"\n\nlints.workspace=true\n",
+        b"[package]\nname = \"kdf\"\n\nlints = {  workspace =true }\n",
+    ];
+    for bad in package_scoped_spellings {
+        write_file(&cand_dir, "crates/x/Cargo.toml", bad);
+        let rej = run_static_checks(
+            StaticCheckStage::LintsAndTests,
+            &StaticCheckInput {
+                base_dir: Some(&base_dir),
+                candidate_dir: Some(&cand_dir),
+                ..Default::default()
+            },
+        )
+        .expect("package-scoped spelling is audited")
+        .expect("package-scoped lints must be rejected as missing inheritance");
+        assert_eq!(
+            rej.reason,
+            "crate crates/x is new and lacks `[lints] workspace = true` in its Cargo.toml; add it (a crate new in the candidate must inherit the workspace's lints)"
+        );
+        assert!(
+            rej.stdout_lines[0].contains("./crates/x/Cargo.toml"),
+            "stdout must name the manifest: {:?}",
+            rej.stdout_lines
         );
     }
 }
@@ -304,10 +339,15 @@ fn lint_overrides_missing_inheritance_and_crate_attrs() {
     );
     assert!(rej.stdout_lines[0].contains("./crates/x/Cargo.toml"));
 
+    // Codex R2 finding 5: the dotted inheritance key must sit at the manifest
+    // root, i.e. BEFORE the `[package]` header (after it TOML nests it under
+    // `package.lints` and the new-crate duty fails). With correct root
+    // inheritance the stricter crate-level `#![forbid]`/`#![deny]` attrs are
+    // allowed (they only tighten the baseline).
     write_file(
         &cand_dir,
         "crates/x/Cargo.toml",
-        b"[package]\nname = \"x\"\nlints.workspace = true\n",
+        b"lints.workspace = true\n\n[package]\nname = \"x\"\n",
     );
     write_file(
         &cand_dir,
@@ -323,10 +363,38 @@ fn lint_overrides_missing_inheritance_and_crate_attrs() {
                 ..Default::default()
             },
         )
-        .expect("forbid unsafe allowed"),
+        .expect("root inheritance + stricter crate attrs allowed"),
         None
     );
 
+    // The same dotted key written AFTER `[package]` is package-scoped and must
+    // fail the new-crate inheritance obligation (finding 5 negative).
+    write_file(
+        &cand_dir,
+        "crates/x/Cargo.toml",
+        b"[package]\nname = \"x\"\nlints.workspace = true\n",
+    );
+    let misplaced = run_static_checks(
+        StaticCheckStage::LintsAndTests,
+        &StaticCheckInput {
+            base_dir: Some(&base_dir),
+            candidate_dir: Some(&cand_dir),
+            ..Default::default()
+        },
+    )
+    .expect("misplaced dotted spelling audited")
+    .expect("package-scoped dotted lints must be rejected");
+    assert_eq!(
+        misplaced.reason,
+        "crate crates/x is new and lacks `[lints] workspace = true` in its Cargo.toml; add it (a crate new in the candidate must inherit the workspace's lints)"
+    );
+
+    // Restore the valid root-inheritance manifest for the relaxed-attr block.
+    write_file(
+        &cand_dir,
+        "crates/x/Cargo.toml",
+        b"lints.workspace = true\n\n[package]\nname = \"x\"\n",
+    );
     write_file(
         &cand_dir,
         "crates/lib/src/lib.rs",
@@ -663,6 +731,8 @@ fn cli_cache_key_v2_flags_change_with_dep_bytes_and_reject_unreadable_dep() {
     assert_ne!(key1, key2);
 
     // An unreadable explicit dependency is exit 2 with a stderr message.
+    // The four environment fingerprints are complete here so the run reaches
+    // dependency reading (empty fingerprints are rejected separately).
     let missing_dep = "/no/such/spawn-gate-dep-helper-7f3a9c.sh";
     let bad = Command::new(bin)
         .args([
@@ -673,6 +743,14 @@ fn cli_cache_key_v2_flags_change_with_dep_bytes_and_reject_unreadable_dep() {
             "001.sh",
             "--scenario-file",
             scenario.to_str().expect("utf8"),
+            "--gate-key",
+            "gate-blob",
+            "--toolchain-key",
+            "rustc-1.95.0",
+            "--scenarios-key",
+            "scenarios-sha",
+            "--binds-key",
+            "binds-sha",
             "--depends-on",
             &format!("missing:{missing_dep}"),
         ])

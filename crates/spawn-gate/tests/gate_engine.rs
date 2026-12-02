@@ -127,8 +127,28 @@ fn base_req() -> GateRequest {
             },
         ],
         base_cached: BTreeMap::new(),
+        base_cache_keys: BTreeMap::new(),
         base_check: None,
     }
+}
+
+/// Fixed full v2 cache key for the single `001.sh` scenario used by
+/// [`single_scenario_req`]. Tests that need a stale/different key compute
+/// their own [`BaseCacheKey`] with changed inputs.
+fn fixed_test_cache_key() -> String {
+    let deps: &[(&str, &[u8])] = &[];
+    let inputs = BaseCacheKeyInputs {
+        base_commit: "1111111111111111111111111111111111111111",
+        scenario_name: "001.sh",
+        scenario_bytes: b"#!/bin/sh\nexit 0\n",
+        gate_key: "test-gate-key",
+        toolchain_key: "test-toolchain",
+        scenarios_key: "test-scenarios",
+        binds_key: "test-binds",
+        runs_alone: false,
+        depends_on: deps,
+    };
+    BaseCacheKey::compute_v2(&inputs).as_str().to_string()
 }
 
 /// Request with only the task scenario (`180.sh`) and no regression suite.
@@ -140,7 +160,8 @@ fn task_only_req(base_check: Option<&str>) -> GateRequest {
 }
 
 /// Request with exactly one regression scenario of the given kind and an
-/// optional cached base classification.
+/// optional cached base classification. A cached result is bound to the
+/// scenario's full v2 key via `base_cache_keys` (Codex R2 finding 12).
 fn single_scenario_req(
     kind: ScenarioKind,
     cached: Option<BaseCacheResult>,
@@ -155,7 +176,10 @@ fn single_scenario_req(
         quarantined: false,
     }];
     if let Some(result) = cached {
-        req.base_cached.insert("001.sh".to_string(), result);
+        let key = fixed_test_cache_key();
+        req.base_cache_keys
+            .insert("001.sh".to_string(), key.clone());
+        req.base_cached.insert(key, result);
     }
     req.base_check = base_check.map(str::to_string);
     req
@@ -714,7 +738,9 @@ fn check_first_or_second_non_vote_codes_route_through_router() {
 fn objective_1_0_base0_third0_is_unstable_cannot_judge() {
     let req = single_scenario_req(ScenarioKind::Objective, None, None);
     let mut exec = ScriptedExec::new();
-    // Base classification first run = 0 (solved); base confirmation = 0.
+    // Base classification first run = 0 (solved). The late matrix runs b3=0
+    // and the confirming b4=0 before the decisive third candidate run.
+    exec.push(RunTree::Base, "001.sh", 0, "");
     exec.push(RunTree::Base, "001.sh", 0, "");
     exec.push(RunTree::Base, "001.sh", 0, "");
     // Candidate: 1, 0, then decisive third run 0.
@@ -726,7 +752,7 @@ fn objective_1_0_base0_third0_is_unstable_cannot_judge() {
     let cj = cannot_judge_of(out);
     assert_eq!(cj.runs, "1,0,0");
     assert!(cj.scenario == "001.sh");
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 2);
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 3);
     assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 3);
 }
 
@@ -734,8 +760,9 @@ fn objective_1_0_base0_third0_is_unstable_cannot_judge() {
 fn objective_1_0_base0_third1_rejects_two_of_three() {
     let req = single_scenario_req(ScenarioKind::Objective, None, None);
     let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, "001.sh", 0, "");
-    exec.push(RunTree::Base, "001.sh", 0, "");
+    exec.push(RunTree::Base, "001.sh", 0, ""); // classification solved
+    exec.push(RunTree::Base, "001.sh", 0, ""); // late b3 pass
+    exec.push(RunTree::Base, "001.sh", 0, ""); // late b4 confirm pass
     exec.push(RunTree::Candidate, "001.sh", 1, "");
     exec.push(RunTree::Candidate, "001.sh", 0, "");
     exec.push(RunTree::Candidate, "001.sh", 1, "");
@@ -763,8 +790,9 @@ fn objective_1_0_base0_third_5_6_2_route() {
     ] {
         let req = single_scenario_req(ScenarioKind::Objective, None, None);
         let mut exec = ScriptedExec::new();
-        exec.push(RunTree::Base, "001.sh", 0, "");
-        exec.push(RunTree::Base, "001.sh", 0, "");
+        exec.push(RunTree::Base, "001.sh", 0, ""); // classification solved
+        exec.push(RunTree::Base, "001.sh", 0, ""); // late b3 pass
+        exec.push(RunTree::Base, "001.sh", 0, ""); // late b4 confirm pass
         exec.push(RunTree::Candidate, "001.sh", 1, "");
         exec.push(RunTree::Candidate, "001.sh", 0, "");
         exec.push(RunTree::Candidate, "001.sh", third, "");
@@ -828,21 +856,24 @@ fn objective_1_0_base_5_6_2_route_with_combined_runs() {
 
 #[test]
 fn objective_pair_1_1_uses_shared_base_confirm_matrix() {
-    // base confirm 0 -> exact regression rejection.
+    // Late double base 0,0 -> exact regression rejection (two candidate votes).
     let req = single_scenario_req(ScenarioKind::Objective, None, None);
     let mut exec = ScriptedExec::new();
     exec.push(RunTree::Base, "001.sh", 0, ""); // classification solved
     exec.push(RunTree::Candidate, "001.sh", 1, "");
     exec.push(RunTree::Candidate, "001.sh", 1, "");
-    exec.push(RunTree::Base, "001.sh", 0, ""); // confirm passes
+    exec.push(RunTree::Base, "001.sh", 0, ""); // late b3 passes
+    exec.push(RunTree::Base, "001.sh", 0, ""); // late b4 confirms
     let out = run_gate(&req, &mut exec);
     assert_eq!(out.exit_code, EXIT_OK);
     assert_eq!(
         verdict_of(out).reason.as_deref(),
         Some("regression: 001.sh fails on the candidate")
     );
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 3);
+    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
 
-    // base confirm 1 -> validator defect with combined runs.
+    // Late b3=1 -> validator defect with combined runs `1,1,1` (b4 not run).
     let req2 = single_scenario_req(ScenarioKind::Objective, None, None);
     let mut exec2 = ScriptedExec::new();
     exec2.push(RunTree::Base, "001.sh", 0, "");
@@ -854,6 +885,7 @@ fn objective_pair_1_1_uses_shared_base_confirm_matrix() {
     let hf = host_fault_of(out2);
     assert_eq!(hf.evidence.as_deref(), Some("validator_defect"));
     assert_eq!(hf.runs, "1,1,1");
+    assert_eq!(exec2.call_count(RunTree::Base, "001.sh"), 2);
 }
 
 #[test]
@@ -922,4 +954,285 @@ fn generic_executor_error_is_host_fault_without_evidence_sentinel() {
     let hf = host_fault_of(out);
     assert!(hf.evidence.is_none());
     assert!(hf.reason.contains("bad profile"));
+}
+
+// ---------------------------------------------------------------------------
+// Codex R2 finding 11: global Base-before-Candidate phase ordering and the
+// full objective late-base matrix parity with scripts/rsi/gate.sh
+// ---------------------------------------------------------------------------
+
+#[test]
+fn baseline_phase_runs_every_base_before_any_candidate() {
+    let mut req = base_req();
+    req.regression_scenarios = vec![
+        ScenarioSpec {
+            name: "001.sh".into(),
+            kind: ScenarioKind::Objective,
+            header: ScenarioHeader::default(),
+            quarantined: false,
+        },
+        ScenarioSpec {
+            name: "002.sh".into(),
+            kind: ScenarioKind::Objective,
+            header: ScenarioHeader::default(),
+            quarantined: false,
+        },
+        ScenarioSpec {
+            name: "check-x.sh".into(),
+            kind: ScenarioKind::Check,
+            header: ScenarioHeader::default(),
+            quarantined: false,
+        },
+    ];
+    let mut exec = ScriptedExec::new();
+    // Task base matrix: exit 1 twice agrees.
+    exec.push(RunTree::Base, "180.sh", 1, "");
+    exec.push(RunTree::Base, "180.sh", 1, "");
+    // 001 base passes once -> solved.
+    exec.push(RunTree::Base, "001.sh", 0, "");
+    // 002 base fails twice -> unsolved -> reused with no candidate run.
+    exec.push(RunTree::Base, "002.sh", 1, "");
+    exec.push(RunTree::Base, "002.sh", 1, "");
+    // Task candidate 3/3 pass.
+    exec.push(RunTree::Candidate, "180.sh", 0, "");
+    exec.push(RunTree::Candidate, "180.sh", 0, "");
+    exec.push(RunTree::Candidate, "180.sh", 0, "");
+    // 001 candidate passes on its first run.
+    exec.push(RunTree::Candidate, "001.sh", 0, "");
+    // Check-x candidate passes on its first run (Check has no base phase).
+    exec.push(RunTree::Candidate, "check-x.sh", 0, "");
+
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_OK);
+    let v = verdict_of(out);
+    assert_eq!(v.verdict, VerdictKind::Accepted);
+    // The exact chronological trace proves ALL base executions precede ANY
+    // candidate execution, in shell job order (task first, then regressions).
+    assert_eq!(
+        exec.calls,
+        vec![
+            (false, "180.sh".to_string()),
+            (false, "180.sh".to_string()),
+            (false, "001.sh".to_string()),
+            (false, "002.sh".to_string()),
+            (false, "002.sh".to_string()),
+            (true, "180.sh".to_string()),
+            (true, "180.sh".to_string()),
+            (true, "180.sh".to_string()),
+            (true, "001.sh".to_string()),
+            (true, "check-x.sh".to_string()),
+        ]
+    );
+    assert_eq!(v.passed, vec!["001.sh", "check-x.sh"]);
+    assert_eq!(v.reused, vec!["002.sh"]);
+}
+
+#[test]
+fn task_candidate_exit6_is_cannot_judge_runs_6() {
+    let req = task_only_req(None);
+    let mut exec = ScriptedExec::new();
+    exec.push(RunTree::Base, "180.sh", 1, "");
+    exec.push(RunTree::Base, "180.sh", 1, "");
+    exec.push(RunTree::Candidate, "180.sh", 6, "");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
+    assert_eq!(cannot_judge_of(out).runs, "6");
+    assert_eq!(exec.call_count(RunTree::Candidate, "180.sh"), 1);
+}
+
+#[test]
+fn task_candidate_second_run_exit6_is_cannot_judge_runs_6() {
+    let req = task_only_req(None);
+    let mut exec = ScriptedExec::new();
+    exec.push(RunTree::Base, "180.sh", 1, "");
+    exec.push(RunTree::Base, "180.sh", 1, "");
+    exec.push(RunTree::Candidate, "180.sh", 0, "METRIC task ms=1\n");
+    exec.push(RunTree::Candidate, "180.sh", 6, "");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
+    // The printer reports the literal result status "6", not the code list.
+    assert_eq!(cannot_judge_of(out).runs, "6");
+    assert_eq!(exec.call_count(RunTree::Candidate, "180.sh"), 2);
+}
+
+#[test]
+fn objective_1_0_late_base_0_1_is_validator_defect_without_third_candidate() {
+    let req = single_scenario_req(ScenarioKind::Objective, None, None);
+    let mut exec = ScriptedExec::new();
+    exec.push(RunTree::Base, "001.sh", 0, ""); // baseline classification: solved
+    exec.push(RunTree::Base, "001.sh", 0, ""); // late b3 pass
+    exec.push(RunTree::Base, "001.sh", 1, ""); // late b4 -> defect
+    exec.push(RunTree::Candidate, "001.sh", 1, "");
+    exec.push(RunTree::Candidate, "001.sh", 0, "");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
+    let hf = host_fault_of(out);
+    assert_eq!(hf.evidence.as_deref(), Some("validator_defect"));
+    assert_eq!(hf.validator_defects, vec!["001.sh"]);
+    assert_eq!(hf.runs, "1,0,0,1");
+    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 3);
+    assert_eq!(
+        exec.calls,
+        vec![
+            (false, "001.sh".to_string()),
+            (true, "001.sh".to_string()),
+            (true, "001.sh".to_string()),
+            (false, "001.sh".to_string()),
+            (false, "001.sh".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn objective_1_0_late_base_0_x_routes_with_full_label() {
+    for (late_code, expected_exit, kind, runs) in [
+        (5, EXIT_NO_ROOM, "room", "1,0,0,5"),
+        (6, EXIT_HOST_FAULT, "cannot", "1,0,0,6"),
+        (2, EXIT_HOST_FAULT, "fault", "1,0,0,2"),
+    ] {
+        let req = single_scenario_req(ScenarioKind::Objective, None, None);
+        let mut exec = ScriptedExec::new();
+        exec.push(RunTree::Base, "001.sh", 0, ""); // classification
+        exec.push(RunTree::Base, "001.sh", 0, ""); // b3 pass
+        exec.push(RunTree::Base, "001.sh", late_code, ""); // b4 routes
+        exec.push(RunTree::Candidate, "001.sh", 1, "");
+        exec.push(RunTree::Candidate, "001.sh", 0, "");
+        let out = run_gate(&req, &mut exec);
+        assert_eq!(out.exit_code, expected_exit, "late b4 code {late_code}");
+        match kind {
+            "room" => {
+                assert!(log_has(&out, &format!("(runs {runs})")));
+                no_room_of(out);
+            }
+            "cannot" => assert_eq!(cannot_judge_of(out).runs, runs),
+            _ => assert_eq!(host_fault_of(out).runs, runs),
+        }
+        assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
+        assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 3);
+    }
+}
+
+#[test]
+fn objective_pair_1_1_late_base_0_1_is_validator_defect() {
+    let req = single_scenario_req(ScenarioKind::Objective, None, None);
+    let mut exec = ScriptedExec::new();
+    exec.push(RunTree::Base, "001.sh", 0, ""); // classification
+    exec.push(RunTree::Base, "001.sh", 0, ""); // b3 pass
+    exec.push(RunTree::Base, "001.sh", 1, ""); // b4 -> defect
+    exec.push(RunTree::Candidate, "001.sh", 1, "");
+    exec.push(RunTree::Candidate, "001.sh", 1, "");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
+    let hf = host_fault_of(out);
+    assert_eq!(hf.evidence.as_deref(), Some("validator_defect"));
+    assert_eq!(hf.validator_defects, vec!["001.sh"]);
+    assert_eq!(hf.runs, "1,1,0,1");
+    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 3);
+}
+
+// ---------------------------------------------------------------------------
+// Codex R2 finding 12: cache identity is the full v2 key, never the name
+// ---------------------------------------------------------------------------
+
+#[test]
+fn base_cache_full_key_hit_skips_base_phase() {
+    let req = single_scenario_req(ScenarioKind::Objective, Some(BaseCacheResult::Solved), None);
+    let mut exec = ScriptedExec::new();
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_OK);
+    let v = verdict_of(out);
+    assert_eq!(v.passed, vec!["001.sh"]);
+    assert_eq!(exec.calls, vec![(true, "001.sh".to_string())]);
+}
+
+#[test]
+fn base_cache_changed_fingerprint_misses_stale_key() {
+    let old_inputs = BaseCacheKeyInputs {
+        base_commit: "1111111111111111111111111111111111111111",
+        scenario_name: "001.sh",
+        scenario_bytes: b"old-content",
+        gate_key: "test-gate-key",
+        toolchain_key: "test-toolchain",
+        scenarios_key: "test-scenarios",
+        binds_key: "test-binds",
+        runs_alone: false,
+        depends_on: &[],
+    };
+    let old_key = BaseCacheKey::compute_v2(&old_inputs).as_str().to_string();
+    let new_key = fixed_test_cache_key();
+    assert_ne!(old_key, new_key);
+
+    let mut req = base_req();
+    req.task_scenario = None;
+    req.regression_scenarios = vec![ScenarioSpec {
+        name: "001.sh".into(),
+        kind: ScenarioKind::Objective,
+        header: ScenarioHeader::default(),
+        quarantined: false,
+    }];
+    // The request's current identity is the NEW key; the cached disposition
+    // sits under the OLD key and must not be found.
+    req.base_cache_keys.insert("001.sh".into(), new_key);
+    req.base_cached.insert(old_key, BaseCacheResult::Solved);
+
+    let mut exec = ScriptedExec::new();
+    exec.push(RunTree::Base, "001.sh", 0, ""); // uncached classification
+    exec.push(RunTree::Candidate, "001.sh", 0, "");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_OK);
+    let v = verdict_of(out);
+    assert_eq!(v.passed, vec!["001.sh"]);
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 1);
+}
+
+#[test]
+fn base_cache_legacy_name_keyed_entry_is_ignored() {
+    let mut req = base_req();
+    req.task_scenario = None;
+    req.regression_scenarios = vec![ScenarioSpec {
+        name: "001.sh".into(),
+        kind: ScenarioKind::Objective,
+        header: ScenarioHeader::default(),
+        quarantined: false,
+    }];
+    // Legacy name-keyed entry with no base_cache_keys binding: must be ignored.
+    req.base_cached
+        .insert("001.sh".into(), BaseCacheResult::Unsolved);
+
+    let mut exec = ScriptedExec::new();
+    exec.push(RunTree::Base, "001.sh", 1, "");
+    exec.push(RunTree::Base, "001.sh", 1, "");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_OK);
+    let v = verdict_of(out);
+    assert_eq!(v.reused, vec!["001.sh"]);
+    assert_eq!(
+        exec.calls,
+        vec![(false, "001.sh".to_string()), (false, "001.sh".to_string()),]
+    );
+}
+
+#[test]
+fn base_cache_zero_hex_key_is_honored_as_full_key() {
+    let zero_key = "0".repeat(64);
+    let mut req = base_req();
+    req.task_scenario = None;
+    req.regression_scenarios = vec![ScenarioSpec {
+        name: "001.sh".into(),
+        kind: ScenarioKind::Objective,
+        header: ScenarioHeader::default(),
+        quarantined: false,
+    }];
+    req.base_cache_keys
+        .insert("001.sh".into(), zero_key.clone());
+    req.base_cached.insert(zero_key, BaseCacheResult::Unsolved);
+
+    let mut exec = ScriptedExec::new();
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_OK);
+    let v = verdict_of(out);
+    assert_eq!(v.reused, vec!["001.sh"]);
+    assert!(exec.calls.is_empty(), "a full-key hit must make zero calls");
 }

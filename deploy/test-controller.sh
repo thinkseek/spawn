@@ -9,7 +9,10 @@
 # fifth gate-bin argument installs bin/spawn-gate (bytes, exec bit, mode 555
 # after the read-only pass, direct execution; a 5-arg update with an empty
 # modules argument; refusal of a 0644 file, a directory and a missing path
-# before any temp directory is made); the switch
+# before any temp directory is made); a 4-arg build followed by a 5-arg
+# build of the SAME commit upgrades the existing revision (strict
+# non-symlink regular-file SHA-256 match reuses; missing/different/symlink
+# gate triggers an atomic rebuild with backup and rollback); the switch
 # is atomic (a reader resolving the symlink in a loop never misses, while
 # the same loop over unlink-then-symlink does); a process holding the previous
 # controller (a running script, a working directory, an open file) keeps
@@ -194,9 +197,73 @@ ctl build spawn "$git_dir" "$gate_missing_commit" "$modules" "$scratch/does-not-
 gate_missing_status=$?
 set -e
 check "a missing gate path is refused" [ "$gate_missing_status" -ne 0 ]
-check "the missing-gate refusal names the regular-executable requirement" \
+check "the missing-gate refusal is named the regular-executable requirement" \
   grep -q "regular executable file" "$scratch/err-gate-missing"
 check "the missing-gate refusal leaves no controller directory" [ ! -e "$dir/spawn-$gate_missing_commit" ]
+
+echo "== same-commit gate upgrade (R2 finding 1)"
+# A 4-arg build (no gate-bin) of a commit, then a 5-arg build of the SAME
+# commit with the gate binary: the early "already built" return used to
+# leave the controller without bin/spawn-gate. The fixed build verifies the
+# installed gate by strict non-symlink regular-file SHA-256 and rebuilds
+# atomically when it is missing or differs.
+up_commit=$(commit UPGRADE-GATE)
+upg=$dir/upg-$up_commit
+up_dst=$upg/bin/spawn-gate
+up_gate1=$scratch/upg-gate-1
+cat >"$up_gate1" <<'SH'
+#!/bin/sh
+printf 'upg-gate-bytes-1\n'
+exit 0
+SH
+chmod 0755 "$up_gate1"
+ctl build upg "$git_dir" "$up_commit" "" >"$scratch/err-upg-4" 2>"$scratch/err-upg-4"
+check "the 4-arg same-commit build has no packaged gate" [ ! -e "$up_dst" ]
+up_out=$(ctl build upg "$git_dir" "$up_commit" "" "$up_gate1" 2>"$scratch/err-upg-5a")
+check "the same-commit 5-arg build prints the same directory" [ "$up_out" = "$upg" ]
+check "the same-commit upgrade installs bin/spawn-gate" [ -f "$up_dst" ] && [ -x "$up_dst" ]
+check "the installed gate is a regular non-symlink file" [ ! -L "$up_dst" ] && [ -f "$up_dst" ]
+check "the installed gate has the supplied bytes" cmp -s "$up_gate1" "$up_dst"
+check "the upgrade installs the gate into the existing revision" grep -q "installed bin/spawn-gate" "$scratch/err-upg-5a"
+check "the upgraded tree still names the same commit" [ "$(cat "$upg/.controller")" = "$up_commit" ]
+# A repeat 5-arg build with identical bytes must reuse the tree (hash match),
+# touching nothing.
+before_up=$(find "$upg" -printf '%p %T@\n' | sort)
+ctl build upg "$git_dir" "$up_commit" "" "$up_gate1" 2>"$scratch/err-upg-5b"
+check "a matching same-commit gate is reused" \
+  grep -q "already built with the supplied bin/spawn-gate" "$scratch/err-upg-5b"
+after_up=$(find "$upg" -printf '%p %T@\n' | sort)
+check "the matching reuse changes no tree mtimes" [ "$before_up" = "$after_up" ]
+# A different gate binary for the same commit (a rebuilt spawn-gate) must
+# trigger the atomic rebuild and ship the new bytes/hash/mode.
+up_gate2=$scratch/upg-gate-2
+cat >"$up_gate2" <<'SH'
+#!/bin/sh
+printf 'upg-gate-bytes-2-different\n'
+exit 0
+SH
+chmod 0755 "$up_gate2"
+ctl build upg "$git_dir" "$up_commit" "" "$up_gate2" 2>"$scratch/err-upg-5c"
+check "a mismatched gate triggers an atomic rebuild" grep -q "rebuilding it atomically" "$scratch/err-upg-5c"
+check "the rebuilt gate has the new bytes" cmp -s "$up_gate2" "$up_dst"
+check "the rebuilt gate SHA-256 equals the supplied binary's" \
+  [ "$(sha256sum "$up_dst" | awk '{print $1}')" = "$(sha256sum "$up_gate2" | awk '{print $1}')" ]
+check "the rebuilt gate is mode 555 after the read-only pass" [ "$(stat -c %a "$up_dst")" = "555" ]
+check "the rebuilt tree still names the same commit" [ "$(cat "$upg/.controller")" = "$up_commit" ]
+check "no rebuild backup or temp stage remains" \
+  [ -z "$(find "$dir" -maxdepth 1 \( -name ".upg-$up_commit.rebuild.tmp.*" -o -name ".upg-$up_commit.tmp.*" \) -print -quit)" ]
+# A symlink planted at bin/spawn-gate (a linked or corrupted deploy) fails
+# the strict match and is replaced by a regular file from the fresh stage.
+chmod -R u+w "$upg"
+rm -f "$up_dst"
+ln -s /etc/hosts "$up_dst"
+ctl build upg "$git_dir" "$up_commit" "" "$up_gate1" 2>"$scratch/err-upg-symlink"
+check "a symlink at bin/spawn-gate is rebuilt as a regular file" \
+  [ ! -L "$up_dst" ] && [ -f "$up_dst" ] && cmp -s "$up_gate1" "$up_dst"
+check "the symlink mismatch says why" \
+  grep -q "missing, not a regular non-symlink executable, or differs" "$scratch/err-upg-symlink"
+check "the symlink rebuild leaves no backup or temp" \
+  [ -z "$(find "$dir" -maxdepth 1 \( -name ".upg-$up_commit.rebuild.tmp.*" -o -name ".upg-$up_commit.tmp.*" \) -print -quit)" ]
 
 echo "== switch"
 ctl switch spawn "$A" 2>/dev/null

@@ -41,57 +41,29 @@ esac
 
 gate=$(cd "$(dirname "$0")" && pwd)/gate.sh
 test_gate_root=$(cd "$(dirname "$0")/../.." && pwd)
-# The suite drives gate.sh, whose gate_rust_bin() enforces the same strict
-# trust chain. Validate an injected SPAWN_GATE_BIN here too so a bad
-# injection fails the suite at once with exit 2 instead of every case
-# aborting inside the gate. There is deliberately NO `command -v
-# spawn-gate` fallback: the suite must exercise this checkout's crate (the
-# Seed Verifier F2 gap: an ambient PATH binary could shadow the built one).
-if [ -n "${SPAWN_GATE_BIN:-}" ]; then
-    case "$SPAWN_GATE_BIN" in
-    /*) ;;
-    *)
-        echo "test-gate: SPAWN_GATE_BIN must be an absolute path, got: $SPAWN_GATE_BIN" >&2
-        exit 2
-        ;;
-    esac
-    if [ ! -f "$SPAWN_GATE_BIN" ] || [ ! -x "$SPAWN_GATE_BIN" ]; then
-        echo "test-gate: SPAWN_GATE_BIN must be a regular executable file: $SPAWN_GATE_BIN" >&2
-        exit 2
-    fi
-else
-    suite_trusted_target=$test_gate_root/target
-    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-        case "$CARGO_TARGET_DIR" in
-        /*) suite_trusted_target=$CARGO_TARGET_DIR ;;
-        *)
-            echo "test-gate: CARGO_TARGET_DIR must be an absolute path, got: $CARGO_TARGET_DIR" >&2
-            exit 2
-            ;;
-        esac
-    fi
-    for cand in "$test_gate_root/bin/spawn-gate" \
-        "$suite_trusted_target/release/spawn-gate" \
-        "$suite_trusted_target/debug/spawn-gate" \
-        "$test_gate_root/target/release/spawn-gate" \
-        "$test_gate_root/target/debug/spawn-gate"; do
-        if [ -x "$cand" ]; then
-            SPAWN_GATE_BIN=$cand
-            export SPAWN_GATE_BIN
-            break
-        fi
-    done
-    if [ -z "${SPAWN_GATE_BIN:-}" ] && [ -f "$test_gate_root/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
-        ( cd "$test_gate_root" && CARGO_TARGET_DIR="$suite_trusted_target" \
-            cargo build --offline --locked --quiet --manifest-path "$test_gate_root/Cargo.toml" -p spawn-gate ) >&2
-        SPAWN_GATE_BIN="$suite_trusted_target/debug/spawn-gate"
-        if [ ! -x "$SPAWN_GATE_BIN" ]; then
-            echo "test-gate: spawn-gate build output is not executable: $SPAWN_GATE_BIN" >&2
-            exit 2
-        fi
-        export SPAWN_GATE_BIN
-    fi
+# The suite drives gate.sh, and both share the strict binary trust chain in
+# scripts/rsi/gate-bin.sh (Codex R2 finding 4). Resolve the spawn-gate binary
+# once here and export it: an injected SPAWN_GATE_BIN is strict-validated
+# (absolute, regular, non-symlink, executable), an immutable controller tree
+# uses its packaged bin, and a dev checkout gets the build-first provenance
+# resolution. A bad injection fails the suite at once with exit 2 instead of
+# every case aborting inside the gate. There is deliberately NO
+# `command -v spawn-gate` fallback: the suite must exercise this checkout's
+# crate (the Seed Verifier F2 gap: an ambient PATH binary could shadow the
+# built one).
+# shellcheck source=scripts/rsi/gate-bin.sh
+. "$(dirname "$0")/gate-bin.sh"
+# shellcheck disable=SC2034 # gate_root is read by gate_rust_bin in gate-bin.sh
+gate_root=$test_gate_root
+if ! SPAWN_GATE_BIN=$(gate_rust_bin); then
+    echo "test-gate: cannot resolve a trusted spawn-gate binary (see scripts/rsi/gate-bin.sh)" >&2
+    exit 2
 fi
+export SPAWN_GATE_BIN
+# Fast self-contained regression suite for the resolver trust chain: strict
+# predicate truth table, symlink rejection, immutable-controller precedence
+# and stale shared-target provenance (fake cargo). Runs in about a second.
+sh "$(dirname "$gate")/test-gate-bin.sh"
 work=$(mktemp -d)
 # The cases do not depend on this host's free disk; one case below raises
 # the gate's floor to test the refusal.
@@ -394,12 +366,14 @@ for path in rust-toolchain rust-toolchain.toml .cargo/config.toml; do
         "$(judge "$toolchain" "$listed/007.sh" "$listed")" 'candidate touches protected paths'
 done
 
-# The gate's Rust binary trust chain (Codex R1 P1 #2 / Seed F2): a
-# relative SPAWN_GATE_BIN is never accepted as a PATH word or resolved
-# against cwd; the first static stage aborts with exit 3 and the exact
-# absolute-path phrase. The suite itself rejects the same injection at
-# startup with exit 2 (see the header block). The arguments mirror the
-# judge() helper: $4 is the scenarios directory and $5 the scenario file.
+# The gate's Rust binary trust chain (Codex R1 P1 #2 / Seed F2 / R2 finding
+# 4): a relative SPAWN_GATE_BIN is never accepted as a PATH word or resolved
+# against cwd; a missing or symlinked value fails the strict predicate (the
+# old `[ -f ] && [ -x ]` followed symlinks); the first resolution aborts
+# with exit 3 and the exact rule phrase. The suite itself resolves through
+# the same gate-bin.sh library at startup and runs test-gate-bin.sh (see the
+# header block). The arguments mirror the judge() helper: $4 is the
+# scenarios directory and $5 the scenario file.
 relbin_out=$work/relbin.out
 relbin_status=0
 SPAWN_GATE_BIN=relative/spawn-gate sh "$gate" "$repo" "$base" "$good" "$scenarios" "$scenarios/007.sh" \
@@ -412,11 +386,23 @@ relbin_missing_out=$work/relbin-missing.out
 relbin_missing_status=0
 SPAWN_GATE_BIN="$work/does-not-exist/spawn-gate" sh "$gate" "$repo" "$base" "$good" "$scenarios" "$scenarios/007.sh" \
     >"$relbin_missing_out" 2>&1 || relbin_missing_status=$?
-expect "an absolute SPAWN_GATE_BIN that is not an executable file aborts with exit 3" \
+expect "an absolute SPAWN_GATE_BIN that is not a regular executable file aborts with exit 3" \
     "exit=$relbin_missing_status" 'exit=3'
-expect "and the stderr names the regular-executable rule" \
-    "$(grep -F 'SPAWN_GATE_BIN must be a regular executable file' "$relbin_missing_out" || true)" \
-    'SPAWN_GATE_BIN must be a regular executable file'
+expect "and the stderr names the strict regular non-symlink rule" \
+    "$(grep -F 'SPAWN_GATE_BIN must be an absolute, regular, non-symlink executable file' "$relbin_missing_out" || true)" \
+    'SPAWN_GATE_BIN must be an absolute, regular, non-symlink executable file'
+# A symlink to the trusted binary itself must be rejected: [ -f ]/[ -x ]
+# follow the link, so only the explicit `[ ! -L ]` predicate closes it.
+relbin_symlink=$work/gate-symlink-bin
+ln -s -- "$SPAWN_GATE_BIN" "$relbin_symlink"
+relbin_symlink_out=$work/relbin-symlink.out
+relbin_symlink_status=0
+SPAWN_GATE_BIN="$relbin_symlink" sh "$gate" "$repo" "$base" "$good" "$scenarios" "$scenarios/007.sh" \
+    >"$relbin_symlink_out" 2>&1 || relbin_symlink_status=$?
+expect "a symlinked SPAWN_GATE_BIN aborts the gate with exit 3" \
+    "exit=$relbin_symlink_status" 'exit=3'
+expect "and the stderr names the non-symlink rule" \
+    "$(grep -F 'non-symlink' "$relbin_symlink_out" || true)" 'non-symlink'
 
 branch buildtime
 printf 'two\n' >"$seed/value"
@@ -2003,19 +1989,24 @@ expect "a new crate without [lints] workspace = true is refused, naming it" "$(j
     "crate crates/kdf is new and lacks \`[lints] workspace = true\` in its Cargo.toml; add it (a crate new in the candidate must inherit the workspace's lints)"
 expect "the gate's log says so" "$(cat "$work/gate.out")" \
     "| crates new in the candidate without [lints] workspace = true: ./crates/kdf/Cargo.toml"
-# The dotted and inline forms, with any spacing, inherit the same.
+# The dotted and inline forms inherit the same root obligation, but ONLY
+# when the key is at the TOML root (textually before the first table
+# header): after `[package]` the identical spelling is package-scoped and
+# Cargo ignores it as lint config — the two negative cases below pin that
+# distinction (Codex R2 finding 5; the Rust parity test
+# new_crate_lint_spelling_parity_with_test_gate_suite mirrors these).
 branch lints-new-dotted
 printf 'two\n' >"$seed/value"
 mkdir -p "$seed/crates/kdf"
-printf '[package]\nname = "kdf"\nversion = "0.1.0"\n\nlints.workspace=true\n' >"$seed/crates/kdf/Cargo.toml"
+printf 'lints.workspace=true\n\n[package]\nname = "kdf"\nversion = "0.1.0"\n' >"$seed/crates/kdf/Cargo.toml"
 dotted=$(commit lints-new-dotted)
-expect "a new crate with lints.workspace = true is fine" "$(judge "$dotted")" 'exit=0 {"verdict":"accepted"}'
+expect "a new crate with a ROOT dotted lints.workspace = true is fine" "$(judge "$dotted")" 'exit=0 {"verdict":"accepted"}'
 branch lints-new-inline
 printf 'two\n' >"$seed/value"
 mkdir -p "$seed/crates/kdf"
-printf '[package]\nname = "kdf"\n\nlints = {  workspace =true }\n' >"$seed/crates/kdf/Cargo.toml"
+printf 'lints = {  workspace =true }\n\n[package]\nname = "kdf"\nversion = "0.1.0"\n' >"$seed/crates/kdf/Cargo.toml"
 inline=$(commit lints-new-inline)
-expect "a new crate with lints = { workspace = true } is fine" "$(judge "$inline")" 'exit=0 {"verdict":"accepted"}'
+expect "a new crate with a ROOT inline lints = { workspace = true } is fine" "$(judge "$inline")" 'exit=0 {"verdict":"accepted"}'
 branch lints-new-spaced
 printf 'two\n' >"$seed/value"
 mkdir -p "$seed/crates/kdf"
@@ -2028,6 +2019,54 @@ mkdir -p "$seed/crates/kdf"
 printf '[package]\nname = "kdf"\n\n[dependencies]\nworkspace = true\n' >"$seed/crates/kdf/Cargo.toml"
 other_table=$(commit lints-new-other-table)
 expect "workspace = true under another table is no inheritance" "$(judge "$other_table")" "crate crates/kdf is new and lacks"
+# The dotted/inline spellings nested under [package] are package-scoped
+# keys: Cargo ignores them for lint inheritance, so the new crate is refused
+# exactly like lints-new-none (Codex R2 finding 5 negatives).
+branch lints-new-package-dotted
+printf 'two\n' >"$seed/value"
+mkdir -p "$seed/crates/kdf"
+printf '[package]\nname = "kdf"\nversion = "0.1.0"\nlints.workspace = true\n' >"$seed/crates/kdf/Cargo.toml"
+pkg_dotted=$(commit lints-new-package-dotted)
+expect "package-scoped dotted lints.workspace is not root inheritance and is refused" "$(judge "$pkg_dotted")" \
+    "crate crates/kdf is new and lacks \`[lints] workspace = true\` in its Cargo.toml; add it (a crate new in the candidate must inherit the workspace's lints)"
+expect "the gate log names the package-scoped dotted manifest" "$(cat "$work/gate.out")" \
+    "| crates new in the candidate without [lints] workspace = true: ./crates/kdf/Cargo.toml"
+branch lints-new-package-inline
+printf 'two\n' >"$seed/value"
+mkdir -p "$seed/crates/kdf"
+printf '[package]\nname = "kdf"\nlints = { workspace = true }\n' >"$seed/crates/kdf/Cargo.toml"
+pkg_inline=$(commit lints-new-package-inline)
+expect "package-scoped inline lints table is not root inheritance and is refused" "$(judge "$pkg_inline")" \
+    "crate crates/kdf is new and lacks \`[lints] workspace = true\` in its Cargo.toml; add it (a crate new in the candidate must inherit the workspace's lints)"
+expect "the gate log names the package-scoped inline manifest" "$(cat "$work/gate.out")" \
+    "| crates new in the candidate without [lints] workspace = true: ./crates/kdf/Cargo.toml"
+# A manifest that is a virtual workspace (no [package]) in the base and gains
+# [package] in the candidate is a NEW crate: the transition must satisfy the
+# root [lints] workspace=true obligation (Codex R2 finding 5 transition). The
+# judge() helper hardcodes the suite base, so drive the gate with the custom
+# base/candidate pair directly; the lint stage rejects before any DB or
+# scenario runs.
+branch lints-new-vpkg-virtual
+printf 'two\n' >"$seed/value"
+mkdir -p "$seed/crates/vpkg/src"
+printf '[workspace]\nmembers = []\n' >"$seed/crates/vpkg/Cargo.toml"
+printf 'pub fn vpkg_marker() {}\n' >"$seed/crates/vpkg/src/lib.rs"
+vpkg_base=$(commit lints-new-vpkg-virtual)
+printf '[workspace]\nmembers = []\n\n[package]\nname = "vpkg"\nversion = "0.1.0"\n' >"$seed/crates/vpkg/Cargo.toml"
+vpkg_pkg=$(commit lints-new-vpkg-package)
+vpkg_verdict=$work/vpkg-verdict.json
+vpkg_out=$work/vpkg.out
+vpkg_status=0
+SPAWN_GATE_VERDICT=$vpkg_verdict sh "$gate" "$repo" "$vpkg_base" "$vpkg_pkg" "$scenarios" "$scenarios/007.sh" \
+    >"$vpkg_out" 2>&1 || vpkg_status=$?
+expect "a virtual manifest gaining [package] is judged at the lint stage (gate rc0 verdict)" \
+    "exit=$vpkg_status" 'exit=0'
+expect "and the virtual-to-package crate is refused as new without root lints" \
+    "$(grep -F 'crate crates/vpkg is new and lacks' "$vpkg_out" || true)" \
+    'crate crates/vpkg is new and lacks'
+expect "with the gate's new-crate log line naming the transitioned manifest" \
+    "$(grep -F '| crates new in the candidate without [lints] workspace = true: ./crates/vpkg/Cargo.toml' "$vpkg_out" || true)" \
+    '| crates new in the candidate without [lints] workspace = true: ./crates/vpkg/Cargo.toml'
 
 # 9. Objectives are judged on the base before any candidate code runs, and
 # cached. A fake shared test server (a Unix socket the gate binds in, as it

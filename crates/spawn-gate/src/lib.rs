@@ -10,19 +10,24 @@
 #![warn(missing_docs)]
 
 pub mod cache;
+pub mod cargo_targets;
 pub mod protected;
 pub mod runner;
 pub mod static_checks;
 pub mod verdict;
 
 pub use cache::{BASE_CACHE_KEY_PREFIX, BaseCacheKey, BaseCacheKeyInputs};
+pub use cargo_targets::{
+    CrateTarget, CrateTargetKind, discover_crate_root_paths, discover_crate_targets,
+    explicit_file_is_crate_root,
+};
 pub use protected::{
     ProtectedError, ProtectedRules, ProtectedViolation, check_protected_and_build,
 };
 pub use runner::{
     BaseCacheResult, GateOutcome, GateRequest, ProcessExecutor, RunOutcome, RunTree,
-    SCENARIO_START_MARKER, ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec,
-    build_scenario_profile, run_gate, stderr_has_start_marker, validate_scenario_basename,
+    ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec, StartupAck,
+    build_scenario_profile, run_gate, validate_scenario_basename,
 };
 pub use static_checks::{
     StaticCheckInput, StaticCheckStage, StaticRejection, TouchedEntry, audit_touched_entries,
