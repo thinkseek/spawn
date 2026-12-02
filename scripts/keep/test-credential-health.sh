@@ -880,6 +880,110 @@ else
   fail "CODE-1 proxy lint scoping (rc=$proxy_scope_st): $proxy_scope_out"
 fi
 
+# Regression case D1 (escaped trailing \\): ExecStart ending in an even number of
+# backslashes does NOT continue onto the following Environment= line (both standalone
+# and after an earlier continued physical line).
+proxy_esc_bs_dir=$scratch/proxy-esc-backslash
+mkdir -p "$proxy_esc_bs_dir/spawn-proxy-esc-bs.service.d"
+cat >"$proxy_esc_bs_dir/spawn-proxy-esc-bs.service" <<'EOF'
+[Service]
+ExecStart=/bin/echo C:\\
+Environment=HTTP_PROXY=http://127.0.0.1:10801
+EOF
+cat >"$proxy_esc_bs_dir/spawn-proxy-esc-bs.service.d/override.conf" <<'EOF'
+[Service]
+ExecStart=/bin/echo \
+  C:\\
+Environment=HTTP_PROXY=http://127.0.0.1:10801
+EOF
+proxy_esc_bs_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_esc_bs_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_esc_bs_st=$?
+if [ "$proxy_esc_bs_st" -ne 0 ] &&
+   jq -e '
+     .proxy_topology.ok == false and
+     (.proxy_topology.violations == ["spawn-proxy-esc-bs.service"]) and
+     (.proxy_topology.records | length == 2) and
+     .proxy_topology.records[0].file == "spawn-proxy-esc-bs.service" and
+     .proxy_topology.records[0].line == 3 and
+     .proxy_topology.records[1].file == "spawn-proxy-esc-bs.service.d/override.conf" and
+     .proxy_topology.records[1].line == 4
+   ' <<<"$proxy_esc_bs_out" >/dev/null; then
+  pass "CODE-1 proxy lint escaped backslash: even trailing backslashes do not swallow Environment="
+else
+  fail "CODE-1 proxy lint escaped backslash (rc=$proxy_esc_bs_st): $proxy_esc_bs_out"
+fi
+
+# Regression case D2 (odd trailing \\\): three trailing backslashes remain an
+# unescaped continuation onto the following indented ExecStart= argument.
+proxy_triple_bs_dir=$scratch/proxy-triple-backslash
+mkdir -p "$proxy_triple_bs_dir"
+cat >"$proxy_triple_bs_dir/spawn-proxy-triple-bs.service" <<'EOF'
+[Service]
+ExecStart=/bin/echo C:\\\
+  Environment=HTTP_PROXY=http://127.0.0.1:10801
+EOF
+proxy_triple_bs_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_triple_bs_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_triple_bs_st=$?
+if [ "$proxy_triple_bs_st" -eq 0 ] &&
+   jq -e '
+     .proxy_topology.ok == true and
+     (.proxy_topology.violations | length == 0) and
+     (.proxy_topology.records | length == 0)
+   ' <<<"$proxy_triple_bs_out" >/dev/null; then
+  pass "CODE-1 proxy lint triple backslash: odd trailing backslashes continue ExecStart= (rc=0)"
+else
+  fail "CODE-1 proxy lint triple backslash (rc=$proxy_triple_bs_st): $proxy_triple_bs_out"
+fi
+
+# Regression case E (continued section header [Install]\ + blank line):
+# recognizing section headers after logical-line assembly switches out of [Service].
+proxy_cont_sec_dir=$scratch/proxy-continued-section
+mkdir -p "$proxy_cont_sec_dir"
+cat >"$proxy_cont_sec_dir/spawn-proxy-cont-sec.service" <<'EOF'
+[Service]
+ExecStart=/bin/true
+[Install]\
+
+Environment=HTTP_PROXY=http://127.0.0.1:10801
+EOF
+proxy_cont_sec_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_cont_sec_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_cont_sec_st=$?
+if [ "$proxy_cont_sec_st" -eq 0 ] &&
+   jq -e '
+     .proxy_topology.ok == true and
+     (.proxy_topology.violations | length == 0) and
+     (.proxy_topology.records | length == 0)
+   ' <<<"$proxy_cont_sec_out" >/dev/null; then
+  pass "CODE-1 proxy lint continued section: [Install]\\ + blank line exits [Service] (rc=0)"
+else
+  fail "CODE-1 proxy lint continued section (rc=$proxy_cont_sec_st): $proxy_cont_sec_out"
+fi
+
+# Regression case F (UTF-8 BOM before [Service] and continued [Service]\):
+# stripping the UTF-8 BOM before logical-line recognition matches both [Service] headers.
+proxy_bom_dir=$scratch/proxy-utf8-bom
+mkdir -p "$proxy_bom_dir"
+printf '\357\273\277[Service]\nEnvironment=HTTP_PROXY=http://127.0.0.1:10801\n' \
+  >"$proxy_bom_dir/spawn-proxy-bom-plain.service"
+printf '\357\273\277[Service]\\\n\nEnvironment=HTTP_PROXY=http://127.0.0.1:10801\n' \
+  >"$proxy_bom_dir/spawn-proxy-bom-cont.service"
+proxy_bom_out=$(CH_DEPLOY_SYSTEMD_DIR="$proxy_bom_dir" bash "$check" --audit-keep-migration --json 2>&1)
+proxy_bom_st=$?
+if [ "$proxy_bom_st" -ne 0 ] &&
+   jq -e '
+     .proxy_topology.ok == false and
+     (.proxy_topology.violations == ["spawn-proxy-bom-cont.service", "spawn-proxy-bom-plain.service"]) and
+     (.proxy_topology.records | length == 2) and
+     .proxy_topology.records[0].unit == "spawn-proxy-bom-cont.service" and
+     .proxy_topology.records[0].line == 3 and
+     .proxy_topology.records[1].unit == "spawn-proxy-bom-plain.service" and
+     .proxy_topology.records[1].line == 2
+   ' <<<"$proxy_bom_out" >/dev/null; then
+  pass "CODE-1 proxy lint UTF-8 BOM: strips BOM on plain and continued [Service] headers"
+else
+  fail "CODE-1 proxy lint UTF-8 BOM (rc=$proxy_bom_st): $proxy_bom_out"
+fi
+
 # Case 3: the committed deploy/systemd tree at the post-fix pin has zero ACTIVE 10801
 # directives (the CODE-1 unit edit removed spawn-integrate.service's line; the
 # spawn-jev-relay.service / spawn-loop.service 10801 mentions are comments and stay allowed).
