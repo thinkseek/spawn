@@ -2751,7 +2751,8 @@ fn a_sessions_outstanding_command_holds_off_a_node_delivery() {
     let mut agent = agent_job("agent-task-outstand", None);
     agent.task_id = Some(remote);
     agent.mission_id = Some(mission);
-    let fence = worker_fence(&worker_of(&store, remote));
+    let remote_worker = worker_of(&store, remote);
+    let fence = worker_fence(&remote_worker);
     assert!(
         !store
             .task_delivered_remote(remote, &fence, &agent)
@@ -3301,8 +3302,8 @@ fn a_judging_waits_while_its_return_is_being_published() {
     assert_eq!(epoch(&mut client), 2, "judged once the commit ended");
 }
 
-/// An `uncertain_remote` reservation (a push to a source elsewhere was
-/// started: `spawn_task_remote_return_uncertain`) keeps its state through
+/// An `uncertain` reservation (a push of its head was started:
+/// `spawn_task_remote_return_uncertain`) keeps its state through
 /// a renewal and a takeover, holds off a reservation of another head,
 /// and is never released as a plain release (`publishing` only): only its
 /// writer's settled release (`spawn_task_remote_return_settled`) drops it.
@@ -3335,7 +3336,7 @@ fn an_uncertain_reservation_is_released_only_as_settled() {
     );
     assert_eq!(
         reserve(1, &head, &first),
-        Reservation::Reserved(ReturnState::UncertainRemote),
+        Reservation::Reserved(ReturnState::Uncertain),
         "renewed, still uncertain"
     );
     assert_eq!(
@@ -3355,12 +3356,12 @@ fn an_uncertain_reservation_is_released_only_as_settled() {
         .expect("held");
     assert_eq!(
         (standing.state, standing.head.as_str(), standing.expired),
-        (ReturnState::UncertainRemote, head.as_str(), false)
+        (ReturnState::Uncertain, head.as_str(), false)
     );
     expire(&schema, task);
     assert_eq!(
         reserve(1, &head, &second),
-        Reservation::Reserved(ReturnState::UncertainRemote),
+        Reservation::Reserved(ReturnState::Uncertain),
         "taken over, still uncertain"
     );
     completed_at(&schema, &job, 2);
@@ -3449,7 +3450,8 @@ fn a_session_with_a_delivered_sibling_takes_no_node_delivery() {
     let mut agent = agent_job("agent-task-sibling2", None);
     agent.task_id = Some(remote);
     agent.mission_id = Some(mission);
-    let fence = worker_fence(&worker_of(&store, remote));
+    let remote_worker = worker_of(&store, remote);
+    let fence = worker_fence(&remote_worker);
     assert!(
         !store
             .task_delivered_remote(remote, &fence, &agent)
@@ -3470,6 +3472,135 @@ fn a_session_with_a_delivered_sibling_takes_no_node_delivery() {
             .task_delivered_remote(remote, &fence, &agent)
             .expect("delivered"),
         "once no sibling is delivered"
+    );
+}
+
+/// `spawn_remote_return_locks` made by an earlier version is brought up
+/// to date in place by applying the schema again: one without `state` (R9)
+/// gets it, its reservation `publishing`; one whose check names
+/// `uncertain_remote` (R10) loses that check, its rows renamed
+/// `uncertain`. Either way the named check stands after, and a state it
+/// does not know is refused (23514).
+#[test]
+fn an_earlier_reservation_table_is_upgraded_in_place() {
+    let (store, schema) = store("rj_return_upgrade");
+    let mut client = admin(&schema);
+    let insert = "insert into spawn_remote_return_locks
+                      (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id,
+                       fence_token, deadline_ms)
+                  values ($1, 'agent-task-upgrade1', 1, $2, 0, 'collector-a', 'fence-a', 0)";
+    let head = "d".repeat(40);
+    let refused = |client: &mut Client, task: i64| {
+        client
+            .execute(
+                "update spawn_remote_return_locks set state = 'uncertain_remote'
+                  where task_id = $1",
+                &[&task],
+            )
+            .expect_err("an unknown state")
+            .code()
+            .map(|code| code.code().to_string())
+    };
+
+    // R9: no `state`.
+    client
+        .batch_execute(
+            "alter table spawn_remote_return_locks
+                 drop constraint spawn_remote_return_locks_state_check;
+             alter table spawn_remote_return_locks drop column state;",
+        )
+        .expect("an R9 table");
+    client.execute(insert, &[&1_i64, &head]).expect("an R9 row");
+    store.migrate().expect("migrate");
+    let upgraded = store
+        .remote_return_reservation(1)
+        .expect("read")
+        .expect("the row");
+    assert_eq!(upgraded.state, ReturnState::Publishing);
+    assert_eq!(refused(&mut client, 1).as_deref(), Some("23514"));
+
+    // R10: the column's own check names `uncertain_remote`.
+    client
+        .batch_execute(
+            "alter table spawn_remote_return_locks
+                 drop constraint spawn_remote_return_locks_state_check;
+             alter table spawn_remote_return_locks
+                 add check (state in ('publishing', 'uncertain_remote'));",
+        )
+        .expect("an R10 table");
+    client
+        .execute(insert, &[&2_i64, &head])
+        .expect("an R10 row");
+    client
+        .execute(
+            "update spawn_remote_return_locks set state = 'uncertain_remote' where task_id = 2",
+            &[],
+        )
+        .expect("an R10 state");
+    store.migrate().expect("migrate");
+    let upgraded = store
+        .remote_return_reservation(2)
+        .expect("read")
+        .expect("the row");
+    assert_eq!(upgraded.state, ReturnState::Uncertain, "renamed");
+    assert_eq!(refused(&mut client, 2).as_deref(), Some("23514"));
+    let checks: Vec<String> = client
+        .query(
+            "select pg_get_constraintdef(c.oid) from pg_constraint c
+              where c.conrelid = 'spawn_remote_return_locks'::regclass and c.contype = 'c'",
+            &[],
+        )
+        .expect("the checks")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert!(checks[0].contains("'uncertain'"), "{checks:?}");
+}
+
+/// A resident's task is never delivered to its session here while another
+/// task of the session is delivered here (`spawn_task_delivery_submit`):
+/// its worker is at work in the shared workspace, and a delivery planned
+/// before it is stale. Once that task is cancelled, the delivery goes.
+#[test]
+fn a_local_delivery_waits_while_a_sibling_is_delivered_here() {
+    let (store, _schema) = store("rj_local_sibling");
+    let mission = store
+        .mission_add("Remote agents", &json!(["/tmp/source.git"]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let first = store
+        .task_assign(mission, "resident", "core", "this first", "default")
+        .expect("a task");
+    let second = store
+        .task_assign(mission, "resident", "core", "then this", "default")
+        .expect("a task");
+    let principal = dispatcher();
+    let deliver = |task: i64, text: &str| {
+        let worker = worker_of(&store, task);
+        let action = json!({"type": "input", "text": text});
+        store
+            .task_delivery_submit(
+                task,
+                &principal,
+                &command_to(&worker, &format!("deliver-{task}-0"), action),
+            )
+            .expect("submitted or refused")
+    };
+    let sent = deliver(first, "this first").expect("the first sent");
+    store
+        .task_delivered(first, i64::try_from(sent.0).expect("an id"))
+        .expect("delivered");
+    assert_eq!(
+        deliver(second, "then this"),
+        None,
+        "while the first is delivered"
+    );
+    store.task_cancel(first).expect("the first cancelled");
+    assert!(
+        deliver(second, "then this").is_some(),
+        "once no other task is delivered"
     );
 }
 

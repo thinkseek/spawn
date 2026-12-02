@@ -5030,9 +5030,12 @@ $$;
 -- deliver/binding.rs): a delivery planned before the task went to a node
 -- (spawn_task_delivered_remote), or before a review sent it back, is never
 -- sent. Under the session's admission lock too (1399957404, after the
--- mission's): while the session holds another task delivered to a node, or
--- this task was sent back from a node's work (it stays there until `spawn
--- task remote` delivers its revision), nothing is sent. The command's id
+-- mission's): while the session holds another task delivered (here or to
+-- a node: its worker may be at work in the shared workspace, and a
+-- delivery planned before it is stale; the dispatcher's plan waits for it
+-- too, deliver/work.rs `blocked`), or this task was sent back from a
+-- node's work (it stays there until `spawn task remote` delivers its
+-- revision), nothing is sent. The command's id
 -- (spawn_submit's, the same for the same key), or null when nothing was
 -- submitted.
 create or replace function spawn_task_delivery_submit(p_task bigint, p_principal text,
@@ -5051,8 +5054,7 @@ begin
         raise exception '% may not deliver tasks', session_user using errcode = '42501';
     end if;
     if exists (select 1 from mission_tasks k
-                where k.session_id = p_session and k.state = 'delivered'
-                  and spawn_task_remote_job(k.id) is not null)
+                where k.session_id = p_session and k.id <> p_task and k.state = 'delivered')
        or exists (select 1 from mission_tasks k
                    where k.id = p_task and k.state = 'revise'
                      and spawn_task_remote_job(k.id) is not null) then
@@ -5258,14 +5260,15 @@ end $$;
 -- never lands on the branch of a task moved on meanwhile. Until its
 -- deadline no other collector reserves, takes over or releases it; past
 -- it, another takes it over and settles it by the branch. `state` says
--- what a branch without the head proves: `publishing`, a push to a
--- directory on this host, whose receiving side is killed with it, so the
--- branch alone settles it; `uncertain_remote`, a push to a source
--- elsewhere (ssh, https) was or may have been started, whose receiving
--- side no kill here reaches and which may still take the head: only the
--- branch holding the head, or a later push of it refused while the branch
--- lacks it, settles it (spawn_task_remote_return_settled), never a branch
--- read without it. No foreign key: spawn_control_refold rebuilds
+-- what a branch without the head proves: `publishing`, no push of it was
+-- ever started (marked before the first), so the branch alone settles it;
+-- `uncertain`, a push was or may have been started (to any source: a
+-- collector that dies mid-push leaves its git running, and a source
+-- elsewhere runs a receiving side no kill here reaches), which may still
+-- take the head: only the branch holding the head, a push of it refused
+-- while the branch lacks it, or the first push's own refusal by the
+-- receiving side, settles it (spawn_task_remote_return_settled), never a
+-- branch read without it. No foreign key: spawn_control_refold rebuilds
 -- mission_tasks, and a reservation outlives it.
 create table if not exists spawn_remote_return_locks (
     task_id bigint primary key,
@@ -5276,10 +5279,36 @@ create table if not exists spawn_remote_return_locks (
     writer_id text not null,
     fence_token text not null,
     deadline_ms bigint not null,
-    state text not null default 'publishing'
-          check (state in ('publishing', 'uncertain_remote'))
+    state text not null default 'publishing',
+    constraint spawn_remote_return_locks_state_check
+        check (state in ('publishing', 'uncertain'))
 );
 revoke all on spawn_remote_return_locks from public;
+-- A table made before `state` (R9) gets it, its reservations
+-- `publishing`; one made with `uncertain_remote` (R10) loses that check
+-- first, its rows renamed `uncertain`; then the named check, once.
+alter table spawn_remote_return_locks
+    add column if not exists state text not null default 'publishing';
+do $$
+declare
+    v_table regclass := format('%I.spawn_remote_return_locks', current_schema())::regclass;
+    v_check text;
+begin
+    for v_check in
+        select c.conname from pg_constraint c
+         where c.conrelid = v_table and c.contype = 'c'
+           and pg_get_constraintdef(c.oid) like '%uncertain_remote%'
+    loop
+        execute format('alter table spawn_remote_return_locks drop constraint %I', v_check);
+    end loop;
+    update spawn_remote_return_locks set state = 'uncertain' where state = 'uncertain_remote';
+    if not exists (select 1 from pg_constraint c
+                    where c.conrelid = v_table
+                      and c.conname = 'spawn_remote_return_locks_state_check') then
+        alter table spawn_remote_return_locks add constraint spawn_remote_return_locks_state_check
+            check (state in ('publishing', 'uncertain'));
+    end if;
+end $$;
 
 -- Whether job `p_job`'s return stored at `p_lease_epoch` may still be
 -- published for task `p_task`: the ledger holds it completed at that epoch
@@ -5313,14 +5342,14 @@ end $$;
 -- pushed without force, keeping whichever head landed), or is taken over
 -- from a writer whose hold is past its deadline (it settles that
 -- publication by the branch); the answer is the reservation's state
--- (`publishing` or `uncertain_remote`, which a renewal or a takeover
+-- (`publishing` or `uncertain`, which a renewal or a takeover
 -- keeps). `busy` while another writer's hold is live, whatever is asked,
--- or while an `uncertain_remote` reservation of another job or head waits
+-- or while an `uncertain` reservation of another job or head waits
 -- to be settled: nothing changes. Otherwise `stale` when the return is not
 -- current: nothing is reserved, and a `publishing` reservation of exactly
 -- that return by this writer, or one past its deadline of a task no longer
 -- delivered as its job, is dropped, since nothing of it is published; an
--- `uncertain_remote` one stays.
+-- `uncertain` one stays.
 drop function if exists spawn_task_remote_return_reserve(bigint, text, bigint, text);
 create or replace function spawn_task_remote_return_reserve(p_task bigint, p_job text,
                                                             p_lease_epoch bigint, p_head text,
@@ -5362,7 +5391,7 @@ begin
                 v_now + p_hold_ms);
         return 'publishing';
     end if;
-    if v_held.state = 'uncertain_remote'
+    if v_held.state = 'uncertain'
        and (v_held.job_id <> p_job or v_held.head <> p_head) then
         return 'busy';
     end if;
@@ -5381,11 +5410,11 @@ begin
 end $$;
 
 -- Mark task `p_task`'s publication reservation of job `p_job` at
--- `p_lease_epoch`, held by writer fence `p_fence`, `uncertain_remote`
--- (owner only, under the mission's lock): a push of its head to a source
--- elsewhere is about to start, and once started only its branch holding
--- the head, or a later push refused while the branch lacks it, settles
--- it. True when the writer holds it.
+-- `p_lease_epoch`, held by writer fence `p_fence`, `uncertain` (owner
+-- only, under the mission's lock): a push of its head is about to start,
+-- and once started only its branch holding the head, a push refused while
+-- the branch lacks it, or the first push's own refusal by the receiving
+-- side, settles it. True when the writer holds it.
 create or replace function spawn_task_remote_return_uncertain(p_task bigint, p_job text,
                                                               p_lease_epoch bigint,
                                                               p_fence text)
@@ -5394,7 +5423,7 @@ begin
     perform spawn_lock_migrate_shared();
     perform spawn_task_report_lock(p_task);
     update spawn_remote_return_locks
-       set state = 'uncertain_remote'
+       set state = 'uncertain'
      where task_id = p_task and job_id = p_job and lease_epoch = p_lease_epoch
        and fence_token = p_fence;
     return found;
@@ -5429,7 +5458,7 @@ end $$;
 -- mission's lock: the return is recorded, or its push is known not to
 -- have landed. Only its writer releases it, before its deadline or after
 -- (another writer takes an expired one over first, and settles it by the
--- branch): true when it was released. An `uncertain_remote` one is never
+-- branch): true when it was released. An `uncertain` one is never
 -- released here (spawn_task_remote_return_settled).
 drop function if exists spawn_task_remote_return_release(bigint, text, bigint);
 create or replace function spawn_task_remote_return_release(p_task bigint, p_job text,

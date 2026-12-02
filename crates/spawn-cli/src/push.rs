@@ -52,7 +52,12 @@ pub(crate) enum Pushed {
     Done,
     /// The source refused: `spawn/<agent>` is not an ancestor of the head.
     Rejected(String),
-    /// The push could not run or reach the source.
+    /// The receiving side answered and refused the ref (`[remote
+    /// rejected]`: a hook declined it, its lock was held, its pack did not
+    /// unpack): this push is over, and may pass on a retry.
+    RemoteRejected(String),
+    /// The push could not run or reach the source, or ended with no answer
+    /// for the ref (`[remote failure]`).
     Failed(String),
 }
 
@@ -165,23 +170,39 @@ fn porcelain(output: &Output) -> Pushed {
         return Pushed::Done;
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    // `--porcelain` flags a ref that was not pushed with `!`, and its
-    // summary is never translated; git runs in the C locale besides
-    // (`controller_git`), so the stderr quoted with it is git's own English
-    // on any host. `[rejected]` is git's own refusal:
-    // `spawn/<agent>` is not an ancestor of the head (a rewritten branch).
-    // What the receiving side refused or never answered (`[remote
-    // rejected]`, `[remote failure]`: a ref lock another push held, a hook)
-    // may pass on a retry: a failure, retried (issue #8).
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if let Some(line) = stdout.lines().find(|line| line.starts_with('!')) {
-        let line = line.replace('\t', " ").trim().to_string();
-        if line.contains("[rejected]") {
-            return Pushed::Rejected(line);
-        }
-        return Pushed::Failed(format!("{line}: {stderr}"));
+    porcelain_refused(&String::from_utf8_lossy(&output.stdout), &stderr)
+}
+
+/// What a failed `git push --porcelain` said: its stdout and `stderr`.
+/// `--porcelain` flags a ref that was not pushed with `!`, the line's
+/// fields split by tabs (flag, `from:to`, summary), and the summary is
+/// never translated; git runs in the C locale besides (`controller_git`),
+/// so the stderr quoted with it is git's own English on any host. Only the
+/// summary field is read, and only its bracketed word (a ref named like a
+/// summary, or a reason in parentheses, decides nothing): `[rejected]` is
+/// git's own refusal, `spawn/<agent>` not an ancestor of the head (a
+/// rewritten branch); `[remote rejected]` the receiving side's answer
+/// refusing the ref (a hook, a ref lock another push held), which may pass
+/// on a retry (issue #8). Anything else (`[remote failure]`, a ref never
+/// answered, no flagged line) is a failure.
+fn porcelain_refused(stdout: &str, stderr: &str) -> Pushed {
+    let Some(raw) = stdout.lines().find(|line| line.starts_with('!')) else {
+        return Pushed::Failed(stderr.to_string());
+    };
+    let line = raw.replace('\t', " ").trim().to_string();
+    let summary = raw.split('\t').nth(2).unwrap_or("").trim();
+    let says = |word: &str| {
+        summary
+            .strip_prefix(word)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+    if says("[rejected]") {
+        Pushed::Rejected(line)
+    } else if says("[remote rejected]") {
+        Pushed::RemoteRejected(format!("{line}: {stderr}"))
+    } else {
+        Pushed::Failed(format!("{line}: {stderr}"))
     }
-    Pushed::Failed(stderr)
 }
 
 /// Why a bounded command gave no output ([`output_within`]).
@@ -361,7 +382,7 @@ impl Shared {
                     );
                 }
             }
-            Pushed::Failed(why) => {
+            Pushed::RemoteRejected(why) | Pushed::Failed(why) => {
                 let failures = entry.failures + 1;
                 let pause = self
                     .retry
@@ -606,7 +627,7 @@ impl Pusher {
         {
             let mut state = self.shared.lock();
             state.pushing.remove(&key);
-            if matches!(pushed, Pushed::Failed(_)) {
+            if matches!(pushed, Pushed::RemoteRejected(_) | Pushed::Failed(_)) {
                 self.start_thread(&mut state);
             }
         }
@@ -640,7 +661,7 @@ impl Pusher {
         for ((mirror, branch), source) in waiting {
             match self.push_now(&mirror, &source, &branch) {
                 Pushed::Done => {}
-                Pushed::Rejected(why) | Pushed::Failed(why) => {
+                Pushed::Rejected(why) | Pushed::RemoteRejected(why) | Pushed::Failed(why) => {
                     failed += 1;
                     eprintln!("sources: push of {branch} to {source}: {why}");
                 }
@@ -978,6 +999,159 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "{:?}",
             started.elapsed()
+        );
+    }
+
+    /// What a failed push said decides by its flagged line's summary field
+    /// alone: `[rejected]` is git's refusal, `[remote rejected]` the
+    /// receiving side's, and anything else a failure: `[remote failure]`,
+    /// a summary with more after its word, and either word met elsewhere
+    /// (in the ref's name, in the reason in parentheses).
+    #[test]
+    fn only_a_flagged_lines_summary_says_who_refused() {
+        use super::porcelain_refused;
+        let line = |from: &str, summary: &str| {
+            format!("To /s\n!\t{from}:refs/heads/spawn/a\t{summary}\nDone\n")
+        };
+        let rejected = |pushed: &Pushed| matches!(pushed, Pushed::Rejected(_));
+        let remote = |pushed: &Pushed| matches!(pushed, Pushed::RemoteRejected(_));
+        let failed = |pushed: &Pushed| matches!(pushed, Pushed::Failed(_));
+        for (stdout, expected, what) in [
+            (
+                line("refs/heads/a", "[rejected] (non-fast-forward)"),
+                "rejected",
+                "git's refusal",
+            ),
+            (
+                line("refs/heads/a", "[rejected]"),
+                "rejected",
+                "a bare refusal",
+            ),
+            (
+                line(
+                    "refs/heads/a",
+                    "[remote rejected] (pre-receive hook declined)",
+                ),
+                "remote",
+                "the receiving side's",
+            ),
+            (
+                line(
+                    "refs/heads/a",
+                    "[remote failure] (remote failed to report status)",
+                ),
+                "failed",
+                "no answer",
+            ),
+            (
+                line("refs/heads/a", "[rejected]x"),
+                "failed",
+                "more after the word",
+            ),
+            (
+                line("refs/heads/[rejected]", "[remote failure]"),
+                "failed",
+                "the word in the ref's name",
+            ),
+            (
+                line("refs/heads/a", "[remote failure] ([remote rejected])"),
+                "failed",
+                "the word in the reason",
+            ),
+            (
+                line(
+                    "refs/heads/[remote rejected]",
+                    "[remote failure] ([rejected])",
+                ),
+                "failed",
+                "both words elsewhere",
+            ),
+            ("To /s\nDone\n".to_string(), "failed", "no flagged line"),
+        ] {
+            let pushed = porcelain_refused(&stdout, "error: failed to push some refs");
+            let says = match expected {
+                "rejected" => rejected(&pushed),
+                "remote" => remote(&pushed),
+                _ => failed(&pushed),
+            };
+            assert!(says, "{what}: {pushed:?}");
+        }
+    }
+
+    /// A push a source's `pre-receive` hook declines is the receiving
+    /// side's refusal ([`Pushed::RemoteRejected`]), within its bound, and
+    /// nothing lands.
+    #[test]
+    fn a_push_a_hook_declines_is_the_receiving_sides_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("spawn-push-declined-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let git = |arguments: &[&str]| crate::sources::test_git(arguments).expect("git");
+        let seed = dir.join("seed").to_string_lossy().to_string();
+        git(&["init", "-q", "--initial-branch=main", &seed]);
+        std::fs::write(dir.join("seed/a"), "a\n").expect("write");
+        git(&["-C", &seed, "add", "-A"]);
+        git(&[
+            "-C",
+            &seed,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "a",
+        ]);
+        let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
+        let source = dir.join("source.git").to_string_lossy().to_string();
+        git(&["init", "-q", "--bare", &source]);
+        let hook = Path::new(&source).join("hooks").join("pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\necho declined >&2\nexit 1\n").expect("a hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mirror = dir.join("seed").join(".git");
+        let pushed =
+            super::push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(30));
+        assert!(
+            matches!(&pushed, Ok(Pushed::RemoteRejected(why)) if why.contains("[remote rejected]")),
+            "{pushed:?}"
+        );
+        let branch = "refs/heads/spawn/agent_a";
+        assert_eq!(git(&["ls-remote", &source, branch]), "", "nothing landed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A push the receiving side refused is retried as a failure is, with
+    /// its pause (issue #8), and its branch waits meanwhile, never dropped.
+    #[test]
+    fn a_push_the_receiving_side_refused_is_retried() {
+        let (pusher, count) = counting(
+            |n| {
+                if n < 2 {
+                    Pushed::RemoteRejected("! [remote rejected] (failed to lock)".to_string())
+                } else {
+                    Pushed::Done
+                }
+            },
+            Duration::from_millis(1),
+        );
+        pusher.mark(Path::new("/m"), "/s", "agent_a");
+        wait_for(&count, 3);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(count.load(Ordering::SeqCst), 3, "two refusals, then done");
+
+        let (pusher, _) = counting(
+            |_| Pushed::RemoteRejected("! [remote rejected] (hook declined)".to_string()),
+            Duration::from_millis(1),
+        );
+        assert!(matches!(
+            pusher.push_now(Path::new("/m"), "/s", "agent_a"),
+            Pushed::RemoteRejected(_)
+        ));
+        assert!(
+            pusher.waiting(Path::new("/m"), "agent_a"),
+            "its branch waits for a retry"
         );
     }
 

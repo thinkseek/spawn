@@ -1765,31 +1765,200 @@ fn a_fresh_mirror_without_an_unpushed_head_finds_it_not_on_the_branch() {
 
 /// What a publication whose push did not land comes to by the branch: a
 /// branch holding the head records it; one without it releases the
-/// reservation when the push is known dead, and keeps it when the
-/// reservation is uncertain (a push to a source elsewhere, which may still
-/// take it); an unread branch keeps it. Only a source on this host is
-/// pushed by a process the kill reaches.
+/// reservation only when nothing may land it any more (the first push,
+/// refused by the receiving side), and keeps it when a push may still land
+/// (an earlier one, or a push that failed or timed out with no answer); an
+/// unread branch keeps it.
 #[test]
 fn a_timed_out_push_elsewhere_stays_unresolved_until_its_branch_tells() {
     let unread = Err("unreachable".to_string());
-    for (elsewhere, holds, then) in [
+    for (release_if_absent, holds, then) in [
         (false, Ok(true), Afterwards::Record),
         (true, Ok(true), Afterwards::Record),
-        (false, Ok(false), Afterwards::Release),
-        (true, Ok(false), Afterwards::Keep),
+        (true, Ok(false), Afterwards::Release),
+        (false, Ok(false), Afterwards::Keep),
         (false, unread.clone(), Afterwards::Keep),
         (true, unread, Afterwards::Keep),
     ] {
-        assert_eq!(afterwards(elsewhere, &holds), then, "{elsewhere} {holds:?}");
+        assert_eq!(
+            afterwards(release_if_absent, &holds),
+            then,
+            "{release_if_absent} {holds:?}"
+        );
     }
-    for (source, elsewhere) in [
-        ("/srv/git/spawn.git", false),
-        ("ssh://git@example.com/spawn.git", true),
-        ("https://example.com/spawn.git", true),
-        ("git@example.com:spawn.git", true),
-    ] {
-        assert_eq!(may_land_after_timeout(source), elsewhere, "{source}");
-    }
+}
+
+/// Write `body` as the world's source's `pre-receive` hook.
+fn pre_receive(world: &World, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = Path::new(&world.source).join("hooks").join("pre-receive");
+    std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).expect("a hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// A publication marks its reservation `uncertain` before its first push
+/// starts, to a local source as to any: while the source's `pre-receive`
+/// hook runs (the push under way, its objects received), a reader sees
+/// `uncertain`, so a collector that crashes there leaves no reservation a
+/// takeover would release as never pushed.
+#[test]
+fn a_local_push_is_marked_uncertain_before_it_reaches_the_source() {
+    let world = World::new("uncertain_first", "Fix the parser.");
+    let (job, _, head) = world.complete_delivery();
+    let started = world.dir.0.join("hook-started");
+    let go = world.dir.0.join("hook-go");
+    pre_receive(
+        &world,
+        &format!(
+            "touch '{}'\ni=0\n\
+             while [ ! -e '{}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done",
+            started.display(),
+            go.display()
+        ),
+    );
+    let url = world.schema.url().to_string();
+    let schema = world.schema.to_string();
+    let task = world.task;
+    let reader = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let seen = started.exists().then(|| {
+            let mut client = postgres::Client::connect(&url, postgres::NoTls).expect("a reader");
+            client
+                .batch_execute(&format!("set search_path to {schema}"))
+                .expect("the schema");
+            let row = client
+                .query_opt(
+                    "select state from spawn_remote_return_locks where task_id = $1",
+                    &[&task],
+                )
+                .expect("the reservation");
+            row.map(|found| found.get::<_, String>(0))
+        });
+        std::fs::write(&go, b"").expect("go");
+        seen
+    });
+    let collected = world.collect();
+    let seen = reader.join().expect("the reader");
+    assert_eq!(
+        seen,
+        Some(Some("uncertain".to_string())),
+        "marked before the source's receive-pack ran its hook"
+    );
+    assert_eq!(
+        collected,
+        [(
+            job,
+            Collected::Reported {
+                task: world.task,
+                head: head.clone()
+            }
+        )]
+    );
+    assert_eq!(world.agent_branch().as_deref(), Some(head.as_str()));
+    assert_eq!(reservations(&world), 0, "settled");
+}
+
+/// A first push the source's receiving side refuses (`[remote rejected]`:
+/// its hook declined it) lands nothing later: the branch read without the
+/// head, the reservation is released and the task may be cancelled. Once
+/// an earlier collector's push may have been started (its expired
+/// `uncertain` reservation taken over), the same refusal keeps the
+/// reservation, for that push may still land, and a cancel waits (55000).
+#[test]
+fn a_push_the_source_refuses_releases_only_a_first_attempt() {
+    let world = World::new("refused_first", "Fix the parser.");
+    let (job, epoch, _) = world.complete_delivery();
+    pre_receive(&world, "echo declined >&2\nexit 1");
+    let why = world.left_for_later(&job, epoch);
+    assert!(why.contains("[remote rejected]"), "{why}");
+    assert_eq!(reservations(&world), 0, "released");
+    world
+        .store
+        .task_cancel(world.task)
+        .expect("nothing holds a cancel");
+
+    let world = World::new("refused_again", "Fix the parser.");
+    let (job, epoch, head) = world.complete_delivery();
+    let crashed = crashed_writer();
+    let reserved = world
+        .store
+        .remote_return_reserve(world.task, &job, epoch, &head, &crashed);
+    assert_eq!(
+        reserved.expect("reserved"),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    assert!(
+        world
+            .store
+            .remote_return_uncertain(world.task, &job, epoch, &crashed)
+            .expect("marked")
+    );
+    expire_publication(&world);
+    pre_receive(&world, "echo declined >&2\nexit 1");
+    let why = world.left_for_later(&job, epoch);
+    assert!(why.contains("[remote rejected]"), "{why}");
+    assert!(why.contains("may still land"), "{why}");
+    assert_eq!(reservations(&world), 1, "kept: the earlier push may land");
+    let waits = world
+        .store
+        .task_cancel(world.task)
+        .expect_err("a cancel waits");
+    assert!(waits.to_string().contains("(55000)"), "{waits}");
+}
+
+/// A shallow mirror proves nothing of the agent's branch even when it
+/// holds the head (through another ref, here `main`): its grafts cut the
+/// branch's ancestry short, so whether the branch holds the head is an
+/// error, never judged; a whole mirror reads it.
+#[test]
+fn a_shallow_mirror_holding_the_head_proves_nothing_of_its_branch() {
+    let dir = Scratch::new("branch-shallow");
+    let seed = dir.0.join("seed").to_string_lossy().to_string();
+    git(&["init", "-q", "--initial-branch=main", &seed]);
+    std::fs::write(dir.0.join("seed/README.md"), "base\n").expect("write");
+    commit_in(&seed, "base");
+    std::fs::write(dir.0.join("seed/head.txt"), "the head\n").expect("write");
+    commit_in(&seed, "head");
+    let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
+    git(&["-C", &seed, "checkout", "-q", "-b", "spawn/agent_a"]);
+    std::fs::write(dir.0.join("seed/work.txt"), "past the head\n").expect("write");
+    commit_in(&seed, "work");
+    let source = dir.0.join("source.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &seed, &source]);
+    let whole = dir.0.join("whole.git");
+    let whole_path = whole.to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &source, &whole_path]);
+    assert_eq!(
+        branch_holds(&whole, &source, "agent_a", JOB, &head),
+        Ok(true),
+        "a whole mirror reads it"
+    );
+    let shallow = dir.0.join("shallow.git");
+    let shallow_path = shallow.to_string_lossy().to_string();
+    let url = format!("file://{source}");
+    git(&[
+        "clone",
+        "-q",
+        "--bare",
+        "--depth",
+        "1",
+        "--no-single-branch",
+        &url,
+        &shallow_path,
+    ]);
+    assert_eq!(
+        mirror_holds(&shallow_path, &head),
+        Ok(true),
+        "the shallow mirror holds the head, by main"
+    );
+    let judged = branch_holds(&shallow, &source, "agent_a", JOB, &head);
+    assert!(
+        matches!(&judged, Err(why) if why.contains("shallow")),
+        "{judged:?}"
+    );
 }
 
 /// Whether the agent's branch holds a returned head: a branch the source
@@ -2541,11 +2710,13 @@ fn only_a_ref_named_exactly_is_the_agents_branch() {
     assert!(lists_ref(&format!("{decoy}{oid}\t{wanted}\n"), wanted));
 }
 
-/// An ancestry git cannot read (a head it does not hold: git ends with
-/// 128, not with 1) is an error, tried again later, never "the branch does
-/// not hold it";
-/// a branch the source has only as a longer name holding the same tail is
-/// no branch of the agent's.
+/// A head a whole (not shallow) mirror lacks after the branch is fetched
+/// is no commit the branch reaches: `branch_holds` finds it not on the
+/// branch, never asking git an ancestry it cannot read. That ancestry
+/// itself (`is_ancestor` of a commit git does not hold: git ends with 128,
+/// not with 1) is an error, never "not an ancestor". A branch the source
+/// has only as a longer name holding the same tail is no branch of the
+/// agent's.
 #[test]
 fn an_unreadable_ancestry_or_a_decoy_branch_is_never_judged_refused() {
     let dir = Scratch::new("branch-ancestry");
@@ -2573,8 +2744,13 @@ fn an_unreadable_ancestry_or_a_decoy_branch_is_never_judged_refused() {
     ]);
     assert_eq!(holds(head.as_str()), Ok(true));
     let unknown = "e".repeat(40);
-    let unread = holds(unknown.as_str()).expect_err("git cannot read that ancestry");
-    assert!(unread.contains("merge-base"), "{unread}");
+    assert_eq!(
+        holds(unknown.as_str()),
+        Ok(false),
+        "not in the non-shallow mirror"
+    );
     assert!(is_ancestor(&mirror_path, &head, &head).expect("read"));
-    assert!(is_ancestor(&mirror_path, &unknown, &head).is_err());
+    let unread =
+        is_ancestor(&mirror_path, &unknown, &head).expect_err("git cannot read that ancestry");
+    assert!(unread.contains("merge-base"), "{unread}");
 }

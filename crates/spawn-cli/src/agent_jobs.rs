@@ -922,14 +922,16 @@ fn settle_reserved(
 /// Whether the head of a reservation in `state` that the source's branch
 /// does not hold lands after all: `false` once nothing may land it, an
 /// error (the reservation kept) while that is not known. A `publishing`
-/// push was killed here with everything it started: nothing lands it. An
-/// uncertain push's receiving side may still take it, so the branch's
-/// answer alone proves nothing: the head is pushed again from `mirror`
-/// ([`push_head`]); landing, it is `true`; refused while the branch lacks
-/// it, the branch has moved on past any old push's expected tip, and
-/// nothing lands it; anything else, or a mirror without the head (a
-/// replacement collector, the result lost), leaves it to a later pass or a
-/// person.
+/// reservation saw no push started (one is marked uncertain first):
+/// nothing lands it. An uncertain one's earlier push may still take it, so
+/// the branch's answer alone proves nothing: the head is pushed again from
+/// `mirror` ([`push_head`]); landing, it is `true`; refused as no
+/// fast-forward while the branch lacks it, the branch has moved on past
+/// any earlier push's expected tip, and nothing lands it; refused by the
+/// receiving side, failed or timed out (the earlier push may still be
+/// running, or hold the ref's lock), or a mirror without the head (a
+/// replacement collector, the result lost), it is left to a later pass or
+/// a person.
 fn settle_unlanded(
     mirror: &Path,
     source: &str,
@@ -949,9 +951,11 @@ fn settle_unlanded(
         ));
     }
     match push_head(mirror, source, &job.job_id, agent, head, None) {
-        Ok(()) => Ok(true),
-        Err(Stop::Fault(_)) => Ok(false),
-        Err(Stop::Later(why)) => Err(format!("an uncertain push of {head} is not settled: {why}")),
+        Pushing::Landed => Ok(true),
+        Pushing::Diverged(_) => Ok(false),
+        Pushing::RemoteRejected(why) | Pushing::Failed(why) => {
+            Err(format!("an uncertain push of {head} is not settled: {why}"))
+        }
     }
 }
 
@@ -970,7 +974,7 @@ fn released(
         ReturnState::Publishing => {
             store.remote_return_release(task, &job.job_id, job.lease_epoch, writer)
         }
-        ReturnState::UncertainRemote => {
+        ReturnState::Uncertain => {
             store.remote_return_settled(task, &job.job_id, job.lease_epoch, writer)
         }
     };
@@ -1140,19 +1144,21 @@ fn deliver_work(
 /// [`return_writer`]: the return still current; a cancel, a reassign, a
 /// close, a retirement or a judging of the job waits meanwhile; another
 /// collector's live hold leaves it for a later pass), marked uncertain
-/// before a push to a source elsewhere ([`may_land_after_timeout`]: its
-/// receiving side may take the head after anything here ends), pushed
-/// without force to `spawn/<agent>` within
+/// before its first push, to any source (a collector that dies mid-push
+/// leaves its git running; a source elsewhere runs a receiving side no
+/// kill here reaches), pushed without force to `spawn/<agent>` within
 /// [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`] ([`push_head`]), then
 /// recorded with its report and the reservation released ([`record`]):
 /// what the report came to, or `None` when the task moved on first. A push
-/// refused while the branch lacks the head settles it (released, the
-/// node's fault). Any other push that did not land is judged by the branch
-/// ([`branch_holds`], [`afterwards`]): holding the head, it is recorded;
-/// not holding it, a `publishing` reservation is released (its push was
-/// killed here with everything it started) and an uncertain one kept;
-/// unread, it is kept. A kept reservation is settled by this collector's
-/// next pass, or by another past its hold.
+/// refused as no fast-forward while the branch lacks the head settles it
+/// (released, the node's fault). Any other push that did not land is
+/// judged by the branch ([`branch_holds`], [`afterwards`]): holding the
+/// head, it is recorded; not holding it, the reservation is released only
+/// when this push was the first and the receiving side refused it (nothing
+/// else may land it), and kept otherwise (an earlier push may still be
+/// running or hold the ref's lock; a failure or a timeout says nothing of
+/// the receiving side); unread, it is kept. A kept reservation is settled
+/// by this collector's next pass, or by another past its hold.
 fn publish(
     store: &PostgresStore,
     mirror: &Path,
@@ -1168,37 +1174,39 @@ fn publish(
     let reserved = store
         .remote_return_reserve(task, job_id, epoch, &returned.head, writer)
         .map_err(|error| ledger("reserve", job, &error))?;
-    let mut state = match reserved {
+    let initial = match reserved {
         Reservation::Reserved(state) => state,
         Reservation::Busy => return Err(busy(task)),
         Reservation::Stale => return Ok(None),
     };
-    if state == ReturnState::Publishing && may_land_after_timeout(source) {
+    let had_prior_push = initial == ReturnState::Uncertain;
+    if !had_prior_push {
         let marked = store
             .remote_return_uncertain(task, job_id, epoch, writer)
             .map_err(|error| ledger("mark", job, &error))?;
         if !marked {
             return Err(busy(task));
         }
-        state = ReturnState::UncertainRemote;
     }
-    let why = match push_head(mirror, source, job_id, agent, &returned.head, scratch) {
-        Ok(()) => return record(store, mirror, job, facts, &returned.head, &returned.report),
-        Err(Stop::Fault(failure)) => {
+    let (why, dead) = match push_head(mirror, source, job_id, agent, &returned.head, scratch) {
+        Pushing::Landed => {
+            return record(store, mirror, job, facts, &returned.head, &returned.report);
+        }
+        Pushing::Diverged(failure) => {
             store
                 .remote_return_settled(task, job_id, epoch, writer)
                 .map_err(|error| ledger("release", job, &error))?;
             return Err(Stop::Fault(failure));
         }
-        Err(Stop::Later(why)) => why,
+        Pushing::RemoteRejected(why) => (why, true),
+        Pushing::Failed(why) => (why, false),
     };
     let holds = branch_holds(mirror, source, agent, job_id, &returned.head);
-    let uncertain = state == ReturnState::UncertainRemote;
-    match afterwards(uncertain, &holds) {
+    match afterwards(!had_prior_push && dead, &holds) {
         Afterwards::Record => record(store, mirror, job, facts, &returned.head, &returned.report),
         Afterwards::Release => {
             store
-                .remote_return_release(task, job_id, epoch, writer)
+                .remote_return_settled(task, job_id, epoch, writer)
                 .map_err(|error| ledger("release", job, &error))?;
             Err(Stop::Later(why))
         }
@@ -1207,8 +1215,8 @@ fn publish(
                 format!("{why}; spawn/{agent} unread ({unread}): the publication stays reserved")
             }
             Ok(_) => format!(
-                "{why}; spawn/{agent} does not hold it yet, and {source} may take it still: the \
-                 publication stays reserved"
+                "{why}; spawn/{agent} does not hold it yet, and a push of it may still land: \
+                 the publication stays reserved"
             ),
         })),
     }
@@ -1216,11 +1224,11 @@ fn publish(
 
 /// What a publication whose push did not land comes to by the source's
 /// branch (`holds`, [`branch_holds`]): recorded when the branch holds the
-/// head; released when it does not and the push is known dead (killed here
-/// with everything it started); kept when the branch is unread, or when
-/// the reservation is `uncertain` (a push to a source elsewhere, whose
-/// receiving side may take what it was sent still): a branch without the
-/// head proves nothing then.
+/// head; released when it does not and nothing may land it any more
+/// (`release_if_absent`: the first push, refused by the receiving side);
+/// kept when the branch is unread, or when a push may still land (an
+/// earlier one, or one that failed or timed out with no answer): a branch
+/// without the head proves nothing then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Afterwards {
     Record,
@@ -1229,10 +1237,10 @@ enum Afterwards {
 }
 
 /// [`Afterwards`] of a push that did not land.
-fn afterwards(uncertain: bool, holds: &Result<bool, String>) -> Afterwards {
+fn afterwards(release_if_absent: bool, holds: &Result<bool, String>) -> Afterwards {
     match holds {
         Ok(true) => Afterwards::Record,
-        Ok(false) if !uncertain => Afterwards::Release,
+        Ok(false) if release_if_absent => Afterwards::Release,
         Ok(false) | Err(_) => Afterwards::Keep,
     }
 }
@@ -1398,10 +1406,27 @@ fn mirror_holds(mirror: &str, commit: &str) -> Result<bool, String> {
     }
 }
 
+/// What pushing a returned head came to ([`push_head`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pushing {
+    /// It landed, or the branch held it already.
+    Landed,
+    /// Refused as no fast-forward while the branch lacks the head: the
+    /// branch moved on past it (and past any earlier push's expected tip),
+    /// so nothing lands it; the node's fault, its work kept.
+    Diverged(Failure),
+    /// The receiving side answered and refused the ref (a hook, a ref lock,
+    /// an unpacker error): this push is over.
+    RemoteRejected(String),
+    /// Nothing known of the receiving side: the push failed short of an
+    /// answer, ran past its time, or was refused while the branch could
+    /// not be read.
+    Failed(String),
+}
+
 /// `head` pushed without force to the source's `spawn/<agent>`, within
-/// [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`]: past it the push is killed
-/// and reaped, a later pass (to a source elsewhere its reservation is
-/// uncertain already: [`publish`]). A refusal is no refusal when the branch
+/// [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`] (past it the push is killed
+/// and reaped). A refusal as no fast-forward is no refusal when the branch
 /// holds the head already (a pass that pushed it and stopped before its
 /// judgement); otherwise the branch moved on without it, and job `job_id`
 /// is dead-lettered with its work kept in the mirror at `scratch` for a
@@ -1413,7 +1438,7 @@ fn push_head(
     agent: &str,
     head: &str,
     scratch: Option<&str>,
-) -> Result<(), Stop> {
+) -> Pushing {
     let pushed = crate::push::push_commit_bounded(
         mirror,
         source,
@@ -1422,34 +1447,26 @@ fn push_head(
         crate::push::REMOTE_RETURN_PUSH_TIMEOUT,
     );
     match pushed {
-        Ok(Pushed::Done) => Ok(()),
-        Ok(Pushed::Rejected(why)) => {
-            match branch_holds(mirror, source, agent, job_id, head) {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                // The branch not read: nothing known against the work.
-                Err(error) => return Err(Stop::Later(error)),
+        Ok(Pushed::Done) => Pushing::Landed,
+        Ok(Pushed::Rejected(why)) => match branch_holds(mirror, source, agent, job_id, head) {
+            Ok(true) => Pushing::Landed,
+            Ok(false) => {
+                let kept = scratch.unwrap_or("its base");
+                Pushing::Diverged(Failure::dead(
+                    "non_fast_forward",
+                    format!("spawn/{agent} refused {head} ({why}); kept at {kept}"),
+                ))
             }
-            let kept = scratch.unwrap_or("its base");
-            Err(Stop::Fault(Failure::dead(
-                "non_fast_forward",
-                format!("spawn/{agent} refused {head} ({why}); kept at {kept}"),
-            )))
+            // The branch not read: nothing known against the work.
+            Err(error) => Pushing::Failed(error),
+        },
+        Ok(Pushed::RemoteRejected(why)) => {
+            Pushing::RemoteRejected(format!("push to {source}: {why}"))
         }
         Ok(Pushed::Failed(why)) | Err(TimedOut(why)) => {
-            Err(Stop::Later(format!("push to {source}: {why}")))
+            Pushing::Failed(format!("push to {source}: {why}"))
         }
     }
-}
-
-/// Whether a push to `source` may land after anything here ends (killed
-/// past its time, or its collector gone): a source elsewhere (an ssh or
-/// https URL, ssh's `user@host:path`) runs its own receiving side, which no
-/// kill here reaches; a directory on this host is pushed by a
-/// `receive-pack` in the push's own process group, killed and reaped with
-/// it.
-fn may_land_after_timeout(source: &str) -> bool {
-    !source.starts_with('/')
 }
 
 /// Whether the source's `spawn/<agent>` holds `head` (at it, or behind
@@ -1498,19 +1515,20 @@ fn branch_holds(
 }
 
 /// Whether `tip` (the source's branch, fetched whole into `mirror`) holds
-/// `head`. A head the mirror lacks after that fetch is no commit the branch
-/// reaches (a full fetch brings every commit the tip reaches): `false`,
-/// not git's "not a valid object name" taken for an unread branch (a
-/// replacement collector's fresh mirror, a head never pushed). A shallow
-/// mirror proves no such thing: an error.
+/// `head`. A shallow mirror proves nothing either way (a missing object,
+/// or an ancestry its grafts cut short): an error, asked first. Otherwise a
+/// head the mirror lacks after that fetch is no commit the branch reaches
+/// (a full fetch brings every commit the tip reaches): `false`, not git's
+/// "not a valid object name" taken for an unread branch (a replacement
+/// collector's fresh mirror, a head never pushed).
 fn tip_holds(mirror: &str, head: &str, tip: &str) -> Result<bool, String> {
-    if mirror_holds(mirror, head)? {
-        return is_ancestor(mirror, head, tip);
-    }
     if Path::new(mirror).join("shallow").exists() {
         return Err(format!(
-            "{mirror} is shallow and lacks {head}: whether {tip} holds it is unknown"
+            "{mirror} is shallow: whether {tip} holds {head} is unknown"
         ));
+    }
+    if mirror_holds(mirror, head)? {
+        return is_ancestor(mirror, head, tip);
     }
     Ok(false)
 }
