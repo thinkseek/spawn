@@ -66,7 +66,15 @@
 #      (R6 P2-1: a fresh empty root means `debug/deps` cannot pre-exist as an
 #      external symlink). The produced `<root>/debug/spawn-eval` must pass
 #      `is_in_tree_exec_file`; it is run with the golden dataset and its exit
-#      status is propagated while an EXIT/INT/TERM trap removes `<root>`.
+#      status is propagated. R7 P2-1 installs one idempotent cleanup helper and
+#      separate EXIT/INT/TERM traps: the EXIT trap removes `<root>` on every
+#      path, while INT/TERM clean up and then exit with the conventional 130
+#      (SIGINT) / 143 (SIGTERM) status so a cancellation arriving during the
+#      foreground evaluator is recorded as a signal exit rather than a success.
+#      R7 P2-2 checks every fallback setup command that can fail under `set -e`
+#      (creating `target/`, the private mktemp root, and its 0700 chmod) and
+#      maps the failure to exit 2 (a harness fault) instead of leaking the raw
+#      command status (typically 1).
 #
 # Exit status of this controller (and the `spawn-eval` process it `exec`s,
 # whose status is propagated):
@@ -82,9 +90,19 @@
 #   2 - a harness/usage fault: the working directory is not a Spawn checkout and
 #       no dataset exists, a path contains a newline, `SPAWN_EVAL_BIN` is set
 #       empty or names a non-executable, the resolved target directory escapes
-#       `$pwd_real`, the pre-build layout guard fails, a fallback build failed
-#       or produced no contained executable, or the evaluator hit an I/O error
-#       (for example a nonexistent dataset path).
+#       `$pwd_real`, the pre-build layout guard fails, a fallback setup step
+#       fails (cannot create `$target_dir`, cannot create the private
+#       `.check-observer-eval.XXXXXX` root, or cannot `chmod 0700` it), a
+#       fallback build failed or produced no contained executable, or the
+#       evaluator hit an I/O error (for example a nonexistent dataset path).
+#
+# Signal cancellations in the fallback path are not folded into 0/1/2: a
+# SIGINT or SIGTERM delivered to this controller while the fallback evaluator
+# runs triggers the dedicated INT/TERM trap, which removes the private root
+# and exits 130 / 143 respectively. (When the controller is itself launched as
+# a POSIX asynchronous job `cmd &`, the invoking shell starts that child with
+# SIGINT/SIGQUIT ignored per the shell async-list convention; a real gate runs
+# this script in the foreground, where the traps arm normally.)
 set -eu
 
 # A literal newline character.
@@ -466,9 +484,25 @@ if [ -z "$bin" ]; then
     # `target/.check-observer-eval.XXXXXX` directory (0700) and pins
     # CARGO_TARGET_DIR, CARGO_BUILD_BUILD_DIR and `--target-dir` all to it,
     # so `debug/` and `debug/deps/` cannot pre-exist as external symlinks.
-    # The private root is removed by an EXIT/INT/TERM trap after the built
-    # binary has run and its status has been propagated.
+    # R7 P2-1/P2-2: an idempotent cleanup helper plus separate EXIT/INT/TERM
+    # traps remove the private root on every path (INT -> 130, TERM -> 143),
+    # and each setup command that can fail under `set -e` is checked and mapped
+    # to exit 2 instead of leaking the command's raw status (typically 1).
     if [ -z "$bin" ]; then
+        # R7 P2-1: the single idempotent cleanup for the private fallback root.
+        # `fallback_target` is cleared before the removal so a second call
+        # (the EXIT trap firing after an INT/TERM trap's `exit`) is a no-op.
+        # It is initialized here, immediately before fallback setup, so no
+        # trap or helper can observe an unset variable under `set -u`.
+        fallback_target=""
+        cleanup_fallback_target() {
+            if [ -n "$fallback_target" ]; then
+                _cleanup_dir=$fallback_target
+                fallback_target=""
+                rm -rf -- "$_cleanup_dir" || true
+            fi
+        }
+
         if ! prebuild_layout_is_contained; then
             echo "check-observer-eval: refusing fallback cargo build: target layout under $target_dir is not a contained non-symlink directory (R5 P2-4 guard); no build was invoked" >&2
             exit 2
@@ -486,7 +520,10 @@ if [ -z "$bin" ]; then
                 echo "check-observer-eval: refusing fallback build: target directory $target_dir cannot be resolved inside $pwd_real" >&2
                 exit 2
             fi
-            mkdir -p -- "$target_dir"
+            if ! mkdir -p -- "$target_dir"; then
+                echo "check-observer-eval: cannot create target directory $target_dir" >&2
+                exit 2
+            fi
         fi
         if [ ! -d "$target_dir" ] || [ -L "$target_dir" ]; then
             echo "check-observer-eval: refusing fallback build: target directory $target_dir is not a non-symlink directory" >&2
@@ -502,8 +539,21 @@ if [ -z "$bin" ]; then
             echo "check-observer-eval: cannot create a private fallback target under $target_dir" >&2
             exit 2
         }
-        chmod 0700 "$fallback_target"
-        trap 'rm -rf -- "$fallback_target"' EXIT INT TERM
+        # R7 P2-1: register the cleanup traps BEFORE chmod/build/run so any
+        # later failure or cancellation still removes the root. The EXIT trap
+        # covers normal completion and `exit 2` setup failures; the INT/TERM
+        # traps clean up and then exit with the conventional 130/143 status.
+        # That `exit` also runs the EXIT trap, but the helper is idempotent
+        # (it clears `fallback_target` first). On dash/bash a signal arriving
+        # while the foreground evaluator is waited on interrupts the wait and
+        # runs the trap before the evaluator's own status is consumed.
+        trap 'cleanup_fallback_target' EXIT
+        trap 'cleanup_fallback_target; exit 130' INT
+        trap 'cleanup_fallback_target; exit 143' TERM
+        if ! chmod 0700 -- "$fallback_target"; then
+            echo "check-observer-eval: cannot set 0700 permissions on private fallback target $fallback_target" >&2
+            exit 2
+        fi
         if ! capture_physical_dir "$fallback_target" || ! is_within_tree "$CAPTURED_DIR"; then
             echo "check-observer-eval: private fallback target $fallback_target escapes the tree under $pwd_real" >&2
             exit 2

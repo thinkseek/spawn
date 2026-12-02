@@ -317,19 +317,27 @@ fn validate_golden_jev_reply(body: &str, errors: &mut Vec<String>) -> bool {
     ok
 }
 
-/// Walk a raw JSON body with a recursive streaming visitor and reject any
-/// object that repeats a key at the same level.
+/// Validate that `body` parses as JSON with no duplicate object keys at any
+/// nesting depth, returning the raw `serde_json::Error`.
 ///
-/// Unlike `serde_json::from_str::<Value>`, this never buffers an object into
-/// a `Map`, so duplicate keys cannot be silently collapsed to the last value.
-/// Keys are decoded by the deserializer before comparison, so a literal key
-/// and the same key written with Unicode `\\uXXXX` escapes collide in the seen
-/// set. The error names the dotted path to the duplicated key (array elements
-/// use a `[n]` suffix).
+/// This is the shared streaming-walker entry point used by the outer golden
+/// dataset loader (`crate::dataset::GoldenDataset::from_json_str`) as well as
+/// the captured Jev reply/request validators below. Unlike
+/// `serde_json::from_str::<Value>`, the [`JsonDuplicateProbe`] visitor never
+/// buffers an object into a `Map`, so duplicate keys cannot be silently
+/// collapsed to the last value. Keys are decoded by the deserializer before
+/// comparison, so a literal key and the same key written with Unicode
+/// `\uXXXX` escapes collide in the seen set. The error names the dotted path
+/// to the duplicated key (array elements use a `[n]` suffix).
+pub(crate) fn check_no_duplicate_json_keys(body: &str) -> Result<(), serde_json::Error> {
+    serde_json::from_str::<JsonDuplicateProbe>(body).map(|_| ())
+}
+
+/// Walk a raw JSON body with [`check_no_duplicate_json_keys`] and render the
+/// duplicate-key/parse error as a human-readable string for validation
+/// reports.
 fn reject_duplicate_json_keys(body: &str) -> Result<(), String> {
-    serde_json::from_str::<JsonDuplicateProbe>(body)
-        .map(|_probe| ())
-        .map_err(|error| error.to_string())
+    check_no_duplicate_json_keys(body).map_err(|error| error.to_string())
 }
 
 /// R6 P2-4: scan an entire raw Jev *request* for duplicate object keys at
