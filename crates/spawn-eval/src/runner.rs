@@ -7,9 +7,11 @@
 //! live [`spawn_core::observe::Observer`] uses.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use spawn_core::observation::{Ambiguity, SemanticState, WaitReason};
 use spawn_core::observe::{
@@ -281,6 +283,15 @@ fn evaluate_tier2(case: &GoldenCase, ambiguity: Ambiguity, guess: SemanticState)
 /// `stuck`) must carry a finite `[0, 1]` `noul` probability. Every present
 /// probability entry must use a known state key and a finite `[0, 1]` value.
 fn validate_golden_jev_reply(body: &str, errors: &mut Vec<String>) -> bool {
+    // R5 P2-6: reject duplicate object keys in the RAW body before any
+    // `serde_json::Value` parse collapses them (last value wins). The
+    // streaming walker below decodes `\uXXXX` escapes, so a literal key and
+    // its Unicode-escaped spelling collide.
+    if let Err(duplicate_error) = reject_duplicate_json_keys(body) {
+        errors.push(format!("golden jev_reply {duplicate_error}"));
+        return false;
+    }
+
     let parsed: Value = match serde_json::from_str(body) {
         Ok(value) => value,
         Err(err) => {
@@ -304,6 +315,163 @@ fn validate_golden_jev_reply(body: &str, errors: &mut Vec<String>) -> bool {
         }
     }
     ok
+}
+
+/// Walk a raw JSON body with a recursive streaming visitor and reject any
+/// object that repeats a key at the same level.
+///
+/// Unlike `serde_json::from_str::<Value>`, this never buffers an object into
+/// a `Map`, so duplicate keys cannot be silently collapsed to the last value.
+/// Keys are decoded by the deserializer before comparison, so a literal key
+/// and the same key written with Unicode `\\uXXXX` escapes collide in the seen
+/// set. The error names the dotted path to the duplicated key (array elements
+/// use a `[n]` suffix).
+fn reject_duplicate_json_keys(body: &str) -> Result<(), String> {
+    serde_json::from_str::<JsonDuplicateProbe>(body)
+        .map(|_probe| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Root deserialization shape for the duplicate-key walk: the visitor itself
+/// consumes the whole document and returns the unit marker.
+struct JsonDuplicateProbe;
+
+impl<'de> Deserialize<'de> for JsonDuplicateProbe {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JsonKeyVisitor {
+            path: String::new(),
+        })?;
+        Ok(JsonDuplicateProbe)
+    }
+}
+
+/// Join a parent dotted path with an object key. An empty parent yields just
+/// the key (the document root).
+fn join_json_path(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_string()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+/// A [`DeserializeSeed`] carrying the dotted path of the value it is about to
+/// walk. The path is threaded through nested `next_value_seed` /
+/// `next_element_seed` calls so a duplicate deep inside a reply is reported
+/// with its full location.
+struct JsonKeyPathSeed {
+    /// Dotted path to this value; empty for the document root.
+    path: String,
+}
+
+impl<'de> DeserializeSeed<'de> for JsonKeyPathSeed {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JsonKeyVisitor { path: self.path })
+    }
+}
+
+/// Visitor that checks every object's keys for repeats and recursively walks
+/// nested objects and arrays. Leaf scalars are consumed and ignored.
+struct JsonKeyVisitor {
+    /// Dotted path to the object or array this visitor is walking.
+    path: String,
+}
+
+impl<'de> Visitor<'de> for JsonKeyVisitor {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value with unique object keys at every level")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<(), M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        let mut seen = BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let key_path = join_json_path(&self.path, &key);
+            if !seen.insert(key.clone()) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON key at path '{key_path}' (key '{key}')"
+                )));
+            }
+            // Recurse into the value with the child path; the value is never
+            // buffered into a `Value`/`Map`.
+            map.next_value_seed(JsonKeyPathSeed { path: key_path })?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<M>(self, mut seq: M) -> Result<(), M::Error>
+    where
+        M: SeqAccess<'de>,
+    {
+        let mut index = 0;
+        while let Some(()) = seq.next_element_seed(JsonKeyPathSeed {
+            path: format!("{}[{index}]", self.path),
+        })? {
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _value: &[u8]) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(())
+    }
 }
 
 /// Validate the `answers.semantic_state` object: a known `choice` (or a
@@ -706,8 +874,8 @@ mod tests {
     use crate::metrics::{CaseStatus, EvalThresholds};
 
     use super::{
-        evaluate_case, evaluate_dataset, parse_criteria_keys_strict, validate_golden_jev_reply,
-        validate_jev_request,
+        evaluate_case, evaluate_dataset, parse_criteria_keys_strict, reject_duplicate_json_keys,
+        validate_golden_jev_reply, validate_jev_request,
     };
 
     fn golden_path() -> PathBuf {
@@ -1103,6 +1271,159 @@ mod tests {
                 "incomplete reply #{index} must explain itself"
             );
         }
+    }
+
+    /// R5 P2-6: duplicate JSON keys in a raw `jev_reply` are rejected by the
+    /// streaming walker (and hence by `validate_golden_jev_reply`) even
+    /// though `serde_json::Value` and `spawn_jev::parse_reply` collapse
+    /// duplicates to the last value. Covers a repeated probability key, a
+    /// Unicode-escaped spelling of the same key, and a repeated top-level
+    /// `answers` object.
+    #[test]
+    fn r5_p2_6_duplicate_jev_reply_keys_are_rejected() {
+        // 1. Duplicate probability key (the finding's `WORKING` pair). The
+        //    duplicate scan runs before shape validation, so the out-of-range
+        //    `9.9` values are irrelevant; the repeated key is the defect.
+        let duplicate_probability = r#"{"WORKING": 9.9, "WORKING": 0.9}"#;
+        let duplicate_error = reject_duplicate_json_keys(duplicate_probability)
+            .expect_err("the streaming walker must detect the repeated WORKING key");
+        assert!(
+            duplicate_error.contains("duplicate JSON key"),
+            "error must say duplicate JSON key, got {duplicate_error}"
+        );
+        assert!(
+            duplicate_error.contains("path 'WORKING'") && duplicate_error.contains("key 'WORKING'"),
+            "error must name the path and key, got {duplicate_error}"
+        );
+        let mut errors = Vec::new();
+        assert!(
+            !validate_golden_jev_reply(duplicate_probability, &mut errors),
+            "a reply with a duplicate WORKING key must be rejected"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("duplicate JSON key") && error.contains("WORKING")),
+            "validator must surface the duplicate key, got {errors:?}"
+        );
+
+        // 2. A Unicode-escaped duplicate collides after the deserializer
+        //    decodes the escape for `W` (U+0057): the literal key
+        //    `WORKING` and the escaped spelling of the same key are equal.
+        //    Build the six-character escape (`\` + `u0057`) at runtime from
+        //    ASCII 92 so the fixture is unambiguous in source.
+        let backslash = char::from(92);
+        let escaped_w = format!("{backslash}u{:04x}", u32::from(b'W'));
+        let escaped_duplicate = format!(r#"{{"WORKING": 9.9, "{escaped_w}ORKING": 0.9}}"#);
+        assert!(
+            escaped_duplicate.contains(&escaped_w),
+            "test fixture must carry the raw Unicode escape {escaped_w:?}: {escaped_duplicate}"
+        );
+        // The escape is valid JSON and decodes to the same `WORKING` key; a
+        // plain `Value` parse collapses the duplicate (last wins), which is
+        // exactly the blind spot the streaming walker closes.
+        let collapsed: Value =
+            serde_json::from_str(&escaped_duplicate).expect("escaped fixture is valid JSON");
+        assert!(
+            collapsed.get("WORKING").is_some(),
+            "the Unicode escape must decode to WORKING: {collapsed}"
+        );
+        let escaped_error = reject_duplicate_json_keys(&escaped_duplicate)
+            .expect_err("escaped duplicate key must collide after unescaping");
+        assert!(
+            escaped_error.contains("WORKING"),
+            "escaped key must be reported as the decoded WORKING, got {escaped_error}"
+        );
+        let mut errors = Vec::new();
+        assert!(
+            !validate_golden_jev_reply(&escaped_duplicate, &mut errors),
+            "Unicode-escaped duplicate key must be rejected"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("duplicate JSON key") && error.contains("WORKING")),
+            "escaped duplicate must surface as WORKING, got {errors:?}"
+        );
+
+        // 3. Duplicate top-level `answers` key; the second copy carries a
+        //    `stuck` answer missing `noul` (bad/valid mix). The duplicate
+        //    scan must reject at the `answers` path before shape checks.
+        let duplicate_answers = r#"{
+          "answers": {
+            "semantic_state": {"choice": "WAITING", "confidence": 0.9},
+            "needs_human": {"noul": 0.1},
+            "stuck": {"noul": 0.0}
+          },
+          "answers": {
+            "semantic_state": {"choice": "WAITING", "confidence": 0.9},
+            "needs_human": {"noul": 0.1},
+            "stuck": {}
+          }
+        }"#;
+        let answers_error = reject_duplicate_json_keys(duplicate_answers)
+            .expect_err("duplicate top-level answers key must be detected");
+        assert!(
+            answers_error.contains("path 'answers'"),
+            "duplicate answers must be reported at path answers, got {answers_error}"
+        );
+        let mut errors = Vec::new();
+        assert!(
+            !validate_golden_jev_reply(duplicate_answers, &mut errors),
+            "duplicate answers key must be rejected"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("duplicate JSON key") && error.contains("answers")),
+            "validator must surface the duplicate answers key, got {errors:?}"
+        );
+
+        // A canonical complete reply with unique keys passes the walker and
+        // the full strict validator.
+        let good = r#"{"answers":{"semantic_state":{"choice":"WAITING","confidence":0.9,"probabilities":{"WORKING":0.1,"WAITING":0.9}},"needs_human":{"noul":0.1},"stuck":{"noul":0.0}}}"#;
+        reject_duplicate_json_keys(good).expect("unique-key reply walks cleanly");
+        let mut errors = Vec::new();
+        assert!(
+            validate_golden_jev_reply(good, &mut errors),
+            "canonical complete reply must still pass: {errors:?}"
+        );
+    }
+
+    /// R5 P2-6: a duplicate key nested deep inside
+    /// `answers.semantic_state.probabilities` is reported with the full
+    /// dotted path (the exact Codex attack shape).
+    #[test]
+    fn r5_p2_6_duplicate_nested_probability_key_reports_full_path() {
+        let nested_duplicate = r#"{
+          "answers": {
+            "semantic_state": {
+              "choice": "WAITING",
+              "confidence": 0.9,
+              "probabilities": {
+                "WORKING": 9.9,
+                "WORKING": 0.9,
+                "WAITING": 0.9
+              }
+            },
+            "needs_human": {"noul": 0.1},
+            "stuck": {"noul": 0.0}
+          }
+        }"#;
+        let error = reject_duplicate_json_keys(nested_duplicate)
+            .expect_err("nested duplicate WORKING must be detected");
+        assert!(
+            error.contains("answers.semantic_state.probabilities.WORKING"),
+            "error must carry the full dotted path, got {error}"
+        );
+        let mut errors = Vec::new();
+        assert!(!validate_golden_jev_reply(nested_duplicate, &mut errors));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("answers.semantic_state.probabilities.WORKING")),
+            "validator error must name the full path, got {errors:?}"
+        );
     }
 
     /// R2 P2-4: a probabilities-only golden reply whose weights are all zero

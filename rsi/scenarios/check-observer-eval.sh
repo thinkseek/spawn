@@ -1,16 +1,30 @@
 #!/bin/sh
-# Check (PR #411, Codex High R4 P2): the Observer/Jev offline golden eval
+# Check (PR #411, Codex High R4/R5 P2): the Observer/Jev offline golden eval
 # suite must replay all curated cases at 100% with the strict thresholds.
 #
-# The script NEVER changes directory. It evaluates the tree under test whose
-# checkout is the caller's current working directory; every path is resolved
-# from the physical working directory `pwd_real=$(pwd -P)`, so invoking this
-# controller script by absolute path from a different candidate checkout
-# replays THAT candidate's `evals/observer/golden_cases.json` and its own
-# binaries and never reads the controller checkout's fixtures.
+# The script NEVER changes the working directory of the caller. It evaluates
+# the tree under test whose checkout is the caller's current working
+# directory; every path is resolved from the physical working directory
+# `pwd_real` captured with `capture_physical_dir` (which is newline-safe), so
+# invoking this controller by absolute path from a different candidate
+# checkout replays THAT candidate's `evals/observer/golden_cases.json` and its
+# own binaries and never reads the controller checkout's fixtures.
+#
+# Newline-safe physical capture (R5 P2-2): command substitution strips every
+# trailing newline, so `$(cd -P -- "$d" && pwd -P)` would turn a sibling
+# directory named `/tmp/cand<NL>` into `/tmp/cand` and could falsely pass the
+# prefix containment check. `capture_physical_dir` preserves the pwd newline
+# by appending a sentinel `.` before substitution, strips that dot, removes
+# exactly one pwd terminator newline, and rejects any path that still contains
+# a newline. Results are assigned to `CAPTURED_DIR` / `RESOLVED_DIR` directly
+# instead of being printed and re-captured.
 #
 # Dataset resolution:
-#   - `$pwd_real/evals/observer/golden_cases.json`.
+#   - `$pwd_real/evals/observer/golden_cases.json` must be a genuine
+#     non-symlink regular file whose `evals` and `evals/observer` parents are
+#     non-symlink directories physically inside `$pwd_real` (R5 P2-5); a
+#     symlinked fixture or fixture directory is a candidate fixture fault and
+#     exits 1.
 #   - When the dataset is absent the tree must first look like a Spawn
 #     checkout (`is_spawn_checkout`): a bare directory such as `/tmp` or `/`
 #     is a usage/harness fault (exit 2), never a baseline skip. A verified
@@ -20,28 +34,30 @@
 #
 # Binary resolution, in order:
 #   1. `$SPAWN_EVAL_BIN` when the variable is SET (including an explicit empty
-#      value, which is rejected with exit 2). A non-empty relative value is
-#      normalized against `$pwd_real` (it is never resolved through `$PATH`);
-#      it must name an executable regular file or the script exits 2. There is
-#      no silent fallback to another binary. An explicit pin is trusted as the
-#      gate's own export and is NOT subject to the in-tree containment check.
+#      value, which is rejected with exit 2; a value containing a newline is
+#      rejected with exit 2). A non-empty relative value is normalized against
+#      `$pwd_real` (it is never resolved through `$PATH`); it must name an
+#      executable regular file or the script exits 2. There is no silent
+#      fallback to another binary. An explicit pin is trusted as the gate's
+#      own export and is NOT subject to the in-tree containment check.
 #   2. When no explicit pin is given, the target directory is resolved
-#      physically and must be contained in `$pwd_real`. The default
-#      `$pwd_real/target` is resolved with `resolve_physical_dir`, which fails
-#      closed on symlinked tail components and unresolved `..` segments and
-#      reports the true physical path (so a `target` symlink into a shared build
-#      directory is detected). An inherited `CARGO_TARGET_DIR` is adopted only
-#      when its physical path is inside `$pwd_real`; an out-of-tree or
+#      physically with `resolve_physical_dir` (newline-safe, fail-closed on
+#      existing non-directory components per R5 P2-3) and must be contained in
+#      `$pwd_real`. The default `$pwd_real/target` is resolved the same way.
+#      An inherited `CARGO_TARGET_DIR` is adopted only when its physical path
+#      is inside `$pwd_real`; an out-of-tree, newline-bearing, or
 #      unresolvable value is diagnosed and the contained default is used when
 #      available, otherwise the script exits 2.
 #   3. Prebuilt candidates, each accepted only through `is_in_tree_exec_file`
 #      (an executable regular file that is itself not a symlink and whose
-#      physical parent directory is inside `$pwd_real`):
+#      newline-safe physical parent directory is inside `$pwd_real`):
 #        a. `$target_dir/debug/spawn-eval`
 #        b. `$target_dir/release/spawn-eval`
 #        c. `$default_target/release/spawn-eval` (only when the default is contained)
 #        d. `$default_target/debug/spawn-eval` (only when the default is contained)
-#   4. Last resort:
+#   4. Last resort: after the R5 P2-4 pre-build layout guard (target dir and
+#      `target/debug` are non-symlink directories whose physical path is
+#      contained, and no symlink/directory sits at the output path), run
 #      `CARGO_TARGET_DIR="$target_dir" cargo build --frozen --quiet
 #       --manifest-path "$pwd_real/Cargo.toml" -p spawn-eval --bin spawn-eval`
 #      and then require `$target_dir/debug/spawn-eval` to pass
@@ -53,18 +69,59 @@
 #       a verified pre-feature baseline tree that predates the golden dataset
 #       and is skipped.
 #   1 - a Spawn candidate/checkout tree is under test but its golden dataset is
-#       missing (a candidate verdict), OR the `spawn-eval` evaluator reports a
-#       malformed candidate fixture (invalid JSON or an invalid dataset shape
-#       such as a Tier-2 case missing `jev_reply`) or the thresholds were not
-#       met: a candidate failure the gate records as a verdict.
+#       missing or symlinked outside the tree (a candidate verdict), OR the
+#       `spawn-eval` evaluator reports a malformed candidate fixture (invalid
+#       UTF-8/JSON, duplicate JSON keys, or an invalid dataset shape such as a
+#       Tier-2 case missing `jev_reply`) or the thresholds were not met: a
+#       candidate failure the gate records as a verdict.
 #   2 - a harness/usage fault: the working directory is not a Spawn checkout and
-#       no dataset exists, `SPAWN_EVAL_BIN` is set empty or names a non-
-#       executable, the resolved target directory escapes `$pwd_real`, a
-#       fallback build failed or produced no contained executable, or the
-#       evaluator hit an I/O error (for example a nonexistent dataset path).
+#       no dataset exists, a path contains a newline, `SPAWN_EVAL_BIN` is set
+#       empty or names a non-executable, the resolved target directory escapes
+#       `$pwd_real`, the pre-build layout guard fails, a fallback build failed
+#       or produced no contained executable, or the evaluator hit an I/O error
+#       (for example a nonexistent dataset path).
 set -eu
 
-pwd_real=$(pwd -P)
+# A literal newline character.
+nl='
+'
+
+# True only when `$1` contains a newline anywhere.
+has_newline() {
+    case "$1" in
+        *"$nl"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Resolve `$1` to its physical directory path and assign it to the global
+# `CAPTURED_DIR`. The result is NEVER printed to stdout for `$(...)` capture:
+# command substitution would strip the trailing newlines that distinguish a
+# normal directory from a sibling whose name ends in a newline. The `printf .`
+# sentinel keeps the `pwd -P` terminator newline inside the captured value;
+# after removing the sentinel dot and exactly one terminator newline, any
+# remaining newline means the directory path itself contains one and the
+# capture fails closed (return 1).
+capture_physical_dir() {
+    _cpd_raw=$(cd -P -- "$1" 2>/dev/null && pwd -P && printf .) || return 1
+    _cpd_raw=${_cpd_raw%.}
+    case "$_cpd_raw" in
+        *"$nl") _cpd_raw=${_cpd_raw%"$nl"} ;;
+        *) return 1 ;;
+    esac
+    if has_newline "$_cpd_raw"; then
+        return 1
+    fi
+    CAPTURED_DIR=$_cpd_raw
+}
+
+# Capture the physical working directory of the caller (the script never
+# `cd`s in the main shell). A newline-bearing cwd is a harness fault.
+if ! capture_physical_dir .; then
+    echo "check-observer-eval: cannot resolve the physical working directory, or its path contains a newline (cwd=$(pwd))" >&2
+    exit 2
+fi
+pwd_real=$CAPTURED_DIR
 
 # True only when `$1` is a regular file with the execute bit set. A plain
 # `[ -x "$1" ]` also accepts searchable directories, and a bare command name
@@ -87,13 +144,16 @@ is_within_tree() {
 # True only when `$1` is an executable regular file that is not itself a
 # symlink AND whose physical parent directory is contained in the tree under
 # test. This never auto-executes a symlink whose target could live outside
-# `$pwd_real` (for example `target/debug/spawn-eval -> /tmp/outside/evil`).
+# `$pwd_real` (for example `target/debug/spawn-eval -> /tmp/outside/evil`),
+# and the parent capture is newline-safe so a trailing-newline sibling cannot
+# be truncated into a false prefix match.
 is_in_tree_exec_file() {
     _itf_path=$1
     is_exec_file "$_itf_path" || return 1
     [ ! -L "$_itf_path" ] || return 1
     _itf_dir=$(dirname "$_itf_path")
-    _itf_dir_real=$(cd -P -- "$_itf_dir" 2>/dev/null && pwd -P) || return 1
+    capture_physical_dir "$_itf_dir" || return 1
+    _itf_dir_real=$CAPTURED_DIR
     is_within_tree "$_itf_dir_real"
 }
 
@@ -109,16 +169,25 @@ is_spawn_checkout() {
 }
 
 # Resolve `$1` to a physical absolute path even when trailing components do
-# not exist yet. Relative input is anchored against `$pwd_real`. The deepest
-# existing ancestor is resolved with `cd -P` + `pwd -P` (physical, so
-# symlinks are followed to their real location); the peeled non-directory
-# tail is then re-appended. The function FAILS CLOSED (returns 1) when a
-# peeled component is itself a symlink that does not resolve to a directory
-# (a dangling or non-directory symlink) or when an unresolved literal `..`
-# segment is encountered, rather than silently joining a traversal that could
-# escape the tree.
+# not exist yet, assigning the result to the global `RESOLVED_DIR` (never
+# printing it for `$(...)` capture, which would strip newlines). Relative
+# input is anchored against `$pwd_real`. The deepest existing ancestor is
+# resolved with the newline-safe `capture_physical_dir` (physical, so symlinks
+# are followed to their real location); the peeled non-directory tail is then
+# re-appended. The function FAILS CLOSED (returns 1) when:
+#   - the input path contains a newline;
+#   - a peeled component is an existing entry that is not a directory
+#     (R5 P2-3: a regular file, FIFO, socket, device, dangling symlink, or
+#     symlink to a non-directory cannot become a target directory);
+#   - a peeled component is a symlink that does not resolve to a directory;
+#   - an unresolved literal `..` segment is encountered;
+# rather than silently joining a traversal that could escape the tree.
 resolve_physical_dir() {
+    RESOLVED_DIR=""
     _rp_path=$1
+    if has_newline "$_rp_path"; then
+        return 1
+    fi
     case "$_rp_path" in
         /*) ;;
         *) _rp_path=$pwd_real/$_rp_path ;;
@@ -132,9 +201,11 @@ resolve_physical_dir() {
     _rp_tail=""
     _rp_cur=$_rp_path
     while [ ! -d "$_rp_cur" ]; do
-        # A symlink here does not resolve to a directory (dangling symlink or
-        # a symlink to a non-directory): refuse rather than follow it.
-        if [ -L "$_rp_cur" ]; then
+        # R5 P2-3: any existing entry here that is not a directory (including
+        # a symlink, whether dangling or pointing at a non-directory) cannot
+        # be peeled as a missing tail component. Fail closed instead of
+        # returning e.g. `$pwd_real/README.md` as a build directory.
+        if [ -L "$_rp_cur" ] || [ -e "$_rp_cur" ]; then
             return 1
         fi
         _rp_base=${_rp_cur##*/}
@@ -157,19 +228,83 @@ resolve_physical_dir() {
     done
 
     [ -d "$_rp_cur" ] || return 1
-    _rp_real=$(cd -P -- "$_rp_cur" 2>/dev/null && pwd -P) || return 1
+    capture_physical_dir "$_rp_cur" || return 1
+    _rp_real=$CAPTURED_DIR
     if [ -n "$_rp_tail" ]; then
         if [ "$_rp_real" = "/" ]; then
-            printf '/%s\n' "$_rp_tail"
+            RESOLVED_DIR="/$_rp_tail"
         else
-            printf '%s/%s\n' "$_rp_real" "$_rp_tail"
+            RESOLVED_DIR="$_rp_real/$_rp_tail"
         fi
     else
-        printf '%s\n' "$_rp_real"
+        RESOLVED_DIR=$_rp_real
     fi
+    has_newline "$RESOLVED_DIR" && return 1
+    return 0
+}
+
+# R5 P2-4: immediately before the fallback `cargo build`, verify the exact
+# target layout so a symlinked `target` or `target/debug` cannot redirect
+# build artifacts outside the checkout (the post-build containment check runs
+# only AFTER cargo has already written files). Sets nothing on success;
+# returns 1 when any layout invariant fails.
+prebuild_layout_is_contained() {
+    [ ! -L "$target_dir" ] || return 1
+    if [ -e "$target_dir" ]; then
+        [ -d "$target_dir" ] || return 1
+    fi
+
+    [ ! -L "$target_dir/debug" ] || return 1
+    if [ -e "$target_dir/debug" ]; then
+        [ -d "$target_dir/debug" ] || return 1
+    fi
+
+    resolve_physical_dir "$target_dir/debug" || return 1
+    is_within_tree "$RESOLVED_DIR" || return 1
+
+    # The output path must not already be a symlink (which could point the
+    # produced artifact at an outside file) or a directory (which would block
+    # the cargo output).
+    [ ! -L "$target_dir/debug/spawn-eval" ] || return 1
+    [ ! -d "$target_dir/debug/spawn-eval" ] || return 1
+    return 0
 }
 
 golden="$pwd_real/evals/observer/golden_cases.json"
+
+# R5 P2-5: the fixture and every parent component must be genuine in-tree
+# non-symlink directories/files. This runs BEFORE the missing-golden branch so
+# a symlinked `evals` or `evals/observer` (even one whose target lacks the
+# dataset) is rejected as a candidate fixture fault (exit 1) rather than
+# falling into the baseline/missing classification. The condition also enters
+# the block for an existing/symlinked golden path; a plainly absent golden in a
+# real tree falls through to the clean missing-golden branch below.
+if [ -L "$pwd_real/evals" ] \
+    || [ -L "$pwd_real/evals/observer" ] \
+    || [ -L "$golden" ] \
+    || [ -e "$golden" ]; then
+    _fixture_ok=1
+    if [ -L "$pwd_real/evals" ] || [ ! -d "$pwd_real/evals" ]; then
+        _fixture_ok=0
+    fi
+    if [ -L "$pwd_real/evals/observer" ] || [ ! -d "$pwd_real/evals/observer" ]; then
+        _fixture_ok=0
+    fi
+    if [ -L "$golden" ] || [ ! -f "$golden" ]; then
+        _fixture_ok=0
+    fi
+    if [ "$_fixture_ok" = 1 ]; then
+        capture_physical_dir "$pwd_real/evals/observer" || _fixture_ok=0
+        if [ "$_fixture_ok" = 1 ] && ! is_within_tree "$CAPTURED_DIR"; then
+            _fixture_ok=0
+        fi
+    fi
+    if [ "$_fixture_ok" != 1 ]; then
+        echo "check-observer-eval: candidate golden fixture must be a non-symlink regular file under non-symlink in-tree evals/observer ($golden); refusing to replay a symlinked or out-of-tree fixture" >&2
+        exit 1
+    fi
+fi
+
 if [ ! -f "$golden" ]; then
     # R4 P2-2: a directory that is not a Spawn checkout is a usage/harness
     # fault regardless of `SPAWN_BASELINE_TREE` (running from `/tmp` with
@@ -188,7 +323,11 @@ if [ ! -f "$golden" ]; then
     # and would withhold a verdict. The skip is allowed only when the baseline
     # is exactly the tree under test and still lacks the eval crate.
     if [ -n "${SPAWN_BASELINE_TREE-}" ] && [ -d "$SPAWN_BASELINE_TREE" ]; then
-        base_real=$(cd -P -- "$SPAWN_BASELINE_TREE" && pwd -P)
+        if ! capture_physical_dir "$SPAWN_BASELINE_TREE"; then
+            echo "check-observer-eval: SPAWN_BASELINE_TREE=$SPAWN_BASELINE_TREE cannot be resolved to a newline-free physical directory" >&2
+            exit 2
+        fi
+        base_real=$CAPTURED_DIR
         if [ "$base_real" = "$pwd_real" ] && [ ! -d "$pwd_real/crates/spawn-eval" ]; then
             echo "check-observer-eval: pre-feature baseline has no $golden; skipping"
             exit 0
@@ -216,6 +355,10 @@ if [ "${SPAWN_EVAL_BIN+set}" = set ]; then
         echo "check-observer-eval: SPAWN_EVAL_BIN is set but empty" >&2
         exit 2
     fi
+    if has_newline "$SPAWN_EVAL_BIN"; then
+        echo "check-observer-eval: SPAWN_EVAL_BIN must not contain a newline" >&2
+        exit 2
+    fi
     case "$SPAWN_EVAL_BIN" in
         /*) explicit_bin=$SPAWN_EVAL_BIN ;;
         *) explicit_bin=$pwd_real/$SPAWN_EVAL_BIN ;;
@@ -234,20 +377,32 @@ fi
 target_dir=""
 default_target=""
 default_target_ok=0
+RESOLVED_DIR=""
 
 if [ -z "$bin" ]; then
     # Resolve the tree's default `target/` physically and require containment.
-    default_target=$(resolve_physical_dir "$pwd_real/target" || true)
+    if resolve_physical_dir "$pwd_real/target"; then
+        default_target=$RESOLVED_DIR
+    fi
     if [ -n "$default_target" ] && is_within_tree "$default_target"; then
         default_target_ok=1
     fi
 
     if [ -n "${CARGO_TARGET_DIR-}" ]; then
-        case "$CARGO_TARGET_DIR" in
-            /*) cand_input=$CARGO_TARGET_DIR ;;
-            *) cand_input=$pwd_real/$CARGO_TARGET_DIR ;;
-        esac
-        cand_real=$(resolve_physical_dir "$cand_input" || true)
+        cand_real=""
+        if has_newline "$CARGO_TARGET_DIR"; then
+            # R5 P2-2: a newline-bearing target dir is never usable; ignore it
+            # and fall back to the contained default (fail closed to the tree).
+            echo "check-observer-eval: CARGO_TARGET_DIR contains a newline; ignoring it and using the contained default target" >&2
+        else
+            case "$CARGO_TARGET_DIR" in
+                /*) cand_input=$CARGO_TARGET_DIR ;;
+                *) cand_input=$pwd_real/$CARGO_TARGET_DIR ;;
+            esac
+            if resolve_physical_dir "$cand_input"; then
+                cand_real=$RESOLVED_DIR
+            fi
+        fi
         if [ -n "$cand_real" ] && is_within_tree "$cand_real"; then
             target_dir=$cand_real
         else
@@ -284,9 +439,15 @@ if [ -z "$bin" ]; then
 
     # Last resort: build the frozen debug binary in the resolved target
     # directory so an inherited out-of-tree `CARGO_TARGET_DIR` cannot redirect
-    # the build. A build failure or a missing/uncontained produced binary is a
-    # harness fault (exit 2), never an execution of an untrusted candidate.
+    # the build. The R5 P2-4 layout guard runs BEFORE cargo so a symlinked
+    # debug directory cannot write artifacts outside the checkout. A build
+    # failure or a missing/uncontained produced binary is a harness fault
+    # (exit 2), never an execution of an untrusted candidate.
     if [ -z "$bin" ]; then
+        if ! prebuild_layout_is_contained; then
+            echo "check-observer-eval: refusing fallback cargo build: target layout under $target_dir is not a contained non-symlink directory (R5 P2-4 guard); no build was invoked" >&2
+            exit 2
+        fi
         echo "check-observer-eval: no in-tree prebuilt spawn-eval found; running frozen cargo build from $pwd_real with CARGO_TARGET_DIR=$target_dir" >&2
         if ! CARGO_TARGET_DIR="$target_dir" cargo build --frozen --quiet \
             --manifest-path "$pwd_real/Cargo.toml" -p spawn-eval --bin spawn-eval; then

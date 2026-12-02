@@ -89,8 +89,17 @@ impl GoldenDataset {
     }
 
     /// Load and validate a golden dataset from disk.
+    ///
+    /// The bytes are read raw and decoded as UTF-8 explicitly: a malformed
+    /// UTF-8 fixture is a candidate dataset fault
+    /// ([`EvalError::InvalidDataset`], exit `1`) rather than an
+    /// [`EvalError::Io`] (`InvalidData` from `read_to_string`) which the CLI
+    /// would map to a harness fault (exit `2`).
     pub fn load(path: &Path) -> Result<Self, EvalError> {
-        let content = fs::read_to_string(path)?;
+        let bytes = fs::read(path)?;
+        let content = String::from_utf8(bytes).map_err(|err| {
+            EvalError::InvalidDataset(format!("golden dataset is not valid UTF-8: {err}"))
+        })?;
         Self::from_json_str(&content)
     }
 
@@ -120,5 +129,73 @@ impl GoldenDataset {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{EvalError, GoldenDataset};
+
+    /// Process-wide sequence so parallel test threads never share a scratch
+    /// file name.
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Write `bytes` to a unique scratch file under the system temp dir, run
+    /// `check` against its path, and remove the file even if `check` panics.
+    fn with_temp_bytes(bytes: &[u8], check: impl FnOnce(&Path)) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path: PathBuf = std::env::temp_dir().join(format!(
+            "spawn-eval-r5-p2-1-{}-{nanos}-{seq}.json",
+            std::process::id()
+        ));
+        fs::write(&path, bytes).expect("write scratch dataset file");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&path)));
+        let _ = fs::remove_file(&path);
+        outcome.expect("scratch dataset test closure panicked");
+    }
+
+    /// R5 P2-1: a dataset containing invalid UTF-8 (`[0xff, 0xfe]`) must
+    /// report [`EvalError::InvalidDataset`] (a candidate fixture fault mapped
+    /// to CLI exit `1`), never [`EvalError::Io`] (a harness fault -> exit
+    /// `2`).
+    #[test]
+    fn r5_p2_1_invalid_utf8_dataset_is_invalid_dataset() {
+        with_temp_bytes(&[0xff, 0xfe], |path| {
+            let error = GoldenDataset::load(path)
+                .expect_err("invalid UTF-8 bytes must fail dataset loading");
+            match error {
+                EvalError::InvalidDataset(message) => {
+                    assert!(
+                        message.contains("not valid UTF-8"),
+                        "error must explain the UTF-8 decoding failure, got: {message}"
+                    );
+                }
+                other => panic!("expected EvalError::InvalidDataset, got {other:?}"),
+            }
+        });
+    }
+
+    /// A genuinely missing dataset path stays an [`EvalError::Io`] so the CLI
+    /// keeps mapping launch/I/O faults to exit `2`.
+    #[test]
+    fn r5_p2_1_missing_dataset_remains_io_error() {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let missing = std::env::temp_dir().join(format!(
+            "spawn-eval-r5-p2-1-missing-{}-{seq}.json",
+            std::process::id()
+        ));
+        let error = GoldenDataset::load(&missing).expect_err("a missing file must fail to load");
+        assert!(
+            matches!(error, EvalError::Io(_)),
+            "missing dataset must remain EvalError::Io, got {error:?}"
+        );
     }
 }

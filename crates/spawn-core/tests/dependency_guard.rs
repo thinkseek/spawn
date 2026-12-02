@@ -572,6 +572,10 @@ fn production_std_net_ratchet_matches_phase2d_allowlist() {
         "ghostty-vt",
         "spawn-node-proto",
         "spawn-check",
+        // R5 P2-7: the offline golden eval harness is a pure replay crate
+        // (dataset/runner/CLI over spawn-core + spawn-jev) and must stay free
+        // of production `std::net` references.
+        "spawn-eval",
     ] {
         let found = collect_prod_std_net_files(&root, pure);
         assert!(
