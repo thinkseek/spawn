@@ -26,10 +26,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -38,6 +39,13 @@ use spawn_postgres::{NodeRelease, PostgresStore};
 use super::USAGE;
 use super::rollout::is_lower_hex_sha;
 use crate::open_store;
+
+/// `O_NOFOLLOW` as a raw `OpenOptions` flag via the workspace's rustix
+/// (the same idiom as `cost/sessions.rs`); `custom_flags` takes `i32`.
+#[cfg(unix)]
+fn nofollow_flags() -> i32 {
+    (rustix::fs::OFlags::NOFOLLOW).bits().cast_signed()
+}
 
 /// The spawn-node Linux release binaries and their canonical platform keys
 /// (thinkseek/spawn-node `scripts/build-release.sh` asset names).
@@ -164,7 +172,7 @@ pub(super) fn parse_sha256sums(text: &str) -> Result<BTreeMap<String, String>, S
             return Err(format!("SHA256SUMS line {line_no} has an empty file name"));
         }
         let digest = digest.to_ascii_lowercase();
-        if entries.insert(name.to_string(), digest.clone()).is_some() {
+        if entries.insert(name.to_string(), digest).is_some() {
             return Err(format!("SHA256SUMS line {line_no} duplicates {name:?}"));
         }
     }
@@ -174,26 +182,228 @@ pub(super) fn parse_sha256sums(text: &str) -> Result<BTreeMap<String, String>, S
     Ok(entries)
 }
 
-/// Find the manifest entry for a canonical node binary, accepting the bare
-/// name, a leading `./`, or a trailing path component. Returns the manifest
-/// name and digest, both borrowed from `sums` (so the caller can join the
-/// name onto the release directory without owning it).
-fn manifest_entry<'a>(
+/// Accept ONLY the exact canonical manifest name (`spawn-node-linux-amd64`)
+/// or its explicit `./`-prefixed form. Any other manifest key that merely
+/// ends with `/<canonical>` (an absolute path, a `../` traversal, a nested
+/// path, or a backslash-shaped name) is rejected outright: suffix matching
+/// would let a hostile `SHA256SUMS` point staging at an arbitrary file.
+/// Returns the manifest name and digest borrowed from `sums`.
+fn strict_manifest_entry<'a>(
     sums: &'a BTreeMap<String, String>,
     canonical: &str,
-) -> Option<(&'a str, &'a str)> {
-    if let Some((name, digest)) = sums.get_key_value(canonical) {
-        return Some((name.as_str(), digest.as_str()));
-    }
+) -> Result<Option<(&'a str, &'a str)>, String> {
     let dotted = format!("./{canonical}");
-    if let Some((name, digest)) = sums.get_key_value(&dotted) {
-        return Some((name.as_str(), digest.as_str()));
-    }
     let suffix = format!("/{canonical}");
-    sums.iter().find_map(|(name, digest)| {
-        name.ends_with(&suffix)
-            .then_some((name.as_str(), digest.as_str()))
-    })
+    let backslash = format!("\\{canonical}");
+    // Validate the WHOLE manifest key set before resolving this canonical:
+    // a hostile sibling (e.g. `../spawn-node-linux-amd64` next to the exact
+    // key) must fail the publish even though the exact entry is present.
+    // The two accepted spellings of THIS canonical are exempt from the
+    // suffix predicate because `./<canonical>` itself ends with `/<canonical>`.
+    for name in sums.keys() {
+        if name.as_str() == canonical || name.as_str() == dotted {
+            continue;
+        }
+        if name.ends_with(&suffix)
+            || name.ends_with(&backslash)
+            || name.contains("..")
+            || name.starts_with('/')
+            || name.contains('\\')
+        {
+            return Err(format!(
+                "SHA256SUMS entry {name:?} for {canonical} is not the exact file name \
+                 (only {canonical:?} or ./{canonical:?} is accepted; paths, traversal \
+                 and backslashes are refused)"
+            ));
+        }
+    }
+    if let Some((name, digest)) = sums.get_key_value(canonical) {
+        return Ok(Some((name.as_str(), digest.as_str())));
+    }
+    if let Some((name, digest)) = sums.get_key_value(&dotted) {
+        return Ok(Some((name.as_str(), digest.as_str())));
+    }
+    Ok(None)
+}
+
+/// Verify that `path` is a real (non-symlink) directory and that EVERY
+/// component from the filesystem root down to `path` is a real directory
+/// (no symlink anywhere along the chain). `symlink_metadata` on each
+/// component is the TOCTOU-safe check; the final `canonicalize` is a
+/// defense-in-depth equality pin.
+fn ensure_real_dir(path: &Path, label: &str) -> Result<PathBuf, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| format!("stat {label} {}: {error}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "{label} {} is a symlink; symlinked release/artifact directories are refused",
+            path.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{label} {} is not a directory", path.display()));
+    }
+    // Walk every ancestor component with symlink_metadata. A relative path
+    // is walked from the process cwd so `./release` checks `$CWD/release`,
+    // not `/release`; an absolute path starts at `/` (the RootDir component
+    // below resets it anyway).
+    let mut current = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir().map_err(|error| format!("current directory: {error}"))?
+    };
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => {
+                current = PathBuf::from("/");
+            }
+            std::path::Component::Prefix(_) => {
+                return Err(format!(
+                    "{label} path {} contains a Windows prefix component; only POSIX paths are accepted",
+                    path.display()
+                ));
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                current.pop();
+            }
+            std::path::Component::Normal(part) => {
+                current.push(part);
+                let part_meta = fs::symlink_metadata(&current).map_err(|error| {
+                    format!("stat path component {}: {error}", current.display())
+                })?;
+                if part_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "{label} path component {} is a symlink; symlinks along the path are refused",
+                        current.display()
+                    ));
+                }
+                if !part_meta.is_dir() {
+                    return Err(format!(
+                        "{label} path component {} is not a directory",
+                        current.display()
+                    ));
+                }
+            }
+        }
+    }
+    let canonical = fs::canonicalize(path)
+        .map_err(|error| format!("canonicalize {label} {}: {error}", path.display()))?;
+    if canonical != path {
+        // A relative `path` (e.g. `./release`) legitimately canonicalizes;
+        // compare the resolved absolute form instead.
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|error| format!("current directory: {error}"))?
+                .join(path)
+        };
+        let absolute = fs::canonicalize(&absolute)
+            .map_err(|error| format!("canonicalize {label} {}: {error}", absolute.display()))?;
+        if canonical != absolute {
+            return Err(format!(
+                "{label} {} resolves through an unexpected path {}",
+                path.display(),
+                canonical.display()
+            ));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Open `path` for reading with `O_NOFOLLOW` and require a regular file;
+/// returns the open file (callers hash via the fd so a swapped path cannot
+/// redirect the read).
+fn open_regular_no_follow(path: &Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nofollow_flags())
+        .open(path)
+        .map_err(|error| format!("open {} with O_NOFOLLOW: {error}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("fstat {}: {error}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "{} is not a regular non-symlink file",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+
+/// Hash an already-open file by reading it from offset 0.
+fn hash_open_file(file: &mut fs::File) -> Result<String, String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| format!("seek hash input: {error}"))?;
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0u8; 1 << 16];
+    loop {
+        let read = file
+            .read(&mut chunk)
+            .map_err(|error| format!("read hash input: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&chunk[..read]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+/// Create a unique temp file inside `shard_dir` with `create_new(true)`
+/// (fails if the name exists) plus `O_NOFOLLOW`; retries with fresh
+/// random-ish suffixes on the astronomically unlikely name collision.
+fn create_temp_blob(shard_dir: &Path, hex: &str) -> Result<(PathBuf, fs::File), String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut last_error = None;
+    for attempt in 0..16u32 {
+        let tmp_path = shard_dir.join(format!(
+            ".{hex}.tmp-{}-{n}-{nanos:x}-{attempt}",
+            std::process::id()
+        ));
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(nofollow_flags())
+            .open(&tmp_path);
+        match opened {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => {
+                return Err(format!("create temp blob {}: {error}", tmp_path.display()));
+            }
+        }
+    }
+    Err(format!(
+        "could not create a unique temp blob under {} after 16 attempts: {:?}",
+        shard_dir.display(),
+        last_error
+    ))
+}
+
+/// Ensure a staged CAS blob is owner-executable via an `O_NOFOLLOW` fd
+/// (the verified amd64 binary is later executed for the version fallback).
+fn ensure_executable_no_follow(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = open_regular_no_follow(path)?;
+    let mode = file
+        .metadata()
+        .map_err(|error| format!("fstat {}: {error}", path.display()))?
+        .permissions()
+        .mode();
+    file.set_permissions(fs::Permissions::from_mode(mode | 0o100))
+        .map_err(|error| format!("chmod +x {}: {error}", path.display()))?;
+    Ok(())
 }
 
 /// The artifact content store root: `SPAWN_NODE_ARTIFACTS`, else
@@ -233,23 +443,78 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    Ok(hex_encode(&Sha256::digest(&bytes)))
+/// Pin the CAS root and its `sha256/<shard>` directory as real directories
+/// (never symlinks), creating them if absent.
+fn ensure_cas_shard(artifacts_root: &Path, shard: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(artifacts_root).map_err(|error| {
+        format!(
+            "create artifacts root {}: {error}",
+            artifacts_root.display()
+        )
+    })?;
+    ensure_real_dir(artifacts_root, "artifacts root")?;
+    let algo_dir = artifacts_root.join("sha256");
+    fs::create_dir_all(&algo_dir)
+        .map_err(|error| format!("create {}: {error}", algo_dir.display()))?;
+    ensure_real_dir(&algo_dir, "CAS sha256 directory")?;
+    let shard_dir = algo_dir.join(shard);
+    fs::create_dir_all(&shard_dir)
+        .map_err(|error| format!("create {}: {error}", shard_dir.display()))?;
+    ensure_real_dir(&shard_dir, "CAS shard directory")?;
+    Ok(shard_dir)
+}
+
+/// Stream the verified source into the unique temp blob, fsync it, and
+/// preserve the source permission bits (clamped to the low 9 bits so
+/// setuid/setgid/sticky can never be carried into the CAS).
+fn copy_and_finalize_temp(
+    source_file: &mut fs::File,
+    tmp_file: &mut fs::File,
+    source_mode: u32,
+    tmp_path: &Path,
+    source: &Path,
+) -> Result<(), String> {
+    let mut chunk = vec![0u8; 1 << 16];
+    loop {
+        let read = source_file
+            .read(&mut chunk)
+            .map_err(|error| format!("read release binary {}: {error}", source.display()))?;
+        if read == 0 {
+            break;
+        }
+        tmp_file
+            .write_all(&chunk[..read])
+            .map_err(|error| format!("write {}: {error}", tmp_path.display()))?;
+    }
+    tmp_file
+        .sync_all()
+        .map_err(|error| format!("sync {}: {error}", tmp_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        tmp_file
+            .set_permissions(fs::Permissions::from_mode(source_mode & 0o777))
+            .map_err(|error| format!("chmod {}: {error}", tmp_path.display()))?;
+    }
+    Ok(())
 }
 
 /// Atomically stage `source` as `sha256/<hex[..2]>/<hex>` under
 /// `artifacts_root`, verifying the content hash equals `hex`. Returns the
-/// blob path. An existing correct blob is reused; a symlink or a wrong hash
-/// is an error.
-fn stage_blob(artifacts_root: &Path, hex: &str, source: &Path) -> Result<PathBuf, String> {
+/// blob path. An existing correct blob is reused and its mtime is refreshed
+/// to now (P1#5: a reused expired blob must not be reaped by a concurrent GC
+/// snapshot); a symlink or a wrong hash is an error. `source_mode` preserves
+/// the source file's permission bits (notably the executable bit).
+fn stage_blob(
+    artifacts_root: &Path,
+    hex: &str,
+    source: &Path,
+    source_mode: u32,
+) -> Result<PathBuf, String> {
     if !is_lower_hex_sha(hex) || hex.len() != 64 {
         return Err(format!("CAS digest must be sha256:<64 hex>, got {hex:?}"));
     }
-    let shard = &hex[..2];
-    let shard_dir = artifacts_root.join("sha256").join(shard);
-    fs::create_dir_all(&shard_dir)
-        .map_err(|error| format!("create {}: {error}", shard_dir.display()))?;
+    let shard_dir = ensure_cas_shard(artifacts_root, &hex[..2])?;
     let blob_path = shard_dir.join(hex);
 
     if let Ok(meta) = fs::symlink_metadata(&blob_path) {
@@ -262,49 +527,49 @@ fn stage_blob(artifacts_root: &Path, hex: &str, source: &Path) -> Result<PathBuf
                 blob_path.display()
             ));
         }
-        let actual = sha256_file(&blob_path)?;
+        // Hash through an O_NOFOLLOW fd so a concurrent swap cannot redirect.
+        let mut blob = open_regular_no_follow(&blob_path)?;
+        let actual = hash_open_file(&mut blob)?;
         if actual != hex {
             return Err(format!(
                 "existing CAS blob {} has digest {actual}, expected {hex}",
                 blob_path.display()
             ));
         }
+        // P1#5: reuse refreshes the mtime atomically via the open fd
+        // (futimens), before the caller writes the ledger. GC's
+        // re-stat-before-unlink age gate then sees a fresh blob.
+        blob.set_modified(SystemTime::now())
+            .map_err(|error| format!("touch reused CAS blob {}: {error}", blob_path.display()))?;
         return Ok(blob_path);
     }
 
-    let bytes = fs::read(source)
-        .map_err(|error| format!("read release binary {}: {error}", source.display()))?;
-    let actual = hex_encode(&Sha256::digest(&bytes));
+    // Read the source through O_NOFOLLOW and hash the bytes as they stream.
+    let mut source_file = open_regular_no_follow(source)?;
+    let actual = hash_open_file(&mut source_file)?;
     if actual != hex {
         return Err(format!(
             "{} SHA-256 {actual} does not match the SHA256SUMS digest {hex}",
             source.display()
         ));
     }
+    source_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| format!("rewind release binary {}: {error}", source.display()))?;
 
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = shard_dir.join(format!(".{hex}.tmp-{}-{n}", std::process::id()));
-    let staged = (|| -> Result<(), String> {
-        let mut file = fs::File::create(&tmp_path)
-            .map_err(|error| format!("create {}: {error}", tmp_path.display()))?;
-        file.write_all(&bytes)
-            .map_err(|error| format!("write {}: {error}", tmp_path.display()))?;
-        file.sync_all()
-            .map_err(|error| format!("sync {}: {error}", tmp_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(fs::Permissions::from_mode(0o644))
-                .map_err(|error| format!("chmod {}: {error}", tmp_path.display()))?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = staged {
+    let (tmp_path, mut tmp_file) = create_temp_blob(&shard_dir, hex)?;
+    if let Err(error) = copy_and_finalize_temp(
+        &mut source_file,
+        &mut tmp_file,
+        source_mode,
+        &tmp_path,
+        source,
+    ) {
         let _ = fs::remove_file(&tmp_path);
         return Err(error);
     }
-    // Re-hash the temp file before the atomic publish.
-    let staged_hash = sha256_file(&tmp_path)?;
+    // Re-hash the temp file through its fd before the atomic publish.
+    let staged_hash = hash_open_file(&mut tmp_file)?;
     if staged_hash != hex {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
@@ -312,6 +577,7 @@ fn stage_blob(artifacts_root: &Path, hex: &str, source: &Path) -> Result<PathBuf
             tmp_path.display()
         ));
     }
+    drop(tmp_file);
     fs::rename(&tmp_path, &blob_path).map_err(|error| {
         let _ = fs::remove_file(&tmp_path);
         format!(
@@ -336,45 +602,96 @@ fn fsync_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Stage every present Linux node binary named in `sums`; returns the
-/// platform -> `sha256:<hex>` asset map. A manifest entry whose file is not
-/// in the release directory is skipped (the directory may carry only the
-/// platform this host builds); a present file that fails verification is an
-/// error.
-fn stage_release_assets(
+/// Result of verifying and staging a release directory: the ledger asset
+/// map plus the CAS path of the verified amd64 binary (when present), which
+/// is the ONLY binary allowed to run for the `version` build-SHA fallback.
+#[derive(Debug)]
+pub(super) struct PreparedRelease {
+    pub assets: BTreeMap<String, String>,
+    pub amd64_staged: Option<PathBuf>,
+}
+
+/// Verify the release directory containment and every manifest digest, then
+/// stage all present Linux node binaries into the CAS. This runs BEFORE any
+/// `version` execution and BEFORE the ledger write, so an unverified or
+/// path-traversing manifest can never cause a planted binary to run or an
+/// armed ledger to point at bad assets.
+pub(super) fn prepare_release(
     dir: &Path,
     sums: &BTreeMap<String, String>,
     artifacts_root: &Path,
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<PreparedRelease, String> {
+    let real_dir = ensure_real_dir(dir, "release directory")?;
+    // Pin the CAS root before any staging creates shards beneath it.
+    fs::create_dir_all(artifacts_root).map_err(|error| {
+        format!(
+            "create artifacts root {}: {error}",
+            artifacts_root.display()
+        )
+    })?;
+    ensure_real_dir(artifacts_root, "artifacts root")?;
+
     let mut assets = BTreeMap::new();
+    let mut amd64_staged = None;
     for (canonical, platform) in NODE_BINARIES {
-        let Some((entry_name, digest)) = manifest_entry(sums, canonical) else {
+        let Some((entry_name, digest)) = strict_manifest_entry(sums, canonical)? else {
             continue;
         };
-        let source = dir.join(entry_name);
-        match fs::symlink_metadata(&source) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "refusing symlink release binary {}",
-                    source.display()
-                ));
-            }
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("stat {}: {error}", source.display())),
+        // The strict grammar guarantees entry_name is exactly the canonical
+        // name or `./<canonical>`; join and re-check the final component and
+        // every parent for symlinks.
+        let source = real_dir.join(entry_name);
+        let source_meta = fs::symlink_metadata(&source)
+            .map_err(|error| format!("stat release binary {}: {error}", source.display()))?;
+        if source_meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink release binary {}",
+                source.display()
+            ));
         }
-        stage_blob(artifacts_root, digest, &source)?;
+        if !source_meta.is_file() {
+            return Err(format!(
+                "release binary {} is not a regular file",
+                source.display()
+            ));
+        }
+        // Component-wise walk of the joined path (covers a symlinked
+        // release subdirectory even though the manifest name is bare).
+        ensure_real_dir(
+            source.parent().unwrap_or(real_dir.as_path()),
+            "release binary directory",
+        )?;
+        let source_mode = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                source_meta.permissions().mode()
+            }
+            #[cfg(not(unix))]
+            {
+                0o644
+            }
+        };
+        let staged = stage_blob(artifacts_root, digest, &source, source_mode)?;
+        if *canonical == "spawn-node-linux-amd64" {
+            // The version fallback executes this exact verified CAS blob;
+            // make it executable through the O_NOFOLLOW fd.
+            ensure_executable_no_follow(&staged)?;
+            amd64_staged = Some(staged);
+        }
         assets.insert((*platform).to_string(), format!("sha256:{digest}"));
     }
     if assets.is_empty() {
         return Err(format!(
-            "no present spawn-node Linux binary with a SHA256SUMS entry under {} \
+            "no present spawn-node Linux binary with an exact SHA256SUMS entry under {} \
              (expected spawn-node-linux-amd64 and/or spawn-node-linux-arm64)",
-            dir.display()
+            real_dir.display()
         ));
     }
-    Ok(assets)
+    Ok(PreparedRelease {
+        assets,
+        amd64_staged,
+    })
 }
 
 /// Parse the build SHA from `spawn-node-linux-amd64 version` stdout: the
@@ -389,9 +706,14 @@ pub(super) fn parse_version_build_sha(stdout: &[u8]) -> Option<String> {
 }
 
 /// Resolve the release build SHA in the mandated order: explicit flag,
-/// `<dir>/RELEASE.json` (`build_sha`), then the native amd64 binary's
-/// `version` output.
-fn resolve_build_sha(dir: &Path, explicit: Option<&str>) -> Result<String, String> {
+/// `<dir>/RELEASE.json` (`build_sha`), then the VERIFIED STAGED amd64 CAS
+/// blob's `version` output. The source-tree binary is never executed before
+/// digest verification and staging (P1#4).
+fn resolve_build_sha(
+    dir: &Path,
+    explicit: Option<&str>,
+    staged_amd64: Option<&Path>,
+) -> Result<String, String> {
     if let Some(sha) = explicit {
         validate_build_sha(sha)?;
         return Ok(sha.to_string());
@@ -411,18 +733,24 @@ fn resolve_build_sha(dir: &Path, explicit: Option<&str>) -> Result<String, Strin
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("read {}: {error}", json_path.display())),
     }
-    read_native_version_build_sha(dir)
+    let staged = staged_amd64.ok_or_else(|| {
+        format!(
+            "no verified staged spawn-node-linux-amd64 blob to run `version`; pass --build-sha \
+             <sha> or provide RELEASE.json in {}",
+            dir.display()
+        )
+    })?;
+    read_staged_version_build_sha(staged)
 }
 
-/// Run `<dir>/spawn-node-linux-amd64 version` and parse its commit SHA.
-fn read_native_version_build_sha(dir: &Path) -> Result<String, String> {
-    let binary = dir.join("spawn-node-linux-amd64");
-    let output = Command::new(&binary)
+/// Run the verified staged CAS amd64 blob `version` and parse its commit SHA.
+fn read_staged_version_build_sha(binary: &Path) -> Result<String, String> {
+    let output = Command::new(binary)
         .arg("version")
         .output()
         .map_err(|error| {
             format!(
-                "run {} version: {error} (pass --build-sha <sha> to name the release commit)",
+                "run verified staged binary {} version: {error} (pass --build-sha <sha> to name the release commit)",
                 binary.display()
             )
         })?;
@@ -442,7 +770,10 @@ fn read_native_version_build_sha(dir: &Path) -> Result<String, String> {
     })
 }
 
-/// Stage the release directory's assets and write the ledger row LAST.
+/// Verify + stage the release directory FIRST (digest and containment checks,
+/// CAS staging, and the verified staged `version` fallback), then write the
+/// ledger row LAST. Any staging/verification/execution failure leaves the
+/// previous release active.
 pub(super) fn publish_release(
     store: &PostgresStore,
     tag: &str,
@@ -453,28 +784,18 @@ pub(super) fn publish_release(
     if !valid_tag(tag) {
         return Err(format!("invalid release tag {tag:?}"));
     }
-    if !dir.is_dir() {
-        return Err(format!(
-            "release directory {} is not a directory",
-            dir.display()
-        ));
-    }
-    let sums_path = dir.join("SHA256SUMS");
+    let real_dir = ensure_real_dir(dir, "release directory")?;
+    let sums_path = real_dir.join("SHA256SUMS");
     let sums_text = fs::read_to_string(&sums_path)
         .map_err(|error| format!("read {}: {error}", sums_path.display()))?;
     let sums = parse_sha256sums(&sums_text)?;
-    // Resolve the build SHA before touching the store; staging follows, and
-    // the ledger write is the final step.
-    let sha = resolve_build_sha(dir, build_sha)?;
-    fs::create_dir_all(artifacts_root).map_err(|error| {
-        format!(
-            "create artifacts root {}: {error}",
-            artifacts_root.display()
-        )
-    })?;
-    let assets = stage_release_assets(dir, &sums, artifacts_root)?;
+    // P1#3/P1#4/P1#5: strict containment + digest verification + CAS
+    // staging (with reuse mtime refresh) all happen before any execution or
+    // ledger write.
+    let prepared = prepare_release(&real_dir, &sums, artifacts_root)?;
+    let sha = resolve_build_sha(&real_dir, build_sha, prepared.amd64_staged.as_deref())?;
     store
-        .set_node_release(tag, &sha, &assets)
+        .set_node_release(tag, &sha, &prepared.assets)
         .map_err(|error| error.to_string())
 }
 
@@ -571,6 +892,47 @@ mod tests {
 
     fn sha256_hex(bytes: &[u8]) -> String {
         hex_encode(&Sha256::digest(bytes))
+    }
+
+    /// A unique directory created RELATIVE to the test process cwd (the
+    /// spawn-cli crate root), removed on drop; used to pin relative `--dir`
+    /// handling in the component walk.
+    struct RelativeDir(PathBuf);
+
+    impl RelativeDir {
+        fn new(label: &str) -> Self {
+            let name = format!(
+                ".pr350-rel-{label}-{}-{}",
+                std::process::id(),
+                TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            fs::create_dir_all(&name).expect("create relative dir");
+            Self(PathBuf::from(name))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for RelativeDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ensure_real_dir_accepts_relative_paths_walked_from_cwd() {
+        let dir = RelativeDir::new("cwd");
+        let checked = ensure_real_dir(dir.path(), "relative release dir")
+            .expect("bare relative dir accepted");
+        assert_eq!(checked, dir.path());
+
+        // An explicit `./`-prefixed relative path must walk `$CWD/<name>`,
+        // not `/<name>` (the pre-fix walk started at `/` and failed ENOENT).
+        let dotted = PathBuf::from(".").join(dir.path());
+        let checked =
+            ensure_real_dir(&dotted, "dot-prefixed relative dir").expect("./relative dir accepted");
+        assert_eq!(checked, dotted);
     }
 
     #[test]
@@ -698,8 +1060,12 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
     }
 
     /// Build a release directory with two fake Linux binaries and a
-    /// SHA256SUMS; the arm64 file is omitted from disk to exercise the
-    /// skip-present-only rule (its manifest line stays).
+    /// Build a fake release directory. The amd64 binary and its manifest
+    /// line are always present; the arm64 file and its manifest line are
+    /// both written only when `with_arm64_file` is true. A platform whose
+    /// manifest KEY is absent is skipped by the iteration; a key that is
+    /// listed but whose file is missing is a fail-closed stat error (see
+    /// `prepare_release_refuses_a_listed_binary_that_is_missing`).
     fn fake_release_dir(with_arm64_file: bool) -> (TempDir, String, String) {
         let dir = TempDir::new("rel");
         let amd64_bytes = b"fake spawn-node linux/amd64 binary contents\n";
@@ -707,14 +1073,15 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
         fs::write(dir.path().join("spawn-node-linux-amd64"), amd64_bytes).unwrap();
         let amd64_hex = sha256_hex(amd64_bytes);
         let arm64_hex = sha256_hex(arm64_bytes);
-        // The manifest always names both platforms; when `with_arm64_file` is
-        // false the arm64 file is simply absent and staging must skip it.
-        let sums = format!(
-            "{amd64_hex}  spawn-node-linux-amd64\n{arm64_hex}  spawn-node-linux-arm64\n\
+        // The manifest names exactly the platforms whose files are present,
+        // plus an unresolved darwin key that the Linux-only loop ignores.
+        let mut sums = format!(
+            "{amd64_hex}  spawn-node-linux-amd64\n\
              f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-darwin-arm64\n"
         );
         if with_arm64_file {
             fs::write(dir.path().join("spawn-node-linux-arm64"), arm64_bytes).unwrap();
+            let _ = writeln!(sums, "{arm64_hex}  spawn-node-linux-arm64");
         }
         fs::write(dir.path().join("SHA256SUMS"), sums).unwrap();
         (dir, amd64_hex, arm64_hex)
@@ -727,24 +1094,30 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
         let sums_text = fs::read_to_string(rel.path().join("SHA256SUMS")).unwrap();
         let sums = parse_sha256sums(&sums_text).unwrap();
 
-        let assets = stage_release_assets(rel.path(), &sums, artifacts.path()).unwrap();
+        let prepared = prepare_release(rel.path(), &sums, artifacts.path()).unwrap();
+        let assets = prepared.assets;
         // Only the present amd64 binary is staged; the absent arm64 is skipped.
         assert_eq!(
             assets,
             BTreeMap::from([("linux/amd64".to_string(), format!("sha256:{amd64_hex}"))])
         );
+        // The verified amd64 blob is the staged CAS path (not the source).
         let blob = artifacts
             .path()
             .join("sha256")
             .join(&amd64_hex[..2])
             .join(&amd64_hex);
+        assert_eq!(prepared.amd64_staged.as_deref(), Some(blob.as_path()));
         assert!(blob.is_file(), "CAS blob at {}", blob.display());
-        assert_eq!(sha256_file(&blob).unwrap(), amd64_hex);
+        let mut blob_file = open_regular_no_follow(&blob).unwrap();
+        assert_eq!(hash_open_file(&mut blob_file).unwrap(), amd64_hex);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = fs::metadata(&blob).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o644, "blob mode {mode:o}");
+            // The fake source is 0o644; prepare preserves those bits and then
+            // adds owner-execute so the verified blob can run `version`.
+            assert_eq!(mode, 0o744, "blob mode {mode:o}");
         }
         // No temp files left behind.
         let mut leftovers = Vec::new();
@@ -755,14 +1128,22 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
             }
         }
         assert!(leftovers.is_empty(), "{leftovers:?}");
-        // Republish: the existing correct blob is reused, no error.
-        let again = stage_release_assets(rel.path(), &sums, artifacts.path()).unwrap();
-        assert_eq!(again, assets);
+        // Republish: the existing correct blob is reused (mtime refreshed), no error.
+        let again = prepare_release(rel.path(), &sums, artifacts.path()).unwrap();
+        assert_eq!(again.assets, assets);
 
-        // With the arm64 file present too, both platforms are published.
+        // With the arm64 file AND its manifest line added, both platforms
+        // are published from the same CAS root (the amd64 blob is reused).
         let arm_bytes = b"fake spawn-node linux/arm64 binary contents\n";
         fs::write(rel.path().join("spawn-node-linux-arm64"), arm_bytes).unwrap();
-        let assets_both = stage_release_assets(rel.path(), &sums, artifacts.path()).unwrap();
+        let sums_path = rel.path().join("SHA256SUMS");
+        let mut sums_text = fs::read_to_string(&sums_path).unwrap();
+        let _ = writeln!(sums_text, "{arm64_hex}  spawn-node-linux-arm64");
+        fs::write(&sums_path, sums_text).unwrap();
+        let sums_both = parse_sha256sums(&fs::read_to_string(&sums_path).unwrap()).unwrap();
+        let assets_both = prepare_release(rel.path(), &sums_both, artifacts.path())
+            .unwrap()
+            .assets;
         assert_eq!(assets_both["linux/arm64"], format!("sha256:{arm64_hex}"));
         assert!(
             artifacts
@@ -788,7 +1169,7 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
         let artifacts = TempDir::new("art-bad");
         let sums =
             parse_sha256sums(&fs::read_to_string(rel.path().join("SHA256SUMS")).unwrap()).unwrap();
-        let error = stage_release_assets(rel.path(), &sums, artifacts.path()).unwrap_err();
+        let error = prepare_release(rel.path(), &sums, artifacts.path()).unwrap_err();
         assert!(error.contains("does not match"), "{error}");
         // No ledger-independent partial blob is published under the wrong name.
         assert!(
@@ -802,15 +1183,303 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
     }
 
     #[test]
+    fn strict_manifest_entry_accepts_exact_and_dot_slash_only() {
+        let canonical = "spawn-node-linux-amd64";
+        let digest = "a".repeat(64);
+        let mut sums = BTreeMap::new();
+        sums.insert(canonical.to_string(), digest.clone());
+        let (name, got) = strict_manifest_entry(&sums, canonical).unwrap().unwrap();
+        assert_eq!(name, canonical);
+        assert_eq!(got, digest);
+
+        let mut sums = BTreeMap::new();
+        sums.insert(format!("./{canonical}"), digest.clone());
+        let (name, _) = strict_manifest_entry(&sums, canonical).unwrap().unwrap();
+        assert_eq!(name, format!("./{canonical}"));
+
+        // Traversal / absolute / nested / backslash suffix shapes are rejected
+        // even when a bare exact entry is absent.
+        for hostile in [
+            format!("../{canonical}"),
+            format!("/opt/spawn/{canonical}"),
+            format!("subdir/{canonical}"),
+            format!("..\\{canonical}"),
+            format!("C:\\spawn\\{canonical}"),
+            format!("./../{canonical}"),
+        ] {
+            let mut sums = BTreeMap::new();
+            sums.insert(hostile.clone(), digest.clone());
+            let error =
+                strict_manifest_entry(&sums, canonical).expect_err("hostile key must be refused");
+            assert!(
+                error.contains("not the exact file name"),
+                "{hostile}: {error}"
+            );
+        }
+
+        // A hostile suffix key alongside a valid exact key is still an error
+        // (the manifest as a whole is untrusted).
+        let mut sums = BTreeMap::new();
+        sums.insert(canonical.to_string(), digest.clone());
+        sums.insert(format!("../{canonical}"), digest);
+        assert!(strict_manifest_entry(&sums, canonical).is_err());
+
+        // No entry at all -> None (platform absent from this release).
+        let sums: BTreeMap<String, String> = BTreeMap::new();
+        assert!(strict_manifest_entry(&sums, canonical).unwrap().is_none());
+    }
+
+    #[test]
+    fn prepare_release_refuses_a_listed_binary_that_is_missing() {
+        let rel = TempDir::new("rel-missing");
+        let amd64_bytes = b"fake spawn-node linux/amd64 binary contents\n";
+        let amd64_hex = sha256_hex(amd64_bytes);
+        fs::write(rel.path().join("spawn-node-linux-amd64"), amd64_bytes).unwrap();
+        // The manifest lists arm64, but the arm64 file was never shipped.
+        let arm64_hex = "b".repeat(64);
+        fs::write(
+            rel.path().join("SHA256SUMS"),
+            format!("{amd64_hex}  spawn-node-linux-amd64\n{arm64_hex}  spawn-node-linux-arm64\n"),
+        )
+        .unwrap();
+        let artifacts = TempDir::new("art-missing");
+        let sums =
+            parse_sha256sums(&fs::read_to_string(rel.path().join("SHA256SUMS")).unwrap()).unwrap();
+        let error = prepare_release(rel.path(), &sums, artifacts.path()).unwrap_err();
+        assert!(
+            error.contains("stat release binary") && error.contains("spawn-node-linux-arm64"),
+            "missing listed arm64 must fail closed: {error}"
+        );
+    }
+
+    #[test]
+    fn prepare_release_refuses_symlinked_binary_and_symlinked_directories() {
+        // Symlinked release binary.
+        let rel = TempDir::new("rel-sym-bin");
+        let target = TempDir::new("rel-sym-bin-target");
+        let bytes = b"symlink target binary";
+        fs::write(target.path().join("real-node"), bytes).unwrap();
+        let digest = sha256_hex(bytes);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            target.path().join("real-node"),
+            rel.path().join("spawn-node-linux-amd64"),
+        )
+        .unwrap();
+        fs::write(
+            rel.path().join("SHA256SUMS"),
+            format!("{digest}  spawn-node-linux-amd64\n"),
+        )
+        .unwrap();
+        let artifacts = TempDir::new("art-sym-bin");
+        let sums =
+            parse_sha256sums(&fs::read_to_string(rel.path().join("SHA256SUMS")).unwrap()).unwrap();
+        let error = prepare_release(rel.path(), &sums, artifacts.path()).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+
+        // Symlinked release directory itself.
+        let real_rel = TempDir::new("rel-real");
+        fs::write(real_rel.path().join("spawn-node-linux-amd64"), bytes).unwrap();
+        fs::write(
+            real_rel.path().join("SHA256SUMS"),
+            format!("{digest}  spawn-node-linux-amd64\n"),
+        )
+        .unwrap();
+        let link_parent = TempDir::new("rel-link-parent");
+        let link = link_parent.path().join("release-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(real_rel.path(), &link).unwrap();
+        let artifacts2 = TempDir::new("art-sym-dir");
+        let sums2 =
+            parse_sha256sums(&fs::read_to_string(real_rel.path().join("SHA256SUMS")).unwrap())
+                .unwrap();
+        let error = prepare_release(&link, &sums2, artifacts2.path()).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+
+        // Symlinked CAS `sha256` directory.
+        let rel3 = TempDir::new("rel-cas-sym");
+        fs::write(rel3.path().join("spawn-node-linux-amd64"), bytes).unwrap();
+        fs::write(
+            rel3.path().join("SHA256SUMS"),
+            format!("{digest}  spawn-node-linux-amd64\n"),
+        )
+        .unwrap();
+        let artifacts3 = TempDir::new("art-cas-sym");
+        let cas_target = TempDir::new("cas-real");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(cas_target.path(), artifacts3.path().join("sha256")).unwrap();
+        let sums3 =
+            parse_sha256sums(&fs::read_to_string(rel3.path().join("SHA256SUMS")).unwrap()).unwrap();
+        let error = prepare_release(rel3.path(), &sums3, artifacts3.path()).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+    }
+
+    #[test]
+    fn create_temp_blob_names_are_unique_and_create_new() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let shard = TempDir::new("tmp-blob-shard");
+        let hex = "c".repeat(64);
+        let (p1, f1) = create_temp_blob(shard.path(), &hex).unwrap();
+        let (p2, f2) = create_temp_blob(shard.path(), &hex).unwrap();
+        assert_ne!(p1, p2);
+        assert!(p1.is_file() && p2.is_file());
+        drop(f1);
+        drop(f2);
+        // create_new semantics: opening an existing name with create_new fails.
+        let again = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(nofollow_flags())
+            .open(&p1);
+        assert!(matches!(again, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists));
+        let _ = fs::remove_file(p1);
+        let _ = fs::remove_file(p2);
+    }
+
+    #[test]
+    fn substituted_unverified_binary_is_never_executed() {
+        let rel = TempDir::new("rel-subst");
+        let marker = rel.path().join("EXECUTED-MARKER");
+        // A planted executable "node" that touches a marker and prints a commit.
+        let script = format!(
+            "#!/bin/sh\ntouch {marker:?}\necho \"spawn-node 0.1.7 5a578ace6ae29d9cde45d9826d029e0f713efd34\"\n"
+        );
+        let bin = rel.path().join("spawn-node-linux-amd64");
+        fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The manifest claims a digest that does NOT match the planted script.
+        let claimed = "0".repeat(64);
+        fs::write(
+            rel.path().join("SHA256SUMS"),
+            format!("{claimed}  spawn-node-linux-amd64\n"),
+        )
+        .unwrap();
+        let artifacts = TempDir::new("art-subst");
+        let sums =
+            parse_sha256sums(&fs::read_to_string(rel.path().join("SHA256SUMS")).unwrap()).unwrap();
+
+        // prepare fails on the digest mismatch ...
+        let error = prepare_release(rel.path(), &sums, artifacts.path()).unwrap_err();
+        assert!(error.contains("does not match"), "{error}");
+        // ... and the planted binary was never executed (no marker).
+        assert!(
+            !marker.exists(),
+            "substituted binary was executed before verification"
+        );
+
+        // publish_release with no --build-sha and no RELEASE.json must fail at
+        // verification/staging (before the version fallback) and still never
+        // execute the source binary; no ledger row is written.
+        let schema = TestSchema::new("node_release_subst");
+        let store = PostgresStore::connect_in_schema_with_options(
+            schema.url(),
+            &schema,
+            &spawn_postgres::testing::test_connect_options(),
+        )
+        .expect("connect");
+        let artifacts2 = TempDir::new("art-subst-pub");
+        let error =
+            publish_release(&store, "v0.7.0", rel.path(), None, artifacts2.path()).unwrap_err();
+        assert!(error.contains("does not match"), "{error}");
+        assert!(!marker.exists(), "substituted binary ran during publish");
+        assert!(
+            store.node_release().unwrap().is_none(),
+            "no ledger row on failure"
+        );
+    }
+
+    #[test]
+    fn version_fallback_executes_only_the_verified_staged_blob() {
+        let rel = TempDir::new("rel-ver-exec");
+        let marker = rel.path().join("staged-path-marker");
+        let commit = "5a578ace6ae29d9cde45d9826d029e0f713efd34";
+        // The script records its own argv[0] ($0) and prints the commit.
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$0\" > {marker:?}\necho \"spawn-node 0.1.7 {commit}\"\n"
+        );
+        let bin = rel.path().join("spawn-node-linux-amd64");
+        fs::write(&bin, &script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let digest = sha256_hex(script.as_bytes());
+        fs::write(
+            rel.path().join("SHA256SUMS"),
+            format!("{digest}  spawn-node-linux-amd64\n"),
+        )
+        .unwrap();
+        let artifacts = TempDir::new("art-ver-exec");
+        let sums =
+            parse_sha256sums(&fs::read_to_string(rel.path().join("SHA256SUMS")).unwrap()).unwrap();
+
+        let prepared = prepare_release(rel.path(), &sums, artifacts.path()).unwrap();
+        let staged = prepared.amd64_staged.clone().expect("amd64 staged path");
+        assert_ne!(staged, bin, "must execute the CAS copy, not the source");
+
+        let sha = resolve_build_sha(rel.path(), None, prepared.amd64_staged.as_deref()).unwrap();
+        assert_eq!(sha, commit);
+        // The executed $0 was the staged CAS blob path.
+        let recorded = fs::read_to_string(&marker).unwrap();
+        assert_eq!(
+            recorded.as_str(),
+            staged.to_string_lossy().as_ref(),
+            "script ran as {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn reused_cas_blob_mtime_is_refreshed_before_ledger() {
+        let artifacts = TempDir::new("art-touch");
+        let source_dir = TempDir::new("src-touch");
+        let bytes = b"reused blob content that is already in the CAS\n";
+        let hex = sha256_hex(bytes);
+        let source = source_dir.path().join("spawn-node-linux-amd64");
+        fs::write(&source, bytes).unwrap();
+
+        // Pre-create the CAS blob with a 30-day-old mtime (expired under the
+        // GC retention window).
+        let shard_dir = artifacts.path().join("sha256").join(&hex[..2]);
+        fs::create_dir_all(&shard_dir).unwrap();
+        let blob = shard_dir.join(&hex);
+        fs::write(&blob, bytes).unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_hours(720);
+        {
+            let file = fs::OpenOptions::new().write(true).open(&blob).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        let before = fs::metadata(&blob).unwrap().modified().unwrap();
+
+        // stage_blob reuse must verify and touch the mtime to now.
+        let staged = stage_blob(artifacts.path(), &hex, &source, 0o755).unwrap();
+        assert_eq!(staged, blob);
+        let after = fs::metadata(&blob).unwrap().modified().unwrap();
+        assert!(
+            after > before,
+            "mtime not refreshed: {before:?} -> {after:?}"
+        );
+        let age = SystemTime::now().duration_since(after).unwrap_or_default();
+        assert!(
+            age < std::time::Duration::from_mins(2),
+            "touched mtime too old: {age:?}"
+        );
+    }
+
+    #[test]
     fn build_sha_resolution_order_is_flag_release_json_then_version() {
         let dir = TempDir::new("sha-resolve");
         let flag_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         assert_eq!(
-            resolve_build_sha(dir.path(), Some(flag_sha)).unwrap(),
+            resolve_build_sha(dir.path(), Some(flag_sha), None).unwrap(),
             flag_sha
         );
         // Explicit flag is validated even when the dir is empty.
-        assert!(resolve_build_sha(dir.path(), Some("nope")).is_err());
+        assert!(resolve_build_sha(dir.path(), Some("nope"), None).is_err());
 
         let json_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         fs::write(
@@ -818,25 +1487,42 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
             format!(r#"{{"tag":"v0.7.0","build_sha":"{json_sha}"}}"#),
         )
         .unwrap();
-        assert_eq!(resolve_build_sha(dir.path(), None).unwrap(), json_sha);
+        assert_eq!(resolve_build_sha(dir.path(), None, None).unwrap(), json_sha);
         // A malformed RELEASE.json is a hard error, not a silent fallback.
         fs::write(dir.path().join("RELEASE.json"), "{not json").unwrap();
-        assert!(resolve_build_sha(dir.path(), None).is_err());
+        assert!(resolve_build_sha(dir.path(), None, None).is_err());
         fs::write(dir.path().join("RELEASE.json"), r#"{"tag":"v0.7.0"}"#).unwrap();
-        assert!(resolve_build_sha(dir.path(), None).is_err());
+        assert!(resolve_build_sha(dir.path(), None, None).is_err());
 
-        // No RELEASE.json: the native version script is parsed.
+        // No RELEASE.json: the verified staged version script is parsed. The
+        // source script is never executed directly; prepare stages it first.
         fs::remove_file(dir.path().join("RELEASE.json")).unwrap();
         let commit = "5a578ace6ae29d9cde45d9826d029e0f713efd34";
         let script = format!("#!/bin/sh\necho \"spawn-node 0.1.7 {commit}\"\n");
         let bin = dir.path().join("spawn-node-linux-amd64");
-        fs::write(&bin, script).unwrap();
+        fs::write(&bin, &script).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert_eq!(resolve_build_sha(dir.path(), None).unwrap(), commit);
+        let digest = sha256_hex(script.as_bytes());
+        fs::write(
+            dir.path().join("SHA256SUMS"),
+            format!("{digest}  spawn-node-linux-amd64\n"),
+        )
+        .unwrap();
+        let artifacts = TempDir::new("sha-resolve-art");
+        let sums =
+            parse_sha256sums(&fs::read_to_string(dir.path().join("SHA256SUMS")).unwrap()).unwrap();
+        let prepared = prepare_release(dir.path(), &sums, artifacts.path()).unwrap();
+        assert_eq!(
+            resolve_build_sha(dir.path(), None, prepared.amd64_staged.as_deref()).unwrap(),
+            commit
+        );
+        // Without a staged blob the version fallback is a clear error rather
+        // than executing the unverified source path.
+        assert!(resolve_build_sha(dir.path(), None, None).is_err());
     }
 
     /// End-to-end through the real owner store: publish stages blobs and

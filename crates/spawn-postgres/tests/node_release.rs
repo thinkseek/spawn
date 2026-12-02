@@ -12,6 +12,8 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 use postgres::error::SqlState;
 use serde_json::{Value, json};
@@ -509,4 +511,471 @@ fn schema_applies_twice_idempotently_with_the_release_ledger() {
         .expect("set after repeated applies");
     assert_eq!(rel.tag, "v9.9.9");
     assert!(store.node_release().unwrap().is_some());
+}
+
+/// Read the R2 atomic offer slot `(offer_node_id, offer_seq)` from the
+/// singleton ledger row.
+fn offer_slot(admin: &mut postgres::Client) -> (Option<String>, Option<i64>) {
+    let row = admin
+        .query_one(
+            "select offer_node_id, offer_seq from spawn_node_release where id = 1",
+            &[],
+        )
+        .expect("read the offer slot");
+    (row.get(0), row.get(1))
+}
+
+/// P1#1 (sequential half): the first beating node claims the one slot; a
+/// second sequential beat is refused while the slot is fresh; the same
+/// holder is re-offered and its slot refreshed; reaching the target SHA
+/// reconciles the slot closed and hands it to the next node.
+#[test]
+fn offer_slot_is_claimed_once_by_sequential_beats() {
+    let (store, schema) = common::store("nr_slot_seq");
+    store
+        .set_node_release("v0.7.0", TARGET_SHA, &assets_amd_arm())
+        .expect("publish seq 1");
+    let a = enroll_labeled(&store, "nr-slot-a", 41, &["os:linux", "arch:x86_64"]);
+    let b = enroll_labeled(&store, "nr-slot-b", 42, &["os:linux", "arch:x86_64"]);
+    let zero = "0".repeat(40);
+    let behind = beat_body(Some(zero.as_str()), None);
+    let mut admin = common::admin(&schema);
+
+    // A's first beat claims the slot and receives the offer.
+    let answer = beat(&store, &a, 1, &behind);
+    let offer = answer.get("release").expect("A claims the offer");
+    assert_eq!(offer["seq"], 1);
+    assert_eq!(offer["tag"], "v0.7.0");
+    assert_eq!(offer_slot(&mut admin), (Some(a.clone()), Some(1)));
+
+    // B's sequential beat must NOT receive the offer; the slot stays A.
+    let answer = beat(&store, &b, 1, &behind);
+    assert!(
+        answer.get("release").is_none(),
+        "the second sequential beat must not get the slot: {answer}"
+    );
+    assert_eq!(offer_slot(&mut admin), (Some(a.clone()), Some(1)));
+
+    // The same holder A keeps receiving the offer on later behind beats and
+    // the reservation liveness is refreshed (offer_at_ms moves forward).
+    let at_before: i64 = admin
+        .query_one(
+            "select offer_at_ms from spawn_node_release where id = 1",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let answer = beat(&store, &a, 2, &behind);
+    assert!(
+        answer.get("release").is_some(),
+        "the slot holder is re-offered until progress: {answer}"
+    );
+    let at_after: i64 = admin
+        .query_one(
+            "select offer_at_ms from spawn_node_release where id = 1",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        at_after >= at_before,
+        "offer_at_ms refreshed: {at_before} -> {at_after}"
+    );
+    assert_eq!(offer_slot(&mut admin), (Some(a.clone()), Some(1)));
+
+    // A reports the exact target SHA: success reconciles the slot away and
+    // the answer carries no offer.
+    let reached = beat_body(Some(TARGET_SHA), None);
+    let answer = beat(&store, &a, 3, &reached);
+    assert!(
+        answer.get("release").is_none(),
+        "target reached -> no offer: {answer}"
+    );
+    assert_eq!(offer_slot(&mut admin), (None, None));
+
+    // The freed slot is claimable by B on its next beat.
+    let answer = beat(&store, &b, 2, &behind);
+    assert!(
+        answer.get("release").is_some(),
+        "B claims the freed slot: {answer}"
+    );
+    assert_eq!(offer_slot(&mut admin), (Some(b.clone()), Some(1)));
+}
+
+/// P1#1 (concurrent half): two nodes beating at the same instant through
+/// separate connections and a barrier must produce exactly ONE offer and
+/// exactly one persisted slot; the loser's follow-up beat is still
+/// refused while the winner's fresh slot is held.
+#[test]
+fn concurrent_beats_reserve_exactly_one_offer_slot() {
+    let (store, schema) = common::store("nr_slot_conc");
+    store
+        .set_node_release("v0.7.0", TARGET_SHA, &assets_amd_arm())
+        .expect("publish seq 1");
+    let n1 = enroll_labeled(&store, "nr-conc-1", 51, &["os:linux", "arch:x86_64"]);
+    let n2 = enroll_labeled(&store, "nr-conc-2", 52, &["os:linux", "arch:x86_64"]);
+    let schema_name = schema.to_string();
+    let boot_id = boot(1);
+    let zero = "0".repeat(40);
+    let body = beat_body(Some(zero.as_str()), None);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let results: Vec<(String, Value)> = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for node_id in [n1.clone(), n2.clone()] {
+            let barrier = Arc::clone(&barrier);
+            let schema_name = schema_name.clone();
+            let boot_id = boot_id.clone();
+            let body = body.clone();
+            handles.push(scope.spawn(move || {
+                let mut client = common::admin(&schema_name);
+                barrier.wait();
+                let answer: Value = client
+                    .query_one(
+                        "select spawn_node_gw_beat($1, $2, $3, $4)",
+                        &[&node_id, &boot_id, &1i64, &body],
+                    )
+                    .expect("concurrent beat RPC")
+                    .get(0);
+                (node_id, answer)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("beat thread"))
+            .collect()
+    });
+
+    let offered = results
+        .iter()
+        .filter(|(_, answer)| answer.get("release").is_some())
+        .count();
+    assert_eq!(
+        offered, 1,
+        "exactly one of the two concurrent beats gets an offer: {results:?}"
+    );
+    let (winner_id, winner_answer) = results
+        .iter()
+        .find(|(_, answer)| answer.get("release").is_some())
+        .expect("the winning beat");
+    assert_eq!(winner_answer["release"]["seq"], 1);
+    let (loser_id, loser_answer) = results
+        .iter()
+        .find(|(id, _)| id != winner_id)
+        .expect("the losing beat");
+    assert_eq!(
+        loser_answer["ok"], true,
+        "loser beat is still a valid ack: {loser_answer}"
+    );
+    assert!(
+        loser_answer.get("release").is_none(),
+        "the loser must receive no release: {loser_answer}"
+    );
+
+    // The ledger records precisely the winner's slot.
+    let mut admin = common::admin(&schema);
+    assert_eq!(offer_slot(&mut admin), (Some(winner_id.clone()), Some(1)));
+
+    // Sequential follow-ups after the race: the loser remains blocked by
+    // the fresh winner slot; the winner itself is re-offered.
+    let answer = beat(&store, loser_id, 2, &body);
+    assert!(
+        answer.get("release").is_none(),
+        "loser follow-up blocked: {answer}"
+    );
+    let answer = beat(&store, winner_id, 2, &body);
+    assert!(
+        answer.get("release").is_some(),
+        "winner follow-up re-offered: {answer}"
+    );
+}
+
+/// P1#2 (lost path): a holder that goes silent past the lost window is
+/// recorded lost by the sweep, which clears its offer reservation; the next
+/// live node then claims the same seq.
+#[test]
+fn sweep_marks_lost_holder_and_clears_offer_slot() {
+    let (store, schema) = common::store("nr_lost");
+    store
+        .set_node_release("v0.7.0", TARGET_SHA, &assets_amd_arm())
+        .expect("publish seq 1");
+    let lost_node = enroll_labeled(&store, "nr-lost-a", 61, &["os:linux", "arch:x86_64"]);
+    let next_node = enroll_labeled(&store, "nr-lost-b", 62, &["os:linux", "arch:x86_64"]);
+    let zero_sha = "0".repeat(40);
+    let behind = beat_body(Some(zero_sha.as_str()), None);
+    let mut admin = common::admin(&schema);
+
+    // The lost node claims seq 1 and holds the reservation.
+    let answer = beat(&store, &lost_node, 1, &behind);
+    assert!(
+        answer.get("release").is_some(),
+        "lost node claims: {answer}"
+    );
+    assert_eq!(offer_slot(&mut admin), (Some(lost_node.clone()), Some(1)));
+
+    // Age the beat past the 30 s lost window (and the 180 s offer TTL);
+    // the owner sweep records it lost and clears the slot.
+    admin
+        .execute(
+            "update spawn_node_state set last_beat_ms = spawn_now_ms() - 200000 \
+             where node_id = $1",
+            &[&lost_node],
+        )
+        .unwrap();
+    let sweep: Value = admin
+        .query_one("select spawn_node_sweep()", &[])
+        .unwrap()
+        .get(0);
+    assert!(
+        sweep["lost"].as_i64().unwrap_or(0) >= 1,
+        "sweep records the silent node lost: {sweep}"
+    );
+    let lost_flag: bool = admin
+        .query_one(
+            "select lost_recorded from spawn_node_state where node_id = $1",
+            &[&lost_node],
+        )
+        .unwrap()
+        .get(0);
+    assert!(lost_flag, "the silent node is marked lost");
+    assert_eq!(
+        offer_slot(&mut admin),
+        (None, None),
+        "sweep clears the lost slot"
+    );
+
+    // A fresh live node claims the same seq without deadlock.
+    let answer = beat(&store, &next_node, 1, &behind);
+    assert!(
+        answer.get("release").is_some(),
+        "next node recovers after lost: {answer}"
+    );
+    assert_eq!(offer_slot(&mut admin), (Some(next_node.clone()), Some(1)));
+}
+
+/// P1#2 (revoked path): revoking the slot holder through the owner admin RPC
+/// clears the reservation immediately, and the revoked node's own beats are
+/// rejected as `revoked`.
+#[test]
+fn revoke_clears_offer_slot_and_rejects_the_revoked_node() {
+    let (store, schema) = common::store("nr_revoke");
+    store
+        .set_node_release("v0.7.0", TARGET_SHA, &assets_amd_arm())
+        .expect("publish seq 1");
+    let revoked_node = enroll_labeled(&store, "nr-revoke-a", 63, &["os:linux", "arch:x86_64"]);
+    let zero_sha = "0".repeat(40);
+    let behind = beat_body(Some(zero_sha.as_str()), None);
+    let mut admin = common::admin(&schema);
+
+    let answer = beat(&store, &revoked_node, 1, &behind);
+    assert!(answer.get("release").is_some(), "node claims: {answer}");
+    assert_eq!(
+        offer_slot(&mut admin),
+        (Some(revoked_node.clone()), Some(1))
+    );
+
+    let revoked: bool = admin
+        .query_one("select spawn_node_admin('nr-revoke-a', 'revoke')", &[])
+        .unwrap()
+        .get(0);
+    assert!(revoked);
+    assert_eq!(
+        offer_slot(&mut admin),
+        (None, None),
+        "revoke clears the slot"
+    );
+
+    let answer = beat(&store, &revoked_node, 2, &behind);
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["error"], "revoked");
+}
+
+/// P1#2 (TTL + new seq): a stale `upgrading` beat past the 180 s freshness
+/// gate no longer blocks offers; a FRESH upgrading beat on seq 1 still
+/// enforces one-at-a-time; publishing seq 2 (which resets the slot and no
+/// longer matches the old seq) recovers the rollout at once.
+#[test]
+fn stale_upgrading_ttl_and_new_seq_recover_the_rollout() {
+    let (store, schema) = common::store("nr_ttlseq");
+    store
+        .set_node_release("v0.7.0", TARGET_SHA, &assets_amd_arm())
+        .expect("publish seq 1");
+    let stale_node = enroll_labeled(&store, "nr-ttl-a", 64, &["os:linux", "arch:x86_64"]);
+    let ttl_node = enroll_labeled(&store, "nr-ttl-b", 65, &["os:linux", "arch:x86_64"]);
+    let blocked_node = enroll_labeled(&store, "nr-ttl-c", 66, &["os:linux", "arch:x86_64"]);
+    let zero_sha = "0".repeat(40);
+    let behind = beat_body(Some(zero_sha.as_str()), None);
+    let mut admin = common::admin(&schema);
+
+    // stale_node claims seq 1 and reports upgrading to TARGET_SHA.
+    let answer = beat(&store, &stale_node, 1, &behind);
+    assert!(
+        answer.get("release").is_some(),
+        "stale node claims: {answer}"
+    );
+    let upgrading_seq1 = json!({"seq": 1, "state": "upgrading", "build_sha": TARGET_SHA});
+    let answer = beat(
+        &store,
+        &stale_node,
+        2,
+        &beat_body(Some(zero_sha.as_str()), Some(upgrading_seq1.clone())),
+    );
+    assert!(
+        answer.get("release").is_none(),
+        "own upgrading beat gets no offer"
+    );
+
+    // Age stale_node past the offer/upgrading TTL without sweeping: the
+    // freshness gate alone must make its upgrading block non-blocking.
+    admin
+        .execute(
+            "update spawn_node_state set last_beat_ms = spawn_now_ms() - 200000 \
+             where node_id = $1",
+            &[&stale_node],
+        )
+        .unwrap();
+    let answer = beat(&store, &ttl_node, 1, &behind);
+    assert!(
+        answer.get("release").is_some(),
+        "a stale (>TTL) upgrading beat must not wedge ttl_node: {answer}"
+    );
+    assert_eq!(offer_slot(&mut admin), (Some(ttl_node.clone()), Some(1)));
+
+    // ttl_node's OWN fresh upgrading beat now holds the live seq-1 block.
+    let answer = beat(
+        &store,
+        &ttl_node,
+        2,
+        &beat_body(Some(zero_sha.as_str()), Some(upgrading_seq1)),
+    );
+    assert!(answer.get("release").is_none());
+    let answer = beat(&store, &blocked_node, 1, &behind);
+    assert!(
+        answer.get("release").is_none(),
+        "a fresh upgrading seq 1 halts seq 1 for blocked_node: {answer}"
+    );
+
+    // Publishing a new seq resets the reservation and the old seq-1
+    // upgrading block no longer matches r.seq = 2: blocked_node is offered.
+    let amd_only = BTreeMap::from([("linux/amd64".to_string(), digest('c'))]);
+    store
+        .set_node_release("v0.7.1", NEW_SHA, &amd_only)
+        .expect("publish seq 2");
+    let answer = beat(&store, &blocked_node, 2, &behind);
+    let offer = answer
+        .get("release")
+        .expect("a new release seq recovers past the upgrading node");
+    assert_eq!(offer["seq"], 2);
+    assert_eq!(offer["tag"], "v0.7.1");
+    assert_eq!(offer["assets"]["linux/amd64"], digest('c'));
+    assert_eq!(
+        offer_slot(&mut admin),
+        (Some(blocked_node.clone()), Some(2))
+    );
+}
+
+/// P2#6a: JSON `null`/non-string asset values and null upgrade scalar fields
+/// are rejected rather than slipping through SQL three-valued logic.
+#[test]
+fn set_release_and_beat_valid_reject_json_null_fields() {
+    let (store, schema) = common::store("nr_nulls");
+    let mut admin = common::admin(&schema);
+    let sha = TARGET_SHA;
+
+    // Direct SQL probes against the owner RPC (the typed store would also
+    // reject most shapes locally; these pin the SQL contract).
+    let null_asset = json!({"linux/amd64": Value::Null});
+    let error = admin
+        .query_one(
+            "select spawn_node_set_release('v1', $1, $2)",
+            &[&sha, &null_asset],
+        )
+        .expect_err("JSON null asset value must be rejected");
+    assert_eq!(
+        error.code(),
+        Some(&SqlState::INVALID_PARAMETER_VALUE),
+        "{error}"
+    );
+
+    let numeric_asset = json!({"linux/amd64": 123});
+    let error = admin
+        .query_one(
+            "select spawn_node_set_release('v1', $1, $2)",
+            &[&sha, &numeric_asset],
+        )
+        .expect_err("non-string asset value must be rejected");
+    assert_eq!(error.code(), Some(&SqlState::INVALID_PARAMETER_VALUE));
+
+    let bad_digest = json!({"linux/amd64": "sha256:short"});
+    let error = admin
+        .query_one(
+            "select spawn_node_set_release('v1', $1, $2)",
+            &[&sha, &bad_digest],
+        )
+        .expect_err("malformed asset digest must be rejected");
+    assert_eq!(error.code(), Some(&SqlState::INVALID_PARAMETER_VALUE));
+
+    // A null tag / build_sha argument is rejected too.
+    let error = admin
+        .query_one(
+            "select spawn_node_set_release(null, $1, $2)",
+            &[&sha, &json!({"linux/amd64": digest('a')})],
+        )
+        .expect_err("null tag must be rejected");
+    assert_eq!(error.code(), Some(&SqlState::INVALID_PARAMETER_VALUE));
+
+    // No row was armed by any rejected call.
+    assert!(store.node_release().unwrap().is_none());
+
+    // beat_valid fails closed on null upgrade scalars.
+    let null_state: bool = admin
+        .query_one(
+            "select spawn_node_beat_valid($1::jsonb)",
+            &[&json!({"upgrade": {"seq": 1, "state": Value::Null,
+                                  "build_sha": TARGET_SHA}})],
+        )
+        .unwrap()
+        .get(0);
+    assert!(!null_state, "null upgrade.state must be invalid");
+
+    let null_sha: bool = admin
+        .query_one(
+            "select spawn_node_beat_valid($1::jsonb)",
+            &[&json!({"upgrade": {"seq": 1, "state": "upgrading",
+                                  "build_sha": Value::Null}})],
+        )
+        .unwrap()
+        .get(0);
+    assert!(!null_sha, "null upgrade.build_sha must be invalid");
+
+    let null_reason: bool = admin
+        .query_one(
+            "select spawn_node_beat_valid($1::jsonb)",
+            &[&json!({"upgrade": {"seq": 1, "state": "rolled_back",
+                                  "build_sha": TARGET_SHA, "reason": Value::Null}})],
+        )
+        .unwrap()
+        .get(0);
+    assert!(!null_reason, "null upgrade.reason must be invalid");
+
+    // A live beat carrying a null upgrade state is a bad_request answer.
+    let node = enroll_labeled(&store, "nr-null-beat", 71, &["os:linux", "arch:x86_64"]);
+    let body = beat_body(
+        Some("0".repeat(40).as_str()),
+        Some(json!({"seq": 1, "state": Value::Null, "build_sha": TARGET_SHA})),
+    );
+    let answer = beat(&store, &node, 1, &body);
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["error"], "bad_request");
+
+    // The well-formed block still validates (no over-broad rejection).
+    let valid: bool = admin
+        .query_one(
+            "select spawn_node_beat_valid($1::jsonb)",
+            &[&json!({"upgrade": {"seq": 3, "state": "rolled_back",
+                                   "build_sha": TARGET_SHA, "reason": "no_beat"}})],
+        )
+        .unwrap()
+        .get(0);
+    assert!(valid);
 }

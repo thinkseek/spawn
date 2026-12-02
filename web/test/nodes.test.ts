@@ -543,6 +543,110 @@ test("rolloutOf fails closed on malformed or unknown projections", () => {
   for (const raw of bad) assert.equal(rolloutOf(raw), null, `should reject ${JSON.stringify(raw)}`);
 });
 
+test("rolloutOf validates release tag grammar aligned to the SQL CHECK", () => {
+  const target = "0123456789abcdef0123456789abcdef01234567";
+  // Accepted: the same alphabet/bounds as `^v?[A-Za-z0-9._-]{1,64}$` and
+  // the Rust `valid_tag` (optional single leading v, 1..=64 body chars).
+  // Note the literal SQL regex also matches the bare string "v": its
+  // optional `v?` backtracks and the body class consumes the `v` (verified
+  // against Postgres). The Rust publisher's `valid_tag` is stricter there
+  // (strips one leading v and requires a 1..=64 body) and pins bare "v" as
+  // invalid in crates/spawn-cli release tests; the web projection mirrors
+  // the SQL CHECK grammar exactly.
+  const goodTags = [
+    "v0.7.0",
+    "0.1.7",
+    "v1",
+    "v-",
+    "v",
+    "vv",
+    "release-2026.12.02_rc1",
+    `v${"a".repeat(64)}`,
+    "a".repeat(64),
+  ];
+  for (const tag of goodTags) {
+    assert.deepEqual(rolloutOf({ state: "current", tag }), { state: "current", tag }, `accept current ${tag}`);
+    assert.ok(rolloutOf({ state: "behind", tag }), `accept behind ${tag}`);
+    assert.ok(
+      rolloutOf({ state: "upgrading", seq: 1, tag, build_sha: target }),
+      `accept upgrading ${tag}`,
+    );
+    assert.ok(
+      rolloutOf({ state: "rolled_back", seq: 1, tag, build_sha: target, reason: "no_beat" }),
+      `accept rolled_back ${tag}`,
+    );
+  }
+  // Rejected: whitespace/control/path/separator chars and overlong/empty.
+  // The raw value is tested (no trim), so trailing newline/space must fail.
+  const badTags = [
+    "v0.7.0 bad",
+    "v0.7.0\n",
+    "v0.7.0\r\n",
+    "v0.7.0 ",
+    "v0.7.0\t",
+    "v0.7.0\x00",
+    "../v1",
+    "/v1",
+    "v/v1",
+    "v0.7.0!",
+    "v0.7.0@x",
+    "v0.7.0\\x",
+    `v${"a".repeat(65)}`,
+    "a".repeat(65),
+    "",
+  ];
+  for (const tag of badTags) {
+    assert.equal(
+      rolloutOf({ state: "current", tag }),
+      null,
+      `reject current tag ${JSON.stringify(tag)}`,
+    );
+    assert.equal(
+      rolloutOf({ state: "behind", tag }),
+      null,
+      `reject behind tag ${JSON.stringify(tag)}`,
+    );
+    assert.equal(
+      rolloutOf({ state: "upgrading", seq: 1, tag, build_sha: target }),
+      null,
+      `reject upgrading tag ${JSON.stringify(tag)}`,
+    );
+    assert.equal(
+      rolloutOf({ state: "rolled_back", seq: 1, tag, build_sha: target, reason: "no_beat" }),
+      null,
+      `reject rolled_back tag ${JSON.stringify(tag)}`,
+    );
+  }
+  // Non-string tag values fail closed for every state that requires a tag.
+  for (const tag of [1, true, {}, []]) {
+    assert.equal(rolloutOf({ state: "current", tag }), null, `current tag ${JSON.stringify(tag)}`);
+    assert.equal(rolloutOf({ state: "behind", tag }), null, `behind tag ${JSON.stringify(tag)}`);
+    assert.equal(
+      rolloutOf({ state: "upgrading", seq: 1, tag, build_sha: target }),
+      null,
+      `upgrading tag ${JSON.stringify(tag)}`,
+    );
+    assert.equal(
+      rolloutOf({ state: "rolled_back", seq: 1, tag, build_sha: target, reason: "no_beat" }),
+      null,
+      `rolled_back tag ${JSON.stringify(tag)}`,
+    );
+  }
+  // `tag: null` is the ONE legitimate non-string tag: a stale-seq upgrading
+  // block names its target via the 12-char build prefix.
+  assert.deepEqual(
+    rolloutOf({ state: "upgrading", seq: 1, tag: null, build_sha: target }),
+    { state: "upgrading", seq: 1, tag: null, build_sha: target },
+  );
+  // Null tags are rejected for the tag-bearing states.
+  assert.equal(rolloutOf({ state: "current", tag: null }), null);
+  assert.equal(rolloutOf({ state: "behind", tag: null }), null);
+  assert.equal(
+    rolloutOf({ state: "rolled_back", seq: 1, tag: null, build_sha: target, reason: "no_beat" }),
+    null,
+  );
+});
+
 test("normalizeNodeList carries rollout and mergeNodeRows fills it from the peer", () => {
   const answer = {
     nodes: [

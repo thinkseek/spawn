@@ -110,7 +110,15 @@ fn prune_node_artifacts(
         out,
         warnings,
     )?;
-    prune_artifact_blobs(ctx, &art_canon, artifacts_dir, &protected, out, warnings)?;
+    prune_artifact_blobs(
+        ctx,
+        &art_canon,
+        artifacts_dir,
+        &protected,
+        release,
+        out,
+        warnings,
+    )?;
 
     // Also clean any non-CAS job-keyed top-level entries under node-artifacts/ outside reserved names.
     for entry in fs::read_dir(artifacts_dir)

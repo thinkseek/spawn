@@ -381,6 +381,19 @@ export function rolloutReasonText(reason: RolloutReason): string {
 
 const LOWER_HEX_SHA_7_TO_64 = /^[0-9a-f]{7,64}$/;
 
+/** Release tag grammar, identical to the SQL CHECK on
+ * `spawn_node_release.tag` (`^v?[A-Za-z0-9._-]{1,64}$`) and the Rust
+ * `valid_tag`: one optional leading `v`, then 1..=64 characters from
+ * `[A-Za-z0-9._-]`. Whitespace, control characters, `/`, `\\`, `!` and
+ * overlong tags fail closed. The RAW value is tested (the `text()` helper
+ * does not trim), so `"v0.7.0\n"` or `"v0.7.0 "` is rejected instead of
+ * being silently normalized into a chip label. */
+const ROLLOUT_TAG_GRAMMAR = /^v?[A-Za-z0-9._-]{1,64}$/;
+
+function rolloutTag(value: unknown): string | null {
+  return typeof value === "string" && ROLLOUT_TAG_GRAMMAR.test(value) ? value : null;
+}
+
 /** A validated upgrade sequence ordinal: the Rust ledger/proto bound is
  * `1..=9007199254740991`, exactly the JavaScript safe-integer range. */
 function rolloutSeq(value: unknown): number | null {
@@ -401,11 +414,11 @@ export function rolloutOf(raw: unknown): NodeRollout | null {
   if (!r || typeof r.state !== "string") return null;
   switch (r.state) {
     case "current": {
-      const tag = text(r.tag);
+      const tag = rolloutTag(r.tag);
       return tag === null ? null : { state: "current", tag };
     }
     case "behind": {
-      const tag = text(r.tag);
+      const tag = rolloutTag(r.tag);
       return tag === null ? null : { state: "behind", tag };
     }
     case "upgrading": {
@@ -418,7 +431,7 @@ export function rolloutOf(raw: unknown): NodeRollout | null {
       // `tag` is either the active release tag or JSON null for a stale-seq
       // block whose target is named by its 12-char build prefix.
       if (r.tag === null) return { state: "upgrading", seq, tag: null, build_sha: buildSha };
-      const tag = text(r.tag);
+      const tag = rolloutTag(r.tag);
       return tag === null ? null : { state: "upgrading", seq, tag, build_sha: buildSha };
     }
     case "rolled_back": {
@@ -427,7 +440,7 @@ export function rolloutOf(raw: unknown): NodeRollout | null {
         typeof r.build_sha === "string" && LOWER_HEX_SHA_7_TO_64.test(r.build_sha)
           ? r.build_sha
           : null;
-      const tag = text(r.tag);
+      const tag = rolloutTag(r.tag);
       const reason = ROLLOUT_REASONS.includes(r.reason as RolloutReason)
         ? (r.reason as RolloutReason)
         : null;

@@ -160,6 +160,24 @@ fn standard_sweeps(
             .unwrap_or_else(|| options.rsi_dir.join("node-artifacts"));
         let results_dir = resolve_optional_dir("SPAWN_NODE_RESULTS")?
             .unwrap_or_else(|| options.rsi_dir.join("node-results"));
+        // P1#5: re-read the active release ledger immediately before the blob
+        // sweep. The first read above happens before the (potentially slow)
+        // release-directory GC; a publish racing this run could reuse an old
+        // expired CAS blob. The reuse path refreshes the blob mtime,
+        // `prune_artifact_blobs` re-checks release digests at the unlink
+        // site and re-stats mtime, and this fresh snapshot shrinks the
+        // protection-set window. A failed late read keeps the earlier one.
+        match open_store() {
+            Ok(late_store) => match late_store.node_release() {
+                Ok(latest) => node_release = latest,
+                Err(err) => warnings.push(format!(
+                    "late read of active node release failed; using earlier snapshot: {err}"
+                )),
+            },
+            Err(err) => warnings.push(format!(
+                "late store open for node release re-check failed; using earlier snapshot: {err}"
+            )),
+        }
         sweep_artifacts(
             &artifacts_dir,
             &results_dir,
