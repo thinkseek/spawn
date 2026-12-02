@@ -29,6 +29,7 @@ mod drills;
 mod episode_parts;
 mod episode_views;
 mod episodes;
+mod follow_up_records;
 mod gate_verdicts;
 mod records;
 mod replay;
