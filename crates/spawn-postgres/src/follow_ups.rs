@@ -20,6 +20,8 @@
 //! which own the lock order, the caller-role checks, the idempotency and the
 //! control-log append; this module adds no second business rule.
 
+use std::collections::BTreeMap;
+
 use postgres::Row;
 use spawn_core::follow_up::{
     FollowUpId, FollowUpKey, FollowUpNote, MAX_NOTE_BYTES, NoteError, OpenFollowUp, Resolution,
@@ -62,6 +64,20 @@ const SET_SQL: &str = "select spawn_follow_up_set($1, $2, $3, $4)";
 const CANCEL_SQL: &str = "select spawn_follow_up_cancel($1)";
 const TOLD_SQL: &str = "select spawn_follow_up_told($1, $2)";
 const NOW_SQL: &str = "select spawn_now_ms()";
+
+/// Tags filed by succeeded `spawn-dispatch` digest commands for one session,
+/// each with the earliest command id that filed it — the phase-two binding
+/// `follow_up_told` needs. Mirrors the all-time tag aggregate in
+/// [`crate::fleet::DISPATCH_FACTS`], narrowed to the matched tags.
+const DELIVERED_DISPATCH_COMMANDS_SQL: &str = "select tag, min(c.id) as cmd_id \
+                                               from spawn_commands c, \
+                                                    jsonb_array_elements_text(c.action -> 'tags') tag \
+                                              where c.session_id = $1 \
+                                                and c.principal = 'spawn-dispatch' \
+                                                and c.succeeded \
+                                                and jsonb_typeof(c.action -> 'tags') = 'array' \
+                                                and tag = any($2) \
+                                              group by tag";
 
 /// Columns of [`LIST_ROWS_SQL`], in [`decode_follow_up_row`]'s order.
 const LIST_ROWS_SQL: &str = "select id, session_id, key, due_ms, note, set_by, set_at_ms, \
@@ -342,6 +358,40 @@ impl PostgresStore {
         }
         Ok((Timestamp(now), listed))
     }
+
+    /// The earliest succeeded dispatcher command that filed each of `tags`
+    /// on its digest action, for the supervisor session `session_id`. This
+    /// is the same all-time tag aggregate [`crate::fleet::DISPATCH_FACTS`]
+    /// reads into the supervisor's `told` set (and [`crate::fleet::TOLD_AT`]
+    /// dates), narrowed to the tags the follow-up reconciliation matched:
+    /// the min command id is the command [`PostgresStore::follow_up_told`]
+    /// binds the ledger row to. Read-only; an empty `tags` list costs no
+    /// query.
+    pub fn delivered_dispatch_commands(
+        &self,
+        session_id: &str,
+        tags: &[String],
+    ) -> Result<BTreeMap<String, CommandId>, StoreError> {
+        if tags.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut client = self.lock();
+        let rows = client
+            .query(DELIVERED_DISPATCH_COMMANDS_SQL, &[&session_id, &tags])
+            .map_err(|error| crate::backend(&error))?;
+        let mut map = BTreeMap::new();
+        for row in &rows {
+            let tag: String = row.try_get("tag").map_err(corrupt)?;
+            let raw: i64 = row.try_get("cmd_id").map_err(corrupt)?;
+            let command_id = u64::try_from(raw)
+                .ok()
+                .filter(|&value| value > 0)
+                .map(CommandId)
+                .ok_or_else(|| corrupt("delivered dispatch command id is not a positive bigint"))?;
+            map.insert(tag, command_id);
+        }
+        Ok(map)
+    }
 }
 
 #[cfg(test)]
@@ -463,5 +513,151 @@ mod tests {
         assert_eq!(truncate_utf8("é", 1), "");
         assert_eq!(truncate_utf8("éx", 2), "é");
         assert_eq!(truncate_utf8("éx", 3), "éx");
+    }
+
+    /// Independent QA #438 / #418: the phase-two binding query
+    /// (`DELIVERED_DISPATCH_COMMANDS_SQL`) must return the earliest succeeded
+    /// `spawn-dispatch` command per tag, exclude failed rows, other
+    /// principals, other sessions and NULL `succeeded`, and survive `tags`
+    /// values that are not JSON arrays. The `jsonb_typeof = 'array'` guard
+    /// is a filter on the command scan, so the SRF never evaluates a scalar
+    /// or object. An empty tag slice returns an empty map with no query.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn qa438_delivered_dispatch_commands_matrix_min_id_filters_and_malformed_tags() {
+        use postgres::{Client, NoTls};
+
+        let schema = crate::testing::TestSchema::new("qa438_delivered");
+        let url = schema.url().to_string();
+        let store = crate::PostgresStore::connect_in_schema_with_options(
+            &url,
+            schema.name(),
+            &crate::testing::test_connect_options(),
+        )
+        .expect("connect and migrate the QA438 matrix schema");
+
+        let mut admin = Client::connect(&url, NoTls).expect("admin connection");
+        admin
+            .batch_execute(&format!("set search_path to {schema}"))
+            .expect("select the matrix schema");
+
+        // Fixed explicit ids make the min-id assertion exact. Every row has a
+        // unique (principal, idempotency_key) pair per the table unique.
+        admin
+            .batch_execute(
+                r#"
+                insert into spawn_commands
+                    (id, principal, idempotency_key, agent_id, session_id, action,
+                     state, succeeded, created_at_ms)
+                values
+                    (5001, 'spawn-dispatch', 'qa438-matrix-5001', 'agent_supervisor',
+                     'session_qa_a',
+                     '{"type":"input","tags":["session_qa_a follow-up-101"]}'::jsonb,
+                     'finished', true, 1700000000001),
+                    (5002, 'spawn-dispatch', 'qa438-matrix-5002', 'agent_supervisor',
+                     'session_qa_a',
+                     '{"type":"input","tags":["session_qa_a follow-up-101","session_qa_a follow-up-102"]}'::jsonb,
+                     'finished', true, 1700000000002),
+                    (5003, 'spawn-dispatch', 'qa438-matrix-5003', 'agent_supervisor',
+                     'session_qa_a',
+                     '{"type":"input","tags":["session_qa_a follow-up-101"]}'::jsonb,
+                     'failed', false, 1700000000003),
+                    (5004, 'spawn-dispatch', 'qa438-matrix-5004', 'agent_supervisor',
+                     'session_qa_other',
+                     '{"type":"input","tags":["session_qa_a follow-up-101"]}'::jsonb,
+                     'finished', true, 1700000000004),
+                    (5005, 'spawn-other', 'qa438-matrix-5005', 'agent_x',
+                     'session_qa_a',
+                     '{"type":"input","tags":["session_qa_a follow-up-101"]}'::jsonb,
+                     'finished', true, 1700000000005),
+                    (5006, 'spawn-dispatch', 'qa438-matrix-5006', 'agent_supervisor',
+                     'session_qa_a',
+                     '{"type":"input","tags":["session_qa_a follow-up-101"]}'::jsonb,
+                     'finished', null, 1700000000006),
+                    (5007, 'spawn-dispatch', 'qa438-matrix-5007', 'agent_supervisor',
+                     'session_qa_a',
+                     '{"type":"input","tags":"session_qa_a follow-up-101"}'::jsonb,
+                     'finished', true, 1700000000007),
+                    (5008, 'spawn-dispatch', 'qa438-matrix-5008', 'agent_supervisor',
+                     'session_qa_a',
+                     '{"type":"input","tags":{"nested":true}}'::jsonb,
+                     'finished', true, 1700000000008),
+                    (5009, 'spawn-dispatch', 'qa438-matrix-5009', 'agent_supervisor',
+                     'session_qa_a',
+                     '{"type":"input"}'::jsonb,
+                     'finished', true, 1700000000009),
+                    (5010, 'spawn-dispatch', 'qa438-matrix-5010', 'agent_supervisor',
+                     'session_qa_a',
+                     '{"type":"input","tags":["session_qa_a follow-up-103"]}'::jsonb,
+                     'finished', true, 1700000000010);
+                select setval(pg_get_serial_sequence('spawn_commands', 'id'),
+                              (select max(id) from spawn_commands));
+                "#,
+            )
+            .expect("insert the QA438 delivered-command matrix");
+
+        let tag_first = "session_qa_a follow-up-101".to_string();
+        let tag_second = "session_qa_a follow-up-102".to_string();
+        let tag_third = "session_qa_a follow-up-103".to_string();
+
+        // An empty slice returns immediately with no SQL round trip.
+        assert!(
+            store
+                .delivered_dispatch_commands("session_qa_a", &[])
+                .expect("empty tag slice yields an empty map")
+                .is_empty()
+        );
+
+        let matrix = store
+            .delivered_dispatch_commands(
+                "session_qa_a",
+                &[tag_first.clone(), tag_second.clone(), tag_third.clone()],
+            )
+            .expect("delivered map for the full matrix");
+
+        assert_eq!(
+            matrix.len(),
+            3,
+            "only the three well-formed array tags qualify: {matrix:?}"
+        );
+        assert_eq!(
+            matrix[&tag_first].0, 5001,
+            "the min succeeded id (5001) beats the multi-tag row 5002 and the \
+             failed/NULL rows 5003/5006"
+        );
+        assert_eq!(matrix[&tag_second].0, 5002);
+        assert_eq!(matrix[&tag_third].0, 5010);
+
+        // Narrowing the requested slice to one tag returns exactly that binding.
+        let single = store
+            .delivered_dispatch_commands("session_qa_a", std::slice::from_ref(&tag_first))
+            .expect("single-tag map");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[&tag_first].0, 5001);
+
+        // Row 5004 files the same tag text but under session_qa_other, so the
+        // session predicate scopes the min binding to that session.
+        let other_session = store
+            .delivered_dispatch_commands("session_qa_other", std::slice::from_ref(&tag_first))
+            .expect("other-session map");
+        assert_eq!(other_session.len(), 1);
+        assert_eq!(other_session[&tag_first].0, 5004);
+
+        let unknown_session = store
+            .delivered_dispatch_commands("session_qa_none", std::slice::from_ref(&tag_first))
+            .expect("unknown-session map");
+        assert!(unknown_session.is_empty());
+
+        // The scalar/object/missing-tag fixture rows are still present and the
+        // guarded query completed instead of raising "cannot extract elements
+        // from a scalar".
+        let malformed_rows: i64 = admin
+            .query_one(
+                "select count(*) from spawn_commands where id between 5007 and 5009",
+                &[],
+            )
+            .expect("count malformed fixture rows")
+            .get(0);
+        assert_eq!(malformed_rows, 3);
     }
 }
