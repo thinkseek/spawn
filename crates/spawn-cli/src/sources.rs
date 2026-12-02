@@ -2218,7 +2218,7 @@ fn refresh_and<T>(
             "could not refresh {path} from {source}: {error}"
         ))));
     }
-    read(&*path)
+    read(&path)
 }
 
 /// The commit a ref of a bare repository points at, if it exists.
