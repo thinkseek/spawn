@@ -55,7 +55,7 @@ use spawn_core::node_proto::result::{
 };
 use spawn_core::port::StoreError;
 use spawn_postgres::{
-    FaultNext, PostgresStore, RemoteAgentCompleted, RemoteJobKind, RemoteJobSpec,
+    DeliveryFence, FaultNext, PostgresStore, RemoteAgentCompleted, RemoteJobKind, RemoteJobSpec,
 };
 
 use crate::Flags;
@@ -228,7 +228,7 @@ pub(crate) fn prompt(brief: &str) -> Result<String, String> {
 /// One agent job to queue: its id, the task and mission, the repository and
 /// base it works on, its prompt, the arguments and the base's artifacts.
 pub(crate) struct Job<'a> {
-    pub(crate) job_id: &'a str,
+    pub(crate) id: &'a str,
     pub(crate) task: i64,
     pub(crate) mission: i64,
     pub(crate) repo: &'a str,
@@ -254,7 +254,7 @@ pub(crate) fn job_spec(job: &Job<'_>) -> RemoteJobSpec {
     };
     let mut inputs = json!({
         "engine": remote.engine,
-        "terminal": job.job_id,
+        "terminal": job.id,
         "workspace": {"repo": job.repo, "base": job.base},
         "prompt_mode": prompt_mode,
         "initial_prompt": job.prompt,
@@ -263,7 +263,7 @@ pub(crate) fn job_spec(job: &Job<'_>) -> RemoteJobSpec {
         inputs["model"] = json!(model);
     }
     RemoteJobSpec {
-        job_id: job.job_id.to_string(),
+        job_id: job.id.to_string(),
         kind: RemoteJobKind::Agent,
         cell_id: None,
         priority: None,
@@ -276,7 +276,7 @@ pub(crate) fn job_spec(job: &Job<'_>) -> RemoteJobSpec {
             "env": {
                 "SPAWN_TASK_ID": job.task.to_string(),
                 "SPAWN_MISSION_ID": job.mission.to_string(),
-                "SPAWN_EXECUTION_ID": format!("exec_{}", job.job_id),
+                "SPAWN_EXECUTION_ID": format!("exec_{}", job.id),
             },
             "artifact_urls": job.artifacts,
         }),
@@ -305,6 +305,13 @@ fn check_inputs(spec: &RemoteJobSpec) -> Result<(), String> {
 struct TaskFacts {
     mission_id: i64,
     state: String,
+    /// How many times it was sent back: its delivery is recorded only
+    /// while it still is (`DeliveryFence`).
+    #[serde(default)]
+    revisions: i32,
+    /// The review that sent it back, when it was.
+    #[serde(default)]
+    review_note: Option<String>,
     #[serde(default)]
     brief: String,
     agent_id: String,
@@ -328,6 +335,35 @@ impl TaskFacts {
             .ok_or_else(|| format!("no task {task}"))?;
         serde_json::from_value(value).map_err(|error| format!("task {task}: {error}"))
     }
+
+    /// The task as read: a delivery is recorded only while it still is.
+    fn fence(&self) -> DeliveryFence<'_> {
+        DeliveryFence {
+            revisions: self.revisions,
+            agent_id: &self.agent_id,
+            session_id: &self.session_id,
+        }
+    }
+}
+
+/// Task `task`'s brief as its remote session's prompt ([`prompt`], within
+/// its bound): a task sent back carries the review that sent it back, as a
+/// worker here is told it, and finds its earlier work on its branch.
+fn task_prompt(task: i64, facts: &TaskFacts) -> Result<String, String> {
+    if facts.state != "revise" {
+        return prompt(&facts.brief);
+    }
+    let note = facts
+        .review_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+        .unwrap_or("see the review");
+    prompt(&format!(
+        "{}\n\nTask #{task} was sent back by the supervisor: {note}\nFix it: your earlier work \
+         is on your branch, where this session starts.",
+        facts.brief.trim_end()
+    ))
 }
 
 /// `spawn task remote`: deliver `remote.task` to an agent on a node, with
@@ -361,11 +397,11 @@ pub(crate) fn dispatch(
     let source = facts.source.as_deref().ok_or_else(|| {
         format!("task {task}'s mission has no source: a remote agent works on a repository")
     })?;
-    let initial = prompt(&facts.brief)?;
+    let initial = task_prompt(task, &facts)?;
     let base = crate::integrate::publish_agent_base(root, source, revise, lookup)?;
     let job_id = crate::integrate::agent_job_id(&base.base);
     let spec = job_spec(&Job {
-        job_id: &job_id,
+        id: &job_id,
         task,
         mission: facts.mission_id,
         repo: &base.repo,
@@ -376,12 +412,13 @@ pub(crate) fn dispatch(
     });
     check_inputs(&spec)?;
     let delivered = store
-        .task_delivered_remote(task, &spec)
+        .task_delivered_remote(task, &facts.fence(), &spec)
         .map_err(|error| format!("task {task}: {error}"))?;
     if !delivered {
         return Err(format!(
-            "task {task} was not delivered: it is no longer assigned or sent back, or a delivery \
-             to its session on this host is under way"
+            "task {task} was not delivered: it is no longer assigned or sent back as it was read \
+             (a review or a reassign came meanwhile), or a delivery to its session on this host is \
+             under way"
         ));
     }
     Ok(json!({
@@ -714,15 +751,19 @@ fn report(
             valid(store, results, job, Collected::Unclaimed(why))
         }
         // Refused for good (the task's rules, never the ledger's trouble):
-        // the run is valid, its work kept on the agent's branch, and a
-        // person is told once; never tried again on every pass.
+        // a person is told once, then the run is valid, its work kept on
+        // the agent's branch; never tried again on every pass. An alert
+        // not written yet leaves the run for the next pass, which writes
+        // it before the result goes.
         Err(error) if refused_for_good(&error) => {
             let why = format!(
                 "task {task} refused the report ({error}); the work is on the agent's branch at {}",
                 returned.head
             );
-            alert_unreported(store, &job.job_id, task, &why);
-            valid(store, results, job, Collected::Unclaimed(why))
+            match alert_unreported(store, &job.job_id, task, &why) {
+                Ok(()) => valid(store, results, job, Collected::Unclaimed(why)),
+                Err(alert) => Collected::Later(format!("{why}; its alert: {alert}")),
+            }
         }
         Err(error) => Collected::Later(format!("report task {task}: {error}")),
     }
@@ -741,8 +782,14 @@ fn refused_for_good(error: &StoreError) -> bool {
 
 /// The alert of a remote agent's return the task refused (`why`): once
 /// per job (key `remote_agent_unreported:<job>`), open until a person
-/// judges it; the task stays delivered.
-fn alert_unreported(store: &PostgresStore, job_id: &str, task: i64, why: &str) {
+/// judges it; the task stays delivered. Fired already is done; any other
+/// failure to write it is returned, so the run is not judged before it.
+fn alert_unreported(
+    store: &PostgresStore,
+    job_id: &str,
+    task: i64,
+    why: &str,
+) -> Result<(), String> {
     let key = format!("remote_agent_unreported:{job_id}");
     let record = json!({
         "type": "alert.fired", "key": key, "kind": "remote_agent_unreported",
@@ -755,9 +802,12 @@ fn alert_unreported(store: &PostgresStore, job_id: &str, task: i64, why: &str) {
         "notice": false,
     });
     match store.alert_record(&record) {
-        Ok(_) => println!("spawn: task #{task}: remote agent job {job_id} unreported: {why}"),
-        Err(error) if error.to_string().contains("was already fired") => {}
-        Err(error) => eprintln!("spawn: alert {key}: {error}"),
+        Ok(_) => {
+            println!("spawn: task #{task}: remote agent job {job_id} unreported: {why}");
+            Ok(())
+        }
+        Err(error) if error.to_string().contains("was already fired") => Ok(()),
+        Err(error) => Err(format!("alert {key}: {error}")),
     }
 }
 
@@ -789,11 +839,11 @@ fn deliver_work(
         }
         None => None,
     };
-    if let Err(failure) = check_head(&path, &returned.base, &returned.head) {
+    if let Err(stop) = check_head(&path, &returned.base, &returned.head) {
         if let Some(scratch) = &scratch {
             let _ = git(&["--git-dir", &path, "update-ref", "-d", scratch]);
         }
-        return Err(Stop::Fault(failure));
+        return Err(stop);
     }
     push_head(&mirror, source, job, facts, returned, scratch.as_deref())?;
     if let Some(scratch) = &scratch {
@@ -820,33 +870,52 @@ fn deliver_work(
 
 /// Whether `head` is work on `base` in `mirror`: a commit (never a tag,
 /// tree or blob) that `base` is an ancestor of. Anything else is the
-/// node's fault, and nothing is pushed.
-fn check_head(mirror: &str, base: &str, head: &str) -> Result<(), Failure> {
+/// node's fault, and nothing is pushed; an ancestry git could not read
+/// (a corrupt object, git not run) is tried again on a later pass.
+fn check_head(mirror: &str, base: &str, head: &str) -> Result<(), Stop> {
     let kind = git(&["--git-dir", mirror, "cat-file", "-t", head]).unwrap_or_default();
     if kind.trim() != "commit" {
-        return Err(Failure::node(
+        return Err(Stop::Fault(Failure::node(
             "not_a_commit",
             format!(
                 "the returned head {head} is a {}, not a commit",
                 kind.trim()
             ),
-        ));
+        )));
     }
-    let on_base = git(&[
-        "--git-dir",
-        mirror,
-        "merge-base",
-        "--is-ancestor",
-        base,
-        head,
-    ]);
-    if on_base.is_err() {
-        return Err(Failure::node(
+    if !is_ancestor(mirror, base, head).map_err(Stop::Later)? {
+        return Err(Stop::Fault(Failure::node(
             "unrelated_head",
             format!("the returned head {head} is not work on its base {base}"),
-        ));
+        )));
     }
     Ok(())
+}
+
+/// Whether `ancestor` is an ancestor of `of` in `mirror`, as git's
+/// `merge-base --is-ancestor` exits: 0 yes, 1 no. Any other ending (a
+/// missing or corrupt object, a signal, git not run) is an error, never a
+/// "no".
+fn is_ancestor(mirror: &str, ancestor: &str, of: &str) -> Result<bool, String> {
+    let output = crate::sources::controller_git()
+        .args([
+            "--git-dir",
+            mirror,
+            "merge-base",
+            "--is-ancestor",
+            ancestor,
+            of,
+        ])
+        .output()
+        .map_err(|error| format!("run git merge-base: {error}"))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        code => Err(format!(
+            "git merge-base --is-ancestor {ancestor} {of} in {mirror} ended {code:?}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
 }
 
 /// `returned.head` pushed without force to the source's `spawn/<agent>`. A
@@ -887,9 +956,11 @@ fn push_head(
 
 /// Whether the source's `spawn/<agent>` holds `head` (at it, or behind
 /// it), read into the mirror at a scratch ref of `job`'s; a branch the
-/// source does not have holds nothing. A branch that could not be read
-/// (the source unreachable, a fetch that failed) is an error: the push is
-/// tried again on a later pass, never judged refused.
+/// source does not have (none of its refs is exactly that branch) holds
+/// nothing. A branch that could not be read (the source unreachable, a
+/// fetch that failed for another reason, an ancestry git could not read)
+/// is an error: the push is tried again on a later pass, never judged
+/// refused.
 fn branch_holds(
     mirror: &Path,
     source: &str,
@@ -899,8 +970,9 @@ fn branch_holds(
 ) -> Result<bool, String> {
     let path = mirror.to_string_lossy().to_string();
     let source = crate::sources::MissionSource::parse(source)?;
+    let branch = format!("refs/heads/spawn/{agent}");
     let tip = format!("{RETURNS_REF}/{job}.tip");
-    let wanted = format!("+refs/heads/spawn/{agent}:{tip}");
+    let wanted = format!("+{branch}:{tip}");
     let fetched = git(&[
         "--git-dir",
         &path,
@@ -912,27 +984,29 @@ fn branch_holds(
         &wanted,
     ]);
     if let Err(error) = fetched {
-        let branch = format!("refs/heads/spawn/{agent}");
-        let listed = git(&["ls-remote", "--heads", "--", source.as_str(), &branch]);
-        return match listed {
-            Ok(listed) if listed.trim().is_empty() => Ok(false),
-            _ => Err(format!(
-                "read spawn/{agent} of {}: {error}",
-                source.as_str()
-            )),
+        let unread = || format!("read spawn/{agent} of {}: {error}", source.as_str());
+        let listed =
+            git(&["ls-remote", "--heads", "--", source.as_str(), &branch]).map_err(|_| unread())?;
+        return if lists_ref(&listed, &branch) {
+            Err(unread())
+        } else {
+            Ok(false)
         };
     }
-    let holds = git(&[
-        "--git-dir",
-        &path,
-        "merge-base",
-        "--is-ancestor",
-        head,
-        &tip,
-    ])
-    .is_ok();
+    let holds = is_ancestor(&path, head, &tip);
     let _ = git(&["--git-dir", &path, "update-ref", "-d", &tip]);
-    Ok(holds)
+    holds
+}
+
+/// Whether `git ls-remote`'s `listed` (`<oid>\t<ref>` lines) names
+/// `reference` exactly: its patterns match a ref's tail, so
+/// `refs/heads/x/refs/heads/spawn/a` is listed for `refs/heads/spawn/a`
+/// and is not it.
+fn lists_ref(listed: &str, reference: &str) -> bool {
+    listed
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .any(|(_, name)| name.trim_end() == reference)
 }
 
 /// `git` with `arguments`, its stdout.

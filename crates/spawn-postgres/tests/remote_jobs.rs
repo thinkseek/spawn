@@ -15,8 +15,8 @@ use postgres::Client;
 use serde_json::{Value, json};
 use spawn_core::port::StoreError;
 use spawn_postgres::{
-    FaultNext, FaultOutcome, FaultStrike, NodeAction, NodeEnroll, NodeStatus, PostgresStore,
-    RemoteJobKind, RemoteJobProgress, RemoteJobSpec, RemoteJobState,
+    DeliveryFence, FaultNext, FaultOutcome, FaultStrike, NodeAction, NodeEnroll, NodeStatus,
+    PostgresStore, RemoteJobKind, RemoteJobProgress, RemoteJobSpec, RemoteJobState,
 };
 
 /// The schema's own text, and its S1 block's markers.
@@ -2137,6 +2137,30 @@ fn mac24_spec() -> Value {
            "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2"}})
 }
 
+/// What a remote delivery of `task` read of it (its revision and worker),
+/// owned: [`worker_fence`] borrows it as the delivery's fence.
+fn worker_of(store: &PostgresStore, task: i64) -> (i32, String, String) {
+    let facts = store
+        .task_remote_facts(task)
+        .expect("the facts")
+        .expect("the task");
+    let revisions = facts["revisions"].as_i64().expect("revisions");
+    let text = |field: &str| facts[field].as_str().expect(field).to_string();
+    (
+        i32::try_from(revisions).expect("a revision count"),
+        text("agent_id"),
+        text("session_id"),
+    )
+}
+
+fn worker_fence(worker: &(i32, String, String)) -> DeliveryFence<'_> {
+    DeliveryFence {
+        revisions: worker.0,
+        agent_id: &worker.1,
+        session_id: &worker.2,
+    }
+}
+
 /// An agent job for task 42: unattended (`oneshot`, an engine slot and
 /// 32 GiB of L0) or attended on `attended_on` (`interactive`, an engine
 /// slot).
@@ -2292,6 +2316,93 @@ fn agent_jobs_go_by_5a_and_only_to_a_ready_node() {
         .expect("the leased record")
         .get(0);
     assert_eq!(leased, json!({"agent_claude": 1, "tmpfs_mb": 32_768}));
+}
+
+/// A revoked node never comes back, and an attended agent job runs on its
+/// node alone: revoking it dead-letters every attended job of it not yet
+/// run (queued, or leased and fenced just now), each epoch moved and each
+/// fenced once on record; another node's attended job and an unattended
+/// one keep waiting. An attended job for the revoked name is then refused
+/// (22023) and never queued.
+#[test]
+fn revoking_a_node_strands_none_of_its_attended_jobs() {
+    let (store, schema) = store("rj_attended_revoke");
+    let mut client = admin(&schema);
+    let mac24 = enroll_with(&store, "mac24", 41, &mac24_spec());
+    enroll_with(&store, "n252", 42, &agent_spec("n252"));
+    let leased = "agent-on-mac24-lease1";
+    store
+        .remote_job_enqueue(&agent_job(leased, Some("mac24")))
+        .expect("enqueue");
+    let mut mac_beat = agent_beat("idle", &[], 1, 0, 0, &[]);
+    mac_beat["capacities"] = json!({"agent_claude": {"free": 1, "total": 1}});
+    let answer = beat_once(&store, &mac24, &boot(1), 1, &mac_beat);
+    let granted: Vec<String> = grants(&answer).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(granted, [leased], "{answer}");
+    let waiting = "agent-on-mac24-queue1";
+    let elsewhere = "agent-on-n252-queued1";
+    let unattended = "agent-unattended-0002";
+    for (id, attended_on) in [
+        (waiting, Some("mac24")),
+        (elsewhere, Some("n252")),
+        (unattended, None),
+    ] {
+        store
+            .remote_job_enqueue(&agent_job(id, attended_on))
+            .expect("enqueue");
+    }
+    let epochs: BTreeMap<&str, i64> = [leased, waiting, elsewhere, unattended]
+        .into_iter()
+        .map(|id| (id, state(&store, id).lease_epoch))
+        .collect();
+    assert_eq!(state(&store, leased).state(), RemoteJobState::Leased);
+
+    assert!(
+        store
+            .node_admin("mac24", NodeAction::Revoke)
+            .expect("revoke")
+    );
+    for id in [leased, waiting] {
+        let job = state(&store, id);
+        assert_eq!(job.state(), RemoteJobState::DeadLetter, "{id}");
+        assert_eq!(job.node_id(), None, "{id}");
+        assert!(job.lease_epoch > epochs[id], "{id}: its epoch moved");
+    }
+    for id in [elsewhere, unattended] {
+        let job = state(&store, id);
+        assert_eq!(job.state(), RemoteJobState::Queued, "{id}");
+        assert_eq!(job.lease_epoch, epochs[id], "{id}: untouched");
+    }
+    let stranded: Vec<String> = client
+        .query(
+            "select kind #>> '{detail,record,job_id}' from spawn_events
+              where kind #>> '{detail,record,type}' = 'remote_job.lease_fenced'
+                and kind #>> '{detail,record,reason}' = 'attended_node_revoked'
+              order by 1",
+            &[],
+        )
+        .expect("the fenced records")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(stranded, [leased, waiting], "each fenced once on record");
+
+    let refused = "agent-on-mac24-after1";
+    let error = store
+        .remote_job_enqueue(&agent_job(refused, Some("mac24")))
+        .expect_err("an attended job for a revoked node");
+    assert!(
+        matches!(&error, StoreError::Backend(message)
+            if message.contains("(22023)") && message.contains("node mac24 is revoked")),
+        "{error:?}"
+    );
+    assert!(
+        store.remote_job(refused).expect("read").is_none(),
+        "never queued"
+    );
+    store
+        .remote_job_enqueue(&agent_job("agent-on-n252-after01", Some("n252")))
+        .expect("a live node's attended job is still taken");
 }
 
 /// A beat whose hardware telemetry is out of bounds is refused whole, as
@@ -3175,20 +3286,25 @@ fn a_remote_delivery_queues_the_tasks_agent_job_with_its_record() {
     let mut agent = agent_job("agent-task-000001", None);
     agent.task_id = Some(task);
     agent.mission_id = Some(mission);
+    let worker = worker_of(&store, task);
+    let fence = worker_fence(&worker);
     let mut gate = job("gate-task-0000001", &[], &[("gate_sandbox", 1)]);
     gate.task_id = Some(task);
-    assert!(store.task_delivered_remote(task, &gate).is_err(), "a gate");
+    assert!(
+        store.task_delivered_remote(task, &fence, &gate).is_err(),
+        "a gate"
+    );
     let mut other = agent.clone();
     other.task_id = Some(task + 1);
     assert!(
-        store.task_delivered_remote(task, &other).is_err(),
+        store.task_delivered_remote(task, &fence, &other).is_err(),
         "another task"
     );
     assert!(store.remote_job("agent-task-000001").unwrap().is_none());
 
     assert!(
         store
-            .task_delivered_remote(task, &agent)
+            .task_delivered_remote(task, &fence, &agent)
             .expect("delivered")
     );
     let job = state(&store, "agent-task-000001");
@@ -3213,7 +3329,11 @@ fn a_remote_delivery_queues_the_tasks_agent_job_with_its_record() {
     // Delivered already: refused, and nothing more is queued.
     let mut again = agent;
     again.job_id = "agent-task-000002".to_string();
-    assert!(!store.task_delivered_remote(task, &again).expect("answered"));
+    assert!(
+        !store
+            .task_delivered_remote(task, &fence, &again)
+            .expect("answered")
+    );
     assert!(store.remote_job("agent-task-000002").unwrap().is_none());
 }
 
@@ -3235,9 +3355,10 @@ fn a_remote_tasks_activity_is_its_jobs_observations_and_usage() {
     let mut agent = agent_job(id, None);
     agent.task_id = Some(task);
     agent.mission_id = Some(mission);
+    let worker = worker_of(&store, task);
     assert!(
         store
-            .task_delivered_remote(task, &agent)
+            .task_delivered_remote(task, &worker_fence(&worker), &agent)
             .expect("delivered")
     );
     let other = "agent-activity-0002";

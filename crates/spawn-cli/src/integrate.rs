@@ -5866,7 +5866,7 @@ impl Judge {
                 let on_node = self.head_on_node(
                     store,
                     task,
-                    remote::HeadRequest {
+                    &remote::HeadRequest {
                         mirror,
                         base,
                         head: judged,
@@ -6441,7 +6441,7 @@ impl Judge {
         &self,
         store: &PostgresStore,
         task: &Task,
-        head: remote::HeadRequest<'_>,
+        head: &remote::HeadRequest<'_>,
     ) -> Option<Result<(gate::Verdict, Value), GateFailure>> {
         let remote::Route::Nodes(primary) = &self.remote else {
             return None;

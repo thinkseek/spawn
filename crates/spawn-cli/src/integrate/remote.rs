@@ -352,8 +352,10 @@ impl Spool {
     /// collection): shared, the gateway's own directory; bridged, a copy
     /// made in `staging` ([`AdminBridge::agent_result`]). The gateway
     /// writes a result's files before the ledger completes its job, so a
-    /// completed job whose metadata is missing has lost its result: that is
-    /// [`Unread::Unreadable`], the node's, never a result still to come.
+    /// completed job whose metadata is missing from a spool that is there
+    /// has lost its result: that is [`Unread::Unreadable`], the node's,
+    /// never a result still to come. A spool that cannot be read at all is
+    /// [`Unread::Unreached`], as the bridge's `503` is.
     pub(super) fn agent_result(
         &self,
         job_id: &str,
@@ -362,6 +364,20 @@ impl Spool {
     ) -> Result<PathBuf, Unread> {
         match self {
             Self::Shared { results, .. } => {
+                // The spool itself unreadable (a mount gone, a directory
+                // missing) is the spool's trouble: read again later.
+                match std::fs::metadata(results) {
+                    Ok(root) if root.is_dir() => {}
+                    Ok(_) => {
+                        return Err(Unread::Unreached(format!(
+                            "{} is no directory",
+                            results.display()
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(Unread::Unreached(format!("{}: {error}", results.display())));
+                    }
+                }
                 let dir = results.join(format!("{job_id}.{lease_epoch}"));
                 match std::fs::symlink_metadata(dir.join("meta.json")) {
                     Ok(meta) if meta.is_file() => Ok(dir),
@@ -1410,7 +1426,10 @@ impl AdminBridge {
 
     /// The names of the results the gateway's spool holds (`GET
     /// /internal/v1/results`, `<job>.<epoch>` each): what a sweep removes
-    /// once the ledger settled it, whatever the ledger kept of it.
+    /// once the ledger settled it, whatever the ledger kept of it. Read a
+    /// page at a time (`?after=<next_after>` until the gateway names no
+    /// next); a next name that does not move past the one before, or that
+    /// no result could have, is the gateway's fault, never a loop.
     pub(super) fn list_results(
         &self,
         deadline: Instant,
@@ -1419,16 +1438,42 @@ impl AdminBridge {
         #[derive(serde::Deserialize)]
         struct Listed {
             results: Vec<String>,
+            #[serde(default)]
+            next_after: Option<String>,
         }
-        let target = "/internal/v1/results";
-        let what = format!("the admin bridge GET {target}");
-        let answer = self.call("GET", target, Upload::Empty, deadline, stopped)?;
-        if answer.status != 200 {
-            return Err(answer.fault(&what));
+        let mut names = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let target = after.as_ref().map_or_else(
+                || "/internal/v1/results".to_string(),
+                |name| format!("/internal/v1/results?after={name}"),
+            );
+            let what = format!("the admin bridge GET {target}");
+            let answer = self.call("GET", &target, Upload::Empty, deadline, stopped)?;
+            if answer.status != 200 {
+                return Err(answer.fault(&what));
+            }
+            let listed = serde_json::from_slice::<Listed>(&answer.body)
+                .map_err(|error| BridgeFault::Permanent(format!("{what}: {error}")))?;
+            names.extend(listed.results);
+            match listed.next_after {
+                None => return Ok(names),
+                Some(next)
+                    if after.as_ref().is_none_or(|after| next > *after)
+                        && !next.is_empty()
+                        && next.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+                        }) =>
+                {
+                    after = Some(next);
+                }
+                Some(next) => {
+                    return Err(BridgeFault::Permanent(format!(
+                        "{what}: the next page cannot start after {next:?}"
+                    )));
+                }
+            }
         }
-        serde_json::from_slice::<Listed>(&answer.body)
-            .map(|listed| listed.results)
-            .map_err(|error| BridgeFault::Permanent(format!("{what}: {error}")))
     }
 
     /// The gateway's directory of a result removed (gone already is fine).
@@ -4057,7 +4102,7 @@ impl Primary {
         if stopped() {
             return Settled::Stopped;
         }
-        self.without_verdict(whose, row, &stored, given, judged, &node, settled)
+        self.without_verdict(whose, row, &stored, given, judged, &node, &settled)
     }
 
     /// A completed run of `row` that gave no verdict, `settled` on the
@@ -4074,10 +4119,10 @@ impl Primary {
         given: &Value,
         judged: Judged,
         node: &str,
-        settled: Result<Settlement, String>,
+        settled: &Result<Settlement, String>,
     ) -> Settled {
         let job_id = &row.job_id;
-        match &settled {
+        match settled {
             Ok(Settlement::Fault(FaultOutcome::Applied { next, poison, .. })) => println!(
                 "integrate: {whose}'s node gate {job_id} on {node}: {} ({}): strike {}, \
                  next {:?}{}",
