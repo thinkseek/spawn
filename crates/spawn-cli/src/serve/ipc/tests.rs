@@ -135,6 +135,24 @@ fn canonical_ipc_routes_match_golden_routes_json_and_never_allow_privileged_role
 }
 
 #[test]
+fn spawn_ipc_v1_golden_pools_match_serve_ipc_default_constants() {
+    // CODE-2 (L4-004/L4-002): the frozen spawn-ipc-v1 golden fixture's pool block
+    // must describe the real admission-pool defaults in this module
+    // (`READS/WRITES/NODE/EVENTS_POOL_SIZE` = 6/2/6/2). The spawn-core contract
+    // test locks the fixture numbers; this cross-crate parity test locks them to
+    // the runtime constants so a future default resize moves fixture, assertions
+    // and constants together.
+    let routes_json: Value =
+        serde_json::from_slice(&std::fs::read(ipc_fixture_dir().join("routes.json")).unwrap())
+            .unwrap();
+    let pools = routes_json["pools"].as_object().unwrap();
+    assert_eq!(pools["reads"], super::READS_POOL_SIZE);
+    assert_eq!(pools["writes"], super::WRITES_POOL_SIZE);
+    assert_eq!(pools["node"], super::NODE_POOL_SIZE);
+    assert_eq!(pools["events"], super::EVENTS_POOL_SIZE);
+}
+
+#[test]
 fn bind_uds_atomic_sets_0600_and_verifies_peercred() {
     let dir = Scratch::new("bind");
     let sock_path = dir.0.join("nested").join("core.sock");
