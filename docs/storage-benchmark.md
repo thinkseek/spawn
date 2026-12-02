@@ -17,20 +17,44 @@ repeatedly performs and validates:
 - optional unmount/mount cycles and branch-loss recovery (`unmount`, `mount`,
   and `checkpoint_changed` with `Commit::Recreated`).
 
-Every run ends with `git fsck --full --no-dangling`. The JSON report contains
-sample counts, min, p50, p95, p99, max and mean latency, whole-cycle throughput,
-and apparent bytes/files for the repository, workspace and transcript archive.
-Progress goes to stderr, so stdout can be redirected directly to a report file.
-The checkpoint path requires Git's `--pathspec-from-file` support (Git 2.25 or
-later); `environment.git_version` records the executable that produced each
-report. Do not compare reports produced by different Git versions.
+The benchmark is the Purge-1 pure-D6 harness: the backend enum is
+`enum Backend { D6 }` (`crates/spawn-host/examples/storage_benchmark.rs`),
+the Git backend is retired, and every cycle is driven through the pure-Rust
+`D6Workspace` and `LocalTranscriptArchive` traits. It verifies the invariants
+as it runs: transcript content is checked after each append, each checkpoint
+writes files, FastCDC chunks, trees and snapshot objects into the
+content-addressed CAS and the harness reads the chunk/tree entries back and
+checks their digests and the snapshot `(git_oid, tree, parents)` identity;
+an oversized file is verified chunked in the CAS after every checkpoint that
+sees it (`verify_oversized_chunked_in_cas`), and the final verification
+rechecks every branch head and CAS object. A clean run reports
+`totals.integrity = "passed"` (with `oversized_ingested` /
+`oversized_chunked` and `l1_reserved_bytes`); the optional crash drill
+reopens the CAS in a fresh process after a cross-process `SIGKILL` and a
+torn `refs.journal` tail and verifies every manifest ref and snapshot. There
+is no `git fsck --full --no-dangling` and no per-checkpoint `git ls-tree` in
+the D6 path. The JSON report contains sample counts, min, p50, p95, p99, max
+and mean latency, whole-cycle throughput, and apparent bytes/files for the
+CAS, workspace and transcript archive (`disk.cas`, `disk.workspace`,
+`disk.transcripts`, `disk.total_bytes`, ...). Progress goes to stderr, so
+stdout can be redirected directly to a report file. `environment.git_version`
+is still recorded when a `git` executable is on `PATH` (the CAS derives
+Git-compatible blob OIDs), but the D6 checkpoint path never shells out to Git
+and requires no minimum Git version; compare reports taken on the same
+harness revision.
 
 ## Run
 
 ```sh
 cargo build --release -p spawn-host --example storage_benchmark
 
+# REQUIRED for the D6-only benchmark: a dedicated, disposable benchmark
+# database. The harness creates a unique schema in it, never reads
+# SPAWN_DATABASE_URL, and must never be pointed at the live store.
+export SPAWN_BENCH_DATABASE_URL="postgres://<user>:<pass>@127.0.0.1:<port>/<dedicated-bench-db>"
+
 target/release/examples/storage_benchmark \
+  --backend d6 \
   --source-revision "$(git rev-parse HEAD)" \
   --iterations 100 --warmup 10 \
   --files 512 --file-bytes 4096 --edits 4 \
@@ -45,24 +69,45 @@ it for inspection. Use a root on the filesystem whose performance you want to
 measure.
 
 Run `--help` for all sizes and cycle controls. Two focused integrity scenarios
-are useful after changing checkpoint code:
+are useful after changing checkpoint code (both run with
+`SPAWN_BENCH_DATABASE_URL` exported as in the Run block above):
 
 ```sh
-# A file over the cap stays out of every checkpoint.
+# An oversized payload is ingested into the content-addressed CAS; its tree
+# entry, exact size and digest are verified after every checkpoint.
 target/release/examples/storage_benchmark \
+  --backend d6 \
   --iterations 20 --files 64 --file-bytes 1024 --edits 2 \
   --oversized-file-bytes 2048 > storage-oversized.json
 
-# Delete the branch before every third checkpoint; the store must recreate it.
+# Cross-process SIGKILL, a torn refs.journal tail, and reopen verification
+# of every manifest ref and CAS snapshot; the manifest supports a later
+# post-PG-restart verification.
 target/release/examples/storage_benchmark \
+  --backend d6 \
   --iterations 20 --files 64 --file-bytes 1024 --edits 2 \
-  --recreate-every 3 > storage-recreate.json
+  --crash-restart-drill --save-crash-manifest storage-crash-manifest.json \
+  > storage-crash-drill.json
 ```
 
-An oversized file is intentionally not preserved by unmount, so the benchmark
-rejects combining those two options rather than silently losing that coverage.
-Every seed, changed and no-op checkpoint also runs `git ls-tree` and fails if
-`oversized.bin` entered the committed tree.
+The oversized option raises the D6 workspace's file cap to unlimited for the
+run, so the payload is checkpointed into the CAS instead of being excluded.
+The harness flattens the snapshot tree and requires `oversized.bin` (and each
+worker's shifted copy) at its exact size with a matching CAS digest; a
+payload above the 4 MiB FastCDC chunk maximum (`CHUNK_MAX`) must have a chunk
+index with at least two chunks, and the Git-compatible blob or pointer OID
+projected from the CAS content is recomputed and compared (the 100 MiB
+pointer threshold is `GIT_POINTER_THRESHOLD`). A clean run carries
+`totals.integrity = "passed"` and the `totals.oversized_ingested` /
+`totals.oversized_chunked` flags; the 110 MiB Case C table below is the
+large-payload instance (`oversized_ingested=true`, `oversized_chunked=true`).
+The old `--recreate-every <n>` branch-drop control is rejected on pure D6 with
+`--recreate-every is not supported on pure D6 storage`: D6 refs are
+append-only, and the crash-restart drill above is the supported kill/reopen
+exercise. `--oversized-file-bytes` still cannot be combined with
+`--remount-every` (an oversized file is intentionally not preserved by
+unmount) or with `--recreate-every`; `--save-crash-manifest` requires
+`--crash-restart-drill`.
 
 Every report records `environment.spawn_source_revision` from the explicit
 option and a SHA-256 of the running benchmark executable. The comparison tool
@@ -92,29 +137,54 @@ the checkpoint optimization does not touch those operations.
 
 ## PostgreSQL
 
-`SPAWN_BENCH_DATABASE_URL` opts into the database benchmark. It must name a
-**dedicated, disposable benchmark database or cluster**. The benchmark creates a
-unique schema and never reads `SPAWN_DATABASE_URL`, but an explicitly supplied
-URL is otherwise obeyed. Do not point it at the live store.
+`SPAWN_BENCH_DATABASE_URL` is **required** for the benchmark: the harness is
+D6-only, and driver construction fails with
+`SPAWN_BENCH_DATABASE_URL is required for --backend d6` when the variable is
+unset (`crates/spawn-host/examples/storage_benchmark.rs`; the module header
+states the same requirement). It must name a **dedicated, disposable
+benchmark database or cluster**. The benchmark creates a unique schema in it
+and never reads `SPAWN_DATABASE_URL`; do not point it at the live store.
+This matches the corrected harness usage: "`SPAWN_BENCH_DATABASE_URL` is
+required: the benchmark is D6-only (the git backend was retired in Purge-1).
+It must name a dedicated benchmark database, never the live store."
 
 The URL is read from the environment, is not included in the report, and should
 not be placed on a command line. The benchmark leaves its schema behind; use a
-disposable cluster or have the owner remove that schema afterward. Database
-writes and reads are included in whole-cycle time when enabled.
+disposable cluster or have the owner remove that schema afterward. PostgreSQL
+writes and reads (the `postgres_append` / `postgres_read` operations and the
+D6 ref ledger) are included in whole-cycle time.
 
 For a local isolated cluster, use PostgreSQL with no TCP listener, a private
 Unix socket directory and its normal durable settings. Do not copy the test
 clusters' `fsync=off` setting into a durability benchmark.
 
-The benchmark also supports D6 native and dual-track shadow backends (implemented in
-[`crates/spawn-host/examples/storage_benchmark.rs`](../crates/spawn-host/examples/storage_benchmark.rs))
-and cross-backend comparison in `scripts/storage-benchmark-compare.py`:
+The benchmark is implemented in
+[`crates/spawn-host/examples/storage_benchmark.rs`](../crates/spawn-host/examples/storage_benchmark.rs)
+and is D6-only after Purge-1. The options relevant to a current run are:
 
-- `--backend <git|d6|shadow>`: storage backend to measure (`git` default; `d6` and `shadow` require `SPAWN_BENCH_DATABASE_URL`).
+- `--backend d6`: the only accepted backend and the default. Passing `git`
+  fails parsing with `storage backend "git" was retired in Purge-1; only "d6"
+  is supported`; any other value fails with `invalid --backend <raw>; only
+  d6 is supported`. The `shadow` dual-track oracle and the git backend were
+  retired with Purge-1; the `shadow` columns in the dated result tables
+  below are preserved historical measurements.
 - `--concurrency <n>`: concurrent branch worker threads (`1` default).
-- `--tmpfs-root <directory>`: enable bounded L1 `tmpfs` upperdir mounting for `d6`/`shadow`.
+- `--pg-pool-size <n>`: shared PostgreSQL connection pool size for D6 (`0` = one connection per worker).
+- `--tmpfs-root <directory>`: enable the bounded L1 `tmpfs` upperdir policy for the D6 workspace.
 - `--tmpfs-budget-mb <n>`: L1 `tmpfs` budget in MiB when `--tmpfs-root` is set (default `2048`).
-- `python3 -I scripts/storage-benchmark-compare.py --allow-cross-backend ...`: compares repeated `--release` reports across `git`, `d6`, and `d6` L1 `tmpfs`.
+- `--land-branches` with `--land-payload-bytes <n>` (default `131072`): after the measured cycles, concurrently three-way-merge and land all worker branches onto `main`, each with a unique deliverable whose verified bytes are reported.
+- `--crash-restart-drill` with optional `--save-crash-manifest <path>`: the cross-process SIGKILL + torn-journal + reopen drill described above.
+
+`scripts/storage-benchmark-compare.py` still compares repeated reports by
+the median of each operation's p50/p95 and whole-cycle throughput, enforcing
+matching configuration, identical operation sets, one source revision and
+one benchmark binary SHA-256 per group, and the same
+`environment.git_version`. Its `--allow-cross-backend` mode (which drops
+`backend`/`tmpfs_budget_mb`/`database` from the configuration match and takes
+the intersection of operation sets) is the mode used for the historical
+`git` vs `d6` vs `d6` L1 `tmpfs` tables preserved below. For current
+D6-only work, compare `d6` disk against `d6` L1 `tmpfs` or before/after
+harness revisions in the default same-backend mode.
 
 ## D6 vs Git `--release` Measured Results (PR #146, Isolated PostgreSQL 16)
 
@@ -204,34 +274,51 @@ All four runs completed with `integrity=passed` and zero SQLSTATE `23505` errors
 
 ### Sanitized Reproduction Commands
 
+The commands below reproduce the **current D6-only** harness. The dated
+result tables earlier in this document were measured at the revisions named
+in their headers with the then-available git/shadow backends and are
+preserved as historical results; the `--backend git` / `shadow` loop shown
+by older revisions of this section cannot run at Purge-1 pins, where those
+backends are rejected at argument parsing.
+
 ```sh
 cargo build --release --locked --offline -p spawn-host --example storage_benchmark
 
-# Start an isolated disposable PostgreSQL 16 instance (durable settings) and export:
-export SPAWN_BENCH_DATABASE_URL="postgres://<user>:<pass>@127.0.0.1:<port>/<db>"
+# Start an isolated disposable PostgreSQL 16 instance (durable settings) and
+# export the REQUIRED benchmark URL: a dedicated database/schema, never the
+# live store and never SPAWN_DATABASE_URL.
+export SPAWN_BENCH_DATABASE_URL="postgres://<user>:<pass>@127.0.0.1:<port>/<dedicated-bench-db>"
+REV="$(git rev-parse HEAD)"   # recorded as environment.spawn_source_revision (40 hex)
+SHM_DIR="/dev/shm"            # or another filesystem backing the L1 tmpfs upperdir
 
-# Run across git, d6 (disk), and d6 (L1 tmpfs) at c=1 and c=8:
+# D6 disk and D6 L1 tmpfs arms at c=1 and c=8 with identical sizing:
 for c in 1 8; do
   target/release/examples/storage_benchmark \
-    --source-revision 4509381764fb00c907c8827a28b50d373e4b1d9d \
-    --backend git --concurrency "$c" \
-    --files 512 --file-bytes 4096 --iterations 40 --warmup 5 --edits 4 --transcript-bytes 16384 \
-    > "bench-git-c${c}.json"
-
-  target/release/examples/storage_benchmark \
-    --source-revision 4509381764fb00c907c8827a28b50d373e4b1d9d \
-    --backend d6 --concurrency "$c" \
-    --files 512 --file-bytes 4096 --iterations 40 --warmup 5 --edits 4 --transcript-bytes 16384 \
+    --backend d6 --source-revision "$REV" --concurrency "$c" \
+    --files 512 --file-bytes 4096 --iterations 40 --warmup 5 --edits 4 \
+    --transcript-bytes 16384 \
     > "bench-d6-disk-c${c}.json"
 
   target/release/examples/storage_benchmark \
-    --source-revision 4509381764fb00c907c8827a28b50d373e4b1d9d \
-    --backend d6 --concurrency "$c" \
-    --files 512 --file-bytes 4096 --iterations 40 --warmup 5 --edits 4 --transcript-bytes 16384 \
-    --tmpfs-root "<shm_dir>/d6-l1-c${c}" --tmpfs-budget-mb 512 \
+    --backend d6 --source-revision "$REV" --concurrency "$c" \
+    --files 512 --file-bytes 4096 --iterations 40 --warmup 5 --edits 4 \
+    --transcript-bytes 16384 \
+    --tmpfs-root "${SHM_DIR}/d6-l1-c${c}" --tmpfs-budget-mb 512 \
     > "bench-d6-l1-c${c}.json"
 done
+
+# Run each arm at least three independent times and compare medians, e.g.:
+# python3 -I scripts/storage-benchmark-compare.py \
+#   --baseline bench-d6-disk-c1-r1.json bench-d6-disk-c1-r2.json bench-d6-disk-c1-r3.json \
+#   --candidate bench-d6-l1-c1-r1.json   bench-d6-l1-c1-r2.json   bench-d6-l1-c1-r3.json
 ```
+
+Every report must carry `totals.integrity = "passed"`. The harness itself has
+already re-read the CAS chunk/tree/blob objects, checked their SHA-256
+digests and the snapshot `(git_oid, tree, parents)` identities, and (with
+`--oversized-file-bytes` or `--crash-restart-drill`) verified chunk indexes
+and reopened refs after the kill/torn-journal drill; the reproduction
+therefore has no separate `git fsck` or `git ls-tree` verification step.
 
 ## Interpreting the report
 
