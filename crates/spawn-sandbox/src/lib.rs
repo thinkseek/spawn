@@ -15,8 +15,8 @@ pub mod microvm;
 pub mod profile;
 
 pub use backend::{
-    AuditedDir, ExecutionPlan, PinnedMount, PinnedMountKind, PreparedLaunch, SandboxBackend,
-    SandboxError, verify_pinned_mounts_list,
+    AuditedDir, AuditedSourceKind, ExecutionPlan, PinnedMount, PinnedMountKind, PreparedLaunch,
+    SandboxBackend, SandboxError, verify_pinned_mounts_list,
 };
 pub use bwrap::{BwrapBackend, emit_mount_args, emit_mount_args_os};
 pub use isolation::{
@@ -24,7 +24,8 @@ pub use isolation::{
     UserNamespacePolicy,
 };
 pub use limits::{
-    CgroupV2Plan, ResourceLimits, format_cpu_quota_percent_exact, validate_cpu_bandwidth,
+    CgroupV2Plan, ResourceLimits, format_cpu_quota_percent_exact, unique_scope_name,
+    validate_cpu_bandwidth,
 };
 pub use microvm::{
     FirecrackerConfigBundle, MicroVmBackend, MicroVmConfig, RootfsMode, VmHypervisor,

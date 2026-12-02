@@ -13,12 +13,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 
 use spawn_sandbox::{
-    BwrapBackend, EnvPolicy, IsolationPolicy, LandlockPolicy, MicroVmBackend, MicroVmConfig,
-    MountSpec, NetworkPolicy, PinnedMountKind, ResourceLimits, RootfsMode, SandboxBackend,
-    SandboxError, SandboxKind, SandboxProfile, SeccompProfile, SocketMaskPolicy,
-    UserNamespacePolicy, VmHypervisor, is_generic_token_env, is_mandatory_secret_env,
-    normalize_abs_path, validate_approved_toolchain_path, validate_host_home,
-    validate_pg_socket_path, validate_workspace_path,
+    AuditedDir, AuditedSourceKind, BwrapBackend, EnvPolicy, IsolationPolicy, LandlockPolicy,
+    MicroVmBackend, MicroVmConfig, MountSpec, NetworkPolicy, PinnedMount, PinnedMountKind,
+    ResourceLimits, RootfsMode, SandboxBackend, SandboxError, SandboxKind, SandboxProfile,
+    SeccompProfile, SocketMaskPolicy, UserNamespacePolicy, VmHypervisor, is_generic_token_env,
+    is_mandatory_secret_env, normalize_abs_path, validate_approved_toolchain_path,
+    validate_host_home, validate_pg_socket_path, validate_workspace_path,
+    verify_pinned_mounts_list,
 };
 
 /// Monotonic counter for unique R2 regression scratch directories.
@@ -2484,14 +2485,21 @@ fn r4_p1_2_credential_planted_after_plan_fails_verify_and_prepare() {
 
 #[cfg(unix)]
 #[test]
-fn r4_p1_3_regular_file_generic_bind_passes_without_audited_dir() {
-    // A generic bind whose source is an ordinary regular file is classified
-    // with symlink_metadata before any directory walk and passes; it must not
-    // produce an AuditedDir record (only real directories are re-checked).
+fn r4_p1_3_regular_file_generic_bind_records_regular_file_and_verifies() {
+    // R5 P1-4 contract (supersedes the R4 "no AuditedDir" expectation): a
+    // generic bind whose source is an ordinary regular file is classified with
+    // symlink_metadata and now gets a rich `AuditedSourceKind::RegularFile`
+    // record carrying its pinned (dev, ino); `verify_pinned_mounts` accepts
+    // the unchanged file and the argv still carries the plain path triple when
+    // the plan is built through `build_command` (FD rewriting only happens in
+    // `prepare_launch` for MaskFile pins).
+    use std::os::unix::fs::MetadataExt;
+
     let root = r2_scratch("r4-p1-3-regular-file");
     let file = root.join("notes.txt");
     std::fs::write(&file, b"ordinary build notes\n").expect("write regular file");
     std::fs::set_permissions(&file, PermissionsExt::from_mode(0o644)).expect("chmod file");
+    let meta = std::fs::symlink_metadata(&file).expect("lstat regular file");
 
     let profile = r4_engine_profile(
         "r4-p1-3-regular-file",
@@ -2510,7 +2518,22 @@ fn r4_p1_3_regular_file_generic_bind_passes_without_audited_dir() {
     let plan = BwrapBackend::default()
         .plan(&profile)
         .expect("regular-file generic bind is accepted");
-    assert!(plan.audited_dirs.is_empty(), "{:?}", plan.audited_dirs);
+    assert_eq!(plan.audited_dirs.len(), 1, "{:?}", plan.audited_dirs);
+    let record = &plan.audited_dirs[0];
+    assert_eq!(record.src, file);
+    assert_eq!(record.dst, PathBuf::from("/home/owner/notes.txt"));
+    assert!(!record.is_gate);
+    match &record.kind {
+        AuditedSourceKind::RegularFile { dev, ino } => {
+            assert_eq!(*dev, meta.dev());
+            assert_eq!(*ino, meta.ino());
+        }
+        other => panic!("expected RegularFile record, got {other:?}"),
+    }
+    assert_eq!(record.dev, meta.dev());
+    assert_eq!(record.ino, meta.ino());
+    plan.verify_pinned_mounts()
+        .expect("unchanged regular-file record verifies");
     assert!(
         plan.argv.windows(3).any(|w| {
             w[0] == OsStr::new("--ro-bind")
@@ -2675,6 +2698,7 @@ fn r4_p1_3_new_socket_after_plan_caught_by_prepare_launch() {
 #[cfg(unix)]
 #[test]
 fn r4_p1_4_prepare_launch_opens_mask_fds_and_preserves_identity() {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
 
     // The R4 P1-4 contract: the host engine-view path and the unified backend
@@ -2723,13 +2747,30 @@ fn r4_p1_4_prepare_launch_opens_mask_fds_and_preserves_identity() {
 
     assert_eq!(command.get_program(), OsStr::new("bwrap"));
     let command_args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
+    // R5 P1-1: prepare_launch rewrites the mask path triple into the
+    // descriptor-passing five-token slot `--perms 0444 --ro-bind-data <fd>
+    // <dst>`, and the embedded FD number is exactly the carried File's raw FD
+    // (CLOEXEC cleared by the planner).
+    let pinned_fd = pinned_files[0].as_raw_fd();
+    let fd_token = OsString::from(pinned_fd.to_string());
     assert!(
-        command_args.windows(3).any(|w| {
+        command_args.windows(5).any(|w| {
+            w[0] == OsStr::new("--perms")
+                && w[1] == OsStr::new("0444")
+                && w[2] == OsStr::new("--ro-bind-data")
+                && w[3] == fd_token
+                && w[4] == secret_dst.as_os_str()
+        }),
+        "Command argv must carry the ro-bind-data FD slot for fd={pinned_fd}: {command_args:?}"
+    );
+    // The old path triple must no longer be present for this mask slot.
+    assert!(
+        !command_args.windows(3).any(|w| {
             w[0] == OsStr::new("--ro-bind")
                 && w[1] == mask.path().as_os_str()
                 && w[2] == secret_dst.as_os_str()
         }),
-        "Command argv must carry the mask triple: {command_args:?}"
+        "the mask path triple must be rewritten to ro-bind-data: {command_args:?}"
     );
     // prepare_launch applies env_clear plus the plan env; this plan has no
     // cgroup wrapper so the plan env map is empty and the Command carries
@@ -2979,5 +3020,1818 @@ fn r4_p2_3_gate_build_preserves_non_utf8_rustup_home_bytes() {
         "raw RUSTUP_HOME bytes must reach the OsString argv unchanged"
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ===========================================================================
+// Codex High R5 regression tests (PR #410 / issue #388).
+//
+// Every finding P1-1..P1-6 and P2-1..P2-6 has at least one `r5_*` test here;
+// the host-side `BwrapView::prepare_launch` real-exec counterpart lives in
+// `crates/spawn-host/src/engine_view/tests/engines.rs`.
+// ===========================================================================
+
+/// Resolve a real executable `bwrap` for the R5 execution tests.
+///
+/// Resolution order: `SPAWN_R5_BWRAP` (explicit override), the Codex-bundled
+/// bwrap installed on the n252 verification host, then a `PATH` lookup.
+/// Returns `None` only on hosts that genuinely have no bwrap; callers then
+/// skip the real-exec assertion (on n252 the hard assertions always run).
+// Test-only capability resolution intentionally reads override/PATH env vars;
+// the workspace disallowed-methods policy targets production config boundaries.
+#[allow(clippy::disallowed_methods)]
+fn r5_resolve_bwrap() -> Option<PathBuf> {
+    #[cfg(unix)]
+    fn executable(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    fn executable(path: &Path) -> bool {
+        path.is_file()
+    }
+
+    if let Ok(custom) = std::env::var("SPAWN_R5_BWRAP") {
+        let candidate = PathBuf::from(custom);
+        if executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let codex_bwrap = PathBuf::from("/home/tiger/.local/bin/bwrap");
+    if executable(&codex_bwrap) {
+        return Some(codex_bwrap);
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in path_env.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let candidate = PathBuf::from(dir).join("bwrap");
+            if executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a real `systemd-run` for the R5 P1-1 systemd FD-inheritance
+/// regression. Honors `SPAWN_R5_SYSTEMD_RUN`, then the standard path, then
+/// `PATH`. Returns `None` on non-Linux or when no executable is present.
+#[cfg(unix)]
+#[allow(clippy::disallowed_methods)] // test-only capability/override resolution
+fn r5_resolve_systemd_run() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    fn executable(path: &Path) -> bool {
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    if let Ok(custom) = std::env::var("SPAWN_R5_SYSTEMD_RUN") {
+        let candidate = PathBuf::from(custom);
+        if executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let standard = PathBuf::from("/usr/bin/systemd-run");
+    if executable(&standard) {
+        return Some(standard);
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in path_env.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let candidate = PathBuf::from(dir).join("systemd-run");
+            if executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort `systemctl --user stop <unit>` for R5 systemd probe units.
+#[cfg(unix)]
+fn r5_best_effort_stop_user_unit(systemd_run: &Path, unit: &str) {
+    let systemctl = systemd_run
+        .parent()
+        .map(|dir| dir.join("systemctl"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("systemctl"));
+    let _ = std::process::Command::new(systemctl)
+        .args(["--user", "stop", unit])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Unique nonce for one R5 execution run (marker strings must not collide
+/// across parallel test threads or repeated runs).
+fn r5_nonce(label: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "{label}-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)] // end-to-end FD-pin proof: plan, tamper, real bwrap exec, assertions
+fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
+    // Codex R5 P1-1 flagship: through the REAL bwrap binary, a mask pin
+    // compiled by `ExecutionPlan::prepare_launch` is mounted via
+    // `--perms 0444 --ro-bind-data <fd> <dst>` from an open descriptor whose
+    // CLOEXEC was cleared. AFTER prepare_launch returns we unlink the host
+    // mask path and replace it with a non-empty secret marker; the sandbox
+    // must still see the original empty 0444 inode, and the post-replace
+    // `verify_pinned_mounts` must detect the swap.
+    let Some(bwrap) = r5_resolve_bwrap() else {
+        eprintln!("R5_P1_1_SKIP: no executable bwrap found");
+        return;
+    };
+    eprintln!("R5_P1_1_REAL_BWRAP={}", bwrap.display());
+
+    let mask = TempMaskFile::new();
+    let nonce = r5_nonce("p11");
+    let marker = format!("R5-SECRET-REPLACEMENT-{nonce}\n");
+
+    let workload = format!(
+        "echo R5_PIN_NONCE={nonce}; \
+         /usr/bin/stat -c 'mode=%a size=%s type=%F' /mask; \
+         echo BYTES:; /bin/cat /mask | /usr/bin/wc -c; \
+         if /bin/sh -c 'echo write-probe > /mask' 2>/dev/null; \
+         then echo WRITE=OK_BAD; else echo WRITE=DENIED; fi"
+    );
+    let profile = SandboxProfile {
+        kind: SandboxKind::Engine {
+            engine_id: "codex".to_string(),
+        },
+        name: "r5-p1-1-fd-pin".to_string(),
+        workdir: None,
+        mounts: vec![
+            MountSpec::RoBind {
+                src: PathBuf::from("/usr"),
+                dst: PathBuf::from("/usr"),
+            },
+            MountSpec::RoBind {
+                src: PathBuf::from("/lib"),
+                dst: PathBuf::from("/lib"),
+            },
+            MountSpec::RoBind {
+                src: PathBuf::from("/lib64"),
+                dst: PathBuf::from("/lib64"),
+            },
+            MountSpec::RoBind {
+                src: PathBuf::from("/bin"),
+                dst: PathBuf::from("/bin"),
+            },
+            MountSpec::RoBind {
+                src: PathBuf::from("/etc"),
+                dst: PathBuf::from("/etc"),
+            },
+            MountSpec::Dev,
+            MountSpec::Proc,
+            MountSpec::Tmpfs {
+                dst: PathBuf::from("/tmp"),
+                size_bytes: None,
+            },
+            MountSpec::MaskFile {
+                empty_file: mask.path().to_path_buf(),
+                dst: PathBuf::from("/mask"),
+            },
+        ],
+        env: EnvPolicy::default(),
+        isolation: r4_isolation(false, NetworkPolicy::Inherited),
+        limits: ResourceLimits::default(),
+        command: vec!["/bin/sh".to_string(), "-c".to_string(), workload],
+    };
+    let backend = BwrapBackend {
+        bwrap_program: bwrap.clone(),
+        ..BwrapBackend::default()
+    };
+    let plan = backend
+        .plan(&profile)
+        .expect("r5 p1-1 flagship plan compiles");
+    assert_eq!(plan.program, bwrap);
+    assert_eq!(plan.pinned_mounts.len(), 1);
+    assert!(
+        plan.audited_dirs.is_empty(),
+        "socket masking is off for this profile, so no audited records: {:?}",
+        plan.audited_dirs
+    );
+    let pin = &plan.pinned_mounts[0];
+    assert_eq!(pin.kind, PinnedMountKind::MaskFile);
+    assert_eq!(pin.dst, PathBuf::from("/mask"));
+
+    // prepare_launch verifies the pin, opens its own O_RDONLY|O_NOFOLLOW FD,
+    // clears CLOEXEC, and rewrites the slot to --ro-bind-data.
+    let mut prepared = plan
+        .prepare_launch()
+        .expect("prepare_launch opens and pins the mask FD");
+    let args: Vec<OsString> = prepared.command.get_args().map(OsStr::to_owned).collect();
+    let fd_window = args
+        .windows(5)
+        .find(|w| {
+            w[0] == OsStr::new("--perms")
+                && w[1] == OsStr::new("0444")
+                && w[2] == OsStr::new("--ro-bind-data")
+                && w[4] == OsStr::new("/mask")
+        })
+        .expect("rewritten --perms 0444 --ro-bind-data <fd> /mask slot");
+    let pinned_fd_token = fd_window[3].clone();
+    eprintln!(
+        "R5_P1_1_RO_BIND_DATA_FD={}",
+        pinned_fd_token.to_string_lossy()
+    );
+
+    // Tamper the HOST path only after the descriptor pin exists.
+    std::fs::remove_file(mask.path()).expect("unlink the pinned host mask path");
+    std::fs::write(mask.path(), &marker).expect("replace the host path with a secret marker");
+    assert_eq!(
+        std::fs::read_to_string(mask.path()).expect("replacement readable"),
+        marker,
+        "the host path really carries the replacement marker"
+    );
+    let recheck = plan.verify_pinned_mounts();
+    assert!(
+        recheck.is_err(),
+        "post-replace identity re-verification must fail closed: {recheck:?}"
+    );
+
+    prepared.command.stdin(std::process::Stdio::null());
+    prepared.command.stdout(std::process::Stdio::piped());
+    prepared.command.stderr(std::process::Stdio::piped());
+    let output = prepared
+        .command
+        .output()
+        .expect("spawn the FD-pinned real bwrap workload");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    eprintln!("R5_P1_1_STDOUT_BEGIN\n{stdout}R5_P1_1_STDOUT_END");
+    eprintln!("R5_P1_1_STDERR_BEGIN\n{stderr}R5_P1_1_STDERR_END");
+    assert!(
+        output.status.success(),
+        "real bwrap workload must succeed; status={} stderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains(&format!("R5_PIN_NONCE={nonce}")),
+        "the workload ran under the pinned sandbox: {stdout}"
+    );
+    assert!(
+        stdout.contains("mode=444"),
+        "inside mask mode must be 444: {stdout}"
+    );
+    assert!(
+        stdout.contains("size=0"),
+        "inside mask size must be 0: {stdout}"
+    );
+    assert!(
+        stdout.contains("regular empty file"),
+        "inside mask type must be regular empty file: {stdout}"
+    );
+    assert!(
+        stdout.contains("BYTES:\n0"),
+        "cat|wc must report 0 bytes: {stdout}"
+    );
+    assert!(
+        stdout.contains("WRITE=DENIED"),
+        "the pinned mask must be read-only inside the sandbox: {stdout}"
+    );
+    assert!(
+        !stdout.contains("R5-SECRET-REPLACEMENT"),
+        "the replaced host marker must NOT reach the sandboxed mask: {stdout}"
+    );
+    eprintln!(
+        "R5_P1_1_REAL_BWRAP_PIN_PROOF_OK nonce={nonce} fd={}",
+        pinned_fd_token.to_string_lossy()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)] // full systemd-scope + nested bwrap FD-pin chain with capability gate
+fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
+    // Codex R5 P1-1 item 5 empirical regression (n252 ships systemd 241):
+    // a real `systemd-run --user --scope` wrapper must carry the
+    // cleared-CLOEXEC mask pin FD through to the nested bwrap, so
+    // `--perms 0444 --ro-bind-data <fd> /mask` mounts the verified 0444
+    // 0-byte inode even after the host path is unlinked and replaced.
+    // The host `BwrapView::prepare_launch` path does not wrap with systemd
+    // (cgroup plan is None there), but the sandbox planner's systemd+cgroup
+    // path can combine the two; the bounded shell probe
+    // (`/tmp/pr410-r5-emp/r5-sd-fd-probe.sh` case A2) proved the chain on
+    // n252 and this test locks the behavior into the committed suite.
+    use std::os::fd::AsRawFd;
+
+    let Some(bwrap) = r5_resolve_bwrap() else {
+        eprintln!("R5_P1_1_SD_SKIP: no executable bwrap found");
+        return;
+    };
+    let Some(systemd_run) = r5_resolve_systemd_run() else {
+        eprintln!("R5_P1_1_SD_SKIP: no executable systemd-run found");
+        return;
+    };
+    eprintln!(
+        "R5_P1_1_SD_REAL systemd_run={} bwrap={}",
+        systemd_run.display(),
+        bwrap.display()
+    );
+
+    // Capability gate: a reachable user systemd bus is required. On hosts
+    // without a user manager the chain is meaningless; skip cleanly.
+    let probe_unit = format!("pr410r5p11sdcap-{}", r5_nonce("cap"));
+    let cap = std::process::Command::new(&systemd_run)
+        .args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--unit",
+            &probe_unit,
+            "/bin/true",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    match cap {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            eprintln!(
+                "R5_P1_1_SD_SKIP: user systemd scope probe failed status={} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"));
+            return;
+        }
+        Err(e) => {
+            eprintln!("R5_P1_1_SD_SKIP: systemd-run probe spawn failed: {e}");
+            return;
+        }
+    }
+    r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"));
+
+    let mask = TempMaskFile::new();
+    let nonce = r5_nonce("p11sd");
+    let marker = format!("R5-SD-SECRET-REPLACEMENT-{nonce}\n");
+
+    let workload = format!(
+        "echo R5_SD_PIN_NONCE={nonce}; \
+         /usr/bin/stat -c 'mode=%a size=%s type=%F' /mask; \
+         echo BYTES:; /bin/cat /mask | /usr/bin/wc -c; \
+         if /bin/sh -c 'echo write-probe > /mask' 2>/dev/null; \
+         then echo WRITE=OK_BAD; else echo WRITE=DENIED; fi"
+    );
+    let profile = SandboxProfile {
+        kind: SandboxKind::Engine {
+            engine_id: "codex".to_string(),
+        },
+        name: "r5-p1-1-sd-fd-pin".to_string(),
+        workdir: None,
+        mounts: vec![
+            MountSpec::RoBind {
+                src: PathBuf::from("/usr"),
+                dst: PathBuf::from("/usr"),
+            },
+            MountSpec::RoBind {
+                src: PathBuf::from("/lib"),
+                dst: PathBuf::from("/lib"),
+            },
+            MountSpec::RoBind {
+                src: PathBuf::from("/lib64"),
+                dst: PathBuf::from("/lib64"),
+            },
+            MountSpec::RoBind {
+                src: PathBuf::from("/bin"),
+                dst: PathBuf::from("/bin"),
+            },
+            MountSpec::RoBind {
+                src: PathBuf::from("/etc"),
+                dst: PathBuf::from("/etc"),
+            },
+            MountSpec::Dev,
+            MountSpec::Proc,
+            MountSpec::Tmpfs {
+                dst: PathBuf::from("/tmp"),
+                size_bytes: None,
+            },
+            MountSpec::MaskFile {
+                empty_file: mask.path().to_path_buf(),
+                dst: PathBuf::from("/mask"),
+            },
+        ],
+        env: EnvPolicy::default(),
+        isolation: r4_isolation(false, NetworkPolicy::Inherited),
+        limits: ResourceLimits::default(),
+        command: vec!["/bin/sh".to_string(), "-c".to_string(), workload],
+    };
+    let backend = BwrapBackend {
+        bwrap_program: bwrap.clone(),
+        ..BwrapBackend::default()
+    };
+    let plan = backend
+        .plan(&profile)
+        .expect("r5 p1-1 systemd plan compiles");
+    assert_eq!(plan.pinned_mounts.len(), 1);
+
+    // prepare_launch verifies the pin, opens its own O_RDONLY|O_NOFOLLOW FD,
+    // clears CLOEXEC, and rewrites the slot to --ro-bind-data.
+    let prepared = plan
+        .prepare_launch()
+        .expect("prepare_launch opens and pins the mask FD");
+    let args: Vec<OsString> = prepared.command.get_args().map(OsStr::to_owned).collect();
+    let fd_window = args
+        .windows(5)
+        .find(|w| {
+            w[0] == OsStr::new("--perms")
+                && w[1] == OsStr::new("0444")
+                && w[2] == OsStr::new("--ro-bind-data")
+                && w[4] == OsStr::new("/mask")
+        })
+        .expect("rewritten --perms 0444 --ro-bind-data <fd> /mask slot");
+    let pinned_fd_token = fd_window[3].clone();
+    eprintln!(
+        "R5_P1_1_SD_RO_BIND_DATA_FD={}",
+        pinned_fd_token.to_string_lossy()
+    );
+
+    // Tamper the host path only after the descriptor pin exists.
+    std::fs::remove_file(mask.path()).expect("unlink the pinned host mask path");
+    std::fs::write(mask.path(), &marker).expect("replace the host path with a secret marker");
+    assert_eq!(
+        std::fs::read_to_string(mask.path()).expect("replacement readable"),
+        marker,
+        "the host path really carries the replacement marker"
+    );
+    assert!(
+        plan.verify_pinned_mounts().is_err(),
+        "post-replace identity re-verification must fail closed"
+    );
+
+    // Split the PreparedLaunch: the bwrap Command carries the rewritten argv;
+    // the owned File handles keep the pin descriptors open across exec.
+    let (bwrap_command, pin_files) = prepared.into_parts();
+    assert_eq!(pin_files.len(), 1, "one distinct File per MaskFile pin");
+    assert_eq!(
+        pinned_fd_token.to_string_lossy().as_ref(),
+        pin_files[0].as_raw_fd().to_string(),
+        "argv FD token must name the retained pin File descriptor"
+    );
+    let bwrap_program = bwrap_command.get_program().to_owned();
+    let bwrap_args: Vec<OsString> = bwrap_command.get_args().map(OsStr::to_owned).collect();
+
+    // Wrap the FD-pinned bwrap in a real `systemd-run --user --scope`.
+    // `--expand-environment=no` is intentionally omitted: systemd 241 rejects
+    // the option (empirically `unrecognized option`), and this argv has no
+    // `$` expansions. Production emits the flag only after the >=254 probe.
+    let unit = format!("pr410r5p11sd-{}", r5_nonce("u"));
+    let mut sd = std::process::Command::new(&systemd_run);
+    sd.args(["--user", "--scope", "--collect", "--unit", &unit, "--"]);
+    sd.arg(&bwrap_program);
+    sd.args(&bwrap_args);
+    sd.stdin(std::process::Stdio::null());
+    sd.stdout(std::process::Stdio::piped());
+    sd.stderr(std::process::Stdio::piped());
+
+    let output = sd
+        .output()
+        .expect("spawn systemd-run --scope wrapping the FD-pinned bwrap");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    eprintln!("R5_P1_1_SD_STDOUT_BEGIN\n{stdout}R5_P1_1_SD_STDOUT_END");
+    eprintln!("R5_P1_1_SD_STDERR_BEGIN\n{stderr}R5_P1_1_SD_STDERR_END");
+    r5_best_effort_stop_user_unit(&systemd_run, &format!("{unit}.scope"));
+
+    assert!(
+        output.status.success(),
+        "systemd scope + FD-pin bwrap workload must succeed; status={} stderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains(&format!("R5_SD_PIN_NONCE={nonce}")),
+        "the workload ran through the systemd chain: {stdout}"
+    );
+    assert!(
+        stdout.contains("mode=444"),
+        "inside mask mode must be 444: {stdout}"
+    );
+    assert!(
+        stdout.contains("size=0"),
+        "inside mask size must be 0: {stdout}"
+    );
+    assert!(
+        stdout.contains("regular empty file"),
+        "inside mask type must be regular empty file: {stdout}"
+    );
+    assert!(
+        stdout.contains("BYTES:\n0"),
+        "cat|wc must report 0 bytes: {stdout}"
+    );
+    assert!(
+        stdout.contains("WRITE=DENIED"),
+        "the pinned mask must be read-only through the systemd chain: {stdout}"
+    );
+    assert!(
+        !stdout.contains("R5-SD-SECRET-REPLACEMENT"),
+        "the replaced host marker must not cross the FD pin through systemd: {stdout}"
+    );
+    eprintln!(
+        "R5_P1_1_SYSTEMD_FD_PIN_PROOF_OK nonce={nonce} fd={} systemd={}",
+        pinned_fd_token.to_string_lossy(),
+        systemd_run.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_2_multi_hop_alias_chain_resolves_bind_destination_to_shield() {
+    // Codex R5 P1-2: the chain `/a -> /b`, `/b -> /run` rewrites a bind at
+    // `/a/cred` through BOTH hops to `/run/cred`, where an earlier Tmpfs
+    // shield lives. The single-hop implementation missed this and planned a
+    // bind that would stack over the shield.
+    let scratch = r2_scratch("r5-p1-2-chain-src");
+    let profile = r4_engine_profile(
+        "r5-p1-2-multihop-chain",
+        vec![
+            MountSpec::Symlink {
+                target: PathBuf::from("/b"),
+                link: PathBuf::from("/a"),
+            },
+            MountSpec::Symlink {
+                target: PathBuf::from("/run"),
+                link: PathBuf::from("/b"),
+            },
+            MountSpec::Tmpfs {
+                dst: PathBuf::from("/run/cred"),
+                size_bytes: None,
+            },
+            MountSpec::RoBind {
+                src: scratch.clone(),
+                dst: PathBuf::from("/a/cred"),
+            },
+            // Writable-root requirement only; unique path, no overlap.
+            MountSpec::Tmpfs {
+                dst: PathBuf::from("/tmp/r5-p1-2-chain-writable"),
+                size_bytes: None,
+            },
+        ],
+        r4_isolation(false, NetworkPolicy::LoopbackOnly),
+    );
+    let err = BwrapBackend::default()
+        .plan(&profile)
+        .expect_err("multi-hop alias bind onto /run/cred shield must be rejected");
+    let message = err.to_string();
+    assert!(matches!(err, SandboxError::InvalidPath { .. }), "{err:?}");
+    assert!(
+        message.contains("/run/cred"),
+        "diagnostic must name the multi-hop resolved shield form: {message}"
+    );
+    assert!(
+        message.contains("earlier non-root Tmpfs shield"),
+        "diagnostic must identify the shield collision: {message}"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_2_alias_cycle_terminates_and_unrelated_bind_plans() {
+    // Codex R5 P1-2 cycle safety: `/a -> /b` and `/b -> /a` form a cycle;
+    // the bounded BFS with a visited set must terminate, and an unrelated
+    // bind whose destination never traverses the cycle must plan successfully.
+    let scratch = r2_scratch("r5-p1-2-cycle-src");
+    let profile = r4_engine_profile(
+        "r5-p1-2-alias-cycle",
+        vec![
+            MountSpec::Symlink {
+                target: PathBuf::from("/b"),
+                link: PathBuf::from("/a"),
+            },
+            MountSpec::Symlink {
+                target: PathBuf::from("/a"),
+                link: PathBuf::from("/b"),
+            },
+            MountSpec::RoBind {
+                src: scratch.clone(),
+                dst: PathBuf::from("/opt/r5-p1-2-unrelated"),
+            },
+            MountSpec::Tmpfs {
+                dst: PathBuf::from("/tmp/r5-p1-2-cycle-writable"),
+                size_bytes: None,
+            },
+        ],
+        r4_isolation(false, NetworkPolicy::LoopbackOnly),
+    );
+    let plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("a cyclic alias chain must not hang or reject unrelated binds");
+    assert!(argv_has(&plan.argv, "--symlink"));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_3_shared_tree_two_binds_each_keeps_full_sockets_and_coverage() {
+    // Codex R5 P1-3 positive: ONE host tree containing a Unix socket is bound
+    // at TWO destinations (`/view1`, `/view2`). Each bind gets its OWN
+    // per-bind walk/dedup set, so both records carry the full known_sockets
+    // list and each socket is adjudicated under its own destination; later
+    // Tmpfs mounts cover both sandbox socket paths. Launch verification
+    // re-walks and matches the recorded sockets for both records.
+    let root = r2_scratch("r5-p1-3-shared-tree");
+    let tree = root.join("tree");
+    std::fs::create_dir_all(&tree).expect("shared tree dir");
+    let socket_path = tree.join("sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind shared-tree Unix socket");
+
+    let profile = r4_engine_profile(
+        "r5-p1-3-shared-two-views",
+        vec![
+            MountSpec::RoBind {
+                src: tree.clone(),
+                dst: PathBuf::from("/view1"),
+            },
+            MountSpec::RoBind {
+                src: tree.clone(),
+                dst: PathBuf::from("/view2"),
+            },
+            MountSpec::Tmpfs {
+                dst: PathBuf::from("/view1/sock"),
+                size_bytes: None,
+            },
+            MountSpec::Tmpfs {
+                dst: PathBuf::from("/view2/sock"),
+                size_bytes: None,
+            },
+        ],
+        r4_isolation(true, NetworkPolicy::LoopbackOnly),
+    );
+    let plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("both shared-tree binds with per-destination coverage plan");
+    assert_eq!(plan.audited_dirs.len(), 2, "{:?}", plan.audited_dirs);
+    for (record, view) in plan.audited_dirs.iter().zip(["/view1", "/view2"]) {
+        assert_eq!(record.dst, PathBuf::from(view));
+        assert_eq!(
+            record.known_sockets,
+            vec![socket_path.clone()],
+            "the {view} bind must carry the FULL socket list (per-bind visited)"
+        );
+    }
+    plan.verify_pinned_mounts()
+        .expect("both records re-verify with their known sockets");
+
+    drop(listener);
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_3_second_view_uncovered_socket_still_rejected_with_its_dst() {
+    // Codex R5 P1-3 negative: the same shared tree bound at `/view1` and
+    // `/view2`, but only the `/view2/sock` path is covered by a later Tmpfs.
+    // The `/view1` bind's socket is uncovered and the error must name the
+    // `/view1/sock` sandbox path (the per-bind destination adjudication that
+    // the shared-visited bug skipped).
+    let root = r2_scratch("r5-p1-3-uncovered-view");
+    let tree = root.join("tree");
+    std::fs::create_dir_all(&tree).expect("shared tree dir");
+    let socket_path = tree.join("sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind shared-tree Unix socket");
+
+    let profile = r4_engine_profile(
+        "r5-p1-3-one-view-uncovered",
+        vec![
+            MountSpec::RoBind {
+                src: tree.clone(),
+                dst: PathBuf::from("/view1"),
+            },
+            MountSpec::RoBind {
+                src: tree.clone(),
+                dst: PathBuf::from("/view2"),
+            },
+            MountSpec::Tmpfs {
+                dst: PathBuf::from("/view2/sock"),
+                size_bytes: None,
+            },
+        ],
+        r4_isolation(true, NetworkPolicy::LoopbackOnly),
+    );
+    let err = BwrapBackend::default()
+        .plan(&profile)
+        .expect_err("the uncovered /view1 socket must fail the audit");
+    let message = err.to_string();
+    assert!(message.contains("/view1/sock"), "{message}");
+    assert!(
+        message.contains(&socket_path.display().to_string()),
+        "{message}"
+    );
+
+    drop(listener);
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Build a GateBuild-kind profile literal with the R5 strict socket mask on.
+/// Unlike [`SandboxProfile::gate_build`] this uses exactly the supplied mounts
+/// (no implicit FHS/home/PATH construction), which lets the R5 tests place
+/// fixtures under their own scratch roots.
+fn r5_gate_profile(name: &str, mounts: Vec<MountSpec>) -> SandboxProfile {
+    SandboxProfile {
+        kind: SandboxKind::GateBuild,
+        name: name.to_string(),
+        workdir: None,
+        mounts,
+        env: EnvPolicy::default(),
+        isolation: r4_isolation(true, NetworkPolicy::LoopbackOnly),
+        limits: ResourceLimits::default(),
+        command: vec!["/bin/true".to_string()],
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)] // one matrix covering all four AuditedSourceKind classifications
+fn r5_p1_4_audited_source_kind_matrix_classifies_all_four() {
+    // Codex R5 P1-4: every non-exempt generic bind gets a rich record with
+    // the correct AuditedSourceKind (Missing / RegularFile / Directory /
+    // SymlinkToDir), kernel identity, order-aware shield roots, and approved
+    // root; launch verification dispatches on the kind.
+    use std::os::unix::fs::MetadataExt;
+
+    let root = r2_scratch("r5-p1-4-matrix");
+    let shield_dst = root.join("r5-matrix-shield");
+    std::fs::create_dir_all(&shield_dst).expect("shield dir");
+    let missing_src = root.join("never-exists-yet");
+    let file_src = root.join("notes.txt");
+    std::fs::write(&file_src, b"matrix regular file\n").expect("write notes");
+    std::fs::set_permissions(&file_src, PermissionsExt::from_mode(0o644)).unwrap();
+    let dir_src = root.join("realdir");
+    std::fs::create_dir_all(dir_src.join("inside")).expect("real dir tree");
+    std::fs::write(dir_src.join("inside/keep.txt"), b"keep").unwrap();
+    let link_src = root.join("link-to-dir");
+    std::os::unix::fs::symlink("realdir", &link_src).expect("relative symlink to dir");
+
+    let profile = r4_engine_profile(
+        "r5-p1-4-kind-matrix",
+        vec![
+            MountSpec::Tmpfs {
+                dst: shield_dst.clone(),
+                size_bytes: None,
+            },
+            MountSpec::RoBindTry {
+                src: missing_src.clone(),
+                dst: PathBuf::from("/r5-missing"),
+            },
+            MountSpec::RoBind {
+                src: file_src.clone(),
+                dst: PathBuf::from("/r5-file"),
+            },
+            MountSpec::RoBind {
+                src: dir_src.clone(),
+                dst: PathBuf::from("/r5-dir"),
+            },
+            MountSpec::RoBind {
+                src: link_src.clone(),
+                dst: PathBuf::from("/r5-link"),
+            },
+        ],
+        r4_isolation(true, NetworkPolicy::LoopbackOnly),
+    );
+    let plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("the four-class matrix profile plans");
+    assert_eq!(plan.audited_dirs.len(), 4, "{:?}", plan.audited_dirs);
+
+    let by_dst = |dst: &str| {
+        plan.audited_dirs
+            .iter()
+            .find(|d| d.dst == Path::new(dst))
+            .unwrap_or_else(|| panic!("record for {dst} in {:?}", plan.audited_dirs))
+    };
+    let expected_shield = normalize_abs_path(&shield_dst).unwrap();
+    for dst in ["/r5-missing", "/r5-file", "/r5-dir", "/r5-link"] {
+        let record = by_dst(dst);
+        assert_eq!(
+            record.shield_roots,
+            vec![expected_shield.clone()],
+            "shield_roots must carry the earlier Tmpfs for {dst}"
+        );
+        assert!(
+            !record.is_gate,
+            "Engine profile records are not gate records"
+        );
+    }
+
+    let missing = by_dst("/r5-missing");
+    assert_eq!(missing.kind, AuditedSourceKind::Missing);
+    assert_eq!((missing.dev, missing.ino), (0, 0));
+
+    let file_meta = std::fs::symlink_metadata(&file_src).unwrap();
+    let file_record = by_dst("/r5-file");
+    assert_eq!(
+        file_record.kind,
+        AuditedSourceKind::RegularFile {
+            dev: file_meta.dev(),
+            ino: file_meta.ino(),
+        }
+    );
+    assert_eq!(file_record.dev, file_meta.dev());
+    assert_eq!(file_record.ino, file_meta.ino());
+    assert_eq!(file_record.approved_root, None);
+
+    let dir_meta = std::fs::symlink_metadata(&dir_src).unwrap();
+    let dir_record = by_dst("/r5-dir");
+    assert_eq!(
+        dir_record.kind,
+        AuditedSourceKind::Directory {
+            dev: dir_meta.dev(),
+            ino: dir_meta.ino(),
+        }
+    );
+    assert_eq!(
+        dir_record.approved_root,
+        Some(std::fs::canonicalize(&dir_src).unwrap())
+    );
+
+    let link_target_meta = std::fs::metadata(&link_src).unwrap();
+    let link_record = by_dst("/r5-link");
+    assert_eq!(
+        link_record.kind,
+        AuditedSourceKind::SymlinkToDir {
+            link_target: PathBuf::from("realdir"),
+            target_dev: link_target_meta.dev(),
+            target_ino: link_target_meta.ino(),
+        }
+    );
+    assert_eq!(
+        link_record.approved_root,
+        Some(std::fs::canonicalize(&dir_src).unwrap()),
+        "SymlinkToDir approved root is the followed canonical target"
+    );
+
+    plan.verify_pinned_mounts()
+        .expect("all four classifications verify while fixtures are unchanged");
+
+    // A Missing source that reappears after planning must fail closed.
+    std::fs::write(&missing_src, b"now I exist\n").expect("materialize missing source");
+    let err = plan
+        .verify_pinned_mounts()
+        .expect_err("reappeared Missing source must refuse launch");
+    assert!(
+        err.to_string()
+            .contains("was missing at planning but now exists"),
+        "{err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_4_regular_file_inode_swap_detected_at_verify() {
+    // Codex R5 P1-4: a RegularFile record pins (dev, ino); renaming the
+    // planned inode aside and writing a same-name replacement must be caught
+    // at launch verification even though the path and mode look identical.
+    use std::os::unix::fs::MetadataExt;
+
+    let root = r2_scratch("r5-p1-4-file-swap");
+    let file = root.join("notes.txt");
+    std::fs::write(&file, b"original inode content\n").unwrap();
+    let original_meta = std::fs::symlink_metadata(&file).unwrap();
+
+    let profile = r4_engine_profile(
+        "r5-p1-4-file-swap",
+        vec![
+            MountSpec::RoBind {
+                src: file.clone(),
+                dst: PathBuf::from("/r5-swap-file"),
+            },
+            MountSpec::Tmpfs {
+                dst: root.join("writable"),
+                size_bytes: None,
+            },
+        ],
+        r4_isolation(true, NetworkPolicy::LoopbackOnly),
+    );
+    let plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("file bind plans");
+    assert_eq!(plan.audited_dirs.len(), 1);
+    assert!(matches!(
+        plan.audited_dirs[0].kind,
+        AuditedSourceKind::RegularFile { .. }
+    ));
+    plan.verify_pinned_mounts().expect("original file verifies");
+
+    std::fs::rename(&file, root.join("notes.old")).expect("move planned inode aside");
+    std::fs::write(&file, b"replacement inode content\n").expect("write replacement");
+    let replacement_meta = std::fs::symlink_metadata(&file).unwrap();
+    assert_ne!(
+        replacement_meta.ino(),
+        original_meta.ino(),
+        "the replacement must really be a different inode for this test"
+    );
+
+    let err = plan
+        .verify_pinned_mounts()
+        .expect_err("inode-swapped regular file must be rejected");
+    let message = err.to_string();
+    assert!(
+        message.contains("identity changed since planning"),
+        "{message}"
+    );
+    assert!(message.contains("notes.txt"), "{message}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_4_hand_built_gate_regular_pgpass_record_refuses_verify() {
+    // Codex R5 P1-4: a hand-built (or deserialized) gate RegularFile record
+    // whose pinned source is a credential leaf must be rejected by
+    // verify_pinned_mounts through the is_gate credential-name check, even
+    // though the kernel identity matches.
+    use std::os::unix::fs::MetadataExt;
+
+    let root = r2_scratch("r5-p1-4-pgpass-record");
+    let pgpass = root.join(".pgpass");
+    std::fs::write(&pgpass, "machine:5432:db:user:secret\n").unwrap();
+    let meta = std::fs::symlink_metadata(&pgpass).unwrap();
+
+    let record = AuditedDir {
+        src: pgpass.clone(),
+        dst: PathBuf::from("/home/owner/.pgpass"),
+        kind: AuditedSourceKind::RegularFile {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+        dev: meta.dev(),
+        ino: meta.ino(),
+        is_gate: true,
+        known_sockets: Vec::new(),
+        shield_roots: Vec::new(),
+        approved_root: None,
+    };
+    let plan = spawn_sandbox::ExecutionPlan {
+        program: PathBuf::from("/usr/bin/bwrap"),
+        argv: Vec::new(),
+        env: BTreeMap::new(),
+        workdir: None,
+        cgroup: None,
+        notes: Vec::new(),
+        pinned_mounts: Vec::new(),
+        audited_dirs: vec![record],
+    };
+    let err = plan
+        .verify_pinned_mounts()
+        .expect_err("a gate .pgpass regular-file record must refuse launch");
+    let message = err.to_string();
+    assert!(message.contains(".pgpass"), "{message}");
+    assert!(message.contains("credential"), "{message}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_4_gate_shield_roots_threaded_to_launch_rescan_escape_rejected() {
+    // Codex R5 P1-4: the shield_roots captured at plan time on the record
+    // must reach the launch credential re-scan. A clean gate tree plans and
+    // verifies; planting a symlink that escapes the approved tree into an
+    // earlier Tmpfs shield host root after planning must fail verify with the
+    // protected-root escape diagnostic.
+    let root = r2_scratch("r5-p1-4-shield-thread");
+    let shield = root.join("r5-shield-root");
+    std::fs::create_dir_all(&shield).expect("shield host root");
+    let tree = root.join("tree");
+    std::fs::create_dir_all(&tree).expect("approved gate tree");
+
+    let profile = r5_gate_profile(
+        "r5-p1-4-shield-thread",
+        vec![
+            MountSpec::Tmpfs {
+                dst: shield.clone(),
+                size_bytes: None,
+            },
+            MountSpec::RoBind {
+                src: tree.clone(),
+                dst: PathBuf::from("/r5-gate-tree"),
+            },
+        ],
+    );
+    let plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("clean gate tree with an earlier shield plans");
+    assert_eq!(plan.audited_dirs.len(), 1);
+    let record = &plan.audited_dirs[0];
+    assert!(record.is_gate);
+    assert_eq!(
+        record.shield_roots,
+        vec![normalize_abs_path(&shield).unwrap()]
+    );
+    assert_eq!(
+        record.approved_root,
+        Some(std::fs::canonicalize(&tree).unwrap())
+    );
+    plan.verify_pinned_mounts()
+        .expect("the clean tree passes the launch re-scan");
+
+    std::os::unix::fs::symlink("../r5-shield-root", tree.join("escape"))
+        .expect("plant escaping symlink after planning");
+    let err = plan
+        .verify_pinned_mounts()
+        .expect_err("the planted escape through the threaded shield must fail");
+    let message = err.to_string();
+    assert!(message.contains("escapes into protected root"), "{message}");
+    assert!(message.contains("r5-shield-root"), "{message}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_4_symlink_to_dir_retarget_detected_at_verify() {
+    use std::os::unix::fs::MetadataExt;
+
+    // Codex R5 P1-4: a SymlinkToDir record pins the exact raw read_link
+    // spelling; repointing the link at a different directory after planning
+    // must be rejected before the followed-target identity is even compared.
+    let root = r2_scratch("r5-p1-4-link-retarget");
+    let dir1 = root.join("dir1");
+    let dir2 = root.join("dir2");
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+    let link = root.join("link-to-dir");
+    std::os::unix::fs::symlink("dir1", &link).unwrap();
+
+    let profile = r4_engine_profile(
+        "r5-p1-4-retarget",
+        vec![
+            MountSpec::RoBind {
+                src: link.clone(),
+                dst: PathBuf::from("/r5-link"),
+            },
+            MountSpec::Tmpfs {
+                dst: root.join("writable"),
+                size_bytes: None,
+            },
+        ],
+        r4_isolation(true, NetworkPolicy::LoopbackOnly),
+    );
+    let plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("symlink-to-dir plans");
+    assert_eq!(plan.audited_dirs.len(), 1);
+    match &plan.audited_dirs[0].kind {
+        AuditedSourceKind::SymlinkToDir {
+            link_target,
+            target_dev,
+            target_ino,
+        } => {
+            assert_eq!(link_target, &PathBuf::from("dir1"));
+            let meta = std::fs::metadata(&dir1).unwrap();
+            assert_eq!(*target_dev, meta.dev());
+            assert_eq!(*target_ino, meta.ino());
+        }
+        other => panic!("expected SymlinkToDir record, got {other:?}"),
+    }
+    plan.verify_pinned_mounts()
+        .expect("unchanged symlink-to-dir verifies");
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("dir2", &link).unwrap();
+    let err = plan
+        .verify_pinned_mounts()
+        .expect_err("retargeted symlink must be rejected");
+    assert!(
+        err.to_string().contains("target changed since planning"),
+        "{}",
+        err
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_5_relocated_fhs_style_bind_with_pgpass_rejected() {
+    // Codex R5 P1-5: a relocated read-only bind of a scratch "etc-copy" tree
+    // (src != dst, and the source is not one of the eight canonical FHS
+    // roots) must run the FULL gate credential audit even though its
+    // destination name looks FHS-like. A `.pgpass` inside must reject plan.
+    let root = r2_scratch("r5-p1-5-etc-copy");
+    let etc_copy = root.join("etc-copy");
+    std::fs::create_dir_all(&etc_copy).expect("etc-copy tree");
+    std::fs::write(etc_copy.join(".pgpass"), "machine:5432:db:user:pw\n").unwrap();
+
+    let profile = r5_gate_profile(
+        "r5-p1-5-relocated-etc",
+        vec![
+            MountSpec::RoBind {
+                src: etc_copy.clone(),
+                dst: PathBuf::from("/etc-copy"),
+            },
+            MountSpec::Tmpfs {
+                dst: root.join("writable"),
+                size_bytes: None,
+            },
+        ],
+    );
+    let err = BwrapBackend::default()
+        .plan(&profile)
+        .expect_err("relocated FHS-style bind carrying .pgpass must be audited and rejected");
+    let message = err.to_string();
+    assert!(message.contains(".pgpass"), "{message}");
+    assert!(
+        matches!(
+            err,
+            SandboxError::InvalidPath { .. } | SandboxError::BackendValidation(_)
+        ),
+        "{err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_5_rwbind_scratch_tree_with_pgpass_rejected() {
+    // Codex R5 P1-5: a RwBind of an arbitrary scratch tree is never exempt
+    // (the old predicate only looked at the source FHS component and would
+    // have exempted a RwBind of /etc); a credential leaf inside rejects.
+    let root = r2_scratch("r5-p1-5-rw-tree");
+    let tree = root.join("tree");
+    std::fs::create_dir_all(&tree).expect("rw tree");
+    std::fs::write(tree.join("id_rsa"), b"-----PRIVATE KEY-----").unwrap();
+
+    let profile = r5_gate_profile(
+        "r5-p1-5-rw-pgpass",
+        vec![
+            MountSpec::RwBind {
+                src: tree.clone(),
+                dst: PathBuf::from("/r5-rw-tree"),
+            },
+            MountSpec::Tmpfs {
+                dst: root.join("writable"),
+                size_bytes: None,
+            },
+        ],
+    );
+    let err = BwrapBackend::default()
+        .plan(&profile)
+        .expect_err("RwBind tree carrying id_rsa must be rejected");
+    assert!(err.to_string().contains("id_rsa"), "{}", err);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_5_canonical_same_path_etc_robind_try_is_the_only_exempt_shape() {
+    // Codex R5 P1-5 positive: the narrow exemption is exactly
+    // RoBind/RoBindTry with normalized src == dst equal to one of the eight
+    // FHS roots. The canonical same-path `/etc` RoBindTry plans and produces
+    // NO AuditedDir record (the FHS root is still socket-walked but not
+    // launch-recorded); the `--ro-bind-try /etc /etc` words are emitted.
+    let root = r2_scratch("r5-p1-5-etc-exempt");
+    let profile = r5_gate_profile(
+        "r5-p1-5-canonical-etc",
+        vec![
+            MountSpec::RoBindTry {
+                src: PathBuf::from("/etc"),
+                dst: PathBuf::from("/etc"),
+            },
+            MountSpec::Tmpfs {
+                dst: root.join("writable"),
+                size_bytes: None,
+            },
+        ],
+    );
+    let plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("canonical same-path /etc RoBindTry is the narrow exempt shape");
+    assert!(
+        pair_index(&plan.argv, "--ro-bind-try", "/etc").is_some(),
+        "the /etc try-bind words must be emitted: {:?}",
+        plan.argv
+    );
+    assert!(
+        !plan.audited_dirs.iter().any(|d| d.dst == Path::new("/etc")),
+        "the exempt FHS root must not get a launch record: {:?}",
+        plan.audited_dirs
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_6_plan_emits_expand_environment_flag_immediately_after_scope_per_probe() {
+    // Codex R5 P1-6 integration: with a cgroup limit the plan is wrapped in
+    // `systemd-run --user --scope`; `--expand-environment=no` must be the
+    // very next token after `--scope` iff the host systemd-run is major >= 254
+    // (the planner probes `<program> --version` and caches the answer). On
+    // the n252 verification host systemd is 241, so the flag must be absent.
+    let root = r2_scratch("r5-p1-6-expand");
+    let version_output = std::process::Command::new("systemd-run")
+        .arg("--version")
+        .output();
+    let host_major = version_output.as_ref().ok().and_then(|output| {
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let token = text.lines().next()?.split_whitespace().nth(1)?;
+        token.split('.').next()?.parse::<u32>().ok()
+    });
+    eprintln!("R5_P1_6_HOST_SYSTEMD_RUN_MAJOR={host_major:?}");
+    let expand_supported = host_major.is_some_and(|major| major >= 254);
+
+    let plan = BwrapBackend::default()
+        .plan(&r4_systemd_profile(&root, EnvPolicy::default(), true))
+        .expect("a pids limit compiles the systemd-run scope wrapper");
+    assert_eq!(plan.program, PathBuf::from("systemd-run"));
+    let scope_pos = plan
+        .argv
+        .iter()
+        .position(|arg| arg == OsStr::new("--scope"))
+        .expect("--scope word present");
+    let after_scope = &plan.argv[scope_pos + 1..];
+    if expand_supported {
+        assert_eq!(
+            after_scope.first().map(OsString::as_os_str),
+            Some(OsStr::new("--expand-environment=no")),
+            "new systemd must emit the expand flag immediately after --scope: {:?}",
+            plan.argv
+        );
+        assert_eq!(
+            after_scope.get(1).map(OsString::as_os_str),
+            Some(OsStr::new("--unit"))
+        );
+    } else {
+        assert_eq!(
+            after_scope.first().map(OsString::as_os_str),
+            Some(OsStr::new("--unit")),
+            "systemd {host_major:?} (<254) must omit --expand-environment=no: {:?}",
+            plan.argv
+        );
+        assert!(
+            !plan
+                .argv
+                .iter()
+                .any(|arg| arg == OsStr::new("--expand-environment=no")),
+            "old systemd must not receive the unknown flag: {:?}",
+            plan.argv
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p2_1_cgroup_plan_unsets_every_outer_env_key_sorted_including_path() {
+    // Codex R5 P2-1: the auto-unset block iterates ALL plan_env keys (the
+    // validated outer systemd-run environment), not just the two D-Bus keys.
+    // The R4 hardcoded block leaked the launcher PATH into the inner bwrap
+    // workload. BTreeMap iteration makes the unset pairs sorted.
+    let root = r2_scratch("r5-p2-1-unset-all");
+    let user_env = r4_systemd_user_env();
+    let backend = BwrapBackend::default().with_systemd_user_env(user_env.clone());
+    let plan = backend
+        .plan(&r4_systemd_profile(&root, EnvPolicy::default(), true))
+        .expect("cgroup wrapper plan");
+
+    for key in user_env.keys() {
+        assert!(
+            pair_index(&plan.argv, "--unsetenv", key).is_some(),
+            "every outer plan_env key `{key}` must be stripped from the inner workload: {:?}",
+            plan.argv
+        );
+    }
+    // Sorted emission order: DBUS_SESSION_BUS_ADDRESS < PATH < XDG_RUNTIME_DIR.
+    let pair_pos = |key: &str| -> usize {
+        plan.argv
+            .windows(2)
+            .position(|w| w[0] == OsStr::new("--unsetenv") && w[1] == OsStr::new(key))
+            .unwrap_or_else(|| panic!("--unsetenv {key} missing"))
+    };
+    let pos_dbus = pair_pos("DBUS_SESSION_BUS_ADDRESS");
+    let pos_path = pair_pos("PATH");
+    let pos_xdg = pair_pos("XDG_RUNTIME_DIR");
+    assert!(
+        pos_dbus < pos_path && pos_path < pos_xdg,
+        "unset pairs must be sorted"
+    );
+
+    // An explicit inner PATH --setenv suppresses the automatic PATH unset
+    // (the generic skip condition for profile.env.vars).
+    let mut env = EnvPolicy::default();
+    env.vars.insert(
+        "PATH".to_string(),
+        OsString::from("/r5-explicit-bin:/usr/bin:/bin"),
+    );
+    let plan2 = backend
+        .plan(&r4_systemd_profile(&root, env, true))
+        .expect("cgroup plan with explicit PATH");
+    assert!(
+        triple_index(
+            &plan2.argv,
+            "--setenv",
+            "PATH",
+            "/r5-explicit-bin:/usr/bin:/bin"
+        )
+        .is_some(),
+        "explicit PATH must be emitted: {:?}",
+        plan2.argv
+    );
+    assert!(
+        pair_index(&plan2.argv, "--unsetenv", "PATH").is_none(),
+        "an explicitly set key must not also be auto-unset: {:?}",
+        plan2.argv
+    );
+    assert!(
+        pair_index(&plan2.argv, "--unsetenv", "XDG_RUNTIME_DIR").is_some(),
+        "the other outer keys are still auto-unset: {:?}",
+        plan2.argv
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn r5_p2_2_unique_scope_names_distinct_sanitized_and_wired_into_plans() {
+    // Codex R5 P2-2: concurrent limited launches sharing a profile name must
+    // not collide on `systemd-run --unit`; unique_scope_name sanitizes the
+    // base, caps it, and appends pid + process-wide atomic sequence.
+    let name_a = spawn_sandbox::unique_scope_name("r5 p2-2/scope.name:ok");
+    let name_b = spawn_sandbox::unique_scope_name("r5 p2-2/scope.name:ok");
+    assert_ne!(name_a, name_b, "two compilations must yield distinct units");
+    let pid = std::process::id();
+    assert!(
+        name_a.starts_with("r5_p2-2_scope.name:ok-"),
+        "sanitization must replace spaces/slashes with '_': {name_a}"
+    );
+    assert!(
+        name_a.contains(&format!("-{pid}-")),
+        "the unit name must carry the pid: {name_a}"
+    );
+    // 64-char capped base + '-' + pid (≤10 digits) + '-' + seq (≤20 digits).
+    assert!(
+        name_a.len() <= 64 + 1 + 10 + 1 + 20,
+        "name too long: {name_a}"
+    );
+    let spaces = spawn_sandbox::unique_scope_name("   ");
+    assert!(
+        spaces.starts_with("___-"),
+        "whitespace must sanitize to underscores: {spaces}"
+    );
+    let fallback = spawn_sandbox::unique_scope_name("");
+    assert!(
+        fallback.starts_with("spawn-scope-"),
+        "an empty base gets the fallback prefix: {fallback}"
+    );
+
+    // Plan wiring: two successive plans with the SAME profile name carry
+    // distinct --unit values.
+    let root = r2_scratch("r5-p2-2-units");
+    let plan1 = BwrapBackend::default()
+        .plan(&r4_systemd_profile(&root, EnvPolicy::default(), true))
+        .expect("first cgroup plan");
+    let plan2 = BwrapBackend::default()
+        .plan(&r4_systemd_profile(&root, EnvPolicy::default(), true))
+        .expect("second cgroup plan");
+    let unit_of = |plan: &spawn_sandbox::ExecutionPlan| -> String {
+        let pos = plan
+            .argv
+            .iter()
+            .position(|a| a == OsStr::new("--unit"))
+            .expect("--unit present");
+        plan.argv[pos + 1].to_string_lossy().into_owned()
+    };
+    let unit1 = unit_of(&plan1);
+    let unit2 = unit_of(&plan2);
+    assert_ne!(
+        unit1, unit2,
+        "concurrent-equivalent plans must use distinct units"
+    );
+    assert!(unit1.contains(&format!("-{pid}-")), "{unit1}");
+    assert!(unit2.contains(&format!("-{pid}-")), "{unit2}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p2_3_mask_mode_04444_rejected_at_plan_with_full_mode_diagnostic() {
+    // Codex R5 P2-3: planning validates the FULL permission mask
+    // (`mode & 0o7777 == 0o444`), so a 0o4444 file (setuid bit + 0444) is
+    // rejected with the rendered `4444` mode instead of being truncated to
+    // the low nine bits and accepted as 0444.
+    let root = r2_scratch("r5-p2-3-mode-4444");
+    let mask = root.join("mask-4444");
+    std::fs::File::create(&mask).expect("create empty mask");
+    std::fs::set_permissions(&mask, PermissionsExt::from_mode(0o4444))
+        .expect("chmod 04444 (setuid + read-only)");
+    let _restore = R4RestoreMode {
+        path: mask.clone(),
+        mode: 0o644,
+    };
+
+    let profile = r4_engine_profile(
+        "r5-p2-3-mode-4444",
+        vec![
+            MountSpec::MaskFile {
+                empty_file: mask.clone(),
+                dst: PathBuf::from("/r5-mask"),
+            },
+            MountSpec::Tmpfs {
+                dst: root.join("writable"),
+                size_bytes: None,
+            },
+        ],
+        r4_isolation(false, NetworkPolicy::LoopbackOnly),
+    );
+    let err = BwrapBackend::default()
+        .plan(&profile)
+        .expect_err("a 0o4444 mask must be rejected by the full-mask check");
+    let message = err.to_string();
+    assert!(matches!(err, SandboxError::InvalidPath { .. }), "{err:?}");
+    assert!(
+        message.contains("4444"),
+        "diagnostic must render the full mode: {message}"
+    );
+    assert!(
+        message.contains("0o444"),
+        "diagnostic must state the required mode: {message}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p2_3_hand_built_pin_truncated_mode_fails_full_identity_compare() {
+    // Codex R5 P2-3 launch-side guard: verify_pinned_mounts_list compares the
+    // FULL metadata.mode() against pin.mode (file-type bits included). A pin
+    // carrying the pre-R5 truncated spelling `0o444` for a real `0o100444`
+    // regular file must fail identity; the correctly captured full mode must
+    // pass the identity and empty-0444 contract checks.
+    use std::os::unix::fs::MetadataExt;
+
+    let mask = TempMaskFile::new();
+    let meta = std::fs::symlink_metadata(mask.path()).expect("mask metadata");
+    assert_eq!(meta.mode() & 0o7777, 0o444);
+
+    let truncated = PinnedMount {
+        kind: PinnedMountKind::MaskFile,
+        src: mask.path().to_path_buf(),
+        dst: PathBuf::from("/mask"),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        uid: meta.uid(),
+        mode: meta.mode() & 0o777,
+    };
+    let err = verify_pinned_mounts_list(&[truncated])
+        .expect_err("a truncated mode pin must mismatch the full kernel mode");
+    assert!(
+        err.to_string().contains("identity changed since planning"),
+        "{}",
+        err
+    );
+
+    let full = PinnedMount {
+        mode: meta.mode(),
+        ..PinnedMount {
+            kind: PinnedMountKind::MaskFile,
+            src: mask.path().to_path_buf(),
+            dst: PathBuf::from("/mask"),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            uid: meta.uid(),
+            mode: 0,
+        }
+    };
+    verify_pinned_mounts_list(&[full]).expect("a pin with the exact full captured mode verifies");
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p2_4_internal_symlink_staying_inside_approved_root_accepted() {
+    // Codex R5 P2-4 positive: a relative symlink inside the approved bind
+    // root that resolves to another directory WITHIN that root (ws/link ->
+    // ws/subdir) must be accepted at plan time and re-verified at launch; the
+    // approved_root containment carve-out prevents the /tmp protected-root
+    // overlap rule from rejecting a safe internal link.
+    let root = r2_scratch("r5-p2-4-internal-ok");
+    let ws = root.join("ws");
+    std::fs::create_dir_all(ws.join("subdir")).expect("ws/subdir");
+    std::fs::write(ws.join("subdir/keep.txt"), b"inside\n").unwrap();
+    std::os::unix::fs::symlink("subdir", ws.join("link")).expect("internal relative link");
+
+    let profile = r5_gate_profile(
+        "r5-p2-4-internal",
+        vec![
+            MountSpec::RoBind {
+                src: ws.clone(),
+                dst: PathBuf::from("/r5-ws"),
+            },
+            MountSpec::Tmpfs {
+                dst: root.join("writable"),
+                size_bytes: None,
+            },
+        ],
+    );
+    let plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("an internal symlink contained in the approved root must plan");
+    assert_eq!(plan.audited_dirs.len(), 1);
+    assert_eq!(
+        plan.audited_dirs[0].approved_root,
+        Some(std::fs::canonicalize(&ws).unwrap())
+    );
+    plan.verify_pinned_mounts()
+        .expect("the internal symlink still passes launch re-verification");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p2_4_symlink_escaping_approved_root_into_tmp_rejected_at_plan() {
+    // Codex R5 P2-4 negative: a symlink inside the approved tree that points
+    // at a sibling OUTSIDE the approved root (and therefore under the
+    // protected /tmp runtime shield) must still be rejected.
+    let root = r2_scratch("r5-p2-4-escape");
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).expect("ws");
+    let sibling = root.join("sibling");
+    std::fs::create_dir_all(&sibling).expect("sibling outside approved ws");
+    std::os::unix::fs::symlink("../sibling", ws.join("escape")).expect("escaping relative link");
+
+    let profile = r5_gate_profile(
+        "r5-p2-4-escape",
+        vec![
+            MountSpec::RoBind {
+                src: ws.clone(),
+                dst: PathBuf::from("/r5-ws"),
+            },
+            MountSpec::Tmpfs {
+                dst: root.join("writable"),
+                size_bytes: None,
+            },
+        ],
+    );
+    let err = BwrapBackend::default()
+        .plan(&profile)
+        .expect_err("a symlink escaping the approved root into a protected root must fail");
+    let message = err.to_string();
+    assert!(message.contains("escapes into protected root"), "{message}");
+    assert!(message.contains("sibling"), "{message}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p2_4_symlink_to_credential_basename_rejected_even_inside_approved() {
+    // Codex R5 P2-4: the approved-root carve-out only relaxes the
+    // protected-root overlap rule; a symlink whose target spells a forbidden
+    // credential entry (`.ssh/id_rsa`) is ALWAYS rejected, even when the link
+    // itself sits inside the approved tree and the target is dangling.
+    let root = r2_scratch("r5-p2-4-cred-link");
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).expect("ws");
+    std::os::unix::fs::symlink(".ssh/id_rsa", ws.join("link-to-key"))
+        .expect("credential-named dangling link");
+
+    let profile = r5_gate_profile(
+        "r5-p2-4-cred-link",
+        vec![
+            MountSpec::RoBind {
+                src: ws.clone(),
+                dst: PathBuf::from("/r5-ws"),
+            },
+            MountSpec::Tmpfs {
+                dst: root.join("writable"),
+                size_bytes: None,
+            },
+        ],
+    );
+    let err = BwrapBackend::default()
+        .plan(&profile)
+        .expect_err("a symlink targeting id_rsa must be rejected regardless of containment");
+    let message = err.to_string();
+    assert!(message.contains("denied credential entry"), "{message}");
+    assert!(message.contains("id_rsa"), "{message}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p2_5_approved_cargo_bin_stub_leads_path_and_resolves_bare_cargo() {
+    // Codex R5 P2-5 flagship: a real scratch HOME with an approved
+    // `.cargo/bin` directory containing an executable `cargo` stub is accepted
+    // by `SandboxProfile::gate_build`; the deterministic PATH puts that bin
+    // directory FIRST (before the system fallbacks), the plan carries it as
+    // `--setenv PATH`, and a bare `cargo` resolved with that PATH executes
+    // the stub (proving rustup-only hosts can resolve cargo).
+    let root = r2_scratch("r5-p2-5-cargo-bin");
+    let home = root.join("home");
+    let cargo_bin = home.join(".cargo/bin");
+    std::fs::create_dir_all(&cargo_bin).expect(".cargo/bin");
+    let nonce = r5_nonce("p25cargo");
+    let stub = cargo_bin.join("cargo");
+    std::fs::write(&stub, format!("#!/bin/sh\necho R5_CARGO_STUB_{nonce}\n"))
+        .expect("write cargo stub");
+    std::fs::set_permissions(&stub, PermissionsExt::from_mode(0o755))
+        .expect("chmod cargo stub 0755");
+    let registry = home.join(".cargo/registry");
+    std::fs::create_dir_all(&registry).expect("cargo registry");
+    let rustup = root.join("rustup");
+    std::fs::create_dir_all(&rustup).expect("rustup home");
+    let tree = root.join("workspace");
+    std::fs::create_dir_all(&tree).expect("workspace tree");
+
+    let profile = SandboxProfile::gate_build(
+        &tree,
+        &home,
+        std::slice::from_ref(&cargo_bin),
+        &registry,
+        &rustup,
+        vec!["cargo".to_string(), "--version".to_string()],
+    )
+    .expect("gate_build accepts an approved .cargo/bin directory");
+
+    let path_value = profile
+        .env
+        .vars
+        .get("PATH")
+        .expect("gate_build emits a deterministic PATH")
+        .clone();
+    let path_str = path_value.to_string_lossy().into_owned();
+    let first_entry = path_str.split(':').next().unwrap_or("");
+    assert_eq!(
+        Path::new(first_entry),
+        cargo_bin,
+        "PATH must lead with the approved .cargo/bin: {path_str}"
+    );
+    assert!(
+        path_str.contains("/usr/local/bin:/usr/bin:/bin"),
+        "PATH must keep the system fallback suffix: {path_str}"
+    );
+    assert!(
+        profile.env.clear_env,
+        "gate_build still clears the inherited environment"
+    );
+
+    // Shell-level resolution with the emitted PATH: `command -v cargo` must
+    // name the approved stub and executing `cargo` must print the nonce.
+    // This is the core P2-5 proof and runs on the bare host without any FHS
+    // audit environment.
+    let resolution = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("command -v cargo && cargo")
+        .env("PATH", &path_value)
+        .output()
+        .expect("spawn the PATH resolution probe");
+    let stdout = String::from_utf8_lossy(&resolution.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&resolution.stderr).into_owned();
+    eprintln!("R5_P2_5_RESOLUTION_STDOUT={stdout:?} STDERR={stderr:?}");
+    assert!(
+        resolution.status.success(),
+        "bare cargo resolution/execution must succeed: {stderr}"
+    );
+    let resolved_path = stdout.lines().next().unwrap_or("");
+    assert_eq!(
+        Path::new(resolved_path),
+        stub,
+        "bare `cargo` must resolve to the approved .cargo/bin stub, got {resolved_path}"
+    );
+    assert!(
+        stdout.contains(&format!("R5_CARGO_STUB_{nonce}")),
+        "the resolved cargo must be the R5 stub: {stdout}"
+    );
+
+    // The OsString PATH reaches the bwrap argv as a --setenv triple. The full
+    // gate profile walks the canonical FHS roots for socket/credential audits;
+    // on hosts with restrictive monitoring dirs this plan is run under the
+    // R4 faithful rootless runner (which shields those paths).
+    let plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("the real gate_build profile plans through the FHS/socket audits");
+    assert!(
+        plan.argv.windows(3).any(|w| {
+            w[0] == OsStr::new("--setenv")
+                && w[1] == OsStr::new("PATH")
+                && w[2].as_os_str() == path_value.as_os_str()
+        }),
+        "the exact PATH OsString must be emitted as --setenv PATH: {:?}",
+        plan.argv
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p2_5_cargo_credentials_toml_approved_is_rejected() {
+    // Codex R5 P2-5: the `.cargo/bin` carve-out must NOT extend to
+    // `.cargo/credentials.toml`; approving that file fails the gate build
+    // validation with the credential path in the diagnostic.
+    let root = r2_scratch("r5-p2-5-cred-toml");
+    let home = root.join("home");
+    let cargo_dir = home.join(".cargo");
+    std::fs::create_dir_all(cargo_dir.join("bin")).expect(".cargo/bin");
+    let cred = cargo_dir.join("credentials.toml");
+    std::fs::write(&cred, "[registry]\ntoken = \"secret\"\n").unwrap();
+    let registry = cargo_dir.join("registry");
+    std::fs::create_dir_all(&registry).expect("registry");
+    let rustup = root.join("rustup");
+    std::fs::create_dir_all(&rustup).expect("rustup");
+    let tree = root.join("ws");
+    std::fs::create_dir_all(&tree).expect("workspace");
+
+    let err = SandboxProfile::gate_build(
+        &tree,
+        &home,
+        std::slice::from_ref(&cred),
+        &registry,
+        &rustup,
+        vec!["cargo".to_string()],
+    )
+    .expect_err("approving .cargo/credentials.toml must be rejected");
+    let message = err.to_string();
+    assert!(message.contains("credentials.toml"), "{message}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p2_5_cargo_root_dir_approved_is_rejected() {
+    // Codex R5 P2-5: approving the `.cargo` root itself (which contains the
+    // credential store) stays denied even though its `bin` and `registry`
+    // children are carved out.
+    let root = r2_scratch("r5-p2-5-cargo-root");
+    let home = root.join("home");
+    let cargo_root = home.join(".cargo");
+    std::fs::create_dir_all(cargo_root.join("bin")).expect(".cargo");
+    std::fs::write(cargo_root.join("credentials"), b"token\n").unwrap();
+    let registry = cargo_root.join("registry");
+    std::fs::create_dir_all(&registry).expect("registry");
+    let rustup = root.join("rustup");
+    std::fs::create_dir_all(&rustup).expect("rustup");
+    let tree = root.join("ws");
+    std::fs::create_dir_all(&tree).expect("workspace");
+
+    let err = SandboxProfile::gate_build(
+        &tree,
+        &home,
+        std::slice::from_ref(&cargo_root),
+        &registry,
+        &rustup,
+        vec!["cargo".to_string()],
+    )
+    .expect_err("approving the .cargo root must be rejected");
+    let message = err.to_string();
+    assert!(message.contains(".cargo"), "{message}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p2_5_cargo_bin_dir_containing_credentials_file_approved_is_rejected() {
+    // Codex R5 P2-5: `.cargo/bin` is an allowed toolchain directory, but the
+    // recursive credential scan still applies to its contents; a
+    // `.cargo/bin/credentials` leaf must reject the approval.
+    let root = r2_scratch("r5-p2-5-bin-creds");
+    let home = root.join("home");
+    let cargo_bin = home.join(".cargo/bin");
+    std::fs::create_dir_all(&cargo_bin).expect(".cargo/bin");
+    std::fs::write(cargo_bin.join("cargo"), b"#!/bin/sh\necho cargo\n").unwrap();
+    std::fs::write(cargo_bin.join("credentials"), b"registry-token\n").unwrap();
+    let registry = home.join(".cargo/registry");
+    std::fs::create_dir_all(&registry).expect("registry");
+    let rustup = root.join("rustup");
+    std::fs::create_dir_all(&rustup).expect("rustup");
+    let tree = root.join("ws");
+    std::fs::create_dir_all(&tree).expect("workspace");
+
+    let err = SandboxProfile::gate_build(
+        &tree,
+        &home,
+        std::slice::from_ref(&cargo_bin),
+        &registry,
+        &rustup,
+        vec!["cargo".to_string()],
+    )
+    .expect_err("a .cargo/bin tree containing a credentials file must be rejected");
+    let message = err.to_string();
+    assert!(message.contains("credentials"), "{message}");
     let _ = std::fs::remove_dir_all(&root);
 }

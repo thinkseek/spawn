@@ -1,8 +1,45 @@
 //! Cgroups v2 resource limits and delegation plans (`#388` / objective 029).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
 
 use crate::backend::SandboxError;
+
+/// Process-wide sequence counter making transient systemd scope unit names
+/// unique across repeated compilations of the same profile name (Codex R5
+/// P2-2).
+static SCOPE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Build a unique, systemd-unit-safe transient scope name from `base`.
+///
+/// Characters outside the systemd unit safe alphabet
+/// `[A-Za-z0-9._:-]` are replaced with `_`; the base is truncated to 64
+/// Unicode characters on a char boundary (never splitting a multi-byte
+/// character); the returned name is `{sanitized}-{pid}-{sequence}` so two
+/// compilations in the same process (or concurrent processes) never request
+/// the same `systemd-run --unit` name. An empty sanitized base falls back to
+/// the `spawn-scope` prefix.
+pub fn unique_scope_name(base: &str) -> String {
+    let sanitized: String = base
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let prefix = if sanitized.is_empty() {
+        "spawn-scope"
+    } else {
+        sanitized.as_str()
+    };
+    let sequence = SCOPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{sequence}", std::process::id())
+}
 
 /// Resource limits enforced on a sandboxed workload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -157,7 +194,9 @@ impl ResourceLimits {
         }
 
         Ok(Some(CgroupV2Plan {
-            scope_name: scope_name.to_string(),
+            // R5 P2-2: unique per compilation so repeated/concurrent runs do
+            // not collide on a transient `systemd-run --unit` scope name.
+            scope_name: unique_scope_name(scope_name),
             properties,
             delegated: false,
             slice: self.cgroup_slice.clone(),
@@ -372,5 +411,75 @@ mod tests {
             .compile_cgroup_plan("spawn-gate-scenario")
             .expect_err("named delegation is unimplemented and must be rejected");
         assert!(matches!(err, SandboxError::UnsupportedOnHost(_)), "{err:?}");
+    }
+
+    #[test]
+    fn r5_p2_2_unique_scope_name_is_sanitized_capped_and_distinct() {
+        // Unsafe characters (spaces, slashes, punctuation outside the unit
+        // alphabet) become underscores; the safe prefix is preserved.
+        let name_a = super::unique_scope_name("r5 scope/name!");
+        assert!(
+            name_a.starts_with("r5_scope_name_-"),
+            "sanitized prefix expected, got {name_a:?}"
+        );
+        for ch in name_a.chars() {
+            assert!(
+                ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '-'),
+                "scope name contains unit-unsafe char {ch:?} in {name_a:?}"
+            );
+        }
+        // Two calls with the same base differ (pid is shared, seq advances).
+        let name_b = super::unique_scope_name("r5 scope/name!");
+        assert_ne!(name_a, name_b, "scope names must be unique per compilation");
+        // The suffix shape is `<sanitized>-<pid>-<seq>`; the pid segment is
+        // delimited by dashes on both sides.
+        let pid = std::process::id().to_string();
+        assert!(
+            name_a.contains(&format!("-{pid}-")),
+            "expected `-<pid>-<seq>` suffix in {name_a:?}"
+        );
+        let seq_part = name_a.rsplit('-').next().expect("seq component");
+        assert!(seq_part.chars().all(|c| c.is_ascii_digit()));
+
+        // A base longer than 64 chars is truncated on a char boundary; the
+        // full rendered name stays well under the systemd 256-char limit.
+        let long_base = "a".repeat(120);
+        let long_name = super::unique_scope_name(&long_base);
+        let prefix = long_name
+            .split('-')
+            .next()
+            .expect("sanitized prefix before first dash");
+        assert_eq!(prefix.chars().count(), 64, "base must cap at 64 chars");
+        assert!(long_name.chars().count() <= 64 + 1 + 10 + 1 + 20);
+
+        // Non-ASCII and unsafe bytes are sanitized without panicking and the
+        // char-boundary cap never splits a multibyte character.
+        let unicode_name = super::unique_scope_name("spawn-é—名前");
+        assert!(unicode_name.starts_with("spawn-"), "{unicode_name:?}");
+        assert!(
+            unicode_name.chars().all(|c| c.is_ascii()
+                && (c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))),
+            "non-ASCII base must be fully sanitized: {unicode_name:?}"
+        );
+
+        // compile_cgroup_plan wires the unique name into the plan.
+        let limits = super::ResourceLimits {
+            pids_max: Some(64),
+            ..super::ResourceLimits::default()
+        };
+        let plan = limits
+            .compile_cgroup_plan("r5-compile-base")
+            .expect("pids limit compiles a cgroup plan")
+            .expect("a limit yields Some(plan)");
+        assert!(
+            plan.scope_name.starts_with("r5-compile-base-"),
+            "{:?}",
+            plan.scope_name
+        );
+        let again = limits
+            .compile_cgroup_plan("r5-compile-base")
+            .expect("second compile")
+            .expect("second plan");
+        assert_ne!(plan.scope_name, again.scope_name);
     }
 }

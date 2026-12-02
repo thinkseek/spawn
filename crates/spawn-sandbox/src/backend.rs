@@ -1,8 +1,8 @@
 //! Sandbox backend abstraction, execution plans, and typed validation errors.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -80,23 +80,88 @@ pub struct PinnedMount {
     pub mode: u32,
 }
 
+/// Classification of a generic bind source captured while planning an
+/// [`ExecutionPlan`] (Codex R5 P1-4).
+///
+/// The launch re-verification in [`ExecutionPlan::verify_pinned_mounts`]
+/// dispatches on this kind so that missing sources, plain files, real
+/// directories, and symlinks-to-directories are each re-checked with the
+/// matching `stat`/`read_link`/rescan contract instead of assuming every
+/// audited source is a directory. The identity fields duplicate the
+/// top-level [`AuditedDir::dev`]/[`AuditedDir::ino`] for self-contained
+/// serialized records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditedSourceKind {
+    /// The source path did not exist at plan time (typically a
+    /// `RoBindTry`); launch verification requires it to still be absent.
+    Missing,
+    /// A non-symlink regular file (or a bind whose followed source is a
+    /// regular file) with its pinned kernel identity.
+    RegularFile {
+        /// `st_dev` of the file inode.
+        dev: u64,
+        /// `st_ino` of the file inode.
+        ino: u64,
+    },
+    /// A real, non-symlink directory with its pinned kernel identity.
+    Directory {
+        /// `st_dev` of the directory inode.
+        dev: u64,
+        /// `st_ino` of the directory inode.
+        ino: u64,
+    },
+    /// A symlink pointing at a directory.
+    ///
+    /// `link_target` is the exact `read_link` spelling recorded at plan
+    /// time; `target_dev`/`target_ino` are the FOLLOWED target directory
+    /// identity.
+    SymlinkToDir {
+        /// Raw symlink target string as returned by `read_link`.
+        link_target: PathBuf,
+        /// `st_dev` of the followed target directory.
+        target_dev: u64,
+        /// `st_ino` of the followed target directory.
+        target_ino: u64,
+    },
+}
+
+impl Default for AuditedSourceKind {
+    /// Older serialized records (pre-R5) only described directory trees;
+    /// their identity lives in the top-level [`AuditedDir::dev`]/[`AuditedDir::ino`].
+    fn default() -> Self {
+        Self::Directory { dev: 0, ino: 0 }
+    }
+}
+
 /// A mount tree whose directory identity and socket/credential contents were
 /// audited while planning and are re-checked immediately before launch.
 ///
-/// `BwrapBackend::plan` records one [`AuditedDir`] per real (non-FHS-root)
-/// generic bind source that participates in the socket-mask audit.
-/// [`ExecutionPlan::verify_pinned_mounts`] re-stats the directory identity and
-/// re-runs the credential/socket scans so a credential planted or a socket
-/// created after planning aborts the launch.
+/// `BwrapBackend::plan` records one [`AuditedDir`] per non-exempt generic bind
+/// source that participates in the socket-mask audit, including missing
+/// sources, regular files, and symlinks-to-directories (Codex R5 P1-4).
+/// [`ExecutionPlan::verify_pinned_mounts`] re-checks the source according to
+/// [`AuditedSourceKind`] and re-runs the credential/socket scans so a
+/// credential planted or a socket created after planning aborts the launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditedDir {
-    /// Host source directory as normalized at plan time.
+    /// Host source path as normalized at plan time.
     pub src: PathBuf,
     /// Destination path inside the sandbox.
     pub dst: PathBuf,
-    /// `st_dev` of the source directory inode at plan time.
+    /// Source classification at plan time (defaults to
+    /// [`AuditedSourceKind::Directory`] for records serialized before R5).
+    #[serde(default)]
+    pub kind: AuditedSourceKind,
+    /// `st_dev` of the verified source inode at plan time.
+    ///
+    /// For [`AuditedSourceKind::SymlinkToDir`] this is the followed target
+    /// directory's device; for [`AuditedSourceKind::Missing`] it is zero.
     pub dev: u64,
-    /// `st_ino` of the source directory inode at plan time.
+    /// `st_ino` of the verified source inode at plan time.
+    ///
+    /// For [`AuditedSourceKind::SymlinkToDir`] this is the followed target
+    /// directory's inode; for [`AuditedSourceKind::Missing`] it is zero.
     pub ino: u64,
     /// Whether this tree belongs to a `GateBuild`/`GateScenario` profile
     /// (enables the recursive credential re-scan at launch).
@@ -105,6 +170,16 @@ pub struct AuditedDir {
     /// is not pinned for these; any NEW socket at launch is rejected).
     #[serde(default)]
     pub known_sockets: Vec<PathBuf>,
+    /// Normalized destinations of earlier `Tmpfs` mounts that shield runtime
+    /// credential roots for this bind, used to rebuild the protected-root
+    /// set during the launch credential re-scan (Codex R5 P1-4).
+    #[serde(default)]
+    pub shield_roots: Vec<PathBuf>,
+    /// Canonicalized approved bind root used to allow internal symlinks whose
+    /// resolved targets stay inside the approved tree while still rejecting
+    /// escapes into protected roots (Codex R5 P2-4).
+    #[serde(default)]
+    pub approved_root: Option<PathBuf>,
 }
 
 /// Deterministic, shell-free execution plan produced by a [`SandboxBackend`].
@@ -212,9 +287,12 @@ pub fn verify_pinned_mounts_list(pins: &[PinnedMount]) -> Result<(), SandboxErro
         }
         match pin.kind {
             PinnedMountKind::MaskFile => {
+                // R5 P2-3: compare the full permission mask (setuid/setgid/
+                // sticky bits included) so a `0o4444` mask is rejected rather
+                // than truncated to `0o444`.
                 if !metadata.file_type().is_file()
                     || metadata.len() != 0
-                    || metadata.mode() & 0o777 != 0o444
+                    || metadata.mode() & 0o7777 != 0o444
                 {
                     return Err(SandboxError::InvalidPath {
                         path: pin.src.to_string_lossy().into_owned(),
@@ -248,6 +326,109 @@ pub fn verify_pinned_mounts_list(pins: &[PinnedMount]) -> Result<(), SandboxErro
     Ok(())
 }
 
+/// Open a pinned MaskFile source with `O_RDONLY|O_NOFOLLOW` and re-verify the
+/// open descriptor against the pinned identity and the empty `0o444` contract
+/// (Codex R5 P1-1).
+///
+/// The returned [`std::fs::File`] owns the descriptor; its `CLOEXEC` flag is
+/// cleared by the caller so the number can be passed to bwrap via
+/// `--ro-bind-data`.
+#[cfg(unix)]
+fn open_pinned_mask_fd(pin: &PinnedMount) -> Result<std::fs::File, SandboxError> {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    let owned = rustix::fs::open(&pin.src, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty())
+        .map_err(|error| SandboxError::InvalidPath {
+            path: pin.src.to_string_lossy().into_owned(),
+            reason: format!("pinned MaskFile source cannot be opened with O_NOFOLLOW: {error}"),
+        })?;
+    let file = std::fs::File::from(owned);
+    let fd_meta = file.metadata().map_err(|error| {
+        SandboxError::BackendValidation(format!(
+            "fstat of pinned mask file `{}` failed: {error}",
+            pin.src.display()
+        ))
+    })?;
+    if fd_meta.dev() != pin.dev
+        || fd_meta.ino() != pin.ino
+        || fd_meta.uid() != pin.uid
+        || fd_meta.mode() & 0o7777 != 0o444
+        || fd_meta.len() != 0
+    {
+        return Err(SandboxError::BackendValidation(format!(
+            "open mask file `{}` identity/contract mismatch after open \
+             (planned dev={} ino={} uid={} mode={:04o}; fd dev={} ino={} uid={} \
+             mode={:04o} len={}); refusing to launch",
+            pin.src.display(),
+            pin.dev,
+            pin.ino,
+            pin.uid,
+            pin.mode & 0o7777,
+            fd_meta.dev(),
+            fd_meta.ino(),
+            fd_meta.uid(),
+            fd_meta.mode() & 0o7777,
+            fd_meta.len(),
+        )));
+    }
+    let lstat = std::fs::symlink_metadata(&pin.src).map_err(|error| SandboxError::InvalidPath {
+        path: pin.src.to_string_lossy().into_owned(),
+        reason: format!("pinned MaskFile source cannot be lstat'd after open: {error}"),
+    })?;
+    if lstat.file_type().is_symlink() || lstat.dev() != pin.dev || lstat.ino() != pin.ino {
+        return Err(SandboxError::BackendValidation(format!(
+            "pinned mask path `{}` became a symlink or changed inode while opening; \
+             refusing to launch",
+            pin.src.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Rewrite one MaskFile path-bind argv triple into the descriptor-passing
+/// five-token form (Codex R5 P1-1).
+///
+/// The exact `(src, dst)` pair is matched as a contiguous
+/// `--ro-bind <src> <dst>` window; the window is replaced with
+/// `--perms 0444 --ro-bind-data <fd> <dst>`. Matching by the full pair (rather
+/// than by source alone) lets two pins that share a source but bind to
+/// distinct destinations each rewrite their own slot with their own FD.
+#[cfg(unix)]
+fn rewrite_mask_slot_to_fd(
+    argv: &mut Vec<OsString>,
+    src: &Path,
+    dst: &Path,
+    raw_fd: i32,
+) -> Result<(), SandboxError> {
+    let src_os: &OsStr = src.as_os_str();
+    let dst_os: &OsStr = dst.as_os_str();
+    let position = argv.windows(3).position(|window| {
+        window[0] == OsStr::new("--ro-bind")
+            && window[1].as_os_str() == src_os
+            && window[2].as_os_str() == dst_os
+    });
+    let Some(index) = position else {
+        return Err(SandboxError::BackendValidation(format!(
+            "cannot locate the planned `--ro-bind` slot for mask `{}` -> `{}` in argv; \
+             the descriptor-pinned launch requires the original path triple",
+            src.display(),
+            dst.display()
+        )));
+    };
+    argv.splice(
+        index..index + 3,
+        [
+            OsString::from("--perms"),
+            OsString::from("0444"),
+            OsString::from("--ro-bind-data"),
+            OsString::from(raw_fd.to_string()),
+            dst.as_os_str().to_owned(),
+        ],
+    );
+    Ok(())
+}
+
 impl ExecutionPlan {
     /// Re-validate every [`PinnedMount`] and every [`AuditedDir`] recorded in
     /// this plan.
@@ -272,84 +453,80 @@ impl ExecutionPlan {
     /// Verify the plan and build a [`PreparedLaunch`].
     ///
     /// In addition to [`ExecutionPlan::verify_pinned_mounts`], every
-    /// [`PinnedMountKind::MaskFile`] source is opened read-only and the open
-    /// file descriptor is fstat'd to confirm the pinned identity and the
-    /// `0o444` empty-file contract; a final `symlink_metadata` confirms the
-    /// path itself is still a non-symlink. The returned command uses the
-    /// native [`OsString`] argv with a cleared environment and the plan's
-    /// cleaned env map. The open mask FDs are carried in the
-    /// [`PreparedLaunch`] and stay alive until the caller drops it.
+    /// [`PinnedMountKind::MaskFile`] source is opened with `O_RDONLY|O_NOFOLLOW`
+    /// via rustix and the open file descriptor is fstat'd to confirm the
+    /// pinned identity and the `0o444` empty-file contract; a final
+    /// `symlink_metadata` confirms the path itself is still a non-symlink.
+    ///
+    /// Codex R5 P1-1: the descriptor's `FD_CLOEXEC` flag is cleared and the
+    /// matching argv slot is rewritten from the path bind triple
+    /// `--ro-bind <src> <dst>` to the descriptor-passing form
+    /// `--perms 0444 --ro-bind-data <fd> <dst>`. Each mask pin gets its own
+    /// [`std::fs::File`]/descriptor (two pins sharing one source but targeting
+    /// distinct destinations are matched by their exact `(src, dst)` slot
+    /// pair). The pinned descriptors have `CLOEXEC` cleared so the kernel
+    /// keeps them open across `execve`; all other Rust-owned descriptors keep
+    /// `CLOEXEC` and are closed at exec. (The pinned Rust 1.95 toolchain
+    /// removed `CommandExt::close_fds`; the default spawn path preserves the
+    /// pin, as proven by the R5 real-bwrap integration test.) The open mask
+    /// FDs are carried in the [`PreparedLaunch`] and stay alive until the
+    /// caller drops it, so unlinking or replacing the host mask path after
+    /// this call cannot change what bwrap mounts.
+    ///
+    /// The returned command uses the native [`OsString`] argv with a cleared
+    /// environment and the plan's cleaned env map.
     pub fn prepare_launch(&self) -> Result<PreparedLaunch, SandboxError> {
         self.verify_pinned_mounts()?;
         let mut pinned_files = Vec::with_capacity(self.pinned_mounts.len());
+        // Unix descriptor-pinning tokens: (slot source, slot destination, raw
+        // FD number embedded in the rewritten argv).
+        #[cfg(unix)]
+        let mut fd_slots: Vec<(PathBuf, PathBuf, i32)> = Vec::new();
         for pin in &self.pinned_mounts {
             if pin.kind != PinnedMountKind::MaskFile {
                 continue;
             }
-            let file =
-                std::fs::File::open(&pin.src).map_err(|error| SandboxError::InvalidPath {
-                    path: pin.src.to_string_lossy().into_owned(),
-                    reason: format!("pinned MaskFile source cannot be opened read-only: {error}"),
-                })?;
             #[cfg(unix)]
             {
-                let fd_meta = file.metadata().map_err(|error| {
+                let file = open_pinned_mask_fd(pin)?;
+                let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+                // Clear CLOEXEC so the descriptor reaches bwrap across execve;
+                // the raw number is referenced by the rewritten argv slot.
+                rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).map_err(|error| {
                     SandboxError::BackendValidation(format!(
-                        "fstat of pinned mask file `{}` failed: {error}",
+                        "clear CLOEXEC on pinned mask `{}` failed: {error}",
                         pin.src.display()
                     ))
                 })?;
-                if fd_meta.dev() != pin.dev
-                    || fd_meta.ino() != pin.ino
-                    || fd_meta.uid() != pin.uid
-                    || fd_meta.mode() & 0o7777 != 0o444
-                    || fd_meta.len() != 0
-                {
-                    return Err(SandboxError::BackendValidation(format!(
-                        "open mask file `{}` identity/contract mismatch after open \
-                         (planned dev={} ino={} uid={} mode={:04o}; fd dev={} ino={} uid={} \
-                         mode={:04o} len={}); refusing to launch",
-                        pin.src.display(),
-                        pin.dev,
-                        pin.ino,
-                        pin.uid,
-                        pin.mode & 0o7777,
-                        fd_meta.dev(),
-                        fd_meta.ino(),
-                        fd_meta.uid(),
-                        fd_meta.mode() & 0o7777,
-                        fd_meta.len(),
-                    )));
-                }
-                let lstat = std::fs::symlink_metadata(&pin.src).map_err(|error| {
-                    SandboxError::InvalidPath {
-                        path: pin.src.to_string_lossy().into_owned(),
-                        reason: format!(
-                            "pinned MaskFile source cannot be lstat'd after open: {error}"
-                        ),
-                    }
-                })?;
-                if lstat.file_type().is_symlink()
-                    || lstat.dev() != pin.dev
-                    || lstat.ino() != pin.ino
-                {
-                    return Err(SandboxError::BackendValidation(format!(
-                        "pinned mask path `{}` became a symlink or changed inode while opening; \
-                         refusing to launch",
-                        pin.src.display()
-                    )));
-                }
+                fd_slots.push((pin.src.clone(), pin.dst.clone(), raw_fd));
+                pinned_files.push(file);
             }
             #[cfg(not(unix))]
             {
-                let _ = &file;
+                let file =
+                    std::fs::File::open(&pin.src).map_err(|error| SandboxError::InvalidPath {
+                        path: pin.src.to_string_lossy().into_owned(),
+                        reason: format!(
+                            "pinned MaskFile source cannot be opened read-only: {error}"
+                        ),
+                    })?;
+                pinned_files.push(file);
             }
-            pinned_files.push(file);
+        }
+        let mut argv = self.argv.clone();
+        #[cfg(unix)]
+        for (src, dst, raw_fd) in &fd_slots {
+            rewrite_mask_slot_to_fd(&mut argv, src, dst, *raw_fd)?;
         }
         let mut command = std::process::Command::new(&self.program);
-        command.args(&self.argv);
+        command.args(&argv);
         command.env_clear();
         command.envs(&self.env);
+        // The mask descriptors have CLOEXEC cleared and their numbers are
+        // embedded in argv; the kernel keeps them open across execve and
+        // bwrap consumes them via `--ro-bind-data`. Rust 1.95 removed
+        // `CommandExt::close_fds`; the default spawn path preserves
+        // non-CLOEXEC descriptors (proven by the R5 real-bwrap pin test).
         Ok(PreparedLaunch {
             command,
             pinned_files,

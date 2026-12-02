@@ -1,14 +1,16 @@
 //! Bubblewrap (`bwrap`) backend planner with optional `systemd-run` cgroup v2 wrapper.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 use crate::backend::{
-    AuditedDir, ExecutionPlan, PinnedMount, PinnedMountKind, SandboxBackend, SandboxError,
+    AuditedDir, AuditedSourceKind, ExecutionPlan, PinnedMount, PinnedMountKind, SandboxBackend,
+    SandboxError,
 };
 use crate::isolation::{NetworkPolicy, SeccompProfile};
 use crate::profile::{
@@ -195,19 +197,25 @@ impl SandboxBackend for BwrapBackend {
             bwrap_args.push(OsString::from("--unsetenv"));
             bwrap_args.push(OsString::from(key));
         }
-        // P2-2: when the outer systemd-run wrapper carries the user-bus
-        // connection env but the inner profile does not clear the environment,
-        // strip the two bus keys from the bwrap workload so the sandboxed
-        // process cannot reach the host user D-Bus / runtime dir. An explicit
-        // profile `vars` entry (emitted below as --setenv) or unset entry wins.
+        // Codex R5 P2-1: every variable carried in the OUTER systemd-run
+        // connection environment (`plan_env`, the validated allowlisted map
+        // handed to the top-level launcher via `ExecutionPlan.env`) must be
+        // stripped from the inner bwrap workload unless the profile itself
+        // explicitly unsets or sets that key. The R4 block only hardcoded the
+        // two D-Bus bus keys, so any additional outer key (for example the
+        // host user's `PATH`) could reach the sandboxed process through
+        // environment inheritance. `BTreeMap` iteration is sorted, making the
+        // emitted argv deterministic. When the profile sets `clear_env`, the
+        // `--clearenv` word above already removes every inherited variable.
         if cgroup.is_some() && !profile.env.clear_env {
-            for bus_key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
-                let already_unset = profile.env.unset_vars.iter().any(|key| key == bus_key);
-                let explicitly_set = profile.env.vars.contains_key(bus_key);
-                if !already_unset && !explicitly_set {
-                    bwrap_args.push(OsString::from("--unsetenv"));
-                    bwrap_args.push(OsString::from(bus_key));
+            for key in plan_env.keys() {
+                let already_unset = profile.env.unset_vars.iter().any(|k| k == key);
+                let explicitly_set = profile.env.vars.contains_key(key);
+                if already_unset || explicitly_set {
+                    continue;
                 }
+                bwrap_args.push(OsString::from("--unsetenv"));
+                bwrap_args.push(OsString::from(key));
             }
         }
         for (key, val) in &profile.env.vars {
@@ -529,12 +537,15 @@ pub fn validate_mask_file_checked(
     {
         use std::os::unix::fs::MetadataExt;
         let mode = metadata.mode();
-        if mode & 0o777 != 0o444 {
+        // R5 P2-3: test the full permission mask so setuid/setgid/sticky
+        // bits (e.g. mode 0o4444) are rejected instead of being truncated to
+        // the low nine bits and mistaken for 0o444.
+        if mode & 0o7777 != 0o444 {
             return Err(SandboxError::InvalidPath {
                 path: rendered,
                 reason: format!(
                     "mask empty file must have permission bits exactly 0o444, got {:04o}; \
-                     modes such as 0o400/0o555 or any writable bit are rejected",
+                     modes such as 0o400/0o555/0o4444 or any writable/setuid bit are rejected",
                     mode & 0o7777
                 ),
             });
@@ -545,11 +556,19 @@ pub fn validate_mask_file_checked(
 }
 
 /// One non-root `MountSpec::Tmpfs` shield recorded while walking the mount
-/// stream in order, with both lexical and lenient-canonical destination forms.
+/// stream in order.
+///
+/// `lex` is the lexical destination spelling used in diagnostics; `forms`
+/// holds every spelling that later binds must be checked against: the lexical
+/// path, its lenient-canonical form, and all bounded multi-hop alias-rewritten
+/// forms through earlier `Symlink` mounts (Codex R5 P1-2). A shield whose own
+/// destination traverses an earlier alias (e.g. `Tmpfs /a/cred` after
+/// `Symlink /a -> /b`) is therefore matched under its effective `/b/cred`
+/// spelling too.
 struct LayoutShield {
     idx: usize,
     lex: PathBuf,
-    canon: PathBuf,
+    forms: Vec<PathBuf>,
 }
 
 /// One earlier `MountSpec::Symlink` alias: the normalized symlink path maps to
@@ -561,13 +580,18 @@ struct LayoutAlias {
     target: PathBuf,
 }
 
-/// Whether `form` equals a shield root or is a component-wise ancestor of it
-/// in either the lexical or canonical spelling.
+/// Directional shield predicate for a single root spelling: `form` equals the
+/// shield root or is a component-wise ancestor of it (a later bind stacking at
+/// an ancestor would hide the earlier shield). A descendant form is the
+/// intended stacking shape and does not match.
+fn form_covers_root(form: &Path, root: &Path) -> bool {
+    form == root || root.starts_with(form)
+}
+
+/// Whether `form` matches any recorded spelling of `shield` under the
+/// directional shield predicate.
 fn form_covers_shield(form: &Path, shield: &LayoutShield) -> bool {
-    form == shield.lex.as_path()
-        || shield.lex.starts_with(form)
-        || form == shield.canon.as_path()
-        || shield.canon.starts_with(form)
+    shield.forms.iter().any(|root| form_covers_root(form, root))
 }
 
 /// Validate the mount ordering contract as a SEQUENTIAL stream state machine
@@ -605,7 +629,23 @@ fn validate_final_mount_layout(mounts: &[MountSpec]) -> Result<(), SandboxError>
                 let d = normalize_abs_path(dst)?;
                 if d.as_os_str() != "/" {
                     let canon = canonicalize_lenient(&d).unwrap_or_else(|| d.clone());
-                    shields.push(LayoutShield { idx, lex: d, canon });
+                    // R5 P1-2: expand the shield destination through the
+                    // earlier alias chain as well, so a shield reached via a
+                    // multi-hop symlink is checked under every effective form.
+                    let mut forms = vec![d.clone(), canon.clone()];
+                    forms.extend(alias_rewritten_forms(&d, &aliases));
+                    forms.extend(alias_rewritten_forms(&canon, &aliases));
+                    let mut dedup: Vec<PathBuf> = forms
+                        .into_iter()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    dedup.sort();
+                    shields.push(LayoutShield {
+                        idx,
+                        lex: d,
+                        forms: dedup,
+                    });
                 }
             }
             MountSpec::Symlink { target, link } => {
@@ -656,25 +696,61 @@ fn validate_generic_bind_layout(
     Ok(())
 }
 
-/// Rewrite `dst_norm` through every earlier Symlink alias whose link path it
-/// equals or traverses, producing the additional destination spellings that
-/// must be checked against earlier shields.
-fn alias_rewritten_forms(dst_norm: &Path, aliases: &[LayoutAlias]) -> Vec<PathBuf> {
-    let mut rewritten = Vec::new();
-    for alias in aliases {
-        if dst_norm == alias.link || dst_norm.starts_with(&alias.link) {
-            let form = if dst_norm == alias.link {
-                alias.target.clone()
-            } else {
-                let tail = dst_norm
-                    .strip_prefix(&alias.link)
-                    .expect("starts_with checked");
-                alias.target.join(tail)
-            };
-            rewritten.push(form);
+/// Maximum number of alias hops expanded for one destination spelling
+/// (Codex R5 P1-2). The visited set makes alias cycles terminate regardless;
+/// the hop bound is defense-in-depth against pathological alias chains.
+const ALIAS_REWRITE_MAX_HOPS: usize = 40;
+
+/// Rewrite `start` through the earlier Symlink alias table with a bounded
+/// multi-hop fixed-point BFS (Codex R5 P1-2).
+///
+/// Each queue entry is `(form, depth)`; for every alias whose link equals
+/// `form` or is a component-wise prefix of it, the matching prefix is replaced
+/// by the alias target (joining the untouched tail). A `BTreeSet<PathBuf>`
+/// visited guard makes cyclic alias chains (`/a -> /b`, `/b -> /a`)
+/// terminate. Returns every DISTINCT rewritten form reachable after one or
+/// more hops (the input itself is not included; callers add the lexical and
+/// canonical spellings separately). The result is sorted for determinism.
+fn alias_rewritten_forms(start: &Path, aliases: &[LayoutAlias]) -> Vec<PathBuf> {
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut emitted: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((start.to_path_buf(), 0));
+    while let Some((form, depth)) = queue.pop_front() {
+        if !visited.insert(form.clone()) {
+            continue;
+        }
+        if depth >= ALIAS_REWRITE_MAX_HOPS {
+            continue;
+        }
+        for alias in aliases {
+            let next = rewrite_through_one_alias(&form, alias);
+            if let Some(next) = next
+                && emitted.insert(next.clone())
+            {
+                queue.push_back((next.clone(), depth + 1));
+            }
         }
     }
-    rewritten
+    emitted.into_iter().collect()
+}
+
+/// Apply a single alias prefix rewrite: when `form` equals `alias.link` the
+/// whole form becomes `alias.target`; when `form` traverses `alias.link` as a
+/// component-wise prefix, that prefix is replaced by `alias.target` and the
+/// remaining tail is joined. Returns `None` when the alias link does not
+/// match.
+fn rewrite_through_one_alias(form: &Path, alias: &LayoutAlias) -> Option<PathBuf> {
+    if form == alias.link.as_path() {
+        Some(alias.target.clone())
+    } else if form.starts_with(&alias.link) {
+        let tail = form
+            .strip_prefix(&alias.link)
+            .expect("starts_with checked above");
+        Some(alias.target.join(tail))
+    } else {
+        None
+    }
 }
 
 /// Reject a generic bind whose destination (in any spelling) equals or is an
@@ -742,6 +818,10 @@ fn check_source_against_shields(
 /// earlier Symlink's LINK path whose resolved target reaches a runtime
 /// socket root or an earlier shield is rejected (the `/mnt` bind over the
 /// earlier `/mnt/r -> /run` alias anchor).
+///
+/// Codex R5 P1-2: the alias target is itself expanded through the full
+/// multi-hop alias table (e.g. `/a -> /b`, `/b -> /run` makes the `/a`
+/// anchor reach `/run`), and every recorded shield spelling is considered.
 fn check_alias_anchor(
     idx: usize,
     dst_norm: &Path,
@@ -753,26 +833,26 @@ fn check_alias_anchor(
         if !covers_alias_link {
             continue;
         }
-        let alias_protected = crate::profile::runtime_shield_covering(&alias.target).is_some()
-            || shields.iter().any(|shield| {
-                form_covers_shield(&alias.target, shield)
-                    || form_covers_shield(
-                        &shield.lex,
-                        &LayoutShield {
-                            idx: 0,
-                            lex: alias.target.clone(),
-                            canon: alias.target.clone(),
-                        },
-                    )
-            });
+        let mut target_forms = vec![alias.target.clone()];
+        target_forms.extend(alias_rewritten_forms(&alias.target, aliases));
+        let alias_protected = target_forms.iter().any(|target| {
+            crate::profile::runtime_shield_covering(target).is_some()
+                || shields.iter().any(|shield| {
+                    // The target overlaps a shield in either directional
+                    // spelling: the alias target may equal/ancestor a shield
+                    // spelling, or the shield's lexical root may lie inside
+                    // the alias target (the R4 synthetic-shield clause).
+                    form_covers_shield(target, shield) || form_covers_root(&shield.lex, target)
+                })
+        });
         if alias_protected {
             return Err(SandboxError::InvalidPath {
                 path: dst_norm.to_string_lossy().into_owned(),
                 reason: format!(
                     "mount at index {idx} destination `{}` stacks over the earlier \
-                     Symlink alias at index {} (`{}` -> `{}`) whose target reaches \
-                     a protected runtime/shield root; reorder the bind before the \
-                     symlink or point the alias at a non-protected path",
+                     Symlink alias at index {} (`{}` -> `{}`) whose multi-hop resolved \
+                     target reaches a protected runtime/shield root; reorder the bind \
+                     before the symlink or point the alias chain at a non-protected path",
                     dst_norm.display(),
                     alias.idx,
                     alias.link.display(),
@@ -908,9 +988,17 @@ fn enforce_socket_mask(profile: &SandboxProfile) -> Result<Vec<AuditedDir>, Sand
         });
     }
 
-    let mut visited: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // Codex R5 P1-3: the directory-identity dedup set is PER BIND. Each
+    // generic bind independently walks its own source tree, adjudicates
+    // socket coverage under its OWN destination, and stores the FULL set of
+    // discovered sockets on its record. Sharing one set across binds made the
+    // second bind over the same source tree (e.g. one shared tree bound at
+    // `/view1` and `/view2`) record an empty `known_sockets`, so launch
+    // re-verification could not match the sockets and coverage was adjudicated
+    // only for the first destination.
     let mut audited_dirs = Vec::new();
     for bind in &dir_binds {
+        let mut visited: BTreeSet<(u64, u64)> = BTreeSet::new();
         if let Some(record) = audit_one_generic_bind(profile, bind, &mut visited)? {
             audited_dirs.push(record);
         }
@@ -918,84 +1006,202 @@ fn enforce_socket_mask(profile: &SandboxProfile) -> Result<Vec<AuditedDir>, Sand
     Ok(audited_dirs)
 }
 
+/// Classification of one generic bind source for the socket audit and the
+/// rich launch record (Codex R5 P1-4).
+enum GenericBindSource {
+    /// `symlink_metadata` returned `NotFound`: the source is absent.
+    Missing,
+    /// A non-symlink regular file with its pinned `(dev, ino)`.
+    RegularFile { dev: u64, ino: u64 },
+    /// A real directory with its pinned `(dev, ino)`; the walk root is the
+    /// source path itself.
+    Directory { dev: u64, ino: u64 },
+    /// A symlink to a directory: the raw `read_link` target, the followed
+    /// target `(dev, ino)`, and the canonical walk root.
+    SymlinkToDir {
+        link_target: PathBuf,
+        target_dev: u64,
+        target_ino: u64,
+        walk_root: PathBuf,
+    },
+    /// No tree to audit and no launch record: symlink-to-file, dangling
+    /// symlink, FIFO/device node, or other non-auditable source. Socket
+    /// sources are rejected as errors before this classification.
+    Ignored,
+}
+
+/// Whether a generic bind has the narrow Codex R5 P1-5 FHS exemption shape:
+/// a strict or try read-only bind whose normalized source and destination
+/// are the SAME path and that path is exactly one of the eight FHS audit
+/// roots.
+///
+/// A `RwBind` of an FHS root and any relocated (`src != dst`) read-only FHS
+/// bind are NOT exempt: they must run the full gate credential/source audit
+/// and receive an [`AuditedDir`] record.
+fn fhs_canonical_same_path_exempt(mount: &MountSpec, src_norm: &Path, dst_norm: &Path) -> bool {
+    matches!(
+        mount,
+        MountSpec::RoBind { .. } | MountSpec::RoBindTry { .. }
+    ) && src_norm == dst_norm
+        && FHS_AUDIT_ROOTS
+            .iter()
+            .any(|root| src_norm == Path::new(root))
+}
+
+/// Normalized destinations of all `Tmpfs` mounts emitted BEFORE `bind_idx`.
+/// These order-aware shield roots are stored on the audited record so the
+/// launch credential re-scan rebuilds the same protected-root set (R5 P1-4).
+fn earlier_tmpfs_shield_roots(profile: &SandboxProfile, bind_idx: usize) -> Vec<PathBuf> {
+    profile.mounts[..bind_idx]
+        .iter()
+        .filter_map(|earlier| match earlier {
+            MountSpec::Tmpfs { dst, .. } => normalize_abs_path(dst).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Classify and audit one generic bind, adjudicate every socket found in its
-/// tree, and return the [`AuditedDir`] record when the source is a real
-/// non-FHS directory.
+/// tree under THIS bind's destination, and return the rich [`AuditedDir`]
+/// record for every non-exempt bind (Codex R5 P1-4).
+#[allow(clippy::too_many_lines)] // one bind's ordered classify/adjudicate/record audit sequence
 fn audit_one_generic_bind(
     profile: &SandboxProfile,
     bind: &DirBind,
     visited: &mut BTreeSet<(u64, u64)>,
 ) -> Result<Option<AuditedDir>, SandboxError> {
-    // `walk_root` is the tree actually walked; `record_identity` is the
-    // `(dev, ino)` of a REAL directory source to pin for launch re-check.
-    let Some((walk_root, record_identity)) = resolve_generic_bind_walk_root(bind)? else {
-        return Ok(None);
+    let class = classify_generic_bind_source(bind)?;
+    let is_gate = matches!(
+        profile.kind,
+        crate::profile::SandboxKind::GateBuild | crate::profile::SandboxKind::GateScenario
+    );
+    let fhs_exempt = profile
+        .mounts
+        .get(bind.idx)
+        .is_some_and(|mount| fhs_canonical_same_path_exempt(mount, &bind.src, &bind.dst));
+    let shield_roots = earlier_tmpfs_shield_roots(profile, bind.idx);
+
+    // Walk the tree only for directory classes, using this bind's OWN dedup
+    // set (the caller creates a fresh set per bind, R5 P1-3).
+    let (sockets, walk_root): (Vec<PathBuf>, Option<PathBuf>) = match &class {
+        GenericBindSource::Directory { .. } => {
+            let sockets = audit_tree_sockets(&bind.src, is_etc_subtree(&bind.src), visited)?;
+            (sockets, Some(bind.src.clone()))
+        }
+        GenericBindSource::SymlinkToDir { walk_root, .. } => {
+            let sockets = audit_tree_sockets(walk_root, is_etc_subtree(&bind.src), visited)?;
+            (sockets, Some(walk_root.clone()))
+        }
+        _ => (Vec::new(), None),
     };
 
-    let sockets = audit_tree_sockets(&walk_root, is_etc_subtree(&bind.src), visited)?;
-
-    let record = match record_identity {
-        Some((dev, ino))
-            if !FHS_AUDIT_ROOTS
-                .iter()
-                .any(|root| bind.src == Path::new(root)) =>
-        {
-            Some(AuditedDir {
-                src: bind.src.clone(),
-                dst: bind.dst.clone(),
-                dev,
-                ino,
-                is_gate: matches!(
-                    profile.kind,
-                    crate::profile::SandboxKind::GateBuild
-                        | crate::profile::SandboxKind::GateScenario
-                ),
-                known_sockets: sockets.clone(),
-            })
+    // Adjudicate socket coverage under this bind's own destination.
+    if let Some(walk_root) = &walk_root {
+        for host_socket in &sockets {
+            let relative = host_socket
+                .strip_prefix(walk_root)
+                .unwrap_or_else(|_| Path::new(""));
+            let sandbox_socket = bind.dst.join(relative);
+            let sandbox_norm =
+                normalize_abs_path(&sandbox_socket).unwrap_or(sandbox_socket.clone());
+            if socket_covered_by_later_mount(profile, bind.idx, &sandbox_norm) {
+                continue;
+            }
+            return Err(SandboxError::BackendValidation(format!(
+                "Unix socket `{}` found inside generic mounted tree `{}` (sandbox path `{}`); \
+                 host-socket masking is enabled. Mount the socket via MountSpec::UnixSocketBind with \
+                 an allow-list entry, add a later Tmpfs over its parent directory, or add a MaskFile \
+                 over the socket destination",
+                host_socket.display(),
+                bind.src.display(),
+                sandbox_norm.display()
+            )));
         }
-        _ => None,
-    };
-
-    for host_socket in &sockets {
-        let relative = host_socket
-            .strip_prefix(&walk_root)
-            .unwrap_or_else(|_| Path::new(""));
-        let sandbox_socket = bind.dst.join(relative);
-        let sandbox_norm = normalize_abs_path(&sandbox_socket).unwrap_or(sandbox_socket.clone());
-        if socket_covered_by_later_mount(profile, bind.idx, &sandbox_norm) {
-            continue;
-        }
-        return Err(SandboxError::BackendValidation(format!(
-            "Unix socket `{}` found inside generic mounted tree `{}` (sandbox path `{}`); \
-             host-socket masking is enabled. Mount the socket via MountSpec::UnixSocketBind with \
-             an allow-list entry, add a later Tmpfs over its parent directory, or add a MaskFile \
-             over the socket destination",
-            host_socket.display(),
-            bind.src.display(),
-            sandbox_norm.display()
-        )));
     }
 
-    Ok(record)
+    if fhs_exempt {
+        // Canonical same-path FHS root binds are the host OS root set: the
+        // socket walk and coverage adjudication above still run, but no launch
+        // record is stored (R5 P1-5 narrows this exemption).
+        return Ok(None);
+    }
+
+    let record = match class {
+        GenericBindSource::Missing => AuditedDir {
+            src: bind.src.clone(),
+            dst: bind.dst.clone(),
+            kind: AuditedSourceKind::Missing,
+            dev: 0,
+            ino: 0,
+            is_gate,
+            known_sockets: Vec::new(),
+            shield_roots,
+            approved_root: None,
+        },
+        GenericBindSource::RegularFile { dev, ino } => AuditedDir {
+            src: bind.src.clone(),
+            dst: bind.dst.clone(),
+            kind: AuditedSourceKind::RegularFile { dev, ino },
+            dev,
+            ino,
+            is_gate,
+            known_sockets: Vec::new(),
+            shield_roots,
+            approved_root: None,
+        },
+        GenericBindSource::Directory { dev, ino } => {
+            let approved_root = canonicalize_lenient(&bind.src).unwrap_or_else(|| bind.src.clone());
+            AuditedDir {
+                src: bind.src.clone(),
+                dst: bind.dst.clone(),
+                kind: AuditedSourceKind::Directory { dev, ino },
+                dev,
+                ino,
+                is_gate,
+                known_sockets: sockets,
+                shield_roots,
+                approved_root: Some(approved_root),
+            }
+        }
+        GenericBindSource::SymlinkToDir {
+            link_target,
+            target_dev,
+            target_ino,
+            walk_root,
+        } => AuditedDir {
+            src: bind.src.clone(),
+            dst: bind.dst.clone(),
+            kind: AuditedSourceKind::SymlinkToDir {
+                link_target,
+                target_dev,
+                target_ino,
+            },
+            dev: target_dev,
+            ino: target_ino,
+            is_gate,
+            known_sockets: sockets,
+            shield_roots,
+            approved_root: Some(walk_root),
+        },
+        GenericBindSource::Ignored => return Ok(None),
+    };
+    Ok(Some(record))
 }
 
-/// The resolved walk root for one generic bind plus the optional kernel
-/// `(dev, ino)` identity of a real directory source to pin for launch
-/// re-check.
-type GenericBindWalk = (PathBuf, Option<(u64, u64)>);
-
-/// Stat a generic bind source and resolve the tree to walk together with the
-/// `(dev, ino)` identity of a REAL directory source (pinned for launch
-/// re-check).
+/// Stat a generic bind source and classify it for the socket audit and the
+/// launch record (Codex R5 P1-4).
 ///
-/// Returns `Ok(None)` when the source carries no directory tree to audit:
-/// ordinary regular-file binds, non-directory symlink targets, dangling
-/// symlinks, and FIFO/device nodes. Socket sources are rejected with the
-/// typed-pin guidance instead.
-fn resolve_generic_bind_walk_root(bind: &DirBind) -> Result<Option<GenericBindWalk>, SandboxError> {
+/// Socket sources (direct or via a symlink) are rejected with the typed-pin
+/// guidance. Missing sources, regular files, real directories, and
+/// symlinks-to-directories are returned as their rich classes; symlinks to
+/// files, dangling symlinks, and FIFO/device nodes are
+/// [`GenericBindSource::Ignored`].
+fn classify_generic_bind_source(bind: &DirBind) -> Result<GenericBindSource, SandboxError> {
     let lstat = match std::fs::symlink_metadata(&bind.src) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(GenericBindSource::Missing);
+        }
         Err(error) => {
             return Err(SandboxError::InvalidPath {
                 path: bind.src.to_string_lossy().into_owned(),
@@ -1016,10 +1222,22 @@ fn resolve_generic_bind_walk_root(bind: &DirBind) -> Result<Option<GenericBindWa
     }
 
     if lstat.file_type().is_file() {
-        // Ordinary regular-file bind: no directory tree to audit.
-        return Ok(None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            return Ok(GenericBindSource::RegularFile {
+                dev: lstat.dev(),
+                ino: lstat.ino(),
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = lstat;
+            return Ok(GenericBindSource::RegularFile { dev: 0, ino: 0 });
+        }
     }
     if lstat.file_type().is_symlink() {
+        let link_target = std::fs::read_link(&bind.src).unwrap_or_else(|_| PathBuf::new());
         return match std::fs::metadata(&bind.src) {
             Ok(target) => {
                 #[cfg(unix)]
@@ -1030,19 +1248,37 @@ fn resolve_generic_bind_walk_root(bind: &DirBind) -> Result<Option<GenericBindWa
                         bind.src.display()
                     )));
                 }
-                if target.file_type().is_file() {
-                    return Ok(None);
-                }
                 if target.file_type().is_dir() {
-                    let resolved =
+                    let walk_root =
                         canonicalize_lenient(&bind.src).unwrap_or_else(|| bind.src.clone());
-                    Ok(Some((resolved, None)))
-                } else {
-                    // FIFO / device / other non-directory target.
-                    Ok(None)
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        return Ok(GenericBindSource::SymlinkToDir {
+                            link_target,
+                            target_dev: target.dev(),
+                            target_ino: target.ino(),
+                            walk_root,
+                        });
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        return Ok(GenericBindSource::SymlinkToDir {
+                            link_target,
+                            target_dev: 0,
+                            target_ino: 0,
+                            walk_root,
+                        });
+                    }
                 }
+                // Symlink to a regular file / FIFO / device: no directory
+                // tree and no R5 record class (preserves R4 behavior).
+                Ok(GenericBindSource::Ignored)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Dangling symlink: the link exists but its target is absent.
+                Ok(GenericBindSource::Ignored)
+            }
             Err(error) => Err(SandboxError::InvalidPath {
                 path: bind.src.to_string_lossy().into_owned(),
                 reason: format!("cannot follow generic bind symlink source: {error}"),
@@ -1051,66 +1287,227 @@ fn resolve_generic_bind_walk_root(bind: &DirBind) -> Result<Option<GenericBindWa
     }
     if lstat.file_type().is_dir() {
         #[cfg(unix)]
-        let identity = Some((lstat.dev(), lstat.ino()));
+        {
+            use std::os::unix::fs::MetadataExt;
+            return Ok(GenericBindSource::Directory {
+                dev: lstat.dev(),
+                ino: lstat.ino(),
+            });
+        }
         #[cfg(not(unix))]
-        let identity = None;
-        return Ok(Some((bind.src.clone(), identity)));
+        {
+            return Ok(GenericBindSource::Directory { dev: 0, ino: 0 });
+        }
     }
     // FIFO, block/char device, ...: not a socket tree.
-    Ok(None)
+    Ok(GenericBindSource::Ignored)
 }
 
 /// Re-verify one [`AuditedDir`] immediately before launch (Codex R4
-/// P1-2/P1-3).
+/// P1-2/P1-3; R5 P1-4 generalized kinds).
 ///
-/// The source must still be a directory with the same `(dev, ino)` identity
-/// captured at planning (an inode swap or rename is rejected). Gate trees get
-/// the full recursive credential re-scan via
-/// [`crate::profile::rescan_directory_credentials`]. The socket walk is then
-/// repeated with a fresh dedup set; every socket found now must be one of the
-/// `known_sockets` recorded at plan time, so a socket created after planning
-/// aborts the launch.
+/// The check is dispatched on [`AuditedSourceKind`]:
+/// - [`AuditedSourceKind::Missing`]: the source must still be absent
+///   (`lstat` returns `NotFound`); a reappeared path aborts launch.
+/// - [`AuditedSourceKind::RegularFile`]: the source must still be a
+///   non-symlink regular file with the recorded `(dev, ino)`; gate trees
+///   additionally re-run the credential leaf-name check.
+/// - [`AuditedSourceKind::Directory`]: the source must still be a directory
+///   with the same `(dev, ino)` identity (an inode swap or rename is
+///   rejected). Gate trees get the full recursive credential re-scan with
+///   the record's order-aware shield roots and approved root. The socket
+///   walk is then repeated with a fresh dedup set; every socket found now
+///   must be one of the `known_sockets` recorded at plan time.
+/// - [`AuditedSourceKind::SymlinkToDir`]: the link itself must still be a
+///   symlink with the exact recorded `read_link` target, and the followed
+///   directory must keep the recorded target `(dev, ino)`; the resolved
+///   target is re-scanned for credentials and fresh sockets.
+#[allow(clippy::too_many_lines)] // one recorded source's ordered re-verification branches
 pub(crate) fn verify_audited_dir(dir: &AuditedDir) -> Result<(), SandboxError> {
-    let metadata =
-        std::fs::symlink_metadata(&dir.src).map_err(|error| SandboxError::InvalidPath {
-            path: dir.src.to_string_lossy().into_owned(),
-            reason: format!("audited mount source cannot be stat'd before launch: {error}"),
-        })?;
-    if !metadata.file_type().is_dir() {
-        return Err(SandboxError::BackendValidation(format!(
-            "audited mount source `{}` (destination `{}`) is no longer a directory; refusing \
-             launch",
-            dir.src.display(),
-            dir.dst.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.dev() != dir.dev || metadata.ino() != dir.ino {
-            return Err(SandboxError::BackendValidation(format!(
-                "audited mount directory `{}` identity changed since planning (planned dev={} \
-                 ino={}; now dev={} ino={}); refusing launch",
+    match &dir.kind {
+        AuditedSourceKind::Missing => match std::fs::symlink_metadata(&dir.src) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(metadata) => Err(SandboxError::BackendValidation(format!(
+                "audited mount source `{}` (destination `{}`) was missing at planning but \
+                     now exists (file type {:?}); refusing launch",
                 dir.src.display(),
-                dir.dev,
-                dir.ino,
-                metadata.dev(),
-                metadata.ino()
-            )));
+                dir.dst.display(),
+                metadata.file_type()
+            ))),
+            Err(error) => Err(SandboxError::InvalidPath {
+                path: dir.src.to_string_lossy().into_owned(),
+                reason: format!("audited missing source cannot be stat'd before launch: {error}"),
+            }),
+        },
+        AuditedSourceKind::RegularFile { dev, ino } => {
+            let metadata =
+                std::fs::symlink_metadata(&dir.src).map_err(|error| SandboxError::InvalidPath {
+                    path: dir.src.to_string_lossy().into_owned(),
+                    reason: format!(
+                        "audited regular-file source cannot be stat'd before launch: {error}"
+                    ),
+                })?;
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(SandboxError::BackendValidation(format!(
+                    "audited mount source `{}` (destination `{}`) is no longer a regular file; \
+                     refusing launch",
+                    dir.src.display(),
+                    dir.dst.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.dev() != *dev || metadata.ino() != *ino {
+                    return Err(SandboxError::BackendValidation(format!(
+                        "audited regular file `{}` identity changed since planning (planned \
+                         dev={dev} ino={ino}; now dev={} ino={}); refusing launch",
+                        dir.src.display(),
+                        metadata.dev(),
+                        metadata.ino()
+                    )));
+                }
+            }
+            if dir.is_gate
+                && let Some(secret_name) = crate::profile::gate_credential_name_hit(&dir.src)
+            {
+                return Err(SandboxError::BackendValidation(format!(
+                    "gate bind source `{}` (destination `{}`) now contains a credential \
+                     entry named `{secret_name}`; refusing launch",
+                    dir.src.display(),
+                    dir.dst.display()
+                )));
+            }
+            Ok(())
+        }
+        AuditedSourceKind::Directory { dev, ino } => {
+            let metadata =
+                std::fs::symlink_metadata(&dir.src).map_err(|error| SandboxError::InvalidPath {
+                    path: dir.src.to_string_lossy().into_owned(),
+                    reason: format!("audited mount source cannot be stat'd before launch: {error}"),
+                })?;
+            if !metadata.file_type().is_dir() {
+                return Err(SandboxError::BackendValidation(format!(
+                    "audited mount source `{}` (destination `{}`) is no longer a directory; \
+                     refusing launch",
+                    dir.src.display(),
+                    dir.dst.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.dev() != *dev || metadata.ino() != *ino {
+                    return Err(SandboxError::BackendValidation(format!(
+                        "audited mount directory `{}` identity changed since planning (planned \
+                         dev={dev} ino={ino}; now dev={} ino={}); refusing launch",
+                        dir.src.display(),
+                        metadata.dev(),
+                        metadata.ino()
+                    )));
+                }
+            }
+            if dir.is_gate {
+                crate::profile::rescan_directory_credentials(
+                    &dir.src,
+                    &dir.shield_roots,
+                    dir.approved_root.as_deref(),
+                )?;
+            }
+            verify_known_sockets(&dir.src, &dir.known_sockets, &dir.src, dir.is_gate)
+        }
+        AuditedSourceKind::SymlinkToDir {
+            link_target,
+            target_dev,
+            target_ino,
+        } => {
+            let link_metadata =
+                std::fs::symlink_metadata(&dir.src).map_err(|error| SandboxError::InvalidPath {
+                    path: dir.src.to_string_lossy().into_owned(),
+                    reason: format!(
+                        "audited symlink source cannot be lstat'd before launch: {error}"
+                    ),
+                })?;
+            if !link_metadata.file_type().is_symlink() {
+                return Err(SandboxError::BackendValidation(format!(
+                    "audited mount source `{}` (destination `{}`) is no longer a symlink; \
+                     refusing launch",
+                    dir.src.display(),
+                    dir.dst.display()
+                )));
+            }
+            let current_target =
+                std::fs::read_link(&dir.src).map_err(|error| SandboxError::InvalidPath {
+                    path: dir.src.to_string_lossy().into_owned(),
+                    reason: format!("cannot read audited symlink target before launch: {error}"),
+                })?;
+            if &current_target != link_target {
+                return Err(SandboxError::BackendValidation(format!(
+                    "audited symlink `{}` target changed since planning (planned `{}`; now \
+                     `{}`); refusing launch",
+                    dir.src.display(),
+                    link_target.display(),
+                    current_target.display()
+                )));
+            }
+            let target_metadata =
+                std::fs::metadata(&dir.src).map_err(|error| SandboxError::InvalidPath {
+                    path: dir.src.to_string_lossy().into_owned(),
+                    reason: format!("cannot follow audited symlink target before launch: {error}"),
+                })?;
+            if !target_metadata.file_type().is_dir() {
+                return Err(SandboxError::BackendValidation(format!(
+                    "audited symlink `{}` target is no longer a directory; refusing launch",
+                    dir.src.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if target_metadata.dev() != *target_dev || target_metadata.ino() != *target_ino {
+                    return Err(SandboxError::BackendValidation(format!(
+                        "audited symlink target of `{}` identity changed since planning \
+                         (planned dev={target_dev} ino={target_ino}; now dev={} ino={}); \
+                         refusing launch",
+                        dir.src.display(),
+                        target_metadata.dev(),
+                        target_metadata.ino()
+                    )));
+                }
+            }
+            let resolved = canonicalize_lenient(&dir.src).unwrap_or_else(|| dir.src.clone());
+            if dir.is_gate {
+                crate::profile::rescan_directory_credentials(
+                    &resolved,
+                    &dir.shield_roots,
+                    dir.approved_root.as_deref().or(Some(&resolved)),
+                )?;
+            }
+            verify_known_sockets(&resolved, &dir.known_sockets, &resolved, dir.is_gate)
         }
     }
-    if dir.is_gate {
-        crate::profile::rescan_directory_credentials(&dir.src)?;
-    }
+}
+
+/// Re-walk `walk_root` with a fresh dedup set and reject any socket that was
+/// not recorded in `known_sockets` at plan time. `etc_subtree` follows the
+/// same permission policy as the planning walk.
+fn verify_known_sockets(
+    walk_root: &Path,
+    known_sockets: &[PathBuf],
+    identity_root: &Path,
+    is_gate: bool,
+) -> Result<(), SandboxError> {
+    let _ = is_gate;
     let mut visited = BTreeSet::new();
-    let current_sockets = audit_tree_sockets(&dir.src, is_etc_subtree(&dir.src), &mut visited)?;
+    let current_sockets =
+        audit_tree_sockets(walk_root, is_etc_subtree(identity_root), &mut visited)?;
     for socket in current_sockets {
-        if !dir.known_sockets.iter().any(|known| known == &socket) {
+        if !known_sockets.iter().any(|known| known == &socket) {
             return Err(SandboxError::BackendValidation(format!(
                 "new Unix socket `{}` appeared in audited mount tree `{}` after planning; \
                  refusing launch (re-plan the profile to audit, cover, or pin it)",
                 socket.display(),
-                dir.src.display()
+                identity_root.display()
             )));
         }
     }
@@ -1118,15 +1515,19 @@ pub(crate) fn verify_audited_dir(dir: &AuditedDir) -> Result<(), SandboxError> {
 }
 
 /// Repeat the full gate bind-source credential/symlink/source audit on the
-/// FINAL mount stream (Codex R4 P1-2).
+/// FINAL mount stream (Codex R4 P1-2; R5 P1-5 narrows the FHS exemption).
 ///
 /// The gate preset constructors audit their own inputs, but callers may
 /// mutate `profile.mounts` after construction or build a profile literal;
 /// [`BwrapBackend::plan`] therefore runs
 /// [`audit_gate_bind_source`](crate::profile::audit_gate_bind_source) for
-/// every generic bind of `GateBuild`/`GateScenario` except the eight
-/// immutable FHS root trees (OS package/configuration trees covered by the
-/// socket pass and the layout state machine).
+/// every generic bind of `GateBuild`/`GateScenario`. The ONLY exemption is
+/// the narrow canonical same-path read-only FHS shape — `RoBind`/`RoBindTry`
+/// with normalized `src == dst` equal to one of the eight
+/// [`FHS_AUDIT_ROOTS`] (the host OS root trees covered by the socket pass and
+/// the layout state machine). A `RwBind` of an FHS root and any relocated
+/// FHS bind (`src != dst`, e.g. a scratch copy mounted at `/etc-copy`) run
+/// the full audit and receive an [`AuditedDir`] record.
 ///
 /// The shield list passed to each audit is ORDER-AWARE: only non-root Tmpfs
 /// destinations emitted BEFORE that bind can be defeated by the bind's
@@ -1151,10 +1552,8 @@ fn audit_gate_mount_sources(profile: &SandboxProfile) -> Result<(), SandboxError
             continue;
         };
         let src_norm = normalize_abs_path(src)?;
-        if FHS_AUDIT_ROOTS
-            .iter()
-            .any(|root| src_norm == Path::new(root))
-        {
+        let dst_norm = normalize_abs_path(dst)?;
+        if fhs_canonical_same_path_exempt(mount, &src_norm, &dst_norm) {
             continue;
         }
         let shields: Vec<PathBuf> = profile.mounts[..idx]
@@ -1425,30 +1824,110 @@ fn append_isolation_args(profile: &SandboxProfile, args: &mut Vec<OsString>) {
     }
 }
 
+/// Build the pure `systemd-run --user --scope` prefix for a compiled cgroup
+/// plan (Codex R5 P1-6).
+///
+/// When `expand_environment` is `true` the prefix includes
+/// `--expand-environment=no` immediately after `--scope`. That flag exists
+/// only on systemd >= 254; older hosts (for example the n252 verification
+/// host with systemd 241) reject the unknown option and every scoped launch
+/// would fail. The caller decides the boolean via
+/// [`systemd_expand_environment_supported`].
+///
+/// The returned vector ends with the literal `--` separator; the caller
+/// appends the `bwrap` program and its argv.
+fn systemd_scope_prefix(
+    cg: &crate::limits::CgroupV2Plan,
+    expand_environment: bool,
+) -> Vec<OsString> {
+    let mut prefix = vec![OsString::from("--user"), OsString::from("--scope")];
+    if expand_environment {
+        prefix.push(OsString::from("--expand-environment=no"));
+    }
+    prefix.push(OsString::from("--unit"));
+    prefix.push(OsString::from(cg.scope_name.clone()));
+    if let Some(slice) = &cg.slice {
+        prefix.push(OsString::from(format!("--slice={slice}")));
+    }
+    for (k, v) in &cg.properties {
+        // Always use the long `--property=KEY=VAL` form; the short `-p=`
+        // spelling is accepted by systemd-run but is inconsistent and
+        // was the source of a contract assertion mismatch.
+        prefix.push(OsString::from(format!("--property={k}={v}")));
+    }
+    prefix.push(OsString::from("--"));
+    prefix
+}
+
+/// Cache of `systemd-run` capability probes keyed by the resolved program
+/// path. Each distinct program is probed at most once per process; probe
+/// failures are cached as `false` so a missing/broken launcher does not add
+/// a subprocess to every plan.
+static SYSTEMD_EXPAND_PROBE_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, bool>>> = OnceLock::new();
+
+/// Probe whether `program`'s `systemd-run` supports
+/// `--expand-environment=no` (systemd major version >= 254).
+///
+/// Runs `<program> --version`, parses the first line's leading integer
+/// (`systemd 255.4 ...` or `systemd 241`), and returns `false` on ANY error
+/// (spawn failure, non-zero exit, unparseable output, or major < 254).
+/// Results are cached per program path for the lifetime of the process.
+pub(crate) fn systemd_expand_environment_supported(program: &Path) -> bool {
+    let cache = SYSTEMD_EXPAND_PROBE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(known) = cache.lock()
+        && let Some(supported) = known.get(program)
+    {
+        return *supported;
+    }
+    let supported = probe_systemd_expand_environment(program);
+    if let Ok(mut known) = cache.lock() {
+        known.insert(program.to_path_buf(), supported);
+    }
+    supported
+}
+
+/// Uncached probe implementation for [`systemd_expand_environment_supported`].
+fn probe_systemd_expand_environment(program: &Path) -> bool {
+    let Ok(output) = std::process::Command::new(program)
+        .arg("--version")
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let first_line = text.lines().next().unwrap_or("");
+    // First token is usually "systemd"; the major version is the next
+    // whitespace-delimited token consisting of digits (optionally with a
+    // `.minor` suffix).
+    let mut tokens = first_line.split_whitespace();
+    let _program_name = tokens.next();
+    let Some(version_token) = tokens.next() else {
+        return false;
+    };
+    let major_str = version_token.split('.').next().unwrap_or("");
+    match major_str.parse::<u32>() {
+        Ok(major) => major >= 254,
+        Err(_) => false,
+    }
+}
+
 /// Wrap a native bwrap argv stream in `systemd-run --user --scope` when a
 /// cgroup plan is active.
+///
+/// The `--expand-environment=no` prefix flag is emitted only when the host
+/// `systemd-run` is probed to be systemd >= 254 (Codex R5 P1-6); on older
+/// systemd the flag is omitted so scoped launches keep working.
 fn wrap_with_systemd(
     backend: &BwrapBackend,
     cgroup: Option<&crate::limits::CgroupV2Plan>,
     bwrap_args: Vec<OsString>,
 ) -> (PathBuf, Vec<OsString>) {
     if let Some(cg) = cgroup {
-        let mut wrapped = vec![
-            OsString::from("--user"),
-            OsString::from("--scope"),
-            OsString::from("--unit"),
-            OsString::from(cg.scope_name.clone()),
-        ];
-        if let Some(slice) = &cg.slice {
-            wrapped.push(OsString::from(format!("--slice={slice}")));
-        }
-        for (k, v) in &cg.properties {
-            // Always use the long `--property=KEY=VAL` form; the short `-p=`
-            // spelling is accepted by systemd-run but is inconsistent and
-            // was the source of a contract assertion mismatch.
-            wrapped.push(OsString::from(format!("--property={k}={v}")));
-        }
-        wrapped.push(OsString::from("--"));
+        let expand = systemd_expand_environment_supported(&backend.systemd_run_program);
+        let mut wrapped = systemd_scope_prefix(cg, expand);
         wrapped.push(backend.bwrap_program.as_os_str().to_owned());
         wrapped.extend(bwrap_args);
         (backend.systemd_run_program.clone(), wrapped)
@@ -1537,5 +2016,116 @@ mod r4_bwrap_audit_tests {
 
         drop(restore);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn r5_cg_plan() -> crate::limits::CgroupV2Plan {
+        crate::limits::CgroupV2Plan {
+            scope_name: "r5-inline-scope-123".to_string(),
+            properties: vec![
+                ("MemoryMax".to_string(), "512M".to_string()),
+                ("CPUQuota".to_string(), "200%".to_string()),
+            ],
+            delegated: false,
+            slice: Some("spawn-r5.slice".to_string()),
+        }
+    }
+
+    #[test]
+    fn r5_p1_6_systemd_scope_prefix_ordering_both_expand_modes() {
+        // Codex R5 P1-6: the pure prefix must place --expand-environment=no
+        // immediately after --scope exactly when the host probe says the
+        // systemd-run is >= 254; the flag is absent on older systemd.
+        let cg = r5_cg_plan();
+
+        let expanded = super::systemd_scope_prefix(&cg, true);
+        let expanded_str: Vec<String> = expanded
+            .iter()
+            .map(|w| w.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            expanded_str,
+            vec![
+                "--user",
+                "--scope",
+                "--expand-environment=no",
+                "--unit",
+                "r5-inline-scope-123",
+                "--slice=spawn-r5.slice",
+                "--property=MemoryMax=512M",
+                "--property=CPUQuota=200%",
+                "--",
+            ]
+        );
+
+        let legacy = super::systemd_scope_prefix(&cg, false);
+        let legacy_str: Vec<String> = legacy
+            .iter()
+            .map(|w| w.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            legacy_str,
+            vec![
+                "--user",
+                "--scope",
+                "--unit",
+                "r5-inline-scope-123",
+                "--slice=spawn-r5.slice",
+                "--property=MemoryMax=512M",
+                "--property=CPUQuota=200%",
+                "--",
+            ]
+        );
+        assert!(
+            !legacy_str.iter().any(|w| w.contains("expand-environment")),
+            "legacy prefix must not carry the unknown flag: {legacy_str:?}"
+        );
+    }
+
+    /// Write an executable fake `systemd-run` that prints the given version
+    /// line and exits with `code`.
+    fn r5_fake_systemd_run(label: &str, version_line: &str, code: i32) -> PathBuf {
+        let root = r4_inline_scratch(&format!("p1-6-{label}"));
+        let program = root.join("systemd-run");
+        let script = format!("#!/bin/sh\nprintf '%s\\n' '{version_line}'\nexit {code}\n");
+        fs::write(&program, script).expect("write fake systemd-run");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod fake");
+        program
+    }
+
+    #[test]
+    fn r5_p1_6_expand_probe_parses_major_version_and_caches() {
+        // Codex R5 P1-6: major >= 254 enables the flag; 253/241 and any
+        // spawn/exit/parse failure disable it. Each fake program has a unique
+        // path so the process-wide cache cannot cross cases.
+        let v255 = r5_fake_systemd_run("v255", "systemd 255.4-1", 0);
+        assert!(super::systemd_expand_environment_supported(&v255));
+        // Cached result is stable on a second call.
+        assert!(super::systemd_expand_environment_supported(&v255));
+
+        let v254 = r5_fake_systemd_run("v254", "systemd 254", 0);
+        assert!(super::systemd_expand_environment_supported(&v254));
+
+        let v253 = r5_fake_systemd_run("v253", "systemd 253.7", 0);
+        assert!(!super::systemd_expand_environment_supported(&v253));
+
+        let v241 = r5_fake_systemd_run("v241", "systemd 241 (241-1)", 0);
+        assert!(!super::systemd_expand_environment_supported(&v241));
+
+        let bad_output = r5_fake_systemd_run("bad", "not-a-version-line", 0);
+        assert!(!super::systemd_expand_environment_supported(&bad_output));
+
+        let failing = r5_fake_systemd_run("fail", "systemd 255", 1);
+        assert!(!super::systemd_expand_environment_supported(&failing));
+
+        let missing = std::env::temp_dir().join(format!(
+            "n252-pr410-r5-no-such-systemd-run-{}-{}",
+            std::process::id(),
+            R4_INLINE_NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        assert!(!super::systemd_expand_environment_supported(&missing));
+
+        for p in [v255, v254, v253, v241, bad_output, failing] {
+            let _ = fs::remove_dir_all(p.parent().expect("fake parent"));
+        }
     }
 }
