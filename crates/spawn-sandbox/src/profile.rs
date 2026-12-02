@@ -1271,18 +1271,21 @@ fn check_symlink_target_safe_roots(
 }
 
 /// Maximum directory depth the credential tree walk descends (Codex R7
-/// P1-2). The `(mnt_id, dev, ino)` active-ancestor set breaks bind-mount
-/// cycles (an ancestor bind of a directory onto its own descendant makes the
-/// tree re-entrant), and this absolute cap is defense-in-depth against
-/// pathological or adversarial deep trees. Exceeding it fails closed.
-const MAX_AUDIT_TREE_DEPTH: usize = 256;
+/// P1-2; shared with the socket walk in `bwrap.rs` via this `pub(crate)`
+/// constant, Codex R8 P1-1). The `(dev, ino)` active-ancestor stacks of
+/// [`crate::bwrap::ActiveAncestorDirs`] break bind-mount cycles (an ancestor
+/// bind of a directory onto its own descendant makes the tree re-entrant), and
+/// this absolute cap is defense-in-depth against pathological or adversarial
+/// deep trees. Exceeding it fails closed.
+pub(crate) const MAX_AUDIT_TREE_DEPTH: usize = 256;
 
 /// One event of the credential-tree explicit-stack walk.
 enum SecretWalkEvent {
     /// Enter a directory at the given depth from the scan root.
     Enter { path: PathBuf, depth: usize },
-    /// Leave a directory whose kernel identity was inserted on enter.
-    Exit(Option<(u64, u64, u64)>),
+    /// Leave a directory whose kernel identity was inserted on enter; pop the
+    /// matching `(dev, ino)` stack frame in the shared active-ancestor tracker.
+    Exit { dev: u64, ino: u64 },
 }
 
 /// Recursively audit an existing directory tree for credential entries.
@@ -1298,16 +1301,20 @@ enum SecretWalkEvent {
 /// `tree/nested/.pgpass`) is caught. Any unreadable directory or entry fails
 /// closed. Returns the offending entry path when one is found.
 ///
-/// Cycle safety (Codex R7 P1-2): each entered directory is identified by the
-/// kernel triple `(mnt_id, st_dev, st_ino)` via
-/// [`crate::bwrap::audit_directory_identity`] and held in an active-ancestor
-/// set for the duration of its subtree (insert on Enter, remove on Exit). A
-/// re-entrant bind topology — e.g. a bind of `root` onto `root/sub/anchor`,
-/// which shares `(dev, ino)` but has a distinct `mnt_id` at the alias and
-/// then loops on the same mount id deeper — therefore terminates: the
-/// re-entered identity is already an active ancestor and that branch is
-/// skipped, while distinct mount aliases of the same tree are still scanned
-/// under their own paths. Depth is bounded by [`MAX_AUDIT_TREE_DEPTH`].
+/// Cycle safety (Codex R7 P1-2; R8 P1-1 fail-closed mount identity): each
+/// entered directory is identified by `(mnt_id, st_dev, st_ino)` via
+/// [`crate::bwrap::audit_directory_identity`] and adjudicated by the shared
+/// [`crate::bwrap::ActiveAncestorDirs`] DFS stack (insert on Enter, remove on
+/// Exit). A re-entrant bind topology — e.g. a bind of `root` onto
+/// `root/sub/anchor`, which shares `(dev, ino)` but has a distinct `mnt_id` at
+/// the alias and then loops on the same mount id deeper — therefore
+/// terminates: the re-entered identity with a matching mount id is already an
+/// active ancestor and that branch is skipped, while distinct mount aliases of
+/// the same tree are still scanned under their own paths. When the Linux mount
+/// id cannot be read for a repeated `(dev, ino)` (current or active frame is
+/// `None`), the topology is ambiguous between a same-mount cycle and a
+/// distinct ancestor-bind exposure and the walk FAILS CLOSED. Depth is bounded
+/// by [`MAX_AUDIT_TREE_DEPTH`].
 ///
 /// `approved_root` is threaded to the symlink validator (Codex R5 P2-4); pass
 /// `None` when the scan has no single approved bind root (the strict legacy
@@ -1318,17 +1325,15 @@ fn scan_tree_for_secret_entries(
     allow_cargo_registry: bool,
     approved_root: Option<&Path>,
 ) -> Result<Option<PathBuf>, SandboxError> {
-    let mut active_ancestors: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
+    let mut active_ancestors = crate::bwrap::ActiveAncestorDirs::new();
     let mut stack: Vec<SecretWalkEvent> = vec![SecretWalkEvent::Enter {
         path: dir.to_path_buf(),
         depth: 0,
     }];
     while let Some(event) = stack.pop() {
         match event {
-            SecretWalkEvent::Exit(identity) => {
-                if let Some(identity) = identity {
-                    active_ancestors.remove(&identity);
-                }
+            SecretWalkEvent::Exit { dev, ino } => {
+                active_ancestors.exit(dev, ino);
             }
             SecretWalkEvent::Enter {
                 path: current,
@@ -1345,16 +1350,17 @@ fn scan_tree_for_secret_entries(
                     ));
                 }
                 let identity = crate::bwrap::audit_directory_identity(&current)?;
-                if let Some(identity) = identity
-                    && !active_ancestors.insert(identity)
-                {
-                    // Same kernel identity is already an active ancestor: a
-                    // re-entrant submount loop; skip this branch (no Exit was
-                    // pushed because this Enter did not insert).
-                    continue;
-                }
-                if identity.is_some() {
-                    stack.push(SecretWalkEvent::Exit(identity));
+                if let Some((mnt_id, dev, ino)) = identity {
+                    match active_ancestors.enter(mnt_id, dev, ino)? {
+                        crate::bwrap::AncestorEnter::Proceed => {
+                            stack.push(SecretWalkEvent::Exit { dev, ino });
+                        }
+                        crate::bwrap::AncestorEnter::CycleSkip => {
+                            // Proven same-mount cycle: skip this branch (no
+                            // Exit was pushed because this Enter did not push).
+                            continue;
+                        }
+                    }
                 }
                 let entries = std::fs::read_dir(&current).map_err(|error| {
                     invalid_path(

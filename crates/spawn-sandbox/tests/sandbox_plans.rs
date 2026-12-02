@@ -83,6 +83,67 @@ fn r7_expected_expand_flag(systemd_run: &Path) -> bool {
     matches!(major_str.parse::<u32>(), Ok(major) if major >= 254)
 }
 
+/// Codex R8 P1-2: test-side mirror of the production omitted-`PATH` defpath
+/// rule in `spawn_sandbox::bwrap::resolve_program_in_env_path`
+/// (`BARE_PROGRAM_DEFPATH_DIRS = ["/bin", "/usr/bin"]`).
+///
+/// The default [`BwrapBackend`] carries an empty outer `systemd_user_env`
+/// (no `PATH` key), so a bare configured `systemd-run` is resolved through
+/// the hardcoded defpath to the first executable regular file, canonicalized.
+/// Returns `None` when no defpath launcher exists; the planner then keeps the
+/// raw bare configured word (and the R8 launch guard refuses a cgroup-scoped
+/// unresolved bare launcher). Keeping this mirror in the integration crate
+/// (which cannot see the `pub(crate)` resolver) pins the exact contract.
+fn r8_defpath_systemd_run() -> Option<PathBuf> {
+    for dir in [Path::new("/bin"), Path::new("/usr/bin")] {
+        let candidate = dir.join("systemd-run");
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+    }
+    None
+}
+
+/// Assert that a default-backend cgroup plan's outer program follows the R8
+/// defpath resolution contract for the bare `systemd-run` configured word.
+fn assert_r8_default_systemd_program(program: &Path) {
+    match r8_defpath_systemd_run() {
+        Some(resolved) => {
+            assert_eq!(
+                program, resolved,
+                "bare systemd-run with no plan PATH must resolve via /bin:/usr/bin defpath"
+            );
+            assert!(
+                program.is_absolute(),
+                "resolved launcher must be absolute: {}",
+                program.display()
+            );
+            assert_eq!(
+                program.file_name(),
+                Some(OsStr::new("systemd-run")),
+                "resolved launcher keeps the systemd-run file name: {}",
+                program.display()
+            );
+        }
+        None => assert_eq!(
+            program,
+            Path::new("systemd-run"),
+            "without a defpath launcher the raw configured bare word is retained"
+        ),
+    }
+}
+
 /// Index of the first `argv` window equal to `[flag, value]`.
 fn pair_index(argv: &[OsString], flag: &str, value: &str) -> Option<usize> {
     argv.windows(2)
@@ -278,7 +339,10 @@ fn gate_scenario_stacks_runtime_shields_before_limited_systemd_scope() {
         ..ResourceLimits::default()
     };
     let s_plan = backend.plan(&scenario).expect("scenario plan");
-    assert_eq!(s_plan.program, Path::new("systemd-run"));
+    // Codex R8 P1-2: the default backend's empty outer env has no PATH key,
+    // so the bare `systemd-run` is resolved through the hardcoded defpath to
+    // a canonical absolute executable instead of staying ambient-PATH-bound.
+    assert_r8_default_systemd_program(&s_plan.program);
     // P1-6: the long `--property=K=V` form is always used (never `-p=K=V`),
     // with the exact basis-point CPU rendering and byte-exact memory.
     for expected in [
@@ -1142,7 +1206,9 @@ fn p2_1_systemd_wrap_emits_exact_cpu_and_all_properties_and_slice() {
     let plan = BwrapBackend::default()
         .plan(&profile)
         .expect("limited profile plans through systemd scope");
-    assert_eq!(plan.program, Path::new("systemd-run"));
+    // Codex R8 P1-2: same defpath resolution contract as the gate-scenario
+    // test above (empty default outer env => hardcoded /bin:/usr/bin).
+    assert_r8_default_systemd_program(&plan.program);
     for expected in [
         "--slice=spawn-gate.slice",
         "--property=MemoryMax=2000000000",
@@ -4307,8 +4373,29 @@ fn r5_p1_6_plan_emits_expand_environment_flag_immediately_after_scope_per_probe(
     // (the planner probes `<program> --version` and caches the answer). On
     // the n252 verification host systemd is 241, so the flag must be absent.
     let root = r2_scratch("r5-p1-6-expand");
-    let version_output = std::process::Command::new("systemd-run")
+    // Codex R8 P2-2: build the plan FIRST, then derive the expected expand
+    // capability by probing the SAME resolved `plan.program` with the SAME
+    // validated `plan.env` the planner's own probe used (`.env_clear()` +
+    // `.envs(&plan.env)`). The previous ambient `Command::new("systemd-run")`
+    // probe could resolve a different binary via the test process PATH and
+    // used the ambient environment, so its major version did not necessarily
+    // match the verdict cached for the plan.
+    let plan = BwrapBackend::default()
+        .plan(&r4_systemd_profile(&root, EnvPolicy::default(), true))
+        .expect("a pids limit compiles the systemd-run scope wrapper");
+    // Codex R6 P2-1 / R8 P1-2: the wrapper resolves the bare `systemd-run`
+    // word through the plan env PATH or the hardcoded `/bin:/usr/bin`
+    // defpath to an absolute executable when possible so the capability probe
+    // and the spawned Command share one inode; assert the program name rather
+    // than the exact resolved directory.
+    assert_eq!(
+        plan.program.file_name(),
+        Some(std::ffi::OsStr::new("systemd-run"))
+    );
+    let version_output = std::process::Command::new(&plan.program)
         .arg("--version")
+        .env_clear()
+        .envs(&plan.env)
         .output();
     let host_major = version_output.as_ref().ok().and_then(|output| {
         if !output.status.success() {
@@ -4318,20 +4405,12 @@ fn r5_p1_6_plan_emits_expand_environment_flag_immediately_after_scope_per_probe(
         let token = text.lines().next()?.split_whitespace().nth(1)?;
         token.split('.').next()?.parse::<u32>().ok()
     });
-    eprintln!("R5_P1_6_HOST_SYSTEMD_RUN_MAJOR={host_major:?}");
+    eprintln!(
+        "R5_P1_6_PLAN_PROGRAM={} R5_P1_6_HOST_SYSTEMD_RUN_MAJOR={host_major:?}",
+        plan.program.display()
+    );
     let expand_supported = host_major.is_some_and(|major| major >= 254);
 
-    let plan = BwrapBackend::default()
-        .plan(&r4_systemd_profile(&root, EnvPolicy::default(), true))
-        .expect("a pids limit compiles the systemd-run scope wrapper");
-    // Codex R6 P2-1: the wrapper resolves the bare `systemd-run` word through
-    // the plan env PATH to an absolute executable when possible so the
-    // capability probe and the spawned Command share one inode; assert the
-    // program name rather than the exact resolved directory.
-    assert_eq!(
-        plan.program.file_name(),
-        Some(std::ffi::OsStr::new("systemd-run"))
-    );
     let scope_pos = plan
         .argv
         .iter()
@@ -7245,23 +7324,49 @@ fn r7_p1_2_mount_id_triple_walks_ancestor_bind_exposure() {
 
 static R7_INTEG_F7_NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// RAII cleanup for the portable F7 integration scratch (Codex R8 P2-4).
+///
+/// The scratch is created next to the running test executable (under
+/// `$CARGO_TARGET_DIR/debug/deps`, i.e. the shared target tree on the gate
+/// host) rather than at a hardcoded `/dev/shm` path, so the test is portable
+/// across runner/container topologies and the unique directory is removed
+/// even when an assertion panics mid-case.
+struct R8PortableScratchGuard {
+    path: PathBuf,
+}
+
+impl Drop for R8PortableScratchGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)] // three-case GateBuild contract matrix with real plan/verify
 fn r7_p2_5_gate_build_ro_bind_try_dangling_symlink_integration() {
     let ordinal = R7_INTEG_F7_NEXT.fetch_add(1, Ordering::Relaxed);
-    // /dev/shm is a sticky world-writable tmpfs outside RUNTIME_SOCKET_ROOTS
-    // (/run /var/run /tmp /var/tmp), so a relative dangling target inside the
-    // scratch passes the lexical safe-roots check. It is writable both on the
-    // plain host and inside the faithful runner (--dev /dev device tmpfs plus
-    // the host /dev/shm submount bind).
-    let scratch = PathBuf::from(format!(
-        "/dev/shm/n252-pr410-r7-integ-f7-{}-{ordinal}",
+    // Codex R8 P2-4: place the unique scratch under the test executable's
+    // parent directory (`target/<profile>/deps/`) instead of a hardcoded
+    // `/dev/shm/...` path. That directory is tiger-owned on the gate host and
+    // is bind-mounted into the faithful rootless runner via the `/data01`
+    // descriptor, so the fixture is writable in every verification topology;
+    // the RAII guard guarantees teardown on both success and panic.
+    let exe_dir = std::env::current_exe()
+        .expect("current_exe for portable scratch location")
+        .parent()
+        .expect("test executable always has a parent directory")
+        .to_path_buf();
+    let scratch = exe_dir.join(format!(
+        "n252-pr410-r8-integ-f7-{}-{ordinal}",
         std::process::id()
     ));
-    std::fs::create_dir_all(&scratch).expect("create R7 F7 /dev/shm scratch");
+    std::fs::create_dir_all(&scratch).expect("create R8 F7 portable scratch next to test exe");
     std::fs::set_permissions(&scratch, PermissionsExt::from_mode(0o700))
         .expect("chmod 0700 F7 scratch");
+    let _scratch_guard = R8PortableScratchGuard {
+        path: scratch.clone(),
+    };
 
     // 1) Permitted: RoBindTry source is a dangling symlink with a safe
     //    relative target. Plan Ok, a DanglingSymlink record is stored with
@@ -7366,6 +7471,7 @@ fn r7_p2_5_gate_build_ro_bind_try_dangling_symlink_integration() {
         "unexpected strict-mode error: {err_strict}"
     );
 
-    let _ = std::fs::remove_dir_all(&scratch);
+    // The R8PortableScratchGuard drops here (end of scope) and removes the
+    // portable scratch tree, including on any earlier assertion panic.
     eprintln!("R7_P2_5_GATEBUILD_DANGLING_INTEGRATION_OK");
 }
