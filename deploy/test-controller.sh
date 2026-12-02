@@ -38,6 +38,17 @@
 # current -> newest <name>-<commit>-<gate8> generation, failing closed when
 # nothing survives.
 #
+# R5 regressions (Codex R5 P1 #1-#3): activate clears ONLY its own exact
+# <generation-basename>.<SPAWN_CONTROLLER_PIN_PID> marker (never a "$base".*
+# wildcard that would delete a <base>.g<N>.<other-pid> generation marker or
+# another live owner's <base>.<pid> marker); the survivor/switch newest
+# comparison uses nanosecond mtimes (stat %.9Y concatenated to an integer) so
+# two same-second generations order by sub-second publish time even when the
+# older one has the lexicographically later gate8; and generation_target
+# treats ANY existing path as occupied and only returns a complete read-only
+# gate-matching generation for reuse, so a writable matching plant at the
+# content-addressed name advances allocation to .g2 instead of failing mv -T.
+#
 # TEST_CONTROLLER_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
 
@@ -800,7 +811,10 @@ check "R4#1 gc preserves the live-pinned staged generation" [ -d "$r4pin_gen" ]
 check "R4#1 gc preserves the live pin marker" [ -f "$pin_marker" ]
 check "R4#1 gc logs the live-pin keep" \
   grep -q "kept r4pin-$R4A: a build->activate pin names a live deployment pid" "$scratch/r4-pin-gc-live"
-ctl activate r4pin "$r4pin_gen" 2>"$scratch/r4-pin-act"
+# R5 P1 #1 narrows clear_pins to the exact <base>.<pin_pid> marker, so the
+# activate must run with the same SPAWN_CONTROLLER_PIN_PID as the pinned build
+# (deploy.sh exports one deploy PID to both build and activate).
+SPAWN_CONTROLLER_PIN_PID=$r4pin_owner ctl activate r4pin "$r4pin_gen" 2>"$scratch/r4-pin-act"
 check "R4#1 activate points r4pin at the pinned generation" \
   [ "$(readlink "$dir/r4pin")" = "r4pin-$R4A" ]
 check "R4#1 activate clears the target pin marker after the swap" [ ! -e "$pin_marker" ]
@@ -892,6 +906,173 @@ check "R4#2 step8 failed switch leaves current on C" \
   [ "$(readlink "$dir/r4surv")" = "r4surv-$sA-$r4g28" ]
 check "R4#2 step8 failure names the missing generation" \
   grep -q "no built generation of r4surv for commit $R4B" "$scratch/r4-s-switchB-bad"
+
+echo
+echo "== R5 P1 #1/#2/#3: exact pin clearing, ns-mtime switch, occupied-name allocation"
+# Fully isolated R5 scratch repo and controller names; every background owner
+# PID is a live sleep registered in holders so pin protection is real.
+r5src=$scratch/r5src
+git init -q "$r5src"
+r5commit() { # r5commit <label> -> full commit sha on stdout
+  mkdir -p "$r5src/rsi/scenarios"
+  echo "$1" >"$r5src/rsi/scenarios/which"
+  git -C "$r5src" add -A
+  git -C "$r5src" -c user.name=t -c user.email=t@t commit -q -m "$1"
+  git -C "$r5src" rev-parse HEAD
+}
+R5A=$(r5commit R5-A)
+r5git=$r5src/.git
+mkdir -p "$dir/.pins"
+
+# Three distinct gate byte sets -> distinct content-addressed gate8.
+r5g0=$scratch/r5-gate-g0
+cat >"$r5g0" <<'SH'
+#!/bin/sh
+printf 'r5-gate-G0-bytes\n'
+exit 0
+SH
+chmod 0755 "$r5g0"
+r5g1=$scratch/r5-gate-g1
+cat >"$r5g1" <<'SH'
+#!/bin/sh
+printf 'r5-gate-G1-bytes\n'
+exit 0
+SH
+chmod 0755 "$r5g1"
+r5g2=$scratch/r5-gate-g2
+cat >"$r5g2" <<'SH'
+#!/bin/sh
+printf 'r5-gate-G2-bytes\n'
+exit 0
+SH
+chmod 0755 "$r5g2"
+r5g08=$(sha256sum "$r5g0" | awk '{ print substr($1, 1, 8) }')
+r5g18=$(sha256sum "$r5g1" | awk '{ print substr($1, 1, 8) }')
+r5g28=$(sha256sum "$r5g2" | awk '{ print substr($1, 1, 8) }')
+check "R5 fixture gate hashes are distinct" \
+  bash -c '[ "$1" != "$2" ] && [ "$2" != "$3" ] && [ "$1" != "$3" ]' _ "$r5g08" "$r5g18" "$r5g28"
+
+echo "-- R5 P1 #1: activate clears only its own exact <base>.<pid> marker"
+# p1 is the deploying owner whose activate runs (SPAWN_CONTROLLER_PIN_PID).
+# p2 owns the DIFFERENT generation <base>.g2; p3 is a second owner of the
+# exact target <base>. The old "$base".* glob deleted all three markers and
+# could also have removed the .g2 generation's protection.
+sleep 300 &
+r5p1=$!
+holders+=("$r5p1")
+sleep 300 &
+r5p2=$!
+holders+=("$r5p2")
+sleep 300 &
+r5p3=$!
+holders+=("$r5p3")
+r5p1_base=r5pin1-$R5A-$r5g08
+r5p1_g2=$r5p1_base.g2
+mkdir -p "$dir/$r5p1_base/bin" "$dir/$r5p1_g2/bin"
+printf '%s\n' "$R5A" >"$dir/$r5p1_base/.controller"
+printf '%s\n' "$R5A" >"$dir/$r5p1_g2/.controller"
+cp -- "$r5g0" "$dir/$r5p1_base/bin/spawn-gate"
+chmod 0755 -- "$dir/$r5p1_base/bin/spawn-gate"
+cp -- "$r5g2" "$dir/$r5p1_g2/bin/spawn-gate"
+chmod 0755 -- "$dir/$r5p1_g2/bin/spawn-gate"
+chmod -R a-w "$dir/$r5p1_base" "$dir/$r5p1_g2"
+r5m1=$dir/.pins/$r5p1_base.$r5p1
+r5m2=$dir/.pins/$r5p1_g2.$r5p2
+r5m3=$dir/.pins/$r5p1_base.$r5p3
+printf 'pin-pid=%s\ngeneration=%s\n' "$r5p1" "$r5p1_base" >"$r5m1"
+printf 'pin-pid=%s\ngeneration=%s\n' "$r5p2" "$r5p1_g2" >"$r5m2"
+printf 'pin-pid=%s\ngeneration=%s\n' "$r5p3" "$r5p1_base" >"$r5m3"
+set +e
+SPAWN_CONTROLLER_PIN_PID=$r5p1 ctl activate r5pin1 "$r5p1_base" 2>"$scratch/r5-p1-act"
+r5p1_rc=$?
+set -e
+check "R5#1 activate rc0" [ "$r5p1_rc" -eq 0 ]
+check "R5#1 current link points at the exact target" \
+  [ "$(readlink "$dir/r5pin1" 2>/dev/null)" = "$r5p1_base" ]
+check "R5#1 only owner PID1's exact marker is removed" [ ! -e "$r5m1" ]
+check "R5#1 the .g2 generation's owner-PID2 marker survives" [ -e "$r5m2" ]
+check "R5#1 the second owner PID3 marker on the target survives" [ -e "$r5m3" ]
+check "R5#1 the <base>.g2 generation directory survives cleanup" [ -d "$dir/$r5p1_g2" ]
+check "R5#1 the exact target generation survives as current" [ -d "$dir/$r5p1_base" ]
+check "R5#1 activate logged the pointer switch" \
+  grep -q "r5pin1 -> $r5p1_base" "$scratch/r5-p1-act"
+
+echo "-- R5 P1 #2: switch picks the strictly newer NANOSECOND mtime, not the later name"
+# Two complete read-only same-commit gate generations. The OLDER stamp has the
+# lexicographically LATER gate8 (ffffffff); the NEWER stamp has the earlier
+# name (00000001). Whole-second stat ties them at 1700000000 (the R5 bug);
+# nanosecond precision separates .100000000 from .900000000.
+r5mt_old=r5mt-$R5A-ffffffff
+r5mt_new=r5mt-$R5A-00000001
+mkdir -p "$dir/$r5mt_old" "$dir/$r5mt_new"
+printf '%s\n' "$R5A" >"$dir/$r5mt_old/.controller"
+printf '%s\n' "$R5A" >"$dir/$r5mt_new/.controller"
+touch -d '@1700000000.100000000' -- "$dir/$r5mt_old"
+touch -d '@1700000000.900000000' -- "$dir/$r5mt_new"
+# Read-only AFTER stamping: chmod changes ctime only, never the dir mtime.
+chmod a-w -- "$dir/$r5mt_old" "$dir/$r5mt_new"
+check "R5#2 whole-second mtimes tie (the precision the old code compared)" \
+  bash -c '[ "$(stat -c %Y "$1")" = 1700000000 ] && [ "$(stat -c %Y "$2")" = 1700000000 ]' \
+    _ "$dir/$r5mt_old" "$dir/$r5mt_new"
+check "R5#2 nanosecond mtimes order the older ffffffff below the newer 00000001" \
+  bash -c 'o=$(stat -c "%.9Y" "$1"); n=$(stat -c "%.9Y" "$2"); oo=${o%%.*}${o##*.}; nn=${n%%.*}${n##*.}; [ "$nn" -gt "$oo" ]' \
+    _ "$dir/$r5mt_old" "$dir/$r5mt_new"
+set +e
+ctl switch r5mt "$R5A" 2>"$scratch/r5-p2-switch"
+r5p2sw_rc=$?
+set -e
+check "R5#2 switch rc0" [ "$r5p2sw_rc" -eq 0 ]
+check "R5#2 switch selects the newer ns-mtime generation 00000001" \
+  [ "$(readlink "$dir/r5mt" 2>/dev/null)" = "$r5mt_new" ]
+check "R5#2 switch did not select the lexicographically-later older ffffffff" \
+  bash -c '[ "$(readlink "$1/r5mt" 2>/dev/null)" != "$2" ]' _ "$dir" "$r5mt_old"
+check "R5#2 switch logged the pointer at the newer generation" \
+  grep -q "r5mt -> $r5mt_new" "$scratch/r5-p2-switch"
+
+echo "-- R5 P1 #3: any occupied path is skipped; a matching writable plant allocates .g2"
+r5alloc_primary=$dir/r5alloc-$R5A
+r5alloc_plant=$dir/r5alloc-$R5A-$r5g18
+r5alloc_g2=$r5alloc_plant.g2
+r5alloc_out=$(ctl build r5alloc "$r5git" "$R5A" "" "$r5g0" 2>"$scratch/r5-p3-primary")
+check "R5#3 G0 build prints the plain primary" [ "$r5alloc_out" = "$r5alloc_primary" ]
+check "R5#3 primary carries the G0 bytes" cmp -s "$r5g0" "$r5alloc_primary/bin/spawn-gate"
+# Plant a WRITABLE, nonempty content-addressed path for G1 with exactly the
+# matching gate bytes and .controller naming R5A. The pre-R5 allocator
+# returned this path on its .controller+bytes match (it ignored read-only),
+# after which `mv -T` onto the nonempty directory failed.
+mkdir -p "$r5alloc_plant/bin"
+printf '%s\n' "$R5A" >"$r5alloc_plant/.controller"
+cp -- "$r5g1" "$r5alloc_plant/bin/spawn-gate"
+chmod 0755 -- "$r5alloc_plant/bin/spawn-gate"
+printf 'r5-sentinel-plant-intact\n' >"$r5alloc_plant/SENTINEL"
+chmod -R u+w -- "$r5alloc_plant"
+check "R5#3 the planted G1 path is writable (so it is not a reuse target)" \
+  [ "$(find "$r5alloc_plant" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -ge 1 ]
+check "R5#3 the plant carries exactly the requested G1 bytes" \
+  cmp -s "$r5g1" "$r5alloc_plant/bin/spawn-gate"
+set +e
+r5alloc_out=$(ctl build r5alloc "$r5git" "$R5A" "" "$r5g1" 2>"$scratch/r5-p3-build")
+r5alloc_st=$?
+set -e
+check "R5#3 G1 rebuild over the occupied plant succeeds rc0" [ "$r5alloc_st" -eq 0 ]
+check "R5#3 the allocator publishes the free .g2 name" [ "$r5alloc_out" = "$r5alloc_g2" ]
+check "R5#3 stderr announces the fresh .g2 publication beside the primary" \
+  grep -q "publishing fresh generation r5alloc-$R5A-$r5g18.g2" "$scratch/r5-p3-build"
+check "R5#3 the .g2 root has no write bits" \
+  [ "$(find "$r5alloc_g2" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ]
+check "R5#3 .g2 carries the requested G1 bytes" cmp -s "$r5g1" "$r5alloc_g2/bin/spawn-gate"
+check "R5#3 .g2 names commit R5A" [ "$(cat "$r5alloc_g2/.controller")" = "$R5A" ]
+check "R5#3 the writable plant's sentinel is untouched" \
+  [ "$(cat "$r5alloc_plant/SENTINEL" 2>/dev/null)" = "r5-sentinel-plant-intact" ]
+check "R5#3 the plant still carries the G1 bytes" \
+  cmp -s "$r5g1" "$r5alloc_plant/bin/spawn-gate"
+check "R5#3 the plant remains writable and in place" \
+  [ -d "$r5alloc_plant" ] && \
+  [ "$(find "$r5alloc_plant" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -ge 1 ]
+check "R5#3 no staging tmp directory is left behind" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r5alloc-$R5A.tmp.*" -print -quit 2>/dev/null)" ]
+check "R5#3 the failed-old-behavior mv error is absent from the build log" \
+  bash -c '! grep -qi "Directory not empty\|mv: cannot" "$1" || true' _ "$scratch/r5-p3-build"
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-controller: all passed"; else

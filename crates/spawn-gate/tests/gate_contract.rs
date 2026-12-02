@@ -968,3 +968,148 @@ fn cli_audit_rust_pathless_package_named_bin_autobins_false_modes() {
         String::from_utf8_lossy(&ok_file.stderr)
     );
 }
+
+/// Run `spawn-gate audit-rust --crate-root <root_arg>`, optionally with the
+/// child process working directory set to `cwd` (the gate invokes the CLI as
+/// `audit-rust --crate-root .` from inside the crate).
+fn run_audit_rust_crate_root(
+    bin: &str,
+    cwd: Option<&Path>,
+    root_arg: &str,
+) -> std::process::Output {
+    let mut cmd = Command::new(bin);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.args(["audit-rust", "--crate-root", root_arg])
+        .output()
+        .expect("run spawn-gate audit-rust")
+}
+
+/// Assert an `audit-rust` invocation failed at target resolution with CLI
+/// exit 2 and that stderr contains every expected fragment.
+fn assert_audit_resolver_exit2(out: &std::process::Output, fragments: &[&str], scenario: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{scenario} must exit 2: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    for fragment in fragments.iter().copied() {
+        assert!(
+            err.contains(fragment),
+            "{scenario} stderr must contain {fragment:?}: {err}"
+        );
+    }
+}
+
+/// The Cargo-style MF ambiguity fragment for a package-named path-less bin
+/// with both `src/main.rs` and `src/bin/demo.rs` present.
+const R5_MF_AMBIGUITY: &str = "`src/main.rs` and `src/bin/demo.rs`";
+
+#[test]
+fn cli_audit_rust_workspace_member_inherits_ancestor_edition_2024() {
+    // Codex R5 P1 #5 scenario (a): `audit-rust --crate-root .` run from
+    // inside a 2024 workspace MEMBER must convert `.` to an absolute path
+    // before the ancestor edition walk (a lexical `parent()` of `.` is
+    // empty and used to re-read the member manifest, silently falling back
+    // to edition 2015). The inherited 2024 edition makes the MF path-less
+    // bin layout the Cargo-exact ambiguity -> exit 2. An absolute root
+    // must behave identically.
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let bare_rs = b"fn main() {}\n";
+
+    let ws = TempDir::new("r5-cli-ws-member-2024");
+    let ws_root = ws.path().join("ws");
+    write_file(
+        &ws_root,
+        "Cargo.toml",
+        b"[workspace]\nmembers = [\"crates/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+    );
+    let member = ws_root.join("crates/demo");
+    write_file(
+        &member,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+    );
+    write_file(&member, "src/main.rs", bare_rs);
+    write_file(&member, "src/bin/demo.rs", bare_rs);
+
+    let dot_run = run_audit_rust_crate_root(bin, Some(&member), ".");
+    assert_audit_resolver_exit2(
+        &dot_run,
+        &["cannot infer path for `demo` bin", R5_MF_AMBIGUITY],
+        "scenario (a) --crate-root .",
+    );
+
+    let abs_run = run_audit_rust_crate_root(bin, None, member.to_str().expect("utf8"));
+    assert_audit_resolver_exit2(
+        &abs_run,
+        &[R5_MF_AMBIGUITY],
+        "scenario (a) absolute --crate-root",
+    );
+}
+
+#[test]
+fn cli_audit_rust_package_workspace_pointer_inherits_edition_2024() {
+    // Codex R5 P1 #5 scenario (b): an explicit non-standard-appearing
+    // `[package] workspace = "../custom-ws"` pointer is resolved relative to
+    // the crate's absolute directory and honored FIRST; the pointed
+    // workspace's `[workspace.package].edition = "2024"` drives the MF
+    // layout to the modern ambiguity -> exit 2.
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let bare_rs = b"fn main() {}\n";
+
+    let pointer = TempDir::new("r5-cli-package-workspace-pointer");
+    let root = pointer.path();
+    write_file(
+        root,
+        "custom-ws/Cargo.toml",
+        b"[workspace]\nmembers = []\n\n[workspace.package]\nedition = \"2024\"\n",
+    );
+    let member = root.join("pkg");
+    write_file(
+        &member,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nworkspace = \"../custom-ws\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+    );
+    write_file(&member, "src/main.rs", bare_rs);
+    write_file(&member, "src/bin/demo.rs", bare_rs);
+
+    let run = run_audit_rust_crate_root(bin, Some(&member), ".");
+    assert_audit_resolver_exit2(
+        &run,
+        &["cannot infer path for `demo` bin", R5_MF_AMBIGUITY],
+        "scenario (b) package.workspace pointer",
+    );
+}
+
+#[test]
+fn cli_audit_rust_orphan_edition_workspace_fails_closed() {
+    // Codex R5 P1 #5 scenario (c): an orphan crate with
+    // `edition.workspace = true` and no readable `[workspace.package].edition`
+    // in its own manifest or any ancestor Cargo.toml must fail with CLI
+    // exit 2 and an explicit error. It must NOT silently default to edition
+    // 2015, which would resolve the MF layout to src/main.rs and audit it.
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let bare_rs = b"fn main() {}\n";
+
+    let orphan = TempDir::new("r5-cli-orphan-edition-workspace");
+    let orphan_dir = orphan.path().join("orphan");
+    write_file(
+        &orphan_dir,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+    );
+    write_file(&orphan_dir, "src/main.rs", bare_rs);
+    write_file(&orphan_dir, "src/bin/demo.rs", bare_rs);
+
+    let run = run_audit_rust_crate_root(bin, Some(&orphan_dir), ".");
+    assert_audit_resolver_exit2(
+        &run,
+        &["edition.workspace = true but no readable [workspace.package].edition"],
+        "scenario (c) orphan edition.workspace",
+    );
+}
