@@ -2388,6 +2388,44 @@ mod tests {
         );
         assert_eq!(parsed.ephemeral_ram_budget_bytes, None);
         assert!(parsed.disks.is_empty());
+        assert_node_v1_readiness_and_disks();
+
+        let mut pending_json = base_node_json();
+        pending_json["status"] = json!("pending");
+        pending_json["node_id"] = Value::Null;
+        assert_eq!(
+            serde_json::from_value::<NodeV1>(pending_json)
+                .unwrap()
+                .status,
+            NodeStatus::Pending
+        );
+
+        let mut revoked_unenrolled = base_node_json();
+        revoked_unenrolled["status"] = json!("revoked");
+        revoked_unenrolled["node_id"] = Value::Null;
+        assert_eq!(
+            serde_json::from_value::<NodeV1>(revoked_unenrolled)
+                .unwrap()
+                .status,
+            NodeStatus::Revoked
+        );
+
+        for (field, val) in [
+            ("status", json!("lost")),
+            ("node_id", Value::Null),
+            ("host_fault_strikes", json!(-1)),
+        ] {
+            let mut bad = base_node_json();
+            bad[field] = val;
+            assert!(serde_json::from_value::<NodeV1>(bad).is_err(), "{field}");
+        }
+
+        let mut pending_with_id = base_node_json();
+        pending_with_id["status"] = json!("pending");
+        assert!(serde_json::from_value::<NodeV1>(pending_with_id).is_err());
+    }
+
+    fn assert_node_v1_readiness_and_disks() {
         let mut with_readiness = base_node_json();
         with_readiness["beat_state"] = json!("draining");
         with_readiness["spec_matched"] = json!(true);
@@ -2432,40 +2470,6 @@ mod tests {
         assert_eq!(parsed.disks[0].role, NodeDiskRole::Root);
         assert_eq!(parsed.disks[1].role, NodeDiskRole::Data);
         assert_eq!(parsed.disks[1].mount_point, "/data01");
-
-        let mut pending_json = base_node_json();
-        pending_json["status"] = json!("pending");
-        pending_json["node_id"] = Value::Null;
-        assert_eq!(
-            serde_json::from_value::<NodeV1>(pending_json)
-                .unwrap()
-                .status,
-            NodeStatus::Pending
-        );
-
-        let mut revoked_unenrolled = base_node_json();
-        revoked_unenrolled["status"] = json!("revoked");
-        revoked_unenrolled["node_id"] = Value::Null;
-        assert_eq!(
-            serde_json::from_value::<NodeV1>(revoked_unenrolled)
-                .unwrap()
-                .status,
-            NodeStatus::Revoked
-        );
-
-        for (field, val) in [
-            ("status", json!("lost")),
-            ("node_id", Value::Null),
-            ("host_fault_strikes", json!(-1)),
-        ] {
-            let mut bad = base_node_json();
-            bad[field] = val;
-            assert!(serde_json::from_value::<NodeV1>(bad).is_err(), "{field}");
-        }
-
-        let mut pending_with_id = base_node_json();
-        pending_with_id["status"] = json!("pending");
-        assert!(serde_json::from_value::<NodeV1>(pending_with_id).is_err());
     }
 
     #[test]
