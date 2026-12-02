@@ -57,6 +57,9 @@ export interface ArchitectureModel {
   mode: "canonical" | "generic";
   layers: ArchitectureLayer[];
   entityById: Record<string, ArchitectureEntityCard>;
+  runtimeLayerCount: number;
+  runtimeEntityCount: number;
+  foundationEntityCount: number;
   totalMappedFeatures: number;
   totalFiles: number;
 }
@@ -96,10 +99,10 @@ const CANONICAL_LAYERS: readonly CanonicalLayerSpec[] = [
     titleEn: "1. Interface & Edge Layer",
     subtitleZh: "多端控制台、加密信道与控制面 API / CLI 入口",
     subtitleEn: "Multi-client web console, encrypted channel & control-plane API / CLI",
-    flowDownZh: "人工指令 · 读模型查询 ↓",
-    flowDownEn: "Human commands · Read queries ↓",
-    flowUpZh: "实时事件流 · 观测视图 ↑",
-    flowUpEn: "Live SSE stream · Read projections ↑",
+    flowDownZh: "人工指令 · 读模型查询",
+    flowDownEn: "Human commands · Read queries",
+    flowUpZh: "实时事件流 · 观测视图",
+    flowUpEn: "Live SSE stream · Read projections",
   },
   {
     id: "control",
@@ -107,10 +110,10 @@ const CANONICAL_LAYERS: readonly CanonicalLayerSpec[] = [
     titleEn: "2. Control & Governance Layer",
     subtitleZh: "同步主循环调度、门禁集成与质量/安全/运维治理",
     subtitleEn: "Synchronous loop, task dispatch, integration gates & ops governance",
-    flowDownZh: "任务派发 · 门禁验收指令 ↓",
-    flowDownEn: "Task dispatch · Gate verification ↓",
-    flowUpZh: "执行状态 · 评分与告警 ↑",
-    flowUpEn: "Execution results · Scorecards & alerts ↑",
+    flowDownZh: "任务派发 · 门禁验收指令",
+    flowDownEn: "Task dispatch · Gate verification",
+    flowUpZh: "执行状态 · 评分与告警",
+    flowUpEn: "Execution results · Scorecards & alerts",
   },
   {
     id: "observation",
@@ -118,10 +121,10 @@ const CANONICAL_LAYERS: readonly CanonicalLayerSpec[] = [
     titleEn: "3. Semantic Observation Layer",
     subtitleZh: "终端尾屏解析、确定性规则分层与外置裁判模型中继",
     subtitleEn: "Tail-screen parsing, deterministic rule tiers & isolated judge relay",
-    flowDownZh: "观测结论写回账本 ↓",
-    flowDownEn: "Observation verdicts written to ledger ↓",
-    flowUpZh: "终端尾屏 · 执行输出 ↑",
-    flowUpEn: "Terminal tail screens · Execution facts ↑",
+    flowDownZh: "观测结论写回账本",
+    flowDownEn: "Observation verdicts written to ledger",
+    flowUpZh: "终端尾屏 · 执行输出",
+    flowUpEn: "Terminal tail screens · Execution facts",
   },
   {
     id: "ledger",
@@ -129,10 +132,10 @@ const CANONICAL_LAYERS: readonly CanonicalLayerSpec[] = [
     titleEn: "4. Event Ledger Layer",
     subtitleZh: "只追加事件流、串行命令租约队列与受限权限存储边界",
     subtitleEn: "Append-only event truth, serial command leases & RBAC isolation",
-    flowDownZh: "串行命令租约 · 变更通知 ↓",
-    flowDownEn: "Serial command leases · Change notify ↓",
-    flowUpZh: "事实事件 · 提交溯源 ↑",
-    flowUpEn: "Append-only events · Provenance ↑",
+    flowDownZh: "串行命令租约 · 变更通知",
+    flowDownEn: "Serial command leases · Change notify",
+    flowUpZh: "事实事件 · 提交溯源",
+    flowUpEn: "Append-only events · Provenance",
   },
   {
     id: "execution",
@@ -145,8 +148,8 @@ const CANONICAL_LAYERS: readonly CanonicalLayerSpec[] = [
     id: "foundation",
     titleZh: "底座与跨领域演进专项",
     titleEn: "Foundation & Cross-Cutting Initiatives",
-    subtitleZh: "工作区工具链、系统架构文档与能力地图自身演进专项",
-    subtitleEn: "Workspace toolchain, system specs & feature-map self-evolution",
+    subtitleZh: "工作区工具链、系统架构文档与能力地图自身演进专项（非运行时依赖边）",
+    subtitleEn: "Workspace toolchain, system specs & feature-map self-evolution (non-runtime)",
   },
 ];
 
@@ -154,16 +157,16 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
   {
     id: "entity-edge-web",
     layer: "interface",
-    titleZh: "边缘接入与网页控制台",
-    titleEn: "Edge & Web Console",
-    carrierZh: "边缘网关服务 · 网页控制台 · 端到端加密",
+    titleZh: "网页控制台与边缘接入",
+    titleEn: "Web Console & Edge",
+    carrierZh: "边缘接入服务 · 网页控制台 · 端到端加密",
     carrierEn: "spawn-node-edge · Web/PWA · WebCrypto E2E",
     responsibilityZh:
-      "承接多端网页控制台、实时事件流推送与端到端密封信道，集中呈现机群、终端、能力地图、成本与验收视图。",
+      "承接多端网页控制台、实时事件流推送与浏览器端到端密封信道，集中呈现机群、终端、能力地图、成本与验收视图。",
     responsibilityEn:
       "Serves the thin Web/PWA console, live SSE stream fan-out, and browser E2E sealed channel across fleet, terminal, cost, and map views.",
-    boundaryZh: "不直连主数据库，也不在浏览器侧持有业务状态真相或长期私钥。",
-    boundaryEn: "Never connects directly to PostgreSQL or derives authoritative state client-side.",
+    boundaryZh: "只通过控制面接口读取投影与提交人工指令；不直连主数据库，也不在前端持有状态真相。",
+    boundaryEn: "Reads projections and sends human commands strictly via the control-plane API; never connects to PostgreSQL.",
     featureIds: [
       "cap-web-dashboard",
       "cap-feature-map-status",
@@ -179,29 +182,29 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
       "cap-web-e2e-journeys",
     ],
     fallbackDomainIds: ["domain-dashboard-web"],
-    upstreamEntityIds: ["entity-cli-api", "entity-orchestrator"],
+    upstreamEntityIds: ["entity-cli-api"],
   },
   {
     id: "entity-cli-api",
     layer: "interface",
-    titleZh: "控制面接口与命令行入口",
+    titleZh: "控制面服务与命令行",
     titleEn: "Control Plane API & CLI",
     carrierZh: "主控命令行 · 本地只读与人工写入服务",
     carrierEn: "spawn CLI · spawn serve (IPC/HTTP)",
     responsibilityZh:
-      "提供统一命令行分发与控制面读写接口，聚合只读视图投影，并对人工干预执行参数校验与幂等命令入队。",
+      "提供统一命令行分发与控制面读写接口，从账本读取只读视图投影，并对人工干预执行参数校验与幂等命令入队。",
     responsibilityEn:
-      "Dispatches CLI commands and serves read projections plus authenticated human writes with strict idempotent command submission.",
-    boundaryZh: "不直接拉起沙箱或智能体进程，不绕过命令队列修改会话状态。",
-    boundaryEn: "Never spawns agent sandboxes directly or mutates state outside the command queue.",
+      "Dispatches CLI commands and serves read projections from the ledger plus authenticated human command writes.",
+    boundaryZh: "仅通过事件账本与命令队列交互，不直接调用编排器或拉起沙箱执行进程。",
+    boundaryEn: "Interacts strictly through the event ledger and command queue; never invokes orchestrators or sandboxes directly.",
     featureIds: ["cap-cli-entrypoint", "cap-serve-http-api"],
-    upstreamEntityIds: ["entity-orchestrator", "entity-event-ledger", "entity-ops-governance"],
+    upstreamEntityIds: ["entity-event-ledger"],
   },
   {
     id: "entity-orchestrator",
     layer: "control",
-    titleZh: "控制核心与任务编排器",
-    titleEn: "Core Control & Orchestrator",
+    titleZh: "主循环与任务编排器",
+    titleEn: "Core Loop & Orchestrator",
     carrierZh: "主循环 · 事件桥接 · 任务派发 · 门禁集成",
     carrierEn: "Bridge · Dispatcher · Grading · Integrator",
     responsibilityZh:
@@ -232,7 +235,7 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
     carrierZh: "评分卡 · 成本核算 · 密钥脱敏 · 备份部署",
     carrierEn: "Scorecard · Cost · Redact · Backup & Deploy",
     responsibilityZh:
-      "度量化计算多维工程评分与 Token 成本，执行告警收敛、日志与归档脱敏防护、备份恢复演练及主机服务维护。",
+      "度量化计算多维工程评分与用量成本，执行告警收敛、日志与归档脱敏防护、备份恢复演练及主机服务维护。",
     responsibilityEn:
       "Computes multi-axis autonomy scorecards and token spend, enforces secret redaction, runs backup/restore drills, and manages host services.",
     boundaryZh: "只提供度量、防护与运维能力，不直接决策任务派发或主干代码合入。",
@@ -250,7 +253,7 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
   {
     id: "entity-observer-judge",
     layer: "observation",
-    titleZh: "语义观测器与裁判中继",
+    titleZh: "语义观测与裁判中继",
     titleEn: "Semantic Observer & Judge Relay",
     carrierZh: "尾屏解析 · 分级规则 · 隔离裁判代理",
     carrierEn: "Observer · Tail parser · spawn-jev & node-out",
@@ -284,8 +287,8 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
   {
     id: "entity-workspace-cas",
     layer: "execution",
-    titleZh: "内容寻址存储与工作区引擎",
-    titleEn: "CAS & Workspace Engine",
+    titleZh: "工作区与内容寻址引擎",
+    titleEn: "Workspace & CAS Engine",
     carrierZh: "分块去重存储 · 写时复制工作区 · 仓库边界适配",
     carrierEn: "spawn-cas · D6Workspace · GitBorderAdapter",
     responsibilityZh:
@@ -300,16 +303,16 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
   {
     id: "entity-node-sandbox",
     layer: "execution",
-    titleZh: "执行节点与隔离沙箱",
-    titleEn: "Execution Nodes & Sandboxed Runtime",
-    carrierZh: "签名节点网关 · 执行节点 · 隔离沙箱 · 终端守护",
-    carrierEn: "spawn-node-gateway · spawn-node · bwrap · spawn-hc",
+    titleZh: "节点网关与隔离沙箱运行时",
+    titleEn: "Node Gateway & Sandboxed Runtime",
+    carrierZh: "签名节点网关（账本唯一入口） · 执行节点 · 隔离沙箱 · 独立终端守护",
+    carrierEn: "Signed node gateway · Node daemon · Sandbox jail · Terminal daemon",
     responsibilityZh:
-      "管理多机节点注册心跳与签名租约，在严格文件系统/网络隔离沙箱与独立终端守护中运行智能体与门禁并回传日志用量。",
+      "由签名节点网关作为唯一受限入口向账本上报心跳与派发签名租约；各执行节点在文件系统与网络隔离沙箱及独立终端中运行智能体（如 Seed、Claude Code）与黑盒门禁，流式回传会话归档与用量。",
     responsibilityEn:
-      "Handles fleet node heartbeats and signed leases, executing jailed agents and black-box gates with durable transcript & usage streaming.",
-    boundaryZh: "远端节点零主库凭据与登录权，单节点异常严格隔离且不影响控制核心可用性。",
-    boundaryEn: "Remote nodes hold zero control-plane DB credentials; node faults stay isolated.",
+      "Routes heartbeats and signed leases solely through the node gateway, executing jailed agents (e.g., Seed, Claude Code) and black-box gates with durable transcript and usage streaming.",
+    boundaryZh: "远端执行节点零主库凭据、严禁直连数据库（仅经签名节点网关通信）；单节点或单沙箱故障严格隔离且可安全回退。",
+    boundaryEn: "Remote nodes hold zero control-plane DB credentials and never connect to PostgreSQL directly; faults stay isolated.",
     featureIds: [
       "cap-node-registry",
       "cap-herdr-runner",
@@ -341,13 +344,13 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
     layer: "foundation",
     titleZh: "能力地图与多机演进专项",
     titleEn: "Feature Map & Multi-Machine Initiatives",
-    carrierZh: "思维导图 · 覆盖率校验 · 代码真值 · 多机预研",
-    carrierEn: "MindMap · File Coverage · Dep Truth · Multi-Node Research",
+    carrierZh: "导图与覆盖率审计 · 代码依赖真值 · 多机预研",
+    carrierEn: "MindMap · Coverage · Dep Truth · Multi-Node Research",
     responsibilityZh:
       "沉淀能力注册表覆盖率审计、游离文件识别、代码依赖真值核验及多机分布式计算存储预研方案。",
     responsibilityEn:
       "Drives feature-map UX, unassociated-file scanning, code-graph dependency truth checking, and multi-machine research specs.",
-    boundaryZh: "面向工程可观测性与预研治理，不改变生产核心数据流与执行语义。",
+    boundaryZh: "面向工程可观测性与预研治理，不接入生产核心控制流，也不改变运行时实体拓扑。",
     boundaryEn: "Governs self-introspection tooling and design specs without altering runtime data flow.",
     featureIds: [
       "t559u-feature-map-initiative",
@@ -358,7 +361,7 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
       "t559u-slice-c-storage-keys",
       "t567u-multi-machine-distributed",
     ],
-    upstreamEntityIds: ["entity-edge-web"],
+    upstreamEntityIds: [],
   },
 ];
 
@@ -485,33 +488,29 @@ function buildCanonicalArchitecture(
   const assignedIds = new Set<string>();
   const domainsWithMatchedChildren = new Set<string>();
 
+  const markAncestorsMatched = (startParent: string | null) => {
+    let cursor = startParent;
+    const seen = new Set<string>();
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      domainsWithMatchedChildren.add(cursor);
+      cursor = byId.get(cursor)?.parent ?? null;
+    }
+  };
+
   for (const feature of mission.features) {
     const entityId = directTargetByFeatureId.get(feature.id);
     if (!entityId) continue;
     buckets.get(entityId)!.push(feature);
     assignedIds.add(feature.id);
-    if (feature.parent) {
-      domainsWithMatchedChildren.add(feature.parent);
-    }
+    markAncestorsMatched(feature.parent);
   }
 
-  // Fallback for any newly added or uncatalogued feature: inherit parent's entity
-  // when non-domain, bind childless domain containers to their fallback entity,
-  // or place remaining non-domain features into foundation so none get dropped.
+  // First place all uncatalogued non-domain features (inheriting nearest mapped
+  // ancestor, or falling back to engineering foundation) and record their
+  // ancestor domains BEFORE evaluating domain container fallbacks.
   for (const feature of mission.features) {
-    if (assignedIds.has(feature.id)) continue;
-
-    if (feature.kind === "domain") {
-      if (domainsWithMatchedChildren.has(feature.id)) {
-        continue;
-      }
-      const domEntity = fallbackTargetByDomainId.get(feature.id);
-      if (domEntity) {
-        buckets.get(domEntity)!.push(feature);
-        assignedIds.add(feature.id);
-      }
-      continue;
-    }
+    if (assignedIds.has(feature.id) || feature.kind === "domain") continue;
 
     let cursor: string | null = feature.parent;
     const seen = new Set<string>([feature.id]);
@@ -528,6 +527,19 @@ function buildCanonicalArchitecture(
     const fallbackEntity = inheritedEntity ?? "entity-foundation-base";
     buckets.get(fallbackEntity)!.push(feature);
     assignedIds.add(feature.id);
+    markAncestorsMatched(feature.parent);
+  }
+
+  // Only retain a `domain` container itself when none of its descendants exist
+  // in the mission, preventing double-counting beside its own children.
+  for (const feature of mission.features) {
+    if (assignedIds.has(feature.id) || feature.kind !== "domain") continue;
+    if (domainsWithMatchedChildren.has(feature.id)) continue;
+    const domEntity = fallbackTargetByDomainId.get(feature.id);
+    if (domEntity) {
+      buckets.get(domEntity)!.push(feature);
+      assignedIds.add(feature.id);
+    }
   }
 
   const featureToEntity = new Map<string, string>();
@@ -605,10 +617,18 @@ function buildCanonicalArchitecture(
     }
   }
 
+  const runtimeLayers = layers.filter((layer) => layer.id !== "foundation");
+  const foundationLayers = layers.filter((layer) => layer.id === "foundation");
+  const runtimeEntityCount = runtimeLayers.reduce((sum, l) => sum + l.entities.length, 0);
+  const foundationEntityCount = foundationLayers.reduce((sum, l) => sum + l.entities.length, 0);
+
   return {
     mode: "canonical",
     layers,
     entityById,
+    runtimeLayerCount: runtimeLayers.length,
+    runtimeEntityCount,
+    foundationEntityCount,
     totalMappedFeatures,
     totalFiles: uniqueFiles.size,
   };
@@ -766,6 +786,9 @@ function buildGenericArchitecture(
     mode: "generic",
     layers,
     entityById,
+    runtimeLayerCount: layers.length,
+    runtimeEntityCount: cards.length,
+    foundationEntityCount: 0,
     totalMappedFeatures,
     totalFiles: uniqueFiles.size,
   };

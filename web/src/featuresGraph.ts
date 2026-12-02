@@ -199,6 +199,8 @@ export interface MindMapRelationEdge {
   targetId: string;
   kind: RelationKind;
   label: string | null;
+  /** Number of individual edges aggregated into this bundled arc (> 1 when bundled). */
+  bundleCount?: number;
   path: string;
   labelX: number;
   labelY: number;
@@ -231,12 +233,13 @@ export interface LayoutOptions {
 }
 
 const NODE_DIMENSIONS: Record<MindMapNodeKind, { width: number; height: number }> = {
-  mission: { width: 256, height: 94 },
-  cluster: { width: 244, height: 82 },
-  feature: { width: 276, height: 112 },
+  mission: { width: 268, height: 100 },
+  cluster: { width: 252, height: 88 },
+  feature: { width: 272, height: 108 },
 };
 
 const COL_GAP = 92;
+const LEAF_COL_GAP = 24;
 const ROW_GAP = 16;
 const PADDING = 48;
 
@@ -986,6 +989,17 @@ export function summarizeFeatureLinks(
   return { outgoing, incoming, total: outgoing + incoming };
 }
 
+function estimatePillWidth(edge: MindMapRelationEdge): number {
+  const kindLen = Math.max(edge.kind.length, 4);
+  const chars =
+    edge.bundleCount && edge.bundleCount > 1
+      ? Math.min(30, kindLen + String(edge.bundleCount).length + 3)
+      : edge.label && edge.label.trim() !== ""
+        ? Math.min(30, kindLen + edge.label.trim().length + 2)
+        : kindLen;
+  return Math.min(220, chars * 6.8 + 20);
+}
+
 /** Select which focused relation arcs should display inline pill labels so
  * high-degree hub nodes remain readable without stacked pill collisions. */
 export function selectVisibleRelationLabels(
@@ -996,14 +1010,15 @@ export function selectVisibleRelationLabels(
   const visible = new Set<string>();
   if (activeFocusId === null) return visible;
 
-  const maxLabels = options.maxLabels ?? 4;
   const minVerticalGap = options.minVerticalGap ?? 24;
   const connected = edges.filter(
     (edge) => edge.sourceId === activeFocusId || edge.targetId === activeFocusId,
   );
   if (connected.length === 0) return visible;
 
-  const isHub = connected.length > 6;
+  const hasBundled = connected.some((edge) => (edge.bundleCount ?? 1) > 1);
+  const maxLabels = options.maxLabels ?? (hasBundled ? 8 : 4);
+  const isHub = !hasBundled && connected.length > 6;
   const candidates = isHub
     ? connected.filter(
         (edge) =>
@@ -1018,21 +1033,27 @@ export function selectVisibleRelationLabels(
     const aBlocks = a.kind === "blocks" ? 0 : 1;
     const bBlocks = b.kind === "blocks" ? 0 : 1;
     if (aBlocks !== bBlocks) return aBlocks - bBlocks;
+    const aBundle = a.bundleCount ?? 1;
+    const bBundle = b.bundleCount ?? 1;
+    if (aBundle !== bBundle) return bBundle - aBundle;
     if (a.labelY !== b.labelY) return a.labelY - b.labelY;
     if (a.labelX !== b.labelX) return a.labelX - b.labelX;
     return a.id.localeCompare(b.id);
   });
 
-  const placed: Array<{ x: number; y: number }> = [];
-  const cap = isHub ? maxLabels : ordered.length;
+  const placed: Array<{ x: number; y: number; width: number }> = [];
+  const cap = isHub || hasBundled ? maxLabels : ordered.length;
   for (const edge of ordered) {
     if (visible.size >= cap) break;
+    const width = estimatePillWidth(edge);
     const collides = placed.some(
-      (pt) => Math.abs(edge.labelY - pt.y) < minVerticalGap && Math.abs(edge.labelX - pt.x) < 160,
+      (pt) =>
+        Math.abs(edge.labelY - pt.y) < minVerticalGap &&
+        Math.abs(edge.labelX - pt.x) < (width + pt.width) / 2 + 8,
     );
     if (collides) continue;
     visible.add(edge.id);
-    placed.push({ x: edge.labelX, y: edge.labelY });
+    placed.push({ x: edge.labelX, y: edge.labelY, width });
   }
   return visible;
 }
@@ -1056,8 +1077,67 @@ function buildHierarchyElbowPath(
   return `M ${parentAnchorX} ${parentAnchorY} H ${trunkX - r} Q ${trunkX} ${parentAnchorY} ${trunkX} ${parentAnchorY + dir * r} V ${childAnchorY - dir * r} Q ${trunkX} ${childAnchorY} ${trunkX + r} ${childAnchorY} H ${childAnchorX}`;
 }
 
-/** Compute deterministic left-to-right mind-map coordinates, orthogonal
- * shared-trunk hierarchy connectors, and non-overlapping relation overlay arcs. */
+function buildLeafGridCol1Path(
+  parentAnchorX: number,
+  parentAnchorY: number,
+  busY: number,
+  gutterX: number,
+  childAnchorX: number,
+  childAnchorY: number,
+): string {
+  const trunkX = Math.round(parentAnchorX + COL_GAP * 0.44);
+  const segments: string[] = [`M ${parentAnchorX} ${parentAnchorY}`];
+  const dy1 = busY - parentAnchorY;
+  if (Math.abs(dy1) < 2) {
+    segments.push(`H ${gutterX}`);
+  } else {
+    const dir1 = dy1 > 0 ? 1 : -1;
+    const r1 = Math.max(
+      2,
+      Math.min(8, Math.abs(dy1) / 2, (trunkX - parentAnchorX) / 2, (gutterX - trunkX) / 2),
+    );
+    segments.push(`H ${trunkX - r1}`);
+    segments.push(`Q ${trunkX} ${parentAnchorY} ${trunkX} ${parentAnchorY + dir1 * r1}`);
+    segments.push(`V ${busY - dir1 * r1}`);
+    segments.push(`Q ${trunkX} ${busY} ${trunkX + r1} ${busY}`);
+  }
+
+  const dy2 = childAnchorY - busY;
+  if (Math.abs(dy2) < 2) {
+    segments.push(`H ${childAnchorX}`);
+  } else {
+    const dir2 = dy2 > 0 ? 1 : -1;
+    const r2 = Math.max(
+      2,
+      Math.min(6, Math.abs(dy2) / 2, (gutterX - trunkX) / 2, (childAnchorX - gutterX) / 2),
+    );
+    segments.push(`H ${gutterX - r2}`);
+    segments.push(`Q ${gutterX} ${busY} ${gutterX} ${busY + dir2 * r2}`);
+    segments.push(`V ${childAnchorY - dir2 * r2}`);
+    segments.push(`Q ${gutterX} ${childAnchorY} ${gutterX + r2} ${childAnchorY}`);
+    segments.push(`H ${childAnchorX}`);
+  }
+  return segments.join(" ");
+}
+
+function canUseLeafGrid(
+  node: MindMapTreeNode,
+  tree: FeatureMindMapTree,
+  effectiveExpanded: ReadonlySet<string>,
+): boolean {
+  if (node.children.length < 4) return false;
+  return node.children.every((childId) => {
+    const child = tree.nodes[childId];
+    return (
+      child !== undefined &&
+      child.nodeKind === "feature" &&
+      (!effectiveExpanded.has(childId) || child.children.length === 0)
+    );
+  });
+}
+
+/** Compute deterministic left-to-right mind-map coordinates, compact 2-column
+ * leaf sub-grids, orthogonal trunk connectors, and zero-crossing relation arcs. */
 export function layoutMindMap(
   tree: FeatureMindMapTree,
   options: LayoutOptions,
@@ -1080,6 +1160,16 @@ export function layoutMindMap(
     if (!isExpanded) {
       subtreeHeights.set(nodeId, dim.height);
       return dim.height;
+    }
+    if (canUseLeafGrid(node, tree, effectiveExpanded)) {
+      for (const childId of node.children) {
+        subtreeHeights.set(childId, NODE_DIMENSIONS.feature.height);
+      }
+      const rows = Math.ceil(node.children.length / 2);
+      const gridHeight = rows * NODE_DIMENSIONS.feature.height + Math.max(0, rows - 1) * ROW_GAP;
+      const height = Math.max(dim.height, gridHeight);
+      subtreeHeights.set(nodeId, height);
+      return height;
     }
     let total = 0;
     for (let i = 0; i < node.children.length; i += 1) {
@@ -1148,15 +1238,66 @@ export function layoutMindMap(
     maxY = Math.max(maxY, y + dim.height);
 
     if (expanded) {
+      const childX = x + dim.width + COL_GAP;
+      const parentAnchorX = x + dim.width;
+      const parentAnchorY = y + dim.height / 2;
+
+      if (canUseLeafGrid(node, tree, effectiveExpanded)) {
+        const leafDim = NODE_DIMENSIONS.feature;
+        const rows = Math.ceil(node.children.length / 2);
+        const gridHeight = rows * leafDim.height + Math.max(0, rows - 1) * ROW_GAP;
+        const startY = topY + (bandHeight - gridHeight) / 2;
+        const col1X = childX + leafDim.width + LEAF_COL_GAP;
+        const gutterX = col1X - Math.round(LEAF_COL_GAP / 2);
+
+        for (let row = 0; row < rows; row += 1) {
+          const rowY = startY + row * (leafDim.height + ROW_GAP);
+          const leftChildId = node.children[row * 2];
+          if (leftChildId) {
+            place(leftChildId, childX, rowY);
+            const leftPos = nodeMap[leftChildId];
+            hierarchyEdges.push({
+              id: `hier:${nodeId}->${leftChildId}`,
+              sourceId: nodeId,
+              targetId: leftChildId,
+              path: buildHierarchyElbowPath(
+                parentAnchorX,
+                parentAnchorY,
+                leftPos.x,
+                leftPos.y + leftPos.height / 2,
+              ),
+            });
+          }
+
+          const rightChildId = node.children[row * 2 + 1];
+          if (rightChildId) {
+            place(rightChildId, col1X, rowY);
+            const rightPos = nodeMap[rightChildId];
+            const busY = rowY - Math.round(ROW_GAP / 2);
+            hierarchyEdges.push({
+              id: `hier:${nodeId}->${rightChildId}`,
+              sourceId: nodeId,
+              targetId: rightChildId,
+              path: buildLeafGridCol1Path(
+                parentAnchorX,
+                parentAnchorY,
+                busY,
+                gutterX,
+                rightPos.x,
+                rightPos.y + rightPos.height / 2,
+              ),
+            });
+          }
+        }
+        return;
+      }
+
       let childrenTotalHeight = 0;
       for (let i = 0; i < node.children.length; i += 1) {
         if (i > 0) childrenTotalHeight += ROW_GAP;
         childrenTotalHeight += subtreeHeights.get(node.children[i]) ?? 0;
       }
       let cursorY = topY + (bandHeight - childrenTotalHeight) / 2;
-      const childX = x + dim.width + COL_GAP;
-      const parentAnchorX = x + dim.width;
-      const parentAnchorY = y + dim.height / 2;
 
       for (const childId of node.children) {
         const childBand = subtreeHeights.get(childId) ?? 0;
@@ -1245,32 +1386,52 @@ function buildRelationCurve(
   const sameColumn = Math.abs(src.x - dst.x) < 20;
 
   if (sameColumn) {
-    // Route out past any intervening child branches so sibling arcs never slash across cards.
     const x1 = src.x + src.width;
     const y1 = srcMidY;
     const x2 = dst.x + dst.width;
     const y2 = dstMidY;
-    const yMin = Math.min(src.y, dst.y) - 6;
-    const yMax = Math.max(src.y + src.height, dst.y + dst.height) + 6;
-    let blockingRight = Math.max(x1, x2);
+    const baseRight = Math.max(x1, x2);
+    const dy = Math.abs(y2 - y1);
+
+    let nextRightCardLeft = Number.POSITIVE_INFINITY;
     for (const other of allNodes) {
       if (other.id === src.id || other.id === dst.id) continue;
-      const otherRight = other.x + other.width;
-      if (otherRight > blockingRight && other.y + other.height >= yMin && other.y <= yMax) {
-        blockingRight = otherRight;
+      if (other.x >= baseRight + 4 && other.x < nextRightCardLeft) {
+        nextRightCardLeft = other.x;
       }
     }
-    const dy = Math.abs(y2 - y1);
-    const baseRight = Math.max(x1, x2);
-    const cx =
-      blockingRight > baseRight
-        ? blockingRight + 32 + parallelIdx * 18
-        : baseRight + Math.min(140, 42 + dy * 0.16 + parallelIdx * 20);
-    const path = `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`;
-    // Cubic Bezier midpoint at t = 0.5
-    const labelX = 0.125 * x1 + 0.375 * cx + 0.375 * cx + 0.125 * x2;
-    const labelY = (y1 + y2) / 2;
-    return { path, labelX, labelY, maxX: cx + 16 };
+
+    if (Number.isFinite(nextRightCardLeft)) {
+      // Route a rounded orthogonal U-channel strictly inside the empty inter-column
+      // gutter so the arc never slashes across intervening expanded child cards.
+      const avail = Math.max(8, nextRightCardLeft - baseRight);
+      const offset =
+        avail >= 40
+          ? 14 + (parallelIdx % 4) * 5
+          : Math.min(avail - 4, 5 + (parallelIdx % 3) * 3);
+      const channelX = baseRight + offset;
+      const dir = y2 >= y1 ? 1 : -1;
+      const r = Math.max(2, Math.min(8, dy / 2, Math.max(2, channelX - baseRight - 1)));
+      const path =
+        dy < 1
+          ? `M ${x1} ${y1} H ${x2}`
+          : `M ${x1} ${y1} H ${channelX - r} Q ${channelX} ${y1} ${channelX} ${y1 + dir * r} V ${y2 - dir * r} Q ${channelX} ${y2} ${channelX - r} ${y2} H ${x2}`;
+      return {
+        path,
+        labelX: channelX + 6,
+        labelY: (y1 + y2) / 2,
+        maxX: channelX + 16,
+      };
+    }
+
+    const cx = baseRight + Math.min(130, 38 + dy * 0.14 + parallelIdx * 18);
+    const dir = y2 >= y1 ? 1 : -1;
+    const r = Math.max(2, Math.min(12, dy / 2, (cx - baseRight) / 2));
+    const path =
+      dy < 1
+        ? `M ${x1} ${y1} H ${x2}`
+        : `M ${x1} ${y1} H ${cx - r} Q ${cx} ${y1} ${cx} ${y1 + dir * r} V ${y2 - dir * r} Q ${cx} ${y2} ${cx - r} ${y2} H ${x2}`;
+    return { path, labelX: cx + 8, labelY: (y1 + y2) / 2, maxX: cx + 20 };
   }
 
   const leftToRight = src.x < dst.x;
@@ -1291,6 +1452,130 @@ function buildRelationCurve(
   const labelX = 0.125 * x1 + 0.375 * c1x + 0.375 * c2x + 0.125 * x2;
   const labelY = 0.125 * y1 + 0.375 * c1y + 0.375 * c2y + 0.125 * y2;
   return { path, labelX, labelY, maxX: Math.max(x1, x2, c1x, c2x) };
+}
+
+function topBranchOf(tree: FeatureMindMapTree, nodeId: string): string {
+  let current = nodeId;
+  const seen = new Set<string>([current]);
+  let parent = tree.nodes[current]?.parentId ?? null;
+  while (parent && parent !== tree.rootId && !seen.has(parent)) {
+    seen.add(parent);
+    current = parent;
+    parent = tree.nodes[current]?.parentId ?? null;
+  }
+  return current;
+}
+
+/** Aggregate high-degree hub focus (`> 8` edges) and dense `all-links`
+ * overlays (`> 24` edges) at top-branch level while keeping normal views 1:1. */
+export function prepareVisibleRelationEdges(
+  tree: FeatureMindMapTree,
+  layout: MindMapLayout,
+  activeFocusId: string | null,
+  showAllRelations: boolean,
+): readonly MindMapRelationEdge[] {
+  const raw = focusedRelationEdges(layout.relationEdges, activeFocusId, showAllRelations);
+
+  if (activeFocusId !== null && raw.length > 8) {
+    const groups = new Map<string, MindMapRelationEdge[]>();
+    for (const edge of raw) {
+      const isOut = edge.sourceId === activeFocusId;
+      const remoteId = isOut ? edge.targetId : edge.sourceId;
+      const remoteBranch = topBranchOf(tree, remoteId);
+      const targetEndpoint =
+        remoteBranch !== activeFocusId && layout.nodeMap[remoteBranch]
+          ? remoteBranch
+          : remoteId;
+      const key = `${isOut ? "out" : "in"}:${edge.kind}:${targetEndpoint}`;
+      const list = groups.get(key) ?? [];
+      list.push(edge);
+      groups.set(key, list);
+    }
+
+    const result: MindMapRelationEdge[] = [];
+    const pairCount = new Map<string, number>();
+    for (const group of groups.values()) {
+      if (group.length === 1) {
+        result.push(group[0]);
+        continue;
+      }
+      const sample = group[0];
+      const isOut = sample.sourceId === activeFocusId;
+      const remoteId = isOut ? sample.targetId : sample.sourceId;
+      const remoteBranch = topBranchOf(tree, remoteId);
+      const endpointId =
+        remoteBranch !== activeFocusId && layout.nodeMap[remoteBranch]
+          ? remoteBranch
+          : remoteId;
+      const sourceId = isOut ? activeFocusId : endpointId;
+      const targetId = isOut ? endpointId : activeFocusId;
+      const srcPos = layout.nodeMap[sourceId];
+      const dstPos = layout.nodeMap[targetId];
+      if (!srcPos || !dstPos) {
+        result.push(...group);
+        continue;
+      }
+      const pairKey = [sourceId, targetId].sort().join("|");
+      const parallelIdx = pairCount.get(pairKey) ?? 0;
+      pairCount.set(pairKey, parallelIdx + 1);
+      const curve = buildRelationCurve(srcPos, dstPos, parallelIdx, layout.nodes);
+      result.push({
+        id: `bundle:${sourceId}:${sample.kind}:${targetId}`,
+        sourceId,
+        targetId,
+        kind: sample.kind,
+        label: null,
+        bundleCount: group.length,
+        path: curve.path,
+        labelX: curve.labelX,
+        labelY: curve.labelY,
+      });
+    }
+    return result;
+  }
+
+  if (showAllRelations && activeFocusId === null && raw.length > 24) {
+    const groups = new Map<string, MindMapRelationEdge[]>();
+    for (const edge of raw) {
+      const srcBranch = topBranchOf(tree, edge.sourceId);
+      const dstBranch = topBranchOf(tree, edge.targetId);
+      if (srcBranch === dstBranch) continue;
+      if (!layout.nodeMap[srcBranch] || !layout.nodeMap[dstBranch]) continue;
+      const key = `${srcBranch}:${edge.kind}:${dstBranch}`;
+      const list = groups.get(key) ?? [];
+      list.push(edge);
+      groups.set(key, list);
+    }
+
+    const result: MindMapRelationEdge[] = [];
+    const pairCount = new Map<string, number>();
+    for (const group of groups.values()) {
+      const sample = group[0];
+      const sourceId = topBranchOf(tree, sample.sourceId);
+      const targetId = topBranchOf(tree, sample.targetId);
+      const srcPos = layout.nodeMap[sourceId];
+      const dstPos = layout.nodeMap[targetId];
+      if (!srcPos || !dstPos) continue;
+      const pairKey = [sourceId, targetId].sort().join("|");
+      const parallelIdx = pairCount.get(pairKey) ?? 0;
+      pairCount.set(pairKey, parallelIdx + 1);
+      const curve = buildRelationCurve(srcPos, dstPos, parallelIdx, layout.nodes);
+      result.push({
+        id: `domain-bundle:${sourceId}:${sample.kind}:${targetId}`,
+        sourceId,
+        targetId,
+        kind: sample.kind,
+        label: group.length === 1 ? sample.label : null,
+        bundleCount: group.length,
+        path: curve.path,
+        labelX: curve.labelX,
+        labelY: curve.labelY,
+      });
+    }
+    return result;
+  }
+
+  return raw;
 }
 
 /** Stable identity of a mind-map graph: changes only when the user switches
