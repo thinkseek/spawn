@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const NO_CRYPTO_NO_BASE64_CRATES: [&str; 9] = [
+const NO_CRYPTO_NO_BASE64_CRATES: [&str; 10] = [
     "spawn-core",
     "spawn-cas",
     "spawn-host",
@@ -20,6 +20,7 @@ const NO_CRYPTO_NO_BASE64_CRATES: [&str; 9] = [
     "spawn-check",
     "spawn-sim",
     "spawn-dsl",
+    "spawn-gate",
 ];
 
 const BANNED_ALL: [&str; 8] = [
@@ -644,7 +645,7 @@ struct SafeCratePolicy {
     require_missing_docs: bool,
 }
 
-const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 16] = [
+const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 17] = [
     SafeCratePolicy {
         name: "spawn-core",
         entry_files: &["lib.rs"],
@@ -722,6 +723,11 @@ const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 16] = [
     },
     SafeCratePolicy {
         name: "spawn-sim",
+        entry_files: &["lib.rs", "main.rs"],
+        require_missing_docs: true,
+    },
+    SafeCratePolicy {
+        name: "spawn-gate",
         entry_files: &["lib.rs", "main.rs"],
         require_missing_docs: true,
     },

@@ -40,6 +40,23 @@ case "$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" in
 esac
 
 gate=$(cd "$(dirname "$0")" && pwd)/gate.sh
+if [ -z "${SPAWN_GATE_BIN:-}" ] || [ ! -x "${SPAWN_GATE_BIN}" ]; then
+    test_gate_root=$(cd "$(dirname "$0")/../.." && pwd)
+    for cand in "$test_gate_root/target/release/spawn-gate" "$test_gate_root/target/debug/spawn-gate"; do
+        if [ -x "$cand" ]; then
+            SPAWN_GATE_BIN=$cand
+            break
+        fi
+    done
+    if [ -z "${SPAWN_GATE_BIN:-}" ] && resolved=$(command -v spawn-gate 2>/dev/null) && [ -x "$resolved" ]; then
+        SPAWN_GATE_BIN=$resolved
+    fi
+    if [ -z "${SPAWN_GATE_BIN:-}" ] && [ -f "$test_gate_root/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+        cargo build --offline --quiet --manifest-path "$test_gate_root/Cargo.toml" -p spawn-gate >&2
+        SPAWN_GATE_BIN="$test_gate_root/target/debug/spawn-gate"
+    fi
+    [ -n "${SPAWN_GATE_BIN:-}" ] && export SPAWN_GATE_BIN
+fi
 work=$(mktemp -d)
 # The cases do not depend on this host's free disk; one case below raises
 # the gate's floor to test the refusal.
@@ -1824,11 +1841,11 @@ printf '\n#[tokio::test(flavor = "current_thread")]\nasync fn d() {}\n' >>"$seed
 new_empty=$(commit rust-new-empty)
 expect "a new test with an empty body is refused" "$(judge_rust "$new_empty")" \
     'adds or edits a test with an empty body (tests/extra.rs:6 d)'
-# The limit, stated: a body that asserts nothing real is not empty text.
+# AST audit via spawn-check catches tautological assertions like assert!(true).
 rust_branch rust-assert-true
 sed -i 's/^    fn b() { .*/    fn b() { assert!(true); }/' "$seed/src/lib.rs"
 assert_true=$(commit rust-assert-true)
-expect "the limit: assert!(true) is not caught" "$(judge_rust "$assert_true")" 'exit=0 {"verdict":"accepted"}'
+expect "spawn-check AST audit catches assert!(true)" "$(judge_rust "$assert_true")" 'assert!(true)'
 rust_branch rust-broken
 printf '#[test]\nfn broken() { let x: u32 = "no"; }\n' >>"$seed/tests/extra.rs"
 broken=$(commit rust-broken)
