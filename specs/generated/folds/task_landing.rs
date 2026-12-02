@@ -2,21 +2,126 @@
 use serde::{Deserialize, Serialize};
 use serde::de::Error as _;
 
-/// Generated serde boundary helpers (safe-integer domain + Option presence).
-/// Decode an `i64` wire scalar and reject values outside the shared
-/// JavaScript safe-integer range `[-(2^53-1), 2^53-1]`.
-fn dsl_deser_safe_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+/// Generated recursive wire-shape validators (R4 F3/F4): one typed checker
+/// per interned `TypeExpr` shape, mirroring the SQL `{proto}_dsl_chk_tN`
+/// PL/pgSQL functions and the TypeScript recursive guards. Every integer
+/// leaf is checked against the JavaScript safe-integer domain.
+/// Recursive wire-shape check for shape `t0` (`i64`).
+fn dsl_check_t0(value: i64) -> Result<(), String> {
+    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
+        return Err(format!(
+            "integer {value} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
+        ));
+    }
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t1` (`i64`).
+fn dsl_check_t1(value: i64) -> Result<(), String> {
+    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
+        return Err(format!(
+            "integer {value} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
+        ));
+    }
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t2` (`Verdict`).
+#[allow(clippy::unnecessary_wraps)]
+fn dsl_check_t2(value: Verdict) -> Result<(), String> {
+    let _ = value;
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t3` (`String`).
+#[allow(clippy::unnecessary_wraps)]
+fn dsl_check_t3(value: &String) -> Result<(), String> {
+    let _ = value;
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t4` (`bool`).
+#[allow(clippy::unnecessary_wraps)]
+fn dsl_check_t4(value: bool) -> Result<(), String> {
+    let _ = value;
+    Ok(())
+}
+/// Recursive wire-shape check for shape `t5` (`Option<String>`).
+fn dsl_check_t5(value: Option<&String>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(inner) => dsl_check_t3(inner),
+    }
+}
+
+/// Serde boundary decoder for field shape `t0` (`i64`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t0<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = i64::deserialize(deserializer)?;
-    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
-        return Err(D::Error::custom(format!(
-            "integer {value} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
-        )));
-    }
+    dsl_check_t0(value).map_err(D::Error::custom)?;
     Ok(value)
 }
+
+/// Serde boundary decoder for field shape `t1` (`i64`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t1<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = i64::deserialize(deserializer)?;
+    dsl_check_t1(value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t2` (`Verdict`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t2<'de, D>(deserializer: D) -> Result<Verdict, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Verdict::deserialize(deserializer)?;
+    dsl_check_t2(value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t3` (`String`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t3<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    dsl_check_t3(&value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t4` (`bool`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t4<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = bool::deserialize(deserializer)?;
+    dsl_check_t4(value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+/// Serde boundary decoder for field shape `t5` (`Option<String>`): decode the
+/// concrete type through serde's native derive path, then run the recursive
+/// shape/safe-integer check.
+fn dsl_deser_t5<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    dsl_check_t5(value.as_ref()).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
 
 /// Protocol enum `Verdict`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,15 +146,15 @@ pub enum TaskLandingEvent {
     CheckpointRecorded {
         /// Event field `task_id` (Rust identifier `task_id`).
         #[serde(rename = "task_id")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         task_id: i64,
         /// Event field `checkpoint_seq` (Rust identifier `checkpoint_seq`).
         #[serde(rename = "checkpoint_seq")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         checkpoint_seq: i64,
         /// Event field `at_ms` (Rust identifier `at_ms`).
         #[serde(rename = "at_ms")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t1")]
         at_ms: i64,
     },
     /// `task_gated` event payload.
@@ -57,22 +162,23 @@ pub enum TaskLandingEvent {
     TaskGated {
         /// Event field `task_id` (Rust identifier `task_id`).
         #[serde(rename = "task_id")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         task_id: i64,
         /// Event field `revision` (Rust identifier `revision`).
         #[serde(rename = "revision")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         revision: i64,
         /// Event field `checkpoint_seq` (Rust identifier `checkpoint_seq`).
         #[serde(rename = "checkpoint_seq")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         checkpoint_seq: i64,
         /// Event field `verdict` (Rust identifier `verdict`).
         #[serde(rename = "verdict")]
+        #[serde(deserialize_with = "dsl_deser_t2")]
         verdict: Verdict,
         /// Event field `at_ms` (Rust identifier `at_ms`).
         #[serde(rename = "at_ms")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t1")]
         at_ms: i64,
     },
     /// `task_landed` event payload.
@@ -80,18 +186,19 @@ pub enum TaskLandingEvent {
     TaskLanded {
         /// Event field `task_id` (Rust identifier `task_id`).
         #[serde(rename = "task_id")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         task_id: i64,
         /// Event field `revision` (Rust identifier `revision`).
         #[serde(rename = "revision")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t0")]
         revision: i64,
         /// Event field `main_commit` (Rust identifier `main_commit`).
         #[serde(rename = "main_commit")]
+        #[serde(deserialize_with = "dsl_deser_t3")]
         main_commit: String,
         /// Event field `at_ms` (Rust identifier `at_ms`).
         #[serde(rename = "at_ms")]
-        #[serde(deserialize_with = "dsl_deser_safe_i64")]
+        #[serde(deserialize_with = "dsl_deser_t1")]
         at_ms: i64,
     },
 }
@@ -101,24 +208,27 @@ pub enum TaskLandingEvent {
 pub struct LandingView {
     /// State field `landed` (Rust identifier `landed`).
     #[serde(rename = "landed")]
+    #[serde(deserialize_with = "dsl_deser_t4")]
     pub landed: bool,
     /// State field `latest_checkpoint_seq` (Rust identifier `latest_checkpoint_seq`).
     #[serde(rename = "latest_checkpoint_seq")]
-    #[serde(deserialize_with = "dsl_deser_safe_i64")]
+    #[serde(deserialize_with = "dsl_deser_t0")]
     pub latest_checkpoint_seq: i64,
     /// State field `gated_revision` (Rust identifier `gated_revision`).
     #[serde(rename = "gated_revision")]
-    #[serde(deserialize_with = "dsl_deser_safe_i64")]
+    #[serde(deserialize_with = "dsl_deser_t0")]
     pub gated_revision: i64,
     /// State field `main_commit` (Rust identifier `main_commit`).
     #[serde(rename = "main_commit")]
+    #[serde(deserialize_with = "dsl_deser_t5")]
     pub main_commit: Option<String>,
     /// State field `last_verdict` (Rust identifier `last_verdict`).
     #[serde(rename = "last_verdict")]
+    #[serde(deserialize_with = "dsl_deser_t2")]
     pub last_verdict: Verdict,
     /// State field `updated_at_ms` (Rust identifier `updated_at_ms`).
     #[serde(rename = "updated_at_ms")]
-    #[serde(deserialize_with = "dsl_deser_safe_i64")]
+    #[serde(deserialize_with = "dsl_deser_t1")]
     pub updated_at_ms: i64,
 }
 
@@ -137,7 +247,10 @@ impl Default for LandingView {
 
 impl LandingView {
     /// Apply one [`TaskLandingEvent`] to mutate `LandingView` deterministically.
-    #[allow(clippy::used_underscore_binding, clippy::too_many_lines)]
+    // The nested `if` guard is the uniform arm shape (snapshot-prefixed arms
+    // and bare guarded arms alike); collapsing the bare ones into match
+    // guards would split the emitter's guard rendering.
+    #[allow(clippy::used_underscore_binding, clippy::too_many_lines, clippy::collapsible_match)]
     pub fn apply(&mut self, event: &TaskLandingEvent) {
         match event {
             TaskLandingEvent::CheckpointRecorded { checkpoint_seq, at_ms, .. } => {

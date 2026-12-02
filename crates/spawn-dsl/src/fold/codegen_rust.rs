@@ -9,256 +9,199 @@
 //! a concrete `T` operand is rendered with pure borrows
 //! (`opt.as_ref() == Some(&place)` / `opt.as_deref() == Some("lit")`), so no
 //! non-Copy value is moved out of `&mut self` and no alignment clone is
-//! emitted. Required explicit `Option<T>` event fields carry a
-//! `deserialize_with` helper that makes a missing JSON key fail while an
-//! explicit `null` decodes to `None`; numeric wire fields are range-checked
-//! against the shared safe-integer domain at the serde boundary.
+//! emitted. Every event/state field carries a ShapeTable-driven
+//! `dsl_deser_tN` wrapper that decodes the concrete Rust type through the
+//! native serde path (preserving the derive `missing field \`<raw>\``
+//! diagnostic for required explicit `Option<T>` fields) and then runs the
+//! recursive `dsl_check_tN` validator: strict typed recursion through nested
+//! `List`/`Option`/enum shapes and the shared safe-integer domain
+//! ±9007199254740991 at every integer leaf — the Rust mirror of the SQL
+//! `dsl_chk_tN` functions and the TypeScript recursive guards. Keyword fields
+//! map to suffix idents (`self_`/`super_`/`crate_`) or raw idents
+//! (`r#gen`/`r#union`, …) while always keeping `#[serde(rename = "<raw>")]`.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::fold::ast::{BinOp, EnumDecl, EventDecl, Expr, FieldDecl, ProtocolSpec, TypeExpr};
+use crate::fold::ast::{BinOp, EnumDecl, EventDecl, Expr, ProtocolSpec, TypeExpr};
 use crate::fold::codegen_sql::to_snake;
+use crate::fold::shape::{ShapeTable, effective_field_shape};
 
-/// Which generated serde boundary helper a field needs.
+/// Emit the recursive shape checkers and the per-attached-shape serde
+/// wrappers driven by the shared [`ShapeTable`] (R4 F3/F4/F6/F7).
 ///
-/// Declaration order doubles as the emission order in
-/// [`emit_serde_helpers`] (a `BTreeSet` iterates in `Ord` order).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum SerdeHelper {
-    /// Generic required-`Option<T>` presence decoder (missing key errors).
-    RequiredOption,
-    /// `i64` scalar with safe-integer range check.
-    SafeI64,
-    /// `Option<i64>` with safe-integer range check (null passes through).
-    SafeOptI64,
-    /// `Vec<i64>` with per-element safe-integer check.
-    SafeVecI64,
-    /// `Option<Vec<i64>>` with per-element check (null passes through).
-    SafeOptVecI64,
-}
-
-impl SerdeHelper {
-    fn name(self) -> &'static str {
-        match self {
-            SerdeHelper::RequiredOption => "dsl_deser_required_option",
-            SerdeHelper::SafeI64 => "dsl_deser_safe_i64",
-            SerdeHelper::SafeOptI64 => "dsl_deser_safe_opt_i64",
-            SerdeHelper::SafeVecI64 => "dsl_deser_safe_vec_i64",
-            SerdeHelper::SafeOptVecI64 => "dsl_deser_safe_opt_vec_i64",
-        }
-    }
-}
-
-fn is_numeric_scalar(ty: &TypeExpr) -> bool {
-    matches!(ty, TypeExpr::Int | TypeExpr::TimestampMs)
-}
-
-/// Helper needed for an EVENT field's emitted serde shape.
-///
-/// The `optional` keyword emits `Option<T>` plus `#[serde(default)]` (absent
-/// key → `None`); a required explicit `Option<T>` keeps no default and needs
-/// the presence-preserving `deserialize_with`. Numeric shapes additionally
-/// enforce the safe-integer domain.
-fn event_field_helper(f: &FieldDecl) -> Option<SerdeHelper> {
-    if f.optional {
-        return numeric_option_helper(&f.ty);
-    }
-    match &f.ty {
-        TypeExpr::Option(inner) => match inner.as_ref() {
-            ty if is_numeric_scalar(ty) => Some(SerdeHelper::SafeOptI64),
-            TypeExpr::List(li) if is_numeric_scalar(li) => Some(SerdeHelper::SafeOptVecI64),
-            _ => Some(SerdeHelper::RequiredOption),
-        },
-        ty if is_numeric_scalar(ty) => Some(SerdeHelper::SafeI64),
-        TypeExpr::List(inner) if is_numeric_scalar(inner) => Some(SerdeHelper::SafeVecI64),
-        _ => None,
-    }
-}
-
-/// Helper for an `Option<Numeric>` / `Option<List<Numeric>>` shape produced
-/// by the `optional` keyword wrapping a numeric declared type.
-fn numeric_option_helper(ty: &TypeExpr) -> Option<SerdeHelper> {
-    match ty {
-        ty if is_numeric_scalar(ty) => Some(SerdeHelper::SafeOptI64),
-        TypeExpr::List(inner) if is_numeric_scalar(inner) => Some(SerdeHelper::SafeOptVecI64),
-        _ => None,
-    }
-}
-
-/// Helper needed for a STATE field's serde shape (defense at the state
-/// wire/round-trip boundary; state `Option<T>` presence is not required).
-fn state_field_helper(ty: &TypeExpr) -> Option<SerdeHelper> {
-    match ty {
-        ty if is_numeric_scalar(ty) => Some(SerdeHelper::SafeI64),
-        TypeExpr::Option(inner) => match inner.as_ref() {
-            ty if is_numeric_scalar(ty) => Some(SerdeHelper::SafeOptI64),
-            TypeExpr::List(li) if is_numeric_scalar(li) => Some(SerdeHelper::SafeOptVecI64),
-            _ => None,
-        },
-        TypeExpr::List(inner) if is_numeric_scalar(inner) => Some(SerdeHelper::SafeVecI64),
-        _ => None,
-    }
-}
-
-/// Collect the distinct serde helpers referenced by the spec's event and
-/// state fields; only these are emitted so the `include!`d artifact stays
-/// dead-code/clippy clean.
-fn collect_helper_needs(spec: &ProtocolSpec) -> BTreeSet<SerdeHelper> {
-    let mut need = BTreeSet::new();
+/// For every interned [`TypeExpr`] shape the artifact gets a typed
+/// `dsl_check_t<N>(...) -> Result<(), String>` that recurses through
+/// `Option`/`Vec` and enforces the safe-integer domain at every integer
+/// leaf. For each shape actually attached to a struct field (an event's
+/// effective shape or a state field type) it additionally gets a concrete
+/// `dsl_deser_t<N>` `deserialize_with` wrapper: the field's concrete Rust
+/// type is decoded with serde's native derive path (preserving missing-field
+/// and type-mismatch diagnostics), then the recursive checker runs.
+fn emit_shape_boundary(out: &mut String, spec: &ProtocolSpec, table: &ShapeTable) {
+    let mut attached: BTreeSet<usize> = BTreeSet::new();
     for ev in &spec.events {
         for f in &ev.fields {
-            if let Some(h) = event_field_helper(f) {
-                need.insert(h);
-            }
+            attached.insert(table.id_of(&effective_field_shape(f)));
         }
     }
     for sf in &spec.state.fields {
-        if let Some(h) = state_field_helper(&sf.ty) {
-            need.insert(h);
-        }
+        attached.insert(table.id_of(&sf.ty));
     }
-    need
-}
 
-/// Emit the serde boundary helpers contained in `need`, in the fixed
-/// declaration order of [`SerdeHelper`].
-#[allow(clippy::too_many_lines)] // one raw-string block per helper shape
-fn emit_serde_helpers(out: &mut String, need: &BTreeSet<SerdeHelper>) {
-    if need.is_empty() {
-        return;
-    }
     let _ = writeln!(
         out,
-        "/// Generated serde boundary helpers (safe-integer domain + Option presence)."
+        "/// Generated recursive wire-shape validators (R4 F3/F4): one typed checker\n/// per interned `TypeExpr` shape, mirroring the SQL `{{proto}}_dsl_chk_tN`\n/// PL/pgSQL functions and the TypeScript recursive guards. Every integer\n/// leaf is checked against the JavaScript safe-integer domain."
     );
-    if need.contains(&SerdeHelper::RequiredOption) {
-        out.push_str(
-            r#"/// Decoder for a required explicit `Option<T>` event field.
-///
-/// Attached with `#[serde(deserialize_with = "dsl_deser_required_option")]`
-/// to an `Option<T>` field that has NO `#[serde(default)]`. Serde derive's
-/// implicit missing-key-to-`None` rule applies to plain `Option<T>` fields;
-/// replacing the deserializer makes an absent key fail with `missing field`,
-/// while an explicit JSON `null` still decodes to `None` (triple-parity with
-/// the TypeScript `hasOwnProperty` check and the SQL `payload ? key` guard).
-fn dsl_deser_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer)
-}
-"#,
-        );
+    for (id, ty) in table.shapes().iter().enumerate() {
+        emit_checker_fn(out, table, id, ty);
     }
-    if need.contains(&SerdeHelper::SafeI64) {
-        out.push_str(
-            r#"/// Decode an `i64` wire scalar and reject values outside the shared
-/// JavaScript safe-integer range `[-(2^53-1), 2^53-1]`.
-fn dsl_deser_safe_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = i64::deserialize(deserializer)?;
-    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {
-        return Err(D::Error::custom(format!(
-            "integer {value} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
-        )));
-    }
-    Ok(value)
-}
-"#,
-        );
-    }
-    if need.contains(&SerdeHelper::SafeOptI64) {
-        out.push_str(
-            r#"/// Decode an `Option<i64>` wire scalar; explicit `null` stays `None` and
-/// present integers must be inside the safe-integer range.
-fn dsl_deser_safe_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<i64>::deserialize(deserializer)?;
-    if let Some(n) = value
-        && !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&n)
-    {
-        return Err(D::Error::custom(format!(
-            "integer {n} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
-        )));
-    }
-    Ok(value)
-}
-"#,
-        );
-    }
-    if need.contains(&SerdeHelper::SafeVecI64) {
-        out.push_str(
-            r#"/// Decode a `Vec<i64>` wire list and check every element against the
-/// safe-integer range.
-fn dsl_deser_safe_vec_i64<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Vec::<i64>::deserialize(deserializer)?;
-    for n in &value {
-        if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(n) {
-            return Err(D::Error::custom(format!(
-                "integer {n} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
-            )));
-        }
-    }
-    Ok(value)
-}
-"#,
-        );
-    }
-    if need.contains(&SerdeHelper::SafeOptVecI64) {
-        out.push_str(
-            r#"/// Decode an `Option<Vec<i64>>` wire list; explicit `null` stays `None`
-/// and every present element must be a safe integer.
-fn dsl_deser_safe_opt_vec_i64<'de, D>(deserializer: D) -> Result<Option<Vec<i64>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<Vec<i64>>::deserialize(deserializer)?;
-    if let Some(list) = &value {
-        for n in list {
-            if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(n) {
-                return Err(D::Error::custom(format!(
-                    "integer {n} is outside the safe-integer range [-9007199254740991, 9007199254740991]"
-                )));
-            }
-        }
-    }
-    Ok(value)
-}
-"#,
-        );
+    let _ = writeln!(out);
+    for id in &attached {
+        emit_deser_wrapper(out, *id, &table.shapes()[*id]);
     }
     let _ = writeln!(out);
 }
 
+/// Whether the checker for `ty` takes its value by value. Scalar `Copy`
+/// leaves and protocol enums (derived `Copy`) do; every other shape takes a
+/// reference (`&T`, or `Option<&T>` for nullable shapes) so the generated
+/// recursion never moves out of borrowed data and the signatures satisfy the
+/// workspace pedantic `ref_option` and `trivially_copy_pass_by_ref` lints.
+fn checker_takes_value(ty: &TypeExpr) -> bool {
+    matches!(
+        ty,
+        TypeExpr::Int | TypeExpr::TimestampMs | TypeExpr::Bool | TypeExpr::Named(_)
+    )
+}
+
+/// Signature argument of the generated `dsl_check_t<N>` checker for `ty`.
+fn checker_sig_arg(ty: &TypeExpr) -> String {
+    let rty = rust_type(ty);
+    match ty {
+        // `Option<&T>` rather than `&Option<T>`: the latter trips
+        // `clippy::ref_option` (and `trivially_copy_pass_by_ref` for
+        // `&Option<Copy>`).
+        TypeExpr::Option(inner) => format!("value: Option<&{}>", rust_type(inner)),
+        TypeExpr::List(_) | TypeExpr::String | TypeExpr::CommitId => format!("value: &{rty}"),
+        TypeExpr::Int | TypeExpr::TimestampMs | TypeExpr::Bool | TypeExpr::Named(_) => {
+            format!("value: {rty}")
+        }
+    }
+}
+
+/// Expression passed to a child checker from a binding of type `&<child>`:
+/// an `item` from `for item in &Vec<T>` or a `Some(inner)` binding of
+/// `Option<&T>`. Copy leaves are dereferenced; a nullable child (only
+/// reachable through a `List<Option<T>>` element) is re-borrowed with
+/// `as_ref`; reference-shaped children take the binding directly.
+fn checker_ref_binding_arg(binding: &str, child: &TypeExpr) -> String {
+    match child {
+        TypeExpr::Option(_) => format!("{binding}.as_ref()"),
+        ty if checker_takes_value(ty) => format!("*{binding}"),
+        _ => binding.to_string(),
+    }
+}
+
+/// Emit one `dsl_check_t<N>` recursive checker for `ty`.
+#[allow(clippy::too_many_lines)] // one match arm per TypeExpr variant
+fn emit_checker_fn(out: &mut String, table: &ShapeTable, id: usize, ty: &TypeExpr) {
+    let rty = rust_type(ty);
+    let sig_arg = checker_sig_arg(ty);
+    // The serde path already enforced the concrete scalar/enum type for these
+    // leaves, so their bodies cannot fail; they still share the uniform
+    // `Result<(), String>` family so recursive call sites use `?`.
+    let infallible_leaf = matches!(
+        ty,
+        TypeExpr::Bool | TypeExpr::String | TypeExpr::CommitId | TypeExpr::Named(_)
+    );
+    let _ = writeln!(
+        out,
+        "/// Recursive wire-shape check for shape `t{id}` (`{rty}`)."
+    );
+    if infallible_leaf {
+        let _ = writeln!(out, "#[allow(clippy::unnecessary_wraps)]");
+    }
+    let _ = writeln!(
+        out,
+        "fn dsl_check_t{id}({sig_arg}) -> Result<(), String> {{"
+    );
+    match ty {
+        TypeExpr::Int | TypeExpr::TimestampMs => {
+            let _ = writeln!(
+                out,
+                "    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&value) {{\n        return Err(format!(\n            \"integer {{value}} is outside the safe-integer range [-9007199254740991, 9007199254740991]\"\n        ));\n    }}\n    Ok(())\n}}"
+            );
+        }
+        TypeExpr::Bool | TypeExpr::String | TypeExpr::CommitId | TypeExpr::Named(_) => {
+            // Native serde decoding already enforced the concrete scalar/enum
+            // type; the enum's `#[serde(rename)]` labels make unknown wire
+            // variants fail during deserialization before this checker runs.
+            // The parameter is part of the uniform checker signature but the
+            // leaf check is entirely delegated to serde, so mark it used.
+            let _ = writeln!(out, "    let _ = value;\n    Ok(())\n}}");
+        }
+        TypeExpr::Option(inner) => {
+            let child = table.id_of(inner);
+            let pass = checker_ref_binding_arg("inner", inner);
+            let _ = writeln!(
+                out,
+                "    match value {{\n        None => Ok(()),\n        Some(inner) => dsl_check_t{child}({pass}),\n    }}\n}}"
+            );
+        }
+        TypeExpr::List(inner) => {
+            let child = table.id_of(inner);
+            let pass = checker_ref_binding_arg("item", inner);
+            let _ = writeln!(
+                out,
+                "    for item in value {{\n        dsl_check_t{child}({pass})?;\n    }}\n    Ok(())\n}}"
+            );
+        }
+    }
+}
+
+/// Emit one concrete `dsl_deser_t<N>` serde wrapper for an attached shape.
+fn emit_deser_wrapper(out: &mut String, id: usize, ty: &TypeExpr) {
+    let rty = rust_type(ty);
+    // In expression position a generic type needs the turbofish form
+    // (`Option::<String>::deserialize`); `Option<String>::deserialize` is
+    // parsed as chained comparisons.
+    let deser_target = match rty.find('<') {
+        Some(idx) => format!("{}::<{}", &rty[..idx], &rty[idx + 1..]),
+        None => rty.clone(),
+    };
+    // Convert the owned decoded value to the checker's argument form:
+    // Copy leaves by value, reference-shaped checkers by `&value`, and
+    // nullable checkers (`Option<&T>`) via `value.as_ref()`.
+    let check_arg = match ty {
+        TypeExpr::Option(_) => "value.as_ref()",
+        ty if checker_takes_value(ty) => "value",
+        _ => "&value",
+    };
+    let _ = writeln!(
+        out,
+        "/// Serde boundary decoder for field shape `t{id}` (`{rty}`): decode the\n/// concrete type through serde's native derive path, then run the recursive\n/// shape/safe-integer check.\nfn dsl_deser_t{id}<'de, D>(deserializer: D) -> Result<{rty}, D::Error>\nwhere\n    D: serde::Deserializer<'de>,\n{{\n    let value = {deser_target}::deserialize(deserializer)?;\n    dsl_check_t{id}({check_arg}).map_err(D::Error::custom)?;\n    Ok(value)\n}}\n"
+    );
+}
+
 /// Emit pure Rust `serde` types (`Event`, `State`, enums) and `apply()` reducer.
 pub fn emit_rust(spec: &ProtocolSpec) -> String {
+    let table = ShapeTable::from_spec(spec);
     let mut out = String::new();
     let _ = writeln!(
         out,
         "// Generated by spawn-dsl FoldSpec ({} v{})",
         spec.name, spec.version
     );
-    let need = collect_helper_needs(spec);
     let _ = writeln!(out, "use serde::{{Deserialize, Serialize}};");
-    if !need.is_empty() {
-        // Brings `serde::de::Error::custom` into scope for the helpers below.
-        let _ = writeln!(out, "use serde::de::Error as _;");
-    }
+    // Brings `serde::de::Error::custom` into scope for the shape wrappers.
+    let _ = writeln!(out, "use serde::de::Error as _;");
     let _ = writeln!(out);
 
-    emit_serde_helpers(&mut out, &need);
+    emit_shape_boundary(&mut out, spec, &table);
     emit_rust_enums(&mut out, spec);
-    emit_rust_events(&mut out, spec);
-    emit_rust_state(&mut out, spec);
+    emit_rust_events(&mut out, spec, &table);
+    emit_rust_state(&mut out, spec, &table);
     emit_rust_apply(&mut out, spec);
     out
 }
@@ -290,33 +233,45 @@ fn emit_rust_enums(out: &mut String, spec: &ProtocolSpec) {
 ///
 /// The Rust identifier is the snake_case rendering (so shipped snake_case
 /// specs keep their exact struct field names and `spawn-core` construction
-/// sites compile unchanged); names that collide with Rust keywords get a
-/// raw-identifier `r#` prefix. The JSON wire name is carried separately by
-/// `#[serde(rename = ...)]` using the RAW DSL spelling, giving one wire-name
-/// mapping across Rust/TypeScript/SQL.
+/// sites compile unchanged). Most Rust keywords get a raw-identifier `r#`
+/// prefix; however `r#self`, `r#super`, and `r#crate` are rejected by
+/// rustc even on edition 2024 (these are special path keywords, not ordinary
+/// identifiers), so DSL fields with those raw spellings map to a trailing
+/// underscore (`self_`, `super_`, `crate_`). The JSON wire name is carried
+/// separately by `#[serde(rename = ...)]` using the RAW DSL spelling, giving
+/// one wire-name mapping across Rust/TypeScript/SQL. The fold checker's
+/// post-mapping collision audit rejects a spec that declares both `self`
+/// and an explicit `self_` (they would map to the same struct field).
 ///
 /// `pub(crate)` so the fold checker can run the same normalization when
 /// auditing normalized-identifier collisions (`taskId` vs `task_id`).
 pub(crate) fn rust_field_ident(name: &str) -> String {
     let snake = to_snake(name);
-    if RUST_KEYWORDS.contains(&snake.as_str()) {
+    if RUST_SUFFIX_KEYWORDS.contains(&snake.as_str()) {
+        format!("{snake}_")
+    } else if RUST_KEYWORDS.contains(&snake.as_str()) {
         format!("r#{snake}")
     } else {
         snake
     }
 }
 
-/// Rust 2021 keywords plus the common reserved words that cannot be used as
-/// bare field identifiers.
+/// Special keywords that rustc refuses even as raw identifiers (`r#self`
+/// etc. are a parse error); the generator appends `_` instead.
+const RUST_SUFFIX_KEYWORDS: &[&str] = &["self", "Self", "super", "crate"];
+
+/// Rust keywords plus the common reserved words that cannot be used as bare
+/// field identifiers. `gen` became a strict keyword in edition 2024 and
+/// `union` has always been one (union items); both use `r#`.
 const RUST_KEYWORDS: &[&str] = &[
     "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
     "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
     "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
     "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro",
-    "override", "priv", "typeof", "unsized", "virtual", "yield", "try",
+    "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen", "union",
 ];
 
-fn emit_rust_events(out: &mut String, spec: &ProtocolSpec) {
+fn emit_rust_events(out: &mut String, spec: &ProtocolSpec, table: &ShapeTable) {
     let _ = writeln!(
         out,
         "/// Wire events for the `{}` protocol.\n#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]\n#[serde(tag = \"kind\")]\npub enum {}Event {{",
@@ -352,15 +307,14 @@ fn emit_rust_events(out: &mut String, spec: &ProtocolSpec) {
                 } else {
                     ""
                 };
-                // Boundary helpers enforce the safe-integer domain and, for
-                // required explicit `Option<T>`, presence of the JSON key.
-                let deser_attr = match event_field_helper(f) {
-                    Some(helper) => format!(
-                        "\n        #[serde(deserialize_with = \"{}\")]",
-                        helper.name()
-                    ),
-                    None => String::new(),
-                };
+                // Every field gets the ShapeTable wrapper for its effective
+                // shape: native serde decoding preserves missing-field/type
+                // diagnostics (including the required explicit-Option key
+                // presence), and the recursive checker enforces strict types
+                // and the safe-integer domain for ALL events, fold or not.
+                let shape_id = table.id_of(&effective_field_shape(f));
+                let deser_attr =
+                    format!("\n        #[serde(deserialize_with = \"dsl_deser_t{shape_id}\")]");
                 let _ = writeln!(
                     out,
                     "        /// Event field `{wire_field}` (Rust identifier `{ident}`).\n        #[serde(rename = \"{wire_field}\")]{default_attr}{deser_attr}\n        {ident}: {rty},"
@@ -372,7 +326,7 @@ fn emit_rust_events(out: &mut String, spec: &ProtocolSpec) {
     let _ = writeln!(out, "}}\n");
 }
 
-fn emit_rust_state(out: &mut String, spec: &ProtocolSpec) {
+fn emit_rust_state(out: &mut String, spec: &ProtocolSpec, table: &ShapeTable) {
     let state_name = &spec.state.name;
     let _ = writeln!(
         out,
@@ -381,10 +335,8 @@ fn emit_rust_state(out: &mut String, spec: &ProtocolSpec) {
     for sf in &spec.state.fields {
         let ident = rust_field_ident(&sf.name);
         let wire_field = &sf.name;
-        let deser_attr = match state_field_helper(&sf.ty) {
-            Some(helper) => format!("\n    #[serde(deserialize_with = \"{}\")]", helper.name()),
-            None => String::new(),
-        };
+        let shape_id = table.id_of(&sf.ty);
+        let deser_attr = format!("\n    #[serde(deserialize_with = \"dsl_deser_t{shape_id}\")]");
         let _ = writeln!(
             out,
             "    /// State field `{wire_field}` (Rust identifier `{ident}`).\n    #[serde(rename = \"{wire_field}\")]{deser_attr}\n    pub {ident}: {},",
@@ -428,7 +380,7 @@ fn emit_rust_apply(out: &mut String, spec: &ProtocolSpec) {
     let state_name = &spec.state.name;
     let _ = writeln!(
         out,
-        "impl {state_name} {{\n    /// Apply one [`{}Event`] to mutate `{state_name}` deterministically.\n    #[allow(clippy::used_underscore_binding, clippy::too_many_lines)]\n    pub fn apply(&mut self, event: &{}Event) {{\n        match event {{",
+        "impl {state_name} {{\n    /// Apply one [`{}Event`] to mutate `{state_name}` deterministically.\n    // The nested `if` guard is the uniform arm shape (snapshot-prefixed arms\n    // and bare guarded arms alike); collapsing the bare ones into match\n    // guards would split the emitter's guard rendering.\n    #[allow(clippy::used_underscore_binding, clippy::too_many_lines, clippy::collapsible_match)]\n    pub fn apply(&mut self, event: &{}Event) {{\n        match event {{",
         spec.name, spec.name
     );
     let mut handled_events = BTreeSet::new();
@@ -507,33 +459,40 @@ fn emit_rust_apply(out: &mut String, spec: &ProtocolSpec) {
     let _ = writeln!(out, "        }}\n    }}\n}}");
 }
 
-/// Choose the per-arm pre-event snapshot binding name.
+/// Choose the per-arm pre-event snapshot binding name from the set of
+/// identifiers already bound by the event pattern.
 ///
-/// The preferred `_dsl_prev` is used unless the event declares a field whose
-/// Rust identifier collides with it (for example a DSL field named
-/// `_dsl_prev`); in that case deterministic `_dsl_prev_0`, `_dsl_prev_1`, …
-/// candidates are tried against every event field identifier. The snapshot
-/// is a local binding in the arm body and the match pattern binds the event
-/// fields, so avoiding those idents prevents shadowing and the resulting
-/// clippy `shadow_unrelated`/`used_underscore_binding` noise.
-fn alloc_snapshot_name(ev: Option<&EventDecl>) -> String {
+/// The preferred `_dsl_prev` is used unless it is taken; then deterministic
+/// `_dsl_prev_0`, `_dsl_prev_1`, … candidates are tried. The scan is
+/// unbounded: a finite `taken` set can never contain every candidate of the
+/// infinite sequence, so the allocator always returns a collision-free name
+/// (R4 F6 — the old `0..10_000` cap with a `"_dsl_prev_snapshot"` fallback
+/// could itself collide with an event field of that name).
+pub(crate) fn alloc_snapshot_name_from(taken: &BTreeSet<String>) -> String {
     const BASE: &str = "_dsl_prev";
+    if !taken.contains(BASE) {
+        return BASE.to_string();
+    }
+    let mut index = 0usize;
+    loop {
+        let candidate = format!("{BASE}_{index}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+/// Choose the per-arm snapshot name for a fold arm's event pattern, collecting
+/// the Rust identifiers bound by that event's fields.
+fn alloc_snapshot_name(ev: Option<&EventDecl>) -> String {
     let mut taken: BTreeSet<String> = BTreeSet::new();
     if let Some(ev) = ev {
         for f in &ev.fields {
             taken.insert(rust_field_ident(&f.name));
         }
     }
-    if !taken.contains(BASE) {
-        return BASE.to_string();
-    }
-    for i in 0..10_000u32 {
-        let candidate = format!("{BASE}_{i}");
-        if !taken.contains(&candidate) {
-            return candidate;
-        }
-    }
-    "_dsl_prev_snapshot".to_string()
+    alloc_snapshot_name_from(&taken)
 }
 
 /// Which receiver a `state.<field>` member resolves to in generated Rust.
@@ -1094,4 +1053,106 @@ pub(crate) fn to_pascal(s: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyword_fields_map_to_suffix_or_raw_idents() {
+        // F7: the special path keywords cannot be spelled as raw identifiers
+        // even on edition 2024 (`r#self` is a parse error), so they get a
+        // trailing underscore. The wire rename keeps the raw DSL spelling.
+        assert_eq!(rust_field_ident("self"), "self_");
+        assert_eq!(rust_field_ident("Self"), "self_");
+        assert_eq!(rust_field_ident("super"), "super_");
+        assert_eq!(rust_field_ident("crate"), "crate_");
+
+        // Other keywords — including edition-2024 `gen` and the long-standing
+        // `union` — use a raw identifier, which rustc accepts.
+        assert_eq!(rust_field_ident("gen"), "r#gen");
+        assert_eq!(rust_field_ident("union"), "r#union");
+        assert_eq!(rust_field_ident("async"), "r#async");
+        assert_eq!(rust_field_ident("try"), "r#try");
+
+        // Ordinary spellings normalize to snake_case unchanged.
+        assert_eq!(rust_field_ident("taskIdMirror"), "task_id_mirror");
+        assert_eq!(rust_field_ident("phase"), "phase");
+        assert_eq!(rust_field_ident("required_str"), "required_str");
+
+        // An explicit DSL field `self_` maps to the same struct identifier as
+        // `self`; check_rust_identifier_collisions rejects that pair.
+        assert_eq!(rust_field_ident("self_"), "self_");
+        assert_eq!(rust_field_ident("gen_kw"), "gen_kw");
+    }
+
+    #[test]
+    fn snapshot_allocator_prefers_base_and_skips_taken() {
+        let taken = BTreeSet::new();
+        assert_eq!(alloc_snapshot_name_from(&taken), "_dsl_prev");
+
+        let taken = BTreeSet::from(["_dsl_prev".to_string()]);
+        assert_eq!(alloc_snapshot_name_from(&taken), "_dsl_prev_0");
+
+        // F6 exhaustion-style: base and `_0` taken → `_1` (the old 10k cap
+        // plus `_dsl_prev_snapshot` fallback is gone).
+        let taken = BTreeSet::from(["_dsl_prev".to_string(), "_dsl_prev_0".to_string()]);
+        assert_eq!(alloc_snapshot_name_from(&taken), "_dsl_prev_1");
+
+        // A large finite taken set still yields the next free index.
+        let mut taken = BTreeSet::new();
+        taken.insert("_dsl_prev".to_string());
+        for i in 0..=100u32 {
+            taken.insert(format!("_dsl_prev_{i}"));
+        }
+        assert_eq!(alloc_snapshot_name_from(&taken), "_dsl_prev_101");
+
+        // A colliding fallback-style name in the taken set does not matter:
+        // the allocator only emits `_dsl_prev` / `_dsl_prev_<n>`.
+        let mut taken = BTreeSet::new();
+        taken.insert("_dsl_prev_snapshot".to_string());
+        assert_eq!(alloc_snapshot_name_from(&taken), "_dsl_prev");
+    }
+
+    #[test]
+    fn emit_rust_attaches_shape_wrappers_to_every_field() {
+        let src = r"
+protocol RustBoundaryProbe version 1 {
+    enum WirePhase { Idle, Working, Done }
+    event keywordProbe {
+        self: Int;
+        gen: String;
+        phases: List<WirePhase>;
+        grid: List<List<Int>>;
+        maybe: Option<Int>;
+        note: String optional;
+    }
+    state Board {
+        n: Int = 0;
+        grid: Option<List<List<Int>>> = null;
+    }
+}
+";
+        let spec = crate::fold::parser::parse_fold_spec(src).expect("probe parses");
+        let rust = emit_rust(&spec);
+
+        // Unconditional Error import and checker/wrapper scheme.
+        assert!(rust.contains("use serde::de::Error as _;"));
+        assert!(rust.contains("fn dsl_check_t0("));
+        assert!(rust.contains("fn dsl_deser_t0<"));
+        // Every field gets a deserialize_with wrapper.
+        assert!(rust.contains("#[serde(deserialize_with = \"dsl_deser_t"));
+        // F7 mapped identifiers and raw wire renames.
+        assert!(rust.contains("self_: i64,"));
+        assert!(rust.contains("#[serde(rename = \"self\")]"));
+        assert!(rust.contains("r#gen: String,"));
+        assert!(rust.contains("#[serde(rename = \"gen\")]"));
+        // Recursive nested shapes produce child checker calls.
+        assert!(rust.contains("dsl_check_t"));
+        // No old helper tokens survive.
+        assert!(!rust.contains("dsl_deser_required_option"));
+        assert!(!rust.contains("dsl_deser_safe_i64"));
+        assert!(!rust.contains("SerdeHelper"));
+    }
 }

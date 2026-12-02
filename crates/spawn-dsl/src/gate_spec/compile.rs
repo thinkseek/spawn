@@ -5,10 +5,15 @@
 //! [`crate::gate_spec::jsonpath`]), reject non-standard `NaN`/`Infinity`
 //! constants, and compare expected/actual values with exact JSON type rules
 //! (`"42"` string ≠ `42` number, `true` ≠ `1`). `tick_until` compiles to a
-//! monotonic-deadline Python poller over structured `spawn status --json`
-//! output that drives `"$SPAWN_BIN" tick` with per-subprocess timeouts clamped
-//! to the remaining deadline. `Run` captures stdout only; stderr is diverted
-//! to a temp file and replayed in diagnostics. Operand-bearing values are
+//! monotonic-deadline Python poller over structured `spawn status --json --all`
+//! output (so ended sessions such as `COMPLETED` are observable) that drives
+//! `"$SPAWN_BIN" tick` with per-subprocess timeouts clamped to the remaining
+//! deadline. Every `Run` redirects stdout and stderr into a pair of
+//! `mktemp`-created files (0600, removed by EXIT/INT/TERM traps); the Python
+//! helpers receive those file paths as positional argv and read the captured
+//! buffers as raw bytes, so trailing newlines, embedded NUL-free binary-ish
+//! content, and multi-megabyte output survive exactly (no command
+//! substitution, no stdout-through-environment). Operand-bearing values are
 //! never interpolated into generated shell comments.
 
 use std::fmt::Write as _;
@@ -212,33 +217,57 @@ def typed_eq(a, b):
 "#;
 
 /// Body of the strict `assert_json_eq` helper (appended to [`JSON_PY_COMMON`]).
+///
+/// Positional argv: `$1` = path of the file holding the last Run's raw stdout
+/// bytes, `$2` = path of the file holding its raw stderr bytes. The buffers
+/// are read straight from disk as bytes (never through shell command
+/// substitution or an environment variable), so trailing newlines and the
+/// exact byte length survive.
 const JSON_ASSERT_BODY_PY: &str = r#"
 import os
+import sys
 
+out_path = sys.argv[1] if len(sys.argv) > 1 else ""
+err_path = sys.argv[2] if len(sys.argv) > 2 else ""
 path = os.environ.get("DSL_JSON_PATH", "")
 expected_text = os.environ.get("DSL_JSON_EXPECTED", "")
-raw = os.environ.get("DSL_LAST_OUT", "")
-last_err = os.environ.get("DSL_LAST_ERR", "")
 
-try:
-    data = json_loads_strict(raw)
-except ValueError as exc:
-    sys.stderr.write("assert_json_eq: last stdout is not strict JSON: %s\n" % exc)
+def read_capture(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as exc:
+        sys.stderr.write(
+            "assert_json_eq: cannot read captured output file `%s`: %s\n" % (path, exc)
+        )
+        sys.exit(1)
+
+# JSON text is decoded by json.loads from bytes using its RFC 8259 encoding
+# detection; the strict Decimal hooks still receive every number token exactly.
+raw = read_capture(out_path)
+err_bytes = read_capture(err_path) if err_path else b""
+last_err = err_bytes.decode("utf-8", "replace")
+
+def fail(message):
+    sys.stderr.write(message)
     if last_err:
         sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
     sys.exit(1)
 
 try:
+    data = json_loads_strict(raw)
+except ValueError as exc:
+    fail("assert_json_eq: last stdout is not strict JSON: %s\n" % exc)
+
+try:
     tokens = parse_path(path)
 except ValueError as exc:
-    sys.stderr.write("assert_json_eq: invalid json_path `%s`: %s\n" % (path, exc))
-    sys.exit(1)
+    fail("assert_json_eq: invalid json_path `%s`: %s\n" % (path, exc))
 
 try:
     actual = walk_path(data, tokens)
 except KeyError:
-    sys.stderr.write("assert_json_eq: path `%s` not found in JSON output\n" % path)
-    sys.exit(1)
+    fail("assert_json_eq: path `%s` not found in JSON output\n" % path)
 
 try:
     expected = json_loads_strict(expected_text)
@@ -246,14 +275,13 @@ except json.JSONDecodeError:
     # A non-JSON operand is a literal expected string (e.g. `accepted`).
     expected = expected_text
 except ValueError as exc:
-    sys.stderr.write(
+    fail(
         "assert_json_eq: expected operand `%s` is not strict JSON: %s\n"
         % (expected_text, exc)
     )
-    sys.exit(1)
 
 if not typed_eq(actual, expected):
-    sys.stderr.write(
+    fail(
         "assert_json_eq: `%s` mismatch: expected %s (%s), got %s (%s)\n"
         % (
             path,
@@ -263,73 +291,85 @@ if not typed_eq(actual, expected):
             type_name(actual),
         )
     )
-    if last_err:
-        sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
-    sys.exit(1)
 "#;
 
 /// Body of the strict `metric ... from_json` helper (appended to
-/// [`JSON_PY_COMMON`]).
+/// [`JSON_PY_COMMON`]). Positional argv: `$1` = raw stdout capture file,
+/// `$2` = raw stderr capture file (replayed on failure).
 const JSON_METRIC_BODY_PY: &str = r#"
 import os
+import sys
 
+out_path = sys.argv[1] if len(sys.argv) > 1 else ""
+err_path = sys.argv[2] if len(sys.argv) > 2 else ""
 name = os.environ.get("DSL_METRIC_NAME", "")
 path = os.environ.get("DSL_JSON_PATH", "")
-raw = os.environ.get("DSL_LAST_OUT", "")
+
+try:
+    with open(out_path, "rb") as handle:
+        raw = handle.read()
+except OSError as exc:
+    sys.stderr.write(
+        "metric %s: cannot read captured output file `%s`: %s\n" % (name, out_path, exc)
+    )
+    sys.exit(1)
+
+try:
+    with open(err_path, "rb") as handle:
+        last_err = handle.read().decode("utf-8", "replace")
+except OSError:
+    last_err = ""
+
+def metric_fail(message):
+    sys.stderr.write(message)
+    if last_err:
+        sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
+    sys.exit(1)
 
 try:
     data = json_loads_strict(raw)
 except ValueError as exc:
-    sys.stderr.write("metric %s: last stdout is not strict JSON: %s\n" % (name, exc))
-    sys.exit(1)
+    metric_fail("metric %s: last stdout is not strict JSON: %s\n" % (name, exc))
 
 try:
     tokens = parse_path(path)
 except ValueError as exc:
-    sys.stderr.write("metric %s: invalid json_path `%s`: %s\n" % (name, path, exc))
-    sys.exit(1)
+    metric_fail("metric %s: invalid json_path `%s`: %s\n" % (name, path, exc))
 
 if not tokens or tokens[-1][0] != "field":
-    sys.stderr.write(
+    metric_fail(
         "metric %s: path `%s` must end in a dot-field [a-z]+ key\n" % (name, path)
     )
-    sys.exit(1)
 key = tokens[-1][1]
 if not key or any(not ("a" <= c <= "z") for c in key):
-    sys.stderr.write(
+    metric_fail(
         "metric %s: leaf key `%s` must be a single [a-z]+ token\n" % (name, key)
     )
-    sys.exit(1)
 
 try:
     cur = walk_path(data, tokens)
 except KeyError:
-    sys.stderr.write("metric %s: path `%s` not found in JSON output\n" % (name, path))
-    sys.exit(1)
+    metric_fail("metric %s: path `%s` not found in JSON output\n" % (name, path))
 
 # The metric line is consumed by spawn-gate's verdict regex `[0-9.]+`, so the
 # value must be a plain non-negative fixed-point number: no bool, no sign, no
 # exponent notation, no NaN/Infinity. Decimal parsing keeps values like
 # 0.0000001 exact instead of rendering `1e-07` via float `str()`.
 if isinstance(cur, bool) or not isinstance(cur, Decimal):
-    sys.stderr.write("metric %s: value at `%s` is not numeric\n" % (name, path))
-    sys.exit(1)
+    metric_fail("metric %s: value at `%s` is not numeric\n" % (name, path))
 if cur.is_nan() or cur.is_infinite():
-    sys.stderr.write("metric %s: value at `%s` is not finite\n" % (name, path))
-    sys.exit(1)
+    metric_fail("metric %s: value at `%s` is not finite\n" % (name, path))
 if cur < 0:
-    sys.stderr.write(
+    metric_fail(
         "metric %s: value at `%s` must be non-negative, got %s\n"
         % (name, path, format(cur, "f"))
     )
-    sys.exit(1)
 rendered = decimal_fixed(cur)
 if not rendered or any(ch not in "0123456789." for ch in rendered):
-    sys.stderr.write(
+    metric_fail(
         "metric %s: value at `%s` cannot be rendered as a fixed-point number: %s\n"
         % (name, path, rendered)
     )
-    sys.exit(1)
 
 print("METRIC %s %s=%s" % (name, key, rendered))
 "#;
@@ -339,17 +379,20 @@ print("METRIC %s %s=%s" % (name, key, rendered))
 /// Reads `DSL_TICK_STATE` (the DSL lowercase spelling), `DSL_TICK_TIMEOUT_S`,
 /// `DSL_TICK_SESSION`, and `DSL_TICK_SPAWN_BIN` from the environment. The DSL
 /// state vocabulary (`working/waiting/blocked/completed`) is normalized to the
-/// real `spawn status --json` wire vocabulary (`WORKING/WAITING/BLOCKED/
+/// real `spawn status --json --all` wire vocabulary (`WORKING/WAITING/BLOCKED/
 /// COMPLETED`, see `spawn-core::observation::SemanticState::key`).
 ///
 /// Loop order per iteration: drive one `tick` with a subprocess timeout equal
-/// to the *entire* remaining monotonic budget, then probe `status --json`
-/// IMMEDIATELY (again clamped to the exact remaining budget) while time remains,
-/// and only then sleep `min(poll_interval, remaining)`. A state reached
-/// shortly after a long-ish tick therefore returns at the real transition time
-/// instead of wasting a poll interval and possibly skipping the check at the
-/// deadline. Every subprocess timeout is strictly clamped to the remaining
-/// budget, so a hanging CLI can never run past the wait deadline.
+/// to the *entire* remaining monotonic budget, then probe `status --json
+/// --all` IMMEDIATELY (again clamped to the exact remaining budget) while time
+/// remains, and only then sleep `min(poll_interval, remaining)`. `--all` is
+/// required because the default status view lists only live sessions; a
+/// `completed` target session has `live: false` and would otherwise be absent
+/// from the JSON array until the deadline. A state reached shortly after a
+/// long-ish tick therefore returns at the real transition time instead of
+/// wasting a poll interval and possibly skipping the check at the deadline.
+/// Every subprocess timeout is strictly clamped to the remaining budget, so a
+/// hanging CLI can never run past the wait deadline.
 const DSL_TICK_PY: &str = r#"
 import json
 import os
@@ -358,7 +401,7 @@ import sys
 import time
 
 # DSL `tick_until state=` vocabulary -> the uppercase wire states emitted by
-# `spawn status --json` (SemanticState::key).
+# `spawn status --json --all` (SemanticState::key).
 WIRE_STATES = {
     "working": "WORKING",
     "waiting": "WAITING",
@@ -416,8 +459,9 @@ def state_reached():
     rem = remaining()
     if rem <= 0.0:
         return False
-    # Structured status probe; its timeout is clamped to the exact budget left.
-    proc = run_cli(["status", "--json"], rem)
+    # Structured status probe with --all so ended (live=false) sessions are
+    # present; its timeout is clamped to the exact budget left.
+    proc = run_cli(["status", "--json", "--all"], rem)
     if proc is None or proc.returncode != 0:
         return False
     try:
@@ -472,25 +516,50 @@ sys.exit(1)
 ///
 /// The previous implementation piped `$last_out` through `grep -Fq -e <needle>`,
 /// where a needle containing newlines was split by grep into multiple
-/// OR-patterns (and an empty line alternative matched everything). This helper
-/// passes the needle through the environment (so leading `-` and shell
-/// metacharacters are data) and performs one exact Python substring test over
-/// the captured stdout buffer: empty needles match, and embedded newlines are
-/// literal.
+/// OR-patterns (and an empty line alternative matched everything); a later
+/// environment-transport version still lost trailing newlines to shell command
+/// substitution. This helper reads the raw stdout capture file as bytes and
+/// performs one exact UTF-8 byte-substring test with the needle (passed
+/// through the environment, so leading `-` and shell metacharacters are data;
+/// embedded newlines are literal bytes). Empty needles match, and trailing
+/// newlines in the captured output are preserved exactly. On failure it
+/// decodes the buffers for the diagnostic and appends the captured stderr.
 const DSL_CONTAINS_PY: &str = r#"
 import os
 import sys
 
+out_path = sys.argv[1] if len(sys.argv) > 1 else ""
+err_path = sys.argv[2] if len(sys.argv) > 2 else ""
 needle = os.environ.get("DSL_CONTAINS_NEEDLE", "")
-out = os.environ.get("DSL_LAST_OUT", "")
-last_err = os.environ.get("DSL_LAST_ERR", "")
 
-if needle in out:
+try:
+    with open(out_path, "rb") as handle:
+        out_bytes = handle.read()
+except OSError as exc:
+    sys.stderr.write(
+        "assert_stdout_contains: cannot read captured output file `%s`: %s\n"
+        % (out_path, exc)
+    )
+    sys.exit(1)
+
+needle_bytes = needle.encode("utf-8")
+if needle_bytes in out_bytes:
     sys.exit(0)
 
-sys.stderr.write("assert_stdout_contains: needle not found in stdout: %s\n" % needle)
-if last_err:
-    sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
+out_display = out_bytes.decode("utf-8", "replace")
+sys.stderr.write(
+    "assert_stdout_contains: needle not found in stdout: %s\n" % needle
+)
+sys.stderr.write("captured stdout (exact bytes, shown with replacement):\n%s\n" % out_display)
+if err_path:
+    try:
+        with open(err_path, "rb") as handle:
+            err_bytes = handle.read()
+    except OSError:
+        err_bytes = b""
+    last_err = err_bytes.decode("utf-8", "replace")
+    if last_err:
+        sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
 sys.exit(1)
 "#;
 
@@ -513,15 +582,29 @@ pub fn compile_posix_sh(ast: &ScenarioAst) -> String {
         let _ = writeln!(out, "export {}={}", e.key, sh_quote(&e.value));
     }
     let _ = writeln!(out, "last_rc=0");
-    let _ = writeln!(out, "last_out=\"\"");
-    // `Run` captures stdout into `last_out`; stderr goes to a per-script temp
-    // file so CLI warnings cannot corrupt JSON parsing or stdout assertions,
-    // while the diagnostics remain available via `last_err` on failure.
+    // Every `Run` redirects stdout and stderr into a dedicated mktemp file
+    // (created 0600). The paths are passed as positional argv to the embedded
+    // Python helpers, which read the buffers as raw bytes; no command
+    // substitution ever touches the captured output. A single cleanup function
+    // removes both files on normal exit and on SIGINT/SIGTERM (the signal traps
+    // re-raise the conventional 130/143 status, which also runs the EXIT trap).
     let _ = writeln!(
         out,
-        "last_err_file=$(mktemp \"${{TMPDIR:-/tmp}}/spawn-dsl-gate-err.XXXXXX\")"
+        "_dsl_out_file=$(mktemp \"${{TMPDIR:-/tmp}}/spawn-dsl-gate-out.XXXXXX\")"
     );
-    let _ = writeln!(out, "trap 'rm -f \"$last_err_file\"' EXIT");
+    let _ = writeln!(
+        out,
+        "_dsl_err_file=$(mktemp \"${{TMPDIR:-/tmp}}/spawn-dsl-gate-err.XXXXXX\")"
+    );
+    let _ = writeln!(out, "_dsl_cleanup() {{");
+    let _ = writeln!(out, "    rm -f -- \"$_dsl_out_file\" \"$_dsl_err_file\"");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "trap '_dsl_cleanup' EXIT");
+    let _ = writeln!(out, "trap '_dsl_cleanup; exit 130' INT");
+    let _ = writeln!(out, "trap '_dsl_cleanup; exit 143' TERM");
+    // `last_err` is the diagnostic view of the latest Run's stderr for
+    // `assert_exit`; the Python assertion helpers read the raw err file
+    // directly so trailing newlines are not lost.
     let _ = writeln!(out, "last_err=\"\"");
 
     if scenario_has_tick_until(ast) {
@@ -612,6 +695,11 @@ python3 -I -c \"$DSL_TICK_PY\"
 }
 
 /// Emit the shared Python JSON assertion/metric helpers.
+///
+/// The helpers receive the two capture file paths as positional argv and do
+/// all diagnostics themselves (including replaying the raw captured stderr);
+/// under the script's `set -e` a non-zero helper status aborts the scenario and
+/// the EXIT trap removes the temp files.
 fn emit_json_helpers(out: &mut String) {
     let assert_py = format!("{JSON_PY_COMMON}\n{JSON_ASSERT_BODY_PY}");
     let metric_py = format!("{JSON_PY_COMMON}\n{JSON_METRIC_BODY_PY}");
@@ -620,11 +708,8 @@ fn emit_json_helpers(out: &mut String) {
         out,
         "\
 dsl_json_assert() {{
-    DSL_JSON_PATH=\"$1\" DSL_JSON_EXPECTED=\"$2\" DSL_LAST_OUT=\"$last_out\" \
-DSL_LAST_ERR=\"$last_err\" python3 -I -c \"$DSL_JSON_ASSERT_PY\" || {{
-        printf '%s\\n' \"$last_err\" >&2
-        exit 1
-    }}
+    DSL_JSON_PATH=\"$1\" DSL_JSON_EXPECTED=\"$2\" \
+python3 -I -c \"$DSL_JSON_ASSERT_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\"
 }}"
     );
     let _ = writeln!(out, "DSL_JSON_METRIC_PY={}", sh_quote(&metric_py));
@@ -632,11 +717,8 @@ DSL_LAST_ERR=\"$last_err\" python3 -I -c \"$DSL_JSON_ASSERT_PY\" || {{
         out,
         "\
 dsl_json_metric() {{
-    DSL_METRIC_NAME=\"$1\" DSL_JSON_PATH=\"$2\" DSL_LAST_OUT=\"$last_out\" \
-DSL_LAST_ERR=\"$last_err\" python3 -I -c \"$DSL_JSON_METRIC_PY\" || {{
-        printf '%s\\n' \"$last_err\" >&2
-        exit 1
-    }}
+    DSL_METRIC_NAME=\"$1\" DSL_JSON_PATH=\"$2\" \
+python3 -I -c \"$DSL_JSON_METRIC_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\"
 }}"
     );
 }
@@ -648,8 +730,8 @@ fn emit_contains_helper(out: &mut String) {
         out,
         "\
 dsl_stdout_contains() {{
-    DSL_CONTAINS_NEEDLE=\"$1\" DSL_LAST_OUT=\"$last_out\" DSL_LAST_ERR=\"$last_err\" \
-python3 -I -c \"$DSL_CONTAINS_PY\"
+    DSL_CONTAINS_NEEDLE=\"$1\" \
+python3 -I -c \"$DSL_CONTAINS_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\"
 }}"
     );
 }
@@ -662,13 +744,20 @@ fn emit_stmt(out: &mut String, stmt: &StepStmt) {
                 .map(|a| sh_quote_arg(a))
                 .collect::<Vec<_>>()
                 .join(" ");
+            // Redirect both streams straight into the mktemp capture files.
+            // No command substitution: the raw stdout bytes (including trailing
+            // newlines and multi-megabyte output) stay on disk for the Python
+            // helpers. `set +e` around the capture so a failing Run records
+            // `last_rc` instead of aborting before assert_exit can inspect it.
             let _ = writeln!(out, "set +e");
-            let _ = writeln!(out, "last_out=$({cmd} 2>\"$last_err_file\")");
+            let _ = writeln!(out, "{cmd} > \"$_dsl_out_file\" 2> \"$_dsl_err_file\"");
             let _ = writeln!(out, "last_rc=$?");
             let _ = writeln!(out, "set -e");
+            // Diagnostic-only view of stderr for assert_exit; the Python
+            // helpers read the raw file themselves.
             let _ = writeln!(
                 out,
-                "last_err=$(cat \"$last_err_file\" 2>/dev/null || true)"
+                "last_err=$(cat \"$_dsl_err_file\" 2>/dev/null || true)"
             );
         }
         StepStmt::Submit {

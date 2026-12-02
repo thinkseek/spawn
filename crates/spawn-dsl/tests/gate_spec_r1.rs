@@ -9,10 +9,15 @@
 //!
 //! * strict typed JSON equality and NaN/Infinity rejection (both sides);
 //! * stdout/stderr separation and `-`-prefixed fixed-string needles;
+//! * file-backed raw-byte capture: trailing/multi-line newlines match exactly,
+//!   a ~3 MB buffer passes JSON/metric/contains, and the mktemp pair is removed
+//!   by EXIT (success and failure) and SIGTERM process-group traps;
 //! * operand quoting — shell metacharacters in operands are data, never code;
 //! * the monotonic-deadline `tick_until` poller: happy path with session
-//!   filter and exact `spawn submit` payload, ~1s timeout bounds (the Seed
-//!   low-severity timing race), and clamping of a hanging `tick` subprocess;
+//!   filter and exact `spawn submit` payload, `status --json --all` probing so
+//!   ended `live=false` sessions (COMPLETED) are observed, ~1s timeout bounds
+//!   (the Seed low-severity timing race), and clamping of a hanging `tick`
+//!   subprocess;
 //! * the `SPAWN_BIN` executable guard (exit 2);
 //! * compile-time rejection of the shared strict JSON path grammar and the
 //!   strict metric leaf-key rule.
@@ -84,9 +89,13 @@ fn json_gate(assertions: &str) -> String {
 /// It mirrors the real wire contract enforced by `spawn-core::id` and
 /// `SemanticState::key`: `submit` ids must carry the `agent_`/`session_`
 /// prefixes (violations exit 3, like the real CLI's id validation), and
-/// `status --json` reports UPPERCASE states (`WORKING`/`WAITING/...`).
-/// `MOCK_STATE_FILE`, when set, is read by the status arm so a `tick` arm can
-/// flip the observed state mid-scenario (the F2 immediate-check regression).
+/// `status --json --all` reports UPPERCASE states (`WORKING`/`WAITING/...`)
+/// with a real `live` bool. `MOCK_STATE_FILE`, when set, is read by the
+/// status arm so a `tick` arm can flip the observed state mid-scenario (the
+/// F2 immediate-check regression). `MOCK_STATUS_LIVE` (default `true`) drives
+/// the row's `live` field; without `--all` a `live=false` row is filtered out
+/// exactly like the real default status view, and every status argv line is
+/// appended to `MOCK_STATUS_LOG` so tests can pin the `--all` probe.
 const MOCK_SPAWN_SH: &str = r#"#!/bin/sh
 # Mock spawn CLI for spawn-dsl gate_spec_r1 process tests.
 case "$1" in
@@ -122,6 +131,15 @@ case "$1" in
     exit 0
     ;;
   status)
+    if [ -n "${MOCK_STATUS_LOG:-}" ]; then
+      printf '%s\n' "$*" >> "$MOCK_STATUS_LOG"
+    fi
+    mock_all=0
+    for mock_arg in "$@"; do
+      if [ "$mock_arg" = "--all" ]; then
+        mock_all=1
+      fi
+    done
     mock_state="${MOCK_STATUS_STATE:-WORKING}"
     if [ -n "${MOCK_STATE_FILE:-}" ] && [ -r "${MOCK_STATE_FILE}" ]; then
       mock_file_state=$(cat "${MOCK_STATE_FILE}")
@@ -129,8 +147,15 @@ case "$1" in
         mock_state="$mock_file_state"
       fi
     fi
-    printf '{"sessions":[{"session_id":"%s","agent_id":"%s","state":"%s","live":true}]}' \
-      "${MOCK_SESSION_ID:-session_mock}" "${MOCK_AGENT_ID:-agent_mock}" "$mock_state"
+    mock_live="${MOCK_STATUS_LIVE:-true}"
+    # Mirror the real CLI: the default view lists live sessions only; an ended
+    # (live=false) session appears solely with --all.
+    if [ "$mock_all" -eq 0 ] && [ "$mock_live" = "false" ]; then
+      printf '{"sessions":[]}\n'
+      exit 0
+    fi
+    printf '{"sessions":[{"session_id":"%s","agent_id":"%s","state":"%s","live":%s}]}' \
+      "${MOCK_SESSION_ID:-session_mock}" "${MOCK_AGENT_ID:-agent_mock}" "$mock_state" "$mock_live"
     echo
     exit 0
     ;;
@@ -910,6 +935,7 @@ fn metric_formats_fixed_point_and_rejects_negative_and_bool() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one test covers the multiline positive and several negative cases
 fn contains_uses_literal_full_buffer_substring_with_newlines() {
     // Positive: an embedded newline in the needle matches the same newline in
     // the captured stdout as one literal buffer.
@@ -970,10 +996,11 @@ scenario "r3-contains-empty" {
     let ran3 = run_sh(&sh3, &[]);
     assert_eq!(ran3.status, 0, "empty needle must match:\n{}", ran3.stderr);
 
-    // A trailing-newline needle is treated as a literal newline character
-    // (the old grep split produced an empty alternative that matched). The
-    // command-substitution capture strips trailing output newlines, so the
-    // strict literal comparison correctly fails here.
+    // A trailing-newline needle is a literal newline character. With the
+    // file-backed capture (F2), `print('alpha')` writes `alpha\n` verbatim to
+    // the capture file, so the exact trailing-newline needle now MATCHES (the
+    // old command-substitution capture stripped the trailing newline and the
+    // same assertion failed).
     let trail_src = r#"
 scenario "r3-contains-trailing-nl" {
     step "capture" {
@@ -986,11 +1013,56 @@ scenario "r3-contains-trailing-nl" {
     let dir4 = fresh_dir("contains-trail-nl");
     let sh4 = write_gate(&dir4, "contains-trail-nl", trail_src);
     let ran4 = run_sh(&sh4, &[]);
-    assert_ne!(ran4.status, 0);
-    assert!(
-        ran4.stderr.contains("needle not found in stdout: alpha"),
-        "{}",
+    assert_eq!(
+        ran4.status, 0,
+        "trailing newline must be preserved by file capture and match exactly:\n{}",
         ran4.stderr
+    );
+
+    // Exact multi-line buffer including the FINAL newline matches too. The
+    // Python side builds the internal newline with chr(10) because the GateSpec
+    // lexer decodes `\n` escapes inside every string literal (including the
+    // `-c` argv); `print` supplies the trailing newline.
+    let trail_multi_src = r#"
+scenario "r3-contains-trailing-nl-multi" {
+    step "capture" {
+        run "python3" "-I" "-c" "import sys; print('alpha'+chr(10)+'beta')";
+        assert_exit 0;
+        assert_stdout_contains "alpha\nbeta\n";
+    }
+}
+"#;
+    let dir5 = fresh_dir("contains-trail-nl-multi");
+    let sh5 = write_gate(&dir5, "contains-trail-nl-multi", trail_multi_src);
+    let ran5 = run_sh(&sh5, &[]);
+    assert_eq!(
+        ran5.status, 0,
+        "full multi-line buffer with final newline must match:\n{}",
+        ran5.stderr
+    );
+
+    // The inverse strictness: output WITHOUT the trailing newline must not
+    // satisfy a needle that requires it (byte-exact, not line-trimmed).
+    let missing_trail_src = r#"
+scenario "r3-contains-missing-trail-nl" {
+    step "capture" {
+        run "python3" "-I" "-c" "import sys; sys.stdout.write('alpha')";
+        assert_exit 0;
+        assert_stdout_contains "alpha\n";
+    }
+}
+"#;
+    let dir6 = fresh_dir("contains-missing-trail-nl");
+    let sh6 = write_gate(&dir6, "contains-missing-trail-nl", missing_trail_src);
+    let ran6 = run_sh(&sh6, &[]);
+    assert_ne!(
+        ran6.status, 0,
+        "a buffer without the trailing newline must not match the newline needle"
+    );
+    assert!(
+        ran6.stderr.contains("needle not found in stdout: alpha"),
+        "{}",
+        ran6.stderr
     );
 }
 
@@ -1035,5 +1107,313 @@ fn tick_checks_status_immediately_after_tick_and_returns_at_transition() {
         elapsed < Duration::from_secs(2),
         "poller wasted the budget/interval instead of returning at the transition: {elapsed:?}\nstderr={}",
         ran.stderr
+    );
+}
+
+#[test]
+fn generated_gate_uses_capture_file_pair_signal_traps_and_argv_helpers() {
+    // Structural F2 pin: the compiled script must use the two mktemp capture
+    // files with EXIT/INT/TERM cleanup, redirect Run streams to them, pass the
+    // paths as Python argv, and probe `status --json --all`. The old
+    // `last_out` command-substitution / `DSL_LAST_OUT` environment transport
+    // must be gone.
+    let src = r#"
+scenario "r4-capture-structure" {
+    step "all helpers" {
+        tick_until session="session_done" state="completed" timeout_s=1;
+        run "python3" "-I" "-c" "print('{\"ok\":true}')";
+        assert_exit 0;
+        assert_json_eq "$.ok" "true";
+        metric "ok" from_json "$.ok";
+        assert_stdout_contains "ok";
+    }
+}
+"#;
+    let bundle = compile_gate_spec(src).expect("structural gate compiles");
+    let sh = &bundle.posix_sh;
+    assert!(
+        sh.contains("_dsl_out_file=$(mktemp \"${TMPDIR:-/tmp}/spawn-dsl-gate-out.XXXXXX\")"),
+        "stdout mktemp pair missing:\n{sh}"
+    );
+    assert!(
+        sh.contains("_dsl_err_file=$(mktemp \"${TMPDIR:-/tmp}/spawn-dsl-gate-err.XXXXXX\")"),
+        "stderr mktemp pair missing:\n{sh}"
+    );
+    assert!(
+        sh.contains("trap '_dsl_cleanup' EXIT"),
+        "EXIT trap missing:\n{sh}"
+    );
+    assert!(
+        sh.contains("trap '_dsl_cleanup; exit 130' INT"),
+        "INT trap missing:\n{sh}"
+    );
+    assert!(
+        sh.contains("trap '_dsl_cleanup; exit 143' TERM"),
+        "TERM trap missing:\n{sh}"
+    );
+    assert!(
+        sh.contains(" > \"$_dsl_out_file\" 2> \"$_dsl_err_file\""),
+        "Run must redirect into the capture files:\n{sh}"
+    );
+    assert!(
+        sh.contains("python3 -I -c \"$DSL_JSON_ASSERT_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\""),
+        "json assert helper must receive capture paths as argv:\n{sh}"
+    );
+    assert!(
+        sh.contains("python3 -I -c \"$DSL_JSON_METRIC_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\""),
+        "metric helper must receive capture paths as argv:\n{sh}"
+    );
+    assert!(
+        sh.contains("python3 -I -c \"$DSL_CONTAINS_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\""),
+        "contains helper must receive capture paths as argv:\n{sh}"
+    );
+    assert!(
+        sh.contains(r#"run_cli(["status", "--json", "--all"], rem)"#),
+        "tick poller must probe status with --all:\n{sh}"
+    );
+    assert!(
+        !sh.contains("DSL_LAST_OUT"),
+        "old env stdout transport must be removed"
+    );
+    assert!(
+        !sh.contains("DSL_LAST_ERR"),
+        "old env stderr transport must be removed"
+    );
+    assert!(
+        !sh.contains("last_out="),
+        "command-substitution capture must be removed"
+    );
+    assert!(
+        !sh.contains("last_err_file"),
+        "old single err-file name must be gone"
+    );
+}
+
+#[test]
+fn run_capture_preserves_three_megabyte_buffer_and_cleans_temp_files() {
+    // F2 scale/byte-exactness regression: a ~3 MB stdout buffer must survive
+    // file capture end-to-end (strict JSON parse with Decimal hooks, metric
+    // extraction, and a large substring needle), and the mktemp pair must be
+    // removed by the EXIT trap in the caller-chosen TMPDIR.
+    let dir = fresh_dir("f2-big-capture");
+    let tmp = fresh_dir("f2-big-tmpdir");
+    let pad_needle = "x".repeat(1024);
+    // The Python one-liner deliberately contains no double-quote characters:
+    // `dict(...)` + `chr(120)` build the JSON object at runtime, keeping the
+    // GateSpec source itself tiny and quote-trivial.
+    let src = format!(
+        r#"
+scenario "r4-big-capture" {{
+    step "big" {{
+        run "python3" "-I" "-c" "import sys,json; sys.stdout.write(json.dumps(dict(pad=chr(120)*3000000, score=42)))";
+        assert_exit 0;
+        assert_json_eq "$.score" "42";
+        metric "big" from_json "$.score";
+        assert_stdout_contains "42}}";
+        assert_stdout_contains "{pad_needle}";
+    }}
+}}
+"#
+    );
+    let sh = write_gate(&dir, "big-capture", &src);
+    let ran = run_sh(&sh, &[("TMPDIR", tmp.to_str().unwrap())]);
+    assert_eq!(
+        ran.status,
+        0,
+        "3 MB capture must pass JSON/metric/contains:\nstdout tail={}\nstderr={}",
+        &ran.stdout[ran.stdout.len().saturating_sub(200)..],
+        ran.stderr
+    );
+    assert!(
+        ran.stdout.contains("METRIC big score=42"),
+        "metric over the 3 MB buffer missing:\n{}",
+        ran.stdout
+    );
+    let leftovers: Vec<String> = fs::read_dir(&tmp)
+        .expect("read TMPDIR")
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("spawn-dsl-gate-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "EXIT trap must remove both capture files from TMPDIR; leftovers: {leftovers:?}"
+    );
+}
+
+#[test]
+fn capture_temp_files_are_removed_after_failed_assertion() {
+    // The EXIT trap must also fire when `set -e` aborts the script on a failed
+    // assertion (the missing-trailing-newline case fails the contains helper).
+    let dir = fresh_dir("f2-cleanup-fail");
+    let tmp = fresh_dir("f2-cleanup-fail-tmp");
+    let src = r#"
+scenario "r4-cleanup-fail" {
+    step "capture" {
+        run "python3" "-I" "-c" "import sys; sys.stdout.write('alpha')";
+        assert_exit 0;
+        assert_stdout_contains "alpha\n";
+    }
+}
+"#;
+    let sh = write_gate(&dir, "cleanup-fail", src);
+    let ran = run_sh(&sh, &[("TMPDIR", tmp.to_str().unwrap())]);
+    assert_ne!(ran.status, 0, "the newline-strict assertion must fail");
+    let leftovers: Vec<String> = fs::read_dir(&tmp)
+        .expect("read TMPDIR")
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("spawn-dsl-gate-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "capture files must be cleaned on failure exit too; leftovers: {leftovers:?}"
+    );
+}
+
+#[test]
+fn capture_temp_files_removed_on_sigterm_process_group() {
+    // Cancellation path: the gate runs a long Sleep as its Run command. Once
+    // the mktemp files are observable, SIGTERM is broadcast to the gate's
+    // whole process group (the realistic harness cancellation). The TERM trap
+    // must run the cleanup function and exit 143, leaving no capture files.
+    use std::os::unix::process::CommandExt as _;
+
+    let dir = fresh_dir("f2-term-clean");
+    let tmp = fresh_dir("f2-term-tmp");
+    let src = r#"
+scenario "r4-term-cleanup" {
+    step "sleep" {
+        run "python3" "-I" "-c" "import time; time.sleep(30)";
+        assert_exit 0;
+    }
+}
+"#;
+    let sh = write_gate(&dir, "term-cleanup", src);
+    let mut child = Command::new("sh")
+        .arg(&sh)
+        .env("TMPDIR", tmp.to_str().unwrap())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("spawn gate");
+    let pgid = child.id();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen_pair = false;
+    while Instant::now() < deadline {
+        if let Ok(entries) = fs::read_dir(&tmp) {
+            let names: Vec<String> = entries
+                .filter_map(std::result::Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            if names.iter().any(|n| n.starts_with("spawn-dsl-gate-out."))
+                && names.iter().any(|n| n.starts_with("spawn-dsl-gate-err."))
+            {
+                seen_pair = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        seen_pair,
+        "capture file pair should appear while Run is in flight"
+    );
+
+    let kill = Command::new("sh")
+        .args(["-c", &format!("kill -TERM -{pgid}")])
+        .status()
+        .expect("invoke kill builtin");
+    assert!(kill.success(), "kill -TERM -pgid must succeed");
+
+    let status = child.wait().expect("wait for terminated gate");
+    assert_eq!(
+        status.code(),
+        Some(143),
+        "TERM trap must `exit 143` after cleanup (got {status:?})"
+    );
+
+    let leftovers: Vec<String> = fs::read_dir(&tmp)
+        .expect("read TMPDIR")
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("spawn-dsl-gate-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "TERM trap must remove capture files; leftovers: {leftovers:?}"
+    );
+}
+
+#[test]
+fn tick_until_all_flag_observes_ended_session_with_live_false() {
+    // F1/F2 cross-contract: a `completed` target session is ended and carries
+    // live=false. The poller must probe `status --json --all` (proven by the
+    // mock argv log) and accept the row; the mock itself mirrors the real
+    // default-view filtering (plain `status --json` hides live=false rows).
+    let dir = fresh_dir("f2-tick-all");
+    let mock = write_mock_spawn(&dir);
+    let status_log = dir.join("status-args.log");
+    let sh = write_gate(
+        &dir,
+        "tick-all-ended",
+        &tick_gate(5, "session_done", "completed", false),
+    );
+    let ran = run_sh(
+        &sh,
+        &[
+            ("SPAWN_BIN", mock.to_str().unwrap()),
+            ("MOCK_STATUS_STATE", "COMPLETED"),
+            ("MOCK_STATUS_LIVE", "false"),
+            ("MOCK_SESSION_ID", "session_done"),
+            ("MOCK_AGENT_ID", "agent_done"),
+            ("MOCK_STATUS_LOG", status_log.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        ran.status, 0,
+        "ended session must be observable via --all poll:\nstdout={}\nstderr={}",
+        ran.stdout, ran.stderr
+    );
+    let log = fs::read_to_string(&status_log).expect("status argv log written");
+    assert!(
+        log.lines().any(|line| line == "status --json --all"),
+        "poller must probe `status --json --all`; log was:\n{log}"
+    );
+
+    // Direct mock contract check: without --all the live=false row is filtered
+    // to an empty sessions array (exactly why the poller needs the flag).
+    let plain = Command::new("sh")
+        .arg(mock.as_path())
+        .args(["status", "--json"])
+        .env("MOCK_STATUS_STATE", "COMPLETED")
+        .env("MOCK_STATUS_LIVE", "false")
+        .env("MOCK_SESSION_ID", "session_done")
+        .output()
+        .expect("mock status plain");
+    assert_eq!(plain.status.code(), Some(0));
+    let plain_out = String::from_utf8_lossy(&plain.stdout);
+    assert!(
+        plain_out.contains(r#""sessions":[]"#),
+        "default view must hide ended live=false rows: {plain_out}"
+    );
+
+    let all = Command::new("sh")
+        .arg(mock.as_path())
+        .args(["status", "--json", "--all"])
+        .env("MOCK_STATUS_STATE", "COMPLETED")
+        .env("MOCK_STATUS_LIVE", "false")
+        .env("MOCK_SESSION_ID", "session_done")
+        .output()
+        .expect("mock status all");
+    assert_eq!(all.status.code(), Some(0));
+    let all_out = String::from_utf8_lossy(&all.stdout);
+    assert!(
+        all_out.contains(r#""session_id":"session_done""#)
+            && all_out.contains(r#""state":"COMPLETED""#)
+            && all_out.contains(r#""live":false"#),
+        "--all view must include the ended row with live=false: {all_out}"
     );
 }

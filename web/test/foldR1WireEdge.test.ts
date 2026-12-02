@@ -80,6 +80,27 @@ test("r1_wire_edge validator accepts every well-formed camelCase variant", () =>
     },
     { kind: "optListProbe", maybe_nums: [1, 2, 3] },
     { kind: "optListProbe", maybe_nums: null },
+    // R4 F3/F4/F7/F8: fold-less probes still get unconditional recursive
+    // validation; `self`/`gen` are ordinary raw JSON keys on the TS side.
+    { kind: "keywordProbe", self: 7, gen: "x" },
+    { kind: "keywordProbe", self: Number.MAX_SAFE_INTEGER, gen: "" },
+    {
+      kind: "nestedProbe",
+      grid: [
+        [1, 2],
+        [3],
+      ],
+      opt_elems: [1, null, 2],
+      phases: ["idle", "working", "done"],
+    },
+    { kind: "nestedProbe", grid: [], opt_elems: [], phases: [] },
+    {
+      kind: "unfoldedProbe",
+      task_id: Number.MAX_SAFE_INTEGER,
+      grid: [[Number.MIN_SAFE_INTEGER]],
+      maybe: null,
+    },
+    { kind: "unfoldedProbe", task_id: 1, grid: [], maybe: 42 },
   ];
   for (const event of valid) {
     assert.equal(isR1WireEdgeEvent(event), true, `accepted ${JSON.stringify(event)}`);
@@ -574,4 +595,154 @@ test("r1_wire_edge optListProbe enforces key presence and safe list elements", (
   assert.deepEqual(board.num_list, [7, 8, 9]);
   board = applyR1WireEdgeEvent(board, { kind: "optListProbe", maybe_nums: null });
   assert.equal(board.num_list, null);
+});
+
+test("r1_wire_edge R4 keyword/nested/unfolded probes validate recursively without folds", () => {
+  // keywordProbe (R4 F7): the special Rust keyword mapping is codegen-only;
+  // the wire contract keeps the raw spellings `self` and `gen`.
+  assert.equal(isR1WireEdgeEvent({ kind: "keywordProbe", self: 7, gen: "x" }), true);
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "keywordProbe", self: Number.MAX_SAFE_INTEGER, gen: "x" }),
+    true,
+    "upper safe boundary accepted",
+  );
+  assert.equal(isR1WireEdgeEvent({ kind: "keywordProbe", self: 1.5, gen: "x" }), false, "float self");
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "keywordProbe", self: Number.MAX_SAFE_INTEGER + 1, gen: "x" }),
+    false,
+    "over-bound self",
+  );
+  assert.equal(isR1WireEdgeEvent({ kind: "keywordProbe", self: "7", gen: "x" }), false, "numeric string self");
+  assert.equal(isR1WireEdgeEvent({ kind: "keywordProbe", self: 7, gen: 9 }), false, "non-string gen");
+  assert.equal(isR1WireEdgeEvent({ kind: "keywordProbe", self: 7 }), false, "missing gen");
+  assert.equal(isR1WireEdgeEvent({ kind: "keywordProbe" }), false, "missing both fields");
+
+  // nestedProbe (R4 F4): recursive List<List<Int>>, List<Option<Int>> and
+  // List<WirePhase> validation mirrors the SQL dsl_chk_t10/t11/t13 chain and
+  // the Rust dsl_check_t10/t11/t13 wrappers.
+  assert.equal(
+    isR1WireEdgeEvent({
+      kind: "nestedProbe",
+      grid: [
+        [1, 2],
+        [3],
+      ],
+      opt_elems: [1, null, 2],
+      phases: ["idle", "working", "done"],
+    }),
+    true,
+    "full recursive shape accepted",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "nestedProbe", grid: [[1, Number.MAX_SAFE_INTEGER + 1]], opt_elems: [], phases: [] }),
+    false,
+    "nested grid element over safe bound",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "nestedProbe", grid: [[1.5]], opt_elems: [], phases: [] }),
+    false,
+    "nested grid float",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "nestedProbe", grid: 5, opt_elems: [], phases: [] }),
+    false,
+    "grid not an array",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "nestedProbe", grid: [1], opt_elems: [], phases: [] }),
+    false,
+    "grid outer elements must themselves be arrays",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "nestedProbe", grid: [[null]], opt_elems: [], phases: [] }),
+    false,
+    "plain List<Int> rejects null inner elements",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "nestedProbe", grid: [], opt_elems: [1.5], phases: [] }),
+    false,
+    "List<Option<Int>> float element",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({
+      kind: "nestedProbe",
+      grid: [],
+      opt_elems: [Number.MAX_SAFE_INTEGER + 1],
+      phases: [],
+    }),
+    false,
+    "List<Option<Int>> over-bound element",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "nestedProbe", grid: [], opt_elems: ["x"], phases: [] }),
+    false,
+    "List<Option<Int>> string element",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "nestedProbe", grid: [], opt_elems: [], phases: ["bogus"] }),
+    false,
+    "unknown enum phase label",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "nestedProbe", grid: [], opt_elems: [], phases: "idle" }),
+    false,
+    "phases must be an array",
+  );
+
+  // unfoldedProbe (R4 F3): declared with NO fold rule; validation is still
+  // unconditional, and the required explicit Option `maybe` keeps the
+  // hasOwnProperty presence contract.
+  assert.equal(
+    isR1WireEdgeEvent({
+      kind: "unfoldedProbe",
+      task_id: Number.MAX_SAFE_INTEGER,
+      grid: [[Number.MIN_SAFE_INTEGER]],
+      maybe: null,
+    }),
+    true,
+    "boundary values accepted on a fold-less event",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "unfoldedProbe", task_id: Number.MAX_SAFE_INTEGER + 1, grid: [], maybe: null }),
+    false,
+    "task_id over bound without any fold",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "unfoldedProbe", task_id: 1, grid: [[1.5]], maybe: null }),
+    false,
+    "nested grid float on fold-less event",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "unfoldedProbe", task_id: 1, grid: [], maybe: 42 }),
+    true,
+    "maybe accepts a concrete number",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "unfoldedProbe", task_id: 1, grid: [] }),
+    false,
+    "missing required explicit Option `maybe` key",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "unfoldedProbe", task_id: 1, grid: [], maybe: undefined }),
+    false,
+    "explicit undefined for required Option key",
+  );
+  assert.equal(
+    isR1WireEdgeEvent({ kind: "unfoldedProbe", task_id: 1, grid: [], maybe: "x" }),
+    false,
+    "maybe must be number or null",
+  );
+
+  // The generated apply switch has no arm for these variants and falls through
+  // to `default: return state`; a valid event therefore preserves the board
+  // reference (validation already ran at the boundary, matching the Rust
+  // wildcard apply and the SQL branch that only validates).
+  const board = defaultWireBoard();
+  for (const ev of [
+    { kind: "keywordProbe", self: 1, gen: "g" } as R1WireEdgeEvent,
+    { kind: "nestedProbe", grid: [], opt_elems: [], phases: [] } as R1WireEdgeEvent,
+    { kind: "unfoldedProbe", task_id: 1, grid: [], maybe: null } as R1WireEdgeEvent,
+  ]) {
+    assert.equal(applyR1WireEdgeEvent(board, ev), board, `${ev.kind} has no fold rule`);
+  }
 });

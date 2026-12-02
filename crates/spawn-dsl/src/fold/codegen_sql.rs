@@ -7,24 +7,38 @@
 //! pre-event state through per-branch snapshot variables so multiple
 //! assignments in one fold block take effect simultaneously.
 //!
-//! Naming and wire-contract guarantees (R3 findings):
+//! Naming and wire-contract guarantees (R3/R4 findings):
 //! * State column identifiers use the RAW DSL spelling (`"taskIdMirror"` for
 //!   camelCase, bare `phase`/`task_id` for snake_case, `"order"` for the
 //!   reserved word), so the SQL projection keys match the wire/JSON/Rust
-//!   `serde(rename=...)` keys exactly.
-//! * Internal replay/snapshot variables are short deterministic names
-//!   (`_ev` loop record, `_p<column-index>` snapshots) disambiguated against
-//!   every raw column name; they can never shadow an OUT parameter.
+//!   `serde(rename=...)` keys exactly. The checker rejects raw identifiers
+//!   longer than the 63-byte PostgreSQL limit before codegen.
+//! * Internal replay/snapshot variables come from an unbounded indexed
+//!   allocator: the loop record is `_e0` (then `_e1`, …) and per-state-field
+//!   snapshots are `_p0`, `_p1`, … in declaration order. Candidates are
+//!   reserved against every raw column name (and each other), so internal
+//!   names can never shadow an OUT parameter; no underscore-appending
+//!   disambiguation is used.
 //! * Each dollar-quoted body is assembled fully FIRST and wrapped with the
-//!   first `$dsl_i$` tag absent from THAT body; there is no global placeholder
-//!   substitution, so user literals containing `@@SPAWN_DSL_DOLLAR_TAG@@` or
-//!   `$dsl_n$` are preserved verbatim.
-//! * Required explicit `Option<T>` event fields get a `payload ? '<raw>'`
-//!   presence guard (missing key → `RAISE EXCEPTION`), matching the Rust
-//!   presence-preserving `deserialize_with` and the TS `hasOwnProperty`
-//!   check. Numeric scalars/lists pass through `{proto}_dsl_safe_i64` /
-//!   `{proto}_dsl_safe_int_list` helpers enforcing the shared safe-integer
-//!   domain.
+//!   first `$dsl_i$` tag absent from THAT body; tag selection is an unbounded
+//!   scan over the finite set of tags occurring in the body, so a body
+//!   containing `$dsl_0$`…`$dsl_10$` still gets a collision-free tag. There
+//!   is no global placeholder substitution, so user literals containing
+//!   `@@SPAWN_DSL_DOLLAR_TAG@@` or `$dsl_n$` are preserved verbatim.
+//! * Every declared event — including events with no fold rule and fields
+//!   the fold never reads — is validated unconditionally at the top of its
+//!   replay branch by recursive `{proto}_dsl_chk_tN(jsonb, text)` functions
+//!   driven by the shared [`crate::fold::shape::ShapeTable`]. Validators
+//!   enforce strict `jsonb_typeof`, recursive `List`/`Option`/enum shapes,
+//!   and the safe-integer domain ±9007199254740991 (integral + range checked
+//!   via `numeric` BEFORE any `::bigint` cast); every failure raises
+//!   SQLSTATE `22023`. Required explicit `Option<T>` fields additionally get
+//!   a `payload ? '<raw>'` presence guard (missing key → `RAISE EXCEPTION`),
+//!   matching the Rust presence-preserving `deserialize_with` and the TS
+//!   `hasOwnProperty` check. The replay chain is fail-closed: an event kind
+//!   not declared in the protocol raises `unknown event kind` (22023),
+//!   aligned with the Rust serde tagged-enum rejection and the TS
+//!   `is<Proto>Event` default-false branch.
 //! * String literals are PostgreSQL E-strings with explicit escaping of
 //!   `\`, `'`, and control characters.
 
@@ -32,7 +46,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::fold::ast::{BinOp, EnumDecl, EventDecl, Expr, FieldDecl, ProtocolSpec, TypeExpr};
+use crate::fold::ast::{BinOp, EnumDecl, EventDecl, Expr, ProtocolSpec, TypeExpr};
+use crate::fold::shape::{ShapeTable, effective_field_shape};
 
 /// PostgreSQL keywords that cannot be used as bare column identifiers
 /// (the PostgreSQL "reserved" list plus common type/function-ish words that
@@ -187,11 +202,23 @@ fn sql_lit(s: &str) -> String {
 /// already-assembled `body`. Tags are selected per body, so independent DO
 /// blocks may reuse `$dsl_0$` and a body containing user literals
 /// `$dsl_0$`/`$dsl_1$` is wrapped with `$dsl_2$`.
+///
+/// The scan is unbounded: a body can contain finitely many tags (each is at
+/// least 8 bytes), so some `i` always exists; the previous fixed cap of
+/// 10 000 candidates plus a `$dsl_safe$` fallback could in principle collide
+/// with a user literal containing that fallback tag.
 fn choose_dollar_tag(body: &str) -> String {
-    (0..10_000)
-        .map(|i| format!("$dsl_{i}$"))
-        .find(|tag| !body.contains(tag))
-        .unwrap_or_else(|| "$dsl_safe$".to_string())
+    // A plain counting loop with an explicit return: the scan is unbounded
+    // in principle but the return is guaranteed because a finite body cannot
+    // contain every `$dsl_i$` tag (each tag is at least 8 bytes).
+    let mut index = 0usize;
+    loop {
+        let tag = format!("$dsl_{index}$");
+        if !body.contains(tag.as_str()) {
+            return tag;
+        }
+        index += 1;
+    }
 }
 
 /// Wrap an assembled PL/pgSQL body in dollar quotes with a collision-free
@@ -218,10 +245,11 @@ struct SqlCol {
 struct SqlNames {
     proto: String,
     cols: Vec<SqlCol>,
-    /// Replay loop record variable (deterministic `_ev`, disambiguated).
+    /// Replay loop record variable (indexed allocator: `_e0`, `_e1`, …).
     loop_var: String,
-    /// Per-state-field pre-event snapshot variable (`_p<index>`,
-    /// disambiguated), keyed by raw DSL field name.
+    /// Per-state-field pre-event snapshot variables (`_p0`, `_p1`, … in
+    /// declaration order, skipping any index whose name is already taken),
+    /// keyed by raw DSL field name.
     prev_vars: BTreeMap<String, String>,
 }
 
@@ -247,16 +275,17 @@ impl SqlNames {
 
         // The OUT column variables occupy the PL/pgSQL variable namespace
         // under their raw spellings (quoted columns keep exact case). Reserve
-        // them so internal `_ev`/`_pN` names never shadow an OUT parameter.
-        let mut taken: BTreeSet<String> = cols.iter().map(|c| c.raw.clone()).collect();
-        let loop_var = disambiguate("_ev", &mut taken);
+        // them so internal `_eN`/`_pN` names never shadow an OUT parameter.
+        let taken: BTreeSet<String> = cols.iter().map(|c| c.raw.clone()).collect();
+        let mut alloc = IndexAllocator::new(taken);
+        let loop_var = alloc.alloc("_e");
 
         let mut prev_vars: BTreeMap<String, String> = BTreeMap::new();
-        for (idx, col) in cols.iter().enumerate() {
-            // Short deterministic index-based names; `_p<idx>` is far below
-            // the 63-byte PostgreSQL identifier limit for any real spec.
-            let base = format!("_p{idx}");
-            let var = disambiguate(&base, &mut taken);
+        for col in &cols {
+            // Indexed names `_p0..` are far below the 63-byte PostgreSQL
+            // identifier limit for any real spec; the allocator skips an
+            // index when a raw column already owns that spelling.
+            let var = alloc.alloc("_p");
             prev_vars.insert(col.raw.clone(), var);
         }
 
@@ -283,21 +312,41 @@ impl SqlNames {
     }
 }
 
-/// Append `_` to `base` until it is not in `taken`, then reserve it.
-fn disambiguate(base: &str, taken: &mut BTreeSet<String>) -> String {
-    let mut candidate = base.to_string();
-    while taken.contains(&candidate) {
-        candidate.push('_');
-    }
-    taken.insert(candidate.clone());
-    candidate
+/// Unbounded collision-free indexed name allocator.
+///
+/// `alloc(prefix)` returns `format!("{prefix}0")`, then `{prefix}1`, …,
+/// skipping every candidate already in the shared `taken` set (pre-seeded
+/// with raw OUT column names and extended with every allocated name). The
+/// candidate space is infinite and each call reserves its result, so two
+/// allocations with the same prefix never collide and a raw field named
+/// `_p3` simply shifts that snapshot to `_p4`.
+struct IndexAllocator {
+    taken: BTreeSet<String>,
 }
 
-/// Render PostgreSQL enum DDL, event log table, safe-integer helpers, fold
-/// function, and state view.
+impl IndexAllocator {
+    fn new(taken: BTreeSet<String>) -> Self {
+        Self { taken }
+    }
+
+    fn alloc(&mut self, prefix: &str) -> String {
+        let mut index = 0usize;
+        loop {
+            let candidate = format!("{prefix}{index}");
+            if self.taken.insert(candidate.clone()) {
+                return candidate;
+            }
+            index += 1;
+        }
+    }
+}
+
+/// Render PostgreSQL enum DDL, event log table, recursive shape validators,
+/// fold function, and state view.
 pub fn emit_sql(spec: &ProtocolSpec) -> String {
     let proto = to_snake(&spec.name);
     let names = SqlNames::new(spec);
+    let table = ShapeTable::from_spec(spec);
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -314,15 +363,9 @@ pub fn emit_sql(spec: &ProtocolSpec) -> String {
         "create table if not exists {proto}_events (\n    seq bigserial primary key,\n    kind text not null,\n    payload jsonb not null,\n    recorded_at_ms bigint not null\n);\n"
     );
 
-    if spec
-        .events
-        .iter()
-        .any(|ev| ev.fields.iter().any(|f| event_numeric_shape(f).is_some()))
-    {
-        out.push_str(&emit_safe_int_helpers(&proto));
-    }
+    out.push_str(&emit_chk_functions(&proto, &table));
 
-    out.push_str(&emit_fold_function(spec, &names));
+    out.push_str(&emit_fold_function(spec, &names, &table));
 
     let _ = writeln!(
         out,
@@ -345,60 +388,97 @@ fn emit_enum_do(proto: &str, en: &EnumDecl) -> String {
     wrap_dollar("do ", &body)
 }
 
-/// PL/pgSQL helpers enforcing the shared safe-integer domain at the SQL wire
-/// boundary. `dsl_safe_i64` is null-passthrough (so explicit JSON `null` on
-/// an `Option<Int>` field maps to SQL NULL); `dsl_safe_int_list` validates
-/// every jsonb array element is an integral number in range.
-fn emit_safe_int_helpers(proto: &str) -> String {
-    let i64_body = r"begin
-    if v is null then
-        return null;
-    end if;
-    if v < -9007199254740991 or v > 9007199254740991 then
-        raise exception 'DSL safe-integer check failed for field %: value % is outside the safe-integer range [-9007199254740991, 9007199254740991]', field_name, v using errcode = '22023';
-    end if;
-    return v;
-end;
-";
-    let i64_header = format!(
-        "create or replace function {proto}_dsl_safe_i64(v bigint, field_name text)\n\
-         returns bigint\nlanguage plpgsql\nimmutable\nas "
-    );
+/// Emit one recursive validator `{proto}_dsl_chk_t<id>(v jsonb, field_name text)`
+/// per interned shape. Functions are emitted in post-order (children first),
+/// so every `perform {child}` target already exists. Each validator raises
+/// `22023` (data exception) on the first violated shape; the `field_name`
+/// argument carries the raw wire key and `[]` suffixes through list nesting.
+fn emit_chk_functions(proto: &str, table: &ShapeTable) -> String {
+    let mut out = String::new();
+    for (id, ty) in table.shapes().iter().enumerate() {
+        out.push_str(&emit_chk_function(proto, id, ty, table));
+    }
+    out
+}
 
-    let list_body = r"declare
-    elem jsonb;
+/// Name of the validator for shape id `id`.
+fn chk_fn_name(proto: &str, id: usize) -> String {
+    format!("{proto}_dsl_chk_t{id}")
+}
+
+/// Emit the PL/pgSQL body for one shape.
+#[allow(clippy::too_many_lines)] // one match arm per TypeExpr variant
+fn emit_chk_function(proto: &str, id: usize, ty: &TypeExpr, table: &ShapeTable) -> String {
+    let name = chk_fn_name(proto, id);
+    let header = format!(
+        "create or replace function {name}(v jsonb, field_name text)\n\
+         returns void\nlanguage plpgsql\nimmutable\nas "
+    );
+    let body = match ty {
+        TypeExpr::String | TypeExpr::CommitId => r"begin
+    if v is null or jsonb_typeof(v) <> 'string' then
+        raise exception 'DSL shape check failed for field %: expected a JSON string', field_name using errcode = '22023';
+    end if;
+end;
+"
+        .to_string(),
+        TypeExpr::Int | TypeExpr::TimestampMs => r"declare
     n numeric;
 begin
-    if v is null then
-        return null;
+    if v is null or jsonb_typeof(v) <> 'number' then
+        raise exception 'DSL shape check failed for field %: expected a JSON integer', field_name using errcode = '22023';
     end if;
-    for elem in select jsonb_array_elements(v) loop
-        if jsonb_typeof(elem) <> 'number' then
-            raise exception 'DSL safe-integer check failed for field %: list element is not a JSON number', field_name using errcode = '22023';
-        end if;
-        n := elem::numeric;
-        if n <> trunc(n) or n < -9007199254740991 or n > 9007199254740991 then
-            raise exception 'DSL safe-integer check failed for field %: list element % is not an integer within [-9007199254740991, 9007199254740991]', field_name, n using errcode = '22023';
-        end if;
-    end loop;
-    return v;
+    -- Cast through numeric (not bigint) first: the safe-domain range check
+    -- below must reject 2^53+1 cleanly instead of overflowing the cast.
+    n := (v #>> '{}')::numeric;
+    if n <> trunc(n) or n < -9007199254740991 or n > 9007199254740991 then
+        raise exception 'DSL shape check failed for field %: value % is not an integer within the safe range [-9007199254740991, 9007199254740991]', field_name, n using errcode = '22023';
+    end if;
 end;
-";
-    let list_header = format!(
-        "create or replace function {proto}_dsl_safe_int_list(v jsonb, field_name text)\n\
-         returns jsonb\nlanguage plpgsql\nimmutable\nas "
-    );
-
-    format!(
-        "{}{}",
-        wrap_dollar(&i64_header, i64_body),
-        wrap_dollar(&list_header, list_body)
-    )
+"
+        .to_string(),
+        TypeExpr::Bool => r"begin
+    if v is null or jsonb_typeof(v) <> 'boolean' then
+        raise exception 'DSL shape check failed for field %: expected a JSON boolean', field_name using errcode = '22023';
+    end if;
+end;
+"
+        .to_string(),
+        TypeExpr::Named(enum_name) => {
+            let labels = table.enum_wire_variants(enum_name);
+            let in_list = labels.iter().map(|l| sql_lit(l)).collect::<Vec<_>>().join(", ");
+            let label_list = labels.join(", ");
+            format!(
+                "begin\n    if v is null or jsonb_typeof(v) <> 'string' or (v #>> '{{}}') not in ({in_list}) then\n        raise exception 'DSL shape check failed for field %: expected one of ({label_list})', field_name using errcode = '22023';\n    end if;\nend;\n"
+            )
+        }
+        TypeExpr::Option(inner) => {
+            let child_id = table.id_of(inner);
+            let child = chk_fn_name(proto, child_id);
+            format!(
+                "begin\n    -- SQL NULL is a missing key (presence guards handle required\n    -- keys separately); jsonb `null` is the explicit Option None.\n    if v is null or jsonb_typeof(v) = 'null' then\n        return;\n    end if;\n    perform {child}(v, field_name);\nend;\n"
+            )
+        }
+        TypeExpr::List(inner) => {
+            let child_id = table.id_of(inner);
+            let child = chk_fn_name(proto, child_id);
+            format!(
+                "declare\n    elem jsonb;\nbegin\n    if v is null or jsonb_typeof(v) <> 'array' then\n        raise exception 'DSL shape check failed for field %: expected a JSON array', field_name using errcode = '22023';\n    end if;\n    for elem in select jsonb_array_elements(v) loop\n        perform {child}(elem, field_name || '[]');\n    end loop;\nend;\n"
+            )
+        }
+    };
+    wrap_dollar(&header, &body)
 }
 
 /// Emit the `{proto}_fold_state()` table function. The complete PL/pgSQL
 /// body is assembled first and wrapped with a tag absent from that body.
-fn emit_fold_function(spec: &ProtocolSpec, names: &SqlNames) -> String {
+///
+/// The replay chain has one branch per DECLARED event (not only per fold):
+/// each branch runs the required-Option presence guards and the recursive
+/// shape validators for every field FIRST, then — only for events that have
+/// a fold rule — snapshots the pre-event state and renders the guard and
+/// assignments. A kind matching no declared event raises `22023`.
+fn emit_fold_function(spec: &ProtocolSpec, names: &SqlNames, table: &ShapeTable) -> String {
     let proto = &names.proto;
     let mut body = String::new();
 
@@ -427,68 +507,22 @@ fn emit_fold_function(spec: &ProtocolSpec, names: &SqlNames) -> String {
         names.loop_var
     );
 
-    for (idx, fold) in spec.folds.iter().enumerate() {
-        let keyword = if idx == 0 { "if" } else { "elsif" };
-        let event_lit = sql_lit(&fold.event);
+    for (idx, ev) in spec.events.iter().enumerate() {
+        emit_fold_event_branch(&mut body, spec, names, table, idx, ev);
+    }
+
+    if spec.events.is_empty() {
+        // No declared kinds: the replay loop has nothing to route. The
+        // events table is still created by `emit_sql`; any rows would be
+        // unrouted, but a FoldSpec with events is required by the parser's
+        // protocol shape in practice.
+    } else {
+        let _ = writeln!(body, "        else");
         let _ = writeln!(
             body,
-            "        {keyword} {loop}.kind = {event_lit} then",
+            "            raise exception 'DSL event kind % is not declared in protocol {proto}' , {loop}.kind using errcode = '22023';",
             loop = names.loop_var
         );
-
-        let ev_decl = fold_event(spec, &fold.event);
-
-        // F10 presence contract: a required explicit `Option<T>` event
-        // field must have its JSON key present. An explicit JSON `null` is
-        // allowed and extracts to SQL NULL (the `None` representation); a
-        // missing key is a wire-contract violation and raises cleanly.
-        if let Some(ev) = ev_decl {
-            for f in &ev.fields {
-                if matches!(f.ty, TypeExpr::Option(_)) && !f.optional {
-                    let key = sql_lit(&f.name);
-                    let _ = writeln!(
-                        body,
-                        "            if not ({loop}.payload ? {key}) then",
-                        loop = names.loop_var
-                    );
-                    let _ = writeln!(
-                        body,
-                        "                raise exception 'DSL event {event} requires payload key \"{field}\" (an explicit null is allowed)' using errcode = '22023';",
-                        event = fold.event,
-                        field = f.name
-                    );
-                    let _ = writeln!(body, "            end if;");
-                }
-            }
-        }
-
-        // Snapshot the whole pre-event state so assignment RHS expressions
-        // observe the same values as the Rust `_dsl_prev` clone and the TS
-        // object literal spread.
-        for col in &names.cols {
-            let prev = names.prev_var(&col.raw);
-            let _ = writeln!(body, "            {prev} := {};", col.ident);
-        }
-
-        let body_indent = if let Some(guard) = &fold.guard {
-            let cond = render_sql_expr(guard, ev_decl, StateRef::Current, names);
-            let _ = writeln!(body, "            if {cond} then");
-            "                "
-        } else {
-            "            "
-        };
-
-        for assign in &fold.assignments {
-            let target = names.col_ident(&assign.field);
-            let rhs = render_sql_expr(&assign.value, ev_decl, StateRef::Snapshot, names);
-            let _ = writeln!(body, "{body_indent}{target} := {rhs};");
-        }
-
-        if fold.guard.is_some() {
-            let _ = writeln!(body, "            end if;");
-        }
-    }
-    if !spec.folds.is_empty() {
         let _ = writeln!(body, "        end if;");
     }
 
@@ -511,6 +545,113 @@ fn emit_fold_function(spec: &ProtocolSpec, names: &SqlNames) -> String {
     wrap_dollar(&header, &body)
 }
 
+/// Emit the routing branch for one declared event inside the replay loop:
+/// the `if`/`elsif` kind test, the required-Option presence guards, the
+/// unconditional recursive shape validators, and — only when the event has
+/// a fold rule — the whole-state snapshot plus the guarded assignments.
+///
+/// Extracted from [`emit_fold_function`] to keep each codegen function under
+/// the workspace `too_many_lines` threshold; the emitted SQL is unchanged.
+fn emit_fold_event_branch(
+    body: &mut String,
+    spec: &ProtocolSpec,
+    names: &SqlNames,
+    table: &ShapeTable,
+    idx: usize,
+    ev: &EventDecl,
+) {
+    let keyword = if idx == 0 { "if" } else { "elsif" };
+    let event_lit = sql_lit(&ev.name);
+    let _ = writeln!(
+        body,
+        "        {keyword} {loop}.kind = {event_lit} then",
+        loop = names.loop_var
+    );
+
+    emit_event_presence_guards(body, ev, &names.loop_var);
+    emit_event_shape_checks(body, ev, names, table);
+
+    // Fold behavior exists only for events with a declared rule.
+    let Some(fold) = spec.folds.iter().find(|fl| fl.event == ev.name) else {
+        return;
+    };
+
+    // Snapshot the whole pre-event state so assignment RHS expressions
+    // observe the same values as the Rust `_dsl_prev` clone and the TS
+    // object literal spread.
+    for col in &names.cols {
+        let prev = names.prev_var(&col.raw);
+        let _ = writeln!(body, "            {prev} := {};", col.ident);
+    }
+
+    let body_indent = if let Some(guard) = &fold.guard {
+        let cond = render_sql_expr(guard, Some(ev), StateRef::Current, names);
+        let _ = writeln!(body, "            if {cond} then");
+        "                "
+    } else {
+        "            "
+    };
+
+    for assign in &fold.assignments {
+        let target = names.col_ident(&assign.field);
+        let rhs = render_sql_expr(&assign.value, Some(ev), StateRef::Snapshot, names);
+        let _ = writeln!(body, "{body_indent}{target} := {rhs};");
+    }
+
+    if fold.guard.is_some() {
+        let _ = writeln!(body, "            end if;");
+    }
+}
+
+/// Emit the key-presence guards for required explicit `Option<T>` fields.
+///
+/// A required explicit `Option<T>` event field must have its JSON key
+/// present. An explicit JSON `null` is allowed and extracts to SQL NULL
+/// (the `None` representation); a missing key is a wire-contract violation
+/// and raises cleanly. The shape validator accepts both SQL NULL and jsonb
+/// null for the nullable layer, so this guard is the only key-presence gate.
+fn emit_event_presence_guards(body: &mut String, ev: &EventDecl, loop_var: &str) {
+    for f in &ev.fields {
+        if matches!(f.ty, TypeExpr::Option(_)) && !f.optional {
+            let key = sql_lit(&f.name);
+            let _ = writeln!(body, "            if not ({loop_var}.payload ? {key}) then");
+            let _ = writeln!(
+                body,
+                "                raise exception 'DSL event {event} requires payload key \"{field}\" (an explicit null is allowed)' using errcode = '22023';",
+                event = ev.name,
+                field = f.name
+            );
+            let _ = writeln!(body, "            end if;");
+        }
+    }
+}
+
+/// Emit one recursive `{proto}_dsl_chk_tN` perform per event field.
+///
+/// Validation is unconditional: it runs for EVERY field of EVERY declared
+/// event, including fields no fold reads and events without a fold rule.
+/// The validator id is the effective shape (`Option(T)` for `T optional`),
+/// matching the Rust serde wrappers and the TS recursive validator.
+fn emit_event_shape_checks(
+    body: &mut String,
+    ev: &EventDecl,
+    names: &SqlNames,
+    table: &ShapeTable,
+) {
+    let proto = &names.proto;
+    for f in &ev.fields {
+        let shape = effective_field_shape(f);
+        let tid = table.id_of(&shape);
+        let key = sql_lit(&f.name);
+        let _ = writeln!(
+            body,
+            "            perform {chk}(({loop}.payload -> {key}), {key});",
+            chk = chk_fn_name(proto, tid),
+            loop = names.loop_var
+        );
+    }
+}
+
 /// How a `state.<field>` reference is rendered inside a fold branch.
 #[derive(Clone, Copy)]
 enum StateRef {
@@ -518,10 +659,6 @@ enum StateRef {
     Current,
     /// The per-branch `_dsl_prev_<field>` snapshot (assignment RHS).
     Snapshot,
-}
-
-fn fold_event<'a>(spec: &'a ProtocolSpec, event: &str) -> Option<&'a EventDecl> {
-    spec.events.iter().find(|e| e.name == event)
 }
 
 /// PostgreSQL type for a `TypeExpr` in the generated schema.
@@ -585,41 +722,17 @@ fn render_sql_expr(
 /// NULL via `nullif`.
 const JSON_NULL_LIT: &str = "E'null'";
 
-/// Numeric validation shape of an event field after unwrapping one
-/// `Option<T>` layer.
-enum EventNumericShape {
-    /// Scalar `Int`/`TimestampMs` (including `Option<Int>`/
-    /// `Option<TimestampMs>`): text extraction + bigint cast + range helper.
-    Scalar,
-    /// `List<Int>`/`List<TimestampMs>` (including `Option<List<...>>`):
-    /// jsonb extraction + per-element range helper.
-    IntList,
-}
-
-/// Classify an event field's numeric wire shape for safe-integer wrapping.
-fn event_numeric_shape(f: &FieldDecl) -> Option<EventNumericShape> {
-    let inner = match &f.ty {
-        TypeExpr::Option(inner) => inner.as_ref(),
-        other => other,
-    };
-    match inner {
-        TypeExpr::Int | TypeExpr::TimestampMs => Some(EventNumericShape::Scalar),
-        TypeExpr::List(elem) if matches!(elem.as_ref(), TypeExpr::Int | TypeExpr::TimestampMs) => {
-            Some(EventNumericShape::IntList)
-        }
-        _ => None,
-    }
-}
-
-/// Extract an event payload field with the declared type.
+/// Extract an event payload field with the declared type for use inside a
+/// fold guard/assignment.
 ///
-/// Scalar/enum fields use `->>` (text) followed by a cast; a missing or JSON
-/// null field yields SQL `NULL`, which the cast preserves. List fields stay
-/// JSONB and use `->` wrapped in `nullif(..., E'null'::jsonb)` so an explicit
-/// JSON `null` (or a missing key) becomes SQL `NULL` and compares equal to a
-/// nullable state list under `IS NOT DISTINCT FROM`. Numeric shapes are
-/// routed through the generated safe-integer helpers so out-of-domain values
-/// raise a clean `22023` instead of silently truncating.
+/// All wire validation (strict typeof, recursive shapes, safe-integer range)
+/// has already run unconditionally in the event branch's `dsl_chk_tN` calls,
+/// so extraction here is a plain projection. Scalar/enum fields use `->>`
+/// (text) followed by the column cast; a JSON null yields SQL `NULL`, which
+/// the cast preserves. List fields stay JSONB and use `->` wrapped in
+/// `nullif(..., E'null'::jsonb)` so an explicit JSON `null` (or a missing
+/// key on a nullable shape) becomes SQL `NULL` and compares equal to a
+/// nullable state list under `IS NOT DISTINCT FROM`.
 fn render_event_member(member: &str, ev: Option<&EventDecl>, names: &SqlNames) -> String {
     let loop_var = &names.loop_var;
     let key = sql_lit(member);
@@ -630,37 +743,15 @@ fn render_event_member(member: &str, ev: Option<&EventDecl>, names: &SqlNames) -
         return format!("({loop_var}.payload ->> {key})");
     };
 
-    match event_numeric_shape(field) {
-        Some(EventNumericShape::IntList) => {
-            let extracted =
-                format!("nullif(({loop_var}.payload -> {key}), {JSON_NULL_LIT}::jsonb)");
-            format!(
-                "{proto}_dsl_safe_int_list({extracted}, {key})",
-                proto = names.proto
-            )
-        }
-        Some(EventNumericShape::Scalar) => {
-            let ty = pg_type(&names.proto, &field.ty);
-            let extracted = format!("({loop_var}.payload ->> {key})::{ty}");
-            format!(
-                "{proto}_dsl_safe_i64({extracted}, {key})",
-                proto = names.proto
-            )
-        }
-        None => {
-            // Non-numeric: List<T> (including Option<List<T>>) stays jsonb via
-            // `->` + nullif; everything else is a text extraction + cast.
-            let inner = match &field.ty {
-                TypeExpr::Option(inner) => inner.as_ref(),
-                other => other,
-            };
-            if matches!(inner, TypeExpr::List(_)) {
-                format!("nullif(({loop_var}.payload -> {key}), {JSON_NULL_LIT}::jsonb)")
-            } else {
-                let ty = pg_type(&names.proto, &field.ty);
-                format!("({loop_var}.payload ->> {key})::{ty}")
-            }
-        }
+    let inner = match &field.ty {
+        TypeExpr::Option(inner) => inner.as_ref(),
+        other => other,
+    };
+    if matches!(inner, TypeExpr::List(_)) {
+        format!("nullif(({loop_var}.payload -> {key}), {JSON_NULL_LIT}::jsonb)")
+    } else {
+        let ty = pg_type(&names.proto, &field.ty);
+        format!("({loop_var}.payload ->> {key})::{ty}")
     }
 }
 
@@ -680,4 +771,84 @@ pub(crate) fn to_snake(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choose_dollar_tag_picks_first_absent_candidate() {
+        assert_eq!(choose_dollar_tag("plain body"), "$dsl_0$");
+        assert_eq!(choose_dollar_tag("contains $dsl_0$ here"), "$dsl_1$");
+        assert_eq!(choose_dollar_tag("$dsl_0$ $dsl_1$ $dsl_2$"), "$dsl_3$");
+    }
+
+    #[test]
+    fn choose_dollar_tag_scans_unbounded_past_ten_taken_tags() {
+        // F6 exhaustion regression: a body containing every candidate from
+        // `$dsl_0$` through `$dsl_10$` must still receive `$dsl_11$`
+        // (the old 10_000 cap + `$dsl_safe$` fallback scheme is gone).
+        let mut body = String::new();
+        for i in 0..=10u32 {
+            let _ = write!(body, "$dsl_{i}$ ");
+        }
+        let tag = choose_dollar_tag(&body);
+        assert_eq!(tag, "$dsl_11$");
+        assert!(!body.contains(&tag));
+
+        // The chosen tag is always absent from the body for a long run.
+        for taken_up_to in 0..=40u32 {
+            let mut b = String::new();
+            for i in 0..=taken_up_to {
+                let _ = write!(b, "$dsl_{i}$");
+            }
+            let t = choose_dollar_tag(&b);
+            assert_eq!(t, format!("$dsl_{}$", taken_up_to + 1));
+        }
+    }
+
+    #[test]
+    fn index_allocator_starts_at_zero_and_skips_taken() {
+        let mut alloc = IndexAllocator::new(BTreeSet::new());
+        assert_eq!(alloc.alloc("_e"), "_e0");
+        assert_eq!(alloc.alloc("_p"), "_p0");
+        assert_eq!(alloc.alloc("_p"), "_p1");
+        assert_eq!(alloc.alloc("_p"), "_p2");
+        assert_eq!(alloc.alloc("_e"), "_e1");
+    }
+
+    #[test]
+    fn index_allocator_reserves_raw_names_and_skips_colliding_indices() {
+        // A raw state column literally named `_p3` and `_e0` must shift the
+        // indexed internal names instead of shadowing the OUT parameters.
+        let taken = BTreeSet::from([
+            "_p3".to_string(),
+            "_e0".to_string(),
+            "phase".to_string(),
+            "taskIdMirror".to_string(),
+        ]);
+        let mut alloc = IndexAllocator::new(taken);
+        assert_eq!(alloc.alloc("_e"), "_e1"); // `_e0` is a raw column
+        let p0 = alloc.alloc("_p");
+        let p1 = alloc.alloc("_p");
+        let p2 = alloc.alloc("_p");
+        let p3 = alloc.alloc("_p");
+        assert_eq!(
+            (p0.as_str(), p1.as_str(), p2.as_str(), p3.as_str()),
+            ("_p0", "_p1", "_p2", "_p4")
+        ); // `_p3` taken
+        // Every allocated name is now reserved.
+        assert!(alloc.taken.contains("_e1"));
+        assert!(alloc.taken.contains("_p4"));
+    }
+
+    #[test]
+    fn sql_ident_quotes_reserved_and_camelcase() {
+        assert_eq!(sql_ident("phase"), "phase");
+        assert_eq!(sql_ident("task_id"), "task_id");
+        assert_eq!(sql_ident("order"), "\"order\"");
+        assert_eq!(sql_ident("taskIdMirror"), "\"taskIdMirror\"");
+        assert_eq!(sql_ident("a\"b"), "\"a\"\"b\"");
+    }
 }

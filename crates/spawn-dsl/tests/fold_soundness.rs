@@ -285,11 +285,11 @@ fn sql_codegen_emits_idempotent_enum_snapshots_and_null_safe_guards() {
     assert!(sql.contains("label := (null)::text;"));
     assert!(sql.contains("tag_list := (null)::jsonb;"));
     assert!(sql.contains("mode := (E'auto'::codegen_parity_mode)::codegen_parity_mode;"));
-    // The replay loop row uses the collision-free `_ev` record variable
-    // (R3 F8: short deterministic names disambiguated against raw columns).
-    assert!(sql.contains("    _ev record;"));
+    // The replay loop row uses the indexed collision-free `_e0` record
+    // variable (R4 F5/F6 allocator: never collides with raw state columns).
+    assert!(sql.contains("    _e0 record;"));
     assert!(sql.contains(
-        "for _ev in select e.kind as kind, e.payload as payload from codegen_parity_events as e order by e.seq asc loop"
+        "for _e0 in select e.kind as kind, e.payload as payload from codegen_parity_events as e order by e.seq asc loop"
     ));
     // Per-branch whole-state snapshots under deterministic `_p<index>` vars
     // following the state declaration order (label=0, mode=1, last_note=2,
@@ -299,13 +299,13 @@ fn sql_codegen_emits_idempotent_enum_snapshots_and_null_safe_guards() {
     assert!(sql.contains("_p3 := mirrored;"));
     // NULL-safe guard with E-string literal and snapshot reads in assignment RHS.
     assert!(sql.contains("(label is not distinct from E'x')"));
-    assert!(sql.contains("mirrored := (_p3 and (_ev.payload ->> E'on')::boolean);"));
+    assert!(sql.contains("mirrored := (_p3 and (_e0.payload ->> E'on')::boolean);"));
     // Typed JSONB extraction preserving NULL, raw snake key as E-literal.
-    assert!(sql.contains("(_ev.payload ->> E'note')::text"));
-    assert!(sql.contains("(_ev.payload ->> E'mode')::codegen_parity_mode"));
+    assert!(sql.contains("(_e0.payload ->> E'note')::text"));
+    assert!(sql.contains("(_e0.payload ->> E'mode')::codegen_parity_mode"));
     // List fields stay JSONB via `->` and normalize JSON null to SQL NULL with
     // nullif so list comparisons are NULL-safe.
-    assert!(sql.contains("tag_list := nullif((_ev.payload -> E'tags'), E'null'::jsonb);"));
+    assert!(sql.contains("tag_list := nullif((_e0.payload -> E'tags'), E'null'::jsonb);"));
     // Single return next and the view.
     assert!(sql.contains("return next;"));
     assert!(sql.contains("create or replace view codegen_parity_state as"));

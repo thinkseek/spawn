@@ -22,43 +22,103 @@ create table if not exists session_lifecycle_events (
     recorded_at_ms bigint not null
 );
 
-create or replace function session_lifecycle_dsl_safe_i64(v bigint, field_name text)
-returns bigint
+create or replace function session_lifecycle_dsl_chk_t0(v jsonb, field_name text)
+returns void
 language plpgsql
 immutable
 as $dsl_0$
 begin
-    if v is null then
-        return null;
+    if v is null or jsonb_typeof(v) <> 'string' then
+        raise exception 'DSL shape check failed for field %: expected a JSON string', field_name using errcode = '22023';
     end if;
-    if v < -9007199254740991 or v > 9007199254740991 then
-        raise exception 'DSL safe-integer check failed for field %: value % is outside the safe-integer range [-9007199254740991, 9007199254740991]', field_name, v using errcode = '22023';
-    end if;
-    return v;
 end;
 $dsl_0$;
-create or replace function session_lifecycle_dsl_safe_int_list(v jsonb, field_name text)
-returns jsonb
+create or replace function session_lifecycle_dsl_chk_t1(v jsonb, field_name text)
+returns void
 language plpgsql
 immutable
 as $dsl_0$
 declare
-    elem jsonb;
     n numeric;
 begin
-    if v is null then
-        return null;
+    if v is null or jsonb_typeof(v) <> 'number' then
+        raise exception 'DSL shape check failed for field %: expected a JSON integer', field_name using errcode = '22023';
     end if;
-    for elem in select jsonb_array_elements(v) loop
-        if jsonb_typeof(elem) <> 'number' then
-            raise exception 'DSL safe-integer check failed for field %: list element is not a JSON number', field_name using errcode = '22023';
-        end if;
-        n := elem::numeric;
-        if n <> trunc(n) or n < -9007199254740991 or n > 9007199254740991 then
-            raise exception 'DSL safe-integer check failed for field %: list element % is not an integer within [-9007199254740991, 9007199254740991]', field_name, n using errcode = '22023';
-        end if;
-    end loop;
-    return v;
+    -- Cast through numeric (not bigint) first: the safe-domain range check
+    -- below must reject 2^53+1 cleanly instead of overflowing the cast.
+    n := (v #>> '{}')::numeric;
+    if n <> trunc(n) or n < -9007199254740991 or n > 9007199254740991 then
+        raise exception 'DSL shape check failed for field %: value % is not an integer within the safe range [-9007199254740991, 9007199254740991]', field_name, n using errcode = '22023';
+    end if;
+end;
+$dsl_0$;
+create or replace function session_lifecycle_dsl_chk_t2(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+declare
+    n numeric;
+begin
+    if v is null or jsonb_typeof(v) <> 'number' then
+        raise exception 'DSL shape check failed for field %: expected a JSON integer', field_name using errcode = '22023';
+    end if;
+    -- Cast through numeric (not bigint) first: the safe-domain range check
+    -- below must reject 2^53+1 cleanly instead of overflowing the cast.
+    n := (v #>> '{}')::numeric;
+    if n <> trunc(n) or n < -9007199254740991 or n > 9007199254740991 then
+        raise exception 'DSL shape check failed for field %: value % is not an integer within the safe range [-9007199254740991, 9007199254740991]', field_name, n using errcode = '22023';
+    end if;
+end;
+$dsl_0$;
+create or replace function session_lifecycle_dsl_chk_t3(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+begin
+    if v is null or jsonb_typeof(v) <> 'string' or (v #>> '{}') not in (E'succeeded', E'failed') then
+        raise exception 'DSL shape check failed for field %: expected one of (succeeded, failed)', field_name using errcode = '22023';
+    end if;
+end;
+$dsl_0$;
+create or replace function session_lifecycle_dsl_chk_t4(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+begin
+    if v is null or jsonb_typeof(v) <> 'string' or (v #>> '{}') not in (E'idle', E'working', E'stopping', E'stopped') then
+        raise exception 'DSL shape check failed for field %: expected one of (idle, working, stopping, stopped)', field_name using errcode = '22023';
+    end if;
+end;
+$dsl_0$;
+create or replace function session_lifecycle_dsl_chk_t5(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+begin
+    -- SQL NULL is a missing key (presence guards handle required
+    -- keys separately); jsonb `null` is the explicit Option None.
+    if v is null or jsonb_typeof(v) = 'null' then
+        return;
+    end if;
+    perform session_lifecycle_dsl_chk_t0(v, field_name);
+end;
+$dsl_0$;
+create or replace function session_lifecycle_dsl_chk_t6(v jsonb, field_name text)
+returns void
+language plpgsql
+immutable
+as $dsl_0$
+begin
+    -- SQL NULL is a missing key (presence guards handle required
+    -- keys separately); jsonb `null` is the explicit Option None.
+    if v is null or jsonb_typeof(v) = 'null' then
+        return;
+    end if;
+    perform session_lifecycle_dsl_chk_t3(v, field_name);
 end;
 $dsl_0$;
 create or replace function session_lifecycle_fold_state()
@@ -78,24 +138,30 @@ declare
     _p2 text;
     _p3 session_lifecycle_stop_outcome;
     _p4 bigint;
-    _ev record;
+    _e0 record;
 begin
     phase := (E'idle'::session_lifecycle_session_phase)::session_lifecycle_session_phase;
     active_turn := (0)::bigint;
     last_stop_command_id := (null)::text;
     last_stop_outcome := (null)::session_lifecycle_stop_outcome;
     updated_at_ms := (0)::bigint;
-    for _ev in select e.kind as kind, e.payload as payload from session_lifecycle_events as e order by e.seq asc loop
-        if _ev.kind = E'turn_started' then
+    for _e0 in select e.kind as kind, e.payload as payload from session_lifecycle_events as e order by e.seq asc loop
+        if _e0.kind = E'turn_started' then
+            perform session_lifecycle_dsl_chk_t0((_e0.payload -> E'session_id'), E'session_id');
+            perform session_lifecycle_dsl_chk_t1((_e0.payload -> E'turn'), E'turn');
+            perform session_lifecycle_dsl_chk_t2((_e0.payload -> E'at_ms'), E'at_ms');
             _p0 := phase;
             _p1 := active_turn;
             _p2 := last_stop_command_id;
             _p3 := last_stop_outcome;
             _p4 := updated_at_ms;
             phase := E'working'::session_lifecycle_session_phase;
-            active_turn := session_lifecycle_dsl_safe_i64((_ev.payload ->> E'turn')::bigint, E'turn');
-            updated_at_ms := session_lifecycle_dsl_safe_i64((_ev.payload ->> E'at_ms')::bigint, E'at_ms');
-        elsif _ev.kind = E'turn_completed' then
+            active_turn := (_e0.payload ->> E'turn')::bigint;
+            updated_at_ms := (_e0.payload ->> E'at_ms')::bigint;
+        elsif _e0.kind = E'turn_completed' then
+            perform session_lifecycle_dsl_chk_t0((_e0.payload -> E'session_id'), E'session_id');
+            perform session_lifecycle_dsl_chk_t1((_e0.payload -> E'turn'), E'turn');
+            perform session_lifecycle_dsl_chk_t2((_e0.payload -> E'at_ms'), E'at_ms');
             _p0 := phase;
             _p1 := active_turn;
             _p2 := last_stop_command_id;
@@ -103,29 +169,38 @@ begin
             _p4 := updated_at_ms;
             if (phase is not distinct from E'working'::session_lifecycle_session_phase) then
                 phase := E'idle'::session_lifecycle_session_phase;
-                updated_at_ms := session_lifecycle_dsl_safe_i64((_ev.payload ->> E'at_ms')::bigint, E'at_ms');
+                updated_at_ms := (_e0.payload ->> E'at_ms')::bigint;
             end if;
-        elsif _ev.kind = E'stop_requested' then
+        elsif _e0.kind = E'stop_requested' then
+            perform session_lifecycle_dsl_chk_t0((_e0.payload -> E'session_id'), E'session_id');
+            perform session_lifecycle_dsl_chk_t0((_e0.payload -> E'command_id'), E'command_id');
+            perform session_lifecycle_dsl_chk_t2((_e0.payload -> E'at_ms'), E'at_ms');
             _p0 := phase;
             _p1 := active_turn;
             _p2 := last_stop_command_id;
             _p3 := last_stop_outcome;
             _p4 := updated_at_ms;
             phase := E'stopping'::session_lifecycle_session_phase;
-            last_stop_command_id := (_ev.payload ->> E'command_id')::text;
-            updated_at_ms := session_lifecycle_dsl_safe_i64((_ev.payload ->> E'at_ms')::bigint, E'at_ms');
-        elsif _ev.kind = E'stop_confirmed' then
+            last_stop_command_id := (_e0.payload ->> E'command_id')::text;
+            updated_at_ms := (_e0.payload ->> E'at_ms')::bigint;
+        elsif _e0.kind = E'stop_confirmed' then
+            perform session_lifecycle_dsl_chk_t0((_e0.payload -> E'session_id'), E'session_id');
+            perform session_lifecycle_dsl_chk_t0((_e0.payload -> E'command_id'), E'command_id');
+            perform session_lifecycle_dsl_chk_t3((_e0.payload -> E'outcome'), E'outcome');
+            perform session_lifecycle_dsl_chk_t2((_e0.payload -> E'at_ms'), E'at_ms');
             _p0 := phase;
             _p1 := active_turn;
             _p2 := last_stop_command_id;
             _p3 := last_stop_outcome;
             _p4 := updated_at_ms;
-            if ((_ev.payload ->> E'outcome')::session_lifecycle_stop_outcome is not distinct from E'succeeded'::session_lifecycle_stop_outcome) then
+            if ((_e0.payload ->> E'outcome')::session_lifecycle_stop_outcome is not distinct from E'succeeded'::session_lifecycle_stop_outcome) then
                 phase := E'stopped'::session_lifecycle_session_phase;
-                last_stop_command_id := (_ev.payload ->> E'command_id')::text;
-                last_stop_outcome := (_ev.payload ->> E'outcome')::session_lifecycle_stop_outcome;
-                updated_at_ms := session_lifecycle_dsl_safe_i64((_ev.payload ->> E'at_ms')::bigint, E'at_ms');
+                last_stop_command_id := (_e0.payload ->> E'command_id')::text;
+                last_stop_outcome := (_e0.payload ->> E'outcome')::session_lifecycle_stop_outcome;
+                updated_at_ms := (_e0.payload ->> E'at_ms')::bigint;
             end if;
+        else
+            raise exception 'DSL event kind % is not declared in protocol session_lifecycle' , _e0.kind using errcode = '22023';
         end if;
     end loop;
     return next;
