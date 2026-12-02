@@ -5,17 +5,29 @@
 //! main that touched its deliverable files, read from the release's
 //! `feature-landings.json`, where the factory ledger and the mission's
 //! source repository are absent (the control plane on gcp-edge).
+//!
+//! R2 binds the three release artifacts — `registry.json`,
+//! `feature-coverage.json` and `feature-landings.json` — to one commit and
+//! one registry SHA-256, and binds each card to its canonical deliverable
+//! set before any main history is inherited. These tests pin both gates.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use spawn_core::feature_coverage::{
+    BoundaryPolicy, FeatureKind, FeatureNode, FeatureProvenance, FeatureRegistry, SCHEMA_VERSION,
+};
 
 use crate::config::FeatureCoverageSource;
-use crate::feature_landings::{LANDINGS_SCHEMA_VERSION, Landings, MainCommit};
+use crate::feature_landings::{
+    LANDINGS_SCHEMA_VERSION, Landings, MainCommit, normalized_deliverables, sha256_hex,
+};
 
+use super::super::main_landings::{CardCommits, MissionMain};
 use super::{
-    CardCommits, Facts, MainFacts, MainLandings, Spec, derive, facts_of, mission, owner_landing_at,
-    read_map, spec,
+    Facts, MainFacts, MainLandings, Spec, derive, facts_of, mission, owner_landing_at, read_map,
+    spec,
 };
 
 /// PR #304's squash merge on main, 2026-11-29 12:19Z: after the factory's
@@ -28,6 +40,12 @@ const PR127_AT_MS: i64 = 1_795_718_028_000;
 /// `deploy.finished` 259291 (e0ab5c86, by owner): the live anchor the map
 /// stood on during the audit.
 const LIVE_ANCHOR_MS: i64 = 1_795_763_773_443;
+
+/// A valid 40-hex release head for deterministic fixtures.
+const LANDINGS_HEAD: &str = "b82fe1a9d0ef3c7c6a9cd5b6bd0b3d1d2e0f4a5b";
+
+/// The canonical Spawn mission repository the mission-filter tests use.
+const CANONICAL_SPAWN_REPO: &str = "/home/ckl/.local/share/spawn-rsi/missions/spawn.git";
 
 fn commit(sha: &str, at_ms: i64, pr: u64) -> MainCommit {
     MainCommit {
@@ -50,11 +68,44 @@ fn anchor() -> Value {
            "head": "e0ab5c860ff7af1edf005a1cc3783bf3c0c7be09", "by": "owner", "reason": ""})
 }
 
-fn with_main<'a>(deployments: &'a [Value], main: &'a BTreeMap<i64, &'a CardCommits>) -> Facts<'a> {
+/// Canonical deliverable map for fixture card declarations.
+fn deliverables_map(specs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+    specs
+        .iter()
+        .map(|(id, files)| {
+            let owned = files
+                .iter()
+                .copied()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            (id.to_string(), normalized_deliverables(&owned))
+        })
+        .collect()
+}
+
+/// The mission-4 binding map the production `MainFacts::of` builds.
+fn mission_main_map<'a>(
+    cards: &'a CardCommits,
+    deliverables: &'a BTreeMap<String, Vec<String>>,
+) -> BTreeMap<i64, MissionMain<'a>> {
+    BTreeMap::from([(
+        4,
+        MissionMain {
+            cards,
+            deliverables,
+        },
+    )])
+}
+
+fn with_main<'a>(deployments: &'a [Value], main: &'a BTreeMap<i64, MissionMain<'a>>) -> Facts<'a> {
     Facts {
         main_landings: main,
         ..facts_of(&[], &[], deployments, &[])
     }
+}
+
+fn spawn_missions() -> [Value; 1] {
+    [json!({"id": 4, "sources": [CANONICAL_SPAWN_REPO]})]
 }
 
 fn gap_kinds(feature: &Value) -> Vec<&str> {
@@ -64,6 +115,133 @@ fn gap_kinds(feature: &Value) -> Vec<&str> {
         .iter()
         .map(|gap| gap["kind"].as_str().unwrap())
         .collect()
+}
+
+fn temp_release_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-pr354-r2-{label}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a release dir");
+    dir
+}
+
+fn patch_json(path: &Path, file: &str, mutate: impl FnOnce(&mut Value)) {
+    let full = path.join(file);
+    let mut value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&full).expect("read fixture json"))
+            .expect("parse fixture json");
+    mutate(&mut value);
+    std::fs::write(&full, value.to_string()).expect("rewrite fixture json");
+}
+
+/// A materialized consistent release triple and the paths the gate reads.
+struct ReleaseTriple {
+    source: FeatureCoverageSource,
+    landings_path: PathBuf,
+    head: String,
+}
+
+/// Write a matching `registry.json` + `feature-coverage.json` +
+/// `feature-landings.json` triple for the two fixture cards
+/// (`cap-files` with one PR304 commit, `cap-quiet` with none), all bound to
+/// the registry's exact bytes and [`LANDINGS_HEAD`].
+fn write_consistent_triple(dir: &Path) -> ReleaseTriple {
+    let registry_path = dir.join("registry.json");
+    let registry = FeatureRegistry {
+        schema_version: SCHEMA_VERSION,
+        initiative_id: "spawn".to_string(),
+        boundary: BoundaryPolicy::default_spawn_boundary(),
+        features: vec![
+            FeatureNode {
+                id: "cap-files".to_string(),
+                title: "Files only".to_string(),
+                kind: FeatureKind::Capability,
+                parent: None,
+                summary: String::new(),
+                status_note: None,
+                files: vec!["crates/x/src/lib.rs".to_string()],
+                relations: Vec::new(),
+                provenance: FeatureProvenance::default(),
+            },
+            FeatureNode {
+                id: "cap-quiet".to_string(),
+                title: "Never changed".to_string(),
+                kind: FeatureKind::Capability,
+                parent: None,
+                summary: String::new(),
+                status_note: None,
+                files: vec!["crates/y/src/lib.rs".to_string()],
+                relations: Vec::new(),
+                provenance: FeatureProvenance::default(),
+            },
+        ],
+    };
+    crate::feature_inventory::save_registry_atomic(&registry_path, &registry)
+        .expect("save registry");
+    let registry_sha = sha256_hex(&std::fs::read(&registry_path).expect("registry bytes"));
+
+    // The real snapshot builder gives a schema-valid payload and the exact
+    // registry digest; this scratch dir is not a git worktree, so pin the
+    // snapshot head to the deterministic fixture head (the PG e2e test
+    // exercises the real git-head computation).
+    let mut coverage = crate::feature_inventory::api_coverage_snapshot_payload(dir, &registry_path)
+        .expect("coverage payload");
+    coverage.snapshot_head = Some(LANDINGS_HEAD.to_string());
+    coverage.registry_sha256 = Some(registry_sha.clone());
+    let coverage_path = dir.join("feature-coverage.json");
+    std::fs::write(
+        &coverage_path,
+        serde_json::to_string_pretty(&coverage).expect("coverage json"),
+    )
+    .expect("write coverage");
+
+    let mut landings = landings_bound(
+        &[
+            ("cap-files", vec![commit(PR304_SHA, PR304_AT_MS, 304)]),
+            ("cap-quiet", Vec::new()),
+        ],
+        &[
+            ("cap-files", &["crates/x/src/lib.rs"]),
+            ("cap-quiet", &["crates/y/src/lib.rs"]),
+        ],
+    );
+    landings.head = LANDINGS_HEAD.to_string();
+    landings.registry_sha256 = registry_sha.clone();
+    let landings_path = dir.join("feature-landings.json");
+    std::fs::write(
+        &landings_path,
+        serde_json::to_string(&landings).expect("landings json"),
+    )
+    .expect("write landings");
+
+    ReleaseTriple {
+        source: FeatureCoverageSource::PrecomputedSnapshot {
+            snapshot_path: coverage_path,
+        },
+        landings_path,
+        head: LANDINGS_HEAD.to_string(),
+    }
+}
+
+/// Build a [`Landings`] with explicit per-card canonical deliverables.
+fn landings_bound(
+    cards: &[(&str, Vec<MainCommit>)],
+    deliverable_files: &[(&str, &[&str])],
+) -> Landings {
+    Landings {
+        schema_version: LANDINGS_SCHEMA_VERSION,
+        head: LANDINGS_HEAD.to_string(),
+        registry_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .to_string(),
+        deliverables: deliverables_map(deliverable_files),
+        cards: cards
+            .iter()
+            .map(|(id, commits)| ((*id).to_string(), commits.clone()))
+            .collect(),
+    }
 }
 
 /// A capability that names no objective and was planned (the 16 under-claims
@@ -90,7 +268,11 @@ fn a_files_only_capability_is_implemented_by_its_newest_commit_on_main() {
             commit(PR127_SHA, PR127_AT_MS, 127),
         ],
     )]);
-    let main = BTreeMap::from([(4, &cards)]);
+    let deliverables = deliverables_map(&[(
+        "cap-workspace-storage",
+        &["crates/spawn-host/src/workspace_store.rs", "docs/d6.md"],
+    )]);
+    let main = mission_main_map(&cards, &deliverables);
     let after = derive(&card, &mission(), &with_main(&deploys, &main));
     assert_eq!(after["state"], "implemented", "{after}");
     assert_eq!(after["implemented"], true);
@@ -149,7 +331,8 @@ fn a_commit_on_main_before_the_newest_deploy_is_live_by_the_maps_rule() {
         "cap-web-session-trace-views".to_string(),
         vec![commit(PR127_SHA, PR127_AT_MS, 127)],
     )]);
-    let main = BTreeMap::from([(4, &cards)]);
+    let deliverables = deliverables_map(&[("cap-web-session-trace-views", &["web/src/trace.ts"])]);
+    let main = mission_main_map(&cards, &deliverables);
     let deploys = [anchor()];
     let live = derive(&card, &mission(), &with_main(&deploys, &main));
     assert_eq!(live["state"], "live", "{live}");
@@ -182,7 +365,13 @@ fn commits_on_main_land_only_files_only_deliverables_of_their_mission() {
         .iter()
         .map(|id| ((*id).to_string(), vec![commit(PR127_SHA, PR127_AT_MS, 127)]))
         .collect();
-    let main = BTreeMap::from([(4, &cards)]);
+    let deliverables = deliverables_map(&[
+        ("cap-resource-envelopes", &["rsi/scenarios/nightly/029.sh"]),
+        ("domain-x", &["crates/x/src/lib.rs"]),
+        ("t567u-research", &["crates/x/src/lib.rs"]),
+        ("cap-files", &["crates/x/src/lib.rs"]),
+    ]);
+    let main = mission_main_map(&cards, &deliverables);
     let deploys = [anchor()];
     let facts = with_main(&deploys, &main);
     let objective_card = Spec {
@@ -223,6 +412,7 @@ fn the_newer_of_a_gated_landing_and_a_commit_on_main_is_the_landing() {
     let card = files_only("cap-owner-landed", "capability", &[path]);
     let owner = owner_landing_at(path);
     let gated_at = owner[&4][path].at_ms;
+    let deliverables = deliverables_map(&[("cap-owner-landed", &[path])]);
     for (at_ms, kind) in [
         (gated_at + 1, "main_commit"),
         (gated_at, "owner_landing"),
@@ -232,7 +422,7 @@ fn the_newer_of_a_gated_landing_and_a_commit_on_main_is_the_landing() {
             "cap-owner-landed".to_string(),
             vec![commit(PR304_SHA, at_ms, 304)],
         )]);
-        let main = BTreeMap::from([(4, &cards)]);
+        let main = mission_main_map(&cards, &deliverables);
         let facts = Facts {
             owner_file_landings: &owner,
             main_landings: &main,
@@ -251,15 +441,11 @@ fn the_newer_of_a_gated_landing_and_a_commit_on_main_is_the_landing() {
     }
 }
 
+/// Minimal landings value for the mission-filter unit test: the binding
+/// fields are structurally present but never read from disk.
 fn landings(cards: &[(&str, Vec<MainCommit>)]) -> Landings {
-    Landings {
-        schema_version: LANDINGS_SCHEMA_VERSION,
-        head: "b82fe1a9d0ef3c7c6a9cd5b6bd0b3d1d2e0f4a5b".to_string(),
-        cards: cards
-            .iter()
-            .map(|(id, commits)| ((*id).to_string(), commits.clone()))
-            .collect(),
-    }
+    let empty: Vec<(&str, &[&str])> = cards.iter().map(|(id, _)| (*id, &[] as &[&str])).collect();
+    landings_bound(cards, &empty)
 }
 
 /// The landings speak only for missions that track Spawn's own repository
@@ -277,13 +463,13 @@ fn the_release_landings_speak_for_spawns_own_missions_only() {
         json!({"id": 6, "sources": ["/home/ckl/.local/share/spawn-rsi/missions/supply-pa.git"]}),
         json!({"id": 9, "sources": ["https://github.com/acme/flake-doctor.git"]}),
     ];
-    let canonical = std::path::Path::new("/home/ckl/.local/share/spawn-rsi/missions/spawn.git");
+    let canonical = std::path::Path::new(CANONICAL_SPAWN_REPO);
     let facts = MainFacts::of(&missions, &read, Some(canonical));
     assert_eq!(
         facts.by_mission.keys().copied().collect::<Vec<_>>(),
         vec![4, 5]
     );
-    assert!(facts.by_mission[&4].contains_key("cap-files"));
+    assert!(facts.by_mission[&4].cards.contains_key("cap-files"));
     // Nothing read, nothing spoken for.
     let none = MainFacts::of(&missions, &MainLandings::NoRelease, Some(canonical));
     assert!(none.by_mission.is_empty());
@@ -291,8 +477,8 @@ fn the_release_landings_speak_for_spawns_own_missions_only() {
 
 /// The landings are read beside the coverage snapshot the host serves, and
 /// the answer says what it stands on: no release (a live source tree), a
-/// release without the file, a file that cannot be read, or the file read
-/// (its head and card count).
+/// release without the file, a file that cannot be read, or a consistent
+/// triple read (its head and card count).
 #[test]
 fn the_landings_beside_the_coverage_snapshot_say_what_they_are() {
     let live = FeatureCoverageSource::LiveRepo {
@@ -304,13 +490,7 @@ fn the_landings_beside_the_coverage_snapshot_say_what_they_are() {
         json!({"state": "no_release"})
     );
 
-    let dir = std::env::temp_dir().join(format!(
-        "spawn-main-landings-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("a release dir");
+    let dir = temp_release_dir("beside");
     let snapshot = FeatureCoverageSource::PrecomputedSnapshot {
         snapshot_path: dir.join("feature-coverage.json"),
     };
@@ -323,29 +503,263 @@ fn the_landings_beside_the_coverage_snapshot_say_what_they_are() {
     let unreadable = MainLandings::of(&snapshot).json();
     assert_eq!(unreadable["state"], "unreadable", "{unreadable}");
     assert!(unreadable["error"].as_str().is_some(), "{unreadable}");
-    let file = landings(&[
-        ("cap-files", vec![commit(PR304_SHA, PR304_AT_MS, 304)]),
-        ("cap-none", Vec::new()),
-    ]);
-    std::fs::write(&path, serde_json::to_string(&file).expect("json")).expect("the file");
+
+    // The matching triple passes every binding check and reports read.
+    let triple = write_consistent_triple(&dir);
+    let read_json = MainLandings::of(&snapshot).json();
     assert_eq!(
-        MainLandings::of(&snapshot).json(),
-        json!({"state": "read", "path": path.display().to_string(), "head": file.head,
-               "cards": 2})
+        read_json,
+        json!({"state": "read", "path": path.display().to_string(),
+               "head": triple.head, "cards": 2}),
+        "{read_json}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(triple.landings_path, path);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A consistent triple is accepted and its matching deliverable binding
+/// lets the cap-files card inherit PR304 through the real `derive` path;
+/// the file-less-commit cap-quiet card stays planned.
+#[test]
+fn a_consistent_release_triple_binds_matching_deliverables_to_main_history() {
+    let dir = temp_release_dir("consistent");
+    let triple = write_consistent_triple(&dir);
+    let main = MainLandings::of(&triple.source);
+    assert_eq!(main.json()["state"], "read", "{}", main.json());
+
+    let missions = spawn_missions();
+    let canonical = Path::new(CANONICAL_SPAWN_REPO);
+    let facts = MainFacts::of(&missions, &main, Some(canonical));
+    assert_eq!(facts.by_mission.len(), 1);
+    let deploys = [anchor()];
+    let derived = Facts {
+        main_landings: &facts.by_mission,
+        ..facts_of(&[], &[], &deploys, &[])
+    };
+
+    let card = files_only("cap-files", "capability", &["crates/x/src/lib.rs"]);
+    let feature = derive(&card, &mission(), &derived);
+    assert_eq!(feature["state"], "implemented", "{feature}");
+    assert_eq!(
+        feature["evidence"]["landings"][0]["commit"], PR304_SHA,
+        "{feature}"
+    );
+
+    let quiet = files_only("cap-quiet", "capability", &["crates/y/src/lib.rs"]);
+    let quiet_feature = derive(&quiet, &mission(), &derived);
+    assert_eq!(quiet_feature["state"], "planned", "{quiet_feature}");
+    assert_eq!(quiet_feature["evidence"]["landings"], json!([]));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A release card id reused by a local mission with DIFFERENT files is a
+/// different capability for landing purposes: it gets no main history, while
+/// the same id with the bound files does.
+#[test]
+fn a_reused_card_id_with_different_files_gets_no_main_history() {
+    let card = files_only("cap-reused", "capability", &["crates/local/src/lib.rs"]);
+    let cards: CardCommits = BTreeMap::from([(
+        "cap-reused".to_string(),
+        vec![commit(PR304_SHA, PR304_AT_MS, 304)],
+    )]);
+    let deliverables = deliverables_map(&[("cap-reused", &["crates/release/src/lib.rs"])]);
+    let main = mission_main_map(&cards, &deliverables);
+    let deploys = [anchor()];
+    let facts = with_main(&deploys, &main);
+
+    let feature = derive(&card, &mission(), &facts);
+    assert_eq!(feature["state"], "planned", "{feature}");
+    assert_eq!(feature["evidence"]["landings"], json!([]), "{feature}");
+
+    // Control: the identical bound file set inherits the release commits.
+    let matching = files_only("cap-reused", "capability", &["crates/release/src/lib.rs"]);
+    let ok = derive(&matching, &mission(), &facts);
+    assert_eq!(ok["state"], "implemented", "{ok}");
+    assert_eq!(ok["evidence"]["landings"][0]["commit"], PR304_SHA, "{ok}");
+}
+
+/// A local card that declares no files has no active deliverable set and
+/// never inherits main history, even when the same release card id has
+/// commits and a non-empty binding.
+#[test]
+fn a_reused_card_id_with_zero_files_gets_no_main_history() {
+    let card = files_only("cap-reused", "capability", &[]);
+    let cards: CardCommits = BTreeMap::from([(
+        "cap-reused".to_string(),
+        vec![commit(PR304_SHA, PR304_AT_MS, 304)],
+    )]);
+    let deliverables = deliverables_map(&[("cap-reused", &["crates/release/src/lib.rs"])]);
+    let main = mission_main_map(&cards, &deliverables);
+    let deploys = [anchor()];
+    let facts = with_main(&deploys, &main);
+
+    let feature = derive(&card, &mission(), &facts);
+    assert_eq!(feature["state"], "planned", "{feature}");
+    assert_eq!(feature["evidence"]["landings"], json!([]), "{feature}");
+}
+
+/// A landings file whose head/sha bindings still parse but whose
+/// deliverables were tampered keeps the artifact `read` (the commit
+/// binding is consistent) yet withholds main history from the local card
+/// whose active files no longer equal the bound set.
+#[test]
+fn a_read_triple_with_tampered_deliverables_withholds_main_history() {
+    let dir = temp_release_dir("tampered-deliv");
+    write_consistent_triple(&dir);
+    patch_json(&dir, "feature-landings.json", |value| {
+        value["deliverables"]["cap-files"] = json!(["crates/tampered.rs"]);
+    });
+    let source = FeatureCoverageSource::PrecomputedSnapshot {
+        snapshot_path: dir.join("feature-coverage.json"),
+    };
+    let main = MainLandings::of(&source);
+    assert_eq!(main.json()["state"], "read", "{}", main.json());
+
+    let missions = spawn_missions();
+    let facts = MainFacts::of(&missions, &main, Some(Path::new(CANONICAL_SPAWN_REPO)));
+    let deploys = [anchor()];
+    let derived = Facts {
+        main_landings: &facts.by_mission,
+        ..facts_of(&[], &[], &deploys, &[])
+    };
+    let card = files_only("cap-files", "capability", &["crates/x/src/lib.rs"]);
+    let feature = derive(&card, &mission(), &derived);
+    assert_eq!(feature["state"], "planned", "{feature}");
+    assert_eq!(feature["evidence"]["landings"], json!([]), "{feature}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The binding-mismatch mutations applied to an otherwise consistent
+/// triple.
+#[derive(Clone, Copy)]
+enum BindingMutation {
+    CoverageHead,
+    CoverageSha,
+    CoverageBadHead,
+    LandingsHead,
+    LandingsSha,
+    RegistryBytes,
+}
+
+fn apply_binding_mutation(dir: &Path, mutation: BindingMutation) {
+    match mutation {
+        BindingMutation::CoverageHead => patch_json(dir, "feature-coverage.json", |value| {
+            value["snapshot_head"] = json!("f".repeat(40));
+        }),
+        BindingMutation::CoverageSha => patch_json(dir, "feature-coverage.json", |value| {
+            value["registry_sha256"] = json!("1".repeat(64));
+        }),
+        BindingMutation::CoverageBadHead => patch_json(dir, "feature-coverage.json", |value| {
+            value["snapshot_head"] = json!("not-a-commit");
+        }),
+        BindingMutation::LandingsHead => patch_json(dir, "feature-landings.json", |value| {
+            value["head"] = json!("f".repeat(40));
+        }),
+        BindingMutation::LandingsSha => patch_json(dir, "feature-landings.json", |value| {
+            value["registry_sha256"] = json!("0".repeat(64));
+        }),
+        BindingMutation::RegistryBytes => {
+            let registry = dir.join("registry.json");
+            let mut bytes = std::fs::read(&registry).expect("registry bytes");
+            bytes.push(b' ');
+            std::fs::write(&registry, bytes).expect("tamper registry bytes");
+        }
+    }
+}
+
+/// Every head/sha mismatch across the three artifacts makes
+/// [`MainLandings::of`] report `Unreadable`, binds no mission, and yields
+/// zero main-commit evidence through `derive`.
+#[test]
+fn any_binding_mismatch_is_unreadable_with_zero_main_evidence() {
+    let cases: &[(BindingMutation, &str, &str)] = &[
+        (
+            BindingMutation::CoverageHead,
+            "coverage head differs",
+            "snapshot_head",
+        ),
+        (
+            BindingMutation::CoverageSha,
+            "coverage sha differs",
+            "registry_sha256",
+        ),
+        (
+            BindingMutation::CoverageBadHead,
+            "coverage head malformed",
+            "invalid snapshot_head",
+        ),
+        (
+            BindingMutation::LandingsHead,
+            "landings head differs",
+            "snapshot_head",
+        ),
+        (
+            BindingMutation::LandingsSha,
+            "landings sha differs",
+            "registry_sha256",
+        ),
+        (
+            BindingMutation::RegistryBytes,
+            "sibling registry bytes tampered",
+            "sibling registry.json sha256",
+        ),
+    ];
+    let missions = spawn_missions();
+    let canonical = Path::new(CANONICAL_SPAWN_REPO);
+    let deploys = [anchor()];
+    let card = files_only("cap-files", "capability", &["crates/x/src/lib.rs"]);
+
+    for (mutation, label, expected_error) in cases {
+        let dir = temp_release_dir(&format!("mismatch-{}", label.replace(' ', "-")));
+        write_consistent_triple(&dir);
+        apply_binding_mutation(&dir, *mutation);
+        let source = FeatureCoverageSource::PrecomputedSnapshot {
+            snapshot_path: dir.join("feature-coverage.json"),
+        };
+        let main = MainLandings::of(&source);
+        let error = match &main {
+            MainLandings::Unreadable { error, .. } => error.clone(),
+            other => panic!(
+                "{label}: expected Unreadable, got state {}",
+                other.json()["state"]
+            ),
+        };
+        assert!(
+            error.contains(expected_error),
+            "{label}: error {error:?} does not contain {expected_error:?}"
+        );
+
+        let facts = MainFacts::of(&missions, &main, Some(canonical));
+        assert!(facts.by_mission.is_empty(), "{label}: no mission may bind");
+        let derived = Facts {
+            main_landings: &facts.by_mission,
+            ..facts_of(&[], &[], &deploys, &[])
+        };
+        let feature = derive(&card, &mission(), &derived);
+        assert_eq!(feature["state"], "planned", "{label}: {feature}");
+        assert_eq!(
+            feature["evidence"]["landings"],
+            json!([]),
+            "{label}: zero main evidence"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// Through the real store and `read_map` (the route's own read): on a host
-/// that serves a release snapshot, a files-only capability of Spawn's
-/// mission (its source the canonical bare repository this host derives,
-/// as `read_map` does) is implemented by the release's landings, and the
-/// answer names the file it read.
+/// that serves a release snapshot built in a real git root with the three
+/// artifacts bound to one HEAD and one registry digest, a files-only
+/// capability of Spawn's mission (its source the canonical bare repository
+/// this host derives, as `read_map` does) is implemented by the release's
+/// landings, and the answer names the file it read.
 #[test]
+#[allow(clippy::too_many_lines)] // full PG read_map e2e: schema, git triple, missions, assertions, cleanup
 fn the_map_reads_the_release_landings_beside_the_coverage_snapshot() {
     let url = std::env::var("SPAWN_TEST_DATABASE_URL")
         .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
-    let schema = spawn_postgres::testing::TestSchema::new("feature_map_main_landings");
+    let schema = spawn_postgres::testing::TestSchema::new("feature_map_main_landings_r2");
     let store = spawn_postgres::PostgresStore::connect_in_schema_with_options(
         &url,
         &schema,
@@ -356,12 +770,7 @@ fn the_map_reads_the_release_landings_beside_the_coverage_snapshot() {
     let owner = format!("{url}{separator}options=-csearch_path%3D{schema}");
     let mut client =
         postgres::Client::connect(&owner, postgres::NoTls).expect("the owner connects");
-    let dir = std::env::temp_dir().join(format!(
-        "spawn-feature-main-landings-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_release_dir("pg-e2e");
     let backlog = dir.join("backlog");
     let release = dir.join("release");
     std::fs::create_dir_all(&backlog).expect("a backlog");
@@ -378,6 +787,108 @@ fn the_map_reads_the_release_landings_beside_the_coverage_snapshot() {
         .to_string(),
     )
     .expect("a mapping");
+
+    // The release registry, written before the git commit so the snapshot's
+    // real `snapshot_head` is the commit that contains these exact bytes.
+    let registry_path = release.join("registry.json");
+    let registry = FeatureRegistry {
+        schema_version: SCHEMA_VERSION,
+        initiative_id: "spawn".to_string(),
+        boundary: BoundaryPolicy::default_spawn_boundary(),
+        features: vec![
+            FeatureNode {
+                id: "cap-files".to_string(),
+                title: "Files only".to_string(),
+                kind: FeatureKind::Capability,
+                parent: None,
+                summary: String::new(),
+                status_note: None,
+                files: vec!["crates/x/src/lib.rs".to_string()],
+                relations: Vec::new(),
+                provenance: FeatureProvenance::default(),
+            },
+            FeatureNode {
+                id: "cap-quiet".to_string(),
+                title: "Never changed".to_string(),
+                kind: FeatureKind::Capability,
+                parent: None,
+                summary: String::new(),
+                status_note: None,
+                files: vec!["crates/y/src/lib.rs".to_string()],
+                relations: Vec::new(),
+                provenance: FeatureProvenance::default(),
+            },
+        ],
+    };
+    crate::feature_inventory::save_registry_atomic(&registry_path, &registry)
+        .expect("save the release registry");
+
+    let git = |args: &[&str]| {
+        let output = spawn_host::test_git_command()
+            .arg("-c")
+            .arg("user.name=cklxx")
+            .arg("-c")
+            .arg("user.email=cklxx@users.noreply.github.com")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "release fixture"]);
+
+    let coverage_payload =
+        crate::feature_inventory::api_coverage_snapshot_payload(&dir, &registry_path)
+            .expect("the bound coverage payload");
+    let head = coverage_payload
+        .snapshot_head
+        .clone()
+        .expect("a git root yields snapshot_head");
+    let registry_sha = coverage_payload
+        .registry_sha256
+        .clone()
+        .expect("a snapshot always carries registry_sha256");
+    std::fs::write(
+        release.join("feature-coverage.json"),
+        serde_json::to_string_pretty(&coverage_payload).expect("coverage json"),
+    )
+    .expect("the coverage snapshot");
+
+    let file = Landings {
+        schema_version: LANDINGS_SCHEMA_VERSION,
+        head: head.clone(),
+        registry_sha256: registry_sha.clone(),
+        deliverables: BTreeMap::from([
+            (
+                "cap-files".to_string(),
+                vec!["crates/x/src/lib.rs".to_string()],
+            ),
+            (
+                "cap-quiet".to_string(),
+                vec!["crates/y/src/lib.rs".to_string()],
+            ),
+        ]),
+        cards: BTreeMap::from([
+            (
+                "cap-files".to_string(),
+                vec![commit(PR304_SHA, PR304_AT_MS, 304)],
+            ),
+            ("cap-quiet".to_string(), Vec::new()),
+        ]),
+    };
+    std::fs::write(
+        release.join("feature-landings.json"),
+        serde_json::to_string(&file).expect("landings json"),
+    )
+    .expect("the landings");
+
     // An objective mission's gate lands on a directory of this host, so its
     // source is a path: Spawn's own, the canonical repository `read_map`
     // derives from this environment.
@@ -405,15 +916,6 @@ fn the_map_reads_the_release_landings_beside_the_coverage_snapshot() {
             ],
         )
         .expect("configured");
-    let file = landings(&[
-        ("cap-files", vec![commit(PR304_SHA, PR304_AT_MS, 304)]),
-        ("cap-quiet", Vec::new()),
-    ]);
-    std::fs::write(
-        release.join("feature-landings.json"),
-        serde_json::to_string(&file).expect("json"),
-    )
-    .expect("the landings");
     let map = crate::serve::with_test_feature_coverage_source(
         FeatureCoverageSource::PrecomputedSnapshot {
             snapshot_path: release.join("feature-coverage.json"),
@@ -421,7 +923,7 @@ fn the_map_reads_the_release_landings_beside_the_coverage_snapshot() {
         || read_map(&store, Some(4), 50).expect("the map"),
     );
     assert_eq!(map["main_landings"]["state"], "read", "{map}");
-    assert_eq!(map["main_landings"]["head"], file.head);
+    assert_eq!(map["main_landings"]["head"], head);
     let feature = |id: &str| {
         map["missions"][0]["features"]
             .as_array()
@@ -441,5 +943,5 @@ fn the_map_reads_the_release_landings_beside_the_coverage_snapshot() {
     // The same store without a release: the ledger alone, as before.
     let without = read_map(&store, Some(4), 50).expect("the map");
     assert_ne!(without["main_landings"]["state"], "read", "{without}");
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }

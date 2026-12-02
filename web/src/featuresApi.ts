@@ -45,6 +45,49 @@ export type TruthRead =
   | { kind: "loaded"; truth: FeatureTruthResponse }
   | { kind: "unavailable"; reason: string };
 
+/** A {@link TruthRead} slot keyed by the mission it was read for. The
+ * Feature map keeps one slot and derives the visible read for the active
+ * mission through {@link visibleTruthRead}; switching to an uncached
+ * mission re-keys the slot with no read yet, so the previous mission's
+ * banner and report can never paint under the new mission while its read
+ * is in flight. `missionId: null` is the page-wide (all-missions) read. */
+export interface KeyedTruthRead {
+  missionId: number | null;
+  read: TruthRead | null;
+}
+
+/** The initial slot: no mission has a truth read yet. */
+export const EMPTY_KEYED_TRUTH: KeyedTruthRead = { missionId: null, read: null };
+
+/** Key a truth read — or the absence of one while a fetch is in flight —
+ * to the mission it belongs to. */
+export function keyedTruthForMission(
+  missionId: number | null,
+  read: TruthRead | null,
+): KeyedTruthRead {
+  return { missionId, read };
+}
+
+/** The read visible for `missionId`: `null` unless the slot is keyed to
+ * exactly that mission. A slot left over from another mission, or the
+ * empty slot, yields `null`, which clears the stale banner/report. */
+export function visibleTruthRead(
+  keyed: KeyedTruthRead,
+  missionId: number | null,
+): TruthRead | null {
+  return keyed.missionId === missionId ? keyed.read : null;
+}
+
+/** Whether the slot holds a settled read (loaded or unavailable) for
+ * `missionId`. A peek-hydrated loaded read is settled immediately; a fetch
+ * still in flight leaves `read` null and reports false. */
+export function keyedTruthSettled(
+  keyed: KeyedTruthRead,
+  missionId: number | null,
+): boolean {
+  return keyed.missionId === missionId && keyed.read !== null;
+}
+
 /** GET /api/features/truth (read-only enrichment for `#/features`): the
  * map keeps rendering without it, and says why it is missing. An abort is
  * rethrown, not a reason. */

@@ -273,6 +273,8 @@ validate_feature_coverage_json() {
     def is_str_array: type == "array" and all(.[]; is_str);
     def is_int: type == "number" and floor == .;
     def is_nonneg_int: is_int and . >= 0;
+    def is_commit: type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$");
+    def is_sha256: type == "string" and test("^[0-9a-f]{64}$");
     def is_rel_path:
       is_nonempty_str
       and (startswith("/") | not)
@@ -351,21 +353,41 @@ validate_feature_coverage_json() {
           and (.file_count | is_nonneg_int)
           and ((.relations == null) or (.relations | type == "array" and all(.[]; type == "object" and (.target | is_nonempty_str) and (.kind | is_nonempty_str))))
           and ((.provenance == null) or (.provenance | type == "object"))))
+    # R2 release binding: the snapshot names the release commit and the
+    # exact registry bytes; cross-artifact equality is checked by
+    # validate_feature_artifacts_consistent.
+    and (.snapshot_head | is_commit)
+    and (.registry_sha256 | is_sha256)
   ' "$cov_file" >/dev/null 2>&1
 }
 
 # The format `spawn features landings` writes (crates/spawn-cli/src/feature_landings.rs):
-# exactly these fields, commit ids of 40 or 64 lowercase hex, a pull request
-# a positive integer or null.
+# exactly these five top-level fields, commit ids of 40 or 64 lowercase hex,
+# a pull request a positive integer or null, a registry SHA-256, and one
+# strictly-sorted, deduplicated canonical deliverable list per card with
+# the same key set as `cards`.
 validate_feature_landings_json() {
   local landings_file=$1
   jq -e '
     def is_commit: type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$");
+    def is_sha256: type == "string" and test("^[0-9a-f]{64}$");
     def is_int: type == "number" and . == floor;
+    def is_clean_rel_path:
+      type == "string" and length > 0
+      and (startswith("/") | not)
+      and (contains("\\") | not)
+      and (test("^[A-Za-z]:") | not)
+      and (split("/") | all(. != "" and . != "." and . != ".."));
+    def is_canonical_path_list:
+      type == "array"
+      and all(.[]; is_clean_rel_path)
+      and (length == (unique | length))
+      and (. == sort);
     type == "object"
-    and (keys == ["cards", "head", "schema_version"])
+    and (keys == ["cards", "deliverables", "head", "registry_sha256", "schema_version"])
     and .schema_version == 1
     and (.head | is_commit)
+    and (.registry_sha256 | is_sha256)
     and (.cards | type == "object" and all(.[];
           type == "array" and all(.[];
             type == "object"
@@ -373,7 +395,75 @@ validate_feature_landings_json() {
             and (.sha | is_commit)
             and (.at_ms | is_int)
             and (.pr == null or (.pr | is_int and . > 0)))))
+    and (.deliverables | type == "object")
+    and ((.deliverables | keys) == (.cards | keys))
+    and (.deliverables | all(.[]; is_canonical_path_list))
   ' "$landings_file" >/dev/null 2>&1
+}
+
+# Cross-artifact binding for the release triple: the staged registry bytes,
+# the coverage snapshot and the landings file must all carry the same
+# registry SHA-256 and the same release head; the four card id sets
+# (registry features, coverage features, landings cards, landings
+# deliverables) must be identical; and each card's deliverable list must
+# equal the canonical normalized set of its registry files (non-doc files
+# win; docs only when the card lists no code; leading ./ stripped; sorted
+# and deduplicated).
+validate_feature_artifacts_consistent() {
+  local reg_file=$1 cov_file=$2 landings_file=$3
+  local reg_sha cov_sha land_sha cov_head land_head
+  reg_sha=$(sha256_of "$reg_file")
+  cov_sha=$(jq -r '.registry_sha256' "$cov_file")
+  land_sha=$(jq -r '.registry_sha256' "$landings_file")
+  if [ "$cov_sha" != "$reg_sha" ]; then
+    warn "feature binding: coverage registry_sha256 $cov_sha does not match staged registry.json sha256 $reg_sha"
+    return 1
+  fi
+  if [ "$land_sha" != "$reg_sha" ]; then
+    warn "feature binding: landings registry_sha256 $land_sha does not match staged registry.json sha256 $reg_sha"
+    return 1
+  fi
+  cov_head=$(jq -r '.snapshot_head' "$cov_file")
+  land_head=$(jq -r '.head' "$landings_file")
+  if [ "$cov_head" != "$land_head" ]; then
+    warn "feature binding: coverage snapshot_head $cov_head does not match landings head $land_head"
+    return 1
+  fi
+  local reg_ids cov_ids card_ids deliv_ids
+  reg_ids=$(jq -r '.features[].id' "$reg_file" | LC_ALL=C sort -u)
+  cov_ids=$(jq -r '.features[].id' "$cov_file" | LC_ALL=C sort -u)
+  card_ids=$(jq -r '.cards | keys[]' "$landings_file" | LC_ALL=C sort -u)
+  deliv_ids=$(jq -r '.deliverables | keys[]' "$landings_file" | LC_ALL=C sort -u)
+  if [ "$reg_ids" != "$cov_ids" ] || [ "$reg_ids" != "$card_ids" ] || [ "$reg_ids" != "$deliv_ids" ]; then
+    warn "feature binding: card id sets differ across registry/coverage/landings(cards)/landings(deliverables)"
+    warn "  registry:    $(printf '%s' "$reg_ids" | tr '\n' ' ')"
+    warn "  coverage:    $(printf '%s' "$cov_ids" | tr '\n' ' ')"
+    warn "  cards:       $(printf '%s' "$card_ids" | tr '\n' ' ')"
+    warn "  deliverables:$(printf '%s' "$deliv_ids" | tr '\n' ' ')"
+    return 1
+  fi
+  local expected_deliverables actual_deliverables
+  expected_deliverables=$(jq -c '
+    def is_doc: startswith("docs/") or test("\\.(md|txt)$");
+    def canon: sub("^(\\./)+"; "");
+    .features
+    | map({key: .id, value: (
+        ([.files[]? | canon] | map(select(length > 0))) as $all
+        | ([$all[] | select(is_doc | not)]) as $code
+        | (if ($code | length) > 0 then $code else $all end)
+        | unique | sort
+      )})
+    | from_entries
+  ' "$reg_file")
+  actual_deliverables=$(jq -c '.deliverables' "$landings_file")
+  if ! jq -e --argjson expected "$expected_deliverables" \
+      '$expected == .deliverables' "$landings_file" >/dev/null 2>&1; then
+    warn "feature binding: landings deliverables do not match the registry canonical sets"
+    warn "  expected: $expected_deliverables"
+    warn "  actual:   $actual_deliverables"
+    return 1
+  fi
+  return 0
 }
 
 if [ "$want_features" = 1 ]; then
@@ -441,17 +531,32 @@ if [ "$want_features" = 1 ]; then
   }
   validate_feature_coverage_json "$out_dir/feature-coverage.json.tmp" || {
     rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
-    die "staged feature-coverage.json failed schema/portable-path validation (requires root=\".\", registry_path=\"docs/feature-map/registry.json\", registry_writable=false, complete report & features)"
+    die "staged feature-coverage.json failed schema/portable-path validation (requires root=\".\", registry_path=\"docs/feature-map/registry.json\", registry_writable=false, complete report & features, snapshot_head and registry_sha256 binding)"
   }
+
+  chmod 0644 "$out_dir/feature-landings.json.tmp"
+  [ -s "$out_dir/feature-landings.json.tmp" ] || {
+    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+    die "staged feature-landings.json is empty"
+  }
+  validate_feature_landings_json "$out_dir/feature-landings.json.tmp" || {
+    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+    die "staged feature-landings.json failed schema validation (schema_version 1, head + registry_sha256 commits/digests, deliverables 1:1 with cards as sorted clean relative paths, cards of {sha, at_ms, pr})"
+  }
+  # Bind the three artifacts to one commit and one registry digest before
+  # any of them becomes a published final file or enters SHA256SUMS.
+  validate_feature_artifacts_consistent \
+    "$out_dir/registry.json" \
+    "$out_dir/feature-coverage.json.tmp" \
+    "$out_dir/feature-landings.json.tmp" || {
+    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+    die "feature artifacts cross-artifact consistency failed: registry.json, feature-coverage.json and feature-landings.json must share snapshot_head/head and registry_sha256, and the registry/coverage/cards/deliverables card sets and canonical deliverable lists must match"
+  }
+
   mv -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-coverage.json"
   artifacts+=(feature-coverage.json)
   say "staged feature-coverage.json"
 
-  chmod 0644 "$out_dir/feature-landings.json.tmp"
-  validate_feature_landings_json "$out_dir/feature-landings.json.tmp" || {
-    rm -f -- "$out_dir/feature-landings.json.tmp"
-    die "staged feature-landings.json failed schema validation (schema_version 1, a commit head, cards of {sha, at_ms, pr})"
-  }
   mv -f -- "$out_dir/feature-landings.json.tmp" "$out_dir/feature-landings.json"
   artifacts+=(feature-landings.json)
   say "staged feature-landings.json"

@@ -207,6 +207,7 @@ mkdir -p "$cp_bins" "$cp_repo/docs/feature-map"
 cat > "$cp_bins/spawn" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+fake_head=$(printf 'a%.0s' {1..40})
 if [ "${1-}" = "features" ] && [ "${2-}" = "scan" ]; then
   shift 2
   seen_root=""
@@ -221,7 +222,11 @@ if [ "${1-}" = "features" ] && [ "${2-}" = "scan" ]; then
     esac
   done
   [ -n "$out_file" ] || exit 1
-  printf '{"root":"%s","registry_path":"%s","registry_writable":false,"read_only_reason":"precomputed snapshot","report":{"schema_version":1,"scanned_at_ms":1700000000000,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":[],"exclusions":[]},"counts":{"total_seen":0,"in_scope":0,"covered":0,"unassociated_wild":0,"stale_references":0,"explicit_exclusions":0,"multi_feature_files":0,"orphan_features":0,"invalid_relations":0},"unassociated_files":[],"stale_references":[],"excluded_files":[],"bidirectional_index":{"feature_to_files":{},"file_to_features":{}},"consistency":{"orphan_features":[],"dangling_relations":[],"self_links":[],"cycle_errors":[],"duplicate_feature_ids":[],"invalid_paths":[]}},"features":[]}\n' "$seen_root" "$seen_registry" > "$out_file"
+  # The binding digest is the SHA-256 of the exact registry bytes the real
+  # scan would have read (the path is relative to the feature root cwd).
+  reg_sha=$(sha256sum -- "$seen_registry" | cut -d' ' -f1)
+  printf '{"root":"%s","registry_path":"%s","registry_writable":false,"read_only_reason":"precomputed snapshot","report":{"schema_version":1,"scanned_at_ms":1700000000000,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":[],"exclusions":[]},"counts":{"total_seen":2,"in_scope":2,"covered":2,"unassociated_wild":0,"stale_references":0,"explicit_exclusions":0,"multi_feature_files":0,"orphan_features":0,"invalid_relations":0},"unassociated_files":[],"stale_references":[],"excluded_files":[],"bidirectional_index":{"feature_to_files":{"cap-a":["crates/a/src/lib.rs"],"cap-b":["web/b.ts"]},"file_to_features":{"crates/a/src/lib.rs":["cap-a"],"web/b.ts":["cap-b"]}},"consistency":{"orphan_features":[],"dangling_relations":[],"self_links":[],"cycle_errors":[],"duplicate_feature_ids":[],"invalid_paths":[]}},"features":[{"id":"cap-a","title":"A","kind":"capability","parent":null,"summary":"","status_note":null,"file_count":1,"relations":[],"provenance":{}},{"id":"cap-b","title":"B","kind":"capability","parent":null,"summary":"","status_note":null,"file_count":1,"relations":[],"provenance":{}}],"snapshot_head":"%s","registry_sha256":"%s"}\n' \
+    "$seen_root" "$seen_registry" "$fake_head" "$reg_sha" > "$out_file"
   exit 0
 fi
 # `features landings` as the real one answers: FAKE_LANDINGS=shallow refuses
@@ -229,10 +234,12 @@ fi
 if [ "${1-}" = "features" ] && [ "${2-}" = "landings" ]; then
   shift 2
   out_file=""
+  seen_registry=""
   args=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --out) out_file=$2; shift 2 ;;
+      --registry) seen_registry=$2; args="$args --registry $2"; shift 2 ;;
       *) args="$args $1"; shift ;;
     esac
   done
@@ -240,9 +247,11 @@ if [ "${1-}" = "features" ] && [ "${2-}" = "landings" ]; then
   case "${FAKE_LANDINGS-}" in
     shallow) echo "features landings: . is a shallow clone" >&2; exit 1 ;;
     bad) printf '{"schema_version":1,"head":"%s","cards":{"cap-a":[{"sha":"%s","at_ms":1,"pr":0}]}}\n' \
-      "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" > "$out_file" ;;
-    *) printf '{"schema_version":1,"head":"%s","cards":{"cap-a":[{"sha":"%s","at_ms":1700000000000,"pr":304}],"cap-b":[]}}\n' \
-      "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" > "$out_file" ;;
+      "$fake_head" "$(printf 'b%.0s' {1..40})" > "$out_file" ;;
+    *)
+      reg_sha=$(sha256sum -- "$seen_registry" | cut -d' ' -f1)
+      printf '{"schema_version":1,"head":"%s","registry_sha256":"%s","deliverables":{"cap-a":["crates/a/src/lib.rs"],"cap-b":["web/b.ts"]},"cards":{"cap-a":[{"sha":"%s","at_ms":1700000000000,"pr":304}],"cap-b":[]}}\n' \
+        "$fake_head" "$reg_sha" "$(printf 'b%.0s' {1..40})" > "$out_file" ;;
   esac
   printf 'landings in %s:%s\n' "$PWD" "$args" >> "${FAKE_LOG:-/dev/null}"
   exit 0
@@ -253,7 +262,12 @@ EOF
 chmod 0755 "$cp_bins/spawn"
 make_bin "$cp_bins/spawn-node-gateway" v3-gw
 make_bin "$cp_bins/spawn-hc" v3-hc
-printf '{"schema_version":1,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":[],"exclusions":[]},"features":[]}\n' > "$cp_repo/docs/feature-map/registry.json"
+cat > "$cp_repo/docs/feature-map/registry.json" <<'EOF'
+{"schema_version":1,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":["tracked-source","docs"],"exclusions":[]},"features":[
+{"id":"cap-a","title":"A","kind":"capability","parent":null,"summary":"","files":["crates/a/src/lib.rs"],"relations":[],"provenance":{}},
+{"id":"cap-b","title":"B","kind":"capability","parent":null,"summary":"","files":["web/b.ts"],"relations":[],"provenance":{}}
+]}
+EOF
 
 out_cp="$root/out-control-plane"
 export FAKE_LOG="$root/fake-spawn.log"
@@ -271,6 +285,18 @@ check "control-plane: JSON artifacts are non-empty and non-executable 0644" \
 check "control-plane: feature-coverage.json uses portable relative root and registry paths" \
   'grep -q "\"root\":\"\\.\"" "$out_cp/feature-coverage.json" && grep -q "\"registry_path\":\"docs/feature-map/registry.json\"" "$out_cp/feature-coverage.json"'
 check "control-plane: SHA256SUMS verifies cleanly" '(cd "$out_cp" && sha256sum -c SHA256SUMS >/dev/null 2>&1)'
+check "control-plane: coverage binds head a*40 and the exact registry sha" \
+  'jq -e --arg regsha "$(sum "$cp_repo/docs/feature-map/registry.json")" \
+     ".snapshot_head == \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" and .registry_sha256 == \$regsha" \
+     "$out_cp/feature-coverage.json" >/dev/null'
+check "control-plane: landings carry the same sha and canonical deliverables" \
+  'jq -e --arg regsha "$(sum "$cp_repo/docs/feature-map/registry.json")" \
+     ".head == \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" and .registry_sha256 == \$regsha
+      and .deliverables == {\"cap-a\":[\"crates/a/src/lib.rs\"],\"cap-b\":[\"web/b.ts\"]}
+      and (.deliverables | keys) == (.cards | keys)" \
+     "$out_cp/feature-landings.json" >/dev/null'
+check "control-plane: the three artifacts share the card id sets" \
+  '[ "$(jq -r ".features[].id" "$out_cp/feature-coverage.json" | LC_ALL=C sort)" = "$(jq -r ".features[].id" "$out_cp/registry.json" | LC_ALL=C sort)" ] && [ "$(jq -r ".features[].id" "$out_cp/registry.json" | LC_ALL=C sort)" = "$(jq -r ".cards | keys[]" "$out_cp/feature-landings.json" | LC_ALL=C sort)" ] && [ "$(jq -r ".cards | keys[]" "$out_cp/feature-landings.json" | LC_ALL=C sort)" = "$(jq -r ".deliverables | keys[]" "$out_cp/feature-landings.json" | LC_ALL=C sort)" ]'
 
 # The landings are main's history: a shallow clone, or a file of another shape, is no release.
 FAKE_LANDINGS=shallow refused "control-plane landings from a shallow clone" 1 \
@@ -295,11 +321,16 @@ check "control-plane external registry: landings read the same registry" \
 # Prebuilt coverage snapshot cross-compile path without running $bin_dir/spawn.
 out_cp_pre="$root/out-control-plane-prebuilt"
 printf '#!/bin/sh\necho "should not execute target binary" >&2; exit 99\n' > "$cp_bins/spawn-cross"
-cat > "$root/pre-cov.json" <<'EOF'
-{"root":".","registry_path":"docs/feature-map/registry.json","registry_writable":false,"read_only_reason":"precomputed","report":{"schema_version":1,"scanned_at_ms":1700000000000,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":[],"exclusions":[]},"counts":{"total_seen":0,"in_scope":0,"covered":0,"unassociated_wild":0,"stale_references":0,"explicit_exclusions":0,"multi_feature_files":0,"orphan_features":0,"invalid_relations":0},"unassociated_files":[],"stale_references":[],"excluded_files":[],"bidirectional_index":{"feature_to_files":{},"file_to_features":{}},"consistency":{"orphan_features":[],"dangling_relations":[],"self_links":[],"cycle_errors":[],"duplicate_feature_ids":[],"invalid_paths":[]}},"features":[]}
+# A matching realistic prebuilt triple: the same cap-a/cap-b registry the
+# section-8 fake builds from, one head (a*40) and the registry's real
+# SHA-256 in both JSON artifacts, with canonical deliverables.
+pre_head=$(printf 'a%.0s' {1..40})
+pre_reg_sha=$(sum "$cp_repo/docs/feature-map/registry.json")
+cat > "$root/pre-cov.json" <<EOF
+{"root":".","registry_path":"docs/feature-map/registry.json","registry_writable":false,"read_only_reason":"precomputed","report":{"schema_version":1,"scanned_at_ms":1700000000000,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":[],"exclusions":[]},"counts":{"total_seen":2,"in_scope":2,"covered":2,"unassociated_wild":0,"stale_references":0,"explicit_exclusions":0,"multi_feature_files":0,"orphan_features":0,"invalid_relations":0},"unassociated_files":[],"stale_references":[],"excluded_files":[],"bidirectional_index":{"feature_to_files":{"cap-a":["crates/a/src/lib.rs"],"cap-b":["web/b.ts"]},"file_to_features":{"crates/a/src/lib.rs":["cap-a"],"web/b.ts":["cap-b"]}},"consistency":{"orphan_features":[],"dangling_relations":[],"self_links":[],"cycle_errors":[],"duplicate_feature_ids":[],"invalid_paths":[]}},"features":[{"id":"cap-a","title":"A","kind":"capability","parent":null,"summary":"","status_note":null,"file_count":1,"relations":[],"provenance":{}},{"id":"cap-b","title":"B","kind":"capability","parent":null,"summary":"","status_note":null,"file_count":1,"relations":[],"provenance":{}}],"snapshot_head":"$pre_head","registry_sha256":"$pre_reg_sha"}
 EOF
-printf '{"schema_version":1,"head":"%s","cards":{"cap-a":[{"sha":"%s","at_ms":1700000000000,"pr":304},{"sha":"%s","at_ms":1690000000000,"pr":null}],"cap-b":[]}}\n' \
-  "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" "$(printf 'e%.0s' {1..64})" > "$root/pre-landings.json"
+printf '{"schema_version":1,"head":"%s","registry_sha256":"%s","deliverables":{"cap-a":["crates/a/src/lib.rs"],"cap-b":["web/b.ts"]},"cards":{"cap-a":[{"sha":"%s","at_ms":1700000000000,"pr":304},{"sha":"%s","at_ms":1690000000000,"pr":null}],"cap-b":[]}}\n' \
+  "$pre_head" "$pre_reg_sha" "$(printf 'b%.0s' {1..40})" "$(printf 'e%.0s' {1..64})" > "$root/pre-landings.json"
 pre_landings=(--feature-landings "$root/pre-landings.json")
 run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
   --feature-coverage "$root/pre-cov.json" --feature-registry "$cp_repo/docs/feature-map/registry.json" \
@@ -349,6 +380,35 @@ chmod 0755 "$root/cp-no-gw/spawn"
 refused "control-plane missing spawn-node-gateway" 1 --mode control-plane --bin-dir "$root/cp-no-gw" --web-dir "$web" --feature-root "$cp_repo"
 : > "$root/empty-cov.json"
 refused "control-plane empty coverage file" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-coverage "$root/empty-cov.json" --feature-registry "$cp_repo/docs/feature-map/registry.json" "${pre_landings[@]}"
+
+# 9. R2 cross-artifact binding negatives: every tampered triple is refused
+# with rc=1, no SHA256SUMS/final JSON published, and the specific reason is
+# in the captured output. Each case gets its own --out-dir.
+bind_neg() { # <label> <coverage.json> <landings.json> <grep needle>
+  local label=$1 cov=$2 land=$3 needle=$4
+  local dir="$root/bind-neg-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '_')-$pass-$fail"
+  run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
+    --feature-coverage "$cov" --feature-registry "$cp_repo/docs/feature-map/registry.json" \
+    --feature-landings "$land" --out-dir "$dir"
+  check "binding negative: $label (rc=1, nothing published, reason named)" \
+    '[ "$rc" = 1 ] && [ ! -e "'"$dir"'/SHA256SUMS" ] && [ ! -e "'"$dir"'/feature-coverage.json" ] && [ ! -e "'"$dir"'/feature-landings.json" ] && grep -qF "'"$needle"'" <<<"$out"'
+}
+jq -c '.snapshot_head = ("f" * 40)' "$root/pre-cov.json" > "$root/bind-cov-head.json"
+bind_neg "coverage head differs" "$root/bind-cov-head.json" "$root/pre-landings.json" "snapshot_head"
+jq -c '.registry_sha256 = ("1" * 64)' "$root/pre-cov.json" > "$root/bind-cov-sha.json"
+bind_neg "coverage registry sha mismatch" "$root/bind-cov-sha.json" "$root/pre-landings.json" "registry_sha256"
+jq -c '.registry_sha256 = ("0" * 64)' "$root/pre-landings.json" > "$root/bind-land-sha.json"
+bind_neg "landings registry sha mismatch" "$root/pre-cov.json" "$root/bind-land-sha.json" "registry_sha256"
+jq -c '.features = []' "$root/pre-cov.json" > "$root/bind-cov-nocards.json"
+bind_neg "zero-feature coverage vs two-card landings" "$root/bind-cov-nocards.json" "$root/pre-landings.json" "card id sets"
+jq -c '.deliverables["cap-a"] = ["crates/tampered.rs"]' "$root/pre-landings.json" > "$root/bind-land-deliv.json"
+bind_neg "tampered deliverables set" "$root/pre-cov.json" "$root/bind-land-deliv.json" "deliverables do not match"
+jq -c '.deliverables["cap-a"] = ["z.rs", "a.rs"]' "$root/pre-landings.json" > "$root/bind-land-unsorted.json"
+bind_neg "unsorted deliverables refused by schema" "$root/pre-cov.json" "$root/bind-land-unsorted.json" "feature-landings.json failed schema validation"
+jq -c '.deliverables["cap-a"] = ["/etc/passwd"]' "$root/pre-landings.json" > "$root/bind-land-abs.json"
+bind_neg "absolute deliverable path refused by schema" "$root/pre-cov.json" "$root/bind-land-abs.json" "feature-landings.json failed schema validation"
+jq -c '.deliverables["cap-a"] = ["../escape.rs"]' "$root/pre-landings.json" > "$root/bind-land-dotdot.json"
+bind_neg "parent-segment deliverable path refused by schema" "$root/pre-cov.json" "$root/bind-land-dotdot.json" "feature-landings.json failed schema validation"
 
 # Native deploy/self-upgrade.sh compatibility check (SHA256SUMS + current/{feature-coverage,registry}.json + unit drop-ins).
 upgrade_sh="$here/../deploy/self-upgrade.sh"

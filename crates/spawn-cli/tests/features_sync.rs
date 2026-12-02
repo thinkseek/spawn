@@ -625,6 +625,7 @@ const LANDINGS_REGISTRY: &str = r#"{
 /// 0644, or prints it; it refuses a stray argument, a flag without its path
 /// and a shallow clone, whose history is cut short.
 #[test]
+#[allow(clippy::too_many_lines)] // one real-git fixture: bound triple, exact JSON, shallow refusal
 fn landings_lists_each_cards_first_parent_commits_and_refuses_a_shallow_clone() {
     let project = Project::new(
         "landings",
@@ -670,11 +671,30 @@ fn landings_lists_each_cards_first_parent_commits_and_refuses_a_shallow_clone() 
     let payload: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&out_file).expect("read landings"))
             .expect("parse landings json");
+    // The binding digest is the SHA-256 of the exact registry bytes the
+    // command read (the fixture is written verbatim from this constant).
+    let registry_sha256 = {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let digest = Sha256::digest(LANDINGS_REGISTRY.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    };
     assert_eq!(
         payload,
         serde_json::json!({
             "schema_version": 1,
             "head": second,
+            "registry_sha256": registry_sha256,
+            // cap-a names a code file and a doc: the canonical set keeps the
+            // non-doc deliverable only; cap-never has its code file.
+            "deliverables": {
+                "cap-a": ["crates/a/src/lib.rs"],
+                "cap-never": ["crates/never/src/lib.rs"],
+            },
             "cards": {
                 // The doc-only commit (#11) touched no deliverable file of cap-a.
                 "cap-a": [
