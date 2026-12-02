@@ -195,6 +195,7 @@ use serde_json::{Value, json};
 use spawn_core::command::NamedKey;
 use spawn_core::event::{GlobalPosition, SessionSeq};
 use spawn_core::id::{IdempotencyKey, SessionId};
+use spawn_core::server_error::{self, Service as ServerErrorService};
 use tiny_http::{Header, Method, Request, Response};
 
 use spawn_core::id::{TerminalName, WorkspaceId};
@@ -891,7 +892,7 @@ fn serve_requests_with_queue(
         queue_cap,
         "serve-request",
         move |request: Request| {
-            if let Err(error) = handle(request, &handler) {
+            if let Err(error) = handle_captured(request, &handler) {
                 eprintln!("serve: {error}");
             }
         },
@@ -907,6 +908,10 @@ fn serve_requests_with_queue(
                 return error;
             }
         };
+        // Attribute any error or panic on the receive thread (the 503
+        // admission answers below) to this request's route; `handle` refines
+        // it to the canonical path once rewriting is known.
+        server_error::set_current_route(Some(request.url()));
         // Whose request it is comes before any admission: one that did not
         // come through the listener takes no worker, no place in the queue
         // and no stream slot, and is told so (403) even with every one of
@@ -935,7 +940,7 @@ fn serve_requests_with_queue(
                 .name("serve-stream".to_string())
                 .spawn(move || {
                     let _slot = slot;
-                    if let Err(error) = handle(request, &shared) {
+                    if let Err(error) = handle_captured(request, &shared) {
                         eprintln!("serve: {error}");
                     }
                 });
@@ -2099,6 +2104,30 @@ fn handle_api_request(
     Ok(Some(request))
 }
 
+/// Run one request through [`handle`] at a panic boundary (issue #444).
+///
+/// A panic in the handler is recorded as a redacted `server_error` spool
+/// record with status 500 and the route attributed on this thread; the
+/// panic hook has already stored its message and site in the core's
+/// thread-local note. The `Request` owned by the unwinding closure is
+/// dropped unanswered, and tiny_http answers that drop with 500, so the
+/// connection still gets a safe response and the worker thread survives.
+/// The boundary never returns an error for a caught panic.
+fn handle_captured(request: Request, shared: &Arc<Shared>) -> Result<(), String> {
+    server_error::set_current_route(Some(request.url()));
+    let route = server_error::current_route().unwrap_or_else(|| "/".to_owned());
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(request, shared)));
+    match outcome {
+        Ok(result) => result,
+        Err(payload) => {
+            server_error::capture_panic(ServerErrorService::SpawnServe, &route, &*payload);
+            eprintln!("serve: request handler panicked; recorded a redacted server_error");
+            Ok(())
+        }
+    }
+}
+
 fn handle(request: Request, shared: &Shared) -> Result<(), String> {
     // The receive loop refuses a request with no client before it admits
     // any (`serve_requests_with_queue`). One found here had a client then
@@ -2122,6 +2151,9 @@ fn handle(request: Request, shared: &Shared) -> Result<(), String> {
     let path = rewritten
         .as_ref()
         .map_or(path, |(successor, _)| successor.as_str());
+    // Refine the thread-local route attribution to the canonical path so
+    // legacy aliases and their successors fold to one fingerprint.
+    server_error::set_current_route(Some(path));
     let request = if path.starts_with("/api/") {
         let Some(request) = handle_api_request(request, path, query, shared)? else {
             return Ok(());
@@ -4302,6 +4334,19 @@ pub(super) fn no_referrer() -> Header {
 }
 
 fn json_response(status: u16, body: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
+    // Issue #444: every JSON error at status >= 500 is a server error worth
+    // aggregating. The route is the thread-local attribution set at the
+    // request boundary (canonical path inside `handle`, raw URL on the
+    // receive thread's admission 503s); the core helper redacts the summary
+    // and computes the stable fingerprint.
+    if status >= 500 {
+        let summary = body
+            .get("error")
+            .and_then(Value::as_str)
+            .map_or_else(|| body.to_string(), str::to_owned);
+        let route = server_error::current_route().unwrap_or_else(|| "/".to_owned());
+        server_error::capture_http(ServerErrorService::SpawnServe, &route, status, &summary);
+    }
     let header = Header::from_bytes("Content-Type", "application/json; charset=utf-8")
         .expect("static header is valid");
     let response = Response::from_string(body.to_string())
@@ -16446,5 +16491,165 @@ mod tests {
             assert_eq!(status, 401, "{path}: {head}");
             assert!(head.contains("Max-Age=0"), "{path}: cleared: {head}");
         }
+    }
+
+    /// Serializes the #444 serve hook test against other tests touching the
+    /// process-global server-error sink.
+    static PR444_SERVE_SERVER_ERROR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Unique temp spool for the #444 serve hook test; on drop it
+    /// uninstalls the global sink and removes the active file plus its
+    /// rotation backup.
+    struct Pr444ServeSpool {
+        path: std::path::PathBuf,
+        backup: std::path::PathBuf,
+    }
+
+    impl Pr444ServeSpool {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "serve-server-error-hook-{tag}-{}-{nanos}.jsonl",
+                std::process::id()
+            ));
+            let backup = std::path::PathBuf::from(format!("{}.1", path.display()));
+            Self { path, backup }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for Pr444ServeSpool {
+        fn drop(&mut self) {
+            spawn_core::server_error::uninstall();
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(&self.backup);
+        }
+    }
+
+    /// Issue #444: the serve capture hooks route every >=500 JSON response
+    /// (`json_response`) and every >=500 board answer (`answers::respond`)
+    /// through the shared redacted spool, while 4xx records nothing. The
+    /// process-global sink is shared with the whole test binary, so this test
+    /// holds a serial lock and installs a unique temp spool it removes.
+    #[test]
+    #[allow(clippy::too_many_lines)] // json + board-answer phases and route/redaction assertions
+    fn server_error_hooks_record_redacted_records() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        use spawn_core::server_error::{self, Service, Spool};
+
+        let _lock = PR444_SERVE_SERVER_ERROR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = Pr444ServeSpool::new("hook");
+        server_error::install(Spool::new(tmp.path().to_path_buf()));
+        server_error::install_panic_hook();
+
+        // 1. `json_response` at 500 captures the redacted error under the
+        // thread-local canonical route (query stripped by the core helper).
+        server_error::set_current_route(Some("/__pr444_json__?token=plaintext-query"));
+        let secret_dsn = "postgres://spawn:hunter2secret@db:5432/spawn";
+        let _json_response = super::json_response(
+            500,
+            &json!({ "error": format!("database failed: {secret_dsn}") }),
+        );
+
+        // A 400 JSON response must not capture.
+        server_error::set_current_route(Some("/__pr444_400__"));
+        let _ = super::json_response(400, &json!({ "error": "bad request" }));
+
+        // 2. `answers::respond` sends a 500 board Answer through the real
+        // tiny_http path and captures its `error` body on the server thread
+        // (where the route TLS is unset, so the request URL is used).
+        let answer = super::answers::Answer {
+            status: 500,
+            body: json!({
+                "error": "board read failed for session 123e4567-e89b-12d3-a456-426614174000"
+            })
+            .to_string(),
+            etag: None,
+        };
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind test server");
+        let port = server.server_addr().to_ip().expect("ip").port();
+        let server_thread = std::thread::spawn(move || {
+            let request = server.recv().expect("recv");
+            super::answers::respond(request, &answer, None).expect("respond");
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        client
+            .write_all(
+                b"GET /__pr444_answer__ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .expect("write");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown write");
+        let mut response_bytes = Vec::new();
+        client
+            .read_to_end(&mut response_bytes)
+            .expect("read response");
+        let response_text = String::from_utf8_lossy(&response_bytes);
+        assert!(
+            response_text.starts_with("HTTP/1.1 500"),
+            "the board answer is still a 500: {response_text:?}"
+        );
+        server_thread.join().expect("answer thread");
+
+        // 3. The spool holds the two >=500 shapes from this test's unique
+        // routes; the 400 route is absent. Concurrent unrelated tests may
+        // append other routes while the global sink is installed, so assert
+        // by our route keys rather than a total count.
+        let records = server_error::read_records(tmp.path()).expect("spool records readable");
+        let json_record = records
+            .iter()
+            .find(|record| record.route == "/__pr444_json__")
+            .expect("the json_response 500 produced a record");
+        assert_eq!(json_record.service, Service::SpawnServe);
+        assert_eq!(json_record.status, 500);
+        assert!(
+            json_record.summary.contains("[redacted]"),
+            "the DSN password is redacted: {}",
+            json_record.summary
+        );
+        assert!(
+            !json_record.summary.contains("hunter2secret"),
+            "the secret never reaches the spool: {}",
+            json_record.summary
+        );
+        assert!(
+            !json_record.route.contains("token="),
+            "the query string is stripped from the route: {}",
+            json_record.route
+        );
+        assert_eq!(json_record.fingerprint.len(), 16);
+
+        let answer_record = records
+            .iter()
+            .find(|record| record.route == "/__pr444_answer__")
+            .expect("the answers::respond 500 produced a record");
+        assert_eq!(answer_record.service, Service::SpawnServe);
+        assert_eq!(answer_record.status, 500);
+        assert!(
+            answer_record.summary.contains("board read failed"),
+            "the answer error summary is captured: {}",
+            answer_record.summary
+        );
+        assert_ne!(
+            answer_record.fingerprint, json_record.fingerprint,
+            "distinct routes/summaries get distinct fingerprints"
+        );
+
+        assert!(
+            records
+                .iter()
+                .all(|record| record.route != "/__pr444_400__"),
+            "a 400 response is not captured: {records:?}"
+        );
     }
 }

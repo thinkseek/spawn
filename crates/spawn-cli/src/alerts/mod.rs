@@ -115,6 +115,22 @@
 //!   resize`, stamped within the day; clears at the first `database system
 //!   is ready to accept connections` line after it, or after
 //!   `SPAWN_ALERT_PG_QUIET_SECS` (default 900) with no such line.
+//! - `server_error`, `serve` or `node-gateway`, key
+//!   `server_error:<service>:<fingerprint>` (issue #444,
+//!   alerts/server_errors.rs): the redacted JSONL spool
+//!   (`SPAWN_SERVER_ERRORS_LOG`, default
+//!   `~/.local/share/spawn-rsi/server-errors.jsonl`) the two serving
+//!   binaries append every HTTP `>= 500` response and every caught request
+//!   panic to, each summary already passed through `spawn_core::redact` and
+//!   each fingerprint normalizing UUIDs, timestamps, hex and digit runs.
+//!   Records aggregate by the stable key: one Fire per shape the store has
+//!   never held, then `alert.updated` as the count/first/last/route/sample/
+//!   build SHA grow. Clears after `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS`
+//!   (default 1800) with no new record of the shape, or when the service's
+//!   newest spool build SHA is newer than the shape's own build and its
+//!   newest record postdates the shape's last occurrence (a clean redeploy).
+//!   The stable key fires once per database lifetime; a recurrence after a
+//!   clear stays in the spool and the alert history.
 //! - `source_away`, `mission #<id>`, key `source_away:<mission>:<reading
 //!   ms>`, evidence its `source`: at two readings in a row, a source of an
 //!   open or active mission that is a path on this host (absolute) is not a
@@ -408,6 +424,7 @@ mod parked;
 mod postgres_log;
 mod record;
 mod scrub;
+mod server_errors;
 mod settings;
 mod sources;
 mod start;

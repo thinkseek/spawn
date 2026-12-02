@@ -289,9 +289,43 @@ fn reason(status: u16) -> &'static str {
         413 => "Content Too Large",
         416 => "Range Not Satisfiable",
         429 => "Too Many Requests",
+        500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Status",
     }
+}
+
+/// Record a gateway response at status `>= 500` into the shared redacted
+/// server-error spool (issue #444). JSON error bodies carry an `error` word
+/// (the admin and ledger handlers all use `{"error": ...}`); any other byte
+/// body is used lossily as the summary, and a streamed file body gets a
+/// bounded placeholder. The core helper always redacts and bounds the
+/// summary and computes the stable fingerprint; spool failures are swallowed.
+fn capture_gateway_response(target: &str, response: &Response) {
+    if response.status < 500 {
+        return;
+    }
+    let summary = match &response.body {
+        Body::Bytes(bytes) => {
+            let text = String::from_utf8_lossy(bytes);
+            serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| text.into_owned())
+        }
+        Body::File { .. } => format!("streaming response with status {}", response.status),
+    };
+    spawn_core::server_error::capture_http(
+        spawn_core::server_error::Service::SpawnNodeGateway,
+        target,
+        response.status,
+        &summary,
+    );
 }
 
 /// What a worker does with requests. Each worker thread owns one (its own
@@ -482,6 +516,15 @@ where
 
 fn write_overload_503(mut stream: TcpStream) {
     const BODY: &[u8] = b"{\"error\":\"service unavailable\"}";
+    // Issue #444: the backlog is full before any request head is read, so
+    // there is no route to attribute; the root route and a stable summary
+    // still fold every overload rejection into one alert shape.
+    spawn_core::server_error::capture_http(
+        spawn_core::server_error::Service::SpawnNodeGateway,
+        "/",
+        503,
+        "busy: gateway worker backlog full",
+    );
     let head = format!(
         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         BODY.len()
@@ -649,7 +692,34 @@ fn connection<H: Handler>(
             writer: &mut writer,
             continue_pending: expect_continue,
         };
-        let response = handler.handle(&mut request);
+        // Issue #444: the central gateway request boundary. A panic in any
+        // handler is caught, recorded as a redacted 500 `server_error` and
+        // answered with a safe JSON 500 so the connection worker survives;
+        // ordinary >=500 responses are captured from their error body.
+        let target = request.target.clone();
+        spawn_core::server_error::set_current_route(Some(&target));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handler.handle(&mut request)
+        }));
+        let (response, panicked) = match caught {
+            Ok(response) => (response, false),
+            Err(payload) => {
+                spawn_core::server_error::capture_panic(
+                    spawn_core::server_error::Service::SpawnNodeGateway,
+                    &target,
+                    &*payload,
+                );
+                eprintln!("spawn-node-gateway: handler panicked on {target}; answered 500");
+                (
+                    Response::bytes(500, br#"{"error":"internal server error"}"#.to_vec())
+                        .header("Content-Type", "application/json"),
+                    true,
+                )
+            }
+        };
+        if !panicked {
+            capture_gateway_response(&target, &response);
+        }
         // A body not read to its end (or a request not framed by one
         // Content-Length) leaves the stream where the next request cannot
         // be found: the connection ends with this answer.
@@ -1404,5 +1474,189 @@ mod tests {
         let late = Stop::default();
         late.ask(Instant::now());
         assert!(!late.waits(true), "past the deadline nothing is waited for");
+    }
+
+    /// Serializes the #444 gateway boundary test against any other test
+    /// touching the process-global server-error sink.
+    static PR444_SERVER_ERROR_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Unique temp spool for the #444 gateway boundary test; on drop it
+    /// uninstalls the global sink and removes the active file plus its
+    /// rotation backup.
+    struct Pr444BoundarySpool {
+        path: std::path::PathBuf,
+        backup: std::path::PathBuf,
+    }
+
+    impl Pr444BoundarySpool {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "gateway-server-error-boundary-{tag}-{}-{nanos}.jsonl",
+                std::process::id()
+            ));
+            let backup = std::path::PathBuf::from(format!("{}.1", path.display()));
+            Self { path, backup }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for Pr444BoundarySpool {
+        fn drop(&mut self) {
+            spawn_core::server_error::uninstall();
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(&self.backup);
+        }
+    }
+
+    /// Minimal [`Handler`] exercising the #444 boundary's panic, 5xx and
+    /// 200 arms.
+    struct Pr444BoundaryMock;
+
+    impl Handler for Pr444BoundaryMock {
+        fn handle(&mut self, request: &mut Request<'_>) -> Response {
+            match request.target.as_str() {
+                "/__pr444_panic__" => panic!("boundary mock panic detail panicky-xyz"),
+                "/__pr444_500__" => Response::bytes(
+                    500,
+                    br#"{"error":"upstream failed: postgres://u:hunter2gw@db:5432/fleet"}"#
+                        .to_vec(),
+                )
+                .header("Content-Type", "application/json"),
+                "/__pr444_200__" => Response::bytes(200, b"ok".to_vec()),
+                _ => Response::bytes(404, b"not found".to_vec()),
+            }
+        }
+
+        fn malformed(&mut self, _peer: IpAddr) -> Response {
+            Response::bytes(400, Vec::new())
+        }
+    }
+
+    /// Drive one raw request through the central [`connection`] boundary
+    /// with the #444 mock on a fresh loopback connection; returns the raw
+    /// HTTP answer text.
+    fn pr444_boundary_one_request(raw: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let (stream, _) = listener.accept().expect("accept");
+        let stop = Arc::new(Stop::default());
+        let serving = std::thread::spawn(move || {
+            let _ = connection(stream, &mut Pr444BoundaryMock, Timeouts::default(), &stop);
+        });
+        let mut client = client;
+        client.write_all(raw.as_bytes()).expect("write request");
+        let answer = answered(&mut client);
+        serving.join().expect("connection thread finishes");
+        answer
+    }
+
+    /// Issue #444: the central connection boundary turns a handler panic
+    /// into a safe HTTP 500 and a redacted `server_error` spool record, and
+    /// captures ordinary >=500 JSON responses; a 200 records nothing. The
+    /// process-global sink is shared with the whole test binary, so this
+    /// test holds a serial lock and uses a unique temp spool it removes.
+    #[test]
+    #[allow(clippy::too_many_lines)] // three boundary arms plus redaction and site assertions
+    fn server_error_boundary_captures_panics_and_5xx() {
+        use spawn_core::server_error::{self, Service, Spool};
+
+        let _lock = PR444_SERVER_ERROR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = Pr444BoundarySpool::new("boundary");
+        server_error::install(Spool::new(tmp.path().to_path_buf()));
+        server_error::install_panic_hook();
+
+        // One fresh connection per request via the module-level helper;
+        // `Connection: close` with an empty framed body lets `connection`
+        // return right after the answer.
+        let panic_answer = pr444_boundary_one_request(
+            "GET /__pr444_panic__ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            panic_answer.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+            "a panic must become a safe 500 with the reason phrase: {panic_answer:?}"
+        );
+        assert!(
+            panic_answer.contains(r#"{"error":"internal server error"}"#),
+            "the client gets the generic safe body: {panic_answer:?}"
+        );
+        assert!(
+            !panic_answer.contains("panicky-xyz"),
+            "the panic detail must never reach the client: {panic_answer:?}"
+        );
+
+        let five_hundred = pr444_boundary_one_request(
+            "GET /__pr444_500__ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            five_hundred.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+            "{five_hundred:?}"
+        );
+        assert!(
+            five_hundred.contains("hunter2gw"),
+            "the handler's own error body is still sent to the client"
+        );
+
+        let ok_answer = pr444_boundary_one_request(
+            "GET /__pr444_200__ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            ok_answer.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{ok_answer:?}"
+        );
+
+        let records = server_error::read_records(tmp.path()).expect("spool records readable");
+        let panic_record = records
+            .iter()
+            .find(|record| record.route == "/__pr444_panic__")
+            .expect("the panic produced a spool record");
+        assert_eq!(panic_record.service, Service::SpawnNodeGateway);
+        assert_eq!(panic_record.status, 500);
+        assert!(
+            panic_record.summary.contains("panic:") && panic_record.summary.contains("panicky-xyz"),
+            "the panic summary carries the message: {}",
+            panic_record.summary
+        );
+        assert!(
+            panic_record.summary.contains("http.rs:"),
+            "the panic site is attached: {}",
+            panic_record.summary
+        );
+        assert_eq!(panic_record.fingerprint.len(), 16);
+
+        let error_record = records
+            .iter()
+            .find(|record| record.route == "/__pr444_500__")
+            .expect("the 500 response produced a spool record");
+        assert_eq!(error_record.service, Service::SpawnNodeGateway);
+        assert_eq!(error_record.status, 500);
+        assert!(
+            error_record.summary.contains("[redacted]"),
+            "the DSN password must be redacted: {}",
+            error_record.summary
+        );
+        assert!(
+            !error_record.summary.contains("hunter2gw"),
+            "the secret must never reach the spool: {}",
+            error_record.summary
+        );
+
+        assert!(
+            records
+                .iter()
+                .all(|record| record.route != "/__pr444_200__"),
+            "a 200 response is not captured: {records:?}"
+        );
     }
 }
