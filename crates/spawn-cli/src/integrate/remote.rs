@@ -113,10 +113,12 @@ pub(super) const DEFAULT_QUEUE_WAIT: Duration = Duration::from_secs(30);
 pub(super) const REQUIRED_QUEUE_WAIT: Duration = Duration::from_mins(30);
 
 /// The judging's own flags a grant carries beside [`gate::GATE_ENV`]
-/// (AR-5C §3.1): a red main's check run on the base first, the checks a red
-/// main leaves unsolved for an owner's push, and an owner's own candidate.
-/// The integrator sets them per judging; a node's gate reads them as a
-/// local one does. The head's re-judging never carries the base check.
+/// (AR-5C §3.1): a red row's check run on the base first for a main that
+/// moved, the red-unsolved diff semantics for an owner's push and for a
+/// ready task's probe on a still-red matching main (issue #373), and an
+/// owner's own candidate. The integrator sets them per judging; a node's
+/// gate reads them as a local one does. The head's re-judging never carries
+/// either red flag (the base check or red-unsolved).
 pub(super) const GATE_FLAGS: [&str; 3] = [
     "SPAWN_GATE_BASE_CHECK",
     "SPAWN_GATE_RED_UNSOLVED",

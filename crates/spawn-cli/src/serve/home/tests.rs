@@ -102,6 +102,7 @@ fn v1_node(name: &str) -> spawn_postgres::NodeV1 {
         scratch_total_mb: None,
         ephemeral_ram_budget_bytes: None,
         disks: Vec::new(),
+        upgrade: None,
     }
 }
 
@@ -109,7 +110,7 @@ fn v1_node(name: &str) -> spawn_postgres::NodeV1 {
 /// a node; the merged list `/api/nodes` answers is what the cluster counts.
 #[test]
 fn the_topology_is_single_host_only_with_no_enrolled_worker() {
-    let none = super::super::merge_nodes_with_v1(json!([]), &[], 1_000_000, 0, 30_000);
+    let none = super::super::merge_nodes_with_v1(json!([]), &[], 1_000_000, 0, 30_000, None);
     let cluster = super::fleet::cluster(Some(&none), NOW);
     assert_eq!(cluster.topology, ClusterTopology::SingleHost);
     assert_eq!(cluster.nodes.len(), 1);
@@ -135,6 +136,7 @@ fn the_topology_is_single_host_only_with_no_enrolled_worker() {
         1_000_000,
         0,
         spawn_postgres::DEFAULT_NODE_LOST_MS,
+        None,
     );
     let cluster = super::fleet::cluster(Some(&merged), NOW);
     assert_eq!(
@@ -868,6 +870,7 @@ fn rich_inputs() -> Inputs {
         1_000_000,
         0,
         spawn_postgres::DEFAULT_NODE_LOST_MS,
+        None,
     ));
     let mut board = board();
     board["missions"].as_array_mut().unwrap().push(

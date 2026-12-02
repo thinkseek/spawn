@@ -515,8 +515,11 @@ pub(crate) enum Why {
     /// ran ([`digest::base_disagrees_alerts`], objective 033).
     GateBaseDisagrees,
     /// Main of a source is red on a check: it failed twice on the base with
-    /// the same failing tests, so its gates wait until main moves
-    /// ([`digest::main_red_news`], told once a red).
+    /// the same failing tests. Matching-main task probes now judge candidates
+    /// under RED_UNSOLVED diff semantics (issue #373; a fresh candidate SHA
+    /// bypasses the hourly interval via the red row's `probed_candidates`
+    /// ledger), and the supervisor's charter dispatches a "Make main green"
+    /// repair; the digest tells the red once ([`digest::main_red_news`]).
     MainRed,
     /// Main of a source that was red on a check passes it again
     /// ([`digest::main_red_news`]).
@@ -1067,6 +1070,12 @@ pub(crate) fn read_plan(
     // timer, so an idle loop issues no extra poll statements. A read failure
     // costs this pass its follow-up items only, exactly like the stall and
     // drift reads; `read_plan` stays read-only for `GET /api/attention`.
+    //
+    // Sample the host clock immediately before the ledger read so the
+    // host<->database offset brackets the `spawn_now_ms()` sampled inside
+    // `open_follow_ups`; sampling after row decode and the due-item loop
+    // would fold that transit into the mapped wake offset (R2 P2-4).
+    let follow_up_host_now = now_ms();
     match store.open_follow_ups() {
         Ok((db_now, open)) => {
             for row in follow_up::due(&open, db_now) {
@@ -1081,8 +1090,9 @@ pub(crate) fn read_plan(
             if let Some(at) = follow_up::next_due(&open, db_now) {
                 // The ledger clock is the database's; map its instant onto
                 // this host's clock with the same offset the stall timers use.
-                let on_follow_up_host =
-                    |at: Timestamp| now.saturating_add(at.0.saturating_sub(db_now.0));
+                let on_follow_up_host = |at: Timestamp| {
+                    follow_up_host_now.saturating_add(at.0.saturating_sub(db_now.0))
+                };
                 soon(on_follow_up_host(at));
             }
         }
@@ -1245,6 +1255,13 @@ fn reconcile_told_follow_ups(store: &PostgresStore, rows: &[Facts], lines: &mut 
     if told_tags.is_empty() {
         return;
     }
+    // The told set also carries objective-order, stale-nudge and other tags.
+    // Only a `follow-up-<digits>` tag can reconcile a ledger row, so skip the
+    // open-ledger read entirely when none matches that shape: an idle
+    // supervisor with unrelated tells costs no follow-up query (issue #440).
+    if !told_tags.iter().any(|tag| is_follow_up_told_tag(tag)) {
+        return;
+    }
     let open = match store.open_follow_ups() {
         Ok((_db_now, open)) => open,
         Err(spawn_core::port::StoreError::Rejected(_)) => return,
@@ -1291,6 +1308,17 @@ fn reconcile_told_follow_ups(store: &PostgresStore, rows: &[Facts], lines: &mut 
             )),
         }
     }
+}
+
+/// Whether a supervisor told-tag names a follow-up row: the exact
+/// `follow-up-<digits>` suffix produced by
+/// [`spawn_core::follow_up::FollowUpId::escalation_id`], preceded by the
+/// `"<session_id> "` tag prefix. The last marker is split so a session label
+/// containing the same words cannot confuse the check; an empty or
+/// non-digit id (`follow-up-`, `follow-up-abc`) is rejected.
+fn is_follow_up_told_tag(tag: &str) -> bool {
+    tag.rsplit_once(" follow-up-")
+        .is_some_and(|(_, id)| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// Run one dispatcher step against the store: collect reports from idle
@@ -1356,10 +1384,11 @@ pub(crate) fn step(
     // Resident-written requests from `<workspace>/.spawn/follow-ups/`
     // (#419): collected after the reconciliation and before read_plan so a
     // row inserted this pass is read by the same pass's due sweep. The
-    // collector derives the session from the facts owning each workspace and
-    // settles or retries each file itself.
-    if let Some(root) = root {
-        lines.extend(crate::follow_up_files::collect(store, &rows, root));
+    // collector reuses this pass's workspace mounts (root first, then the
+    // D6 L1 root) and derives the session from the facts owning each
+    // workspace; it settles or retries each file itself.
+    if let Some(mounts) = &mounts {
+        lines.extend(crate::follow_up_files::collect(store, &rows, mounts));
     }
     let Reading {
         rows,

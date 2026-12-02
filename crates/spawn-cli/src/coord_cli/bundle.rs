@@ -1,119 +1,240 @@
 //! A mission's context bundle, folded for one task ([`fold`]): the
 //! mission's goal and invariants, the decisions in force, the leases its
 //! other open tasks hold, and the verified facts its tasks' sealed handoffs
-//! established, at most [`MAX_BUNDLE_FACTS`] of them ([`ranked_facts`]:
-//! open tasks' first, then the newest handoffs', then by digest; how many
-//! were left out is counted, never silent). Written into a contract when
-//! it is planned, and folded again when a move of main makes facts it
-//! cites stale (the dispatcher's `RefreshFacts` note).
+//! established, best first (open tasks' first, then the newest handoffs',
+//! then by digest), at most [`MAX_BUNDLE_FACTS`] of them. Written into a
+//! contract when it is planned, and folded again when a move of main makes
+//! facts it cites stale (the dispatcher's `RefreshFacts` note). It is also
+//! where drift reads a task's facts from (`drift::cited_by`), so a drift
+//! cites only facts the task's bundle names.
+//!
+//! A bundle is a record, so its canonical bytes fit `RECORD_CAP`: it is
+//! filled within that room ([`Room`]), list by list, each list in the order
+//! it keeps its items: the decisions (by digest), then the siblings' leases
+//! (from the oldest task), then the facts (best first). A list stops at the
+//! first item that would not fit, and a list after one cut short gets
+//! nothing, so the lowest-ranked facts go first, then the newest siblings'
+//! leases, then decisions. Every item left out is counted ([`Omitted`]),
+//! and the full lists stay one `spawn mission` or `spawn context show`
+//! away.
+//!
+//! The store reads each list in pages, in that same order and in one
+//! snapshot (`PostgresStore::fold_bundle`): a fold reads no further than it
+//! keeps, and one page more, however large the mission grows.
 //!
 //! The bundle names facts by digest; [`keep`] puts their records in the
 //! context store beside the bundle, so `spawn context show <digest>` and a
 //! worker's context files can serve each one.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use spawn_core::coord::{Canonical, ContextBundle, Fact, Invariant, Sha256, Sibling, fact_digests};
-use spawn_postgres::{MissionHandoff, PostgresStore};
+use serde::Serialize;
+use spawn_core::coord::{
+    Canonical, ContextBundle, Fact, HandoffPacket, Invariant, RECORD_CAP, Sha256, fact_digests,
+};
+use spawn_core::port::StoreError;
+use spawn_postgres::PostgresStore;
 
 use super::cas::ContextCas;
 
 /// Most facts a bundle names: 512 digests are about 38 KiB of its canonical
-/// bytes, well under `RECORD_CAP` (64 KiB) with the rest of the bundle.
+/// bytes, under `RECORD_CAP` (64 KiB) with room for the rest of the bundle.
 pub(crate) const MAX_BUNDLE_FACTS: usize = 512;
 
-/// A bundle, the facts it names by digest, and how many facts the mission
-/// established that it leaves out ([`MAX_BUNDLE_FACTS`]).
+/// Decisions or sibling leases read per page (a lease is at most about
+/// 4 KiB, its path's cap).
+const PAGE: usize = 256;
+
+/// Sealed handoffs read per page (each at most `RECORD_CAP`).
+const HANDOFF_PAGE: usize = 16;
+
+/// What a bundle leaves out of what the mission holds: facts past
+/// [`MAX_BUNDLE_FACTS`] or past `RECORD_CAP`, and siblings' leases and
+/// decisions past `RECORD_CAP`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Omitted {
+    pub(crate) facts: usize,
+    pub(crate) siblings: usize,
+    pub(crate) decisions: usize,
+}
+
+impl Omitted {
+    /// Whether anything was left out.
+    pub(crate) const fn any(&self) -> bool {
+        self.facts + self.siblings + self.decisions > 0
+    }
+
+    /// What was left out, in a few words.
+    pub(crate) fn line(&self) -> String {
+        format!(
+            "{} fact(s), {} sibling lease(s) and {} decision(s) left out",
+            self.facts, self.siblings, self.decisions
+        )
+    }
+}
+
+/// A bundle, the facts it names by digest, and what it leaves out.
 pub(crate) struct Folded {
     pub(crate) bundle: ContextBundle,
     pub(crate) facts: BTreeMap<Sha256, Fact>,
-    pub(crate) omitted_facts: usize,
-}
-
-/// The facts of `sources` (each: whether its task is open, its handoff's
-/// event id, its facts), each once, at most [`MAX_BUNDLE_FACTS`] of them:
-/// a fact ranks by the best handoff that holds it, an open task's before a
-/// closed one's, then the newer handoff first, then by digest. Returns them
-/// by digest and how many were left out.
-pub(crate) fn ranked_facts<'a>(
-    sources: impl IntoIterator<Item = (bool, i64, &'a [Fact])>,
-) -> Result<(BTreeMap<Sha256, Fact>, usize), String> {
-    let mut best: BTreeMap<Sha256, ((bool, Reverse<i64>), &Fact)> = BTreeMap::new();
-    for (open, event, facts) in sources {
-        let rank = (!open, Reverse(event));
-        for fact in facts {
-            let digest = fact.digest().map_err(|error| error.to_string())?;
-            let kept = best.entry(digest).or_insert((rank, fact));
-            if rank < kept.0 {
-                *kept = (rank, fact);
-            }
-        }
-    }
-    let mut order: Vec<_> = best
-        .into_iter()
-        .map(|(digest, (rank, fact))| (rank, digest, fact))
-        .collect();
-    order.sort_unstable_by_key(|&(rank, digest, _)| (rank, digest));
-    let omitted = order.len().saturating_sub(MAX_BUNDLE_FACTS);
-    let facts = order
-        .into_iter()
-        .take(MAX_BUNDLE_FACTS)
-        .map(|(_, digest, fact)| (digest, fact.clone()))
-        .collect();
-    Ok((facts, omitted))
-}
-
-/// [`ranked_facts`] of a mission's latest sealed handoffs.
-pub(crate) fn bounded_facts(
-    handoffs: &[MissionHandoff],
-) -> Result<(BTreeMap<Sha256, Fact>, usize), String> {
-    ranked_facts(
-        handoffs
-            .iter()
-            .map(|handoff| (handoff.open, handoff.event, handoff.packet.facts.as_slice())),
-    )
+    pub(crate) omitted: Omitted,
 }
 
 /// Mission `mission`'s bundle for task `task` (0: one not assigned yet)
 /// under `invariants`. It folds the log through its `through_event`: the
-/// later of the coordination projections' last event and the last sealed
-/// handoff it takes facts from.
+/// later of the coordination projections' last event and the newest of the
+/// mission's latest sealed handoffs.
 pub(crate) fn fold(
     store: &PostgresStore,
     mission: i64,
     task: i64,
     invariants: BTreeSet<Invariant>,
 ) -> Result<Folded, String> {
-    let inputs = store
-        .bundle_inputs(mission, task)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("no mission {mission}"))?;
-    let handoffs = store
-        .mission_handoffs(mission)
-        .map_err(|error| error.to_string())?;
-    let through_event = handoffs
-        .iter()
-        .map(|handoff| handoff.event)
-        .fold(inputs.through_event, i64::max);
-    let (facts, omitted_facts) = bounded_facts(&handoffs)?;
-    let bundle = ContextBundle {
-        mission,
-        through_event,
-        goal: Sha256::of(inputs.mission_text.as_bytes()),
-        invariants,
-        facts: fact_digests(&facts),
-        decisions: inputs.decisions.into_iter().collect(),
-        siblings: inputs
-            .siblings
-            .into_iter()
-            .map(|(task, lease)| Sibling { task, lease })
-            .collect(),
-    };
-    Ok(Folded {
-        bundle,
-        facts,
-        omitted_facts,
+    store.fold_bundle(mission, task, |source| {
+        let mut bundle = ContextBundle {
+            mission,
+            through_event: source.through_event,
+            goal: Sha256::of(source.mission_text.as_bytes()),
+            invariants,
+            facts: BTreeSet::new(),
+            decisions: BTreeSet::new(),
+            siblings: BTreeSet::new(),
+        };
+        let mut room = Room::left_by(&bundle)?;
+        let mut facts = BTreeMap::new();
+        let whole = room.fill(
+            &mut bundle.decisions,
+            pages(PAGE, |at, rows| source.decisions(at, rows)),
+            |digest| digest,
+        )? == Filled::Whole
+            && room.fill(
+                &mut bundle.siblings,
+                pages(PAGE, |at, rows| source.siblings(at, rows)),
+                |sibling| sibling,
+            )? == Filled::Whole;
+        if whole {
+            let ranked = ranked(pages(HANDOFF_PAGE, |at, rows| source.handoffs(at, rows)));
+            room.fill(&mut facts, ranked.take(MAX_BUNDLE_FACTS), |(digest, _)| {
+                digest
+            })?;
+        }
+        bundle.facts = fact_digests(&facts);
+        let totals = source.totals;
+        let omitted = Omitted {
+            facts: totals.facts.saturating_sub(facts.len()),
+            siblings: totals.siblings.saturating_sub(bundle.siblings.len()),
+            decisions: totals.decisions.saturating_sub(bundle.decisions.len()),
+        };
+        Ok(Folded {
+            bundle,
+            facts,
+            omitted,
+        })
+    })
+}
+
+/// Whether a list went into a bundle whole, or was cut where its next item
+/// would not fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filled {
+    Whole,
+    Cut,
+}
+
+/// The bytes a bundle's canonical encoding has left under `RECORD_CAP`.
+struct Room(usize);
+
+impl Room {
+    /// The room `bundle` leaves with its lists still empty; refused when
+    /// that alone is past the cap.
+    fn left_by(bundle: &ContextBundle) -> Result<Self, String> {
+        let used = bundle
+            .encode()
+            .map_err(|error| format!("the bundle without its lists: {error}"))?
+            .len();
+        Ok(Self(RECORD_CAP - used))
+    }
+
+    /// Fill the empty `list` from `items`, which come in the order the
+    /// bundle keeps them, while each fits: the item's JSON as `shown` puts
+    /// it in the bundle, and a comma before all but the list's first.
+    /// `Cut` at the first that does not fit; `Whole` when every one went in.
+    fn fill<T, S: Serialize + ?Sized>(
+        &mut self,
+        list: &mut impl Extend<T>,
+        items: impl Iterator<Item = Result<T, String>>,
+        shown: impl Fn(&T) -> &S,
+    ) -> Result<Filled, String> {
+        for (held, item) in items.enumerate() {
+            let item = item?;
+            let bytes = serde_json::to_vec(shown(&item))
+                .map_err(|error| format!("a bundle item: {error}"))?
+                .len()
+                + usize::from(held > 0);
+            let Some(left) = self.0.checked_sub(bytes) else {
+                return Ok(Filled::Cut);
+            };
+            self.0 = left;
+            list.extend([item]);
+        }
+        Ok(Filled::Whole)
+    }
+}
+
+/// Every row `page(offset, limit)` gives, `size` at a time from the first,
+/// read only as far as they are taken: a page shorter than `size` is the
+/// last.
+pub(super) fn pages<T>(
+    size: usize,
+    mut page: impl FnMut(usize, usize) -> Result<Vec<T>, StoreError>,
+) -> impl Iterator<Item = Result<T, String>> {
+    let mut next = Some(0);
+    let mut rows = Vec::new().into_iter();
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(row) = rows.next() {
+                return Some(Ok(row));
+            }
+            let offset = next?;
+            match page(offset, size) {
+                Ok(read) => {
+                    next = (read.len() == size).then_some(offset + size);
+                    rows = read.into_iter();
+                }
+                Err(error) => {
+                    next = None;
+                    return Some(Err(error.to_string()));
+                }
+            }
+        }
+    })
+}
+
+/// The facts of `handoffs`, which come best first (an open task's before
+/// a closed one's, then the newest), each once: a handoff's facts that no
+/// handoff before it holds, by digest. A fact ranks by the best handoff
+/// that holds it.
+fn ranked(
+    handoffs: impl Iterator<Item = Result<HandoffPacket, String>>,
+) -> impl Iterator<Item = Result<(Sha256, Fact), String>> {
+    let mut seen = BTreeSet::new();
+    handoffs.flat_map(move |handoff| {
+        let fresh = handoff.and_then(|packet| {
+            let mut fresh = BTreeMap::new();
+            for fact in packet.facts {
+                let digest = fact.digest().map_err(|error| error.to_string())?;
+                if !seen.contains(&digest) {
+                    fresh.insert(digest, fact);
+                }
+            }
+            seen.extend(fresh.keys().copied());
+            Ok(fresh)
+        });
+        let items: Vec<Result<(Sha256, Fact), String>> = match fresh {
+            Ok(fresh) => fresh.into_iter().map(Ok).collect(),
+            Err(error) => vec![Err(error)],
+        };
+        items
     })
 }
 
@@ -129,104 +250,4 @@ pub(crate) fn keep(cas: &ContextCas, folded: &Folded) -> Result<Vec<Sha256>, Str
         kept.push(put);
     }
     Ok(kept)
-}
-
-#[cfg(test)]
-mod tests {
-    use spawn_core::coord::{
-        Canonical, ContextBundle, Evidence, Fact, RECORD_CAP, Sha256, Text, fact_digests,
-    };
-    use spawn_core::id::CommitId;
-
-    use super::{MAX_BUNDLE_FACTS, ranked_facts};
-
-    fn fact(n: usize) -> Fact {
-        Fact {
-            claim: Text::new(format!("claim {n}")).expect("a claim"),
-            evidence: Evidence::Check {
-                name: Text::new("check").expect("a name"),
-                commit: CommitId::new("c".repeat(40)).expect("a commit"),
-                passed: true,
-            },
-        }
-    }
-
-    fn bundle(facts: std::collections::BTreeSet<Sha256>) -> ContextBundle {
-        ContextBundle {
-            mission: 1,
-            through_event: 1,
-            goal: Sha256::of(b"goal"),
-            invariants: std::collections::BTreeSet::new(),
-            facts,
-            decisions: std::collections::BTreeSet::new(),
-            siblings: std::collections::BTreeSet::new(),
-        }
-    }
-
-    #[test]
-    fn a_thousand_facts_fold_to_a_bundle_within_the_record_cap() {
-        // Ten closed tasks with 90 facts each (older handoffs), then one
-        // open task with 100 (an older handoff still): 1,000 facts.
-        let closed: Vec<Vec<Fact>> = (0..10)
-            .map(|task| (0..90).map(|n| fact(task * 90 + n)).collect())
-            .collect();
-        let open: Vec<Fact> = (900..1000).map(fact).collect();
-        let mut sources: Vec<(bool, i64, &[Fact])> = closed
-            .iter()
-            .enumerate()
-            .map(|(task, facts)| {
-                (
-                    false,
-                    100 + i64::try_from(task).expect("small"),
-                    facts.as_slice(),
-                )
-            })
-            .collect();
-        sources.push((true, 1, open.as_slice()));
-        let (facts, omitted) = ranked_facts(sources.iter().copied()).expect("folds");
-        assert_eq!(facts.len(), MAX_BUNDLE_FACTS);
-        assert_eq!(omitted, 488);
-        for kept in &open {
-            assert!(
-                facts.contains_key(&kept.digest().expect("a digest")),
-                "an open task's fact is kept over closed tasks' newer ones"
-            );
-        }
-        // The newest closed handoffs come next: task 9's facts are all in,
-        // task 0's (the oldest) all out.
-        assert!(
-            closed[9]
-                .iter()
-                .all(|f| facts.contains_key(&f.digest().expect("a digest")))
-        );
-        assert!(
-            !closed[0]
-                .iter()
-                .any(|f| facts.contains_key(&f.digest().expect("a digest")))
-        );
-        let bounded = bundle(fact_digests(&facts));
-        let bytes = bounded.encode().expect("within the cap");
-        assert!(bytes.len() <= RECORD_CAP, "{} bytes", bytes.len());
-        bounded.digest().expect("a digest");
-        // Unbounded, the same facts would not encode at all.
-        let all: std::collections::BTreeSet<Sha256> = (0..1000)
-            .map(|n| fact(n).digest().expect("a digest"))
-            .collect();
-        assert!(
-            bundle(all).digest().is_err(),
-            "1,000 digests exceed the cap"
-        );
-        // The same sources in another order fold to the same facts.
-        sources.reverse();
-        assert_eq!(ranked_facts(sources).expect("folds").0, facts);
-    }
-
-    #[test]
-    fn a_fact_in_two_handoffs_ranks_by_the_better_one_and_counts_once() {
-        let shared = vec![fact(1)];
-        let (facts, omitted) =
-            ranked_facts([(false, 5, shared.as_slice()), (true, 1, shared.as_slice())])
-                .expect("folds");
-        assert_eq!((facts.len(), omitted), (1, 0));
-    }
 }

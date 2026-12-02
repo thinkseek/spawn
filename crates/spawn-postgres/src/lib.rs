@@ -283,8 +283,8 @@ pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMat
 pub use control_mask::stored_text as control_stored_text;
 pub use coord::credential_free;
 pub use coord_assign::{Assignment, Contracted};
-pub use coord_drift::{DriftTarget, MissionHandoff, PendingDrift};
-pub use coord_read::{BundleInputs, ContextRecord, HeldContract, TaskMerge};
+pub use coord_drift::{DriftTarget, PendingDrift};
+pub use coord_read::{BundleSource, BundleTotals, ContextRecord, HeldContract, TaskMerge};
 pub use cost::{
     ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, SessionCounted, SessionFile,
     SessionMessage,
@@ -320,10 +320,10 @@ pub use remote_jobs::{
     Committed, DEFAULT_NODE_GRACE_MS, DEFAULT_NODE_LEASE_TTL_MS, DEFAULT_NODE_LOST_MS,
     DeliveryFence, FaultNext, FaultOutcome, FaultStrike, HeldReturn, MAX_NODE_FAILOVER_MS,
     MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeAction, NodeDisk, NodeDiskRole,
-    NodeEnroll, NodeFailoverPolicy, NodeReturn, NodeStatus, NodeV1, Publication,
-    RemoteAgentCompleted, RemoteJob, RemoteJobKind, RemoteJobProgress, RemoteJobResult,
-    RemoteJobSpec, RemoteJobState, Reservation, ResultPreflight, ReturnState, ReturnWriter,
-    SweepOutcome,
+    NodeEnroll, NodeFailoverPolicy, NodeRelease, NodeReturn, NodeStatus, NodeUpgrade,
+    NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication, RemoteAgentCompleted, RemoteJob,
+    RemoteJobKind, RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, Reservation,
+    ResultPreflight, ReturnState, ReturnWriter, SweepOutcome,
 };
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;
@@ -374,10 +374,14 @@ pub(crate) fn passfile_store_error(error: &passfile::PassfileConfigError) -> Sto
 fn backend(error: &postgres::Error) -> StoreError {
     if let Some(db) = error.as_db_error() {
         return match db.code() {
-            // Not allowed, or a second active execution of one session.
+            // Not allowed, or a second active execution of one session. The
+            // SQLSTATE is embedded in the message so callers that must
+            // distinguish a privilege rejection (42501, a file that must be
+            // retained for a later pass, issue #442) from other verdicts can
+            // classify the same `StoreError::Rejected` variant.
             &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
             | &postgres::error::SqlState::EXCLUSION_VIOLATION => {
-                StoreError::Rejected(db.message().to_string())
+                StoreError::Rejected(format!("{} ({})", db.message(), db.code().code()))
             }
             // The server is going away, or coming back (a restart: an
             // administrator's shutdown, a crash's, a server that cannot

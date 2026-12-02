@@ -82,6 +82,7 @@ fn control_plane_missing_paths_fallback_safely_only_for_spawn_missions() {
         &Value::Null,
         &json!([]),
         &NO_OWNER_FILE_LANDINGS,
+        &super::no_main(),
         Some(cp),
         123,
     );
@@ -112,6 +113,7 @@ fn control_plane_missing_paths_fallback_safely_only_for_spawn_missions() {
         &Value::Null,
         &json!([]),
         &NO_OWNER_FILE_LANDINGS,
+        &super::no_main(),
         Some(cp),
         123,
     );
@@ -283,6 +285,7 @@ fn external_mission_preserves_missing_backlog_error_even_with_cp_fallback() {
         &Value::Null,
         &json!([]),
         &NO_OWNER_FILE_LANDINGS,
+        &super::no_main(),
         Some(cp),
         123,
     );

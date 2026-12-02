@@ -23,7 +23,9 @@ function lineClass(line: string): string {
 function TerminalLines({ text }: { text: string }) {
   const lines = text.replace(/\n+$/, "").split("\n");
   return (
-    <pre className="whitespace-pre-wrap break-words font-[inherit]">
+    // Keep terminal columns intact: box-drawing borders must never wrap/tear.
+    // The scroll container owns overflow; long lines scroll horizontally.
+    <pre className="whitespace-pre font-[inherit]">
       {lines.map((line, index) => (
         // Lines repeat, so the index is part of the key.
         <div key={index} className={lineClass(line)}>

@@ -533,10 +533,21 @@ pub(crate) fn main_red_news(records: &[Value]) -> Vec<Escalation> {
                 why: Why::MainRed,
                 line: format!(
                     "main of {source} ({main}) is red on {scenario}: it failed twice on the \
-                     base with the same failing tests{task}: {failures}. No candidate is to \
-                     blame: the gates on {source} wait until main moves (a probe gate each \
-                     SPAWN_GATE_MAIN_RED_PROBE_MS, an hour by default), nothing is counted and \
-                     nothing halts. Fix main, or tell the owner."
+                     base with the same failing tests{task}: {failures}. The red no longer blocks \
+                     the fix (issue #373): a probe gate judges each candidate on this matching red \
+                     main under red-unsolved diff semantics - only the red's own failures are \
+                     excused, and a test the candidate newly fails is a regression; a candidate \
+                     SHA the red's ledger has not probed is judged immediately instead of waiting \
+                     the SPAWN_GATE_MAIN_RED_PROBE_MS hour, while a SHA already probed keeps the \
+                     backoff. The supervisor's self-heal charter records the failure and \
+                     deduplicates it against open repair tasks, then dispatches a high-priority \
+                     \"Make main green\" repair with the failing test names and logs (and the \
+                     redacted service/route/fingerprint sample for a server_error alert); the \
+                     worker adds a regression test and fix, passes Codex High CR + Seed QA and the \
+                     gate, and the integrator lands it on main automatically. After three failed \
+                     repair cycles on the same root error or fingerprint it escalates with a \
+                     \"For the owner:\" line instead of spinning. Nothing is counted and nothing \
+                     halts."
                 ),
                 since_ms: record["at_ms"].as_i64(),
             })

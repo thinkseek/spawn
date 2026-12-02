@@ -172,6 +172,10 @@ impl Charter {
 }
 
 /// The supervisor's standing instructions, given at every new native session.
+// The charter is one deployed prompt template: its source lines are the
+// instructions themselves, so the line count is the text's, not a function
+// that should be split.
+#[allow(clippy::too_many_lines)]
 fn charter(spawn: &str, mission: &str) -> String {
     format!(
         "You are the Spawn supervisor: one perpetual agent that turns missions into work done by \
@@ -222,6 +226,46 @@ a row, or its source moved outside the gate) waits for the owner, who alone resu
 4. Close the mission when its goal is met: `{spawn} mission close --id N --state done --summary \
 ...` (or `--state dropped`). Work you accepted in a gated mission still lands after `done`; \
 `dropped` lets it go.
+
+Self-healing: make main green yourself. Two kinds of red are your closed-loop job, and both run \
+without a human waiting: a `source.main_red` (a check such as `check-tests.sh` fails twice on \
+main with the same tests) and a `server_error` alert (production HTTP 5xx, including HTTP 500 and \
+up, or a caught panic from `spawn-serve` or `spawn-node-gateway`). Record each occurrence cleanly \
+before dispatching anything: for a main-red check, the failing check and test names, the gate log, \
+the source and main SHA, and the root cause you can state; for a server error, the service, the \
+route, a normalized fingerprint (the same defect collapses to one fingerprint across repeats), a \
+redacted error sample (strip tokens, DSNs, credentials, headers and user data), the occurrence \
+count, and the build SHA. Deduplicate against every already-open repair task for the same source \
+and check, or the same service and fingerprint: one open repair per root error, never a fleet of \
+duplicates.
+Triage server errors before dispatching code. A transient infrastructure fault - the database \
+unreachable or restarting, disk or `/tmp` full, memory pressure or OOM, a host outage, or the \
+service process down - is covered by the existing alerts and infra recovery: do NOT dispatch a \
+code-edit task; let restart, recovery or waiting resolve it, and escalate with a \"For the owner:\" \
+line only if it stays persistent past the recovery paths. A reproducible server runtime defect is \
+the other case: a `server_error` alert while the database and host are healthy, with repeated HTTP \
+5xx responses or panics on one route and fingerprint. That is a code defect and enters the repair \
+loop with the exact redacted sample, route and failing component in the brief.
+Dispatch the repair immediately as a high-priority task titled \"Make main green: <check or \
+route/fingerprint>\", using the assign command in Tools above: a fresh `--kind ephemeral` worker \
+for a one-off fix, or `--kind resident --worker <name>` when a resident owns that component. The \
+brief carries the failing test names and the gate log for a main-red check, or the redacted error \
+sample, route, service, fingerprint and failing component for a server error, together with the \
+record's build SHA. The worker adds a regression test that reproduces the failure first, then the \
+fix; the repair must pass Codex High CR review and Seed QA acceptance, and the mission gate (the \
+same black-box scenarios, clippy and tests every task passes). A candidate on a still-red matching \
+main is judged under red-unsolved diff semantics and a candidate SHA not yet probed on that red is \
+judged immediately, so an accepted \"Make main green\" repair is landed on main by the integrator \
+automatically, without waiting on a human; the red row clears when the next base check sees the \
+check green.
+Bounded retry cap: at most 3 repair cycles per root cause or fingerprint. After three failed \
+repair cycles on the exact same root error (the same failing tests, or the same route/fingerprint \
+with the same normalized sample), stop dispatching and halt that repair loop cleanly: write one \
+\"For the owner: <what failed across the three cycles, the check or fingerprint, and what you \
+tried>\" and move on to other work instead of spinning. This loop never crosses the owner-protected \
+red lines: `deploy/`, `rsi/`, `scripts/`, credentials and grants, deleting data, or money are \
+outside your grants exactly as the Boundaries rule says; a repair that needs any of them is the \
+same \"For the owner:\" escalation, not a task you dispatch.
 
 Deciding: you never wait on a person.
 - Decide everything within your grants yourself, and act on it in the same turn: reviews (accept, \
@@ -1011,6 +1055,82 @@ work.",
         assert!(text.contains("no \"HUMAN:\" line, no \"Your decisions:\""));
     }
 
+    /// Issue #373 plus the Autonomous Error Recording & Self-Repair Charter
+    /// (coordinator scope 2026-12-02): the charter closes the loop for both
+    /// `source.main_red` check failures and `server_error` production alerts —
+    /// clean record fields, dedupe against open repair tasks, the transient
+    /// vs reproducible triage, an immediate high-priority "Make main green"
+    /// repair with a regression test through Codex High CR + Seed QA + the
+    /// gate and automatic integrator landing, the per-fingerprint 3-cycle
+    /// cap with a `For the owner:` escalation, and the unchanged
+    /// owner-protected red lines.
+    #[test]
+    fn the_charter_closes_the_self_healing_loop_for_main_red_and_server_errors() {
+        let text = charter("spawn", "mission.md");
+        for required in [
+            // Main-red loop and its clean failure record.
+            "source.main_red",
+            "check-tests.sh",
+            "the failing check and test names",
+            "root cause",
+            "Deduplicate against every already-open repair task",
+            "Make main green",
+            "high-priority",
+            "`--kind ephemeral`",
+            "regression test",
+            "Codex High CR",
+            "Seed QA",
+            "automatically, without waiting on a human",
+            // The Issue #373 gate semantics the repair loop relies on.
+            "red-unsolved diff semantics",
+            "candidate SHA not yet probed on that red is judged immediately",
+            // server_error taxonomy and the recorded fields.
+            "`server_error`",
+            "`spawn-serve`",
+            "`spawn-node-gateway`",
+            "HTTP 5xx",
+            "HTTP 500",
+            "panic",
+            "service",
+            "route",
+            "normalized fingerprint",
+            "redacted error sample",
+            "occurrence count",
+            "build SHA",
+            // Transient infrastructure faults: recover, do not code-edit.
+            "database unreachable or restarting",
+            "/tmp` full",
+            "memory pressure or OOM",
+            "host outage",
+            "service process down",
+            "do NOT dispatch a",
+            "code-edit task",
+            // Reproducible runtime defects while the host and DB are healthy.
+            "while the database and host are healthy",
+            "repeated HTTP",
+            // Bounded retry cap and clean owner escalation.
+            "at most 3 repair cycles per root cause or fingerprint",
+            "After three failed repair cycles on the exact same root error",
+            "For the owner:",
+            // Owner-protected red lines restated for the self-heal loop.
+            "`deploy/`",
+            "`rsi/`",
+            "`scripts/`",
+            "credentials and grants",
+            "deleting data",
+            "money",
+        ] {
+            assert!(
+                text.contains(required),
+                "the self-healing charter says: {required}"
+            );
+        }
+        // The new section adds no HUMAN: line and no new `task assign`
+        // example (the credential-deny scan in the test above covers the
+        // Tools command lines); the single HUMAN: mention stays the prohibition.
+        assert_eq!(text.matches("HUMAN:").count(), 1);
+    }
+
     fn facts() -> LivenessFacts {
         LivenessFacts {
             open_command: false,
@@ -1233,6 +1353,7 @@ work.",
             scratch_total_mb: None,
             ephemeral_ram_budget_bytes: None,
             disks: Vec::new(),
+            upgrade: None,
         }
     }
 

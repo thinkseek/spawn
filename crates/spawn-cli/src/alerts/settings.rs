@@ -79,6 +79,14 @@ pub(crate) struct Settings {
     /// How long a delivered task may stay silent without engine output before
     /// `task_stalled` fires (0: never checked).
     pub(crate) task_stalled_ms: i64,
+    /// How long a `server_error` shape must have no new spool record before
+    /// its alert clears by silence (`SPAWN_ALERT_SERVER_ERROR_QUIET_SECS`,
+    /// default 1800 s).
+    pub(crate) server_error_quiet_ms: i64,
+    /// The redacted server-error JSONL spool the `server_error` condition
+    /// tails (`SPAWN_SERVER_ERRORS_LOG`; the core helper's per-user default
+    /// state path when the variable is unset).
+    pub(crate) server_error_log: Option<PathBuf>,
 }
 
 /// A database URL, which holds a password: never shown, not even by
@@ -181,6 +189,11 @@ impl Settings {
             stuck_idle_dwell_ms: secs("SPAWN_ALERT_STUCK_IDLE_DWELL_SECS", 60, &mut warnings),
             stuck_quiet_dwell_ms: secs("SPAWN_ALERT_STUCK_QUIET_DWELL_SECS", 180, &mut warnings),
             task_stalled_ms: secs("SPAWN_ALERT_TASK_STALLED_SECS", 1200, &mut warnings),
+            server_error_quiet_ms: secs("SPAWN_ALERT_SERVER_ERROR_QUIET_SECS", 1800, &mut warnings),
+            // The one resolver shared with the writer bootstrap
+            // (`install_default`): trimmed `SPAWN_SERVER_ERRORS_LOG` or the
+            // default `$HOME/.local/share/spawn-rsi/server-errors.jsonl`.
+            server_error_log: spawn_core::server_error::resolve_spool_path(),
         };
         (settings, warnings)
     }

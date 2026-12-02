@@ -24,7 +24,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use spawn_postgres::{NodeDisk, NodeDiskRole, NodeV1, PostgresStore};
+use spawn_postgres::{NodeDisk, NodeDiskRole, NodeRelease, NodeV1, PostgresStore};
+
+use crate::nodes::rollout::{rollout_for, rollout_json};
 
 use super::answers;
 use super::ipc::RoleConnPool;
@@ -836,9 +838,18 @@ struct NodeHardwareCard {
     build_sha: Option<String>,
     node_version: Option<String>,
     last_seen_ms: Option<i64>,
+    /// Issue #350 rollout verdict for v1 nodes against the active release;
+    /// `Value::Null` for P1/control-plane cards and without a release row.
+    rollout: Value,
 }
 
-fn card_from_v1(node: &NodeV1, now: i64, lost_after_ms: i64, threshold: u8) -> NodeHardwareCard {
+fn card_from_v1(
+    node: &NodeV1,
+    now: i64,
+    lost_after_ms: i64,
+    threshold: u8,
+    release: Option<&NodeRelease>,
+) -> NodeHardwareCard {
     let hw = project_v1_hardware(node);
     let lost = super::v1_node_is_lost(node, now, lost_after_ms);
     let state = if node.status == spawn_postgres::NodeStatus::Revoked {
@@ -891,6 +902,7 @@ fn card_from_v1(node: &NodeV1, now: i64, lost_after_ms: i64, threshold: u8) -> N
         build_sha: node.build_sha.clone(),
         node_version: node.node_version.clone(),
         last_seen_ms: node.last_beat_ms,
+        rollout: rollout_json(rollout_for(node, release).as_ref()),
     }
 }
 
@@ -936,6 +948,7 @@ fn card_from_p1(node: &Value) -> Option<NodeHardwareCard> {
         build_sha: node["build_sha"].as_str().map(str::to_string),
         node_version: node["node_version"].as_str().map(str::to_string),
         last_seen_ms: beat["at_ms"].as_i64(),
+        rollout: Value::Null,
     })
 }
 
@@ -970,6 +983,7 @@ fn card_from_local_host(host: &LocalHostSnapshot) -> NodeHardwareCard {
         build_sha: option_env!("SPAWN_BUILD_SHA").map(str::to_string),
         node_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         last_seen_ms: Some(host.at_ms),
+        rollout: Value::Null,
     }
 }
 
@@ -1190,9 +1204,23 @@ fn load_cards(store: &PostgresStore, now_ms: i64) -> Vec<NodeHardwareCard> {
     if let Ok(v1) = store.nodes_v1() {
         let lost_ms =
             super::node_v1_lost_after_ms(store).unwrap_or(spawn_postgres::DEFAULT_NODE_LOST_MS);
+        // Issue #350: one active release row drives every v1 card's rollout.
+        let release = match store.node_release() {
+            Ok(release) => release,
+            Err(error) => {
+                eprintln!("/api/hardware: active node release not read: {error}");
+                None
+            }
+        };
         for node in &v1 {
             if seen_names.insert(node.name.clone()) {
-                cards.push(card_from_v1(node, now_ms, lost_ms, threshold));
+                cards.push(card_from_v1(
+                    node,
+                    now_ms,
+                    lost_ms,
+                    threshold,
+                    release.as_ref(),
+                ));
             }
         }
     }
@@ -1343,6 +1371,7 @@ fn card_to_json(card: &NodeHardwareCard, samples_count: usize) -> Value {
         "build_sha": card.build_sha,
         "node_version": card.node_version,
         "last_seen_ms": card.last_seen_ms,
+        "rollout": card.rollout,
         "samples_count": samples_count,
     })
 }
@@ -1546,6 +1575,7 @@ mod tests {
             scratch_total_mb: None,
             ephemeral_ram_budget_bytes: None,
             disks: Vec::new(),
+            upgrade: None,
         }
     }
 
@@ -1697,6 +1727,7 @@ mod tests {
             build_sha: None,
             node_version: None,
             last_seen_ms: Some(last_seen_ms),
+            rollout: Value::Null,
         }
     }
 
@@ -1867,7 +1898,13 @@ mod tests {
         let mut node = n252_like();
         node.mem_total_bytes = Some(N252_TOTAL_BYTES);
         node.mem_avail_bytes = Some(N252_AVAIL_BYTES);
-        let card = card_from_v1(&node, 1_000_000, spawn_postgres::DEFAULT_NODE_LOST_MS, 20);
+        let card = card_from_v1(
+            &node,
+            1_000_000,
+            spawn_postgres::DEFAULT_NODE_LOST_MS,
+            20,
+            None,
+        );
         assert_eq!(card.mem_total_bytes, Some(N252_TOTAL_BYTES));
 
         // A beat-path or PG-history sample carrying only what is available
@@ -2079,7 +2116,13 @@ mod tests {
         assert_eq!(hw.disks.len(), 4);
         assert_eq!(hw.ephemeral_ram_budget_bytes, Some(1_600_000_000_000));
 
-        let card = card_from_v1(&node, 1_000_000, spawn_postgres::DEFAULT_NODE_LOST_MS, 20);
+        let card = card_from_v1(
+            &node,
+            1_000_000,
+            spawn_postgres::DEFAULT_NODE_LOST_MS,
+            20,
+            None,
+        );
         assert_eq!(card.disk_total_bytes, Some(expected_total));
         assert_eq!(card.disk_free_bytes, Some(expected_free));
         let json_card = card_to_json(&card, 5);
@@ -2110,5 +2153,76 @@ mod tests {
         assert_eq!(card.disk_total_bytes, host.disk_total_bytes);
         assert_eq!(card.disk_free_bytes, host.disk_free_bytes);
         assert_eq!(card.disks.len(), host.disks.len());
+    }
+
+    /// Issue #350: the `/api/hardware` card carries the same closed rollout
+    /// verdict and exact wording as `/api/nodes` and `spawn node list`.
+    #[test]
+    fn hardware_card_carries_the_rollout_verdict() {
+        use spawn_postgres::{NodeUpgrade, NodeUpgradeReason, NodeUpgradeState};
+        use std::collections::BTreeMap;
+
+        let target = "0123456789abcdef0123456789abcdef01234567";
+        let release = NodeRelease {
+            seq: 5,
+            tag: "v0.9.0".into(),
+            build_sha: target.into(),
+            assets: BTreeMap::from([(
+                "linux/amd64".to_string(),
+                format!("sha256:{}", "b".repeat(64)),
+            )]),
+            updated_at_ms: 1,
+        };
+
+        let mut rolled_back = sample_v1("rb-node");
+        rolled_back.build_sha = Some("fedcba9876543210fedcba9876543210fedcba98".into());
+        rolled_back.upgrade = Some(NodeUpgrade {
+            seq: 5,
+            state: NodeUpgradeState::RolledBack,
+            build_sha: target.into(),
+            reason: Some(NodeUpgradeReason::NoBeat),
+        });
+        let card = card_from_v1(
+            &rolled_back,
+            1_000_000,
+            spawn_postgres::DEFAULT_NODE_LOST_MS,
+            20,
+            Some(&release),
+        );
+        let json_card = card_to_json(&card, 0);
+        assert_eq!(json_card["rollout"]["state"], "rolled_back");
+        assert_eq!(json_card["rollout"]["reason"], "no_beat");
+        assert_eq!(
+            json_card["rollout"]["text"],
+            "rolled back from v0.9.0: no beat within 120 s"
+        );
+
+        // A current node renders the bare contract word.
+        let mut current = sample_v1("cur-node");
+        current.build_sha = Some(target[..12].to_string());
+        let current_card = card_from_v1(
+            &current,
+            1_000_000,
+            spawn_postgres::DEFAULT_NODE_LOST_MS,
+            20,
+            Some(&release),
+        );
+        assert_eq!(card_to_json(&current_card, 0)["rollout"]["text"], "current");
+
+        // No active release -> explicit null (the web hides the chip).
+        let bare_card = card_from_v1(
+            &rolled_back,
+            1_000_000,
+            spawn_postgres::DEFAULT_NODE_LOST_MS,
+            20,
+            None,
+        );
+        assert_eq!(card_to_json(&bare_card, 0)["rollout"], Value::Null);
+
+        // P1 and control-plane cards never carry a rollout.
+        assert_eq!(
+            card_to_json(&card_from_local_host(&sample_local_host(Some(1.0), 1)), 0)["rollout"],
+            Value::Null
+        );
     }
 }

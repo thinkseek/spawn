@@ -469,10 +469,20 @@
 #                              integrate does not pass it
 #   SPAWN_GATE_BASE_CHECK      a check's file name (check-<name>.sh, one of
 #                              the scenarios): run on the base before the
-#                              candidate, the main a source was red on
+#                              candidate, the check a source's red row names
 #                              ("main is red", the integrator sets it): its
 #                              verdict says `base_check` when it passes, and
-#                              two runs that fail alike are main_red (exit 6)
+#                              two runs that fail alike are main_red (exit 6).
+#                              The integrator sets it for a red row whose main
+#                              has since moved (the confirmation that the new
+#                              main is green again, which clears the row) and
+#                              for the interval-only legacy probe; a task
+#                              candidate judged on the still-red matching main
+#                              instead gets SPAWN_GATE_RED_UNSOLVED (issue
+#                              #373). If both are set together the base
+#                              pre-check does not abort: the red is the diff
+#                              baseline and the candidate is judged under
+#                              red-unsolved semantics (defense in depth).
 #   SPAWN_GATE_RED_UNSOLVED    1: a check main is red on (it fails twice on
 #                              the base with the same failing tests) is
 #                              unsolved on the base, not a regression and no
@@ -482,10 +492,17 @@
 #                              newly fails in it, or a run naming no failed
 #                              test, is a regression (new_failures).
 #                              The integrator sets it for an owner's gated
-#                              push only (design-owner-push-between-gates.md):
-#                              the regression rule holds for what the base
-#                              solves, and an owner's push during a red main
-#                              must not go ungated for it
+#                              push (design-owner-push-between-gates.md) and,
+#                              since issue #373, for a ready task's probe of
+#                              a candidate on a source whose current main is
+#                              still red on that check: a candidate SHA the
+#                              red row's probed_candidates ledger has not
+#                              recorded is judged immediately (the fresh-SHA
+#                              bypass of the hourly probe interval), and a
+#                              SHA already probed keeps the backoff. This is
+#                              what lets a "Make main green" repair candidate
+#                              be judged at all instead of the probe stopping
+#                              at the base check.
 #   SPAWN_GATE_OWNER_CANDIDATE 1: the candidate is the owner's own push, so a
 #                              validator defect ("Three classes of a failing
 #                              regression") does not end the gate: the rest
@@ -959,6 +976,17 @@ new_failures() {
             FNR == NR { if ($1 == "FAILED") { t = $2; sub(/:$/, "", t); red[t] = 1 } next }
             $1 == "FAILED" { t = $2; sub(/:$/, "", t); if (!(t in red)) print t }
         ' "$new_red" "$new_out"
+    done | awk '!seen[$0]++'
+}
+# crashed_lines <out>...: the `CRASHED <target>: …` summary lines a candidate
+# run printed (a test binary aborted or was killed without naming a test),
+# first seen first, deduped. Under SPAWN_GATE_RED_UNSOLVED the red baseline
+# tracks FAILED test names only, so a CRASHED binary is never explained by
+# main's red: any candidate CRASHED line is an unexplained failure and the
+# candidate is rejected (Codex High CR R1 P1).
+crashed_lines() {
+    for crash_out in "$@"; do
+        grep '^CRASHED ' "$crash_out" 2>/dev/null || true
     done | awk '!seen[$0]++'
 }
 shared_failed() {
@@ -4122,13 +4150,17 @@ base_ready() {
     [ -e "$work/base-built" ]
 }
 
-# The check main was red on (SPAWN_GATE_BASE_CHECK: the integrator passes
-# it while a source's main is red on a check, design-main-red.md), run on
-# the base before any candidate code: passing, main is green on it again and
-# the verdict says so (`base_check`); failing twice with the same failing
-# tests, main is still red (main_red, exit 6), and no candidate is judged on
-# it; anything else (once and then not, different tests, no room) is
-# neither, said, and the gate judges the candidate as usual.
+# The check a source's red row names (SPAWN_GATE_BASE_CHECK: the integrator
+# passes it for a red row whose main moved, design-main-red.md / issue #373),
+# run on the base before any candidate code: passing, main is green on it
+# again and the verdict says so (`base_check`); failing twice with the same
+# failing tests, main is still red (main_red, exit 6), and no candidate is
+# judged on it; anything else (once and then not, different tests, no room)
+# is neither, said, and the gate judges the candidate as usual. Defense in
+# depth: if SPAWN_GATE_RED_UNSOLVED=1 is set alongside (the integrator's
+# matching-main probe contract never sets both, but a drifted environment or
+# a node grant could), the alike base red is the diff baseline rather than a
+# stop: note it and continue to the candidate under red-unsolved semantics.
 base_check_passed=""
 if [ -n "${SPAWN_GATE_BASE_CHECK-}" ]; then
     base_check_name=$SPAWN_GATE_BASE_CHECK
@@ -4177,9 +4209,18 @@ if [ -n "${SPAWN_GATE_BASE_CHECK-}" ]; then
                 if [ ! -e "$job/slot-waited" ] && [ "$base_check_first" -eq 1 ] &&
                     [ "$base_check_again" -eq 1 ] &&
                     shared_failed "$job/out.1" "$job/out.2" "$job/main-red"; then
-                    main_red "$base_check_name" "$base_check_first, then $base_check_again on the base, before the candidate" "$job/main-red"
+                    if [ "${SPAWN_GATE_RED_UNSOLVED-}" = "1" ]; then
+                        # Issue #373 defense: both flags present. The base red
+                        # is the RED_UNSOLVED diff baseline; do not exit 6
+                        # here — fall through to the candidate build and let
+                        # the candidate-phase new_failures rule judge it.
+                        echo "| base check: $base_check_name fails twice alike on the base, but SPAWN_GATE_RED_UNSOLVED=1 is set with SPAWN_GATE_BASE_CHECK: the base red is the diff baseline, not a stop; the candidate is judged under red-unsolved semantics"
+                    else
+                        main_red "$base_check_name" "$base_check_first, then $base_check_again on the base, before the candidate" "$job/main-red"
+                    fi
+                else
+                    echo "| base check: $base_check_name exited $base_check_first, then $base_check_again on the base: neither red nor green"
                 fi
-                echo "| base check: $base_check_name exited $base_check_first, then $base_check_again on the base: neither red nor green"
             fi
         fi
         stage_close ok
@@ -4457,8 +4498,15 @@ candidate_job() {
                             run_status=main_red
                             # An owner's push: unsolved on the base only for the
                             # tests main fails; one more the candidate fails is
-                            # its own regression.
+                            # its own regression. A candidate test binary that
+                            # crashed (CRASHED names no test) is never covered by
+                            # that FAILED-test baseline: reject it outright.
                             if [ "${SPAWN_GATE_RED_UNSOLVED-}" = 1 ]; then
+                                red_crashed=$(crashed_lines "$job/out.1" "$job/out.2")
+                                if [ -n "$red_crashed" ]; then
+                                    job_say "| $(basename "$job_scenario"): a candidate test binary crashed ($(printf '%s' "$red_crashed" | tr '\n' ' ' | sed 's/ $//')): CRASHED names no failed test and main's red baseline tracks FAILED tests only under SPAWN_GATE_RED_UNSOLVED: a regression"
+                                    run_status=$again
+                                fi
                                 red_new=$(new_failures "$job/main-red" "$job/out.1" "$job/out.2")
                                 if [ -n "$red_new" ]; then
                                     job_say "| $(basename "$job_scenario"): the candidate fails what main's red runs do not ($(printf '%s' "$red_new" | tr '\n' ' ' | sed 's/ $//')): a regression"

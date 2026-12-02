@@ -1,5 +1,7 @@
 //! Spawn domain: types, ports, event normalization, Agent Bridge and
-//! Observer logic. This crate performs no IO.
+//! Observer logic. The domain modules are IO-free; `server_error` is the
+//! one best-effort local JSONL spool for redacted server HTTP errors and
+//! caught panics shared by `spawn serve` and `spawn-node-gateway`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -35,6 +37,7 @@ pub mod observe;
 pub mod port;
 pub mod redact;
 pub mod screen;
+pub mod server_error;
 pub mod shell;
 pub mod time;
 pub mod transcripts;

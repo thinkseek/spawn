@@ -1,5 +1,6 @@
 //! One capability's row ([`derive()`]): its four-state verdict, evidence, owner,
-//! gaps and blocker, and an owner landing's part in it.
+//! gaps and blocker, and a file landing's part in it
+//! ([`file_landing_of`](super::file_landing::file_landing_of)).
 
 use std::collections::BTreeSet;
 
@@ -8,12 +9,13 @@ use serde_json::{Value, json};
 use crate::serve::task_in_flight;
 
 use super::evidence::{blocked_of, evidence_of, task_key};
+use super::file_landing::file_landing_of;
 use super::model::{Facts, Spec};
-use super::owner_landings::{GatedFileLanding, is_documentation_only_path};
 use super::shipped::shipped_by_deploy;
-use super::source_rows::{push_source, sources_json};
-use super::stages::{accepted_gaps, checks_of, delivery_gaps, landing_gaps, landings_of, named};
-use super::values::{cut, first_line, short, text};
+use super::source_rows::sources_json;
+use super::stages::{
+    accepted_gaps, checks_of, delivery_gaps, landing_gaps, landings_of, named, names_a_task,
+};
 
 /// One capability's row: its four-state verdict, evidence, owner, gaps and
 /// blocker.
@@ -56,11 +58,12 @@ pub(super) fn derive(spec: &Spec, mission: &Value, facts: &Facts) -> Value {
             .objectives
             .iter()
             .all(|objective| landed.contains_key(objective));
-    // A capability that names no objective is implemented by a gated owner
-    // landing of one of its deliverable files, and never verified by it: no
-    // objective's verification exists to say so.
-    let owner_landing = owner_landing_of(spec, mission_id, facts);
-    let implemented = objectives_landed || owner_landing.is_some();
+    // A capability that names no objective is implemented by the newest
+    // landing of its deliverable files (a gated owner landing, or a
+    // first-parent commit of main from the release's landings), and never
+    // verified by it: no objective's verification exists to say so.
+    let file_landing = file_landing_of(spec, mission_id, facts);
+    let implemented = objectives_landed || file_landing.is_some();
     let verified = objectives_landed && checks.iter().all(|check| check["result"] == "pass");
     let unverified: Vec<u32> = checks
         .iter()
@@ -69,9 +72,9 @@ pub(super) fn derive(spec: &Spec, mission: &Value, facts: &Facts) -> Value {
         .collect();
     let anchor = facts.anchor;
     let shipped = shipped_by_deploy(mission);
-    let newest_landing_at_ms = owner_landing.map_or_else(
+    let newest_landing_at_ms = file_landing.map_or_else(
         || newest_landing.map(|landing| landing.at_ms),
-        |landing| Some(landing.at_ms),
+        |landing| Some(landing.at_ms()),
     );
     let live = implemented
         && shipped
@@ -93,18 +96,21 @@ pub(super) fn derive(spec: &Spec, mission: &Value, facts: &Facts) -> Value {
         .filter(|task| task_in_flight(task, gated))
         .max_by_key(|task| task_key(task));
     let newest_task = tasks.iter().copied().max_by_key(|task| task_key(task));
+    // #414's mission-level blocker provenance (stale main_red filtering)
+    // takes the whole mission value; #354 routes the file landing through the
+    // unified `FileLanding` (gated owner landing or main first-parent commit).
     let blocker = blocked_of(state, mission, gated, newest_in_flight, newest_task, facts);
-    let mut gaps = match owner_landing {
-        Some(landing) => vec![owner_landing_gap(landing)],
+    let mut gaps = match file_landing {
+        Some(landing) => vec![landing.unverified_gap()],
         None => landing_gaps(spec, &present, &landed, &unverified, &checks),
     };
     gaps.extend(delivery_gaps(
         state,
         &landed,
-        owner_landing,
+        file_landing,
         anchor,
         shipped,
-        tasks.is_empty(),
+        tasks.is_empty() && !names_a_task(spec),
     ));
     gaps.extend(accepted_gaps(spec, mission));
     let complete = live && verified && missing.is_empty() && landed.len() == spec.objectives.len();
@@ -126,8 +132,8 @@ pub(super) fn derive(spec: &Spec, mission: &Value, facts: &Facts) -> Value {
         &tasks,
         live,
     );
-    if let Some(landing) = owner_landing {
-        with_owner_landing(&mut sources, &mut evidence, landing);
+    if let Some(landing) = file_landing {
+        landing.add_to(&mut sources, &mut evidence);
     }
     json!({
         "id": spec.id,
@@ -163,97 +169,6 @@ pub(super) fn derive(spec: &Spec, mission: &Value, facts: &Facts) -> Value {
         "gaps": gaps,
         "evidence": evidence,
     })
-}
-
-/// The newest gated owner landing of a capability that names no objective:
-/// over its deliverable (non-documentation) files, in its mission's
-/// [`Facts::owner_file_landings`]. A domain (rolled up from its children,
-/// [`roll_up_domains`](super::rollup::roll_up_domains)), a research initiative (research, not a
-/// deliverable) and a capability of documentation only have none.
-fn owner_landing_of<'a>(
-    spec: &Spec,
-    mission_id: i64,
-    facts: &Facts<'a>,
-) -> Option<&'a GatedFileLanding> {
-    if !spec.objectives.is_empty() || spec.kind == "domain" || spec.kind == "research-initiative" {
-        return None;
-    }
-    let landings = facts.owner_file_landings.get(&mission_id)?;
-    spec.files
-        .iter()
-        .filter(|path| !is_documentation_only_path(path))
-        .filter_map(|path| landings.get(path))
-        .max_by_key(|landing| (landing.at_ms, landing.event))
-}
-
-/// The honest gap of an owner-landed capability: it passed the gate, and no
-/// objective's verification says anybody checked it.
-fn owner_landing_gap(landing: &GatedFileLanding) -> Value {
-    let commit = short(&json!(landing.commit));
-    let request = landing
-        .request
-        .map_or_else(String::new, |request| format!(" (request {request})"));
-    json!({
-        "kind": "unverified",
-        "objectives": [],
-        "detail": format!(
-            "last changed by gated owner landing {commit}{request}; no objective verification is recorded for it"
-        ),
-    })
-}
-
-/// Add an owner landing's evidence and provenance: the landing beside the
-/// objective landings, its time as the newest, and the landing record and
-/// its commit as linked sources.
-fn with_owner_landing(sources: &mut Vec<Value>, evidence: &mut Value, landing: &GatedFileLanding) {
-    let commit = short(&json!(landing.commit));
-    let mut seen: BTreeSet<String> = sources
-        .iter()
-        .map(|source| text(&source["ref"]).to_string())
-        .collect();
-    push_source(
-        sources,
-        &mut seen,
-        json!({
-            "kind": "owner-landing",
-            "ref": format!("owner-landing:{}", landing.event),
-            "url": Value::Null,
-            "title": landing.reason.as_deref().map_or_else(
-                || format!("gated owner landing {commit}"),
-                |reason| format!("gated owner landing {commit}: {}", first_line(reason)),
-            ),
-            "native": true,
-            "linked": true,
-        }),
-    );
-    push_source(
-        sources,
-        &mut seen,
-        json!({
-            "kind": "commit",
-            "ref": format!("commit:{}", landing.commit),
-            "url": Value::Null,
-            "title": format!("landed by gated owner landing (event {})", landing.event),
-            "native": false,
-            "linked": true,
-        }),
-    );
-    if let Some(fields) = evidence.as_object_mut() {
-        if let Some(landings) = fields.get_mut("landings").and_then(Value::as_array_mut) {
-            landings.push(json!({
-                "kind": "owner_landing",
-                "objective": Value::Null,
-                "task": Value::Null,
-                "event": landing.event,
-                "at_ms": landing.at_ms,
-                "commit": landing.commit,
-                "base": Value::Null,
-                "request": landing.request,
-                "reason": landing.reason.as_deref().map_or(Value::Null, |reason| cut(&json!(reason))),
-            }));
-        }
-        fields.insert("newest_landing_at_ms".to_string(), json!(landing.at_ms));
-    }
 }
 
 fn owner_json(task: &Value) -> Value {

@@ -753,6 +753,26 @@ export function isEnforcedTruthFinding(finding: TruthFinding): boolean {
   return !finding.waived && finding.severity === "error" && ENFORCED_TRUTH_CODES.has(finding.code);
 }
 
+/** What a dependency truth report can claim. Its enforced violations and
+ * warnings stand whatever was analysed; a match needs analysed code: over
+ * zero code units (a deployment without the source tree, where every
+ * relation reads `unverifiable`) the dependencies were not checked, and
+ * nothing may say they match. */
+export type TruthVerdict =
+  | { kind: "violations"; count: number }
+  | { kind: "warnings"; count: number }
+  | { kind: "unchecked" }
+  | { kind: "match" };
+
+export function truthVerdict(truth: FeatureTruthResponse): TruthVerdict {
+  if (truth.counts.enforced_violations > 0) {
+    return { kind: "violations", count: truth.counts.enforced_violations };
+  }
+  if (truth.counts.warn > 0) return { kind: "warnings", count: truth.counts.warn };
+  if (truth.graph.units === 0) return { kind: "unchecked" };
+  return { kind: "match" };
+}
+
 /** Build `/api/features/truth` URL with optional `mission` or `project` scope. */
 export function truthUrl(
   options: { mission?: number | null; project?: string | null } = {},
@@ -1015,12 +1035,14 @@ export interface FeatureTruthNodeSummary {
   purityFindings: PurityFinding[];
 }
 
-/** Collect read-only dependency-truth & semantic-purity status for one feature node. */
+/** Collect read-only dependency-truth & semantic-purity status for one
+ * feature node; none from a report that checked nothing
+ * ([`truthVerdict`] `unchecked`), whose findings say only that. */
 export function featureTruthSummaryFor(
   truth: FeatureTruthResponse | null | undefined,
   featureId: string,
 ): FeatureTruthNodeSummary | null {
-  if (!truth || !featureId) return null;
+  if (!truth || !featureId || truthVerdict(truth).kind === "unchecked") return null;
   const truthFindings = truth.findings.filter(
     (finding) =>
       finding.from_any_of.includes(featureId) ||
