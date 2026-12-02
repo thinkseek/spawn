@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, Read as _, Write as _};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,6 +42,7 @@ const WIRE_HEADER_LEN: usize = 9;
 const WIRE_DATA: u8 = 0;
 const WIRE_CREDIT: u8 = 1;
 const WIRE_CLOSE: u8 = 2;
+const WIRE_RESIZE: u8 = 3;
 const MAX_WIRE_PAYLOAD: usize = 16 << 20;
 const MAX_PAINT_BYTES: usize = 2 << 20;
 const MAX_HELLO_LINE_BYTES: usize = 64 * 1024;
@@ -353,6 +355,33 @@ impl HerdrGlobalClient {
                 }
             }
         }
+    }
+
+    /// Lightweight existence + visibility gate for the WebSocket observe path
+    /// (issue #452 PR 2A): one `terminal.get`, then the same Spawn-managed label
+    /// rule [`HerdrGlobalClient::snapshot_scoped`] applies before reading a
+    /// screen. Unlike a snapshot this captures no VT, so ticket minting and
+    /// the upgrade handshake pay only the metadata round trip.
+    pub fn check_observe_allowed(
+        &self,
+        address: &str,
+        visibility: DiscoveryScope,
+    ) -> Result<(), GlobalHerdrError> {
+        TerminalAddress::parse(address)
+            .map_err(|msg| GlobalHerdrError::new(GlobalErrorKind::InvalidParams, msg))?;
+        let info = self.call_rpc("terminal.get", &json!({ "terminal": address }), CALL_LIMIT)?;
+        if visibility == DiscoveryScope::SpawnManagedOnly {
+            let origin = TerminalOrigin::from_labels(&parse_labels(&info["labels"]));
+            if !matches!(origin, TerminalOrigin::SpawnManaged { .. }) {
+                return Err(GlobalHerdrError::new(
+                    GlobalErrorKind::ForbiddenExternal,
+                    format!(
+                        "forbidden: read-only viewer cannot observe external terminal {address}"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Discovers every terminal visible on this `herdr-core` (and federated peers)
@@ -1119,6 +1148,411 @@ impl HerdrGlobalClient {
     }
 }
 
+/// One validated frame delivered on a [`HerdrAttachStream`]'s negotiated channel.
+///
+/// The handle owns exactly one `terminal.attach` channel; frames addressed to
+/// other channels on the same connection are skipped by the decoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HerdrAttachFrame {
+    /// Terminal output bytes (`WIRE_DATA`), each already bounded by the wire
+    /// payload limit (the core chunks VT at 16 KiB).
+    Data(Vec<u8>),
+    /// The terminal's real grid size (`WIRE_RESIZE`, `u16le` columns then rows).
+    Resize {
+        /// Terminal columns.
+        cols: u16,
+        /// Terminal rows.
+        rows: u16,
+    },
+    /// The channel ended (`WIRE_CLOSE`). The payload is the core's reason
+    /// bytes (a short status for a finished program; empty when the close
+    /// echoes this observer's own detach).
+    Close(Vec<u8>),
+}
+
+/// A streaming, non-blocking passive `terminal.attach(observe: true)` handle
+/// for the web observe path (issue #452 PR 2A).
+///
+/// The handshake — framed `hello` JSON-RPC line, the `terminal.attach` request
+/// as a channel-0 data frame, and its channel reply — runs synchronously with
+/// deadlines exactly like [`HerdrGlobalClient::capture_styled_vt`]. The socket
+/// is then switched to non-blocking mode: [`HerdrAttachStream::poll_frame`]
+/// reassembles wire frames across `WouldBlock` reads, while outbound CREDIT
+/// and CLOSE frames are queued and flushed by the caller's poll loop.
+#[derive(Debug)]
+pub struct HerdrAttachStream {
+    stream: UnixStream,
+    channel: u32,
+    resize_notifications: bool,
+    /// Accumulated unparsed wire bytes (header + payload reassembly).
+    inbound: Vec<u8>,
+    /// Clean EOF observed after a zero-length read.
+    eof: bool,
+    /// Encoded outbound frames not yet fully written.
+    outbound: Vec<u8>,
+    /// Number of bytes of `outbound` already written.
+    out_sent: usize,
+    /// A CLOSE frame has been queued (or the Drop fallback ran); never send twice.
+    close_queued: bool,
+}
+
+impl HerdrAttachStream {
+    /// Open the framed hello + passive attach handshake against `socket`.
+    ///
+    /// `cols`/`rows` are the observer's claimed size. With `observe: true` the
+    /// core does not resize the PTY; when `resize_notifications` is accepted
+    /// the core queues the terminal's real size as the first RESIZE frame
+    /// (boundary 0, before the first paint).
+    pub fn open(
+        socket: &Path,
+        address: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, GlobalHerdrError> {
+        let deadline = Instant::now() + CALL_LIMIT;
+        let ctx = "herdr-core terminal.attach stream";
+        let mut stream = UnixStream::connect(socket).map_err(|err| {
+            GlobalHerdrError::new(
+                GlobalErrorKind::Unavailable,
+                format!("{ctx} connect {}: {err}", socket.display()),
+            )
+        })?;
+
+        let hello_req = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "hello",
+            "params": { "generation": 1, "framed": true },
+        })
+        .to_string();
+        write_all_deadline(
+            &mut stream,
+            format!("{hello_req}\n").as_bytes(),
+            deadline,
+            ctx,
+        )?;
+
+        let hello_line = read_line_unbuffered_deadline(&mut stream, deadline, ctx)?;
+        if hello_line.is_empty() {
+            return Err(GlobalHerdrError::new(
+                GlobalErrorKind::Unavailable,
+                "herdr-core hello closed socket without reply",
+            ));
+        }
+        let hello_resp: Value = serde_json::from_str(&hello_line).map_err(|err| {
+            GlobalHerdrError::new(
+                GlobalErrorKind::Internal,
+                format!("herdr-core hello invalid JSON: {err}"),
+            )
+        })?;
+        if hello_resp.get("error").is_some() || hello_resp["result"]["framed"] != true {
+            return Err(GlobalHerdrError::new(
+                GlobalErrorKind::Unavailable,
+                "herdr-core refused the framed hello (result.framed != true)",
+            ));
+        }
+
+        let attach_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "terminal.attach",
+            "params": {
+                "terminal": address,
+                "observe": true,
+                "history": 0,
+                "cols": cols,
+                "rows": rows,
+                "resize_notifications": true,
+            }
+        }))
+        .map_err(|err| {
+            GlobalHerdrError::new(
+                GlobalErrorKind::Internal,
+                format!("encode terminal.attach: {err}"),
+            )
+        })?;
+        write_wire_frame_deadline(&mut stream, 0, WIRE_DATA, &attach_req, deadline, ctx)?;
+
+        let (channel, resize_notifications) =
+            read_attach_channel_reply(&mut stream, deadline, ctx)?;
+
+        stream.set_nonblocking(true).map_err(|err| {
+            GlobalHerdrError::new(
+                GlobalErrorKind::Internal,
+                format!("{ctx}: set nonblocking: {err}"),
+            )
+        })?;
+
+        Ok(Self {
+            stream,
+            channel,
+            resize_notifications,
+            inbound: Vec::new(),
+            eof: false,
+            outbound: Vec::new(),
+            out_sent: 0,
+            close_queued: false,
+        })
+    }
+
+    /// Negotiated attach channel id.
+    #[must_use]
+    pub fn channel(&self) -> u32 {
+        self.channel
+    }
+
+    /// Whether the core accepted RESIZE notifications for this channel.
+    #[must_use]
+    pub fn resize_notifications(&self) -> bool {
+        self.resize_notifications
+    }
+
+    /// Whether a clean EOF has been observed on the socket.
+    #[must_use]
+    pub fn eof(&self) -> bool {
+        self.eof
+    }
+
+    /// Queue a CREDIT frame granting `bytes` more bytes of terminal output.
+    ///
+    /// `bytes` must be the number of VT bytes consumed/forwarded since the
+    /// previous credit (the browser's acknowledged count). The core starts
+    /// the channel with a 256 KiB window, so credits track forwarded bytes
+    /// exactly and the core's remaining credit never goes negative. Zero is
+    /// a no-op.
+    pub fn queue_credit(&mut self, bytes: u32) {
+        if bytes == 0 {
+            return;
+        }
+        self.queue_frame(WIRE_CREDIT, &bytes.to_le_bytes());
+    }
+
+    /// Queue a CLOSE frame detaching this observer. Idempotent.
+    pub fn queue_close(&mut self) {
+        if self.close_queued {
+            return;
+        }
+        self.close_queued = true;
+        self.queue_frame(WIRE_CLOSE, &[]);
+    }
+
+    /// Whether encoded outbound frames are still waiting to be written.
+    #[must_use]
+    pub fn outbound_pending(&self) -> bool {
+        self.out_sent < self.outbound.len()
+    }
+
+    /// Write as much of the queued outbound frames as the socket accepts.
+    ///
+    /// Returns `Ok(true)` when the queue is fully flushed and reset;
+    /// `Ok(false)` when the socket would block and the remainder stays queued
+    /// for the next poll. A hard I/O error is classified as a
+    /// [`GlobalHerdrError`].
+    pub fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError> {
+        while self.out_sent < self.outbound.len() {
+            match self.stream.write(&self.outbound[self.out_sent..]) {
+                Ok(0) => {
+                    return Err(GlobalHerdrError::new(
+                        GlobalErrorKind::Unavailable,
+                        "herdr attach outbound write returned 0 bytes",
+                    ));
+                }
+                Ok(n) => self.out_sent += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                Err(err) => return Err(classify_io_error(&err, "herdr attach outbound write")),
+            }
+        }
+        self.outbound.clear();
+        self.out_sent = 0;
+        Ok(true)
+    }
+
+    /// Return the next complete frame addressed to this channel.
+    ///
+    /// Buffered bytes are decoded first; if no complete frame is available the
+    /// method performs one non-blocking read (looping internally while data
+    /// keeps arriving). Returns `Ok(None)` when no frame is available right
+    /// now (`WouldBlock`, or EOF after buffered frames are drained).
+    pub fn poll_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
+        loop {
+            if let Some(frame) = self.decode_buffered()? {
+                return Ok(Some(frame));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            let mut chunk = [0_u8; 16 * 1024];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(None);
+                }
+                Ok(n) => {
+                    self.inbound.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(err) => return Err(classify_io_error(&err, "herdr attach read")),
+            }
+        }
+    }
+
+    fn queue_frame(&mut self, kind: u8, payload: &[u8]) {
+        // Callers queue only 4-byte CREDIT and empty CLOSE payloads.
+        let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        self.outbound.extend_from_slice(&self.channel.to_le_bytes());
+        self.outbound.push(kind);
+        self.outbound.extend_from_slice(&len.to_le_bytes());
+        self.outbound.extend_from_slice(payload);
+    }
+
+    /// Decode one frame from the front of `inbound`, draining frames for other
+    /// channels and returning the first frame addressed to this channel.
+    fn decode_buffered(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
+        loop {
+            if self.inbound.len() < WIRE_HEADER_LEN {
+                return Ok(None);
+            }
+            let channel = u32::from_le_bytes([
+                self.inbound[0],
+                self.inbound[1],
+                self.inbound[2],
+                self.inbound[3],
+            ]);
+            let kind = self.inbound[4];
+            let len = u32::from_le_bytes([
+                self.inbound[5],
+                self.inbound[6],
+                self.inbound[7],
+                self.inbound[8],
+            ]) as usize;
+            if len > MAX_WIRE_PAYLOAD {
+                return Err(GlobalHerdrError::new(
+                    GlobalErrorKind::Internal,
+                    format!("herdr attach frame payload {len} exceeds {MAX_WIRE_PAYLOAD}"),
+                ));
+            }
+            let frame_len = WIRE_HEADER_LEN + len;
+            if self.inbound.len() < frame_len {
+                return Ok(None);
+            }
+            let payload = self.inbound[WIRE_HEADER_LEN..frame_len].to_vec();
+            self.inbound.drain(..frame_len);
+
+            if channel != self.channel {
+                continue;
+            }
+            let frame = match kind {
+                WIRE_DATA => HerdrAttachFrame::Data(payload),
+                WIRE_RESIZE => {
+                    if payload.len() != 4 {
+                        return Err(GlobalHerdrError::new(
+                            GlobalErrorKind::Internal,
+                            format!(
+                                "herdr attach RESIZE payload must be 4 bytes, got {}",
+                                payload.len()
+                            ),
+                        ));
+                    }
+                    HerdrAttachFrame::Resize {
+                        cols: u16::from_le_bytes([payload[0], payload[1]]),
+                        rows: u16::from_le_bytes([payload[2], payload[3]]),
+                    }
+                }
+                WIRE_CLOSE => HerdrAttachFrame::Close(payload),
+                WIRE_CREDIT => {
+                    return Err(GlobalHerdrError::new(
+                        GlobalErrorKind::Internal,
+                        "herdr-core sent CREDIT to an observer; credit flows viewer to core",
+                    ));
+                }
+                // Unknown/future frame kinds are skipped rather than tearing
+                // down a session against a newer core.
+                _ => continue,
+            };
+            return Ok(Some(frame));
+        }
+    }
+}
+
+impl AsFd for HerdrAttachStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
+impl Drop for HerdrAttachStream {
+    fn drop(&mut self) {
+        // Best-effort detach for paths that did not explicitly queue/flush a
+        // CLOSE. The socket is non-blocking, so a single write is enough for
+        // the 9-byte frame and any error is ignored: closing the fd makes the
+        // core detach the viewer regardless.
+        if self.close_queued {
+            return;
+        }
+        self.close_queued = true;
+        let mut frame = Vec::with_capacity(WIRE_HEADER_LEN);
+        frame.extend_from_slice(&self.channel.to_le_bytes());
+        frame.push(WIRE_CLOSE);
+        frame.extend_from_slice(&0_u32.to_le_bytes());
+        let _ = self.stream.write(&frame);
+    }
+}
+
+/// Read the `terminal.attach` JSON-RPC reply carried as a channel-0 DATA frame.
+///
+/// Returns `(channel, resize_notifications)`. A JSON-RPC error is mapped
+/// through [`RpcFailure::into_error`] so callers classify `not_found`,
+/// `finished`, `blocked` and the rest exactly like the one-shot client.
+fn read_attach_channel_reply(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    ctx: &str,
+) -> Result<(u32, bool), GlobalHerdrError> {
+    loop {
+        let Some((channel, kind, payload)) = read_wire_frame_deadline(stream, deadline)? else {
+            return Err(GlobalHerdrError::new(
+                GlobalErrorKind::Unavailable,
+                format!("{ctx}: socket closed before attach reply"),
+            ));
+        };
+        if channel != 0 || kind != WIRE_DATA {
+            // The attach reply is the first channel-0 data frame; any earlier
+            // unexpected frame is skipped until the reply or clean EOF.
+            continue;
+        }
+        let reply: Value = serde_json::from_slice(&payload).map_err(|err| {
+            GlobalHerdrError::new(
+                GlobalErrorKind::Internal,
+                format!("{ctx} invalid JSON reply: {err}"),
+            )
+        })?;
+        if let Some(error) = reply.get("error") {
+            let refusal = RpcFailure::Refused {
+                kind: error["data"]["kind"]
+                    .as_str()
+                    .unwrap_or("internal")
+                    .to_string(),
+                message: error["message"].as_str().unwrap_or_default().to_string(),
+            };
+            return Err(refusal.into_error("terminal.attach"));
+        }
+        let ch = reply["result"]["channel"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                GlobalHerdrError::new(
+                    GlobalErrorKind::Internal,
+                    format!("terminal.attach missing channel: {reply}"),
+                )
+            })?;
+        let resize_notifications = reply["result"]["resize_notifications"]
+            .as_bool()
+            .unwrap_or(false);
+        return Ok((ch, resize_notifications));
+    }
+}
+
 fn remaining_until(deadline: Instant, context: &str) -> Result<Duration, GlobalHerdrError> {
     deadline
         .checked_duration_since(Instant::now())
@@ -1658,6 +2092,7 @@ fn parse_labels(value: &Value) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
+    use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2973,5 +3408,291 @@ time.sleep(30)
 
         let _ = client.call_rpc("__stop", &json!({}), CALL_LIMIT);
         let _ = srv.join();
+    }
+
+    fn attach_wire_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(WIRE_HEADER_LEN + payload.len());
+        out.extend_from_slice(&channel.to_le_bytes());
+        out.push(kind);
+        out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn read_attach_test_frame(stream: &mut UnixStream) -> Option<(u32, u8, Vec<u8>)> {
+        let mut header = [0_u8; WIRE_HEADER_LEN];
+        let mut filled = 0;
+        while filled < WIRE_HEADER_LEN {
+            match stream.read(&mut header[filled..]) {
+                Ok(0) => return None,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => panic!("read attach frame header: {err}"),
+            }
+        }
+        let channel = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let kind = header[4];
+        let len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+        let mut payload = vec![0_u8; len];
+        filled = 0;
+        while filled < len {
+            match stream.read(&mut payload[filled..]) {
+                Ok(0) => panic!("short attach frame payload"),
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => panic!("read attach frame payload: {err}"),
+            }
+        }
+        Some((channel, kind, payload))
+    }
+
+    fn attach_stream_pair(channel: u32) -> (HerdrAttachStream, UnixStream) {
+        let (client_sock, peer) = UnixStream::pair().expect("unix pair");
+        client_sock.set_nonblocking(true).expect("nonblocking");
+        let stream = HerdrAttachStream {
+            stream: client_sock,
+            channel,
+            resize_notifications: true,
+            inbound: Vec::new(),
+            eof: false,
+            outbound: Vec::new(),
+            out_sent: 0,
+            close_queued: false,
+        };
+        (stream, peer)
+    }
+
+    #[test]
+    fn herdr_attach_stream_codec_reassembles_partial_frames_and_skips_channels() {
+        let (mut att, mut peer) = attach_stream_pair(3);
+
+        // Only the first four header bytes (the channel id) have arrived.
+        peer.write_all(&[3_u8, 0, 0, 0])
+            .expect("send partial header");
+        assert_eq!(att.poll_frame().expect("poll partial"), None);
+
+        // The rest of the RESIZE header plus its 4-byte payload arrive together.
+        let resize = attach_wire_frame(3, WIRE_RESIZE, &[200_u8, 0, 50, 0]);
+        peer.write_all(&resize[4..]).expect("send resize remainder");
+        assert_eq!(
+            att.poll_frame().expect("poll resize"),
+            Some(HerdrAttachFrame::Resize {
+                cols: 200,
+                rows: 50
+            })
+        );
+
+        // Our DATA frame followed by a foreign-channel frame in one write.
+        let mut bundled = attach_wire_frame(3, WIRE_DATA, b"abc");
+        bundled.extend(attach_wire_frame(9, WIRE_DATA, b"skip"));
+        peer.write_all(&bundled).expect("send bundled frames");
+        assert_eq!(
+            att.poll_frame().expect("poll data"),
+            Some(HerdrAttachFrame::Data(b"abc".to_vec()))
+        );
+        // The foreign frame is drained internally; with nothing else readable
+        // the poll reports WouldBlock as None.
+        assert_eq!(att.poll_frame().expect("poll foreign skip"), None);
+
+        // A header declaring an over-limit payload fails closed.
+        let mut bad_header = [0_u8; WIRE_HEADER_LEN];
+        bad_header[0..4].copy_from_slice(&3_u32.to_le_bytes());
+        bad_header[4] = WIRE_DATA;
+        let over = u32::try_from(MAX_WIRE_PAYLOAD + 1).unwrap();
+        bad_header[5..9].copy_from_slice(&over.to_le_bytes());
+        peer.write_all(&bad_header).expect("send oversized header");
+        let err = att.poll_frame().expect_err("oversized frame must error");
+        assert_eq!(err.kind, GlobalErrorKind::Internal);
+    }
+
+    #[test]
+    fn herdr_attach_stream_queues_credit_close_and_drop_frames() {
+        let (mut att, mut peer) = attach_stream_pair(11);
+
+        att.queue_credit(0);
+        assert!(!att.outbound_pending());
+
+        att.queue_credit(0x0102_0304);
+        assert!(att.outbound_pending());
+        assert!(att.flush_outbound().expect("flush credit"));
+        assert!(!att.outbound_pending());
+        let (ch, kind, payload) = read_attach_test_frame(&mut peer).expect("credit frame");
+        assert_eq!(ch, 11);
+        assert_eq!(kind, WIRE_CREDIT);
+        assert_eq!(payload, 0x0102_0304_u32.to_le_bytes());
+
+        att.queue_close();
+        att.queue_close(); // idempotent
+        assert!(att.flush_outbound().expect("flush close"));
+        let (ch, kind, payload) = read_attach_test_frame(&mut peer).expect("close frame");
+        assert_eq!(ch, 11);
+        assert_eq!(kind, WIRE_CLOSE);
+        assert!(payload.is_empty());
+
+        // Dropping a handle that never queued CLOSE writes the best-effort frame.
+        let (dropped, mut peer2) = attach_stream_pair(12);
+        drop(dropped);
+        let (ch, kind, payload) = read_attach_test_frame(&mut peer2).expect("drop close frame");
+        assert_eq!(ch, 12);
+        assert_eq!(kind, WIRE_CLOSE);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn herdr_attach_stream_open_completes_handshake_and_streams_frames() {
+        let dir = temp_dir("shg-attach-open");
+        let sock = dir.0.join("attach.sock");
+        let listener = UnixListener::bind(&sock).expect("bind mock attach socket");
+        let observed_credit = Arc::new(Mutex::new(None::<u32>));
+        let server_credit = Arc::clone(&observed_credit);
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+
+            // Hello line.
+            let mut hello_line = Vec::new();
+            let mut byte = [0_u8; 1];
+            loop {
+                conn.read_exact(&mut byte).expect("hello byte");
+                if byte[0] == b'\n' {
+                    break;
+                }
+                hello_line.push(byte[0]);
+            }
+            let hello: Value = serde_json::from_slice(&hello_line).expect("hello json");
+            assert_eq!(hello["method"], "hello");
+            assert_eq!(hello["params"]["generation"], 1);
+            assert_eq!(hello["params"]["framed"], true);
+            conn.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"generation\":1,\"framed\":true}}\n",
+            )
+            .expect("hello reply");
+
+            // Attach request as a channel-0 DATA frame.
+            let (ch, kind, payload) = read_attach_test_frame(&mut conn).expect("attach frame");
+            assert_eq!(ch, 0);
+            assert_eq!(kind, WIRE_DATA);
+            let req: Value = serde_json::from_slice(&payload).expect("attach json");
+            assert_eq!(req["method"], "terminal.attach");
+            assert_eq!(req["params"]["terminal"], "t1");
+            assert_eq!(req["params"]["observe"], true);
+            assert_eq!(req["params"]["history"], 0);
+            assert_eq!(req["params"]["resize_notifications"], true);
+
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "channel": 7, "resize_notifications": true }
+            })
+            .to_string();
+            conn.write_all(&attach_wire_frame(0, WIRE_DATA, reply.as_bytes()))
+                .expect("attach reply");
+
+            // Core ordering: real-size RESIZE at boundary 0, then paint DATA,
+            // plus a frame on a channel this handle does not own.
+            let size = [200_u16.to_le_bytes(), 50_u16.to_le_bytes()].concat();
+            conn.write_all(&attach_wire_frame(7, WIRE_RESIZE, &size))
+                .expect("resize");
+            conn.write_all(&attach_wire_frame(7, WIRE_DATA, b"hello-vt"))
+                .expect("data");
+            conn.write_all(&attach_wire_frame(9, WIRE_DATA, b"foreign"))
+                .expect("foreign");
+
+            while let Some((ch, kind, payload)) = read_attach_test_frame(&mut conn) {
+                if ch == 7 && kind == WIRE_CREDIT && payload.len() == 4 {
+                    *server_credit.lock().expect("credit lock") =
+                        Some(u32::from_le_bytes(payload.try_into().unwrap()));
+                }
+                if ch == 7 && kind == WIRE_CLOSE {
+                    break;
+                }
+            }
+        });
+
+        let mut att = HerdrAttachStream::open(&sock, "t1", 120, 40).expect("open attach");
+        assert_eq!(att.channel(), 7);
+        assert!(att.resize_notifications());
+
+        assert_eq!(
+            att.poll_frame().expect("resize poll"),
+            Some(HerdrAttachFrame::Resize {
+                cols: 200,
+                rows: 50
+            })
+        );
+        assert_eq!(
+            att.poll_frame().expect("data poll"),
+            Some(HerdrAttachFrame::Data(b"hello-vt".to_vec()))
+        );
+        assert_eq!(att.poll_frame().expect("drain foreign"), None);
+
+        att.queue_credit(9);
+        assert!(att.flush_outbound().expect("credit flush"));
+        att.queue_close();
+        assert!(att.flush_outbound().expect("close flush"));
+        drop(att);
+
+        srv.join().expect("mock core thread");
+        assert_eq!(*observed_credit.lock().expect("credit lock"), Some(9));
+    }
+
+    #[test]
+    fn herdr_attach_stream_open_rejects_bad_hello_and_attach_error() {
+        // A core that does not honor framed hello is an Unavailable failure.
+        let dir = temp_dir("shg-attach-bad-hello");
+        let sock = dir.0.join("bad-hello.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut byte = [0_u8; 1];
+            loop {
+                conn.read_exact(&mut byte).expect("hello byte");
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            conn.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"generation\":1,\"framed\":false}}\n",
+            )
+            .expect("reply");
+        });
+        let err = HerdrAttachStream::open(&sock, "t1", 80, 24).expect_err("unframed hello");
+        assert_eq!(err.kind, GlobalErrorKind::Unavailable);
+        assert!(err.message.contains("framed hello"), "{}", err.message);
+        srv.join().expect("server");
+
+        // A terminal.attach JSON-RPC error classifies through RpcFailure.
+        let dir = temp_dir("shg-attach-missing");
+        let sock = dir.0.join("missing.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut byte = [0_u8; 1];
+            loop {
+                conn.read_exact(&mut byte).expect("hello byte");
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            conn.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"generation\":1,\"framed\":true}}\n",
+            )
+            .expect("hello reply");
+            let _ = read_attach_test_frame(&mut conn).expect("attach request");
+            let error = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {
+                    "code": -32_000,
+                    "message": "terminal not found",
+                    "data": { "kind": "not_found" }
+                }
+            })
+            .to_string();
+            conn.write_all(&attach_wire_frame(0, WIRE_DATA, error.as_bytes()))
+                .expect("error reply");
+        });
+        let err = HerdrAttachStream::open(&sock, "gone", 80, 24).expect_err("attach error");
+        assert_eq!(err.kind, GlobalErrorKind::NotFound, "{err}");
+        srv.join().expect("server");
     }
 }

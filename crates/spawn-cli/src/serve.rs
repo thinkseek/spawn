@@ -162,6 +162,7 @@ pub(crate) mod agent_queue;
 mod agent_status;
 mod answers;
 pub(crate) mod approvals;
+mod attach;
 pub(crate) mod attention;
 mod auth_token;
 pub(crate) mod capabilities;
@@ -457,7 +458,12 @@ fn on_signals(
         drain::Signals::register()?,
         reloader,
         notify.clone(),
-        move || begin.begin(hub.as_deref()),
+        move || {
+            // Ask WebSocket observe sessions to close 1012 and detach before
+            // the ordinary stream/door drain begins (issue #452 2A).
+            attach::drain_all();
+            begin.begin(hub.as_deref());
+        },
     )?;
     notify.tell(spawn_host::systemd::Notice::Ready(&format!(
         "serving http://{bound}"
@@ -941,6 +947,37 @@ fn serve_requests_with_queue(
                 });
             if let Err(error) = spawned {
                 eprintln!("serve: no thread for a stream: {error}");
+            }
+            continue;
+        }
+        if attach::is_attach(&request) {
+            let taken = attach::take_slot(shared.peer(&request).map(|peer| peer.ip()));
+            let Ok(slot) = taken else {
+                let busy = json_response(
+                    503,
+                    &json!({ "error": match taken.err() {
+                        Some(attach::AttachBusy::Peer) => {
+                            "busy: too many observe sessions from this address"
+                        }
+                        _ => "busy: too many observe sessions at once",
+                    } }),
+                );
+                if let Err(error) = request.respond(busy) {
+                    eprintln!("serve: {error}");
+                }
+                continue;
+            };
+            let shared = Arc::clone(shared);
+            let spawned = std::thread::Builder::new()
+                .name("serve-attach".to_string())
+                .spawn(move || {
+                    let _slot = slot;
+                    if let Err(error) = handle(request, &shared) {
+                        eprintln!("serve: {error}");
+                    }
+                });
+            if let Err(error) = spawned {
+                eprintln!("serve: no thread for an attach session: {error}");
             }
             continue;
         }
@@ -2003,6 +2040,12 @@ fn handle_api_request(
     // Allow clearing stale/revoked device cookies unconditionally before failing closed in access().
     if path == "/api/auth/logout" {
         return device_auth::handle_logout(request, query, shared).map(|()| None);
+    }
+    // Observe WebSocket attach routes do their own Authoritative auth (ticket
+    // redemption or bearer/cookie) and must precede the Cached access and the
+    // read-only POST guard: ticket minting is a POST a read-only viewer may use.
+    if attach::is_attach_path(path) {
+        return attach::handle_route(request, path, query, shared).map(|()| None);
     }
     let access = match access(&request, query, shared, device_auth::DeviceLookup::Cached) {
         Ok(principal) => principal,

@@ -830,6 +830,21 @@ pub(super) fn verify_device_credential(
     DeviceVerdict::Active(AuthPrincipal::from_device_record(&record, via_cookie))
 }
 
+/// Re-checks a device token's hash at WebSocket ticket redemption (issue #452 2A).
+///
+/// A ticket minted for a `sd1.` principal stores the credential's sha256 hash;
+/// the ticket itself carries no credential, so redemption asks the store whether
+/// that device is still active (not revoked). Returns `Ok(true)` when an active
+/// device holds the hash, `Ok(false)` when none does, and `Err(())` when the
+/// store did not answer: the attach path fails closed on `Err`.
+pub(super) fn device_hash_still_active(shared: &Shared, token_hash: &str) -> Result<bool, ()> {
+    match store_verify_device(shared, token_hash) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(StoreUnavailable) => Err(()),
+    }
+}
+
 fn no_store_json(status: u16, body: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
     let cache = Header::from_bytes("Cache-Control", "no-store").expect("static header is valid");
     json_response(status, body).with_header(cache)
