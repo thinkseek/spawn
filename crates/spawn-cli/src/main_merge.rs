@@ -103,37 +103,52 @@ pub(crate) enum Merge {
     Failed(String),
 }
 
-/// The workspace of `agent` mounted under `root`, if there is one.
+/// The workspace of `agent` mounted under `root`, if there is one
+/// ([`mounted_for_settings`]).
 #[cfg(test)]
-fn mounted(root: &Path, agent: &str) -> Option<WorkspaceId> {
+fn mounted(root: &Path, agent: &str) -> Result<Option<WorkspaceId>, String> {
     mounted_for_settings(None, root, agent)
 }
 
 /// The workspace of `agent` mounted under `root` (or configured D6 L1
-/// `tmpfs_root`): a directory of its own there, never a link to one
-/// elsewhere ([`real_directory`]).
+/// `tmpfs_root`): `None` when there is none. Something there that is not
+/// a directory of its own (a link to one elsewhere, a file), or cannot be
+/// read, is an error, never "not mounted": nothing is merged into, or
+/// reconciled through, a path that may lead out of the workspace.
 fn mounted_for_settings(
     settings: Option<&crate::config::WorkspaceSettings>,
     root: &Path,
     agent: &str,
-) -> Option<WorkspaceId> {
-    let directory = root.join(agent);
-    if real_directory(&directory) {
-        return WorkspaceId::new(format!("{agent}:{}", directory.display())).ok();
-    }
-    if let Some(policy) = settings.and_then(|s| s.d6.l1_policy()) {
-        let l1_dir = spawn_host::canonical_root(&policy.tmpfs_root).join(agent);
-        if real_directory(&l1_dir) {
-            return WorkspaceId::new(format!("{agent}:{}", l1_dir.display())).ok();
+) -> Result<Option<WorkspaceId>, String> {
+    let l1 = settings
+        .and_then(|settings| settings.d6.l1_policy())
+        .map(|policy| spawn_host::canonical_root(&policy.tmpfs_root).join(agent));
+    for directory in std::iter::once(root.join(agent)).chain(l1) {
+        match std::fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                return WorkspaceId::new(format!("{agent}:{}", directory.display()))
+                    .map(Some)
+                    .map_err(|error| {
+                        format!("{agent}'s workspace {}: {error}", directory.display())
+                    });
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "{agent}'s workspace {} is not a directory of its own (a link, or a file): \
+                     not used",
+                    directory.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "{agent}'s workspace {}: {error}",
+                    directory.display()
+                ));
+            }
         }
     }
-    None
-}
-
-/// Whether `path` is a directory and not a link to one.
-fn real_directory(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+    Ok(None)
 }
 
 /// Merge main into the workspace of `agent` mounted under `root`, through
@@ -159,13 +174,16 @@ pub(crate) fn into_workspace_when(
     agent: &str,
     ready: &dyn Fn() -> Result<(), String>,
 ) -> Merge {
-    into_workspace_when_with(
-        mounted(root, agent),
-        workspaces,
-        &|a| sources::read_main_copies_at(root, a),
-        agent,
-        ready,
-    )
+    match mounted(root, agent) {
+        Ok(workspace) => into_workspace_when_with(
+            workspace,
+            workspaces,
+            &|a| sources::read_main_copies_at(root, a),
+            agent,
+            ready,
+        ),
+        Err(error) => Merge::Failed(error),
+    }
 }
 
 type MainCopiesReader<'r> = &'r dyn Fn(&str) -> Option<(String, Vec<String>)>;
@@ -281,8 +299,10 @@ pub(crate) fn merge_main_with_settings(
         Ok(_) => return Merge::NotMounted,
         Err(error) => return Merge::Failed(format!("mission source of {agent}: {error}")),
     };
-    let Some(workspace) = mounted_for_settings(Some(settings), root, agent) else {
-        return Merge::NotMounted;
+    let workspace = match mounted_for_settings(Some(settings), root, agent) {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) => return Merge::NotMounted,
+        Err(error) => return Merge::Failed(error),
     };
     let mirror = match sources::mirror_path(root, Some(&source)) {
         Ok(mirror) => mirror,
@@ -346,23 +366,52 @@ pub(crate) fn reconcile_remote_work(
     session: &str,
     returned: Option<&str>,
 ) -> Result<bool, String> {
-    let source = match store.agent_source(agent) {
-        Ok(Some(Some(source))) => source,
-        Ok(_) => {
-            return match returned {
-                Some(commit) => Err(format!(
-                    "{agent} has work returned from a node ({commit}) but no mission source to \
-                     take it from"
-                )),
-                None => Ok(false),
-            };
-        }
-        Err(error) => return Err(format!("mission source of {agent}: {error}")),
-    };
+    if remote_work_source(store, agent, returned)?.is_none() {
+        return Ok(false);
+    }
     let settings = crate::config::WorkspaceSettings::from_env(root)?;
+    reconcile_remote_work_with_settings(store, &settings, root, agent, session, returned)
+}
+
+/// The source `agent`'s branch takes its work returned from a node from
+/// ([`reconcile_remote_work`]): `None` when it has none and no return is
+/// recorded (nothing to do); an error when a return is recorded
+/// (`returned`) but there is no source to take it from.
+fn remote_work_source(
+    store: &PostgresStore,
+    agent: &str,
+    returned: Option<&str>,
+) -> Result<Option<String>, String> {
+    match store.agent_source(agent) {
+        Ok(Some(Some(source))) => Ok(Some(source)),
+        Ok(_) => match returned {
+            Some(commit) => Err(format!(
+                "{agent} has work returned from a node ({commit}) but no mission source to take \
+                 it from"
+            )),
+            None => Ok(None),
+        },
+        Err(error) => Err(format!("mission source of {agent}: {error}")),
+    }
+}
+
+/// [`reconcile_remote_work`] under `settings`. A workspace path that is
+/// not a directory of its own fails it before anything moves
+/// ([`mounted_for_settings`]).
+pub(crate) fn reconcile_remote_work_with_settings(
+    store: &Arc<PostgresStore>,
+    settings: &crate::config::WorkspaceSettings,
+    root: &Path,
+    agent: &str,
+    session: &str,
+    returned: Option<&str>,
+) -> Result<bool, String> {
+    let Some(source) = remote_work_source(store, agent, returned)? else {
+        return Ok(false);
+    };
+    let workspace = mounted_for_settings(Some(settings), root, agent)?;
     let mirror = sources::mirror_path(root, Some(&source)).map_err(|error| error.to_string())?;
     let workspaces = settings.one_shot(&mirror, root, Arc::clone(store));
-    let workspace = mounted_for_settings(Some(&settings), root, agent);
     let ready = || ready_to_merge(store, session);
     workspaces
         .reconcile_published(agent, workspace.as_ref(), &ready, returned)
@@ -2859,6 +2908,107 @@ mod tests {
             Some((m2_snap_id.to_string(), vec!["notes.txt".to_string()]))
         );
         assert!(!nonexistent_mirror.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An agent's workspace path that is a link (to a directory elsewhere)
+    /// is not taken for its workspace: collecting its remote work and
+    /// merging main into it fail, its branch stays where it was, and
+    /// nothing is written where the link points.
+    #[test]
+    fn a_workspace_path_that_is_a_link_fails_remote_work_and_merge_and_moves_nothing() {
+        use crate::config::{D6RuntimeConfig, Probes, WorkspaceBackend, WorkspaceSettings};
+        use spawn_host::{CasMerkleStore, D6RefKind, PublishRequest};
+
+        let db = Db::new("d6_linked_workspace");
+        let base = std::env::temp_dir().join(format!(
+            "spawn-d6-linked-workspace-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("d6-root");
+        let settings = WorkspaceSettings::resolve(
+            WorkspaceBackend::D6,
+            &root,
+            &Probes::host(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        )
+        .expect("resolve d6")
+        .with_d6(D6RuntimeConfig::default());
+        settings.claim(&root).expect("claim d6");
+        let source = "https://example.invalid/linked.git";
+        let (agent, session) = db.task_on(source, "linked");
+
+        let mirror = crate::sources::mirror_path(&root, Some(source)).expect("mirror_path");
+        let project = mirror.to_string_lossy().into_owned();
+        let cas = CasMerkleStore::open(root.join(".d6/cas")).expect("cas");
+        let ledger = crate::sources::BorrowedPgRefLedger::new(&db.store);
+        let (blob, sz) = cas.put_bytes_blob(b"base\n").expect("blob");
+        let tree = cas
+            .put_tree_cached(
+                &spawn_cas::Tree::from_entries(vec![spawn_cas::TreeEntry::file(
+                    b"README.md".to_vec(),
+                    &blob,
+                    sz,
+                )])
+                .expect("tree"),
+            )
+            .expect("put_tree");
+        let body =
+            spawn_host::format_commit_body("t <t@t> 1000 +0000", "t <t@t> 1000 +0000", "base\n");
+        let main_pub = cas
+            .publish_snapshot(
+                &ledger,
+                &PublishRequest {
+                    project: &project,
+                    ref_name: "main",
+                    kind: D6RefKind::Main,
+                    expected_ref: None,
+                    tree: &tree,
+                    parents: &[],
+                    commit_body: &body,
+                    created_at_ms: 1_000_000,
+                    reason: "test:seed_main",
+                    landing_task_id: None,
+                },
+            )
+            .expect("seed main");
+        let main_oid = main_pub.git_oid.to_hex();
+        let ws_store = settings.one_shot(&mirror, &root, Arc::clone(&db.store));
+        let branch = BranchName::new(&agent).expect("branch");
+        ws_store
+            .ensure_branch(&branch, None)
+            .expect("ensure branch");
+        let before =
+            crate::sources::agent_branch_head_with_settings(&db.store, &settings, &root, &agent);
+        assert!(before.is_some(), "the branch at main");
+
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, root.join(&agent)).expect("link");
+        for returned in [Some(main_oid.as_str()), None] {
+            let refused = super::reconcile_remote_work_with_settings(
+                &db.store, &settings, &root, &agent, &session, returned,
+            );
+            assert!(
+                matches!(&refused, Err(error) if error.contains("not a directory of its own")),
+                "{refused:?}"
+            );
+        }
+        assert!(matches!(
+            super::merge_main_with_settings(&db.store, &settings, &root, &agent, &session),
+            Merge::Failed(error) if error.contains("not a directory of its own")
+        ));
+        assert_eq!(
+            crate::sources::agent_branch_head_with_settings(&db.store, &settings, &root, &agent),
+            before
+        );
+        assert_eq!(
+            std::fs::read_dir(&elsewhere).expect("read").count(),
+            0,
+            "nothing written where the link points"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

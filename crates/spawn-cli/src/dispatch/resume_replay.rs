@@ -114,7 +114,7 @@ impl Db {
                     "only resumes here: {order:?}"
                 );
                 let key = order.key.clone();
-                super::submit(&self.store, &principal, order).expect("submit the order");
+                super::submit(&self.store, &principal, order, None).expect("submit the order");
                 key
             })
             .collect()
