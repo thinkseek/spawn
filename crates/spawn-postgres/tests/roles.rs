@@ -704,9 +704,17 @@ const READER_FUNCTIONS: [&str; 12] = [
 
 /// The relations the reader does not select: the device tokens' hashes
 /// (schema.sql, `spawn_device_tokens`), which the reader verifies through
-/// `spawn_verify_device_token` alone, and the publications of nodes'
-/// returns under way (`spawn_remote_return_locks`, AR-5C), the owner's.
-const READER_HIDDEN: [&str; 2] = ["spawn_device_tokens", "spawn_remote_return_locks"];
+/// `spawn_verify_device_token` alone, the publications of nodes'
+/// returns under way (`spawn_remote_return_locks`, AR-5C), the owner's,
+/// and the loop fencing epochs (`spawn_loop_fences`, Hot Reload PR-B):
+/// the final fence DO block revokes every privilege on that table from
+/// `spawn_reader_<db>` (and the other restricted logins) on every apply,
+/// because the epochs are the loop leader's own control state.
+const READER_HIDDEN: [&str; 3] = [
+    "spawn_device_tokens",
+    "spawn_remote_return_locks",
+    "spawn_loop_fences",
+];
 
 /// Every relation of the schema but [`READER_HIDDEN`], each one of them.
 fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {

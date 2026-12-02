@@ -41,8 +41,9 @@ pub(super) struct Term<R> {
     /// What the leader acts with, built when it took the lock.
     pub(super) runtime: R,
     /// The epoch its lock moved the scope to; every connection the runtime
-    /// opened carries it.
-    fence: LoopFence,
+    /// opened carries it. `None` only for test-built terms that drive the
+    /// pass methods directly without a real claim.
+    fence: Option<LoopFence>,
     /// The session holding the lock.
     store: Arc<PostgresStore>,
 }
@@ -115,10 +116,11 @@ impl<R> Session<R> {
         }
     }
 
-    /// The term's fence while this loop leads.
+    /// The term's fence while this loop leads (`None` for a test-built
+    /// term).
     pub(super) fn fence(&self) -> Option<&LoopFence> {
         match self {
-            Self::Leader(term) => Some(&term.fence),
+            Self::Leader(term) => term.fence.as_ref(),
             Self::Closed | Self::Standby(_) => None,
         }
     }
@@ -159,7 +161,7 @@ impl<R> Session<R> {
             Ok(Lead::Leader(fence)) => match build(&fence) {
                 Ok(runtime) => Ok(Self::Leader(Term {
                     runtime,
-                    fence,
+                    fence: Some(fence),
                     store,
                 })),
                 Err(why) => Err(ClaimError::Build(why)),
@@ -183,6 +185,19 @@ impl Role {
             Self::Leader => "leading: this loop holds its scope's leader lock",
         }
     }
+}
+
+/// Build a leader session over an already-built runtime and store, without a
+/// claim or fence. For the loop module's Fleet tests that drive
+/// `bridge_work`/`wait` against a real schema; production claims always
+/// carry the term's [`LoopFence`].
+#[cfg(test)]
+pub(super) fn leader_for_test<R>(runtime: R, store: Arc<PostgresStore>) -> Session<R> {
+    Session::Leader(Term {
+        runtime,
+        fence: None,
+        store,
+    })
 }
 
 #[cfg(test)]

@@ -845,6 +845,8 @@
         "crates/spawn-cli/src/auth.rs",
         "crates/spawn-cli/src/commands/inspect.rs",
         "crates/spawn-cli/src/commands/loops.rs",
+        "crates/spawn-cli/src/commands/loops/housekeeping.rs",
+        "crates/spawn-cli/src/commands/loops/housekeeping/tests.rs",
         "crates/spawn-cli/src/commands/loops/leader.rs",
         "crates/spawn-cli/src/commands/loops/leader/tests.rs",
         "crates/spawn-cli/src/commands/loops/reload.rs",

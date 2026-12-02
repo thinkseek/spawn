@@ -18,11 +18,37 @@ use crate::config::{
 };
 use crate::{context, sources, supervise};
 
+/// The Bridge and the Observer over one store and the host adapters. A
+/// leader's term owns one of these ([`crate::commands::loops::term::Runtime`]
+/// wraps it with the term-scoped housekeeping and collectors); the Bridge and
+/// the Observer each hold the same `Arc<PostgresStore>` the assembly built,
+/// and the term's leader-lock session is a separate store opened by the claim.
+/// After an unreachable database the loop does not reconnect this engine in
+/// place: the PR-B leader FSM gives the whole term up (`Kept::Reopen` →
+/// `Fleet::leave`) and the next claim opens a fresh session and builds a fresh
+/// term whose connections carry the scope's new fence epoch.
+pub(crate) struct Runtime {
+    pub(crate) bridge: Bridge,
+    pub(crate) observer: Observer,
+}
+
+impl Runtime {
+    /// The Bridge and the Observer rebuilt from one replay of the log: the
+    /// Observer folds each batch the Bridge's recovery reads, so a start
+    /// reads the log once, not once each.
+    pub(crate) fn recovered(mut bridge: Bridge, mut observer: Observer) -> Result<Self, String> {
+        observer
+            .recover_from(|fold| bridge.recover_beside(fold))
+            .map_err(|error| error.to_string())?;
+        Ok(Self { bridge, observer })
+    }
+}
+
 /// Build the Bridge and the Observer over one store.
 ///
 /// Both keep the event-log cursor in memory, so the resident loop builds
-/// them once. Rebuilding them per step would replay the whole log on every
-/// tick, and that cost grows with the log.
+/// them once per leader term. Rebuilding them per step would replay the
+/// whole log on every tick, and that cost grows with the log.
 ///
 /// The resident loop's Bridge owns its worker and makes its previous
 /// process's unfinished leases claimable at once
@@ -31,14 +57,14 @@ use crate::{context, sources, supervise};
 /// The model relay is the one `relay` names: the environment's at start, or
 /// the one a SIGHUP reload set (commands/loops/reload.rs), and the startup
 /// preflight (`SPAWN_MODEL_PREFLIGHT`) checks that one.
-pub(crate) fn runtime(flags: &Flags, relay: &RelaySource) -> Result<(Bridge, Observer), String> {
+pub(crate) fn runtime(flags: &Flags, relay: &RelaySource) -> Result<Runtime, String> {
     runtime_with(flags, true, relay)
 }
 
 /// The runtime of one `spawn tick`: its Bridge takes no ownership of the
 /// worker and expires no lease, so a tick beside a live holder (a loop, or a
 /// claim made without the ownership protocol) leaves that lease to run out.
-pub(crate) fn tick_runtime(flags: &Flags) -> Result<(Bridge, Observer), String> {
+pub(crate) fn tick_runtime(flags: &Flags) -> Result<Runtime, String> {
     runtime_with(flags, false, &RelaySource::Environment)
 }
 
@@ -128,7 +154,7 @@ fn runtime_with(
     flags: &Flags,
     recover_worker_leases: bool,
     relay: &RelaySource,
-) -> Result<(Bridge, Observer), String> {
+) -> Result<Runtime, String> {
     // The Bridge merges main into branches with `git --attr-source`.
     crate::config::require_git()?;
     let store = Arc::new(open_store()?);
@@ -218,7 +244,7 @@ fn runtime_with(
     if let Err(error) = store.host_record(&marked) {
         eprintln!("spawn: host.messages_marked: {error}");
     }
-    let mut bridge = Bridge::new(
+    let bridge = Bridge::new(
         Arc::clone(&log),
         queue,
         workspaces,
@@ -228,9 +254,12 @@ fn runtime_with(
     .with_transcript_archive(Arc::new(transcripts))
     .with_archive_mask(Arc::new(archive_mask))
     .with_start_workspace_hook(context_start_hook(&store, root_path)?);
-    bridge.recover().map_err(|error| error.to_string())?;
 
-    let context = context::HostContext::new(open_store()?, terminals);
+    // The HostContext shares the Bridge's and Observer's one store (main's
+    // runtime assembly): a second `open_store()` here would open a session
+    // that carries the term fence only via the process-wide setting and,
+    // worse, duplicate the database session the joint recovery replays on.
+    let context = context::HostContext::new(Arc::clone(&store), terminals);
     let mut observer = Observer::new(log).with_context(Arc::new(context));
     if let Some(judge) = judge(flags) {
         // Every call watched: its crossings between answering and failing
@@ -238,8 +267,9 @@ fn runtime_with(
         let watched = crate::judge_watch::WatchedJudge::new(judge, store.clone());
         observer = observer.with_judge(Arc::new(watched));
     }
-    observer.recover().map_err(|error| error.to_string())?;
-    Ok((bridge, observer))
+    // One replay, folded jointly: the Observer folds each batch the
+    // Bridge's recovery reads (main's Runtime::recovered).
+    Runtime::recovered(bridge, observer)
 }
 
 /// The Bridge's workspace hook: a contracted task's context is written

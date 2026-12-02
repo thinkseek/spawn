@@ -716,9 +716,15 @@ fn settle_one(
 fn retryable_store_error(error: &StoreError) -> bool {
     match error {
         StoreError::Rejected(message) => message.contains("(42501)"),
-        // A lost lease or corrupt stored data is not a verdict on the
-        // request file either; keeping it is the fail-safe choice.
-        StoreError::Unreachable(_) | StoreError::Corrupt(_) | StoreError::LeaseLost { .. } => true,
+        // A lost lease, corrupt stored data, an unreachable connection or a
+        // fence refusal (SQLSTATE SPF01: this term was superseded by a newer
+        // leader's epoch) is not a verdict on the request file: the resident
+        // request file is untouched and the successor term records it, so
+        // keeping the file is the fail-safe choice.
+        StoreError::Unreachable(_)
+        | StoreError::Corrupt(_)
+        | StoreError::LeaseLost { .. }
+        | StoreError::Fenced(_) => true,
         StoreError::Backend(message) => {
             if is_lead_window_22023(message) {
                 true
