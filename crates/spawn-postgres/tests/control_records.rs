@@ -141,7 +141,9 @@ fn schema_sql_control_and_grading_kinds_match_rust_adt_bidirectionally() {
         "spawn_mission_close",
         "spawn_task_assign",
         "spawn_task_delivered",
+        "spawn_task_delivered_remote",
         "spawn_task_reported",
+        "spawn_task_report_record",
         "spawn_task_contract",
         "spawn_decision_record",
         "spawn_task_report_unfinished",
@@ -752,4 +754,14 @@ fn pg_owner_and_spawn_reader_replay_episodes_and_match_sql_projections() {
 
     drop(reader_store);
     drop(store);
+}
+
+/// The local delivery claim (`spawn_task_local_delivery_claimed`, AR-5C)
+/// matches the Bridge's whole `MAY_HAVE_TYPED` text, as the dispatcher's
+/// attempts do: the two never drift apart.
+#[test]
+fn the_local_delivery_claim_matches_the_bridges_may_have_typed_whole() {
+    let claim = extract_pg_function(SCHEMA_SQL, "spawn_task_local_delivery_claimed");
+    let marker = spawn_core::bridge::MAY_HAVE_TYPED;
+    assert!(claim.contains(&format!("'{marker}'")), "{claim}");
 }

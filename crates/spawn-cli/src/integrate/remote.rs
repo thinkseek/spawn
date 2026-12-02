@@ -12,14 +12,17 @@
 //!   cached per controller and set) and the registry pack with its
 //!   `registry-manifest.json` (`tree_sha256_v1` of `$CARGO_HOME/registry` and
 //!   `$CARGO_HOME/git`, cargo's lock files skipped).
-//! - **The grant's environment** ([`grant_env`]): [`gate::GATE_ENV`] minus
-//!   what the node sets itself ([`NODE_OWNED_ENV`]: `PATH`, `HOME`,
-//!   `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`,
-//!   `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`). A node never receives a
+//! - **The grant's environment** ([`grant_env`]): [`gate::GATE_ENV`] and
+//!   the judging's own flags ([`GATE_FLAGS`]: a red main's base check, an
+//!   owner's candidate) minus what the node sets itself ([`NODE_OWNED_ENV`]:
+//!   `PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`,
+//!   `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`)
+//!   and what it sizes itself ([`NODE_SIZED_ENV`]). A node never receives a
 //!   database URL: a value that names one is dropped too.
 //! - **Queue and fallback** ([`look`], [`Primary::follow`]): a job is
 //!   queued with `spawn_remote_job_enqueue`; a job no node leased within
-//!   `SPAWN_REMOTE_QUEUE_WAIT_SECS` (30 s) is taken back with
+//!   `SPAWN_REMOTE_QUEUE_WAIT_SECS` (30 s; 1800 s under `node-required`,
+//!   [`REQUIRED_QUEUE_WAIT`]) is taken back with
 //!   `spawn_remote_job_take_local`, the fenced compare-and-set a node's
 //!   result also goes through: exactly one of the two wins. What happens to
 //!   a gate no node gave a verdict on is the [`Fallback`]: judged on this
@@ -103,6 +106,37 @@ pub(super) const QUEUE_WAIT_ENV: &str = "SPAWN_REMOTE_QUEUE_WAIT_SECS";
 /// The default of [`QUEUE_WAIT_ENV`] (design §6.1, `remote_queue_wait_s`).
 pub(super) const DEFAULT_QUEUE_WAIT: Duration = Duration::from_secs(30);
 
+/// The default of [`QUEUE_WAIT_ENV`] under [`Fallback::RemoteRequired`]
+/// (AR-5C §3.3 item 10): a thin control plane has nowhere else to judge, so
+/// a busy fleet's queue is waited on instead of refused and queued again.
+/// An explicit [`QUEUE_WAIT_ENV`] still wins.
+pub(super) const REQUIRED_QUEUE_WAIT: Duration = Duration::from_mins(30);
+
+/// The judging's own flags a grant carries beside [`gate::GATE_ENV`]
+/// (AR-5C §3.1): a red main's check run on the base first, the checks a red
+/// main leaves unsolved for an owner's push, and an owner's own candidate.
+/// The integrator sets them per judging; a node's gate reads them as a
+/// local one does. The head's re-judging never carries the base check.
+pub(super) const GATE_FLAGS: [&str; 3] = [
+    "SPAWN_GATE_BASE_CHECK",
+    "SPAWN_GATE_RED_UNSOLVED",
+    "SPAWN_GATE_OWNER_CANDIDATE",
+];
+
+/// What a node sizes for itself and a grant never carries (AR-5C §3.2 item
+/// 7): the control plane's own scenario and build shares would throttle a
+/// node many times its size.
+pub(super) const NODE_SIZED_ENV: [&str; 3] = [
+    "SPAWN_GATE_JOBS",
+    "SPAWN_GATE_HOST_JOBS",
+    "SPAWN_GATE_BUILD_JOBS",
+];
+
+/// The priority of an owner's landing gate on the queue (AR-5C §3.1 item
+/// 2): ahead of the tasks' gates (0), as the owner's requests take their
+/// source's slot first here.
+pub(super) const OWNER_PRIORITY: i32 = 10;
+
 /// The artifact directory the gateway serves (shared with it).
 pub(super) const ARTIFACTS_ENV: &str = "SPAWN_NODE_ARTIFACTS";
 
@@ -139,11 +173,19 @@ pub(super) const PG_MAJOR: &str = "16";
 pub(super) const REGISTRY_MANIFEST: &str = "registry-manifest.json";
 
 /// [`QUEUE_WAIT_ENV`]'s text as a wait: whole seconds from 1; anything
-/// else is the default.
+/// else is the default (the tests' reading: the settings read it with the
+/// route's own default, [`queue_wait_or`]).
+#[cfg(test)]
 pub(super) fn queue_wait(text: Option<&str>) -> Duration {
+    queue_wait_or(text, DEFAULT_QUEUE_WAIT)
+}
+
+/// [`QUEUE_WAIT_ENV`]'s text as a wait: whole seconds from 1; anything
+/// else is `default`.
+fn queue_wait_or(text: Option<&str>, default: Duration) -> Duration {
     text.and_then(|text| text.trim().parse::<u64>().ok())
         .filter(|secs| *secs >= 1)
-        .map_or(DEFAULT_QUEUE_WAIT, Duration::from_secs)
+        .map_or(default, Duration::from_secs)
 }
 
 /// Whether `value` names a database (a URL a node must never receive).
@@ -153,15 +195,19 @@ fn names_a_database(value: &str) -> bool {
 }
 
 /// The environment a grant carries: the gate's own ([`gate::GATE_ENV`],
-/// read into `gate_env` by [`gate::gate_env`]) minus every variable the
-/// node sets itself ([`NODE_OWNED_ENV`]; a grant naming one is refused by
-/// the node), minus anything that names a database; with the node's floor
-/// ([`NODE_MIN_FREE_GB`]) and a `LANG`.
+/// read into `gate_env` by [`gate::gate_env`]) and the judging's flags
+/// ([`GATE_FLAGS`]), minus every variable the node sets itself
+/// ([`NODE_OWNED_ENV`]; a grant naming one is refused by the node) or sizes
+/// itself ([`NODE_SIZED_ENV`]), minus anything that names a database; with
+/// the node's floor ([`NODE_MIN_FREE_GB`]) and a `LANG`.
 pub(super) fn grant_env(gate_env: &[(String, String)]) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = gate_env
         .iter()
-        .filter(|(name, _)| gate::GATE_ENV.contains(&name.as_str()))
+        .filter(|(name, _)| {
+            gate::GATE_ENV.contains(&name.as_str()) || GATE_FLAGS.contains(&name.as_str())
+        })
         .filter(|(name, _)| !NODE_OWNED_ENV.contains(&name.as_str()))
+        .filter(|(name, _)| !NODE_SIZED_ENV.contains(&name.as_str()))
         .filter(|(_, value)| !names_a_database(value))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
@@ -264,10 +310,11 @@ impl Spool {
     /// it); a shared one is left to `spawn gc`. Best effort and bounded:
     /// each try has [`ADMIN_RECLAIM_IO`], a transient failure is tried
     /// again a few times after a short pause, and a stop ends it at once.
-    /// A failure is said, never the judging's.
-    pub(super) fn reclaim(&self, job_id: &str, lease_epoch: i64, stopped: Stopped<'_>) {
+    /// A failure is said, never the judging's. Whether the result is gone
+    /// from the gateway (a shared one: left to `spawn gc`, said gone).
+    pub(super) fn reclaim(&self, job_id: &str, lease_epoch: i64, stopped: Stopped<'_>) -> bool {
         let Self::Bridge(bridge) = self else {
-            return;
+            return true;
         };
         let mut pause = ADMIN_RETRY_FIRST;
         for attempt in 1..=ADMIN_RECLAIM_TRIES {
@@ -275,11 +322,11 @@ impl Spool {
                 eprintln!(
                     "integrate: stopped; {job_id}.{lease_epoch}'s result is left on the gateway"
                 );
-                return;
+                return false;
             }
             let deadline = Instant::now() + ADMIN_RECLAIM_IO;
             match bridge.delete_result(job_id, lease_epoch, deadline, stopped) {
-                Ok(()) => return,
+                Ok(()) => return true,
                 Err(BridgeFault::Transient(why)) if attempt < ADMIN_RECLAIM_TRIES => {
                     eprintln!("integrate: {why}; tried again");
                     let until = Instant::now() + pause;
@@ -292,10 +339,230 @@ impl Spool {
                 }
                 Err(fault) => {
                     eprintln!("integrate: {fault}; the result is left on the gateway");
-                    return;
+                    return false;
                 }
             }
         }
+        false
+    }
+}
+
+/// The lock file a gateway keeps in the root of the results spool it
+/// serves, for its whole life (`spawn_node_gateway::results::SPOOL_LOCK`;
+/// this crate does not depend on the gateway's). A shared results directory
+/// without it is no spool the gateway wrote: a mount gone leaves its empty
+/// mount point behind.
+pub(super) const SPOOL_LOCK: &str = ".spool.lock";
+
+/// Whether the shared results directory `results` is the gateway's spool,
+/// mounted: its [`SPOOL_LOCK`] a regular file there. Anything else (the
+/// directory missing, a mount point left empty, an I/O error) is the
+/// spool's trouble, never a result's: an error naming it.
+fn shared_spool_live(results: &Path) -> Result<(), String> {
+    let lock = results.join(SPOOL_LOCK);
+    match std::fs::symlink_metadata(&lock) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(format!("{} is no regular file", lock.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "{} holds no {SPOOL_LOCK}: the gateway's spool is not mounted there",
+            results.display()
+        )),
+        Err(error) => Err(format!("{}: {error}", lock.display())),
+    }
+}
+
+impl Spool {
+    /// Whether the spool's stored results can be believed absent: shared,
+    /// the gateway's spool mounted ([`SPOOL_LOCK`] there); bridged, always
+    /// (a result read is a copy here, and the bridge says `404` itself).
+    pub(super) fn live(&self) -> Result<(), String> {
+        match self {
+            Self::Shared { results, .. } => shared_spool_live(results),
+            Self::Bridge(_) => Ok(()),
+        }
+    }
+
+    /// Where a completed agent job's stored result is read (AR-5C
+    /// collection): shared, the gateway's own directory; bridged, a copy
+    /// made in `staging` ([`AdminBridge::agent_result`]). The gateway
+    /// writes a result's files before the ledger completes its job, so a
+    /// completed job whose metadata is missing from a spool that is there
+    /// (mounted: its [`SPOOL_LOCK`] present) has lost its result: that is
+    /// [`Unread::Unreadable`], the node's, never a result still to come. A
+    /// spool that cannot be read at all, or is not mounted (an empty mount
+    /// point), is [`Unread::Unreached`], as the bridge's `503` is.
+    pub(super) fn agent_result(
+        &self,
+        job_id: &str,
+        lease_epoch: i64,
+        staging: &Path,
+    ) -> Result<PathBuf, Unread> {
+        match self {
+            Self::Shared { results, .. } => {
+                // The spool itself not there (a mount gone, its empty mount
+                // point left, a directory missing) is the spool's trouble:
+                // read again later.
+                shared_spool_live(results).map_err(Unread::Unreached)?;
+                let dir = results.join(format!("{job_id}.{lease_epoch}"));
+                match std::fs::symlink_metadata(dir.join("meta.json")) {
+                    Ok(meta) if meta.is_file() => Ok(dir),
+                    Ok(_) => Err(Unread::Unreadable(format!(
+                        "{}/meta.json is no file",
+                        dir.display()
+                    ))),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Err(Unread::Unreadable(format!(
+                            "{} holds no stored result of a completed job",
+                            dir.display()
+                        )))
+                    }
+                    Err(error) => Err(Unread::Unreached(format!("{}: {error}", dir.display()))),
+                }
+            }
+            Self::Bridge(bridge) => {
+                bridge.agent_result(job_id, lease_epoch, staging)?;
+                Ok(staging.to_path_buf())
+            }
+        }
+    }
+
+    /// An agent job's settled result removed from the gateway's spool:
+    /// shared, its directory here; bridged, the gateway's
+    /// ([`Self::reclaim`]). Whether it is gone (gone already included); a
+    /// failure is said, and the next sweep tries again.
+    pub(super) fn remove_agent_result(&self, job_id: &str, lease_epoch: i64) -> bool {
+        match self {
+            Self::Shared { results, .. } => {
+                let dir = results.join(format!("{job_id}.{lease_epoch}"));
+                match std::fs::remove_dir_all(&dir) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        eprintln!("integrate: remove {}: {error}", dir.display());
+                        false
+                    }
+                    // Removed, or gone already.
+                    _ => true,
+                }
+            }
+            Self::Bridge(_) => self.reclaim(job_id, lease_epoch, &|| false),
+        }
+    }
+
+    /// One page of the agent results the gateway's spool holds, as `(job,
+    /// epoch)` of each `<job>.<epoch>` of an `agent-…` job, and the name
+    /// the next page starts after (`None` at the end): the names after
+    /// `after` (from the first when `None`), sorted, at most
+    /// [`RESULTS_PAGE`] of the spool's. Shared, its directory read here;
+    /// bridged, one page of the gateway's listing
+    /// ([`AdminBridge::list_results_page`], [`ADMIN_LIST_IO`] for it). A
+    /// spool that cannot be read is an error (the sweep waits for the next
+    /// pass).
+    pub(super) fn agent_results_page(&self, after: Option<&str>) -> Result<ResultsPage, String> {
+        let page = match self {
+            Self::Shared { results, .. } => {
+                let mut names: Vec<String> = match std::fs::read_dir(results) {
+                    Ok(entries) => entries
+                        .filter_map(Result::ok)
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .filter(|name| is_result_name(name))
+                        .filter(|name| after.is_none_or(|after| name.as_str() > after))
+                        .collect(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) => return Err(format!("{}: {error}", results.display())),
+                };
+                names.sort_unstable();
+                let mut next_after = None;
+                if names.len() > RESULTS_PAGE {
+                    names.truncate(RESULTS_PAGE);
+                    next_after = names.last().cloned();
+                }
+                ResultsPage { names, next_after }
+            }
+            Self::Bridge(bridge) => bridge
+                .list_results_page(after, Instant::now() + ADMIN_LIST_IO, &|| false)
+                .map_err(|fault| fault.to_string())?,
+        };
+        Ok(page)
+    }
+
+    /// Every agent result the gateway's spool holds, as `(job, epoch)`:
+    /// [`Self::agent_results_page`] page after page.
+    #[cfg(test)]
+    pub(super) fn agent_results_left(&self) -> Result<Vec<(String, i64)>, String> {
+        let mut left = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.agent_results_page(after.as_deref())?;
+            left.extend(page.agent_results());
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(left),
+            }
+        }
+    }
+}
+
+/// The most names one page of the results' listing holds: the gateway's
+/// own page (`spawn_node_gateway::admin::RESULTS_PAGE`), and a shared
+/// spool's page read here.
+pub(super) const RESULTS_PAGE: usize = 1000;
+
+/// One page of a results spool's listing: its `<job>.<epoch>` names, sorted,
+/// and the name the next page starts after (`None` at the end).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResultsPage {
+    pub(crate) names: Vec<String>,
+    pub(crate) next_after: Option<String>,
+}
+
+impl ResultsPage {
+    /// The page's agent results, as `(job, epoch)` (gates' left out).
+    pub(crate) fn agent_results(&self) -> Vec<(String, i64)> {
+        self.names
+            .iter()
+            .filter_map(|name| {
+                let (job, epoch) = name.rsplit_once('.')?;
+                let epoch = epoch.parse::<i64>().ok()?;
+                job.starts_with("agent-").then(|| (job.to_string(), epoch))
+            })
+            .collect()
+    }
+}
+
+/// Whether `name` is a stored result's name as the gateway checks it
+/// (`spawn_node_gateway::admin`'s `result_name`): a job id
+/// ([`spawn_core::node_proto::is_job_id`]), `.`, a canonical decimal epoch.
+pub(crate) fn is_result_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(job, epoch)| {
+        spawn_core::node_proto::is_job_id(job)
+            && spawn_core::node_proto::codec::parse_decimal(epoch).is_ok()
+    })
+}
+
+/// What is wrong with a listing page of `names` and `next` read after
+/// `after` (`None`: nothing): every name a result's ([`is_result_name`]),
+/// strictly ascending and past `after`; `next` the page's last name, so it
+/// is never named on an empty page and never skips a name.
+pub(super) fn page_problem(
+    after: Option<&str>,
+    names: &[String],
+    next: Option<&str>,
+) -> Option<String> {
+    if let Some(name) = names.iter().find(|name| !is_result_name(name)) {
+        return Some(format!("{name:?} is no result's name"));
+    }
+    if !names.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Some("its names are not strictly ascending".to_string());
+    }
+    if let (Some(after), Some(first)) = (after, names.first())
+        && first.as_str() <= after
+    {
+        return Some(format!("its first name {first:?} is not past {after:?}"));
+    }
+    match next {
+        Some(next) if names.last().map(String::as_str) != Some(next) => Some(format!(
+            "the next page cannot start after {next:?}, not its last name"
+        )),
+        _ => None,
     }
 }
 
@@ -311,6 +578,8 @@ const ADMIN_SLICE: Duration = Duration::from_millis(150);
 const ADMIN_CONNECT_SLICE: Duration = Duration::from_millis(500);
 /// How long one try to remove a settled result may take.
 const ADMIN_RECLAIM_IO: Duration = Duration::from_secs(5);
+/// How long reading one page of the results' listing may take.
+const ADMIN_LIST_IO: Duration = Duration::from_secs(30);
 /// How long a `PUT` waits for `100 Continue` (or an early refusal) before
 /// its body is sent anyway.
 const ADMIN_CONTINUE: Duration = Duration::from_secs(3);
@@ -926,14 +1195,10 @@ impl AdminBridge {
         }
     }
 
-    /// An answer's body: framed by exactly one `Content-Length` of digits,
-    /// never by a `Transfer-Encoding`; none for a `HEAD`.
-    fn finish(
-        reader: &mut AdminReader<'_>,
-        status: u16,
-        headers: Vec<(String, String)>,
-        head_only: bool,
-    ) -> std::io::Result<AdminAnswer> {
+    /// The length an answer's `headers` frame its body with: exactly one
+    /// `Content-Length` of digits (none at all is `None`), never a
+    /// `Transfer-Encoding`.
+    fn body_length(headers: &[(String, String)]) -> std::io::Result<Option<u64>> {
         let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
         let named = |name: &str| {
             headers
@@ -950,7 +1215,7 @@ impl AdminBridge {
             return Err(bad("an answer with a repeated Content-Length"));
         }
         // A length is digits, whether a body follows or not (a `HEAD`).
-        let length = lengths
+        lengths
             .first()
             .map(|value| {
                 Some(*value)
@@ -958,7 +1223,19 @@ impl AdminBridge {
                     .and_then(|value| value.parse::<u64>().ok())
                     .ok_or_else(|| bad("an answer with a malformed Content-Length"))
             })
-            .transpose()?;
+            .transpose()
+    }
+
+    /// An answer's body: framed by exactly one `Content-Length` of digits,
+    /// never by a `Transfer-Encoding`; none for a `HEAD`.
+    fn finish(
+        reader: &mut AdminReader<'_>,
+        status: u16,
+        headers: Vec<(String, String)>,
+        head_only: bool,
+    ) -> std::io::Result<AdminAnswer> {
+        let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+        let length = Self::body_length(&headers)?;
         let mut answer = AdminAnswer {
             status,
             headers: Vec::new(),
@@ -1152,6 +1429,176 @@ impl AdminBridge {
         }
     }
 
+    /// `GET target`, its `200` body streamed into `into` (never held in
+    /// memory): its length, or `None`, nothing written, when the body is
+    /// longer than `limit`. Any other status is the answer's fault.
+    fn download(
+        &self,
+        target: &str,
+        into: &mut std::fs::File,
+        limit: u64,
+        deadline: Instant,
+        stopped: Stopped<'_>,
+    ) -> Result<Option<u64>, BridgeFault> {
+        use std::io::Write as _;
+        let what = format!("the admin bridge GET {target}");
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err(BridgeFault::Transient(format!(
+                "{what}: its deadline passed"
+            )));
+        }
+        let stream = self
+            .connect(deadline, stopped)
+            .map_err(|error| io_fault(&what, &error))?;
+        let mut writer = Deadlined::new(&stream, deadline, stopped);
+        let mut reader = std::io::BufReader::new(Deadlined::new(&stream, deadline, stopped));
+        let head = format!(
+            "GET {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+             Connection: close\r\n\r\n",
+            self.addr, self.token
+        );
+        writer
+            .write_all(head.as_bytes())
+            .and_then(|()| writer.flush())
+            .map_err(|error| io_fault(&what, &error))?;
+        let (status, headers) = loop {
+            let (status, headers) = Self::head(&mut reader).map_err(|e| io_fault(&what, &e))?;
+            if status != 100 {
+                break (status, headers);
+            }
+            Self::interim_framing(&headers).map_err(|error| io_fault(&what, &error))?;
+        };
+        if status != 200 {
+            let answer = Self::finish(&mut reader, status, headers, false)
+                .map_err(|error| io_fault(&what, &error))?;
+            return Err(answer.fault(&what));
+        }
+        let length = Self::body_length(&headers)
+            .map_err(|error| io_fault(&what, &error))?
+            .ok_or_else(|| BridgeFault::Permanent(format!("{what}: no Content-Length")))?;
+        if length > limit {
+            return Ok(None);
+        }
+        let copied = std::io::copy(&mut std::io::Read::take(&mut reader, length), into)
+            .map_err(|error| io_fault(&what, &error))?;
+        if copied != length {
+            let ended = std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the answer's body ended early",
+            );
+            return Err(io_fault(&what, &ended));
+        }
+        Ok(Some(length))
+    }
+
+    /// An agent job's stored result copied into `staging` (AR-5C
+    /// collection): its `meta.json` and `log`, and the bundle its metadata
+    /// names streamed to a file there, at most [`Limit::ResultBundle`] (a
+    /// longer one is left out, so the bundle's check refuses the result).
+    /// Metadata or log the gateway does not hold (`404`) is
+    /// [`Unread::Unreadable`]; the bridge's trouble is [`Unread::Unreached`].
+    pub(super) fn agent_result(
+        &self,
+        job_id: &str,
+        lease_epoch: i64,
+        staging: &Path,
+    ) -> Result<(), Unread> {
+        let deadline = Instant::now() + ADMIN_IO;
+        let stopped: Stopped<'_> = &|| false;
+        let unreached = |fault: BridgeFault| match fault {
+            BridgeFault::Absent(why) => Unread::Unreadable(why),
+            BridgeFault::Transient(why) | BridgeFault::Permanent(why) => Unread::Unreached(why),
+        };
+        let line = self
+            .result_file(job_id, lease_epoch, "meta.json", deadline, stopped)
+            .map_err(unreached)?;
+        let log = self
+            .result_file(job_id, lease_epoch, "log", deadline, stopped)
+            .map_err(unreached)?;
+        let local =
+            |error: std::io::Error| Unread::Unreached(format!("{}: {error}", staging.display()));
+        std::fs::create_dir_all(staging).map_err(local)?;
+        std::fs::write(staging.join("meta.json"), &line).map_err(local)?;
+        std::fs::write(staging.join("log"), &log).map_err(local)?;
+        let named = ResultMeta::parse(line.strip_suffix(b"\n").unwrap_or(&line))
+            .map_or(0, |meta| meta.bundle_bytes());
+        if named == 0 {
+            return Ok(());
+        }
+        let path = staging.join("bundle");
+        let mut file = std::fs::File::create_new(&path).map_err(local)?;
+        let target = format!("/internal/v1/results/{job_id}.{lease_epoch}/bundle");
+        let limit = spawn_core::node_proto::Limit::ResultBundle.bytes() as u64;
+        match self.download(&target, &mut file, limit, deadline, stopped) {
+            Ok(Some(_)) => Ok(()),
+            // Over the limit, or none: no bundle, which its check refuses.
+            Ok(None) | Err(BridgeFault::Absent(_)) => {
+                drop(file);
+                std::fs::remove_file(&path).map_err(local)
+            }
+            Err(fault) => Err(unreached(fault)),
+        }
+    }
+
+    /// One page of the names of the results the gateway's spool holds
+    /// (`GET /internal/v1/results[?after=<after>]`, `<job>.<epoch>` each,
+    /// at most the gateway's page): what a sweep removes once the ledger
+    /// settled it, whatever the ledger kept of it. A page that is not one
+    /// ([`page_problem`]: a name that is no result's, names not ascending
+    /// past `after`, a next name other than the page's last) is the
+    /// gateway's fault, never followed: a cursor never skips a result.
+    pub(super) fn list_results_page(
+        &self,
+        after: Option<&str>,
+        deadline: Instant,
+        stopped: Stopped<'_>,
+    ) -> Result<ResultsPage, BridgeFault> {
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            results: Vec<String>,
+            #[serde(default)]
+            next_after: Option<String>,
+        }
+        let target = after.map_or_else(
+            || "/internal/v1/results".to_string(),
+            |name| format!("/internal/v1/results?after={name}"),
+        );
+        let what = format!("the admin bridge GET {target}");
+        let answer = self.call("GET", &target, Upload::Empty, deadline, stopped)?;
+        if answer.status != 200 {
+            return Err(answer.fault(&what));
+        }
+        let listed = serde_json::from_slice::<Listed>(&answer.body)
+            .map_err(|error| BridgeFault::Permanent(format!("{what}: {error}")))?;
+        if let Some(problem) = page_problem(after, &listed.results, listed.next_after.as_deref()) {
+            return Err(BridgeFault::Permanent(format!("{what}: {problem}")));
+        }
+        Ok(ResultsPage {
+            names: listed.results,
+            next_after: listed.next_after,
+        })
+    }
+
+    /// Every name of the results the gateway's spool holds:
+    /// [`Self::list_results_page`] page after page.
+    #[cfg(test)]
+    pub(super) fn list_results(
+        &self,
+        deadline: Instant,
+        stopped: Stopped<'_>,
+    ) -> Result<Vec<String>, BridgeFault> {
+        let mut names = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.list_results_page(after.as_deref(), deadline, stopped)?;
+            names.extend(page.names);
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(names),
+            }
+        }
+    }
+
     /// The gateway's directory of a result removed (gone already is fine).
     pub(super) fn delete_result(
         &self,
@@ -1183,12 +1630,16 @@ fn unique(tag: &str) -> String {
 
 /// The sha256 of a file, streamed, and its size.
 fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
-    let mut file = std::fs::File::open(path)?;
+    hash_reader(&mut std::fs::File::open(path)?)
+}
+
+/// The sha256 (hex) and size of what `reader` reads to its end.
+fn hash_reader(reader: &mut impl std::io::Read) -> std::io::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut size = 0u64;
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
@@ -1300,16 +1751,33 @@ impl Artifacts {
         Ok(Published { digest, size })
     }
 
-    /// A copy of `file` as an artifact (the file itself stays where it is):
-    /// what a node fetches by a digest the job names, such as the
-    /// controller's `web/package-lock.json` for `requires.web_lock`.
-    pub(super) fn put_copy(&self, file: &Path, stopped: Stopped<'_>) -> Result<Published, String> {
+    /// A copy of what `file` reads (a descriptor its caller opened and
+    /// checked, [`open_regular_within`]) as an artifact: what a node fetches
+    /// by a digest the job names, such as the controller's
+    /// `web/package-lock.json` for `requires.web_lock`. The bytes published
+    /// are the ones that descriptor reads, never a path opened again, so
+    /// nothing swapped in after the check is published instead.
+    pub(super) fn put_open_copy(
+        &self,
+        file: &mut std::fs::File,
+        stopped: Stopped<'_>,
+    ) -> Result<Published, String> {
         let scratch = self.scratch("copy")?;
-        if let Err(error) = std::fs::copy(file, &scratch) {
+        let copied = std::fs::File::create(&scratch)
+            .and_then(|mut out| std::io::copy(file, &mut out).map(|_| ()));
+        if let Err(error) = copied {
             let _ = std::fs::remove_file(&scratch);
-            return Err(format!("{}: {error}", file.display()));
+            return Err(format!("{}: {error}", scratch.display()));
         }
         self.put_file(&scratch, stopped)
+    }
+
+    /// [`Self::put_open_copy`] of `file`, opened here.
+    #[cfg(test)]
+    pub(super) fn put_copy(&self, file: &Path, stopped: Stopped<'_>) -> Result<Published, String> {
+        let mut opened =
+            std::fs::File::open(file).map_err(|error| format!("{}: {error}", file.display()))?;
+        self.put_open_copy(&mut opened, stopped)
     }
 
     fn cache_path(&self, kind: &str, key: &str) -> PathBuf {
@@ -1445,10 +1913,14 @@ impl Artifacts {
         args: &[&str],
         stopped: Stopped<'_>,
     ) -> Result<Published, String> {
+        // `repo`'s objects are read (through the refs repository borrowing
+        // them) only while it is a repository of its own, held so no
+        // publication swaps it meanwhile ([`crate::sources::hold_safe_mirror`]);
+        // the hold ends with the bundle, before its upload.
+        let hold = crate::sources::hold_safe_mirror(repo).map_err(|error| error.to_string())?;
         let dir = self.refs_repo(repo, refs)?;
-        let out = self.scratch("bundle");
-        let result = out.and_then(|out| {
-            ran(
+        let made = self.scratch("bundle").and_then(|out| {
+            let created = ran(
                 crate::sources::controller_git()
                     .arg("--git-dir")
                     .arg(&dir)
@@ -1457,11 +1929,18 @@ impl Artifacts {
                     .args(args)
                     .stdout(Stdio::null()),
                 "git bundle create",
-            )?;
-            self.put_file(&out, stopped)
+            );
+            match created {
+                Ok(_) => Ok(out),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&out);
+                    Err(error)
+                }
+            }
         });
         let _ = std::fs::remove_dir_all(&dir);
-        result
+        drop(hold);
+        self.put_file(&made?, stopped)
     }
 
     /// The `delta_bundle`: the candidate (`refs/gate/candidate`) with the
@@ -1666,8 +2145,8 @@ impl Artifacts {
         };
         std::fs::create_dir_all(stage).map_err(|error| format!("{}: {error}", stage.display()))?;
         let mut members: Vec<PathBuf> = Vec::new();
-        if controller.join("scripts").is_dir() {
-            copy(&controller.join("scripts"), &stage.join("scripts"))?;
+        if let Some(scripts) = controller_scripts(controller)? {
+            copy(&scripts, &stage.join("scripts"))?;
             members.push(PathBuf::from("scripts"));
         }
         if !scenarios.is_dir() {
@@ -1675,9 +2154,8 @@ impl Artifacts {
         }
         copy(scenarios, &stage.join(scenarios_at))?;
         members.push(scenarios_at.to_path_buf());
-        let lock = controller.join("web/package-lock.json");
-        if lock.is_file() {
-            copy(&lock, &stage.join("web/package-lock.json"))?;
+        if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
+            copy_open(&mut lock, &stage.join("web/package-lock.json"))?;
             members.push(PathBuf::from("web/package-lock.json"));
         }
         // A deployed controller is read-only and cp keeps the modes: the
@@ -1815,10 +2293,21 @@ fn walk(dir: &Path, relative: &Path, files: &mut Vec<(Vec<u8>, PathBuf)>) -> std
     Ok(())
 }
 
-/// The `channel` of a controller's `rust-toolchain.toml`, when it names one.
-pub(super) fn toolchain_channel(controller: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(controller.join("rust-toolchain.toml")).ok()?;
-    text.lines().find_map(|line| {
+/// The `channel` of a controller's `rust-toolchain.toml`, when it names
+/// one; read from the tree itself ([`open_regular_within`]): a symlink or a
+/// file that is not a regular one is an error, never followed.
+pub(super) fn toolchain_channel(controller: &Path) -> Result<Option<String>, String> {
+    let Some(mut file) = open_regular_within(controller, &["rust-toolchain.toml"])? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|error| {
+        format!(
+            "{}: {error}",
+            controller.join("rust-toolchain.toml").display()
+        )
+    })?;
+    Ok(text.lines().find_map(|line| {
         let value = line
             .trim()
             .strip_prefix("channel")?
@@ -1826,14 +2315,136 @@ pub(super) fn toolchain_channel(controller: &Path) -> Option<String> {
             .strip_prefix('=')?;
         let value = value.trim().trim_matches('"').trim();
         (!value.is_empty()).then(|| value.to_string())
-    })
+    }))
 }
 
-/// The sha256 of the controller's `web/package-lock.json`, when it has one.
-pub(super) fn web_lock(controller: &Path) -> Option<String> {
-    hash_file(&controller.join("web/package-lock.json"))
-        .ok()
-        .map(|(digest, _)| digest)
+/// The controller's web lockfile, as [`open_regular_within`] names it.
+const WEB_LOCK: [&str; 2] = ["web", "package-lock.json"];
+
+/// The sha256 of the controller's `web/package-lock.json`, when it has one
+/// ([`open_regular_within`]: a symlink is an error, never followed): what
+/// `requires.web_lock` names ([`Primary::requires_of`] publishes it).
+#[cfg(test)]
+pub(super) fn web_lock(controller: &Path) -> Result<Option<String>, String> {
+    let Some(mut file) = open_regular_within(controller, &WEB_LOCK)? else {
+        return Ok(None);
+    };
+    hash_reader(&mut file)
+        .map(|(digest, _)| Some(digest))
+        .map_err(|error| {
+            format!(
+                "{}: {error}",
+                controller.join("web/package-lock.json").display()
+            )
+        })
+}
+
+/// The controller's `scripts/` when it is a directory (what is packed),
+/// `None` when it is absent or something else; a symlink is an error,
+/// never followed to a tree outside the controller.
+fn controller_scripts(controller: &Path) -> Result<Option<PathBuf>, String> {
+    let scripts = controller.join("scripts");
+    match std::fs::symlink_metadata(&scripts) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{} is a symbolic link: not followed",
+            scripts.display()
+        )),
+        Ok(meta) if meta.is_dir() => Ok(Some(scripts)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", scripts.display())),
+    }
+}
+
+/// `components` under `root` opened as a regular file without following a
+/// symlink below `root`: each directory on the way, then the file, opened
+/// relative to the one before with `O_NOFOLLOW` (`root` itself may lie
+/// under a link, as a scratch directory does). What a candidate's
+/// controller tree names is read from the tree itself, never from where a
+/// link in it points. `None` when a component is absent, or one on the way
+/// is no directory (nothing there to read); an error, failing closed, when
+/// one is a symlink, the file is no regular file (a directory, a FIFO, a
+/// socket, a device), or a component cannot be opened for another reason.
+pub(super) fn open_regular_within(
+    root: &Path,
+    components: &[&str],
+) -> Result<Option<std::fs::File>, String> {
+    use rustix::fs::{Mode, OFlags};
+    let Some((last, parents)) = components.split_last() else {
+        return Err(format!("{}: no file named", root.display()));
+    };
+    let mut path = root.to_path_buf();
+    let mut dir = rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("{}: {error}", root.display()))?;
+    for part in parents {
+        path.push(part);
+        dir = match rustix::fs::openat(
+            &dir,
+            *part,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(next) => next,
+            Err(error) => return unopened(&path, error),
+        };
+    }
+    path.push(last);
+    let file = match rustix::fs::openat(
+        &dir,
+        *last,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(opened) => std::fs::File::from(opened),
+        Err(error) => return unopened(&path, error),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    Ok(Some(file))
+}
+
+/// What a component `path` that did not open (`error`) comes to
+/// ([`open_regular_within`]): absent, or no directory where one was
+/// needed, is nothing to read; a symlink (`ELOOP`, or `ENOTDIR` for a link
+/// where a directory was needed) or anything else is an error.
+fn unopened(path: &Path, error: rustix::io::Errno) -> Result<Option<std::fs::File>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{} is a symbolic link: not followed",
+            path.display()
+        )),
+        Ok(meta) if error == rustix::io::Errno::NOTDIR && !meta.is_dir() => Ok(None),
+        Err(missing)
+            if error == rustix::io::Errno::NOENT
+                && missing.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        _ => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// `file` (a descriptor its caller opened and checked) copied to `to`
+/// with its permission bits, as `cp` stages a file: the bytes staged are
+/// the ones that descriptor reads.
+fn copy_open(file: &mut std::fs::File, to: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fail = |error: std::io::Error| format!("{}: {error}", to.display());
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(fail)?;
+    }
+    let mode = file.metadata().map_err(fail)?.mode() & 0o777;
+    let mut out = std::fs::File::create(to).map_err(fail)?;
+    std::io::copy(file, &mut out).map_err(fail)?;
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode)).map_err(fail)
 }
 
 /// The cache key of a `controller_pack` ([`Artifacts::controller_pack`]):
@@ -1864,10 +2475,9 @@ pub(super) fn controller_pack_key(
     field(&mut key, controller_commit.as_bytes());
     field(&mut key, scenarios_at.as_os_str().as_bytes());
     field(&mut key, scenarios_sha256.as_bytes());
-    let scripts = controller.join("scripts");
-    // As `stage_and_pack` decides: packed when it is (or leads to) a
-    // directory.
-    if scripts.is_dir() {
+    // As `stage_and_pack` decides: packed when it is a directory, an error
+    // when it is a symlink.
+    if let Some(scripts) = controller_scripts(controller)? {
         field(&mut key, b"scripts:present");
         field(
             &mut key,
@@ -1881,14 +2491,11 @@ pub(super) fn controller_pack_key(
         &mut key,
         pack_tree_digest(scenarios, Path::new("scenarios"))?.as_bytes(),
     );
-    let lock = controller.join("web/package-lock.json");
-    if lock.is_file() {
-        let mode = std::fs::metadata(&lock)
-            .map_err(|error| format!("{}: {error}", lock.display()))?
-            .mode()
-            & 0o7777;
-        let (digest, size) =
-            hash_file(&lock).map_err(|error| format!("{}: {error}", lock.display()))?;
+    if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
+        let shown = controller.join("web/package-lock.json");
+        let unread = |error: std::io::Error| format!("{}: {error}", shown.display());
+        let mode = lock.metadata().map_err(unread)?.mode() & 0o7777;
+        let (digest, size) = hash_reader(&mut lock).map_err(unread)?;
         field(&mut key, b"web-lock:present");
         field(&mut key, format!("{mode:o}\0{size}\0{digest}").as_bytes());
     } else {
@@ -1991,6 +2598,9 @@ pub(super) struct GateJob {
     /// `judging`: F11).
     pub(super) judging_id: Option<String>,
     pub(super) task_id: Option<i64>,
+    /// Its place on the queue: higher first, none for 0 (an owner's landing
+    /// gate is [`OWNER_PRIORITY`]).
+    pub(super) priority: Option<i32>,
     /// The repository's name for the node's mirror.
     pub(super) repo: String,
     /// `{base, candidate, controller, scenarios_sha256, scenario}`.
@@ -2013,7 +2623,7 @@ impl GateJob {
             job_id: self.job_id.clone(),
             kind: self.kind,
             cell_id: None,
-            priority: None,
+            priority: self.priority,
             judging_id: self.judging_id.clone(),
             mission_id: None,
             task_id: self.task_id,
@@ -2729,7 +3339,9 @@ impl Settlement {
 /// or `local`, on this host as ever; `node`, on spawn-node v1 first
 /// ([`Primary`]), on this host when no node gives a verdict; `node-required`,
 /// on spawn-node v1 only ([`Fallback::RemoteRequired`]). Any other value is
-/// refused, and the gates stay local.
+/// refused, and no gate is judged anywhere ([`Route::Refused`], AR-5C §3.1
+/// item 4): only a value that reads as `node` keeps judging here when its
+/// other settings are refused.
 pub(super) const GATE_REMOTE_ENV: &str = "SPAWN_GATE_REMOTE";
 
 /// What a gate no node gave a verdict to believe becomes (owner decision
@@ -2774,19 +3386,33 @@ pub(super) fn remote_required(why: &str) -> GateFailure {
 /// Where an integrator's gates are judged (`SPAWN_GATE_REMOTE`).
 #[derive(Clone)]
 pub(super) enum Route {
-    /// On this host: unset, empty or `local`; or `node`, or a value not
-    /// known, with a setting refused (said once, at the start).
+    /// On this host: unset, empty or `local`; or `node` with a setting
+    /// refused (said once, at the start).
     Here,
     /// On spawn-node v1 first ([`Primary`]); what no node gave a verdict
     /// on goes by its [`Fallback`].
     Nodes(Arc<Primary>),
     /// Nowhere: `node-required` with a setting it needs missing or refused,
-    /// for `why`. A thin control plane does not fall back to judging here
-    /// because its settings are wrong: every judging is refused.
+    /// or a value of [`GATE_REMOTE_ENV`] not known, for `why`. A thin
+    /// control plane does not fall back to judging here because its
+    /// settings are wrong: every judging is refused.
     Refused(String),
 }
 
 impl Route {
+    /// Whether a gate may run on this host at all: always [`Self::Here`],
+    /// and the primary path whose [`Fallback`] judges here what no node
+    /// judged. Under `node-required`, configured or refused, nothing that
+    /// compiles or measures for a gate runs here: no warm, no room check,
+    /// no adopted gate, no local judging (owner decision 3A).
+    pub(super) fn judges_here(&self) -> bool {
+        match self {
+            Self::Here => true,
+            Self::Nodes(primary) => primary.settings.fallback == Fallback::FallbackLocal,
+            Self::Refused(_) => false,
+        }
+    }
+
     /// The failure a gate this host would run on `what` ends with instead,
     /// when no gate runs here (`node-required`, configured or refused);
     /// None when this host judges it.
@@ -2806,7 +3432,10 @@ impl Route {
 
 /// `1` beside `SPAWN_GATE_REMOTE=node`: a node's rejection on the job's own
 /// inputs is believed too (M3b). Unset, empty or `0`: only an acceptance is
-/// (M3a), and a node's rejection is judged again here.
+/// (M3a), and a node's rejection is judged again here. Under
+/// `node-required` nothing is judged again here, so M3b is forced (AR-5C
+/// decision D6): unset, empty or `1` is M3b, and any other value, `0`
+/// included, is a setting refused.
 pub(super) const BELIEVE_REJECT_ENV: &str = "SPAWN_GATE_REMOTE_BELIEVE_REJECT";
 
 /// How often the primary path looks at its job while it waits.
@@ -2867,13 +3496,7 @@ pub(super) fn primary_settings(
     let Some(fallback) = gate_remote(&lookup)? else {
         return Ok(None);
     };
-    let believe_reject = match lookup(BELIEVE_REJECT_ENV).as_deref().map(str::trim) {
-        None | Some("" | "0") => false,
-        Some("1") => true,
-        Some(other) => {
-            return Err(format!("{BELIEVE_REJECT_ENV} is 1 or 0, not {other:?}"));
-        }
-    };
+    let believe_reject = believe_reject_of(fallback, lookup(BELIEVE_REJECT_ENV).as_deref())?;
     let spool = spool_of(&lookup)?;
     let cargo_home = lookup("CARGO_HOME")
         .filter(|text| !text.trim().is_empty())
@@ -2885,10 +3508,49 @@ pub(super) fn primary_settings(
         believe_reject,
         spool,
         cargo_home,
-        queue_wait: queue_wait(lookup(QUEUE_WAIT_ENV).as_deref()),
+        queue_wait: queue_wait_or(
+            lookup(QUEUE_WAIT_ENV).as_deref(),
+            match fallback {
+                Fallback::FallbackLocal => DEFAULT_QUEUE_WAIT,
+                Fallback::RemoteRequired => REQUIRED_QUEUE_WAIT,
+            },
+        ),
         every: PRIMARY_EVERY,
         limit: Duration::from_secs(GATE_TIMEOUT_S) + PRIMARY_GRACE,
     }))
+}
+
+/// [`BELIEVE_REJECT_ENV`]'s `text` under `fallback`: M3a or M3b beside
+/// `node`; M3b, and nothing else, under `node-required` (decision D6).
+fn believe_reject_of(fallback: Fallback, text: Option<&str>) -> Result<bool, String> {
+    match (fallback, text.map(str::trim)) {
+        (Fallback::FallbackLocal, None | Some("" | "0")) => Ok(false),
+        (_, Some("1")) | (Fallback::RemoteRequired, None | Some("")) => Ok(true),
+        (Fallback::FallbackLocal, Some(other)) => {
+            Err(format!("{BELIEVE_REJECT_ENV} is 1 or 0, not {other:?}"))
+        }
+        (Fallback::RemoteRequired, Some(other)) => Err(format!(
+            "{GATE_REMOTE_ENV}=node-required believes a node's rejection: {BELIEVE_REJECT_ENV} \
+             is 1 or unset, not {other:?}"
+        )),
+    }
+}
+
+/// Where the gateway's files are, from the environment (`lookup`), whatever
+/// [`GATE_REMOTE_ENV`] says ([`spool_of`]): what `spawn task remote`
+/// publishes an agent's base through (AR-5C §3.4).
+pub(super) fn spool_from(lookup: &impl Fn(&str) -> Option<String>) -> Result<Spool, String> {
+    spool_of(lookup)
+}
+
+/// The repository's name a node's mirror has for `mirror` (a gate's and an
+/// agent's `repo`): its directory's name without `.git`.
+pub(super) fn repo_slug(mirror: &Path) -> String {
+    mirror
+        .file_name()
+        .map(|name| name.to_string_lossy().trim_end_matches(".git").to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "repo".to_string())
 }
 
 /// Where the gateway's files are, from the environment (`lookup`): the two
@@ -2934,11 +3596,19 @@ fn spool_of(lookup: &impl Fn(&str) -> Option<String>) -> Result<Spool, String> {
     }
 }
 
-/// One candidate's gate to judge on a node: the task, the judging it
-/// serves, the mirror holding both commits, the gate directory and the
+/// One candidate's gate to judge on a node: the task (none for an owner's
+/// landing gate), its place on the queue and the job's prefix, the judging
+/// it serves, the mirror holding both commits, the gate directory and the
 /// task's scenario, and the gate's environment for this judging.
 pub(super) struct PrimaryRequest<'a> {
-    pub(super) task: i64,
+    pub(super) task: Option<i64>,
+    /// Who the judging is for, as the log names it (`task 7`, `owner
+    /// request 12`).
+    pub(super) whose: String,
+    /// Higher first on the queue; none for 0.
+    pub(super) priority: Option<i32>,
+    /// The job id's prefix (`gate`, `owner`).
+    pub(super) prefix: &'static str,
     pub(super) judging_id: Option<String>,
     pub(super) repo: &'a Path,
     pub(super) base: &'a str,
@@ -2953,6 +3623,20 @@ pub(super) struct PrimaryRequest<'a> {
     /// Optional D6 store + ledger handles so primary remote gate bundles export
     /// natively via [`GitBorderAdapter`] without a bare mirror on disk.
     pub(super) d6_border: Option<(Arc<CasMerkleStore>, DynRefLedger)>,
+}
+
+/// The head's re-judging to queue on a node (integrate.rs
+/// `Judge::head_on_node`): the mirror holding it, its own base, the gate
+/// directory and scenario, its environment (never the red check), and
+/// whether its gate runs on a test database.
+pub(super) struct HeadRequest<'a> {
+    pub(super) mirror: &'a Path,
+    pub(super) base: &'a str,
+    pub(super) head: &'a str,
+    pub(super) scenarios: &'a Path,
+    pub(super) scenario: Option<&'a Path>,
+    pub(super) gate_env: &'a [(String, String)],
+    pub(super) test_database: bool,
 }
 
 /// What the primary path came to.
@@ -2975,13 +3659,32 @@ pub(super) enum PrimaryOutcome {
     /// plane judges no gate itself ([`Fallback::RemoteRequired`]): nothing
     /// is judged here; the judging ends without a verdict.
     Refused { why: String },
+    /// As [`Self::Refused`], but the node's run on the job's own inputs
+    /// found something of the base first, believed as a local gate's
+    /// would be: main is red, or the red check passed on the base.
+    Unjudged(Box<Unjudged>),
+}
+
+/// A node's run on the job's own inputs (`given`) that gave no verdict
+/// (`why`) under [`Fallback::RemoteRequired`], with what it found of the
+/// base: `failure` main red on a check, or a check failing on the
+/// candidate and on the base (never the node's); `base_check` the red
+/// check it passed on the base before the candidate. At least one is set.
+#[derive(Debug)]
+pub(super) struct Unjudged {
+    pub(super) given: Value,
+    pub(super) env: Value,
+    pub(super) why: String,
+    pub(super) failure: Option<GateFailure>,
+    pub(super) base_check: Option<String>,
 }
 
 /// A node's verdict the primary path believed: `given` is what the node
 /// judged, `env` where (`runner` `node:<name>`), `belief` the rule (`M3a`,
-/// `M3b`). No red check is ever run on a node (a grant cannot carry
-/// `SPAWN_GATE_BASE_CHECK`): a gate on a red main is judged here
-/// (integrate.rs `Judge::remote_primary`).
+/// `M3b`), and `base_check` the red check the node's gate passed on the
+/// base before the candidate ([`gate::seen_base_check`] of its verdict
+/// file): a grant carries `SPAWN_GATE_BASE_CHECK` ([`GATE_FLAGS`]), so a
+/// node finds a red main green again as a local gate does.
 #[derive(Debug)]
 pub(super) struct Believed {
     pub(super) job_id: String,
@@ -2989,6 +3692,7 @@ pub(super) struct Believed {
     pub(super) given: Value,
     pub(super) env: Value,
     pub(super) belief: &'static str,
+    pub(super) base_check: Option<String>,
 }
 
 /// Where one look at a job leaves it ([`look`]).
@@ -3072,6 +3776,40 @@ fn node_env(stored: &Stored, node: &str) -> Value {
             .and_then(|(stdout, _)| super::inputs::toolchain_of(&String::from_utf8_lossy(stdout)))
     });
     json!({"host": said("host"), "toolchain": toolchain, "runner": format!("node:{node}")})
+}
+
+/// Whether the node's run of a job stated the job's own inputs: all five
+/// in its result ([`super::inputs::unequal`]), and the base and candidate
+/// in its gate's verdict file (gate.sh writes both into every fact it
+/// leaves there), as [`judge_verdict`] asks of a verdict. Only then is
+/// what it found of these commits.
+fn inputs_verified(meta: &ResultMeta, given: &Value) -> bool {
+    let stated = meta
+        .inputs
+        .as_ref()
+        .and_then(|inputs| serde_json::to_value(inputs).ok())
+        .is_some_and(|theirs| super::inputs::unequal(&theirs, given).is_empty());
+    let line: Value = meta
+        .verdict_raw
+        .as_deref()
+        .and_then(|line| serde_json::from_str(line.trim()).ok())
+        .unwrap_or(Value::Null);
+    let judged = ["base", "candidate"].into_iter().all(|field| {
+        line[field]
+            .as_str()
+            .is_some_and(|commit| Some(commit) == given[field].as_str())
+    });
+    stated && judged
+}
+
+/// Whether a gate's `failure` is a fact about the base, not the node: main
+/// is red on a check, or a check fails on the candidate and on the base.
+fn of_the_base(failure: &GateFailure) -> bool {
+    match failure {
+        GateFailure::MainRed { .. } => true,
+        GateFailure::HostFault { on, .. } => on == "candidate and base",
+        _ => false,
+    }
 }
 
 /// What one completed run leaves the primary path ([`Primary::completed`]).
@@ -3180,58 +3918,67 @@ impl Primary {
             ("registry".to_string(), registry),
             ("pg".to_string(), PG_MAJOR.to_string()),
         ]);
-        if let Some(lock) = web_lock(controller) {
-            let published = self
-                .artifacts
-                .put_copy(&controller.join("web/package-lock.json"), stopped)?;
-            if published.digest.hex() != lock {
-                return Err("web/package-lock.json changed while it was published".to_string());
-            }
-            requires.insert("web_lock".to_string(), lock);
+        // Read from one descriptor opened without following a link
+        // ([`open_regular_within`]): a symlinked lockfile, or one under a
+        // symlinked `web/`, fails the judging before any job is queued.
+        if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
+            let published = self.artifacts.put_open_copy(&mut lock, stopped)?;
+            requires.insert("web_lock".to_string(), published.digest.hex().to_string());
         }
-        if let Some(channel) = toolchain_channel(controller) {
+        if let Some(channel) = toolchain_channel(controller)? {
             requires.insert("toolchain".to_string(), channel);
         }
         Ok(requires)
     }
 
+    /// The delta and the baseline bundles of `request`. A candidate that is
+    /// its base (an owner's judging of a commit already on main) ships no
+    /// delta: the baseline alone brings the node the candidate.
     fn publish_bundles(
         &self,
         request: &PrimaryRequest<'_>,
         stopped: Stopped<'_>,
-    ) -> Result<(Published, Published), String> {
+    ) -> Result<(Option<Published>, Published), String> {
+        let delta = request.base != request.candidate;
         if let Some((cas, ledger)) = &request.d6_border {
-            Ok((
-                self.artifacts.delta_bundle_from_d6(
-                    cas,
-                    ledger.as_ref(),
-                    request.base,
-                    request.candidate,
-                    stopped,
-                )?,
-                self.artifacts.baseline_bundle_from_d6(
-                    cas,
-                    ledger.as_ref(),
-                    request.base,
-                    stopped,
-                )?,
-            ))
+            let delta = delta
+                .then(|| {
+                    self.artifacts.delta_bundle_from_d6(
+                        cas,
+                        ledger.as_ref(),
+                        request.base,
+                        request.candidate,
+                        stopped,
+                    )
+                })
+                .transpose()?;
+            let baseline = self.artifacts.baseline_bundle_from_d6(
+                cas,
+                ledger.as_ref(),
+                request.base,
+                stopped,
+            )?;
+            Ok((delta, baseline))
         } else {
-            Ok((
-                self.artifacts.delta_bundle(
-                    request.repo,
-                    request.base,
-                    request.candidate,
-                    stopped,
-                )?,
-                self.artifacts
-                    .baseline_bundle(request.repo, request.base, stopped)?,
-            ))
+            let delta = delta
+                .then(|| {
+                    self.artifacts.delta_bundle(
+                        request.repo,
+                        request.base,
+                        request.candidate,
+                        stopped,
+                    )
+                })
+                .transpose()?;
+            let baseline = self
+                .artifacts
+                .baseline_bundle(request.repo, request.base, stopped)?;
+            Ok((delta, baseline))
         }
     }
 
-    /// The job for `request`, its artifacts written: the delta and the
-    /// baseline bundles, the controller pack of a snapshot of the gate
+    /// The job for `request`, its artifacts written: the delta (none when
+    /// the candidate is the base) and the baseline bundles, the controller pack of a snapshot of the gate
     /// directory (so `scenarios_sha256` is the set the node receives), the
     /// registry's pack and manifest; its inputs the five a verdict binds.
     /// Through the bridge, `stopped` ends an upload at once.
@@ -3256,7 +4003,10 @@ impl Primary {
         let registry = self.registry(stopped)?;
         std::fs::create_dir_all(&self.work)
             .map_err(|error| format!("{}: {error}", self.work.display()))?;
-        let snapshot = self.work.join(unique(&format!("task-{}", request.task)));
+        let snapshot = self.work.join(unique(&match request.task {
+            Some(task) => format!("task-{task}"),
+            None => request.prefix.to_string(),
+        }));
         let copied = ran(
             Command::new("cp")
                 .arg("-R")
@@ -3305,25 +4055,24 @@ impl Primary {
                 .map(|name| name.to_string_lossy().to_string()),
         });
         let requires = self.requires_of(&controller, registry.registry, stopped)?;
-        let repo = request
-            .repo
-            .file_name()
-            .map(|name| name.to_string_lossy().trim_end_matches(".git").to_string())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "repo".to_string());
+        let repo = repo_slug(request.repo);
         Ok(GateJob {
             kind: RemoteJobKind::Gate,
-            job_id: job_id("gate", request.candidate),
+            job_id: job_id(request.prefix, request.candidate),
             judging_id: request.judging_id.clone(),
-            task_id: Some(request.task),
+            task_id: request.task,
+            priority: request.priority,
             repo,
             inputs,
             env: grant_env(request.gate_env),
-            artifacts: vec![
-                delta.url(ArtifactRole::DeltaBundle),
-                baseline.url(ArtifactRole::BaselineBundle),
-                pack.url(ArtifactRole::ControllerPack),
-            ],
+            artifacts: delta
+                .map(|delta| delta.url(ArtifactRole::DeltaBundle))
+                .into_iter()
+                .chain([
+                    baseline.url(ArtifactRole::BaselineBundle),
+                    pack.url(ArtifactRole::ControllerPack),
+                ])
+                .collect(),
             requires,
         })
     }
@@ -3349,7 +4098,7 @@ impl Primary {
         request: &PrimaryRequest<'_>,
         stopped: &dyn Fn() -> bool,
     ) -> PrimaryOutcome {
-        let task = request.task;
+        let whose = request.whose.as_str();
         // A stop before, during or right after the artifacts are
         // published: nothing is queued, so no node runs it for nothing.
         if stopped() {
@@ -3373,12 +4122,12 @@ impl Primary {
             }
         };
         println!(
-            "integrate: task {task}: its gate queued for a node as {job_id} (a lease within {} s)",
+            "integrate: {whose}: its gate queued for a node as {job_id} (a lease within {} s)",
             self.settings.queue_wait.as_secs()
         );
         self.follow(
             store,
-            task,
+            whose,
             &job_id,
             &job.inputs,
             request.test_database,
@@ -3391,27 +4140,33 @@ impl Primary {
     /// (only when the take-back wins: a node granted it meanwhile keeps
     /// it, and its result is waited for); a lease fenced back to the queue
     /// gets a whole wait again; a completed run is judged ([`Self::completed`];
-    /// `test_database` as [`PrimaryRequest::test_database`]).
+    /// `test_database` as [`PrimaryRequest::test_database`]). A node's run
+    /// gets the whole of [`PrimarySettings::limit`] from its lease: the time
+    /// the job waited in the queue is never taken from it.
     /// The nodes' sweep is the integrator pass's own, never run here.
     #[allow(clippy::too_many_lines)]
     pub(super) fn follow(
         &self,
         store: &PostgresStore,
-        task: i64,
+        whose: &str,
         job_id: &str,
         given: &Value,
         test_database: bool,
         stopped: &dyn Fn() -> bool,
     ) -> PrimaryOutcome {
-        let started = Instant::now();
+        let (queue_wait, limit) = (self.settings.queue_wait, self.settings.limit);
         let mut since = Instant::now();
+        // Until a lease: the queue wait and a whole run after it; from each
+        // lease (a new epoch), a whole run.
+        let mut deadline = since + queue_wait + limit;
+        let mut leased: Option<i64> = None;
         let mut failures = 0u32;
         loop {
             if stopped() {
                 Self::abandon(store, job_id);
                 return PrimaryOutcome::Stopped;
             }
-            if started.elapsed() >= self.settings.limit {
+            if Instant::now() >= deadline {
                 Self::abandon(store, job_id);
                 return PrimaryOutcome::Local {
                     why: format!(
@@ -3420,15 +4175,7 @@ impl Primary {
                     ),
                 };
             }
-            let looked = store
-                .remote_job(job_id)
-                .map_err(|error| error.to_string())
-                .and_then(|row| match row {
-                    Some(row) => look(store, &row, since, self.settings.queue_wait)
-                        .map(|looked| Some((looked, row))),
-                    None => Ok(None),
-                });
-            let (looked, row) = match looked {
+            let (looked, row) = match self.look_up(store, job_id, since) {
                 Ok(Some(looked)) => {
                     failures = 0;
                     looked
@@ -3440,7 +4187,7 @@ impl Primary {
                 }
                 Err(error) => {
                     failures += 1;
-                    eprintln!("integrate: task {task}'s node gate {job_id}: {error}");
+                    eprintln!("integrate: {whose}'s node gate {job_id}: {error}");
                     if failures >= PRIMARY_READ_FAILURES {
                         Self::abandon(store, job_id);
                         return PrimaryOutcome::Local {
@@ -3453,13 +4200,17 @@ impl Primary {
             };
             match looked {
                 Look::Queued => std::thread::sleep(self.settings.every),
-                Look::Leased(_) => {
+                Look::Leased(epoch) => {
                     since = Instant::now();
+                    if leased != Some(epoch) {
+                        leased = Some(epoch);
+                        deadline = since + limit;
+                    }
                     std::thread::sleep(self.settings.every);
                 }
                 Look::Raced => {
                     println!(
-                        "integrate: task {task}'s node gate {job_id}: a node leased it as it \
+                        "integrate: {whose}'s node gate {job_id}: a node leased it as it \
                          was taken back; its result is waited for"
                     );
                     since = Instant::now();
@@ -3474,15 +4225,18 @@ impl Primary {
                 }
                 Look::Completed => match self.completed(
                     store,
-                    task,
+                    whose,
                     &row,
                     given,
                     test_database,
-                    started + self.settings.limit,
+                    deadline,
                     stopped,
                 ) {
                     Settled::Believed(outcome) => return outcome,
-                    Settled::Requeued => since = Instant::now(),
+                    Settled::Requeued => {
+                        since = Instant::now();
+                        deadline = since + queue_wait + limit;
+                    }
                     Settled::Local(why) => return PrimaryOutcome::Local { why },
                     Settled::Stopped => {
                         Self::abandon(store, job_id);
@@ -3496,6 +4250,24 @@ impl Primary {
                 }
             }
         }
+    }
+
+    /// One [`look`] at job `job_id`, queued `since`, with its row; None
+    /// when it is gone from the ledger.
+    fn look_up(
+        &self,
+        store: &PostgresStore,
+        job_id: &str,
+        since: Instant,
+    ) -> Result<Option<(Look, RemoteJob)>, String> {
+        let Some(row) = store
+            .remote_job(job_id)
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        let looked = look(store, &row, since, self.settings.queue_wait)?;
+        Ok(Some((looked, row)))
     }
 
     /// A job this judging no longer waits for: taken back while still
@@ -3518,11 +4290,11 @@ impl Primary {
     /// own), and `stopped` ends it at once; the gateway's copy of it is
     /// reclaimed only once the ledger confirms the run's epoch closed
     /// ([`Self::reclaim_if_settled`]).
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn completed(
         &self,
         store: &PostgresStore,
-        task: i64,
+        whose: &str,
         row: &RemoteJob,
         given: &Value,
         test_database: bool,
@@ -3530,7 +4302,7 @@ impl Primary {
         stopped: Stopped<'_>,
     ) -> Settled {
         let job_id = &row.job_id;
-        let stored = match self.stored_of(store, task, row, deadline, stopped) {
+        let stored = match self.stored_of(store, whose, row, deadline, stopped) {
             Ok(stored) => stored,
             Err(settled) => return settled,
         };
@@ -3548,7 +4320,7 @@ impl Primary {
             // and the epoch stay as they are (neither struck nor reset).
             if names_no_work_failure(&verdict, test_database) {
                 println!(
-                    "integrate: task {task}: node {node}'s rejection on {job_id} names no \
+                    "integrate: {whose}: node {node}'s rejection on {job_id} names no \
                      failure of the work's: its strikes are not reset"
                 );
                 // Believed or not, the integrator judges such a rejection
@@ -3564,7 +4336,7 @@ impl Primary {
                 }
                 let settled = settle(store, row, &judged);
                 if let Err(error) = &settled {
-                    eprintln!("integrate: task {task}'s node gate {job_id} on {node}: {error}");
+                    eprintln!("integrate: {whose}'s node gate {job_id} on {node}: {error}");
                 }
                 self.reclaim_if_settled(row, &settled, stopped);
                 // A stop seen while the result was reclaimed: settled, but
@@ -3581,7 +4353,7 @@ impl Primary {
             return match belief(&judged, self.settings.believe_reject) {
                 Some(rule) => {
                     println!(
-                        "integrate: task {task}: node {node}'s verdict on {job_id} believed \
+                        "integrate: {whose}: node {node}'s verdict on {job_id} believed \
                          ({rule}): {word}"
                     );
                     Settled::Believed(PrimaryOutcome::Believed(Box::new(Believed {
@@ -3590,6 +4362,11 @@ impl Primary {
                         given: given.clone(),
                         verdict,
                         belief: rule,
+                        base_check: stored
+                            .meta
+                            .verdict_raw
+                            .as_deref()
+                            .and_then(gate::seen_base_check),
                     })))
                 }
                 None => Settled::Local(format!(
@@ -3606,9 +4383,29 @@ impl Primary {
         if stopped() {
             return Settled::Stopped;
         }
-        match &settled {
+        self.without_verdict(whose, row, &stored, given, judged, &node, &settled)
+    }
+
+    /// A completed run of `row` that gave no verdict, `settled` on the
+    /// ledger: said, then waited for on another node, or judged here. A
+    /// control plane that judges nothing here still believes what the
+    /// node's run on the job's own inputs found of the base
+    /// ([`PrimaryOutcome::Unjudged`]).
+    #[allow(clippy::too_many_arguments)]
+    fn without_verdict(
+        &self,
+        whose: &str,
+        row: &RemoteJob,
+        stored: &Stored,
+        given: &Value,
+        judged: Judged,
+        node: &str,
+        settled: &Result<Settlement, String>,
+    ) -> Settled {
+        let job_id = &row.job_id;
+        match settled {
             Ok(Settlement::Fault(FaultOutcome::Applied { next, poison, .. })) => println!(
-                "integrate: task {task}'s node gate {job_id} on {node}: {} ({}): strike {}, \
+                "integrate: {whose}'s node gate {job_id} on {node}: {} ({}): strike {}, \
                  next {:?}{}",
                 judged.evidence,
                 judged.reason,
@@ -3625,18 +4422,40 @@ impl Primary {
                 | Settlement::Nothing
                 | Settlement::Valid { .. },
             ) => {}
-            Err(error) => eprintln!("integrate: task {task}'s node gate {job_id}: {error}"),
+            Err(error) => eprintln!("integrate: {whose}'s node gate {job_id}: {error}"),
         }
-        match settled {
-            Ok(Settlement::Fault(FaultOutcome::Applied {
-                next: FaultNext::Queued,
-                ..
-            })) => Settled::Requeued,
-            _ => Settled::Local(format!(
-                "node {node} gave no verdict to believe on {job_id}: {} ({})",
-                judged.evidence, judged.reason
-            )),
+        if let Ok(Settlement::Fault(FaultOutcome::Applied {
+            next: FaultNext::Queued,
+            ..
+        })) = settled
+        {
+            return Settled::Requeued;
         }
+        let why = format!(
+            "node {node} gave no verdict to believe on {job_id}: {} ({})",
+            judged.evidence, judged.reason
+        );
+        if self.settings.fallback != Fallback::RemoteRequired
+            || !inputs_verified(&stored.meta, given)
+        {
+            return Settled::Local(why);
+        }
+        let failure = judged.failure.filter(of_the_base);
+        let base_check = stored
+            .meta
+            .verdict_raw
+            .as_deref()
+            .and_then(gate::seen_base_check);
+        if failure.is_none() && base_check.is_none() {
+            return Settled::Local(why);
+        }
+        Settled::Believed(PrimaryOutcome::Unjudged(Box::new(Unjudged {
+            given: given.clone(),
+            env: node_env(stored, node),
+            why,
+            failure,
+            base_check,
+        })))
     }
 
     /// `row`'s stored result, or what its absence comes to: a result that
@@ -3647,7 +4466,7 @@ impl Primary {
     fn stored_of(
         &self,
         store: &PostgresStore,
-        task: i64,
+        whose: &str,
         row: &RemoteJob,
         deadline: Instant,
         stopped: Stopped<'_>,
@@ -3663,7 +4482,7 @@ impl Primary {
             Err(Unread::Unreadable(error)) => {
                 let settled = settle(store, row, &Judged::unreadable(error.clone()));
                 if let Err(error) = &settled {
-                    eprintln!("integrate: task {task}'s node gate {job_id}: {error}");
+                    eprintln!("integrate: {whose}'s node gate {job_id}: {error}");
                 }
                 self.reclaim_if_settled(row, &settled, stopped);
                 // A stop seen while it was settled: neither judged here nor
@@ -3836,6 +4655,43 @@ pub(super) mod tests {
         Stored { meta, log }
     }
 
+    /// A node's run is of the job's inputs only when its result states all
+    /// five and its verdict file names the job's base and candidate: a fact
+    /// on other commits, or on none, is no fact of this job's, even with
+    /// the result's inputs equal.
+    #[test]
+    fn a_run_is_of_the_jobs_inputs_only_when_result_and_verdict_file_say_so() {
+        let given = job_inputs();
+        let red = |base: &str, candidate: &str| {
+            format!(
+                r#"{{"v":1,"host_fault":true,"on":"main","scenario":"check-tests.sh","runs":"1, 1","failures":[],"base":"{base}","candidate":"{candidate}"}}"#
+            )
+        };
+        let other = "9".repeat(40);
+        let unnamed = r#"{"v":1,"host_fault":true,"on":"main","scenario":"check-tests.sh"}"#;
+        let own = red(BASE, CANDIDATE);
+        assert!(inputs_verified(
+            &stored(Some(6), Some(&own), "", "").meta,
+            &given
+        ));
+        for (case, verdict) in [
+            ("another base", Some(red(&other, CANDIDATE))),
+            ("another candidate", Some(red(BASE, &other))),
+            ("no commits named", Some(unnamed.to_string())),
+            ("no verdict file", None),
+        ] {
+            let stored = stored(Some(6), verdict.as_deref(), "", "");
+            assert!(!inputs_verified(&stored.meta, &given), "{case}");
+        }
+        let mut stated = stored(Some(6), Some(&own), "", "");
+        stated.meta.inputs = Some(result_inputs(&json!({
+            "base": BASE, "candidate": CANDIDATE, "controller": other,
+            "scenarios_sha256": SCENARIOS, "scenario": null})));
+        assert!(!inputs_verified(&stated.meta, &given), "another controller");
+        stated.meta.inputs = None;
+        assert!(!inputs_verified(&stated.meta, &given), "no inputs stated");
+    }
+
     pub(in crate::integrate) fn verdict_on(word: &str, base: &str, candidate: &str) -> String {
         format!(
             r#"{{"v":1,"verdict":"{word}","reason":"r","base":"{base}","candidate":"{candidate}"}}"#
@@ -3876,17 +4732,15 @@ pub(super) mod tests {
         }
         assert!(env.values().all(|value| !names_a_database(value)));
         assert!(env.values().all(|value| !value.contains("not-a-real-key")));
-        // Only GATE_ENV's names, every one the node does not own.
-        assert!(
-            env.keys()
-                .all(|name| gate::GATE_ENV.contains(&name.as_str()))
-        );
-        assert_eq!(env["SPAWN_GATE_JOBS"], "value-of-SPAWN_GATE_JOBS");
-        assert_eq!(env["SPAWN_GATE_HOST_JOBS"], "value-of-SPAWN_GATE_HOST_JOBS");
-        assert_eq!(
-            env["SPAWN_GATE_BUILD_JOBS"],
-            "value-of-SPAWN_GATE_BUILD_JOBS"
-        );
+        // Only GATE_ENV's names and the judging's flags, every one the node
+        // does not own.
+        assert!(env.keys().all(|name| {
+            gate::GATE_ENV.contains(&name.as_str()) || GATE_FLAGS.contains(&name.as_str())
+        }));
+        // What a node sizes itself never reaches it (AR-5C §3.2 item 7).
+        for sized in NODE_SIZED_ENV {
+            assert!(!env.contains_key(sized), "{sized} reaches the node");
+        }
         assert_eq!(env["LANG"], "value-of-LANG");
         // The node's floor (F4), whatever the primary's.
         assert_eq!(env["SPAWN_GATE_MIN_FREE_GB"], NODE_MIN_FREE_GB);
@@ -3929,6 +4783,7 @@ pub(super) mod tests {
             job_id: job_id("gs", CANDIDATE),
             judging_id: Some("0123456789ab0123456789abcdef".into()),
             task_id: Some(7),
+            priority: None,
             repo: "spawn".into(),
             inputs: job_inputs(),
             env: grant_env(&[("SPAWN_GATE_JOBS".into(), "8".into())]),
@@ -3955,7 +4810,8 @@ pub(super) mod tests {
         assert_eq!(value["spec"]["timeout_s"], 7200);
         assert_eq!(value["spec"]["inputs"]["repo"], "spawn");
         assert_eq!(value["spec"]["inputs"]["candidate"], CANDIDATE);
-        assert_eq!(value["spec"]["env"]["SPAWN_GATE_JOBS"], "8");
+        // A node sizes itself (AR-5C §3.2 item 7): the plane's share is dropped.
+        assert_eq!(value["spec"]["env"].get("SPAWN_GATE_JOBS"), None);
         assert_eq!(value["spec"]["artifact_urls"][0]["role"], "delta_bundle");
         let url = value["spec"]["artifact_urls"][0]["url"].as_str().unwrap();
         assert!(url.starts_with("/node/v1/artifacts/sha256:"), "{url}");
@@ -4520,9 +5376,9 @@ pub(super) mod tests {
                 .controller_pack(&ctl, &scenarios, Path::new("/abs"), None, &|| false)
                 .is_err()
         );
-        assert_eq!(toolchain_channel(&ctl).as_deref(), Some("1.95.0"));
-        assert_eq!(web_lock(&ctl).unwrap().len(), 64);
-        assert_eq!(web_lock(&dir.0), None);
+        assert_eq!(toolchain_channel(&ctl).unwrap().as_deref(), Some("1.95.0"));
+        assert_eq!(web_lock(&ctl).unwrap().unwrap().len(), 64);
+        assert_eq!(web_lock(&dir.0), Ok(None));
     }
 
     /// Pack `ctl` keyed as `Primary::publish` keys it; the key and what was
@@ -4535,6 +5391,95 @@ pub(super) mod tests {
             .controller_pack(ctl, &scenarios, at, Some(&key), &|| false)
             .unwrap();
         (key, published)
+    }
+
+    /// A candidate's controller tree is read from the tree itself: a
+    /// `web/package-lock.json` that is a symlink, one under a `web/` that is
+    /// a symlink, and a `rust-toolchain.toml` that is a symlink, each
+    /// pointing out of the controller, are errors, and so is a `scripts/`
+    /// that is a symlink or a lockfile that is no regular file; nothing
+    /// outside is hashed into a key, packed, or copied into the artifact
+    /// store.
+    #[test]
+    fn a_controller_entry_that_is_a_symlink_is_refused_never_followed() {
+        let dir = Scratch::new("ctl-links");
+        let outside = dir.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = b"{\"outside\":true}\n";
+        std::fs::write(outside.join("package-lock.json"), secret).unwrap();
+        std::fs::write(
+            outside.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"9.9.9\"\n",
+        )
+        .unwrap();
+        let (outside_hex, _) = hash_reader(&mut &secret[..]).unwrap();
+        let outside_digest = Digest::parse(&format!("sha256:{outside_hex}")).unwrap();
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let at = Path::new("rsi/scenarios");
+        let refused = |ctl: &Path, what: &str| {
+            let scenarios = ctl.join("rsi/scenarios");
+            let error = web_lock(ctl).expect_err(what);
+            assert!(error.contains("symbolic link"), "{what}: {error}");
+            assert!(open_regular_within(ctl, &WEB_LOCK).is_err(), "{what}");
+            assert!(
+                controller_pack_key(ctl, CONTROLLER, &scenarios, at, "d").is_err(),
+                "{what}: no key"
+            );
+            assert!(
+                artifacts
+                    .controller_pack(ctl, &scenarios, at, None, &|| false)
+                    .is_err(),
+                "{what}: no pack"
+            );
+        };
+
+        let ctl = controller(&dir.0.join("lockfile"));
+        std::fs::remove_file(ctl.join("web/package-lock.json")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("package-lock.json"),
+            ctl.join("web/package-lock.json"),
+        )
+        .unwrap();
+        refused(&ctl, "a symlinked lockfile");
+
+        let ctl = controller(&dir.0.join("web-dir"));
+        std::fs::remove_dir_all(ctl.join("web")).unwrap();
+        std::os::unix::fs::symlink(&outside, ctl.join("web")).unwrap();
+        refused(&ctl, "a symlinked web/");
+
+        let ctl = controller(&dir.0.join("toolchain"));
+        std::fs::remove_file(ctl.join("rust-toolchain.toml")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("rust-toolchain.toml"),
+            ctl.join("rust-toolchain.toml"),
+        )
+        .unwrap();
+        let error = toolchain_channel(&ctl).expect_err("a symlinked toolchain");
+        assert!(error.contains("symbolic link"), "{error}");
+
+        let ctl = controller(&dir.0.join("scripts"));
+        std::fs::remove_dir_all(ctl.join("scripts")).unwrap();
+        std::os::unix::fs::symlink(&outside, ctl.join("scripts")).unwrap();
+        let scenarios = ctl.join("rsi/scenarios");
+        assert!(controller_pack_key(&ctl, CONTROLLER, &scenarios, at, "d").is_err());
+        assert!(
+            artifacts
+                .controller_pack(&ctl, &scenarios, at, None, &|| false)
+                .is_err()
+        );
+
+        let ctl = controller(&dir.0.join("lock-dir"));
+        std::fs::remove_file(ctl.join("web/package-lock.json")).unwrap();
+        std::fs::create_dir(ctl.join("web/package-lock.json")).unwrap();
+        assert!(
+            open_regular_within(&ctl, &WEB_LOCK)
+                .is_err_and(|error| error.contains("not a regular file"))
+        );
+
+        assert!(
+            !artifacts.path_of(&outside_digest).exists(),
+            "nothing from outside the controller published"
+        );
     }
 
     #[test]
@@ -4970,6 +5915,7 @@ pub(super) mod tests {
             job_id: job_id("gate", CANDIDATE),
             judging_id: Some(judging.to_string()),
             task_id: Some(7),
+            priority: None,
             repo: "spawn".into(),
             inputs: job_inputs(),
             env: grant_env(&[]),
@@ -5724,7 +6670,10 @@ pub(super) mod tests {
         let scenarios = dir.0.join("scenarios");
         std::fs::create_dir_all(&scenarios).unwrap();
         let request = PrimaryRequest {
-            task: 7,
+            task: Some(7),
+            whose: "task 7".to_string(),
+            priority: None,
+            prefix: "gate",
             judging_id: Some(JUDGING.to_string()),
             repo: &dir.0,
             base: BASE,
@@ -5748,7 +6697,8 @@ pub(super) mod tests {
         // refused rather than judged here.
         let remote_required = primary(Fallback::RemoteRequired);
         let job = enqueue(&ledger.store, &gate_job(JUDGING)).unwrap();
-        let followed = remote_required.follow(&ledger.store, 7, &job, &job_inputs(), false, &never);
+        let followed =
+            remote_required.follow(&ledger.store, "task 7", &job, &job_inputs(), false, &never);
         match remote_required.settings.fallback.apply(followed) {
             PrimaryOutcome::Refused { why } => assert!(why.contains("taken back"), "{why}"),
             other => panic!("judged here under RemoteRequired: {other:?}"),
@@ -5759,5 +6709,125 @@ pub(super) mod tests {
             RemoteJobState::FallbackLocal,
             "the ledger's take-back"
         );
+    }
+
+    /// AR-5C §3.1, §3.2 item 7: a grant carries the judging's flags (a red
+    /// main's base check, an owner's candidate) and never the plane's own
+    /// sizing; the node sets and sizes those itself.
+    #[test]
+    fn a_grant_carries_the_judgings_flags_and_never_the_planes_sizing() {
+        let mut gate_env: Vec<(String, String)> = vec![
+            ("SPAWN_GATE_BASE_CHECK".into(), "check-tests.sh".into()),
+            ("SPAWN_GATE_RED_UNSOLVED".into(), "1".into()),
+            ("SPAWN_GATE_OWNER_CANDIDATE".into(), "1".into()),
+        ];
+        gate_env.extend(NODE_SIZED_ENV.map(|name| (name.to_string(), "64".to_string())));
+        let env = grant_env(&gate_env);
+        assert_eq!(env["SPAWN_GATE_BASE_CHECK"], "check-tests.sh");
+        assert_eq!(env["SPAWN_GATE_RED_UNSOLVED"], "1");
+        assert_eq!(env["SPAWN_GATE_OWNER_CANDIDATE"], "1");
+        for sized in NODE_SIZED_ENV {
+            assert!(!env.contains_key(sized), "{sized} reaches the node");
+        }
+        // A grant naming the flags is one the node takes.
+        let grant = Grant {
+            v: 1,
+            job_id: "gate-0123456789ab-k3x9q2ma".into(),
+            lease_epoch: 1,
+            node_id: "a".repeat(64),
+            kind: JobKind::Gate,
+            expires_ms: 1,
+            attempt: None,
+            cost: None,
+            timeout_s: None,
+            inputs: None,
+            env: Some(env.into_iter().collect()),
+            requires: None,
+            artifact_urls: None,
+        };
+        grant.validate().unwrap();
+        // Nothing else of the plane's environment rides along with them.
+        let env = grant_env(&[("SPAWN_GATE_SLOT_PRIORITY".into(), "low".into())]);
+        assert!(!env.contains_key("SPAWN_GATE_SLOT_PRIORITY"));
+    }
+
+    /// AR-5C §3.3 items 9 and 10 (decision D6): under `node-required` M3b
+    /// is forced (unset, empty or 1) and anything else, 0 included, is a
+    /// setting refused; a lease is awaited 1800 s unless set. `node` keeps
+    /// M3a by default and its 30 s wait.
+    #[test]
+    fn node_required_forces_m3b_and_waits_half_an_hour_for_a_lease() {
+        let dirs = [
+            ("SPAWN_NODE_ARTIFACTS", "/a"),
+            ("SPAWN_NODE_RESULTS", "/r"),
+            ("CARGO_HOME", "/c"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            settings_of(&[dirs.as_slice(), extra].concat())
+        };
+        for reject in [None, Some(""), Some("1"), Some(" 1 ")] {
+            let mut extra = vec![(GATE_REMOTE_ENV, "node-required")];
+            if let Some(reject) = reject {
+                extra.push((BELIEVE_REJECT_ENV, reject));
+            }
+            let on = with(extra.as_slice()).unwrap().expect("on");
+            assert!(on.believe_reject, "{reject:?}: M3b under node-required");
+            assert_eq!(on.queue_wait, REQUIRED_QUEUE_WAIT);
+            assert_eq!(on.queue_wait, Duration::from_mins(30));
+        }
+        for refused in ["0", "yes", "true"] {
+            let error = with(&[
+                (GATE_REMOTE_ENV, "node-required"),
+                (BELIEVE_REJECT_ENV, refused),
+            ])
+            .expect_err(refused);
+            assert!(error.contains(BELIEVE_REJECT_ENV), "{error}");
+        }
+        let explicit = with(&[(GATE_REMOTE_ENV, "node-required"), (QUEUE_WAIT_ENV, "45")])
+            .unwrap()
+            .expect("on");
+        assert_eq!(
+            explicit.queue_wait,
+            Duration::from_secs(45),
+            "an explicit wait wins"
+        );
+        let node = with(&[(GATE_REMOTE_ENV, "node")]).unwrap().expect("on");
+        assert!(!node.believe_reject, "M3a by default beside node");
+        assert_eq!(node.queue_wait, DEFAULT_QUEUE_WAIT);
+        let node_m3a = with(&[(GATE_REMOTE_ENV, "node"), (BELIEVE_REJECT_ENV, "0")]).unwrap();
+        assert!(!node_m3a.expect("on").believe_reject);
+    }
+
+    /// Only a route that judges here lets anything of a gate run on this
+    /// host (AR-5C §3.1 item 3).
+    #[test]
+    fn only_a_route_that_judges_here_runs_anything_of_a_gate_here() {
+        let dir = Scratch::new("judges-here");
+        let nodes = |fallback: Fallback| {
+            Route::Nodes(Arc::new(Primary::new(
+                PrimarySettings {
+                    fallback,
+                    believe_reject: true,
+                    spool: Spool::Shared {
+                        artifacts: dir.0.join("artifacts"),
+                        results: dir.0.join("results"),
+                    },
+                    cargo_home: dir.0.join("cargo"),
+                    queue_wait: Duration::from_secs(1),
+                    every: Duration::from_millis(20),
+                    limit: Duration::from_mins(1),
+                },
+                dir.0.join("work"),
+            )))
+        };
+        assert!(Route::Here.judges_here());
+        assert!(nodes(Fallback::FallbackLocal).judges_here());
+        assert!(!nodes(Fallback::RemoteRequired).judges_here());
+        assert!(!Route::Refused("x".into()).judges_here());
+        // And what does not judge here refuses: the two agree.
+        for route in [nodes(Fallback::RemoteRequired), Route::Refused("x".into())] {
+            assert!(route.refusal("a gate").is_some());
+        }
+        assert!(nodes(Fallback::FallbackLocal).refusal("a gate").is_none());
     }
 }

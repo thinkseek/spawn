@@ -32,6 +32,34 @@ pub fn undumpable() -> Result<(), String> {
     }
 }
 
+/// Open the regular file at `path` to hold a lock on ([`std::fs::File::lock`]),
+/// making it when it is missing and never truncating it, and never through
+/// a symbolic link (`O_NOFOLLOW`): a link there, or anything else that is
+/// not a regular file, is refused, so taking a lock never creates or
+/// writes a file elsewhere.
+///
+/// # Errors
+///
+/// When the file cannot be opened or made, `path` is a link (`ELOOP`), or
+/// what is there is not a regular file ([`std::io::ErrorKind::InvalidInput`]).
+pub fn open_lock_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 /// The real uid of this process.
 #[must_use]
 pub fn current_uid() -> u32 {

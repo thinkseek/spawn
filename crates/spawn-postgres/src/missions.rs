@@ -94,7 +94,9 @@ const RESTART_REASON_BYTES: usize = 2000;
 /// (`reissued_attempts`), for the escalation if the re-issue is spent too.
 /// A task on a graded preset names it with its `engine_label` and
 /// `model_label` (`preset_engine`, `preset_model_label`); a contracted task
-/// its latest contract (`contract`, a [`crate::HeldContract`]).
+/// its latest contract (`contract`, a [`crate::HeldContract`]); a task
+/// delivered to a node its agent job (`remote_job`), and a task reassigned
+/// from one that job (`reassign_from_job`).
 pub(crate) const DELIVERY_TASKS: &str = r"
 select coalesce(jsonb_agg(row_to_json(t) order by t.id), '[]'::jsonb)
 from (
@@ -125,6 +127,31 @@ from (
                and e.kind -> 'detail' -> 'record' ->> 'task' = k.id::text
              order by e.session_seq desc limit 1)
          end as restart,
+         -- A task's agent job when its latest `task.delivered` went to a
+         -- node (AR-5C; `spawn_task_remote_job`, inlined for a reader
+         -- without its grant), whatever its state since: its session here
+         -- does none of its work, so no report is collected, and nothing is
+         -- stopped or retired here for it.
+         case when k.delivered_at_ms is not null then
+           (select e.kind -> 'detail' -> 'record' ->> 'remote_job'
+              from spawn_events e
+             where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+               and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+               and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+             order by e.id desc limit 1)
+         end as remote_job,
+         -- A reassigned task's predecessor's agent job, when that task's
+         -- latest delivery went to a node (AR-5C, inlined as `remote_job`):
+         -- no session here ran it, so nothing here is waited for before the
+         -- replacement goes.
+         case when k.reassign_of is not null then
+           (select e.kind -> 'detail' -> 'record' ->> 'remote_job'
+              from spawn_events e
+             where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+               and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+               and e.kind -> 'detail' -> 'record' ->> 'id' = k.reassign_of::text
+             order by e.id desc limit 1)
+         end as reassign_from_job,
          case when k.reissue_of is not null then
            (select e.kind -> 'detail' -> 'record' -> 'attempts' from spawn_events e
              where e.session_id = 'session_control' and e.event_name = 'control.recorded'
@@ -461,6 +488,16 @@ from (
          and e.kind -> 'detail' -> 'record' ->> 'type' like 'task.%'
        order by e.session_seq desc limit 1) last on true
    where first.id is not null
+     -- Its latest delivery went to a node (AR-5C): the resident's session
+     -- here ran none of it, so nothing is stopped, set aside or told. Read
+     -- after `latest` chose the resident's latest delivery, so an older
+     -- cancelled task is never found instead.
+     and (select e.kind -> 'detail' -> 'record' ->> 'remote_job'
+            from spawn_events e
+           where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+             and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+             and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+           order by e.id desc limit 1) is null
 ) t";
 
 /// What the dispatcher measures stalls from (`dispatch/stall.rs`,
@@ -512,7 +549,11 @@ select jsonb_build_object(
     from open o
     left join lateral (
       select jsonb_build_object('id', e.id, 'type', x.r ->> 'type', 'at_ms', e.recorded_at_ms,
-                                'age_ms', (select ms from now) - e.recorded_at_ms) as record
+                                'age_ms', (select ms from now) - e.recorded_at_ms,
+                                -- A delivery to a node (AR-5C): its job and where it is.
+                                'remote_job', x.r ->> 'remote_job',
+                                'remote_state', (select j.state from spawn_remote_jobs j
+                                                  where j.job_id = x.r ->> 'remote_job')) as record
         from spawn_events e
        cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
        where e.session_id = 'session_control' and e.event_name = 'control.recorded'
@@ -2986,6 +3027,80 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// Submit a delivery's command for task `task` (`submission`, keyed
+    /// `deliver-<task>-…`), as `principal`, only while the task waits for
+    /// one (`assigned` or `revise`), under the mission's lock every
+    /// delivery takes (`spawn_task_delivery_submit`): a delivery planned
+    /// before the task went to a node is never sent. The command, or `None`
+    /// when nothing was submitted.
+    pub fn task_delivery_submit(
+        &self,
+        task: i64,
+        principal: &spawn_core::id::Principal,
+        submission: &spawn_core::command::Submission,
+    ) -> Result<Option<spawn_core::id::CommandId>, StoreError> {
+        self.task_delivery_submit_fenced(task, principal, submission, None)
+    }
+
+    /// [`Self::task_delivery_submit`], fenced on the agent's work returned
+    /// from a node (AR-5C): with `expected_remote_gen` (what
+    /// [`Self::agent_remote_return_gen`] read before the agent's branch here
+    /// was brought up to that work), nothing is submitted once a newer
+    /// return was recorded meanwhile, so the delivery waits for a pass that
+    /// brings the branch up first. Nothing is submitted either while a
+    /// publication of the agent's returned work is reserved.
+    pub fn task_delivery_submit_fenced(
+        &self,
+        task: i64,
+        principal: &spawn_core::id::Principal,
+        submission: &spawn_core::command::Submission,
+        expected_remote_gen: Option<i64>,
+    ) -> Result<Option<spawn_core::id::CommandId>, StoreError> {
+        let action = serde_json::to_value(&submission.action)
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let row = self.query_one(
+            "select spawn_task_delivery_submit($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &task,
+                &principal.as_str(),
+                &submission.idempotency_key.as_str(),
+                &submission.agent_id.as_str(),
+                &submission.session_id.as_str(),
+                &action,
+                &expected_remote_gen,
+            ],
+        )?;
+        let id: Option<i64> = row.get(0);
+        Ok(id.map(|id| spawn_core::id::CommandId(id.unsigned_abs())))
+    }
+
+    /// Submit a command to a session of this host that delivers no task
+    /// (a nudge, a restart's resume, a pause's stop or resume, a revival,
+    /// a notice), under the lock of every mission whose open task the
+    /// session holds (`spawn_session_local_submit`, AR-5C): while it holds
+    /// a task delivered to a node, only a `stop` or a `discard` is sent.
+    /// The command, or `None` when nothing was submitted.
+    pub fn session_local_submit(
+        &self,
+        principal: &spawn_core::id::Principal,
+        submission: &spawn_core::command::Submission,
+    ) -> Result<Option<spawn_core::id::CommandId>, StoreError> {
+        let action = serde_json::to_value(&submission.action)
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let row = self.query_one(
+            "select spawn_session_local_submit($1, $2, $3, $4, $5)",
+            &[
+                &principal.as_str(),
+                &submission.idempotency_key.as_str(),
+                &submission.agent_id.as_str(),
+                &submission.session_id.as_str(),
+                &action,
+            ],
+        )?;
+        let id: Option<i64> = row.get(0);
+        Ok(id.map(|id| spawn_core::id::CommandId(id.unsigned_abs())))
+    }
+
     /// Store a delivered task's report, naming no checkpoint.
     pub fn task_reported(&self, task: i64, report: &str) -> Result<bool, StoreError> {
         let row = self.query_one(
@@ -3007,6 +3122,24 @@ impl PostgresStore {
         let row = self.query_one(
             "select spawn_task_reported($1, $2, $3)",
             &[&task, &masked(report), &commit],
+        )?;
+        Ok(row.get(0))
+    }
+
+    /// A remote agent's report of `task`, naming its returned `commit`
+    /// (AR-5C collection): recorded only while the task's latest delivery
+    /// is agent job `job` (`spawn_task_reported_remote`, under the
+    /// mission's lock). False, and nothing recorded, otherwise.
+    pub fn task_reported_remote(
+        &self,
+        task: i64,
+        job: &str,
+        report: &str,
+        commit: &str,
+    ) -> Result<bool, StoreError> {
+        let row = self.query_one(
+            "select spawn_task_reported_remote($1, $2, $3, $4)",
+            &[&task, &job, &masked(report), &commit],
         )?;
         Ok(row.get(0))
     }

@@ -5,6 +5,7 @@
 --   L1 (outermost): NS_LANDING_HOLD (1399957337, never acquired by init-db)
 --   L0 (migration): NS_SCHEMA_MIGRATE (1399957400, bijective schema ns_key: init-db exclusive / writers shared)
 --   L2 (control):   NS_MISSION (1399957402, key = spawn_mission_lock_key(id) > 0, or 0 global)
+--   L2 (admission): NS_SESSION_ADMISSION (1399957404, key = hashtext(<schema>/<session>), after the control lock)
 --   L3 (session):   NS_SESSION (1399957401, key = hashtext(session_id))
 -- Every newly inserted event records `commit_xid = pg_current_xact_id()`, and
 -- global readers advance across `(commit_xid, id)` below a fail-closed
@@ -4771,6 +4772,19 @@ begin
     if not exists (select 1 from mission_missions where id = p_mission and state in ('open', 'active')) then
         raise exception 'mission % is not open', p_mission;
     end if;
+    -- A task the close cancels (a drop's, an ungated completion's
+    -- delivered task) whose node's return is being published (AR-5C,
+    -- spawn_remote_return_locks) holds the close off (55000): its head
+    -- would land on the branch of a task cancelled meanwhile.
+    if exists (select 1 from mission_tasks k
+                 join mission_missions m on m.id = k.mission_id
+                 join spawn_remote_return_locks l on l.task_id = k.id
+                where k.mission_id = p_mission
+                  and not spawn_task_may_continue(k.state, p_state, m.gate is not null,
+                          (select r.state from mission_residents r where r.agent_id = k.agent_id))) then
+        raise exception 'mission % has a task publishing a completed remote return; retry once publication settles',
+            p_mission using errcode = '55000';
+    end if;
     select coalesce(array_agg(id), '{}') into v_open
       from mission_tasks where mission_id = p_mission and state <> 'cancelled';
     perform spawn_control_record(jsonb_build_object(
@@ -4954,15 +4968,23 @@ end $$;
 
 -- The dispatcher's bookkeeping, owner only: a task's delivery command was
 -- submitted; a delivered task's report arrived. False when the task is not
--- in the state the step needs, and then nothing is recorded.
+-- in the state the step needs, and then nothing is recorded. Under the
+-- session's admission lock too (1399957404, after the mission's), as
+-- spawn_task_delivered_remote takes it: while another task of the session
+-- is delivered (a node's work admitted while this delivery's command ran,
+-- or one recorded here), this one is not, for the shared workspace holds
+-- that task's work.
 create or replace function spawn_task_delivered(p_task bigint, p_command bigint)
 returns boolean language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
+    v_session text;
 begin
     perform spawn_lock_migrate_shared();
-    select mission_id into v_lock_mission from mission_tasks where id = p_task;
+    select mission_id, session_id into v_lock_mission, v_session
+      from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    perform pg_advisory_xact_lock(1399957404, hashtext(current_schema() || '/' || coalesce(v_session, '')));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record deliveries', session_user using errcode = '42501';
     end if;
@@ -4970,6 +4992,11 @@ begin
     -- delivered (the closure rule).
     if not exists (select 1 from mission_tasks where id = p_task and state in ('assigned', 'revise'))
        or not spawn_task_may_move(p_task, 'delivered') then
+        return false;
+    end if;
+    if exists (select 1 from mission_tasks sibling
+                where sibling.session_id = v_session and sibling.id <> p_task
+                  and sibling.state = 'delivered') then
         return false;
     end if;
     -- A delivery planned before a move (objective 239, task.stolen) is
@@ -4986,12 +5013,212 @@ begin
     return true;
 end $$;
 
+-- Whether a delivery of task `p_task` to its session on this host is under
+-- way or done (AR-5C): a command of the dispatcher's delivery of its
+-- current revision (`deliver-<task>-<revision>`, a retry `-retry-<n>` or a
+-- deploy's extra attempt `-moved-<event>`, deliver/binding.rs) that is
+-- pending, held or finished without failing, or one that failed saying it
+-- may have typed the brief all the same (the Bridge's MAY_HAVE_TYPED,
+-- spawn_core::bridge, matched whole as deliver/attempts.rs matches it; a
+-- test holds the two texts equal: a delivery it names is never sent
+-- again). A remote delivery waits
+-- for none of them: its worker here may have the brief already.
+create or replace function spawn_task_local_delivery_claimed(p_task bigint)
+returns boolean language sql stable as $$
+    select exists (
+        select 1 from spawn_commands c join mission_tasks k on k.id = p_task
+         where c.idempotency_key ~ ('^deliver-' || p_task || '-' || k.revisions
+                                    || '(-retry-[0-9]+)?(-moved-[0-9]+)?$')
+           and ((c.state not in ('failed', 'cancelled') and c.succeeded is distinct from false)
+                or (c.state <> 'cancelled'
+                    and strpos(coalesce(c.error, ''),
+                               'may have been typed and the log cannot tell; it is not typed again')
+                        > 0)))
+$$;
+
+-- The latest work agent `p_agent` had returned from a node and recorded
+-- here (AR-5C): the id of its newest `artifact.committed` with reason
+-- `node_returned`, or 0 when it has none. Read from the event log, which no
+-- sweep prunes (spawn_gc_sweep deletes settled spawn_remote_jobs rows), so
+-- an agent that ever had work collected is told apart for good, and a
+-- delivery planned before a newer return is told apart from one after it
+-- (spawn_task_delivery_submit's `p_expected_remote_gen`).
+create or replace function spawn_agent_remote_return_gen(p_agent text)
+returns bigint language sql stable as $$
+    select coalesce((select max(e.id) from spawn_events e
+                      where e.agent_id = p_agent and e.event_name = 'artifact.committed'
+                        and e.kind -> 'detail' ->> 'reason' = 'node_returned'), 0)
+$$;
+
+-- A delivery's command, submitted by the dispatcher (AR-5C), owner only:
+-- under the mission's lock every delivery takes, and only while the task
+-- is still `assigned` or `revise`, to its own worker (`p_agent`,
+-- `p_session`), for its current revision (`p_key` a delivery key of it,
+-- deliver/binding.rs): a delivery planned before the task went to a node
+-- (spawn_task_delivered_remote), or before a review sent it back, is never
+-- sent. Under the session's admission lock too (1399957404, after the
+-- mission's): while the session holds another task delivered (here or to
+-- a node: its worker may be at work in the shared workspace, and a
+-- delivery planned before it is stale; the dispatcher's plan waits for it
+-- too, deliver/work.rs `blocked`), or another task of the session still
+-- waiting for its delivery has one under way or done here
+-- (spawn_task_local_delivery_claimed: its command may have finished before
+-- spawn_task_delivered records it), or this task was sent back from a
+-- node's work (it stays there until `spawn task remote` delivers its
+-- revision), nothing is sent. Nor while a publication of the agent's work
+-- returned from a node is reserved (spawn_remote_return_locks, any task of
+-- the agent's: its head is on its way to the agent's branch), or when the
+-- agent's work returned from a node is newer than the dispatcher saw
+-- before it brought the agent's branch here up to it
+-- (`p_expected_remote_gen`, spawn_agent_remote_return_gen read before;
+-- null asks nothing): the delivery would start on a branch behind that
+-- work, and a later pass brings the branch up first. The command's id
+-- (spawn_submit's, the same for the same key), or null when nothing was
+-- submitted.
+drop function if exists spawn_task_delivery_submit(bigint, text, text, text, text, jsonb);
+create or replace function spawn_task_delivery_submit(p_task bigint, p_principal text,
+                                                      p_key text, p_agent text,
+                                                      p_session text, p_action jsonb,
+                                                      p_expected_remote_gen bigint default null)
+returns bigint language plpgsql security definer as $$
+declare
+    v_lock_mission bigint;
+    v_id bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    select mission_id into v_lock_mission from mission_tasks where id = p_task;
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    perform pg_advisory_xact_lock(1399957404, hashtext(current_schema() || '/' || p_session));
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not deliver tasks', session_user using errcode = '42501';
+    end if;
+    if exists (select 1 from mission_tasks k
+                where k.session_id = p_session and k.id <> p_task and k.state = 'delivered')
+       or exists (select 1 from mission_tasks k
+                   where k.session_id = p_session and k.id <> p_task
+                     and k.state in ('assigned', 'revise')
+                     and spawn_task_local_delivery_claimed(k.id))
+       or exists (select 1 from mission_tasks k
+                   where k.id = p_task and k.state = 'revise'
+                     and spawn_task_remote_job(k.id) is not null)
+       or exists (select 1 from spawn_remote_return_locks l
+                    join mission_tasks k on k.id = l.task_id
+                   where k.agent_id = p_agent)
+       or (p_expected_remote_gen is not null
+           and spawn_agent_remote_return_gen(p_agent) <> p_expected_remote_gen) then
+        return null;
+    end if;
+    if not exists (select 1 from mission_tasks k
+                    where k.id = p_task and k.state in ('assigned', 'revise')
+                      and k.agent_id = p_agent and k.session_id = p_session
+                      and p_key ~ ('^deliver-' || p_task || '-' || k.revisions
+                                   || '(-retry-[0-9]+)?(-moved-[0-9]+)?$')) then
+        return null;
+    end if;
+    select s.out_id into v_id from spawn_submit(p_principal, p_key, p_agent, p_session, p_action) s;
+    return v_id;
+end $$;
+
+-- A command the dispatcher or the recovery sends a session of this host
+-- that delivers no task (a nudge, a restart's resume, a pause's stop or
+-- resume, a revival, a notice), owner only (AR-5C): under the session's
+-- admission lock (1399957404), which spawn_task_delivered_remote takes for
+-- the session it delivers from, so a plan made before a task of the
+-- session went to a node is judged after. While the session holds a task
+-- delivered to a node, nothing but a `discard` or a `stop` that is no
+-- pause's (`pause-<mission>-<pause>-<execution>`) is sent: the session
+-- here runs none of that task, and a pause holds no remote work. The
+-- command's id (spawn_submit's), or null when nothing was submitted.
+create or replace function spawn_session_local_submit(p_principal text, p_key text,
+                                                      p_agent text, p_session text,
+                                                      p_action jsonb)
+returns bigint language plpgsql security definer as $$
+declare
+    v_type text := coalesce(p_action ->> 'type', '');
+    v_id bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957404, hashtext(current_schema() || '/' || p_session));
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not send commands to sessions', session_user using errcode = '42501';
+    end if;
+    if (v_type not in ('stop', 'discard') or (v_type = 'stop' and p_key like 'pause-%'))
+       and exists (select 1 from mission_tasks k
+                    where k.session_id = p_session and k.state = 'delivered'
+                      and spawn_task_remote_job(k.id) is not null) then
+        return null;
+    end if;
+    select s.out_id into v_id from spawn_submit(p_principal, p_key, p_agent, p_session, p_action) s;
+    return v_id;
+end $$;
+
+-- The agent job task `p_task`'s latest `task.delivered` names (AR-5C), or
+-- null when it was never delivered to a node or its latest delivery was
+-- to its session here.
+create or replace function spawn_task_remote_job(p_task bigint)
+returns text language sql stable as $$
+    select e.kind -> 'detail' -> 'record' ->> 'remote_job'
+      from spawn_events e
+     where e.session_id = 'session_control'
+       and e.event_name = 'control.recorded'
+       and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+       and e.kind -> 'detail' -> 'record' ->> 'id' = p_task::text
+     order by e.id desc
+     limit 1
+$$;
+
+-- Whether remote job `p_job` (of `p_kind`, in `p_state`, for task
+-- `p_task`) is a dead-lettered agent job its task still waits on (the task
+-- delivered, its latest delivery naming the job) whose alert
+-- (`remote_agent_dead:<job>`, agent_jobs' dead letter) is not recorded
+-- yet: what spawn_gc_sweep never deletes, so the alert is raised first.
+create or replace function spawn_remote_job_dead_unalerted(
+    p_job text, p_kind text, p_state text, p_task bigint
+) returns boolean language sql stable as $$
+    select coalesce(p_kind = 'agent' and p_state = 'dead_letter' and p_task is not null
+                    and not exists (select 1 from spawn_alerts a
+                                     where a.key = 'remote_agent_dead:' || p_job)
+                    and exists (select 1 from mission_tasks k
+                                 where k.id = p_task and k.state = 'delivered'
+                                   and spawn_task_remote_job(k.id) = p_job),
+                    false)
+$$;
+
 -- A task delivered to a remote agent (AR-5C, `spawn task remote`), owner
 -- only, atomic: the same lock and checks as spawn_task_delivered, then the
 -- task's own `agent` job queued (spawn_remote_job_enqueue's `p_job`) and
 -- `task.delivered` recorded naming it. False, with nothing queued or
--- recorded, when the task is not `assigned` or `revise`.
-create or replace function spawn_task_delivered_remote(p_task bigint, p_job jsonb)
+-- recorded, when the task is not `assigned` or `revise`, or a delivery of
+-- it or of any task of its session still waiting for one is under way or
+-- done on this host (spawn_task_local_delivery_claimed: a sibling's
+-- command may have finished before spawn_task_delivered records it), or
+-- any command of the session on
+-- this host, of whatever task or none, is still outstanding (pending or
+-- held, spawn_commands_open's rows): a sibling's delivery queued in a
+-- shared session is never runnable beside the node's work, or another task
+-- of the session is delivered (here or to a node: its worker may be at
+-- work in the shared workspace though its command finished), or it is no
+-- longer the task the
+-- delivery read (`p_revisions`, its worker `p_agent` and `p_session`): a
+-- review or a reassign while its base was published makes the job stale.
+-- A task with a contract is refused (22023): its report is a handoff
+-- sealed under its contract, which a remote agent does not seal. Taken
+-- under the session's admission lock too (1399957404, after the
+-- mission's, as spawn_task_delivery_submit and spawn_session_local_submit
+-- take it): a local command planned for the session before this delivery
+-- is judged after it. Nor while a publication of the agent's work
+-- returned from a node is reserved (spawn_remote_return_locks, any task of
+-- the agent's: its head is on its way to the agent's branch), or when the
+-- agent's work returned from a node is newer than the delivery saw before
+-- it published the base (`p_expected_remote_gen`,
+-- spawn_agent_remote_return_gen read before; null asks nothing): the job
+-- would start from a base behind that work.
+drop function if exists spawn_task_delivered_remote(bigint, jsonb);
+drop function if exists spawn_task_delivered_remote(bigint, integer, text, text, jsonb);
+create or replace function spawn_task_delivered_remote(p_task bigint, p_revisions integer,
+                                                       p_agent text, p_session text,
+                                                       p_job jsonb,
+                                                       p_expected_remote_gen bigint default null)
 returns boolean language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
@@ -4999,17 +5226,39 @@ begin
     perform spawn_lock_migrate_shared();
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    perform pg_advisory_xact_lock(1399957404, hashtext(current_schema() || '/' || p_session));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record deliveries', session_user using errcode = '42501';
     end if;
-    if not exists (select 1 from mission_tasks where id = p_task and state in ('assigned', 'revise'))
-       or not spawn_task_may_move(p_task, 'delivered') then
+    if not exists (select 1 from mission_tasks
+                    where id = p_task and state in ('assigned', 'revise')
+                      and revisions = p_revisions and agent_id = p_agent
+                      and session_id = p_session)
+       or not spawn_task_may_move(p_task, 'delivered')
+       or exists (select 1 from mission_tasks k
+                   where k.session_id = p_session and k.state in ('assigned', 'revise')
+                     and spawn_task_local_delivery_claimed(k.id))
+       or exists (select 1 from spawn_commands c
+                   where c.session_id = p_session
+                     and c.state not in ('finished', 'failed', 'cancelled'))
+       or exists (select 1 from mission_tasks sibling
+                   where sibling.session_id = p_session and sibling.id <> p_task
+                     and sibling.state = 'delivered')
+       or exists (select 1 from spawn_remote_return_locks l
+                    join mission_tasks k on k.id = l.task_id
+                   where k.agent_id = p_agent)
+       or (p_expected_remote_gen is not null
+           and spawn_agent_remote_return_gen(p_agent) <> p_expected_remote_gen) then
         return false;
     end if;
     if p_job ->> 'kind' is distinct from 'agent'
        or (p_job ->> 'task_id')::bigint is distinct from p_task then
         raise exception 'a remote delivery queues an agent job for its own task'
             using errcode = '22023';
+    end if;
+    if exists (select 1 from coord_contracts c where c.task = p_task) then
+        raise exception 'task % has a contract: its report is a handoff sealed under it, which a remote agent does not seal',
+            p_task using errcode = '22023';
     end if;
     perform spawn_remote_job_enqueue(p_job);
     perform spawn_control_record(jsonb_build_object(
@@ -5033,21 +5282,344 @@ end $$;
 -- report without them is recorded as it always was, for a task with no
 -- contract only: under the mission's lock, a task with a contract takes a
 -- handoff sealed under its latest revision, and prose is refused (22023).
+--
+-- A task whose latest delivery is a remote agent's job (AR-5C) takes no
+-- report here: its session on this host (a resident's reused workspace
+-- included) is not the one doing its work. Its report is the collection's,
+-- spawn_task_reported_remote. False, and nothing recorded.
 drop function if exists spawn_task_reported(bigint, text, text);
 create or replace function spawn_task_reported(p_task bigint, p_report text, p_commit text,
                                                p_handoff jsonb default null,
                                                p_handoff_digest text default null)
 returns boolean language plpgsql security definer as $$
+begin
+    return spawn_task_report_record(p_task, p_report, p_commit, p_handoff, p_handoff_digest,
+                                    null);
+end $$;
+
+-- The mission's lock every delivery and report of task `p_task` takes, and
+-- the owner-only rule of a report.
+create or replace function spawn_task_report_lock(p_task bigint)
+returns void language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
-    v_canonical text;
-    v_latest text;
 begin
     perform spawn_lock_migrate_shared();
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record reports', session_user using errcode = '42501';
+    end if;
+end $$;
+
+-- The publications of nodes' returns under way (AR-5C collection), one per
+-- task: the job, the epoch its result was stored at, the head being pushed
+-- to the agent's branch, and the collector publishing it: `writer_id`
+-- names it (for a person reading the row), `fence_token` is the fence only
+-- it knows, and `deadline_ms` the end of its hold, past the bound of its
+-- push. Reserved before the push and released once the return is recorded
+-- or the push is known not to have landed; no git runs while a transaction
+-- or a lock is held. While a task holds one, a cancel, a reassign, a close
+-- or a retirement that would cancel it and the integrator's cancel or
+-- abort of it wait for the publication to settle (55000), so the head
+-- never lands on the branch of a task moved on meanwhile. Until its
+-- deadline no other collector reserves, takes over or releases it; past
+-- it, another takes it over and settles it by the branch. `state` says
+-- what a branch without the head proves: `publishing`, no push of it was
+-- ever started (marked before the first), so the branch alone settles it;
+-- `uncertain`, a push was or may have been started (to any source: a
+-- collector that dies mid-push leaves its git running, and a source
+-- elsewhere runs a receiving side no kill here reaches), which may still
+-- take the head: only the branch holding the head, a push of it refused
+-- while the branch lacks it, or the first push's own refusal by the
+-- receiving side, settles it (spawn_task_remote_return_settled), never a
+-- branch read without it. No foreign key: spawn_control_refold rebuilds
+-- mission_tasks, and a reservation outlives it.
+create table if not exists spawn_remote_return_locks (
+    task_id bigint primary key,
+    job_id text not null,
+    lease_epoch bigint not null,
+    head text not null,
+    reserved_at_ms bigint not null,
+    writer_id text not null,
+    fence_token text not null,
+    deadline_ms bigint not null,
+    state text not null default 'publishing',
+    constraint spawn_remote_return_locks_state_check
+        check (state in ('publishing', 'uncertain'))
+);
+revoke all on spawn_remote_return_locks from public;
+-- A table an earlier version made is brought up to date here, once: one
+-- made before `state` (R9), or one whose check still names
+-- `uncertain_remote` or is not the named check (R10). Their reservations
+-- become `uncertain`: an R9 or R10 collector left a started local push
+-- `publishing`, and such a push may still land, so none of them is taken
+-- for unpushed. The column is added with that default for the rows it
+-- finds and then defaults to `publishing` for new ones; once the named
+-- check stands, applying the schema again changes no row.
+do $$
+declare
+    v_table regclass := format('%I.spawn_remote_return_locks', current_schema())::regclass;
+    v_check text;
+    v_upgrading boolean := false;
+begin
+    if not exists (select 1 from pg_attribute a
+                    where a.attrelid = v_table and a.attname = 'state'
+                      and a.attnum > 0 and not a.attisdropped) then
+        alter table spawn_remote_return_locks
+            add column state text not null default 'uncertain';
+        alter table spawn_remote_return_locks alter column state set default 'publishing';
+        v_upgrading := true;
+    end if;
+    for v_check in
+        select c.conname from pg_constraint c
+         where c.conrelid = v_table and c.contype = 'c'
+           and pg_get_constraintdef(c.oid) like '%uncertain_remote%'
+    loop
+        execute format('alter table spawn_remote_return_locks drop constraint %I', v_check);
+        v_upgrading := true;
+    end loop;
+    if not exists (select 1 from pg_constraint c
+                    where c.conrelid = v_table
+                      and c.conname = 'spawn_remote_return_locks_state_check') then
+        v_upgrading := true;
+    end if;
+    if v_upgrading then
+        update spawn_remote_return_locks set state = 'uncertain';
+    end if;
+    if not exists (select 1 from pg_constraint c
+                    where c.conrelid = v_table
+                      and c.conname = 'spawn_remote_return_locks_state_check') then
+        alter table spawn_remote_return_locks add constraint spawn_remote_return_locks_state_check
+            check (state in ('publishing', 'uncertain'));
+    end if;
+end $$;
+
+-- Whether job `p_job`'s return stored at `p_lease_epoch` may still be
+-- published for task `p_task`: the ledger holds it completed at that epoch
+-- with its result unjudged (the epoch a judging moves past, as
+-- `remote_agent_jobs_completed` reads it), and the task is still delivered
+-- as the job and may be reported. PL/pgSQL, read when called: the ledger
+-- (spawn_remote_jobs) is made further down.
+create or replace function spawn_task_remote_return_current(p_task bigint, p_job text,
+                                                            p_lease_epoch bigint)
+returns boolean language plpgsql stable as $$
+begin
+    return p_job is not null
+       and exists (select 1 from spawn_remote_jobs j
+                    where j.job_id = p_job and j.kind = 'agent' and j.task_id = p_task
+                      and j.state = 'completed' and j.lease_epoch = p_lease_epoch
+                      and j.result ->> 'lease_epoch' = j.lease_epoch::text)
+       and exists (select 1 from mission_tasks k where k.id = p_task and k.state = 'delivered')
+       and spawn_task_remote_job(p_task) is not distinct from p_job
+       and spawn_task_may_move(p_task, 'reported');
+end $$;
+
+-- Reserve the publication of job `p_job`'s return (`p_head`, stored at
+-- `p_lease_epoch`) for task `p_task` as writer `p_writer` with its fence
+-- `p_fence`, held `p_hold_ms` (at least 90 s: the push's bound and a
+-- margin), owner only, under the mission's lock every delivery and report
+-- takes (spawn_task_report_lock), the job's ledger row held (for share)
+-- so no judging moves its epoch meanwhile. Reserved while the return is
+-- current (spawn_task_remote_return_current) and the task holds no other
+-- live publication: the reservation is made, is this writer's already
+-- (renewed; a later epoch of the job replaces its earlier one, the branch,
+-- pushed without force, keeping whichever head landed), or is taken over
+-- from a writer whose hold is past its deadline (it settles that
+-- publication by the branch); the answer is the reservation's state
+-- (`publishing` or `uncertain`, which a renewal or a takeover
+-- keeps). `busy` while another writer's hold is live, whatever is asked,
+-- or while an `uncertain` reservation of another job or head waits
+-- to be settled: nothing changes. Otherwise `stale` when the return is not
+-- current: nothing is reserved, and a `publishing` reservation of exactly
+-- that return by this writer, or one past its deadline of a task no longer
+-- delivered as its job, is dropped, since nothing of it is published; an
+-- `uncertain` one stays.
+drop function if exists spawn_task_remote_return_reserve(bigint, text, bigint, text);
+create or replace function spawn_task_remote_return_reserve(p_task bigint, p_job text,
+                                                            p_lease_epoch bigint, p_head text,
+                                                            p_writer text, p_fence text,
+                                                            p_hold_ms bigint)
+returns text language plpgsql security definer as $$
+declare
+    v_held spawn_remote_return_locks%rowtype;
+    v_now bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    perform spawn_task_report_lock(p_task);
+    if coalesce(p_writer, '') = '' or coalesce(p_fence, '') = ''
+       or p_hold_ms is null or p_hold_ms < 90000 then
+        raise exception 'a reservation names its writer and fence and holds at least 90 s'
+            using errcode = '22023';
+    end if;
+    v_now := spawn_now_ms();
+    perform 1 from spawn_remote_jobs j where j.job_id = p_job for share;
+    select * into v_held from spawn_remote_return_locks where task_id = p_task for update;
+    if found and v_held.fence_token <> p_fence and v_held.deadline_ms > v_now then
+        return 'busy';
+    end if;
+    if not spawn_task_remote_return_current(p_task, p_job, p_lease_epoch) then
+        delete from spawn_remote_return_locks l
+         where l.task_id = p_task and l.state = 'publishing'
+           and ((l.fence_token = p_fence and l.job_id = p_job
+                 and l.lease_epoch = p_lease_epoch)
+                or (l.deadline_ms <= v_now
+                    and not (exists (select 1 from mission_tasks k
+                                      where k.id = p_task and k.state = 'delivered')
+                             and spawn_task_remote_job(p_task) is not distinct from l.job_id)));
+        return 'stale';
+    end if;
+    if v_held.task_id is null then
+        insert into spawn_remote_return_locks (task_id, job_id, lease_epoch, head, reserved_at_ms,
+                                               writer_id, fence_token, deadline_ms)
+        values (p_task, p_job, p_lease_epoch, p_head, v_now, p_writer, p_fence,
+                v_now + p_hold_ms);
+        return 'publishing';
+    end if;
+    if v_held.state = 'uncertain'
+       and (v_held.job_id <> p_job or v_held.head <> p_head) then
+        return 'busy';
+    end if;
+    if v_held.fence_token = p_fence then
+        update spawn_remote_return_locks
+           set job_id = p_job, lease_epoch = p_lease_epoch, head = p_head,
+               deadline_ms = v_now + p_hold_ms
+         where task_id = p_task;
+        return v_held.state;
+    end if;
+    update spawn_remote_return_locks
+       set job_id = p_job, lease_epoch = p_lease_epoch, head = p_head, reserved_at_ms = v_now,
+           writer_id = p_writer, fence_token = p_fence, deadline_ms = v_now + p_hold_ms
+     where task_id = p_task;
+    return v_held.state;
+end $$;
+
+-- Mark task `p_task`'s publication reservation of job `p_job` at
+-- `p_lease_epoch`, held by writer fence `p_fence`, `uncertain` (owner
+-- only, under the mission's lock): a push of its head is about to start,
+-- and once started only its branch holding the head, a push refused while
+-- the branch lacks it, or the first push's own refusal by the receiving
+-- side, settles it. True when the writer holds it.
+create or replace function spawn_task_remote_return_uncertain(p_task bigint, p_job text,
+                                                              p_lease_epoch bigint,
+                                                              p_fence text)
+returns boolean language plpgsql security definer as $$
+begin
+    perform spawn_lock_migrate_shared();
+    perform spawn_task_report_lock(p_task);
+    update spawn_remote_return_locks
+       set state = 'uncertain'
+     where task_id = p_task and job_id = p_job and lease_epoch = p_lease_epoch
+       and fence_token = p_fence;
+    return found;
+end $$;
+
+-- Whether task `p_task` holds writer fence `p_fence`'s publication
+-- reservation of job `p_job` at `p_lease_epoch` for `p_head`
+-- (spawn_task_remote_return_reserve), and the return is still current
+-- (spawn_task_remote_return_current), owner only, under the mission's
+-- lock and with the job's ledger row held (for share) until the commit
+-- ends, so no judging (spawn_remote_job_fault, spawn_remote_job_valid)
+-- moves its epoch between this check and the checkpoint: the commit of a
+-- publication takes it first, and appends nothing when it is false. Under
+-- the session's admission lock too (1399957404, after the mission's), as
+-- spawn_task_delivery_submit takes it, so a local delivery to the agent's
+-- session (of whatever mission: a resident's session is shared) is judged
+-- wholly before the return's checkpoint, or after it.
+drop function if exists spawn_task_remote_return_held(bigint, text, bigint, text);
+create or replace function spawn_task_remote_return_held(p_task bigint, p_job text,
+                                                         p_lease_epoch bigint, p_head text,
+                                                         p_fence text)
+returns boolean language plpgsql security definer as $$
+declare
+    v_session text;
+begin
+    perform spawn_lock_migrate_shared();
+    perform spawn_task_report_lock(p_task);
+    select session_id into v_session from mission_tasks where id = p_task;
+    perform pg_advisory_xact_lock(1399957404, hashtext(current_schema() || '/' || coalesce(v_session, '')));
+    perform 1 from spawn_remote_jobs j where j.job_id = p_job for share;
+    return exists (select 1 from spawn_remote_return_locks
+                    where task_id = p_task and job_id = p_job
+                      and lease_epoch = p_lease_epoch and head = p_head
+                      and fence_token = p_fence)
+       and spawn_task_remote_return_current(p_task, p_job, p_lease_epoch);
+end $$;
+
+-- Release task `p_task`'s `publishing` reservation of job `p_job` at
+-- `p_lease_epoch` held by writer fence `p_fence`, owner only, under the
+-- mission's lock: the return is recorded, or its push is known not to
+-- have landed. Only its writer releases it, before its deadline or after
+-- (another writer takes an expired one over first, and settles it by the
+-- branch): true when it was released. An `uncertain` one is never
+-- released here (spawn_task_remote_return_settled).
+drop function if exists spawn_task_remote_return_release(bigint, text, bigint);
+create or replace function spawn_task_remote_return_release(p_task bigint, p_job text,
+                                                            p_lease_epoch bigint, p_fence text)
+returns boolean language plpgsql security definer as $$
+begin
+    perform spawn_lock_migrate_shared();
+    perform spawn_task_report_lock(p_task);
+    delete from spawn_remote_return_locks
+     where task_id = p_task and job_id = p_job and lease_epoch = p_lease_epoch
+       and fence_token = p_fence and state = 'publishing';
+    return found;
+end $$;
+
+-- Release task `p_task`'s reservation of job `p_job` at `p_lease_epoch`
+-- held by writer fence `p_fence`, whatever its state, owner only, under
+-- the mission's lock: only on positive evidence that its head never lands
+-- (a push of it refused while the source's branch lacks it), or once it
+-- is recorded. True when it was released.
+create or replace function spawn_task_remote_return_settled(p_task bigint, p_job text,
+                                                            p_lease_epoch bigint, p_fence text)
+returns boolean language plpgsql security definer as $$
+begin
+    perform spawn_lock_migrate_shared();
+    perform spawn_task_report_lock(p_task);
+    delete from spawn_remote_return_locks
+     where task_id = p_task and job_id = p_job and lease_epoch = p_lease_epoch
+       and fence_token = p_fence;
+    return found;
+end $$;
+
+-- The publication reservation task `p_task` holds, owner only, under the
+-- mission's lock: its job, epoch, head and state, and whether its hold is
+-- past its deadline (another collector may take it over), or no row. A
+-- collection reads it before it judges a job whose task holds one (a
+-- missing result, a task moved on), so a publication under way is settled
+-- by the branch first.
+drop function if exists spawn_task_remote_return_reservation(bigint);
+create or replace function spawn_task_remote_return_reservation(p_task bigint)
+returns table (job_id text, lease_epoch bigint, head text, state text, expired boolean)
+language plpgsql security definer as $$
+begin
+    perform spawn_lock_migrate_shared();
+    perform spawn_task_report_lock(p_task);
+    return query
+        select l.job_id, l.lease_epoch, l.head, l.state, l.deadline_ms <= spawn_now_ms()
+          from spawn_remote_return_locks l where l.task_id = p_task;
+end $$;
+
+-- The report of task `p_task` checked and recorded, as spawn_task_reported
+-- says, under the mission's lock (spawn_task_report_lock), only from the
+-- delivery it is of: `p_expected_remote_job` null for a report of the
+-- task's session here (refused while its latest delivery is a remote
+-- job's), or the remote job it must still be delivered as. False, and
+-- nothing recorded, otherwise: no caller (the owner's own included) takes
+-- a report past that fence.
+drop function if exists spawn_task_report_record(bigint, text, text, jsonb, text);
+create or replace function spawn_task_report_record(p_task bigint, p_report text, p_commit text,
+                                                    p_handoff jsonb, p_handoff_digest text,
+                                                    p_expected_remote_job text)
+returns boolean language plpgsql security definer as $$
+declare
+    v_canonical text;
+    v_latest text;
+begin
+    perform spawn_task_report_lock(p_task);
+    if spawn_task_remote_job(p_task) is distinct from p_expected_remote_job then
+        return false;
     end if;
     if (p_handoff is null) <> (p_handoff_digest is null) then
         raise exception 'a handoff and its digest are recorded together' using errcode = '22023';
@@ -5102,6 +5674,21 @@ create or replace function spawn_task_reported(p_task bigint, p_report text)
 returns boolean language plpgsql security definer as $$
 begin
     return spawn_task_reported(p_task, p_report, null);
+end $$;
+
+-- A remote agent's report of task `p_task` (AR-5C collection), owner only:
+-- recorded as spawn_task_reported records it, and only while the task's
+-- latest delivery is job `p_job`, under the mission's lock every delivery
+-- and report takes: a report never lands on a task delivered again since,
+-- or delivered here instead. False, and nothing recorded, otherwise.
+create or replace function spawn_task_reported_remote(p_task bigint, p_job text,
+                                                      p_report text, p_commit text)
+returns boolean language plpgsql security definer as $$
+begin
+    if p_job is null then
+        return false;
+    end if;
+    return spawn_task_report_record(p_task, p_report, p_commit, null, null, p_job);
 end $$;
 
 -- Append one record to the control stream under an idempotency key (the
@@ -5677,7 +6264,9 @@ revoke execute on function spawn_coord_task_repo(bigint) from public;
 -- task's worker mounts (spawn_coord_task_repo), refused with 22023
 -- otherwise; and it is written only while the task is assigned, delivered
 -- or sent back (revise): a reported task, or one its gate judges or lands,
--- keeps the contract its report passed (22023).
+-- keeps the contract its report passed (22023), and a task delivered to a
+-- remote node (AR-5C), whose agent seals no handoff, takes none (22023),
+-- nor one sent back from a node's work, whose revision is a node's too.
 create or replace function spawn_task_contract(p_contract text)
 returns bigint language plpgsql security definer as $$
 declare
@@ -5735,6 +6324,20 @@ begin
     if v_state not in ('assigned', 'delivered', 'revise') then
         raise exception 'task % is %: its contract changes only while it is assigned, delivered or sent back (revise); send it back first',
             v_task, v_state using errcode = '22023';
+    end if;
+    -- A task delivered to a node (AR-5C) seals no handoff there, so a
+    -- contract would leave its return unreportable: none is taken until
+    -- it is sent back or its work returns.
+    if v_state = 'delivered' and spawn_task_remote_job(v_task) is not null then
+        raise exception 'task % is delivered to a remote node: it takes no new contract; send it back or wait for its return first',
+            v_task using errcode = '22023';
+    end if;
+    -- Sent back from a node's work: its revision goes to a node too
+    -- (`spawn task remote`), which refuses a contracted task, and is never
+    -- delivered here, so a contract would strand it.
+    if v_state = 'revise' and spawn_task_remote_job(v_task) is not null then
+        raise exception 'task % was sent back from a remote node: its revision goes to a node, which seals no handoff; it takes no contract',
+            v_task using errcode = '22023';
     end if;
     v_next := coalesce((select max(c.revision) from coord_contracts c where c.task = v_task), 0) + 1;
     if v_revision <> v_next then
@@ -6461,6 +7064,10 @@ begin
     ) then
         raise exception 'task % is already closed', p_task;
     end if;
+    if exists (select 1 from spawn_remote_return_locks where task_id = p_task) then
+        raise exception 'task % is publishing a completed remote return; retry once publication settles',
+            p_task using errcode = '55000';
+    end if;
     perform spawn_control_record(jsonb_build_object('type', 'task.cancelled', 'id', p_task,
                                                     'by', spawn_task_cancel_by()));
 end $$;
@@ -6575,6 +7182,11 @@ begin
         raise exception 'task % is %, not delivered: only a delivered task''s worker is restarted',
             p_task, v_task.state using errcode = '55000';
     end if;
+    -- A remote agent works it (AR-5C): no local session runs it to restart.
+    if spawn_task_remote_job(p_task) is not null then
+        raise exception 'task % is delivered to a remote node: its remote job cannot be restarted locally',
+            p_task using errcode = '55000';
+    end if;
     select s.execution_id into v_execution
       from agent_status s where s.session_id = v_task.session_id and s.live;
     select count(*) + 1 into v_n
@@ -6626,6 +7238,10 @@ begin
     end if;
     if not spawn_task_may_reassign(p_task) then
         raise exception 'task % may not be assigned again (its mission or worker is closed)',
+            p_task using errcode = '55000';
+    end if;
+    if exists (select 1 from spawn_remote_return_locks where task_id = p_task) then
+        raise exception 'task % is publishing a completed remote return; retry once publication settles',
             p_task using errcode = '55000';
     end if;
     v_id := nextval(pg_get_serial_sequence('mission_tasks', 'id'));
@@ -7004,6 +7620,17 @@ begin
     end if;
     if not exists (select 1 from mission_residents where name = p_name and state <> 'retired') then
         raise exception 'resident % is already retired', p_name;
+    end if;
+    -- A task the retirement cancels whose node's return is being published
+    -- (AR-5C, spawn_remote_return_locks) holds it off (55000), as a close's.
+    if exists (select 1 from mission_tasks k
+                 join mission_missions m on m.id = k.mission_id
+                 join mission_residents r on r.agent_id = k.agent_id
+                 join spawn_remote_return_locks l on l.task_id = k.id
+                where r.name = p_name
+                  and not spawn_task_may_continue(k.state, m.state, m.gate is not null, 'retired')) then
+        raise exception 'resident % has a task publishing a completed remote return; retry once publication settles',
+            p_name using errcode = '55000';
     end if;
     select coalesce(array_agg(k.id), '{}') into v_open
       from mission_tasks k join mission_residents r on r.agent_id = k.agent_id
@@ -8290,6 +8917,14 @@ begin
                               else array['reported', 'accepted', 'landing'] end)) then
         raise exception 'task % is not waiting for %', p_record ->> 'id', p_record ->> 'type';
     end if;
+    -- A delivered task whose node's return is being published (AR-5C,
+    -- spawn_remote_return_locks) is not closed under it (55000): its head
+    -- would land on the branch of a task cancelled or aborted meanwhile.
+    if v_rec_type in ('task.cancelled', 'task.aborted', 'task.over_budget')
+       and exists (select 1 from spawn_remote_return_locks where task_id = v_rec_id) then
+        raise exception 'task % is publishing a completed remote return; retry once publication settles',
+            v_rec_id using errcode = '55000';
+    end if;
     -- A landing that waits behind the active hold of its mission's source
     -- (the integrator read it under the landing lock and pushed nothing),
     -- recorded once per task and hold: a second records nothing.
@@ -9332,6 +9967,11 @@ begin
                          when j.kind = 'gate' then 'fallback_local'
                          when j.kind = 'gate_shadow' then 'cancelled'
                          else 'dead_letter' end,
+               -- A job it ends (none queued again) finished now.
+               finished_at_ms = case
+                                  when p_refund or j.attempts < j.max_attempts
+                                  then j.finished_at_ms
+                                  else spawn_now_ms() end,
                node_id = null, boot_id = null, lease_expires_ms = null,
                grace_until_ms = null, grant_seq = null
          where j.node_id = p_node_id and j.state = any(p_states)
@@ -10426,6 +11066,8 @@ begin
             using errcode = '22023';
     end if;
     perform spawn_lock_migrate_shared();
+    -- The name, held (as spawn_node_admin and spawn_remote_job_enqueue hold it).
+    perform pg_advisory_xact_lock(1399957403, hashtext(current_schema() || '/' || p_name));
     -- A name the P1 records hold joined is another node's (spawn_node_record).
     if exists (select 1 from spawn_node_latest('node.joined', p_name, 0) j
                 where not exists (select 1 from spawn_node_latest('node.removed', p_name, j.seq))) then
@@ -10448,6 +11090,38 @@ end $$;
 
 -- `spawn node drain|undrain|revoke <name>` of a v1 node. An undrain also
 -- clears `degraded` and its strikes: the owner looked.
+-- The attended agent jobs of node `p_name` (AR-5C) still queued, leased or
+-- pending, dead-lettered in one step: their epoch moves once, no node holds
+-- them, their finish is now (so a sweep keeps them its whole retention),
+-- and the `remote_job.lease_fenced` facts (`next` `dead_letter`) are
+-- returned for spawn_node_events. Called as the node is revoked, before
+-- any other fence: nothing else may run them, so the task's alert comes
+-- at once (agent_jobs' dead-letter alert).
+create or replace function spawn_node_strand_attended(p_name text) returns jsonb
+language plpgsql security definer as $$
+declare
+    v_facts jsonb;
+begin
+    perform spawn_lock_migrate_shared();
+    with dead as (
+        update spawn_remote_jobs j
+           set lease_epoch = j.lease_epoch + 1, state = 'dead_letter',
+               node_id = null, boot_id = null, lease_expires_ms = null,
+               grace_until_ms = null, grant_seq = null, finished_at_ms = spawn_now_ms()
+         where j.kind = 'agent' and j.attended_on = p_name
+           and j.state in ('queued', 'leased', 'result_pending')
+        returning j.job_id, j.lease_epoch, j.state, j.kind)
+    select coalesce(jsonb_agg(jsonb_build_object(
+               'name', p_name, 'type', 'remote_job.lease_fenced',
+               'fields', jsonb_build_object('job_id', d.job_id, 'lease_epoch', d.lease_epoch,
+                                            'reason', 'attended_node_revoked',
+                                            'next', d.state, 'kind', d.kind),
+               'key', 'remote_job:' || d.job_id || ':' || d.lease_epoch || ':fenced')
+               order by d.job_id), '[]'::jsonb)
+      into v_facts from dead d;
+    return v_facts;
+end $$;
+
 create or replace function spawn_node_admin(p_name text, p_action text) returns boolean
 language plpgsql security definer as $$
 declare
@@ -10464,6 +11138,9 @@ begin
             using errcode = '22023';
     end if;
     perform spawn_lock_migrate_shared();
+    -- The name, held: an attended job queued for it (spawn_remote_job_enqueue)
+    -- commits wholly before or after this.
+    perform pg_advisory_xact_lock(1399957403, hashtext(current_schema() || '/' || p_name));
     select * into v_n from spawn_node_state where name = p_name for update;
     if not found then
         raise exception 'no node is named %', p_name using errcode = 'P0002';
@@ -10481,9 +11158,15 @@ begin
            set status = 'revoked', revoked_at_ms = v_now, enroll_token_sha256 = null,
                enroll_expires_ms = null
          where name = p_name;
+        -- An attended agent job runs on this node alone (spawn_node_admits),
+        -- and a revoked name never comes back: every one not yet run is
+        -- dead-lettered first, in one step, never queued for it again; the
+        -- fence then takes the node's other leases.
+        v_facts := spawn_node_strand_attended(p_name);
         if v_n.node_id is not null then
-            v_facts := spawn_node_fence(v_n.node_id, p_name, array['leased', 'result_pending'],
-                                        null, null, 'revoked', false);
+            v_facts := v_facts || spawn_node_fence(v_n.node_id, p_name,
+                                                   array['leased', 'result_pending'],
+                                                   null, null, 'revoked', false);
         end if;
     end if;
     perform spawn_node_events(v_facts || jsonb_build_array(jsonb_build_object(
@@ -10692,6 +11375,20 @@ begin
         end if;
     end if;
     perform spawn_lock_migrate_shared();
+    -- An attended job for a revoked node would never run: refused. The
+    -- name is held until this commits (as spawn_node_admin and
+    -- spawn_node_enroll_token hold it), so a revoke, of an enrolled name or
+    -- of one enrolled meanwhile, either ran first (refused here) or waits
+    -- and dead-letters this job.
+    if p_job ->> 'attended_on' is not null then
+        perform pg_advisory_xact_lock(1399957403,
+                                     hashtext(current_schema() || '/' || (p_job ->> 'attended_on')));
+        if exists (select 1 from spawn_node_state n
+                    where n.name = p_job ->> 'attended_on' and n.status = 'revoked') then
+            raise exception 'agent job %: node % is revoked; an attended job runs on it alone',
+                p_job ->> 'job_id', p_job ->> 'attended_on' using errcode = '22023';
+        end if;
+    end if;
     insert into spawn_remote_jobs (job_id, kind, cell_id, priority, judging_id, mission_id, task_id,
                                    spec, requires, cost, base_commit, max_attempts,
                                    enqueued_at_ms, queue_deadline_ms, attended_on)
@@ -10739,6 +11436,13 @@ end $$;
 -- (`tmpfs_budget_exceeded`) and queued again is spilled: its `tmpfs_mb`
 -- becomes `scratch_mb` (L1, stored), it gets one more attempt, and the
 -- node is not excluded (its data disk may run it).
+-- AR-5C: an agent job of a task is judged under its task's mission lock
+-- (1399957402, the lock every delivery, report and publication of the
+-- task takes), taken before the nodes and the job, and never while a
+-- publication of the very return being judged is reserved
+-- (spawn_remote_return_locks at the job's epoch): ok false, with
+-- `reserved`, and nothing moves, so neither a fault nor a valid run moves
+-- the epoch under a publication's commit.
 create or replace function spawn_remote_job_fault(
     p_job_id text, p_lease_epoch bigint, p_evidence text, p_strike boolean, p_next text
 ) returns jsonb language plpgsql security definer as $$
@@ -10750,6 +11454,7 @@ declare
     v_next text := p_next;
     v_spill boolean;
     v_max_attempts integer;
+    v_lock_mission bigint;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner judges a remote job; % may not', session_user
@@ -10765,6 +11470,10 @@ begin
     if not found then
         return jsonb_build_object('ok', false);
     end if;
+    if v_j.kind = 'agent' and v_j.task_id is not null then
+        select k.mission_id into v_lock_mission from mission_tasks k where k.id = v_j.task_id;
+        perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    end if;
     -- Every node the judging may change, first, in name order.
     perform 1 from spawn_node_state n
      where n.node_id = v_j.node_id or n.node_id = any(v_j.fault_nodes)
@@ -10775,6 +11484,11 @@ begin
      where job_id = p_job_id and lease_epoch = p_lease_epoch and state = 'completed' for update;
     if not found or v_j.node_id = any(v_j.excluded_nodes) then
         return jsonb_build_object('ok', false);
+    end if;
+    if exists (select 1 from spawn_remote_return_locks l
+                where l.task_id = v_j.task_id and l.job_id = v_j.job_id
+                  and l.lease_epoch = v_j.lease_epoch) then
+        return jsonb_build_object('ok', false, 'reserved', true);
     end if;
     v_spill := p_evidence = 'tmpfs_budget_exceeded' and p_next = 'queued'
                and coalesce(case when jsonb_typeof(v_j.cost -> 'tmpfs_mb') = 'number'
@@ -10799,6 +11513,12 @@ begin
     if v_next = 'queued' and v_j.attempts >= v_max_attempts then
         v_next := case when v_j.kind = 'gate' then 'fallback_local'
                        when v_j.kind = 'gate_shadow' then 'keep' else 'dead_letter' end;
+    end if;
+    -- An attended job runs on its operator's node alone (spawn_node_admits):
+    -- a requeue that excludes that node leaves it nowhere to run, so it is
+    -- dead-lettered at once (a spill keeps the node, and stays queued).
+    if v_next = 'queued' and not v_spill and v_j.attended_on is not null then
+        v_next := 'dead_letter';
     end if;
     -- A spill is a requeue on L1, the node not excluded: the row is queued
     -- as if never run (no completion fields; `holders` keeps the node for
@@ -10846,12 +11566,16 @@ end $$;
 -- (only `spawn node undrain` clears it). Same lock order as
 -- spawn_remote_job_fault (nodes in name order, then the job); the row stays
 -- completed and its epoch moves, so a completion is judged once: a second
--- call, or a fault judging at the old epoch, answers ok false.
+-- call, or a fault judging at the old epoch, answers ok false. An agent job
+-- of a task is judged as spawn_remote_job_fault judges it: under the
+-- task's mission lock first, and never while a publication of the return
+-- is reserved (ok false, `reserved`).
 create or replace function spawn_remote_job_valid(p_job_id text, p_lease_epoch bigint)
 returns jsonb language plpgsql security definer as $$
 declare
     v_j spawn_remote_jobs;
     v_n spawn_node_state;
+    v_lock_mission bigint;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner judges a remote job; % may not', session_user
@@ -10863,6 +11587,10 @@ begin
     if not found then
         return jsonb_build_object('ok', false);
     end if;
+    if v_j.kind = 'agent' and v_j.task_id is not null then
+        select k.mission_id into v_lock_mission from mission_tasks k where k.id = v_j.task_id;
+        perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    end if;
     perform 1 from spawn_node_state n
      where n.node_id = v_j.node_id
      order by n.name
@@ -10872,6 +11600,11 @@ begin
      where job_id = p_job_id and lease_epoch = p_lease_epoch and state = 'completed' for update;
     if not found or v_j.node_id = any(v_j.excluded_nodes) then
         return jsonb_build_object('ok', false);
+    end if;
+    if exists (select 1 from spawn_remote_return_locks l
+                where l.task_id = v_j.task_id and l.job_id = v_j.job_id
+                  and l.lease_epoch = v_j.lease_epoch) then
+        return jsonb_build_object('ok', false, 'reserved', true);
     end if;
     update spawn_remote_jobs
        set lease_epoch = lease_epoch + 1,
@@ -10914,6 +11647,7 @@ begin
     foreach v_function in array array[
         'spawn_node_event(text, text, jsonb, text)', 'spawn_node_events(jsonb)',
         'spawn_node_fence(text, text, text[], text[], text[], text, boolean)',
+        'spawn_node_strand_attended(text)',
         'spawn_node_gw_enroll(bytea, bytea, text, text, jsonb)',
         'spawn_node_gw_beat(text, text, bigint, jsonb)',
         'spawn_node_gw_spec(text, text, text, jsonb)',
@@ -12436,7 +13170,24 @@ begin
         'spawn_resident_propose(text, text, text)',
         'spawn_resident_retire(text)', 'spawn_resident_approve(text)',
         'spawn_task_steal(bigint, text, text, text)', 'spawn_cancel_notice_untold(text)',
-        'spawn_task_delivered(bigint, bigint)', 'spawn_task_delivered_remote(bigint, jsonb)',
+        'spawn_task_delivered(bigint, bigint)',
+        'spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint)',
+        'spawn_task_local_delivery_claimed(bigint)',
+        'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb, bigint)',
+        'spawn_agent_remote_return_gen(text)',
+        'spawn_task_remote_job(bigint)',
+        'spawn_session_local_submit(text, text, text, text, jsonb)',
+        'spawn_remote_job_dead_unalerted(text, text, text, bigint)',
+        'spawn_task_reported_remote(bigint, text, text, text)',
+        'spawn_task_report_lock(bigint)',
+        'spawn_task_remote_return_current(bigint, text, bigint)',
+        'spawn_task_remote_return_reserve(bigint, text, bigint, text, text, text, bigint)',
+        'spawn_task_remote_return_held(bigint, text, bigint, text, text)',
+        'spawn_task_remote_return_release(bigint, text, bigint, text)',
+        'spawn_task_remote_return_uncertain(bigint, text, bigint, text)',
+        'spawn_task_remote_return_settled(bigint, text, bigint, text)',
+        'spawn_task_remote_return_reservation(bigint)',
+        'spawn_task_report_record(bigint, text, text, jsonb, text, text)',
         'spawn_task_reported(bigint, text)',
         'spawn_task_reported(bigint, text, text, jsonb, text)',
         'spawn_task_contract(text)', 'spawn_decision_record(text)',
@@ -12501,13 +13252,23 @@ on conflict (principal, agent_id) do nothing;
 -- `spawn serve` connects with this login. It reads every table and writes
 -- nothing, so the dashboard cannot change the log or the queue even if it is
 -- tricked into running a query. Its password is set like the supervisor's.
--- The board it serves carries every task's stages.
+-- The board it serves carries every task's stages. The publications of
+-- nodes' returns under way (`spawn_remote_return_locks`, AR-5C) are the
+-- owner's alone: taken back from every login on every apply, since
+-- `revoke ... from public` does not take back the grant made above by name.
 do $$
+declare
+    v_login text;
 begin
     execute format('grant select on all tables in schema %I to %I', current_schema(),
                    spawn_login_role('spawn_reader'));
     execute format('grant execute on function spawn_task_stages(bigint) to %I',
                    spawn_login_role('spawn_reader'));
+    foreach v_login in array array[
+        'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
+        execute format('revoke all on table spawn_remote_return_locks from %I',
+                       spawn_login_role(v_login));
+    end loop;
 end
 $$;
 
@@ -14416,6 +15177,9 @@ begin
                -- An agent job completed and not yet judged waits for collection.
                and not (j.kind = 'agent' and j.state = 'completed'
                         and j.result ->> 'lease_epoch' = j.lease_epoch::text)
+               -- A dead-lettered agent job its delivered task still waits on
+               -- stays until its alert is recorded (agent_jobs' dead letter).
+               and not spawn_remote_job_dead_unalerted(j.job_id, j.kind, j.state, j.task_id)
              order by coalesce(j.finished_at_ms, j.enqueued_at_ms), j.job_id
              limit v_max_row_deletes
                for update skip locked
@@ -14493,6 +15257,7 @@ begin
                  and coalesce(j.finished_at_ms, j.enqueued_at_ms) < v_now - v_jobs_retention_ms
                  and not (j.kind = 'agent' and j.state = 'completed'
                           and j.result ->> 'lease_epoch' = j.lease_epoch::text)
+                 and not spawn_remote_job_dead_unalerted(j.job_id, j.kind, j.state, j.task_id)
                order by coalesce(j.finished_at_ms, j.enqueued_at_ms), j.job_id
                limit v_max_row_deletes
           ) cand;

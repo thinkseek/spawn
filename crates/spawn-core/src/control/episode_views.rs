@@ -161,8 +161,10 @@ pub enum EpisodeDelivery {
         command_id: i64,
     },
     /// Delivered at least once (`deliveries >= 1`, `delivered_at_ms: Some`).
-    /// `command_id` is always `Some` after any replayed `task.delivered` stage or
-    /// multiple deliveries, and `None` only on imported legacy rows that omitted it.
+    /// `command_id` is `Some` after a replayed `task.delivered` to a session on
+    /// this host, `None` after one to an agent on a node (the episode's
+    /// `last_remote_job` names its job) and on imported legacy rows that
+    /// omitted it.
     Delivered {
         /// Most recent delivered command identifier, when recorded.
         command_id: Option<i64>,

@@ -883,3 +883,48 @@ fn quiet_delivered_task_within_bound_and_duplicate_held_task_do_not_stall() {
     assert_eq!(stalled.why, Why::Stalled);
     assert_eq!(stalled.tag(), format!("{SESSION} stall-7-activity-20"));
 }
+
+// --- a task on a node --------------------------------------------------------
+
+const REMOTE_JOB: &str = "agent-111111111111-k3x9q2ma";
+
+/// Task #7 delivered to a node `ago_ms` before [`NOW`], its job `state`
+/// (none: gone from the ledger).
+fn on_a_node(state: Option<&str>, ago_ms: i64) -> serde_json::Value {
+    let mut task = open(7, "delivered", (140, "task.delivered", ago_ms));
+    task["record"]["remote_job"] = json!(REMOTE_JOB);
+    task["record"]["remote_state"] = json!(state);
+    task
+}
+
+#[test]
+fn a_task_on_a_node_is_no_stall_while_its_job_is_active_and_escalated_once_it_is_not() {
+    let tasks = work(&[row(7, "delivered", SESSION)]);
+    // Ten hours past every bound: its session never runs on this host.
+    for state in ["queued", "leased", "result_pending", "completed"] {
+        let found = stalls(json!({"tasks": [on_a_node(Some(state), 36_000_000)]}));
+        assert!(items(&[], &tasks, &found, &bounds()).is_empty(), "{state}");
+    }
+    // Ended any other way: escalated at once, from its delivery.
+    for state in [Some("dead_letter"), Some("cancelled"), None] {
+        let found = stalls(json!({"tasks": [on_a_node(state, 1_000)]}));
+        let item = only(&items(&[], &tasks, &found, &bounds())).clone();
+        assert_eq!(item.id, "stall-7-activity-140", "{state:?}");
+        assert!(item.line.contains(REMOTE_JOB), "{}", item.line);
+        assert!(
+            item.line.contains("never runs its agent on this host"),
+            "{}",
+            item.line
+        );
+    }
+}
+
+#[test]
+fn a_task_delivered_here_is_measured_as_before() {
+    let facts = [worker(SemanticState::Working, false)];
+    let tasks = work(&[row(7, "delivered", SESSION)]);
+    let mut task = open(7, "delivered", (140, "task.delivered", 1_000));
+    task["record"]["remote_job"] = serde_json::Value::Null;
+    let found = stalls(json!({"tasks": [task]}));
+    assert!(items(&facts, &tasks, &found, &bounds()).is_empty());
+}

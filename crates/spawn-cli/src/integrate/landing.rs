@@ -63,13 +63,18 @@ pub(super) fn short_commit(commit: &str) -> &str {
 /// Only objects are written, never a ref: the agent's `refs/heads/<agent>`
 /// stays the Bridge's, and `spawn/<agent>` catches up with a landing through
 /// the Bridge's next merge of main, which its pusher pushes like any
-/// checkpoint.
+/// checkpoint. Everything is read and written under one hold of the mirror
+/// while it is a mirror of its own ([`sources::hold_safe_mirror`]): a
+/// mirror that is not one (a link at its path, or in it, or borrowed
+/// objects) is an error before git runs, and nothing is written through it.
 pub(super) fn landing_candidate(
     mirror_path: &str,
     main: &str,
     branch: &str,
     message: &str,
 ) -> Result<Option<String>, String> {
+    let hold =
+        sources::hold_safe_mirror(Path::new(mirror_path)).map_err(|error| error.to_string())?;
     let main_is_in = git(&[
         "--git-dir",
         mirror_path,
@@ -116,7 +121,8 @@ pub(super) fn landing_candidate(
         message,
         &change_trailers(mirror_path, main, branch, message),
     );
-    commit_landing(
+    commit_landing_held(
+        &hold,
         mirror_path,
         &[&tree, "-p", main, "-p", branch, "-m", &message],
     )
@@ -328,11 +334,25 @@ pub(super) fn merged_tree(
 /// Name and email of the author and committer of every landing commit.
 pub(super) const LANDING_IDENTITY: (&str, &str) = ("spawn-integrate", "integrate@localhost");
 
-/// `git commit-tree <arguments>` in the mirror, authored and committed as
-/// [`LANDING_IDENTITY`] and unsigned: a landing never depends on the host's
-/// git configuration (no identity in `~/.gitconfig`, another one there or in
-/// the environment, `commit.gpgSign`). The identity goes in the environment,
-/// which git takes over any configuration.
+/// [`commit_landing`] in a mirror its caller holds (`_hold`,
+/// [`sources::hold_safe_mirror`]): the landing's merge ([`landing_candidate`]).
+fn commit_landing_held(
+    _hold: &sources::MirrorHold,
+    mirror_path: &str,
+    arguments: &[&str],
+) -> Result<String, String> {
+    commit_landing(mirror_path, arguments)
+}
+
+/// `git commit-tree <arguments>` in the repository `mirror_path`, authored
+/// and committed as [`LANDING_IDENTITY`] and unsigned: a landing never
+/// depends on the host's git configuration (no identity in `~/.gitconfig`,
+/// another one there or in the environment, `commit.gpgSign`). The identity
+/// goes in the environment, which git takes over any configuration. It
+/// takes no hold: a mirror's landing is written under its caller's
+/// ([`commit_landing_held`]); the owner's merge is written in the owner's
+/// source itself (`owner_merge`), which is no mirror of this root's and may
+/// borrow its objects.
 pub(super) fn commit_landing(mirror_path: &str, arguments: &[&str]) -> Result<String, String> {
     let (name, email) = LANDING_IDENTITY;
     let output = sources::controller_git()
@@ -375,6 +395,10 @@ fn place_candidate(
     mirror: &Path,
     candidate: &str,
 ) -> Result<CandidatePlace, String> {
+    // Read and written under one hold of the mirror while it is a mirror
+    // of its own ([`sources::hold_safe_mirror`]): nothing is materialized
+    // through a link at its path.
+    let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
     let mirror_path = mirror.to_string_lossy().to_string();
     if git(&[
         "--git-dir",
@@ -476,8 +500,11 @@ fn advance_d6_main(
 /// imported yet, and the landing pushed, so the mirror holds the candidate
 /// as main and the base as its ancestor. An import never moves an existing
 /// D6 main. `what` names the absent row in the error when an import leaves
-/// it absent; a row that exists is never imported over.
-fn ensure_landed_snapshot(
+/// it absent; a row that exists is never imported over. The import reads
+/// the mirror under a hold of it while it is a mirror of its own
+/// ([`sources::hold_safe_mirror`]): nothing is imported into D6 from a
+/// repository a link at its path leads to.
+pub(super) fn ensure_landed_snapshot(
     d6: &spawn_host::D6Workspace<spawn_host::DynRefLedger>,
     mirror: &Path,
     oid: &spawn_cas::GitOid,
@@ -492,6 +519,7 @@ fn ensure_landed_snapshot(
     if let Some(snap) = find()? {
         return Ok(snap);
     }
+    let hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
     spawn_host::GitBorderAdapter::new()
         .import_bare_repo(
             d6.store(),
@@ -506,6 +534,7 @@ fn ensure_landed_snapshot(
                 d6.project_name()
             )
         })?;
+    drop(hold);
     find()?.ok_or_else(|| {
         format!(
             "{what} has no snapshot row in D6 project {}",
@@ -674,7 +703,9 @@ fn d6_blocks(
     let main = main.git_oid.to_hex();
     let mirror_path = mirror.to_string_lossy();
     // In the mirror, which holds the candidate and all its history here: a
-    // D6 main it lacks is no ancestor of the candidate.
+    // D6 main it lacks is no ancestor of the candidate. Read only while it
+    // is a mirror of its own, held ([`sources::hold_safe_mirror`]).
+    let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
     let is_ancestor = |older: &str, newer: &str| {
         git(&[
             "--git-dir",
@@ -807,6 +838,10 @@ pub(super) fn land(
             println!("integrate: task {}: {reason}; judging again", task.id);
             return judged_again(store, task, (base, candidate), Some(reason.as_str()));
         }
+        // Pushed from only while the mirror is one of its own, held so no
+        // publication swaps it meanwhile ([`sources::hold_safe_mirror`]):
+        // a mirror that is not fails the pass, before git runs.
+        let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
         git(&[
             "--git-dir",
             &mirror_path,
@@ -828,15 +863,19 @@ pub(super) fn land(
         // its base without it. The fetch brings `now` into the mirror; one
         // that fails decides nothing this pass.
         sources::refresh(mirror, source)?;
-        let under_main = git(&[
-            "--git-dir",
-            &mirror_path,
-            "merge-base",
-            "--is-ancestor",
-            candidate,
-            &now,
-        ])
-        .is_ok();
+        // Read after the fetch, under a hold of its own.
+        let under_main = {
+            let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
+            git(&[
+                "--git-dir",
+                &mirror_path,
+                "merge-base",
+                "--is-ancestor",
+                candidate,
+                &now,
+            ])
+            .is_ok()
+        };
         if !under_main {
             println!(
                 "integrate: task {}: {branch} moved to {now}; judging again",
@@ -848,7 +887,10 @@ pub(super) fn land(
             "integrate: task {}: {candidate} is already under {branch} ({now})",
             task.id
         );
-    } else {
+    } else if let Ok(_hold) = sources::hold_safe_mirror(mirror) {
+        // The mirror's main follows the push only while it is a mirror of
+        // its own, held; as before, a mirror that does not follow decides
+        // nothing.
         let _ = git(&[
             "--git-dir",
             &mirror_path,
@@ -931,8 +973,15 @@ pub(super) fn foreign(
         ])
         .is_ok()
     };
+    // Read only while the mirror is one of its own, held
+    // ([`sources::hold_safe_mirror`]); the fetch takes a hold of its own,
+    // so this one ends before it, and is taken again after.
+    let hold_mirror = || sources::hold_safe_mirror(mirror).map_err(|error| error.to_string());
+    let mut held = hold_mirror()?;
     if !known(base) || !known(candidate) {
+        drop(held);
         sources::refresh(mirror, source)?;
+        held = hold_mirror()?;
         if !known(base) {
             return Ok(Some(format!(
                 "the base {base} is an unknown commit (in neither the commit map nor the source)"
@@ -951,6 +1000,7 @@ pub(super) fn foreign(
         candidate,
     ])
     .is_ok();
+    drop(held);
     Ok((!descends)
         .then(|| format!("the candidate {candidate} does not descend from its base {base}")))
 }
@@ -986,8 +1036,11 @@ fn land_held(
     if now != candidate {
         let _ = place_candidate(store, root, mirror, candidate)?;
     }
-    let under_main = now == candidate
-        || git(&[
+    // Read under a hold of the mirror of its own, after the fetch and the
+    // placement, which each held it.
+    let under_main = now == candidate || {
+        let _hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
+        git(&[
             "--git-dir",
             &mirror.to_string_lossy(),
             "merge-base",
@@ -995,7 +1048,8 @@ fn land_held(
             candidate,
             &now,
         ])
-        .is_ok();
+        .is_ok()
+    };
     if under_main {
         println!(
             "integrate: task {}: {candidate} is already under {branch} ({now}), from before \
@@ -1050,16 +1104,9 @@ pub(super) fn read_main(
     mirror: &Path,
     pending: &std::collections::HashMap<String, i64>,
 ) -> Result<Reading, String> {
-    let main = match sources::refresh(mirror, source)
-        .map_err(String::from)
-        .and_then(|()| {
-            git(&[
-                "--git-dir",
-                &mirror.to_string_lossy(),
-                "rev-parse",
-                "refs/heads/main",
-            ])
-        }) {
+    // Read under the fetch's own hold of the mirror ([`sources::refresh_ref`]):
+    // no publication swaps it between the fetch and this read of main.
+    let main = match sources::refresh_ref(mirror, source, "refs/heads/main") {
         Ok(main) => main,
         Err(error) => {
             eprintln!("integrate: mission {}: {error}", mission.id);
