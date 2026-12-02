@@ -18,7 +18,10 @@
 //!   `Proxy-Authorization:` whatever the scheme (`Basic …`, `token …`, a
 //!   raw value; the scheme word stays), `Cookie:`, and any header whose name
 //!   ends in `-token`, `-key`, `-secret` or `-password` (`x-api-key`,
-//!   `PRIVATE-TOKEN`, `X-Auth-Token`);
+//!   `PRIVATE-TOKEN`, `X-Auth-Token`). Only the two authorization headers
+//!   keep a leading all-letter word as a scheme; every other credential
+//!   header masks its first value token whole, so `X-Api-Key: lettersonly
+//!   more` loses `lettersonly` instead of mistaking it for a scheme (#437);
 //! - the password of a URL's userinfo, `scheme://user:pass@` (the user
 //!   stays); a password may hold `@` or `/`: the userinfo ends at the last
 //!   `@` before the query;
@@ -693,9 +696,23 @@ fn credential_header(name: &[u8]) -> bool {
         .any(|suffix| name.ends_with(suffix))
 }
 
+/// Is `name` one of the two standard authorization headers (RFC 7235),
+/// whose value is `scheme credentials`? Only these keep a leading
+/// all-letter word as the auth scheme (`Basic`, `Bearer`, `Digest`, or a
+/// custom scheme such as `token`). On every other credential header the
+/// first value token is the secret itself and must be masked, not skipped
+/// as a scheme (issue #437: `X-Api-Key: lettersonly more` used to keep
+/// `lettersonly` and mask only `more`).
+fn authorization_header(name: &[u8]) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_slice(), b"authorization" | b"proxy-authorization")
+}
+
 /// A credential header, `Name: value` (or `=`), quoted or not: the name
-/// stays, and so does an authorization's scheme word (`Basic`, `token`);
-/// the value goes. A `Bearer` token is already gone ([`bearer`]).
+/// stays, and so does an authorization header's scheme word (`Basic`,
+/// `token`); the value goes. A non-authorization credential header masks
+/// its first value token with no scheme skip. A `Bearer` token is already
+/// gone ([`bearer`]).
 fn headers(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -707,6 +724,10 @@ fn headers(text: &str) -> String {
             .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'-')
             .count();
         if boundary && name_len > 0 && credential_header(&bytes[at..at + name_len]) {
+            // Scheme-word preservation is specific to the two standard
+            // authorization headers; a suffix credential header's first
+            // token is the secret (issue #437).
+            let auth_header = authorization_header(&bytes[at..at + name_len]);
             let mut start = at + name_len;
             let skip = |start: &mut usize, set: &[u8]| {
                 while bytes.get(*start).is_some_and(|byte| set.contains(byte)) {
@@ -724,13 +745,17 @@ fn headers(text: &str) -> String {
             if separator == Some(b'=') || (separator == Some(b':') && spaced) {
                 start += 1;
                 skip(&mut start, b" \t\"'");
-                // `Basic <credentials>`: the scheme stays. A scheme is a
-                // word of letters followed by a space and more value.
+                // `Basic <credentials>` / `Bearer <token>` / a custom scheme
+                // (`token …`): for an authorization header the scheme word
+                // stays. It is a word of letters followed by a space and
+                // more value. On any other credential header the same shape
+                // is a credential token and is masked with the rest.
                 let word = bytes[start..]
                     .iter()
                     .take_while(|byte| byte.is_ascii_alphabetic())
                     .count();
-                if word > 0
+                if auth_header
+                    && word > 0
                     && bytes.get(start + word) == Some(&b' ')
                     && bytes
                         .get(start + word + 1)
