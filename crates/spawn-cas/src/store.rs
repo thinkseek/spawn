@@ -26,6 +26,14 @@ const LAYOUT: [&str; 5] = ["objects", "chunk-index", "pins", "access", "tmp"];
 /// starts with a dot, which no pin name can (it is never read as a pin).
 const GC_LOCK: &str = ".lock";
 
+/// The outer lock at the CAS root serializing a PostgreSQL ref-ledger
+/// commit with the `refs.journal` append and with persistent GC's root
+/// sweep (PR#399 R3 F2). It is distinct from the journal file's own
+/// internal `flock`: callers hold this guard across the whole SQL
+/// transaction, closure verification and journal append. The host's legacy
+/// `.refs-journal.lock` name is unified onto this file.
+pub const REFS_JOURNAL_LOCK: &str = "refs.journal.lock";
+
 /// The clock of access records and of temporary-file ages.
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
@@ -136,6 +144,14 @@ pub struct GcLock {
 /// [`Store::gc`]'s exclusive lock.
 #[derive(Debug)]
 pub struct GcSharedLock {
+    _file: fs::File,
+}
+
+/// The exclusive side of the refs-journal critical section
+/// ([`Store::lock_refs_journal`]), released on drop. The OS lock is tied
+/// to the open file description, so holding the `File` here keeps it.
+#[derive(Debug)]
+pub struct RefsJournalLock {
     _file: fs::File,
 }
 
@@ -443,6 +459,63 @@ impl Store {
         Ok(digest)
     }
 
+    /// Verification-aware, self-healing store of `bytes` under their
+    /// SHA-256 digest (PR#399 R3 F1d).
+    ///
+    /// - If the target object already exists and verifies
+    ///   ([`OnDamage::Keep`], so a corrupt target is not deleted by the
+    ///   probe), this is a dedup: its mtime is refreshed and a use is
+    ///   recorded; the answer is `(digest, false)`.
+    /// - If the target is missing or corrupt, the bytes are staged in
+    ///   `tmp/`, flushed, `sync_all`ed, made read-only (`0444`), renamed
+    ///   over the target (an existing `0444` inode is replaced because the
+    ///   shard directory is writable), and the parent shard directory is
+    ///   fsynced. The answer is `(digest, true)` — a freshly written or
+    ///   repaired object.
+    ///
+    /// The gateway's plain/chunk PUT path uses this so re-PUTting a corrupt
+    /// chunk or object repairs it and reports `stored: true`.
+    pub fn put_or_repair_bytes(
+        &self,
+        namespace: &str,
+        bytes: &[u8],
+    ) -> Result<(Digest, bool), CasError> {
+        check_name("namespace", namespace)?;
+        let digest = crate::sha256_of(bytes);
+        let persistent = crate::gc::is_persistent_namespace(namespace);
+        let _gc_guard = persistent.then(|| self.lock_gc_shared()).transpose()?;
+        let target = self.object_path(&digest);
+        if self.has(&digest) && self.read_with(&digest, OnDamage::Keep).is_ok() {
+            if persistent {
+                self.refresh_file_mtime(&target)?;
+            }
+            self.touch(namespace, &digest)?;
+            return Ok((digest, false));
+        }
+        let (mut file, staged) = self.temp_file("repair")?;
+        let write_result = file
+            .write_all(bytes)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o444)));
+        drop(file);
+        if let Err(error) = write_result {
+            remove_missing_ok(&staged)?;
+            return Err(error.into());
+        }
+        self.object_dir(&digest)?;
+        fs::rename(&staged, &target)?;
+        if let Some(parent) = target.parent() {
+            let dir = open_nofollow(parent)?;
+            dir.sync_all()?;
+        }
+        if persistent {
+            self.refresh_file_mtime(&target)?;
+        }
+        self.touch(namespace, &digest)?;
+        Ok((digest, true))
+    }
+
     /// Name the object `verified` from `staged`, the file `file` is open
     /// on, whose bytes the caller verified ([`verify_reader`]) without
     /// copying them again: `staged` is made 0444 and hard-linked as the
@@ -603,6 +676,43 @@ impl Store {
         Ok(bytes)
     }
 
+    /// Like [`Store::read_plain_bytes`] but refuses to materialize more than
+    /// `max` bytes (PR#399 R3 F1a: the chunk-index read is capped at the
+    /// 4 MiB single-object cap).
+    ///
+    /// Two independent guards bound allocation: the `fstat` length must be
+    /// `<= max` (a sparse or oversized index is rejected before reading), and
+    /// the read is capped at `max + 1` bytes so a file whose metadata lies
+    /// or that grows between `fstat` and read is still rejected rather than
+    /// read unbounded into memory.
+    pub(crate) fn read_plain_bytes_bounded(path: &Path, max: u64) -> Result<Vec<u8>, CasError> {
+        let too_large = |actual: u64| CasError::TooLarge {
+            kind: "bounded plain file",
+            size: usize::try_from(actual).unwrap_or(usize::MAX),
+            max: usize::try_from(max).unwrap_or(usize::MAX),
+        };
+        let file = open_nofollow(path).map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                CasError::NotPlain(path.to_path_buf())
+            } else {
+                error.into()
+            }
+        })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(CasError::NotPlain(path.to_path_buf()));
+        }
+        if meta.len() > max {
+            return Err(too_large(meta.len()));
+        }
+        let mut bytes = Vec::new();
+        file.take(max + 1).read_to_end(&mut bytes)?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
+            return Err(too_large(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
+        }
+        Ok(bytes)
+    }
+
     /// The namespaces holding an access record of `digest`, sorted: the
     /// users that store it (`artifacts`, `base-cache`, `backup`, `data`,
     /// ...). An object with none belongs to no namespace's lifecycle.
@@ -735,6 +845,44 @@ impl Store {
         let file = self.open_gc_lock()?;
         file.lock_shared()?;
         Ok(GcSharedLock { _file: file })
+    }
+
+    /// Path to the outer refs-journal lock at `<cas_root>/refs.journal.lock`.
+    pub fn refs_journal_lock_path(&self) -> PathBuf {
+        self.root.join(REFS_JOURNAL_LOCK)
+    }
+
+    /// Acquire an exclusive OS-level lock on `<cas_root>/refs.journal.lock`.
+    ///
+    /// This is the single cross-process critical section for a remote
+    /// checkpoint / D6 ref advance: the caller holds the guard across the
+    /// closure verification, the PostgreSQL ref-ledger commit and the
+    /// `refs.journal` append, and persistent GC takes the same lock before
+    /// collecting roots (PR#399 R3 F2). The lock file is opened
+    /// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, mode `0600`, created when
+    /// absent; a symlink at the lock path is refused.
+    pub fn lock_refs_journal(&self) -> Result<RefsJournalLock, CasError> {
+        let path = self.refs_journal_lock_path();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|error| {
+                if error.raw_os_error() == Some(libc::ELOOP) {
+                    CasError::NotPlain(path.clone())
+                } else {
+                    error.into()
+                }
+            })?;
+        if !file.metadata()?.is_file() {
+            return Err(CasError::NotPlain(path));
+        }
+        file.lock()?;
+        Ok(RefsJournalLock { _file: file })
     }
 
     /// Write `pins/<owner>/<name>`: one digest per line, replaced whole

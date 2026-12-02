@@ -178,5 +178,20 @@
     "primary_key": "24f6ed6acbfe1009c030d7ca567c33ca4830911498236b5561a6c82abec5de28",
     "primary_sig": "J5oLbjEpYOJQiD0YaU6pR7VvIhziUqap-AsHtYrbVipymVGrBUfQmZrJuydU4kP929Vs5DqM22oOBLt8RgkKAw",
     "reaction": "full jitter backoff"
+  },
+  {
+    "status": 409,
+    "error": "idempotency_conflict",
+    "method": "POST",
+    "path": "/node/v1/jobs/gate-0123456789ab-k3x9q2ma/checkpoint",
+    "node_id": "56475aa75463474c0285df5dbf2bcab73da651358839e9b77481b2eab107708c",
+    "boot_id": "00000000000000018796a5b4c3d2e1f0",
+    "seq": 22,
+    "server_time_ms": 1795600012120,
+    "body": "{\"v\":1,\"error\":\"idempotency_conflict\",\"server_time_ms\":1795600012120}",
+    "body_sha256": "13f94f5a8e130aa0a2db48356efef5062f9c368a9415f76792ac572e38452849",
+    "primary_key": "24f6ed6acbfe1009c030d7ca567c33ca4830911498236b5561a6c82abec5de28",
+    "primary_sig": "wuo8KxkkYd9hHK_2wwg--hD4328N5D-ZS81iuhqbCCqEpkx6wqFDuV8J7P__2jT5IcG_x-FfvHO5n2GFTuBlBQ",
+    "reaction": "log; do not resend the same bytes"
   }
 ]

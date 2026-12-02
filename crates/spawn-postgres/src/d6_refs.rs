@@ -513,6 +513,59 @@ impl PostgresStore {
         Ok(roots)
     }
 
+    /// Typed variant of [`Self::list_remote_checkpoint_gc_roots`] (PR#399
+    /// R3 F2a): classifies the five digest columns by how the GC reachability
+    /// walk must expand them, in select order
+    /// `[snapshot_digest(0), tree_digest(1), parent_snapshot_digest(2),
+    /// context_bundle_digest(3), transcript_tail_digest(4)]`:
+    ///
+    /// - columns 0 and 2 → [`spawn_cas::ExtraGcRoots::snapshots`] (seed the
+    ///   commit queue: tree + first-parent chain);
+    /// - column 1 → [`spawn_cas::ExtraGcRoots::trees`] (seed the tree queue);
+    /// - columns 3 and 4 → [`spawn_cas::ExtraGcRoots::blobs`] (standalone
+    ///   chunked blob roots).
+    ///
+    /// This keeps Turn 1's nested tree/file/chunk graph alive after the
+    /// `remote-ckpt/<job>` wip ref moves to a Turn 2 snapshot.
+    pub fn list_remote_checkpoint_gc_roots_typed(
+        &self,
+    ) -> Result<spawn_cas::ExtraGcRoots, StoreError> {
+        let rows = self.query(
+            "select snapshot_digest, tree_digest, parent_snapshot_digest, \
+                    context_bundle_digest, transcript_tail_digest \
+               from spawn_remote_checkpoints",
+            &[],
+        )?;
+        let mut extra = spawn_cas::ExtraGcRoots::default();
+        let parse_col =
+            |row: &Row, index: usize| -> Result<Option<spawn_cas::Digest>, StoreError> {
+                let Some(text) = row.get::<_, Option<String>>(index) else {
+                    return Ok(None);
+                };
+                spawn_cas::Digest::parse(&text).map(Some).map_err(|error| {
+                    StoreError::Backend(format!("invalid checkpoint digest {text:?}: {error}"))
+                })
+            };
+        for row in &rows {
+            if let Some(digest) = parse_col(row, 0)? {
+                extra.snapshots.push(digest);
+            }
+            if let Some(digest) = parse_col(row, 1)? {
+                extra.trees.push(digest);
+            }
+            if let Some(digest) = parse_col(row, 2)? {
+                extra.snapshots.push(digest);
+            }
+            if let Some(digest) = parse_col(row, 3)? {
+                extra.blobs.push(digest);
+            }
+            if let Some(digest) = parse_col(row, 4)? {
+                extra.blobs.push(digest);
+            }
+        }
+        Ok(extra)
+    }
+
     /// List `spawn_ref_log` entries strictly after `after_seq`, ascending by `seq`.
     pub fn list_ref_log_after(&self, after_seq: i64) -> Result<Vec<RefLogRow>, StoreError> {
         self.query(

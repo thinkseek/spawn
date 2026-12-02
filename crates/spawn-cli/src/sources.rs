@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, Mode, OFlags};
-use spawn_cas::{Digest, GitOid};
+use spawn_cas::{Digest, ExtraGcRoots, GitOid};
 use spawn_core::id::{BranchName, CommitId, WorkspaceId};
 use spawn_core::port::{BaseMerge, Branch, Commit, Hold, SetAside, WorkspaceError, WorkspaceStore};
 use spawn_host::d6_workspace::D6Workspace;
@@ -474,6 +474,14 @@ impl RefLedger for BorrowedPgRefLedger<'_> {
         pg_list_refs(self.0, project)
     }
 
+    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
+        // PR#399 R3 F2a: classified snapshot/tree/blob roots from the five
+        // remote-checkpoint digest columns.
+        self.0
+            .list_remote_checkpoint_gc_roots_typed()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
+    }
+
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
         pg_retire_project_refs(self.0, project, reason)
     }
@@ -889,6 +897,14 @@ impl RefLedger for PostgresRefLedger {
             .collect()
     }
 
+    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
+        // PR#399 R3 F2a: the PG method classifies columns 0/2 as snapshots,
+        // column 1 as trees and columns 3/4 as standalone blobs.
+        self.store
+            .list_remote_checkpoint_gc_roots_typed()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
+    }
+
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
         pg_retire_project_refs(&self.store, project, reason)
     }
@@ -977,6 +993,13 @@ impl RefLedger for LazyPgRefLedger {
 
     fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
         self.with_store(|pg| pg_list_refs(pg, project))
+    }
+
+    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
+        self.with_store(|pg| {
+            pg.list_remote_checkpoint_gc_roots_typed()
+                .map_err(|e| D6StoreError::Ledger(e.to_string()))
+        })
     }
 
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {

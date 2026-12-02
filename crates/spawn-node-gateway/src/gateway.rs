@@ -530,11 +530,12 @@ impl Gateway {
             "replay" => Refusal::Replay,
             "beat_first" => Refusal::BeatFirst,
             "lease_fenced" => Refusal::LeaseFenced,
-            // `bad_request` is the generic payload rejection; P1#6's
-            // `idempotency_conflict` (a checkpoint retry whose metadata differs
-            // from the committed idempotency key) is likewise a client 400,
-            // not a 5xx.
-            "bad_request" | "idempotency_conflict" => Refusal::BadRequest,
+            // `bad_request` is the generic payload rejection (signed 400).
+            "bad_request" => Refusal::BadRequest,
+            // P1#6/R3 F6: a checkpoint idempotency key reused with drifted
+            // metadata is a distinct signed 409 `idempotency_conflict`; the
+            // node logs and must not resend the same bytes.
+            "idempotency_conflict" => Refusal::IdempotencyConflict,
             _ => Refusal::Unavailable,
         };
         Err(refusal.into())

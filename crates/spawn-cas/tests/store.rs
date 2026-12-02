@@ -461,3 +461,68 @@ fn remove_object_and_listing_take_only_well_formed_objects() {
     assert!(!store.access_path(NS_BASE_CACHE, &digest).exists());
     assert!(shard.join("notes.jsonl").exists());
 }
+
+/// PR#399 R3 F1d: `Store::put_or_repair_bytes` closes the corrupt-chunk
+/// dedup hole. A first write stores (`stored=true`); a healthy re-PUT is a
+/// clean dedup (`stored=false`); a corrupt read-only (0444) object is
+/// atomically staged + renamed over and repaired (`stored=true`, exact
+/// bytes, verifies); a further PUT dedups again.
+#[test]
+fn put_or_repair_bytes_dedups_clean_and_repairs_corrupt_readonly() {
+    let scratch = Scratch::new("r3-repair-bytes");
+    let store = Store::open(scratch.join("cas")).expect("open");
+    let payload = b"r3-put-or-repair-bytes-payload".to_vec();
+    let digest = sha256_of(&payload);
+
+    let (d1, stored_first) = store
+        .put_or_repair_bytes(NS_DATA, &payload)
+        .expect("first put_or_repair");
+    assert_eq!(d1, digest);
+    assert!(stored_first, "a new object must be reported stored=true");
+    assert_eq!(store.read(&digest).expect("read back"), payload);
+
+    // Healthy existing object: clean content-addressed dedup, no rewrite.
+    let (d2, stored_dedup) = store
+        .put_or_repair_bytes(NS_DATA, &payload)
+        .expect("healthy dedup put");
+    assert_eq!(d2, digest);
+    assert!(
+        !stored_dedup,
+        "a verifying existing object must report stored=false"
+    );
+
+    // Corrupt the physical object and restore the production 0444 mode so
+    // the repair must rename over a read-only inode in a writable shard dir.
+    let path = store.object_path(&digest);
+    let mut perms = fs::metadata(&path).expect("meta").permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&path, perms).expect("chmod writable");
+    let mut bad = fs::read(&path).expect("read corrupt target");
+    assert_eq!(bad.len(), payload.len());
+    bad[0] ^= 0xFF;
+    fs::write(&path, &bad).expect("write corruption");
+    let mut perms = fs::metadata(&path).expect("meta").permissions();
+    perms.set_mode(0o444);
+    fs::set_permissions(&path, perms).expect("restore 0444");
+    assert!(
+        store.verify(&digest).is_err(),
+        "corrupt object must fail verify"
+    );
+
+    let (d3, stored_repair) = store
+        .put_or_repair_bytes(NS_DATA, &payload)
+        .expect("repair put_or_repair");
+    assert_eq!(d3, digest);
+    assert!(
+        stored_repair,
+        "a corrupt/missing object must be atomically repaired with stored=true"
+    );
+    assert_eq!(store.read(&digest).expect("repaired read"), payload);
+    store.verify(&digest).expect("repaired object verifies");
+
+    // The repaired inode is healthy: the next identical PUT is a dedup.
+    let (_, stored_after) = store
+        .put_or_repair_bytes(NS_DATA, &payload)
+        .expect("post-repair dedup");
+    assert!(!stored_after, "the repaired object must dedup on re-PUT");
+}
