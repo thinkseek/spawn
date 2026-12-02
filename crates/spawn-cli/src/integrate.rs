@@ -1930,6 +1930,11 @@ pub(crate) fn publish_agent_base(
     let path = mirror.to_string_lossy().to_string();
     let tip = sources::fetch_pushed_into(&mirror, source, agent, &integrator_ref(agent))
         .map_err(|error| error.to_string())?;
+    // The base is read, and checked, under one hold of the mirror while it
+    // is a mirror of its own ([`sources::hold_safe_mirror`]), taken once
+    // the fetches above (which hold it themselves) are done: no
+    // publication swaps it between the reads.
+    let hold = sources::hold_safe_mirror(&mirror).map_err(|error| error.to_string())?;
     let base = match tip {
         Some(tip) if revise => tip,
         None if revise => return Err(format!("{source} has no spawn/{agent} to revise")),
@@ -1953,6 +1958,7 @@ pub(crate) fn publish_agent_base(
              ({commit}): spawn/{agent} there was removed or made again without it"
         ));
     }
+    drop(hold);
     let staging = root.join(".remote-agent");
     let artifacts = match spool {
         remote::Spool::Shared { artifacts, .. } => remote::Artifacts::new(artifacts),

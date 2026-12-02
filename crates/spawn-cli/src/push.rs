@@ -31,6 +31,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::sources::MirrorHold;
+
 /// Least time between two pushes of one branch.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(5);
 
@@ -190,6 +192,22 @@ pub(crate) fn push_ref(mirror: &Path, source: &str, local_ref: &str, remote_ref:
     push_refspec(mirror, source, &refspec)
 }
 
+/// Push `commit` (a full id the mirror holds) from a mirror its caller
+/// holds (`hold`) to the source's `spawn/<branch>`, without force, as
+/// [`push_commit_bounded`] does, unbounded: the commit its caller read
+/// under that hold is the one pushed, never what the branch moved to since.
+pub(crate) fn push_commit_held(
+    hold: &MirrorHold,
+    mirror: &Path,
+    source: &str,
+    commit: &str,
+    branch: &str,
+) -> Pushed {
+    let refspec = format!("{commit}:{}", pushed_ref(branch));
+    push_refspec_held(hold, mirror, source, &refspec, None)
+        .unwrap_or_else(|TimedOut(why)| Pushed::Failed(why))
+}
+
 fn push_refspec(mirror: &Path, source: &str, refspec: &str) -> Pushed {
     push_refspec_within(mirror, source, refspec, None)
         .unwrap_or_else(|TimedOut(why)| Pushed::Failed(why))
@@ -197,6 +215,10 @@ fn push_refspec(mirror: &Path, source: &str, refspec: &str) -> Pushed {
 
 /// `git push` of `refspec` from `mirror` to `source`, for at most
 /// `timeout` when one is given ([`output_within`]): [`TimedOut`] past it.
+/// Pushed from only while `mirror` is a mirror of its own, held so no
+/// publication swaps it meanwhile ([`crate::sources::hold_safe_mirror`]):
+/// a link, one inside it, or a lock that cannot be taken fails the push
+/// before git runs.
 fn push_refspec_within(
     mirror: &Path,
     source: &str,
@@ -205,6 +227,24 @@ fn push_refspec_within(
 ) -> Result<Pushed, TimedOut> {
     // Not a source git may be given: no push can ever succeed, so it is not
     // retried.
+    if let Err(error) = crate::sources::MissionSource::parse(source) {
+        return Ok(Pushed::Rejected(error));
+    }
+    let hold = match crate::sources::hold_safe_mirror(mirror) {
+        Ok(hold) => hold,
+        Err(error) => return Ok(Pushed::Failed(error.to_string())),
+    };
+    push_refspec_held(&hold, mirror, source, refspec, timeout)
+}
+
+/// [`push_refspec_within`] from a mirror its caller holds (`_hold`).
+fn push_refspec_held(
+    _hold: &MirrorHold,
+    mirror: &Path,
+    source: &str,
+    refspec: &str,
+    timeout: Option<Duration>,
+) -> Result<Pushed, TimedOut> {
     if let Err(error) = crate::sources::MissionSource::parse(source) {
         return Ok(Pushed::Rejected(error));
     }
