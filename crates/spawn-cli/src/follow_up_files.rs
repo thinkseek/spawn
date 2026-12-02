@@ -366,11 +366,23 @@ fn report_outcome(
 /// (agent/file names, error text). Plain ASCII fixture and production names
 /// pass through unchanged; control characters and newlines become escape
 /// sequences so one request can never forge or break a log line.
+/// Sanitize one dynamic fragment for a single log line: run the credential
+/// redactor to a fixed point (at most four passes, stopping as soon as a
+/// pass changes nothing) so a pattern exposed by an outer elision is still
+/// scrubbed, then render every control character (including a raw newline in
+/// a resident-controlled file name) as its `escape_default` sequence so the
+/// fragment can never forge another log line. The redaction runs on the raw
+/// text before escaping; escaping only makes the result single-line.
 fn log_safe(text: &str) -> String {
-    redact(text)
-        .chars()
-        .flat_map(char::escape_default)
-        .collect()
+    let mut scrubbed = text.to_owned();
+    for _ in 0..4 {
+        let next = redact(&scrubbed);
+        if next == scrubbed {
+            break;
+        }
+        scrubbed = next;
+    }
+    scrubbed.chars().flat_map(char::escape_default).collect()
 }
 
 /// Render a serde JSON parse failure without its raw message: the closed
@@ -627,7 +639,7 @@ mod tests {
     use crate::supervise::{Charter, SUPERVISOR_AGENT, SUPERVISOR_SESSION};
 
     use super::{
-        FOLLOW_UPS, Ownership, collect, is_lead_window_22023, is_permanent_sql_verdict,
+        FOLLOW_UPS, Ownership, collect, is_lead_window_22023, is_permanent_sql_verdict, log_safe,
         owning_session, retryable_store_error,
     };
 
@@ -2281,5 +2293,112 @@ mod tests {
         assert!(!q.root().pane(agent).join("keep-1.json").exists());
         assert!(!q.root().pane(agent).join("keep-2.json").exists());
         assert_eq!(q.fu_count_session(q.session()), 2);
+    }
+
+    #[test]
+    fn log_safe_redacts_glued_secrets_to_fixed_point_and_escapes_controls() {
+        // R3 P1-1b: the collector's boundary sanitizer must scrub credential
+        // prefixes glued after `_`/`-` (the redactor boundary fix) and the
+        // fixed-point loop must converge; control chars are escape-rendered.
+        let glued = "req_ghp_0123456789abcdefABCDEF0123.json";
+        let safe = log_safe(glued);
+        assert!(safe.contains("[redacted]"), "{safe}");
+        assert!(!safe.contains("0123456789abcdefABCDEF0123"), "{safe}");
+        assert_eq!(safe, "req_[redacted].json");
+
+        let escaped = log_safe("evil\nfollow-up: forged-line");
+        assert!(
+            !escaped.contains('\n'),
+            "raw newline must be escaped: {escaped:?}"
+        );
+        assert!(
+            escaped.contains("evil\\nfollow-up: forged-line"),
+            "newline must render as the literal escape sequence: {escaped:?}"
+        );
+        // The sanitized (already single-line, redacted) fragment is stable.
+        assert_eq!(log_safe(&safe), safe);
+    }
+
+    #[test]
+    fn r3_glued_credential_fragments_in_collect_lines_are_scrubbed() {
+        // R3 P1-1b end-to-end through `collect`/`report_outcome`: resident
+        // file names with credential prefixes glued after `_`/`-`, plus a
+        // session id and follow-up key carrying the same glued shape, must
+        // reach the rendered lines only as `[redacted]` fragments, one line
+        // per entry, with every entry removed after settlement.
+        let q = Qa441::new("r3_glued_redact");
+        let agent = "agent_r3redact";
+        let ghp_secret = "0123456789abcdefABCDEF0123";
+        let akia = "AKIAIOSFODNN7EXAMPLE";
+        let sk_tail = "AbCdEf0123456789xyz";
+        let oversized_names = [
+            format!("req_ghp_{ghp_secret}.json"),
+            format!("req-ghp_{ghp_secret}.json"),
+            format!("req_sk-ant-api03-{sk_tail}.json"),
+            format!("req_{akia}_1.json"),
+        ];
+        let big = vec![b'x'; 65 * 1024];
+        for name in &oversized_names {
+            q.root().write(agent, name, &big);
+        }
+        // An accepted request whose session and key labels carry glued
+        // credential-shaped fragments (both are valid labels/keys; only the
+        // rendered log line must treat the secret shape as a credential).
+        let glued_session = format!("session_ghp_{ghp_secret}");
+        let glued_key = format!("key_ghp_{ghp_secret}");
+        let request = request_json(
+            &when_in(600_000),
+            "r3 glued identity redaction note",
+            &glued_key,
+        );
+        q.root().write(agent, "r3-identity.json", &request);
+
+        let rows = vec![facts(agent, &glued_session, true)];
+        let lines = q.run_collect(&rows);
+        println!("R3_GLUED_LINES={lines:?}");
+
+        // Four oversized refusals + one accepted identity line.
+        assert_eq!(lines.len(), 5, "one rendered line per file: {lines:?}");
+        for line in &lines {
+            assert!(
+                !line.contains('\n'),
+                "every line stays single-line: {line:?}"
+            );
+            assert!(!line.contains(ghp_secret), "ghp body leaked: {line:?}");
+            assert!(!line.contains(sk_tail), "sk key tail leaked: {line:?}");
+            assert!(!line.contains(akia), "AKIA id leaked: {line:?}");
+            assert!(
+                line.contains("[redacted]"),
+                "each line must redact: {line:?}"
+            );
+        }
+        let joined = lines.join("\n");
+        // Exact rendered prefix shapes for the glued filename families.
+        assert!(joined.contains("req_[redacted].json"), "{joined}");
+        assert!(joined.contains("req-[redacted].json"), "{joined}");
+        assert!(joined.contains("req_[redacted]_1.json"), "{joined}");
+        // The accepted line sanitizes both identity fragments.
+        let accepted = line_named(&lines, "r3-identity.json");
+        assert!(
+            accepted.contains("accepted as follow-up #"),
+            "identity request must be accepted: {accepted}"
+        );
+        assert!(
+            accepted.contains("for session session_[redacted]"),
+            "{accepted}"
+        );
+        assert!(accepted.contains("(key key_[redacted])"), "{accepted}");
+        assert!(!accepted.contains("session_ghp_"), "{accepted}");
+        assert!(!accepted.contains("key_ghp_"), "{accepted}");
+
+        // Every settled entry (refused oversized and accepted) is removed.
+        let pane = q.root().pane(agent);
+        for name in &oversized_names {
+            assert!(!pane.join(name).exists(), "oversized entry removed: {name}");
+        }
+        assert!(
+            !pane.join("r3-identity.json").exists(),
+            "accepted request file removed"
+        );
     }
 }

@@ -578,7 +578,14 @@ fn prefixed_keys(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        let boundary = at == 0 || !word_byte(bytes[at - 1]);
+        // A prefix starts at the beginning of the text or after a byte that
+        // is not ASCII alphanumeric. `_` and `-` are separators HERE even
+        // though they are word bytes inside a key body: a resident-controlled
+        // name such as `req_ghp_…` or `req-ghp_…` must still have its
+        // credential prefix recognized (R3 P1-1b). The body scan below keeps
+        // `word_byte` so a matched token that itself contains `_`/`-` (for
+        // example `sk-ant-api03-…`) is consumed in full.
+        let boundary = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
         if boundary {
             let length = PREFIXES.iter().find_map(|(prefix, least)| {
                 let rest = bytes.get(at..)?.strip_prefix(prefix.as_bytes())?;
@@ -586,12 +593,17 @@ fn prefixed_keys(text: &str) -> String {
                 (body >= *least).then_some(prefix.len() + body)
             });
             // An AWS access key id: AKIA and 16 upper-case letters or digits.
+            // The trailing boundary uses the same alphanumeric rule so an
+            // `AKIA…EXAMPLE_1` / `AKIA…EXAMPLE-1` suffix still ends the key
+            // while `AKIA…EXAMPLE1` (one more alphanumeric) is not a key.
             let aws = bytes.get(at..at + 20).is_some_and(|key| {
                 key.starts_with(b"AKIA")
                     && key[4..]
                         .iter()
                         .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-                    && bytes.get(at + 20).is_none_or(|next| !word_byte(*next))
+                    && bytes
+                        .get(at + 20)
+                        .is_none_or(|next| !next.is_ascii_alphanumeric())
             });
             let elided = elided_sk_key_len(&bytes[at..]);
             if let Some(length) = elided.or(length).or(aws.then_some(20)) {
@@ -1015,6 +1027,129 @@ mod tests {
         );
         assert_eq!(redact("risk-assessment"), "risk-assessment");
         assert_eq!(redact("AKIAX is short"), "AKIAX is short");
+    }
+
+    #[test]
+    fn glued_credential_prefixes_after_underscore_or_dash_are_redacted() {
+        // R3 P1-1b: a separator (`_`/`-`) immediately before the credential
+        // prefix is a boundary, so resident-controlled names and identity
+        // fragments such as `req_ghp_…` cannot carry a token through log_safe.
+        let cases: &[(&str, &str)] = &[
+            (
+                "req_ghp_0123456789abcdefABCDEF0123.json",
+                "0123456789abcdefABCDEF0123",
+            ),
+            (
+                "req-ghp_0123456789abcdefABCDEF0123.json",
+                "0123456789abcdefABCDEF0123",
+            ),
+            (
+                "pre_github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+                "11ABCDEFG0123456789_abcdefghijklmnop",
+            ),
+            (
+                "req-gho_0123456789abcdefABCDEF0123.json",
+                "0123456789abcdefABCDEF0123",
+            ),
+            (
+                "req_sk-ant-api03-AbCdEf0123456789xyz.json",
+                "AbCdEf0123456789xyz",
+            ),
+            ("req_sk-0123456789abcdef", "0123456789abcdef"),
+            (
+                "file_sk-ant-...Zq9xW3vT0aBcDeFgHiJk.txt",
+                "Zq9xW3vT0aBcDeFgHiJk",
+            ),
+            ("req_AKIAIOSFODNN7EXAMPLE_1.json", "AKIAIOSFODNN7EXAMPLE"),
+            ("req-AKIAIOSFODNN7EXAMPLE-1.json", "AKIAIOSFODNN7EXAMPLE"),
+        ];
+        for (input, secret) in cases {
+            let out = redact(input);
+            assert!(
+                !out.contains(secret),
+                "glued credential must be scrubbed: {input:?} -> {out:?}"
+            );
+            assert!(
+                out.contains(REDACTED),
+                "redaction marker missing: {input:?} -> {out:?}"
+            );
+            // The separator/context around the token is preserved.
+            assert!(
+                out.contains("req") || out.contains("pre") || out.contains("file"),
+                "non-secret context must survive: {out:?}"
+            );
+        }
+        // Exact rendered shapes for the two filename families the collector
+        // logs.
+        assert_eq!(
+            redact("req_ghp_0123456789abcdefABCDEF0123.json"),
+            format!("req_{REDACTED}.json")
+        );
+        assert_eq!(
+            redact("req-ghp_0123456789abcdefABCDEF0123.json"),
+            format!("req-{REDACTED}.json")
+        );
+        assert_eq!(
+            redact("req_AKIAIOSFODNN7EXAMPLE_1.json"),
+            format!("req_{REDACTED}_1.json")
+        );
+    }
+
+    #[test]
+    fn glued_prefix_boundary_negatives_stay_intact_and_redact_is_fixed_point() {
+        // Prose and short word-prefix lookalikes must not false-positive when
+        // the prefix is glued to ordinary word characters or the body is too
+        // short to be a key.
+        let negatives = [
+            "risk-assessment-very-long",
+            "task-follow-up-hardening-435",
+            "foo-sk-learn",
+            "foo-sk-learn...done",
+            "XAKIAIOSFODNN7EXAMPLE",
+            "AKIAIOSFODNN7EXAMPLE1",
+            "pip install sk-learn",
+            "non-bearer token here",
+            "no-cookie: session=abc",
+        ];
+        for input in negatives {
+            assert_eq!(
+                redact(input),
+                input,
+                "negative must stay unchanged: {input:?}"
+            );
+        }
+        // redact is itself a fixed point on every shape above plus the
+        // glued positive cases and the canonical fixtures.
+        let fixed_point_inputs = [
+            "req_ghp_0123456789abcdefABCDEF0123.json",
+            "req-ghp_0123456789abcdefABCDEF0123.json",
+            "pre_github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+            "req_sk-ant-api03-AbCdEf0123456789xyz.json",
+            "file_sk-ant-...Zq9xW3vT0aBcDeFgHiJk.txt",
+            "req_AKIAIOSFODNN7EXAMPLE_1.json",
+            "auth failed for sk-ant-api03-AbCdEf0123456789xyz, retry",
+            "ANTHROPIC_API_KEY: sk-ant-...Zq9xW3vT0aBcDeFgHiJk",
+            "risk-assessment-very-long",
+            "XAKIAIOSFODNN7EXAMPLE",
+        ];
+        for input in fixed_point_inputs {
+            let once = redact(input);
+            assert_eq!(
+                redact(&once),
+                once,
+                "redact not a fixed point for {input:?}"
+            );
+            // The cli log_safe loop additionally converges within four passes.
+            let mut scrubbed = input.to_owned();
+            for _ in 0..4 {
+                let next = redact(&scrubbed);
+                if next == scrubbed {
+                    break;
+                }
+                scrubbed = next;
+            }
+            assert_eq!(scrubbed, once);
+        }
     }
 
     #[test]
