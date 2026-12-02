@@ -1353,6 +1353,14 @@ pub(crate) fn step(
     // reads the open ledger: closed rows are gone before the due items and
     // the next wake are computed, and the open cap is freed.
     reconcile_told_follow_ups(store, &rows, &mut lines);
+    // Resident-written requests from `<workspace>/.spawn/follow-ups/`
+    // (#419): collected after the reconciliation and before read_plan so a
+    // row inserted this pass is read by the same pass's due sweep. The
+    // collector derives the session from the facts owning each workspace and
+    // settles or retries each file itself.
+    if let Some(root) = root {
+        lines.extend(crate::follow_up_files::collect(store, &rows, root));
+    }
     let Reading {
         rows,
         work,
