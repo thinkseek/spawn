@@ -21,10 +21,12 @@
 //!   `PRIVATE-TOKEN`, `X-Auth-Token`). Only the two authorization headers
 //!   keep a leading all-letter word as a scheme; every other credential
 //!   header masks from its first value token, and when that token is an
-//!   all-letter word followed by a horizontal space and a second token
+//!   all-letter word followed by horizontal space(s) and a second token
+//!   that is not itself a header marker, CLI flag or scheme word
 //!   (`PRIVATE-TOKEN: Basic dXNlcjpwYXNz`, `X-Api-Key: lettersonly more`)
 //!   both tokens collapse into one marker so the second token cannot
-//!   survive raw (#437, #443 R2);
+//!   survive raw. A following marker such as `Authorization:`, `Bearer`
+//!   or `--password` stops the extension and is redacted by its own pass;
 //! - the password of a URL's userinfo, `scheme://user:pass@` (the user
 //!   stays); a password may hold `@` or `/`: the userinfo ends at the last
 //!   `@` before the query;
@@ -701,59 +703,93 @@ enum CredentialHeader {
     /// Every other credential header (`Cookie`, `PRIVATE-TOKEN`,
     /// `X-Api-Key`, `X-Client-Secret`, `X-Db-Password`, ...): the value is
     /// secret from its first value token. When that first token is an
-    /// ASCII all-letter word followed by a horizontal space and a second
-    /// value token (e.g. `Basic dXNlcjpwYXNz` on `PRIVATE-TOKEN`,
+    /// ASCII all-letter word followed by horizontal space(s) and a second
+    /// value token that is not itself a header marker, a CLI flag or a
+    /// scheme word (e.g. `Basic dXNlcjpwYXNz` on `PRIVATE-TOKEN`,
     /// `Token 0123…` on `X-Api-Key`), the word is the first secret token
     /// rather than a scheme, so both tokens collapse into one marker and
-    /// the second token cannot survive raw (PR #443 R2 P1).
+    /// the second token cannot survive raw. A following marker such as
+    /// `Authorization:`, `Bearer` or `--password` is not swallowed: the
+    /// span stops before it so the marker's own pass can redact its
+    /// credential.
     BareValue,
 }
 
-/// Classify a header name (matched case-insensitively) as a credential
-/// header and report its value shape. Returns `None` for ordinary headers.
-fn classify_credential_header(name: &str) -> Option<CredentialHeader> {
-    let bytes = name.as_bytes();
-    if !credential_header(bytes) {
-        return None;
+/// Classify a header name (matched case-insensitively on ASCII bytes) as a
+/// credential header and report its value shape. Returns `None` for
+/// ordinary headers. The name is lowercased once and matched as bytes;
+/// both `&str` names (frozen predicate tests) and `&[u8]` slices (the
+/// header scan and the two-token guard) are accepted.
+fn classify_credential_header(name: impl AsRef<[u8]>) -> Option<CredentialHeader> {
+    let name = name.as_ref().to_ascii_lowercase();
+    match name.as_slice() {
+        b"authorization" | b"proxy-authorization" => Some(CredentialHeader::SchemeCarrying),
+        b"cookie" => Some(CredentialHeader::BareValue),
+        rest if [&b"-token"[..], b"-key", b"-secret", b"-password"]
+            .iter()
+            .any(|suffix| rest.ends_with(suffix)) =>
+        {
+            Some(CredentialHeader::BareValue)
+        }
+        _ => None,
     }
-    Some(if authorization_header(bytes) {
-        CredentialHeader::SchemeCarrying
+}
+
+/// The end of the value span a [`CredentialHeader::BareValue`] header
+/// collapses into one [`REDACTED`] marker, starting at the first value
+/// byte `start`. The first value token is always secret. When that token
+/// is an ASCII all-letter word followed by horizontal space(s)
+/// (`' '`/`'\t'`, never `\n`) and a second token, the scheme-shaped first
+/// word is itself a secret token (`PRIVATE-TOKEN: Basic dXNlc…`), so the
+/// span extends through the second token and both collapse together. The
+/// extension is guarded: a second token that introduces another header
+/// marker (`Authorization:`, a bare credential-header name, `Name:`,
+/// `Bearer`, a trailing `name=` marker) or starts a CLI flag (`-…`) or a
+/// separator (`"`, `'`, `,`, `;`, `}`) is not swallowed; the span stops
+/// at the first token so the following marker stays for its own pass.
+fn bare_value_end(bytes: &[u8], start: usize) -> usize {
+    let first_end = value_end(bytes, start, b"\"',;}");
+    let all_letters =
+        first_end > start && bytes[start..first_end].iter().all(u8::is_ascii_alphabetic);
+    let mut second_start = first_end;
+    while second_start < bytes.len() && b" \t".contains(&bytes[second_start]) {
+        second_start += 1;
+    }
+    let extend_second = all_letters
+        && second_start > first_end
+        && bytes.get(second_start).is_some_and(|byte| {
+            !byte.is_ascii_whitespace() && !b"\"',;}".contains(byte) && *byte != b'-'
+        });
+    if !extend_second {
+        return first_end;
+    }
+    let second_end = value_end(bytes, second_start, b"\"',;}");
+    let second_tok = &bytes[second_start..second_end];
+    let is_next_marker = second_tok.ends_with(b":")
+        || classify_credential_header(second_tok).is_some()
+        || second_tok
+            .iter()
+            .position(|&byte| byte == b':')
+            .is_some_and(|colon| classify_credential_header(&second_tok[..colon]).is_some())
+        || second_tok.eq_ignore_ascii_case(b"bearer")
+        || (second_tok.ends_with(b"=")
+            && classify_credential_header(&second_tok[..second_tok.len() - 1]).is_some());
+    if is_next_marker {
+        first_end
     } else {
-        CredentialHeader::BareValue
-    })
-}
-
-/// Is `name` (a header's, any case) one whose value is a credential?
-fn credential_header(name: &[u8]) -> bool {
-    let name = name.to_ascii_lowercase();
-    matches!(
-        name.as_slice(),
-        b"authorization" | b"proxy-authorization" | b"cookie"
-    ) || [&b"-token"[..], b"-key", b"-secret", b"-password"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
-}
-
-/// Is `name` one of the two standard authorization headers (RFC 7235),
-/// whose value is `scheme credentials`? These are the only headers whose
-/// leading all-letter word is preserved as an auth scheme (`Basic`,
-/// `Bearer`, `Digest`, or a custom scheme such as `token`).
-///
-/// This byte predicate is the matcher behind
-/// [`classify_credential_header`]; the R1 `qa_443` predicate test calls
-/// it directly and is rewritten against the [`CredentialHeader`] ADT by
-/// Independent QA R2, after which the direct test-only use goes away.
-fn authorization_header(name: &[u8]) -> bool {
-    let name = name.to_ascii_lowercase();
-    matches!(name.as_slice(), b"authorization" | b"proxy-authorization")
+        second_end
+    }
 }
 
 /// A credential header, `Name: value` (or `=`), quoted or not: the name
 /// stays. A [`CredentialHeader::SchemeCarrying`] header keeps its scheme
 /// word (`Basic`, `token`); a [`CredentialHeader::BareValue`] header masks
 /// from the first value token and, for an all-letter first word followed
-/// by a second token, collapses both tokens into one marker. A `Bearer`
-/// token is already gone ([`bearer`]).
+/// by horizontal space(s) and a non-marker second token, collapses both
+/// tokens into one marker. When the second token introduces another
+/// header or a CLI flag (`Authorization:`, `Bearer`, `--password`), the
+/// span stops at the first token so the following marker is handled by
+/// its own pass. A long `Bearer` token is already gone ([`bearer`]).
 fn headers(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -765,9 +801,7 @@ fn headers(text: &str) -> String {
             .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'-')
             .count();
         let kind = if boundary && name_len > 0 {
-            std::str::from_utf8(&bytes[at..at + name_len])
-                .ok()
-                .and_then(classify_credential_header)
+            classify_credential_header(&bytes[at..at + name_len])
         } else {
             None
         };
@@ -811,36 +845,7 @@ fn headers(text: &str) -> String {
                         }
                         value_end(bytes, start, b"\"',;}")
                     }
-                    CredentialHeader::BareValue => {
-                        // The first value token is the secret and is masked
-                        // from `v_start`. If that token is an ASCII
-                        // all-letter word followed by a horizontal space
-                        // (`' '`/`'\t'`, never `\n`) and another
-                        // non-whitespace, non-quote byte, the word is a
-                        // first secret token shaped like a scheme (the R2 P1
-                        // leak: `PRIVATE-TOKEN: Basic dXNlc…` masked only
-                        // `Basic` and left the real token raw). Extend the
-                        // span through the second token's end so both
-                        // collapse into a single marker.
-                        let first_end = value_end(bytes, start, b"\"',;}");
-                        let first_len = first_end - start;
-                        let letters = bytes[start..first_end]
-                            .iter()
-                            .take_while(|byte| byte.is_ascii_alphabetic())
-                            .count();
-                        let all_letters = first_len > 0 && letters == first_len;
-                        let horizontal_space = bytes
-                            .get(first_end)
-                            .is_some_and(|byte| b" \t".contains(byte));
-                        let second_token_starts = bytes.get(first_end + 1).is_some_and(|byte| {
-                            !byte.is_ascii_whitespace() && !b"\"'".contains(byte)
-                        });
-                        if all_letters && horizontal_space && second_token_starts {
-                            value_end(bytes, first_end + 1, b"\"',;}")
-                        } else {
-                            first_end
-                        }
-                    }
+                    CredentialHeader::BareValue => bare_value_end(bytes, start),
                 };
                 if end > start && &bytes[start..end] != REDACTED.as_bytes() {
                     out.extend_from_slice(&bytes[at..start]);
