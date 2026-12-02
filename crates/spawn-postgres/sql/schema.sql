@@ -11289,7 +11289,14 @@ begin
     -- Validate the optional parents array shape element-by-element before
     -- any ledger write: a non-array, a non-string element or a malformed
     -- digest is a client bad_request.
-    if v_snapshot_parents is not null then
+    -- R6b polish: an explicit JSON `"snapshot_parents": null` arrives as the
+    -- jsonb null value (a real jsonb value, NOT SQL NULL), so the old
+    -- `is not null` guard entered the array branch and rejected it as
+    -- bad_request. Compare against `'null'::jsonb` exactly like the
+    -- `delta_bytes` guard below; JSON null then falls through to the same
+    -- scalar-parent / empty-array fallback as an absent key (per the
+    -- contract comment on `v_snapshot_parents` above).
+    if v_snapshot_parents is not null and v_snapshot_parents <> 'null'::jsonb then
         if jsonb_typeof(v_snapshot_parents) <> 'array'
            or exists (
                select 1

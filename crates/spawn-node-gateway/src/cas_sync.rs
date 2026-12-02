@@ -957,11 +957,21 @@ impl JobGrants {
 
     /// Evicts TTL-expired grants and enforces [`MAX_TRACKED_JOBS`] by
     /// dropping least-recently-touched entries. Called on every access.
+    ///
+    /// PR#399 R6b polish: a grant holding an uncommitted [`UploadSlot`]
+    /// (`pending_uploads` non-empty) is pinned against BOTH reaping arms.
+    /// The slot's `commit`/`Drop` resolves its grant by `(job, epoch)` and
+    /// mutates that grant's pending map, so evicting the grant mid-PUT would
+    /// silently orphan the reservation accounting (and the slot's release
+    /// would become a no-op). Pinned grants are skipped until every slot
+    /// commits or drops; the LRU loop then breaks cleanly when no evictable
+    /// grant remains, so it can never spin.
     fn evict_jobs(jobs: &mut HashMap<(String, u64), JobGrant>, now_ms: u64) {
         let expired: Vec<(String, u64)> = jobs
             .iter()
             .filter_map(|(key, grant)| {
-                (now_ms.saturating_sub(grant.last_touch_ms) >= JOB_GRANT_TTL_MS)
+                (grant.pending_uploads.is_empty()
+                    && now_ms.saturating_sub(grant.last_touch_ms) >= JOB_GRANT_TTL_MS)
                     .then_some(key.clone())
             })
             .collect();
@@ -969,11 +979,16 @@ impl JobGrants {
             jobs.remove(&key);
         }
         while jobs.len() > MAX_TRACKED_JOBS {
-            let oldest = jobs
+            let Some(key) = jobs
                 .iter()
+                .filter(|(_, grant)| grant.pending_uploads.is_empty())
                 .min_by_key(|(_, grant)| grant.last_touch_ms)
-                .map(|(key, _)| key.clone());
-            let Some(key) = oldest else { break };
+                .map(|(key, _)| key.clone())
+            else {
+                // Every over-cap grant has an in-flight upload slot; keep
+                // them all rather than removing a grant a live slot references.
+                break;
+            };
             jobs.remove(&key);
         }
     }
@@ -3104,5 +3119,148 @@ mod staging_budget_tests {
             assert!(!grant.uploaded.contains(&overflow));
             assert!(grant.pending_uploads.is_empty());
         }
+    }
+
+    /// PR#399 R6b polish: a grant holding an uncommitted [`UploadSlot`]
+    /// (`pending_uploads` non-empty) is pinned against BOTH eviction arms —
+    /// TTL expiry and the [`MAX_TRACKED_JOBS`] LRU sweep — until the slot
+    /// commits or drops. When every over-cap grant is pinned the LRU
+    /// selection yields `None` and the sweep breaks instead of spinning.
+    /// The terminal `forget_job` fence removes the grant immediately even
+    /// while a slot is outstanding; the slot's later commit is a no-op.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn job_grants_pending_upload_slot_pins_against_ttl_and_lru() {
+        // ---- TTL arm, commit path: the outstanding slot pins the grant ----
+        let grants = JobGrants::new();
+        let ttl_job = "j-r6b-pin-ttl";
+        let ttl_digest = sha256_of(b"r6b-pin-ttl-upload");
+        let ttl_slot = grants
+            .reserve_upload_slot(ttl_job, 1, &ttl_digest, 0)
+            .expect("ttl slot reservation");
+        {
+            let mut jobs = grants.lock_jobs();
+            JobGrants::evict_jobs(&mut jobs, JOB_GRANT_TTL_MS + 1);
+            let grant = jobs
+                .get(&(ttl_job.to_owned(), 1u64))
+                .expect("pending grant must survive TTL eviction");
+            assert!(grant.pending_uploads.contains_key(&ttl_digest));
+            assert_eq!(grant.last_touch_ms, 0);
+        }
+        // The slot commits against the surviving grant and records the digest.
+        ttl_slot.commit(JOB_GRANT_TTL_MS + 2);
+        assert_eq!(grants.uploaded_len(ttl_job, 1), 1);
+        {
+            let mut jobs = grants.lock_jobs();
+            JobGrants::evict_jobs(&mut jobs, JOB_GRANT_TTL_MS + 2 + JOB_GRANT_TTL_MS + 1);
+            assert!(
+                jobs.get(&(ttl_job.to_owned(), 1u64)).is_none(),
+                "after commit the idle grant must be TTL-evicted again"
+            );
+        }
+
+        // ---- TTL arm, drop path: aborting the slot releases the pin -------
+        let drop_job = "j-r6b-pin-drop";
+        let drop_digest = sha256_of(b"r6b-pin-drop-upload");
+        {
+            let slot = grants
+                .reserve_upload_slot(drop_job, 1, &drop_digest, 0)
+                .expect("drop-path slot");
+            {
+                let mut jobs = grants.lock_jobs();
+                JobGrants::evict_jobs(&mut jobs, JOB_GRANT_TTL_MS + 1);
+                assert!(
+                    jobs.contains_key(&(drop_job.to_owned(), 1u64)),
+                    "a live slot must pin the grant past the TTL"
+                );
+            }
+            drop(slot); // uncommitted -> pending reference rolled back
+        }
+        {
+            let mut jobs = grants.lock_jobs();
+            JobGrants::evict_jobs(&mut jobs, JOB_GRANT_TTL_MS + 1);
+            assert!(
+                jobs.get(&(drop_job.to_owned(), 1u64)).is_none(),
+                "after the slot drops the grant is TTL-evictable again"
+            );
+        }
+
+        // ---- LRU arm: the oldest grant is pinned, an evictable one goes ---
+        let lru = JobGrants::new();
+        let pin_job = "j-r6b-pin-lru";
+        let pin_digest = sha256_of(b"r6b-pin-lru-upload");
+        let pin_slot = lru
+            .reserve_upload_slot(pin_job, 1, &pin_digest, 0)
+            .expect("lru pinned slot");
+        // Flood MAX_TRACKED_JOBS ordinary grants with later touch times.
+        for i in 0..MAX_TRACKED_JOBS {
+            lru.note_auth(
+                NODE_A,
+                &format!("j-r6b-lru-{i}"),
+                1,
+                HashSet::new(),
+                10 + i as u64,
+            );
+        }
+        // A further access runs the cap sweep with MAX + 1 tracked grants.
+        lru.note_auth(NODE_A, "j-r6b-lru-trigger", 1, HashSet::new(), 50_000);
+        {
+            let jobs = lru.lock_jobs();
+            assert!(
+                jobs.contains_key(&(pin_job.to_owned(), 1u64)),
+                "the pending oldest grant must be skipped by LRU eviction"
+            );
+            assert!(
+                !jobs.contains_key(&("j-r6b-lru-0".to_owned(), 1u64)),
+                "LRU must reap the oldest grant that has no pending slot"
+            );
+            assert!(jobs.contains_key(&("j-r6b-lru-1023".to_owned(), 1u64)));
+        }
+        pin_slot.commit(50_001);
+        assert_eq!(lru.uploaded_len(pin_job, 1), 1);
+
+        // ---- All-over-cap pinned storm: the None arm breaks, no spin -----
+        let storm = JobGrants::new();
+        let mut storm_slots = Vec::with_capacity(MAX_TRACKED_JOBS + 8);
+        for i in 0..MAX_TRACKED_JOBS + 8 {
+            let job = format!("j-r6b-storm-{i}");
+            let digest = sha256_of(format!("r6b-storm-{i}").as_bytes());
+            let slot = storm
+                .reserve_upload_slot(&job, 1, &digest, 0)
+                .expect("storm slot reservation");
+            storm_slots.push(slot);
+        }
+        {
+            let mut jobs = storm.lock_jobs();
+            // Over cap by eight with every grant pinned: the sweep must break
+            // immediately and retain every grant (pre-fix this loop could not
+            // select a victim and the old shape had no filtered None arm).
+            JobGrants::evict_jobs(&mut jobs, 1_000);
+            assert_eq!(jobs.len(), MAX_TRACKED_JOBS + 8);
+        }
+        // Releasing every slot makes the grants evictable; a sub-TTL sweep
+        // then trims the map back to the cap without touching TTL expiry.
+        drop(storm_slots);
+        {
+            let mut jobs = storm.lock_jobs();
+            JobGrants::evict_jobs(&mut jobs, 1_000);
+            assert_eq!(jobs.len(), MAX_TRACKED_JOBS);
+        }
+
+        // ---- forget_job fences immediately, pending slot notwithstanding --
+        let fence = JobGrants::new();
+        let fence_digest = sha256_of(b"r6b-forget-fenced");
+        let fence_slot = fence
+            .reserve_upload_slot("j-r6b-fence", 1, &fence_digest, 0)
+            .expect("fence slot reservation");
+        fence.forget_job("j-r6b-fence", 1);
+        assert!(fence.lock_jobs().is_empty(), "forget_job removes the grant");
+        // The outstanding slot's commit resolves a missing grant as a no-op
+        // and must not resurrect it.
+        fence_slot.commit(1);
+        assert!(
+            fence.lock_jobs().is_empty(),
+            "a late slot commit must not recreate a forgotten grant"
+        );
     }
 }
