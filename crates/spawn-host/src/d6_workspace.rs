@@ -35,8 +35,8 @@ type StatCacheKey = (String, PathBuf);
 #[cfg(test)]
 use spawn_cas::Snapshot;
 use spawn_cas::{
-    Algo, CommitActor, CommitIntent, CommitObject, CommitOrigin, CommitV2, Digest, GitOid,
-    JournalEntry, TreeEntry, TreeEntryKind, TreeMutation, WorkBoundary, WorkChange,
+    Algo, CommitActor, CommitIntent, CommitObject, CommitOrigin, CommitV2, Digest, ExtraGcRoots,
+    GitOid, JournalEntry, TreeEntry, TreeEntryKind, TreeMutation, WorkBoundary, WorkChange,
     empty_tree_digest, is_valid_entry_name, sha256_of, sha256_reader,
 };
 use spawn_core::event::Fork;
@@ -548,6 +548,14 @@ impl<T: RefLedger + ?Sized> RefLedger for Arc<T> {
 
     fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
         (**self).list_refs(project)
+    }
+
+    fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
+        (**self).list_extra_gc_roots()
+    }
+
+    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
+        (**self).list_extra_gc_roots_typed()
     }
 
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {

@@ -1854,6 +1854,42 @@ impl PostgresStore {
         )
     }
 
+    /// CAS sync authorization (`spawn_node_gw_cas_auth`): verify node identity,
+    /// current boot id, and active lease ownership `(job_id, lease_epoch)`.
+    pub fn node_gw_cas_auth(
+        &self,
+        node_id: &str,
+        boot_id: &str,
+        job_id: &str,
+        lease_epoch: i64,
+        write: bool,
+        commit: impl FnOnce(&Value) -> bool,
+    ) -> Result<Committed<Value>, StoreError> {
+        self.gateway_call(
+            "select spawn_node_gw_cas_auth($1, $2, $3, $4, $5)",
+            &[&node_id, &boot_id, &job_id, &lease_epoch, &write],
+            commit,
+        )
+    }
+
+    /// `POST /node/v1/jobs/<job_id>/checkpoint` (`spawn_node_gw_checkpoint`):
+    /// verify-then-commit durable workspace checkpoint fenced on `(job_id, lease_epoch)`.
+    pub fn node_gw_checkpoint(
+        &self,
+        node_id: &str,
+        boot_id: &str,
+        job_id: &str,
+        lease_epoch: i64,
+        checkpoint: &Value,
+        commit: impl FnOnce(&Value) -> bool,
+    ) -> Result<Committed<Value>, StoreError> {
+        self.gateway_call(
+            "select spawn_node_gw_checkpoint($1, $2, $3, $4, $5)",
+            &[&node_id, &boot_id, &job_id, &lease_epoch, checkpoint],
+            commit,
+        )
+    }
+
     /// `spawn node enroll-token <name>` (owner only): store a one-time
     /// token's digest, good `ttl_ms` (1 s to 10 min). Returns when it
     /// expires. Refused for a P1-joined or a revoked name.

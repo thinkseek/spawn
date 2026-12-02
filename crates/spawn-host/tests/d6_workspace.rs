@@ -6,6 +6,7 @@
 //!   `merge_base` (`diff3` + `.merge/*`), `hold` locking, `set_aside` / `set_aside_when`, `unmount`,
 //!   and `discard`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -16,8 +17,8 @@ use std::time::Duration;
 use serde_json::json;
 use spawn_cas::{
     CasError, CommitActor, CommitIntent, CommitObject, CommitOrigin, DEFAULT_PERSISTENT_GC_GRACE,
-    Digest, GcFenceBinding, GitOid, Snapshot, Tree, TreeEntry, TreeEntryKind, TreeMutation,
-    WorkBoundary, WorkChange,
+    Digest, ExtraGcRoots, GcFenceBinding, GitOid, JournalEntry, Snapshot, Tree, TreeEntry,
+    TreeEntryKind, TreeMutation, WorkBoundary, WorkChange,
 };
 use spawn_core::id::{BranchName, CommitId, WorkspaceId};
 use spawn_core::port::{
@@ -34,7 +35,7 @@ use spawn_host::{
     format_commit_body, reconcile_refs_journal, run_persistent_gc_for_ledger, test_git_command,
 };
 use spawn_postgres::testing::TestSchema;
-use spawn_postgres::{PostgresStore, RefKind};
+use spawn_postgres::{NodeEnroll, PostgresStore, RefKind, RemoteJobKind, RemoteJobSpec};
 
 struct Scratch(PathBuf);
 
@@ -232,6 +233,23 @@ impl RefLedger for PgRefLedger {
                 })
             })
             .collect()
+    }
+
+    fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
+        let strings = self
+            .pg
+            .list_remote_checkpoint_gc_roots()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        strings
+            .into_iter()
+            .map(|text| Ok(Digest::parse(&text)?))
+            .collect()
+    }
+
+    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
+        self.pg
+            .list_remote_checkpoint_gc_roots_typed()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
     }
 
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
@@ -2631,4 +2649,1227 @@ fn verify_native_v2_land_merge_set_aside_and_compat(
         cas.cas().get_commit_object(&head5.id).expect("read head5"),
         CommitObject::V1(_)
     ));
+}
+
+/// Deterministic incompressible-ish payload of `len` bytes with a per-run
+/// multiplier so the two chunked fixtures (workspace file, context bundle)
+/// have distinct chunk digests.
+fn r2_checkpoint_payload(multiplier: u64, add: u64, len: usize) -> Vec<u8> {
+    (0..len as u64)
+        .map(|i| {
+            u8::try_from((i.wrapping_mul(multiplier).wrapping_add(add)) % 251)
+                .expect("byte in 0..250")
+        })
+        .collect()
+}
+
+/// PR#399 R2 P1 #2: the real `spawn_node_gw_checkpoint` transaction pins a
+/// remote-checkpoint recovery graph in the D6 ledger — a `remote-ckpt/<job>`
+/// `wip` ref naming the checkpoint snapshot (ordinary ref-root walk) plus the
+/// checkpoint row's five digest columns advertised as extra GC blob roots by
+/// `PostgresStore::list_remote_checkpoint_gc_roots`. Two persistent GC sweeps
+/// with zero grace must keep the entire graph verifiable and reconstructible:
+/// a chunked workspace file reached through ref→snapshot→tree→File expansion,
+/// and a chunked context bundle / plain transcript tail reached ONLY through
+/// the extra-root expansion. An unreferenced decoy is marked on sweep 1 and
+/// collected on sweep 2 (the two-consecutive-round gate).
+#[test]
+#[expect(clippy::too_many_lines)]
+fn pr399_r2_pg_remote_checkpoint_graph_survives_two_gc_sweeps() {
+    let scratch = Scratch::new("pr399_r2_ckpt_gc");
+    let cas = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open cas"));
+    let ledger = Arc::new(PgRefLedger::connect_isolated("r2_ckpt_gc_roots"));
+    let binding = binding_from_pg(&ledger.pg);
+    bind_store_gc_fence(&cas, &binding).expect("bind gc fence");
+
+    // --- Checkpoint recovery graph in the CAS ------------------------------
+    // Workspace tree: a small state file plus a >4 MiB chunked file whose
+    // chunks/index are reached by the ref-root tree walk.
+    let state_bytes = b"{\"phase\":\"turn_end\",\"turn_seq\":1}\n".to_vec();
+    let (state_id, state_sz) = cas.put_bytes_blob(&state_bytes).expect("state blob");
+    let ws_payload = r2_checkpoint_payload(31, 7, 4_718_592);
+    let (ws_file_id, ws_len) = cas
+        .put_bytes_blob(&ws_payload)
+        .expect("chunked workspace file");
+    assert!(
+        cas.cas().chunk_index_path(&ws_file_id).is_file(),
+        "the 4.7 MiB workspace file must be chunked"
+    );
+    let ws_tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![
+                TreeEntry::file(b"state.json".to_vec(), &state_id, state_sz),
+                TreeEntry::file(b"workspace-large.bin".to_vec(), &ws_file_id, ws_len),
+            ])
+            .expect("workspace tree"),
+        )
+        .expect("put workspace tree");
+
+    // Parent snapshot lineage, also named in the checkpoint row's parent column.
+    let parent_bytes = b"parent checkpoint workspace state\n".to_vec();
+    let (parent_state_id, parent_state_sz) = cas
+        .put_bytes_blob(&parent_bytes)
+        .expect("parent state blob");
+    let parent_tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![TreeEntry::file(
+                b"parent.txt".to_vec(),
+                &parent_state_id,
+                parent_state_sz,
+            )])
+            .expect("parent tree"),
+        )
+        .expect("put parent tree");
+    let parent_snap = Snapshot {
+        tree: parent_tree.clone(),
+        parents: Vec::new(),
+        commit_body: format_commit_body(
+            "Spawn <spawn@localhost> 1700000100 +0000",
+            "Spawn <spawn@localhost> 1700000100 +0000",
+            "remote checkpoint parent\n",
+        ),
+    };
+    let parent_snap_digest = cas
+        .cas()
+        .put_merkle_snapshot(&parent_snap)
+        .expect("put parent snapshot");
+
+    // The checkpoint's own snapshot roots the workspace tree and the parent.
+    let ckpt_snap = Snapshot {
+        tree: ws_tree.clone(),
+        parents: vec![parent_snap_digest.clone()],
+        commit_body: format_commit_body(
+            "Spawn <spawn@localhost> 1700000200 +0000",
+            "Spawn <spawn@localhost> 1700000200 +0000",
+            "remote checkpoint turn 1\n",
+        ),
+    };
+    let snap_digest = cas
+        .cas()
+        .put_merkle_snapshot(&ckpt_snap)
+        .expect("put checkpoint snapshot");
+    cas.cas().sync_store().expect("sync checkpoint graph");
+
+    // Recovery artifacts advertised ONLY by the checkpoint row's digest
+    // columns: a chunked context bundle (exercises extra-root chunk-index
+    // expansion) and a plain transcript tail. Neither appears in any tree.
+    let bundle_payload = r2_checkpoint_payload(17, 11, 5_000_000);
+    let (bundle_digest, bundle_len) = cas
+        .put_bytes_blob(&bundle_payload)
+        .expect("chunked context bundle");
+    assert!(
+        cas.cas().chunk_index_path(&bundle_digest).is_file(),
+        "the 5 MiB context bundle must be chunked"
+    );
+    let tail_bytes = b"transcript tail: turn 1 assistant summary ...\n".to_vec();
+    let (tail_digest, tail_len) = cas.put_bytes_blob(&tail_bytes).expect("tail blob");
+    assert_eq!(tail_len, u64::try_from(tail_bytes.len()).expect("tail len"));
+
+    // An unreferenced decoy the two sweeps must collect.
+    let decoy_bytes = b"decoy-unreferenced-pr399-r2-gc\n".to_vec();
+    let (decoy_digest, _decoy_len) = cas.put_bytes_blob(&decoy_bytes).expect("decoy blob");
+
+    // --- Real PG checkpoint transaction: enroll node, grant job, checkpoint --
+    let pg = &ledger.pg;
+    let node_name = "n_r2_gc_ckpt";
+    let boot_id = format!("{:016x}8796a5b4c3d2e1f0", 1_u64);
+    let spec_sha = "b".repeat(64);
+    let token = [81_u8; 32];
+    let pubkey = [82_u8; 32];
+    pg.node_enroll_token(node_name, None, &token, 600_000)
+        .expect("enroll token");
+    let enrolled = pg
+        .node_gw_enroll(
+            &NodeEnroll {
+                token_sha256: &token,
+                pubkey: &pubkey,
+                boot_id: &boot_id,
+                spec_sha256: &spec_sha,
+                spec: &json!({"v": 1, "name": node_name, "holds": {}}),
+            },
+            |answer| answer["ok"] == true,
+        )
+        .expect("node enroll");
+    assert!(
+        enrolled.committed,
+        "enroll must commit: {}",
+        enrolled.answer
+    );
+    let node_id = enrolled.answer["node_id"]
+        .as_str()
+        .expect("node id")
+        .to_string();
+
+    // Seq-1 idle beat establishes the node beat state (zero capacity grant).
+    let warm_beat = json!({
+        "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
+        "capacities": {"gate_sandbox": {"free": 0, "total": 0}},
+        "tmpfs_budget_mb": {"free": 0, "total": 0},
+        "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+    });
+    pg.node_gw_beat(&node_id, &boot_id, 1, &warm_beat, |_| true)
+        .expect("warm beat");
+
+    let job_id = "job-r2-gc-ckpt-01";
+    pg.remote_job_enqueue(&RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Gate,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({"inputs": {}}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::new(),
+        base_commit: None,
+        max_attempts: Some(1),
+        queue_wait_ms: None,
+        attended_on: None,
+    })
+    .expect("enqueue checkpoint job");
+
+    // Seq-2 capacity beat wins the grant at lease epoch 1.
+    let grant_beat = json!({
+        "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
+        "capacities": {"gate_sandbox": {"free": 1, "total": 1}},
+        "tmpfs_budget_mb": {"free": 1000, "total": 1000},
+        "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+    });
+    let grant = pg
+        .node_gw_beat(&node_id, &boot_id, 2, &grant_beat, |_| true)
+        .expect("grant beat");
+    let epoch = grant.answer["grants"]
+        .as_array()
+        .expect("grants array")
+        .iter()
+        .find(|g| g["job_id"].as_str() == Some(job_id))
+        .map(|g| g["lease_epoch"].as_i64().expect("lease epoch"))
+        .expect("checkpoint job granted");
+    assert_eq!(epoch, 1, "first grant advances the row from epoch 0 to 1");
+
+    let checkpoint = json!({
+        "turn_seq": 1,
+        "snapshot_digest": snap_digest.to_string(),
+        "tree_digest": ws_tree.to_string(),
+        "parent_snapshot_digest": parent_snap_digest.to_string(),
+        "context_bundle_digest": bundle_digest.to_string(),
+        "transcript_tail_digest": tail_digest.to_string(),
+        "git_oid": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+        "native_session_id": "sess-r2-gc-01",
+        "source_event_id": "evt-r2-gc-01",
+        "idempotency_key": "idem-r2-gc-01",
+        "reason": "turn_end",
+        "summary": "pr399 r2 checkpoint gc pin regression",
+        "delta_bytes": ws_len,
+    });
+    let ckpt = pg
+        .node_gw_checkpoint(&node_id, &boot_id, job_id, epoch, &checkpoint, |v| {
+            v["ok"] == true
+        })
+        .expect("checkpoint call");
+    assert!(ckpt.committed, "checkpoint must commit: {}", ckpt.answer);
+    assert_eq!(ckpt.answer["dedup"], false);
+
+    // --- The ledger advertises exactly the pinning roots -------------------
+    let pg_roots = pg
+        .list_remote_checkpoint_gc_roots()
+        .expect("checkpoint gc roots");
+    for digest in [
+        &snap_digest,
+        &ws_tree,
+        &parent_snap_digest,
+        &bundle_digest,
+        &tail_digest,
+    ] {
+        assert!(
+            pg_roots.contains(&digest.to_string()),
+            "checkpoint root {digest} must be advertised by SQL: {pg_roots:?}"
+        );
+    }
+    let extra_roots = ledger.list_extra_gc_roots().expect("RefLedger extra roots");
+    assert!(
+        extra_roots.contains(&bundle_digest) && extra_roots.contains(&tail_digest),
+        "the trait adapter must surface bundle/tail extra roots: {extra_roots:?}"
+    );
+    let all_refs = ledger.list_refs(None).expect("all ledger refs");
+    assert!(
+        all_refs.iter().any(|r| {
+            r.name == format!("remote-ckpt/{job_id}")
+                && r.kind == D6RefKind::Wip
+                && r.snapshot == snap_digest
+        }),
+        "the remote-ckpt wip ref must pin the checkpoint snapshot: {all_refs:?}"
+    );
+
+    // --- Two persistent GC sweeps with zero grace --------------------------
+    let seq_now = pg.latest_ref_log_seq().expect("ref log seq");
+    let gc1 =
+        run_persistent_gc_for_ledger(&cas, ledger.as_ref(), &binding, seq_now, Duration::ZERO)
+            .expect("gc sweep 1");
+    // One ref root (remote-ckpt/<job>) plus five checkpoint digest columns.
+    assert_eq!(gc1.roots, 6, "sweep 1 root count: {gc1:?}");
+    assert!(
+        gc1.deleted_objects.is_empty(),
+        "round 1 must only mark the decoy unreachable: {:?}",
+        gc1.deleted_objects
+    );
+    assert!(
+        cas.cas().has(&decoy_digest),
+        "the decoy survives round 1 behind the two-consecutive-round gate"
+    );
+
+    let gc2 =
+        run_persistent_gc_for_ledger(&cas, ledger.as_ref(), &binding, seq_now, Duration::ZERO)
+            .expect("gc sweep 2");
+    assert_eq!(gc2.roots, 6, "sweep 2 root count: {gc2:?}");
+    assert!(
+        gc2.deleted_objects.contains(&decoy_digest),
+        "the unreferenced decoy is collected on round 2: {:?}",
+        gc2.deleted_objects
+    );
+    assert!(
+        !cas.cas().has(&decoy_digest),
+        "the decoy object file must be removed after sweep 2"
+    );
+
+    // --- The whole checkpoint recovery graph survives and reconstructs -----
+    for digest in [
+        &snap_digest,
+        &ws_tree,
+        &parent_snap_digest,
+        &parent_tree,
+        &state_id,
+        &parent_state_id,
+        &tail_digest,
+    ] {
+        assert!(
+            cas.cas().has(digest),
+            "checkpoint object {digest} must survive both GC sweeps"
+        );
+    }
+    assert!(
+        cas.cas()
+            .verify_stored_chunk_index(&ws_file_id)
+            .is_ok_and(|size| size == ws_len),
+        "the chunked workspace index must verify after GC"
+    );
+    assert_eq!(
+        cas.cas()
+            .read_blob(&ws_file_id)
+            .expect("reconstruct workspace file"),
+        ws_payload,
+        "the chunked workspace file must reconstruct byte-for-byte"
+    );
+    assert!(
+        cas.cas()
+            .verify_stored_chunk_index(&bundle_digest)
+            .is_ok_and(|size| size == bundle_len),
+        "the chunked context-bundle index must verify after GC (extra-root path)"
+    );
+    assert_eq!(
+        cas.cas()
+            .read_blob(&bundle_digest)
+            .expect("reconstruct context bundle"),
+        bundle_payload,
+        "the chunked context bundle must reconstruct byte-for-byte"
+    );
+    assert_eq!(
+        cas.cas()
+            .read_blob(&tail_digest)
+            .expect("read transcript tail"),
+        tail_bytes,
+        "the plain transcript tail must survive via its extra root"
+    );
+    for chunk in cas
+        .cas()
+        .read_chunk_index(&ws_file_id)
+        .expect("workspace chunk index")
+        .chunks
+    {
+        assert!(
+            cas.cas().has(&chunk.id),
+            "workspace chunk {} must survive GC",
+            chunk.id
+        );
+    }
+    for chunk in cas
+        .cas()
+        .read_chunk_index(&bundle_digest)
+        .expect("bundle chunk index")
+        .chunks
+    {
+        assert!(
+            cas.cas().has(&chunk.id),
+            "bundle chunk {} must survive GC",
+            chunk.id
+        );
+    }
+    assert!(cas.cas().chunk_index_path(&ws_file_id).is_file());
+    assert!(cas.cas().chunk_index_path(&bundle_digest).is_file());
+
+    // GC only touches the CAS: the PG pinning records still advertise all five
+    // roots for any later sweep / recovery.
+    assert_eq!(
+        pg.list_remote_checkpoint_gc_roots()
+            .expect("checkpoint roots after GC")
+            .len(),
+        5
+    );
+}
+
+/// Mirrors the gateway's `checkpoint_journal_entry` (spawn-node-gateway
+/// `cas_sync.rs`): project the R3 checkpoint answer's `ref_seq /
+/// ref_project / ref_name / old_snapshot / git_oid` fields into the CAS
+/// `refs.journal` record so PG `spawn_ref_log.seq` and the journal stay
+/// aligned. The host test performs the append itself because it drives the
+/// PG ledger directly (the gateway E2E suite covers the in-process wiring).
+fn r3_journal_entry_from_checkpoint_answer(
+    answer: &serde_json::Value,
+    new_snapshot: &Digest,
+    at_ms: i64,
+) -> Result<JournalEntry, String> {
+    let seq = answer["ref_seq"]
+        .as_i64()
+        .ok_or_else(|| "answer missing integer ref_seq".to_owned())?;
+    let seq = u64::try_from(seq).map_err(|_| "ref_seq negative".to_owned())?;
+    if seq == 0 {
+        return Err("ref_seq must be >= 1".to_owned());
+    }
+    let project = answer["ref_project"]
+        .as_str()
+        .ok_or_else(|| "answer missing ref_project".to_owned())?
+        .to_owned();
+    let name = answer["ref_name"]
+        .as_str()
+        .ok_or_else(|| "answer missing ref_name".to_owned())?
+        .to_owned();
+    let old_snapshot = match answer["old_snapshot"].as_str() {
+        Some(raw) if !raw.is_empty() => {
+            Some(Digest::parse(raw).map_err(|error| format!("old_snapshot parse: {error}"))?)
+        }
+        _ => None,
+    };
+    let git_oid_raw = answer["git_oid"]
+        .as_str()
+        .ok_or_else(|| "answer missing git_oid".to_owned())?;
+    let git_oid =
+        GitOid::parse_hex(git_oid_raw).map_err(|error| format!("git_oid parse: {error}"))?;
+    Ok(JournalEntry {
+        seq,
+        project,
+        name,
+        kind: "wip".to_owned(),
+        old_snapshot,
+        new_snapshot: new_snapshot.clone(),
+        git_oid,
+        at_ms,
+    })
+}
+
+/// PR#399 R3 F2 (mandated host regression): Turn 1 publishes a NESTED
+/// workspace subtree (two levels of directory entries) containing a >4 MiB
+/// chunked file plus a chunked context-bundle column and a plain tail. Turn 2
+/// advances `remote-ckpt/<job>` `wip` to `snap_2` whose `parents` is EMPTY —
+/// `snap_1` is deliberately unlinked. The Turn 1 graph is pinned only by the
+/// Turn 1 checkpoint row's typed digest columns (snapshot → snapshot queue,
+/// tree → tree queue, bundle/tail → blob roots with chunk expansion). Two
+/// real persistent GC sweeps (zero grace, two-round decoy gate) must keep the
+/// entire Turn 1 nested subtree, indexes and chunks byte-exact, while an
+/// unreferenced decoy is marked on sweep 1 and collected on sweep 2. Each
+/// committed checkpoint also appends the matching `refs.journal` entry under
+/// `refs.journal.lock`, with seq parity against `spawn_ref_log`.
+#[test]
+#[expect(clippy::too_many_lines)]
+fn pr399_r3_two_turn_unlinked_snap_survives_two_gc_sweeps() {
+    let scratch = Scratch::new("pr399_r3_two_turn");
+    let cas = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open cas"));
+    let ledger = Arc::new(PgRefLedger::connect_isolated("r3_two_turn_unlinked"));
+    let binding = binding_from_pg(&ledger.pg);
+    bind_store_gc_fence(&cas, &binding).expect("bind gc fence");
+    let pg = &ledger.pg;
+
+    // --- Turn 1: nested workspace subtree with a chunked large file --------
+    let state1_bytes = b"{\"phase\":\"turn_end\",\"turn_seq\":1}\n".to_vec();
+    let (state1_id, state1_sz) = cas.put_bytes_blob(&state1_bytes).expect("state1 blob");
+    let main_rs = b"fn main() { /* turn 1 nested src */ }\n".to_vec();
+    let (main_id, main_sz) = cas.put_bytes_blob(&main_rs).expect("main.rs blob");
+    let nested_txt = b"deep nested turn-1 artifact content\n".to_vec();
+    let (nested_id, nested_sz) = cas.put_bytes_blob(&nested_txt).expect("nested blob");
+
+    let ws1_payload = r2_checkpoint_payload(31, 7, 4_718_592);
+    let (ws1_id, ws1_len) = cas
+        .put_bytes_blob(&ws1_payload)
+        .expect("chunked turn1 workspace file");
+    assert!(
+        cas.cas().chunk_index_path(&ws1_id).is_file(),
+        "the 4.7 MiB turn1 workspace file must be chunked"
+    );
+
+    let deep_tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![TreeEntry::file(
+                b"nested.txt".to_vec(),
+                &nested_id,
+                nested_sz,
+            )])
+            .expect("deep tree"),
+        )
+        .expect("put deep tree");
+    let src_tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![
+                TreeEntry::file(b"main.rs".to_vec(), &main_id, main_sz),
+                TreeEntry::dir(b"deep".to_vec(), &deep_tree),
+            ])
+            .expect("src tree"),
+        )
+        .expect("put src tree");
+    let assets_tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![TreeEntry::file(
+                b"workspace-large.bin".to_vec(),
+                &ws1_id,
+                ws1_len,
+            )])
+            .expect("assets tree"),
+        )
+        .expect("put assets tree");
+    let root1 = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![
+                TreeEntry::file(b"state.json".to_vec(), &state1_id, state1_sz),
+                TreeEntry::dir(b"src".to_vec(), &src_tree),
+                TreeEntry::dir(b"assets".to_vec(), &assets_tree),
+            ])
+            .expect("turn1 root tree"),
+        )
+        .expect("put turn1 root tree");
+
+    let snap1 = Snapshot {
+        tree: root1.clone(),
+        parents: Vec::new(),
+        commit_body: format_commit_body(
+            "Spawn <spawn@localhost> 1700000300 +0000",
+            "Spawn <spawn@localhost> 1700000300 +0000",
+            "r3 two-turn checkpoint turn 1\n",
+        ),
+    };
+    let snap1_digest = cas
+        .cas()
+        .put_merkle_snapshot(&snap1)
+        .expect("put turn1 snapshot");
+    cas.cas().sync_store().expect("sync turn1 graph");
+
+    // Turn 1 recovery columns: a chunked context bundle (standalone blob
+    // root with index/chunk expansion) and a plain transcript tail.
+    let bundle1_payload = r2_checkpoint_payload(17, 11, 5_000_000);
+    let (bundle1_id, bundle1_len) = cas
+        .put_bytes_blob(&bundle1_payload)
+        .expect("chunked turn1 context bundle");
+    assert!(
+        cas.cas().chunk_index_path(&bundle1_id).is_file(),
+        "the 5 MiB turn1 bundle must be chunked"
+    );
+    let tail1_bytes = b"transcript tail: turn 1 ...\n".to_vec();
+    let (tail1_id, tail1_len) = cas.put_bytes_blob(&tail1_bytes).expect("tail1 blob");
+    assert_eq!(tail1_len, u64::try_from(tail1_bytes.len()).unwrap());
+
+    // --- Turn 2: a small new snapshot that does NOT parent snap_1 ----------
+    let turn2_bytes = b"turn 2 workspace: snap_2 deliberately has no snap_1 parent\n".to_vec();
+    let (turn2_id, turn2_sz) = cas.put_bytes_blob(&turn2_bytes).expect("turn2 file blob");
+    let root2 = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![TreeEntry::file(
+                b"turn2.txt".to_vec(),
+                &turn2_id,
+                turn2_sz,
+            )])
+            .expect("turn2 tree"),
+        )
+        .expect("put turn2 tree");
+    let snap2 = Snapshot {
+        tree: root2.clone(),
+        parents: Vec::new(),
+        commit_body: format_commit_body(
+            "Spawn <spawn@localhost> 1700000400 +0000",
+            "Spawn <spawn@localhost> 1700000400 +0000",
+            "r3 two-turn checkpoint turn 2 (unlinked from turn 1)\n",
+        ),
+    };
+    let snap2_digest = cas
+        .cas()
+        .put_merkle_snapshot(&snap2)
+        .expect("put turn2 snapshot");
+    let tail2_bytes = b"transcript tail: turn 2 ...\n".to_vec();
+    let (tail2_id, _tail2_len) = cas.put_bytes_blob(&tail2_bytes).expect("tail2 blob");
+
+    // Unreferenced decoy the two sweeps must collect on round 2.
+    let decoy_bytes = b"decoy-unreferenced-pr399-r3-two-turn\n".to_vec();
+    let (decoy_digest, _decoy_len) = cas.put_bytes_blob(&decoy_bytes).expect("decoy blob");
+
+    // --- Real PG enrollment + job grant (same harness as the R2 template) --
+    let node_name = "n_r3_two_turn";
+    let boot_id = format!("{:016x}a399000000000002", 2_u64);
+    let spec_sha = "c".repeat(64);
+    let token = [91_u8; 32];
+    let pubkey = [92_u8; 32];
+    pg.node_enroll_token(node_name, None, &token, 600_000)
+        .expect("enroll token");
+    let enrolled = pg
+        .node_gw_enroll(
+            &NodeEnroll {
+                token_sha256: &token,
+                pubkey: &pubkey,
+                boot_id: &boot_id,
+                spec_sha256: &spec_sha,
+                spec: &json!({"v": 1, "name": node_name, "holds": {}}),
+            },
+            |answer| answer["ok"] == true,
+        )
+        .expect("node enroll");
+    assert!(
+        enrolled.committed,
+        "enroll must commit: {}",
+        enrolled.answer
+    );
+    let node_id = enrolled.answer["node_id"]
+        .as_str()
+        .expect("node id")
+        .to_string();
+
+    let warm_beat = json!({
+        "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
+        "capacities": {"gate_sandbox": {"free": 0, "total": 0}},
+        "tmpfs_budget_mb": {"free": 0, "total": 0},
+        "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+    });
+    pg.node_gw_beat(&node_id, &boot_id, 1, &warm_beat, |_| true)
+        .expect("warm beat");
+
+    let job_id = "job-r3-two-turn-01";
+    pg.remote_job_enqueue(&RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Gate,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({"inputs": {}}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::new(),
+        base_commit: None,
+        max_attempts: Some(1),
+        queue_wait_ms: None,
+        attended_on: None,
+    })
+    .expect("enqueue two-turn job");
+
+    let grant_beat = json!({
+        "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
+        "capacities": {"gate_sandbox": {"free": 1, "total": 1}},
+        "tmpfs_budget_mb": {"free": 1000, "total": 1000},
+        "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+    });
+    let grant = pg
+        .node_gw_beat(&node_id, &boot_id, 2, &grant_beat, |_| true)
+        .expect("grant beat");
+    let epoch = grant.answer["grants"]
+        .as_array()
+        .expect("grants array")
+        .iter()
+        .find(|g| g["job_id"].as_str() == Some(job_id))
+        .map(|g| g["lease_epoch"].as_i64().expect("lease epoch"))
+        .expect("two-turn job granted");
+    assert_eq!(epoch, 1, "first grant advances the row from epoch 0 to 1");
+
+    // --- Turn 1 checkpoint commit + matching refs.journal append -----------
+    let ckpt1_body = json!({
+        "turn_seq": 1,
+        "snapshot_digest": snap1_digest.to_string(),
+        "tree_digest": root1.to_string(),
+        "context_bundle_digest": bundle1_id.to_string(),
+        "transcript_tail_digest": tail1_id.to_string(),
+        "git_oid": "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3",
+        "native_session_id": "sess-r3-two-01",
+        "source_event_id": "evt-r3-two-1",
+        "idempotency_key": "idem-r3-two-turn-1",
+        "reason": "turn_end",
+        "summary": "pr399 r3 two-turn unlinked snap regression turn 1",
+        "delta_bytes": ws1_len,
+    });
+    let jlock1 = cas.cas().lock_refs_journal().expect("refs journal lock 1");
+    let ck1 = pg
+        .node_gw_checkpoint(&node_id, &boot_id, job_id, epoch, &ckpt1_body, |v| {
+            v["ok"] == true
+        })
+        .expect("turn1 checkpoint");
+    assert!(
+        ck1.committed,
+        "turn1 checkpoint must commit: {}",
+        ck1.answer
+    );
+    assert_eq!(ck1.answer["dedup"], false);
+    assert!(
+        ck1.answer["ref_seq"].as_i64().is_some(),
+        "R3 schema must return ref_seq: {}",
+        ck1.answer
+    );
+    assert_eq!(ck1.answer["ref_project"], "_remote_checkpoints");
+    assert_eq!(ck1.answer["ref_name"], format!("remote-ckpt/{job_id}"));
+    assert!(
+        ck1.answer["old_snapshot"].is_null(),
+        "first ref has no old snapshot"
+    );
+    let entry1 = r3_journal_entry_from_checkpoint_answer(
+        &ck1.answer,
+        &snap1_digest,
+        ck1.answer["recorded_at_ms"].as_i64().unwrap_or(0),
+    )
+    .expect("journal entry 1");
+    cas.cas()
+        .append_ref_journal(&entry1)
+        .expect("append refs.journal entry 1");
+    drop(jlock1);
+
+    // --- Turn 2 checkpoint: same ref advances to the unlinked snap_2 -------
+    let ckpt2_body = json!({
+        "turn_seq": 2,
+        "snapshot_digest": snap2_digest.to_string(),
+        "tree_digest": root2.to_string(),
+        "transcript_tail_digest": tail2_id.to_string(),
+        "git_oid": "e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4",
+        "native_session_id": "sess-r3-two-02",
+        "source_event_id": "evt-r3-two-2",
+        "idempotency_key": "idem-r3-two-turn-2",
+        "reason": "turn_end",
+        "summary": "pr399 r3 two-turn unlinked snap regression turn 2",
+        "delta_bytes": turn2_sz,
+    });
+    let jlock2 = cas.cas().lock_refs_journal().expect("refs journal lock 2");
+    let ck2 = pg
+        .node_gw_checkpoint(&node_id, &boot_id, job_id, epoch, &ckpt2_body, |v| {
+            v["ok"] == true
+        })
+        .expect("turn2 checkpoint");
+    assert!(
+        ck2.committed,
+        "turn2 checkpoint must commit: {}",
+        ck2.answer
+    );
+    assert_eq!(ck2.answer["dedup"], false);
+    // The PG ref-log records the exact snap1 -> snap2 transition even though
+    // snap_2's snapshot parents list is empty.
+    assert_eq!(
+        ck2.answer["old_snapshot"].as_str(),
+        Some(snap1_digest.to_string().as_str()),
+        "turn2 old_snapshot must be turn1's snap"
+    );
+    let entry2 = r3_journal_entry_from_checkpoint_answer(
+        &ck2.answer,
+        &snap2_digest,
+        ck2.answer["recorded_at_ms"].as_i64().unwrap_or(0),
+    )
+    .expect("journal entry 2");
+    cas.cas()
+        .append_ref_journal(&entry2)
+        .expect("append refs.journal entry 2");
+    drop(jlock2);
+
+    // --- refs.journal mirrors spawn_ref_log exactly ------------------------
+    let journal = cas.cas().read_ref_journal().expect("read refs.journal");
+    assert_eq!(
+        journal.len(),
+        2,
+        "one journal line per committed checkpoint"
+    );
+    assert_eq!(journal[0], entry1);
+    assert_eq!(journal[1], entry2);
+    assert_eq!(
+        entry1.seq,
+        u64::try_from(ck1.answer["ref_seq"].as_i64().unwrap()).unwrap()
+    );
+    assert_eq!(
+        entry2.seq,
+        u64::try_from(ck2.answer["ref_seq"].as_i64().unwrap()).unwrap()
+    );
+    assert_eq!(entry1.old_snapshot, None);
+    assert_eq!(entry2.old_snapshot, Some(snap1_digest.clone()));
+    assert_eq!(entry2.new_snapshot, snap2_digest);
+    assert_eq!(entry2.kind, "wip");
+    assert_eq!(entry2.project, "_remote_checkpoints");
+    assert_eq!(entry2.name, format!("remote-ckpt/{job_id}"));
+    let pg_seq = pg.latest_ref_log_seq().expect("pg ref log seq");
+    assert_eq!(
+        pg_seq, entry2.seq,
+        "PG ref_log seq and CAS journal seq must align"
+    );
+    assert_eq!(cas.cas().latest_seq().expect("journal latest seq"), pg_seq);
+
+    // --- Typed GC roots classify both turns' columns -----------------------
+    let typed = ledger
+        .list_extra_gc_roots_typed()
+        .expect("typed checkpoint gc roots");
+    assert_eq!(typed.snapshots.len(), 2, "snap1 + snap2 columns: {typed:?}");
+    assert!(typed.snapshots.contains(&snap1_digest));
+    assert!(typed.snapshots.contains(&snap2_digest));
+    assert_eq!(typed.trees.len(), 2, "root1 + root2 columns: {typed:?}");
+    assert!(typed.trees.contains(&root1));
+    assert!(typed.trees.contains(&root2));
+    assert_eq!(typed.blobs.len(), 3, "bundle1 + tail1 + tail2: {typed:?}");
+    assert!(typed.blobs.contains(&bundle1_id));
+    assert!(typed.blobs.contains(&tail1_id));
+    assert!(typed.blobs.contains(&tail2_id));
+
+    let all_refs = ledger.list_refs(None).expect("all ledger refs");
+    assert!(
+        all_refs.iter().any(|r| {
+            r.name == format!("remote-ckpt/{job_id}")
+                && r.kind == D6RefKind::Wip
+                && r.snapshot == snap2_digest
+        }),
+        "the wip ref must now pin snap_2 (unlinked from snap_1): {all_refs:?}"
+    );
+
+    // --- Two persistent GC sweeps with zero grace --------------------------
+    let seq_now = pg.latest_ref_log_seq().expect("ref log seq before gc");
+    let gc1 =
+        run_persistent_gc_for_ledger(&cas, ledger.as_ref(), &binding, seq_now, Duration::ZERO)
+            .expect("gc sweep 1");
+    // 1 ref root (snap_2) + 7 typed columns across the two rows
+    // (turn1: snap/tree/bundle/tail = 4; turn2: snap/tree/tail = 3).
+    assert_eq!(gc1.roots, 8, "sweep 1 root count: {gc1:?}");
+    assert!(
+        gc1.deleted_objects.is_empty(),
+        "round 1 must only mark the decoy unreachable: {:?}",
+        gc1.deleted_objects
+    );
+    assert!(
+        cas.cas().has(&decoy_digest),
+        "the decoy survives round 1 behind the two-consecutive-round gate"
+    );
+
+    let gc2 =
+        run_persistent_gc_for_ledger(&cas, ledger.as_ref(), &binding, seq_now, Duration::ZERO)
+            .expect("gc sweep 2");
+    assert_eq!(gc2.roots, 8, "sweep 2 root count: {gc2:?}");
+    assert!(
+        gc2.deleted_objects.contains(&decoy_digest),
+        "the unreferenced decoy is collected on round 2: {:?}",
+        gc2.deleted_objects
+    );
+    assert!(
+        !cas.cas().has(&decoy_digest),
+        "decoy object removed after sweep 2"
+    );
+
+    // --- Turn 1's ENTIRE unlinked subtree survives and reconstructs --------
+    // Chunked file digests have no plain `objects/` file (their bytes live in
+    // chunks plus a `chunk-index/` record), so they are checked with
+    // `has_blob`; every tree/snapshot/small-blob digest is a plain object.
+    eprintln!("R3 GC sweep1 deleted: {:?}", gc1.deleted_objects);
+    eprintln!("R3 GC sweep2 deleted: {:?}", gc2.deleted_objects);
+    let tracked_plain: [(&str, &Digest); 13] = [
+        ("snap1", &snap1_digest),
+        ("root1", &root1),
+        ("src_tree", &src_tree),
+        ("deep_tree", &deep_tree),
+        ("assets_tree", &assets_tree),
+        ("state1", &state1_id),
+        ("main", &main_id),
+        ("nested", &nested_id),
+        ("tail1", &tail1_id),
+        ("snap2", &snap2_digest),
+        ("root2", &root2),
+        ("turn2", &turn2_id),
+        ("tail2", &tail2_id),
+    ];
+    for (name, digest) in tracked_plain {
+        assert!(
+            cas.cas().has(digest),
+            "R3 two-turn plain object {name} {digest} must survive both GC sweeps"
+        );
+    }
+    for (name, digest) in [
+        ("ws1_chunked_file", &ws1_id),
+        ("bundle1_chunked", &bundle1_id),
+    ] {
+        assert!(
+            cas.cas().has_blob(digest),
+            "R3 two-turn chunked root {name} {digest} (index or object) must survive"
+        );
+        assert!(
+            cas.cas().chunk_index_path(digest).is_file(),
+            "R3 two-turn chunked root {name} {digest} must keep its chunk index"
+        );
+    }
+
+    // The nested chunked workspace file: index verifies and bytes are exact.
+    assert!(
+        cas.cas()
+            .verify_stored_chunk_index(&ws1_id)
+            .is_ok_and(|size| size == ws1_len),
+        "turn1 chunked workspace index must verify after GC"
+    );
+    assert_eq!(
+        cas.cas()
+            .read_blob(&ws1_id)
+            .expect("reconstruct turn1 workspace file"),
+        ws1_payload,
+        "Turn 1 nested chunked file must reconstruct byte-for-byte despite snap_2 unlinking snap_1"
+    );
+    for chunk in cas
+        .cas()
+        .read_chunk_index(&ws1_id)
+        .expect("ws1 chunk index")
+        .chunks
+    {
+        assert!(
+            cas.cas().has(&chunk.id),
+            "ws1 chunk {} must survive GC",
+            chunk.id
+        );
+    }
+
+    // Turn 1's chunked bundle column expands through the typed blob root.
+    assert!(
+        cas.cas()
+            .verify_stored_chunk_index(&bundle1_id)
+            .is_ok_and(|size| size == bundle1_len),
+        "turn1 chunked bundle index must verify after GC (typed blob root)"
+    );
+    assert_eq!(
+        cas.cas()
+            .read_blob(&bundle1_id)
+            .expect("reconstruct turn1 bundle"),
+        bundle1_payload,
+        "Turn 1 chunked bundle must reconstruct byte-for-byte"
+    );
+    for chunk in cas
+        .cas()
+        .read_chunk_index(&bundle1_id)
+        .expect("bundle1 chunk index")
+        .chunks
+    {
+        assert!(
+            cas.cas().has(&chunk.id),
+            "bundle1 chunk {} must survive GC",
+            chunk.id
+        );
+    }
+    assert_eq!(
+        cas.cas().read_blob(&tail1_id).expect("read tail1"),
+        tail1_bytes,
+        "Turn 1 plain tail column must survive via its typed blob root"
+    );
+    assert_eq!(
+        cas.cas().read_blob(&turn2_id).expect("read turn2 file"),
+        turn2_bytes,
+        "Turn 2 workspace file must survive"
+    );
+
+    // PG still advertises all seven non-null checkpoint columns for recovery.
+    assert_eq!(
+        pg.list_remote_checkpoint_gc_roots()
+            .expect("checkpoint roots after GC")
+            .len(),
+        7
+    );
+}
+
+/// PR#399 R5 P1-3 DR acceptance (mandated host regression): the real
+/// `spawn_node_gw_checkpoint` transaction persists the gateway-projected
+/// canonical 40-hex Git OID carried in the checkpoint payload (the R5 SQL arm
+/// validates `^[0-9a-f]{40}$`, stores it on `spawn_snapshots`, re-selects it
+/// after the upsert and returns it), and the matching `refs.journal` entry
+/// records that exact OID.
+///
+/// A PostgreSQL ledger loss is then recovered by `reconcile_refs_journal`.
+/// The D6 ledger tables are deliberately immutable: `spawn_snapshots` has a
+/// BEFORE DELETE trigger that always raises `42501` and `spawn_ref_log` is
+/// append-only, so a real backup-restore/DR event presents an EMPTY migrated
+/// ledger schema rather than rows removed through the guarded API. The test
+/// therefore opens a second isolated (empty) schema as the restored PG ledger
+/// while the CAS root and its `refs.journal` survive untouched. Reconcile must
+/// re-project the canonical OID from the surviving CAS commit object,
+/// re-record the snapshot with that same OID (zero `OidMismatch`), and replay
+/// the `remote-ckpt/<job>` wip ref to the checkpoint snapshot. The restored
+/// row's git_oid equals the canonical projection — never the historical
+/// `substr(snapshot_digest, 8, 40)` sha256-prefix default.
+#[test]
+#[expect(clippy::too_many_lines)]
+fn pr399_r5_canonical_git_oid_dr_replay_restores_remote_ckpt() {
+    let scratch = Scratch::new("pr399_r5_dr_oid");
+    let cas = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open cas"));
+    let ledger = Arc::new(PgRefLedger::connect_isolated("r5_dr_primary"));
+    let pg = &ledger.pg;
+
+    // One parentless V1 checkpoint snapshot: a single blob/tree plus a fixed
+    // commit body, so the canonical SHA-1 commit OID is deterministic and does
+    // not depend on parent-OID resolution.
+    let file_bytes = b"pr399-r5-dr canonical git oid payload\n".to_vec();
+    let (file_id, file_len) = cas.put_bytes_blob(&file_bytes).expect("dr file blob");
+    let tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![TreeEntry::file(
+                b"dr.txt".to_vec(),
+                &file_id,
+                file_len,
+            )])
+            .expect("dr tree"),
+        )
+        .expect("put dr tree");
+    let snap = Snapshot {
+        tree: tree.clone(),
+        parents: Vec::new(),
+        commit_body: format_commit_body(
+            "Spawn <spawn@localhost> 1700000500 +0000",
+            "Spawn <spawn@localhost> 1700000500 +0000",
+            "pr399 r5 canonical git oid DR checkpoint\n",
+        ),
+    };
+    let snap_digest = cas
+        .cas()
+        .put_merkle_snapshot(&snap)
+        .expect("put dr snapshot");
+    cas.cas().sync_store().expect("sync dr graph");
+
+    // The canonical OID projected through the SAME CasMerkleStore path the
+    // gateway's resolver and the reconciler use (V1 snapshot, no parents).
+    let commit = cas
+        .cas()
+        .get_commit_object(&snap_digest)
+        .expect("read dr commit object");
+    let canonical_oid = cas
+        .project_commit_object_oid(&commit, &[])
+        .expect("project canonical dr git oid");
+    let canonical_hex = canonical_oid.to_hex();
+    // The SQL historical default is `substr(v_snapshot, 8, 40)` (1-indexed):
+    // the `sha256:` prefix is 7 chars, so in Rust byte indices that is [7..47].
+    let snap_str = snap_digest.to_string();
+    assert!(
+        snap_str.starts_with("sha256:"),
+        "digest carries the sha256: prefix"
+    );
+    let fallback_hex = &snap_str[7..47];
+    assert_eq!(fallback_hex.len(), 40);
+    assert_ne!(
+        canonical_hex, fallback_hex,
+        "the projected SHA-1 must differ from the sha256-hex-prefix default"
+    );
+
+    // --- Real PG enrollment + job grant (same sequence as the R2/R3 template) --
+    let node_name = "n_r5_dr_oid";
+    let boot_id = format!("{:016x}a599000000000005", 5_u64);
+    let spec_sha = "d".repeat(64);
+    let token = [93_u8; 32];
+    let pubkey = [94_u8; 32];
+    pg.node_enroll_token(node_name, None, &token, 600_000)
+        .expect("enroll token");
+    let enrolled = pg
+        .node_gw_enroll(
+            &NodeEnroll {
+                token_sha256: &token,
+                pubkey: &pubkey,
+                boot_id: &boot_id,
+                spec_sha256: &spec_sha,
+                spec: &json!({"v": 1, "name": node_name, "holds": {}}),
+            },
+            |answer| answer["ok"] == true,
+        )
+        .expect("node enroll");
+    assert!(
+        enrolled.committed,
+        "enroll must commit: {}",
+        enrolled.answer
+    );
+    let node_id = enrolled.answer["node_id"]
+        .as_str()
+        .expect("node id")
+        .to_string();
+
+    pg.node_gw_beat(
+        &node_id,
+        &boot_id,
+        1,
+        &json!({
+            "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
+            "capacities": {"gate_sandbox": {"free": 0, "total": 0}},
+            "tmpfs_budget_mb": {"free": 0, "total": 0},
+            "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+        }),
+        |_| true,
+    )
+    .expect("warm beat");
+
+    let job_id = "job-r5-dr-oid-01";
+    pg.remote_job_enqueue(&RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Gate,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({"inputs": {}}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::new(),
+        base_commit: None,
+        max_attempts: Some(1),
+        queue_wait_ms: None,
+        attended_on: None,
+    })
+    .expect("enqueue dr job");
+
+    let grant = pg
+        .node_gw_beat(
+            &node_id,
+            &boot_id,
+            2,
+            &json!({
+                "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
+                "capacities": {"gate_sandbox": {"free": 1, "total": 1}},
+                "tmpfs_budget_mb": {"free": 1000, "total": 1000},
+                "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+            }),
+            |_| true,
+        )
+        .expect("grant beat");
+    let epoch = grant.answer["grants"]
+        .as_array()
+        .expect("grants array")
+        .iter()
+        .find(|g| g["job_id"].as_str() == Some(job_id))
+        .map(|g| g["lease_epoch"].as_i64().expect("lease epoch"))
+        .expect("dr job granted");
+    assert_eq!(epoch, 1, "first grant advances the job epoch to 1");
+
+    // --- Checkpoint carrying the canonical projected git_oid + journal append --
+    let ckpt_body = json!({
+        "turn_seq": 1,
+        "snapshot_digest": snap_digest.to_string(),
+        "tree_digest": tree.to_string(),
+        "git_oid": canonical_hex,
+        "native_session_id": "sess-r5-dr-01",
+        "source_event_id": "evt-r5-dr-1",
+        "idempotency_key": "idem-r5-dr-1",
+        "reason": "turn_end",
+        "summary": "pr399 r5 canonical git oid DR checkpoint",
+        "delta_bytes": file_len,
+    });
+    let jlock = cas.cas().lock_refs_journal().expect("refs journal lock");
+    let ck = pg
+        .node_gw_checkpoint(&node_id, &boot_id, job_id, epoch, &ckpt_body, |v| {
+            v["ok"] == true
+        })
+        .expect("r5 dr checkpoint");
+    assert!(ck.committed, "checkpoint must commit: {}", ck.answer);
+    assert_eq!(ck.answer["dedup"], false);
+    assert_eq!(
+        ck.answer["git_oid"].as_str(),
+        Some(canonical_hex.as_str()),
+        "SQL must persist and return the canonical projected git_oid, \
+         not the sha256-prefix fallback: {}",
+        ck.answer
+    );
+    assert_eq!(ck.answer["ref_project"], "_remote_checkpoints");
+    assert_eq!(ck.answer["ref_name"], format!("remote-ckpt/{job_id}"));
+    let entry = r3_journal_entry_from_checkpoint_answer(
+        &ck.answer,
+        &snap_digest,
+        ck.answer["recorded_at_ms"].as_i64().unwrap_or(0),
+    )
+    .expect("dr journal entry");
+    assert_eq!(entry.git_oid.to_hex(), canonical_hex);
+    cas.cas()
+        .append_ref_journal(&entry)
+        .expect("append dr journal entry");
+    drop(jlock);
+
+    // Pre-loss ledger already records the canonical OID and the remote ref.
+    let before = ledger
+        .get_snapshot(&snap_digest)
+        .expect("get snapshot pre-loss")
+        .expect("checkpoint snapshot row present");
+    assert_eq!(before.git_oid.to_hex(), canonical_hex);
+    let refs_before = ledger.list_refs(None).expect("list refs pre-loss");
+    assert!(
+        refs_before.iter().any(|r| {
+            r.project == "_remote_checkpoints"
+                && r.name == format!("remote-ckpt/{job_id}")
+                && r.kind == D6RefKind::Wip
+                && r.snapshot == snap_digest
+        }),
+        "remote-ckpt ref present before DR: {refs_before:?}"
+    );
+    assert_eq!(
+        pg.latest_ref_log_seq().expect("ref log seq"),
+        entry.seq,
+        "the primary schema's ref_log seq aligns with the journal entry"
+    );
+
+    // --- PostgreSQL ledger loss: a fresh empty migrated schema is the DR
+    // restore state (the guarded immutable tables cannot be DELETE'd). The CAS
+    // root and refs.journal are outside PG and survive. -----------------------
+    let restored = PgRefLedger::connect_isolated("r5_dr_restore");
+    assert!(
+        restored
+            .list_refs(None)
+            .expect("empty restored refs")
+            .is_empty(),
+        "the restored ledger starts with no refs"
+    );
+    assert!(
+        restored
+            .get_snapshot(&snap_digest)
+            .expect("restored snapshot lookup")
+            .is_none(),
+        "the restored ledger has no snapshot rows"
+    );
+
+    // --- Reconcile replays the surviving journal into the empty ledger ------
+    let report = match reconcile_refs_journal(&cas, &restored, 0, "pr399-r5-dr-restore") {
+        Ok(report) => report,
+        Err(D6StoreError::OidMismatch {
+            expected, actual, ..
+        }) => panic!(
+            "canonical git_oid must replay with zero OidMismatch: journal={expected} ledger={actual}"
+        ),
+        Err(other) => panic!("reconcile after DR failed: {other}"),
+    };
+    assert_eq!(report.entries_considered, 1, "{report:?}");
+    assert_eq!(report.entries_replayed, 1, "{report:?}");
+    assert_eq!(report.already_applied, 0, "{report:?}");
+    assert_eq!(report.last_journal_seq, entry.seq);
+    assert!(report.last_ledger_seq >= entry.seq, "{report:?}");
+
+    // The remote-ckpt/<job> wip ref is restored to the exact checkpoint snap.
+    let refs_after = restored.list_refs(None).expect("list refs after reconcile");
+    assert!(
+        refs_after.iter().any(|r| {
+            r.project == "_remote_checkpoints"
+                && r.name == format!("remote-ckpt/{job_id}")
+                && r.kind == D6RefKind::Wip
+                && r.snapshot == snap_digest
+        }),
+        "remote-ckpt/<job> must be restored to the checkpoint snapshot: {refs_after:?}"
+    );
+
+    // The re-recorded snapshot carries the EQUAL canonical git_oid that the
+    // reconciler re-projected from the CAS commit object and matched against
+    // the journal entry; it is still not the sha256-prefix fallback.
+    let after = restored
+        .get_snapshot(&snap_digest)
+        .expect("get snapshot post-replay")
+        .expect("snapshot re-recorded by reconcile");
+    assert_eq!(after.git_oid.to_hex(), canonical_hex);
+    assert_eq!(after.git_oid.to_hex(), entry.git_oid.to_hex());
+    assert_ne!(after.git_oid.to_hex(), fallback_hex);
+
+    // A second reconcile at the journal's own seq has no suffix: the DR
+    // replay is stable and idempotent.
+    let again = reconcile_refs_journal(&cas, &restored, entry.seq, "pr399-r5-dr-rerun")
+        .expect("second reconcile at current seq is a no-op suffix");
+    assert_eq!(again.entries_considered, 0, "{again:?}");
 }

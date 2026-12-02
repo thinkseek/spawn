@@ -1,0 +1,4768 @@
+//! End-to-end integration tests for cross-host D6 CAS incremental sync and
+//! durable workspace checkpoints against live PostgreSQL + gateway HTTP server.
+
+#![allow(clippy::disallowed_methods)]
+
+#[allow(dead_code)]
+mod common;
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use postgres::{Client, NoTls};
+use serde_json::{Value, json};
+use spawn_cas::{
+    CHUNK_MAX, ChunkIndex, CommitActor, CommitIntent, CommitObject, CommitOrigin, CommitV2, Digest,
+    ExtraGcRoots, GitOid, GitOidCache, NS_BLOB, Snapshot, Store, Tree, TreeEntry,
+    project_snapshot_oid, sha256_of,
+};
+use spawn_host::{
+    CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, RefLedger,
+    reconcile_refs_journal,
+};
+use spawn_node_gateway::StagingLimits;
+use spawn_node_proto::agent::{
+    AGENT_JAIL, AGENT_RUNTIME, AGENT_RUNTIME_VERSION, HERDR_VERSION, SANDBOX_LABEL, SANDBOX_POOL,
+};
+use spawn_node_proto::cas_sync::{
+    CasHaveResponse, CasObjectKind, CasObjectPutResponse, CheckpointResponse, cas_object_path,
+    checkpoint_path,
+};
+use spawn_node_proto::enroll::EnrollToken;
+use spawn_node_proto::heartbeat::Ack;
+use spawn_node_proto::{Method, NodeSigner, Refusal, SigningKey, codec, json as wire_json};
+use spawn_postgres::testing::{TestSchema, test_passfile};
+use spawn_postgres::{ConnectOptions, PostgresStore, RefKind, RemoteJobKind, RemoteJobSpec};
+
+use common::{Harness, Reply, boot_id, node_id, now_ms, primary_key, signer, v};
+
+struct Scratch(PathBuf);
+
+/// Process-wide sequence making every scratch directory unique per call.
+///
+/// libtest runs this file's tests in parallel threads of one process, and
+/// several tests route through `verify_chunked_download`, which opens the
+/// shared name `"client2"`. The old pid-only path
+/// (`gw-cas-<name>-<pid>`) was therefore the SAME directory for concurrent
+/// callers: each `open_store` did `remove_dir_all` + `create_dir_all` and
+/// every `Scratch` Drop removed the path, so one caller could wipe another's
+/// store mid-helper (observed as `store idx: Io(NotFound)` from
+/// `put_chunk_index` while the chunk loop had just succeeded). A per-call
+/// suffix gives each helper its own tree that only its own Drop removes.
+static SCRATCH_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl Scratch {
+    fn open_store(name: &str) -> (Self, Store) {
+        let seq = SCRATCH_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("gw-cas-{name}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp cas dir");
+        let store = Store::open(dir.clone()).expect("open temp cas store");
+        (Self(dir), store)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct BuiltSnapshot {
+    tree_bytes: Vec<u8>,
+    tree_digest: Digest,
+    snap_bytes: Vec<u8>,
+    snap_digest: Digest,
+}
+
+struct NodeClient<'a> {
+    h: &'a Harness,
+    signer: &'a NodeSigner,
+    job_id: &'a str,
+    epoch: u64,
+    seq: u64,
+}
+
+impl NodeClient<'_> {
+    fn put_object(&mut self, digest: &Digest, kind: CasObjectKind, bytes: &[u8]) -> Reply {
+        let target = cas_object_path(&digest.to_string(), self.job_id, self.epoch, kind);
+        let s = self.seq;
+        self.seq += 1;
+        self.h.put(self.signer, &target, s, bytes)
+    }
+
+    /// Strict Go-parity GET: `/node/v1/cas/objects/<digest>?job_id=…&lease_epoch=…`
+    /// with exactly those two query parameters and no `kind`. The gateway
+    /// serves a verified whole object or the raw chunk-index bytes. A 200 is
+    /// unsigned `application/octet-stream`; error answers are signed JSON.
+    fn get_object(&mut self, digest: &Digest) -> Reply {
+        let target = format!(
+            "/node/v1/cas/objects/{digest}?job_id={}&lease_epoch={}",
+            self.job_id, self.epoch
+        );
+        let s = self.seq;
+        self.seq += 1;
+        self.h.get(self.signer, &target, s, &[])
+    }
+
+    fn post_have(&mut self, digests: &[String]) -> CasHaveResponse {
+        let body = wire_json::to_vec(&json!({
+            "job_id": self.job_id,
+            "lease_epoch": self.epoch,
+            "digests": digests
+        }));
+        let s = self.seq;
+        self.seq += 1;
+        let reply = self.h.post(self.signer, "/node/v1/cas/have", s, &body);
+        assert_eq!(reply.status, 200, "have failed: {}", reply.json());
+        reply.verify(&self.signer.node_id, &self.signer.boot_id, s);
+        CasHaveResponse::parse(&reply.body).expect("parse CasHaveResponse")
+    }
+
+    fn post_checkpoint(&mut self, body: &Value) -> (u64, Reply) {
+        let s = self.seq;
+        self.seq += 1;
+        let reply = self.h.post(
+            self.signer,
+            &checkpoint_path(self.job_id),
+            s,
+            &wire_json::to_vec(body),
+        );
+        (s, reply)
+    }
+
+    /// PUT with an explicit signing timestamp (the controlled-clock TTL
+    /// regression signs every request at the harness's fixed clock).
+    fn put_object_at(
+        &mut self,
+        digest: &Digest,
+        kind: CasObjectKind,
+        bytes: &[u8],
+        ts_ms: u64,
+    ) -> Reply {
+        let target = cas_object_path(&digest.to_string(), self.job_id, self.epoch, kind);
+        let s = self.seq;
+        self.seq += 1;
+        self.h.signed(
+            self.signer,
+            &common::Req {
+                method: Method::Put,
+                target: &target,
+                seq: s,
+                ts_ms,
+                signed_body: bytes,
+                body: Some(bytes),
+            },
+            &[],
+        )
+    }
+
+    /// Checkpoint POST with an explicit signing timestamp.
+    fn post_checkpoint_at(&mut self, body: &Value, ts_ms: u64) -> (u64, Reply) {
+        let raw = wire_json::to_vec(body);
+        let target = checkpoint_path(self.job_id);
+        let s = self.seq;
+        self.seq += 1;
+        let reply = self.h.signed(
+            self.signer,
+            &common::Req {
+                method: Method::Post,
+                target: &target,
+                seq: s,
+                ts_ms,
+                signed_body: &raw,
+                body: Some(&raw),
+            },
+            &[],
+        );
+        (s, reply)
+    }
+}
+
+fn schema_url(schema: &TestSchema) -> String {
+    let base = schema.url();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}options=-csearch_path%3D{}", schema.name())
+}
+
+fn setup(case: &str) -> (TestSchema, PostgresStore, Harness) {
+    let schema = TestSchema::new(case);
+    let owner = schema.store();
+    let gw_url =
+        spawn_postgres::role_url_with_passfile(&schema_url(&schema), "spawn_node_gateway", None)
+            .expect("gateway url");
+    let passfile = test_passfile();
+    let gateway_connector = Arc::new(move || {
+        PostgresStore::connect_with_options(
+            &gw_url,
+            &ConnectOptions {
+                passfile: passfile.clone(),
+                statement_timeout: None,
+            },
+        )
+        .map_err(|error| error.to_string())
+    });
+    let harness = Harness::start(case, gateway_connector);
+    (schema, owner, harness)
+}
+
+/// Like [`setup`], but injects lowered CAS staging caps/TTL into the gateway.
+fn setup_with_staging(case: &str, staging: StagingLimits) -> (TestSchema, PostgresStore, Harness) {
+    let schema = TestSchema::new(case);
+    let owner = schema.store();
+    let gw_url =
+        spawn_postgres::role_url_with_passfile(&schema_url(&schema), "spawn_node_gateway", None)
+            .expect("gateway url");
+    let passfile = test_passfile();
+    let gateway_connector = Arc::new(move || {
+        PostgresStore::connect_with_options(
+            &gw_url,
+            &ConnectOptions {
+                passfile: passfile.clone(),
+                statement_timeout: None,
+            },
+        )
+        .map_err(|error| error.to_string())
+    });
+    let harness = Harness::start_with_staging(case, gateway_connector, staging);
+    (schema, owner, harness)
+}
+
+/// Recursively counts regular files under a directory (missing dir => 0).
+fn count_files(dir: &std::path::Path) -> usize {
+    let mut count = 0;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                count += count_files(&path);
+            } else if path.is_file() {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Drives a leased job through the two sweep beats that fence its epoch:
+/// beat 1 moves `leased` -> `result_pending` (fenced count 0), beat 2 after
+/// the grace window expires calls `spawn_node_fence` (fenced count 1), which
+/// bumps `lease_epoch` and requeues the job for a fresh grant.
+fn fence_job_twice(schema: &TestSchema, owner: &PostgresStore, job_id: &str) {
+    let mut admin = admin_client(schema);
+    admin
+        .batch_execute(&format!(
+            "update spawn_remote_jobs \
+                set lease_expires_ms = spawn_now_ms() - 1000, \
+                    grace_until_ms = spawn_now_ms() - 1000 \
+              where job_id = '{job_id}'"
+        ))
+        .unwrap();
+    assert_eq!(owner.node_sweep().unwrap().fenced, 0);
+    admin
+        .batch_execute(&format!(
+            "update spawn_remote_jobs \
+                set grace_until_ms = spawn_now_ms() - 1000 \
+              where job_id = '{job_id}'"
+        ))
+        .unwrap();
+    assert_eq!(owner.node_sweep().unwrap().fenced, 1);
+}
+
+/// Sends one timer heartbeat at an explicit seq to re-grant a requeued job
+/// after [`fence_job_twice`], returning the new lease epoch.
+fn regrant_agent_job(
+    h: &Harness,
+    signer: &NodeSigner,
+    spec_sha: &str,
+    seq: u64,
+    job_id: &str,
+) -> u64 {
+    let beat_bytes = wire_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "state": "idle",
+        "spec_sha256": spec_sha,
+        "capacities": {
+            SANDBOX_POOL: {"free": 4, "total": 4},
+            "agent_claude": {"free": 2, "total": 2}
+        },
+        "tmpfs_budget_mb": {"free": 65_536, "total": 65_536},
+        "edge": "timer"
+    }));
+    let reply = h.post(signer, "/node/v1/heartbeat", seq, &beat_bytes);
+    assert_eq!(reply.status, 200, "regrant beat: {}", reply.json());
+    reply.verify(&signer.node_id, &signer.boot_id, seq);
+    let ack = Ack::parse(&reply.body).expect("parse regrant ack");
+    assert_eq!(
+        ack.grants.len(),
+        1,
+        "expected one regrant: {}",
+        reply.json()
+    );
+    let (_, grant) = ack.grants[0]
+        .open(&primary_key().public_key(), &signer.node_id, now_ms())
+        .expect("open regrant grant");
+    assert_eq!(grant.job_id, job_id);
+    grant.lease_epoch
+}
+
+fn admin_client(schema: &TestSchema) -> Client {
+    let mut client = Client::connect(schema.url(), NoTls).expect("admin pg");
+    client
+        .batch_execute(&format!("set search_path to {}", schema.name()))
+        .expect("search_path");
+    client
+}
+
+fn enroll_token() -> EnrollToken {
+    EnrollToken::new([0x44; 32], &primary_key().public_key())
+}
+
+fn agent_spec_json(name: &str) -> Value {
+    json!({
+        "v": 1,
+        "name": name,
+        "cell_id": "c0",
+        "labels": ["linux", "x86_64", SANDBOX_LABEL],
+        "resources_total": {"cores": 64, "mem_mb": 262_144, "disk_mb": 1_048_576},
+        "capacities_total": {SANDBOX_POOL: 4, "agent_claude": 2},
+        "tmpfs_budget_mb": 65_536,
+        "holds": {},
+        // Current-main placement (`spawn_node_admits`, mirrored by
+        // `spawn_core::node_proto::agent::eligible`) grants an unattended
+        // runtime-2 agent job only to a node reporting spawn-hc,
+        // `agent-runtime: "2"` and a non-empty jail, plus the
+        // `sandbox:namespace` label. The replayed #399 fixture reported only
+        // spawn-hc, so the beat answered with an empty grant list.
+        "versions": {
+            HERDR_VERSION: "0.4.1",
+            AGENT_RUNTIME: AGENT_RUNTIME_VERSION,
+            AGENT_JAIL: "bwrap 0.9.0"
+        }
+    })
+}
+
+fn enroll_and_beat_agent(
+    owner: &PostgresStore,
+    h: &Harness,
+    signer: &NodeSigner,
+    pub_b64u: &str,
+    name: &str,
+) -> (String, u64) {
+    let tok = enroll_token();
+    let tok_sha = codec::sha256(tok.as_str().as_bytes());
+    owner
+        .node_enroll_token(name, None, &tok_sha, 600_000)
+        .expect("enroll token");
+    let spec_bytes = wire_json::to_vec(&agent_spec_json(name));
+    let spec_sha = codec::sha256_hex(&spec_bytes);
+    let mut enroll_body = format!(
+        "{{\"v\":1,\"token\":\"{}\",\"pubkey\":\"{pub_b64u}\",\"spec\":",
+        tok.as_str()
+    )
+    .into_bytes();
+    enroll_body.extend_from_slice(&spec_bytes);
+    enroll_body.push(b'}');
+    let enr = h.post(signer, "/node/v1/enroll", 0, &enroll_body);
+    assert_eq!(enr.status, 200, "enroll {}: {}", name, enr.json());
+
+    let beat_bytes = wire_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "state": "idle",
+        "spec_sha256": spec_sha,
+        "capacities": {
+            SANDBOX_POOL: {"free": 4, "total": 4},
+            "agent_claude": {"free": 2, "total": 2}
+        },
+        "tmpfs_budget_mb": {"free": 65_536, "total": 65_536},
+        "edge": "boot"
+    }));
+    let beat_reply = h.post(signer, "/node/v1/heartbeat", 1, &beat_bytes);
+    assert_eq!(beat_reply.status, 200, "{}", beat_reply.json());
+    (spec_sha, 2)
+}
+
+/// A syntactically valid runtime-2 workspace base: 40 lowercase hex chars,
+/// matching `spawn_remote_agent_job_problem`'s `workspace.base` contract on
+/// current main (the replayed #399 fixture still spoke the older terminal
+/// spelling and omitted the required workspace/tier charges).
+const RUNTIME2_BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn grant_agent_job(
+    owner: &PostgresStore,
+    h: &Harness,
+    signer: &NodeSigner,
+    spec_sha: &str,
+    seq: &mut u64,
+    job_id: &str,
+) -> u64 {
+    let spec = RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({
+            "timeout_s": 3600,
+            "attendance": "unattended",
+            "inputs": {
+                "engine": "claude",
+                // Runtime 2 ties the terminal's usage to the job: the terminal
+                // id must be exactly the job id (schema validator).
+                "terminal": job_id,
+                "workspace": {"repo": "spawn", "base": RUNTIME2_BASE},
+                "prompt_mode": "oneshot",
+                "initial_prompt": "run test task",
+                "model": "claude-opus-5-5",
+                "turn_timeout_s": 900
+            },
+            "env": {"LANG": "C.UTF-8"},
+            "requires": {}
+        }),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            (SANDBOX_POOL.to_string(), 1),
+            ("agent_claude".to_string(), 1),
+            // An unattended `oneshot` runtime-2 job must charge one tier;
+            // 32 GiB of L0 mirrors the canonical `agent_job` fixture and is
+            // covered by the beat's 64 GiB tmpfs budget.
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some(RUNTIME2_BASE.to_string()),
+        attended_on: None,
+        max_attempts: Some(2),
+        queue_wait_ms: Some(60_000),
+    };
+    owner.remote_job_enqueue(&spec).expect("enqueue agent");
+
+    let beat_bytes = wire_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "state": "idle",
+        "spec_sha256": spec_sha,
+        "capacities": {
+            SANDBOX_POOL: {"free": 4, "total": 4},
+            "agent_claude": {"free": 2, "total": 2}
+        },
+        "tmpfs_budget_mb": {"free": 65_536, "total": 65_536},
+        "edge": "timer"
+    }));
+    let s = *seq;
+    *seq += 1;
+    let reply = h.post(signer, "/node/v1/heartbeat", s, &beat_bytes);
+    assert_eq!(reply.status, 200, "{}", reply.json());
+    reply.verify(&signer.node_id, &signer.boot_id, s);
+    let ack = Ack::parse(&reply.body).expect("parse beat ack");
+    assert_eq!(ack.grants.len(), 1, "expected 1 grant: {}", reply.json());
+    let (_, grant) = ack.grants[0]
+        .open(&primary_key().public_key(), &signer.node_id, now_ms())
+        .expect("open signed grant");
+    grant.lease_epoch
+}
+
+fn deterministic_large_blob(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| u8::try_from((i.wrapping_mul(29).wrapping_add(13)) % 251).expect("byte"))
+        .collect()
+}
+
+fn build_snapshot(local: &Store, entries: Vec<TreeEntry>, msg: &str) -> BuiltSnapshot {
+    let tree = Tree::from_entries(entries).expect("tree");
+    let tree_bytes = tree.encode().expect("encode tree");
+    let tree_digest = local.put_tree(&tree).expect("put tree");
+    let snap = Snapshot {
+        tree: tree_digest.clone(),
+        parents: Vec::new(),
+        commit_body: format!("author Test <t@example.com> 1700000000 +0000\n\n{msg}\n")
+            .into_bytes(),
+    };
+    let snap_bytes = snap.encode().expect("encode snap");
+    let snap_digest = local.put_merkle_snapshot(&snap).expect("put snap");
+    BuiltSnapshot {
+        tree_bytes,
+        tree_digest,
+        snap_bytes,
+        snap_digest,
+    }
+}
+
+fn upload_and_verify_chunked_blob(client: &mut NodeClient<'_>, local: &Store) -> (Digest, u64) {
+    let large_payload = deterministic_large_blob(4_718_592);
+    let stored = local
+        .put_blob(NS_BLOB, &mut large_payload.as_slice())
+        .expect("local put_blob");
+    assert!(stored.chunked);
+    let idx: ChunkIndex = local.read_chunk_index(&stored.digest).expect("chunk idx");
+    let raw_idx = local
+        .read_chunk_index_bytes(&stored.digest)
+        .expect("raw chunk idx");
+
+    for chunk in &idx.chunks {
+        let cbytes = local.read(&chunk.id).expect("read chunk");
+        let put_c = client.put_object(&chunk.id, CasObjectKind::Chunk, &cbytes);
+        assert_eq!(put_c.status, 200, "{}", put_c.json());
+        put_c.verify(&node_id(), &boot_id(), client.seq - 1);
+        assert!(CasObjectPutResponse::parse(&put_c.body).unwrap().stored);
+    }
+
+    let put_idx = client.put_object(&stored.digest, CasObjectKind::ChunkIndex, &raw_idx);
+    assert_eq!(put_idx.status, 200, "{}", put_idx.json());
+    assert!(CasObjectPutResponse::parse(&put_idx.body).unwrap().stored);
+
+    let put_dup = client.put_object(&stored.digest, CasObjectKind::ChunkIndex, &raw_idx);
+    assert_eq!(put_dup.status, 200);
+    assert!(!CasObjectPutResponse::parse(&put_dup.body).unwrap().stored);
+
+    let have = client.post_have(&[stored.digest.to_string()]);
+    assert_eq!(have.have, vec![stored.digest.to_string()]);
+    assert!(have.missing.is_empty());
+
+    verify_chunked_download(client, &stored.digest, &raw_idx, &large_payload);
+    (stored.digest, stored.size)
+}
+
+fn verify_chunked_download(
+    client: &mut NodeClient<'_>,
+    file_digest: &Digest,
+    raw_idx: &[u8],
+    expected: &[u8],
+) {
+    let (_dst_scratch, dst_store) = Scratch::open_store("client2");
+    // The kind-less GET for a chunked logical file falls back to the stored
+    // `spawn-chunks-v1` index bytes (strict GET parity with the Go client).
+    let get_idx = client.get_object(file_digest);
+    assert_eq!(
+        get_idx.status,
+        200,
+        "kind-less index GET: {}",
+        String::from_utf8_lossy(&get_idx.body)
+    );
+    assert_eq!(get_idx.body, raw_idx);
+
+    let decoded_idx = ChunkIndex::decode(&get_idx.body).expect("decode idx");
+    for chunk in &decoded_idx.chunks {
+        // Chunks are plain objects; the same kind-less route serves them.
+        let g = client.get_object(&chunk.id);
+        assert_eq!(
+            g.status,
+            200,
+            "kind-less chunk GET: {}",
+            String::from_utf8_lossy(&g.body)
+        );
+        dst_store.put_bytes(NS_BLOB, &g.body).expect("store chunk");
+    }
+    dst_store
+        .put_chunk_index(NS_BLOB, &decoded_idx)
+        .expect("store idx");
+    assert_eq!(dst_store.read_blob(file_digest).unwrap(), expected);
+}
+
+fn verify_incomplete_closure_rejected(
+    schema: &TestSchema,
+    client: &mut NodeClient<'_>,
+    local: &Store,
+    missing_digest: &Digest,
+) {
+    let built = build_snapshot(
+        local,
+        vec![TreeEntry::file(b"missing.txt".to_vec(), missing_digest, 14)],
+        "incomplete",
+    );
+    assert_eq!(
+        client
+            .put_object(&built.tree_digest, CasObjectKind::Tree, &built.tree_bytes)
+            .status,
+        200
+    );
+    assert_eq!(
+        client
+            .put_object(
+                &built.snap_digest,
+                CasObjectKind::Snapshot,
+                &built.snap_bytes
+            )
+            .status,
+        200
+    );
+    let (seq_used, bad) = client.post_checkpoint(&json!({
+        "lease_epoch": client.epoch,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": "evt-bad",
+        "idempotency_key": "ckpt-incomplete"
+    }));
+    bad.assert_refused(Refusal::BadRequest, seq_used);
+
+    let mut admin = admin_client(schema);
+    let rows: i64 = admin
+        .query_one("select count(*) from spawn_remote_checkpoints", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 0);
+}
+
+fn verify_valid_checkpoint_and_retry(
+    client: &mut NodeClient<'_>,
+    local: &Store,
+    large_digest: &Digest,
+    large_size: u64,
+) -> Digest {
+    let new_blob = b"brand-new-file";
+    let new_digest = sha256_of(new_blob);
+    assert_eq!(
+        client
+            .put_object(&new_digest, CasObjectKind::Blob, new_blob)
+            .status,
+        200
+    );
+    let built = build_snapshot(
+        local,
+        vec![
+            TreeEntry::file(b"brand.txt".to_vec(), &new_digest, 14),
+            TreeEntry::file(b"weights.bin".to_vec(), large_digest, large_size),
+        ],
+        "ok",
+    );
+    assert_eq!(
+        client
+            .put_object(&built.tree_digest, CasObjectKind::Tree, &built.tree_bytes)
+            .status,
+        200
+    );
+    assert_eq!(
+        client
+            .put_object(
+                &built.snap_digest,
+                CasObjectKind::Snapshot,
+                &built.snap_bytes
+            )
+            .status,
+        200
+    );
+
+    let req = json!({
+        "lease_epoch": client.epoch,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": "evt-001",
+        "idempotency_key": "idem-001"
+    });
+    let (seq1, ok) = client.post_checkpoint(&req);
+    assert_eq!(ok.status, 200, "{}", ok.json());
+    ok.verify(&node_id(), &boot_id(), seq1);
+    let resp: CheckpointResponse = serde_json::from_slice(&ok.body).unwrap();
+    assert!(!resp.dedup);
+    assert_eq!(resp.tree_digest, built.tree_digest.to_string());
+
+    let (seq2, retry) = client.post_checkpoint(&req);
+    assert_eq!(retry.status, 200);
+    retry.verify(&node_id(), &boot_id(), seq2);
+    let retry_resp: CheckpointResponse = serde_json::from_slice(&retry.body).unwrap();
+    assert!(retry_resp.dedup);
+    built.snap_digest
+}
+
+fn verify_fenced_epoch_refusals(
+    schema: &TestSchema,
+    owner: &PostgresStore,
+    client: &mut NodeClient<'_>,
+    seed_digest: &Digest,
+    snap_digest: &Digest,
+) {
+    let job_id = client.job_id;
+    let mut admin = admin_client(schema);
+    admin
+        .batch_execute(&format!(
+            "update spawn_remote_jobs \
+                set lease_expires_ms = spawn_now_ms() - 1000, \
+                    grace_until_ms = spawn_now_ms() - 1000 \
+              where job_id = '{job_id}'"
+        ))
+        .unwrap();
+    assert_eq!(owner.node_sweep().unwrap().fenced, 0);
+    admin
+        .batch_execute(&format!(
+            "update spawn_remote_jobs \
+                set grace_until_ms = spawn_now_ms() - 1000 \
+              where job_id = '{job_id}'"
+        ))
+        .unwrap();
+    assert_eq!(owner.node_sweep().unwrap().fenced, 1);
+
+    let have_seq = client.seq;
+    client.seq += 1;
+    let fenced_have = client.h.post(
+        client.signer,
+        "/node/v1/cas/have",
+        have_seq,
+        &wire_json::to_vec(&json!({
+            "job_id": client.job_id,
+            "lease_epoch": client.epoch,
+            "digests": [seed_digest.to_string()]
+        })),
+    );
+    fenced_have.assert_refused(Refusal::LeaseFenced, have_seq);
+
+    let get_seq = client.seq;
+    let fenced_get = client.get_object(seed_digest);
+    fenced_get.assert_refused(Refusal::LeaseFenced, get_seq);
+
+    let put_seq = client.seq;
+    let fenced_put = client.put_object(&sha256_of(b"fenced"), CasObjectKind::Blob, b"fenced");
+    fenced_put.assert_refused(Refusal::LeaseFenced, put_seq);
+
+    let (ckpt_seq, fenced_ckpt) = client.post_checkpoint(&json!({
+        "lease_epoch": client.epoch,
+        "turn_seq": 2,
+        "snapshot": snap_digest.to_string(),
+        "source_event_id": "evt-002",
+        "idempotency_key": "idem-002"
+    }));
+    fenced_ckpt.assert_refused(Refusal::LeaseFenced, ckpt_seq);
+}
+
+#[test]
+fn cas_sync_have_chunked_roundtrip_merkle_closure_checkpoint_and_fencing() {
+    let (schema, owner, h) = setup("gw_cas_sync_e2e");
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-cas-1");
+    let job_id = "agent-cassync-0001";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+
+    let (_local_scratch, local) = Scratch::open_store("client1");
+    let new_digest = sha256_of(b"brand-new-file");
+    let missing_chunked = sha256_of(&deterministic_large_blob(4_718_592));
+
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    // The shared seed object is uploaded THROUGH the authenticated client so
+    // the job's process-local upload grant authorizes the first `have`
+    // (P1#5: a direct disk write would be invisible to JobGrants and must
+    // be reported missing to this job).
+    let seed_body = b"shared-seed-object";
+    let seed_digest = sha256_of(seed_body);
+    let seed_seq = client.seq;
+    let seed_put = client.put_object(&seed_digest, CasObjectKind::Blob, seed_body);
+    assert_eq!(seed_put.status, 200, "seed PUT: {}", seed_put.json());
+    seed_put.verify(&node_id(), &boot_id(), seed_seq);
+    assert!(CasObjectPutResponse::parse(&seed_put.body).unwrap().stored);
+
+    let have1 = client.post_have(&[
+        seed_digest.to_string(),
+        missing_chunked.to_string(),
+        new_digest.to_string(),
+    ]);
+    assert_eq!(have1.have, vec![seed_digest.to_string()]);
+    assert_eq!(
+        have1.missing,
+        vec![missing_chunked.to_string(), new_digest.to_string()]
+    );
+
+    let mismatch = client.put_object(&new_digest, CasObjectKind::Blob, b"wrong-content");
+    mismatch.assert_refused(Refusal::BadRequest, client.seq - 1);
+
+    let oversized = vec![0xaa; CHUNK_MAX + 1];
+    let oversized_digest = sha256_of(&oversized);
+    let too_large = client.put_object(&oversized_digest, CasObjectKind::Blob, &oversized);
+    too_large.assert_refused(Refusal::TooLarge, client.seq - 1);
+
+    let (large_digest, large_size) = upload_and_verify_chunked_blob(&mut client, &local);
+    verify_incomplete_closure_rejected(&schema, &mut client, &local, &new_digest);
+    let snap_digest =
+        verify_valid_checkpoint_and_retry(&mut client, &local, &large_digest, large_size);
+    verify_fenced_epoch_refusals(&schema, &owner, &mut client, &seed_digest, &snap_digest);
+}
+
+// --- PR#399 P1: clock-driven, epoch-aware StagingBudget regression suite ---
+
+/// (a) A PUT over the lowered per-job cap gets a signed 413 and must leave
+/// zero CAS object/temp bytes on disk: the reserve fails before any write.
+#[test]
+fn pr399_staging_over_cap_rejected_without_disk_write() {
+    let limits = StagingLimits::with_limits(16, 1 << 30, 60_000);
+    let (_schema, owner, h) = setup_with_staging("pr399_cap_no_write", limits);
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-pr399-cap");
+    let job_id = "agent-pr399-cap-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    // 100 bytes against a 16-byte per-job cap; digest matches the body so
+    // the request reaches the budget check rather than payload validation.
+    let body = deterministic_large_blob(100);
+    let digest = sha256_of(&body);
+    let put_seq = client.seq;
+    let reply = client.put_object(&digest, CasObjectKind::Blob, &body);
+    reply.assert_refused(Refusal::TooLarge, put_seq);
+
+    assert_eq!(
+        count_files(&h.cas_dir.join("objects")),
+        0,
+        "over-cap PUT must not publish any CAS object"
+    );
+    let tmp_parts: Vec<String> = std::fs::read_dir(h.cas_dir.join("tmp"))
+        .expect("tmp dir")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("put-"))
+        .collect();
+    assert!(
+        tmp_parts.is_empty(),
+        "over-cap PUT left temp parts: {tmp_parts:?}"
+    );
+    let reopened = Store::open(h.cas_dir.clone()).expect("reopen gateway CAS");
+    assert!(
+        !reopened.has(&digest),
+        "rejected object must not exist in CAS"
+    );
+}
+
+/// (b) A transient CAS write failure (tmp directory made read-only) releases
+/// the reserved slice immediately: the identical retry at cap == len succeeds
+/// and is stored, instead of self-locking with a permanent 413.
+#[test]
+fn pr399_staging_write_error_releases_and_retry_succeeds() {
+    let limits = StagingLimits::with_limits(64, 1 << 30, 3_600_000);
+    let (_schema, owner, h) = setup_with_staging("pr399_release_retry", limits);
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-pr399-rel");
+    let job_id = "agent-pr399-rel-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let body = vec![0x5a_u8; 64]; // exactly the per-job cap
+    let digest = sha256_of(&body);
+    let tmp = h.cas_dir.join("tmp");
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555)).expect("chmod tmp ro");
+
+    let fail_seq = client.seq;
+    let failed = client.put_object(&digest, CasObjectKind::Blob, &body);
+    failed.assert_refused(Refusal::Unavailable, fail_seq);
+
+    // Restore the write bit; the handler's error path must already have
+    // returned the 64 reserved bytes to the budget.
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).expect("chmod tmp rw");
+
+    let ok_seq = client.seq;
+    let retry = client.put_object(&digest, CasObjectKind::Blob, &body);
+    assert_eq!(
+        retry.status,
+        200,
+        "retry after write-error release: {}",
+        retry.json()
+    );
+    retry.verify(&node_id(), &boot_id(), ok_seq);
+    let ack = CasObjectPutResponse::parse(&retry.body).expect("put ack");
+    assert!(
+        ack.stored,
+        "retry must store the object after budget release"
+    );
+    assert_eq!(ack.bytes, 64);
+}
+
+/// (c) Fencing the lease (two sweep beats -> epoch rollover) makes the dead
+/// epoch's PUT/checkpoint refuse with `lease_fenced` and clears its staging;
+/// after the regrant at epoch E1+2 the full lowered cap is available again and
+/// a cap-sized PUT commits.
+#[test]
+#[allow(clippy::too_many_lines)] // one fence/rollover scenario, ordered beat by beat
+fn pr399_staging_fence_clears_and_epoch_rollover_restores_cap() {
+    let limits = StagingLimits::with_limits(2_000, 1 << 30, 60_000);
+    let (schema, owner, h) = setup_with_staging("pr399_fence_rollover", limits);
+    let node = signer();
+    let (spec_sha, mut seq) = enroll_and_beat_agent(
+        &owner,
+        &h,
+        &node,
+        &v("node_pubkey_b64u"),
+        "node-pr399-fence",
+    );
+    let job_id = "agent-pr399-fence-01";
+    let epoch1 = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    assert_eq!(epoch1, 1, "first grant starts at lease epoch 1");
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch: epoch1,
+        seq,
+    };
+
+    // A complete small closure uploaded under epoch 1: 400-byte blob plus
+    // its tree and snapshot (all count against the 2000-byte per-job cap).
+    let blob = deterministic_large_blob(400);
+    let blob_digest = sha256_of(&blob);
+    let blob_reply = client.put_object(&blob_digest, CasObjectKind::Blob, &blob);
+    assert_eq!(blob_reply.status, 200, "blob: {}", blob_reply.json());
+    blob_reply.verify(&node_id(), &boot_id(), client.seq - 1);
+    assert!(
+        CasObjectPutResponse::parse(&blob_reply.body)
+            .unwrap()
+            .stored
+    );
+
+    let (_local_scratch, local) = Scratch::open_store("pr399-fence-client");
+    let built = build_snapshot(
+        &local,
+        vec![TreeEntry::file(b"a.bin".to_vec(), &blob_digest, 400)],
+        "fence rollover",
+    );
+    let tree_reply = client.put_object(&built.tree_digest, CasObjectKind::Tree, &built.tree_bytes);
+    assert_eq!(tree_reply.status, 200, "tree: {}", tree_reply.json());
+    let snap_reply = client.put_object(
+        &built.snap_digest,
+        CasObjectKind::Snapshot,
+        &built.snap_bytes,
+    );
+    assert_eq!(snap_reply.status, 200, "snapshot: {}", snap_reply.json());
+
+    // Fence twice: epoch 1 -> 2 and the job is requeued.
+    fence_job_twice(&schema, &owner, job_id);
+
+    // The dead epoch's PUT is refused at authorization; the terminal-clear
+    // arm drops the epoch-1 staging (blob+tree+snap reservations).
+    let stale_body = vec![0x11_u8; 1_500];
+    let stale_digest = sha256_of(&stale_body);
+    let put_seq = client.seq;
+    let fenced_put = client.put_object(&stale_digest, CasObjectKind::Blob, &stale_body);
+    fenced_put.assert_refused(Refusal::LeaseFenced, put_seq);
+
+    // The checkpoint reaches the ledger (its closure is fully present) and
+    // is refused fenced; the second terminal-clear arm runs as well.
+    let (ckpt_seq, fenced_ckpt) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch1,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": "evt-fence-1",
+        "idempotency_key": "idem-fence-1"
+    }));
+    fenced_ckpt.assert_refused(Refusal::LeaseFenced, ckpt_seq);
+
+    // The next timer beat re-grants the requeued job: epoch advances by two
+    // (fence bump 1->2, grant bump 2->3).
+    let regrant_seq = client.seq;
+    let epoch2 = regrant_agent_job(&h, &node, &spec_sha, regrant_seq, job_id);
+    assert_eq!(epoch2, epoch1 + 2, "regrant epoch must be old + 2");
+    client.seq = regrant_seq + 1;
+    client.epoch = epoch2;
+
+    // Exactly the per-job cap under the new epoch must now reserve and write:
+    // without the stale-budget release this would be 413.
+    let full_body = deterministic_large_blob(2_000);
+    let full_digest = sha256_of(&full_body);
+    let full_seq = client.seq;
+    let full_reply = client.put_object(&full_digest, CasObjectKind::Blob, &full_body);
+    assert_eq!(
+        full_reply.status,
+        200,
+        "cap-sized PUT after rollover: {}",
+        full_reply.json()
+    );
+    full_reply.verify(&node_id(), &boot_id(), full_seq);
+    let ack = CasObjectPutResponse::parse(&full_reply.body).expect("put ack");
+    assert!(
+        ack.stored,
+        "cap-sized object must be stored under the new epoch"
+    );
+    assert_eq!(ack.bytes, 2_000);
+}
+
+/// (d) After the idle TTL elapses (and after repeated 413 retries that must
+/// not extend the touch time), the expired accounting is evicted. The already
+/// uploaded blob/tree are deduped (`stored:false`) and the snapshot — whose
+/// size alone fits the cap — uploads and the checkpoint commits.
+#[test]
+#[allow(clippy::too_many_lines)] // one deterministic-clock TTL timeline, step by step
+fn pr399_staging_ttl_expiry_allows_dedup_resume_and_checkpoint() {
+    const T0: u64 = 1_700_000_000_000;
+    const TTL_MS: u64 = 60_000;
+    let blob = deterministic_large_blob(300);
+    let blob_digest = sha256_of(&blob);
+    let (_local_scratch, local) = Scratch::open_store("pr399-ttl-client");
+    let built = build_snapshot(
+        &local,
+        vec![TreeEntry::file(b"blob.txt".to_vec(), &blob_digest, 300)],
+        "ttl resume",
+    );
+    // Cap covers the initial blob + tree reservation exactly; the snapshot
+    // alone must fit after TTL eviction.
+    let cap = 300u64 + built.tree_bytes.len() as u64;
+    assert!(
+        (built.snap_bytes.len() as u64) <= cap,
+        "snapshot {} must fit cap {cap}",
+        built.snap_bytes.len()
+    );
+    let limits = StagingLimits::with_limits(cap, 1 << 30, TTL_MS);
+    let (schema, owner, h) = setup_with_staging("pr399_ttl_resume", limits);
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-pr399-ttl");
+    let job_id = "agent-pr399-ttl-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    // All CAS traffic now runs on the deterministic clock.
+    h.set_clock(T0);
+
+    let r_b1 = client.put_object_at(&blob_digest, CasObjectKind::Blob, &blob, T0);
+    assert_eq!(r_b1.status, 200, "ttl B1: {}", r_b1.json());
+    let ack_b1 = CasObjectPutResponse::parse(&r_b1.body).unwrap();
+    assert!(ack_b1.stored);
+
+    let t_tree = T0 + 1_000;
+    h.set_clock(t_tree);
+    let r_tree = client.put_object_at(
+        &built.tree_digest,
+        CasObjectKind::Tree,
+        &built.tree_bytes,
+        t_tree,
+    );
+    assert_eq!(r_tree.status, 200, "ttl tree: {}", r_tree.json());
+    assert!(CasObjectPutResponse::parse(&r_tree.body).unwrap().stored);
+
+    // The snapshot would push the cumulative reservation past the cap. Each
+    // rejected reserve must NOT refresh last_touch_ms.
+    for retry_at in [T0 + 2_000, T0 + 5_000, T0 + 9_000] {
+        h.set_clock(retry_at);
+        let seq_before = client.seq;
+        let rejected = client.put_object_at(
+            &built.snap_digest,
+            CasObjectKind::Snapshot,
+            &built.snap_bytes,
+            retry_at,
+        );
+        rejected.assert_refused(Refusal::TooLarge, seq_before);
+    }
+
+    // Past TTL since the last SUCCESSFUL touch (tree at T0+1000): eviction
+    // frees the whole entry. Re-uploading the blob/tree is a CAS dedup early
+    // return (stored:false) and does not reserve; the snapshot then reserves
+    // its own size within the cap and stores.
+    let t_expire = t_tree + TTL_MS + 1;
+    h.set_clock(t_expire);
+    let r_b1_dup = client.put_object_at(&blob_digest, CasObjectKind::Blob, &blob, t_expire);
+    assert_eq!(r_b1_dup.status, 200, "ttl B1 dup: {}", r_b1_dup.json());
+    assert!(!CasObjectPutResponse::parse(&r_b1_dup.body).unwrap().stored);
+
+    let r_tree_dup = client.put_object_at(
+        &built.tree_digest,
+        CasObjectKind::Tree,
+        &built.tree_bytes,
+        t_expire,
+    );
+    assert_eq!(
+        r_tree_dup.status,
+        200,
+        "ttl tree dup: {}",
+        r_tree_dup.json()
+    );
+    assert!(
+        !CasObjectPutResponse::parse(&r_tree_dup.body)
+            .unwrap()
+            .stored
+    );
+
+    let snap_seq = client.seq;
+    let r_snap = client.put_object_at(
+        &built.snap_digest,
+        CasObjectKind::Snapshot,
+        &built.snap_bytes,
+        t_expire,
+    );
+    assert_eq!(
+        r_snap.status,
+        200,
+        "ttl snapshot after expiry: {}",
+        r_snap.json()
+    );
+    r_snap.verify(&node_id(), &boot_id(), snap_seq);
+    assert!(CasObjectPutResponse::parse(&r_snap.body).unwrap().stored);
+
+    // The checkpoint now validates its full closure and commits.
+    let (ckpt_seq, ckpt) = client.post_checkpoint_at(
+        &json!({
+            "lease_epoch": epoch,
+            "turn_seq": 1,
+            "snapshot": built.snap_digest.to_string(),
+            "source_event_id": "evt-ttl-1",
+            "idempotency_key": "idem-ttl-1"
+        }),
+        t_expire,
+    );
+    assert_eq!(ckpt.status, 200, "ttl checkpoint: {}", ckpt.json());
+    ckpt.verify(&node_id(), &boot_id(), ckpt_seq);
+    let resp: CheckpointResponse = serde_json::from_slice(&ckpt.body).expect("checkpoint ack");
+    assert!(
+        !resp.dedup,
+        "first checkpoint for this key must not be dedup"
+    );
+    assert_eq!(resp.turn_seq, 1);
+    assert_eq!(resp.tree_digest, built.tree_digest.to_string());
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one("select count(*) from spawn_remote_checkpoints", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1, "exactly one durable checkpoint row");
+}
+
+// --- PR#399 R2 author regression suite: the six Codex High-CR P1 blockers
+// (streaming index verify/self-heal, GC pinning is covered in spawn-host
+// d6_workspace, generation-scoped budgets, auth-first depth cap/memo,
+// job-scoped authz, checkpoint idempotency) plus strict GET parity. ---
+
+/// Builds a node signer from a deterministic seed with the shared fixture
+/// boot id. Distinct seeds derive distinct 64-hex node ids; `spawn_node_state`
+/// has no unique constraint on `boot_id`, so several test nodes may share it.
+fn r2_node_signer(seed: &[u8; 32]) -> NodeSigner {
+    NodeSigner::new(
+        SigningKey::from_seed(seed).expect("signing key"),
+        &boot_id(),
+    )
+    .expect("node signer")
+}
+
+/// Enrolls an extra node with its own key seed and enrollment-token seed,
+/// then sends the seq-1 boot heartbeat. Returns the capability spec SHA;
+/// the caller's first job-grant beat must use seq 2 (enroll consumed 0,
+/// the boot beat consumed 1).
+fn enroll_r2_node(
+    owner: &PostgresStore,
+    h: &Harness,
+    signer: &NodeSigner,
+    name: &str,
+    token_seed: [u8; 32],
+) -> String {
+    let pub_b64u = signer.key.public_key().to_b64u();
+    let tok = EnrollToken::new(token_seed, &primary_key().public_key());
+    let tok_sha = codec::sha256(tok.as_str().as_bytes());
+    owner
+        .node_enroll_token(name, None, &tok_sha, 600_000)
+        .expect("enroll token");
+    let spec_bytes = wire_json::to_vec(&agent_spec_json(name));
+    let spec_sha = codec::sha256_hex(&spec_bytes);
+    let mut enroll_body = format!(
+        "{{\"v\":1,\"token\":\"{}\",\"pubkey\":\"{pub_b64u}\",\"spec\":",
+        tok.as_str()
+    )
+    .into_bytes();
+    enroll_body.extend_from_slice(&spec_bytes);
+    enroll_body.push(b'}');
+    let enr = h.post(signer, "/node/v1/enroll", 0, &enroll_body);
+    assert_eq!(enr.status, 200, "enroll {name}: {}", enr.json());
+    enr.verify(&signer.node_id, &signer.boot_id, 0);
+
+    let beat_bytes = wire_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "state": "idle",
+        "spec_sha256": spec_sha,
+        "capacities": {
+            SANDBOX_POOL: {"free": 4, "total": 4},
+            "agent_claude": {"free": 2, "total": 2}
+        },
+        "tmpfs_budget_mb": {"free": 65_536, "total": 65_536},
+        "edge": "boot"
+    }));
+    let beat_reply = h.post(signer, "/node/v1/heartbeat", 1, &beat_bytes);
+    assert_eq!(
+        beat_reply.status,
+        200,
+        "boot beat {name}: {}",
+        beat_reply.json()
+    );
+    beat_reply.verify(&signer.node_id, &signer.boot_id, 1);
+    spec_sha
+}
+
+/// Like [`grant_agent_job`], but merges `extra` keys into the job's `spec`
+/// JSON (used for the top-level `recovered_from_job_id` recovery grant that
+/// drives the SQL parent-root UNION branches).
+fn grant_r2_job_with_spec_extra(
+    owner: &PostgresStore,
+    h: &Harness,
+    signer: &NodeSigner,
+    spec_sha: &str,
+    seq: &mut u64,
+    job_id: &str,
+    extra: &Value,
+) -> u64 {
+    let mut spec_json = json!({
+        "timeout_s": 3600,
+        "attendance": "unattended",
+        "inputs": {
+            "engine": "claude",
+            "terminal": job_id,
+            "workspace": {"repo": "spawn", "base": RUNTIME2_BASE},
+            "prompt_mode": "oneshot",
+            "initial_prompt": "run test task",
+            "model": "claude-opus-5-5",
+            "turn_timeout_s": 900
+        },
+        "env": {"LANG": "C.UTF-8"},
+        "requires": {}
+    });
+    if let (Some(obj), Some(add)) = (spec_json.as_object_mut(), extra.as_object()) {
+        for (key, value) in add {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+    let spec = RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: spec_json,
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            (SANDBOX_POOL.to_string(), 1),
+            ("agent_claude".to_string(), 1),
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some(RUNTIME2_BASE.to_string()),
+        attended_on: None,
+        max_attempts: Some(2),
+        queue_wait_ms: Some(60_000),
+    };
+    owner.remote_job_enqueue(&spec).expect("enqueue agent");
+
+    let beat_bytes = wire_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "state": "idle",
+        "spec_sha256": spec_sha,
+        "capacities": {
+            SANDBOX_POOL: {"free": 4, "total": 4},
+            "agent_claude": {"free": 2, "total": 2}
+        },
+        "tmpfs_budget_mb": {"free": 65_536, "total": 65_536},
+        "edge": "timer"
+    }));
+    let s = *seq;
+    *seq += 1;
+    let reply = h.post(signer, "/node/v1/heartbeat", s, &beat_bytes);
+    assert_eq!(reply.status, 200, "grant beat: {}", reply.json());
+    reply.verify(&signer.node_id, &signer.boot_id, s);
+    let ack = Ack::parse(&reply.body).expect("parse beat ack");
+    assert_eq!(ack.grants.len(), 1, "expected 1 grant: {}", reply.json());
+    let (_, grant) = ack.grants[0]
+        .open(&primary_key().public_key(), &signer.node_id, now_ms())
+        .expect("open signed grant");
+    assert_eq!(grant.job_id, job_id);
+    grant.lease_epoch
+}
+
+/// One object to publish through the authenticated node client: digest,
+/// wire kind and the exact canonical bytes produced by the local builder.
+type PublishObject = (Digest, CasObjectKind, Vec<u8>);
+
+/// Builds a 0-based edge-depth chain in a PRIVATE local store and returns the
+/// root snapshot digest together with every object that must be published via
+/// the authenticated client. Edge convention matches frozen
+/// `thinkseek/spawn-node@5a578ace` (`materialize.go`): the snapshot root tree
+/// is at depth 0 and each nested directory entry adds one edge, so `edges`
+/// wrapper dirs put the leaf tree at depth `edges` — 128 accepted, 129
+/// rejected. Building privately and publishing through the client is required
+/// by the R3 provenance gate: a direct write into the gateway CAS handle is
+/// invisible to `JobGrants` and would be refused as unauthorized before the
+/// depth rule is exercised.
+fn build_edge_chain_plan(edges: u32, tag: &str) -> (Digest, Vec<PublishObject>) {
+    let (_scratch, local) = Scratch::open_store(&format!("edge-{tag}-{edges}"));
+    let leaf_payload = b"deep-leaf-payload";
+    let leaf_digest = local.put_bytes(NS_BLOB, leaf_payload).expect("leaf blob");
+    let leaf_tree = Tree::from_entries(vec![TreeEntry::file(
+        b"leaf.txt".to_vec(),
+        &leaf_digest,
+        leaf_payload.len() as u64,
+    )])
+    .expect("leaf tree");
+    let leaf_tree_bytes = leaf_tree.encode().expect("encode leaf tree");
+    let leaf_tree_digest = local.put_tree(&leaf_tree).expect("put leaf tree");
+    let mut plan: Vec<PublishObject> = vec![
+        (leaf_digest, CasObjectKind::Blob, leaf_payload.to_vec()),
+        (
+            leaf_tree_digest.clone(),
+            CasObjectKind::Tree,
+            leaf_tree_bytes,
+        ),
+    ];
+    let mut root_digest = leaf_tree_digest;
+    for level in 0..edges {
+        let tree = Tree::from_entries(vec![TreeEntry::dir(
+            format!("d{level:03}").into_bytes(),
+            &root_digest,
+        )])
+        .expect("wrapper tree");
+        let tree_bytes = tree.encode().expect("encode wrapper");
+        let tree_digest = local.put_tree(&tree).expect("put wrapper tree");
+        plan.push((tree_digest.clone(), CasObjectKind::Tree, tree_bytes));
+        root_digest = tree_digest;
+    }
+    let snap = Snapshot {
+        tree: root_digest,
+        parents: Vec::new(),
+        commit_body: b"r3 edge depth chain\n".to_vec(),
+    };
+    let snap_bytes = snap.encode().expect("encode snap");
+    let snap_digest = local
+        .put_merkle_snapshot(&snap)
+        .expect("put depth snapshot");
+    plan.push((snap_digest.clone(), CasObjectKind::Snapshot, snap_bytes));
+    (snap_digest, plan)
+}
+
+/// Publishes a plan's objects through the golden-fixture client and asserts
+/// each PUT is a signature-verified 200.
+fn publish_golden_plan(client: &mut NodeClient<'_>, plan: &[PublishObject]) {
+    for (digest, kind, bytes) in plan {
+        let seq = client.seq;
+        let reply = client.put_object(digest, *kind, bytes);
+        assert_eq!(
+            reply.status,
+            200,
+            "publish {kind:?} {digest}: {}",
+            reply.json()
+        );
+        reply.verify(&node_id(), &boot_id(), seq);
+    }
+}
+
+/// Builds the R3 diamond DAG with the same geometry as the gateway unit probe
+/// `diamond_chain`: a shared subtree of `height` `h*` wrappers above a leaf
+/// tree (memoized height `height`); a deep branch of `deep_wrappers` `k*`
+/// wrappers reaching that same shared root; and a root tree whose shallow
+/// `shared` branch is walked first (memoizing T at depth 1) followed by the
+/// deep merge that revisits T at depth `1 + deep_wrappers`. Returns the
+/// snapshot digest and the full publish plan (leaf blob, every tree, snap).
+fn build_diamond_plan(height: u32, deep_wrappers: u32, tag: &str) -> (Digest, Vec<PublishObject>) {
+    let (_scratch, local) = Scratch::open_store(&format!("diamond-{tag}-{height}-{deep_wrappers}"));
+    let leaf_payload = b"diamond-leaf";
+    let leaf_digest = local.put_bytes(NS_BLOB, leaf_payload).expect("leaf");
+    let leaf_tree = Tree::from_entries(vec![TreeEntry::file(
+        b"leaf.txt".to_vec(),
+        &leaf_digest,
+        leaf_payload.len() as u64,
+    )])
+    .expect("leaf tree");
+    let leaf_tree_bytes = leaf_tree.encode().expect("encode leaf tree");
+    let leaf_tree_digest = local.put_tree(&leaf_tree).expect("put leaf tree");
+    let mut plan: Vec<PublishObject> = vec![
+        (leaf_digest, CasObjectKind::Blob, leaf_payload.to_vec()),
+        (
+            leaf_tree_digest.clone(),
+            CasObjectKind::Tree,
+            leaf_tree_bytes,
+        ),
+    ];
+    let mut shared = leaf_tree_digest;
+    for level in 0..height {
+        let tree = Tree::from_entries(vec![TreeEntry::dir(
+            format!("h{level:03}").into_bytes(),
+            &shared,
+        )])
+        .expect("shared dir");
+        let bytes = tree.encode().expect("encode h tree");
+        let digest = local.put_tree(&tree).expect("put h tree");
+        plan.push((digest.clone(), CasObjectKind::Tree, bytes));
+        shared = digest;
+    }
+    let mut deep_root = shared.clone();
+    for level in 0..deep_wrappers {
+        let tree = Tree::from_entries(vec![TreeEntry::dir(
+            format!("k{level:03}").into_bytes(),
+            &deep_root,
+        )])
+        .expect("deep dir");
+        let bytes = tree.encode().expect("encode k tree");
+        let digest = local.put_tree(&tree).expect("put k tree");
+        plan.push((digest.clone(), CasObjectKind::Tree, bytes));
+        deep_root = digest;
+    }
+    let root = Tree::from_entries(vec![
+        TreeEntry::dir(b"shallow".to_vec(), &shared),
+        TreeEntry::dir(b"deep".to_vec(), &deep_root),
+    ])
+    .expect("diamond root");
+    let root_bytes = root.encode().expect("encode diamond root");
+    let root_digest = local.put_tree(&root).expect("put diamond root");
+    plan.push((root_digest.clone(), CasObjectKind::Tree, root_bytes));
+    let snap = Snapshot {
+        tree: root_digest,
+        parents: Vec::new(),
+        commit_body: b"r3 diamond\n".to_vec(),
+    };
+    let snap_bytes = snap.encode().expect("encode diamond snap");
+    let snap_digest = local
+        .put_merkle_snapshot(&snap)
+        .expect("put diamond snapshot");
+    plan.push((snap_digest.clone(), CasObjectKind::Snapshot, snap_bytes));
+    (snap_digest, plan)
+}
+
+/// Asserts a signed error reply produced for a non-golden signer: exact HTTP
+/// status and wire error, with the primary response signature verifying the
+/// caller's own `(node_id, boot_id, seq)` request id.
+fn assert_r2_refusal(reply: &Reply, signer: &NodeSigner, seq: u64, refusal: Refusal) {
+    assert_eq!(
+        (
+            reply.status,
+            reply.json()["error"].as_str().unwrap_or_default()
+        ),
+        (refusal.status(), refusal.error()),
+        "expected {:?} on {}",
+        refusal,
+        String::from_utf8_lossy(&reply.body)
+    );
+    reply.verify(&signer.node_id, &signer.boot_id, seq);
+}
+
+/// P1 #1 E2E: a chunk-index PUT is fully verified before reserve. Garbage
+/// and length-lie indexes get 400 and leave the good stored index intact; a
+/// corrupt read-only stored index is repaired by a validated re-PUT (atomic
+/// rename over the 0444 inode); kind-less GET then serves the exact raw index
+/// and chunks reconstruct the file; re-corruption makes the checkpoint fail
+/// 400 with zero durable checkpoint rows.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r2_chunk_index_verify_repair_and_checkpoint_reject() {
+    let (schema, owner, h) = setup("pr399_r2_idx_repair");
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r2-repair");
+    let job_id = "agent-r2-repair-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let (_local_scratch, local) = Scratch::open_store("r2-repair-client");
+    let payload = deterministic_large_blob(4_718_592);
+    let stored = local
+        .put_blob(NS_BLOB, &mut payload.as_slice())
+        .expect("local chunked put");
+    assert!(stored.chunked);
+    let f_digest = stored.digest;
+    let raw_idx = local.read_chunk_index_bytes(&f_digest).expect("raw index");
+    let good_idx = ChunkIndex::decode(&raw_idx).expect("decoded index");
+
+    for chunk in &good_idx.chunks {
+        let cbytes = local.read(&chunk.id).expect("chunk bytes");
+        let put_c = client.put_object(&chunk.id, CasObjectKind::Chunk, &cbytes);
+        assert_eq!(put_c.status, 200, "chunk PUT: {}", put_c.json());
+        put_c.verify(&node_id(), &boot_id(), client.seq - 1);
+        assert!(CasObjectPutResponse::parse(&put_c.body).unwrap().stored);
+    }
+    let put_idx = client.put_object(&f_digest, CasObjectKind::ChunkIndex, &raw_idx);
+    assert_eq!(put_idx.status, 200, "good index PUT: {}", put_idx.json());
+    assert!(CasObjectPutResponse::parse(&put_idx.body).unwrap().stored);
+
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("gateway CAS handle");
+    let index_path = gw_cas.chunk_index_path(&f_digest);
+    assert!(index_path.is_file(), "index published at {index_path:?}");
+
+    // (a) Undecodable index body -> 400 before any write; no index path.
+    let garbage = b"not a spawn-chunks-v1 index";
+    let garbage_digest = sha256_of(garbage);
+    let garbage_seq = client.seq;
+    let garbage_put = client.put_object(&garbage_digest, CasObjectKind::ChunkIndex, garbage);
+    garbage_put.assert_refused(Refusal::BadRequest, garbage_seq);
+    assert!(
+        !gw_cas.chunk_index_path(&garbage_digest).exists(),
+        "rejected index PUT must leave no index file"
+    );
+
+    // (b) Decodable but lying index -> full verification fails -> 400;
+    // the previously stored good index still verifies. A one-sided length
+    // bump cannot be canonical-encoded (the encoder enforces per-chunk bounds
+    // and the length sum), so shift one declared byte from chunk 0 (which is
+    // exactly CHUNK_MAX) to chunk 1: the wire bytes decode and sum-check, but
+    // chunk 0's declared length no longer matches the stored chunk object.
+    let mut lying_idx = good_idx.clone();
+    assert!(
+        lying_idx.chunks.len() >= 2,
+        "4.5 MiB payload must chunk into >= 2"
+    );
+    lying_idx.chunks[0].len -= 1;
+    lying_idx.chunks[1].len += 1;
+    let lying_raw = lying_idx.encode().expect("encode lying index");
+    let lie_seq = client.seq;
+    let lie_put = client.put_object(&f_digest, CasObjectKind::ChunkIndex, &lying_raw);
+    lie_put.assert_refused(Refusal::BadRequest, lie_seq);
+    assert!(
+        gw_cas.verify_stored_chunk_index(&f_digest).is_ok(),
+        "the good stored index must survive a rejected replacement"
+    );
+
+    // (c) Corrupt the stored index in place and restore mode 0444 exactly
+    // like the production writer's read-only object mode.
+    let mut perms = std::fs::metadata(&index_path)
+        .expect("index meta")
+        .permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&index_path, perms).expect("chmod index rw");
+    std::fs::write(&index_path, b"torn-corrupt-index-bytes").expect("corrupt index");
+    let mut perms = std::fs::metadata(&index_path)
+        .expect("index meta")
+        .permissions();
+    perms.set_mode(0o444);
+    std::fs::set_permissions(&index_path, perms).expect("restore 0444");
+    assert!(gw_cas.verify_stored_chunk_index(&f_digest).is_err());
+
+    let have_corrupt = client.post_have(&[f_digest.to_string()]);
+    assert!(have_corrupt.have.is_empty());
+    assert_eq!(have_corrupt.missing, vec![f_digest.to_string()]);
+
+    // (d) Re-PUT the validated good index: the corrupt stored index is not a
+    // true duplicate, so the handler reserves and atomically renames the
+    // repaired index over the read-only inode; stored:true.
+    let repair_seq = client.seq;
+    let repair_put = client.put_object(&f_digest, CasObjectKind::ChunkIndex, &raw_idx);
+    assert_eq!(repair_put.status, 200, "repair PUT: {}", repair_put.json());
+    repair_put.verify(&node_id(), &boot_id(), repair_seq);
+    let repair_ack = CasObjectPutResponse::parse(&repair_put.body).expect("repair ack");
+    assert!(
+        repair_ack.stored,
+        "corrupt index must be repaired as newly stored"
+    );
+
+    let have_repaired = client.post_have(&[f_digest.to_string()]);
+    assert_eq!(have_repaired.have, vec![f_digest.to_string()]);
+
+    // Kind-less GET serves the exact canonical index bytes (200 is raw
+    // unsigned octet-stream, so no Reply::verify on it).
+    let get_idx = client.get_object(&f_digest);
+    assert_eq!(
+        get_idx.status,
+        200,
+        "repaired index GET: {}",
+        String::from_utf8_lossy(&get_idx.body)
+    );
+    assert_eq!(get_idx.body, raw_idx);
+    verify_chunked_download(&mut client, &f_digest, &raw_idx, &payload);
+
+    // (e) Re-corrupt the index; a checkpoint whose closure references the
+    // chunked file must fail closure verification with 400 and write no row.
+    let mut perms = std::fs::metadata(&index_path)
+        .expect("index meta")
+        .permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&index_path, perms).expect("chmod index rw again");
+    std::fs::write(&index_path, b"torn-corrupt-index-bytes-2").expect("re-corrupt index");
+    let mut perms = std::fs::metadata(&index_path)
+        .expect("index meta")
+        .permissions();
+    perms.set_mode(0o444);
+    std::fs::set_permissions(&index_path, perms).expect("restore 0444 again");
+
+    let built = build_snapshot(
+        &local,
+        vec![TreeEntry::file(
+            b"weights.bin".to_vec(),
+            &f_digest,
+            payload.len() as u64,
+        )],
+        "repair reject checkpoint",
+    );
+    assert_eq!(
+        client
+            .put_object(&built.tree_digest, CasObjectKind::Tree, &built.tree_bytes)
+            .status,
+        200
+    );
+    assert_eq!(
+        client
+            .put_object(
+                &built.snap_digest,
+                CasObjectKind::Snapshot,
+                &built.snap_bytes
+            )
+            .status,
+        200
+    );
+    let (ckpt_seq, ckpt) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": "evt-r2-repair-bad",
+        "idempotency_key": "idem-r2-repair-bad"
+    }));
+    ckpt.assert_refused(Refusal::BadRequest, ckpt_seq);
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 0, "failed closure checkpoint must not persist");
+}
+
+/// P1 #4 / R3 F4 E2E: checkpoint authorization runs before any CAS walk (a
+/// stranger gets a signed 401 `unknown_node` even for a nonexistent
+/// snapshot); the 0-based edge-depth cap is enforced over HTTP with the
+/// frozen spawn-node convention (129 directory edges -> 400, exactly 128 ->
+/// 200); and one tree with two File entries sharing one digest and identical
+/// size verifies through the size memo and commits. Every graph object is
+/// published through the authenticated client so the R3 provenance gate
+/// authorizes the chain instead of rejecting it for missing grants.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r2_checkpoint_auth_first_depth_cap_and_memo() {
+    let (schema, owner, h) = setup("pr399_r2_depth_auth");
+    // The 128- and 129-edge boundary chains publish roughly 260 artifact
+    // objects inside one 10 s pacing window, above the default 200
+    // artifact tokens. Pacing itself stays covered by the limits unit
+    // tests and the fixtures/ledger 429 E2E tests (each with its own
+    // default-rate harness); relax only this depth-parity workload.
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let job_id = "agent-r2-depth-01";
+
+    // (a) Unenrolled stranger: the named snapshot does not exist, but auth
+    // is first and returns 401 unknown_node without a closure walk.
+    let stranger = common::stranger();
+    let stranger_seq = 1u64; // non-enroll verbs must carry seq != 0
+    let stranger_body = wire_json::to_vec(&json!({
+        "lease_epoch": 1,
+        "turn_seq": 1,
+        "snapshot": format!("sha256:{}", "00".repeat(32)),
+        "source_event_id": "evt-r2-stranger",
+        "idempotency_key": "idem-r2-stranger"
+    }));
+    let stranger_reply = h.post(
+        &stranger,
+        &format!("/node/v1/jobs/{job_id}/checkpoint"),
+        stranger_seq,
+        &stranger_body,
+    );
+    assert_r2_refusal(
+        &stranger_reply,
+        &stranger,
+        stranger_seq,
+        Refusal::UnknownNode,
+    );
+
+    // Golden enrolled node owns the job.
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r2-depth");
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+    // (b) A chain of 129 directory edges exceeds MAX_TREE_DEPTH (root tree
+    // at depth 0; the leaf tree is reached at depth 129) -> the closure walk
+    // returns signed 400 before the ledger. All objects are client-published,
+    // so the refusal is the depth rule, not the provenance gate.
+    let (snap129, plan129) = build_edge_chain_plan(129, "r2-129");
+    publish_golden_plan(&mut client, &plan129);
+    let (seq129, r129) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": snap129.to_string(),
+        "source_event_id": "evt-r2-depth-129",
+        "idempotency_key": "idem-r2-depth-129"
+    }));
+    r129.assert_refused(Refusal::BadRequest, seq129);
+
+    // (c) A chain of exactly 128 directory edges is at the bound -> 200 and
+    // durable. Most tree digests overlap with the 129 chain above and hit
+    // the clean dedup path; the 128-root snapshot is the new object.
+    let (snap128, plan128) = build_edge_chain_plan(128, "r2-128");
+    publish_golden_plan(&mut client, &plan128);
+    let (seq128, r128) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": snap128.to_string(),
+        "source_event_id": "evt-r2-depth-128",
+        "idempotency_key": "idem-r2-depth-128"
+    }));
+    assert_eq!(r128.status, 200, "depth-128 checkpoint: {}", r128.json());
+    r128.verify(&node_id(), &boot_id(), seq128);
+    let resp128: CheckpointResponse = serde_json::from_slice(&r128.body).expect("ckpt ack");
+    assert!(!resp128.dedup);
+
+    // (d) Two File entries naming one blob with the same size: the shared
+    // verified-size memo must accept the duplicate rather than conflict. The
+    // graph is built in a private store and published through the client.
+    let (_memo_scratch, memo_local) = Scratch::open_store("r2-memo");
+    let shared = b"memo-shared-blob";
+    let shared_digest = memo_local.put_bytes(NS_BLOB, shared).expect("shared blob");
+    let memo_tree = Tree::from_entries(vec![
+        TreeEntry::file(b"a.txt".to_vec(), &shared_digest, shared.len() as u64),
+        TreeEntry::file(b"b.txt".to_vec(), &shared_digest, shared.len() as u64),
+    ])
+    .expect("memo tree");
+    let memo_tree_bytes = memo_tree.encode().expect("encode memo tree");
+    let memo_tree_digest = memo_local.put_tree(&memo_tree).expect("put memo tree");
+    let memo_snap = Snapshot {
+        tree: memo_tree_digest.clone(),
+        parents: Vec::new(),
+        commit_body: b"memo duplicate\n".to_vec(),
+    };
+    let memo_snap_bytes = memo_snap.encode().expect("encode memo snap");
+    let memo_snap_digest = memo_local
+        .put_merkle_snapshot(&memo_snap)
+        .expect("put memo snapshot");
+    let memo_plan: Vec<PublishObject> = vec![
+        (shared_digest, CasObjectKind::Blob, shared.to_vec()),
+        (memo_tree_digest, CasObjectKind::Tree, memo_tree_bytes),
+        (
+            memo_snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            memo_snap_bytes,
+        ),
+    ];
+    publish_golden_plan(&mut client, &memo_plan);
+    let (seq_memo, r_memo) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 2,
+        "snapshot": memo_snap_digest.to_string(),
+        "source_event_id": "evt-r2-memo",
+        "idempotency_key": "idem-r2-memo"
+    }));
+    assert_eq!(
+        r_memo.status,
+        200,
+        "duplicate-digest memo checkpoint: {}",
+        r_memo.json()
+    );
+    r_memo.verify(&node_id(), &boot_id(), seq_memo);
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        rows, 2,
+        "depth-128 and memo checkpoints commit; depth-129 was rejected"
+    );
+}
+
+/// P1 #5 E2E: job-scoped CAS authorization across three nodes. A owns job A
+/// and uploads a secret blob, a 4.5 MiB chunked file (index + chunks), a
+/// bundle and a tail, then commits a checkpoint carrying all five digest
+/// columns. B owns an unrelated job: every A digest is missing from `have`
+/// and a GET of A's secret is a signed 404 `not_found` verified with B's
+/// identity, while B's own PUT/have/GET round-trips. C owns a job whose spec
+/// carries top-level `recovered_from_job_id = A`: the SQL parent UNION
+/// branches grant A's checkpoint roots and the gateway expands the closures,
+/// so C sees and fetches every A object — including the raw chunk index and
+/// all chunks — and reconstructs the 4.5 MiB file byte-for-byte.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r2_job_scoped_cas_authz_three_nodes() {
+    let (_schema, owner, h) = setup("pr399_r2_authz3");
+    let job_a = "agent-r2-authz-a";
+    let job_b = "agent-r2-authz-b";
+    let job_c = "agent-r2-authz-c";
+
+    // ---- Node A (golden fixture key): producer + checkpoint owner ----
+    let node_a = signer();
+    let (spec_a, mut seq_a) = enroll_and_beat_agent(
+        &owner,
+        &h,
+        &node_a,
+        &v("node_pubkey_b64u"),
+        "node-r2-authz-a",
+    );
+    let epoch_a = grant_agent_job(&owner, &h, &node_a, &spec_a, &mut seq_a, job_a);
+    let mut client_a = NodeClient {
+        h: &h,
+        signer: &node_a,
+        job_id: job_a,
+        epoch: epoch_a,
+        seq: seq_a,
+    };
+
+    let (_local_scratch_a, local_a) = Scratch::open_store("r2-authz-a");
+    let secret = b"top-secret-cross-node-payload";
+    let secret_digest = sha256_of(secret);
+    let secret_put = client_a.put_object(&secret_digest, CasObjectKind::Blob, secret);
+    assert_eq!(
+        secret_put.status,
+        200,
+        "A secret PUT: {}",
+        secret_put.json()
+    );
+    secret_put.verify(&node_id(), &boot_id(), client_a.seq - 1);
+
+    let (f_digest, f_size) = upload_and_verify_chunked_blob(&mut client_a, &local_a);
+    let f_payload = deterministic_large_blob(4_718_592);
+    let raw_f_idx = local_a
+        .read_chunk_index_bytes(&f_digest)
+        .expect("A raw F index");
+    let f_idx = ChunkIndex::decode(&raw_f_idx).expect("F index");
+
+    let bundle = b"recovery-context-bundle-bytes";
+    let bundle_digest = sha256_of(bundle);
+    let tail = b"redacted-transcript-tail-bytes";
+    let tail_digest = sha256_of(tail);
+    for (digest, bytes) in [
+        (&bundle_digest, bundle.as_slice()),
+        (&tail_digest, tail.as_slice()),
+    ] {
+        let reply = client_a.put_object(digest, CasObjectKind::Blob, bytes);
+        assert_eq!(reply.status, 200, "A extra blob PUT: {}", reply.json());
+        reply.verify(&node_id(), &boot_id(), client_a.seq - 1);
+    }
+
+    let built_a = build_snapshot(
+        &local_a,
+        vec![
+            TreeEntry::file(b"secret.txt".to_vec(), &secret_digest, secret.len() as u64),
+            TreeEntry::file(b"weights.bin".to_vec(), &f_digest, f_size),
+        ],
+        "authz A checkpoint",
+    );
+    assert_eq!(
+        client_a
+            .put_object(
+                &built_a.tree_digest,
+                CasObjectKind::Tree,
+                &built_a.tree_bytes
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        client_a
+            .put_object(
+                &built_a.snap_digest,
+                CasObjectKind::Snapshot,
+                &built_a.snap_bytes
+            )
+            .status,
+        200
+    );
+    let (ckpt_a_seq, ckpt_a) = client_a.post_checkpoint(&json!({
+        "lease_epoch": epoch_a,
+        "turn_seq": 1,
+        "snapshot": built_a.snap_digest.to_string(),
+        "source_event_id": "evt-r2-authz-a-1",
+        "idempotency_key": "idem-r2-authz-a-1",
+        "context_bundle_digest": bundle_digest.to_string(),
+        "transcript_tail_digest": tail_digest.to_string(),
+        "native_session_id": "sess-r2-authz-a",
+        "summary": "three-node authz fixture",
+        "delta_bytes": 4_718_592u64,
+        "reason": "periodic"
+    }));
+    assert_eq!(ckpt_a.status, 200, "A checkpoint: {}", ckpt_a.json());
+    ckpt_a.verify(&node_id(), &boot_id(), ckpt_a_seq);
+    let resp_a: CheckpointResponse = serde_json::from_slice(&ckpt_a.body).expect("A ckpt ack");
+    assert!(!resp_a.dedup);
+
+    // Every digest in A's graph that B/C might ask for.
+    let a_digests: Vec<String> = std::iter::once(secret_digest.to_string())
+        .chain(std::iter::once(f_digest.to_string()))
+        .chain(f_idx.chunks.iter().map(|chunk| chunk.id.to_string()))
+        .chain(std::iter::once(bundle_digest.to_string()))
+        .chain(std::iter::once(tail_digest.to_string()))
+        .collect();
+
+    // ---- Node B: own job, no grant into A's graph ----
+    let node_b = r2_node_signer(&[0x11; 32]);
+    let spec_b = enroll_r2_node(&owner, &h, &node_b, "node-r2-authz-b", [0x45; 32]);
+    let mut seq_b = 2u64;
+    let epoch_b = grant_agent_job(&owner, &h, &node_b, &spec_b, &mut seq_b, job_b);
+    let mut client_b = NodeClient {
+        h: &h,
+        signer: &node_b,
+        job_id: job_b,
+        epoch: epoch_b,
+        seq: seq_b,
+    };
+
+    let have_b = client_b.post_have(&a_digests);
+    assert!(
+        have_b.have.is_empty(),
+        "B must not see any A digest: {:?}",
+        have_b.have
+    );
+    assert_eq!(have_b.missing.len(), a_digests.len());
+
+    // GET A's secret through B's lease -> signed 404 not_found, verified as B.
+    let get_b_seq = client_b.seq;
+    let get_b_secret = client_b.get_object(&secret_digest);
+    assert_eq!(
+        get_b_secret.status,
+        404,
+        "B GET A secret must be 404: {}",
+        String::from_utf8_lossy(&get_b_secret.body)
+    );
+    assert_eq!(get_b_secret.json()["error"], "not_found");
+    get_b_secret.verify(&node_b.node_id, &node_b.boot_id, get_b_seq);
+
+    // B's own object round-trips under B's job scope.
+    let b_secret = b"b-private-object";
+    let b_digest = sha256_of(b_secret);
+    let b_put = client_b.put_object(&b_digest, CasObjectKind::Blob, b_secret);
+    assert_eq!(b_put.status, 200, "B own PUT: {}", b_put.json());
+    b_put.verify(&node_b.node_id, &node_b.boot_id, client_b.seq - 1);
+    let have_b_own = client_b.post_have(&[b_digest.to_string()]);
+    assert_eq!(have_b_own.have, vec![b_digest.to_string()]);
+    let b_get = client_b.get_object(&b_digest);
+    assert_eq!(
+        b_get.status,
+        200,
+        "B own GET: {}",
+        String::from_utf8_lossy(&b_get.body)
+    );
+    assert_eq!(b_get.body, b_secret);
+
+    // ---- Node C: recovery job naming A as the parent ----
+    let node_c = r2_node_signer(&[0x22; 32]);
+    let spec_c = enroll_r2_node(&owner, &h, &node_c, "node-r2-authz-c", [0x46; 32]);
+    let mut seq_c = 2u64;
+    let epoch_c = grant_r2_job_with_spec_extra(
+        &owner,
+        &h,
+        &node_c,
+        &spec_c,
+        &mut seq_c,
+        job_c,
+        &json!({"recovered_from_job_id": job_a}),
+    );
+    let mut client_c = NodeClient {
+        h: &h,
+        signer: &node_c,
+        job_id: job_c,
+        epoch: epoch_c,
+        seq: seq_c,
+    };
+
+    let have_c = client_c.post_have(&a_digests);
+    assert!(
+        have_c.missing.is_empty(),
+        "C must see every A digest via the parent closure: missing={:?}",
+        have_c.missing
+    );
+    let mut expected_have = a_digests.clone();
+    expected_have.sort();
+    let mut got_have = have_c.have.clone();
+    got_have.sort();
+    assert_eq!(got_have, expected_have);
+
+    // Exact-body GETs for A's small objects.
+    let c_secret = client_c.get_object(&secret_digest);
+    assert_eq!(
+        c_secret.status,
+        200,
+        "C GET secret: {}",
+        String::from_utf8_lossy(&c_secret.body)
+    );
+    assert_eq!(c_secret.body, secret);
+    let c_bundle = client_c.get_object(&bundle_digest);
+    assert_eq!(
+        c_bundle.status,
+        200,
+        "C GET bundle: {}",
+        String::from_utf8_lossy(&c_bundle.body)
+    );
+    assert_eq!(c_bundle.body, bundle);
+    let c_tail = client_c.get_object(&tail_digest);
+    assert_eq!(
+        c_tail.status,
+        200,
+        "C GET tail: {}",
+        String::from_utf8_lossy(&c_tail.body)
+    );
+    assert_eq!(c_tail.body, tail);
+
+    // The chunked logical file: raw index via kind-less GET, every chunk via
+    // C's grant, byte-for-byte reconstruction of the 4.5 MiB payload.
+    verify_chunked_download(&mut client_c, &f_digest, &raw_f_idx, &f_payload);
+}
+
+/// P1 #3 interaction E2E: an unenrolled stranger's refused `have` for the
+/// owner's job is a signature-unverified `unknown_node`, so the budget clear
+/// arm (verified-only) must not touch the owner's generation-scoped entry.
+/// The owner's 60-byte reservation survives: 50 more bytes exceed the
+/// 100-byte cap (413, no mutation) and 40 more then fits exactly (60+40=100).
+#[test]
+fn pr399_r2_unknown_stranger_cannot_clear_owner_budget() {
+    let limits = StagingLimits::with_limits(100, 1 << 30, 3_600_000);
+    let (_schema, owner, h) = setup_with_staging("pr399_r2_race_stranger", limits);
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r2-race-s");
+    let job_id = "agent-r2-race-stranger";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let body60 = vec![0x61_u8; 60];
+    let d60 = sha256_of(&body60);
+    let r60 = client.put_object(&d60, CasObjectKind::Blob, &body60);
+    assert_eq!(r60.status, 200, "owner 60B PUT: {}", r60.json());
+    r60.verify(&node_id(), &boot_id(), client.seq - 1);
+
+    // A never-enrolled stranger probes the owner's job/epoch.
+    let stranger = common::stranger();
+    let stranger_seq = 1u64;
+    let stranger_reply = h.post(
+        &stranger,
+        "/node/v1/cas/have",
+        stranger_seq,
+        &wire_json::to_vec(&json!({
+            "job_id": job_id,
+            "lease_epoch": epoch,
+            "digests": [d60.to_string()]
+        })),
+    );
+    assert_r2_refusal(
+        &stranger_reply,
+        &stranger,
+        stranger_seq,
+        Refusal::UnknownNode,
+    );
+
+    // The owner's 60-byte entry still accounts: 50 more -> 110 > 100 -> 413.
+    let body50 = vec![0x62_u8; 50];
+    let d50 = sha256_of(&body50);
+    let seq50 = client.seq;
+    let r50 = client.put_object(&d50, CasObjectKind::Blob, &body50);
+    r50.assert_refused(Refusal::TooLarge, seq50);
+
+    // The rejected reserve mutates nothing; 40 more reaches exactly the cap.
+    let body40 = vec![0x63_u8; 40];
+    let d40 = sha256_of(&body40);
+    let seq40 = client.seq;
+    let r40 = client.put_object(&d40, CasObjectKind::Blob, &body40);
+    assert_eq!(
+        r40.status,
+        200,
+        "owner 40B after rejected 50B: {}",
+        r40.json()
+    );
+    r40.verify(&node_id(), &boot_id(), seq40);
+    assert!(CasObjectPutResponse::parse(&r40.body).unwrap().stored);
+}
+
+/// P1 #3 E2E: an ENROLLED node B that does not own job A's lease calls
+/// `have` with A's job/epoch and receives a signature-verified
+/// `lease_fenced` (409). The clear arm is owner- and epoch-exact
+/// (`clear_job_owner_epoch` matches the budget entry's node id), so B's
+/// refusal cannot drop A's live accounting: A's 50B PUT is still 413
+/// (60+50>100) and A's 40B PUT then succeeds at exactly the cap.
+#[test]
+fn pr399_r2_nonowner_lease_fenced_does_not_clear_owner() {
+    let limits = StagingLimits::with_limits(100, 1 << 30, 3_600_000);
+    let (_schema, owner, h) = setup_with_staging("pr399_r2_race_nonowner", limits);
+    let job_a = "agent-r2-race-nonowner";
+    let node_a = signer();
+    let (spec_a, mut seq_a) = enroll_and_beat_agent(
+        &owner,
+        &h,
+        &node_a,
+        &v("node_pubkey_b64u"),
+        "node-r2-race-a",
+    );
+    let epoch_a = grant_agent_job(&owner, &h, &node_a, &spec_a, &mut seq_a, job_a);
+    let mut client_a = NodeClient {
+        h: &h,
+        signer: &node_a,
+        job_id: job_a,
+        epoch: epoch_a,
+        seq: seq_a,
+    };
+
+    let body60 = vec![0x71_u8; 60];
+    let d60 = sha256_of(&body60);
+    let r60 = client_a.put_object(&d60, CasObjectKind::Blob, &body60);
+    assert_eq!(r60.status, 200, "A 60B PUT: {}", r60.json());
+    r60.verify(&node_id(), &boot_id(), client_a.seq - 1);
+
+    // B is fully enrolled with a current boot beat but owns no job.
+    let node_b = r2_node_signer(&[0x11; 32]);
+    enroll_r2_node(&owner, &h, &node_b, "node-r2-race-b", [0x45; 32]);
+    // enroll consumed seq 0 and the boot beat seq 1; B's next request is 2.
+    let b_seq = 2u64;
+    let fenced = h.post(
+        &node_b,
+        "/node/v1/cas/have",
+        b_seq,
+        &wire_json::to_vec(&json!({
+            "job_id": job_a,
+            "lease_epoch": epoch_a,
+            "digests": [d60.to_string()]
+        })),
+    );
+    assert_r2_refusal(&fenced, &node_b, b_seq, Refusal::LeaseFenced);
+
+    // A's entry (node A, job A, epoch 1, 60 bytes) survives B's exact-miss clear.
+    let body50 = vec![0x72_u8; 50];
+    let d50 = sha256_of(&body50);
+    let seq50 = client_a.seq;
+    let r50 = client_a.put_object(&d50, CasObjectKind::Blob, &body50);
+    r50.assert_refused(Refusal::TooLarge, seq50);
+
+    let body40 = vec![0x73_u8; 40];
+    let d40 = sha256_of(&body40);
+    let seq40 = client_a.seq;
+    let r40 = client_a.put_object(&d40, CasObjectKind::Blob, &body40);
+    assert_eq!(
+        r40.status,
+        200,
+        "A 40B after B fenced probe: {}",
+        r40.json()
+    );
+    r40.verify(&node_id(), &boot_id(), seq40);
+}
+
+// --- PR#399 R3 author regression suite: the six mandated R3 E2E scenarios
+// (physical-chunk self-heal, cross-job checkpoint provenance, chunked
+// bundle/tail recovery, diamond depth bypass over HTTP, generation-scoped
+// budget retire/dedup, distinct 409 idempotency_conflict). ---
+
+/// Uploads an arbitrary payload as a chunked blob through the golden
+/// client and returns `(logical digest, logical size, raw index bytes)`.
+/// Unlike [`upload_and_verify_chunked_blob`] it leaves reconstruction to the
+/// caller (used by the cross-job recovery test with a second client).
+fn upload_chunked_payload(
+    client: &mut NodeClient<'_>,
+    local: &Store,
+    mut payload: &[u8],
+) -> (Digest, u64, Vec<u8>) {
+    let stored = local
+        .put_blob(NS_BLOB, &mut payload)
+        .expect("local chunked put");
+    assert!(
+        stored.chunked,
+        "payload must exceed the single-chunk threshold"
+    );
+    let raw_idx = local
+        .read_chunk_index_bytes(&stored.digest)
+        .expect("raw chunk idx");
+    let idx = ChunkIndex::decode(&raw_idx).expect("decode idx");
+    for chunk in &idx.chunks {
+        let cbytes = local.read(&chunk.id).expect("read chunk bytes");
+        let reply = client.put_object(&chunk.id, CasObjectKind::Chunk, &cbytes);
+        assert_eq!(
+            reply.status,
+            200,
+            "chunk PUT {}: {}",
+            chunk.id,
+            reply.json()
+        );
+        reply.verify(&node_id(), &boot_id(), client.seq - 1);
+        // `stored` may be false for a clean dedup hit when two payloads share
+        // FastCDC prefix chunks; status + signature are the upload contract.
+        CasObjectPutResponse::parse(&reply.body).expect("chunk put ack");
+    }
+    let put_idx = client.put_object(&stored.digest, CasObjectKind::ChunkIndex, &raw_idx);
+    assert_eq!(put_idx.status, 200, "index PUT: {}", put_idx.json());
+    reply_verify_golden(client, &put_idx);
+    assert!(CasObjectPutResponse::parse(&put_idx.body).unwrap().stored);
+    (stored.digest, stored.size, raw_idx)
+}
+
+/// Verifies a golden-client reply at the seq the client just consumed.
+fn reply_verify_golden(client: &NodeClient<'_>, reply: &Reply) {
+    reply.verify(&node_id(), &boot_id(), client.seq - 1);
+}
+
+/// R3 F1d E2E (brief 3.3.1): corrupt a PHYSICAL chunk object on disk while
+/// keeping its read-only 0444 mode. `have` reports the logical file and the
+/// victim chunk missing (verification uses Keep-damage reads); the replacement
+/// chunk PUT repairs the corrupt inode atomically via
+/// `put_or_repair_bytes` (`stored:true`); the stored index verifies, HTTP
+/// reconstruction is byte-exact, and the checkpoint commits one row with a
+/// `refs.journal` append.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r3_physical_chunk_corruption_repair_then_checkpoint() {
+    let (schema, owner, h) = setup("pr399_r3_chunk_repair");
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r3-repair");
+    let job_id = "agent-r3-repair-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let (_local_scratch, local) = Scratch::open_store("r3-repair-client");
+    let payload = deterministic_large_blob(4_718_592);
+    let (f_digest, _f_size, raw_idx) = upload_chunked_payload(&mut client, &local, &payload);
+    let idx = ChunkIndex::decode(&raw_idx).expect("decoded index");
+
+    // Corrupt one physical chunk object in the gateway CAS: flip a byte and
+    // restore the 0444 mode so the repair must rename over a read-only inode.
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("gateway CAS handle");
+    let victim = &idx.chunks[0];
+    let victim_path = gw_cas.object_path(&victim.id);
+    assert!(victim_path.is_file(), "chunk object at {victim_path:?}");
+    {
+        let mut perms = std::fs::metadata(&victim_path).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&victim_path, perms).unwrap();
+        let mut bad = std::fs::read(&victim_path).unwrap();
+        assert_eq!(bad.len(), victim.len as usize);
+        bad[0] ^= 0xFF;
+        std::fs::write(&victim_path, &bad).unwrap();
+        let mut perms = std::fs::metadata(&victim_path).unwrap().permissions();
+        perms.set_mode(0o444);
+        std::fs::set_permissions(&victim_path, perms).unwrap();
+    }
+    assert!(
+        gw_cas.verify(&victim.id).is_err(),
+        "corrupt physical chunk must fail the verifying read"
+    );
+
+    // `have` must not advertise the damaged graph: both the logical file
+    // (index+chunks verification) and the victim chunk are missing.
+    let have = client.post_have(&[f_digest.to_string(), victim.id.to_string()]);
+    assert!(
+        have.have.is_empty(),
+        "corrupt graph must not be advertised have: {:?}",
+        have.have
+    );
+    assert!(have.missing.contains(&f_digest.to_string()));
+    assert!(have.missing.contains(&victim.id.to_string()));
+
+    // Replacement PUT of the good chunk bytes self-heals the physical object.
+    let good_chunk = local.read(&victim.id).expect("good chunk bytes");
+    let repair_seq = client.seq;
+    let repair = client.put_object(&victim.id, CasObjectKind::Chunk, &good_chunk);
+    assert_eq!(repair.status, 200, "repair PUT: {}", repair.json());
+    repair.verify(&node_id(), &boot_id(), repair_seq);
+    let ack = CasObjectPutResponse::parse(&repair.body).expect("repair ack");
+    assert!(
+        ack.stored,
+        "corrupt 0444 chunk must be atomically repaired (stored=true)"
+    );
+    assert_eq!(ack.bytes, u64::from(victim.len));
+    gw_cas.verify(&victim.id).expect("repaired chunk verifies");
+    gw_cas
+        .verify_stored_chunk_index(&f_digest)
+        .expect("stored chunk index verifies after repair");
+
+    // have + strict kind-less GET reconstruction are byte-exact.
+    let have2 = client.post_have(&[f_digest.to_string()]);
+    assert_eq!(have2.have, vec![f_digest.to_string()]);
+    verify_chunked_download(&mut client, &f_digest, &raw_idx, &payload);
+
+    // A snapshot pinning the repaired file plus a marker blob commits.
+    let marker_note = b"r3 repair checkpoint marker";
+    let note_digest = sha256_of(marker_note);
+    let built = build_snapshot(
+        &local,
+        vec![
+            TreeEntry::file(b"note.txt".to_vec(), &note_digest, marker_note.len() as u64),
+            TreeEntry::file(b"weights.bin".to_vec(), &f_digest, payload.len() as u64),
+        ],
+        "r3 repair ok",
+    );
+    let snap_plan: Vec<PublishObject> = vec![
+        (note_digest, CasObjectKind::Blob, marker_note.to_vec()),
+        (built.tree_digest, CasObjectKind::Tree, built.tree_bytes),
+        (
+            built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built.snap_bytes,
+        ),
+    ];
+    publish_golden_plan(&mut client, &snap_plan);
+
+    let (ckpt_seq, ckpt) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": "evt-r3-repair-1",
+        "idempotency_key": "idem-r3-repair-1",
+        "reason": "turn_end"
+    }));
+    assert_eq!(ckpt.status, 200, "repair checkpoint: {}", ckpt.json());
+    ckpt.verify(&node_id(), &boot_id(), ckpt_seq);
+    let resp: CheckpointResponse = serde_json::from_slice(&ckpt.body).expect("ckpt ack");
+    assert!(!resp.dedup);
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1, "the repaired graph commits exactly one checkpoint");
+
+    // F2b: the gateway appended the matching refs.journal transition.
+    let journal = gw_cas.read_ref_journal().expect("read refs.journal");
+    assert!(
+        !journal.is_empty(),
+        "a committed checkpoint must append refs.journal"
+    );
+    let last = journal.last().unwrap();
+    assert_eq!(last.new_snapshot, built.snap_digest);
+    assert_eq!(last.kind, "wip");
+    assert!(last.seq >= 1);
+    assert!(!last.project.is_empty() && !last.name.is_empty());
+}
+
+/// R3 F5a E2E (brief 3.3.2): Job B holds a valid lease but never uploaded
+/// anything. Its checkpoint naming Job A's snapshot (with embedded parent
+/// lineage), explicit parent, bundle and tail is rejected with a signed 400
+/// BEFORE any SQL commit: zero rows for B and the table stays empty (A never
+/// checkpointed). B's `have` sees every A digest missing and B's GET of A's
+/// secret is a signed 404; B's own uploaded closure still checkpoints 200,
+/// proving the denial is graph-scoped provenance rather than a broken lease.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r3_cross_job_checkpoint_escalation_denied_zero_rows() {
+    let (schema, owner, h) = setup("pr399_r3_escalation");
+    let job_a = "agent-r3-esc-a";
+    let job_b = "agent-r3-esc-b";
+
+    // ---- A: golden producer with parent lineage + secret + bundle/tail ----
+    let node_a = signer();
+    let (spec_a, mut seq_a) =
+        enroll_and_beat_agent(&owner, &h, &node_a, &v("node_pubkey_b64u"), "node-r3-esc-a");
+    let epoch_a = grant_agent_job(&owner, &h, &node_a, &spec_a, &mut seq_a, job_a);
+    let mut client_a = NodeClient {
+        h: &h,
+        signer: &node_a,
+        job_id: job_a,
+        epoch: epoch_a,
+        seq: seq_a,
+    };
+
+    let (_a_scratch, local_a) = Scratch::open_store("r3-esc-a");
+    let parent_blob = b"parent-turn-workspace";
+    let parent_blob_d = sha256_of(parent_blob);
+    let parent_built = build_snapshot(
+        &local_a,
+        vec![TreeEntry::file(
+            b"parent.txt".to_vec(),
+            &parent_blob_d,
+            parent_blob.len() as u64,
+        )],
+        "turn parent",
+    );
+
+    let secret = b"a-secret-cross-job-payload";
+    let secret_d = sha256_of(secret);
+    let bundle = b"a-context-bundle-bytes";
+    let bundle_d = sha256_of(bundle);
+    let tail = b"a-transcript-tail-bytes";
+    let tail_d = sha256_of(tail);
+
+    let child_tree = Tree::from_entries(vec![TreeEntry::file(
+        b"secret.txt".to_vec(),
+        &secret_d,
+        secret.len() as u64,
+    )])
+    .expect("child tree");
+    let child_tree_bytes = child_tree.encode().expect("encode child tree");
+    let child_tree_d = local_a.put_tree(&child_tree).expect("put child tree");
+    let child_snap = Snapshot {
+        tree: child_tree_d.clone(),
+        parents: vec![parent_built.snap_digest.clone()],
+        commit_body: b"turn child\n".to_vec(),
+    };
+    let child_snap_bytes = child_snap.encode().expect("encode child snap");
+    let child_snap_d = local_a
+        .put_merkle_snapshot(&child_snap)
+        .expect("put child snap");
+
+    let a_plan: Vec<PublishObject> = vec![
+        (
+            parent_blob_d.clone(),
+            CasObjectKind::Blob,
+            parent_blob.to_vec(),
+        ),
+        (
+            parent_built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            parent_built.tree_bytes,
+        ),
+        (
+            parent_built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            parent_built.snap_bytes,
+        ),
+        (secret_d.clone(), CasObjectKind::Blob, secret.to_vec()),
+        (bundle_d.clone(), CasObjectKind::Blob, bundle.to_vec()),
+        (tail_d.clone(), CasObjectKind::Blob, tail.to_vec()),
+        (child_tree_d.clone(), CasObjectKind::Tree, child_tree_bytes),
+        (
+            child_snap_d.clone(),
+            CasObjectKind::Snapshot,
+            child_snap_bytes,
+        ),
+    ];
+    publish_golden_plan(&mut client_a, &a_plan);
+
+    // ---- B: enrolled node with its own valid lease, zero uploads ----
+    let node_b = r2_node_signer(&[0x33; 32]);
+    let spec_b = enroll_r2_node(&owner, &h, &node_b, "node-r3-esc-b", [0x47; 32]);
+    let mut seq_b = 2u64;
+    let epoch_b = grant_agent_job(&owner, &h, &node_b, &spec_b, &mut seq_b, job_b);
+    let mut client_b = NodeClient {
+        h: &h,
+        signer: &node_b,
+        job_id: job_b,
+        epoch: epoch_b,
+        seq: seq_b,
+    };
+
+    // B's escalation checkpoint names every A digest (snapshot, embedded +
+    // explicit parent, tree/file via closure, bundle, tail).
+    let esc_body = json!({
+        "lease_epoch": epoch_b,
+        "turn_seq": 1,
+        "snapshot": child_snap_d.to_string(),
+        "parent_snapshot": parent_built.snap_digest.to_string(),
+        "context_bundle_digest": bundle_d.to_string(),
+        "transcript_tail_digest": tail_d.to_string(),
+        "source_event_id": "evt-r3-esc-bad",
+        "idempotency_key": "idem-r3-esc-bad",
+        "reason": "manual"
+    });
+    let (esc_seq, esc_reply) = client_b.post_checkpoint(&esc_body);
+    assert_r2_refusal(&esc_reply, &node_b, esc_seq, Refusal::BadRequest);
+
+    let mut admin = admin_client(&schema);
+    let b_rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_b],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(b_rows, 0, "the escalation must commit zero B rows");
+    let total_rows: i64 = admin
+        .query_one("select count(*) from spawn_remote_checkpoints", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        total_rows, 0,
+        "A never checkpointed and B's escalation was rejected: table empty"
+    );
+
+    // B's have batch sees none of A's digests.
+    let a_digests: Vec<String> = [
+        &child_snap_d,
+        &parent_built.snap_digest,
+        &child_tree_d,
+        &parent_built.tree_digest,
+        &secret_d,
+        &parent_blob_d,
+        &bundle_d,
+        &tail_d,
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    let have_b = client_b.post_have(&a_digests);
+    assert!(
+        have_b.have.is_empty(),
+        "B must not see any A digest: {:?}",
+        have_b.have
+    );
+    assert_eq!(have_b.missing.len(), a_digests.len());
+
+    // B GETs A's secret through its own lease -> signed 404 not_found.
+    let get_seq = client_b.seq;
+    let get_secret = client_b.get_object(&secret_d);
+    assert_eq!(
+        get_secret.status,
+        404,
+        "B GET A secret must be 404: {}",
+        String::from_utf8_lossy(&get_secret.body)
+    );
+    assert_eq!(get_secret.json()["error"], "not_found");
+    get_secret.verify(&node_b.node_id, &node_b.boot_id, get_seq);
+
+    // Positive control: B's own uploaded closure verifies and checkpoints.
+    let (_b_scratch, local_b) = Scratch::open_store("r3-esc-b");
+    let b_secret = b"b-own-r3-private";
+    let b_d = sha256_of(b_secret);
+    let put_seq = client_b.seq;
+    let b_put = client_b.put_object(&b_d, CasObjectKind::Blob, b_secret);
+    assert_eq!(b_put.status, 200, "B own PUT: {}", b_put.json());
+    b_put.verify(&node_b.node_id, &node_b.boot_id, put_seq);
+    let have_own = client_b.post_have(&[b_d.to_string()]);
+    assert_eq!(have_own.have, vec![b_d.to_string()]);
+    let b_get = client_b.get_object(&b_d);
+    assert_eq!(
+        b_get.status,
+        200,
+        "B own GET: {}",
+        String::from_utf8_lossy(&b_get.body)
+    );
+    assert_eq!(b_get.body, b_secret);
+    // A successful 200 GET is unsigned `application/octet-stream`; exact
+    // body equality is the reconstruction proof (error answers are signed).
+
+    let b_built = build_snapshot(
+        &local_b,
+        vec![TreeEntry::file(
+            b"b.txt".to_vec(),
+            &b_d,
+            b_secret.len() as u64,
+        )],
+        "b own checkpoint",
+    );
+    let t_seq = client_b.seq;
+    let t_put = client_b.put_object(
+        &b_built.tree_digest,
+        CasObjectKind::Tree,
+        &b_built.tree_bytes,
+    );
+    assert_eq!(t_put.status, 200, "B tree PUT: {}", t_put.json());
+    t_put.verify(&node_b.node_id, &node_b.boot_id, t_seq);
+    let s_seq = client_b.seq;
+    let s_put = client_b.put_object(
+        &b_built.snap_digest,
+        CasObjectKind::Snapshot,
+        &b_built.snap_bytes,
+    );
+    assert_eq!(s_put.status, 200, "B snap PUT: {}", s_put.json());
+    s_put.verify(&node_b.node_id, &node_b.boot_id, s_seq);
+    let (bck_seq, bck) = client_b.post_checkpoint(&json!({
+        "lease_epoch": epoch_b,
+        "turn_seq": 1,
+        "snapshot": b_built.snap_digest.to_string(),
+        "source_event_id": "evt-r3-esc-b-own",
+        "idempotency_key": "idem-r3-esc-b-own"
+    }));
+    assert_eq!(bck.status, 200, "B own checkpoint: {}", bck.json());
+    bck.verify(&node_b.node_id, &node_b.boot_id, bck_seq);
+    let b_rows_after: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_b],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(b_rows_after, 1, "B's own valid checkpoint commits one row");
+}
+
+/// R3 F5b E2E (brief 3.3.3): the `context_bundle_digest` and
+/// `transcript_tail_digest` columns are themselves >4 MiB CHUNKED blobs
+/// (not small plain blobs). A publishes both chunked files and checkpoints
+/// with the columns; child C with `recovered_from_job_id = A` gets the SQL
+/// checkpoint roots, and the standalone-blob closure expansion authorizes
+/// the raw index AND every chunk: C's `have` covers the exact requested set
+/// and kind-less GETs reconstruct both payloads byte-for-byte.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r3_recovered_chunked_bundle_and_tail_byte_exact() {
+    let (_schema, owner, h) = setup("pr399_r3_chunked_recovery");
+    let job_a = "agent-r3-rec-a";
+    let job_c = "agent-r3-rec-c";
+
+    let node_a = signer();
+    let (spec_a, mut seq_a) =
+        enroll_and_beat_agent(&owner, &h, &node_a, &v("node_pubkey_b64u"), "node-r3-rec-a");
+    let epoch_a = grant_agent_job(&owner, &h, &node_a, &spec_a, &mut seq_a, job_a);
+    let mut client_a = NodeClient {
+        h: &h,
+        signer: &node_a,
+        job_id: job_a,
+        epoch: epoch_a,
+        seq: seq_a,
+    };
+
+    let (_a_scratch, local_a) = Scratch::open_store("r3-rec-a");
+    let bundle_payload = deterministic_large_blob(5_000_000);
+    let (bundle_d, bundle_size, raw_bundle_idx) =
+        upload_chunked_payload(&mut client_a, &local_a, &bundle_payload);
+    assert!(bundle_size > 4 * 1024 * 1024);
+    let tail_payload = deterministic_large_blob(4_800_000);
+    let (tail_d, tail_size, raw_tail_idx) =
+        upload_chunked_payload(&mut client_a, &local_a, &tail_payload);
+    assert!(tail_size > 4 * 1024 * 1024);
+
+    // A's snapshot pins one small marker file; the chunked bundle/tail ride
+    // the checkpoint columns under test.
+    let marker = b"r3-recovery-marker";
+    let marker_d = sha256_of(marker);
+    let built_a = build_snapshot(
+        &local_a,
+        vec![TreeEntry::file(
+            b"marker.txt".to_vec(),
+            &marker_d,
+            marker.len() as u64,
+        )],
+        "r3 chunked recovery A",
+    );
+    let a_plan: Vec<PublishObject> = vec![
+        (marker_d.clone(), CasObjectKind::Blob, marker.to_vec()),
+        (
+            built_a.tree_digest.clone(),
+            CasObjectKind::Tree,
+            built_a.tree_bytes,
+        ),
+        (
+            built_a.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built_a.snap_bytes,
+        ),
+    ];
+    publish_golden_plan(&mut client_a, &a_plan);
+
+    let (ck_seq, ck) = client_a.post_checkpoint(&json!({
+        "lease_epoch": epoch_a,
+        "turn_seq": 1,
+        "snapshot": built_a.snap_digest.to_string(),
+        "source_event_id": "evt-r3-rec-a-1",
+        "idempotency_key": "idem-r3-rec-a-1",
+        "context_bundle_digest": bundle_d.to_string(),
+        "transcript_tail_digest": tail_d.to_string(),
+        "reason": "periodic"
+    }));
+    assert_eq!(
+        ck.status,
+        200,
+        "A checkpoint with chunked bundle/tail: {}",
+        ck.json()
+    );
+    ck.verify(&node_id(), &boot_id(), ck_seq);
+    let resp_a: CheckpointResponse = serde_json::from_slice(&ck.body).expect("A ckpt ack");
+    assert!(!resp_a.dedup);
+
+    // ---- Child C recovers A via the spec parent link ----
+    let node_c = r2_node_signer(&[0x44; 32]);
+    let spec_c = enroll_r2_node(&owner, &h, &node_c, "node-r3-rec-c", [0x48; 32]);
+    let mut seq_c = 2u64;
+    let epoch_c = grant_r2_job_with_spec_extra(
+        &owner,
+        &h,
+        &node_c,
+        &spec_c,
+        &mut seq_c,
+        job_c,
+        &json!({"recovered_from_job_id": job_a}),
+    );
+    let mut client_c = NodeClient {
+        h: &h,
+        signer: &node_c,
+        job_id: job_c,
+        epoch: epoch_c,
+        seq: seq_c,
+    };
+
+    let bundle_idx = ChunkIndex::decode(&raw_bundle_idx).expect("bundle idx");
+    let tail_idx = ChunkIndex::decode(&raw_tail_idx).expect("tail idx");
+    let mut want: Vec<String> = vec![
+        bundle_d.to_string(),
+        tail_d.to_string(),
+        built_a.snap_digest.to_string(),
+        built_a.tree_digest.to_string(),
+        marker_d.to_string(),
+    ];
+    want.extend(bundle_idx.chunks.iter().map(|c| c.id.to_string()));
+    want.extend(tail_idx.chunks.iter().map(|c| c.id.to_string()));
+    // The two deterministic payloads can share FastCDC prefix chunks.
+    want.sort();
+    want.dedup();
+
+    let have_c = client_c.post_have(&want);
+    assert!(
+        have_c.missing.is_empty(),
+        "C must see index + every chunk of both chunked recovery columns: missing={:?}",
+        have_c.missing
+    );
+    let mut got_have = have_c.have.clone();
+    got_have.sort();
+    assert_eq!(
+        got_have, want,
+        "C's have set must equal the requested A graph"
+    );
+
+    // Exact-body marker GET as C (200 GETs are unsigned octet-stream).
+    let c_marker = client_c.get_object(&marker_d);
+    assert_eq!(
+        c_marker.status,
+        200,
+        "C GET marker: {}",
+        String::from_utf8_lossy(&c_marker.body)
+    );
+    assert_eq!(c_marker.body, marker);
+
+    // Both >4 MiB chunked columns: raw index GET + every chunk GET +
+    // byte-for-byte reconstruction in a fresh destination store.
+    verify_chunked_download(&mut client_c, &bundle_d, &raw_bundle_idx, &bundle_payload);
+    verify_chunked_download(&mut client_c, &tail_d, &raw_tail_idx, &tail_payload);
+
+    // The recovery child's own checkpoint is accepted under its lease.
+    let c_blob = b"c-recovered-work";
+    let c_d = sha256_of(c_blob);
+    let c_put_seq = client_c.seq;
+    let c_put = client_c.put_object(&c_d, CasObjectKind::Blob, c_blob);
+    assert_eq!(c_put.status, 200, "C own PUT: {}", c_put.json());
+    c_put.verify(&node_c.node_id, &node_c.boot_id, c_put_seq);
+    let (_c_scratch, local_c) = Scratch::open_store("r3-rec-c");
+    let c_built = build_snapshot(
+        &local_c,
+        vec![TreeEntry::file(
+            b"c.txt".to_vec(),
+            &c_d,
+            c_blob.len() as u64,
+        )],
+        "c after recovery",
+    );
+    let c_tree_ack_seq = client_c.seq;
+    let c_tree_ack = client_c.put_object(
+        &c_built.tree_digest,
+        CasObjectKind::Tree,
+        &c_built.tree_bytes,
+    );
+    assert_eq!(c_tree_ack.status, 200, "C tree PUT: {}", c_tree_ack.json());
+    c_tree_ack.verify(&node_c.node_id, &node_c.boot_id, c_tree_ack_seq);
+    let c_snap_ack_seq = client_c.seq;
+    let c_snap_ack = client_c.put_object(
+        &c_built.snap_digest,
+        CasObjectKind::Snapshot,
+        &c_built.snap_bytes,
+    );
+    assert_eq!(c_snap_ack.status, 200, "C snap PUT: {}", c_snap_ack.json());
+    c_snap_ack.verify(&node_c.node_id, &node_c.boot_id, c_snap_ack_seq);
+    let (c_checkpoint_ack_seq, c_checkpoint_ack) = client_c.post_checkpoint(&json!({
+        "lease_epoch": epoch_c,
+        "turn_seq": 1,
+        "snapshot": c_built.snap_digest.to_string(),
+        "source_event_id": "evt-r3-rec-c-1",
+        "idempotency_key": "idem-r3-rec-c-1"
+    }));
+    assert_eq!(
+        c_checkpoint_ack.status,
+        200,
+        "C own checkpoint after recovery: {}",
+        c_checkpoint_ack.json()
+    );
+    c_checkpoint_ack.verify(&node_c.node_id, &node_c.boot_id, c_checkpoint_ack_seq);
+}
+
+/// R3 F4 E2E (brief 3.3.4 diamond half): the diamond DAG whose shared
+/// subtree is first memoized through the shallow branch (T at depth 1 with
+/// height 100) and revisited through a deep branch reaching T at depth 31
+/// (31 + 100 = 131 > 128) is rejected over HTTP even though a naive
+/// visited-set skip would accept it. All 134 objects are client-published,
+/// so the refusal is the depth+height rule and zero rows commit.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r3_diamond_depth_bypass_over_http_rejected() {
+    let (schema, owner, h) = setup("pr399_r3_diamond");
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r3-diamond");
+    let job_id = "agent-r3-diamond-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let (snap_d, plan) = build_diamond_plan(100, 30, "http");
+    publish_golden_plan(&mut client, &plan);
+    let (ck_seq, ck) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": snap_d.to_string(),
+        "source_event_id": "evt-r3-diamond-1",
+        "idempotency_key": "idem-r3-diamond-1"
+    }));
+    ck.assert_refused(Refusal::BadRequest, ck_seq);
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        rows, 0,
+        "the diamond depth-bypass checkpoint must not commit"
+    );
+}
+
+/// R3 F3 E2E (brief 3.3.5): exact-digest retirement frees only Turn 1's
+/// closure when its checkpoint commits; a concurrent/next-turn object B
+/// staged before the commit stays charged (observable through a lowered
+/// per-job cap: an over-cap probe is 413, the exact remaining headroom fits
+/// 200); a deduplicated replay of Turn 1's checkpoint returns `dedup:true`,
+/// appends no row and performs NO retirement, so the next-turn charges still
+/// fill the cap and one more byte is 413.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r3_budget_next_turn_survives_checkpoint_and_dedup_replay() {
+    const B_LEN: u64 = 200;
+    const CAP: u64 = 4096;
+    // Build Turn 1's closure in a private store first and sum the exact wire
+    // bytes so the fixed cap has verified margins for the accounting probes.
+    let (_t1_scratch, t1_local) = Scratch::open_store("r3-budget-t1");
+    let t1_blob = b"turn-one-workspace-payload";
+    let t1_blob_d = sha256_of(t1_blob);
+    let t1_built = build_snapshot(
+        &t1_local,
+        vec![TreeEntry::file(
+            b"ws.txt".to_vec(),
+            &t1_blob_d,
+            t1_blob.len() as u64,
+        )],
+        "turn one",
+    );
+    let t1_plan: Vec<PublishObject> = vec![
+        (t1_blob_d, CasObjectKind::Blob, t1_blob.to_vec()),
+        (
+            t1_built.tree_digest,
+            CasObjectKind::Tree,
+            t1_built.tree_bytes,
+        ),
+        (
+            t1_built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            t1_built.snap_bytes,
+        ),
+    ];
+    let t1_bytes: u64 = t1_plan.iter().map(|(_, _, bytes)| bytes.len() as u64).sum();
+
+    assert!(
+        t1_bytes + B_LEN <= CAP,
+        "test geometry must fit the lowered cap: t1={t1_bytes}"
+    );
+    let limits = StagingLimits::with_limits(CAP, 1 << 30, 3_600_000);
+    let (schema, owner, h) = setup_with_staging("pr399_r3_budget_retire", limits);
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r3-budget");
+    let job_id = "agent-r3-budget-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    // Turn 1's closure uploads accumulate committed-staged charges.
+    publish_golden_plan(&mut client, &t1_plan);
+
+    // A concurrent/next-turn object B is already staged before Turn 1's
+    // checkpoint; its digest is outside Turn 1's pinned graph.
+    let b_body = vec![0x51_u8; usize::try_from(B_LEN).expect("B_LEN fits usize")];
+    let b_d = sha256_of(&b_body);
+    let b_seq = client.seq;
+    let b_put = client.put_object(&b_d, CasObjectKind::Blob, &b_body);
+    assert_eq!(b_put.status, 200, "B PUT: {}", b_put.json());
+    b_put.verify(&node_id(), &boot_id(), b_seq);
+
+    // Turn 1 commits and retires exactly its own graph digests.
+    let ck_body = json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": t1_built.snap_digest.to_string(),
+        "source_event_id": "evt-r3-budget-t1",
+        "idempotency_key": "idem-r3-budget-t1"
+    });
+    let (ck_seq, ck) = client.post_checkpoint(&ck_body);
+    assert_eq!(ck.status, 200, "Turn 1 checkpoint: {}", ck.json());
+    ck.verify(&node_id(), &boot_id(), ck_seq);
+    let ck_resp: CheckpointResponse = serde_json::from_slice(&ck.body).expect("ckpt ack");
+    assert!(!ck_resp.dedup);
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1);
+
+    // Only B's 200 bytes remain charged: a probe of CAP-B+1 overflows...
+    let over_len = CAP - B_LEN + 1;
+    let over_body = vec![0x52_u8; usize::try_from(over_len).expect("over_len fits usize")];
+    let over_d = sha256_of(&over_body);
+    let over_seq = client.seq;
+    let over = client.put_object(&over_d, CasObjectKind::Blob, &over_body);
+    over.assert_refused(Refusal::TooLarge, over_seq);
+
+    // ...and the exact remaining headroom (CAP-B) fits at the cap boundary.
+    let exact_len = CAP - B_LEN;
+    let exact_body = vec![0x53_u8; usize::try_from(exact_len).expect("exact_len fits usize")];
+    let exact_d = sha256_of(&exact_body);
+    let exact_seq = client.seq;
+    let exact = client.put_object(&exact_d, CasObjectKind::Blob, &exact_body);
+    assert_eq!(exact.status, 200, "exact-cap PUT: {}", exact.json());
+    exact.verify(&node_id(), &boot_id(), exact_seq);
+    assert!(CasObjectPutResponse::parse(&exact.body).unwrap().stored);
+
+    // Dedup replay of Turn 1: dedup=true, no second row, and the handler's
+    // dedup arm skips retirement entirely.
+    let (re_seq, re) = client.post_checkpoint(&ck_body);
+    assert_eq!(re.status, 200, "dedup replay: {}", re.json());
+    re.verify(&node_id(), &boot_id(), re_seq);
+    let re_resp: CheckpointResponse = serde_json::from_slice(&re.body).expect("replay ack");
+    assert!(re_resp.dedup);
+    let rows2: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows2, 1, "dedup replay must not insert another row");
+
+    // B (200) + exact probe (3896) still equal the cap: one more byte is 413,
+    // proving neither the Turn-1 retire nor the replay freed next-turn bytes.
+    let one = b"x";
+    let one_d = sha256_of(one);
+    let one_seq = client.seq;
+    let one_reply = client.put_object(&one_d, CasObjectKind::Blob, one);
+    one_reply.assert_refused(Refusal::TooLarge, one_seq);
+}
+
+/// R3 F6 E2E (brief 3.3.6): reusing a checkpoint idempotency key with
+/// drifted snapshot metadata reaches the SQL `idempotency_conflict` arm and the
+/// gateway answers a signature-verified HTTP 409 `idempotency_conflict`
+/// (distinct from the generic 400). The original row is untouched and a
+/// faithful retry of the original submission still returns `dedup:true`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r3_idempotency_conflict_returns_409_signed() {
+    let (schema, owner, h) = setup("pr399_r3_idem_conflict");
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r3-idem");
+    let job_id = "agent-r3-idem-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let (_idem_scratch, idem_local) = Scratch::open_store("r3-idem");
+
+    // Original Turn-1 checkpoint graph.
+    let blob1 = b"idem-original-payload";
+    let d1 = sha256_of(blob1);
+    let built1 = build_snapshot(
+        &idem_local,
+        vec![TreeEntry::file(b"a.txt".to_vec(), &d1, blob1.len() as u64)],
+        "idem version one",
+    );
+    let plan1: Vec<PublishObject> = vec![
+        (d1, CasObjectKind::Blob, blob1.to_vec()),
+        (built1.tree_digest, CasObjectKind::Tree, built1.tree_bytes),
+        (
+            built1.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built1.snap_bytes,
+        ),
+    ];
+    publish_golden_plan(&mut client, &plan1);
+
+    let first_body = json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": built1.snap_digest.to_string(),
+        "source_event_id": "evt-r3-idem-1",
+        "idempotency_key": "idem-r3-conflict-key",
+        "reason": "manual"
+    });
+    let (first_seq, first) = client.post_checkpoint(&first_body);
+    assert_eq!(first.status, 200, "first checkpoint: {}", first.json());
+    first.verify(&node_id(), &boot_id(), first_seq);
+    let first_resp: CheckpointResponse = serde_json::from_slice(&first.body).expect("first ack");
+    assert!(!first_resp.dedup);
+
+    // Drifted graph for the SAME key/turn: a different snapshot closure.
+    let blob2 = b"idem-drifted-payload-different";
+    let d2 = sha256_of(blob2);
+    let built2 = build_snapshot(
+        &idem_local,
+        vec![TreeEntry::file(b"b.txt".to_vec(), &d2, blob2.len() as u64)],
+        "idem version two drifted",
+    );
+    let plan2: Vec<PublishObject> = vec![
+        (d2, CasObjectKind::Blob, blob2.to_vec()),
+        (built2.tree_digest, CasObjectKind::Tree, built2.tree_bytes),
+        (
+            built2.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built2.snap_bytes,
+        ),
+    ];
+    publish_golden_plan(&mut client, &plan2);
+
+    let drift_body = json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": built2.snap_digest.to_string(),
+        "source_event_id": "evt-r3-idem-1",
+        "idempotency_key": "idem-r3-conflict-key",
+        "reason": "manual"
+    });
+    let (conflict_seq, conflict) = client.post_checkpoint(&drift_body);
+    conflict.assert_refused(Refusal::IdempotencyConflict, conflict_seq);
+
+    // Exactly the original row remains (the conflict arm inserts nothing).
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1);
+    let stored_snap: String = admin
+        .query_one(
+            "select snapshot_digest from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(stored_snap, built1.snap_digest.to_string());
+
+    // A faithful retry of the original submission is the dedup path (200).
+    let (retry_seq, retry) = client.post_checkpoint(&first_body);
+    assert_eq!(retry.status, 200, "faithful retry: {}", retry.json());
+    retry.verify(&node_id(), &boot_id(), retry_seq);
+    let retry_resp: CheckpointResponse = serde_json::from_slice(&retry.body).expect("retry ack");
+    assert!(retry_resp.dedup);
+}
+
+// ===========================================================================
+// PR#399 R4 Fix 1 — exact checkpoint <-> expand_root_closure provenance
+// symmetry. The three attacks all exploit the same gap: the checkpoint-time
+// gate walked only the snapshot's direct parent trees while the post-commit
+// ledger-root authorization expands the FULL recursive lineage, so a job
+// could commit a graph that transitively pins another job's objects and then
+// read them through the committed root closure.
+// ===========================================================================
+
+/// Job A's private victim graph: `snap_a` pins `tree_a` containing
+/// `secret.txt` -> `secret_d`. A enrolls, is granted, publishes every object
+/// through its own lease and commits a successful baseline checkpoint (with
+/// a positive self-GET). The returned digests are the ones an attacking
+/// Job B must never reach after an R4 rejection.
+struct R4VictimA {
+    snapshot: Digest,
+    tree: Digest,
+    secret: Digest,
+}
+
+/// R4 plan publisher for a non-fixture node. The R4 attack nodes are built
+/// with `r2_node_signer`, which derives a DISTINCT node id (sharing only the
+/// fixture boot id); unlike [`publish_golden_plan`], which verifies every
+/// ack against the hardcoded fixture `node_id()`/`boot_id()`, this verifies
+/// each signed PUT response against the client's own `(node_id, boot_id, seq)`
+/// RequestId — the same identity discipline as the R2 three-node test.
+fn publish_r4_plan(client: &mut NodeClient<'_>, plan: &[PublishObject]) {
+    for (digest, kind, bytes) in plan {
+        let seq = client.seq;
+        let reply = client.put_object(digest, *kind, bytes);
+        assert_eq!(
+            reply.status,
+            200,
+            "publish {kind:?} {digest}: {}",
+            reply.json()
+        );
+        reply.verify(&client.signer.node_id, &client.signer.boot_id, seq);
+    }
+}
+
+fn setup_r4_victim_a(owner: &PostgresStore, h: &Harness, tag: &str) -> R4VictimA {
+    let job_a = format!("agent-r4-{tag}-a");
+    let node_a = signer();
+    let (spec_a, mut seq_a) = enroll_and_beat_agent(
+        owner,
+        h,
+        &node_a,
+        &v("node_pubkey_b64u"),
+        &format!("node-r4-{tag}-a"),
+    );
+    let epoch_a = grant_agent_job(owner, h, &node_a, &spec_a, &mut seq_a, &job_a);
+    let mut client_a = NodeClient {
+        h,
+        signer: &node_a,
+        job_id: &job_a,
+        epoch: epoch_a,
+        seq: seq_a,
+    };
+
+    let (_a_scratch, local_a) = Scratch::open_store(&format!("r4-{tag}-a"));
+    let secret = format!("job-a-r4-{tag}-secret-payload");
+    let secret_bytes = secret.into_bytes();
+    let secret_d = sha256_of(&secret_bytes);
+    let built = build_snapshot(
+        &local_a,
+        vec![TreeEntry::file(
+            b"secret.txt".to_vec(),
+            &secret_d,
+            secret_bytes.len() as u64,
+        )],
+        &format!("r4 {tag} A victim root"),
+    );
+    let plan: Vec<PublishObject> = vec![
+        (secret_d.clone(), CasObjectKind::Blob, secret_bytes.clone()),
+        (
+            built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            built.tree_bytes,
+        ),
+        (
+            built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built.snap_bytes,
+        ),
+    ];
+    publish_golden_plan(&mut client_a, &plan);
+
+    let (ck_seq, ck) = client_a.post_checkpoint(&json!({
+        "lease_epoch": epoch_a,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": format!("evt-r4-{tag}-a-1"),
+        "idempotency_key": format!("idem-r4-{tag}-a-1"),
+        "reason": "manual"
+    }));
+    assert_eq!(ck.status, 200, "A baseline checkpoint: {}", ck.json());
+    ck.verify(&node_a.node_id, &node_a.boot_id, ck_seq);
+
+    // Positive control: the legitimate owner reads its own secret. A 200
+    // object GET is unsigned `application/octet-stream` (see NodeClient::
+    // get_object), so body equality is the integrity check here; only error
+    // answers (e.g. the signed 404s asserted in assert_r4_b_denied) carry
+    // Spawn-Primary-* signature headers.
+    let get_secret = client_a.get_object(&secret_d);
+    assert_eq!(
+        get_secret.status,
+        200,
+        "A own GET secret: {}",
+        String::from_utf8_lossy(&get_secret.body)
+    );
+    assert_eq!(get_secret.body, secret_bytes);
+
+    R4VictimA {
+        snapshot: built.snap_digest,
+        tree: built.tree_digest,
+        secret: secret_d,
+    }
+}
+
+/// Shared R4 attack aftermath: B's rejected checkpoint committed zero rows
+/// (the table holds only A's baseline row), and B's `have`/GET cannot reach
+/// A's snapshot, tree or secret file through its own lease.
+fn assert_r4_b_denied(
+    schema: &TestSchema,
+    client_b: &mut NodeClient<'_>,
+    job_b: &str,
+    victim: &R4VictimA,
+) {
+    let mut admin = admin_client(schema);
+    let b_rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_b],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        b_rows, 0,
+        "the R4 attack checkpoint must commit zero B rows"
+    );
+    let total_rows: i64 = admin
+        .query_one("select count(*) from spawn_remote_checkpoints", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        total_rows, 1,
+        "only A's baseline checkpoint may exist after the rejected attack"
+    );
+
+    let denied: Vec<String> = vec![
+        victim.snapshot.to_string(),
+        victim.tree.to_string(),
+        victim.secret.to_string(),
+    ];
+    let have_b = client_b.post_have(&denied);
+    assert!(
+        have_b.have.is_empty(),
+        "B must not see A's snapshot/tree/secret: {:?}",
+        have_b.have
+    );
+    assert_eq!(have_b.missing.len(), denied.len());
+
+    for digest in [&victim.snapshot, &victim.secret] {
+        let get_seq = client_b.seq;
+        let reply = client_b.get_object(digest);
+        assert_eq!(
+            reply.status,
+            404,
+            "B GET victim digest {digest} must be 404: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        assert_eq!(reply.json()["error"], "not_found");
+        reply.verify(&client_b.signer.node_id, &client_b.signer.boot_id, get_seq);
+    }
+}
+
+/// Positive control after an R4 rejection: B's lease and grant are healthy
+/// and a clean snapshot with no victim lineage checkpoints and commits one
+/// B row.
+fn r4_b_clean_checkpoint_ok(
+    client_b: &mut NodeClient<'_>,
+    local_b: &Store,
+    tag: &str,
+    job_b: &str,
+    schema: &TestSchema,
+) {
+    let payload = format!("b-r4-{tag}-clean-payload");
+    let blob_d = sha256_of(payload.as_bytes());
+    let built = build_snapshot(
+        local_b,
+        vec![TreeEntry::file(
+            b"b-clean.txt".to_vec(),
+            &blob_d,
+            payload.len() as u64,
+        )],
+        &format!("r4 {tag} B clean control"),
+    );
+    let plan: Vec<PublishObject> = vec![
+        (blob_d, CasObjectKind::Blob, payload.into_bytes()),
+        (
+            built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            built.tree_bytes,
+        ),
+        (
+            built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built.snap_bytes,
+        ),
+    ];
+    publish_r4_plan(client_b, &plan);
+
+    let (ck_seq, reply) = client_b.post_checkpoint(&json!({
+        "lease_epoch": client_b.epoch,
+        "turn_seq": 2,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": format!("evt-r4-{tag}-b-clean"),
+        "idempotency_key": format!("idem-r4-{tag}-b-clean"),
+        "reason": "manual"
+    }));
+    assert_eq!(
+        reply.status,
+        200,
+        "B clean control checkpoint after R4 rejection: {}",
+        reply.json()
+    );
+    reply.verify(&client_b.signer.node_id, &client_b.signer.boot_id, ck_seq);
+
+    let mut admin = admin_client(schema);
+    let b_rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_b],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(b_rows, 1, "B's clean control commits exactly one row");
+}
+
+/// R4 regression 1: a 3-hop ancestor chain uploaded by B
+/// (`snap_B3 -> snap_B2 -> snap_B1 -> snap_A` where `snap_A` is Job A's
+/// private root) is rejected on `POST /checkpoint` even though every B
+/// chain digest is upload-observed. The full recursive provenance expansion
+/// now reaches A's snapshot/tree/secret at gate time; zero B rows commit
+/// and B's `have`/GET stay denied for `snap_A` and A's file.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r4_chain_three_hop_ancestor_escalation_denied() {
+    let (schema, owner, h) = setup("pr399_r4_chain");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let victim = setup_r4_victim_a(&owner, &h, "chain");
+
+    let node_b = r2_node_signer(&[0x51; 32]);
+    let spec_b = enroll_r2_node(&owner, &h, &node_b, "node-r4-chain-b", [0x52; 32]);
+    let mut seq_b = 2u64;
+    let job_b = "agent-r4-chain-b";
+    let epoch_b = grant_agent_job(&owner, &h, &node_b, &spec_b, &mut seq_b, job_b);
+    let mut client_b = NodeClient {
+        h: &h,
+        signer: &node_b,
+        job_id: job_b,
+        epoch: epoch_b,
+        seq: seq_b,
+    };
+
+    let (_b_scratch, local_b) = Scratch::open_store("r4-chain-b");
+
+    // Build B1 (parents=[snap_A]) -> B2 (parents=[snap_B1]) -> B3
+    // (parents=[snap_B2]); each hop has its own B-owned file/tree/snapshot.
+    let mut chain_plan: Vec<PublishObject> = Vec::new();
+    let mut parent = victim.snapshot.clone();
+    let mut snap_b3 = None;
+    for hop in 1..=3u8 {
+        let payload = format!("b-chain-hop-{hop}-payload");
+        let blob_d = sha256_of(payload.as_bytes());
+        let tree = Tree::from_entries(vec![TreeEntry::file(
+            format!("hop{hop}.txt").into_bytes(),
+            &blob_d,
+            payload.len() as u64,
+        )])
+        .expect("hop tree");
+        let tree_bytes = tree.encode().expect("encode hop tree");
+        let tree_d = local_b.put_tree(&tree).expect("put hop tree");
+        let snap = Snapshot {
+            tree: tree_d.clone(),
+            parents: vec![parent.clone()],
+            commit_body: format!("b chain hop {hop}\n").into_bytes(),
+        };
+        let snap_bytes = snap.encode().expect("encode hop snapshot");
+        let snap_d = local_b
+            .put_merkle_snapshot(&snap)
+            .expect("put hop snapshot");
+        chain_plan.push((blob_d, CasObjectKind::Blob, payload.into_bytes()));
+        chain_plan.push((tree_d, CasObjectKind::Tree, tree_bytes));
+        chain_plan.push((snap_d.clone(), CasObjectKind::Snapshot, snap_bytes));
+        parent = snap_d;
+        snap_b3 = Some(parent.clone());
+    }
+    let snap_b3 = snap_b3.expect("three hops built");
+    publish_r4_plan(&mut client_b, &chain_plan);
+
+    // The attack checkpoint names only B3; the victim is reachable solely
+    // through the recursive embedded lineage.
+    let body = json!({
+        "lease_epoch": epoch_b,
+        "turn_seq": 1,
+        "snapshot": snap_b3.to_string(),
+        "source_event_id": "evt-r4-chain-bad",
+        "idempotency_key": "idem-r4-chain-bad",
+        "reason": "manual"
+    });
+    let (ck_seq, reply) = client_b.post_checkpoint(&body);
+    assert_r2_refusal(&reply, &node_b, ck_seq, Refusal::BadRequest);
+
+    assert_r4_b_denied(&schema, &mut client_b, job_b, &victim);
+    r4_b_clean_checkpoint_ok(&mut client_b, &local_b, "chain", job_b, &schema);
+}
+
+/// R4 regression 2: the explicit `parent_snapshot` request column names
+/// `snap_B_fake`, a snapshot B uploaded with `parents: [snap_A]`. The old
+/// gate inserted only the fake parent digest itself (upload-authorized) and
+/// never expanded the request column's closure; the commit would persist it
+/// as an authorized root and grant A. The fix expands the present parent's
+/// full closure at gate time -> signed 400, zero B rows, B denied on A.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r4_explicit_parent_fake_embeds_victim_denied() {
+    let (schema, owner, h) = setup("pr399_r4_parent");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let victim = setup_r4_victim_a(&owner, &h, "parent");
+
+    let node_b = r2_node_signer(&[0x61; 32]);
+    let spec_b = enroll_r2_node(&owner, &h, &node_b, "node-r4-parent-b", [0x62; 32]);
+    let mut seq_b = 2u64;
+    let job_b = "agent-r4-parent-b";
+    let epoch_b = grant_agent_job(&owner, &h, &node_b, &spec_b, &mut seq_b, job_b);
+    let mut client_b = NodeClient {
+        h: &h,
+        signer: &node_b,
+        job_id: job_b,
+        epoch: epoch_b,
+        seq: seq_b,
+    };
+
+    let (_b_scratch, local_b) = Scratch::open_store("r4-parent-b");
+
+    // `snap_B_fake`: B's own tree but embedded parent = A's snapshot.
+    let fake_payload = b"b-r4-parent-fake-file";
+    let fake_blob_d = sha256_of(fake_payload);
+    let fake_tree = Tree::from_entries(vec![TreeEntry::file(
+        b"fake-parent.txt".to_vec(),
+        &fake_blob_d,
+        fake_payload.len() as u64,
+    )])
+    .expect("fake parent tree");
+    let fake_tree_bytes = fake_tree.encode().expect("encode fake tree");
+    let fake_tree_d = local_b.put_tree(&fake_tree).expect("put fake tree");
+    let fake_snap = Snapshot {
+        tree: fake_tree_d.clone(),
+        parents: vec![victim.snapshot.clone()],
+        commit_body: b"b fake parent embedding A\n".to_vec(),
+    };
+    let fake_snap_bytes = fake_snap.encode().expect("encode fake snapshot");
+    let fake_snap_d = local_b
+        .put_merkle_snapshot(&fake_snap)
+        .expect("put fake snapshot");
+
+    // B's legitimate main snapshot has a clean, victim-free closure.
+    let main_payload = b"b-r4-parent-main-file";
+    let main_blob_d = sha256_of(main_payload);
+    let main_built = build_snapshot(
+        &local_b,
+        vec![TreeEntry::file(
+            b"main.txt".to_vec(),
+            &main_blob_d,
+            main_payload.len() as u64,
+        )],
+        "r4 parent B main",
+    );
+
+    let plan: Vec<PublishObject> = vec![
+        (
+            fake_blob_d.clone(),
+            CasObjectKind::Blob,
+            fake_payload.to_vec(),
+        ),
+        (fake_tree_d, CasObjectKind::Tree, fake_tree_bytes),
+        (
+            fake_snap_d.clone(),
+            CasObjectKind::Snapshot,
+            fake_snap_bytes,
+        ),
+        (main_blob_d, CasObjectKind::Blob, main_payload.to_vec()),
+        (
+            main_built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            main_built.tree_bytes,
+        ),
+        (
+            main_built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            main_built.snap_bytes,
+        ),
+    ];
+    publish_r4_plan(&mut client_b, &plan);
+
+    let body = json!({
+        "lease_epoch": epoch_b,
+        "turn_seq": 1,
+        "snapshot": main_built.snap_digest.to_string(),
+        "parent_snapshot": fake_snap_d.to_string(),
+        "source_event_id": "evt-r4-parent-bad",
+        "idempotency_key": "idem-r4-parent-bad",
+        "reason": "manual"
+    });
+    let (ck_seq, reply) = client_b.post_checkpoint(&body);
+    assert_r2_refusal(&reply, &node_b, ck_seq, Refusal::BadRequest);
+
+    assert_r4_b_denied(&schema, &mut client_b, job_b, &victim);
+    r4_b_clean_checkpoint_ok(&mut client_b, &local_b, "parent", job_b, &schema);
+}
+
+/// R4 regression 3: `context_bundle_digest` is set to `snap_evil`, a
+/// `spawn-snapshot-v1` B uploaded whose tree IS Job A's tree and whose
+/// parent is A's snapshot. Recovery columns are opaque payloads and must
+/// never decode as a Merkle root; the new type probe rejects the checkpoint
+/// with signed 400, zero B rows, and B remains denied on A's graph.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r4_bundle_digest_masquerading_as_snapshot_denied() {
+    let (schema, owner, h) = setup("pr399_r4_bundle");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let victim = setup_r4_victim_a(&owner, &h, "bundle");
+
+    let node_b = r2_node_signer(&[0x71; 32]);
+    let spec_b = enroll_r2_node(&owner, &h, &node_b, "node-r4-bundle-b", [0x72; 32]);
+    let mut seq_b = 2u64;
+    let job_b = "agent-r4-bundle-b";
+    let epoch_b = grant_agent_job(&owner, &h, &node_b, &spec_b, &mut seq_b, job_b);
+    let mut client_b = NodeClient {
+        h: &h,
+        signer: &node_b,
+        job_id: job_b,
+        epoch: epoch_b,
+        seq: seq_b,
+    };
+
+    let (_b_scratch, local_b) = Scratch::open_store("r4-bundle-b");
+
+    // `snap_evil`: a snapshot envelope pointing at A's tree and A's
+    // snapshot, published by B as the alleged context bundle.
+    let evil_snap = Snapshot {
+        tree: victim.tree.clone(),
+        parents: vec![victim.snapshot.clone()],
+        commit_body: b"b evil bundle masquerade\n".to_vec(),
+    };
+    let evil_bytes = evil_snap.encode().expect("encode evil snapshot");
+    let evil_d = local_b
+        .put_merkle_snapshot(&evil_snap)
+        .expect("put evil snapshot");
+
+    // B's clean main snapshot.
+    let main_payload = b"b-r4-bundle-main-file";
+    let main_blob_d = sha256_of(main_payload);
+    let main_built = build_snapshot(
+        &local_b,
+        vec![TreeEntry::file(
+            b"main.txt".to_vec(),
+            &main_blob_d,
+            main_payload.len() as u64,
+        )],
+        "r4 bundle B main",
+    );
+
+    let plan: Vec<PublishObject> = vec![
+        (evil_d.clone(), CasObjectKind::Snapshot, evil_bytes),
+        (main_blob_d, CasObjectKind::Blob, main_payload.to_vec()),
+        (
+            main_built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            main_built.tree_bytes,
+        ),
+        (
+            main_built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            main_built.snap_bytes,
+        ),
+    ];
+    publish_r4_plan(&mut client_b, &plan);
+
+    let body = json!({
+        "lease_epoch": epoch_b,
+        "turn_seq": 1,
+        "snapshot": main_built.snap_digest.to_string(),
+        "context_bundle_digest": evil_d.to_string(),
+        "source_event_id": "evt-r4-bundle-bad",
+        "idempotency_key": "idem-r4-bundle-bad",
+        "reason": "manual"
+    });
+    let (ck_seq, reply) = client_b.post_checkpoint(&body);
+    assert_r2_refusal(&reply, &node_b, ck_seq, Refusal::BadRequest);
+
+    assert_r4_b_denied(&schema, &mut client_b, job_b, &victim);
+    r4_b_clean_checkpoint_ok(&mut client_b, &local_b, "bundle", job_b, &schema);
+}
+
+// --- PR#399 R5 author regression suite: full-lineage retire and the
+// absent-root closure cache poison (P1-4 / P1-5), plus the upload cap gate
+// unit coverage lives in the gateway crate's `cas_sync` unit module. ---
+
+/// R5 P1-4: one job/lease publishes a clean self-contained 3-hop chain
+/// C -> B -> A where every hop owns its own blob/tree/snapshot (9 objects).
+/// Committing C must retire the UNION of the verified graph and the full
+/// recursive provenance closure from the staging budget: the old
+/// `graph.digests`-only retire recorded the oldest hop A only as a bare
+/// grandparent digest, leaving A's tree and blob charged, so
+/// `staging_charged_bytes` stayed positive. After the commit the ledger's
+/// checkpoint roots take over authorization: the oldest A blob still GETs
+/// its exact bytes through the re-expanded ledger closure.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r5_same_job_three_hop_chain_full_lineage_retire_zero_charge() {
+    let (_schema, owner, h) = setup("pr399_r5_chain_retire");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r5-chain");
+    let job_id = "agent-r5-chain-retire-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    // Build A (no parents), then B (parents=[A]), then C (parents=[B]);
+    // each hop has a distinct payload/blob, tree and snapshot: 9 objects.
+    let (_chain_scratch, local) = Scratch::open_store("r5-chain-nine");
+    let mut plan: Vec<PublishObject> = Vec::new();
+    // The exact V1 envelopes built below, retained for the test-side
+    // canonical Git-OID projection parity assertion after the checkpoint.
+    let mut chain_snaps: Vec<Snapshot> = Vec::new();
+    let mut parent: Option<Digest> = None;
+    let mut root_c: Option<Digest> = None;
+    for (tag, hop) in [("a", 0u8), ("b", 1), ("c", 2)] {
+        let payload = format!("r5-chain-{tag}-payload-{hop}");
+        let payload_bytes = payload.into_bytes();
+        let blob_d = sha256_of(&payload_bytes);
+        let tree = Tree::from_entries(vec![TreeEntry::file(
+            format!("hop-{tag}.txt").into_bytes(),
+            &blob_d,
+            payload_bytes.len() as u64,
+        )])
+        .expect("hop tree");
+        let tree_bytes = tree.encode().expect("encode hop tree");
+        let tree_d = local.put_tree(&tree).expect("put hop tree");
+        let parents = parent.iter().cloned().collect::<Vec<Digest>>();
+        let snap = Snapshot {
+            tree: tree_d.clone(),
+            parents,
+            commit_body: format!("r5 chain hop {tag}\n").into_bytes(),
+        };
+        chain_snaps.push(snap.clone());
+        let snap_bytes = snap.encode().expect("encode hop snapshot");
+        let snap_d = local.put_merkle_snapshot(&snap).expect("put hop snapshot");
+        plan.push((blob_d, CasObjectKind::Blob, payload_bytes));
+        plan.push((tree_d, CasObjectKind::Tree, tree_bytes));
+        plan.push((snap_d.clone(), CasObjectKind::Snapshot, snap_bytes));
+        parent = Some(snap_d);
+        if tag == "c" {
+            root_c = parent.clone();
+        }
+    }
+    let root_c = root_c.expect("chain root C built");
+    assert_eq!(plan.len(), 9, "three hops x three objects");
+
+    publish_golden_plan(&mut client, &plan);
+
+    // Every one of the nine fresh objects moved its reservation into
+    // committed-staged: the job entry must carry positive charge before the
+    // checkpoint retirement.
+    let charged_after_puts = h.gateway.staging_charged_bytes(job_id);
+    assert!(
+        charged_after_puts > 0,
+        "nine committed PUTs must charge staging, got {charged_after_puts}"
+    );
+
+    // Commit C under the same lease. The R5 union retire frees all nine
+    // digests (including A's tree at plan[1] and A's blob at plan[0]).
+    let (ck_seq, reply) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": root_c.to_string(),
+        "source_event_id": "evt-r5-chain-c",
+        "idempotency_key": "idem-r5-chain-c",
+    }));
+    assert_eq!(reply.status, 200, "chain C checkpoint: {}", reply.json());
+    reply.verify(&node_id(), &boot_id(), ck_seq);
+    let ck: CheckpointResponse =
+        serde_json::from_slice(&reply.body).expect("parse checkpoint response");
+    assert!(!ck.dedup, "the first C commit must not be a dedup replay");
+    assert_eq!(ck.snapshot, root_c.to_string());
+    assert_eq!(
+        ck.tree_digest,
+        plan[7].0.to_string(),
+        "C's root tree is plan index 7"
+    );
+
+    assert_eq!(
+        h.gateway.staging_charged_bytes(job_id),
+        0,
+        "full-lineage retire must empty (and remove) the job staging entry; \
+         the old graph-only retire left A's tree+blob charged"
+    );
+
+    // The committed checkpoint's ledger roots now expose the whole chain.
+    // The oldest hop A's blob (plan[0]) was retired from the process-local
+    // upload set, so this GET proves the ledger closure takeover works and
+    // the exact bytes survive.
+    let (a_blob, _a_kind, a_bytes) = &plan[0];
+    let get_a = client.get_object(a_blob);
+    assert_eq!(
+        get_a.status,
+        200,
+        "oldest hop A blob must be reachable via the ledger closure: {}",
+        String::from_utf8_lossy(&get_a.body)
+    );
+    assert_eq!(&get_a.body, a_bytes);
+
+    // And C itself (the checkpoint root) round-trips its snapshot envelope.
+    let (c_snap, _c_kind, c_bytes) = &plan[8];
+    let get_c = client.get_object(c_snap);
+    assert_eq!(
+        get_c.status,
+        200,
+        "checkpoint root C GET: {}",
+        String::from_utf8_lossy(&get_c.body)
+    );
+    assert_eq!(&get_c.body, c_bytes);
+
+    // P1-3 end-to-end canonical Git-OID parity for a MULTI-HOP lineage:
+    // before this checkpoint no snapshot rows existed in PG, so the handler
+    // took the recursive projection branch (C -> B -> A) reading the
+    // published envelopes from the gateway CAS. The SQL checkpoint path must
+    // persist exactly the OID the shared projection functions compute
+    // test-side from the same three V1 envelopes with parent OIDs in
+    // first-parent order -- and not the historical
+    // `substr(snapshot, 8, 40)` sha256-prefix default. This is the value the
+    // refs.journal carries and DR reconcile matches against (see the host
+    // d6_workspace R5 DR test for the replay half).
+    // Project against the GATEWAY's CAS directory: all nine chain objects
+    // (including the three blob payloads, published through the authenticated
+    // PUT path into `h.cas_dir` rather than the builder-only `local` scratch
+    // store) are landed there exactly as the handler's resolver read them.
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("open gateway CAS for OID parity");
+    let mut oid_cache = GitOidCache::new();
+    let oid_a = project_snapshot_oid(&gw_cas, &chain_snaps[0], &[], &mut oid_cache)
+        .expect("project hop A canonical git oid");
+    let oid_b = project_snapshot_oid(&gw_cas, &chain_snaps[1], &[oid_a], &mut oid_cache)
+        .expect("project hop B canonical git oid");
+    let oid_c = project_snapshot_oid(&gw_cas, &chain_snaps[2], &[oid_b], &mut oid_cache)
+        .expect("project hop C canonical git oid");
+    let c_row = owner
+        .get_snapshot(&root_c.to_string())
+        .expect("query persisted C snapshot row")
+        .expect("checkpoint SQL must persist the C snapshot row");
+    assert_eq!(
+        c_row.git_oid,
+        oid_c.to_hex(),
+        "HTTP handler -> payload git_oid -> SQL persist must equal the \
+         canonical multi-hop projection"
+    );
+    assert_ne!(
+        c_row.git_oid,
+        root_c.to_string()[7..47],
+        "persisted git_oid must not be the sha256-hex-prefix fallback"
+    );
+}
+
+/// R5 P1-5: a job spec embeds a chunked bundle root under
+/// `checkpoint.context_bundle_digest`. The root is queried BEFORE any object
+/// exists: the GET is a signed 404 and the failed standalone expansion must
+/// not be cached as a poisoned singleton `{root}` closure (the pre-R5
+/// `expand_root_closure` else branch returned `Ok({root})` for an absent
+/// root and `closure_arc` cached it). The bundle is then published
+/// OUT-OF-BAND directly into the gateway CAS directory (a host/other-process
+/// land invisible to `JobGrants` and without any PUT-triggered cache
+/// invalidation). A fresh expansion must find the auto-chunked index and
+/// every chunk: the root GET serves the exact index bytes and every chunk
+/// GET is 200 with the exact chunk hash. Under the old poisoned cache the
+/// chunk GETs stayed signed 404 for the grant's lifetime.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r5_spec_root_absent_then_out_of_band_chunked_bundle_reexpands() {
+    let (_schema, owner, h) = setup("pr399_r5_poison_closure");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+
+    // The same deterministic 4,718,592-byte payload the chunked round-trip
+    // helper uses: `put_blob` auto-FastCDC-chunks it (> 4 MiB whole ceiling).
+    let payload = deterministic_large_blob(4_718_592);
+    let root = sha256_of(&payload);
+
+    let node = r2_node_signer(&[0x81; 32]);
+    let spec_sha = enroll_r2_node(&owner, &h, &node, "node-r5-poison", [0x82; 32]);
+    let mut seq = 2u64;
+    let job_id = "agent-r5-poison-closure-01";
+    let extra = json!({
+        "checkpoint": {
+            "context_bundle_digest": root.to_string()
+        }
+    });
+    let epoch =
+        grant_r2_job_with_spec_extra(&owner, &h, &node, &spec_sha, &mut seq, job_id, &extra);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    // (1) The spec-declared bundle root has no object or chunk index yet:
+    // the kind-less GET is a signed `404 not_found` verifying the r2 request.
+    let pre_seq = client.seq;
+    let pre = client.get_object(&root);
+    assert_eq!(
+        pre.status,
+        404,
+        "absent spec root must be 404: {}",
+        pre.json()
+    );
+    assert_eq!(pre.json()["error"], "not_found");
+    pre.verify(&node.node_id, &node.boot_id, pre_seq);
+
+    // (2) Land the chunked bundle OUT-OF-BAND in the gateway's own CAS
+    // directory, exactly as a host-side bundle publish would. This bypasses
+    // the authenticated PUT handler, so neither the upload set nor any
+    // closure invalidation is touched.
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("open gateway CAS out-of-band");
+    let landed = gw_cas
+        .put_blob(NS_BLOB, &mut payload.as_slice())
+        .expect("out-of-band chunked put");
+    assert_eq!(
+        landed.digest, root,
+        "out-of-band land must address the spec root"
+    );
+    assert!(
+        landed.chunked,
+        "the 4,718,592-byte payload must be auto-chunked"
+    );
+    let raw_index = gw_cas
+        .read_chunk_index_bytes(&root)
+        .expect("chunk index bytes after out-of-band land");
+    let index = ChunkIndex::decode(&raw_index).expect("decode the landed chunk index");
+    assert!(
+        index.chunks.len() >= 2,
+        "FastCDC must split the large payload into several chunks"
+    );
+
+    // (3) Root GET serves the raw spawn-chunks-v1 index (200, exact bytes);
+    // every chunk GET is authorized by the freshly re-expanded closure and
+    // round-trips; the helper also reassembles the exact original payload.
+    verify_chunked_download(&mut client, &root, &raw_index, &payload);
+
+    // (4) The complete closure is now cached: a direct repeat GET of the
+    // first chunk returns its exact bytes and content hash.
+    let first_chunk = &index.chunks[0];
+    let chunk_reply = client.get_object(&first_chunk.id);
+    assert_eq!(
+        chunk_reply.status,
+        200,
+        "cached full-closure chunk GET must be 200: {}",
+        String::from_utf8_lossy(&chunk_reply.body)
+    );
+    assert_eq!(chunk_reply.body.len(), first_chunk.len as usize);
+    assert_eq!(sha256_of(&chunk_reply.body), first_chunk.id);
+}
+
+// --- PR#399 R6 author regression suite: R6 P1-3 canonical V2-seed
+// checkpoint + journal reconcile, and R6 P1-5 dedup-replay retirement. ---
+
+/// Test-local [`RefLedger`] over the per-test PG schema, mirroring the
+/// `PgRefLedger` in `spawn-host/tests/d6_workspace.rs`. The gateway's own
+/// SQL path writes the ref/log rows through the restricted role; this ledger
+/// lets the test replay `refs.journal` against the same schema through the
+/// public `reconcile_refs_journal` entry point.
+struct R6PgLedger {
+    pg: PostgresStore,
+}
+
+fn r6_to_pg_kind(kind: D6RefKind) -> RefKind {
+    match kind {
+        D6RefKind::Main => RefKind::Main,
+        D6RefKind::Branch => RefKind::Branch,
+        D6RefKind::Wip => RefKind::Wip,
+        D6RefKind::Tag => RefKind::Tag,
+    }
+}
+
+fn r6_from_pg_kind(kind: RefKind) -> D6RefKind {
+    match kind {
+        RefKind::Main => D6RefKind::Main,
+        RefKind::Branch => D6RefKind::Branch,
+        RefKind::Wip => D6RefKind::Wip,
+        RefKind::Tag => D6RefKind::Tag,
+    }
+}
+
+impl RefLedger for R6PgLedger {
+    fn record_snapshot(
+        &self,
+        id: &Digest,
+        git_oid: &GitOid,
+        tree: &Digest,
+        parents: &[Digest],
+        project: &str,
+        created_at_ms: i64,
+    ) -> Result<Digest, D6StoreError> {
+        let parent_strs: Vec<String> = parents.iter().map(Digest::to_string).collect();
+        let out = self
+            .pg
+            .record_snapshot(
+                &id.to_string(),
+                &git_oid.to_hex(),
+                &tree.to_string(),
+                &parent_strs,
+                project,
+                created_at_ms,
+            )
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        Ok(Digest::parse(&out)?)
+    }
+
+    fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        let row = self
+            .pg
+            .get_snapshot(&id.to_string())
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        row.map(|r| {
+            let parents = r
+                .parents
+                .iter()
+                .map(|p| Digest::parse(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(LedgerSnapshot {
+                id: Digest::parse(&r.id)?,
+                git_oid: GitOid::parse_hex(&r.git_oid)?,
+                tree: Digest::parse(&r.tree)?,
+                parents,
+                project: r.project,
+                created_at_ms: r.created_at_ms,
+            })
+        })
+        .transpose()
+    }
+
+    fn get_snapshot_by_oid(
+        &self,
+        git_oid: &GitOid,
+    ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        let row = self
+            .pg
+            .get_snapshot_by_oid(&git_oid.to_hex())
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        row.map(|r| {
+            let parents = r
+                .parents
+                .iter()
+                .map(|p| Digest::parse(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(LedgerSnapshot {
+                id: Digest::parse(&r.id)?,
+                git_oid: GitOid::parse_hex(&r.git_oid)?,
+                tree: Digest::parse(&r.tree)?,
+                parents,
+                project: r.project,
+                created_at_ms: r.created_at_ms,
+            })
+        })
+        .transpose()
+    }
+
+    fn cas_ref(
+        &self,
+        project: &str,
+        name: &str,
+        kind: D6RefKind,
+        expected: Option<&Digest>,
+        new_snapshot: &Digest,
+        reason: &str,
+    ) -> Result<u64, D6StoreError> {
+        let exp_str = expected.map(Digest::to_string);
+        let new_str = new_snapshot.to_string();
+        let seq = self
+            .pg
+            .cas_ref(
+                project,
+                name,
+                r6_to_pg_kind(kind),
+                exp_str.as_deref(),
+                &new_str,
+                reason,
+            )
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        u64::try_from(seq).map_err(|_| D6StoreError::Ledger("negative seq".to_string()))
+    }
+
+    fn land_main_ref(
+        &self,
+        project: &str,
+        name: &str,
+        expected_base: Option<&Digest>,
+        new_snapshot: &Digest,
+        task_id: Option<i64>,
+        reason: &str,
+    ) -> Result<u64, D6StoreError> {
+        let exp_str = expected_base.map(Digest::to_string);
+        let new_str = new_snapshot.to_string();
+        let seq = self
+            .pg
+            .land_main_ref(project, name, exp_str.as_deref(), &new_str, task_id, reason)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        u64::try_from(seq).map_err(|_| D6StoreError::Ledger("negative seq".to_string()))
+    }
+
+    fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
+        let rows = self
+            .pg
+            .list_refs(project)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(LedgerRef {
+                    project: r.project,
+                    name: r.name,
+                    kind: r6_from_pg_kind(r.kind),
+                    snapshot: Digest::parse(&r.snapshot)?,
+                    updated_at_ms: r.updated_at_ms,
+                })
+            })
+            .collect()
+    }
+
+    fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
+        let strings = self
+            .pg
+            .list_remote_checkpoint_gc_roots()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        strings
+            .into_iter()
+            .map(|text| Ok(Digest::parse(&text)?))
+            .collect()
+    }
+
+    fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
+        self.pg
+            .list_remote_checkpoint_gc_roots_typed()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
+    }
+
+    fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
+        let count = self
+            .pg
+            .retire_project_refs(project, reason)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
+        usize::try_from(count)
+            .map_err(|_| D6StoreError::Ledger(format!("negative retired ref count: {count}")))
+    }
+}
+
+/// A self-contained one-hop workspace: one file blob, its tree and a
+/// parentless V1 snapshot, plus the exact three publish objects.
+struct R6OneHop {
+    plan: Vec<PublishObject>,
+    tree_d: Digest,
+    snap_d: Digest,
+    snapshot: Snapshot,
+}
+
+fn build_r6_one_hop(tag: &str) -> R6OneHop {
+    let (_scratch, local) = Scratch::open_store(&format!("r6-{tag}-one-hop"));
+    let payload = format!("r6-{tag} one-hop payload\n").into_bytes();
+    let blob_d = sha256_of(&payload);
+    let tree = Tree::from_entries(vec![TreeEntry::file(
+        format!("{tag}.txt").into_bytes(),
+        &blob_d,
+        payload.len() as u64,
+    )])
+    .expect("r6 one-hop tree");
+    let tree_bytes = tree.encode().expect("encode r6 tree");
+    let tree_d = local.put_tree(&tree).expect("put r6 tree");
+    let snapshot = Snapshot {
+        tree: tree_d.clone(),
+        parents: Vec::new(),
+        commit_body: format!("r6-{tag} snapshot body\n").into_bytes(),
+    };
+    let snap_bytes = snapshot.encode().expect("encode r6 snapshot");
+    let snap_d = local
+        .put_merkle_snapshot(&snapshot)
+        .expect("put r6 snapshot");
+    let plan = vec![
+        (blob_d, CasObjectKind::Blob, payload),
+        (tree_d.clone(), CasObjectKind::Tree, tree_bytes),
+        (snap_d.clone(), CasObjectKind::Snapshot, snap_bytes),
+    ];
+    R6OneHop {
+        plan,
+        tree_d,
+        snap_d,
+        snapshot,
+    }
+}
+
+/// R6 P1-3 E2E: a host-landed CommitV2 row records the SAME Git content
+/// (same projected git_oid/tree/empty parents) under a different digest
+/// `c2` before the node's V1 snapshot `s1` is checkpointed through the
+/// gateway. The SQL canonical three-step folds the checkpoint's ref row,
+/// ref log and the gateway's refs.journal entry onto `c2` while the
+/// checkpoint row keeps the wire `s1`. Replaying the journal through a
+/// test-local PG [`RefLedger`] then reports the single entry as
+/// `already_applied` (the gateway's own SQL already advanced the ref), with
+/// zero replays and no OID mismatch.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r6_canonical_v2_seed_checkpoint_journal_reconcile_already_applied() {
+    const PROJECT: &str = "spawn";
+    let (schema, owner, h) = setup("pr399_r6_canon_v2");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let node = signer();
+    let (spec_sha, mut seq) = enroll_and_beat_agent(
+        &owner,
+        &h,
+        &node,
+        &v("node_pubkey_b64u"),
+        "node-r6-canon-v2",
+    );
+    let job_id = "agent-r6-canon-v2-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let hop = build_r6_one_hop("6-3-canon");
+    publish_golden_plan(&mut client, &hop.plan);
+
+    // Open the gateway's own CAS directory for test-side projection and the
+    // out-of-band host V2 land (same pattern as the R5 poison test).
+    let merkle = CasMerkleStore::from_store(Store::open(h.cas_dir.clone()).expect("open gw cas"));
+    let gw_cas = merkle.cas();
+    let g = project_snapshot_oid(gw_cas, &hop.snapshot, &[], &mut GitOidCache::new())
+        .expect("project the V1 one-hop Git OID");
+    let g_hex = g.to_hex();
+
+    // Host-side V2 commit with the compat body equal to the V1 snapshot's
+    // commit body: a distinct SHA-256 envelope digest `c2`, but an identical
+    // projected Git OID/tree/parents.
+    let v2 = CommitV2 {
+        tree: hop.tree_d.clone(),
+        parents: Vec::new(),
+        at_ms: 1_700_000_000_000,
+        actor: CommitActor::System {
+            id: "r6-3-host-land".to_string(),
+        },
+        intent: CommitIntent {
+            origin: CommitOrigin::Import,
+            task_id: None,
+            transcript_ref: None,
+            message: "r6-3 host V2 seed".to_string(),
+        },
+        git_compat_body: Some(hop.snapshot.commit_body.clone()),
+    };
+    let c2_d = gw_cas
+        .put_commit_v2(&v2)
+        .expect("put matching host V2 commit");
+    assert_ne!(
+        c2_d, hop.snap_d,
+        "V2 framing must hash to a different digest than the V1 snapshot envelope"
+    );
+    assert_eq!(
+        merkle
+            .project_commit_object_oid(&CommitObject::V2(v2.clone()), &[])
+            .expect("project V2 OID"),
+        g,
+        "V2 compat-body projection must equal the V1 projection"
+    );
+
+    let ref_name = format!("remote-ckpt/{job_id}");
+    owner
+        .record_snapshot(
+            &c2_d.to_string(),
+            &g_hex,
+            &hop.tree_d.to_string(),
+            &[],
+            PROJECT,
+            1_700_000_000_000,
+        )
+        .expect("pre-seed canonical host V2 snapshot row");
+
+    // The node checkpoints its V1 wire snapshot through the authenticated
+    // HTTP path (minimal body; the handler resolves tree/OID/parents).
+    let (ck_seq, reply) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": hop.snap_d.to_string(),
+        "source_event_id": "evt-r6-3-canon-1",
+        "idempotency_key": "idem-r6-3-canon-1",
+    }));
+    assert_eq!(
+        reply.status,
+        200,
+        "canonical V2-seed checkpoint: {}",
+        reply.json()
+    );
+    reply.verify(&node_id(), &boot_id(), ck_seq);
+    let ck: CheckpointResponse =
+        serde_json::from_slice(&reply.body).expect("parse checkpoint response");
+    assert!(!ck.dedup, "first checkpoint must commit");
+    assert_eq!(ck.snapshot, hop.snap_d.to_string());
+    assert_eq!(ck.tree_digest, hop.tree_d.to_string());
+
+    // SQL persisted the WIRE digest on the checkpoint row but folded the ref
+    // ledger onto the pre-seeded canonical c2 row.
+    let mut admin = admin_client(&schema);
+    let ck_snap: String = admin
+        .query_one(
+            "select snapshot_digest from spawn_remote_checkpoints \
+             where job_id = $1 and idempotency_key = $2",
+            &[&job_id, &"idem-r6-3-canon-1"],
+        )
+        .expect("checkpoint row")
+        .get(0);
+    assert_eq!(ck_snap, hop.snap_d.to_string());
+
+    let ref_snap: String = admin
+        .query_one(
+            "select snapshot from spawn_refs where project = $1 and name = $2",
+            &[&"spawn", &ref_name],
+        )
+        .expect("ref row")
+        .get(0);
+    assert_eq!(
+        ref_snap,
+        c2_d.to_string(),
+        "spawn_refs must name canonical c2"
+    );
+
+    let log_new: String = admin
+        .query_one(
+            "select new_snapshot from spawn_ref_log \
+             where project = $1 and name = $2 order by seq desc limit 1",
+            &[&"spawn", &ref_name],
+        )
+        .expect("ref log row")
+        .get(0);
+    assert_eq!(log_new, c2_d.to_string(), "ref log must name canonical c2");
+
+    assert!(
+        owner
+            .get_snapshot(&hop.snap_d.to_string())
+            .expect("query wire snapshot")
+            .is_none(),
+        "the wire V1 digest must not get its own spawn_snapshots row"
+    );
+    let c2_row = owner
+        .get_snapshot(&c2_d.to_string())
+        .expect("query c2")
+        .expect("canonical c2 row");
+    assert_eq!(c2_row.git_oid, g_hex);
+    assert!(c2_row.parents.is_empty());
+
+    // The gateway's journal entry mirrors the canonical ref_snapshot and the
+    // projected OID, so DR reconcile sees an already-applied ref.
+    let journal = gw_cas.read_ref_journal().expect("read refs journal");
+    let entry = journal
+        .iter()
+        .find(|e| e.project == PROJECT && e.name == ref_name)
+        .expect("canonical checkpoint journal entry");
+    assert_eq!(entry.new_snapshot, c2_d);
+    assert_eq!(entry.git_oid.to_hex(), g_hex);
+
+    let ledger = R6PgLedger { pg: schema.store() };
+    let report = reconcile_refs_journal(&merkle, &ledger, 0, "qa-r6-3-canon")
+        .expect("reconcile canonical journal");
+    assert_eq!(report.entries_considered, 1);
+    assert_eq!(report.entries_replayed, 0);
+    assert_eq!(report.already_applied, 1);
+}
+
+/// R6 P1-5 E2E: when the identical checkpoint is committed owner-direct
+/// (bypassing this gateway process) BEFORE the node's authenticated POST,
+/// the gateway POST receives `dedup:true`. The R6 fix moves the upload-set
+/// retirement and staging retire out of the `!dedup` branch, so the dedup
+/// replay still frees the three published objects' charges and the grant's
+/// tracked uploads -- the pre-R6 code left `staging_charged_bytes > 0` and
+/// `cas_uploaded_len == 3` on this path.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r6_dedup_owner_direct_checkpoint_still_retires_uploads_and_staging() {
+    let (_schema, owner, h) = setup("pr399_r6_dedup_retire");
+    h.gateway.set_rates(spawn_node_gateway::limits::Rates {
+        api: u32::MAX,
+        artifact: u32::MAX,
+    });
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r6-dedup");
+    let job_id = "agent-r6-dedup-retire-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let hop = build_r6_one_hop("6-5-dedup");
+    publish_golden_plan(&mut client, &hop.plan);
+
+    assert!(
+        h.gateway.staging_charged_bytes(job_id) > 0,
+        "three committed PUTs must charge staging"
+    );
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_id, epoch),
+        3,
+        "all three published digests must be tracked as uploaded"
+    );
+
+    // Test-side projection of the canonical Git OID the gateway handler
+    // would compute for the same V1 envelope in the shared CAS directory.
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("open gw cas for OID");
+    let g = project_snapshot_oid(&gw_cas, &hop.snapshot, &[], &mut GitOidCache::new())
+        .expect("project dedup hop OID");
+    let g_hex = g.to_hex();
+
+    let idem = "idem-r6-5-dedup-1";
+    let evt = "evt-r6-5-dedup-1";
+    // Exact mirror of the gateway handler's SQL payload for the minimal HTTP
+    // body below (every nullable metadata column explicit so the SQL
+    // idempotency comparison matches NULL-safe).
+    let owner_payload = json!({
+        "turn_seq": 1,
+        "snapshot_digest": hop.snap_d.to_string(),
+        "tree_digest": hop.tree_d.to_string(),
+        "parent_snapshot_digest": Value::Null,
+        "context_bundle_digest": Value::Null,
+        "transcript_tail_digest": Value::Null,
+        "native_session_id": Value::Null,
+        "source_event_id": evt,
+        "idempotency_key": idem,
+        "reason": "turn_end",
+        "summary": Value::Null,
+        "delta_bytes": Value::Null,
+        "git_oid": g_hex,
+        "snapshot_parents": [],
+    });
+    let owner_ck = owner
+        .node_gw_checkpoint(
+            &node_id(),
+            &boot_id(),
+            job_id,
+            i64::try_from(epoch).expect("grant epoch fits i64"),
+            &owner_payload,
+            |v| v["ok"] == true,
+        )
+        .expect("owner-direct checkpoint");
+    assert!(owner_ck.committed, "owner-direct checkpoint must commit");
+    assert_eq!(owner_ck.answer["dedup"], false);
+
+    // The owner-direct SQL call does not touch this gateway process's
+    // in-memory staging charges or upload set.
+    assert!(
+        h.gateway.staging_charged_bytes(job_id) > 0,
+        "owner-direct commit must not retire the gateway process staging charge"
+    );
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_id, epoch),
+        3,
+        "owner-direct commit must not clear the gateway upload set"
+    );
+
+    // The node retries the identical checkpoint over HTTP; the SQL answers
+    // dedup:true. The R6 unconditional retirement must still run. The HTTP
+    // body omits `reason`, so the handler defaults it to `turn_end`, matching
+    // the owner payload above.
+    let (ck_seq, reply) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": hop.snap_d.to_string(),
+        "source_event_id": evt,
+        "idempotency_key": idem,
+    }));
+    assert_eq!(
+        reply.status,
+        200,
+        "dedup retry checkpoint: {}",
+        reply.json()
+    );
+    reply.verify(&node_id(), &boot_id(), ck_seq);
+    let ck: CheckpointResponse = serde_json::from_slice(&reply.body).expect("parse dedup response");
+    assert!(ck.dedup, "identical retry must be reported as dedup");
+
+    assert_eq!(
+        h.gateway.staging_charged_bytes(job_id),
+        0,
+        "dedup replay must retire the pinned closure from staging (R6 P1-5)"
+    );
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_id, epoch),
+        0,
+        "dedup replay must drop the retired digests from the upload set (R6 P1-5)"
+    );
+}
+
+// --- PR#399 R7 author regression suite -------------------------------------
+// R7-1 (collected-snapshot 55000 on both canonicalization branches) lives
+// in spawn-postgres/tests/remote_jobs.rs. The three tests below cover R7-2
+// (owner-scoped JobGrants::forget_job across a cross-node fence probe and
+// the owner's own stale-epoch refusal) and R7-3 (same-digest repair refunds
+// the superseded StagingBudget charge).
+
+/// R7 P1-2 E2E: an ENROLLED node B's verified `lease_fenced` probe naming
+/// A's exact `(job, epoch)` runs the terminal-clear arm with B's node id.
+/// The grants map is keyed by `(job_id, lease_epoch)` alone while each grant
+/// carries its owner node id; the R7-2 owner-scoped `forget_job` therefore
+/// cannot remove A's grant. A's three published digests stay tracked and
+/// A's checkpoint on the same epoch still authorizes and commits 200.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r7_node_b_fence_probe_preserves_a_grant_and_checkpoint() {
+    let (schema, owner, h) = setup("pr399_r7_b_fence_preserve");
+    let node_a = signer();
+    let (spec_a, mut seq_a) =
+        enroll_and_beat_agent(&owner, &h, &node_a, &v("node_pubkey_b64u"), "node-r7-a");
+    let job_a = "agent-r7-b-fence-a-01";
+    let epoch_a = grant_agent_job(&owner, &h, &node_a, &spec_a, &mut seq_a, job_a);
+    let mut client_a = NodeClient {
+        h: &h,
+        signer: &node_a,
+        job_id: job_a,
+        epoch: epoch_a,
+        seq: seq_a,
+    };
+
+    // A publishes a complete minimal closure: marker blob + tree + snapshot.
+    let marker = b"r7 cross-node fence preservation marker";
+    let marker_digest = sha256_of(marker);
+    let (_local_scratch, local) = Scratch::open_store("r7-b-fence-client");
+    let built = build_snapshot(
+        &local,
+        vec![TreeEntry::file(
+            b"note.txt".to_vec(),
+            &marker_digest,
+            marker.len() as u64,
+        )],
+        "r7 b fence preserve",
+    );
+    let plan: Vec<PublishObject> = vec![
+        (marker_digest.clone(), CasObjectKind::Blob, marker.to_vec()),
+        (
+            built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            built.tree_bytes.clone(),
+        ),
+        (
+            built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built.snap_bytes.clone(),
+        ),
+    ];
+    publish_golden_plan(&mut client_a, &plan);
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_a, epoch_a),
+        3,
+        "A's full closure is tracked in its grant upload set"
+    );
+
+    // B is fully enrolled with a current boot beat but owns no job. B's
+    // first post-enroll request is seq 2 (enroll consumed 0, boot beat 1).
+    let node_b = r2_node_signer(&[0x22; 32]);
+    enroll_r2_node(&owner, &h, &node_b, "node-r7-b", [0x66; 32]);
+    let b_seq = 2u64;
+    let fenced = h.post(
+        &node_b,
+        "/node/v1/cas/have",
+        b_seq,
+        &wire_json::to_vec(&json!({
+            "job_id": job_a,
+            "lease_epoch": epoch_a,
+            "digests": [marker_digest.to_string()]
+        })),
+    );
+    assert_r2_refusal(&fenced, &node_b, b_seq, Refusal::LeaseFenced);
+
+    // R7-2: B's owner-scoped forget (and the node-exact staging clear) must
+    // leave A's grant and its uploaded set intact.
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_a, epoch_a),
+        3,
+        "B's fence refusal must not drop A's grant upload set (R7-2)"
+    );
+
+    // A's checkpoint on the original epoch still authorizes and commits.
+    let (ckpt_seq, ckpt) = client_a.post_checkpoint(&json!({
+        "lease_epoch": epoch_a,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": "evt-r7-b-fence-1",
+        "idempotency_key": "idem-r7-b-fence-1",
+        "reason": "turn_end"
+    }));
+    assert_eq!(
+        ckpt.status,
+        200,
+        "A checkpoint after B's fence probe: {}",
+        ckpt.json()
+    );
+    ckpt.verify(&node_id(), &boot_id(), ckpt_seq);
+    let resp: CheckpointResponse = serde_json::from_slice(&ckpt.body).expect("ckpt ack");
+    assert!(!resp.dedup);
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_a],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1, "A's checkpoint commits exactly one row");
+}
+
+/// R7 P1-2 E2E (owner arm): the two sweep beats fence A's epoch
+/// (1 -> 2 in the ledger). A's own stale-epoch PUT is a signature-verified
+/// `lease_fenced`; the terminal arm calls `forget_job` with the envelope's
+/// node id, which matches the grant's owner, so A's epoch-1 grant (with its
+/// one uploaded digest) and staging charge are removed immediately.
+#[test]
+fn pr399_r7_owner_stale_fence_forgets_own_grant() {
+    let (schema, owner, h) = setup("pr399_r7_owner_forget");
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r7-owner");
+    let job_id = "agent-r7-owner-forget-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let body = b"r7-owner-stale-fence-one-blob";
+    let digest = sha256_of(body);
+    let first_seq = client.seq;
+    let first = client.put_object(&digest, CasObjectKind::Blob, body);
+    assert_eq!(first.status, 200, "first A PUT: {}", first.json());
+    first.verify(&node_id(), &boot_id(), first_seq);
+    assert_eq!(h.gateway.cas_uploaded_len(job_id, epoch), 1);
+    assert_eq!(h.gateway.staging_charged_bytes(job_id), body.len() as u64);
+
+    // Fence twice: epoch 1 -> 2 and the job is requeued.
+    fence_job_twice(&schema, &owner, job_id);
+
+    // The client still signs with epoch 1; the ledger now authorizes epoch 2.
+    let stale_body = vec![0x5a_u8; 32];
+    let stale_digest = sha256_of(&stale_body);
+    let stale_seq = client.seq;
+    let fenced = client.put_object(&stale_digest, CasObjectKind::Blob, &stale_body);
+    fenced.assert_refused(Refusal::LeaseFenced, stale_seq);
+
+    assert_eq!(
+        h.gateway.cas_uploaded_len(job_id, epoch),
+        0,
+        "A's own verified fence refusal must remove A's epoch-1 grant (R7-2)"
+    );
+    assert_eq!(
+        h.gateway.staging_charged_bytes(job_id),
+        0,
+        "the node-exact staging clear must drop A's epoch-1 charge"
+    );
+}
+
+/// R7 P1-3 E2E: a same-digest repair after on-disk corruption reserves a
+/// fresh slice and commits it under the SAME digest key. The R7-3
+/// `commit_reservation` refunds the superseded previous charge from both the
+/// per-job and global totals, so the job is charged exactly one object size
+/// after the repair (pre-fix the cached job total stayed at 2x and one
+/// charge leaked after checkpoint retirement). The checkpoint then retires
+/// the whole closure and the charge returns to zero.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr399_r7_same_digest_repair_refunds_charge_and_checkpoint_zero() {
+    let (schema, owner, h) = setup("pr399_r7_repair_refund");
+    let node = signer();
+    let (spec_sha, mut seq) =
+        enroll_and_beat_agent(&owner, &h, &node, &v("node_pubkey_b64u"), "node-r7-repair");
+    let job_id = "agent-r7-repair-refund-01";
+    let epoch = grant_agent_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let mut client = NodeClient {
+        h: &h,
+        signer: &node,
+        job_id,
+        epoch,
+        seq,
+    };
+
+    let body = b"r7-r73-same-digest-repair-charge-object";
+    let size = body.len() as u64;
+    let digest = sha256_of(body);
+
+    // First clean PUT: exactly one object charged.
+    let first_seq = client.seq;
+    let first = client.put_object(&digest, CasObjectKind::Blob, body);
+    assert_eq!(first.status, 200, "initial PUT: {}", first.json());
+    first.verify(&node_id(), &boot_id(), first_seq);
+    let first_ack = CasObjectPutResponse::parse(&first.body).expect("put ack");
+    assert!(first_ack.stored);
+    assert_eq!(h.gateway.staging_charged_bytes(job_id), size);
+
+    // Corrupt the gateway's on-disk object and restore the read-only mode so
+    // the repair must rename over a 0444 inode (same idiom as the R3 suite).
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("gateway CAS handle");
+    let path = gw_cas.object_path(&digest);
+    assert!(path.is_file(), "blob object at {path:?}");
+    {
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&path, perms).unwrap();
+        let mut bad = std::fs::read(&path).unwrap();
+        assert_eq!(bad.len() as u64, size);
+        bad[0] ^= 0xFF;
+        std::fs::write(&path, &bad).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o444);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    assert!(
+        gw_cas.verify(&digest).is_err(),
+        "corrupt blob must fail the verifying read"
+    );
+
+    // Repair PUT with identical bytes: the verification-aware probe fails, a
+    // fresh slice is reserved and the object is atomically repaired.
+    let repair_seq = client.seq;
+    let repair = client.put_object(&digest, CasObjectKind::Blob, body);
+    assert_eq!(repair.status, 200, "repair PUT: {}", repair.json());
+    repair.verify(&node_id(), &boot_id(), repair_seq);
+    let repair_ack = CasObjectPutResponse::parse(&repair.body).expect("repair ack");
+    assert!(
+        repair_ack.stored,
+        "corrupt 0444 blob must be repaired (stored=true)"
+    );
+    gw_cas.verify(&digest).expect("repaired blob verifies");
+
+    // R7-3 core assertion: the repeated committed key supersedes the old charge
+    // and refunds it; exactly one object size stays charged (pre-fix: 2x).
+    assert_eq!(
+        h.gateway.staging_charged_bytes(job_id),
+        size,
+        "same-digest repair must refund the superseded charge (R7-3)"
+    );
+
+    // A clean re-PUT is now a verification-aware dedup (stored:false) and
+    // adds no charge.
+    let dedup_seq = client.seq;
+    let dedup = client.put_object(&digest, CasObjectKind::Blob, body);
+    assert_eq!(dedup.status, 200, "dedup re-PUT: {}", dedup.json());
+    dedup.verify(&node_id(), &boot_id(), dedup_seq);
+    let dedup_ack = CasObjectPutResponse::parse(&dedup.body).expect("dedup ack");
+    assert!(
+        !dedup_ack.stored,
+        "verified identical object is a dedup hit"
+    );
+    assert_eq!(h.gateway.staging_charged_bytes(job_id), size);
+
+    // Build the checkpoint closure in a private local store referencing the
+    // repaired blob, then publish tree + snapshot (new committed charges).
+    let (_local_scratch, local) = Scratch::open_store("r7-r73-checkpoint-client");
+    let local_digest = local.put_bytes(NS_BLOB, body).expect("local blob");
+    assert_eq!(
+        local_digest, digest,
+        "local content-addressed digest matches"
+    );
+    let built = build_snapshot(
+        &local,
+        vec![TreeEntry::file(b"r73.txt".to_vec(), &digest, size)],
+        "r7 r73 repair refund checkpoint",
+    );
+    let structural_plan: Vec<PublishObject> = vec![
+        (
+            built.tree_digest.clone(),
+            CasObjectKind::Tree,
+            built.tree_bytes.clone(),
+        ),
+        (
+            built.snap_digest.clone(),
+            CasObjectKind::Snapshot,
+            built.snap_bytes.clone(),
+        ),
+    ];
+    publish_golden_plan(&mut client, &structural_plan);
+
+    let (ckpt_seq, ckpt) = client.post_checkpoint(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": built.snap_digest.to_string(),
+        "source_event_id": "evt-r7-r73-repair-1",
+        "idempotency_key": "idem-r7-r73-repair-1",
+        "reason": "turn_end"
+    }));
+    assert_eq!(ckpt.status, 200, "repair checkpoint: {}", ckpt.json());
+    ckpt.verify(&node_id(), &boot_id(), ckpt_seq);
+    let resp: CheckpointResponse = serde_json::from_slice(&ckpt.body).expect("ckpt ack");
+    assert!(!resp.dedup);
+
+    // Checkpoint retirement frees the whole closure; the R7-3 refund means
+    // no superseded `prev` charge leaks (pre-fix one object size remained).
+    assert_eq!(
+        h.gateway.staging_charged_bytes(job_id),
+        0,
+        "checkpoint retirement must clear the repaired job's charge to zero (R7-3)"
+    );
+
+    let mut admin = admin_client(&schema);
+    let rows: i64 = admin
+        .query_one(
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1, "the repaired graph commits exactly one checkpoint");
+
+    let journal = gw_cas.read_ref_journal().expect("read refs.journal");
+    let last = journal.last().expect("non-empty refs journal");
+    assert_eq!(last.new_snapshot, built.snap_digest);
+}
