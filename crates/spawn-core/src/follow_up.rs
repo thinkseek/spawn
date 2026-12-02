@@ -106,6 +106,23 @@ impl When {
             }
         }
     }
+
+    /// Resolve the variant to its absolute due instant without applying the
+    /// lead window.
+    ///
+    /// This is the identity projection used by the exact-replay bypass
+    /// ([`Request::validate_with_open_replay`]): a replay of an already
+    /// stored `At` row must compare against the row's original due instant
+    /// even when that lead has aged below [`MIN_DELAY_MS`]. `In(delay)` uses
+    /// saturating addition exactly like [`When::resolve`]; an `At` instant
+    /// is returned unchanged.
+    #[must_use]
+    pub const fn candidate_due(self, now: Timestamp) -> Timestamp {
+        match self {
+            Self::In(delay_ms) => Timestamp(now.0.saturating_add(delay_ms)),
+            Self::At(due_at) => due_at,
+        }
+    }
 }
 
 /// A raw follow-up id that is not a positive `i64`.
@@ -349,6 +366,114 @@ impl fmt::Display for FollowUpNote {
     }
 }
 
+/// A stored note that cannot be recovered into a [`FollowUpNote`].
+///
+/// This is the domain-level failure of the single shared stored-note
+/// recovery ([`decode_stored_note`], issue #435): the PostgreSQL ledger
+/// reads map it to [`crate::port::StoreError::Corrupt`], and the strict
+/// control-record deserializer maps it to a serde error. A value that
+/// violates the table invariants (blank, a control character, or more than
+/// [`MAX_NOTE_BYTES`] raw bytes) is genuinely corrupt stored data and is
+/// never silently reshaped into a different note.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
+pub struct StoredNoteError(pub String);
+
+/// Truncate `text` to at most `max_bytes` UTF-8 bytes, cutting back to the
+/// nearest char boundary so the result is always valid UTF-8. A char is at
+/// most four bytes, so the walk-back is bounded.
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// Run [`redact`] to a fixed point (at most eight passes). A note packed
+/// with glued credential shapes (for example `--password=,&,&,...`) can have
+/// one shape peeled per pass; the loop stops as soon as a pass changes
+/// nothing, so the recovered note is fully masked before the byte cap is
+/// reapplied.
+fn fixed_point_redact(raw: &str) -> String {
+    let mut masked = redact(raw);
+    for _ in 0..8 {
+        let next = redact(&masked);
+        if next == masked {
+            break;
+        }
+        masked = next;
+    }
+    masked
+}
+
+/// Decode a stored note through the validated [`FollowUpNote`] newtype.
+///
+/// This is the one recovery path shared by every read of a stored note: the
+/// PostgreSQL open/list row decoders and the strict
+/// [`crate::control::follow_up_records::FollowUpSetRecord`] deserialization
+/// (via [`deserialize_stored_note`]).
+///
+/// Rows written through the owner store already carry the redacted, bounded
+/// note and take the fast path byte-for-byte. A restricted SQL login
+/// (`spawn_supervisor`) holds direct EXECUTE on `spawn_follow_up_set` and
+/// can store a raw note that satisfies the table CHECKs (≤ 1024 bytes, no
+/// controls, non-blank) but expands past [`MAX_NOTE_BYTES`] when redacted —
+/// the 1013-byte `--password=a ` bomb is the traced case. Such a row must
+/// not turn every ledger scan or control-log fold into a hard failure and
+/// must never leak the raw secret: on a post-redaction [`NoteError::TooLong`]
+/// the raw value is re-checked against the table invariants, pushed through
+/// the bounded fixed-point redaction and truncated to the cap before the
+/// newtype is rebuilt (with a tighter 64-byte headroom cut if the first
+/// re-redaction still expands over the cap). Any other [`NoteError`], or a
+/// raw value that violates the table invariants, is genuinely corrupt stored
+/// data and returns [`StoredNoteError`].
+pub fn decode_stored_note(raw: &str) -> Result<FollowUpNote, StoredNoteError> {
+    match FollowUpNote::new(raw) {
+        Ok(note) => Ok(note),
+        Err(NoteError::TooLong) => {
+            if raw.trim().is_empty()
+                || raw.len() > MAX_NOTE_BYTES
+                || raw.chars().any(char::is_control)
+            {
+                return Err(StoredNoteError(
+                    "stored follow-up note violates table invariants".to_owned(),
+                ));
+            }
+            let masked = fixed_point_redact(raw);
+            if let Ok(note) = FollowUpNote::new(truncate_utf8(&masked, MAX_NOTE_BYTES)) {
+                return Ok(note);
+            }
+            if let Ok(note) = FollowUpNote::new(truncate_utf8(&masked, MAX_NOTE_BYTES - 64)) {
+                return Ok(note);
+            }
+            // The constant marker is provably valid (non-blank, no controls,
+            // ten bytes, redaction-stable); this arm is a last-resort guard
+            // so one pathological row cannot fail a whole ledger scan.
+            FollowUpNote::new("[redacted]").map_err(|error| {
+                StoredNoteError(format!("constant follow-up marker invalid: {error}"))
+            })
+        }
+        Err(error) => Err(StoredNoteError(error.to_string())),
+    }
+}
+
+/// Serde bridge for stored/control-log note fields: deserialize the raw
+/// JSON string and run it through the shared [`decode_stored_note`]
+/// recovery instead of the strict request-time constructor, so a direct
+/// restricted-SQL write with a redaction-expanding note recovers on the
+/// control-log face exactly as it does on the table-read face (issue #435).
+pub fn deserialize_stored_note<'de, D>(deserializer: D) -> Result<FollowUpNote, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    decode_stored_note(&raw).map_err(serde::de::Error::custom)
+}
+
 /// Why a follow-up create request is refused before any record is written.
 ///
 /// The set is orthogonal: the session cap is a session-level rule, while
@@ -434,6 +559,69 @@ impl Request {
         let note = FollowUpNote::new(self.note.clone())?;
         let due_at = self.when.resolve(now)?;
         Ok(ValidatedRequest { key, due_at, note })
+    }
+
+    /// Validate as [`Request::validate`], then rescue an exact open-row
+    /// replay against the supplied open snapshot.
+    ///
+    /// The owner CLI retries a previously accepted `set` command verbatim
+    /// (same `--session`, `--key`, `--at` and `--note`). By the time the
+    /// retry runs, the fixed absolute due may have aged past the 60 s
+    /// pre-validation window ([`Refusal::Time`] `TooSoon`), or the session
+    /// may already hold 32 open rows ([`Refusal::TooManyOpen`]). The SQL
+    /// definer's idempotency SELECT runs before its lead-window and cap
+    /// checks and returns the existing id for an identical open/told row,
+    /// so the CLI must reach the store with a [`ValidatedRequest`] for the
+    /// exact identity rather than refusing locally.
+    ///
+    /// The rescue is strictly identity-based: the key and note are rebuilt
+    /// through the same validating newtypes (the note through the same
+    /// redaction fixed point the stored row carries), the due is the
+    /// unbounded [`When::candidate_due`] projection, and an open row of the
+    /// same session must match all three. Any non-matching request — a
+    /// different due, key or note, a malformed component, or a terminal
+    /// row absent from the open snapshot — returns the original refusal, so
+    /// every non-replay request stays fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the ordinary [`Refusal`] when validation fails and no exact
+    /// open replay matches.
+    pub fn validate_with_open_replay(
+        &self,
+        now: Timestamp,
+        open_count: usize,
+        session: &SessionId,
+        open: &[OpenFollowUp],
+    ) -> Result<ValidatedRequest, Refusal> {
+        match self.validate(now, open_count) {
+            Ok(validated) => Ok(validated),
+            Err(refusal @ (Refusal::TooManyOpen | Refusal::Time(_))) => {
+                self.replay_match(now, session, open).ok_or(refusal)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Build the validated components without the cap/time guards and look
+    /// for the exact matching open row. Returns the constructible
+    /// [`ValidatedRequest`] only on a full identity match.
+    fn replay_match(
+        &self,
+        now: Timestamp,
+        session: &SessionId,
+        open: &[OpenFollowUp],
+    ) -> Option<ValidatedRequest> {
+        let key = FollowUpKey::new(self.key.clone()).ok()?;
+        let note = FollowUpNote::new(self.note.clone()).ok()?;
+        let due_at = self.when.candidate_due(now);
+        let exact = open.iter().any(|row| {
+            row.session_id() == session
+                && row.key().as_str() == key.as_str()
+                && row.due_at() == due_at
+                && row.note() == &note
+        });
+        exact.then_some(ValidatedRequest { key, due_at, note })
     }
 }
 
@@ -583,6 +771,7 @@ pub const fn state(due_at: Timestamp, resolution: Resolution, now: Timestamp) ->
 pub struct OpenFollowUp {
     id: FollowUpId,
     session_id: SessionId,
+    key: FollowUpKey,
     due_at: Timestamp,
     note: FollowUpNote,
 }
@@ -593,12 +782,14 @@ impl OpenFollowUp {
     pub const fn new(
         id: FollowUpId,
         session_id: SessionId,
+        key: FollowUpKey,
         due_at: Timestamp,
         note: FollowUpNote,
     ) -> Self {
         Self {
             id,
             session_id,
+            key,
             due_at,
             note,
         }
@@ -614,6 +805,12 @@ impl OpenFollowUp {
     #[must_use]
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
+    }
+
+    /// The caller-chosen idempotency key, unique within the session.
+    #[must_use]
+    pub fn key(&self) -> &FollowUpKey {
+        &self.key
     }
 
     /// The resolved due instant.
@@ -682,6 +879,19 @@ mod tests {
         OpenFollowUp::new(
             FollowUpId::new(id).expect("positive follow-up id"),
             session_id(),
+            FollowUpKey::new(format!("key-{id}")).expect("valid fixture key"),
+            Timestamp(due_ms),
+            FollowUpNote::new(note).expect("valid plain note"),
+        )
+    }
+
+    /// An open row with an explicit idempotency key, for replay-identity
+    /// tests.
+    fn row_with_key(id: i64, key: &str, due_ms: i64, note: &str) -> OpenFollowUp {
+        OpenFollowUp::new(
+            FollowUpId::new(id).expect("positive follow-up id"),
+            session_id(),
+            FollowUpKey::new(key).expect("valid fixture key"),
             Timestamp(due_ms),
             FollowUpNote::new(note).expect("valid plain note"),
         )
@@ -1286,12 +1496,14 @@ mod tests {
         let wire = r#"{
             "id": 7,
             "session_id": "session_abc123",
+            "key": "abc123-key",
             "due_at": 1700000000000,
             "note": "remind the owner"
         }"#;
         let open: OpenFollowUp = serde_json::from_str(wire).expect("valid open follow-up parses");
         assert_eq!(open.id(), FollowUpId::new(7).unwrap());
         assert_eq!(open.session_id().as_str(), "session_abc123");
+        assert_eq!(open.key().as_str(), "abc123-key");
         assert_eq!(open.due_at(), Timestamp(1_700_000_000_000));
         assert_eq!(open.note().as_str(), "remind the owner");
         let encoded = serde_json::to_string(&open).expect("open follow-up encodes");
@@ -1301,13 +1513,13 @@ mod tests {
         // Non-positive ids are rejected by the FollowUpId newtype.
         assert!(
             serde_json::from_str::<OpenFollowUp>(
-                r#"{"id":0,"session_id":"session_1","due_at":1,"note":"x"}"#
+                r#"{"id":0,"session_id":"session_1","key":"k","due_at":1,"note":"x"}"#
             )
             .is_err()
         );
         assert!(
             serde_json::from_str::<OpenFollowUp>(
-                r#"{"id":-3,"session_id":"session_1","due_at":1,"note":"x"}"#
+                r#"{"id":-3,"session_id":"session_1","key":"k","due_at":1,"note":"x"}"#
             )
             .is_err()
         );
@@ -1315,44 +1527,55 @@ mod tests {
         // of [A-Za-z0-9_-].
         assert!(
             serde_json::from_str::<OpenFollowUp>(
-                r#"{"id":1,"session_id":"session-1","due_at":1,"note":"x"}"#
+                r#"{"id":1,"session_id":"session-1","key":"k","due_at":1,"note":"x"}"#
             )
             .is_err()
         );
         assert!(
             serde_json::from_str::<OpenFollowUp>(
-                r#"{"id":1,"session_id":"session_","due_at":1,"note":"x"}"#
+                r#"{"id":1,"session_id":"session_","key":"k","due_at":1,"note":"x"}"#
+            )
+            .is_err()
+        );
+        // A blank or control-char key is rejected by FollowUpKey.
+        assert!(
+            serde_json::from_str::<OpenFollowUp>(
+                r#"{"id":1,"session_id":"session_1","key":"   ","due_at":1,"note":"x"}"#
             )
             .is_err()
         );
         // A multiline note is rejected by FollowUpNote after JSON unescaping.
         assert!(
             serde_json::from_str::<OpenFollowUp>(
-                r#"{"id":1,"session_id":"session_1","due_at":1,"note":"line\nbreak"}"#
+                r#"{"id":1,"session_id":"session_1","key":"k","due_at":1,"note":"line\nbreak"}"#
             )
             .is_err()
         );
         // Unknown fields and missing fields keep the row contract closed.
         assert!(
             serde_json::from_str::<OpenFollowUp>(
-                r#"{"id":1,"session_id":"session_1","due_at":1,"note":"x","bogus":true}"#
+                r#"{"id":1,"session_id":"session_1","key":"k","due_at":1,"note":"x","bogus":true}"#
             )
             .is_err()
         );
         assert!(
-            serde_json::from_str::<OpenFollowUp>(r#"{"id":1,"session_id":"session_1","due_at":1}"#)
-                .is_err()
+            serde_json::from_str::<OpenFollowUp>(
+                r#"{"id":1,"session_id":"session_1","due_at":1,"note":"x"}"#
+            )
+            .is_err()
         );
 
         // The constructor accepts the same validated component types.
         let constructed = OpenFollowUp::new(
             FollowUpId::new(9).unwrap(),
             SessionId::new("session_z").unwrap(),
+            FollowUpKey::new("z-key").unwrap(),
             Timestamp(5),
             FollowUpNote::new("n").unwrap(),
         );
         assert_eq!(constructed.id().as_i64(), 9);
         assert_eq!(constructed.session_id().as_str(), "session_z");
+        assert_eq!(constructed.key().as_str(), "z-key");
         assert_eq!(constructed.due_at(), Timestamp(5));
         assert_eq!(constructed.note().as_str(), "n");
     }
@@ -1432,5 +1655,269 @@ mod tests {
             "Debug output leaked the raw assignment craft: {tricky_debug}"
         );
         assert!(tricky_debug.contains(REDACTED));
+    }
+
+    // ---- Stored-note recovery shared with spawn-postgres and the control
+    // record decoder (issue #435; moved verbatim from
+    // spawn-postgres::follow_ups with the core error type). ----------------
+
+    #[test]
+    fn decode_plain_note_takes_fast_path_byte_for_byte() {
+        let note = decode_stored_note("plain reminder").expect("a plain note decodes");
+        assert_eq!(note.as_str(), "plain reminder");
+    }
+
+    #[test]
+    fn decode_raw_credential_note_is_redacted_on_read() {
+        let note = decode_stored_note("--password=secret_tok")
+            .expect("a raw credential note is recovered");
+        assert!(!note.as_str().contains("secret_tok"));
+        assert!(note.as_str().contains("[redacted]"));
+        assert!(note.as_str().len() <= MAX_NOTE_BYTES);
+    }
+
+    #[test]
+    fn decode_expansion_bomb_is_redacted_and_bounded() {
+        // 77 repeats of the 13-byte `--password=a ` unit plus the final
+        // 12-byte `--password=a` = 1013 bytes: inside the SQL 1024-byte
+        // CHECK and the raw Rust cap, but single-pass redaction expands the
+        // 78 short `a` values past MAX_NOTE_BYTES.
+        let mut bomb = "--password=a ".repeat(77);
+        bomb.push_str("--password=a");
+        assert_eq!(bomb.len(), 1_013);
+
+        let note = decode_stored_note(&bomb).expect("the bomb row is recovered");
+        assert!(note.as_str().contains("[redacted]"));
+        assert!(note.as_str().len() <= MAX_NOTE_BYTES);
+        assert!(!note.as_str().contains("--password=a"));
+        // The recovered note must itself be redaction-stable.
+        assert_eq!(redact(note.as_str()), note.as_str());
+    }
+
+    #[test]
+    fn decode_glued_comma_chain_peels_to_the_redaction_fixed_point() {
+        // The reviewer-approved canonical craft (PR #428 R3, d3267168): a
+        // single `redact` pass leaves marker-adjacent glue
+        // (`--password=[redacted]&`); the second pass reaches the stable
+        // form. The bounded helper (initial pass + up to 8 fixed-point
+        // passes) converges this one-layer chain exactly.
+        let canonical = "--password=,&";
+        assert_eq!(redact(canonical), "--password=[redacted]&");
+        assert_eq!(redact(&redact(canonical)), "--password=[redacted]");
+        assert_eq!(fixed_point_redact(canonical), "--password=[redacted]");
+        assert_eq!(
+            redact(&fixed_point_redact(canonical)),
+            "--password=[redacted]"
+        );
+
+        // The stronger R2 review fixture: nine glued `,&` layers (29 bytes).
+        // The helper's cap is deliberately bounded, so it may stop one peel
+        // short of full convergence for a nine-layer chain; it must still
+        // make monotone peeling progress, stay inside the note cap and carry
+        // the marker. Driving the same pure redactor to convergence in the
+        // test proves the craft is fully recoverable to the canonical stable
+        // form and traps no secret (the chain is punctuation only). The
+        // short chain takes the decode fast path and must decode Ok.
+        let chain = format!("--password={}", ",&".repeat(9));
+        assert_eq!(chain.len(), 29);
+        let masked = fixed_point_redact(&chain);
+        assert!(masked.contains("[redacted]"));
+        assert!(masked.len() <= MAX_NOTE_BYTES);
+        assert!(
+            masked.matches(",&").count() < chain.matches(",&").count(),
+            "the bounded loop must peel glued layers: {masked:?}"
+        );
+
+        let mut converged = masked;
+        for _ in 0..32 {
+            let next = redact(&converged);
+            if next == converged {
+                break;
+            }
+            converged = next;
+        }
+        assert_eq!(converged, "--password=[redacted]");
+        assert_eq!(redact(&converged), converged);
+
+        let note = decode_stored_note(&chain).expect("the glued chain decodes");
+        assert!(note.as_str().len() <= MAX_NOTE_BYTES);
+        assert!(note.as_str().contains("[redacted]"));
+    }
+
+    #[test]
+    fn decode_rejects_blank_control_and_overlong_raw_notes() {
+        let blank = decode_stored_note("   ");
+        assert!(blank.is_err(), "whitespace-only note is corrupt");
+
+        let control = decode_stored_note("a\tb");
+        assert!(control.is_err(), "control-char note is corrupt");
+
+        let overlong = "x".repeat(MAX_NOTE_BYTES + 1);
+        let StoredNoteError(message) =
+            decode_stored_note(&overlong).expect_err("1025-byte raw note is rejected");
+        assert!(
+            message.contains("table invariants"),
+            "overlong raw note must name the table-invariant violation, got: {message}"
+        );
+    }
+
+    #[test]
+    fn truncate_utf8_cuts_at_char_boundary() {
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+        // U+00E9 is two bytes; cutting at 1 byte walks back to the boundary.
+        assert_eq!(truncate_utf8("é", 1), "");
+        assert_eq!(truncate_utf8("éx", 2), "é");
+        assert_eq!(truncate_utf8("éx", 3), "éx");
+    }
+
+    #[test]
+    fn stored_note_serde_bridge_runs_the_shared_recovery() {
+        #[derive(Deserialize)]
+        struct Bridged {
+            #[serde(deserialize_with = "deserialize_stored_note")]
+            note: FollowUpNote,
+        }
+
+        // A raw credential note that the strict constructor would accept
+        // anyway is redacted on the control-record face.
+        let bridged: Bridged =
+            serde_json::from_str(r#"{"note":"--password=secret_tok"}"#).expect("bridge decodes");
+        assert!(!bridged.note.as_str().contains("secret_tok"));
+        assert!(bridged.note.as_str().contains("[redacted]"));
+
+        // A table-invariant violation still fails deserialization rather
+        // than being silently reshaped.
+        assert!(serde_json::from_str::<Bridged>(r#"{"note":"   "}"#).is_err());
+        assert!(
+            serde_json::from_str::<Bridged>(&format!(
+                r#"{{"note":"{}"}}"#,
+                "x".repeat(MAX_NOTE_BYTES + 1)
+            ))
+            .is_err()
+        );
+    }
+
+    // ---- Exact open-row replay validation (issue #440) -------------------
+
+    #[test]
+    fn replay_validation_rescues_exact_aged_at_row_despite_too_soon() {
+        let replay_now = Timestamp(2_000_000_000_000);
+        // The original `--at` instant, 120 s after the original clock; at
+        // replay time it is far in the past, so ordinary validation says
+        // TooSoon.
+        let at = Timestamp(1_700_000_120_000);
+        let open = vec![row_with_key(7, "replay-key", at.0, "replay note")];
+        let request = Request {
+            when: When::At(at),
+            note: "replay note".to_owned(),
+            key: "replay-key".to_owned(),
+        };
+
+        let validated = request
+            .validate_with_open_replay(replay_now, 1, &session_id(), &open)
+            .expect("the exact aged replay reaches the store");
+        assert_eq!(validated.key().as_str(), "replay-key");
+        assert_eq!(validated.due_at(), at);
+        assert_eq!(validated.note().as_str(), "replay note");
+
+        // The ordinary validator still refuses the same request.
+        assert_eq!(
+            request.validate(replay_now, 1),
+            Err(Refusal::Time(TimeError::TooSoon))
+        );
+    }
+
+    #[test]
+    fn replay_validation_rescues_exact_row_when_session_is_at_cap() {
+        let now = Timestamp(1_700_000_000_000);
+        let at = Timestamp(now.0 + 120_000);
+        let open = vec![row_with_key(8, "cap-key", at.0, "cap note")];
+        let request = Request {
+            when: When::At(at),
+            note: "cap note".to_owned(),
+            key: "cap-key".to_owned(),
+        };
+
+        // open_count == 32 makes the ordinary validator short-circuit on
+        // TooManyOpen before key/note/time; the exact snapshot match rescues.
+        let validated = request
+            .validate_with_open_replay(now, MAX_OPEN_PER_SESSION, &session_id(), &open)
+            .expect("the exact cap-bound replay reaches the store");
+        assert_eq!(validated.key().as_str(), "cap-key");
+        assert_eq!(validated.due_at(), at);
+    }
+
+    #[test]
+    fn replay_validation_stays_fail_closed_on_any_identity_mismatch() {
+        let now = Timestamp(2_000_000_000_000);
+        let stored_at = Timestamp(1_700_000_120_000);
+        let open = vec![row_with_key(7, "replay-key", stored_at.0, "replay note")];
+        let session_other = SessionId::new("session_2").expect("valid other session");
+
+        // Different due instant.
+        let different_due = Request {
+            when: When::At(Timestamp(stored_at.0 + 60_000)),
+            note: "replay note".to_owned(),
+            key: "replay-key".to_owned(),
+        };
+        assert_eq!(
+            different_due.validate_with_open_replay(now, 1, &session_id(), &open),
+            Err(Refusal::Time(TimeError::TooSoon))
+        );
+
+        // Different redacted note.
+        let different_note = Request {
+            when: When::At(stored_at),
+            note: "a different note".to_owned(),
+            key: "replay-key".to_owned(),
+        };
+        assert!(matches!(
+            different_note.validate_with_open_replay(now, 1, &session_id(), &open),
+            Err(Refusal::Time(TimeError::TooSoon))
+        ));
+
+        // Different key.
+        let different_key = Request {
+            when: When::At(stored_at),
+            note: "replay note".to_owned(),
+            key: "other-key".to_owned(),
+        };
+        assert!(matches!(
+            different_key.validate_with_open_replay(now, 1, &session_id(), &open),
+            Err(Refusal::Time(TimeError::TooSoon))
+        ));
+
+        // Different session.
+        let same_request = Request {
+            when: When::At(stored_at),
+            note: "replay note".to_owned(),
+            key: "replay-key".to_owned(),
+        };
+        assert!(matches!(
+            same_request.validate_with_open_replay(now, 1, &session_other, &open),
+            Err(Refusal::Time(TimeError::TooSoon))
+        ));
+
+        // A malformed key cannot ride the cap bypass.
+        let malformed = Request {
+            when: When::At(Timestamp(now.0 + 120_000)),
+            note: "replay note".to_owned(),
+            key: "   ".to_owned(),
+        };
+        assert_eq!(
+            malformed.validate_with_open_replay(now, MAX_OPEN_PER_SESSION, &session_id(), &open),
+            Err(Refusal::TooManyOpen)
+        );
+
+        // A normally valid request takes the direct Ok path unchanged.
+        let fresh = Request {
+            when: When::In(MIN_DELAY_MS),
+            note: "fresh".to_owned(),
+            key: "fresh-key".to_owned(),
+        };
+        let validated = fresh
+            .validate_with_open_replay(Timestamp(0), 0, &session_id(), &open)
+            .expect("a fresh valid request validates directly");
+        assert_eq!(validated.key().as_str(), "fresh-key");
     }
 }

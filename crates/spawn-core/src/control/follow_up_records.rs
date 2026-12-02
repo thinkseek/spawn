@@ -37,6 +37,15 @@ pub struct FollowUpSetRecord {
     /// Absolute due instant in epoch milliseconds.
     pub due_ms: Timestamp,
     /// The validated, credential-redacted single-line note.
+    ///
+    /// Control-log records can be written by a direct restricted-SQL call
+    /// that stored a raw note satisfying the table CHECKs but expanding
+    /// under redaction; deserialization therefore runs the same shared
+    /// stored-note recovery as the PostgreSQL row reads
+    /// ([`crate::follow_up::decode_stored_note`], issue #435) instead of the
+    /// strict request-time constructor, so the control face and the table
+    /// face recover one identical note and genuine corruption still fails.
+    #[serde(deserialize_with = "crate::follow_up::deserialize_stored_note")]
     pub note: FollowUpNote,
     /// Who created the follow-up (`human` for the owner path,
     /// `spawn_supervisor` for the supervisor login).

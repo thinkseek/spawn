@@ -9,11 +9,14 @@
 //! set function directly and can therefore insert a raw note that passes the
 //! SQL byte/blank/control CHECKs but bypasses the Rust redactor (for example
 //! a 1013-byte bomb whose credential values expand under redaction past
-//! [`MAX_NOTE_BYTES`]). Every read therefore decodes stored notes through
-//! [`decode_stored_note`]: the validated newtype fast path for normal rows,
-//! and a bounded fixed-point redaction plus UTF-8 truncation recovery for a
-//! row that only fails the post-redaction length check. A note violating the
-//! table invariants, or any other [`NoteError`], is reported as
+//! [`spawn_core::follow_up::MAX_NOTE_BYTES`]). Every read therefore decodes stored notes through
+//! the shared [`spawn_core::follow_up::decode_stored_note`]: the validated
+//! newtype fast path for normal rows, and a bounded fixed-point redaction
+//! plus UTF-8 truncation recovery for a row that only fails the
+//! post-redaction length check. The same recovery backs the strict
+//! `FollowUpSetRecord` control-log decode (issue #435), so the table and
+//! control faces never duplicate the rule. A note violating the table
+//! invariants, or any other recovery failure, is reported as
 //! [`StoreError::Corrupt`] rather than silently reshaped.
 //!
 //! The three mutations are thin calls to the schema's definer functions,
@@ -24,12 +27,11 @@ use std::collections::BTreeMap;
 
 use postgres::Row;
 use spawn_core::follow_up::{
-    FollowUpId, FollowUpKey, FollowUpNote, MAX_NOTE_BYTES, NoteError, OpenFollowUp, Resolution,
-    ValidatedRequest,
+    FollowUpId, FollowUpKey, FollowUpNote, OpenFollowUp, Resolution, ValidatedRequest,
+    decode_stored_note,
 };
 use spawn_core::id::{CommandId, SessionId};
 use spawn_core::port::StoreError;
-use spawn_core::redact::redact;
 use spawn_core::time::Timestamp;
 
 use crate::PostgresStore;
@@ -68,14 +70,21 @@ const NOW_SQL: &str = "select spawn_now_ms()";
 /// Tags filed by succeeded `spawn-dispatch` digest commands for one session,
 /// each with the earliest command id that filed it — the phase-two binding
 /// `follow_up_told` needs. Mirrors the all-time tag aggregate in
-/// [`crate::fleet::DISPATCH_FACTS`], narrowed to the matched tags.
+/// [`crate::fleet::DISPATCH_FACTS`] and the CASE-wrapped SRF in
+/// [`crate::fleet::TOLD_AT`], narrowed to the matched tags. The `CASE`
+/// inside `jsonb_array_elements_text` coerces non-array `tags` (scalar,
+/// object, missing) to an empty array instead of raising "cannot extract
+/// elements from a scalar"; the `tag = any($2)` predicate then simply never
+/// matches those rows.
 const DELIVERED_DISPATCH_COMMANDS_SQL: &str = "select tag, min(c.id) as cmd_id \
                                                from spawn_commands c, \
-                                                    jsonb_array_elements_text(c.action -> 'tags') tag \
+                                                    jsonb_array_elements_text( \
+                                                        case jsonb_typeof(c.action -> 'tags') \
+                                                            when 'array' then c.action -> 'tags' \
+                                                            else '[]'::jsonb end) tag \
                                               where c.session_id = $1 \
                                                 and c.principal = 'spawn-dispatch' \
                                                 and c.succeeded \
-                                                and jsonb_typeof(c.action -> 'tags') = 'array' \
                                                 and tag = any($2) \
                                               group by tag";
 
@@ -88,7 +97,9 @@ const LIST_ROWS_SQL: &str = "select id, session_id, key, due_ms, note, set_by, s
 
 /// The open rows for [`PostgresStore::open_follow_ups`], in the dispatcher's
 /// canonical `(due_ms, id)` order (the partial index supports exactly it).
-const OPEN_ROWS_SQL: &str = "select id, session_id, due_ms, note \
+/// The `key` column rides along so the CLI's exact-replay validation can
+/// match the full idempotency identity without a second read (issue #440).
+const OPEN_ROWS_SQL: &str = "select id, session_id, key, due_ms, note \
                              from spawn_follow_ups \
                             where status = 'open' \
                             order by due_ms, id";
@@ -148,79 +159,6 @@ fn decode_resolution(row: &Row) -> Result<Resolution, StoreError> {
     }
 }
 
-/// Truncate `text` to at most `max_bytes` UTF-8 bytes, cutting back to the
-/// nearest char boundary so the result is always valid UTF-8. A char is at
-/// most four bytes, so the walk-back is bounded.
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
-/// Run [`redact`] to a fixed point (at most eight passes). A note packed
-/// with glued credential shapes (for example `--password=,&,&,...`) can have
-/// one shape peeled per pass; the loop stops as soon as a pass changes
-/// nothing, so the recovered note is fully masked before the byte cap is
-/// reapplied.
-fn fixed_point_redact(raw: &str) -> String {
-    let mut masked = redact(raw);
-    for _ in 0..8 {
-        let next = redact(&masked);
-        if next == masked {
-            break;
-        }
-        masked = next;
-    }
-    masked
-}
-
-/// Decode a stored note through the validated [`FollowUpNote`] newtype.
-///
-/// Rows written through the owner store already carry the redacted, bounded
-/// note and take the fast path byte-for-byte. A restricted SQL login
-/// (`spawn_supervisor`) holds direct EXECUTE on `spawn_follow_up_set` and can
-/// store a raw note that satisfies the table CHECKs (≤ 1024 bytes, no
-/// controls, non-blank) but expands past [`MAX_NOTE_BYTES`] when redacted —
-/// the 1013-byte `--password=a ` bomb is the traced case. Such a row must not
-/// turn every ledger scan into [`StoreError::Corrupt`] and must never leak
-/// the raw secret: on a post-redaction [`NoteError::TooLong`] the raw value
-/// is re-checked against the table invariants, pushed through the bounded
-/// fixed-point redaction and truncated to the cap before the newtype is
-/// rebuilt (with a tighter 64-byte headroom cut if the first re-redaction
-/// still expands over the cap). Any other [`NoteError`], or a raw value that
-/// violates the table invariants, is genuinely corrupt stored data.
-fn decode_stored_note(raw: &str) -> Result<FollowUpNote, StoreError> {
-    match FollowUpNote::new(raw) {
-        Ok(note) => Ok(note),
-        Err(NoteError::TooLong) => {
-            if raw.trim().is_empty()
-                || raw.len() > MAX_NOTE_BYTES
-                || raw.chars().any(char::is_control)
-            {
-                return Err(corrupt("stored follow-up note violates table invariants"));
-            }
-            let masked = fixed_point_redact(raw);
-            if let Ok(note) = FollowUpNote::new(truncate_utf8(&masked, MAX_NOTE_BYTES)) {
-                return Ok(note);
-            }
-            if let Ok(note) = FollowUpNote::new(truncate_utf8(&masked, MAX_NOTE_BYTES - 64)) {
-                return Ok(note);
-            }
-            // The constant marker is provably valid (non-blank, no controls,
-            // ten bytes, redaction-stable); this arm is a last-resort guard
-            // so one pathological row cannot fail a whole ledger scan.
-            FollowUpNote::new("[redacted]")
-                .map_err(|error| corrupt(format!("constant follow-up marker invalid: {error}")))
-        }
-        Err(error) => Err(corrupt(error)),
-    }
-}
-
 /// Decode one full `spawn_follow_ups` row (the [`LIST_ROWS_SQL`] column set).
 fn decode_follow_up_row(row: &Row) -> Result<FollowUpRow, StoreError> {
     let id = FollowUpId::new(row.try_get::<_, i64>("id").map_err(corrupt)?).map_err(corrupt)?;
@@ -228,10 +166,10 @@ fn decode_follow_up_row(row: &Row) -> Result<FollowUpRow, StoreError> {
     let key =
         FollowUpKey::new(row.try_get::<_, String>("key").map_err(corrupt)?).map_err(corrupt)?;
     // Notes written by the owner store are already redacted and pass the
-    // newtype fast path; direct restricted-SQL writes go through the
-    // redaction/bounding recovery in [`decode_stored_note`].
+    // newtype fast path; direct restricted-SQL writes go through the shared
+    // redaction/bounding recovery in `spawn_core::follow_up::decode_stored_note`.
     let note_raw: String = row.try_get("note").map_err(corrupt)?;
-    let note = decode_stored_note(&note_raw)?;
+    let note = decode_stored_note(&note_raw).map_err(|error| corrupt(error.0))?;
     let due_at = Timestamp(row.try_get::<_, i64>("due_ms").map_err(corrupt)?);
     let set_at = Timestamp(row.try_get::<_, i64>("set_at_ms").map_err(corrupt)?);
     let set_by: String = row.try_get("set_by").map_err(corrupt)?;
@@ -327,12 +265,28 @@ impl PostgresStore {
         for row in &rows {
             let id = FollowUpId::new(row.get::<_, i64>("id")).map_err(corrupt)?;
             let session_id = session_id(row, "session_id")?;
+            let key = FollowUpKey::new(row.get::<_, String>("key")).map_err(corrupt)?;
             let due_at = Timestamp(row.get::<_, i64>("due_ms"));
             let note_raw: String = row.get("note");
-            let note = decode_stored_note(&note_raw)?;
-            open.push(OpenFollowUp::new(id, session_id, due_at, note));
+            let note = decode_stored_note(&note_raw).map_err(|error| corrupt(error.0))?;
+            open.push(OpenFollowUp::new(id, session_id, key, due_at, note));
         }
         Ok((Timestamp(now), open))
+    }
+
+    /// Read only the database clock (`spawn_now_ms()`). The resident
+    /// follow-up collector samples a fresh clock immediately before each
+    /// file's validation so a pass that processes many files (or waits on
+    /// the set function's advisory lock) does not validate later requests
+    /// against a stale pass-start instant; the SQL lead window is sampled
+    /// under the same lock a moment later.
+    pub fn follow_up_now_ms(&self) -> Result<Timestamp, StoreError> {
+        let now: i64 = self
+            .lock()
+            .query_one(NOW_SQL, &[])
+            .map_err(|error| crate::backend(&error))?
+            .get(0);
+        Ok(Timestamp(now))
     }
 
     /// List every follow-up row (all resolutions), or only those of
@@ -396,132 +350,15 @@ impl PostgresStore {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn corrupt_message(error: StoreError) -> String {
-        match error {
-            StoreError::Corrupt(message) => message,
-            other => panic!("expected StoreError::Corrupt, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decode_plain_note_takes_fast_path_byte_for_byte() {
-        let note = decode_stored_note("plain reminder").expect("a plain note decodes");
-        assert_eq!(note.as_str(), "plain reminder");
-    }
-
-    #[test]
-    fn decode_raw_credential_note_is_redacted_on_read() {
-        let note = decode_stored_note("--password=secret_tok")
-            .expect("a raw credential note is recovered");
-        assert!(!note.as_str().contains("secret_tok"));
-        assert!(note.as_str().contains("[redacted]"));
-        assert!(note.as_str().len() <= MAX_NOTE_BYTES);
-    }
-
-    #[test]
-    fn decode_expansion_bomb_is_redacted_and_bounded() {
-        // 77 repeats of the 13-byte `--password=a ` unit plus the final
-        // 12-byte `--password=a` = 1013 bytes: inside the SQL 1024-byte
-        // CHECK and the raw Rust cap, but single-pass redaction expands the
-        // 78 short `a` values past MAX_NOTE_BYTES.
-        let mut bomb = "--password=a ".repeat(77);
-        bomb.push_str("--password=a");
-        assert_eq!(bomb.len(), 1_013);
-
-        let note = decode_stored_note(&bomb).expect("the bomb row is recovered");
-        assert!(note.as_str().contains("[redacted]"));
-        assert!(note.as_str().len() <= MAX_NOTE_BYTES);
-        assert!(!note.as_str().contains("--password=a"));
-        // The recovered note must itself be redaction-stable.
-        assert_eq!(redact(note.as_str()), note.as_str());
-    }
-
-    #[test]
-    fn decode_glued_comma_chain_peels_to_the_redaction_fixed_point() {
-        // The reviewer-approved canonical craft (PR #428 R3, d3267168): a
-        // single `redact` pass leaves marker-adjacent glue
-        // (`--password=[redacted]&`); the second pass reaches the stable
-        // form. The bounded helper (initial pass + up to 8 fixed-point
-        // passes) converges this one-layer chain exactly.
-        let canonical = "--password=,&";
-        assert_eq!(redact(canonical), "--password=[redacted]&");
-        assert_eq!(redact(&redact(canonical)), "--password=[redacted]");
-        assert_eq!(fixed_point_redact(canonical), "--password=[redacted]");
-        assert_eq!(
-            redact(&fixed_point_redact(canonical)),
-            "--password=[redacted]"
-        );
-
-        // The stronger R2 review fixture: nine glued `,&` layers (29 bytes).
-        // The helper's cap is deliberately bounded, so it may stop one peel
-        // short of full convergence for a nine-layer chain; it must still
-        // make monotone peeling progress, stay inside the note cap and carry
-        // the marker. Driving the same pure redactor to convergence in the
-        // test proves the craft is fully recoverable to the canonical stable
-        // form and traps no secret (the chain is punctuation only). The
-        // short chain takes the decode fast path and must decode Ok.
-        let chain = format!("--password={}", ",&".repeat(9));
-        assert_eq!(chain.len(), 29);
-        let masked = fixed_point_redact(&chain);
-        assert!(masked.contains("[redacted]"));
-        assert!(masked.len() <= MAX_NOTE_BYTES);
-        assert!(
-            masked.matches(",&").count() < chain.matches(",&").count(),
-            "the bounded loop must peel glued layers: {masked:?}"
-        );
-
-        let mut converged = masked;
-        for _ in 0..32 {
-            let next = redact(&converged);
-            if next == converged {
-                break;
-            }
-            converged = next;
-        }
-        assert_eq!(converged, "--password=[redacted]");
-        assert_eq!(redact(&converged), converged);
-
-        let note = decode_stored_note(&chain).expect("the glued chain decodes");
-        assert!(note.as_str().len() <= MAX_NOTE_BYTES);
-        assert!(note.as_str().contains("[redacted]"));
-    }
-
-    #[test]
-    fn decode_rejects_blank_control_and_overlong_raw_notes() {
-        let blank = decode_stored_note("   ");
-        assert!(blank.is_err(), "whitespace-only note is corrupt");
-
-        let control = decode_stored_note("a\tb");
-        assert!(control.is_err(), "control-char note is corrupt");
-
-        let overlong = "x".repeat(MAX_NOTE_BYTES + 1);
-        let message = corrupt_message(
-            decode_stored_note(&overlong).expect_err("1025-byte raw note is rejected"),
-        );
-        assert!(
-            message.contains("table invariants"),
-            "overlong raw note must name the table-invariant violation, got: {message}"
-        );
-    }
-
-    #[test]
-    fn truncate_utf8_cuts_at_char_boundary() {
-        assert_eq!(truncate_utf8("abc", 10), "abc");
-        // U+00E9 is two bytes; cutting at 1 byte walks back to the boundary.
-        assert_eq!(truncate_utf8("é", 1), "");
-        assert_eq!(truncate_utf8("éx", 2), "é");
-        assert_eq!(truncate_utf8("éx", 3), "éx");
-    }
-
     /// Independent QA #438 / #418: the phase-two binding query
     /// (`DELIVERED_DISPATCH_COMMANDS_SQL`) must return the earliest succeeded
     /// `spawn-dispatch` command per tag, exclude failed rows, other
     /// principals, other sessions and NULL `succeeded`, and survive `tags`
-    /// values that are not JSON arrays. The `jsonb_typeof = 'array'` guard
-    /// is a filter on the command scan, so the SRF never evaluates a scalar
-    /// or object. An empty tag slice returns an empty map with no query.
+    /// values that are not JSON arrays. The SRF wraps a `CASE
+    /// jsonb_typeof(...) WHEN 'array' THEN tags ELSE '[]' END` exactly like
+    /// [`crate::fleet::TOLD_AT`], so a scalar/object/missing `tags` row
+    /// expands to no elements instead of raising "cannot extract elements
+    /// from a scalar". An empty tag slice returns an empty map with no query.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn qa438_delivered_dispatch_commands_matrix_min_id_filters_and_malformed_tags() {
