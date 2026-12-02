@@ -129,8 +129,8 @@ as in a plain map; `sources` is the plain map's field, not the registry's).
 
 | `provenance` list | Entry | Source |
 | --- | --- | --- |
-| `objectives` | `"4/001"` (this mission) | native `objective:4/001`: **decides the state** |
-| `objectives` | anything else (`"t559u"`, `"5/003"`) | `external-objective:<entry>` link |
+| `objectives` | `"001"` or `"4/001"` (this mission, or single-mission registry rebound to the host's mission id) | native `objective:<mission>/001`: **decides the state** |
+| `objectives` | anything else (`"t559u"`, or `"5/003"` in a multi-mission registry) | `external-objective:<entry>` link |
 | `tasks` | a whole number | native `task:<n>` |
 | `tasks` | a name (`"slice-a"`) | `external-task:<entry>` link |
 | `deploys` | a whole number | native `deploy:<event>` |
