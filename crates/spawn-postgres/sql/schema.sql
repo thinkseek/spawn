@@ -4968,15 +4968,23 @@ end $$;
 
 -- The dispatcher's bookkeeping, owner only: a task's delivery command was
 -- submitted; a delivered task's report arrived. False when the task is not
--- in the state the step needs, and then nothing is recorded.
+-- in the state the step needs, and then nothing is recorded. Under the
+-- session's admission lock too (1399957404, after the mission's), as
+-- spawn_task_delivered_remote takes it: while another task of the session
+-- is delivered (a node's work admitted while this delivery's command ran,
+-- or one recorded here), this one is not, for the shared workspace holds
+-- that task's work.
 create or replace function spawn_task_delivered(p_task bigint, p_command bigint)
 returns boolean language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
+    v_session text;
 begin
     perform spawn_lock_migrate_shared();
-    select mission_id into v_lock_mission from mission_tasks where id = p_task;
+    select mission_id, session_id into v_lock_mission, v_session
+      from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    perform pg_advisory_xact_lock(1399957404, hashtext(current_schema() || '/' || coalesce(v_session, '')));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record deliveries', session_user using errcode = '42501';
     end if;
@@ -4984,6 +4992,11 @@ begin
     -- delivered (the closure rule).
     if not exists (select 1 from mission_tasks where id = p_task and state in ('assigned', 'revise'))
        or not spawn_task_may_move(p_task, 'delivered') then
+        return false;
+    end if;
+    if exists (select 1 from mission_tasks sibling
+                where sibling.session_id = v_session and sibling.id <> p_task
+                  and sibling.state = 'delivered') then
         return false;
     end if;
     -- A delivery planned before a move (objective 239, task.stolen) is
@@ -5033,7 +5046,10 @@ $$;
 -- mission's): while the session holds another task delivered (here or to
 -- a node: its worker may be at work in the shared workspace, and a
 -- delivery planned before it is stale; the dispatcher's plan waits for it
--- too, deliver/work.rs `blocked`), or this task was sent back from a
+-- too, deliver/work.rs `blocked`), or another task of the session still
+-- waiting for its delivery has one under way or done here
+-- (spawn_task_local_delivery_claimed: its command may have finished before
+-- spawn_task_delivered records it), or this task was sent back from a
 -- node's work (it stays there until `spawn task remote` delivers its
 -- revision), nothing is sent. The command's id
 -- (spawn_submit's, the same for the same key), or null when nothing was
@@ -5055,6 +5071,10 @@ begin
     end if;
     if exists (select 1 from mission_tasks k
                 where k.session_id = p_session and k.id <> p_task and k.state = 'delivered')
+       or exists (select 1 from mission_tasks k
+                   where k.session_id = p_session and k.id <> p_task
+                     and k.state in ('assigned', 'revise')
+                     and spawn_task_local_delivery_claimed(k.id))
        or exists (select 1 from mission_tasks k
                    where k.id = p_task and k.state = 'revise'
                      and spawn_task_remote_job(k.id) is not null) then
@@ -5140,9 +5160,11 @@ $$;
 -- only, atomic: the same lock and checks as spawn_task_delivered, then the
 -- task's own `agent` job queued (spawn_remote_job_enqueue's `p_job`) and
 -- `task.delivered` recorded naming it. False, with nothing queued or
--- recorded, when the task is not `assigned` or `revise`, or a delivery to
--- its session on this host is under way or done
--- (spawn_task_local_delivery_claimed), or any command of the session on
+-- recorded, when the task is not `assigned` or `revise`, or a delivery of
+-- it or of any task of its session still waiting for one is under way or
+-- done on this host (spawn_task_local_delivery_claimed: a sibling's
+-- command may have finished before spawn_task_delivered records it), or
+-- any command of the session on
 -- this host, of whatever task or none, is still outstanding (pending or
 -- held, spawn_commands_open's rows): a sibling's delivery queued in a
 -- shared session is never runnable beside the node's work, or another task
@@ -5177,7 +5199,9 @@ begin
                       and revisions = p_revisions and agent_id = p_agent
                       and session_id = p_session)
        or not spawn_task_may_move(p_task, 'delivered')
-       or spawn_task_local_delivery_claimed(p_task)
+       or exists (select 1 from mission_tasks k
+                   where k.session_id = p_session and k.state in ('assigned', 'revise')
+                     and spawn_task_local_delivery_claimed(k.id))
        or exists (select 1 from spawn_commands c
                    where c.session_id = p_session
                      and c.state not in ('finished', 'failed', 'cancelled'))
@@ -5284,24 +5308,44 @@ create table if not exists spawn_remote_return_locks (
         check (state in ('publishing', 'uncertain'))
 );
 revoke all on spawn_remote_return_locks from public;
--- A table made before `state` (R9) gets it, its reservations
--- `publishing`; one made with `uncertain_remote` (R10) loses that check
--- first, its rows renamed `uncertain`; then the named check, once.
-alter table spawn_remote_return_locks
-    add column if not exists state text not null default 'publishing';
+-- A table an earlier version made is brought up to date here, once: one
+-- made before `state` (R9), or one whose check still names
+-- `uncertain_remote` or is not the named check (R10). Their reservations
+-- become `uncertain`: an R9 or R10 collector left a started local push
+-- `publishing`, and such a push may still land, so none of them is taken
+-- for unpushed. The column is added with that default for the rows it
+-- finds and then defaults to `publishing` for new ones; once the named
+-- check stands, applying the schema again changes no row.
 do $$
 declare
     v_table regclass := format('%I.spawn_remote_return_locks', current_schema())::regclass;
     v_check text;
+    v_upgrading boolean := false;
 begin
+    if not exists (select 1 from pg_attribute a
+                    where a.attrelid = v_table and a.attname = 'state'
+                      and a.attnum > 0 and not a.attisdropped) then
+        alter table spawn_remote_return_locks
+            add column state text not null default 'uncertain';
+        alter table spawn_remote_return_locks alter column state set default 'publishing';
+        v_upgrading := true;
+    end if;
     for v_check in
         select c.conname from pg_constraint c
          where c.conrelid = v_table and c.contype = 'c'
            and pg_get_constraintdef(c.oid) like '%uncertain_remote%'
     loop
         execute format('alter table spawn_remote_return_locks drop constraint %I', v_check);
+        v_upgrading := true;
     end loop;
-    update spawn_remote_return_locks set state = 'uncertain' where state = 'uncertain_remote';
+    if not exists (select 1 from pg_constraint c
+                    where c.conrelid = v_table
+                      and c.conname = 'spawn_remote_return_locks_state_check') then
+        v_upgrading := true;
+    end if;
+    if v_upgrading then
+        update spawn_remote_return_locks set state = 'uncertain';
+    end if;
     if not exists (select 1 from pg_constraint c
                     where c.conrelid = v_table
                       and c.conname = 'spawn_remote_return_locks_state_check') then

@@ -1911,6 +1911,20 @@ impl PostgresStore {
             .get(0))
     }
 
+    /// Whether `agent` ever had a task delivered to a node as an agent job
+    /// (AR-5C, a job the ledger still holds): its branch here may lack work
+    /// collected onto the source's `spawn/<agent>`, so a local delivery
+    /// reconciles it first. An agent that never had one is never asked.
+    pub fn agent_ran_remote_work(&self, agent: &str) -> Result<bool, StoreError> {
+        let rows = self.query(
+            "select exists (select 1 from spawn_remote_jobs j
+                              join mission_tasks k on k.id = j.task_id
+                             where j.kind = 'agent' and k.agent_id = $1)",
+            &[&agent],
+        )?;
+        Ok(rows.first().is_some_and(|row| row.get::<_, bool>(0)))
+    }
+
     /// The publication reservation `task` holds, or `None` (owner only,
     /// `spawn_task_remote_return_reservation`): read before a collection
     /// judges a job whose task may hold one.

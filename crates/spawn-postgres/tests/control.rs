@@ -2043,10 +2043,14 @@ fn a_retired_residents_work_is_cancelled_unless_it_only_has_to_land() {
     store
         .mission_configure(mission, Some("/scenarios"), "review", None, None)
         .expect("configure");
-    let tasks: Vec<(&str, i64)> = ["assigned", "delivered", "reported", "accepted", "landing"]
+    // The delivered task is made last (a resident's session takes no
+    // delivery while another of its tasks is delivered), and listed second.
+    let mut tasks: Vec<(&str, i64)> = ["assigned", "reported", "accepted", "landing", "delivered"]
         .iter()
         .map(|state| (*state, task_in(&store, mission, "resident", "core", state)))
         .collect();
+    let delivered = tasks.pop().expect("the delivered task");
+    tasks.insert(1, delivered);
     store.resident_retire("core").expect("retire");
     let handed = gated_task_ids(&store, mission);
     for (before, task) in &tasks {

@@ -82,15 +82,77 @@ pub(crate) const REMOTE_RETURN_PUSH_TIMEOUT: Duration = Duration::from_mins(1);
 /// (a detached helper) may hold its pipes open, and is never waited for.
 const PIPE_DRAIN: Duration = Duration::from_secs(5);
 
+/// The longest one read of a source by a collector settling a return runs
+/// for (AR-5C: the fetch of `spawn/<agent>`, its `ls-remote`, the fetch of
+/// a bundle's base; [`git_bounded`]): past it git and everything it
+/// started are killed, and the read is an error, tried again on a later
+/// pass, so an unanswering source never stalls a collection.
+pub(crate) const REMOTE_RETURN_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// How long a collector's reservation of a publication holds every other
-/// collector off (AR-5C, `spawn_remote_return_locks`): the push's bound, its
-/// pipes' drain and a margin of a minute past both.
-pub(crate) const REMOTE_RETURN_HOLD: Duration = Duration::from_mins(2);
+/// collector off (AR-5C, `spawn_remote_return_locks`): the push's bound
+/// and the two reads of the branch after it, each with its pipes' drain,
+/// and a margin past them.
+pub(crate) const REMOTE_RETURN_HOLD: Duration = Duration::from_mins(3);
 
 const _: () = assert!(
     REMOTE_RETURN_HOLD.as_secs()
-        >= REMOTE_RETURN_PUSH_TIMEOUT.as_secs() + PIPE_DRAIN.as_secs() + 30
+        >= REMOTE_RETURN_PUSH_TIMEOUT.as_secs()
+            + PIPE_DRAIN.as_secs()
+            + 2 * (REMOTE_RETURN_PROBE_TIMEOUT.as_secs() + PIPE_DRAIN.as_secs())
+            + 30
 );
+
+/// Why [`git_bounded`] gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unanswered {
+    /// It ran past its time: it and everything it started were killed and
+    /// reaped. A source that does not answer one read is not asked again
+    /// in the same pass.
+    TimedOut(String),
+    /// It could not run, or ended without success: what it said.
+    Failed(String),
+}
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::TimedOut(why) | Self::Failed(why)) = self;
+        formatter.write_str(why)
+    }
+}
+
+/// `git` with `arguments`, run as [`crate::sources::git`] runs it
+/// ([`crate::sources::controller_git`]), for at most `timeout`
+/// ([`output_within`]): its stdout, trimmed. Past `timeout` git and
+/// everything it started (a transport helper, a local `upload-pack`) are
+/// killed and reaped ([`Unanswered::TimedOut`]); a git that could not run
+/// or ended without success is [`Unanswered::Failed`].
+pub(crate) fn git_bounded(arguments: &[&str], timeout: Duration) -> Result<String, Unanswered> {
+    let mut command = crate::sources::controller_git();
+    command.args(arguments);
+    let verb = git_verb(arguments);
+    let output =
+        output_within(command, timeout, PIPE_DRAIN).map_err(|unfinished| match unfinished {
+            Unfinished::TimedOut(why) => Unanswered::TimedOut(format!("git {verb}: {why}")),
+            Unfinished::NotRun(why) => Unanswered::Failed(format!("git {verb}: {why}")),
+        })?;
+    if !output.status.success() {
+        return Err(Unanswered::Failed(format!(
+            "git {verb}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The subcommand `arguments` run (`fetch`, `ls-remote`), past a leading
+/// `--git-dir <dir>`, for what a failure says.
+fn git_verb<'a>(arguments: &[&'a str]) -> &'a str {
+    match arguments {
+        ["--git-dir", _, verb, ..] | [verb, ..] => *verb,
+        [] => "",
+    }
+}
 
 /// A bounded push that ran past its time ([`push_commit_bounded`]): it and
 /// everything it started on this host were killed and reaped, but a source

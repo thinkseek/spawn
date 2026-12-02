@@ -974,6 +974,90 @@ impl<L: RefLedger> D6Workspace<L> {
         }
     }
 
+    /// Fast-forward `branch` to `target_rev` (a commit this root's ledger
+    /// already holds, imported from the source, [`Self::resolve_snapshot`]):
+    /// work collected elsewhere (AR-5C, a node's return
+    /// landed on the source's `spawn/<agent>`) that the branch here lacks.
+    /// Under the branch's lock: `false` when the branch does not exist or
+    /// holds the target already (at it or past it); an error when it has
+    /// diverged from the target (work of its own the target lacks), or when
+    /// the mounted `workspace` holds changes no checkpoint took (they would
+    /// be lost under the target's tree), or a conflicted merge of main
+    /// waits in it. `ready` is asked before anything changes (a refusal is
+    /// [`MERGE_WAITS`]); then the mounted workspace, if any, is brought to
+    /// the target's tree and the branch's ref moved to it, compare-and-swap
+    /// from the head read under the lock. `true` once moved.
+    pub fn fast_forward_branch(
+        &self,
+        branch: &str,
+        target_rev: &str,
+        workspace: Option<&WorkspaceId>,
+        ready: &dyn Fn() -> Result<(), String>,
+    ) -> Result<bool, WorkspaceError> {
+        let directory = match workspace {
+            Some(workspace) if workspace.sandbox() != branch => {
+                return Err(WorkspaceError::Unavailable(format!(
+                    "workspace {workspace} is not branch {branch}'s"
+                )));
+            }
+            Some(workspace) => Some(self.checked_path(workspace)?),
+            None => None,
+        };
+        let _lock = self.lock_branch(branch)?;
+        self.refuse_stale(branch)?;
+        let Some(head) = self.branch_snapshot(branch)? else {
+            return Ok(false);
+        };
+        let target = self.resolve_snapshot(target_rev)?;
+        if self.is_ancestor(&target.id, &head.id)? {
+            return Ok(false);
+        }
+        if !self.is_ancestor(&head.id, &target.id)? {
+            return Err(WorkspaceError::Unavailable(format!(
+                "{branch} has diverged from {target_rev}"
+            )));
+        }
+        self.require_snapshot_content(&target, target_rev)?;
+        ready().map_err(|why| WorkspaceError::Refused {
+            code: MERGE_WAITS.to_string(),
+            message: why,
+        })?;
+        if let Some(directory) = &directory {
+            if self.pending_merge(branch).is_some() {
+                return Err(WorkspaceError::Unavailable(format!(
+                    "{branch}'s workspace holds a merge of main to resolve: not fast-forwarded \
+                     to {target_rev}"
+                )));
+            }
+            let (work_tree, _) = self.mounted_work_tree(directory, &head.tree)?;
+            if work_tree != head.tree {
+                return Err(WorkspaceError::Unavailable(format!(
+                    "{branch}'s workspace holds changes no checkpoint took: not fast-forwarded \
+                     to {target_rev}"
+                )));
+            }
+            self.invalidate_stat_cache(branch, Some(directory));
+            apply_two_tree_update(&self.store, directory, &head.tree, &target.tree)?;
+        }
+        let now_ms = self.commit_now_ms();
+        if let Err(err) = self.commit_snapshot_cas(
+            branch,
+            &head.id,
+            &target.id,
+            &target.tree,
+            &target.parents,
+            &target.git_oid,
+            now_ms,
+            "d6:fast_forward",
+        ) {
+            return Err(match &directory {
+                Some(directory) => self.follow_moved_branch(branch, directory, &target.tree, &err),
+                None => err,
+            });
+        }
+        Ok(true)
+    }
+
     /// Resolve `rev` (40-hex commit OID, `refs/heads/<branch>`, or `<branch>`) to its [`LedgerSnapshot`].
     pub fn resolve_snapshot(&self, rev: &str) -> Result<LedgerSnapshot, WorkspaceError> {
         self.try_resolve_snapshot(rev)?.ok_or_else(|| {
@@ -3301,16 +3385,17 @@ impl<L: RefLedger> D6Workspace<L> {
         })
     }
 
-    fn scan_and_keep_mounted_for_set_aside(
+    /// The tree the mounted workspace `directory` holds now over
+    /// `head_tree` (what a checkpoint of it would publish: the tracked set,
+    /// oversized files left out), and the files left out as oversized.
+    fn mounted_work_tree(
         &self,
-        branch: &str,
         directory: &Path,
-        mut head: LedgerSnapshot,
-        start_tree: &Digest,
-    ) -> Result<LedgerSnapshot, WorkspaceError> {
+        head_tree: &Digest,
+    ) -> Result<(Digest, Vec<(TreePath, u64)>), WorkspaceError> {
         let main_tree = self.main_snapshot()?.map(|m| m.tree);
         let policy = TrackedSetPolicy {
-            base_tree: Some(&head.tree),
+            base_tree: Some(head_tree),
             main_tree: main_tree.as_ref(),
             extra_exclude_files: self.extra_exclude_files.clone(),
         };
@@ -3320,14 +3405,25 @@ impl<L: RefLedger> D6Workspace<L> {
             .map_err(map_store_err)?;
         let (filtered, oversized) =
             self.filter_oversized(directory, scanned, main_tree.as_ref(), None)?;
-        let mutations = self.build_mutations_from_scanned(directory, &head.tree, &filtered)?;
+        let mutations = self.build_mutations_from_scanned(directory, head_tree, &filtered)?;
         let work_tree = self
             .store
-            .apply_mutations(&head.tree, &mutations)
+            .apply_mutations(head_tree, &mutations)
             .map_err(map_store_err)?;
         self.store
             .verify_no_ignored_untracked_leaks(directory, &work_tree, &policy)
             .map_err(map_store_err)?;
+        Ok((work_tree, oversized))
+    }
+
+    fn scan_and_keep_mounted_for_set_aside(
+        &self,
+        branch: &str,
+        directory: &Path,
+        mut head: LedgerSnapshot,
+        start_tree: &Digest,
+    ) -> Result<LedgerSnapshot, WorkspaceError> {
+        let (work_tree, oversized) = self.mounted_work_tree(directory, &head.tree)?;
 
         if work_tree != head.tree {
             let now_ms = self.commit_now_ms();

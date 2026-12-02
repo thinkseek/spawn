@@ -925,13 +925,13 @@ fn settle_reserved(
 /// reservation saw no push started (one is marked uncertain first):
 /// nothing lands it. An uncertain one's earlier push may still take it, so
 /// the branch's answer alone proves nothing: the head is pushed again from
-/// `mirror` ([`push_head`]); landing, it is `true`; refused as no
-/// fast-forward while the branch lacks it, the branch has moved on past
-/// any earlier push's expected tip, and nothing lands it; refused by the
-/// receiving side, failed or timed out (the earlier push may still be
-/// running, or hold the ref's lock), or a mirror without the head (a
-/// replacement collector, the result lost), it is left to a later pass or
-/// a person.
+/// `mirror` ([`push_head`]); landing, it is `true`. Anything else leaves it
+/// to a later pass or a person: refused as no fast-forward while the
+/// branch lacks it (an earlier push, never fenced, may still land once the
+/// ref is reset or made again on the source), refused by the receiving
+/// side, failed or timed out (the earlier push may still be running, or
+/// hold the ref's lock), or a mirror without the head (a replacement
+/// collector, the result lost).
 fn settle_unlanded(
     mirror: &Path,
     source: &str,
@@ -952,10 +952,9 @@ fn settle_unlanded(
     }
     match push_head(mirror, source, &job.job_id, agent, head, None) {
         Pushing::Landed => Ok(true),
-        Pushing::Diverged(_) => Ok(false),
-        Pushing::RemoteRejected(why) | Pushing::Failed(why) => {
-            Err(format!("an uncertain push of {head} is not settled: {why}"))
-        }
+        Pushing::Diverged(Failure { reason: why, .. })
+        | Pushing::RemoteRejected(why)
+        | Pushing::Failed(why) => Err(format!("an uncertain push of {head} is not settled: {why}")),
     }
 }
 
@@ -1149,9 +1148,12 @@ fn deliver_work(
 /// kill here reaches), pushed without force to `spawn/<agent>` within
 /// [`crate::push::REMOTE_RETURN_PUSH_TIMEOUT`] ([`push_head`]), then
 /// recorded with its report and the reservation released ([`record`]):
-/// what the report came to, or `None` when the task moved on first. A push
-/// refused as no fast-forward while the branch lacks the head settles it
-/// (released, the node's fault). Any other push that did not land is
+/// what the report came to, or `None` when the task moved on first. A first
+/// push refused as no fast-forward while the branch lacks the head settles
+/// it (released, the node's fault); after an earlier push (an `uncertain`
+/// reservation taken over) the same refusal keeps it, for that push, never
+/// fenced, may still land once the ref is reset or made again on the
+/// source. Any other push that did not land is
 /// judged by the branch ([`branch_holds`], [`afterwards`]): holding the
 /// head, it is recorded; not holding it, the reservation is released only
 /// when this push was the first and the receiving side refused it (nothing
@@ -1192,11 +1194,17 @@ fn publish(
         Pushing::Landed => {
             return record(store, mirror, job, facts, &returned.head, &returned.report);
         }
-        Pushing::Diverged(failure) => {
+        Pushing::Diverged(failure) if !had_prior_push => {
             store
                 .remote_return_settled(task, job_id, epoch, writer)
                 .map_err(|error| ledger("release", job, &error))?;
             return Err(Stop::Fault(failure));
+        }
+        Pushing::Diverged(failure) => {
+            return Err(Stop::Later(format!(
+                "{} (an earlier push is uncertain): the publication stays reserved",
+                failure.reason
+            )));
         }
         Pushing::RemoteRejected(why) => (why, true),
         Pushing::Failed(why) => (why, false),
@@ -1484,25 +1492,63 @@ fn branch_holds(
     job: &str,
     head: &str,
 ) -> Result<bool, String> {
+    let timeout = crate::push::REMOTE_RETURN_PROBE_TIMEOUT;
+    branch_holds_within(mirror, source, agent, job, head, timeout)
+}
+
+/// [`branch_holds`], each read of the source (the fetch, the `ls-remote`
+/// after a fetch that failed with an answer) bounded by `timeout`
+/// ([`crate::push::git_bounded`]): a source that does not answer within it
+/// is an unread branch, never a stalled collection, and a fetch that timed
+/// out is not followed by an `ls-remote` (one bound, not two). Both read
+/// through the mirror (`--git-dir`), so its configuration counts for both.
+fn branch_holds_within(
+    mirror: &Path,
+    source: &str,
+    agent: &str,
+    job: &str,
+    head: &str,
+    timeout: Duration,
+) -> Result<bool, String> {
     let path = mirror.to_string_lossy().to_string();
     let source = crate::sources::MissionSource::parse(source)?;
     let branch = format!("refs/heads/spawn/{agent}");
     let tip = format!("{RETURNS_REF}/{job}.tip");
     let wanted = format!("+{branch}:{tip}");
-    let fetched = git(&[
-        "--git-dir",
-        &path,
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--",
-        source.as_str(),
-        &wanted,
-    ]);
+    let fetched = crate::push::git_bounded(
+        &[
+            "--git-dir",
+            &path,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--",
+            source.as_str(),
+            &wanted,
+        ],
+        timeout,
+    );
     if let Err(error) = fetched {
         let unread = || format!("read spawn/{agent} of {}: {error}", source.as_str());
-        let listed =
-            git(&["ls-remote", "--heads", "--", source.as_str(), &branch]).map_err(|_| unread())?;
+        // A source that did not answer the fetch is not asked again: one
+        // bound, not two.
+        if matches!(error, crate::push::Unanswered::TimedOut(_)) {
+            return Err(unread());
+        }
+        // Read as the fetch read it: the mirror's configuration counts.
+        let listed = crate::push::git_bounded(
+            &[
+                "--git-dir",
+                &path,
+                "ls-remote",
+                "--heads",
+                "--",
+                source.as_str(),
+                &branch,
+            ],
+            timeout,
+        )
+        .map_err(|listing| format!("{}; {listing}", unread()))?;
         return if lists_ref(&listed, &branch) {
             Err(unread())
         } else {
@@ -1574,18 +1620,25 @@ fn ensure_base(mirror: &str, source: &str, agent: &str, base: &str) -> bool {
         "refs/heads/main".to_string(),
         format!("refs/heads/spawn/{agent}"),
     ] {
-        let fetched = git(&[
-            "--git-dir",
-            mirror,
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--",
-            source.as_str(),
-            &wanted,
-        ]);
+        let fetched = crate::push::git_bounded(
+            &[
+                "--git-dir",
+                mirror,
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--",
+                source.as_str(),
+                &wanted,
+            ],
+            crate::push::REMOTE_RETURN_PROBE_TIMEOUT,
+        );
         if let Err(error) = fetched {
             eprintln!("integrate: fetch {wanted} of {}: {error}", source.as_str());
+            // A source that does not answer is not asked again this pass.
+            if matches!(error, crate::push::Unanswered::TimedOut(_)) {
+                break;
+            }
         }
     }
     holds(mirror, base)

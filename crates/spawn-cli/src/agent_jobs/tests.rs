@@ -1961,6 +1961,198 @@ fn a_shallow_mirror_holding_the_head_proves_nothing_of_its_branch() {
     );
 }
 
+/// Someone else's commit pushed to the world's agent's branch meanwhile:
+/// the branch's new tip.
+fn move_agent_branch(world: &World) -> String {
+    let other = world.dir.0.join("other");
+    let other_path = other.to_string_lossy().to_string();
+    git(&["clone", "-q", &world.source, &other_path]);
+    std::fs::write(other.join("other.txt"), "other\n").expect("write");
+    commit_in(&other_path, "other");
+    let refspec = format!("HEAD:refs/heads/spawn/{}", world.facts().agent_id);
+    git(&["-C", &other_path, "push", "-q", "origin", &refspec]);
+    git(&["-C", &other_path, "rev-parse", "HEAD"])
+}
+
+/// A first push refused as no fast-forward while the branch lacks the head
+/// settles the publication: released, the job dead-lettered
+/// `non_fast_forward`. After an earlier push (an expired `uncertain`
+/// reservation taken over) the same refusal settles nothing: that push,
+/// never fenced, may still land once the ref is reset or made again, so the
+/// reservation stays, the job unjudged, and a cancel waits (55000).
+#[test]
+fn a_refusal_after_an_uncertain_push_keeps_the_reservation() {
+    let world = World::new("diverged_first", "Fix the parser.");
+    let (job, _, _) = world.complete_delivery();
+    let moved = move_agent_branch(&world);
+    let collected = world.collect();
+    let [(_, Collected::Faulted { failure, .. })] = collected.as_slice() else {
+        panic!("{collected:?}");
+    };
+    assert_eq!(failure.evidence, "non_fast_forward");
+    assert_eq!(world.job(&job).state(), RemoteJobState::DeadLetter);
+    assert_eq!(reservations(&world), 0, "released");
+    assert_eq!(world.agent_branch().as_deref(), Some(moved.as_str()));
+
+    let world = World::new("diverged_again", "Fix the parser.");
+    let (job, epoch, head) = world.complete_delivery();
+    let crashed = crashed_writer();
+    let reserved = world
+        .store
+        .remote_return_reserve(world.task, &job, epoch, &head, &crashed);
+    assert_eq!(
+        reserved.expect("reserved"),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    assert!(
+        world
+            .store
+            .remote_return_uncertain(world.task, &job, epoch, &crashed)
+            .expect("marked")
+    );
+    expire_publication(&world);
+    let moved = move_agent_branch(&world);
+    for pass in 0..2 {
+        let collected = world.collect();
+        let [(id, Collected::Later(why))] = collected.as_slice() else {
+            panic!("pass {pass}: {collected:?}");
+        };
+        assert_eq!(id, &job);
+        assert!(why.contains("an earlier push is uncertain"), "{why}");
+        assert_eq!(reservations(&world), 1, "pass {pass}: kept");
+        let row = world.job(&job);
+        assert_eq!(row.state(), RemoteJobState::Completed, "unjudged");
+        assert_eq!(row.lease_epoch, epoch);
+        assert_eq!(world.agent_branch().as_deref(), Some(moved.as_str()));
+    }
+    let waits = world
+        .store
+        .task_cancel(world.task)
+        .expect_err("a cancel waits");
+    assert!(waits.to_string().contains("(55000)"), "{waits}");
+}
+
+/// Make `mirror` read `source` through a script that stands in for the
+/// source's transport and never answers: the mirror's own configuration
+/// rewrites the source's path to an `ssh://` URL (`url.*.insteadOf`) and
+/// runs the script as its ssh (`core.sshCommand`, `ssh.variant=simple`, so
+/// git asks it nothing else), as plain git 2.39 showed it does for `fetch`
+/// and for `ls-remote --git-dir` alike (`remote.<path>.uploadpack` is
+/// ignored for a path); a push still goes to the source itself
+/// (`pushInsteadOf`, to its own path). Each run appends a line to `log`; with
+/// `first_refused` the first run ends at once with a failure (a read
+/// answered with an error), every other run marks `landed` past its first
+/// five seconds unless it was killed first.
+fn silent_source(
+    mirror: &str,
+    source: &str,
+    script: &Path,
+    log: &Path,
+    landed: &Path,
+    first_refused: bool,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let refuse = if first_refused {
+        format!("[ \"$(wc -l < '{}')\" -eq 1 ] && exit 1\n", log.display())
+    } else {
+        String::new()
+    };
+    std::fs::write(
+        script,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\n{refuse}sleep 5\ntouch '{}'\nsleep 60\n",
+            log.display(),
+            landed.display()
+        ),
+    )
+    .expect("a script");
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let rewrite = "url.ssh://spawn-test.invalid/source.git.insteadOf";
+    git(&["--git-dir", mirror, "config", rewrite, source]);
+    // A push still reaches the source itself: a push rewrite, to itself,
+    // takes precedence over the read's.
+    let push_as_is = format!("url.{source}.pushInsteadOf");
+    git(&["--git-dir", mirror, "config", &push_as_is, source]);
+    let command = script.to_string_lossy().to_string();
+    git(&["--git-dir", mirror, "config", "core.sshCommand", &command]);
+    git(&["--git-dir", mirror, "config", "ssh.variant", "simple"]);
+}
+
+/// The runs of a [`silent_source`] script so far.
+fn runs(log: &Path) -> usize {
+    std::fs::read_to_string(log).map_or(0, |text| text.lines().count())
+}
+
+/// A source that does not answer is an unread branch within the bound,
+/// never a stalled collection: `branch_holds_within` ends promptly with an
+/// error, everything its git started killed with it. A fetch that timed
+/// out is not followed by an `ls-remote` (one run, one bound); a fetch
+/// answered with a failure is, through the mirror as the fetch read, and
+/// an `ls-remote` that does not answer is bounded too (two runs). A
+/// collection whose push was refused and whose branch then does not answer
+/// keeps the reservation for a later pass, within its hold.
+#[test]
+fn a_source_that_does_not_answer_is_an_unread_branch_within_the_bound() {
+    let dir = Scratch::new("branch-silent");
+    let seed = dir.0.join("seed").to_string_lossy().to_string();
+    git(&["init", "-q", "--initial-branch=main", &seed]);
+    std::fs::write(dir.0.join("seed/README.md"), "base\n").expect("write");
+    commit_in(&seed, "base");
+    let head = git(&["-C", &seed, "rev-parse", "HEAD"]);
+    let source = dir.0.join("source.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &seed, &source]);
+    for (case, first_refused, asked) in [("timed-out", false, 1), ("listed", true, 2)] {
+        let mirror = dir.0.join(format!("mirror-{case}.git"));
+        let mirror_path = mirror.to_string_lossy().to_string();
+        git(&["clone", "-q", "--bare", &source, &mirror_path]);
+        let log = dir.0.join(format!("{case}.log"));
+        let landed = dir.0.join(format!("{case}.landed"));
+        let script = dir.0.join(format!("{case}-ssh"));
+        silent_source(&mirror_path, &source, &script, &log, &landed, first_refused);
+        let began = std::time::Instant::now();
+        let read = branch_holds_within(
+            &mirror,
+            &source,
+            "agent_a",
+            JOB,
+            &head,
+            Duration::from_secs(1),
+        );
+        let took = began.elapsed();
+        assert!(
+            matches!(&read, Err(why) if why.contains("timed out")),
+            "{case}: {read:?}"
+        );
+        assert_eq!(runs(&log), asked, "{case}: the source was asked so often");
+        assert!(
+            took < Duration::from_millis(4500),
+            "{case}: ended in its bound: {took:?}"
+        );
+        std::thread::sleep(Duration::from_secs(7).saturating_sub(began.elapsed()));
+        assert!(!landed.exists(), "{case}: killed with its git");
+    }
+
+    let world = World::new("branch_silent", "Fix the parser.");
+    let (job, epoch, _) = world.complete_delivery();
+    pre_receive(&world, "exit 1");
+    let mirror = world.mirror().to_string_lossy().to_string();
+    let log = world.dir.0.join("silent.log");
+    let landed = world.dir.0.join("silent.landed");
+    let script = world.dir.0.join("silent-ssh");
+    silent_source(&mirror, &world.source, &script, &log, &landed, false);
+    let began = std::time::Instant::now();
+    let why = world.left_for_later(&job, epoch);
+    assert!(why.contains("unread"), "{why}");
+    assert!(why.contains("timed out"), "{why}");
+    assert_eq!(runs(&log), 1, "one read of the branch, one bound");
+    assert!(
+        began.elapsed() < crate::push::REMOTE_RETURN_HOLD,
+        "within the reservation's hold: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(reservations(&world), 1, "kept for a later pass");
+}
+
 /// Whether the agent's branch holds a returned head: a branch the source
 /// does not have holds nothing; one at or past the head holds it; a source
 /// that cannot be read is an error (the push tried again on a later pass),

@@ -2524,6 +2524,7 @@ fn only_what_admits_work_into_a_session_takes_its_admission_lock() {
         takers,
         [
             "spawn_session_local_submit",
+            "spawn_task_delivered",
             "spawn_task_delivered_remote",
             "spawn_task_delivery_submit"
         ]
