@@ -210,10 +210,14 @@ pub(super) fn attention() -> Result<Value, String> {
     // line, so the `for_owner` JSON below never carries raw transcript
     // secrets (issue #433).
     let read = select_supervisor_said(transcript_said.clone(), &turn, supervisor);
-    // The question keeps reading the transcript Said directly (its reply
-    // and `HUMAN:` line), exactly as before: with no readable transcript
+    // The question reads the transcript Said directly (its reply and
+    // `HUMAN:` line); `question` runs both through the same redactor the
+    // owner lines use (issue #436), because the transcript tail is read
+    // straight from the engine's file at serve time and bypasses the
+    // append-time `redact_event` pass. With no readable transcript
     // `transcript_said` is `None` and `question` falls back to the
-    // judgement's screen tail and Observer question.
+    // judgement's screen tail and Observer question, which were redacted
+    // when the observation was appended.
     let question = supervisor
         .and_then(|facts| {
             asks(facts)
@@ -515,13 +519,29 @@ fn asks(facts: &Facts) -> Option<&Observation> {
 /// when it could not be read) or else the screen tail stored with its
 /// judgement; asked when its latest turn ended (`turn`, from
 /// `PostgresStore::latest_turn`), else when it was judged.
+///
+/// On the transcript branch the reply and the last `HUMAN:` line are the
+/// engine's own words read from the transcript file at serve time, so they
+/// pass through [`spawn_core::redact::redact`] here (issue #436): a reply
+/// that repeats a `For the owner:` secret or a credential flag must not
+/// reach `supervisor.question.text` / `human.text` raw while the owner
+/// lines are masked. Redaction replaces only credential spans and leaves
+/// ordinary prose, line breaks and the web/Home last-paragraph selection
+/// intact; the reply's 16 KiB truncation already happened in
+/// [`Reply::feed`]. The screen branch reads strings the store redacted at
+/// append time (`redact_event` on `ObservationRecorded`).
 fn question(facts: &Facts, observation: &Observation, turn: &Value, said: Option<&Said>) -> Value {
     let asked_at = turn["turn_ended_at_ms"]
         .as_i64()
         .or(facts.observation_at_ms);
     let said = said.filter(|said| said.reply.is_some());
     let (text, source, human) = if let Some(said) = said {
-        (said.reply.clone(), Some("transcript"), said.human.clone())
+        let reply = spawn_core::redact::redact(said.reply.as_deref().unwrap_or(""));
+        let human = said
+            .human
+            .as_ref()
+            .map(|(text, at_ms)| (spawn_core::redact::redact(text), *at_ms));
+        (Some(reply), Some("transcript"), human)
     } else {
         let screen = observation
             .evidence
