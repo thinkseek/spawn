@@ -53,6 +53,41 @@
 #     trees. A Ctrl-C to the foreground group during EXIT removal can thus no
 #     longer kill `rm` mid-tree and leak files (Probe L).
 #
+# R11 closes the four High R11 P2 findings:
+#   - P2-1: launcher selection probes REAL isolation capability instead of
+#     bare `command -v`. Each backend is exercised with a zero-side-effect
+#     setsid call (`setsid sh -c 'exit 0'`; `python3 -I -c 'import os;
+#     os.setsid()'`; `perl -MPOSIX -e 'POSIX::setsid() > 0 or exit 1'`), so a
+#     broken `python3` shim (for example an unconfigured pyenv shim that exits
+#     127) is rejected and the chain falls through to a working `perl`
+#     (Probe I3-broken-python3, dash + bash).
+#   - P2-2: every session launcher maps its own setsid/exec failure to exit 2
+#     instead of leaking an uncaught Python OSError (exit 1) or a Perl `die`
+#     (255/1/2). The Python launcher catches OSError around `os.setsid()`
+#     and `os.execvp`, guards the diagnostic write against a closed/broken
+#     stderr, and calls `sys.exit(2)`; the Perl launcher uses
+#     `POSIX::setsid() > 0 or exit 2` and `exec { $ARGV[0] } @ARGV` with an
+#     explicit `exit 2` after a failed exec (never `die`). At the evaluator
+#     wait site a tracked status of 126/127 (the `setsid` backend failing to
+#     exec the evaluator, e.g. a `#!/nonexistent/interp` shebang) is logged
+#     and mapped to 2; `spawn-eval` itself only ever exits 0/1/2 (Probe M,
+#     all three backends under dash + bash -> rc 2).
+#   - P2-3: `cleanup_fallback_target` now verifies the exact root is gone
+#     after BOTH removal attempts and returns 1 (after logging
+#     `failed to remove private fallback target` and clearing
+#     `fallback_target`) when it survives (immutable entry, unremovable tree,
+#     or a shadowing `rm`). The normal fallback path invokes the helper
+#     explicitly before `exit "$fallback_rc"` and promotes a successful
+#     evaluator run (rc 0) to exit 2 when teardown fails; the EXIT trap stays
+#     as a safety net (`... || true`) and its second helper call is a silent
+#     no-op because the variable was cleared (Probe N).
+#   - P2-4 (Rust side): `GoldenDataset::validate` makes the tier/ambiguity
+#     shape invariant explicit — every Tier-2 (`jev`) case must set
+#     `expected.ambiguity` and every Tier-1 (`rules`) case must omit it — and
+#     `check_expectations` compares ambiguity unconditionally like
+#     `wait_reason`, so an omitted Tier-2 expectation can no longer skip the
+#     ambiguity assertion.
+#
 # The script NEVER changes the working directory of the caller. It evaluates
 # the tree under test whose checkout is the caller's current working
 # directory; every path is resolved from the physical working directory
@@ -176,9 +211,13 @@
 #       `$pwd_real`, the pre-build layout guard fails, a fallback setup step
 #       fails (cannot create `$target_dir`, cannot read 128 random bits, cannot
 #       create the private `.check-observer-eval.$$.<nonce>` root, or cannot
-#       `chmod 0700` it), a fallback build failed or produced no contained
-#       executable, or the evaluator hit an I/O error (for example a
-#       nonexistent dataset path).
+#       `chmod 0700` it), no working setsid/python3/perl launcher probe
+#       succeeds, a fallback build failed or produced no contained executable,
+#       a session launcher could not exec the evaluator (launcher status
+#       126/127 mapped to 2; the python/perl launchers self-map to 2), the
+#       evaluator hit an I/O error (for example a nonexistent dataset path), or
+#       the private fallback target survived both teardown removal attempts
+#       after a successful evaluator run (R11 P2-3).
 #
 # Signal cancellations in the fallback path are not folded into 0/1/2: a
 # SIGINT or SIGTERM delivered to this controller while the tracked background
@@ -624,24 +663,31 @@ if [ -z "$bin" ]; then
         child_armed=0
         last_bg_pid=""
 
-        # R10 P2-1: detect an ordered portable session/process-group launcher
-        # BEFORE creating `$fallback_target` (the root name is assigned only
-        # after the layout/nonce steps further down). `setsid` is preferred
-        # (util-linux on Linux, present on macOS via the util-linux/homebrew
-        # or base system in some images); on minimal Linux or macOS images
-        # without it, a Python 3 or Perl one-liner calls setsid(2) in the
-        # launched child before exec'ing the real command, so every fallback
-        # child still gets its own session/group with PGID == PID == $!. With
-        # none of the three available the fallback cannot guarantee
-        # group-scoped cancellation, so refuse cleanly with exit 2 (the
-        # caller can pass SPAWN_EVAL_BIN or prebuild target/debug/spawn-eval);
-        # no fallback directory has been created at this point (Probe I3-none).
+        # R10 P2-1 detected an ordered portable session/process-group launcher
+        # BEFORE creating `$fallback_target`; R11 P2-1 hardens the selection
+        # from a bare `command -v` to a REAL zero-side-effect capability
+        # probe. A present-but-broken backend (an unconfigured pyenv `python3`
+        # shim that exits 127, a binary that fails at runtime) must not be
+        # selected and then fail the real launch with a misleading status:
+        # each probe actually performs the same `setsid(2)` the launcher will
+        # use, in a short-lived forked child that is not a group leader, so a
+        # working backend returns 0 and a broken one falls through to the
+        # next. The probes are POSIX syntax and behave identically under dash
+        # and bash. `setsid sh -c 'exit 0'` additionally proves the `sh` the
+        # setsid backend will exec through is usable. With none of the three
+        # working the fallback cannot guarantee group-scoped cancellation, so
+        # refuse cleanly with exit 2 (the caller can pass SPAWN_EVAL_BIN or
+        # prebuild target/debug/spawn-eval); no fallback directory has been
+        # created at this point (Probe I3-none / I3-broken-python3).
         pgroup_mode=""
-        if command -v setsid >/dev/null 2>&1; then
+        if command -v setsid >/dev/null 2>&1 \
+            && setsid sh -c 'exit 0' >/dev/null 2>&1; then
             pgroup_mode=setsid
-        elif command -v python3 >/dev/null 2>&1; then
+        elif command -v python3 >/dev/null 2>&1 \
+            && python3 -I -c 'import os; os.setsid()' >/dev/null 2>&1; then
             pgroup_mode=python3
-        elif command -v perl >/dev/null 2>&1; then
+        elif command -v perl >/dev/null 2>&1 \
+            && perl -MPOSIX -e 'POSIX::setsid() > 0 or exit 1' >/dev/null 2>&1; then
             pgroup_mode=perl
         else
             log_err "check-observer-eval: refusing fallback build: no setsid, python3, or perl available to isolate the child process group; pass SPAWN_EVAL_BIN or prebuild target/debug/spawn-eval"
@@ -673,14 +719,26 @@ if [ -z "$bin" ]; then
                 if rm -rf -- "$_cleanup_dir" 2>/dev/null \
                     && [ ! -e "$_cleanup_dir" ] && [ ! -L "$_cleanup_dir" ]; then
                     fallback_target=""
-                else
-                    chmod -R u+rwx -- "$_cleanup_dir" 2>/dev/null || true
-                    rm -rf -- "$_cleanup_dir" 2>/dev/null || true
-                    if [ ! -e "$_cleanup_dir" ] && [ ! -L "$_cleanup_dir" ]; then
-                        fallback_target=""
-                    fi
+                    return 0
                 fi
+                chmod -R u+rwx -- "$_cleanup_dir" 2>/dev/null || true
+                rm -rf -- "$_cleanup_dir" 2>/dev/null || true
+                if [ ! -e "$_cleanup_dir" ] && [ ! -L "$_cleanup_dir" ]; then
+                    fallback_target=""
+                    return 0
+                fi
+                # R11 P2-3: both removal attempts left the exact private root
+                # on disk (an immutable entry, an unremovable tree, or a
+                # shadowing `rm` on PATH). Report the leak and return failure
+                # so the normal exit path promotes a successful evaluator run
+                # to exit 2. Clear `fallback_target` BEFORE returning so the
+                # EXIT trap's second invocation is a silent no-op and the
+                # diagnostic is never logged twice (Probe N).
+                log_err "check-observer-eval: failed to remove private fallback target $_cleanup_dir"
+                fallback_target=""
+                return 1
             fi
+            return 0
         }
 
         # R9 P2-1 + R10 P2-1: stop one tracked background child. Every
@@ -774,7 +832,10 @@ if [ -z "$bin" ]; then
             if [ -n "$_target_pid" ]; then
                 terminate_active_child "$_target_pid"
             fi
-            cleanup_fallback_target
+            # R11 P2-3: cleanup may now return 1 when the root survives; the
+            # cancellation status (130/143) must still be reached, and the EXIT
+            # trap performs the idempotent second pass.
+            cleanup_fallback_target || true
             exit "$_cancel_rc"
         }
 
@@ -831,8 +892,12 @@ if [ -z "$bin" ]; then
         # INT/TERM route through `cancel_with_signal`, which stops the tracked
         # background child/group, removes the root, and exits 130/143. That
         # `exit` also runs the EXIT trap, but the helper is idempotent (it
-        # clears `fallback_target` before removing).
-        trap 'cleanup_fallback_target' EXIT
+        # clears `fallback_target` before removing and, on R11 P2-3 removal
+        # failure, after logging). The `|| true` keeps a reported teardown
+        # failure inside the trap from overriding the explicit exit status;
+        # the normal fallback path handles the cleanup return itself and maps
+        # a leaked root to exit 2.
+        trap 'cleanup_fallback_target || true' EXIT
         trap 'cancel_with_signal 130' INT
         trap 'cancel_with_signal 143' TERM
         if ! mkdir -m 0700 -- "$fallback_target"; then
@@ -879,7 +944,30 @@ if [ -z "$bin" ]; then
                          -p spawn-eval --bin spawn-eval &
                 ;;
             python3)
-                python3 -I -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+                # R11 P2-2: catch setsid/exec failures and exit 2 so a
+                # missing interpreter or broken shim is a harness fault, not
+                # an uncaught OSError exit 1 that the controller would map to
+                # a candidate build failure. The diagnostic write itself is
+                # guarded against a closed/broken stderr.
+                python3 -I -c '
+import os, sys
+try:
+    os.setsid()
+except OSError as exc:
+    try:
+        sys.stderr.write("check-observer-eval: python launcher setsid failed: %s\n" % exc)
+    except (OSError, ValueError):
+        pass
+    sys.exit(2)
+try:
+    os.execvp(sys.argv[1], sys.argv[1:])
+except OSError as exc:
+    try:
+        sys.stderr.write("check-observer-eval: python launcher exec failed for %s: %s\n" % (sys.argv[1], exc))
+    except (OSError, ValueError):
+        pass
+    sys.exit(2)
+' \
                      env CARGO_TARGET_DIR="$fallback_target" \
                      CARGO_BUILD_BUILD_DIR="$fallback_target" \
                      cargo build --frozen --quiet \
@@ -888,7 +976,9 @@ if [ -z "$bin" ]; then
                          -p spawn-eval --bin spawn-eval &
                 ;;
             perl)
-                perl -MPOSIX -e 'POSIX::setsid() > 0 or die $!; exec @ARGV or die $!' -- \
+                # R11 P2-2: never `die` (which can surface 255/1/2 and a
+                # traceback); a setsid/exec failure is an explicit exit 2.
+                perl -MPOSIX -e 'POSIX::setsid() > 0 or exit 2; exec { $ARGV[0] } @ARGV; print STDERR "check-observer-eval: perl launcher exec failed: $!\n"; exit 2;' -- \
                      env CARGO_TARGET_DIR="$fallback_target" \
                      CARGO_BUILD_BUILD_DIR="$fallback_target" \
                      cargo build --frozen --quiet \
@@ -929,11 +1019,34 @@ if [ -z "$bin" ]; then
                 setsid "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
                 ;;
             python3)
-                python3 -I -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+                # R11 P2-2: same fail-closed exit-2 launcher as the cargo
+                # site; a bad evaluator interpreter (`#!/nonexistent/interp`)
+                # raises OSError from execvp here and is mapped to 2 inside
+                # the launcher instead of Python's uncaught-exception exit 1.
+                python3 -I -c '
+import os, sys
+try:
+    os.setsid()
+except OSError as exc:
+    try:
+        sys.stderr.write("check-observer-eval: python launcher setsid failed: %s\n" % exc)
+    except (OSError, ValueError):
+        pass
+    sys.exit(2)
+try:
+    os.execvp(sys.argv[1], sys.argv[1:])
+except OSError as exc:
+    try:
+        sys.stderr.write("check-observer-eval: python launcher exec failed for %s: %s\n" % (sys.argv[1], exc))
+    except (OSError, ValueError):
+        pass
+    sys.exit(2)
+' \
                     "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
                 ;;
             perl)
-                perl -MPOSIX -e 'POSIX::setsid() > 0 or die $!; exec @ARGV or die $!' -- \
+                # R11 P2-2: explicit exit 2 on setsid/exec failure (no `die`).
+                perl -MPOSIX -e 'POSIX::setsid() > 0 or exit 2; exec { $ARGV[0] } @ARGV; print STDERR "check-observer-eval: perl launcher exec failed: $!\n"; exit 2;' -- \
                     "$fallback_target/debug/spawn-eval" --dataset "$golden" --min-accuracy 1.0 &
                 ;;
         esac
@@ -946,6 +1059,31 @@ if [ -z "$bin" ]; then
         fi
         active_child_pid=""
         child_armed=0
+        # R11 P2-2: `spawn-eval` itself only ever exits 0 (suite met), 1
+        # (candidate verdict: thresholds/dataset), or 2 (usage/I/O). A wait
+        # status of 126/127 therefore cannot come from the evaluator: it is
+        # the `setsid` backend failing to exec the evaluator (for example the
+        # kernel rejecting a `#!/nonexistent/interp` shebang with ENOENT), or
+        # another launcher-level exec failure. Log it and map to the harness
+        # fault code 2 so the gate never records a never-run evaluator as a
+        # candidate failure (rc 1) or a shell 127. The python/perl launchers
+        # already convert the same condition to exit 2 themselves.
+        if [ "$fallback_rc" = 126 ] || [ "$fallback_rc" = 127 ]; then
+            log_err "check-observer-eval: session launcher failed to exec the evaluator (launcher wait status=$fallback_rc); mapping the launch failure to exit 2"
+            fallback_rc=2
+        fi
+        # R11 P2-3: tear down the exact private root on the normal path and
+        # let a surviving root fail the controller. When the evaluator ran
+        # successfully (rc 0) but cleanup could not remove the root, promote
+        # the exit to 2 (harness/teardown fault); a non-zero evaluator verdict
+        # (1) is preserved but the leak is still logged by the helper. The
+        # EXIT trap remains for unexpected early exits/signals and is a
+        # no-op here because the helper cleared `fallback_target`.
+        if ! cleanup_fallback_target; then
+            if [ "$fallback_rc" -eq 0 ]; then
+                fallback_rc=2
+            fi
+        fi
         exit "$fallback_rc"
     fi
 fi
