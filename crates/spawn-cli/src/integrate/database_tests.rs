@@ -8223,12 +8223,15 @@ fn a_head_whose_own_base_fails_the_check_leaves_the_merges_rejection_standing() 
 /// evidence `main_red` that starts no run and is never capped (the cap
 /// here is 1). The red main holds the source's gates: the next pass
 /// starts none. Once the probe interval has passed, one gate runs anyway,
-/// a probe (`source.main_probe`, the record's `probe`), with the red check
-/// given to the gate (SPAWN_GATE_BASE_CHECK); the store takes one probe
-/// per interval. When the red check passes on the base, the source is
-/// green again (`source.main_green`, its red's `since_ms`), the work is
-/// judged as usual, and the supervisor is told of the red once and of the
-/// green once.
+/// a probe (`source.main_probe`, the record's `probe`), judged under
+/// SPAWN_GATE_RED_UNSOLVED diff semantics with no SPAWN_GATE_BASE_CHECK
+/// (the base pre-check would abort at the red before the candidate — the
+/// issue #373 dead end); the store takes one probe per interval, while a
+/// candidate SHA the red row's ledger has not probed is due immediately
+/// (covered by the fresh-SHA test below). When the gate's verdict confirms
+/// the base green (`base_check`), the source is green again
+/// (`source.main_green`, its red's `since_ms`), the work is judged as
+/// usual, and the supervisor is told of the red once and of the green once.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
@@ -8238,7 +8241,7 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
     let (runs, green) = (dir.join("runs"), dir.join("green"));
     let (runs_path, green_path) = (runs.display(), green.display());
     let gate = format!(
-        "echo \"base_check=${{SPAWN_GATE_BASE_CHECK-}}\" >>'{runs_path}'\n\
+        "echo \"base_check=${{SPAWN_GATE_BASE_CHECK-}} red_unsolved=${{SPAWN_GATE_RED_UNSOLVED-}}\" >>'{runs_path}'\n\
              if [ -e '{green_path}' ]; then\n\
                echo '| base check: check-tests.sh passes on the base: main is green on it again'\n\
                if grep -q fault '{green_path}'; then\n\
@@ -8265,7 +8268,10 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
         .as_str()
         .expect("the task's agent")
         .to_string();
-    push_work(&base, &source, &agent, "work.txt");
+    // The report names no checkpoint, but the pushed branch head is the
+    // candidate identity the #373 ledger keys on (resolved from
+    // spawn/<agent> at consideration time).
+    let candidate_sha = push_work(&base, &source, &agent, "work.txt");
     let main = source_main(&source);
     let gates = || {
         std::fs::read_to_string(&runs)
@@ -8282,7 +8288,11 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
     // The first gate finds main red: one red for the source, the task's
     // host_fault with no run, no backoff, no count.
     pass(&integrator);
-    assert_eq!(gates(), ["base_check="], "no red yet, so no base check");
+    assert_eq!(
+        gates(),
+        ["base_check= red_unsolved="],
+        "no red yet, so neither red flag is set"
+    );
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["verdict"], "host_fault", "{record}");
     assert_eq!(record["evidence"], super::MAIN_RED, "{record}");
@@ -8331,11 +8341,14 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
         news[0].line
     );
 
-    // The red main holds the source's gates: no gate, no record.
-    let verdicts = control_records(&db, "task.gated").len();
-    pass(&integrator);
-    assert_eq!(gates().len(), 1, "held: no gate ran");
-    assert_eq!(control_records(&db, "task.gated").len(), verdicts);
+    // Issue #373 changes the next pass here: the task's pushed branch head
+    // is a candidate this red main's empty ledger has never probed, so the
+    // fresh-SHA bypass makes the very next pass a probe under
+    // RED_UNSOLVED (the immediate-probe, ledger-append and same-SHA-hold
+    // sequence is covered end to end by
+    // `a_fresh_candidate_sha_probes_immediately_and_the_same_sha_waits`).
+    // This test keeps the interval-backoff, CPU-room and green-transition
+    // coverage below; the short probe interval makes the later re-probes due.
 
     // Past the probe interval: one gate anyway, a probe, given the red
     // check; still red, so a second red record, no alert, still no count.
@@ -8375,8 +8388,32 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
     drop(release);
     integrator.settle();
     pass(&integrator);
-    assert_eq!(gates(), ["base_check=", "base_check=check-tests.sh"]);
+    // Issue #373: a probe of a candidate on the still-red matching main runs
+    // under RED_UNSOLVED diff semantics and carries NO SPAWN_GATE_BASE_CHECK
+    // (the base pre-check would abort at the red before the candidate). The
+    // probe record names the pushed branch head the gate judges (resolved
+    // from `spawn/<agent>` even though this report named no checkpoint), and
+    // the fold appends that SHA to the per-candidate ledger.
+    assert_eq!(
+        gates(),
+        ["base_check= red_unsolved=", "base_check= red_unsolved=1",]
+    );
     assert_eq!(control_records(&db, "source.main_probe").len(), 1);
+    let probe_records = control_records(&db, "source.main_probe");
+    assert_eq!(
+        probe_records[0]["candidate"],
+        json!(candidate_sha),
+        "the probe names the pushed candidate SHA: {}",
+        probe_records[0]
+    );
+    assert_eq!(
+        gated(&db, mission)
+            .red
+            .expect("the source is still red")
+            .probed_candidates,
+        vec![candidate_sha.clone()],
+        "the fold appended the probed candidate SHA to the ledger"
+    );
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["probe"], true, "{record}");
     assert_eq!(
@@ -8441,8 +8478,8 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
     pass(&integrator);
     assert_eq!(
         gates().last().map(String::as_str),
-        Some("base_check="),
-        "{:?}",
+        Some("base_check= red_unsolved="),
+        "the red row is gone after the green confirmation: neither flag: {:?}",
         gates()
     );
     let (record, _, _) = last_verdict(&db);
@@ -8461,6 +8498,143 @@ fn a_red_main_holds_its_sources_gates_until_a_probe_finds_it_green() {
                 && item.line.contains("passes check-tests.sh again")),
         "{news:?}"
     );
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #373 Option (a), end to end through the store and the integrator:
+/// while a source's main is red on `check-tests.sh`, a reported task whose
+/// candidate SHA the red row's `probed_candidates` ledger has not recorded is
+/// probed on the very next pass with no `MAIN_RED_PROBE_MS` wait and with
+/// `SPAWN_GATE_RED_UNSOLVED=1` but no `SPAWN_GATE_BASE_CHECK`; the probe
+/// record carries the SHA and the fold appends it. The same SHA then waits
+/// the backoff (no new gate, no second probe record). The stub gate answers
+/// the same main-red fact the real gate emits (exit 6), so the task does not
+/// land and stays in the GATED set for the repeat pass. The per-SHA decision
+/// for several distinct SHAs is covered by the inline
+/// `fresh_candidate_sha_bypasses_red_probe_interval_but_ledger_sha_waits`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_fresh_candidate_sha_probes_immediately_and_the_same_sha_waits() {
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-db-main-red-fresh-sha-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let runs = dir.join("runs");
+    let started = dir.join("red-started");
+    let (runs_path, started_path) = (runs.display(), started.display());
+    // The stub always logs the two red flags and answers the same main-red
+    // fact the real gate emits for check-tests.sh failing alike on base and
+    // candidate. It never accepts, so the task stays reported and re-polled.
+    let gate = format!(
+        "echo \"base_check=${{SPAWN_GATE_BASE_CHECK-}} red_unsolved=${{SPAWN_GATE_RED_UNSOLVED-}}\" >>'{runs_path}'\n\
+             if [ ! -e '{started_path}' ]; then : >'{started_path}'; fi\n\
+             printf '{{\"host_fault\":true,\"scenario\":\"check-tests.sh\",\"on\":\"main\",\"runs\":\"1, then 1 on the candidate; 1, then 1 on the base\",\"reason\":\"r\",\"failures\":[{{\"test\":\"api::tests::adds\",\"message\":\"assertion `left == right` failed\"}}]}}\\n' >\"$SPAWN_GATE_VERDICT\"\n\
+             exit 6\n"
+    );
+    let (base, source, scenarios, mut integrator) = world("main-red-fresh-sha", &gate);
+    integrator.judge.host = super::HostSettings {
+        server_log: None,
+        backoff: std::time::Duration::from_secs(1),
+        cap: 1,
+    };
+    // The feature's bypass must work against the full default hour, with no
+    // sleep anywhere in this test.
+    integrator.red_probe_ms = 3_600_000;
+    let db = Db::new("fresh_candidate_sha");
+    let mission = db.gated_mission(&source, &scenarios);
+
+    // The task reports a real pushed candidate SHA on its agent branch. An
+    // ephemeral assignment's agent id is derived as
+    // `agent_worker_<label>_<task id>`, so read it from the board rather
+    // than assuming the worker label is the branch name.
+    let task = db
+        .store
+        .task_assign(mission, "ephemeral", "fresh-one", "brief", "default")
+        .expect("assign task");
+    db.store.task_delivered(task, 1).expect("delivered");
+    let agent = db.mission(mission)["tasks"]
+        .as_array()
+        .expect("tasks")
+        .iter()
+        .find(|t| t["id"] == task)
+        .and_then(|t| t["agent_id"].as_str())
+        .expect("the task's agent")
+        .to_string();
+    let sha = push_work(&base, &source, &agent, "work-one.txt");
+    assert!(
+        db.store
+            .task_reported_with(task, "done", Some(&sha))
+            .expect("reported")
+    );
+
+    let gates = || {
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<String>>()
+    };
+    let pass = |integrator: &Integrator| {
+        integrator.pass_on(&db.store).expect("a pass");
+        integrator.settle();
+    };
+
+    // Pass 1: no red row yet. The first gate runs with neither flag and its
+    // red fact creates the source's red (alert once).
+    pass(&integrator);
+    assert_eq!(gates(), ["base_check= red_unsolved="]);
+    let reds = control_records(&db, "source.main_red");
+    assert_eq!(reds.len(), 1);
+    assert_eq!(reds[0]["alert"], true, "{}", reds[0]);
+    let main = source_main(&source);
+    assert_eq!(gated(&db, mission).red.expect("red").main, main);
+
+    // Pass 2: the task's SHA is fresh on this red main -> immediate probe
+    // under RED_UNSOLVED, no BASE_CHECK, despite the hour interval and no
+    // sleep. The store's due guard accepts the record via the ledger clause.
+    pass(&integrator);
+    assert_eq!(
+        gates(),
+        ["base_check= red_unsolved=", "base_check= red_unsolved=1",]
+    );
+    let probes = control_records(&db, "source.main_probe");
+    assert_eq!(probes.len(), 1, "one probe spent");
+    assert_eq!(
+        probes[0]["candidate"],
+        json!(sha),
+        "the probe names the fresh SHA"
+    );
+    assert_eq!(
+        gated(&db, mission).red.expect("red").probed_candidates,
+        vec![sha.clone()],
+        "the fold appended the SHA to the ledger"
+    );
+    // The probe's red fact folds a second main_red (no alert), keeping the row.
+    let reds = control_records(&db, "source.main_red");
+    assert_eq!(reds.len(), 2);
+    assert_eq!(reds[1]["alert"], false, "{}", reds[1]);
+    let (record, _, _) = last_verdict(&db);
+    assert_eq!(record["probe"], true, "{record}");
+
+    // Pass 3: the same SHA is now in the ledger and the interval is an hour:
+    // red_holds returns Held, so no gate starts and no probe is spent.
+    pass(&integrator);
+    assert_eq!(
+        gates().len(),
+        2,
+        "same SHA waits the backoff: {:?}",
+        gates()
+    );
+    assert_eq!(control_records(&db, "source.main_probe").len(), 1);
+    assert_eq!(
+        gated(&db, mission).red.expect("red").probed_candidates,
+        vec![sha],
+        "the ledger keeps the single SHA (no duplicate append)"
+    );
+
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&dir);
 }
