@@ -6,7 +6,7 @@
 //! from the append-only [`SimEvent`] log, the [`SimCommand`] queue, the
 //! parent-pointer [`GitSource`] DAG, or the live-producer registry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -356,35 +356,45 @@ impl GitSource {
         self.main_sha = new_commit.to_string();
     }
 
-    /// Walk parent pointers from `tip`; return `true` when `ancestor` is `tip`
-    /// itself or reachable by following parent edges. The hop guard keeps a
-    /// malformed/cyclic graph terminating instead of looping forever.
+    /// Walk parent pointers from `tip` all the way to the recorded root
+    /// (the node whose edge is `None`); return `true` only when `ancestor` is
+    /// reached on a fully valid, acyclic chain.
     ///
-    /// Both endpoints must be recorded commits in [`GitSource::parents`], and
-    /// every commit visited along the walk must itself be a recorded node with
-    /// a parent edge: an unknown SHA must not self-match (`is_ancestor(
-    /// "missing", "missing") == false`) and a walk that reaches an unrecorded
-    /// node fails closed rather than treating the string as a graph vertex.
+    /// A `visited` set is the cycle detector: if any commit repeats the parent
+    /// graph contains a cycle and the answer is `false` immediately. At every
+    /// step the current commit must resolve to a recorded node with a parent
+    /// edge: a pointer to an unrecorded SHA (a broken tail such as
+    /// `child -> base -> missing`) fails closed even when `ancestor` was
+    /// already seen higher on the walk. Reaching a recorded root (`Some`
+    /// edge `None`) with `ancestor` seen yields `true`; reaching it without
+    /// `ancestor` yields `false`. Both endpoints must themselves be recorded
+    /// commits, so an unknown SHA never self-matches (`is_ancestor(
+    /// "missing", "missing") == false`).
     pub fn is_ancestor(&self, ancestor: &str, tip: &str) -> bool {
         if !self.parents.contains_key(ancestor) || !self.parents.contains_key(tip) {
             return false;
         }
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
         let mut current = tip;
-        for _ in 0..=self.parents.len() + 1 {
-            // Every visited commit must be a recorded DAG node.
+        let mut seen_ancestor = false;
+        loop {
+            // A repeated commit means the parent-pointer graph is cyclic.
+            if !visited.insert(current) {
+                return false;
+            }
+            // Every visited commit must be a recorded DAG node with an edge.
             let Some(edge) = self.parents.get(current) else {
                 return false;
             };
             if current == ancestor {
-                return true;
+                seen_ancestor = true;
             }
             match edge {
+                // Clean recorded root: the whole chain down to `None` is valid.
+                None => return seen_ancestor,
                 Some(parent) => current = parent.as_str(),
-                // A root commit (parent edge `None`) cannot reach another ancestor.
-                None => return false,
             }
         }
-        false
     }
 }
 
@@ -437,6 +447,55 @@ mod tests {
         let c3 = git.mint_commit("c1");
         assert!(git.cas_push("c1", &c3));
         assert_eq!(git.main_sha, "c3");
+    }
+
+    #[test]
+    fn is_ancestor_rejects_broken_parent_tail_even_when_ancestor_reached() {
+        let mut git = GitSource::default();
+        // child -> base -> missing, where `missing` is never a recorded node.
+        // `base` is reachable from `child`, but the full chain has a broken
+        // tail; the strict full-chain walk must fail closed.
+        git.parents
+            .insert("base".to_string(), Some("missing".to_string()));
+        git.parents
+            .insert("child".to_string(), Some("base".to_string()));
+
+        assert!(!git.is_ancestor("base", "child"));
+        assert!(!git.is_ancestor("child", "child"));
+        // The broken-tail chain also blocks a CAS from main=base to child.
+        git.main_sha = "base".to_string();
+        assert!(!git.cas_push("base", "child"));
+        assert_eq!(git.main_sha, "base");
+    }
+
+    #[test]
+    fn is_ancestor_rejects_cycles_containing_the_queried_ancestor() {
+        let mut git = GitSource::default();
+        // Cycle base <-> child2; the queried ancestor `base` is on the cycle.
+        git.parents
+            .insert("base".to_string(), Some("child2".to_string()));
+        git.parents
+            .insert("child2".to_string(), Some("base".to_string()));
+
+        assert!(!git.is_ancestor("base", "child2"));
+        assert!(!git.is_ancestor("child2", "base"));
+        git.main_sha = "base".to_string();
+        assert!(!git.cas_push("base", "child2"));
+        assert_eq!(git.main_sha, "base");
+    }
+
+    #[test]
+    fn is_ancestor_accepts_long_honest_chain_to_recorded_root() {
+        let mut git = GitSource::default();
+        let mut tip = "c0".to_string();
+        for _ in 0..40 {
+            tip = git.mint_commit(tip.clone());
+        }
+        // The 40-deep chain terminates at the recorded root c0 (None).
+        assert!(git.is_ancestor("c0", &tip));
+        assert!(git.is_ancestor(&tip, &tip));
+        assert!(git.is_ancestor("c20", &tip));
+        assert!(!git.is_ancestor(&tip, "c0"));
     }
 }
 

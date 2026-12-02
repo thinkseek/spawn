@@ -375,16 +375,9 @@ fn check_landed_has_gate_chain(world: &WorldState) -> Option<String> {
                 "TaskLanded task {task_id} rev {revision} at `{main_commit}` has no prior accepted TaskGated with checkpoint_seq>0 naming the same commit"
             ));
         };
-        let has_checkpoint = world.log[..gate_idx].iter().any(|e| {
-            matches!(
-                e,
-                SimEvent::TurnCheckpoint { task_id: t, seq: s, commit: c }
-                    if t == task_id && *s == checkpoint_seq && c == &gate_commit
-            )
-        });
-        if !has_checkpoint {
+        if !exact_checkpoint_at(world, checkpoint_seq, *task_id, &gate_commit, gate_idx) {
             return Some(format!(
-                "TaskLanded task {task_id} rev {revision} cites gate checkpoint seq {checkpoint_seq} but no matching prior TurnCheckpoint exists"
+                "TaskLanded task {task_id} rev {revision} cites gate checkpoint seq {checkpoint_seq} but the exact log position {checkpoint_seq} is not the matching prior task-owned TurnCheckpoint naming `{gate_commit}`"
             ));
         }
         if !world.git.is_ancestor(main_commit, &world.git.main_sha) {
@@ -448,11 +441,16 @@ fn check_orphan_checkpoints_have_no_dropped_landing(world: &WorldState) -> Optio
             ));
         }
         // (b) The sole legitimate shape is the crash window whose pending
-        //     record exactly names this task and commit.
-        let pending_matches = world
-            .unlogged_cas_landing
-            .as_ref()
-            .is_some_and(|landing| landing.task_id == *task_id && landing.commit == *commit);
+        //     record exactly names this task and commit AND whose task is the
+        //     active projection task. A stale slot for a prior task while
+        //     `world.task.task_id` has moved on is the same dropped-transition
+        //     contradiction even if the stale `(task_id, commit)` pair still
+        //     matches the checkpoint.
+        let pending_matches = world.unlogged_cas_landing.as_ref().is_some_and(|landing| {
+            landing.task_id == *task_id
+                && landing.commit == *commit
+                && world.task.task_id == *task_id
+        });
         if !pending_matches {
             let pending_desc = match &world.unlogged_cas_landing {
                 Some(landing) => format!(
@@ -462,60 +460,152 @@ fn check_orphan_checkpoints_have_no_dropped_landing(world: &WorldState) -> Optio
                 None => "None".to_string(),
             };
             return Some(format!(
-                "checkpoint `{commit}` of task {task_id} is in main ancestry with no TaskLanded and no matching active unlogged_cas_landing (pending={pending_desc}): pending state was cleared or the active task moved on without recording the landing (LatestStateIsNotEvidence shape)"
+                "checkpoint `{commit}` of task {task_id} is in main ancestry with no TaskLanded and no matching active unlogged_cas_landing (pending={pending_desc}, active_task={}): pending state was cleared, the pending slot belongs to another task, or the active task moved on without recording the landing (LatestStateIsNotEvidence shape)",
+                world.task.task_id
             ));
         }
     }
     None
 }
 
-/// Derive a task's substantive fact watermark from the durable log prefix
-/// `world.log[..before]`.
+/// Derive the carried substantive fact watermark at the durable log prefix
+/// `world.log[..before]` for the task window `task_id`.
 ///
-/// `TaskState.latest_fact_seq` is a *global* 1-based log position advanced by
-/// every substantive `record_fact` event for the active task (and by a
-/// `CommandFinished` whose command row belongs to that task); the scalar is
-/// carried across task boundaries by `start_next_task`. This re-derives the
-/// same watermark from evidence instead of trusting the self-reported
-/// `latest_fact_seq` on a `TaskInferredIdle` event. Meta events
+/// `TaskState.latest_fact_seq` is ONE global 1-based append position, not a
+/// per-task counter: every `WorldState::record_fact` call advances it to the
+/// appended event's position (all task-scoped facts and the global
+/// `OwnerMoved`), a bare `CommandFinished` advances it only when its command
+/// row belongs to the active task, and `WorldState::start_next_task` copies
+/// the scalar into the fresh per-task projection instead of resetting it.
+/// This replay mirrors that evolution from evidence, including the carry-in
+/// across task transitions: a task that has not yet appended a local fact
+/// still inherits the previous task's terminal watermark (so a forged
+/// `TaskInferredIdle { observed_seq: 0, latest_fact_seq: 0 }` after a
+/// transition is contradicted by the carried position). Meta events
 /// (`ObservationRecorded`, `TaskInferredIdle`, `TaskWaitStarted`) never move
-/// the watermark; `OwnerMoved` is a global fact advanced on the active task's
-/// watermark and therefore counts as a global sequence position.
+/// the watermark; their task stamp only anchors the reconstructed active
+/// window.
 fn derive_task_fact_watermark(world: &WorldState, before: usize, task_id: u64) -> u64 {
     let mut watermark = 0u64;
+    // Reconstruct the active projection task as the log unfolds. Real runs
+    // anchor it at task 1; hand-built checker fixtures may start at any task,
+    // so seed the tracker with the queried task window.
+    let mut active_task = task_id;
     for (i, ev) in world.log[..before].iter().enumerate() {
         let position = (i + 1) as u64; // events are 1-based append positions
-        let advances = match ev {
+        match ev {
+            // Every record_fact variant assigns the carried scalar to this
+            // event's append position regardless of the stamped task: the
+            // scalar is global and carried across windows.
             SimEvent::ExecutionStarted { task_id: t }
             | SimEvent::TurnCheckpoint { task_id: t, .. }
             | SimEvent::ReportWritten { task_id: t, .. }
             | SimEvent::TaskGated { task_id: t, .. }
             | SimEvent::TaskLanded { task_id: t, .. }
-            | SimEvent::TaskSuperseded { task_id: t, .. } => *t == task_id,
-            SimEvent::CommandFinished { cmd_id, .. } => world
-                .commands
-                .iter()
-                .find(|c| c.id == *cmd_id)
-                .is_some_and(|c| c.task_id == task_id),
-            // Global fact with no task id; its append position is part of the
-            // monotonic global watermark.
-            SimEvent::OwnerMoved { .. } => true,
-            // Meta/inference events do not advance the substantive watermark.
-            SimEvent::ObservationRecorded { .. }
-            | SimEvent::TaskInferredIdle { .. }
-            | SimEvent::TaskWaitStarted { .. } => false,
-        };
-        if advances {
-            watermark = watermark.max(position);
+            | SimEvent::TaskSuperseded { task_id: t, .. } => {
+                watermark = position;
+                active_task = *t;
+            }
+            // Global fact with no task id; its append position advances the
+            // active task's carried watermark.
+            SimEvent::OwnerMoved { .. } => {
+                watermark = position;
+            }
+            // A bare CommandFinished moves the scalar only when the completed
+            // command belongs to the active projection task (a stale command
+            // of a prior task completed after a transition does not).
+            SimEvent::CommandFinished { cmd_id, .. } => {
+                let belongs_to_active = world
+                    .commands
+                    .iter()
+                    .find(|c| c.id == *cmd_id)
+                    .is_some_and(|c| c.task_id == active_task);
+                if belongs_to_active {
+                    watermark = position;
+                }
+            }
+            // Meta/inference events do not advance the substantive watermark,
+            // but their task stamp anchors the reconstructed active window.
+            SimEvent::ObservationRecorded { task_id: t, .. }
+            | SimEvent::TaskInferredIdle { task_id: t, .. }
+            | SimEvent::TaskWaitStarted { task_id: t, .. } => {
+                active_task = *t;
+            }
+        }
+        // A terminal task event is immediately followed by
+        // `start_next_task`, which moves the active projection to
+        // `task_id + 1` while preserving the watermark. The terminal event
+        // itself was appended under the old window, so the switch happens
+        // after processing it.
+        if let SimEvent::TaskLanded { task_id: t, .. }
+        | SimEvent::TaskSuperseded { task_id: t, .. } = ev
+        {
+            active_task = t + 1;
         }
     }
     watermark
 }
 
+/// Resolve the exact `TurnCheckpoint` record addressed by a gate's
+/// `checkpoint_seq`: the sequence is the checkpoint's global 1-based append
+/// position in honest runs, so the 0-based index is `checkpoint_seq - 1`.
+///
+/// The record at that index must be a `TurnCheckpoint` owned by `task_id`,
+/// self-consistently stamped with `checkpoint_seq`, naming `commit`, and
+/// strictly before `before_idx` (the citing report or gate index). Searching
+/// the prefix for *any* checkpoint carrying the same stamped number would let
+/// a checkpoint at log position 1 stamped `seq: 7` satisfy a gate citing 7,
+/// and would let another task's checkpoint window satisfy the ownership.
+fn exact_checkpoint_at(
+    world: &WorldState,
+    checkpoint_seq: u64,
+    task_id: u64,
+    commit: &str,
+    before_idx: usize,
+) -> bool {
+    let Some(cp_idx) = usize::try_from(checkpoint_seq)
+        .ok()
+        .and_then(|s| s.checked_sub(1))
+    else {
+        return false;
+    };
+    if cp_idx >= before_idx {
+        return false;
+    }
+    matches!(
+        world.log.get(cp_idx),
+        Some(SimEvent::TurnCheckpoint {
+            task_id: cp_task,
+            seq: cp_seq,
+            commit: cp_commit,
+        }) if *cp_task == task_id
+            && *cp_seq == checkpoint_seq
+            && cp_commit == commit
+    )
+}
+
 /// Invariant 3: an explicit idle inference must cite a prior observation that
 /// covers the task's *derived* fact watermark; silence in the observation log
 /// is not state, and a self-reported watermark cannot be trusted alone.
+///
+/// Every `ObservationRecorded` is itself time-bounded: its `fact_seq` is the
+/// carried watermark the observer read at its append point, so it must not
+/// exceed the watermark replayed from the prefix before that observation (a
+/// claim covering a fact appended later is a future-fact contradiction).
 fn check_absence_is_not_state(world: &WorldState) -> Option<String> {
+    for (obs_idx, ev) in world.log.iter().enumerate() {
+        let SimEvent::ObservationRecorded { task_id, fact_seq } = ev else {
+            continue;
+        };
+        let watermark_at_obs = derive_task_fact_watermark(world, obs_idx, *task_id);
+        if *fact_seq > watermark_at_obs {
+            return Some(format!(
+                "Observer recorded ObservationRecorded for task {task_id} at log #{} claiming fact_seq={fact_seq}, but the carried fact watermark at that point is only {watermark_at_obs}: the observation covers a fact appended after the observation (CausalObservationTimeBound shape)",
+                obs_idx + 1
+            ));
+        }
+    }
+
     for (idx, ev) in world.log.iter().enumerate() {
         let SimEvent::TaskInferredIdle {
             task_id,
@@ -635,17 +725,20 @@ fn check_cross_loop_ordering(world: &WorldState) -> Option<String> {
                 gate_idx + 1
             ));
         };
-        // (b) The matching TurnCheckpoint must precede that ReportWritten.
-        let has_prior_checkpoint = world.log[..report_idx].iter().any(|e| {
-            matches!(
-                e,
-                SimEvent::TurnCheckpoint { task_id: t, seq: s, commit: c }
-                    if t == task_id && *s == *checkpoint_seq && c == commit
-            )
-        });
-        if !has_prior_checkpoint {
+        // (b) The cited checkpoint is the exact record at the global 1-based
+        //     position `checkpoint_seq - 1`: a `TurnCheckpoint` owned by this
+        //     task, self-consistently stamped with `checkpoint_seq`, naming
+        //     the gate commit, and strictly before the matching report. This
+        //     rejects a checkpoint at log position 1 stamped `seq: 7` (even
+        //     when the report and gate all cite 7) and a checkpoint window
+        //     belonging to another task.
+        if !exact_checkpoint_at(world, *checkpoint_seq, *task_id, commit, report_idx) {
+            let cp_idx_desc = usize::try_from(*checkpoint_seq)
+                .ok()
+                .and_then(|s| s.checked_sub(1))
+                .map_or_else(|| "overflow".to_string(), |i| i.to_string());
             return Some(format!(
-                "TaskGated task {task_id} rev {revision} cites checkpoint seq {checkpoint_seq} commit `{commit}` but the matching ReportWritten at log #{} is not preceded by the matching TurnCheckpoint: checkpoint/report ordering is contradicted",
+                "TaskGated task {task_id} rev {revision} cites checkpoint seq {checkpoint_seq} commit `{commit}` but the exact log position {checkpoint_seq} (0-based index {cp_idx_desc}) is not the matching task-owned TurnCheckpoint strictly before the ReportWritten at log #{}: checkpoint sequence/position/task-window ordering is contradicted",
                 report_idx + 1
             ));
         }
@@ -875,6 +968,8 @@ mod tests {
             revision: 1,
             commit: c1,
         });
+        // The crash window keeps the pending slot owned by the active task.
+        world.task.task_id = 1;
         assert_eq!(violation_id(&world), None);
     }
 
@@ -892,6 +987,20 @@ mod tests {
     #[test]
     fn idle_inference_covered_by_observation_passes() {
         let mut world = WorldState::default();
+        // Real task-1 facts advance the carried watermark to log position 3.
+        world.log.push(SimEvent::ExecutionStarted { task_id: 1 });
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 2,
+            commit: "c1".to_string(),
+        });
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 1,
+            revision: 1,
+            turn_seq: 2,
+            commit: "c1".to_string(),
+        });
+        // The observation covers the watermark that exists at its append point.
         world.log.push(SimEvent::ObservationRecorded {
             task_id: 1,
             fact_seq: 3,
@@ -966,22 +1075,22 @@ mod tests {
             commit: "c1".to_string(),
             accepted: true,
         });
-        // Newer report rev2 + checkpoint c2 + gate rev2.
+        // Newer report rev2 + checkpoint c2 at global positions 4..=6.
         world.log.push(SimEvent::TurnCheckpoint {
             task_id: 1,
-            seq: 3,
+            seq: 4,
             commit: "c2".to_string(),
         });
         world.log.push(SimEvent::ReportWritten {
             task_id: 1,
             revision: 2,
-            turn_seq: 3,
+            turn_seq: 4,
             commit: "c2".to_string(),
         });
         world.log.push(SimEvent::TaskGated {
             task_id: 1,
             revision: 2,
-            checkpoint_seq: 3,
+            checkpoint_seq: 4,
             commit: "c2".to_string(),
             accepted: true,
         });
@@ -1328,6 +1437,275 @@ mod tests {
         assert_eq!(
             violation_id(&world),
             Some(InvariantId::LatestStateIsNotEvidence)
+        );
+    }
+
+    // --- Codex R2 P1 regression tests (four High findings) ---
+
+    /// R2 finding 1: a `TurnCheckpoint` physically at log position 1 but
+    /// stamped `seq: 7`, with the report and gate all citing 7, must fail
+    /// `NoCrossLoopOrderingAssumption`: the cited sequence addresses the exact
+    /// 0-based index `seq - 1`, not an arbitrary prefix search by stamp.
+    #[test]
+    fn forged_checkpoint_position_stamped_seq_seven_fails_cross_loop() {
+        let mut world = WorldState::default();
+        // The checkpoint is at 0-based index 0 (1-based position 1) but lies
+        // about its global sequence.
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 7,
+            commit: "c1".to_string(),
+        });
+        // Report and gate consistently cite the forged sequence 7 / commit c1.
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 1,
+            revision: 1,
+            turn_seq: 7,
+            commit: "c1".to_string(),
+        });
+        world.log.push(SimEvent::TaskGated {
+            task_id: 1,
+            revision: 1,
+            checkpoint_seq: 7,
+            commit: "c1".to_string(),
+            accepted: true,
+        });
+        assert_eq!(
+            violation_id(&world),
+            Some(InvariantId::NoCrossLoopOrderingAssumption)
+        );
+        let detail = check_cross_loop_ordering(&world).expect("cross-loop violation");
+        assert!(
+            detail.contains("exact log position 7"),
+            "detail must cite the exact-position resolution: {detail}"
+        );
+    }
+
+    /// R2 finding 1 (ownership window): a gate for task 2 citing a sequence
+    /// whose exact index holds task 1's checkpoint must not be satisfied by
+    /// the task-1 record even though the stamped number/commit match.
+    #[test]
+    fn gate_citing_other_tasks_exact_checkpoint_window_fails_cross_loop() {
+        let mut world = WorldState::default();
+        let c1 = world.git.mint_commit("c0");
+        assert!(world.git.cas_push("c0", &c1));
+        // Task 1 checkpoint at global position 1 (seq 1) with a full chain.
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 1,
+            revision: 1,
+            turn_seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::TaskGated {
+            task_id: 1,
+            revision: 1,
+            checkpoint_seq: 1,
+            commit: c1.clone(),
+            accepted: true,
+        });
+        world.log.push(SimEvent::TaskLanded {
+            task_id: 1,
+            revision: 1,
+            main_commit: c1.clone(),
+        });
+        // Task 2 forges a report and gate citing checkpoint_seq=1 / c1: the
+        // exact index 0 holds task 1's checkpoint, never a task-2 one.
+        world.task.task_id = 2;
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 2,
+            revision: 1,
+            turn_seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::TaskGated {
+            task_id: 2,
+            revision: 1,
+            checkpoint_seq: 1,
+            commit: c1,
+            accepted: true,
+        });
+        assert_eq!(
+            violation_id(&world),
+            Some(InvariantId::NoCrossLoopOrderingAssumption)
+        );
+        let detail = check_cross_loop_ordering(&world).expect("cross-loop violation");
+        assert!(
+            detail.contains("not the matching task-owned TurnCheckpoint"),
+            "exact task-window ownership must be enforced: {detail}"
+        );
+    }
+
+    /// R2 finding 2: after `start_next_task` carries the prior task's watermark
+    /// (task 1's `TaskLanded` at global position 4), task 2 has no local fact
+    /// yet; an idle inference forged with `(observed_seq: 0,
+    /// latest_fact_seq: 0)` plus a matching zero observation must fail
+    /// `AbsenceIsNotState` because the replayed carried watermark is 4.
+    #[test]
+    fn post_transition_task_with_carried_watermark_zero_idle_fails_absence() {
+        let mut world = WorldState::default();
+        let c1 = world.git.mint_commit("c0");
+        assert_eq!(c1, "c1");
+        assert!(world.git.cas_push("c0", &c1));
+        // Task 1 full honest chain at global positions 1..=4.
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 1,
+            revision: 1,
+            turn_seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::TaskGated {
+            task_id: 1,
+            revision: 1,
+            checkpoint_seq: 1,
+            commit: c1.clone(),
+            accepted: true,
+        });
+        world.log.push(SimEvent::TaskLanded {
+            task_id: 1,
+            revision: 1,
+            main_commit: c1.clone(),
+        });
+        // start_next_task preserves latest_fact_seq=4 into task 2.
+        world.task.task_id = 2;
+        world.task.latest_fact_seq = 4;
+        // Task 2 has no task-local fact; the dispatcher forges zero watermarks.
+        world.log.push(SimEvent::ObservationRecorded {
+            task_id: 2,
+            fact_seq: 0,
+        });
+        world.log.push(SimEvent::TaskInferredIdle {
+            task_id: 2,
+            observed_seq: 0,
+            latest_fact_seq: 0,
+        });
+        assert_eq!(violation_id(&world), Some(InvariantId::AbsenceIsNotState));
+        let detail = check_absence_is_not_state(&world).expect("absence violation");
+        assert!(
+            detail.contains("watermark of 4"),
+            "carried watermark 4 must be derived: {detail}"
+        );
+    }
+
+    /// R2 finding 2 (positive): the honest first observation of a new task
+    /// cites the carried watermark (4) and the matching idle `(4, 4)` passes:
+    /// the carry replay must not false-positive on real task transitions.
+    #[test]
+    fn post_transition_observation_citing_carried_watermark_passes() {
+        let mut world = WorldState::default();
+        let c1 = world.git.mint_commit("c0");
+        assert!(world.git.cas_push("c0", &c1));
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::ReportWritten {
+            task_id: 1,
+            revision: 1,
+            turn_seq: 1,
+            commit: c1.clone(),
+        });
+        world.log.push(SimEvent::TaskGated {
+            task_id: 1,
+            revision: 1,
+            checkpoint_seq: 1,
+            commit: c1.clone(),
+            accepted: true,
+        });
+        world.log.push(SimEvent::TaskLanded {
+            task_id: 1,
+            revision: 1,
+            main_commit: c1,
+        });
+        world.task.task_id = 2;
+        world.task.latest_fact_seq = 4;
+        // Observer's first tick for task 2 reads the carried scalar 4.
+        world.log.push(SimEvent::ObservationRecorded {
+            task_id: 2,
+            fact_seq: 4,
+        });
+        world.log.push(SimEvent::TaskInferredIdle {
+            task_id: 2,
+            observed_seq: 4,
+            latest_fact_seq: 4,
+        });
+        assert_eq!(violation_id(&world), None);
+    }
+
+    /// R2 finding 2 (causal time-bound): an `ObservationRecorded` at log
+    /// position 2 claiming `fact_seq: 5` — a fact appended only at position 5
+    /// — must fail `AbsenceIsNotState`: an observation cannot cover a
+    /// watermark that did not exist at its append point.
+    #[test]
+    fn observation_claiming_future_fact_seq_fails_absence() {
+        let mut world = WorldState::default();
+        // Position 1: one real fact derives watermark 1.
+        world.log.push(SimEvent::ExecutionStarted { task_id: 1 });
+        // Position 2: the observation claims fact_seq 5 (future).
+        world.log.push(SimEvent::ObservationRecorded {
+            task_id: 1,
+            fact_seq: 5,
+        });
+        // Positions 3..=5: meta wait and the later facts the claim reaches for.
+        world.log.push(SimEvent::TaskWaitStarted {
+            task_id: 1,
+            awaited_event: event_names::COMMAND_FINISHED.to_string(),
+        });
+        world.log.push(SimEvent::ExecutionStarted { task_id: 1 });
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 5,
+            commit: "c5".to_string(),
+        });
+        assert_eq!(violation_id(&world), Some(InvariantId::AbsenceIsNotState));
+        let detail = check_absence_is_not_state(&world).expect("absence violation");
+        assert!(
+            detail.contains("fact_seq=5") && detail.contains("only 1"),
+            "future-fact observation must be rejected with the at-obs watermark: {detail}"
+        );
+    }
+
+    /// R2 finding 3: an unlanded task-1 checkpoint on `main` with a matching
+    /// stale `unlogged_cas_landing` is still `LatestStateIsNotEvidence` when
+    /// the active projection has already moved to task 2 (no `TaskLanded` for
+    /// task 1). The pending slot must match BOTH `(task_id, commit)` and the
+    /// active projection task id.
+    #[test]
+    fn stale_pending_task_one_while_active_task_two_fails_latest_state() {
+        let mut world = WorldState::default();
+        let c1 = world.git.mint_commit("c0");
+        assert!(world.git.cas_push("c0", &c1)); // c1 is on main ancestry
+        world.log.push(SimEvent::TurnCheckpoint {
+            task_id: 1,
+            seq: 1,
+            commit: c1.clone(),
+        });
+        // The stale crash-window slot still names task 1 / c1.
+        world.unlogged_cas_landing = Some(CasLanding {
+            task_id: 1,
+            revision: 1,
+            commit: c1,
+        });
+        // But the active projection already moved on to task 2.
+        world.task.task_id = 2;
+        assert_eq!(
+            violation_id(&world),
+            Some(InvariantId::LatestStateIsNotEvidence)
+        );
+        let detail = check_latest_state_is_not_evidence(&world).expect("latest-state violation");
+        assert!(
+            detail.contains("active task moved on") || detail.contains("active_task=2"),
+            "detail must name the active-projection mismatch: {detail}"
         );
     }
 }
