@@ -87,9 +87,18 @@ pub const MAX_ROUTE_CHARS: usize = 512;
 /// Maximum number of characters kept in a build SHA.
 pub const MAX_BUILD_SHA_CHARS: usize = 64;
 
-/// Maximum raw summary bytes admitted to the scrub/redact pipeline. The
+/// Generous safety ceiling on raw summary bytes entering the redaction
+/// pipeline. It only guards CPU/memory on pathological input; it is far
+/// larger than any real error summary and must never pre-chop a credential
+/// shape (a long DSN can place its `@` well past the storage cut). The
 /// truncation lands on a UTF-8 char boundary.
-pub const MAX_RAW_SUMMARY_BYTES: usize = 1024;
+pub const MAX_RAW_SUMMARY_SAFETY_BYTES: usize = 64 * 1024;
+
+/// Maximum bytes of the *redacted* summary retained in the spool and alert
+/// evidence. Applied only after redaction, so a long DSN/credential is fully
+/// masked before the cut can leave a raw prefix behind. Lands on a UTF-8
+/// char boundary.
+pub const MAX_REDACTED_SUMMARY_BYTES: usize = 1024;
 
 /// Maximum raw route bytes admitted to the scrub/redact pipeline.
 pub const MAX_RAW_ROUTE_BYTES: usize = 2048;
@@ -257,27 +266,91 @@ pub fn sanitize_route(raw_url: &str) -> String {
 
 /// Redact a free-text error summary and bound its length.
 ///
-/// Pipeline (each stage fixes the leak the next one might leave):
-/// byte-bound at a char boundary → [`scrub_inline_secrets`] for the glued
-/// header/cookie/query shapes the broad redactor misses →
-/// [`crate::redact::redact`] for the full credential vocabulary →
-/// character-bound the final text. Redaction runs before the character cut
-/// so a credential shape is never cut into a surviving fragment.
+/// Pipeline (R3 P1#1: redaction runs BEFORE the small storage cut):
+/// 1. safety-bound pathological raw input at
+///    [`MAX_RAW_SUMMARY_SAFETY_BYTES`] on a char boundary — this only guards
+///    CPU/memory and is far larger than any real summary;
+/// 2. [`scrub_inline_secrets`] for the glued header/cookie/query/DSN shapes
+///    the broad redactor misses (including all-digit DSN passwords that the
+///    shared redactor's port heuristic misclassifies);
+/// 3. [`crate::redact::redact`] for the full credential vocabulary;
+/// 4. cut the REDACTED text at [`MAX_REDACTED_SUMMARY_BYTES`] on a char
+///    boundary, then at [`MAX_SUMMARY_CHARS`] characters.
+///
+/// Because the 1 KiB cut happens after redaction, a long DSN/credential
+/// whose `@` lies beyond 1 KiB is fully masked before any truncation can
+/// leave a raw prefix in the spool or the caught-panic journald line.
 #[must_use]
 pub fn redact_summary(raw: &str) -> String {
-    let bounded = truncate_bytes_at_char_boundary(raw, MAX_RAW_SUMMARY_BYTES);
-    let scrubbed = scrub_inline_secrets(bounded);
-    truncate_chars(&redact(&scrubbed), MAX_SUMMARY_CHARS)
+    let safety = truncate_bytes_at_char_boundary(raw, MAX_RAW_SUMMARY_SAFETY_BYTES);
+    let scrubbed = scrub_inline_secrets(safety);
+    let redacted = redact(&scrubbed);
+    let byte_bounded = truncate_bytes_at_char_boundary(&redacted, MAX_REDACTED_SUMMARY_BYTES);
+    truncate_chars(byte_bounded, MAX_SUMMARY_CHARS)
 }
 
 /// Pre-redaction scrub for credential shapes that appear glued inside
 /// bounded server-error text and that the shared redactor's header parser
-/// does not reach: glued `Name:Scheme<cred>` headers, whole `Cookie:`
-/// values with several semicolon-separated pairs, and URL query/fragment
-/// tails. The shared [`redact`] runs afterwards as the broad net.
+/// does not reach: `scheme://user:PASSWORD@host` DSN userinfo (including
+/// all-digit passwords), glued `Name:Scheme<cred>` headers, whole
+/// `Cookie:` values with several semicolon-separated pairs, and URL
+/// query/fragment tails. The shared [`redact`] runs afterwards as the broad
+/// net.
 fn scrub_inline_secrets(text: &str) -> String {
-    let text = scrub_credential_headers(text);
+    let text = scrub_dsn_userinfo(text);
+    let text = scrub_credential_headers(&text);
     scrub_url_query_fragment(&text)
+}
+
+/// Mask the password in strict `scheme://user:PASSWORD@host` DSN/userinfo
+/// shapes.
+///
+/// This focused pre-scrubber exists because [`crate::redact::userinfo`]
+/// classifies an all-digit password followed by `/` or end-of-authority as
+/// a `host:port` pair (`postgres://app:12345678@db.example/app` ⇒ the
+/// `12345678` slice is treated as a port and survives). Here the authority
+/// head is bounded at the first `/`, `?`, `#`, whitespace or quote
+/// delimiter — so a `:` before the separating `@` with no `/` between
+/// `://` and it is unambiguously a userinfo password, digits included. The
+/// user name and the host are preserved; only the password span becomes
+/// [`REDACTED`]. Scanning is linear in the input length and never splits a
+/// UTF-8 boundary.
+fn scrub_dsn_userinfo(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at..].starts_with(b"://") {
+            let start = at + 3;
+            let end = start
+                + bytes[start..]
+                    .iter()
+                    .take_while(|byte| {
+                        !byte.is_ascii_whitespace()
+                            && !matches!(
+                                byte,
+                                b'/' | b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b'`'
+                            )
+                    })
+                    .count();
+            let head = &bytes[start..end];
+            if let Some(last_at) = head.iter().rposition(|byte| *byte == b'@')
+                && let Some(colon) = head[..last_at].iter().position(|byte| *byte == b':')
+                && !head[..colon].contains(&b'/')
+                && colon + 1 < last_at
+                && &head[colon + 1..last_at] != REDACTED.as_bytes()
+            {
+                out.extend_from_slice(&bytes[at..=start + colon]);
+                out.extend_from_slice(REDACTED.as_bytes());
+                out.push(b'@');
+                at = start + last_at + 1;
+                continue;
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// ASCII token byte used in header names and word boundaries.
@@ -1439,24 +1512,106 @@ mod tests {
     }
 
     #[test]
-    fn raw_summary_is_byte_truncated_at_char_boundary_before_redaction() {
-        // A multibyte character sits exactly across the 1024-byte cut; the
-        // cut must stay on a char boundary and never panic.
+    fn redact_summary_cuts_after_redaction_at_char_boundary() {
+        // A multibyte character sits exactly across the 1024-byte POST-redaction
+        // cut; the cut must stay on a char boundary and never panic.
         let mut raw = "x".repeat(1000);
         raw.push('é'); // 2 bytes: total 1002
         raw.push_str(&"y".repeat(1000));
         let redacted = redact_summary(&raw);
         assert!(redacted.chars().count() <= MAX_SUMMARY_CHARS);
-        // The pre-redaction byte bound keeps the pipeline bounded.
-        let bounded = truncate_bytes_at_char_boundary(&raw, MAX_RAW_SUMMARY_BYTES);
-        assert!(bounded.len() <= MAX_RAW_SUMMARY_BYTES);
-        assert!(bounded.is_char_boundary(bounded.len()));
+        assert!(redacted.len() <= MAX_REDACTED_SUMMARY_BYTES);
+        assert!(redacted.is_char_boundary(redacted.len()));
 
-        // A secret placed beyond the raw byte cap is discarded by the cap
-        // itself and can never reach the spool.
-        let secret_tail = format!("{}LEAKSECRETTAIL", "a".repeat(MAX_RAW_SUMMARY_BYTES));
+        // A non-credential secret tail beyond the post-redaction byte cap is
+        // discarded by the cap itself and can never reach the spool.
+        let secret_tail = format!("{}LEAKSECRETTAIL", "a".repeat(MAX_REDACTED_SUMMARY_BYTES));
         let record = build_record(Service::SpawnServe, "/x", 500, &secret_tail, 1, None);
         assert!(!record.summary.contains("LEAKSECRETTAIL"));
+
+        // The safety ceiling itself lands on a char boundary and is generous
+        // enough for any realistic DSN.
+        let safety = truncate_bytes_at_char_boundary(&raw, MAX_RAW_SUMMARY_SAFETY_BYTES);
+        assert!(safety.len() <= MAX_RAW_SUMMARY_SAFETY_BYTES);
+        assert!(safety.is_char_boundary(safety.len()));
+    }
+
+    #[test]
+    fn dsn_all_digit_password_is_masked_despite_port_heuristic() {
+        // P1#1B: redact.rs::userinfo reads the all-digit password slice as
+        // `host:port` (`is_port("12345678") == true`) and leaves it raw. The
+        // focused DSN pre-scrubber has no digit exception.
+        let raw = "connect postgres://app:12345678@db.example/app failed";
+        let out = redact_summary(raw);
+        assert!(
+            !out.contains("12345678"),
+            "all-digit DSN password leaked: {out}"
+        );
+        assert!(!out.contains("app:12345678"));
+        assert!(
+            out.contains("postgres://app:"),
+            "user/scheme preserved: {out}"
+        );
+        assert!(out.contains(REDACTED));
+        assert!(out.contains("db.example/app"), "host/path preserved: {out}");
+
+        // Direct scanner contract.
+        assert_eq!(
+            scrub_dsn_userinfo("postgres://app:12345678@db.example/app"),
+            format!("postgres://app:{REDACTED}@db.example/app")
+        );
+        // Non-digit passwords and already-redacted spans stay stable.
+        assert_eq!(
+            scrub_dsn_userinfo("mysql://root:s3cr3t@db:3306/x"),
+            format!("mysql://root:{REDACTED}@db:3306/x")
+        );
+        assert_eq!(
+            scrub_dsn_userinfo(&format!("postgres://app:{REDACTED}@db/x")),
+            format!("postgres://app:{REDACTED}@db/x")
+        );
+        // A bare host:port with no userinfo `@` is untouched.
+        assert_eq!(
+            scrub_dsn_userinfo("dial db.example:5432 now"),
+            "dial db.example:5432 now"
+        );
+    }
+
+    #[test]
+    fn long_dsn_password_straddling_old_cut_is_redacted_before_truncation() {
+        // P1#1A: a >1 KiB DSN whose long all-digit password crosses the OLD
+        // 1024-byte PRE-redaction cut. The old order chopped the raw text
+        // inside the password with no `@` in the bounded prefix, so the
+        // digit prefix survived both scrubbers and the 500-char cap. The new
+        // order scrubs the full 64 KiB safety window first and masks the
+        // entire password before any storage cut.
+        let password = "7".repeat(1100);
+        let dsn = format!("postgres://app:{password}@db.example/app");
+        // The DSN is longer than the 1024-byte storage cut (the same value
+        // the old pre-redaction cut used) yet well inside the 64 KiB safety
+        // window the new pipeline redacts in full.
+        assert!(dsn.len() > MAX_REDACTED_SUMMARY_BYTES);
+        let raw = format!("connection failed: {dsn}");
+        assert!(raw.len() > MAX_REDACTED_SUMMARY_BYTES);
+        assert!(raw.len() <= MAX_RAW_SUMMARY_SAFETY_BYTES);
+
+        let out = redact_summary(&raw);
+        assert!(
+            !out.contains(&password),
+            "long DSN password survived: {out}"
+        );
+        assert!(
+            !out.chars().any(|ch| ch.is_ascii_digit()),
+            "no raw digit run may remain in the redacted summary: {out}"
+        );
+        assert!(out.contains("postgres://app:"));
+        assert!(out.contains(REDACTED));
+        assert!(out.chars().count() <= MAX_SUMMARY_CHARS);
+        assert!(out.len() <= MAX_REDACTED_SUMMARY_BYTES);
+
+        // The same guarantee holds through a built spool record.
+        let record = build_record(Service::SpawnServe, "/db", 500, &raw, 1, None);
+        assert!(!record.summary.contains(&password));
+        assert!(!record.summary.chars().any(|ch| ch.is_ascii_digit()));
     }
 
     #[test]

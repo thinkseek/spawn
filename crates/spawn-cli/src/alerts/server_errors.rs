@@ -74,6 +74,18 @@ pub(super) const MAX_SHAPES_PER_SERVICE: usize = 256;
 /// Stable fingerprint token of the per-service overflow bucket.
 pub(super) const OVERFLOW_FINGERPRINT: &str = "overflow";
 
+/// Hard upper bound on retained episode state (`server_episodes`) across all
+/// services and shapes. Time-based pruning removes finished episodes first;
+/// this is the backstop against a pathological backlog. Dirty/open episodes
+/// are never evicted by the quiet GC (their Fire/Update/Clear must still
+/// retry); the hard-cap trim only removes store-terminal episodes.
+pub(super) const MAX_RETAINED_EPISODES: usize = 4_096;
+
+/// Hard upper bound on retained `(service, fingerprint) -> episode key`
+/// mappings (`server_shape_current`). The per-service admission cap keeps
+/// the steady state far below this; the trim is a memory backstop.
+pub(super) const MAX_RETAINED_SHAPE_CURRENT: usize = 1_024;
+
 /// Build the four-part episode alert key. The embedded first-occurrence time
 /// makes each quiet-gap-separated recurrence a distinct episode key.
 pub(super) fn episode_key(service: Service, fingerprint: &str, first_at_ms: i64) -> String {
@@ -376,6 +388,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 /// `watch.carry`; a newline-free carry over [`MAX_CARRY_BYTES`] is discarded
 /// as oversized junk. A missing file is `Ok(None)`: the spool that does not
 /// exist yet is the normal state and is not logged.
+#[allow(clippy::too_many_lines)] // cold-.1 drain, rotation and carry share one read state machine
 pub(super) fn read_spool_appended(
     path: &Path,
     watch: &mut SpoolWatch,
@@ -390,7 +403,36 @@ pub(super) fn read_spool_appended(
     let active_ino = active_meta.ino();
     let active_len = active_meta.len();
 
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut truncated = false;
+
     if !watch.seated {
+        // R3 P1#2: a fresh cursor (monitor cold start / first read) seats on
+        // the active generation's tail, but a rotation may have happened
+        // while the monitor was down and the previous generation now lives
+        // in `<path>.1`. Drain that backup from offset 0 FIRST so its
+        // records enter the fold in generation order; the startup seed
+        // watermarks reconcile records PostgreSQL has already recorded.
+        // The seat below adopts the active identity, so the identity-gated
+        // rotation drain further down (keyed on the old cursor identity)
+        // cannot read the same `.1` generation a second time.
+        let backup = server_error::backup_path(path);
+        if let Ok(backup_file) = File::open(&backup) {
+            let backup_meta = backup_file.metadata().map_err(|error| error.to_string())?;
+            let old_len = backup_meta.len();
+            let backup_reader = backup_file;
+            let mut cold = Vec::new();
+            backup_reader
+                .take(SPOOL_READ_LIMIT)
+                .read_to_end(&mut cold)
+                .map_err(|error| error.to_string())?;
+            if (cold.len() as u64) < old_len {
+                truncated = true;
+            }
+            if !cold.is_empty() {
+                chunks.push(cold);
+            }
+        }
         watch.dev = active_dev;
         watch.ino = active_ino;
         watch.offset = active_len.saturating_sub(SPOOL_TAIL_BYTES);
@@ -398,8 +440,6 @@ pub(super) fn read_spool_appended(
     }
 
     let rotated = watch.dev != active_dev || watch.ino != active_ino || active_len < watch.offset;
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
-    let mut truncated = false;
 
     if rotated {
         // The previous active generation was rotated to `<path>.1` (or the
@@ -436,7 +476,7 @@ pub(super) fn read_spool_appended(
         watch.offset = 0;
     }
 
-    if !rotated && active_len == watch.offset {
+    if !rotated && active_len == watch.offset && chunks.is_empty() {
         return Ok(None);
     }
 
@@ -502,13 +542,17 @@ impl Monitor {
         out: &mut Vec<Event>,
         lines: &mut Vec<String>,
     ) {
+        // R3 P1#4: bound retained episode/shape state on every tick, even
+        // when the spool is missing or at EOF. Finished episodes past the
+        // quiet window are reclaimed before folding/emitting.
+        self.prune_server_state(now);
         if let Some(path) = self.settings.server_error_log.clone() {
             match read_spool_appended(&path, &mut self.server_error_watch) {
                 Ok(Some(read)) => {
                     self.server_error_watch.said = false;
                     let reconcile = self.server_error_watch.first_read;
                     self.server_error_watch.first_read = false;
-                    self.fold_server_lines(now, &read.lines, reconcile);
+                    self.fold_server_lines(&read.lines, reconcile);
                     if read.truncated {
                         lines.push(format!(
                             "alerts: {} grew more than the step reads at once; the rest is read next time",
@@ -531,18 +575,18 @@ impl Monitor {
     }
 
     /// Fold the complete lines of one spool reading.
-    fn fold_server_lines(&mut self, now: i64, lines: &[String], reconcile: bool) {
+    fn fold_server_lines(&mut self, lines: &[String], reconcile: bool) {
         for line in lines {
             let Some(record) = server_error::parse_record_line(line) else {
                 continue;
             };
-            self.fold_server_record(now, &record, reconcile);
+            self.fold_server_record(&record, reconcile);
         }
     }
 
     /// Fold one record into the episode state machine: startup watermark
     /// dedup, quiet-gap episode split, and the per-service shape cap.
-    fn fold_server_record(&mut self, now: i64, record: &ServerErrorRecord, reconcile: bool) {
+    fn fold_server_record(&mut self, record: &ServerErrorRecord, reconcile: bool) {
         let slug = record.service.slug().to_owned();
         let fingerprint = record.fingerprint.clone();
         let shape = (slug.clone(), fingerprint.clone());
@@ -561,12 +605,21 @@ impl Monitor {
         // quiet continuity joins its current episode; a new shape is
         // admitted up to the cap, beyond which it routes to the overflow
         // bucket (which itself continues across records).
+        let shape_known = self.server_shape_current.contains_key(&shape);
         let mut routed = shape.clone();
         let mut join_key = self.current_continuing_key(&shape, record.at_ms);
         if join_key.is_none()
             && fingerprint != OVERFLOW_FINGERPRINT
-            && self.active_normal_shape_count(&slug, now) >= MAX_SHAPES_PER_SERVICE
+            && !shape_known
+            && self.retained_normal_shape_count(&slug) >= MAX_SHAPES_PER_SERVICE
         {
+            // R3 P1#4: the cap counts ALL retained shape mappings, not only
+            // shapes whose newest record is inside the quiet window. An old
+            // backlog replayed at a large `now` must not bypass the cap and
+            // grow the maps without bound. A shape already mapped keeps its
+            // own fingerprint lineage (its quiet split creates a fresh
+            // episode key via the insert below); only genuinely new shapes
+            // are admitted or routed to overflow.
             routed = (slug.clone(), OVERFLOW_FINGERPRINT.to_owned());
             join_key = self.current_continuing_key(&routed, record.at_ms);
         }
@@ -602,22 +655,101 @@ impl Monitor {
             .then(|| key.clone())
     }
 
-    /// Count distinct normal shapes of `service_slug` whose current episode
-    /// is still active (its newest record is inside the quiet window at
-    /// `now`). The overflow bucket is excluded from the cap.
-    fn active_normal_shape_count(&self, service_slug: &str, now: i64) -> usize {
-        let mut count = 0;
-        for ((slug, fingerprint), key) in &self.server_shape_current {
-            if slug.as_str() != service_slug || fingerprint == OVERFLOW_FINGERPRINT {
-                continue;
-            }
-            if let Some(episode) = self.server_episodes.get(key)
-                && now.saturating_sub(episode.last_at_ms) < self.settings.server_error_quiet_ms
-            {
-                count += 1;
+    /// Count retained normal shapes of `service_slug` currently mapped in
+    /// `server_shape_current`. The count is deliberately age-independent:
+    /// the admission cap must apply to an old backlog replayed long after
+    /// the quiet window too, otherwise aged records bypass the cap and grow
+    /// both maps without bound (R3 P1#4). The overflow bucket is excluded.
+    fn retained_normal_shape_count(&self, service_slug: &str) -> usize {
+        self.server_shape_current
+            .keys()
+            .filter(|(slug, fingerprint)| {
+                slug.as_str() == service_slug && fingerprint != OVERFLOW_FINGERPRINT
+            })
+            .count()
+    }
+
+    /// Reclaim finished server-error state and enforce hard map bounds.
+    ///
+    /// 1. Episodes whose store row is terminal (not `open`) and whose newest
+    ///    record is at least one quiet window old are pruned together with
+    ///    their shape mapping. Dirty/pending and open episodes are preserved
+    ///    so event retry and quiet-clear derivation never lose state.
+    /// 2. If `server_episodes` still exceeds [`MAX_RETAINED_EPISODES`], evict
+    ///    the oldest terminal episodes first. Active episodes are never
+    ///    evicted; the per-service admission cap bounds their creation.
+    /// 3. If `server_shape_current` exceeds [`MAX_RETAINED_SHAPE_CURRENT`],
+    ///    drop the oldest terminal-backed mappings (and their now-unreferenced
+    ///    terminal episodes).
+    fn prune_server_state(&mut self, now: i64) {
+        let quiet_ms = self.settings.server_error_quiet_ms;
+
+        // 1) Quiet-window GC of synced, store-terminal episodes. Requiring
+        //    Synced plus a non-open store row means every event for the
+        //    episode was accepted and no retry can be lost.
+        let mut aged_out: Vec<String> = Vec::new();
+        for (key, episode) in &self.server_episodes {
+            let terminal = self.known.get(key).is_some_and(|row| !row.open());
+            let aged = now.saturating_sub(episode.last_at_ms) >= quiet_ms;
+            if episode.sync == EpisodeSync::Synced && terminal && aged {
+                aged_out.push(key.clone());
             }
         }
-        count
+        for key in aged_out {
+            self.remove_server_episode(&key);
+        }
+
+        // 2) Hard episode cap: oldest terminal episodes first.
+        while self.server_episodes.len() > MAX_RETAINED_EPISODES {
+            let oldest_terminal = self
+                .server_episodes
+                .iter()
+                .filter(|(key, _)| self.known.get(*key).is_some_and(|row| !row.open()))
+                .min_by_key(|(key, episode)| (episode.last_at_ms, (*key).clone()))
+                .map(|(key, _)| key.clone());
+            let Some(key) = oldest_terminal else {
+                // Only active/pending episodes remain; the admission cap and
+                // the spool size bound these, so stop rather than evict live
+                // alert state.
+                break;
+            };
+            self.remove_server_episode(&key);
+        }
+
+        // Drop any mapping whose episode is already gone.
+        self.server_shape_current
+            .retain(|_, key| self.server_episodes.contains_key(key));
+
+        // 3) Hard shape-mapping cap: oldest terminal-backed mappings first.
+        while self.server_shape_current.len() > MAX_RETAINED_SHAPE_CURRENT {
+            let oldest_shape = self
+                .server_shape_current
+                .iter()
+                .filter(|(_, key)| self.known.get(*key).is_some_and(|row| !row.open()))
+                .min_by_key(|((_, fingerprint), key)| {
+                    let last_at = self
+                        .server_episodes
+                        .get(*key)
+                        .map_or(0, |episode| episode.last_at_ms);
+                    (last_at, fingerprint.clone(), (*key).clone())
+                })
+                .map(|(shape, _)| shape.clone());
+            let Some(shape) = oldest_shape else {
+                break;
+            };
+            if let Some(key) = self.server_shape_current.remove(&shape)
+                && self.known.get(&key).is_some_and(|row| !row.open())
+            {
+                self.server_episodes.remove(&key);
+            }
+        }
+    }
+
+    /// Remove one episode and every shape mapping pointing at its key.
+    fn remove_server_episode(&mut self, key: &str) {
+        self.server_episodes.remove(key);
+        self.server_shape_current
+            .retain(|_, mapped_key| mapped_key != key);
     }
 
     /// Derive one desired event per episode from the store's known rows:
@@ -706,12 +838,25 @@ impl Monitor {
                 episode.fingerprint.clone(),
             );
             let last_at_ms = episode.last_at_ms;
+            // R3 P1#3: the watermark must span BOTH evidence blobs. A clear
+            // derived from a grown episode (or accepted after delayed
+            // updates) can stamp a newer `last_at_ms` into
+            // `cleared_evidence` while the row's `evidence` still carries
+            // the older Fire/Update payload. Seeding from `evidence` alone
+            // would let an old still-spooled record between the two
+            // timestamps pass the overlap dedup and re-fire a duplicate
+            // episode after restart.
+            let cleared_last_at = row
+                .get("cleared_evidence")
+                .and_then(|cleared| cleared.get("last_at_ms"))
+                .and_then(Value::as_i64);
+            let watermark = last_at_ms.max(cleared_last_at.unwrap_or(last_at_ms));
             // Every seeded generation — open or cleared — sets the immutable
             // overlap watermark for its shape (take the newest across rows).
             self.server_seed_watermarks
                 .entry(shape.clone())
-                .and_modify(|watermark| *watermark = (*watermark).max(last_at_ms))
-                .or_insert(last_at_ms);
+                .and_modify(|existing| *existing = (*existing).max(watermark))
+                .or_insert(watermark);
             if row["state"].as_str().unwrap_or("open") == "open" {
                 self.server_shape_current.insert(shape, key.to_owned());
                 self.server_episodes.insert(key.to_owned(), episode);
