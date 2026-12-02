@@ -107,6 +107,15 @@ impl Bridge {
         if prefetch.register_watch {
             self.register_watch(agent_id, session, native, active, report);
         }
+        // The transcript and the runner's exit file share one watch key
+        // (`watch_key(&active.execution_id)`), so the event this pass
+        // services may be the exit file changing with no new transcript
+        // bytes. `follow_output` clears `watch.dirty` on that empty read
+        // (#361); snapshot the mark first so the exit-status check below
+        // still runs on this same pass. The cleared mark then keeps later
+        // notification-free passes quiet (no transcript read, no exit
+        // check), which is what the #361 clear is for.
+        let watch_dirty = active.follow.watch.dirty;
         self.follow_output(
             agent_id,
             session,
@@ -118,7 +127,7 @@ impl Bridge {
             },
             report,
         )?;
-        let end = if self.looked_at(session, active) {
+        let end = if watch_dirty || self.looked_at(session, active) {
             match active
                 .reported_end
                 .or_else(|| self.exit_status(session, active, report))
