@@ -1,7 +1,8 @@
 #![cfg(test)]
 
 use super::{
-    AgyBrain, AgyDataDir, AgyWorkerHome, EnginePaths, EngineViews, ViewConfig, ViewEngine, lookup,
+    AgyBrain, AgyDataDir, AgyWorkerHome, BwrapView, EnginePaths, EngineViews, ViewConfig,
+    ViewEngine, lookup,
 };
 use std::path::{Path, PathBuf};
 
@@ -118,60 +119,299 @@ fn agy_data_dir_env_parses_all_four_home_and_brain_layouts() {
     }
 }
 
+/// Extract the ordered mount-flag stream from bwrap words: every mount flag
+/// together with its arguments, in emission order. Isolation flags, env
+/// flags, `--chdir`, and the `--`/command tail are excluded so the native
+/// `BwrapView` stream can be compared against a re-planned
+/// `spawn_sandbox::BwrapBackend` argv even though the two planners place
+/// non-mount flags differently.
+fn mount_stream(words: &[String]) -> Vec<String> {
+    let mut stream = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let arity = match words[i].as_str() {
+            "--ro-bind" | "--ro-bind-try" | "--bind" | "--symlink" => 2,
+            "--dir" | "--remount-ro" | "--tmpfs" | "--dev" | "--proc" | "--size" => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        stream.push(words[i].clone());
+        for arg in &words[i + 1..=i + arity] {
+            stream.push(arg.clone());
+        }
+        i += 1 + arity;
+    }
+    stream
+}
+
+/// A codex-only view fixture (it creates only the codex engine home, never a
+/// sibling-engine tree) with a fresh scratch home, workspace, runtime dir, and
+/// codex engine home. `canonical` sets `canonical_workspace` (use
+/// `Some("/workspace")` for the missing-target root mirror); `secret_file` is
+/// written and registered as an extra file mask.
+fn codex_fixture(
+    scratch: &crate::Scratch,
+    canonical: Option<PathBuf>,
+    secret_file: Option<&Path>,
+) -> (BwrapView, PathBuf, PathBuf) {
+    let home = scratch.join("home");
+    let workspace = scratch.join("ws");
+    let codex_home = home.join(".codex");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::create_dir_all(&codex_home).expect("codex home");
+    let runtime = scratch.join("run");
+    std::fs::create_dir_all(&runtime).expect("runtime");
+    let mut extra_files = Vec::new();
+    if let Some(secret) = secret_file {
+        if let Some(parent) = secret.parent() {
+            std::fs::create_dir_all(parent).expect("secret parent");
+        }
+        std::fs::write(secret, "mask-me-not-the-empty-file").expect("secret file");
+        extra_files.push(secret.to_path_buf());
+    }
+    let config = ViewConfig {
+        home,
+        xdg_config_home: None,
+        xdg_state_home: None,
+        runtime_dir: runtime.clone(),
+        host_directories: Vec::new(),
+        loop_dirs: Vec::new(),
+        extra_files,
+        host_tmpdir: None,
+        private_dir: runtime.join("spawn-engine-view-test"),
+        canonical_workspace: canonical,
+        home_isolation: super::HomeIsolation::Blacklist,
+        extra_mounts: Vec::new(),
+        inherit_host: super::HostInheritMode::Off,
+        inherit_host_paths: Vec::new(),
+        engines: EngineViews::default(),
+        path_env: None,
+        container_env: None,
+    };
+    let view = BwrapView {
+        program: PathBuf::from("/usr/bin/bwrap"),
+        config,
+    };
+    (view, workspace, codex_home)
+}
+
+/// Isolation policy containing only flags the unified bwrap planner compiles
+/// into argv (PID/parent-death, inherited netns, no userns map).
+fn compatible_isolation() -> spawn_sandbox::IsolationPolicy {
+    use spawn_sandbox::{LandlockPolicy, NetworkPolicy, SeccompProfile, UserNamespacePolicy};
+    spawn_sandbox::IsolationPolicy {
+        unshare_pid: true,
+        die_with_parent: true,
+        userns: UserNamespacePolicy::Disabled,
+        network: NetworkPolicy::Inherited,
+        landlock: LandlockPolicy::default(),
+        seccomp: SeccompProfile::Disabled,
+        socket_mask: spawn_sandbox::SocketMaskPolicy::default(),
+        undumpable: false,
+    }
+}
+
 #[test]
-fn bwrap_view_converts_into_unified_sandbox_profile_for_bwrap_and_microvm() {
+fn p1_5_missing_canonical_workspace_mount_stream_round_trips_exactly_in_order() {
+    use spawn_core::port::ViewedLaunch;
+    use spawn_sandbox::{BwrapBackend, ResourceLimits, SandboxBackend};
+
+    let scratch = crate::Scratch::new("spawn-view-p15-mirror-roundtrip");
+    let (view, workspace, codex_home) =
+        codex_fixture(&scratch, Some(PathBuf::from("/workspace")), None);
+    let launch = ViewedLaunch {
+        engine: "codex",
+        workspace: &workspace.display().to_string(),
+        engine_home: &codex_home.display().to_string(),
+        worker_id: Some("w-p15"),
+        exit_file: None,
+    };
+
+    // The native planner mirrors `/` to make room for the missing canonical
+    // `/workspace`; that mirror emits all three P1-5 variants.
+    let native = view.plan(&launch).expect("native mirror plan");
+    let native_stream = mount_stream(&native.words);
+    for flag in ["--ro-bind-try", "--dir", "--remount-ro"] {
+        assert!(
+            native_stream.iter().any(|word| word == flag),
+            "native mirror stream must contain {flag}: {native_stream:?}"
+        );
+    }
+    // The fixture is codex-only: it materializes only `~/.codex`, so the
+    // native mount stream carries no sibling-engine driver or home refs.
+
+    // Convert the native words into the unified profile and re-plan. The
+    // parser must preserve RoBindTry/Dir/RemountRo as distinct variants.
+    let profile = view
+        .to_sandbox_profile(
+            &launch,
+            vec!["codex".to_string(), "--version".to_string()],
+            compatible_isolation(),
+            ResourceLimits::default(),
+        )
+        .expect("profile conversion preserves every mount variant");
+    assert_eq!(
+        profile.kind,
+        spawn_sandbox::SandboxKind::Engine {
+            engine_id: "codex".to_string()
+        }
+    );
+    assert_eq!(profile.workdir.as_deref(), Some(Path::new("/workspace")));
+    assert!(
+        profile
+            .mounts
+            .iter()
+            .any(|m| matches!(m, spawn_sandbox::MountSpec::RoBindTry { .. })),
+        "RoBindTry must survive parsing as its own variant"
+    );
+    assert!(
+        profile
+            .mounts
+            .iter()
+            .any(|m| matches!(m, spawn_sandbox::MountSpec::Dir { .. })),
+        "--dir must survive parsing as MountSpec::Dir"
+    );
+    assert!(
+        profile
+            .mounts
+            .iter()
+            .any(|m| matches!(m, spawn_sandbox::MountSpec::RemountRo { .. })),
+        "--remount-ro must survive parsing as MountSpec::RemountRo"
+    );
+
+    let replan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("re-plan from converted mirror profile");
+    let replan_stream = mount_stream(&replan.argv);
+    assert_eq!(
+        native_stream, replan_stream,
+        "the re-planned mount stream must equal the native BwrapView stream \
+         word-for-word and in order"
+    );
+}
+
+#[test]
+fn p1_3_engine_view_mask_file_round_trips_through_strict_real_file_validation() {
+    use spawn_core::port::ViewedLaunch;
+    use spawn_sandbox::{BwrapBackend, ResourceLimits, SandboxBackend};
+
+    let scratch = crate::Scratch::new("spawn-view-mask-roundtrip");
+    let secret = scratch.join("home").join(".pgpass");
+    let (view, workspace, codex_home) = codex_fixture(&scratch, None, Some(&secret));
+    let launch = ViewedLaunch {
+        engine: "codex",
+        workspace: &workspace.display().to_string(),
+        engine_home: &codex_home.display().to_string(),
+        worker_id: None,
+        exit_file: None,
+    };
+
+    let native = view.plan(&launch).expect("native mask plan");
+    // The view materializes its private 0444 empty regular file and binds it
+    // over the secret `.pgpass`.
+    let empty = view.empty_file().expect("view empty mask file");
+    assert!(empty.is_file());
+    let empty_word = empty.display().to_string();
+    assert!(
+        native
+            .words
+            .windows(3)
+            .any(|w| { w[0] == "--ro-bind" && w[1] == empty_word && w[2].ends_with(".pgpass") }),
+        "native words must bind the real empty file over .pgpass: {:?}",
+        native.words
+    );
+
+    let profile = view
+        .to_sandbox_profile(
+            &launch,
+            vec!["codex".to_string()],
+            compatible_isolation(),
+            ResourceLimits::default(),
+        )
+        .expect("mask profile conversion");
+    assert!(
+        profile
+            .mounts
+            .iter()
+            .any(|m| matches!(m, spawn_sandbox::MountSpec::MaskFile { .. })),
+        "the mask --ro-bind must classify as MountSpec::MaskFile"
+    );
+
+    // The unified planner's strict MaskFile validation stats the real 0444
+    // file and accepts it (no /dev/null/symlink/FIFO shortcut).
+    let plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("re-plan validates the real 0444 mask file");
+    let stream = mount_stream(&plan.argv);
+    assert!(
+        stream
+            .windows(3)
+            .any(|w| { w[0] == "--ro-bind" && w[1] == empty_word && w[2].ends_with(".pgpass") }),
+        "re-planned stream must carry the same mask triple: {stream:?}"
+    );
+}
+
+#[test]
+fn r1_strict_isolation_and_microvm_plan_fail_closed() {
     use spawn_core::port::ViewedLaunch;
     use spawn_sandbox::{
         BwrapBackend, IsolationPolicy, LandlockPolicy, LandlockRule, MicroVmBackend, MicroVmConfig,
-        NetworkPolicy, ResourceLimits, RootfsMode, SandboxBackend, SeccompProfile,
+        NetworkPolicy, ResourceLimits, RootfsMode, SandboxBackend, SandboxError, SeccompProfile,
         UserNamespacePolicy, VmHypervisor,
     };
 
-    let scratch = crate::Scratch::new("spawn-view-to-sandbox-profile");
-    let (view, workspace, agy_home) = super::view_in(&scratch);
+    let scratch = crate::Scratch::new("spawn-view-r1-fail-closed");
+    let (view, workspace, engine_home) = super::view_in(&scratch);
+    let launch = ViewedLaunch {
+        engine: "agy",
+        workspace: &workspace.display().to_string(),
+        engine_home: &engine_home.display().to_string(),
+        worker_id: Some("w-r1"),
+        exit_file: None,
+    };
+
+    // The old fixture asked for Landlock + strict seccomp + relay net +
+    // undumpable; under the R1 contract the bwrap planner must reject that
+    // instead of emitting notes-only claims.
+    let strict = IsolationPolicy {
+        unshare_pid: true,
+        die_with_parent: true,
+        userns: UserNamespacePolicy::Disabled,
+        network: NetworkPolicy::HostLoopbackRelayOnly,
+        landlock: LandlockPolicy {
+            enabled: true,
+            rules: vec![LandlockRule::PathReadWrite(workspace.clone())],
+        },
+        seccomp: SeccompProfile::StrictScenario,
+        ..IsolationPolicy::default()
+    };
     let profile = view
         .to_sandbox_profile(
-            &ViewedLaunch {
-                engine: "agy",
-                workspace: &workspace.display().to_string(),
-                engine_home: &agy_home.display().to_string(),
-                worker_id: Some("w-sandbox"),
-                exit_file: None,
-            },
+            &launch,
             vec!["agy".to_string(), "--version".to_string()],
-            IsolationPolicy {
-                unshare_pid: true,
-                die_with_parent: true,
-                userns: UserNamespacePolicy::Disabled,
-                network: NetworkPolicy::HostLoopbackRelayOnly,
-                landlock: LandlockPolicy {
-                    enabled: true,
-                    rules: vec![LandlockRule::PathReadWrite(workspace.clone())],
-                },
-                seccomp: SeccompProfile::StrictScenario,
-                ..IsolationPolicy::default()
-            },
+            strict,
             ResourceLimits {
                 memory_max_bytes: Some(2 * 1024 * 1024 * 1024),
                 pids_max: Some(128),
                 ..ResourceLimits::default()
             },
         )
-        .expect("profile conversion");
-
-    let bwrap_plan = BwrapBackend::default()
+        .expect("strict profile conversion");
+    let err = BwrapBackend::default()
         .plan(&profile)
-        .expect("bwrap plan from engine_view profile");
-    assert_eq!(bwrap_plan.program, Path::new("systemd-run"));
+        .expect_err("unenforced strict controls must fail closed");
     assert!(
-        bwrap_plan
-            .notes
-            .iter()
-            .any(|n| n.contains("landlock: 1 rule(s) configured"))
+        matches!(err, SandboxError::UnsupportedOnHost(_)),
+        "expected UnsupportedOnHost, got {err:?}"
     );
-    assert!(bwrap_plan.notes.iter().any(|n| n.contains("seccomp:")));
 
-    let vm_plan = MicroVmBackend {
+    // MicroVM planning is fail-closed until config-file + guest handoff exist;
+    // the corrected Firecracker bundle still carries the vsock UDS path and no
+    // bogus top-level command.
+    let vm = MicroVmBackend {
         config: MicroVmConfig {
             hypervisor: VmHypervisor::Firecracker,
             launcher: PathBuf::from("/usr/local/bin/firecracker"),
@@ -182,9 +422,28 @@ fn bwrap_view_converts_into_unified_sandbox_profile_for_bwrap_and_microvm() {
             vcpus: 2,
             mem_mib: 2048,
             vsock_cid: 22,
+            vsock_uds_path: PathBuf::from("/tmp/spawn-view-r1/vsock.sock"),
         },
-    }
-    .plan(&profile)
-    .expect("microvm plan from engine_view profile");
-    assert!(vm_plan.argv.contains(&"--no-api".to_string()));
+    };
+    let vm_err = vm
+        .plan(&profile)
+        .expect_err("microVM plan must fail closed");
+    assert!(
+        matches!(vm_err, SandboxError::UnsupportedOnHost(_)),
+        "expected UnsupportedOnHost, got {vm_err:?}"
+    );
+    let bundle = vm
+        .build_firecracker_config(&profile)
+        .expect("firecracker bundle builds for the tested config");
+    assert_eq!(bundle.config["vsock"]["vsock_id"], "1");
+    assert_eq!(bundle.config["vsock"]["guest_cid"], 22);
+    assert_eq!(
+        bundle.config["vsock"]["uds_path"],
+        "/tmp/spawn-view-r1/vsock.sock"
+    );
+    assert!(
+        bundle.config.get("command").is_none(),
+        "top-level Firecracker command key must be absent"
+    );
+    assert_eq!(bundle.guest_command, vec!["agy", "--version"]);
 }

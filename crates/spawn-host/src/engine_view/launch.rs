@@ -162,73 +162,8 @@ impl BwrapView {
         limits: spawn_sandbox::ResourceLimits,
     ) -> Result<spawn_sandbox::SandboxProfile, String> {
         let plan = self.plan(launch)?;
-        let mut mounts = Vec::new();
-        let mut vars = std::collections::BTreeMap::new();
-        let mut unset_vars = Vec::new();
-        let mut workdir = PathBuf::from(launch.workspace);
-        let words = &plan.words;
-        let mut idx = 1usize; // skip program binary
-        while idx < words.len() {
-            match words[idx].as_str() {
-                "--" => break,
-                "--ro-bind" | "--ro-bind-try" if idx + 2 < words.len() => {
-                    let src = PathBuf::from(&words[idx + 1]);
-                    let dst = PathBuf::from(&words[idx + 2]);
-                    if plan.masks.contains(&super::bwrap::Mask::File(dst.clone())) {
-                        mounts.push(spawn_sandbox::MountSpec::MaskFile {
-                            empty_file: src,
-                            dst,
-                        });
-                    } else {
-                        mounts.push(spawn_sandbox::MountSpec::RoBind { src, dst });
-                    }
-                    idx += 3;
-                }
-                "--bind" if idx + 2 < words.len() => {
-                    mounts.push(spawn_sandbox::MountSpec::RwBind {
-                        src: PathBuf::from(&words[idx + 1]),
-                        dst: PathBuf::from(&words[idx + 2]),
-                    });
-                    idx += 3;
-                }
-                "--tmpfs" if idx + 1 < words.len() => {
-                    mounts.push(spawn_sandbox::MountSpec::Tmpfs {
-                        dst: PathBuf::from(&words[idx + 1]),
-                        size_bytes: None,
-                    });
-                    idx += 2;
-                }
-                "--dev" if idx + 1 < words.len() => {
-                    mounts.push(spawn_sandbox::MountSpec::Dev);
-                    idx += 2;
-                }
-                "--proc" if idx + 1 < words.len() => {
-                    mounts.push(spawn_sandbox::MountSpec::Proc);
-                    idx += 2;
-                }
-                "--symlink" if idx + 2 < words.len() => {
-                    mounts.push(spawn_sandbox::MountSpec::Symlink {
-                        target: words[idx + 1].clone(),
-                        link: PathBuf::from(&words[idx + 2]),
-                    });
-                    idx += 3;
-                }
-                "--setenv" if idx + 2 < words.len() => {
-                    vars.insert(words[idx + 1].clone(), words[idx + 2].clone());
-                    idx += 3;
-                }
-                "--unsetenv" if idx + 1 < words.len() => {
-                    unset_vars.push(words[idx + 1].clone());
-                    idx += 2;
-                }
-                "--chdir" if idx + 1 < words.len() => {
-                    workdir = PathBuf::from(&words[idx + 1]);
-                    idx += 2;
-                }
-                "--dir" | "--remount-ro" if idx + 1 < words.len() => idx += 2,
-                _ => idx += 1,
-            }
-        }
+        let (mounts, vars, unset_vars, workdir) =
+            parse_bwrap_words(&plan.words, &plan.masks, Path::new(launch.workspace));
         Ok(spawn_sandbox::SandboxProfile {
             kind: spawn_sandbox::SandboxKind::Engine {
                 engine_id: launch.engine.to_string(),
@@ -247,6 +182,114 @@ impl BwrapView {
             command,
         })
     }
+}
+
+/// Walk native `BwrapView` words (program skipped, `--` stops the walk) and
+/// recover the unified profile pieces. Every mount flag is parsed as its own
+/// [`spawn_sandbox::MountSpec`] variant so best-effort `--ro-bind-try`,
+/// `--dir`, and `--remount-ro` are not collapsed into strict binds.
+fn parse_bwrap_words(
+    words: &[String],
+    masks: &[super::bwrap::Mask],
+    fallback_workdir: &Path,
+) -> (
+    Vec<spawn_sandbox::MountSpec>,
+    std::collections::BTreeMap<String, String>,
+    Vec<String>,
+    Option<PathBuf>,
+) {
+    let mut mounts = Vec::new();
+    let mut vars = std::collections::BTreeMap::new();
+    let mut unset_vars = Vec::new();
+    // The native words normally carry `--chdir <workspace_dest>`; the
+    // fallback keeps the launch workspace when no `--chdir` is present
+    // (e.g. a probe-shaped word stream). `Option` lets a chdir-less probe
+    // round-trip as `None` and emit no `--chdir` on re-plan.
+    let mut workdir: Option<PathBuf> = Some(fallback_workdir.to_path_buf());
+    let mut idx = 1usize; // skip program binary
+    while idx < words.len() {
+        match words[idx].as_str() {
+            "--" => break,
+            "--ro-bind" if idx + 2 < words.len() => {
+                let src = PathBuf::from(&words[idx + 1]);
+                let dst = PathBuf::from(&words[idx + 2]);
+                if masks.contains(&super::bwrap::Mask::File(dst.clone())) {
+                    mounts.push(spawn_sandbox::MountSpec::MaskFile {
+                        empty_file: src,
+                        dst,
+                    });
+                } else {
+                    mounts.push(spawn_sandbox::MountSpec::RoBind { src, dst });
+                }
+                idx += 3;
+            }
+            // `--ro-bind-try` is a distinct mount variant: collapsing it to
+            // `RoBind` would make the re-planned argv demand a source that
+            // the native plan treated as best-effort.
+            "--ro-bind-try" if idx + 2 < words.len() => {
+                mounts.push(spawn_sandbox::MountSpec::RoBindTry {
+                    src: PathBuf::from(&words[idx + 1]),
+                    dst: PathBuf::from(&words[idx + 2]),
+                });
+                idx += 3;
+            }
+            "--bind" if idx + 2 < words.len() => {
+                mounts.push(spawn_sandbox::MountSpec::RwBind {
+                    src: PathBuf::from(&words[idx + 1]),
+                    dst: PathBuf::from(&words[idx + 2]),
+                });
+                idx += 3;
+            }
+            "--tmpfs" if idx + 1 < words.len() => {
+                mounts.push(spawn_sandbox::MountSpec::Tmpfs {
+                    dst: PathBuf::from(&words[idx + 1]),
+                    size_bytes: None,
+                });
+                idx += 2;
+            }
+            "--dev" if idx + 1 < words.len() => {
+                mounts.push(spawn_sandbox::MountSpec::Dev);
+                idx += 2;
+            }
+            "--proc" if idx + 1 < words.len() => {
+                mounts.push(spawn_sandbox::MountSpec::Proc);
+                idx += 2;
+            }
+            "--symlink" if idx + 2 < words.len() => {
+                mounts.push(spawn_sandbox::MountSpec::Symlink {
+                    target: words[idx + 1].clone(),
+                    link: PathBuf::from(&words[idx + 2]),
+                });
+                idx += 3;
+            }
+            "--dir" if idx + 1 < words.len() => {
+                mounts.push(spawn_sandbox::MountSpec::Dir {
+                    dst: PathBuf::from(&words[idx + 1]),
+                });
+                idx += 2;
+            }
+            "--remount-ro" if idx + 1 < words.len() => {
+                mounts.push(spawn_sandbox::MountSpec::RemountRo {
+                    dst: PathBuf::from(&words[idx + 1]),
+                });
+                idx += 2;
+            }
+            "--setenv" if idx + 2 < words.len() => {
+                vars.insert(words[idx + 1].clone(), words[idx + 2].clone());
+                idx += 3;
+            }
+            "--unsetenv" if idx + 1 < words.len() => {
+                unset_vars.push(words[idx + 1].clone());
+                idx += 2;
+            }
+            "--chdir" if idx + 1 < words.len() => {
+                workdir = Some(PathBuf::from(&words[idx + 1]));
+                idx += 2;
+            }
+            _ => idx += 1,
+        }
+    }
+    (mounts, vars, unset_vars, workdir)
 }
 
 impl EngineView for BwrapView {

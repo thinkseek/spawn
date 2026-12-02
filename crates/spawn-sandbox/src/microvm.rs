@@ -1,13 +1,20 @@
 //! MicroVM backend contract for Firecracker (Linux) and Virtualization.framework (macOS).
+//!
+//! The planner currently produces and validates the Firecracker configuration
+//! bundle (machine/drive/boot/vsock JSON plus the typed guest command), but it
+//! does NOT yet materialize the config file or perform the guest-command
+//! handoff. [`MicroVmBackend::plan`] therefore fails closed with
+//! [`SandboxError::UnsupportedOnHost`] instead of returning an argv that no
+//! launcher can execute. The config builder is unit-tested so the eventual
+//! launcher wiring has a stable, correct contract.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{ExecutionPlan, SandboxBackend, SandboxError};
 use crate::isolation::NetworkPolicy;
-use crate::profile::{SandboxProfile, validate_abs_path};
+use crate::profile::{SandboxProfile, normalize_abs_path};
 
 /// Supported hypervisor engines for [`MicroVmBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +58,27 @@ pub struct MicroVmConfig {
     pub mem_mib: u32,
     /// Guest vsock CID (>= 3).
     pub vsock_cid: u32,
+    /// Host Unix-domain socket path for the Firecracker vsock device
+    /// (`vsock.uds_path`); the host-side relay connects here.
+    pub vsock_uds_path: PathBuf,
+}
+
+/// The materialized Firecracker handoff bundle.
+///
+/// The config JSON is the payload that must be written to
+/// [`FirecrackerConfigBundle::config_path`] before launching Firecracker with
+/// `--config-file`; [`FirecrackerConfigBundle::guest_command`] is the typed
+/// command executed inside the guest (it is deliberately NOT embedded as a
+/// top-level `"command"` key in the Firecracker config, which Firecracker does
+/// not understand).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirecrackerConfigBundle {
+    /// Absolute path where the config JSON must be materialized.
+    pub config_path: PathBuf,
+    /// Firecracker machine configuration JSON (vsock carries `uds_path`).
+    pub config: serde_json::Value,
+    /// Command + arguments handed to the guest init agent.
+    pub guest_command: Vec<String>,
 }
 
 /// MicroVM backend planning Firecracker or Apple Virtualization.framework launches.
@@ -61,14 +89,26 @@ pub struct MicroVmBackend {
 }
 
 impl MicroVmBackend {
-    /// Render the Firecracker machine/drive/boot configuration JSON payload.
-    pub fn firecracker_machine_config(
+    /// Build the validated Firecracker configuration bundle for `profile`.
+    ///
+    /// The vsock device is emitted with the required `vsock_id`, `guest_cid`,
+    /// and host `uds_path`; the guest command is carried separately in the
+    /// bundle rather than as a bogus top-level config key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError`] when the backend config or profile environment
+    /// is invalid, or when the vsock UDS path is not an absolute lexical path.
+    pub fn build_firecracker_config(
         &self,
         profile: &SandboxProfile,
-    ) -> Result<serde_json::Value, SandboxError> {
+    ) -> Result<FirecrackerConfigBundle, SandboxError> {
         self.validate_config()?;
         profile.env.validate()?;
-        let _ = validate_abs_path(&profile.workdir)?;
+        if let Some(workdir) = &profile.workdir {
+            let _ = normalize_abs_path(workdir)?;
+        }
+        let uds_path = normalize_abs_path(&self.config.vsock_uds_path)?;
         let boot_args = format!(
             "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/spawn-vm-init spawn.net={}",
             match profile.isolation.network {
@@ -77,7 +117,8 @@ impl MicroVmBackend {
                 NetworkPolicy::Inherited => "tap",
             }
         );
-        Ok(serde_json::json!({
+        let config_path = PathBuf::from(format!("/tmp/{}.vm.json", profile.name));
+        let config = serde_json::json!({
             "boot-source": {
                 "kernel_image_path": self.config.kernel_image,
                 "boot_args": boot_args,
@@ -98,9 +139,14 @@ impl MicroVmBackend {
             "vsock": {
                 "vsock_id": "1",
                 "guest_cid": self.config.vsock_cid,
+                "uds_path": uds_path,
             },
-            "command": profile.command,
-        }))
+        });
+        Ok(FirecrackerConfigBundle {
+            config_path,
+            config,
+            guest_command: profile.command.clone(),
+        })
     }
 
     fn validate_config(&self) -> Result<(), SandboxError> {
@@ -119,15 +165,16 @@ impl MicroVmBackend {
                 "vsock_cid must be >= 3 (0/1/2 are reserved)".to_string(),
             ));
         }
-        let _ = validate_abs_path(&self.config.kernel_image)?;
-        let _ = validate_abs_path(&self.config.rootfs_image)?;
+        let _ = normalize_abs_path(&self.config.kernel_image)?;
+        let _ = normalize_abs_path(&self.config.rootfs_image)?;
+        let _ = normalize_abs_path(&self.config.vsock_uds_path)?;
         if self.config.rootfs_mode == RootfsMode::SnapshotRestore {
             let Some(snap) = &self.config.snapshot_dir else {
                 return Err(SandboxError::BackendValidation(
                     "SnapshotRestore mode requires snapshot_dir".to_string(),
                 ));
             };
-            let _ = validate_abs_path(snap)?;
+            let _ = normalize_abs_path(snap)?;
         }
         Ok(())
     }
@@ -147,44 +194,32 @@ impl SandboxBackend for MicroVmBackend {
                 "microVM command cannot be empty".to_string(),
             ));
         }
-        let vm_json = self.firecracker_machine_config(profile)?;
-        let cgroup = profile.limits.compile_cgroup_plan(&profile.name)?;
-        let mut argv = match self.config.hypervisor {
-            VmHypervisor::Firecracker => vec![
-                "--no-api".to_string(),
-                "--id".to_string(),
-                profile.name.clone(),
-                "--config-file".to_string(),
-                format!("/tmp/{}.vm.json", profile.name),
-            ],
-            VmHypervisor::AppleVirtualization => vec![
-                "--kernel".to_string(),
-                self.config.kernel_image.display().to_string(),
-                "--rootfs".to_string(),
-                self.config.rootfs_image.display().to_string(),
-                "--cpus".to_string(),
-                self.config.vcpus.to_string(),
-                "--memory-mib".to_string(),
-                self.config.mem_mib.to_string(),
-                "--".to_string(),
-            ],
-        };
-        if self.config.hypervisor == VmHypervisor::AppleVirtualization {
-            argv.extend(profile.command.iter().cloned());
+        // Validate the configuration and build the correct bundle so callers
+        // get typed validation errors, but never return an executable plan:
+        // the launcher wiring (materialize config file, start Firecracker,
+        // hand guest_command over vsock) is not implemented yet. Returning an
+        // argv that references a config file nobody writes would be a
+        // fail-open fake.
+        match self.config.hypervisor {
+            VmHypervisor::Firecracker => {
+                let _bundle = self.build_firecracker_config(profile)?;
+                Err(SandboxError::UnsupportedOnHost(
+                    "Firecracker backend cannot launch yet: the config-file \
+                     materialization and guest-command vsock handoff are not \
+                     implemented; use BwrapBackend"
+                        .to_string(),
+                ))
+            }
+            VmHypervisor::AppleVirtualization => {
+                self.validate_config()?;
+                profile.env.validate()?;
+                Err(SandboxError::UnsupportedOnHost(
+                    "Apple Virtualization backend cannot launch yet: the \
+                     config-file and guest-command handoff are not implemented; \
+                     use BwrapBackend"
+                        .to_string(),
+                ))
+            }
         }
-
-        let notes = vec![
-            format!("hypervisor={}", self.name()),
-            format!("vm_config={vm_json}"),
-        ];
-
-        Ok(ExecutionPlan {
-            program: self.config.launcher.clone(),
-            argv,
-            env: BTreeMap::new(),
-            workdir: profile.workdir.clone(),
-            cgroup,
-            notes,
-        })
     }
 }
