@@ -173,7 +173,22 @@ resolve_trusted_utility() {
                 if _rtu_path_inside "$_rc_seed_dir_real" "$_rtu_cand"; then
                     continue
                 fi
-                _rc_out=$("$_rc_seed" -f -- "$_rc_path" 2>/dev/null) || _rc_out=""
+                # Codex High R10 P2-4: the seed argv depends on the seed
+                # family. `readlink` takes `-f` (canonicalize all components);
+                # GNU `realpath` (coreutils 8.30) has NO `-f` option and its
+                # default mode already canonicalizes, so passing `-f` makes it
+                # fail and the seed loop would silently skip a working
+                # realpath. Branch on the seed basename and never pass `-f` to
+                # a `realpath` seed.
+                _rc_seed_base=${_rc_seed##*/}
+                case "$_rc_seed_base" in
+                    *realpath)
+                        _rc_out=$("$_rc_seed" -- "$_rc_path" 2>/dev/null) || _rc_out=""
+                        ;;
+                    *)
+                        _rc_out=$("$_rc_seed" -f -- "$_rc_path" 2>/dev/null) || _rc_out=""
+                        ;;
+                esac
                 if [ -n "$_rc_out" ]; then
                     printf '%s\n' "$_rc_out"
                     return 0
@@ -203,6 +218,19 @@ resolve_trusted_utility() {
         fi
         if _rtu_path_inside "$_ra_canon_dir" "$_rtu_cand"; then
             return 1
+        fi
+        # Codex High R10 P2-4: when resolving the canonicalizer itself
+        # (`readlink`), the verified candidate must pass the functional
+        # `-f /` probe. A candidate that is a real executable file outside the
+        # candidate root but is broken or impersonating (exits non-zero on
+        # `-f`) is rejected HERE, so the fixed-seed loop and the PATH loop
+        # resume their search for a working readlink instead of adopting the
+        # bad one. The post-resolution guard below is kept as defense in
+        # depth for the top-level result.
+        if [ "$_rtu_name" = "readlink" ]; then
+            if ! "$_ra_canon" -f / >/dev/null 2>&1; then
+                return 1
+            fi
         fi
         printf '%s\n' "$_ra_canon"
         return 0

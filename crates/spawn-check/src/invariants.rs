@@ -5,7 +5,7 @@
 //! - [`audit_commit_map_usage`]: flags direct raw commit comparisons when
 //!   commit-map resolution is expected (issues #173 / #177 / #178 / #385).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path as StdPath, PathBuf};
 
@@ -328,15 +328,26 @@ pub fn audit_core_purity_ratcheted(path: &str, source: &str) -> (Vec<Diagnostic>
 struct PurityVisitor<'a> {
     path: &'a str,
     diagnostics: Vec<Diagnostic>,
-    /// File/module-wide map from a locally bound name to its FULL canonical
-    /// prefix segments rooted at `std` (Codex High R3 P2-6). Covers every
-    /// `use` spelling: `use std::fs;` (`fs -> ["std","fs"]`),
-    /// `use std::fs as sfs;` (`sfs -> ["std","fs"]`), `use std as s;`
-    /// (`s -> ["std"]`), `use std::time as t;` (`t -> ["std","time"]`),
+    /// File/module-wide map from a locally bound name to the SET of FULL
+    /// canonical prefix segments rooted at `std` that the name may resolve to
+    /// under the modeled production configuration (Codex High R3 P2-6;
+    /// Codex High R10 P2-2 multi-prefix rework). Covers every `use` spelling:
+    /// `use std::fs;` (`fs -> {["std","fs"]}`),
+    /// `use std::fs as sfs;` (`sfs -> {["std","fs"]}`), `use std as s;`
+    /// (`s -> {["std"]}`), `use std::time as t;` (`t -> {["std","time"]}`),
     /// `use std::time::{Instant as Clock, SystemTime as Wall};`
-    /// (`Clock -> ["std","time","Instant"]`), and chained aliases such as
-    /// `use s::fs as myfs;` (`myfs -> ["std","fs"]` when `s -> ["std"]`).
-    aliases: BTreeMap<String, Vec<String>>,
+    /// (`Clock -> {["std","time","Instant"]}`), and chained aliases such as
+    /// `use s::fs as myfs;` (`myfs -> {["std","fs"]}` when `s -> {["std"]}`).
+    ///
+    /// A name can carry SEVERAL prefixes when conditional `use` variants bind
+    /// the same local name in different cfg branches — e.g. an unconditional
+    /// `use std as host;` plus a may-active `#[cfg(unix)] use std::cmp as
+    /// host;`. MAY-only std bindings ADD their prefix without dropping the
+    /// outer one; a MUST-active std binding REPLACES the set with its single
+    /// canonical prefix; a MUST-active non-std import removes the entry.
+    /// Expression/glob resolution checks EVERY stored expansion and flags a
+    /// forbidden route through any of them.
+    aliases: BTreeMap<String, BTreeSet<Vec<String>>>,
 }
 
 impl<'ast> Visit<'ast> for PurityVisitor<'_> {
@@ -552,7 +563,7 @@ impl<'ast> PurityVisitor<'_> {
                 canonical.push(name.ident.to_string());
                 self.bind_use_leaf(
                     &canonical,
-                    name.ident.to_string(),
+                    &name.ident.to_string(),
                     tree,
                     emit,
                     bind_std,
@@ -564,7 +575,7 @@ impl<'ast> PurityVisitor<'_> {
                 canonical.push(rename.ident.to_string());
                 self.bind_use_leaf(
                     &canonical,
-                    rename.rename.to_string(),
+                    &rename.rename.to_string(),
                     tree,
                     emit,
                     bind_std,
@@ -583,11 +594,20 @@ impl<'ast> PurityVisitor<'_> {
                 // alias-rooted spellings such as `use s::fs::*;` with
                 // `use std as s;`) is itself a purity violation. `prefix`
                 // holds the accumulated raw path segments before `*`; resolve a
-                // leading alias first.
-                let canonical_prefix = self.canonicalize_segments(prefix);
-                if canonical_prefix.len() >= 2
-                    && canonical_prefix[0] == "std"
-                    && let Some(canonical_name) = forbidden_std_sub(&canonical_prefix[1])
+                // leading alias through EVERY stored prefix (Codex High R10
+                // P2-2: conditional branches may give one local name several
+                // canonical prefixes) and flag the glob if ANY expansion lands
+                // on a forbidden submodule.
+                let forbidden_glob = self.canonicalize_segments_all(prefix).into_iter().find_map(
+                    |canonical_prefix| {
+                        if canonical_prefix.len() >= 2 && canonical_prefix[0] == "std" {
+                            forbidden_std_sub(&canonical_prefix[1])
+                        } else {
+                            None
+                        }
+                    },
+                );
+                if let Some(canonical_name) = forbidden_glob
                     && emit
                 {
                     let start = glob.span().start();
@@ -606,22 +626,81 @@ impl<'ast> PurityVisitor<'_> {
         }
     }
 
-    /// Rewrite a raw path's leading segment through the alias map, producing
-    /// the fully canonical segment list. Only the FIRST segment is an alias
-    /// key in Rust path resolution (`s::fs::read`); alias values are already
-    /// canonical because every binding is stored through this same helper.
-    fn canonicalize_segments(&self, segments: &[String]) -> Vec<String> {
-        let mut canonical = Vec::with_capacity(segments.len());
-        for (idx, segment) in segments.iter().enumerate() {
-            if idx == 0
-                && let Some(prefix) = self.aliases.get(segment)
-            {
-                canonical.extend(prefix.iter().cloned());
-            } else {
-                canonical.push(segment.clone());
+    /// Rewrite a raw path's leading segment through EVERY prefix stored for
+    /// that alias key, returning one fully canonical segment list per possible
+    /// resolution (Codex High R10 P2-2). Only the FIRST segment is an alias
+    /// key in Rust path resolution (`s::fs::read`); each stored prefix is
+    /// already canonical because every binding is stored through
+    /// [`Self::bind_alias_prefix`]. When the leading segment is not an alias
+    /// (or its set is empty), the raw segments are returned as the sole
+    /// expansion.
+    fn canonicalize_segments_all(&self, segments: &[String]) -> Vec<Vec<String>> {
+        let Some(first) = segments.first() else {
+            return vec![Vec::new()];
+        };
+        let Some(prefixes) = self.aliases.get(first) else {
+            return vec![segments.to_vec()];
+        };
+        if prefixes.is_empty() {
+            return vec![segments.to_vec()];
+        }
+        let rest = &segments[1..];
+        prefixes
+            .iter()
+            .map(|prefix| {
+                let mut canonical = prefix.clone();
+                canonical.extend(rest.iter().cloned());
+                canonical
+            })
+            .collect()
+    }
+
+    /// Apply the R10 P2-2 activity-aware alias write for a use leaf whose raw
+    /// leading segment may resolve through several stored prefixes (a literal
+    /// `std` root yields exactly one expansion; a chained alias through a
+    /// conditional name yields several). Every `std`-rooted expansion is
+    /// stored.
+    ///
+    /// Activity semantics (the `bind_std` / `must_active` flags are the use's
+    /// MAY- and MUST-activity from the three-valued cfg classifier):
+    /// * `bind_std == false` — the use is provably inactive in the modeled
+    ///   production tree (`#[cfg(test)]`, `cfg(any())`, ...): no write.
+    /// * `must_active == true` — the use is definitely present (unconditional
+    ///   or provably-true gate): its expansions REPLACE the whole set for
+    ///   `local_name`, discarding prefixes bound by outer scopes or other
+    ///   branches (a definite shadow wins).
+    /// * `must_active == false` with `bind_std == true` — the use is only
+    ///   MAY-active (unknown predicate such as `unix`/`feature = "..."`): ADD
+    ///   its prefixes to the set while preserving every prefix already stored
+    ///   for the same local name. This is the R10 defect fix: a may-active
+    ///   `#[cfg(unix)] use std::cmp as host;` must not clobber the
+    ///   unconditional outer `use std as host;` prefix that the
+    ///   `#[cfg(not(unix))]` branch resolves through.
+    fn bind_alias_prefixes_all(
+        &mut self,
+        local_name: &str,
+        canonicals: Vec<Vec<String>>,
+        bind_std: bool,
+        must_active: bool,
+    ) {
+        if !bind_std {
+            return;
+        }
+        let std_canonicals: BTreeSet<Vec<String>> = canonicals
+            .into_iter()
+            .filter(|canonical| canonical.first().is_some_and(|first| first == "std"))
+            .collect();
+        if std_canonicals.is_empty() {
+            return;
+        }
+        if must_active {
+            self.aliases.insert(local_name.to_string(), std_canonicals);
+        } else {
+            let entry = self.aliases.entry(local_name.to_string()).or_default();
+            for canonical in std_canonicals {
+                entry.insert(canonical);
             }
         }
-        canonical
     }
 
     /// Classify one leaf of a `use` tree. `raw_canonical` is the accumulated
@@ -636,46 +715,69 @@ impl<'ast> PurityVisitor<'_> {
     fn bind_use_leaf(
         &mut self,
         raw_canonical: &[String],
-        local_name: String,
+        local_name: &str,
         leaf: &UseTree,
         emit: bool,
         bind_std: bool,
         allow_erase: bool,
     ) {
-        let canonical = self.canonicalize_segments(raw_canonical);
+        // Codex High R10 P2-2: a chained leading alias may carry several
+        // conditional canonical prefixes; classify the leaf against EVERY
+        // expansion so a forbidden route through any branch is diagnosed.
+        let canonicals = self.canonicalize_segments_all(raw_canonical);
+        let canonical = canonicals
+            .first()
+            .cloned()
+            .unwrap_or_else(|| raw_canonical.to_vec());
+        // At both top-level call sites `allow_erase` is the use's
+        // MUST-activity flag (see [`Self::visit_item_use`] and
+        // [`Self::prescan_scope_uses`]).
+        let must_active = allow_erase;
 
         // `use std::fs;` / `use std::fs as sfs;` / `use std::{fs, net};` /
         // `use s::fs as myfs;` (with `s -> ["std"]`): the leaf itself is the
-        // forbidden standard submodule (canonical len 2).
-        if canonical.len() == 2
-            && canonical[0] == "std"
-            && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
-        {
-            if bind_std {
-                self.aliases.insert(local_name, canonical);
+        // forbidden standard submodule (an expansion of exactly
+        // `["std", <forbidden-sub>]`).
+        let leaf_forbidden = canonicals.iter().find_map(|c| {
+            if c.len() == 2 && c[0] == "std" {
+                forbidden_std_sub(&c[1])
+            } else {
+                None
             }
+        });
+        if let Some(canonical_name) = leaf_forbidden {
+            self.bind_alias_prefixes_all(local_name, canonicals, bind_std, must_active);
             if emit {
                 self.push_import_diag(leaf, &canonical_name);
             }
             return;
         }
         // `use std::fs::{self}`: the `self` leaf re-binds the accumulated
-        // prefix module under its own name (`fs`).
+        // prefix module under its own raw module name (`fs`).
         if raw_canonical
             .last()
             .is_some_and(|segment| segment == "self")
-            && canonical.len() == 3
-            && canonical[0] == "std"
-            && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
         {
-            if bind_std {
-                self.aliases
-                    .insert(canonical[1].clone(), canonical[..2].to_vec());
+            let self_prefixes: Vec<Vec<String>> = canonicals
+                .iter()
+                .filter(|c| c.last().is_some_and(|segment| segment == "self"))
+                .map(|c| c[..c.len() - 1].to_vec())
+                .collect();
+            let self_forbidden = self_prefixes.iter().find_map(|prefix| {
+                if prefix.len() == 2 && prefix[0] == "std" {
+                    forbidden_std_sub(&prefix[1])
+                } else {
+                    None
+                }
+            });
+            if let Some(canonical_name) = self_forbidden {
+                let bound_name = raw_canonical[raw_canonical.len() - 2].clone();
+                self.bind_alias_prefixes_all(&bound_name, self_prefixes, bind_std, must_active);
+                if emit {
+                    self.push_import_diag(leaf, &canonical_name);
+                }
+                return;
             }
-            if emit {
-                self.push_import_diag(leaf, &canonical_name);
-            }
-            return;
         }
         // Every other import rooted at `std` binds its local name to the full
         // canonical prefix so later expression paths resolve through it:
@@ -686,15 +788,20 @@ impl<'ast> PurityVisitor<'_> {
         if canonical.first().is_some_and(|first| first == "std") {
             // Importing a deep member through a forbidden IO submodule is
             // itself a purity violation (e.g. `use std::fs::read_to_string;`).
-            if canonical.len() >= 3
-                && let Some(canonical_name) = forbidden_std_sub(&canonical[1])
-                && emit
+            // Check every expansion so a conditional multi-prefix chained use
+            // cannot hide the forbidden route.
+            if emit
+                && let Some(canonical_name) = canonicals.iter().find_map(|c| {
+                    if c.len() >= 3 {
+                        forbidden_std_sub(&c[1])
+                    } else {
+                        None
+                    }
+                })
             {
                 self.push_import_diag(leaf, &canonical_name);
             }
-            if bind_std {
-                self.aliases.insert(local_name, canonical);
-            }
+            self.bind_alias_prefixes_all(local_name, canonicals, bind_std, must_active);
         } else if allow_erase {
             // Codex High R5 P2-6: a local import that does NOT resolve to a
             // `std` path (e.g. `use crate::time::Instant;`) binds the same
@@ -705,7 +812,7 @@ impl<'ast> PurityVisitor<'_> {
             // MUST-active use; a `#[cfg(test)]` gate (may-inactive) or an
             // unknown/conditional `cfg_attr` composition (may-active but not
             // must-active) must leave the definite outer `std` alias in place.
-            self.aliases.remove(&local_name);
+            self.aliases.remove(local_name);
         }
     }
 
@@ -725,15 +832,22 @@ impl<'ast> PurityVisitor<'_> {
     /// `sfs::write(..)` after `use std::fs as sfs;`, `s::time::Instant::now()`
     /// after `use std as s;`, and `myfs::read(..)` after
     /// `use s::fs as myfs;` are all caught under their canonical `std` path
-    /// (Codex High R3 P2-6).
+    /// (Codex High R3 P2-6). Codex High R10 P2-2: when the leading name has
+    /// several conditional prefixes (e.g. an unconditional `use std as host;`
+    /// plus a may-active `#[cfg(unix)] use std::cmp as host;`), EVERY
+    /// expansion is checked and the first forbidden canonical route is
+    /// reported — the `#[cfg(not(unix))]` branch still resolves `host` through
+    /// the outer `["std"]` prefix and must not be hidden by the additive
+    /// `["std","cmp"]` branch prefix.
     fn resolve_forbidden_path(&self, path: &Path) -> Option<String> {
         let segments: Vec<String> = path
             .segments
             .iter()
             .map(|segment| segment.ident.to_string())
             .collect();
-        let canonical = self.canonicalize_segments(&segments);
-        forbidden_path_segments(&canonical)
+        self.canonicalize_segments_all(&segments)
+            .iter()
+            .find_map(|canonical| forbidden_path_segments(canonical))
     }
 }
 
@@ -1467,6 +1581,126 @@ fn r9_p2_3_cfg_attr_std_control() {
             d_attr_std[0].message.contains("`std::fs`"),
             "{}",
             d_attr_std[0].message
+        );
+    }
+
+    #[test]
+    fn r10_p2_2_may_only_conditional_alias_preserves_outer_prefix() {
+        // Codex High R10 P2-2 (verbatim Codex shape): an unconditional outer
+        // `use std as host;` gives `host -> {["std"]}`. Inside `f`, a
+        // may-active `#[cfg(unix)] use std::cmp as host;` binds the SAME local
+        // name to `["std","cmp"]`; the old single-`Vec` map REPLACED the outer
+        // prefix, so the `#[cfg(not(unix))]` branch's `host::fs::metadata`
+        // resolved only through `std::cmp` and escaped the host-IO check. The
+        // set model keeps BOTH prefixes (may-only adds), and all-expansion
+        // resolution finds the forbidden `std::fs` route through `["std"]`.
+        let src = r#"
+use std as host;
+
+fn r10_p2_2_conditional_alias() {
+    #[cfg(unix)]
+    use std::cmp as host;
+    #[cfg(not(unix))]
+    let _ = host::fs::metadata("x");
+}
+"#;
+        let diags = host_path_diags(src);
+        assert_eq!(
+            diags.len(),
+            1,
+            "the outer std prefix must survive the may-only conditional shadow \
+             and the not(unix) branch path must be caught exactly once: {diags:?}"
+        );
+        assert!(
+            diags[0].message.contains("`std::fs`"),
+            "diagnostic must render the canonical outer-branch path `std::fs`: {}",
+            diags[0].message
+        );
+    }
+
+    #[test]
+    fn r10_p2_2_unconditional_cmp_shadow_resolves_clean() {
+        // Control for the replacement semantics: an UNCONDITIONAL inner
+        // `use std::cmp as host;` is MUST-active, so it replaces the outer
+        // `host -> {["std"]}` set with the single `["std","cmp"]` prefix.
+        // `host::Ordering::Equal` is a pure cmp path and must stay clean.
+        let src = r"
+use std as host;
+
+fn r10_p2_2_unconditional_cmp() {
+    use std::cmp as host;
+    let _ = host::Ordering::Equal;
+}
+";
+        let diags = host_path_diags(src);
+        assert!(
+            diags.is_empty(),
+            "definite unconditional cmp shadow must replace the outer std prefix \
+             and Ordering::Equal is pure: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn r10_p2_2_conditional_std_fs_alias_still_caught() {
+        // A may-active conditional `use std::fs as host;` is itself a
+        // forbidden import AND its later `host::metadata("x")` expression
+        // resolves through the stored `["std","fs"]` prefix, so the path
+        // diagnostic is emitted (the import diagnostic is filtered out by
+        // `host_path_diags` but asserted separately).
+        let src = r#"
+fn r10_p2_2_conditional_fs() {
+    #[cfg(unix)]
+    use std::fs as host;
+    let _ = host::metadata("x");
+}
+"#;
+        let path_diags = host_path_diags(src);
+        assert_eq!(
+            path_diags.len(),
+            1,
+            "conditional std::fs alias expression must be caught: {path_diags:?}"
+        );
+        assert!(
+            path_diags[0].message.contains("`std::fs`"),
+            "{}",
+            path_diags[0].message
+        );
+        let all = audit_core_purity("crates/spawn-core/src/r10_p2_2_alias.rs", src);
+        assert!(
+            all.iter().any(|d| d
+                .message
+                .contains("disallowed host IO/clock import `std::fs`")),
+            "the conditional std::fs use itself must emit the import diagnostic: {all:?}"
+        );
+    }
+
+    #[test]
+    fn r10_p2_2_all_expansions_checked_when_forbidden_prefix_sorts_second() {
+        // Extra R10 probe for the READ side of the multi-prefix model: two
+        // may-active conditional branches bind the same name to two DISTINCT
+        // full prefixes, `["std","cmp"]` and `["std","fs"]`. BTreeSet order
+        // puts the clean `cmp` expansion first; a first-expansion-only
+        // resolver would miss `host::metadata` through the `fs` branch. The
+        // all-expansion resolver must flag the forbidden route exactly once.
+        let src = r#"
+fn r10_p2_2_two_branches() {
+    #[cfg(unix)]
+    use std::cmp as host;
+    #[cfg(windows)]
+    use std::fs as host;
+    let _ = host::metadata("x");
+}
+"#;
+        let diags = host_path_diags(src);
+        assert_eq!(
+            diags.len(),
+            1,
+            "every stored prefix expansion must be checked: {diags:?}"
+        );
+        assert!(
+            diags[0].message.contains("`std::fs`"),
+            "{}",
+            diags[0].message
         );
     }
 }
