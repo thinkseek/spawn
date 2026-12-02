@@ -15,8 +15,8 @@ use postgres::Client;
 use serde_json::{Value, json};
 use spawn_core::port::StoreError;
 use spawn_postgres::{
-    DeliveryFence, FaultNext, FaultOutcome, FaultStrike, NodeAction, NodeEnroll, NodeStatus,
-    PostgresStore, RemoteJobKind, RemoteJobProgress, RemoteJobSpec, RemoteJobState,
+    DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GcPolicy, NodeAction, NodeEnroll,
+    NodeStatus, PostgresStore, RemoteJobKind, RemoteJobProgress, RemoteJobSpec, RemoteJobState,
 };
 
 /// The schema's own text, and its S1 block's markers.
@@ -2318,27 +2318,65 @@ fn agent_jobs_go_by_5a_and_only_to_a_ready_node() {
     assert_eq!(leased, json!({"agent_claude": 1, "tmpfs_mb": 32_768}));
 }
 
+/// Mac24's spec under another name: an attended agent node.
+fn attended_spec(name: &str) -> Value {
+    let mut spec = mac24_spec();
+    spec["name"] = json!(name);
+    spec
+}
+
+/// Agent job `id`, attended on `name` (enrolled as `node`), queued and
+/// leased to it; on its last attempt when `last`.
+fn lease_attended(store: &PostgresStore, node: &str, name: &str, id: &str, last: bool) {
+    let mut job = agent_job(id, Some(name));
+    if last {
+        job.max_attempts = Some(1);
+    }
+    store.remote_job_enqueue(&job).expect("enqueue");
+    let mut body = agent_beat("idle", &[], 1, 0, 0, &[]);
+    body["capacities"] = json!({"agent_claude": {"free": 1, "total": 1}});
+    let answer = beat_once(store, node, &boot(1), 1, &body);
+    let granted: Vec<String> = grants(&answer).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(granted, [id], "{answer}");
+    assert_eq!(state(store, id).state(), RemoteJobState::Leased, "{id}");
+}
+
+/// The `remote_job.lease_fenced` records of `job`, as `(reason, next)`.
+fn fenced(client: &mut Client, job: &str) -> Vec<(String, String)> {
+    client
+        .query(
+            "select kind #>> '{detail,record,reason}', kind #>> '{detail,record,next}'
+               from spawn_events
+              where kind #>> '{detail,record,type}' = 'remote_job.lease_fenced'
+                and kind #>> '{detail,record,job_id}' = $1
+              order by id",
+            &[&job],
+        )
+        .expect("the fenced records")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
 /// A revoked node never comes back, and an attended agent job runs on its
 /// node alone: revoking it dead-letters every attended job of it not yet
-/// run (queued, or leased and fenced just now), each epoch moved and each
-/// fenced once on record; another node's attended job and an unattended
-/// one keep waiting. An attended job for the revoked name is then refused
-/// (22023) and never queued.
+/// run (queued, or leased on its first or its last attempt) in one step,
+/// its epoch moved once and one `attended_node_revoked` transition on
+/// record, never fenced back to the queue first; another node's attended
+/// job and an unattended one keep waiting. An attended job for the revoked
+/// name is then refused (22023) and never queued.
 #[test]
 fn revoking_a_node_strands_none_of_its_attended_jobs() {
     let (store, schema) = store("rj_attended_revoke");
     let mut client = admin(&schema);
     let mac24 = enroll_with(&store, "mac24", 41, &mac24_spec());
+    let mac16 = enroll_with(&store, "mac16", 43, &attended_spec("mac16"));
     enroll_with(&store, "n252", 42, &agent_spec("n252"));
+    // Leased on its first attempt of two, and on its last.
     let leased = "agent-on-mac24-lease1";
-    store
-        .remote_job_enqueue(&agent_job(leased, Some("mac24")))
-        .expect("enqueue");
-    let mut mac_beat = agent_beat("idle", &[], 1, 0, 0, &[]);
-    mac_beat["capacities"] = json!({"agent_claude": {"free": 1, "total": 1}});
-    let answer = beat_once(&store, &mac24, &boot(1), 1, &mac_beat);
-    let granted: Vec<String> = grants(&answer).into_iter().map(|(id, _)| id).collect();
-    assert_eq!(granted, [leased], "{answer}");
+    let last = "agent-on-mac16-final1";
+    lease_attended(&store, &mac24, "mac24", leased, false);
+    lease_attended(&store, &mac16, "mac16", last, true);
     let waiting = "agent-on-mac24-queue1";
     let elsewhere = "agent-on-n252-queued1";
     let unattended = "agent-unattended-0002";
@@ -2351,41 +2389,34 @@ fn revoking_a_node_strands_none_of_its_attended_jobs() {
             .remote_job_enqueue(&agent_job(id, attended_on))
             .expect("enqueue");
     }
-    let epochs: BTreeMap<&str, i64> = [leased, waiting, elsewhere, unattended]
+    let epochs: BTreeMap<&str, i64> = [leased, last, waiting, elsewhere, unattended]
         .into_iter()
         .map(|id| (id, state(&store, id).lease_epoch))
         .collect();
-    assert_eq!(state(&store, leased).state(), RemoteJobState::Leased);
 
-    assert!(
-        store
-            .node_admin("mac24", NodeAction::Revoke)
-            .expect("revoke")
-    );
-    for id in [leased, waiting] {
+    for name in ["mac24", "mac16"] {
+        assert!(store.node_admin(name, NodeAction::Revoke).expect("revoke"));
+    }
+    for id in [leased, last, waiting] {
         let job = state(&store, id);
         assert_eq!(job.state(), RemoteJobState::DeadLetter, "{id}");
         assert_eq!(job.node_id(), None, "{id}");
-        assert!(job.lease_epoch > epochs[id], "{id}: its epoch moved");
+        assert_eq!(job.lease_epoch, epochs[id] + 1, "{id}: one transition");
+        assert_eq!(
+            fenced(&mut client, id),
+            [(
+                "attended_node_revoked".to_string(),
+                "dead_letter".to_string()
+            )],
+            "{id}: dead-lettered at once, never queued again first"
+        );
     }
     for id in [elsewhere, unattended] {
         let job = state(&store, id);
         assert_eq!(job.state(), RemoteJobState::Queued, "{id}");
         assert_eq!(job.lease_epoch, epochs[id], "{id}: untouched");
+        assert_eq!(fenced(&mut client, id), [], "{id}");
     }
-    let stranded: Vec<String> = client
-        .query(
-            "select kind #>> '{detail,record,job_id}' from spawn_events
-              where kind #>> '{detail,record,type}' = 'remote_job.lease_fenced'
-                and kind #>> '{detail,record,reason}' = 'attended_node_revoked'
-              order by 1",
-            &[],
-        )
-        .expect("the fenced records")
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    assert_eq!(stranded, [leased, waiting], "each fenced once on record");
 
     let refused = "agent-on-mac24-after1";
     let error = store
@@ -2403,6 +2434,166 @@ fn revoking_a_node_strands_none_of_its_attended_jobs() {
     store
         .remote_job_enqueue(&agent_job("agent-on-n252-after01", Some("n252")))
         .expect("a live node's attended job is still taken");
+}
+
+/// An attended job may name a node not enrolled yet; its name is held
+/// while it is queued, as an enrollment and a revoke hold it. So a revoke
+/// after the job is queued dead-letters it, and an enrollment and a revoke
+/// racing the enqueue wait for it to commit, then dead-letter it: never a
+/// job left queued for a name that can never take it.
+#[test]
+fn an_attended_job_for_a_name_not_yet_enrolled_never_outlives_its_revoke() {
+    let (store, schema) = store("rj_attended_unknown");
+    // In turn: queued for a name nobody enrolled, then the name enrolled
+    // and revoked.
+    let first = "agent-on-mac32-first1";
+    store
+        .remote_job_enqueue(&agent_job(first, Some("mac32")))
+        .expect("an attended job for a name to come");
+    assert_eq!(state(&store, first).state(), RemoteJobState::Queued);
+    store
+        .node_enroll_token("mac32", None, &[11; 32], 600_000)
+        .expect("enrolled");
+    assert!(
+        store
+            .node_admin("mac32", NodeAction::Revoke)
+            .expect("revoke")
+    );
+    assert_eq!(state(&store, first).state(), RemoteJobState::DeadLetter);
+
+    // Racing: the enqueue holds the name, uncommitted, while an enrollment
+    // and a revoke of it run on another connection.
+    let raced = "agent-on-mac33-raced1";
+    let spec = serde_json::to_value(agent_job(raced, Some("mac33"))).expect("the job");
+    let mut client = admin(&schema);
+    let mut enqueue = client.transaction().expect("a transaction");
+    enqueue
+        .query_one("select spawn_remote_job_enqueue($1)", &[&spec])
+        .expect("queued, uncommitted");
+    let other = store.new_connection().expect("a connection");
+    let mut watcher = admin(&schema);
+    let key = format!("{}/mac33", &*schema);
+    std::thread::scope(|scope| {
+        let revoking = scope.spawn(|| {
+            other
+                .node_enroll_token("mac33", None, &[12; 32], 600_000)
+                .expect("enrolled");
+            other
+                .node_admin("mac33", NodeAction::Revoke)
+                .expect("revoke")
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut seen_waiting = false;
+        while !seen_waiting && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            seen_waiting = watcher
+                .query_one(
+                    "select exists (select 1 from pg_locks l
+                                     where l.locktype = 'advisory' and not l.granted
+                                       and l.classid = 1399957403::oid
+                                       and (l.objid::bigint
+                                            - case when l.objid::bigint >= 2147483648
+                                                   then 4294967296 else 0 end)::integer
+                                           = hashtext($1))",
+                    &[&key],
+                )
+                .expect("the locks")
+                .get(0);
+        }
+        // Committed whatever was seen, so the other connection never waits
+        // past this test.
+        enqueue.commit().expect("the enqueue commits");
+        assert!(seen_waiting, "the enrollment waited for the held name");
+        assert!(revoking.join().expect("the revoke"), "revoked");
+    });
+    let job = state(&store, raced);
+    assert_eq!(
+        job.state(),
+        RemoteJobState::DeadLetter,
+        "the revoke saw the job"
+    );
+}
+
+/// A dead-lettered agent job its delivered task still waits on outlives
+/// the sweep until its alert is recorded: a revoke stamps its finish (so a
+/// job queued long ago is not taken as old), and even past the retention
+/// it stays while no `remote_agent_dead:<job>` alert is; once the alert is
+/// recorded the sweep takes it.
+#[test]
+fn a_dead_letter_its_task_waits_on_outlives_gc_until_its_alert() {
+    let (store, schema) = store("rj_dead_gc");
+    let mut client = admin(&schema);
+    enroll_with(&store, "mac24", 44, &mac24_spec());
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
+        .expect("a task");
+    let id = "agent-task-dead-gc1";
+    let mut agent = agent_job(id, Some("mac24"));
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    let worker = worker_of(&store, task);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker), &agent)
+            .expect("delivered")
+    );
+    let long_ago: i64 = client
+        .query_one("select spawn_now_ms() - 40 * 86400000", &[])
+        .expect("now")
+        .get(0);
+    client
+        .execute(
+            "update spawn_remote_jobs set enqueued_at_ms = $2 where job_id = $1",
+            &[&id, &long_ago],
+        )
+        .expect("queued long ago");
+    assert!(
+        store
+            .node_admin("mac24", NodeAction::Revoke)
+            .expect("revoke")
+    );
+    assert_eq!(state(&store, id).state(), RemoteJobState::DeadLetter);
+    let sweep = || {
+        store
+            .gc_sweep(&GcPolicy {
+                apply: true,
+                jobs_retention_ms: 3_600_000,
+                ..GcPolicy::default()
+            })
+            .expect("a sweep");
+    };
+    sweep();
+    assert!(
+        store.remote_job(id).expect("read").is_some(),
+        "finished just now"
+    );
+    client
+        .execute(
+            "update spawn_remote_jobs set finished_at_ms = $2 where job_id = $1",
+            &[&id, &long_ago],
+        )
+        .expect("finished long ago");
+    sweep();
+    assert!(
+        store.remote_job(id).expect("read").is_some(),
+        "its task waits on it and no alert is recorded"
+    );
+    store
+        .alert_record(&json!({
+            "type": "alert.fired", "key": format!("remote_agent_dead:{id}"),
+            "kind": "remote_agent_dead_letter", "subject": format!("task #{task}"),
+            "evidence": {"job_id": id, "task": task, "reason": "revoked"},
+            "text": "its remote agent job is dead-lettered", "notice": false,
+        }))
+        .expect("the alert");
+    sweep();
+    assert!(
+        store.remote_job(id).expect("read").is_none(),
+        "alerted: swept"
+    );
 }
 
 /// A beat whose hardware telemetry is out of bounds is refused whole, as

@@ -505,6 +505,11 @@ mod retained;
 mod verdicts;
 mod warm;
 
+/// The lock file in a mounted gateway spool's root ([`remote::SPOOL_LOCK`]),
+/// for the remote agents' tests to mount one.
+#[cfg(test)]
+pub(crate) const REMOTE_SPOOL_LOCK: &str = remote::SPOOL_LOCK;
+
 #[cfg(test)]
 use landing::SUMMARY_CHARS;
 use landing::{
@@ -2032,16 +2037,24 @@ impl AgentResults {
         }
     }
 
+    /// Whether a result missing from the spool can be believed lost: the
+    /// shared spool mounted ([`remote::Spool::live`]); an error naming why
+    /// not, when the absence is the spool's and the job waits.
+    pub(crate) fn live(&self) -> Result<(), String> {
+        self.spool.live()
+    }
+
     /// A settled result removed from the gateway's spool: whether it is
     /// gone (a failure is tried again by the next sweep).
     pub(crate) fn remove(&self, job_id: &str, lease_epoch: i64) -> bool {
         self.spool.remove_agent_result(job_id, lease_epoch)
     }
 
-    /// The agent results the gateway's spool holds, as `(job, epoch)`,
-    /// through either spool ([`remote::Spool::agent_results_left`]).
-    pub(crate) fn left(&self) -> Result<Vec<(String, i64)>, String> {
-        self.spool.agent_results_left()
+    /// One page of the results the gateway's spool holds, those after
+    /// `after` (from the first when `None`), through either spool
+    /// ([`remote::Spool::agent_results_page`]).
+    pub(crate) fn left_page(&self, after: Option<&str>) -> Result<remote::ResultsPage, String> {
+        self.spool.agent_results_page(after)
     }
 }
 

@@ -347,7 +347,9 @@ fn a_bundle_is_believed_only_at_its_size_and_digest() {
     let bytes = b"# v2 git bundle\n".to_vec();
     let head = "2".repeat(40);
     let returned = agent_return(BASE, &head, &bytes, "");
-    let missing = check_bundle(&dir.0, &returned).expect_err("no bundle file");
+    let Err(Stop::Fault(missing)) = check_bundle(&dir.0, &returned) else {
+        panic!("no bundle file: the node's");
+    };
     assert_eq!(
         (missing.evidence.as_str(), missing.strike),
         ("bundle_mismatch", true)
@@ -362,7 +364,9 @@ fn a_bundle_is_believed_only_at_its_size_and_digest() {
         b"# v2 git bundlE\n".to_vec(),
     ] {
         std::fs::write(dir.0.join(BUNDLE), &other).expect("write");
-        let refused = check_bundle(&dir.0, &returned).expect_err("another bundle");
+        let Err(Stop::Fault(refused)) = check_bundle(&dir.0, &returned) else {
+            panic!("another bundle: the node's");
+        };
         assert_eq!(refused.evidence, "bundle_mismatch");
     }
     // No commits, no bundle: whatever lies in the directory is not read.
@@ -452,6 +456,11 @@ impl World {
             .task_assign(mission, "ephemeral", "w", brief, "default")
             .expect("a task");
         let node = enroll(&store);
+        // The gateway's spool, mounted: its lock in its root.
+        let results = dir.0.join("results");
+        std::fs::create_dir_all(&results).expect("the results spool");
+        std::fs::write(results.join(crate::integrate::REMOTE_SPOOL_LOCK), b"")
+            .expect("the spool's lock");
         Self {
             store,
             dir,
@@ -715,6 +724,35 @@ impl World {
         let wanted = format!("refs/heads/spawn/{}", self.facts().agent_id);
         let listed = git(&["ls-remote", "--", &self.source, &wanted]);
         listed.split_whitespace().next().map(str::to_string)
+    }
+
+    /// A delivery worked and its result stored, the job completed: the
+    /// job, its epoch and the returned head.
+    fn completed(&self) -> (String, i64, String) {
+        let (job, epoch, (base, head, bundle)) = self.delivered_and_worked();
+        let (meta, log) = meta(
+            &job,
+            epoch,
+            Some(agent_return(&base, &head, &bundle, "done")),
+        );
+        self.finish(&meta, &log, &bundle);
+        (job, epoch, head)
+    }
+
+    /// One collection, which leaves `job` for a later pass: still
+    /// completed at `epoch`, its node not struck, its result kept. Why.
+    fn left_for_later(&self, job: &str, epoch: i64) -> String {
+        let collected = self.collect();
+        let [(id, Collected::Later(why))] = collected.as_slice() else {
+            panic!("{collected:?}");
+        };
+        assert_eq!(id, job);
+        let row = self.job(job);
+        assert_eq!(row.state(), RemoteJobState::Completed, "not settled");
+        assert_eq!(row.lease_epoch, epoch, "its epoch kept");
+        assert!(row.fault_nodes.is_empty(), "the node not struck");
+        assert_eq!(self.agent_branch(), None, "nothing pushed");
+        why.clone()
     }
 
     fn job(&self, job: &str) -> spawn_postgres::RemoteJob {
@@ -1620,6 +1658,120 @@ fn an_unavailable_shared_spool_leaves_completed_jobs_for_a_later_pass() {
         head,
     };
     assert_eq!(world.collect(), [(job, reported)]);
+}
+
+/// A shared spool whose mount dropped leaves its mount point behind, an
+/// empty directory without the gateway's lock: every completed job is left
+/// for a later pass (never its result judged lost, its node never struck,
+/// its epoch kept), and collected once the spool is mounted again.
+#[test]
+fn an_empty_mount_point_without_the_spool_lock_leaves_jobs_for_a_later_pass() {
+    let world = World::new("mount_dropped", "Fix the parser.");
+    let (job, epoch, head) = world.completed();
+    let mounted = world.dir.0.join("results-mounted");
+    std::fs::rename(world.results(), &mounted).expect("the mount drops");
+    std::fs::create_dir(world.results()).expect("its empty mount point");
+    let why = world.left_for_later(&job, epoch);
+    assert!(why.contains(".spool.lock"), "{why}");
+    assert!(mounted.join(format!("{job}.{epoch}")).exists(), "kept");
+    std::fs::remove_dir(world.results()).expect("the mount point");
+    std::fs::rename(&mounted, world.results()).expect("mounted again");
+    let reported = Collected::Reported {
+        task: world.task,
+        head,
+    };
+    assert_eq!(world.collect(), [(job, reported)]);
+}
+
+/// A stored file missing is evidence against the result (the node's); one
+/// that cannot be read for another reason (a degraded share's I/O error,
+/// here a directory in its place) is the reader's trouble, a later pass.
+#[test]
+fn a_stored_file_missing_is_the_nodes_and_one_unreadable_a_later_pass() {
+    let dir = Scratch::new("read-stored");
+    let path = dir.0.join("log");
+    let missing = read_stored(&path, "unreadable_result");
+    assert!(
+        matches!(&missing, Err(Stop::Fault(failure))
+            if failure.evidence == "unreadable_result" && failure.strike),
+        "{missing:?}"
+    );
+    std::fs::create_dir(&path).expect("no file to read");
+    let unread = read_stored(&path, "unreadable_result");
+    assert!(matches!(unread, Err(Stop::Later(_))), "{unread:?}");
+    std::fs::remove_dir(&path).expect("gone");
+    std::fs::write(&path, b"a log").expect("a log");
+    assert_eq!(
+        read_stored(&path, "unreadable_result"),
+        Ok(b"a log".to_vec())
+    );
+
+    // Through a collection: the job waits, its node not struck.
+    let world = World::new("log_unread", "Fix the parser.");
+    let (job, epoch, head) = world.completed();
+    let stored = world.result_dir(&job, u64::try_from(epoch).expect("an epoch"));
+    let log = std::fs::read(stored.join("log")).expect("the log");
+    std::fs::remove_file(stored.join("log")).expect("the log goes");
+    std::fs::create_dir(stored.join("log")).expect("a directory in its place");
+    let why = world.left_for_later(&job, epoch);
+    assert!(why.contains("log"), "{why}");
+    std::fs::remove_dir(stored.join("log")).expect("the directory goes");
+    std::fs::write(stored.join("log"), &log).expect("the log again");
+    let reported = Collected::Reported {
+        task: world.task,
+        head,
+    };
+    assert_eq!(world.collect(), [(job, reported)]);
+}
+
+/// A mirror git cannot read (no repository there) is the integrator's
+/// trouble: a returned head's type or ancestry unread is a later pass,
+/// never the node's `not_a_commit` or `unrelated_head`.
+#[test]
+fn a_head_a_broken_mirror_cannot_read_is_a_later_pass_never_the_nodes() {
+    let dir = Scratch::new("mirror-unread");
+    let mirror = dir.0.join("no-mirror.git").to_string_lossy().to_string();
+    let head = "2".repeat(40);
+    let checked = check_head(&mirror, BASE, &head);
+    assert!(matches!(checked, Err(Stop::Later(_))), "{checked:?}");
+}
+
+/// A bundle the mirror cannot take (here a ref lock left in the mirror,
+/// where the fetch writes the job's scratch ref) after the bundle itself
+/// verified is the mirror's trouble: the job waits, its result kept and
+/// its node not struck, and is collected once the mirror takes it. A
+/// bundle that does not verify (a prerequisite the mirror lacks) is the
+/// node's.
+#[test]
+fn a_mirror_that_cannot_take_a_good_bundle_leaves_the_job_for_a_later_pass() {
+    let world = World::new("mirror_locked", "Fix the parser.");
+    let (job, epoch, head) = world.completed();
+    let lock = world.mirror().join(RETURNS_REF).join(format!("{job}.lock"));
+    std::fs::create_dir_all(lock.parent().expect("its directory")).expect("the refs");
+    std::fs::write(&lock, b"").expect("a ref lock left behind");
+    let why = world.left_for_later(&job, epoch);
+    assert!(why.contains("fetch the bundle"), "{why}");
+    let stored = world.result_dir(&job, u64::try_from(epoch).expect("an epoch"));
+    assert!(stored.join(BUNDLE).exists(), "the result kept");
+    std::fs::remove_file(&lock).expect("the lock goes");
+    let reported = Collected::Reported {
+        task: world.task,
+        head: head.clone(),
+    };
+    assert_eq!(world.collect(), [(job, reported)]);
+
+    // A bundle needing a commit the mirror lacks: the node's.
+    let other = World::new("bundle_unverified", "Fix the parser.");
+    let (_, _, (_, other_head, bundle)) = other.delivered_and_worked();
+    let file = other.dir.0.join("odd.bundle");
+    std::fs::write(&file, &bundle).expect("the bundle");
+    let empty = other.dir.0.join("empty.git").to_string_lossy().to_string();
+    git(&["init", "-q", "--bare", &empty]);
+    let fetched = fetch_bundle(&empty, &file, "agent-x", &other_head);
+    assert!(
+        matches!(&fetched, Err(Stop::Fault(failure)) if failure.evidence == "bundle_unreadable"),
+        "{fetched:?}"
+    );
 }
 
 /// Only the Bridge's whole `MAY_HAVE_TYPED` text holds a failed local

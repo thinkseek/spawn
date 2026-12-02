@@ -498,45 +498,58 @@ pub(crate) fn ending(meta: &ResultMeta) -> Result<&AgentReturn, Failure> {
     Err(failure)
 }
 
+/// A stored result's file at `path`, read: one missing is evidence against
+/// the result (`evidence`, the node's); any other failure to read it (an
+/// I/O error of a degraded share, a permission) is the reader's trouble,
+/// read again on a later pass.
+fn read_stored(path: &Path, evidence: &str) -> Result<Vec<u8>, Stop> {
+    std::fs::read(path).map_err(|error| {
+        let why = format!("{}: {error}", path.display());
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Stop::Fault(Failure::node(evidence, why))
+        } else {
+            Stop::Later(why)
+        }
+    })
+}
+
 /// `<dir>/{meta.json,log}` of `job`: the metadata line, strict, for this
-/// job at this epoch, and the log it binds.
-fn read_meta(dir: &Path, job: &RemoteAgentCompleted) -> Result<ResultMeta, Failure> {
-    let unreadable = |path: &Path, error: std::io::Error| {
-        Failure::node("unreadable_result", format!("{}: {error}", path.display()))
-    };
-    let path = dir.join("meta.json");
-    let bytes = std::fs::read(&path).map_err(|error| unreadable(&path, error))?;
+/// job at this epoch, and the log it binds ([`read_stored`]).
+fn read_meta(dir: &Path, job: &RemoteAgentCompleted) -> Result<ResultMeta, Stop> {
+    let bytes = read_stored(&dir.join("meta.json"), "unreadable_result")?;
     let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-    let meta = ResultMeta::parse(line)
-        .map_err(|error| Failure::node("corrupt_result", format!("meta.json: {error:?}")))?;
+    let meta = ResultMeta::parse(line).map_err(|error| {
+        Stop::Fault(Failure::node(
+            "corrupt_result",
+            format!("meta.json: {error:?}"),
+        ))
+    })?;
     if meta.job_id != job.job_id || i64::try_from(meta.lease_epoch).ok() != Some(job.lease_epoch) {
-        return Err(Failure::node(
+        return Err(Stop::Fault(Failure::node(
             "corrupt_result",
             format!(
                 "meta.json is for {} at epoch {}, not {} at {}",
                 meta.job_id, meta.lease_epoch, job.job_id, job.lease_epoch
             ),
-        ));
+        )));
     }
-    let path = dir.join("log");
-    let log = std::fs::read(&path).map_err(|error| unreadable(&path, error))?;
+    let log = read_stored(&dir.join("log"), "unreadable_result")?;
     meta.check_log(&log)
-        .map_err(|error| Failure::node("corrupt_result", format!("log: {error:?}")))?;
+        .map_err(|error| Stop::Fault(Failure::node("corrupt_result", format!("log: {error:?}"))))?;
     Ok(meta)
 }
 
-/// The bundle of `returned` in `dir`, checked against its size and SHA-256;
-/// None when it returns no commit (`head == base`, no bundle).
-fn check_bundle(dir: &Path, returned: &AgentReturn) -> Result<Option<PathBuf>, Failure> {
+/// The bundle of `returned` in `dir`, checked against its size and SHA-256
+/// ([`read_stored`]); None when it returns no commit (`head == base`, no
+/// bundle).
+fn check_bundle(dir: &Path, returned: &AgentReturn) -> Result<Option<PathBuf>, Stop> {
     if returned.bundle_bytes == 0 {
         return Ok(None);
     }
     let path = dir.join(BUNDLE);
-    let bytes = std::fs::read(&path).map_err(|error| {
-        Failure::node("bundle_mismatch", format!("{}: {error}", path.display()))
-    })?;
+    let bytes = read_stored(&path, "bundle_mismatch")?;
     if returned.check_bundle(&bytes).is_err() {
-        return Err(Failure::node(
+        return Err(Stop::Fault(Failure::node(
             "bundle_mismatch",
             format!(
                 "the bundle is {} bytes, not the {} bytes of SHA-256 {} its result names",
@@ -544,7 +557,7 @@ fn check_bundle(dir: &Path, returned: &AgentReturn) -> Result<Option<PathBuf>, F
                 returned.bundle_bytes,
                 returned.bundle_sha256
             ),
-        ));
+        )));
     }
     Ok(Some(path))
 }
@@ -568,7 +581,10 @@ pub(crate) enum Collected {
     Later(String),
 }
 
-/// What stopped a job's work on the way to the agent's branch.
+/// What stopped a job's work on the way to the agent's branch: the node's
+/// fault, or the integrator's own trouble (its spool, its mirror, a
+/// source), tried again on a later pass with the result kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Stop {
     Fault(Failure),
     Later(String),
@@ -597,12 +613,16 @@ pub(crate) fn collect(
             Err(AgentResultUnread::Unreached(why)) => Collected::Later(why),
             // Completed, its result lost (the gateway writes it before the
             // ledger completes the job): the node's, never waited for.
-            Err(AgentResultUnread::Unreadable(why)) => fault(
-                store,
-                results,
-                &job,
-                Failure::node("unreadable_result", why),
-            ),
+            // Unless the spool went away since it was looked at.
+            Err(AgentResultUnread::Unreadable(why)) => match results.live() {
+                Ok(()) => fault(
+                    store,
+                    results,
+                    &job,
+                    Failure::node("unreadable_result", why),
+                ),
+                Err(spool) => Collected::Later(spool),
+            },
         };
         say(&job, &outcome);
         collected.push((job.job_id, outcome));
@@ -670,13 +690,19 @@ fn collect_one(
     dir: &Path,
 ) -> Collected {
     let checked = read_meta(dir, job).and_then(|meta| {
-        let returned = ending(&meta)?.clone();
+        let returned = ending(&meta).map_err(Stop::Fault)?.clone();
         let bundle = check_bundle(dir, &returned)?;
         Ok((returned, bundle))
     });
     let (returned, bundle) = match checked {
         Ok(checked) => checked,
-        Err(failure) => return fault(store, results, job, failure),
+        Err(Stop::Later(why)) => return Collected::Later(why),
+        // Read as missing or wrong while the spool went away meanwhile (a
+        // mount dropped since it was looked at): its trouble, not the node's.
+        Err(Stop::Fault(failure)) => match results.live() {
+            Ok(()) => return fault(store, results, job, failure),
+            Err(why) => return Collected::Later(why),
+        },
     };
     let base = match store.remote_job(&job.job_id) {
         Ok(Some(row)) => row.base_commit,
@@ -834,9 +860,7 @@ fn deliver_work(
         )));
     }
     let scratch = match bundle {
-        Some(bundle) => {
-            Some(fetch_bundle(&path, bundle, &job.job_id, &returned.head).map_err(Stop::Fault)?)
-        }
+        Some(bundle) => Some(fetch_bundle(&path, bundle, &job.job_id, &returned.head)?),
         None => None,
     };
     if let Err(stop) = check_head(&path, &returned.base, &returned.head) {
@@ -870,10 +894,12 @@ fn deliver_work(
 
 /// Whether `head` is work on `base` in `mirror`: a commit (never a tag,
 /// tree or blob) that `base` is an ancestor of. Anything else is the
-/// node's fault, and nothing is pushed; an ancestry git could not read
-/// (a corrupt object, git not run) is tried again on a later pass.
+/// node's fault, and nothing is pushed; a type or an ancestry git could
+/// not read (the mirror's trouble: a corrupt object, a lock, git not run)
+/// is tried again on a later pass, the result kept.
 fn check_head(mirror: &str, base: &str, head: &str) -> Result<(), Stop> {
-    let kind = git(&["--git-dir", mirror, "cat-file", "-t", head]).unwrap_or_default();
+    let kind = git(&["--git-dir", mirror, "cat-file", "-t", head])
+        .map_err(|error| Stop::Later(format!("read the type of {head} in {mirror}: {error}")))?;
     if kind.trim() != "commit" {
         return Err(Stop::Fault(Failure::node(
             "not_a_commit",
@@ -1057,23 +1083,30 @@ fn ensure_base(mirror: &str, source: &str, agent: &str, base: &str) -> bool {
 }
 
 /// `head` fetched from `bundle` into `mirror` at the job's scratch ref
-/// ([`RETURNS_REF`]): the bundle must hold a ref at `head`, and git must
-/// read it. The scratch ref, on success.
-fn fetch_bundle(mirror: &str, bundle: &Path, job: &str, head: &str) -> Result<String, Failure> {
+/// ([`RETURNS_REF`]): the scratch ref, on success. The bundle's own
+/// defects are the node's: heads git cannot list, no ref at `head`, or a
+/// bundle `git bundle verify` refuses against a mirror that holds its base
+/// ([`ensure_base`] saw to that). A fetch that fails after the bundle
+/// verified, or a scratch ref that cannot be read back, is the mirror's
+/// trouble (its disk, a lock): tried again on a later pass.
+fn fetch_bundle(mirror: &str, bundle: &Path, job: &str, head: &str) -> Result<String, Stop> {
     let file = bundle.to_string_lossy().to_string();
+    let node = |evidence: &str, why: String| Stop::Fault(Failure::node(evidence, why));
     let heads = git(&["--git-dir", mirror, "bundle", "list-heads", &file])
-        .map_err(|error| Failure::node("bundle_unreadable", error))?;
+        .map_err(|error| node("bundle_unreadable", error))?;
     let name = heads
         .lines()
         .filter_map(|line| line.split_once(' '))
         .find(|(oid, _)| *oid == head)
         .map(|(_, name)| name.trim().to_string())
         .ok_or_else(|| {
-            Failure::node(
+            node(
                 "bundle_mismatch",
                 format!("the bundle holds no ref at the returned head {head}"),
             )
         })?;
+    git(&["--git-dir", mirror, "bundle", "verify", "--quiet", &file])
+        .map_err(|error| node("bundle_unreadable", error))?;
     let scratch = format!("{RETURNS_REF}/{job}");
     git(&[
         "--git-dir",
@@ -1085,11 +1118,12 @@ fn fetch_bundle(mirror: &str, bundle: &Path, job: &str, head: &str) -> Result<St
         &file,
         &format!("+{name}:{scratch}"),
     ])
-    .map_err(|error| Failure::node("bundle_unreadable", error))?;
-    let fetched = git(&["--git-dir", mirror, "rev-parse", &scratch]).unwrap_or_default();
+    .map_err(|error| Stop::Later(format!("fetch the bundle into {mirror}: {error}")))?;
+    let fetched = git(&["--git-dir", mirror, "rev-parse", "--verify", &scratch])
+        .map_err(|error| Stop::Later(format!("read {scratch} in {mirror}: {error}")))?;
     if fetched.trim() != head {
         let _ = git(&["--git-dir", mirror, "update-ref", "-d", &scratch]);
-        return Err(Failure::node(
+        return Err(node(
             "bundle_mismatch",
             format!("the bundle's {name} is {}, not {head}", fetched.trim()),
         ));
@@ -1142,33 +1176,51 @@ fn valid(
     }
 }
 
+/// The most pages of the gateway's results listing one sweep reads (each
+/// of up to 1000 names): the rest is swept on a later pass. The results a
+/// sweep cannot remove are those of jobs still running, few; the settled
+/// ones it removes as it goes, so a backlog shrinks on every pass.
+const SWEEP_PAGES: usize = 64;
+
 /// The judged results the gateway's spool still holds, removed: every
-/// agent result it lists ([`AgentResults::left`], either spool) whose job
-/// has moved past its epoch (judged valid or the node's fault, a spill to
-/// L1 included, whatever the ledger kept of the result) or is gone from
-/// the ledger. Nothing collects such a result again. A removal that fails
-/// stays listed, and the next pass tries again.
+/// agent result it lists ([`AgentResults::left_page`], either spool) whose
+/// job has moved past its epoch (judged valid or the node's fault, a spill
+/// to L1 included, whatever the ledger kept of the result) or is gone from
+/// the ledger. A page at a time, each page's settled results removed
+/// before the next is asked for, so a page that cannot be read stops the
+/// sweep with the earlier pages' work done. Nothing collects such a result
+/// again. A removal that fails stays listed, and the next pass tries again.
 fn sweep(store: &PostgresStore, results: &AgentResults) {
-    let left = match results.left() {
-        Ok(left) => left,
-        Err(error) => {
-            eprintln!("integrate: the remote agents' results left: {error}");
-            return;
-        }
-    };
-    for (job, epoch) in left {
-        let settled = match store.remote_job(&job) {
-            Ok(Some(row)) => row.lease_epoch > epoch,
-            Ok(None) => true,
+    let mut after: Option<String> = None;
+    for _ in 0..SWEEP_PAGES {
+        let page = match results.left_page(after.as_deref()) {
+            Ok(page) => page,
             Err(error) => {
-                eprintln!("integrate: remote agent {job}: {error}");
-                continue;
+                eprintln!("integrate: the remote agents' results left: {error}");
+                return;
             }
         };
-        if settled && !results.remove(&job, epoch) {
-            eprintln!("integrate: remote agent {job}.{epoch}'s result: removed on a later pass");
+        for (job, epoch) in page.agent_results() {
+            let settled = match store.remote_job(&job) {
+                Ok(Some(row)) => row.lease_epoch > epoch,
+                Ok(None) => true,
+                Err(error) => {
+                    eprintln!("integrate: remote agent {job}: {error}");
+                    continue;
+                }
+            };
+            if settled && !results.remove(&job, epoch) {
+                eprintln!(
+                    "integrate: remote agent {job}.{epoch}'s result: removed on a later pass"
+                );
+            }
+        }
+        match page.next_after {
+            Some(next) => after = Some(next),
+            None => return,
         }
     }
+    eprintln!("integrate: the remote agents' results: {SWEEP_PAGES} pages swept, the rest later");
 }
 
 /// The alert of a remote agent job that will not run again (dead-lettered,

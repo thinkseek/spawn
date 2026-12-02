@@ -461,19 +461,32 @@ impl<'a> Page<'a> {
         Ok(page)
     }
 
-    /// The page of the sorted `names`, and the name the next page starts
-    /// after (`None` when none follow).
-    fn cut(&self, names: Vec<String>) -> (Vec<String>, Option<String>) {
-        let mut names: Vec<String> = names
+    /// The page of `names` (in any order), and the name the next page
+    /// starts after (`None` when none follow): sorted, those after
+    /// `after`, each one `keep` takes (a result's directory), at most
+    /// `limit`. `keep` is asked of the names in order, and of none past
+    /// the page's last: a page costs `limit` looks however many results
+    /// the spool holds, and none before `after`.
+    fn cut<E>(
+        &self,
+        mut names: Vec<String>,
+        mut keep: impl FnMut(&str) -> Result<bool, E>,
+    ) -> Result<(Vec<String>, Option<String>), E> {
+        names.sort_unstable();
+        let mut candidates = names
             .into_iter()
-            .filter(|name| self.after.is_none_or(|after| name.as_str() > after))
-            .collect();
-        if names.len() <= self.limit {
-            return (names, None);
+            .filter(|name| self.after.is_none_or(|after| name.as_str() > after));
+        let mut page = Vec::new();
+        while page.len() < self.limit {
+            let Some(name) = candidates.next() else {
+                return Ok((page, None));
+            };
+            if keep(&name)? {
+                page.push(name);
+            }
         }
-        names.truncate(self.limit);
-        let next = names.last().cloned();
-        (names, next)
+        let next = candidates.next().and_then(|_| page.last().cloned());
+        Ok((page, next))
     }
 }
 
@@ -763,7 +776,8 @@ impl Admin {
     /// from its descriptor, that is a result's name ([`result_name`]) and a
     /// directory itself (a symlink, a file or any other name is left out,
     /// and nothing is followed), sorted; one `page` of them ([`Page::cut`]),
-    /// so an answer stays small however many results a backlog left.
+    /// so an answer stays small however many results a backlog left, and
+    /// only the names the page needs are looked at (`statat`).
     fn list_results(&self, page: &Page<'_>) -> Response {
         let root = match self.results_root() {
             Ok(root) => root,
@@ -773,33 +787,26 @@ impl Admin {
             let mut names = Vec::new();
             for entry in dir {
                 let entry = entry?;
-                let Ok(name) = entry.file_name().to_str() else {
-                    continue;
-                };
-                if result_name(name).is_none() {
-                    continue;
-                }
-                let kind = match rustix::fs::statat(&root, name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(stat) => FileType::from_raw_mode(stat.st_mode),
-                    // Gone meanwhile (reclaimed): not listed.
-                    Err(errno) if errno == Errno::NOENT => continue,
-                    Err(errno) => return Err(errno),
-                };
-                if kind == FileType::Directory {
+                if let Ok(name) = entry.file_name().to_str()
+                    && result_name(name).is_some()
+                {
                     names.push(name.to_string());
                 }
             }
-            Ok(names)
+            page.cut(names, |name| {
+                match rustix::fs::statat(&root, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode) == FileType::Directory),
+                    // Gone meanwhile (reclaimed): not listed.
+                    Err(errno) if errno == Errno::NOENT => Ok(false),
+                    Err(errno) => Err(errno),
+                }
+            })
         });
         match listed {
-            Ok(mut names) => {
-                names.sort();
-                let (names, next) = page.cut(names);
-                json(
-                    200,
-                    &serde_json::json!({ "results": names, "next_after": next }),
-                )
-            }
+            Ok((names, next)) => json(
+                200,
+                &serde_json::json!({ "results": names, "next_after": next }),
+            ),
             Err(errno) => self.fault("results", &errno.into()),
         }
     }
@@ -1138,12 +1145,13 @@ mod tests {
         }
 
         let names = || {
-            ["a.1", "b.1", "c.1", "d.1"]
+            ["d.1", "b.1", "a.1", "c.1"]
                 .into_iter()
                 .map(String::from)
                 .collect::<Vec<_>>()
         };
-        let page = |after, limit| Page { after, limit }.cut(names());
+        let every = |_: &str| Ok::<bool, ()>(true);
+        let page = |after, limit| Page { after, limit }.cut(names(), every).expect("cut");
         assert_eq!(
             page(None, 2),
             (vec!["a.1".into(), "b.1".into()], Some("b.1".into()))
@@ -1160,6 +1168,43 @@ mod tests {
         );
         assert_eq!(page(Some("d.1"), 2), (Vec::new(), None));
         assert_eq!(page(None, RESULTS_PAGE).1, None);
+    }
+
+    #[test]
+    fn a_results_page_looks_at_no_name_before_after_or_past_its_last() {
+        let names: Vec<String> = (0..50).rev().map(|n| format!("job-{n:02}.1")).collect();
+        // Every third name is no directory (a file, a link): left out.
+        let mut looked = Vec::new();
+        let (page, next) = Page {
+            after: Some("job-09.1"),
+            limit: 4,
+        }
+        .cut(names.clone(), |name| {
+            looked.push(name.to_string());
+            Ok::<bool, ()>(!name.ends_with("2.1"))
+        })
+        .expect("cut");
+        assert_eq!(page, ["job-10.1", "job-11.1", "job-13.1", "job-14.1"]);
+        assert_eq!(next.as_deref(), Some("job-14.1"));
+        assert_eq!(
+            looked,
+            ["job-10.1", "job-11.1", "job-12.1", "job-13.1", "job-14.1"],
+            "five looks for a page of four, none before `after` or past its last"
+        );
+
+        // A look that fails ends the page with its error.
+        let failed = Page {
+            after: None,
+            limit: 10,
+        }
+        .cut(names, |name| {
+            if name == "job-03.1" {
+                Err("io")
+            } else {
+                Ok(true)
+            }
+        });
+        assert_eq!(failed, Err("io"));
     }
 
     #[test]

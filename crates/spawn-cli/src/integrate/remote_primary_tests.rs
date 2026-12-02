@@ -2806,6 +2806,55 @@ struct BridgeState {
     /// The most names one page of the listing holds (the gateway's 1000
     /// when `None`).
     page_limit: Option<usize>,
+    /// Every page of the listing but the first answered `503`.
+    refuse_later_pages: bool,
+    /// The `next_after` every page of the listing names instead of its
+    /// own (a gateway gone wrong).
+    forged_next: Option<String>,
+}
+
+/// The fake gateway's listing (`GET /internal/v1/results[?<query>]`): the
+/// results' directories under `spool`, sorted, a page at a time (those
+/// after `after`, `page_limit` at most), as `state` has it answer.
+fn listing(
+    spool: &Path,
+    state: &BridgeState,
+    query: &str,
+) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    let after = query
+        .trim_start_matches('?')
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("after="));
+    if after.is_some() && state.refuse_later_pages {
+        return tiny_http::Response::from_data(b"{\"error\":\"io\"}".to_vec())
+            .with_status_code(503);
+    }
+    let mut names: Vec<String> = std::fs::read_dir(spool)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.retain(|name| after.is_none_or(|after| name.as_str() > after));
+    let limit = state.page_limit.unwrap_or(1000);
+    let mut next = None;
+    if names.len() > limit {
+        names.truncate(limit);
+        next = names.last().cloned();
+    }
+    if let Some(forged) = &state.forged_next {
+        next = Some(forged.clone());
+    }
+    tiny_http::Response::from_data(
+        json!({ "results": names, "next_after": next })
+            .to_string()
+            .into_bytes(),
+    )
+    .with_status_code(200)
 }
 
 /// A loopback admin bridge answering as the gateway's does (a real HTTP
@@ -2883,35 +2932,7 @@ impl FakeBridge {
             .strip_prefix("/internal/v1/results")
             .filter(|rest| method == "GET" && (rest.is_empty() || rest.starts_with('?')))
         {
-            // The gateway's listing: its results' directories, sorted, a
-            // page at a time (those after `after`, `page_limit` at most).
-            let after = query
-                .trim_start_matches('?')
-                .split('&')
-                .find_map(|pair| pair.strip_prefix("after="));
-            let mut names: Vec<String> = std::fs::read_dir(spool)
-                .map(|entries| {
-                    entries
-                        .filter_map(Result::ok)
-                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                        .filter_map(|entry| entry.file_name().into_string().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            names.sort();
-            names.retain(|name| after.is_none_or(|after| name.as_str() > after));
-            let limit = state.page_limit.unwrap_or(1000);
-            let mut next = None;
-            if names.len() > limit {
-                names.truncate(limit);
-                next = names.last().cloned();
-            }
-            Response::from_data(
-                json!({ "results": names, "next_after": next })
-                    .to_string()
-                    .into_bytes(),
-            )
-            .with_status_code(200)
+            listing(spool, &state, query)
         } else if target == "/internal/v1/registry-manifest" && method == "PUT" {
             state.manifest = Some(body);
             status(200)
@@ -3456,6 +3477,150 @@ fn the_bridge_sweep_removes_settled_results_named_past_the_first_page() {
         let page = format!("GET /internal/v1/results?after={after}");
         assert!(calls.contains(&page), "{page}: {calls:?}");
     }
+}
+
+/// An agent job of task 42 attended on Mac24, as a delivery queues it.
+fn attended_agent_job(job: &str) -> spawn_postgres::RemoteJobSpec {
+    spawn_postgres::RemoteJobSpec {
+        job_id: job.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: Some(42),
+        spec: json!({"timeout_s": 14_400,
+                     "inputs": {"engine": "claude", "terminal": job,
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": "interactive"}}),
+        requires: std::collections::BTreeMap::new(),
+        cost: std::collections::BTreeMap::from([("agent_claude".to_string(), 1)]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: Some("mac24".to_string()),
+    }
+}
+
+/// The gateway's spool lock and listing page as this crate names them
+/// (it does not depend on the gateway's crate): the very names the gateway
+/// declares.
+#[test]
+fn the_spool_lock_and_page_are_the_gateways() {
+    let results = include_str!("../../../spawn-node-gateway/src/results.rs");
+    let admin = include_str!("../../../spawn-node-gateway/src/admin.rs");
+    assert!(results.contains(&format!(
+        "pub const SPOOL_LOCK: &str = \"{}\";",
+        remote::SPOOL_LOCK
+    )));
+    assert!(admin.contains(&format!(
+        "pub const RESULTS_PAGE: usize = {};",
+        remote::RESULTS_PAGE
+    )));
+}
+
+/// A listing page whose next name is no result's name, or does not move
+/// past the page it follows, is the gateway's fault (permanent): never
+/// followed, so a sweep never loops or asks for a forged target.
+#[test]
+fn a_listing_page_naming_no_result_or_no_progress_is_never_followed() {
+    let dir = Scratch::new("admin-forged");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    for name in ["agent-a.1", "agent-b.1"] {
+        std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
+    }
+    let bridge = fake.bridge(&dir.0);
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    for (after, forged) in [
+        (None, "agent-a"),
+        (None, "../agent-a.1"),
+        (None, "agent-a.01"),
+        (None, "agent a.1"),
+        (Some("agent-b.1"), "agent-a.1"),
+        (Some("agent-b.1"), "agent-b.1"),
+    ] {
+        fake.state.lock().unwrap().forged_next = Some(forged.to_string());
+        let page = bridge.list_results_page(after, deadline(), &|| false);
+        assert!(
+            matches!(page, Err(remote::BridgeFault::Permanent(_))),
+            "{after:?} then {forged:?}: {page:?}"
+        );
+    }
+    fake.state.lock().unwrap().forged_next = Some("agent-c.1".to_string());
+    let page = bridge
+        .list_results_page(Some("agent-b.1"), deadline(), &|| false)
+        .expect("a page");
+    assert_eq!(page.next_after.as_deref(), Some("agent-c.1"));
+}
+
+/// The sweep removes each page's settled results before it asks for the
+/// next: a later page the gateway fails leaves the first page's removed
+/// and the rest for the next pass, which removes them.
+#[test]
+fn the_bridge_sweep_removes_each_pages_settled_results_before_a_later_page_fails() {
+    let ledger = Ledger::new("agent_sweep_fail");
+    let dir = Scratch::new("agent-sweep-fail");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let token = token_file(&dir.0, ADMIN_TOKEN)
+        .to_string_lossy()
+        .to_string();
+    let url = fake.url.clone();
+    let lookup = move |name: &str| match name {
+        remote::ADMIN_URL_ENV => Some(url.clone()),
+        remote::ADMIN_TOKEN_FILE_ENV => Some(token.clone()),
+        _ => None,
+    };
+    let root = dir.0.join("host");
+    let results = super::AgentResults::configured(&root, &lookup)
+        .expect("the settings")
+        .expect("a spool");
+    let job = "agent-0123456789ab-f7r2n4qe";
+    ledger
+        .store
+        .remote_job_enqueue(&attended_agent_job(job))
+        .expect("queued");
+    ledger
+        .admin()
+        .execute(
+            "update spawn_remote_jobs set lease_epoch = 4, result = null where job_id = $1",
+            &[&job],
+        )
+        .expect("moved on");
+    for epoch in 1..=4 {
+        std::fs::create_dir_all(fake.results.join(format!("{job}.{epoch}")))
+            .expect("a stored result");
+    }
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.page_limit = Some(1);
+        state.refuse_later_pages = true;
+    }
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    let calls = fake.take_calls();
+    assert!(
+        !fake.results.join(format!("{job}.1")).exists(),
+        "the first page's: removed"
+    );
+    assert!(calls.contains(&format!("DELETE /internal/v1/results/{job}.1")));
+    assert!(calls.contains(&format!("GET /internal/v1/results?after={job}.1")));
+    for epoch in 2..=3 {
+        assert!(
+            fake.results.join(format!("{job}.{epoch}")).exists(),
+            "epoch {epoch}: past the failed page, kept for the next pass"
+        );
+    }
+    fake.state.lock().unwrap().refuse_later_pages = false;
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    for epoch in 2..=3 {
+        assert!(
+            !fake.results.join(format!("{job}.{epoch}")).exists(),
+            "epoch {epoch}: swept on the next pass"
+        );
+    }
+    assert!(
+        fake.results.join(format!("{job}.4")).exists(),
+        "its current epoch"
+    );
 }
 
 /// A loopback server answering each connection in turn with the next of
