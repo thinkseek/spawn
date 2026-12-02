@@ -941,6 +941,8 @@ dependencies = [
 name = "spawn-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1056,6 +1058,14 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "spawn-sim"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

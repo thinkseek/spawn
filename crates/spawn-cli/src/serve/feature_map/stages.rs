@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use super::model::{Facts, Landing, Spec};
-use super::owner_landings::GatedFileLanding;
-use super::values::{cut, short};
+use super::file_landing::FileLanding;
+use super::model::{Facts, Landing, Native, Spec};
+use super::values::cut;
 
 pub(super) fn named(spec: &Spec, value: &Value) -> bool {
     value
@@ -205,13 +205,24 @@ pub(super) fn landing_gaps(
     gaps
 }
 
+/// Whether the capability's provenance names a task: a native task or an
+/// external one (a slice, a lead's assignment). Its work was assigned, even
+/// when no task of the mission names its objectives.
+pub(super) fn names_a_task(spec: &Spec) -> bool {
+    spec.sources.iter().any(|source| {
+        matches!(source.native, Some(Native::Task(_))) || source.kind == "external-task"
+    })
+}
+
 /// The gaps between a landing and a running product: a mission Spawn's own
 /// deploy does not ship (live is not observable), or one it does and the
-/// landing is not in a successful deploy yet.
+/// landing is not in a successful deploy yet. `no_task`: no task of the
+/// mission names the capability's objectives and its provenance names none
+/// ([`names_a_task`]).
 pub(super) fn delivery_gaps(
     state: &str,
     landed: &BTreeMap<u32, Landing>,
-    owner_landing: Option<&GatedFileLanding>,
+    file_landing: Option<FileLanding<'_>>,
     anchor: Option<&Value>,
     shipped: bool,
     no_task: bool,
@@ -244,11 +255,8 @@ pub(super) fn delivery_gaps(
         gaps.push(json!({"kind": "not_deployed", "objectives": waiting,
                          "detail": "landed after the newest successful deploy"}));
     }
-    if let Some(landing) = owner_landing.filter(|landing| landing.at_ms >= at) {
-        gaps.push(json!({"kind": "not_deployed", "objectives": [],
-                         "detail": format!(
-                             "gated owner landing {} landed after the newest successful deploy",
-                             short(&json!(landing.commit)))}));
+    if let Some(landing) = file_landing.filter(|landing| landing.at_ms() >= at) {
+        gaps.push(landing.not_deployed_gap());
     }
     gaps
 }

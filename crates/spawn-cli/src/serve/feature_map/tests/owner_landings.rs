@@ -172,12 +172,13 @@ fn an_owner_landed_capability_is_live_only_after_a_later_deploy() {
     assert!(gap_kinds(&elsewhere).contains(&"live_not_observable".to_string()));
 }
 
-/// A research initiative and a capability of documentation only stay
-/// planned when an owner landing touched their files: research is not a
-/// deliverable, and a doc is not shipped code. A capability that names
+/// A research initiative and a domain stay planned when an owner landing
+/// touched their files: research is not a deliverable, and a domain rolls
+/// up from its children. A capability of documentation only delivers its
+/// documents, so a landing of them implements it. A capability that names
 /// objectives keeps its objective derivation whatever landed its files.
 #[test]
-fn research_doc_only_and_objective_capabilities_ignore_owner_landings() {
+fn research_domain_and_objective_capabilities_ignore_owner_landings() {
     let mut owner = owner_landing_at("docs/research/notes.md");
     let files = owner.get_mut(&4).unwrap();
     let landing = files["docs/research/notes.md"].clone();
@@ -191,13 +192,8 @@ fn research_doc_only_and_objective_capabilities_ignore_owner_landings() {
         "research-initiative",
         &["docs/research/notes.md", "crates/spawn-core/src/lib.rs"],
     );
-    let doc_only = file_spec(
-        "docs-owner",
-        "capability",
-        &["docs/research/notes.md", "README.md", "rsi/notes.txt"],
-    );
     let domain = file_spec("domain-owner", "domain", &["crates/spawn-core/src/lib.rs"]);
-    for spec in [&research, &doc_only, &domain] {
+    for spec in [&research, &domain] {
         let feature = derive(spec, &mission(), &facts);
         assert_eq!(feature["state"], "planned", "{feature}");
         assert_eq!(feature["implemented"], false, "{feature}");
@@ -211,6 +207,25 @@ fn research_doc_only_and_objective_capabilities_ignore_owner_landings() {
             "{feature}"
         );
     }
+    let doc_only = file_spec(
+        "docs-owner",
+        "capability",
+        &["docs/research/notes.md", "README.md", "rsi/notes.txt"],
+    );
+    let feature = derive(&doc_only, &mission(), &facts);
+    assert_eq!(feature["state"], "live", "{feature}");
+    assert_eq!(feature["evidence"]["landings"][0]["kind"], "owner_landing");
+    // Code beside its doc: only the code is delivered, so a landing of the
+    // doc alone implements nothing.
+    let doc_owner = owner_landing_at("docs/research/notes.md");
+    let doc_facts = facts_owned(&after_landing, &doc_owner);
+    let code_and_doc = file_spec(
+        "code-owner",
+        "capability",
+        &["docs/research/notes.md", "crates/spawn-cli/src/main.rs"],
+    );
+    let feature = derive(&code_and_doc, &mission(), &doc_facts);
+    assert_eq!(feature["state"], "planned", "{feature}");
     // Objective 1 never landed: the owner landing of its file does not
     // lift it.
     let with_objective = Spec {
