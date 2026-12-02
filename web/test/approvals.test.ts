@@ -293,7 +293,8 @@ test("Home replies to an attention item in place, and its Open agent puts the re
   assert.ok(reply < detail.indexOf("<RecentTools"), "and comes before the tools and the screen");
   assert.ok(reply < detail.indexOf("<AgentScreen"));
   assert.equal((detail.match(/<InputBox/g) ?? []).length, 1, "one input box");
-  assert.match(detail, /useState\(\(\) => takeReplyFocus\(sessionId\)\)/);
+  assert.match(detail, /takeReplyFocus\(sessionId\)/);
+  assert.doesNotMatch(detail, /useState\(\(\) => takeReplyFocus\(sessionId\)\)/, "takeReplyFocus must run in an effect, not a render initializer");
   assert.match(detail, /autoFocus=\{focusReply\}/);
 });
 
