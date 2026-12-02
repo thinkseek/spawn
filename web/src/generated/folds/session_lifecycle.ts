@@ -58,6 +58,18 @@ function wireStringOk(dslV: unknown): dslV is string {
 /// `globalThis.Set` so a spec declaring `state Set` / `enum Set` (a
 /// module-local type binding named `Set`) cannot shadow the generic intrinsic
 /// and trigger TS2315 ("Type 'Set' is not generic") in strict tsc.
+///
+/// R10 P1 (once-and-for-all intrinsic sweep): EVERY JS/TS intrinsic reference
+/// emitted anywhere in this artifact — in both type and value positions — is
+/// reached through `globalThis.` (`Record`, `Array`, `Object`, `Set`,
+/// `Number`, `String`, `BigInt`, `Symbol`, `SyntaxError`, `TypeError`,
+/// `RangeError`, `parseInt`, …). A FoldSpec may name its `state` or `enum`
+/// after ANY uppercase global (`Record`, `Array`, `Object`, `Error`,
+/// `Number`, `String`, `JSON`, `Symbol`, `Set`, …); the spec declarations
+/// bind module-scope type names (and `<ENUM>_VALUES` value consts), so an
+/// unqualified generic/constructor reference could resolve to the spec binding
+/// and fail strict tsc with TS2315/TS2304. Qualifying through `globalThis`
+/// makes the emitted artifact immune to every such name.
 /// R9 P2: `dslDepth` starts at 1 because the root event object itself counts
 /// as container depth 1, aligned with the strict text parser which increments
 /// depth on every opening brace or bracket entry and rejects at
@@ -69,7 +81,7 @@ function wireDocOk(dslRaw: unknown, dslDepth: number = 1, dslSeen?: globalThis.S
   const dslAncestors: globalThis.Set<object> = dslSeen ?? new globalThis.Set<object>();
   // String leaves are hygiene-checked but never count toward container depth.
   if (typeof dslRaw === "string") return wireStringOk(dslRaw);
-  if (Array.isArray(dslRaw)) {
+  if (globalThis.Array.isArray(dslRaw)) {
     // R9 P2: dslDepth is the container depth along this path (the root event
     // object is depth 1); the gate sits at container entry exactly like the
     // strict parser's per-container increment + `depth > 128` rejection.
@@ -87,8 +99,8 @@ function wireDocOk(dslRaw: unknown, dslDepth: number = 1, dslSeen?: globalThis.S
     if (dslAncestors.has(dslRaw)) return false;
     dslAncestors.add(dslRaw);
     try {
-      const dslRec = dslRaw as Record<string, unknown>;
-      return Object.keys(dslRec).every((dslKey) =>
+      const dslRec = dslRaw as globalThis.Record<string, unknown>;
+      return globalThis.Object.keys(dslRec).every((dslKey) =>
         wireStringOk(dslKey) && wireDocOk(dslRec[dslKey], dslDepth + 1, dslAncestors));
     } finally {
       dslAncestors.delete(dslRaw);
@@ -102,29 +114,29 @@ const KNOWN_SESSION_LIFECYCLE_KINDS = new globalThis.Set<string>(["turn_started"
 
 export function isSessionLifecycleEvent(raw: unknown): raw is SessionLifecycleEvent {
   if (!wireDocOk(raw)) return false;
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
-  const rec = raw as Record<string, unknown>;
+  if (typeof raw !== "object" || raw === null || globalThis.Array.isArray(raw)) return false;
+  const rec = raw as globalThis.Record<string, unknown>;
   if (typeof rec["kind"] !== "string" || !KNOWN_SESSION_LIFECYCLE_KINDS.has(rec["kind"])) return false;
   switch (rec["kind"]) {
     case "turn_started": {
       return (
         wireStringOk(rec["session_id"]) &&
-        typeof rec["turn"] === "number" && Number.isInteger(rec["turn"]) && Number.isSafeInteger(rec["turn"]) &&
-        typeof rec["at_ms"] === "number" && Number.isInteger(rec["at_ms"]) && Number.isSafeInteger(rec["at_ms"])
+        typeof rec["turn"] === "number" && globalThis.Number.isInteger(rec["turn"]) && globalThis.Number.isSafeInteger(rec["turn"]) &&
+        typeof rec["at_ms"] === "number" && globalThis.Number.isInteger(rec["at_ms"]) && globalThis.Number.isSafeInteger(rec["at_ms"])
       );
     }
     case "turn_completed": {
       return (
         wireStringOk(rec["session_id"]) &&
-        typeof rec["turn"] === "number" && Number.isInteger(rec["turn"]) && Number.isSafeInteger(rec["turn"]) &&
-        typeof rec["at_ms"] === "number" && Number.isInteger(rec["at_ms"]) && Number.isSafeInteger(rec["at_ms"])
+        typeof rec["turn"] === "number" && globalThis.Number.isInteger(rec["turn"]) && globalThis.Number.isSafeInteger(rec["turn"]) &&
+        typeof rec["at_ms"] === "number" && globalThis.Number.isInteger(rec["at_ms"]) && globalThis.Number.isSafeInteger(rec["at_ms"])
       );
     }
     case "stop_requested": {
       return (
         wireStringOk(rec["session_id"]) &&
         wireStringOk(rec["command_id"]) &&
-        typeof rec["at_ms"] === "number" && Number.isInteger(rec["at_ms"]) && Number.isSafeInteger(rec["at_ms"])
+        typeof rec["at_ms"] === "number" && globalThis.Number.isInteger(rec["at_ms"]) && globalThis.Number.isSafeInteger(rec["at_ms"])
       );
     }
     case "stop_confirmed": {
@@ -132,7 +144,7 @@ export function isSessionLifecycleEvent(raw: unknown): raw is SessionLifecycleEv
         wireStringOk(rec["session_id"]) &&
         wireStringOk(rec["command_id"]) &&
         typeof rec["outcome"] === "string" && STOP_OUTCOME_VALUES.includes(rec["outcome"]) &&
-        typeof rec["at_ms"] === "number" && Number.isInteger(rec["at_ms"]) && Number.isSafeInteger(rec["at_ms"])
+        typeof rec["at_ms"] === "number" && globalThis.Number.isInteger(rec["at_ms"]) && globalThis.Number.isSafeInteger(rec["at_ms"])
       );
     }
     default:
@@ -140,7 +152,7 @@ export function isSessionLifecycleEvent(raw: unknown): raw is SessionLifecycleEv
   }
 }
 
-const dslNumSym: unique symbol = Symbol("dslExactNumber");
+const dslNumSym = globalThis.Symbol("dslExactNumber");
 type DslNumToken = { readonly [dslNumSym]: string };
 
 /// R7 PG17 numeric admission predicate (BigInt mirror of the Rust
@@ -156,11 +168,11 @@ function dslPgNumberOk(dslToken: string): void {
   } else if (dslFirst >= "1" && dslFirst <= "9") {
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
   } else {
-    throw new SyntaxError("invalid JSON number token: " + dslToken);
+    throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken);
   }
   const dslIntLen = dslP - dslIntBegin;
   if (dslIntLen > 1 && dslToken[dslIntBegin] === "0") {
-    throw new SyntaxError("invalid JSON number token: " + dslToken + " (leading zero)");
+    throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (leading zero)");
   }
   let dslFracLen = 0;
   if (dslToken[dslP] === ".") {
@@ -169,7 +181,7 @@ function dslPgNumberOk(dslToken: string): void {
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
     dslFracLen = dslP - dslFracBegin;
     if (dslFracLen === 0) {
-      throw new SyntaxError("invalid JSON number token: " + dslToken + " (digits required after '.')");
+      throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (digits required after '.')");
     }
   }
   let dslExpMag = 0n;
@@ -187,26 +199,26 @@ function dslPgNumberOk(dslToken: string): void {
       // Saturate just above the admitted exponent cap so a million-digit
       // exponent cannot drive quadratic BigInt growth; scanning still advances.
       if (dslExpMag <= 1_073_741_823n) {
-        dslExpMag = dslExpMag * 10n + BigInt(dslToken.charCodeAt(dslP) - 48);
+        dslExpMag = dslExpMag * 10n + globalThis.BigInt(dslToken.charCodeAt(dslP) - 48);
         if (dslExpMag > 1_073_741_823n) dslExpMag = 1_073_741_824n;
       }
       dslP += 1;
     }
     if (dslP === dslExpBegin) {
-      throw new SyntaxError("invalid JSON number token: " + dslToken + " (exponent digits required)");
+      throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (exponent digits required)");
     }
   }
   if (dslP !== dslToken.length) {
-    throw new SyntaxError("invalid JSON number token: " + dslToken + " (trailing characters)");
+    throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (trailing characters)");
   }
   if (dslExpMag > 1_073_741_823n) {
-    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (exponent)");
+    throw new globalThis.SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (exponent)");
   }
   const dslExp = dslExpNeg ? -dslExpMag : dslExpMag;
-  const dslFracBig = BigInt(dslFracLen);
+  const dslFracBig = globalThis.BigInt(dslFracLen);
   const dslDscale = dslFracBig - dslExp > 0n ? dslFracBig - dslExp : 0n;
   if (dslDscale > 16_383n) {
-    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (scale)");
+    throw new globalThis.SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (scale)");
   }
   let dslAllZero = true;
   let dslLeadZeros = 0;
@@ -229,11 +241,11 @@ function dslPgNumberOk(dslToken: string): void {
     }
   }
   if (dslAllZero) return;
-  const dslPMsd = dslExp + BigInt(dslIntLen) - 1n - BigInt(dslLeadZeros);
+  const dslPMsd = dslExp + globalThis.BigInt(dslIntLen) - 1n - globalThis.BigInt(dslLeadZeros);
   // Euclidean floor division by 4 (matches Rust i128::div_euclid).
   const dslWeight = dslPMsd >= 0n ? dslPMsd / 4n : -((-dslPMsd + 3n) / 4n);
   if (dslWeight < -32_768n || dslWeight > 32_767n) {
-    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (weight)");
+    throw new globalThis.SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (weight)");
   }
 }
 
@@ -253,7 +265,7 @@ function dslExactInt(dslToken: string): number {
   } else if (dslToken[dslP] >= "1" && dslToken[dslP] <= "9") {
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
   } else {
-    throw new TypeError("invalid JSON number token: " + dslToken);
+    throw new globalThis.TypeError("invalid JSON number token: " + dslToken);
   }
   const dslIntLen = dslP - dslIntBegin;
   let dslFracLen = 0;
@@ -262,7 +274,7 @@ function dslExactInt(dslToken: string): number {
     const dslFracBegin = dslP;
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
     dslFracLen = dslP - dslFracBegin;
-    if (dslFracLen === 0) throw new TypeError("invalid JSON number token: " + dslToken);
+    if (dslFracLen === 0) throw new globalThis.TypeError("invalid JSON number token: " + dslToken);
   }
   let dslExp = 0;
   if (dslToken[dslP] === "e" || dslToken[dslP] === "E") {
@@ -285,11 +297,11 @@ function dslExactInt(dslToken: string): number {
       dslE = dslE * 10 + (dslToken.charCodeAt(dslP) - 48);
       dslP += 1;
     }
-    if (dslP === dslExpBegin) throw new TypeError("invalid JSON exponent: " + dslToken);
+    if (dslP === dslExpBegin) throw new globalThis.TypeError("invalid JSON exponent: " + dslToken);
     dslExp = dslExpNegative ? -dslE : dslE;
   }
   if (dslP !== dslToken.length) {
-    throw new TypeError("trailing characters in number token: " + dslToken);
+    throw new globalThis.TypeError("trailing characters in number token: " + dslToken);
   }
 
   let dslSig = dslToken.slice(dslIntBegin, dslIntBegin + dslIntLen);
@@ -308,20 +320,20 @@ function dslExactInt(dslToken: string): number {
   }
   const dslRange = "[-9007199254740991, 9007199254740991]";
   if (dslScale < 0) {
-    throw new RangeError(
+    throw new globalThis.RangeError(
       "number token " + dslToken + " is fractional; safe-integer range is " + dslRange,
     );
   }
   if (dslScale > 16 || dslSig.length + dslScale > 16) {
-    throw new RangeError(
+    throw new globalThis.RangeError(
       "number token " + dslToken + " exceeds the safe-integer range " + dslRange,
     );
   }
   let dslDigits = dslSig;
   for (let dslK = 0; dslK < dslScale; dslK += 1) dslDigits += "0";
-  const dslValue = Number(dslDigits);
-  if (!Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
-    throw new RangeError(
+  const dslValue = globalThis.Number(dslDigits);
+  if (!globalThis.Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
+    throw new globalThis.RangeError(
       "number token " + dslToken + " outside the safe-integer range " + dslRange,
     );
   }
@@ -329,33 +341,33 @@ function dslExactInt(dslToken: string): number {
 }
 
 function dslDecodeT0(dslNode: unknown): string {
-  if (typeof dslNode !== "string") throw new TypeError("expected a JSON string");
+  if (typeof dslNode !== "string") throw new globalThis.TypeError("expected a JSON string");
   return dslNode;
 }
 
 function dslDecodeT1(dslNode: unknown): number {
   if (typeof dslNode !== "object" || dslNode === null) {
-    throw new TypeError("expected an exact JSON number token");
+    throw new globalThis.TypeError("expected an exact JSON number token");
   }
   if (!(dslNumSym in dslNode)) {
-    throw new TypeError("expected an exact JSON number token");
+    throw new globalThis.TypeError("expected an exact JSON number token");
   }
   return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
 }
 
 function dslDecodeT2(dslNode: unknown): number {
   if (typeof dslNode !== "object" || dslNode === null) {
-    throw new TypeError("expected an exact JSON number token");
+    throw new globalThis.TypeError("expected an exact JSON number token");
   }
   if (!(dslNumSym in dslNode)) {
-    throw new TypeError("expected an exact JSON number token");
+    throw new globalThis.TypeError("expected an exact JSON number token");
   }
   return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
 }
 
 function dslDecodeT3(dslNode: unknown): StopOutcome {
   if (typeof dslNode !== "string" || !STOP_OUTCOME_VALUES.includes(dslNode)) {
-    throw new RangeError("unknown StopOutcome variant: " + String(dslNode));
+    throw new globalThis.RangeError("unknown StopOutcome variant: " + globalThis.String(dslNode));
   }
   return dslNode as StopOutcome;
 }
@@ -374,7 +386,7 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
   let dslDepth = 0;
 
   function dslFail(dslMessage: string): never {
-    throw new SyntaxError(
+    throw new globalThis.SyntaxError(
       "FoldSpec JSON parse: " + dslMessage + " (position " + dslPos + ")",
     );
   }
@@ -437,7 +449,7 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
         } else if (dslEsc === "u") {
           const dslHex = dslSrc.slice(dslPos + 1, dslPos + 5);
           if (!/^[0-9a-fA-F]{4}$/.test(dslHex)) dslFail("bad unicode escape");
-          const dslCode = parseInt(dslHex, 16);
+          const dslCode = globalThis.parseInt(dslHex, 16);
           if (dslCode >= 0xd800 && dslCode <= 0xdbff) {
             // R7 P1 #2: a high surrogate escape must be immediately
             // followed by a paired low surrogate escape \uDC00-\uDFFF.
@@ -449,18 +461,18 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
             }
             const dslLowHex = dslSrc.slice(dslPos + 7, dslPos + 11);
             if (!/^[0-9a-fA-F]{4}$/.test(dslLowHex)) dslFail("bad unicode escape");
-            const dslLow = parseInt(dslLowHex, 16);
+            const dslLow = globalThis.parseInt(dslLowHex, 16);
             if (dslLow < 0xdc00 || dslLow > 0xdfff) {
               dslFail("unpaired high surrogate escape");
             }
-            dslOut += String.fromCharCode(dslCode, dslLow);
+            dslOut += globalThis.String.fromCharCode(dslCode, dslLow);
             dslPos += 11;
           } else if (dslCode >= 0xdc00 && dslCode <= 0xdfff) {
             dslFail("unpaired low surrogate escape");
           } else if (dslCode === 0x0000) {
             dslFail("NUL character in JSON string literal");
           } else {
-            dslOut += String.fromCharCode(dslCode);
+            dslOut += globalThis.String.fromCharCode(dslCode);
             dslPos += 5;
           }
         } else {
@@ -509,7 +521,7 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
     dslPos += 1;
     dslDepth += 1;
     if (dslDepth > 128) {
-      throw new SyntaxError("JSON nesting depth exceeded (max 128) at position " + dslPos);
+      throw new globalThis.SyntaxError("JSON nesting depth exceeded (max 128) at position " + dslPos);
     }
     const dslArr: unknown[] = [];
     dslSkipWs();
@@ -533,13 +545,13 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
     }
   }
 
-  function dslParseObject(): Record<string, unknown> {
+  function dslParseObject(): globalThis.Record<string, unknown> {
     dslPos += 1;
     dslDepth += 1;
     if (dslDepth > 128) {
-      throw new SyntaxError("JSON nesting depth exceeded (max 128) at position " + dslPos);
+      throw new globalThis.SyntaxError("JSON nesting depth exceeded (max 128) at position " + dslPos);
     }
-    const dslObj = Object.create(null) as Record<string, unknown>;
+    const dslObj = globalThis.Object.create(null) as globalThis.Record<string, unknown>;
     dslSkipWs();
     if (dslSrc[dslPos] === "}") {
       dslPos += 1;
@@ -593,26 +605,26 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
   const dslRoot = dslParseValue();
   dslSkipWs();
   if (dslPos !== dslSrc.length) dslFail("trailing characters after JSON value");
-  if (typeof dslRoot !== "object" || dslRoot === null || Array.isArray(dslRoot)) {
-    throw new SyntaxError("FoldSpec event JSON root must be a plain object");
+  if (typeof dslRoot !== "object" || dslRoot === null || globalThis.Array.isArray(dslRoot)) {
+    throw new globalThis.SyntaxError("FoldSpec event JSON root must be a plain object");
   }
-  const dslRec = dslRoot as Record<string, unknown>;
-  if (!Object.prototype.hasOwnProperty.call(dslRec, "kind") || typeof dslRec["kind"] !== "string") {
-    throw new SyntaxError("missing string `kind` field");
+  const dslRec = dslRoot as globalThis.Record<string, unknown>;
+  if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "kind") || typeof dslRec["kind"] !== "string") {
+    throw new globalThis.SyntaxError("missing string `kind` field");
   }
   const dslKind: string = dslRec["kind"];
   switch (dslKind) {
     case "turn_started": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "session_id")) {
-        throw new SyntaxError("missing field `session_id`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "session_id")) {
+        throw new globalThis.SyntaxError("missing field `session_id`");
       }
       const dslF0 = dslDecodeT0(dslRec["session_id"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "turn")) {
-        throw new SyntaxError("missing field `turn`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "turn")) {
+        throw new globalThis.SyntaxError("missing field `turn`");
       }
       const dslF1 = dslDecodeT1(dslRec["turn"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "at_ms")) {
-        throw new SyntaxError("missing field `at_ms`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "at_ms")) {
+        throw new globalThis.SyntaxError("missing field `at_ms`");
       }
       const dslF2 = dslDecodeT2(dslRec["at_ms"]);
       return {
@@ -623,16 +635,16 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
       };
     }
     case "turn_completed": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "session_id")) {
-        throw new SyntaxError("missing field `session_id`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "session_id")) {
+        throw new globalThis.SyntaxError("missing field `session_id`");
       }
       const dslF0 = dslDecodeT0(dslRec["session_id"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "turn")) {
-        throw new SyntaxError("missing field `turn`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "turn")) {
+        throw new globalThis.SyntaxError("missing field `turn`");
       }
       const dslF1 = dslDecodeT1(dslRec["turn"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "at_ms")) {
-        throw new SyntaxError("missing field `at_ms`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "at_ms")) {
+        throw new globalThis.SyntaxError("missing field `at_ms`");
       }
       const dslF2 = dslDecodeT2(dslRec["at_ms"]);
       return {
@@ -643,16 +655,16 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
       };
     }
     case "stop_requested": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "session_id")) {
-        throw new SyntaxError("missing field `session_id`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "session_id")) {
+        throw new globalThis.SyntaxError("missing field `session_id`");
       }
       const dslF0 = dslDecodeT0(dslRec["session_id"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "command_id")) {
-        throw new SyntaxError("missing field `command_id`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "command_id")) {
+        throw new globalThis.SyntaxError("missing field `command_id`");
       }
       const dslF1 = dslDecodeT0(dslRec["command_id"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "at_ms")) {
-        throw new SyntaxError("missing field `at_ms`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "at_ms")) {
+        throw new globalThis.SyntaxError("missing field `at_ms`");
       }
       const dslF2 = dslDecodeT2(dslRec["at_ms"]);
       return {
@@ -663,20 +675,20 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
       };
     }
     case "stop_confirmed": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "session_id")) {
-        throw new SyntaxError("missing field `session_id`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "session_id")) {
+        throw new globalThis.SyntaxError("missing field `session_id`");
       }
       const dslF0 = dslDecodeT0(dslRec["session_id"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "command_id")) {
-        throw new SyntaxError("missing field `command_id`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "command_id")) {
+        throw new globalThis.SyntaxError("missing field `command_id`");
       }
       const dslF1 = dslDecodeT0(dslRec["command_id"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "outcome")) {
-        throw new SyntaxError("missing field `outcome`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "outcome")) {
+        throw new globalThis.SyntaxError("missing field `outcome`");
       }
       const dslF2 = dslDecodeT3(dslRec["outcome"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "at_ms")) {
-        throw new SyntaxError("missing field `at_ms`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "at_ms")) {
+        throw new globalThis.SyntaxError("missing field `at_ms`");
       }
       const dslF3 = dslDecodeT2(dslRec["at_ms"]);
       return {
@@ -688,7 +700,7 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
       };
     }
     default: {
-      throw new SyntaxError("unknown event kind: " + dslKind);
+      throw new globalThis.SyntaxError("unknown event kind: " + dslKind);
     }
   }
 }

@@ -1063,3 +1063,372 @@ test("r9 synthetic P1 strict-tsc proof: state Set shadowing yields zero TS2315 a
     rmSync(art.dir, { recursive: true, force: true });
   }
 });
+
+// ── R10 final-fix synthetic proofs (PR #449 R10) ─────────────────────────
+
+// R10 P1 (the last Codex High on PR #449): the TS codegen emitted unqualified
+// intrinsic globals in BOTH type and value positions (`Record<string,
+// unknown>`, `Array<...>`, `Array.isArray`, `Object.keys`, `new Set`,
+// `Number.isSafeInteger`, `Symbol(...)`, `throw new SyntaxError`, ...). A
+// FoldSpec that declares a `state` or `enum` with one of those uppercase
+// names binds a module-scope declaration that shadows the intrinsic, so strict
+// tsc fails with TS2315 ("Type 'Record' is not generic") or TS2304. The
+// generator now reaches every intrinsic through `globalThis.`; the four specs
+// below are the exhaustive proof: each is compiled to REAL TypeScript via the
+// spawn-dsl binary and checked with the exact strict standalone tsc flags,
+// then exercised at runtime through the generated guard/parser/apply.
+
+const R10_SHADOW_RECORD_SPEC = `protocol ShadowRecord version 1 {
+  event recordProbe {
+    nums: List<Int>;
+    label: String;
+    n: Int;
+  }
+
+  state Record {
+    items: Option<List<Int>> = null;
+    label: String = "rec";
+    count: Int = 0;
+  }
+
+  fold on recordProbe {
+    set items = event.nums;
+    set label = event.label;
+    set count = event.n;
+  }
+}
+`;
+
+const R10_SHADOW_ARRAY_SPEC = `protocol ShadowArray version 1 {
+  event arrayProbe {
+    flags: List<Bool>;
+    nums: List<Int>;
+    name: String;
+  }
+
+  state Array {
+    flags: Option<List<Bool>> = null;
+    nums: Option<List<Int>> = null;
+    name: String = "arr";
+  }
+
+  fold on arrayProbe {
+    set flags = event.flags;
+    set nums = event.nums;
+    set name = event.name;
+  }
+}
+`;
+
+const R10_SHADOW_SWEEP_SPEC = `protocol ShadowSweep version 1 {
+  enum Error { Fail, Warn }
+  enum SyntaxError { BadJson }
+  enum RangeError { TooBig }
+  enum Number { One, Two }
+  enum String { Alpha, Beta }
+  enum JSON { Obj, Arr }
+  enum Symbol { Brand }
+  enum Set { Member }
+
+  event sweepProbe {
+    err: Error;
+    se: SyntaxError optional;
+    re: RangeError;
+    num: Number;
+    str: String;
+    js: JSON;
+    sym: Symbol;
+    set: Set;
+    ints: List<Int>;
+    bools: List<Bool>;
+    opts: Option<String>;
+    maybe: Int optional;
+    n: Int;
+  }
+
+  state Object {
+    lastErr: Option<Error> = null;
+    phase: String = "idle";
+    count: Int = 0;
+    flags: Option<List<Bool>> = null;
+  }
+
+  fold on sweepProbe {
+    set lastErr = event.err;
+    set phase = event.str;
+    set count = event.n;
+    set flags = event.bools;
+  }
+}
+`;
+
+const R10_SHADOW_ENUM_GENERICS_SPEC = `protocol ShadowEnumGenerics version 1 {
+  enum Record { Alpha, Beta }
+  enum Array { One, Two }
+
+  event enumProbe {
+    rec: Record;
+    arr: Array optional;
+    nums: List<Int>;
+    maybe: Option<Record>;
+  }
+
+  state EnumBoard {
+    current: Record = Record.Alpha;
+    picked: Option<Array> = null;
+    nums: Option<List<Int>> = null;
+  }
+
+  fold on enumProbe {
+    set current = event.rec;
+    set picked = event.arr;
+    set nums = event.nums;
+  }
+}
+`;
+
+/// R10 shared gate: the standalone strict tsc diagnostic stream must be empty
+/// (compileSyntheticTs already ran the same proof and would have thrown, but we
+/// re-run to assert the exact zero-diagnostic contract and name TS2315/2304),
+/// and every generic intrinsic that the spec could shadow must appear only in
+/// `globalThis.<Name><...>` form — never as a bare `<Name><...>` application.
+function assertR10CleanShadowArtifact(
+  art: SyntheticTsArtifact,
+  stem: string,
+  genericNames: readonly string[],
+): void {
+  const diagnostics = runStrictTscDiagnostics(art.tsPath);
+  assert.equal(
+    diagnostics.trim(),
+    "",
+    `R10 ${stem}: strict standalone tsc must report zero diagnostics:\n${diagnostics}`,
+  );
+  assert.doesNotMatch(
+    diagnostics,
+    /TS2315|TS2304|TS2552|TS2322/,
+    `R10 ${stem}: shadow/type diagnostics must be absent:\n${diagnostics}`,
+  );
+  for (const name of genericNames) {
+    assert.doesNotMatch(
+      art.source,
+      new RegExp(`(?:^|[^.\\w$])${name}<`),
+      `R10 ${stem}: bare generic ${name}<...> must be qualified via globalThis`,
+    );
+    assert.match(
+      art.source,
+      new RegExp(`globalThis\\.${name}<`),
+      `R10 ${stem}: expected globalThis.${name}<...> emission`,
+    );
+  }
+}
+
+test("r10 P1 (a): state Record with List<Int>/String fields compiles strict-clean and folds", async () => {
+  const art = await compileSyntheticTs(R10_SHADOW_RECORD_SPEC, "r10_shadow_record");
+  try {
+    assertR10CleanShadowArtifact(art, "shadow_record", ["Record", "Array", "Set"]);
+    // The shadowing state interface keeps its declared module-scope name ...
+    assert.ok(art.source.includes("export interface Record {"), "state Record interface emitted");
+    assert.ok(
+      art.source.includes('items: globalThis.Array<number> | null;'),
+      "List<Int> state field is globalThis.Array<number>",
+    );
+    // ... while every intrinsic reference is qualified, including the Symbol
+    // brand whose const must stay unannotated so const inference yields the
+    // `unique symbol` needed by the computed-key token wrapper.
+    assert.ok(
+      art.source.includes('const dslNumSym = globalThis.Symbol("dslExactNumber");'),
+      "exact-number Symbol brand is globalThis-qualified and unannotated",
+    );
+    assert.ok(
+      !art.source.includes("const dslNumSym: unique symbol = Symbol("),
+      "old unqualified annotated Symbol brand must be gone",
+    );
+    assert.ok(art.source.includes("globalThis.Object.create(null) as globalThis.Record<string, unknown>"));
+    assert.ok(art.source.includes("throw new globalThis.SyntaxError("));
+
+    const m = art.mod;
+    assert.deepEqual(m.defaultRecord(), { items: null, label: "rec", count: 0 });
+    const doc = { kind: "recordProbe", nums: [1, 2, 3], label: "hi", n: 5 };
+    assert.equal(m.isShadowRecordEvent(doc), true, "well-formed Record-shadow event passes guard");
+    const ev = m.parseShadowRecordEventJson(JSON.stringify(doc));
+    assert.deepEqual(ev, { kind: "recordProbe", nums: [1, 2, 3], label: "hi", n: 5 });
+    const state0 = m.defaultRecord();
+    const next = m.applyShadowRecordEvent(state0, ev);
+    assert.deepEqual(next, { items: [1, 2, 3], label: "hi", count: 5 });
+    assert.deepEqual(state0, { items: null, label: "rec", count: 0 }, "apply must be pure");
+    // The qualified safe-integer predicate still rejects out-of-range Ints.
+    assert.equal(
+      m.isShadowRecordEvent({ ...doc, n: Number.MAX_SAFE_INTEGER + 1 }),
+      false,
+      "unsafe integer rejected through globalThis.Number.isSafeInteger",
+    );
+    assert.equal(m.isShadowRecordEvent({ ...doc, nums: [1, "x"] }), false, "List<Int> element check");
+  } finally {
+    rmSync(art.dir, { recursive: true, force: true });
+  }
+});
+
+test("r10 P1 (b): state Array with List<Bool>/List<Int> fields compiles strict-clean and folds", async () => {
+  const art = await compileSyntheticTs(R10_SHADOW_ARRAY_SPEC, "r10_shadow_array");
+  try {
+    assertR10CleanShadowArtifact(art, "shadow_array", ["Record", "Array", "Set"]);
+    assert.ok(art.source.includes("export interface Array {"), "state Array interface emitted");
+    assert.ok(
+      art.source.includes("flags: globalThis.Array<boolean> | null;"),
+      "List<Bool> state field is globalThis.Array<boolean>",
+    );
+    assert.ok(
+      art.source.includes('globalThis.Array.isArray(rec["flags"])'),
+      "List<Bool> guard uses globalThis.Array.isArray",
+    );
+    assert.ok(
+      art.source.includes('globalThis.Array.isArray(rec["nums"])'),
+      "List<Int> guard uses globalThis.Array.isArray",
+    );
+    assert.ok(art.source.includes("function dslDecodeT") && art.source.includes(": globalThis.Array<"));
+
+    const m = art.mod;
+    assert.deepEqual(m.defaultArray(), { flags: null, nums: null, name: "arr" });
+    const doc = { kind: "arrayProbe", flags: [true, false], nums: [10, 20], name: "arr" };
+    assert.equal(m.isShadowArrayEvent(doc), true);
+    const ev = m.parseShadowArrayEventJson(JSON.stringify(doc));
+    assert.deepEqual(ev, doc);
+    const next = m.applyShadowArrayEvent(m.defaultArray(), ev);
+    assert.deepEqual(next, { flags: [true, false], nums: [10, 20], name: "arr" });
+    assert.equal(m.isShadowArrayEvent({ ...doc, flags: [true, "no"] }), false, "List<Bool> rejects strings");
+    assert.equal(m.isShadowArrayEvent({ ...doc, nums: [1.5] }), false, "List<Int> rejects non-integers");
+    assert.equal(m.isShadowArrayEvent({ ...doc, flags: "nope" }), false, "non-array List rejected");
+  } finally {
+    rmSync(art.dir, { recursive: true, force: true });
+  }
+});
+
+test("r10 P1 (c): state Object plus eight shadowing enums sweeps every intrinsic site", async () => {
+  const art = await compileSyntheticTs(R10_SHADOW_SWEEP_SPEC, "r10_shadow_sweep");
+  try {
+    assertR10CleanShadowArtifact(art, "shadow_sweep", ["Record", "Array", "Set"]);
+    // All eight uppercase enum shadows are declared as module-scope types ...
+    for (const decl of [
+      'export type Error = "fail" | "warn";',
+      'export type SyntaxError = "bad_json";',
+      'export type RangeError = "too_big";',
+      'export type Number = "one" | "two";',
+      'export type String = "alpha" | "beta";',
+      'export type JSON = "obj" | "arr";',
+      'export type Symbol = "brand";',
+      'export type Set = "member";',
+    ]) {
+      assert.ok(art.source.includes(decl), `shadow enum declaration emitted: ${decl}`);
+    }
+    assert.ok(art.source.includes("export interface Object {"), "state Object interface emitted");
+    // ... and the full value-position inventory is qualified as well.
+    for (const literal of [
+      "globalThis.Object.keys(",
+      "globalThis.Object.prototype.hasOwnProperty.call(",
+      "globalThis.Object.create(null)",
+      "new globalThis.Set<object>",
+      "new globalThis.Set<string>([",
+      "globalThis.Number.isInteger(",
+      "globalThis.Number.isSafeInteger(",
+      "globalThis.Number(dslDigits)",
+      "globalThis.String.fromCharCode(",
+      'globalThis.String(dslNode)',
+      'globalThis.Symbol("dslExactNumber")',
+      "globalThis.BigInt(",
+      "globalThis.parseInt(",
+      "throw new globalThis.SyntaxError(",
+      "throw new globalThis.TypeError(",
+      "throw new globalThis.RangeError(",
+    ]) {
+      assert.ok(art.source.includes(literal), `qualified intrinsic site emitted: ${literal}`);
+    }
+    // No unqualified constructor/function call for the shadowed value globals.
+    assert.doesNotMatch(art.source, /throw new SyntaxError\(/);
+    assert.doesNotMatch(art.source, /throw new TypeError\(/);
+    assert.doesNotMatch(art.source, /throw new RangeError\(/);
+    assert.doesNotMatch(art.source, /[^.]\bSymbol\("/);
+    assert.doesNotMatch(art.source, /[^.]\bBigInt\(/);
+
+    const m = art.mod;
+    assert.deepEqual(m.defaultObject(), { lastErr: null, phase: "idle", count: 0, flags: null });
+    const doc = {
+      kind: "sweepProbe",
+      err: "fail",
+      se: "bad_json",
+      re: "too_big",
+      num: "one",
+      str: "alpha",
+      js: "obj",
+      sym: "brand",
+      set: "member",
+      ints: [1, 2, 3],
+      bools: [true, false],
+      opts: "hello",
+      maybe: 7,
+      n: 42,
+    };
+    assert.equal(m.isShadowSweepEvent(doc), true, "full shadow-sweep event passes guard");
+    const ev = m.parseShadowSweepEventJson(JSON.stringify(doc));
+    assert.equal(ev.kind, "sweepProbe");
+    assert.deepEqual(ev.ints, [1, 2, 3]);
+    const next = m.applyShadowSweepEvent(m.defaultObject(), ev);
+    assert.deepEqual(
+      next,
+      { lastErr: "fail", phase: "alpha", count: 42, flags: [true, false] },
+      "all four fold assignments land with snake-cased enum wire values",
+    );
+    // Enum shadows are validated through their emitted *_VALUES sets and the
+    // qualified RangeError decoder path.
+    assert.equal(m.isShadowSweepEvent({ ...doc, err: "not_a_variant" }), false, "unknown Error variant rejected");
+    assert.equal(m.isShadowSweepEvent({ ...doc, set: "member" }), true, "known Set enum wire value accepted");
+    assert.throws(
+      () => m.parseShadowSweepEventJson(JSON.stringify({ ...doc, re: "nope" })),
+      /unknown RangeError variant: nope/,
+      "unknown RangeError enum variant throws the qualified globalThis.RangeError",
+    );
+  } finally {
+    rmSync(art.dir, { recursive: true, force: true });
+  }
+});
+
+test("r10 P1 (d): explicit enum Record/Array shadowing (type aliases) is strict-clean and decodes", async () => {
+  const art = await compileSyntheticTs(R10_SHADOW_ENUM_GENERICS_SPEC, "r10_shadow_enum_generics");
+  try {
+    assertR10CleanShadowArtifact(art, "shadow_enum_generics", ["Record", "Array", "Set"]);
+    // The explicit `enum Record` / `enum Array` declarations bind module-scope
+    // TYPE names that shadow the generic utility types in type space; the
+    // generated enum aliases/value sets are still emitted verbatim.
+    assert.ok(art.source.includes('export type Record = "alpha" | "beta";'));
+    assert.ok(art.source.includes('export type Array = "one" | "two";'));
+    assert.ok(art.source.includes('export const RECORD_VALUES: readonly string[] = ["alpha", "beta"];'));
+    assert.ok(art.source.includes('export const ARRAY_VALUES: readonly string[] = ["one", "two"];'));
+    // The enum-typed fields reference the local aliases bare (intended), while
+    // every generic intrinsic stays qualified.
+    assert.ok(art.source.includes("rec: Record;"));
+    assert.ok(art.source.includes("picked: Array | null;"));
+
+    const m = art.mod;
+    assert.deepEqual(m.defaultEnumBoard(), { current: "alpha", picked: null, nums: null });
+    const doc = {
+      kind: "enumProbe",
+      rec: "alpha",
+      arr: "one",
+      nums: [1, 2],
+      maybe: "beta",
+    };
+    assert.equal(m.isShadowEnumGenericsEvent(doc), true);
+    const ev = m.parseShadowEnumGenericsEventJson(JSON.stringify(doc));
+    assert.deepEqual(ev, doc);
+    const next = m.applyShadowEnumGenericsEvent(m.defaultEnumBoard(), ev);
+    assert.deepEqual(next, { current: "alpha", picked: "one", nums: [1, 2] });
+    assert.equal(m.isShadowEnumGenericsEvent({ ...doc, rec: "gamma" }), false, "unknown enum Record variant rejected");
+    assert.equal(m.isShadowEnumGenericsEvent({ ...doc, maybe: "gamma" }), false, "Option<Record> presence+enum check");
+    assert.throws(
+      () => m.parseShadowEnumGenericsEventJson(JSON.stringify({ ...doc, arr: "three" })),
+      /unknown Array variant: three/,
+      "unknown enum Array variant names the shadowed enum in the message",
+    );
+  } finally {
+    rmSync(art.dir, { recursive: true, force: true });
+  }
+});

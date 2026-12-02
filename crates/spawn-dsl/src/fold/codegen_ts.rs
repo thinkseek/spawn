@@ -353,15 +353,15 @@ export function {name}(a: unknown, b: unknown): boolean {{
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {{
     return false;
   }}
-  if (Array.isArray(a) || Array.isArray(b)) {{
-    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+  if (globalThis.Array.isArray(a) || globalThis.Array.isArray(b)) {{
+    return globalThis.Array.isArray(a) && globalThis.Array.isArray(b) && a.length === b.length &&
       a.every((item, i) => {name}(item, (b as unknown[])[i]));
   }}
-  const ra = a as Record<string, unknown>;
-  const rb = b as Record<string, unknown>;
-  const keys = Object.keys(ra);
-  return keys.length === Object.keys(rb).length &&
-    keys.every((k) => Object.prototype.hasOwnProperty.call(rb, k) && {name}(ra[k], rb[k]));
+  const ra = a as globalThis.Record<string, unknown>;
+  const rb = b as globalThis.Record<string, unknown>;
+  const keys = globalThis.Object.keys(ra);
+  return keys.length === globalThis.Object.keys(rb).length &&
+    keys.every((k) => globalThis.Object.prototype.hasOwnProperty.call(rb, k) && {name}(ra[k], rb[k]));
 }}
 "#
     );
@@ -410,6 +410,18 @@ function {ws}(dslV: unknown): dslV is string {{
 /// `globalThis.Set` so a spec declaring `state Set` / `enum Set` (a
 /// module-local type binding named `Set`) cannot shadow the generic intrinsic
 /// and trigger TS2315 ("Type 'Set' is not generic") in strict tsc.
+///
+/// R10 P1 (once-and-for-all intrinsic sweep): EVERY JS/TS intrinsic reference
+/// emitted anywhere in this artifact — in both type and value positions — is
+/// reached through `globalThis.` (`Record`, `Array`, `Object`, `Set`,
+/// `Number`, `String`, `BigInt`, `Symbol`, `SyntaxError`, `TypeError`,
+/// `RangeError`, `parseInt`, …). A FoldSpec may name its `state` or `enum`
+/// after ANY uppercase global (`Record`, `Array`, `Object`, `Error`,
+/// `Number`, `String`, `JSON`, `Symbol`, `Set`, …); the spec declarations
+/// bind module-scope type names (and `<ENUM>_VALUES` value consts), so an
+/// unqualified generic/constructor reference could resolve to the spec binding
+/// and fail strict tsc with TS2315/TS2304. Qualifying through `globalThis`
+/// makes the emitted artifact immune to every such name.
 /// R9 P2: `dslDepth` starts at 1 because the root event object itself counts
 /// as container depth 1, aligned with the strict text parser which increments
 /// depth on every opening brace or bracket entry and rejects at
@@ -421,7 +433,7 @@ function {wd}(dslRaw: unknown, dslDepth: number = 1, dslSeen?: globalThis.Set<ob
   const dslAncestors: globalThis.Set<object> = dslSeen ?? new globalThis.Set<object>();
   // String leaves are hygiene-checked but never count toward container depth.
   if (typeof dslRaw === "string") return {ws}(dslRaw);
-  if (Array.isArray(dslRaw)) {{
+  if (globalThis.Array.isArray(dslRaw)) {{
     // R9 P2: dslDepth is the container depth along this path (the root event
     // object is depth 1); the gate sits at container entry exactly like the
     // strict parser's per-container increment + `depth > 128` rejection.
@@ -439,8 +451,8 @@ function {wd}(dslRaw: unknown, dslDepth: number = 1, dslSeen?: globalThis.Set<ob
     if (dslAncestors.has(dslRaw)) return false;
     dslAncestors.add(dslRaw);
     try {{
-      const dslRec = dslRaw as Record<string, unknown>;
-      return Object.keys(dslRec).every((dslKey) =>
+      const dslRec = dslRaw as globalThis.Record<string, unknown>;
+      return globalThis.Object.keys(dslRec).every((dslKey) =>
         {ws}(dslKey) && {wd}(dslRec[dslKey], dslDepth + 1, dslAncestors));
     }} finally {{
       dslAncestors.delete(dslRaw);
@@ -490,7 +502,7 @@ fn emit_ts_validator(out: &mut String, spec: &ProtocolSpec, tn: &TsNames) {
     );
     let _ = writeln!(
         out,
-        "  if (!{wire_doc_ok}(raw)) return false;\n  if (typeof raw !== \"object\" || raw === null || Array.isArray(raw)) return false;\n  const rec = raw as Record<string, unknown>;\n  if (typeof rec[\"kind\"] !== \"string\" || !KNOWN_{upper_name}_KINDS.has(rec[\"kind\"])) return false;\n  switch (rec[\"kind\"]) {{",
+        "  if (!{wire_doc_ok}(raw)) return false;\n  if (typeof raw !== \"object\" || raw === null || globalThis.Array.isArray(raw)) return false;\n  const rec = raw as globalThis.Record<string, unknown>;\n  if (typeof rec[\"kind\"] !== \"string\" || !KNOWN_{upper_name}_KINDS.has(rec[\"kind\"])) return false;\n  switch (rec[\"kind\"]) {{",
         wire_doc_ok = tn.wire_doc_ok
     );
     for ev in &spec.events {
@@ -540,7 +552,7 @@ fn ts_field_check(f: &crate::fold::ast::FieldDecl, wire_string_ok: &str) -> Stri
         // Required `Option<T>`: the key must be an own property; its value
         // may be null or a valid inner value (undefined is rejected).
         format!(
-            "(Object.prototype.hasOwnProperty.call(rec, {:?}) && ({value} === null || {type_check}))",
+            "(globalThis.Object.prototype.hasOwnProperty.call(rec, {:?}) && ({value} === null || {type_check}))",
             f.name
         )
     } else {
@@ -564,7 +576,7 @@ fn ts_type_check(ty: &TypeExpr, value: &str, wire_string_ok: &str) -> String {
             // SQL numeric-first CASE perform. Fractional tokens (`1.5`) and
             // out-of-domain spellings (`9007199254740992.0` → 2^53) fail.
             format!(
-                "typeof {value} === \"number\" && Number.isInteger({value}) && Number.isSafeInteger({value})"
+                "typeof {value} === \"number\" && globalThis.Number.isInteger({value}) && globalThis.Number.isSafeInteger({value})"
             )
         }
         TypeExpr::Bool => format!("typeof {value} === \"boolean\""),
@@ -574,7 +586,7 @@ fn ts_type_check(ty: &TypeExpr, value: &str, wire_string_ok: &str) -> String {
         }
         TypeExpr::List(inner) => {
             let item_check = ts_type_check(inner, "item", wire_string_ok);
-            format!("Array.isArray({value}) && {value}.every((item) => {item_check})")
+            format!("globalThis.Array.isArray({value}) && {value}.every((item) => {item_check})")
         }
         TypeExpr::Option(inner) => {
             // Nested option: accept null/undefined or the inner type.
@@ -674,11 +686,11 @@ function @@PG_OK@@(dslToken: string): void {
   } else if (dslFirst >= "1" && dslFirst <= "9") {
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
   } else {
-    throw new SyntaxError("invalid JSON number token: " + dslToken);
+    throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken);
   }
   const dslIntLen = dslP - dslIntBegin;
   if (dslIntLen > 1 && dslToken[dslIntBegin] === "0") {
-    throw new SyntaxError("invalid JSON number token: " + dslToken + " (leading zero)");
+    throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (leading zero)");
   }
   let dslFracLen = 0;
   if (dslToken[dslP] === ".") {
@@ -687,7 +699,7 @@ function @@PG_OK@@(dslToken: string): void {
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
     dslFracLen = dslP - dslFracBegin;
     if (dslFracLen === 0) {
-      throw new SyntaxError("invalid JSON number token: " + dslToken + " (digits required after '.')");
+      throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (digits required after '.')");
     }
   }
   let dslExpMag = 0n;
@@ -705,26 +717,26 @@ function @@PG_OK@@(dslToken: string): void {
       // Saturate just above the admitted exponent cap so a million-digit
       // exponent cannot drive quadratic BigInt growth; scanning still advances.
       if (dslExpMag <= 1_073_741_823n) {
-        dslExpMag = dslExpMag * 10n + BigInt(dslToken.charCodeAt(dslP) - 48);
+        dslExpMag = dslExpMag * 10n + globalThis.BigInt(dslToken.charCodeAt(dslP) - 48);
         if (dslExpMag > 1_073_741_823n) dslExpMag = 1_073_741_824n;
       }
       dslP += 1;
     }
     if (dslP === dslExpBegin) {
-      throw new SyntaxError("invalid JSON number token: " + dslToken + " (exponent digits required)");
+      throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (exponent digits required)");
     }
   }
   if (dslP !== dslToken.length) {
-    throw new SyntaxError("invalid JSON number token: " + dslToken + " (trailing characters)");
+    throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (trailing characters)");
   }
   if (dslExpMag > 1_073_741_823n) {
-    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (exponent)");
+    throw new globalThis.SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (exponent)");
   }
   const dslExp = dslExpNeg ? -dslExpMag : dslExpMag;
-  const dslFracBig = BigInt(dslFracLen);
+  const dslFracBig = globalThis.BigInt(dslFracLen);
   const dslDscale = dslFracBig - dslExp > 0n ? dslFracBig - dslExp : 0n;
   if (dslDscale > 16_383n) {
-    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (scale)");
+    throw new globalThis.SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (scale)");
   }
   let dslAllZero = true;
   let dslLeadZeros = 0;
@@ -747,11 +759,11 @@ function @@PG_OK@@(dslToken: string): void {
     }
   }
   if (dslAllZero) return;
-  const dslPMsd = dslExp + BigInt(dslIntLen) - 1n - BigInt(dslLeadZeros);
+  const dslPMsd = dslExp + globalThis.BigInt(dslIntLen) - 1n - globalThis.BigInt(dslLeadZeros);
   // Euclidean floor division by 4 (matches Rust i128::div_euclid).
   const dslWeight = dslPMsd >= 0n ? dslPMsd / 4n : -((-dslPMsd + 3n) / 4n);
   if (dslWeight < -32_768n || dslWeight > 32_767n) {
-    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (weight)");
+    throw new globalThis.SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (weight)");
   }
 }
 "#;
@@ -780,7 +792,7 @@ function @@EXACT_INT@@(dslToken: string): number {
   } else if (dslToken[dslP] >= "1" && dslToken[dslP] <= "9") {
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
   } else {
-    throw new TypeError("invalid JSON number token: " + dslToken);
+    throw new globalThis.TypeError("invalid JSON number token: " + dslToken);
   }
   const dslIntLen = dslP - dslIntBegin;
   let dslFracLen = 0;
@@ -789,7 +801,7 @@ function @@EXACT_INT@@(dslToken: string): number {
     const dslFracBegin = dslP;
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
     dslFracLen = dslP - dslFracBegin;
-    if (dslFracLen === 0) throw new TypeError("invalid JSON number token: " + dslToken);
+    if (dslFracLen === 0) throw new globalThis.TypeError("invalid JSON number token: " + dslToken);
   }
   let dslExp = 0;
   if (dslToken[dslP] === "e" || dslToken[dslP] === "E") {
@@ -812,11 +824,11 @@ function @@EXACT_INT@@(dslToken: string): number {
       dslE = dslE * 10 + (dslToken.charCodeAt(dslP) - 48);
       dslP += 1;
     }
-    if (dslP === dslExpBegin) throw new TypeError("invalid JSON exponent: " + dslToken);
+    if (dslP === dslExpBegin) throw new globalThis.TypeError("invalid JSON exponent: " + dslToken);
     dslExp = dslExpNegative ? -dslE : dslE;
   }
   if (dslP !== dslToken.length) {
-    throw new TypeError("trailing characters in number token: " + dslToken);
+    throw new globalThis.TypeError("trailing characters in number token: " + dslToken);
   }
 
   let dslSig = dslToken.slice(dslIntBegin, dslIntBegin + dslIntLen);
@@ -835,20 +847,20 @@ function @@EXACT_INT@@(dslToken: string): number {
   }
   const dslRange = "[-9007199254740991, 9007199254740991]";
   if (dslScale < 0) {
-    throw new RangeError(
+    throw new globalThis.RangeError(
       "number token " + dslToken + " is fractional; safe-integer range is " + dslRange,
     );
   }
   if (dslScale > 16 || dslSig.length + dslScale > 16) {
-    throw new RangeError(
+    throw new globalThis.RangeError(
       "number token " + dslToken + " exceeds the safe-integer range " + dslRange,
     );
   }
   let dslDigits = dslSig;
   for (let dslK = 0; dslK < dslScale; dslK += 1) dslDigits += "0";
-  const dslValue = Number(dslDigits);
-  if (!Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
-    throw new RangeError(
+  const dslValue = globalThis.Number(dslDigits);
+  if (!globalThis.Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
+    throw new globalThis.RangeError(
       "number token " + dslToken + " outside the safe-integer range " + dslRange,
     );
   }
@@ -879,7 +891,7 @@ fn emit_ts_shape_decoders(out: &mut String, tn: &TsNames, shapes: &TsShapes) {
                     .expect("int family implies exact-int emitter");
                 let _ = writeln!(
                     out,
-                    "function {dec}(dslNode: unknown): number {{\n  if (typeof dslNode !== \"object\" || dslNode === null) {{\n    throw new TypeError(\"expected an exact JSON number token\");\n  }}\n  if (!({num_sym} in dslNode)) {{\n    throw new TypeError(\"expected an exact JSON number token\");\n  }}\n  return {exact}((dslNode as {num_token_ty})[{num_sym}]);\n}}",
+                    "function {dec}(dslNode: unknown): number {{\n  if (typeof dslNode !== \"object\" || dslNode === null) {{\n    throw new globalThis.TypeError(\"expected an exact JSON number token\");\n  }}\n  if (!({num_sym} in dslNode)) {{\n    throw new globalThis.TypeError(\"expected an exact JSON number token\");\n  }}\n  return {exact}((dslNode as {num_token_ty})[{num_sym}]);\n}}",
                     num_sym = tn.num_sym,
                     num_token_ty = tn.num_token_ty
                 );
@@ -887,20 +899,20 @@ fn emit_ts_shape_decoders(out: &mut String, tn: &TsNames, shapes: &TsShapes) {
             TypeExpr::String | TypeExpr::CommitId => {
                 let _ = writeln!(
                     out,
-                    "function {dec}(dslNode: unknown): string {{\n  if (typeof dslNode !== \"string\") throw new TypeError(\"expected a JSON string\");\n  return dslNode;\n}}"
+                    "function {dec}(dslNode: unknown): string {{\n  if (typeof dslNode !== \"string\") throw new globalThis.TypeError(\"expected a JSON string\");\n  return dslNode;\n}}"
                 );
             }
             TypeExpr::Bool => {
                 let _ = writeln!(
                     out,
-                    "function {dec}(dslNode: unknown): boolean {{\n  if (typeof dslNode !== \"boolean\") throw new TypeError(\"expected a JSON boolean\");\n  return dslNode;\n}}"
+                    "function {dec}(dslNode: unknown): boolean {{\n  if (typeof dslNode !== \"boolean\") throw new globalThis.TypeError(\"expected a JSON boolean\");\n  return dslNode;\n}}"
                 );
             }
             TypeExpr::Named(name) => {
                 let values = enum_values_const(name);
                 let _ = writeln!(
                     out,
-                    "function {dec}(dslNode: unknown): {name} {{\n  if (typeof dslNode !== \"string\" || !{values}.includes(dslNode)) {{\n    throw new RangeError(\"unknown {name} variant: \" + String(dslNode));\n  }}\n  return dslNode as {name};\n}}"
+                    "function {dec}(dslNode: unknown): {name} {{\n  if (typeof dslNode !== \"string\" || !{values}.includes(dslNode)) {{\n    throw new globalThis.RangeError(\"unknown {name} variant: \" + globalThis.String(dslNode));\n  }}\n  return dslNode as {name};\n}}"
                 );
             }
             TypeExpr::Option(inner) => {
@@ -916,7 +928,7 @@ fn emit_ts_shape_decoders(out: &mut String, tn: &TsNames, shapes: &TsShapes) {
                 let inner_ts = ts_type(inner);
                 let _ = writeln!(
                     out,
-                    "function {dec}(dslNode: unknown): Array<{inner_ts}> {{\n  if (!Array.isArray(dslNode)) throw new TypeError(\"expected a JSON array\");\n  return dslNode.map((dslItem) => {child}(dslItem));\n}}"
+                    "function {dec}(dslNode: unknown): globalThis.Array<{inner_ts}> {{\n  if (!globalThis.Array.isArray(dslNode)) throw new globalThis.TypeError(\"expected a JSON array\");\n  return dslNode.map((dslItem) => {child}(dslItem));\n}}"
                 );
             }
         }
@@ -937,9 +949,13 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
     let proto = &spec.name;
     // Module-level number-token brand and wrapper type (allocated names so a
     // spec declaring `DslNumToken` cannot collide with the parser token type).
+    // R10: the brand constructor is reached through `globalThis.Symbol` so a
+    // spec declaring `enum Symbol` cannot shadow it in value space; the
+    // `const` without an explicit annotation infers `unique symbol` from the
+    // Symbol call, which is required for the computed key in the wrapper type.
     let _ = writeln!(
         out,
-        "const {num_sym}: unique symbol = Symbol(\"dslExactNumber\");\ntype {num_token_ty} = {{ readonly [{num_sym}]: string }};\n",
+        "const {num_sym} = globalThis.Symbol(\"dslExactNumber\");\ntype {num_token_ty} = {{ readonly [{num_sym}]: string }};\n",
         num_sym = tn.num_sym,
         num_token_ty = tn.num_token_ty
     );
@@ -957,7 +973,7 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
   let @@DEPTH@@ = 0;
 
   function @@FAIL@@(dslMessage: string): never {
-    throw new SyntaxError(
+    throw new globalThis.SyntaxError(
       "FoldSpec JSON parse: " + dslMessage + " (position " + @@POS@@ + ")",
     );
   }
@@ -1020,7 +1036,7 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
         } else if (dslEsc === "u") {
           const dslHex = @@SRC@@.slice(@@POS@@ + 1, @@POS@@ + 5);
           if (!/^[0-9a-fA-F]{4}$/.test(dslHex)) @@FAIL@@("bad unicode escape");
-          const dslCode = parseInt(dslHex, 16);
+          const dslCode = globalThis.parseInt(dslHex, 16);
           if (dslCode >= 0xd800 && dslCode <= 0xdbff) {
             // R7 P1 #2: a high surrogate escape must be immediately
             // followed by a paired low surrogate escape \uDC00-\uDFFF.
@@ -1032,18 +1048,18 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
             }
             const dslLowHex = @@SRC@@.slice(@@POS@@ + 7, @@POS@@ + 11);
             if (!/^[0-9a-fA-F]{4}$/.test(dslLowHex)) @@FAIL@@("bad unicode escape");
-            const dslLow = parseInt(dslLowHex, 16);
+            const dslLow = globalThis.parseInt(dslLowHex, 16);
             if (dslLow < 0xdc00 || dslLow > 0xdfff) {
               @@FAIL@@("unpaired high surrogate escape");
             }
-            dslOut += String.fromCharCode(dslCode, dslLow);
+            dslOut += globalThis.String.fromCharCode(dslCode, dslLow);
             @@POS@@ += 11;
           } else if (dslCode >= 0xdc00 && dslCode <= 0xdfff) {
             @@FAIL@@("unpaired low surrogate escape");
           } else if (dslCode === 0x0000) {
             @@FAIL@@("NUL character in JSON string literal");
           } else {
-            dslOut += String.fromCharCode(dslCode);
+            dslOut += globalThis.String.fromCharCode(dslCode);
             @@POS@@ += 5;
           }
         } else {
@@ -1092,7 +1108,7 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
     @@POS@@ += 1;
     @@DEPTH@@ += 1;
     if (@@DEPTH@@ > 128) {
-      throw new SyntaxError("JSON nesting depth exceeded (max 128) at position " + @@POS@@);
+      throw new globalThis.SyntaxError("JSON nesting depth exceeded (max 128) at position " + @@POS@@);
     }
     const dslArr: unknown[] = [];
     @@SKIP_WS@@();
@@ -1116,13 +1132,13 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
     }
   }
 
-  function @@PARSE_OBJECT@@(): Record<string, unknown> {
+  function @@PARSE_OBJECT@@(): globalThis.Record<string, unknown> {
     @@POS@@ += 1;
     @@DEPTH@@ += 1;
     if (@@DEPTH@@ > 128) {
-      throw new SyntaxError("JSON nesting depth exceeded (max 128) at position " + @@POS@@);
+      throw new globalThis.SyntaxError("JSON nesting depth exceeded (max 128) at position " + @@POS@@);
     }
-    const dslObj = Object.create(null) as Record<string, unknown>;
+    const dslObj = globalThis.Object.create(null) as globalThis.Record<string, unknown>;
     @@SKIP_WS@@();
     if (@@SRC@@[@@POS@@] === "}") {
       @@POS@@ += 1;
@@ -1176,10 +1192,10 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
   const dslRoot = @@PARSE_VALUE@@();
   @@SKIP_WS@@();
   if (@@POS@@ !== @@SRC@@.length) @@FAIL@@("trailing characters after JSON value");
-  if (typeof dslRoot !== "object" || dslRoot === null || Array.isArray(dslRoot)) {
-    throw new SyntaxError("FoldSpec event JSON root must be a plain object");
+  if (typeof dslRoot !== "object" || dslRoot === null || globalThis.Array.isArray(dslRoot)) {
+    throw new globalThis.SyntaxError("FoldSpec event JSON root must be a plain object");
   }
-  const dslRec = dslRoot as Record<string, unknown>;
+  const dslRec = dslRoot as globalThis.Record<string, unknown>;
 "#
     .replace("@@POS@@", &tn.pos)
     .replace("@@SRC@@", &tn.src)
@@ -1199,7 +1215,7 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
 
     let _ = writeln!(
         out,
-        "  if (!Object.prototype.hasOwnProperty.call(dslRec, \"kind\") || typeof dslRec[\"kind\"] !== \"string\") {{\n    throw new SyntaxError(\"missing string `kind` field\");\n  }}\n  const dslKind: string = dslRec[\"kind\"];\n  switch (dslKind) {{"
+        "  if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, \"kind\") || typeof dslRec[\"kind\"] !== \"string\") {{\n    throw new globalThis.SyntaxError(\"missing string `kind` field\");\n  }}\n  const dslKind: string = dslRec[\"kind\"];\n  switch (dslKind) {{"
     );
     for ev in &spec.events {
         let _ = writeln!(out, "    case {:?}: {{", ev.name);
@@ -1213,12 +1229,12 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
                 let field_ts = ts_type(&shape);
                 let _ = writeln!(
                     out,
-                    "      const dslF{fi}: {field_ts} | undefined = Object.prototype.hasOwnProperty.call(dslRec, {wire_q})\n        ? {dec}(dslRec[{wire_q}])\n        : undefined;"
+                    "      const dslF{fi}: {field_ts} | undefined = globalThis.Object.prototype.hasOwnProperty.call(dslRec, {wire_q})\n        ? {dec}(dslRec[{wire_q}])\n        : undefined;"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "      if (!Object.prototype.hasOwnProperty.call(dslRec, {wire_q})) {{\n        throw new SyntaxError(\"missing field `{wire}`\");\n      }}\n      const dslF{fi} = {dec}(dslRec[{wire_q}]);"
+                    "      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, {wire_q})) {{\n        throw new globalThis.SyntaxError(\"missing field `{wire}`\");\n      }}\n      const dslF{fi} = {dec}(dslRec[{wire_q}]);"
                 );
             }
         }
@@ -1233,7 +1249,7 @@ fn emit_ts_parse_json(out: &mut String, spec: &ProtocolSpec, tn: &TsNames, shape
     }
     let _ = writeln!(
         out,
-        "    default: {{\n      throw new SyntaxError(\"unknown event kind: \" + dslKind);\n    }}\n  }}\n}}"
+        "    default: {{\n      throw new globalThis.SyntaxError(\"unknown event kind: \" + dslKind);\n    }}\n  }}\n}}"
     );
 }
 
@@ -1380,7 +1396,10 @@ fn ts_type(ty: &TypeExpr) -> String {
         TypeExpr::Int | TypeExpr::TimestampMs => "number".to_string(),
         TypeExpr::Bool => "boolean".to_string(),
         TypeExpr::Option(inner) => format!("{} | null", ts_type(inner)),
-        TypeExpr::List(inner) => format!("Array<{}>", ts_type(inner)),
+        // R10: qualify the generic through `globalThis` so a spec declaring
+        // `state Array` / `enum Array` (a module-local non-generic type binding
+        // named `Array`) cannot shadow the intrinsic and trip TS2315.
+        TypeExpr::List(inner) => format!("globalThis.Array<{}>", ts_type(inner)),
         TypeExpr::Named(name) => name.clone(),
     }
 }

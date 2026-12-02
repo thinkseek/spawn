@@ -3,17 +3,17 @@ export type WirePhase = "idle" | "working" | "done";
 export const WIRE_PHASE_VALUES: readonly string[] = ["idle", "working", "done"];
 
 export type R1WireEdgeEvent =
-  | { kind: "workStarted"; taskId: number; workLabel: string; altLabel: string | null; note?: string | null; tags: Array<string> }
-  | { kind: "retagged"; tags: Array<string> }
+  | { kind: "workStarted"; taskId: number; workLabel: string; altLabel: string | null; note?: string | null; tags: globalThis.Array<string> }
+  | { kind: "retagged"; tags: globalThis.Array<string> }
   | { kind: "noteSeen"; note?: string | null }
   | { kind: "relabel"; newLabel: string }
   | { kind: "clearLabel" }
   | { kind: "prevProbe"; prev: string; taskId: number }
-  | { kind: "intListProbe"; nums: Array<number>; when_ms: number; maybe_ms: number | null; maybe_count: number | null; maybe_extra?: number | null; stamps: Array<number> }
-  | { kind: "optListProbe"; maybe_nums: Array<number> | null }
+  | { kind: "intListProbe"; nums: globalThis.Array<number>; when_ms: number; maybe_ms: number | null; maybe_count: number | null; maybe_extra?: number | null; stamps: globalThis.Array<number> }
+  | { kind: "optListProbe"; maybe_nums: globalThis.Array<number> | null }
   | { kind: "keywordProbe"; self: number; gen: string }
-  | { kind: "nestedProbe"; grid: Array<Array<number>>; opt_elems: Array<number | null>; phases: Array<WirePhase> }
-  | { kind: "unfoldedProbe"; task_id: number; grid: Array<Array<number>>; maybe: number | null };
+  | { kind: "nestedProbe"; grid: globalThis.Array<globalThis.Array<number>>; opt_elems: globalThis.Array<number | null>; phases: globalThis.Array<WirePhase> }
+  | { kind: "unfoldedProbe"; task_id: number; grid: globalThis.Array<globalThis.Array<number>>; maybe: number | null };
 
 export interface WireBoard {
   phase: WirePhase;
@@ -23,15 +23,15 @@ export interface WireBoard {
   p_count: number;
   count: number;
   order: number;
-  tag_list: Array<string> | null;
+  tag_list: globalThis.Array<string> | null;
   dollar_probe: string;
   taskIdMirror: number;
   optional_str: string | null;
   required_str: string;
   prev_echo: string;
   last_ms: number;
-  num_list: Array<number> | null;
-  stamp_list: Array<number> | null;
+  num_list: globalThis.Array<number> | null;
+  stamp_list: globalThis.Array<number> | null;
   maybe_ms_state: number | null;
   opt_count: number | null;
 }
@@ -88,6 +88,18 @@ function wireStringOk(dslV: unknown): dslV is string {
 /// `globalThis.Set` so a spec declaring `state Set` / `enum Set` (a
 /// module-local type binding named `Set`) cannot shadow the generic intrinsic
 /// and trigger TS2315 ("Type 'Set' is not generic") in strict tsc.
+///
+/// R10 P1 (once-and-for-all intrinsic sweep): EVERY JS/TS intrinsic reference
+/// emitted anywhere in this artifact — in both type and value positions — is
+/// reached through `globalThis.` (`Record`, `Array`, `Object`, `Set`,
+/// `Number`, `String`, `BigInt`, `Symbol`, `SyntaxError`, `TypeError`,
+/// `RangeError`, `parseInt`, …). A FoldSpec may name its `state` or `enum`
+/// after ANY uppercase global (`Record`, `Array`, `Object`, `Error`,
+/// `Number`, `String`, `JSON`, `Symbol`, `Set`, …); the spec declarations
+/// bind module-scope type names (and `<ENUM>_VALUES` value consts), so an
+/// unqualified generic/constructor reference could resolve to the spec binding
+/// and fail strict tsc with TS2315/TS2304. Qualifying through `globalThis`
+/// makes the emitted artifact immune to every such name.
 /// R9 P2: `dslDepth` starts at 1 because the root event object itself counts
 /// as container depth 1, aligned with the strict text parser which increments
 /// depth on every opening brace or bracket entry and rejects at
@@ -99,7 +111,7 @@ function wireDocOk(dslRaw: unknown, dslDepth: number = 1, dslSeen?: globalThis.S
   const dslAncestors: globalThis.Set<object> = dslSeen ?? new globalThis.Set<object>();
   // String leaves are hygiene-checked but never count toward container depth.
   if (typeof dslRaw === "string") return wireStringOk(dslRaw);
-  if (Array.isArray(dslRaw)) {
+  if (globalThis.Array.isArray(dslRaw)) {
     // R9 P2: dslDepth is the container depth along this path (the root event
     // object is depth 1); the gate sits at container entry exactly like the
     // strict parser's per-container increment + `depth > 128` rejection.
@@ -117,8 +129,8 @@ function wireDocOk(dslRaw: unknown, dslDepth: number = 1, dslSeen?: globalThis.S
     if (dslAncestors.has(dslRaw)) return false;
     dslAncestors.add(dslRaw);
     try {
-      const dslRec = dslRaw as Record<string, unknown>;
-      return Object.keys(dslRec).every((dslKey) =>
+      const dslRec = dslRaw as globalThis.Record<string, unknown>;
+      return globalThis.Object.keys(dslRec).every((dslKey) =>
         wireStringOk(dslKey) && wireDocOk(dslRec[dslKey], dslDepth + 1, dslAncestors));
     } finally {
       dslAncestors.delete(dslRaw);
@@ -132,22 +144,22 @@ const KNOWN_R1_WIRE_EDGE_KINDS = new globalThis.Set<string>(["workStarted", "ret
 
 export function isR1WireEdgeEvent(raw: unknown): raw is R1WireEdgeEvent {
   if (!wireDocOk(raw)) return false;
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
-  const rec = raw as Record<string, unknown>;
+  if (typeof raw !== "object" || raw === null || globalThis.Array.isArray(raw)) return false;
+  const rec = raw as globalThis.Record<string, unknown>;
   if (typeof rec["kind"] !== "string" || !KNOWN_R1_WIRE_EDGE_KINDS.has(rec["kind"])) return false;
   switch (rec["kind"]) {
     case "workStarted": {
       return (
-        typeof rec["taskId"] === "number" && Number.isInteger(rec["taskId"]) && Number.isSafeInteger(rec["taskId"]) &&
+        typeof rec["taskId"] === "number" && globalThis.Number.isInteger(rec["taskId"]) && globalThis.Number.isSafeInteger(rec["taskId"]) &&
         wireStringOk(rec["workLabel"]) &&
-        (Object.prototype.hasOwnProperty.call(rec, "altLabel") && (rec["altLabel"] === null || wireStringOk(rec["altLabel"]))) &&
+        (globalThis.Object.prototype.hasOwnProperty.call(rec, "altLabel") && (rec["altLabel"] === null || wireStringOk(rec["altLabel"]))) &&
         (rec["note"] === undefined || rec["note"] === null || wireStringOk(rec["note"])) &&
-        Array.isArray(rec["tags"]) && rec["tags"].every((item) => wireStringOk(item))
+        globalThis.Array.isArray(rec["tags"]) && rec["tags"].every((item) => wireStringOk(item))
       );
     }
     case "retagged": {
       return (
-        Array.isArray(rec["tags"]) && rec["tags"].every((item) => wireStringOk(item))
+        globalThis.Array.isArray(rec["tags"]) && rec["tags"].every((item) => wireStringOk(item))
       );
     }
     case "noteSeen": {
@@ -166,42 +178,42 @@ export function isR1WireEdgeEvent(raw: unknown): raw is R1WireEdgeEvent {
     case "prevProbe": {
       return (
         wireStringOk(rec["prev"]) &&
-        typeof rec["taskId"] === "number" && Number.isInteger(rec["taskId"]) && Number.isSafeInteger(rec["taskId"])
+        typeof rec["taskId"] === "number" && globalThis.Number.isInteger(rec["taskId"]) && globalThis.Number.isSafeInteger(rec["taskId"])
       );
     }
     case "intListProbe": {
       return (
-        Array.isArray(rec["nums"]) && rec["nums"].every((item) => typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item)) &&
-        typeof rec["when_ms"] === "number" && Number.isInteger(rec["when_ms"]) && Number.isSafeInteger(rec["when_ms"]) &&
-        (Object.prototype.hasOwnProperty.call(rec, "maybe_ms") && (rec["maybe_ms"] === null || typeof rec["maybe_ms"] === "number" && Number.isInteger(rec["maybe_ms"]) && Number.isSafeInteger(rec["maybe_ms"]))) &&
-        (Object.prototype.hasOwnProperty.call(rec, "maybe_count") && (rec["maybe_count"] === null || typeof rec["maybe_count"] === "number" && Number.isInteger(rec["maybe_count"]) && Number.isSafeInteger(rec["maybe_count"]))) &&
-        (rec["maybe_extra"] === undefined || rec["maybe_extra"] === null || typeof rec["maybe_extra"] === "number" && Number.isInteger(rec["maybe_extra"]) && Number.isSafeInteger(rec["maybe_extra"])) &&
-        Array.isArray(rec["stamps"]) && rec["stamps"].every((item) => typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item))
+        globalThis.Array.isArray(rec["nums"]) && rec["nums"].every((item) => typeof item === "number" && globalThis.Number.isInteger(item) && globalThis.Number.isSafeInteger(item)) &&
+        typeof rec["when_ms"] === "number" && globalThis.Number.isInteger(rec["when_ms"]) && globalThis.Number.isSafeInteger(rec["when_ms"]) &&
+        (globalThis.Object.prototype.hasOwnProperty.call(rec, "maybe_ms") && (rec["maybe_ms"] === null || typeof rec["maybe_ms"] === "number" && globalThis.Number.isInteger(rec["maybe_ms"]) && globalThis.Number.isSafeInteger(rec["maybe_ms"]))) &&
+        (globalThis.Object.prototype.hasOwnProperty.call(rec, "maybe_count") && (rec["maybe_count"] === null || typeof rec["maybe_count"] === "number" && globalThis.Number.isInteger(rec["maybe_count"]) && globalThis.Number.isSafeInteger(rec["maybe_count"]))) &&
+        (rec["maybe_extra"] === undefined || rec["maybe_extra"] === null || typeof rec["maybe_extra"] === "number" && globalThis.Number.isInteger(rec["maybe_extra"]) && globalThis.Number.isSafeInteger(rec["maybe_extra"])) &&
+        globalThis.Array.isArray(rec["stamps"]) && rec["stamps"].every((item) => typeof item === "number" && globalThis.Number.isInteger(item) && globalThis.Number.isSafeInteger(item))
       );
     }
     case "optListProbe": {
       return (
-        (Object.prototype.hasOwnProperty.call(rec, "maybe_nums") && (rec["maybe_nums"] === null || Array.isArray(rec["maybe_nums"]) && rec["maybe_nums"].every((item) => typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item))))
+        (globalThis.Object.prototype.hasOwnProperty.call(rec, "maybe_nums") && (rec["maybe_nums"] === null || globalThis.Array.isArray(rec["maybe_nums"]) && rec["maybe_nums"].every((item) => typeof item === "number" && globalThis.Number.isInteger(item) && globalThis.Number.isSafeInteger(item))))
       );
     }
     case "keywordProbe": {
       return (
-        typeof rec["self"] === "number" && Number.isInteger(rec["self"]) && Number.isSafeInteger(rec["self"]) &&
+        typeof rec["self"] === "number" && globalThis.Number.isInteger(rec["self"]) && globalThis.Number.isSafeInteger(rec["self"]) &&
         wireStringOk(rec["gen"])
       );
     }
     case "nestedProbe": {
       return (
-        Array.isArray(rec["grid"]) && rec["grid"].every((item) => Array.isArray(item) && item.every((item) => typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item))) &&
-        Array.isArray(rec["opt_elems"]) && rec["opt_elems"].every((item) => (item === null || item === undefined || typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item))) &&
-        Array.isArray(rec["phases"]) && rec["phases"].every((item) => typeof item === "string" && WIRE_PHASE_VALUES.includes(item))
+        globalThis.Array.isArray(rec["grid"]) && rec["grid"].every((item) => globalThis.Array.isArray(item) && item.every((item) => typeof item === "number" && globalThis.Number.isInteger(item) && globalThis.Number.isSafeInteger(item))) &&
+        globalThis.Array.isArray(rec["opt_elems"]) && rec["opt_elems"].every((item) => (item === null || item === undefined || typeof item === "number" && globalThis.Number.isInteger(item) && globalThis.Number.isSafeInteger(item))) &&
+        globalThis.Array.isArray(rec["phases"]) && rec["phases"].every((item) => typeof item === "string" && WIRE_PHASE_VALUES.includes(item))
       );
     }
     case "unfoldedProbe": {
       return (
-        typeof rec["task_id"] === "number" && Number.isInteger(rec["task_id"]) && Number.isSafeInteger(rec["task_id"]) &&
-        Array.isArray(rec["grid"]) && rec["grid"].every((item) => Array.isArray(item) && item.every((item) => typeof item === "number" && Number.isInteger(item) && Number.isSafeInteger(item))) &&
-        (Object.prototype.hasOwnProperty.call(rec, "maybe") && (rec["maybe"] === null || typeof rec["maybe"] === "number" && Number.isInteger(rec["maybe"]) && Number.isSafeInteger(rec["maybe"])))
+        typeof rec["task_id"] === "number" && globalThis.Number.isInteger(rec["task_id"]) && globalThis.Number.isSafeInteger(rec["task_id"]) &&
+        globalThis.Array.isArray(rec["grid"]) && rec["grid"].every((item) => globalThis.Array.isArray(item) && item.every((item) => typeof item === "number" && globalThis.Number.isInteger(item) && globalThis.Number.isSafeInteger(item))) &&
+        (globalThis.Object.prototype.hasOwnProperty.call(rec, "maybe") && (rec["maybe"] === null || typeof rec["maybe"] === "number" && globalThis.Number.isInteger(rec["maybe"]) && globalThis.Number.isSafeInteger(rec["maybe"])))
       );
     }
     default:
@@ -209,7 +221,7 @@ export function isR1WireEdgeEvent(raw: unknown): raw is R1WireEdgeEvent {
   }
 }
 
-const dslNumSym: unique symbol = Symbol("dslExactNumber");
+const dslNumSym = globalThis.Symbol("dslExactNumber");
 type DslNumToken = { readonly [dslNumSym]: string };
 
 /// R7 PG17 numeric admission predicate (BigInt mirror of the Rust
@@ -225,11 +237,11 @@ function dslPgNumberOk(dslToken: string): void {
   } else if (dslFirst >= "1" && dslFirst <= "9") {
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
   } else {
-    throw new SyntaxError("invalid JSON number token: " + dslToken);
+    throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken);
   }
   const dslIntLen = dslP - dslIntBegin;
   if (dslIntLen > 1 && dslToken[dslIntBegin] === "0") {
-    throw new SyntaxError("invalid JSON number token: " + dslToken + " (leading zero)");
+    throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (leading zero)");
   }
   let dslFracLen = 0;
   if (dslToken[dslP] === ".") {
@@ -238,7 +250,7 @@ function dslPgNumberOk(dslToken: string): void {
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
     dslFracLen = dslP - dslFracBegin;
     if (dslFracLen === 0) {
-      throw new SyntaxError("invalid JSON number token: " + dslToken + " (digits required after '.')");
+      throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (digits required after '.')");
     }
   }
   let dslExpMag = 0n;
@@ -256,26 +268,26 @@ function dslPgNumberOk(dslToken: string): void {
       // Saturate just above the admitted exponent cap so a million-digit
       // exponent cannot drive quadratic BigInt growth; scanning still advances.
       if (dslExpMag <= 1_073_741_823n) {
-        dslExpMag = dslExpMag * 10n + BigInt(dslToken.charCodeAt(dslP) - 48);
+        dslExpMag = dslExpMag * 10n + globalThis.BigInt(dslToken.charCodeAt(dslP) - 48);
         if (dslExpMag > 1_073_741_823n) dslExpMag = 1_073_741_824n;
       }
       dslP += 1;
     }
     if (dslP === dslExpBegin) {
-      throw new SyntaxError("invalid JSON number token: " + dslToken + " (exponent digits required)");
+      throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (exponent digits required)");
     }
   }
   if (dslP !== dslToken.length) {
-    throw new SyntaxError("invalid JSON number token: " + dslToken + " (trailing characters)");
+    throw new globalThis.SyntaxError("invalid JSON number token: " + dslToken + " (trailing characters)");
   }
   if (dslExpMag > 1_073_741_823n) {
-    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (exponent)");
+    throw new globalThis.SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (exponent)");
   }
   const dslExp = dslExpNeg ? -dslExpMag : dslExpMag;
-  const dslFracBig = BigInt(dslFracLen);
+  const dslFracBig = globalThis.BigInt(dslFracLen);
   const dslDscale = dslFracBig - dslExp > 0n ? dslFracBig - dslExp : 0n;
   if (dslDscale > 16_383n) {
-    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (scale)");
+    throw new globalThis.SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (scale)");
   }
   let dslAllZero = true;
   let dslLeadZeros = 0;
@@ -298,11 +310,11 @@ function dslPgNumberOk(dslToken: string): void {
     }
   }
   if (dslAllZero) return;
-  const dslPMsd = dslExp + BigInt(dslIntLen) - 1n - BigInt(dslLeadZeros);
+  const dslPMsd = dslExp + globalThis.BigInt(dslIntLen) - 1n - globalThis.BigInt(dslLeadZeros);
   // Euclidean floor division by 4 (matches Rust i128::div_euclid).
   const dslWeight = dslPMsd >= 0n ? dslPMsd / 4n : -((-dslPMsd + 3n) / 4n);
   if (dslWeight < -32_768n || dslWeight > 32_767n) {
-    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (weight)");
+    throw new globalThis.SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (weight)");
   }
 }
 
@@ -322,7 +334,7 @@ function dslExactInt(dslToken: string): number {
   } else if (dslToken[dslP] >= "1" && dslToken[dslP] <= "9") {
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
   } else {
-    throw new TypeError("invalid JSON number token: " + dslToken);
+    throw new globalThis.TypeError("invalid JSON number token: " + dslToken);
   }
   const dslIntLen = dslP - dslIntBegin;
   let dslFracLen = 0;
@@ -331,7 +343,7 @@ function dslExactInt(dslToken: string): number {
     const dslFracBegin = dslP;
     while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
     dslFracLen = dslP - dslFracBegin;
-    if (dslFracLen === 0) throw new TypeError("invalid JSON number token: " + dslToken);
+    if (dslFracLen === 0) throw new globalThis.TypeError("invalid JSON number token: " + dslToken);
   }
   let dslExp = 0;
   if (dslToken[dslP] === "e" || dslToken[dslP] === "E") {
@@ -354,11 +366,11 @@ function dslExactInt(dslToken: string): number {
       dslE = dslE * 10 + (dslToken.charCodeAt(dslP) - 48);
       dslP += 1;
     }
-    if (dslP === dslExpBegin) throw new TypeError("invalid JSON exponent: " + dslToken);
+    if (dslP === dslExpBegin) throw new globalThis.TypeError("invalid JSON exponent: " + dslToken);
     dslExp = dslExpNegative ? -dslE : dslE;
   }
   if (dslP !== dslToken.length) {
-    throw new TypeError("trailing characters in number token: " + dslToken);
+    throw new globalThis.TypeError("trailing characters in number token: " + dslToken);
   }
 
   let dslSig = dslToken.slice(dslIntBegin, dslIntBegin + dslIntLen);
@@ -377,20 +389,20 @@ function dslExactInt(dslToken: string): number {
   }
   const dslRange = "[-9007199254740991, 9007199254740991]";
   if (dslScale < 0) {
-    throw new RangeError(
+    throw new globalThis.RangeError(
       "number token " + dslToken + " is fractional; safe-integer range is " + dslRange,
     );
   }
   if (dslScale > 16 || dslSig.length + dslScale > 16) {
-    throw new RangeError(
+    throw new globalThis.RangeError(
       "number token " + dslToken + " exceeds the safe-integer range " + dslRange,
     );
   }
   let dslDigits = dslSig;
   for (let dslK = 0; dslK < dslScale; dslK += 1) dslDigits += "0";
-  const dslValue = Number(dslDigits);
-  if (!Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
-    throw new RangeError(
+  const dslValue = globalThis.Number(dslDigits);
+  if (!globalThis.Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
+    throw new globalThis.RangeError(
       "number token " + dslToken + " outside the safe-integer range " + dslRange,
     );
   }
@@ -399,16 +411,16 @@ function dslExactInt(dslToken: string): number {
 
 function dslDecodeT0(dslNode: unknown): number {
   if (typeof dslNode !== "object" || dslNode === null) {
-    throw new TypeError("expected an exact JSON number token");
+    throw new globalThis.TypeError("expected an exact JSON number token");
   }
   if (!(dslNumSym in dslNode)) {
-    throw new TypeError("expected an exact JSON number token");
+    throw new globalThis.TypeError("expected an exact JSON number token");
   }
   return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
 }
 
 function dslDecodeT1(dslNode: unknown): string {
-  if (typeof dslNode !== "string") throw new TypeError("expected a JSON string");
+  if (typeof dslNode !== "string") throw new globalThis.TypeError("expected a JSON string");
   return dslNode;
 }
 
@@ -417,22 +429,22 @@ function dslDecodeT2(dslNode: unknown): string | null {
   return dslDecodeT1(dslNode);
 }
 
-function dslDecodeT3(dslNode: unknown): Array<string> {
-  if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+function dslDecodeT3(dslNode: unknown): globalThis.Array<string> {
+  if (!globalThis.Array.isArray(dslNode)) throw new globalThis.TypeError("expected a JSON array");
   return dslNode.map((dslItem) => dslDecodeT1(dslItem));
 }
 
-function dslDecodeT4(dslNode: unknown): Array<number> {
-  if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+function dslDecodeT4(dslNode: unknown): globalThis.Array<number> {
+  if (!globalThis.Array.isArray(dslNode)) throw new globalThis.TypeError("expected a JSON array");
   return dslNode.map((dslItem) => dslDecodeT0(dslItem));
 }
 
 function dslDecodeT5(dslNode: unknown): number {
   if (typeof dslNode !== "object" || dslNode === null) {
-    throw new TypeError("expected an exact JSON number token");
+    throw new globalThis.TypeError("expected an exact JSON number token");
   }
   if (!(dslNumSym in dslNode)) {
-    throw new TypeError("expected an exact JSON number token");
+    throw new globalThis.TypeError("expected an exact JSON number token");
   }
   return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
 }
@@ -447,35 +459,35 @@ function dslDecodeT7(dslNode: unknown): number | null {
   return dslDecodeT0(dslNode);
 }
 
-function dslDecodeT8(dslNode: unknown): Array<number> {
-  if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+function dslDecodeT8(dslNode: unknown): globalThis.Array<number> {
+  if (!globalThis.Array.isArray(dslNode)) throw new globalThis.TypeError("expected a JSON array");
   return dslNode.map((dslItem) => dslDecodeT5(dslItem));
 }
 
-function dslDecodeT9(dslNode: unknown): Array<number> | null {
+function dslDecodeT9(dslNode: unknown): globalThis.Array<number> | null {
   if (dslNode === null) return null;
   return dslDecodeT4(dslNode);
 }
 
-function dslDecodeT10(dslNode: unknown): Array<Array<number>> {
-  if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+function dslDecodeT10(dslNode: unknown): globalThis.Array<globalThis.Array<number>> {
+  if (!globalThis.Array.isArray(dslNode)) throw new globalThis.TypeError("expected a JSON array");
   return dslNode.map((dslItem) => dslDecodeT4(dslItem));
 }
 
-function dslDecodeT11(dslNode: unknown): Array<number | null> {
-  if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+function dslDecodeT11(dslNode: unknown): globalThis.Array<number | null> {
+  if (!globalThis.Array.isArray(dslNode)) throw new globalThis.TypeError("expected a JSON array");
   return dslNode.map((dslItem) => dslDecodeT7(dslItem));
 }
 
 function dslDecodeT12(dslNode: unknown): WirePhase {
   if (typeof dslNode !== "string" || !WIRE_PHASE_VALUES.includes(dslNode)) {
-    throw new RangeError("unknown WirePhase variant: " + String(dslNode));
+    throw new globalThis.RangeError("unknown WirePhase variant: " + globalThis.String(dslNode));
   }
   return dslNode as WirePhase;
 }
 
-function dslDecodeT13(dslNode: unknown): Array<WirePhase> {
-  if (!Array.isArray(dslNode)) throw new TypeError("expected a JSON array");
+function dslDecodeT13(dslNode: unknown): globalThis.Array<WirePhase> {
+  if (!globalThis.Array.isArray(dslNode)) throw new globalThis.TypeError("expected a JSON array");
   return dslNode.map((dslItem) => dslDecodeT12(dslItem));
 }
 
@@ -493,7 +505,7 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
   let dslDepth = 0;
 
   function dslFail(dslMessage: string): never {
-    throw new SyntaxError(
+    throw new globalThis.SyntaxError(
       "FoldSpec JSON parse: " + dslMessage + " (position " + dslPos + ")",
     );
   }
@@ -556,7 +568,7 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
         } else if (dslEsc === "u") {
           const dslHex = dslSrc.slice(dslPos + 1, dslPos + 5);
           if (!/^[0-9a-fA-F]{4}$/.test(dslHex)) dslFail("bad unicode escape");
-          const dslCode = parseInt(dslHex, 16);
+          const dslCode = globalThis.parseInt(dslHex, 16);
           if (dslCode >= 0xd800 && dslCode <= 0xdbff) {
             // R7 P1 #2: a high surrogate escape must be immediately
             // followed by a paired low surrogate escape \uDC00-\uDFFF.
@@ -568,18 +580,18 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
             }
             const dslLowHex = dslSrc.slice(dslPos + 7, dslPos + 11);
             if (!/^[0-9a-fA-F]{4}$/.test(dslLowHex)) dslFail("bad unicode escape");
-            const dslLow = parseInt(dslLowHex, 16);
+            const dslLow = globalThis.parseInt(dslLowHex, 16);
             if (dslLow < 0xdc00 || dslLow > 0xdfff) {
               dslFail("unpaired high surrogate escape");
             }
-            dslOut += String.fromCharCode(dslCode, dslLow);
+            dslOut += globalThis.String.fromCharCode(dslCode, dslLow);
             dslPos += 11;
           } else if (dslCode >= 0xdc00 && dslCode <= 0xdfff) {
             dslFail("unpaired low surrogate escape");
           } else if (dslCode === 0x0000) {
             dslFail("NUL character in JSON string literal");
           } else {
-            dslOut += String.fromCharCode(dslCode);
+            dslOut += globalThis.String.fromCharCode(dslCode);
             dslPos += 5;
           }
         } else {
@@ -628,7 +640,7 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
     dslPos += 1;
     dslDepth += 1;
     if (dslDepth > 128) {
-      throw new SyntaxError("JSON nesting depth exceeded (max 128) at position " + dslPos);
+      throw new globalThis.SyntaxError("JSON nesting depth exceeded (max 128) at position " + dslPos);
     }
     const dslArr: unknown[] = [];
     dslSkipWs();
@@ -652,13 +664,13 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
     }
   }
 
-  function dslParseObject(): Record<string, unknown> {
+  function dslParseObject(): globalThis.Record<string, unknown> {
     dslPos += 1;
     dslDepth += 1;
     if (dslDepth > 128) {
-      throw new SyntaxError("JSON nesting depth exceeded (max 128) at position " + dslPos);
+      throw new globalThis.SyntaxError("JSON nesting depth exceeded (max 128) at position " + dslPos);
     }
-    const dslObj = Object.create(null) as Record<string, unknown>;
+    const dslObj = globalThis.Object.create(null) as globalThis.Record<string, unknown>;
     dslSkipWs();
     if (dslSrc[dslPos] === "}") {
       dslPos += 1;
@@ -712,33 +724,33 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
   const dslRoot = dslParseValue();
   dslSkipWs();
   if (dslPos !== dslSrc.length) dslFail("trailing characters after JSON value");
-  if (typeof dslRoot !== "object" || dslRoot === null || Array.isArray(dslRoot)) {
-    throw new SyntaxError("FoldSpec event JSON root must be a plain object");
+  if (typeof dslRoot !== "object" || dslRoot === null || globalThis.Array.isArray(dslRoot)) {
+    throw new globalThis.SyntaxError("FoldSpec event JSON root must be a plain object");
   }
-  const dslRec = dslRoot as Record<string, unknown>;
-  if (!Object.prototype.hasOwnProperty.call(dslRec, "kind") || typeof dslRec["kind"] !== "string") {
-    throw new SyntaxError("missing string `kind` field");
+  const dslRec = dslRoot as globalThis.Record<string, unknown>;
+  if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "kind") || typeof dslRec["kind"] !== "string") {
+    throw new globalThis.SyntaxError("missing string `kind` field");
   }
   const dslKind: string = dslRec["kind"];
   switch (dslKind) {
     case "workStarted": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "taskId")) {
-        throw new SyntaxError("missing field `taskId`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "taskId")) {
+        throw new globalThis.SyntaxError("missing field `taskId`");
       }
       const dslF0 = dslDecodeT0(dslRec["taskId"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "workLabel")) {
-        throw new SyntaxError("missing field `workLabel`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "workLabel")) {
+        throw new globalThis.SyntaxError("missing field `workLabel`");
       }
       const dslF1 = dslDecodeT1(dslRec["workLabel"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "altLabel")) {
-        throw new SyntaxError("missing field `altLabel`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "altLabel")) {
+        throw new globalThis.SyntaxError("missing field `altLabel`");
       }
       const dslF2 = dslDecodeT2(dslRec["altLabel"]);
-      const dslF3: string | null | undefined = Object.prototype.hasOwnProperty.call(dslRec, "note")
+      const dslF3: string | null | undefined = globalThis.Object.prototype.hasOwnProperty.call(dslRec, "note")
         ? dslDecodeT2(dslRec["note"])
         : undefined;
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "tags")) {
-        throw new SyntaxError("missing field `tags`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "tags")) {
+        throw new globalThis.SyntaxError("missing field `tags`");
       }
       const dslF4 = dslDecodeT3(dslRec["tags"]);
       return {
@@ -751,8 +763,8 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
       };
     }
     case "retagged": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "tags")) {
-        throw new SyntaxError("missing field `tags`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "tags")) {
+        throw new globalThis.SyntaxError("missing field `tags`");
       }
       const dslF0 = dslDecodeT3(dslRec["tags"]);
       return {
@@ -761,7 +773,7 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
       };
     }
     case "noteSeen": {
-      const dslF0: string | null | undefined = Object.prototype.hasOwnProperty.call(dslRec, "note")
+      const dslF0: string | null | undefined = globalThis.Object.prototype.hasOwnProperty.call(dslRec, "note")
         ? dslDecodeT2(dslRec["note"])
         : undefined;
       return {
@@ -770,8 +782,8 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
       };
     }
     case "relabel": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "newLabel")) {
-        throw new SyntaxError("missing field `newLabel`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "newLabel")) {
+        throw new globalThis.SyntaxError("missing field `newLabel`");
       }
       const dslF0 = dslDecodeT1(dslRec["newLabel"]);
       return {
@@ -785,12 +797,12 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
       };
     }
     case "prevProbe": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "prev")) {
-        throw new SyntaxError("missing field `prev`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "prev")) {
+        throw new globalThis.SyntaxError("missing field `prev`");
       }
       const dslF0 = dslDecodeT1(dslRec["prev"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "taskId")) {
-        throw new SyntaxError("missing field `taskId`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "taskId")) {
+        throw new globalThis.SyntaxError("missing field `taskId`");
       }
       const dslF1 = dslDecodeT0(dslRec["taskId"]);
       return {
@@ -800,27 +812,27 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
       };
     }
     case "intListProbe": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "nums")) {
-        throw new SyntaxError("missing field `nums`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "nums")) {
+        throw new globalThis.SyntaxError("missing field `nums`");
       }
       const dslF0 = dslDecodeT4(dslRec["nums"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "when_ms")) {
-        throw new SyntaxError("missing field `when_ms`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "when_ms")) {
+        throw new globalThis.SyntaxError("missing field `when_ms`");
       }
       const dslF1 = dslDecodeT5(dslRec["when_ms"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "maybe_ms")) {
-        throw new SyntaxError("missing field `maybe_ms`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "maybe_ms")) {
+        throw new globalThis.SyntaxError("missing field `maybe_ms`");
       }
       const dslF2 = dslDecodeT6(dslRec["maybe_ms"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "maybe_count")) {
-        throw new SyntaxError("missing field `maybe_count`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "maybe_count")) {
+        throw new globalThis.SyntaxError("missing field `maybe_count`");
       }
       const dslF3 = dslDecodeT7(dslRec["maybe_count"]);
-      const dslF4: number | null | undefined = Object.prototype.hasOwnProperty.call(dslRec, "maybe_extra")
+      const dslF4: number | null | undefined = globalThis.Object.prototype.hasOwnProperty.call(dslRec, "maybe_extra")
         ? dslDecodeT7(dslRec["maybe_extra"])
         : undefined;
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "stamps")) {
-        throw new SyntaxError("missing field `stamps`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "stamps")) {
+        throw new globalThis.SyntaxError("missing field `stamps`");
       }
       const dslF5 = dslDecodeT8(dslRec["stamps"]);
       return {
@@ -834,8 +846,8 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
       };
     }
     case "optListProbe": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "maybe_nums")) {
-        throw new SyntaxError("missing field `maybe_nums`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "maybe_nums")) {
+        throw new globalThis.SyntaxError("missing field `maybe_nums`");
       }
       const dslF0 = dslDecodeT9(dslRec["maybe_nums"]);
       return {
@@ -844,12 +856,12 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
       };
     }
     case "keywordProbe": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "self")) {
-        throw new SyntaxError("missing field `self`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "self")) {
+        throw new globalThis.SyntaxError("missing field `self`");
       }
       const dslF0 = dslDecodeT0(dslRec["self"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "gen")) {
-        throw new SyntaxError("missing field `gen`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "gen")) {
+        throw new globalThis.SyntaxError("missing field `gen`");
       }
       const dslF1 = dslDecodeT1(dslRec["gen"]);
       return {
@@ -859,16 +871,16 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
       };
     }
     case "nestedProbe": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "grid")) {
-        throw new SyntaxError("missing field `grid`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "grid")) {
+        throw new globalThis.SyntaxError("missing field `grid`");
       }
       const dslF0 = dslDecodeT10(dslRec["grid"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "opt_elems")) {
-        throw new SyntaxError("missing field `opt_elems`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "opt_elems")) {
+        throw new globalThis.SyntaxError("missing field `opt_elems`");
       }
       const dslF1 = dslDecodeT11(dslRec["opt_elems"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "phases")) {
-        throw new SyntaxError("missing field `phases`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "phases")) {
+        throw new globalThis.SyntaxError("missing field `phases`");
       }
       const dslF2 = dslDecodeT13(dslRec["phases"]);
       return {
@@ -879,16 +891,16 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
       };
     }
     case "unfoldedProbe": {
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "task_id")) {
-        throw new SyntaxError("missing field `task_id`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "task_id")) {
+        throw new globalThis.SyntaxError("missing field `task_id`");
       }
       const dslF0 = dslDecodeT0(dslRec["task_id"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "grid")) {
-        throw new SyntaxError("missing field `grid`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "grid")) {
+        throw new globalThis.SyntaxError("missing field `grid`");
       }
       const dslF1 = dslDecodeT10(dslRec["grid"]);
-      if (!Object.prototype.hasOwnProperty.call(dslRec, "maybe")) {
-        throw new SyntaxError("missing field `maybe`");
+      if (!globalThis.Object.prototype.hasOwnProperty.call(dslRec, "maybe")) {
+        throw new globalThis.SyntaxError("missing field `maybe`");
       }
       const dslF2 = dslDecodeT7(dslRec["maybe"]);
       return {
@@ -899,7 +911,7 @@ export function parseR1WireEdgeEventJson(json: string): R1WireEdgeEvent {
       };
     }
     default: {
-      throw new SyntaxError("unknown event kind: " + dslKind);
+      throw new globalThis.SyntaxError("unknown event kind: " + dslKind);
     }
   }
 }
@@ -918,15 +930,15 @@ export function dslDeepEq(a: unknown, b: unknown): boolean {
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
     return false;
   }
-  if (Array.isArray(a) || Array.isArray(b)) {
-    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+  if (globalThis.Array.isArray(a) || globalThis.Array.isArray(b)) {
+    return globalThis.Array.isArray(a) && globalThis.Array.isArray(b) && a.length === b.length &&
       a.every((item, i) => dslDeepEq(item, (b as unknown[])[i]));
   }
-  const ra = a as Record<string, unknown>;
-  const rb = b as Record<string, unknown>;
-  const keys = Object.keys(ra);
-  return keys.length === Object.keys(rb).length &&
-    keys.every((k) => Object.prototype.hasOwnProperty.call(rb, k) && dslDeepEq(ra[k], rb[k]));
+  const ra = a as globalThis.Record<string, unknown>;
+  const rb = b as globalThis.Record<string, unknown>;
+  const keys = globalThis.Object.keys(ra);
+  return keys.length === globalThis.Object.keys(rb).length &&
+    keys.every((k) => globalThis.Object.prototype.hasOwnProperty.call(rb, k) && dslDeepEq(ra[k], rb[k]));
 }
 
 export function applyR1WireEdgeEvent(
@@ -992,14 +1004,14 @@ export function applyR1WireEdgeEvent(
         last_ms: dslCanonInt(event["when_ms"]),
         maybe_ms_state: ((dslV: number | null) => dslV === null ? null : dslCanonInt(dslV))(event["maybe_ms"] ?? null),
         opt_count: ((dslV: number | null) => dslV === null ? null : dslCanonInt(dslV))(event["maybe_count"] ?? null),
-        stamp_list: ((dslV: Array<number> | null) => dslV === null ? null : (dslV).map((dslItem: number) => dslCanonInt(dslItem)))(event["stamps"]),
-        num_list: ((dslV: Array<number> | null) => dslV === null ? null : (dslV).map((dslItem: number) => dslCanonInt(dslItem)))(event["nums"]),
+        stamp_list: ((dslV: globalThis.Array<number> | null) => dslV === null ? null : (dslV).map((dslItem: number) => dslCanonInt(dslItem)))(event["stamps"]),
+        num_list: ((dslV: globalThis.Array<number> | null) => dslV === null ? null : (dslV).map((dslItem: number) => dslCanonInt(dslItem)))(event["nums"]),
       };
     }
     case "optListProbe": {
       return {
         ...state,
-        num_list: ((dslV: Array<number> | null) => dslV === null ? null : (dslV).map((dslItem: number) => dslCanonInt(dslItem)))(event["maybe_nums"] ?? null),
+        num_list: ((dslV: globalThis.Array<number> | null) => dslV === null ? null : (dslV).map((dslItem: number) => dslCanonInt(dslItem)))(event["maybe_nums"] ?? null),
       };
     }
     default:
