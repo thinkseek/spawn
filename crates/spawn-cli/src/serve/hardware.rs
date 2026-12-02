@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use spawn_postgres::{NodeV1, PostgresStore};
+use spawn_postgres::{NodeDisk, NodeDiskRole, NodeV1, PostgresStore};
 
 use super::answers;
 use super::ipc::RoleConnPool;
@@ -217,6 +217,61 @@ impl BeatMemory {
     }
 }
 
+/// Aggregate all non-memory physical disks into `(total_bytes, avail_bytes)`.
+/// Prefers writable mounts (`root` + `data` + `other`); falls back to any
+/// non-memory mount when every reported mount is read-only.
+fn aggregate_physical_disks(disks: &[NodeDisk]) -> (Option<u64>, Option<u64>) {
+    let mut writable: Vec<&NodeDisk> = disks
+        .iter()
+        .filter(|d| d.role != NodeDiskRole::Memory && !d.read_only)
+        .collect();
+    if writable.is_empty() {
+        writable = disks
+            .iter()
+            .filter(|d| d.role != NodeDiskRole::Memory)
+            .collect();
+    }
+    if writable.is_empty() {
+        return (None, None);
+    }
+    let mut total: u64 = 0;
+    let mut avail: u64 = 0;
+    for disk in writable {
+        total = total.saturating_add(disk.total_bytes);
+        avail = avail.saturating_add(disk.avail_bytes);
+    }
+    (Some(total), Some(avail))
+}
+
+/// Discover this control-plane host's mounted filesystems via `crate::disk`.
+fn local_host_disks() -> Vec<NodeDisk> {
+    let Ok(inventory) = crate::disk::discover_disks() else {
+        return Vec::new();
+    };
+    inventory
+        .disks
+        .into_iter()
+        .map(|disk| {
+            let role = match disk.role {
+                crate::disk::MountRole::Root => NodeDiskRole::Root,
+                crate::disk::MountRole::Data => NodeDiskRole::Data,
+                crate::disk::MountRole::Memory => NodeDiskRole::Memory,
+                crate::disk::MountRole::Other => NodeDiskRole::Other,
+            };
+            let used_pct = u8::try_from(disk.figures.used_pct()).unwrap_or(100).min(100);
+            NodeDisk {
+                mount_point: disk.mount_point.to_string_lossy().into_owned(),
+                fs_type: disk.fs_type.unwrap_or_else(|| "unknown".to_string()),
+                role,
+                read_only: disk.read_only,
+                total_bytes: disk.figures.total_bytes,
+                avail_bytes: disk.figures.avail_bytes,
+                used_pct,
+            }
+        })
+        .collect()
+}
+
 /// Hardware specs and live telemetry projected out of `NodeV1.spec` + beat fields.
 #[derive(Debug, Clone)]
 pub(super) struct V1HardwareProjection {
@@ -226,6 +281,8 @@ pub(super) struct V1HardwareProjection {
     pub(super) cores: Option<u64>,
     pub(super) mem_total_bytes: Option<u64>,
     pub(super) disk_total_bytes: Option<u64>,
+    pub(super) disk_free_bytes: Option<u64>,
+    pub(super) disks: Vec<NodeDisk>,
     pub(super) gpu: Value,
     pub(super) load1: Option<f64>,
     pub(super) cpu_pct: Option<f64>,
@@ -234,6 +291,7 @@ pub(super) struct V1HardwareProjection {
     pub(super) mem_used_pct: Option<f64>,
     pub(super) tmpfs_free_mb: Option<u64>,
     pub(super) tmpfs_total_mb: Option<u64>,
+    pub(super) ephemeral_ram_budget_bytes: Option<u64>,
     pub(super) capacities: Option<Value>,
 }
 
@@ -277,11 +335,13 @@ pub(super) fn project_v1_hardware(node: &NodeV1) -> V1HardwareProjection {
         .filter(|m| *m > 0)
         .map(|mb| mb.saturating_mul(MIB));
     let (mem_total_bytes, mem_available_bytes) = BeatMemory::of_node(node).pair(declared_mem_total);
-    let disk_total_bytes = res
+    let declared_disk_total = res
         .and_then(|r| r.get("disk_mb"))
         .and_then(Value::as_u64)
         .filter(|d| *d > 0)
         .map(|mb| mb.saturating_mul(MIB));
+    let (measured_disk_total, disk_free_bytes) = aggregate_physical_disks(&node.disks);
+    let disk_total_bytes = measured_disk_total.or(declared_disk_total);
     let tmpfs_total_spec_mb = spec
         .and_then(|s| s.get("tmpfs_budget_mb"))
         .and_then(Value::as_u64);
@@ -301,6 +361,8 @@ pub(super) fn project_v1_hardware(node: &NodeV1) -> V1HardwareProjection {
         cores,
         mem_total_bytes,
         disk_total_bytes,
+        disk_free_bytes,
+        disks: node.disks.clone(),
         gpu,
         load1,
         cpu_pct,
@@ -309,6 +371,7 @@ pub(super) fn project_v1_hardware(node: &NodeV1) -> V1HardwareProjection {
         mem_used_pct,
         tmpfs_free_mb: node.tmpfs_free_mb,
         tmpfs_total_mb: node.tmpfs_total_mb.or(tmpfs_total_spec_mb),
+        ephemeral_ram_budget_bytes: node.ephemeral_ram_budget_bytes,
         capacities: node.capacities.clone(),
     }
 }
@@ -582,6 +645,9 @@ pub(super) struct LocalHostSnapshot {
     pub(super) mem_available_bytes: Option<u64>,
     pub(super) mem_used_bytes: Option<u64>,
     pub(super) mem_used_pct: Option<f64>,
+    pub(super) disk_total_bytes: Option<u64>,
+    pub(super) disk_free_bytes: Option<u64>,
+    pub(super) disks: Vec<NodeDisk>,
 }
 
 fn read_proc_stat_cpu() -> Option<(u64, u64)> {
@@ -590,7 +656,7 @@ fn read_proc_stat_cpu() -> Option<(u64, u64)> {
         .and_then(|raw| parse_proc_stat_cpu(&raw))
 }
 
-/// Read this host's load and memory; `busy_pct` is the `/proc/stat` busy
+/// Read this host's load, memory, and local disks; `busy_pct` is the `/proc/stat` busy
 /// share since the sampler's previous tick, when there is one, else CPU
 /// falls back to load over cores. Changes no state.
 fn sample_local_host(busy_pct: Option<f64>, at_ms: i64) -> LocalHostSnapshot {
@@ -609,6 +675,8 @@ fn sample_local_host(busy_pct: Option<f64>, at_ms: i64) -> LocalHostSnapshot {
     let mem_total_bytes = mem["total_bytes"].as_u64();
     let mem_available_bytes = mem["available_bytes"].as_u64();
     let (mem_used_bytes, mem_used_pct) = compute_mem_usage(mem_total_bytes, mem_available_bytes);
+    let disks = local_host_disks();
+    let (disk_total_bytes, disk_free_bytes) = aggregate_physical_disks(&disks);
 
     LocalHostSnapshot {
         at_ms,
@@ -621,6 +689,9 @@ fn sample_local_host(busy_pct: Option<f64>, at_ms: i64) -> LocalHostSnapshot {
         mem_available_bytes,
         mem_used_bytes,
         mem_used_pct,
+        disk_total_bytes,
+        disk_free_bytes,
+        disks,
     }
 }
 
@@ -754,8 +825,10 @@ struct NodeHardwareCard {
     mem_used_pct: Option<f64>,
     disk_total_bytes: Option<u64>,
     disk_free_bytes: Option<u64>,
+    disks: Vec<NodeDisk>,
     tmpfs_free_mb: Option<u64>,
     tmpfs_total_mb: Option<u64>,
+    ephemeral_ram_budget_bytes: Option<u64>,
     gpu: Value,
     power: Value,
     build_sha: Option<String>,
@@ -806,9 +879,11 @@ fn card_from_v1(node: &NodeV1, now: i64, lost_after_ms: i64, threshold: u8) -> N
         mem_used_bytes: hw.mem_used_bytes,
         mem_used_pct: hw.mem_used_pct,
         disk_total_bytes: hw.disk_total_bytes,
-        disk_free_bytes: None,
+        disk_free_bytes: hw.disk_free_bytes,
+        disks: hw.disks,
         tmpfs_free_mb: hw.tmpfs_free_mb,
         tmpfs_total_mb: hw.tmpfs_total_mb,
+        ephemeral_ram_budget_bytes: hw.ephemeral_ram_budget_bytes,
         gpu: hw.gpu,
         power: node.power.clone().unwrap_or(Value::Null),
         build_sha: node.build_sha.clone(),
@@ -850,8 +925,10 @@ fn card_from_p1(node: &Value) -> Option<NodeHardwareCard> {
         mem_used_pct,
         disk_total_bytes: None,
         disk_free_bytes,
+        disks: Vec::new(),
         tmpfs_free_mb: None,
         tmpfs_total_mb: None,
+        ephemeral_ram_budget_bytes: None,
         gpu: node["gpu"].clone(),
         power: node["power"].clone(),
         build_sha: node["build_sha"].as_str().map(str::to_string),
@@ -880,10 +957,12 @@ fn card_from_local_host(host: &LocalHostSnapshot) -> NodeHardwareCard {
         mem_available_bytes: host.mem_available_bytes,
         mem_used_bytes: host.mem_used_bytes,
         mem_used_pct: host.mem_used_pct,
-        disk_total_bytes: None,
-        disk_free_bytes: None,
+        disk_total_bytes: host.disk_total_bytes,
+        disk_free_bytes: host.disk_free_bytes,
+        disks: host.disks.clone(),
         tmpfs_free_mb: None,
         tmpfs_total_mb: None,
+        ephemeral_ram_budget_bytes: None,
         gpu: Value::Null,
         power: Value::Null,
         build_sha: option_env!("SPAWN_BUILD_SHA").map(str::to_string),
@@ -1199,6 +1278,8 @@ fn compute_summary(
     let total_cores: u64 = visible_cards.iter().filter_map(|c| c.cores).sum();
     let total_mem_bytes: u64 = visible_cards.iter().filter_map(|c| c.mem_total_bytes).sum();
     let used_mem_bytes: u64 = visible_cards.iter().filter_map(|c| c.mem_used_bytes).sum();
+    let total_disk_bytes: u64 = visible_cards.iter().filter_map(|c| c.disk_total_bytes).sum();
+    let free_disk_bytes: u64 = visible_cards.iter().filter_map(|c| c.disk_free_bytes).sum();
     let current_mem_pct = if total_mem_bytes > 0 {
         Some(round_1dp(
             (used_mem_bytes as f64 / total_mem_bytes as f64) * 100.0,
@@ -1225,6 +1306,8 @@ fn compute_summary(
         "total_cores": total_cores,
         "total_mem_bytes": total_mem_bytes,
         "used_mem_bytes": used_mem_bytes,
+        "total_disk_bytes": total_disk_bytes,
+        "free_disk_bytes": free_disk_bytes,
     })
 }
 
@@ -1246,8 +1329,10 @@ fn card_to_json(card: &NodeHardwareCard, samples_count: usize) -> Value {
         "mem_used_pct": card.mem_used_pct,
         "disk_total_bytes": card.disk_total_bytes,
         "disk_free_bytes": card.disk_free_bytes,
+        "disks": card.disks,
         "tmpfs_free_mb": card.tmpfs_free_mb,
         "tmpfs_total_mb": card.tmpfs_total_mb,
+        "ephemeral_ram_budget_bytes": card.ephemeral_ram_budget_bytes,
         "gpu": card.gpu,
         "power": card.power,
         "build_sha": card.build_sha,
@@ -1454,6 +1539,8 @@ mod tests {
             root_disk_misuse: false,
             scratch_free_mb: None,
             scratch_total_mb: None,
+            ephemeral_ram_budget_bytes: None,
+            disks: Vec::new(),
         }
     }
 
@@ -1596,8 +1683,10 @@ mod tests {
             mem_used_pct: None,
             disk_total_bytes: None,
             disk_free_bytes: None,
+            disks: Vec::new(),
             tmpfs_free_mb: None,
             tmpfs_total_mb: None,
+            ephemeral_ram_budget_bytes: None,
             gpu: Value::Null,
             power: Value::Null,
             build_sha: None,
@@ -1856,6 +1945,9 @@ mod tests {
             mem_available_bytes: Some(250),
             mem_used_bytes: Some(750),
             mem_used_pct: Some(75.0),
+            disk_total_bytes: None,
+            disk_free_bytes: None,
+            disks: Vec::new(),
         });
         for at in [now, now + 200] {
             let payload = build_hardware_payload("window=1h", at, &store, None).expect("payload");
@@ -1925,5 +2017,93 @@ mod tests {
             t0 + PAYLOAD_TTL + Duration::from_secs(1),
         );
         assert_eq!(cache.entries.lock().expect("entries").len(), 1);
+    }
+
+    #[test]
+    fn v1_node_with_multi_disk_beat_sums_physical_disks_and_overrides_static_spec() {
+        const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+        let mut node = n252_like();
+        // Static spec only declared 1,000,000 MiB (~977 GiB), whereas n252 has /, /data00, /data01 + /dev/shm.
+        node.spec.as_mut().expect("spec")["resources_total"]["disk_mb"] = json!(1_000_000);
+        node.ephemeral_ram_budget_bytes = Some(1_600_000_000_000);
+        node.disks = vec![
+            NodeDisk {
+                mount_point: "/".into(),
+                fs_type: "ext4".into(),
+                role: NodeDiskRole::Root,
+                read_only: false,
+                total_bytes: 99 * 1024 * 1024 * 1024,
+                avail_bytes: 45 * 1024 * 1024 * 1024,
+                used_pct: 55,
+            },
+            NodeDisk {
+                mount_point: "/data00".into(),
+                fs_type: "xfs".into(),
+                role: NodeDiskRole::Data,
+                read_only: false,
+                total_bytes: 3 * TIB + 512 * 1024 * 1024 * 1024,
+                avail_bytes: 1 * TIB + 512 * 1024 * 1024 * 1024,
+                used_pct: 57,
+            },
+            NodeDisk {
+                mount_point: "/data01".into(),
+                fs_type: "xfs".into(),
+                role: NodeDiskRole::Data,
+                read_only: false,
+                total_bytes: 3 * TIB + 512 * 1024 * 1024 * 1024,
+                avail_bytes: 3 * TIB,
+                used_pct: 14,
+            },
+            // Memory tmpfs mount must NOT be summed into physical disk space.
+            NodeDisk {
+                mount_point: "/dev/shm".into(),
+                fs_type: "tmpfs".into(),
+                role: NodeDiskRole::Memory,
+                read_only: false,
+                total_bytes: TIB,
+                avail_bytes: TIB,
+                used_pct: 0,
+            },
+        ];
+
+        let hw = project_v1_hardware(&node);
+        let expected_total = node.disks[..3].iter().map(|d| d.total_bytes).sum::<u64>();
+        let expected_free = node.disks[..3].iter().map(|d| d.avail_bytes).sum::<u64>();
+        assert_eq!(hw.disk_total_bytes, Some(expected_total));
+        assert_eq!(hw.disk_free_bytes, Some(expected_free));
+        assert_eq!(hw.disks.len(), 4);
+        assert_eq!(hw.ephemeral_ram_budget_bytes, Some(1_600_000_000_000));
+
+        let card = card_from_v1(&node, 1_000_000, spawn_postgres::DEFAULT_NODE_LOST_MS, 20);
+        assert_eq!(card.disk_total_bytes, Some(expected_total));
+        assert_eq!(card.disk_free_bytes, Some(expected_free));
+        let json_card = card_to_json(&card, 5);
+        assert_eq!(json_card["disk_total_bytes"], json!(expected_total));
+        assert_eq!(json_card["disk_free_bytes"], json!(expected_free));
+        assert_eq!(json_card["disks"].as_array().map(Vec::len), Some(4));
+
+        // Older daemon without `beat.disks` falls back to spec resources_total.disk_mb with disk_free_bytes = None.
+        let mut legacy = n252_like();
+        legacy.spec.as_mut().expect("spec")["resources_total"]["disk_mb"] = json!(1_000_000);
+        let hw_legacy = project_v1_hardware(&legacy);
+        assert_eq!(hw_legacy.disk_total_bytes, Some(1_000_000 * MIB));
+        assert_eq!(hw_legacy.disk_free_bytes, None);
+        assert!(hw_legacy.disks.is_empty());
+    }
+
+    #[test]
+    fn control_plane_local_host_discovers_non_empty_physical_disks() {
+        let now = 2_000_000_000_000_i64;
+        let host = sample_local_host(Some(10.0), now);
+        assert!(
+            host.disk_total_bytes.is_some_and(|b| b > 0),
+            "control-plane should discover physical disk total"
+        );
+        assert!(host.disk_free_bytes.is_some());
+        assert!(!host.disks.is_empty());
+        let card = card_from_local_host(&host);
+        assert_eq!(card.disk_total_bytes, host.disk_total_bytes);
+        assert_eq!(card.disk_free_bytes, host.disk_free_bytes);
+        assert_eq!(card.disks.len(), host.disks.len());
     }
 }

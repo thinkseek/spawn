@@ -9,6 +9,18 @@ export type HardwareWindow = (typeof HARDWARE_WINDOWS)[number];
 
 export type HardwareNodeKind = "node-v1" | "node-p1" | "control-plane";
 
+export type HardwareDiskRole = "root" | "data" | "memory" | "other";
+
+export interface HardwareDisk {
+  mount_point: string;
+  fs_type: string;
+  role: HardwareDiskRole;
+  read_only: boolean;
+  total_bytes: number;
+  avail_bytes: number;
+  used_pct: number;
+}
+
 export interface HardwareNodePower {
   on_ac: boolean;
   battery_pct: number | null;
@@ -33,8 +45,10 @@ export interface HardwareNode {
   mem_used_pct: number | null;
   disk_total_bytes: number | null;
   disk_free_bytes: number | null;
+  disks: HardwareDisk[];
   tmpfs_free_mb: number | null;
   tmpfs_total_mb: number | null;
+  ephemeral_ram_budget_bytes: number | null;
   gpu: string | null;
   power: HardwareNodePower | null;
   build_sha: string | null;
@@ -75,6 +89,8 @@ export interface HardwareSummary {
   total_cores: number;
   total_mem_bytes: number;
   used_mem_bytes: number;
+  total_disk_bytes: number;
+  free_disk_bytes: number;
 }
 
 export interface HardwareResponse {
@@ -127,6 +143,63 @@ function powerOf(raw: unknown): HardwareNodePower | null {
     charging: power.charging === true,
     remaining_mins: mins === null || mins < 0 ? null : Math.round(mins),
   };
+}
+
+const DISK_ROLES = new Set<HardwareDiskRole>(["root", "data", "memory", "other"]);
+
+function parseDisks(raw: unknown): HardwareDisk[] {
+  if (!Array.isArray(raw)) return [];
+  const out: HardwareDisk[] = [];
+  for (const item of raw) {
+    const d = obj(item);
+    if (!d) continue;
+    const mountPoint = txt(d.mount_point);
+    const fsType = txt(d.fs_type) ?? "unknown";
+    const roleRaw = txt(d.role);
+    const totalBytes = num(d.total_bytes);
+    const availBytes = num(d.avail_bytes);
+    const usedPct = num(d.used_pct);
+    if (
+      !mountPoint ||
+      !roleRaw ||
+      !DISK_ROLES.has(roleRaw as HardwareDiskRole) ||
+      totalBytes === null ||
+      totalBytes < 0 ||
+      availBytes === null ||
+      availBytes < 0 ||
+      availBytes > totalBytes ||
+      usedPct === null ||
+      usedPct < 0 ||
+      usedPct > 100
+    ) {
+      continue;
+    }
+    out.push({
+      mount_point: mountPoint,
+      fs_type: fsType,
+      role: roleRaw as HardwareDiskRole,
+      read_only: d.read_only === true,
+      total_bytes: totalBytes,
+      avail_bytes: availBytes,
+      used_pct: Math.round(usedPct),
+    });
+  }
+  return out;
+}
+
+const ROLE_ORDER: Record<HardwareDiskRole, number> = {
+  root: 0,
+  data: 1,
+  other: 2,
+  memory: 3,
+};
+
+/** Return physical (non-memory) disks ordered `root` -> `data` -> `other`, then mount path. */
+export function physicalDisks(disks: readonly HardwareDisk[]): HardwareDisk[] {
+  return disks
+    .filter((d) => d.role !== "memory")
+    .slice()
+    .sort((a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role] || a.mount_point.localeCompare(b.mount_point));
 }
 
 /** Build the canonical `/api/hardware` request URL for window + optional node scope. */
@@ -182,8 +255,10 @@ export function normalizeHardware(raw: unknown): HardwareResponse {
       mem_used_pct: num(n.mem_used_pct),
       disk_total_bytes: num(n.disk_total_bytes),
       disk_free_bytes: num(n.disk_free_bytes),
+      disks: parseDisks(n.disks),
       tmpfs_free_mb: num(n.tmpfs_free_mb),
       tmpfs_total_mb: num(n.tmpfs_total_mb),
+      ephemeral_ram_budget_bytes: num(n.ephemeral_ram_budget_bytes),
       gpu: gpuText(n.gpu),
       power: powerOf(n.power),
       build_sha: txt(n.build_sha),
@@ -240,6 +315,8 @@ export function normalizeHardware(raw: unknown): HardwareResponse {
       total_cores: Math.max(0, Math.round(nonNegNum(sum.total_cores))),
       total_mem_bytes: nonNegNum(sum.total_mem_bytes),
       used_mem_bytes: nonNegNum(sum.used_mem_bytes),
+      total_disk_bytes: nonNegNum(sum.total_disk_bytes),
+      free_disk_bytes: nonNegNum(sum.free_disk_bytes),
     },
     nodes,
     series,

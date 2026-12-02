@@ -11,6 +11,7 @@ import {
   formatPct,
   hardwareUrl,
   normalizeHardware,
+  physicalDisks,
   usedOfTotalText,
   type DiskSpace,
   type HardwareNode,
@@ -151,6 +152,12 @@ function Summary({ data, locale }: { data: HardwareResponse; locale: Locale }) {
         <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5">
           <Pair label={tr(locale, "核", "cores")} value={s.total_cores > 0 ? String(s.total_cores) : "—"} />
           <Pair label={tr(locale, "内存", "mem")} value={s.total_mem_bytes > 0 ? formatMemBytes(s.total_mem_bytes) : "—"} />
+          {s.total_disk_bytes > 0 && (
+            <Pair
+              label={tr(locale, "磁盘", "disk")}
+              value={s.free_disk_bytes > 0 ? `${formatMemBytes(s.free_disk_bytes)} / ${formatMemBytes(s.total_disk_bytes)}` : formatMemBytes(s.total_disk_bytes)}
+            />
+          )}
         </div>
         <span className="truncate text-micro text-faint-foreground">
           {scoped
@@ -165,7 +172,9 @@ function Summary({ data, locale }: { data: HardwareResponse; locale: Locale }) {
 function SpecRow({ label, children, title }: { label: string; children: ReactNode; title?: string }) {
   return (
     <>
-      <dt className="truncate text-faint-foreground">{label}</dt>
+      <dt className="truncate text-faint-foreground" title={title}>
+        {label}
+      </dt>
       <dd className="tnum min-w-0 truncate text-foreground" title={title}>
         {children}
       </dd>
@@ -198,6 +207,7 @@ function NodeCard({
 }) {
   const tone = stateTone(node.state);
   const disk = diskSpace(node.disk_free_bytes, node.disk_total_bytes);
+  const physDisks = physicalDisks(node.disks);
   const MIB = 1024 ** 2;
   const tmpfs = diskSpace(
     node.tmpfs_free_mb === null ? null : node.tmpfs_free_mb * MIB,
@@ -258,6 +268,8 @@ function NodeCard({
           <span className="text-faint-foreground">{tr(locale, "内存", "Memory")}</span>
           <span className="tnum truncate text-muted-foreground">
             {usedOfTotalText(node.mem_used_bytes, node.mem_total_bytes)}
+            {node.mem_available_bytes !== null &&
+              tr(locale, ` · 可用 ${formatMemBytes(node.mem_available_bytes)}`, ` · ${formatMemBytes(node.mem_available_bytes)} avail`)}
             {node.mem_used_pct !== null && ` · ${formatPct(node.mem_used_pct)}`}
           </span>
         </div>
@@ -267,8 +279,36 @@ function NodeCard({
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-t border-surface-border pt-3">
         <SpecRow label={tr(locale, "架构", "Arch / OS")}>{archOs || DASH}</SpecRow>
         <SpecRow label={tr(locale, "核心", "Cores")}>{node.cores !== null ? node.cores : DASH}</SpecRow>
-        <SpecRow label={tr(locale, "磁盘", "Disk")}>{spaceText(disk, locale)}</SpecRow>
-        <SpecRow label="tmpfs">{spaceText(tmpfs, locale)}</SpecRow>
+        <dt className="truncate text-faint-foreground">{tr(locale, "磁盘", "Disk")}</dt>
+        <dd className="tnum min-w-0 text-foreground">
+          <div className="truncate">{spaceText(disk, locale)}</div>
+          {physDisks.length > 0 && (
+            <ul className="mt-1 flex flex-col gap-0.5 text-micro text-muted-foreground">
+              {physDisks.map((d) => (
+                <li
+                  key={d.mount_point}
+                  className="flex min-w-0 items-baseline justify-between gap-2"
+                  title={`${d.mount_point} (${d.fs_type}, ${d.role}${d.read_only ? ", ro" : ""})`}
+                >
+                  <span className="truncate font-mono text-faint-foreground">{d.mount_point}</span>
+                  <span className="tnum shrink-0">
+                    {formatMemBytes(d.avail_bytes)} / {formatMemBytes(d.total_bytes)} · {d.used_pct}%
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </dd>
+        <SpecRow
+          label={tr(locale, "沙箱内存盘", "Sandbox tmpfs")}
+          title={tr(
+            locale,
+            "节点配置的 Tier-0 tmpfs 沙箱配额（用于 bwrap/命名空间工作区，非宿主机总内存或 Docker）",
+            "Configured Tier-0 tmpfs sandbox quota (RAM-backed workspace budget, not host RAM or Docker)",
+          )}
+        >
+          {spaceText(tmpfs, locale)}
+        </SpecRow>
         <SpecRow label="GPU" title={node.gpu ?? undefined}>
           {node.gpu ?? DASH}
         </SpecRow>

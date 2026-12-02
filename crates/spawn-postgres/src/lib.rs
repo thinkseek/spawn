@@ -317,9 +317,9 @@ pub use provenance::{
 pub use remote_jobs::{
     Committed, DEFAULT_NODE_GRACE_MS, DEFAULT_NODE_LEASE_TTL_MS, DEFAULT_NODE_LOST_MS, FaultNext,
     FaultOutcome, FaultStrike, MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS,
-    MIN_NODE_LOST_MS, NodeAction, NodeEnroll, NodeFailoverPolicy, NodeStatus, NodeV1,
-    RemoteAgentCompleted, RemoteJob, RemoteJobKind, RemoteJobProgress, RemoteJobResult,
-    RemoteJobSpec, RemoteJobState, ResultPreflight, SweepOutcome,
+    MIN_NODE_LOST_MS, NodeAction, NodeDisk, NodeDiskRole, NodeEnroll, NodeFailoverPolicy,
+    NodeStatus, NodeV1, RemoteAgentCompleted, RemoteJob, RemoteJobKind, RemoteJobProgress,
+    RemoteJobResult, RemoteJobSpec, RemoteJobState, ResultPreflight, SweepOutcome,
 };
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;
