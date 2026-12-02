@@ -6,11 +6,25 @@ set -eu
 export SPAWN_LOG='off'
 last_rc=0
 last_out=""
+last_err_file=$(mktemp "${TMPDIR:-/tmp}/spawn-dsl-gate-err.XXXXXX")
+trap 'rm -f "$last_err_file"' EXIT
+last_err=""
 # step: version output
 set +e
-last_out=$("$SPAWN_BIN" 'version' 2>&1)
+last_out=$("$SPAWN_BIN" 'version' 2>"$last_err_file")
 last_rc=$?
 set -e
-[ "$last_rc" -eq 0 ] || exit 1
-printf '%s\n' "$last_out" | grep -Fq 'spawn ' || exit 1
+last_err=$(cat "$last_err_file" 2>/dev/null || true)
+[ "$last_rc" -eq 0 ] || {
+    printf 'assert_exit: expected 0 but got %s\n' "$last_rc" >&2
+    printf '%s\n' "$last_err" >&2
+    exit 1
+}
+if printf '%s\n' "$last_out" | grep -Fq -e 'spawn ' --; then
+    :
+else
+    printf 'assert_stdout_contains: needle not found in stdout: %s\n' 'spawn ' >&2
+    printf '%s\n' "$last_err" >&2
+    exit 1
+fi
 exit 0

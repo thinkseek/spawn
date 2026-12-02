@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::gate_spec::ast::{ScenarioAst, StepStmt};
+use crate::gate_spec::jsonpath::{parse_json_path, validate_metric_path};
 use crate::span::DslError;
 
 /// Validate scenario header flags, step names, assertions, and identifiers.
@@ -98,6 +99,7 @@ fn check_stmt(stmt: &StepStmt, has_assertion: &mut bool) -> Result<(), DslError>
         StepStmt::TickUntil {
             state,
             timeout_s,
+            session,
             span,
         } => {
             if *timeout_s == 0 {
@@ -112,17 +114,31 @@ fn check_stmt(stmt: &StepStmt, has_assertion: &mut bool) -> Result<(), DslError>
                     format!("unknown semantic state `{state}` in tick_until"),
                 ));
             }
+            if let Some(session) = session
+                && has_control_char(session)
+            {
+                return Err(DslError::new(
+                    *span,
+                    "tick_until `session` must not contain newlines or control characters",
+                ));
+            }
         }
         StepStmt::AssertExit { .. } | StepStmt::AssertStdoutContains { .. } => {
             *has_assertion = true;
         }
         StepStmt::AssertJsonEq {
-            json_path, span, ..
+            json_path,
+            expected,
+            span,
         } => {
             *has_assertion = true;
-            if !json_path.starts_with("$.") {
-                return Err(DslError::new(*span, "json_path must start with `$.`"));
-            }
+            parse_json_path(json_path).map_err(|reason| {
+                DslError::new(
+                    *span,
+                    format!("invalid assert_json_eq json_path `{json_path}`: {reason}"),
+                )
+            })?;
+            reject_non_standard_constant(expected, *span)?;
         }
         StepStmt::Metric {
             name,
@@ -135,12 +151,37 @@ fn check_stmt(stmt: &StepStmt, has_assertion: &mut bool) -> Result<(), DslError>
                     format!("invalid metric name `{name}` (must match [A-Za-z0-9_]+)"),
                 ));
             }
-            if !from_json.starts_with("$.") {
-                return Err(DslError::new(*span, "from_json path must start with `$.`"));
-            }
+            validate_metric_path(from_json).map_err(|reason| {
+                DslError::new(
+                    *span,
+                    format!("invalid metric from_json path `{from_json}`: {reason}"),
+                )
+            })?;
         }
     }
     Ok(())
+}
+
+/// Reject bare non-standard JSON constants as an `assert_json_eq` expected
+/// operand. Strict JSON (`json.loads(parse_constant=...)` in the generated
+/// helper) rejects `NaN`/`Infinity`/`-Infinity` on both sides; catching the
+/// exact bare token here gives a precise source span and a remediation hint.
+///
+/// A JSON *string* containing those letters must be written with escaped
+/// quotes in the DSL source (e.g. `"\"NaN\""`), which decodes to the operand
+/// `"NaN"` including quote characters and parses as a JSON string.
+fn reject_non_standard_constant(expected: &str, span: crate::span::Span) -> Result<(), DslError> {
+    match expected.trim() {
+        "NaN" | "Infinity" | "-Infinity" => Err(DslError::new(
+            span,
+            format!(
+                "assert_json_eq expected operand `{expected}` is not strict JSON; \
+                 NaN/Infinity/-Infinity are rejected. Compare against a JSON string by \
+                 quoting it in the DSL, e.g. assert_json_eq \"$.field\" \"\\\"{expected}\\\"\";"
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn is_shell_var_name(name: &str) -> bool {

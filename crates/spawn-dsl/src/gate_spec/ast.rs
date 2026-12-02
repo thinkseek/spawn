@@ -72,12 +72,15 @@ pub enum StepStmt {
         /// Source span.
         span: Span,
     },
-    /// `tick_until state="waiting" timeout_s=30;`
+    /// `tick_until state="waiting" timeout_s=30 [session="s1"];`
     TickUntil {
         /// Expected semantic state (`working`, `waiting`, `blocked`, `completed`).
         state: String,
         /// Maximum seconds to wait.
         timeout_s: u32,
+        /// Optional structured session id matched against `spawn status --json`.
+        /// When absent, any live session in `state` satisfies the wait.
+        session: Option<String>,
         /// Source span.
         span: Span,
     },

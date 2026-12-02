@@ -1,0 +1,96 @@
+protocol R1WireEdge version 1 {
+    // CamelCase enum variants are rendered with explicit snake_case wire
+    // renames (idle/working/done) on all three targets.
+    enum WirePhase { Idle, Working, Done }
+
+    // CamelCase event/field spellings are the RAW wire names on every target:
+    // Rust `#[serde(rename = "workStarted")]` / `#[serde(rename = "taskId")]`,
+    // TS `kind: "workStarted"` / `taskId: number`, SQL `ev.kind = E'workStarted'`
+    // and `payload ->> E'taskId'`.
+    event workStarted {
+        taskId: Int;
+        workLabel: String;
+        // Required explicit Option<T>: the JSON key MUST be present (TS
+        // hasOwnProperty); null or a string are valid.
+        altLabel: Option<String>;
+        // `optional` keyword: the key may be absent (undefined), null, or string.
+        note: String optional;
+        tags: List<String>;
+    }
+
+    event retagged {
+        tags: List<String>;
+    }
+
+    event noteSeen {
+        note: String optional;
+    }
+
+    event relabel {
+        newLabel: String;
+    }
+
+    event clearLabel {
+    }
+
+    state WireBoard {
+        phase: WirePhase = WirePhase.Idle;
+        // Concrete default coerced into Option<T> by the Rust codegen
+        // (`Some("ready".to_string())`).
+        label: Option<String> = "ready";
+        ev: Option<String> = null;
+        // State field named `ev` collides with the old hard-coded loop record
+        // variable; the generator must rename the loop to `_dsl_ev`.
+        ev_collision_probe: Int = 0;
+        p_count: Int = 0;
+        count: Int = 0;
+        // `order` is a SQL reserved word: the column must be double-quoted.
+        order: Int = 0;
+        tag_list: Option<List<String>> = null;
+        // User data containing the first candidate dollar tag forces the
+        // generator to select `$spawn_dsl_1$` for its dollar-quoted bodies.
+        dollar_probe: String = "$spawn_dsl_0$";
+    }
+
+    fold on workStarted {
+        when state.label == "ready";
+        set phase = WirePhase.Working;
+        set label = event.workLabel;
+        set ev = event.note;
+        set count = event.taskId;
+        set p_count = event.taskId;
+        set ev_collision_probe = event.taskId;
+        set order = event.taskId;
+        set tag_list = event.tags;
+    }
+
+    // List-vs-nullable-List comparison: Rust Option<Vec> PartialEq, TS
+    // dslDeepEq, SQL nullif + IS NOT DISTINCT FROM.
+    fold on retagged {
+        when event.tags == state.tag_list;
+        set tag_list = event.tags;
+    }
+
+    // Optional event field normalized with `?? null` in TS and cloned as an
+    // owned Option<String> in Rust.
+    fold on noteSeen {
+        when event.note == state.ev;
+        set ev = event.note;
+    }
+
+    // Assignment RHS reads a non-Copy Option<String> state field through the
+    // `prev` snapshot (`prev.ev.clone()`); simultaneous assignment to `ev`
+    // from a concrete event string wraps `Some(new_label.clone())`.
+    fold on relabel {
+        set label = state.ev;
+        set ev = event.newLabel;
+    }
+
+    // Null comparison against an Option state field renders
+    // `None::<String>`; the empty event has an empty match pattern.
+    fold on clearLabel {
+        when state.label == null;
+        set p_count = 99;
+        set order = 7;
+    }
+}

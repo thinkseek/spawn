@@ -5,15 +5,98 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::fold::ast::{
     BinOp, EnumDecl, EventDecl, EventKind, Expr, InvariantDecl, ProtocolSpec, TypeExpr,
 };
+use crate::fold::safe_int::{MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, is_safe_integer};
 use crate::span::{DslError, Span};
 
 /// Validate types, references, and causal invariants in `spec`.
 pub fn check_fold_spec(spec: &ProtocolSpec) -> Result<(), DslError> {
+    validate_safe_integers(spec)?;
     let enums = collect_enums(spec)?;
     let events = collect_events(spec, &enums)?;
     let state_fields = collect_state_fields(spec, &enums)?;
     check_folds(spec, &events, &state_fields, &enums)?;
     check_invariants(spec, &events, &state_fields, &enums)
+}
+
+/// Walk every expression in the spec and reject integer literals outside the
+/// shared safe-integer domain. The parser performs the same check at the
+/// literal span; this walk is the checker-side backstop for the whole AST.
+fn validate_safe_integers(spec: &ProtocolSpec) -> Result<(), DslError> {
+    for sf in &spec.state.fields {
+        walk_safe_ints(&sf.default, sf.span)?;
+    }
+    for fold in &spec.folds {
+        if let Some(guard) = &fold.guard {
+            walk_safe_ints(guard, fold.span)?;
+        }
+        for assign in &fold.assignments {
+            walk_safe_ints(&assign.value, assign.span)?;
+        }
+    }
+    for inv in &spec.invariants {
+        if let InvariantDecl::ForbidUnrecordedTransition { value, span, .. } = inv {
+            walk_safe_ints(value, *span)?;
+        }
+    }
+    Ok(())
+}
+
+fn walk_safe_ints(expr: &Expr, span: Span) -> Result<(), DslError> {
+    match expr {
+        Expr::IntLit(n) if !is_safe_integer(*n) => Err(DslError::new(
+            span,
+            format!(
+                "integer literal `{n}` is outside the shared safe-integer range \
+                 [{MIN_SAFE_INTEGER}..={MAX_SAFE_INTEGER}] (±(2^53-1))"
+            ),
+        )),
+        Expr::Binary { left, right, .. } => {
+            walk_safe_ints(left, span)?;
+            walk_safe_ints(right, span)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Reject expressions that read mutable `state.*`/`event.*` values where a
+/// compile-time constant is required: state field defaults and the forbidden
+/// value of `forbid_unrecorded_transition`. Accepted constants are literals,
+/// `null`, `Enum.Variant`, and pure binary compositions of constants.
+fn ensure_pure_constant(
+    expr: &Expr,
+    enums: &BTreeMap<&str, &EnumDecl>,
+    span: Span,
+    context: &str,
+) -> Result<(), DslError> {
+    match expr {
+        Expr::StringLit(_) | Expr::IntLit(_) | Expr::BoolLit(_) | Expr::Null => Ok(()),
+        Expr::Member(root, _) => {
+            if root == "state" || root == "event" {
+                Err(DslError::new(
+                    span,
+                    format!(
+                        "{context} must be a compile-time constant; `{root}.*` reads a mutable \
+                         value and cannot be used as a default or invariant forbidden value"
+                    ),
+                ))
+            } else if enums.contains_key(root.as_str()) {
+                Ok(())
+            } else {
+                // Unknown scopes are diagnosed precisely by `check_expr`.
+                Ok(())
+            }
+        }
+        Expr::Ident(id) => Err(DslError::new(
+            span,
+            format!(
+                "{context} must be a compile-time constant; bare identifier `{id}` is not allowed"
+            ),
+        )),
+        Expr::Binary { left, right, .. } => {
+            ensure_pure_constant(left, enums, span, context)?;
+            ensure_pure_constant(right, enums, span, context)
+        }
+    }
 }
 
 fn collect_enums(spec: &ProtocolSpec) -> Result<BTreeMap<&str, &EnumDecl>, DslError> {
@@ -94,6 +177,15 @@ fn collect_state_fields<'a>(
             ));
         }
         check_type(&sf.ty, enums, sf.span)?;
+        // State defaults are baked into the generated `Default`/SQL init and
+        // must be compile-time constants; a `state.*` default would be
+        // self-referential and target-dependent.
+        ensure_pure_constant(
+            &sf.default,
+            enums,
+            sf.span,
+            &format!("state field `{}` default", sf.name),
+        )?;
         let default_ty = check_expr(&sf.default, None, &state_fields, enums, sf.span)?;
         if !types_compatible(&sf.ty, &default_ty) {
             return Err(DslError::new(
@@ -196,74 +288,107 @@ fn check_invariants(
                     ));
                 }
             }
-            InvariantDecl::ForbidUnrecordedTransition {
-                name,
-                field,
-                value,
-                required_event,
-                span,
-            } => {
-                if !inv_names.insert(name.as_str()) {
+            InvariantDecl::ForbidUnrecordedTransition { .. } => {
+                check_forbid_unrecorded_transition(
+                    spec,
+                    &mut inv_names,
+                    inv,
+                    events,
+                    state_fields,
+                    enums,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate one `forbid_unrecorded_transition` invariant: the forbidden value
+/// must be a pure compile-time constant, its type must match the state field,
+/// and no fold other than the recording event may write that field into the
+/// forbidden value.
+fn check_forbid_unrecorded_transition<'a>(
+    spec: &ProtocolSpec,
+    inv_names: &mut BTreeSet<&'a str>,
+    inv: &'a InvariantDecl,
+    events: &BTreeMap<&str, &EventDecl>,
+    state_fields: &BTreeMap<&str, &TypeExpr>,
+    enums: &BTreeMap<&str, &EnumDecl>,
+) -> Result<(), DslError> {
+    let InvariantDecl::ForbidUnrecordedTransition {
+        name,
+        field,
+        value,
+        required_event,
+        span,
+    } = inv
+    else {
+        unreachable!("check_forbid_unrecorded_transition dispatches only this variant");
+    };
+    let span = *span;
+    if !inv_names.insert(name.as_str()) {
+        return Err(DslError::new(span, format!("duplicate invariant `{name}`")));
+    }
+    let Some(field_ty) = state_fields.get(field.as_str()) else {
+        return Err(DslError::new(
+            span,
+            format!("unknown state field `{field}` in invariant `{name}`"),
+        ));
+    };
+    if !events.contains_key(required_event.as_str()) {
+        return Err(DslError::new(
+            span,
+            format!("unknown required event `{required_event}` in invariant `{name}`"),
+        ));
+    }
+    // The forbidden value must be a sound compile-time constant; a
+    // `state.*`/`event.*` operand (e.g. `phase == state.other`) would make the
+    // invariant's target itself mutable.
+    ensure_pure_constant(
+        value,
+        enums,
+        span,
+        &format!("`forbid_unrecorded_transition` invariant `{name}` forbidden value"),
+    )?;
+    let val_ty = check_expr(value, None, state_fields, enums, span)?;
+    if !types_compatible(field_ty, &val_ty) {
+        return Err(DslError::new(
+            span,
+            format!("type mismatch in invariant `{name}` for field `{field}`"),
+        ));
+    }
+    // Static §14 proof: no other event handler may transition `field` into
+    // the forbidden `value` without recording `required_event`. A write is
+    // accepted only when its RHS is a constant provably disjoint from the
+    // forbidden value (e.g. `phase = Working` while the forbidden value is
+    // `Stopped`); an equal constant is a direct violation, and any dynamic or
+    // unprovable RHS is rejected conservatively.
+    for fold in &spec.folds {
+        if &fold.event == required_event {
+            continue;
+        }
+        for assign in fold.assignments.iter().filter(|a| &a.field == field) {
+            match classify_forbidden_write(&assign.value, value) {
+                ForbiddenWrite::Matches => {
                     return Err(DslError::new(
-                        *span,
-                        format!("duplicate invariant `{name}`"),
+                        fold.span,
+                        format!(
+                            "causal invariant `{name}` violated: `fold on {}` transitions `{field}` without recording `{required_event}`",
+                            fold.event
+                        ),
                     ));
                 }
-                let Some(field_ty) = state_fields.get(field.as_str()) else {
+                ForbiddenWrite::Unproven => {
                     return Err(DslError::new(
-                        *span,
-                        format!("unknown state field `{field}` in invariant `{name}`"),
-                    ));
-                };
-                if !events.contains_key(required_event.as_str()) {
-                    return Err(DslError::new(
-                        *span,
-                        format!("unknown required event `{required_event}` in invariant `{name}`"),
+                        assign.span,
+                        format!(
+                            "causal invariant `{name}` violated: `fold on {}` writes `{field}` with a dynamic or non-disjoint value that may equal `{}`; only `fold on {required_event}` may enter that state",
+                            fold.event,
+                            expr_display(value)
+                        ),
                     ));
                 }
-                let val_ty = check_expr(value, None, state_fields, enums, *span)?;
-                if !types_compatible(field_ty, &val_ty) {
-                    return Err(DslError::new(
-                        *span,
-                        format!("type mismatch in invariant `{name}` for field `{field}`"),
-                    ));
-                }
-                // Static §14 proof: no other event handler may transition
-                // `field` into the forbidden `value` without recording
-                // `required_event`. A write is accepted only when its RHS is a
-                // constant provably disjoint from the forbidden value (e.g.
-                // `phase = Working` while the forbidden value is `Stopped`);
-                // an equal constant is a direct violation, and any dynamic or
-                // unprovable RHS is rejected conservatively.
-                for fold in &spec.folds {
-                    if &fold.event == required_event {
-                        continue;
-                    }
-                    for assign in fold.assignments.iter().filter(|a| &a.field == field) {
-                        match classify_forbidden_write(&assign.value, value) {
-                            ForbiddenWrite::Matches => {
-                                return Err(DslError::new(
-                                    fold.span,
-                                    format!(
-                                        "causal invariant `{name}` violated: `fold on {}` transitions `{field}` without recording `{required_event}`",
-                                        fold.event
-                                    ),
-                                ));
-                            }
-                            ForbiddenWrite::Unproven => {
-                                return Err(DslError::new(
-                                    assign.span,
-                                    format!(
-                                        "causal invariant `{name}` violated: `fold on {}` writes `{field}` with a dynamic or non-disjoint value that may equal `{}`; only `fold on {required_event}` may enter that state",
-                                        fold.event,
-                                        expr_display(value)
-                                    ),
-                                ));
-                            }
-                            ForbiddenWrite::ProvablyDisjoint => {}
-                        }
-                    }
-                }
+                ForbiddenWrite::ProvablyDisjoint => {}
             }
         }
     }

@@ -3,51 +3,68 @@ use serde::{Deserialize, Serialize};
 
 /// Protocol enum `Verdict`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// `Pending` variant.
+    #[serde(rename = "pending")]
     Pending,
     /// `Accepted` variant.
+    #[serde(rename = "accepted")]
     Accepted,
     /// `Rejected` variant.
+    #[serde(rename = "rejected")]
     Rejected,
 }
 
 /// Wire events for the `TaskLanding` protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind")]
 pub enum TaskLandingEvent {
     /// `checkpoint_recorded` event payload.
+    #[serde(rename = "checkpoint_recorded")]
     CheckpointRecorded {
-        /// Event field `task_id`.
+        /// Event field `task_id` (Rust identifier `task_id`).
+        #[serde(rename = "task_id")]
         task_id: i64,
-        /// Event field `checkpoint_seq`.
+        /// Event field `checkpoint_seq` (Rust identifier `checkpoint_seq`).
+        #[serde(rename = "checkpoint_seq")]
         checkpoint_seq: i64,
-        /// Event field `at_ms`.
+        /// Event field `at_ms` (Rust identifier `at_ms`).
+        #[serde(rename = "at_ms")]
         at_ms: i64,
     },
     /// `task_gated` event payload.
+    #[serde(rename = "task_gated")]
     TaskGated {
-        /// Event field `task_id`.
+        /// Event field `task_id` (Rust identifier `task_id`).
+        #[serde(rename = "task_id")]
         task_id: i64,
-        /// Event field `revision`.
+        /// Event field `revision` (Rust identifier `revision`).
+        #[serde(rename = "revision")]
         revision: i64,
-        /// Event field `checkpoint_seq`.
+        /// Event field `checkpoint_seq` (Rust identifier `checkpoint_seq`).
+        #[serde(rename = "checkpoint_seq")]
         checkpoint_seq: i64,
-        /// Event field `verdict`.
+        /// Event field `verdict` (Rust identifier `verdict`).
+        #[serde(rename = "verdict")]
         verdict: Verdict,
-        /// Event field `at_ms`.
+        /// Event field `at_ms` (Rust identifier `at_ms`).
+        #[serde(rename = "at_ms")]
         at_ms: i64,
     },
     /// `task_landed` event payload.
+    #[serde(rename = "task_landed")]
     TaskLanded {
-        /// Event field `task_id`.
+        /// Event field `task_id` (Rust identifier `task_id`).
+        #[serde(rename = "task_id")]
         task_id: i64,
-        /// Event field `revision`.
+        /// Event field `revision` (Rust identifier `revision`).
+        #[serde(rename = "revision")]
         revision: i64,
-        /// Event field `main_commit`.
+        /// Event field `main_commit` (Rust identifier `main_commit`).
+        #[serde(rename = "main_commit")]
         main_commit: String,
-        /// Event field `at_ms`.
+        /// Event field `at_ms` (Rust identifier `at_ms`).
+        #[serde(rename = "at_ms")]
         at_ms: i64,
     },
 }
@@ -55,17 +72,23 @@ pub enum TaskLandingEvent {
 /// Folded protocol view state `LandingView`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandingView {
-    /// State field `landed`.
+    /// State field `landed` (Rust identifier `landed`).
+    #[serde(rename = "landed")]
     pub landed: bool,
-    /// State field `latest_checkpoint_seq`.
+    /// State field `latest_checkpoint_seq` (Rust identifier `latest_checkpoint_seq`).
+    #[serde(rename = "latest_checkpoint_seq")]
     pub latest_checkpoint_seq: i64,
-    /// State field `gated_revision`.
+    /// State field `gated_revision` (Rust identifier `gated_revision`).
+    #[serde(rename = "gated_revision")]
     pub gated_revision: i64,
-    /// State field `main_commit`.
+    /// State field `main_commit` (Rust identifier `main_commit`).
+    #[serde(rename = "main_commit")]
     pub main_commit: Option<String>,
-    /// State field `last_verdict`.
+    /// State field `last_verdict` (Rust identifier `last_verdict`).
+    #[serde(rename = "last_verdict")]
     pub last_verdict: Verdict,
-    /// State field `updated_at_ms`.
+    /// State field `updated_at_ms` (Rust identifier `updated_at_ms`).
+    #[serde(rename = "updated_at_ms")]
     pub updated_at_ms: i64,
 }
 

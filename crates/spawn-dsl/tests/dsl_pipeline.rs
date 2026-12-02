@@ -107,7 +107,7 @@ scenario "check-version" ratchet {
         run "$SPAWN_BIN" "version";
         assert_exit 0;
         assert_stdout_contains "spawn ";
-        metric "version_check" from_json "$.ms";
+        metric "version_check" from_json "$.elapsed";
     }
 }
 "#;
@@ -119,7 +119,7 @@ scenario "check-version" ratchet {
     assert!(bundle.posix_sh.contains("# rsi: ratchet"));
     assert!(bundle.posix_sh.contains("export SPAWN_LOG='off'"));
     assert!(bundle.posix_sh.contains("\"$SPAWN_BIN\" 'version'"));
-    assert!(bundle.posix_sh.contains("grep -Fq 'spawn '"));
+    assert!(bundle.posix_sh.contains("grep -Fq -e 'spawn ' --"));
 
     // Conflicting ratchet + task_only must fail static check.
     let conflict = src.replace("ratchet", "ratchet task_only");

@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod check;
 pub mod compile;
+pub mod jsonpath;
 pub mod lexer;
 pub mod parser;
 
@@ -11,6 +12,7 @@ use crate::span::DslError;
 pub use ast::ScenarioAst;
 pub use check::check_gate_spec;
 pub use compile::{CompiledScenario, compile_ir, compile_posix_sh};
+pub use jsonpath::{JsonPath, JsonPathToken, parse_json_path, validate_metric_path};
 pub use parser::parse_gate_spec;
 
 /// Output of compiling a `GateSpec` scenario file.

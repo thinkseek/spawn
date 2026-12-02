@@ -236,6 +236,7 @@ impl Parser {
     fn parse_tick_until(&mut self, span: Span) -> Result<StepStmt, DslError> {
         let mut state = None;
         let mut timeout_s = None;
+        let mut session = None;
         while matches!(self.peek().kind, TokKind::Ident(_)) {
             let (k, kspan) = self.expect_ident()?;
             self.expect(&TokKind::Eq)?;
@@ -247,6 +248,7 @@ impl Parser {
                         .map_err(|_| DslError::new(nspan, "timeout_s must fit in u32"))?;
                     timeout_s = Some(secs);
                 }
+                "session" => session = Some(self.expect_str()?.0),
                 other => {
                     return Err(DslError::new(
                         kspan,
@@ -259,6 +261,7 @@ impl Parser {
             state: state.ok_or_else(|| DslError::new(span, "tick_until requires `state=...`"))?,
             timeout_s: timeout_s
                 .ok_or_else(|| DslError::new(span, "tick_until requires `timeout_s=...`"))?,
+            session,
             span,
         })
     }

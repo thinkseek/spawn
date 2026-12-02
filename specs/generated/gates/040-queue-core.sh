@@ -5,28 +5,121 @@ set -eu
 export SPAWN_LOG='off'
 last_rc=0
 last_out=""
+last_err_file=$(mktemp "${TMPDIR:-/tmp}/spawn-dsl-gate-err.XXXXXX")
+trap 'rm -f "$last_err_file"' EXIT
+last_err=""
+DSL_TICK_PY='
+import json
+import os
+import subprocess
+import sys
+import time
+
+state = os.environ.get("DSL_TICK_STATE", "")
+session = os.environ.get("DSL_TICK_SESSION", "")
+timeout_text = os.environ.get("DSL_TICK_TIMEOUT_S", "")
+spawn_bin = os.environ.get("DSL_TICK_SPAWN_BIN", "")
+
+try:
+    timeout_s = float(timeout_text)
+except ValueError:
+    sys.stderr.write("tick_until: invalid timeout_s `%s`\n" % timeout_text)
+    sys.exit(2)
+if timeout_s <= 0.0 or not spawn_bin:
+    sys.stderr.write("tick_until: timeout_s must be > 0 and SPAWN_BIN must be set\n")
+    sys.exit(2)
+
+deadline = time.monotonic() + timeout_s
+
+def remaining():
+    return max(0.0, deadline - time.monotonic())
+
+def run_cli(args, timeout):
+    if timeout <= 0.0:
+        return None
+    try:
+        return subprocess.run(
+            [spawn_bin] + args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError as exc:
+        sys.stderr.write("tick_until: failed to exec %s: %s\n" % (spawn_bin, exc))
+        return None
+
+def state_reached():
+    rem = remaining()
+    if rem <= 0.0:
+        return False
+    proc = run_cli(["status", "--json"], min(rem, 5.0))
+    if proc is None or proc.returncode != 0:
+        return False
+    try:
+        report = json.loads(proc.stdout)
+    except ValueError:
+        return False
+    sessions = report.get("sessions")
+    if not isinstance(sessions, list):
+        return False
+    for row in sessions:
+        if not isinstance(row, dict):
+            continue
+        if row.get("state") != state:
+            continue
+        if session and row.get("session_id") != session:
+            continue
+        return True
+    return False
+
+while True:
+    if remaining() <= 0.0:
+        break
+    if state_reached():
+        sys.exit(0)
+    rem = remaining()
+    if rem <= 0.0:
+        break
+    # Drive the queue forward; the tick call is clamped to the deadline.
+    run_cli(["tick"], rem)
+    sleep_for = min(0.25, remaining())
+    if sleep_for > 0.0:
+        time.sleep(sleep_for)
+
+# Final structured check exactly at the deadline boundary.
+if state_reached():
+    sys.exit(0)
+
+message = "tick_until: timed out after %ss waiting for state=%s" % (timeout_text, state)
+if session:
+    message += " session=%s" % session
+sys.stderr.write(message + "\n")
+sys.exit(1)
+'
 dsl_tick_until() {
-    _dsl_tu_state="$1"
-    _dsl_tu_timeout="$2"
-    _dsl_tu_deadline=$(( $(date +%s) + _dsl_tu_timeout ))
-    while [ "$(date +%s)" -lt "$_dsl_tu_deadline" ]; do
-        _dsl_tu_out=$("$SPAWN_BIN" tick 2>&1) && _dsl_tu_rc=0 || _dsl_tu_rc=$?
-        if [ "$_dsl_tu_rc" -eq 0 ] && printf '%s\n' "$_dsl_tu_out" | grep -Fq "$_dsl_tu_state"; then
-            return 0
-        fi
-        sleep 1
-    done
-    echo "tick_until: timed out after ${_dsl_tu_timeout}s waiting for state=${_dsl_tu_state}" >&2
-    return 1
+    DSL_TICK_STATE="$1" DSL_TICK_TIMEOUT_S="$2" DSL_TICK_SESSION="${3:-}" DSL_TICK_SPAWN_BIN="${SPAWN_BIN:-}" python3 -I -c "$DSL_TICK_PY"
 }
 # step: enqueue user prompt
-"$SPAWN_BIN" submit --agent 'claude' --session 's1' --action '{"kind":"enqueue","text":"check queue"}' >/dev/null || exit 1
-# tick_until state=working timeout_s=10
-dsl_tick_until 'working' 10 || exit 1
+"$SPAWN_BIN" submit --agent 'claude' --session 's1' --action '{"type":"input","text":"check queue"}' >/dev/null || exit 1
+dsl_tick_until 'working' 10 's1' || exit 1
 set +e
-last_out=$("$SPAWN_BIN" 'version' 2>&1)
+last_out=$("$SPAWN_BIN" 'version' 2>"$last_err_file")
 last_rc=$?
 set -e
-[ "$last_rc" -eq 0 ] || exit 1
-printf '%s\n' "$last_out" | grep -Fq 'spawn ' || exit 1
+last_err=$(cat "$last_err_file" 2>/dev/null || true)
+[ "$last_rc" -eq 0 ] || {
+    printf 'assert_exit: expected 0 but got %s\n' "$last_rc" >&2
+    printf '%s\n' "$last_err" >&2
+    exit 1
+}
+if printf '%s\n' "$last_out" | grep -Fq -e 'spawn ' --; then
+    :
+else
+    printf 'assert_stdout_contains: needle not found in stdout: %s\n' 'spawn ' >&2
+    printf '%s\n' "$last_err" >&2
+    exit 1
+fi
 exit 0

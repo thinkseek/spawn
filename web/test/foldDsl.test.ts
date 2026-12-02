@@ -280,3 +280,53 @@ test("task_landing checkpoint and gating updates are independent", () => {
   assert.equal(view.latest_checkpoint_seq, 3);
   assert.equal(view.last_verdict, "accepted", "checkpoint does not touch verdict");
 });
+
+test("all generated fold validators enforce the shared safe-integer domain", () => {
+  // The DSL parser/checker and the Rust safe_int module share the same
+  // [-2^53+1, 2^53-1] domain; every generated TS validator mirrors it with
+  // Number.isSafeInteger so wire payloads cannot smuggle i64-wide values.
+  const tooLarge = Number.MAX_SAFE_INTEGER + 1; // 2^53
+  const tooSmall = Number.MIN_SAFE_INTEGER - 1; // -2^53
+
+  assert.equal(
+    isSessionLifecycleEvent({ ...sessionFixtures.turnStarted, turn: Number.MAX_SAFE_INTEGER }),
+    true,
+    "session turn upper boundary accepted",
+  );
+  assert.equal(
+    isSessionLifecycleEvent({ ...sessionFixtures.turnStarted, turn: tooLarge }),
+    false,
+    "session turn 2^53 rejected",
+  );
+  assert.equal(
+    isSessionLifecycleEvent({ ...sessionFixtures.turnStarted, turn: tooSmall }),
+    false,
+    "session turn -2^53 rejected",
+  );
+  assert.equal(
+    isSessionLifecycleEvent({ ...sessionFixtures.turnStarted, at_ms: 9223372036854775808 }),
+    false,
+    "session at_ms i64::MAX+1 rejected",
+  );
+
+  assert.equal(
+    isTaskLandingEvent({ ...landingFixtures.landed, task_id: Number.MAX_SAFE_INTEGER }),
+    true,
+    "landing task_id upper boundary accepted",
+  );
+  assert.equal(
+    isTaskLandingEvent({ ...landingFixtures.landed, task_id: tooLarge }),
+    false,
+    "landing task_id 2^53 rejected",
+  );
+  assert.equal(
+    isTaskLandingEvent({ ...landingFixtures.checkpoint, checkpoint_seq: tooSmall }),
+    false,
+    "landing checkpoint_seq -2^53 rejected",
+  );
+  assert.equal(
+    isTaskLandingEvent({ ...landingFixtures.gatedAccepted, at_ms: 9223372036854775808 }),
+    false,
+    "landing at_ms i64::MAX+1 rejected",
+  );
+});

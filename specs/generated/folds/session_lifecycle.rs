@@ -3,68 +3,89 @@ use serde::{Deserialize, Serialize};
 
 /// Protocol enum `SessionPhase`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum SessionPhase {
     /// `Idle` variant.
+    #[serde(rename = "idle")]
     Idle,
     /// `Working` variant.
+    #[serde(rename = "working")]
     Working,
     /// `Stopping` variant.
+    #[serde(rename = "stopping")]
     Stopping,
     /// `Stopped` variant.
+    #[serde(rename = "stopped")]
     Stopped,
 }
 
 /// Protocol enum `StopOutcome`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum StopOutcome {
     /// `Succeeded` variant.
+    #[serde(rename = "succeeded")]
     Succeeded,
     /// `Failed` variant.
+    #[serde(rename = "failed")]
     Failed,
 }
 
 /// Wire events for the `SessionLifecycle` protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind")]
 pub enum SessionLifecycleEvent {
     /// `turn_started` event payload.
+    #[serde(rename = "turn_started")]
     TurnStarted {
-        /// Event field `session_id`.
+        /// Event field `session_id` (Rust identifier `session_id`).
+        #[serde(rename = "session_id")]
         session_id: String,
-        /// Event field `turn`.
+        /// Event field `turn` (Rust identifier `turn`).
+        #[serde(rename = "turn")]
         turn: i64,
-        /// Event field `at_ms`.
+        /// Event field `at_ms` (Rust identifier `at_ms`).
+        #[serde(rename = "at_ms")]
         at_ms: i64,
     },
     /// `turn_completed` event payload.
+    #[serde(rename = "turn_completed")]
     TurnCompleted {
-        /// Event field `session_id`.
+        /// Event field `session_id` (Rust identifier `session_id`).
+        #[serde(rename = "session_id")]
         session_id: String,
-        /// Event field `turn`.
+        /// Event field `turn` (Rust identifier `turn`).
+        #[serde(rename = "turn")]
         turn: i64,
-        /// Event field `at_ms`.
+        /// Event field `at_ms` (Rust identifier `at_ms`).
+        #[serde(rename = "at_ms")]
         at_ms: i64,
     },
     /// `stop_requested` event payload.
+    #[serde(rename = "stop_requested")]
     StopRequested {
-        /// Event field `session_id`.
+        /// Event field `session_id` (Rust identifier `session_id`).
+        #[serde(rename = "session_id")]
         session_id: String,
-        /// Event field `command_id`.
+        /// Event field `command_id` (Rust identifier `command_id`).
+        #[serde(rename = "command_id")]
         command_id: String,
-        /// Event field `at_ms`.
+        /// Event field `at_ms` (Rust identifier `at_ms`).
+        #[serde(rename = "at_ms")]
         at_ms: i64,
     },
     /// `stop_confirmed` event payload.
+    #[serde(rename = "stop_confirmed")]
     StopConfirmed {
-        /// Event field `session_id`.
+        /// Event field `session_id` (Rust identifier `session_id`).
+        #[serde(rename = "session_id")]
         session_id: String,
-        /// Event field `command_id`.
+        /// Event field `command_id` (Rust identifier `command_id`).
+        #[serde(rename = "command_id")]
         command_id: String,
-        /// Event field `outcome`.
+        /// Event field `outcome` (Rust identifier `outcome`).
+        #[serde(rename = "outcome")]
         outcome: StopOutcome,
-        /// Event field `at_ms`.
+        /// Event field `at_ms` (Rust identifier `at_ms`).
+        #[serde(rename = "at_ms")]
         at_ms: i64,
     },
 }
@@ -72,15 +93,20 @@ pub enum SessionLifecycleEvent {
 /// Folded protocol view state `SessionView`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionView {
-    /// State field `phase`.
+    /// State field `phase` (Rust identifier `phase`).
+    #[serde(rename = "phase")]
     pub phase: SessionPhase,
-    /// State field `active_turn`.
+    /// State field `active_turn` (Rust identifier `active_turn`).
+    #[serde(rename = "active_turn")]
     pub active_turn: i64,
-    /// State field `last_stop_command_id`.
+    /// State field `last_stop_command_id` (Rust identifier `last_stop_command_id`).
+    #[serde(rename = "last_stop_command_id")]
     pub last_stop_command_id: Option<String>,
-    /// State field `last_stop_outcome`.
+    /// State field `last_stop_outcome` (Rust identifier `last_stop_outcome`).
+    #[serde(rename = "last_stop_outcome")]
     pub last_stop_outcome: Option<StopOutcome>,
-    /// State field `updated_at_ms`.
+    /// State field `updated_at_ms` (Rust identifier `updated_at_ms`).
+    #[serde(rename = "updated_at_ms")]
     pub updated_at_ms: i64,
 }
 
