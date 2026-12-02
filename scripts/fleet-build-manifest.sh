@@ -302,6 +302,12 @@ validate_feature_coverage_json() {
       and (test("^[A-Za-z]:") | not)
       and (split("/") | all(. != "" and . != "." and . != ".."));
     def is_rel_path: is_nonempty_str and is_clean_rel_path;
+    # Collapsed excluded directory sentinels (e.g. ".git/", "target/") carry a
+    # single trailing "/" per spawn_core::feature_coverage::normalize_inventory_path;
+    # strip at most one trailing "/" before checking is_clean_rel_path so "a//"
+    # and "/" are still rejected while ".git/" passes.
+    def is_excluded_path:
+      is_nonempty_str and (sub("/$"; "") | is_clean_rel_path);
     def is_valid_kind:
       . == "domain" or . == "capability" or . == "initiative" or . == "slice" or . == "research-initiative" or . == "subsystem";
     def is_valid_boundary:
@@ -350,7 +356,7 @@ validate_feature_coverage_json() {
           and (.rename_candidates | is_str_array)))
     and (.report.excluded_files | type == "array" and all(.[];
           type == "object"
-          and (.path | is_rel_path)
+          and (.path | is_excluded_path)
           and (.rule_id | is_nonempty_str)
           and (.category | is_nonempty_str)
           and (.reason | is_str)))
