@@ -1120,8 +1120,8 @@ fn line_time(line: &str) -> Option<i64> {
 mod tests {
     use super::{
         FOR_OWNER_ITEMS, answer, asks, for_owner, list_item, named_tasks, owner_lines, owner_note,
-        question, review_ask, said, screen_said, supervisor_owner_lines_from,
-        supervisor_owner_lines_select, task_states, waiting_holds,
+        question, review_ask, said, screen_said, select_supervisor_said,
+        supervisor_owner_lines_from, supervisor_owner_lines_select, task_states, waiting_holds,
     };
     use crate::deliver::Work;
     use crate::dispatch::{Escalation, Facts, Why, decide_with};
@@ -2459,5 +2459,480 @@ Baked for 41s · done 8:53 PM";
             &json!({"question": false, "items": items, "owner_review": []}),
         );
         assert!(dispatch.items.is_empty(), "{dispatch:?}");
+    }
+
+    // --- Independent Final-Test acceptance suite for PR #434 / issue #433 ---
+    //
+    // These tests are authored by the QA agent against the issue contract,
+    // independently of the implementation. They drive the real transcript
+    // reader (`said`), the one shared selector (`select_supervisor_said`,
+    // which owns the single redaction pass), the `owner_note` shaping and
+    // the `answer(...)` JSON the `GET /api/attention` handler returns.
+
+    /// Mirror `attention()`'s projection of the selected `Said.for_owner`
+    /// pairs into the `supervisor.for_owner` JSON array: one
+    /// [`owner_note`] per pair with the task-state map the store read for
+    /// the named ids, then the `current` flag from the selector's newest
+    /// block count (`index < current`, exactly as `owner_notes` inserts it).
+    fn qa_for_owner_json(
+        for_owner: &[(String, Option<i64>)],
+        current: usize,
+        states: &BTreeMap<i64, String>,
+    ) -> Value {
+        Value::Array(
+            for_owner
+                .iter()
+                .enumerate()
+                .map(|(index, (text, at_ms))| {
+                    let mut note = owner_note(text, *at_ms, states);
+                    note["current"] = json!(index < current);
+                    note
+                })
+                .collect(),
+        )
+    }
+
+    /// The task-state board with task 42 ended (`landed`), as
+    /// `store.task_label_facts(&[42])` would return it for the lines that
+    /// name task 42.
+    fn qa_states_task_42_landed() -> BTreeMap<i64, String> {
+        task_states(&json!({"missions": [{"tasks": [
+            {"id": 42, "state": "landed"},
+        ]}]}))
+    }
+
+    /// Every credential fragment the QA brief requires to be absent from
+    /// the projected owner JSON.
+    fn qa_assert_no_secret_fragment(rendered: &str, label: &str) {
+        for fragment in [
+            "ghp_",
+            "0123456789abcdefABCDEF0123",
+            "sk-ant-",
+            "AbCdEf0123456789xyz",
+            "supersecret",
+            "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(
+                !rendered.contains(fragment),
+                "{label}: raw credential fragment leaked into owner JSON: {fragment}"
+            );
+        }
+    }
+
+    /// The Area 1 transcript and its fixed timestamp: one newest turn with
+    /// inline `For the owner:` lines and a heading's list items carrying the
+    /// GitHub token, the Anthropic key and the `--password=` value, plus the
+    /// safe `review task 42; deploy ffc9fe7` line and a pure review line.
+    fn qa_area1_transcript() -> (String, i64) {
+        let at = "2026-12-02T10:00:30.000Z";
+        let at_ms = crate::scorecard::time::parse_rfc3339(at).expect("a fixed RFC3339 timestamp");
+        let transcript = [
+            line("user", &json!("supervisor status"), at),
+            line(
+                "assistant",
+                &json!(concat!(
+                    "For the owner: rotate the GitHub token ghp_0123456789abcdefABCDEF0123 now\n",
+                    "For the owner: auth failed for sk-ant-api03-AbCdEf0123456789xyz, retry with a new key\n",
+                    "For the owner: deploy script runs with --password=supersecret in the env\n",
+                    "For the owner: review task 42; deploy ffc9fe7\n",
+                    "For the owner:\n",
+                    "- heading item with a leaked ghp_0123456789abcdefABCDEF0123 in the list\n",
+                    "- heading item citing sk-ant-api03-AbCdEf0123456789xyz\n",
+                    "- review task 42 and accept it once landed",
+                )),
+                at,
+            ),
+        ]
+        .concat();
+        (transcript, at_ms)
+    }
+
+    /// Area 1: a readable transcript with inline `For the owner:` lines and
+    /// a heading's list items carrying a GitHub token, an Anthropic key and
+    /// a `--password=` value, plus the safe `review task 42; deploy ffc9fe7`
+    /// line, flows through `select_supervisor_said` -> `owner_note` /
+    /// `answer` into `supervisor.for_owner`. Every secret is `[redacted]`
+    /// with no prefix or body leakage; the safe text, `at_ms`, `current`,
+    /// the named task `[42]` and its landed state are preserved, and the
+    /// pure review line settles while the mixed review+deploy line keeps
+    /// the documented deploy gate closed.
+    #[test]
+    fn qa_434_transcript_owner_pipeline_redacts_all_secrets_and_keeps_fields() {
+        let (transcript, at_ms) = qa_area1_transcript();
+        let turn = json!({"transcript": "/qa-434/supervisor.jsonl", "workspace": "qa:/w",
+                          "turn_ended_at_ms": at_ms});
+        let (rows, work, host) = situation();
+        let supervisor = &rows[4];
+        assert_eq!(supervisor.session_id, "session_supervisor");
+
+        // The exact `attention()` projection: transcript Said -> the shared
+        // selector with its one redaction pass -> owner-notes shaping ->
+        // the `answer(...)` JSON the handler returns.
+        let selected =
+            select_supervisor_said(Some(said(transcript.as_bytes())), &turn, Some(supervisor))
+                .expect("a readable transcript selects a Said");
+        assert_eq!(
+            selected.current, 7,
+            "the single newest turn wrote all seven owner lines"
+        );
+        let states = qa_states_task_42_landed();
+        let for_owner = qa_for_owner_json(&selected.for_owner, selected.current, &states);
+        let plan = decide_with(&rows, &work, &host, true, NOW, "spawn");
+        let view = answer(
+            &rows,
+            &plan,
+            &Value::Null,
+            &Value::Null,
+            &for_owner,
+            &[],
+            NOW,
+        );
+
+        let fo = view["supervisor"]["for_owner"]
+            .as_array()
+            .expect("supervisor.for_owner is an array");
+        assert_eq!(fo.len(), 7, "newest-first, each distinct line once");
+
+        // The whole attention answer (question is null here) carries no raw
+        // credential fragment, prefix or body.
+        qa_assert_no_secret_fragment(&view.to_string(), "qa_434 pipeline view");
+
+        // Order and exact renderings are pinned per index below (newest
+        // first); the password entry is checked by its masking contract
+        // because the shared redactor may also over-mask the innocent word
+        // right after a `--password=value` flag (its header/scheme heuristic)
+        // — safe-direction over-redaction; the secret value itself never
+        // survives, as the view-wide fragment scan above proves.
+
+        // The pure review line names task 42, reads its landed state and is
+        // settled: review/accept ask + at least one named task + all ended.
+        assert_eq!(
+            fo[0]["text"],
+            json!("review task 42 and accept it once landed")
+        );
+        assert_eq!(fo[0]["at_ms"], json!(at_ms));
+        assert_eq!(fo[0]["current"], json!(true));
+        assert_eq!(fo[0]["tasks"], json!([{"id": 42, "state": "landed"}]));
+        assert_eq!(fo[0]["settled"], json!(true));
+
+        // The brief's safe mixed line is preserved byte-for-byte with its
+        // time/current and names task 42 with its landed state; because it
+        // also asks a deploy, the documented deploy gate keeps settled false
+        // (a line with any deploy ask is never settled).
+        let mixed = &fo[3];
+        assert_eq!(mixed["text"], json!("review task 42; deploy ffc9fe7"));
+        assert_eq!(mixed["at_ms"], json!(at_ms));
+        assert_eq!(mixed["current"], json!(true));
+        assert_eq!(mixed["tasks"], json!([{"id": 42, "state": "landed"}]));
+        assert_eq!(mixed["settled"], json!(false));
+        assert_eq!(named_tasks("review task 42; deploy ffc9fe7"), vec![42]);
+        assert!(review_ask("review task 42"));
+        assert!(!review_ask("review task 42; deploy ffc9fe7"));
+
+        // The five secret-bearing entries are masked at their positions and
+        // keep their transcript time and current flag.
+        assert_eq!(fo[1]["text"], json!("heading item citing [redacted]"));
+        assert_eq!(
+            fo[2]["text"],
+            json!("heading item with a leaked [redacted] in the list")
+        );
+        // The `--password=supersecret` value is masked; the redactor's
+        // `--password=value <word>` handling can additionally mask the next
+        // prose word, so assert the security contract rather than the exact
+        // neighbor rendering.
+        let password_text = fo[4]["text"].as_str().expect("password line text");
+        assert!(
+            password_text.contains("--password=[redacted]"),
+            "the password flag value is masked: {password_text}"
+        );
+        assert!(!password_text.contains("supersecret"));
+        assert_eq!(
+            fo[5]["text"],
+            json!("auth failed for [redacted], retry with a new key")
+        );
+        assert_eq!(
+            fo[6]["text"],
+            json!("rotate the GitHub token [redacted] now")
+        );
+        for index in [1_usize, 2, 4, 5, 6] {
+            assert_eq!(
+                fo[index]["at_ms"],
+                json!(at_ms),
+                "at_ms preserved at {index}"
+            );
+            assert_eq!(
+                fo[index]["current"],
+                json!(true),
+                "current preserved at {index}"
+            );
+            assert!(
+                fo[index]["text"]
+                    .as_str()
+                    .expect("text")
+                    .contains("[redacted]"),
+                "entry {index} is masked"
+            );
+        }
+    }
+
+    /// Area 2: with no readable transcript `Said`, the shared selector falls
+    /// back to the supervisor judgement's screen tail and masks the GitHub
+    /// and Anthropic credentials in the projected `for_owner` text.
+    #[test]
+    fn qa_434_screen_tail_fallback_masks_credentials() {
+        let at = "2026-12-02T10:30:00.000Z";
+        let at_ms = crate::scorecard::time::parse_rfc3339(at).expect("a fixed RFC3339 timestamp");
+        let screen = "claude: For the owner: screen token ghp_0123456789abcdefABCDEF0123 and key sk-ant-api03-AbCdEf0123456789xyz on the tail";
+        let mut observation = judged("WAITING", 0.66, true, 42);
+        observation["evidence"]["screen_tail"] = json!(screen);
+        let supervisor = facts(&row(
+            "session_supervisor",
+            "agent_supervisor",
+            &observation,
+            NOW - 30_000,
+        ));
+        let turn = json!({"turn_ended_at_ms": at_ms});
+
+        let selected = select_supervisor_said(None, &turn, Some(&supervisor))
+            .expect("the screen tail supplies a Said");
+        assert_eq!(selected.current, 1);
+        assert_eq!(selected.for_owner.len(), 1);
+        let (text, at_ms_pair) = &selected.for_owner[0];
+        assert_eq!(*at_ms_pair, Some(at_ms), "the turn end time is used");
+        assert_eq!(
+            text,
+            "screen token [redacted] and key [redacted] on the tail"
+        );
+        qa_assert_no_secret_fragment(text, "qa_434 screen fallback line");
+
+        // The same masked text is what the answer JSON's `for_owner` carries.
+        let for_owner = qa_for_owner_json(&selected.for_owner, selected.current, &BTreeMap::new());
+        assert_eq!(
+            for_owner[0]["text"],
+            json!("screen token [redacted] and key [redacted] on the tail")
+        );
+        assert_eq!(for_owner[0]["at_ms"], json!(at_ms));
+    }
+
+    /// Area 3: a transcript that was read but carried no owner line is
+    /// authoritative — the populated screen tail is never consulted (quiet
+    /// transcript, no fallback); and with neither a transcript nor turn/facts
+    /// the selector returns `None` / the plain projection is empty.
+    #[test]
+    fn qa_434_quiet_transcript_wins_and_null_inputs_return_none() {
+        let quiet_transcript = [
+            line("user", &json!("status?"), "2026-12-02T10:01:00.000Z"),
+            line(
+                "assistant",
+                &json!("All green; nothing for the owner."),
+                "2026-12-02T10:01:10.000Z",
+            ),
+        ]
+        .concat();
+        let mut observation = judged("WAITING", 0.66, true, 50);
+        observation["evidence"]["screen_tail"] = json!(
+            "claude: For the owner: screen-only ghp_0123456789abcdefABCDEF0123 must not appear"
+        );
+        let screen_supervisor = facts(&row(
+            "session_supervisor",
+            "agent_supervisor",
+            &observation,
+            NOW - 60_000,
+        ));
+        let turn = json!({"turn_ended_at_ms": NOW - 120_000});
+
+        let selected = select_supervisor_said(
+            Some(said(quiet_transcript.as_bytes())),
+            &turn,
+            Some(&screen_supervisor),
+        )
+        .expect("a read transcript always selects a Said, even with no owner lines");
+        assert!(selected.for_owner.is_empty());
+        assert_eq!(selected.current, 0);
+        assert!(
+            supervisor_owner_lines_select(
+                Some(said(quiet_transcript.as_bytes())),
+                &turn,
+                Some(&screen_supervisor),
+            )
+            .is_empty()
+        );
+
+        // The screen fixture alone does project its masked line, proving the
+        // empty result above is transcript precedence, not an empty fixture.
+        let screen_only = select_supervisor_said(None, &turn, Some(&screen_supervisor))
+            .expect("the screen tail is a usable fallback");
+        assert_eq!(screen_only.for_owner.len(), 1);
+        assert_eq!(
+            screen_only.for_owner[0].0,
+            "screen-only [redacted] must not appear"
+        );
+        assert!(!screen_only.for_owner[0].0.contains("ghp_"));
+
+        // No transcript read and no turn/facts: no selection at all.
+        assert!(select_supervisor_said(None, &Value::Null, None).is_none());
+        assert!(supervisor_owner_lines_select(None, &Value::Null, None).is_empty());
+    }
+
+    /// Area 4: on identical inputs the redacted `for_owner` texts returned by
+    /// `select_supervisor_said` are exactly the plain words
+    /// `supervisor_owner_lines_select` projects — for the transcript path,
+    /// the screen-fallback path and the empty path — so the attention JSON
+    /// and the coord-view context cannot drift.
+    #[test]
+    fn qa_434_selector_and_lines_select_have_identical_for_owner_texts() {
+        let at = "2026-12-02T10:40:00.000Z";
+        let turn =
+            json!({"turn_ended_at_ms": crate::scorecard::time::parse_rfc3339(at).expect("t")});
+        let transcript = [
+            line("user", &json!("status?"), at),
+            line(
+                "assistant",
+                &json!(concat!(
+                    "For the owner: review task 42; deploy ffc9fe7\n",
+                    "For the owner: rotate token ghp_0123456789abcdefABCDEF0123 rejected\n",
+                    "For the owner:\n",
+                    "- sk-ant-api03-AbCdEf0123456789xyz needs rotation",
+                )),
+                at,
+            ),
+        ]
+        .concat();
+        let mut observation = judged("WAITING", 0.66, true, 51);
+        observation["evidence"]["screen_tail"] =
+            json!("claude: For the owner: fallback ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let supervisor = facts(&row(
+            "session_supervisor",
+            "agent_supervisor",
+            &observation,
+            NOW - 60_000,
+        ));
+
+        let bytes = transcript.as_bytes();
+        let from_selector: Vec<String> =
+            select_supervisor_said(Some(said(bytes)), &turn, Some(&supervisor))
+                .expect("transcript selection")
+                .for_owner
+                .into_iter()
+                .map(|(text, _at)| text)
+                .collect();
+        let from_lines = supervisor_owner_lines_select(Some(said(bytes)), &turn, Some(&supervisor));
+        assert_eq!(from_selector, from_lines);
+        assert_eq!(
+            from_lines,
+            vec![
+                "[redacted] needs rotation".to_string(),
+                "rotate token [redacted] rejected".to_string(),
+                "review task 42; deploy ffc9fe7".to_string(),
+            ]
+        );
+
+        let screen_selector: Vec<String> = select_supervisor_said(None, &turn, Some(&supervisor))
+            .expect("screen selection")
+            .for_owner
+            .into_iter()
+            .map(|(text, _at)| text)
+            .collect();
+        let screen_lines = supervisor_owner_lines_select(None, &turn, Some(&supervisor));
+        assert_eq!(screen_selector, screen_lines);
+        assert_eq!(screen_lines, vec!["fallback [redacted]".to_string()]);
+
+        assert_eq!(
+            select_supervisor_said(None, &Value::Null, None).map(|said| said.for_owner.len()),
+            None
+        );
+        assert!(supervisor_owner_lines_select(None, &Value::Null, None).is_empty());
+    }
+
+    /// Area 5: one turn carrying both a `HUMAN:` question and secret-bearing
+    /// `For the owner:` lines preserves `question()` without regression; and
+    /// two owner lines that differ only in their secret values (two tokens
+    /// that redact to the same text) are both retained and both masked with
+    /// zero leakage, and the answer JSON keeps the question alongside them.
+    #[test]
+    fn qa_434_question_isolation_and_secret_collision_both_masked() {
+        let at = "2026-12-02T11:00:00.000Z";
+        let at_ms = crate::scorecard::time::parse_rfc3339(at).expect("a fixed RFC3339 timestamp");
+        let transcript = [
+            line("user", &json!("supervisor, status?"), at),
+            line(
+                "assistant",
+                &json!(concat!(
+                    "HUMAN: Should I rotate the production token now?\n",
+                    "For the owner: rotate token ghp_0123456789abcdefABCDEF0123 before deploy\n",
+                    "For the owner: rotate token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa before deploy",
+                )),
+                at,
+            ),
+        ]
+        .concat();
+        let turn = json!({"transcript": "/qa-434/q.jsonl", "workspace": "qa:/w",
+                          "turn_ended_at_ms": at_ms});
+
+        // The live supervisor fixture carries the Observer's HUMAN question on
+        // this turn, so `asks` gates the question exactly as in `attention()`.
+        let (rows, work, host) = situation();
+        let supervisor = &rows[4];
+        let observation = supervisor.observation.as_ref().expect("a judgement");
+        assert!(asks(supervisor).is_some(), "the fixture supervisor asks");
+
+        let read = said(transcript.as_bytes());
+        assert_eq!(
+            read.human,
+            Some((
+                "Should I rotate the production token now?".to_string(),
+                Some(at_ms)
+            )),
+            "the transcript HUMAN line is still read beside the owner lines"
+        );
+        let question = question(supervisor, observation, &turn, Some(&read));
+        assert_eq!(question["source"], json!("transcript"));
+        assert_eq!(
+            question["human"]["text"],
+            json!("Should I rotate the production token now?")
+        );
+        assert_eq!(question["human"]["at_ms"], json!(at_ms));
+        assert!(
+            question["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Should I rotate the production token now?")),
+            "the question reply text keeps the HUMAN line: {question}"
+        );
+
+        // The shared selector redacts the two secret-only-colliding lines.
+        let selected =
+            select_supervisor_said(Some(said(transcript.as_bytes())), &turn, Some(supervisor))
+                .expect("selection");
+        assert_eq!(selected.current, 2);
+        assert_eq!(
+            selected.for_owner.len(),
+            2,
+            "both raw-distinct lines survive the pre-redaction dedup"
+        );
+        let collision = "rotate token [redacted] before deploy";
+        for (text, at_ms_pair) in &selected.for_owner {
+            assert_eq!(
+                text, collision,
+                "distinct secrets collapse to one redacted text"
+            );
+            assert_eq!(*at_ms_pair, Some(at_ms));
+        }
+        let for_owner = qa_for_owner_json(&selected.for_owner, selected.current, &BTreeMap::new());
+        assert_eq!(for_owner.as_array().map(Vec::len), Some(2));
+        qa_assert_no_secret_fragment(&for_owner.to_string(), "qa_434 collision for_owner");
+
+        // The end-to-end answer JSON keeps the question and both masked items.
+        let plan = decide_with(&rows, &work, &host, true, NOW, "spawn");
+        let view = answer(&rows, &plan, &Value::Null, &question, &for_owner, &[], NOW);
+        assert_eq!(
+            view["supervisor"]["question"]["human"]["text"],
+            json!("Should I rotate the production token now?"),
+            "the question survives alongside the redacted owner lines"
+        );
+        let rendered_owner = view["supervisor"]["for_owner"].to_string();
+        qa_assert_no_secret_fragment(&rendered_owner, "qa_434 collision answer for_owner");
+        assert_eq!(view["supervisor"]["for_owner"][0]["text"], json!(collision));
+        assert_eq!(view["supervisor"]["for_owner"][1]["text"], json!(collision));
     }
 }
