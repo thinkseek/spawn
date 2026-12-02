@@ -41,6 +41,11 @@ const LOCK_L2_CONTROL: &str = "1399957402";
 const LOCK_L3_SESSION: &str = "1399957401";
 const LOCK_COST_FOLD: &str = "1399957341";
 const LOCK_D6_REFS: &str = "1399957360";
+/// A node's name in its schema (`(1399957403, hashtext(<schema>/<name>))`):
+/// its enrollment, its drain, undrain or revoke, and an attended job queued
+/// for it, one at a time (AR-5C). Taken after L0 and after the control
+/// lock, before L3.
+const LOCK_NODE_NAME: &str = "1399957403";
 
 /// Explicitly audited write functions exempt from calling
 /// `spawn_lock_migrate_shared()`. Must remain empty unless an exemption has a
@@ -55,6 +60,7 @@ enum AdvisoryLockTier {
     L2Control,
     L2CostFold,
     L2D6Ref,
+    L2NodeName,
     L3Session,
 }
 
@@ -63,7 +69,7 @@ impl AdvisoryLockTier {
         match self {
             Self::L1LandingHold => 1,
             Self::L0SchemaMigrate => 2,
-            Self::L2Control | Self::L2CostFold | Self::L2D6Ref => 3,
+            Self::L2Control | Self::L2CostFold | Self::L2D6Ref | Self::L2NodeName => 3,
             Self::L3Session => 4,
         }
     }
@@ -71,7 +77,7 @@ impl AdvisoryLockTier {
     const fn is_inner_under_l0(self) -> bool {
         matches!(
             self,
-            Self::L2Control | Self::L2CostFold | Self::L2D6Ref | Self::L3Session
+            Self::L2Control | Self::L2CostFold | Self::L2D6Ref | Self::L2NodeName | Self::L3Session
         )
     }
 
@@ -82,6 +88,7 @@ impl AdvisoryLockTier {
             LOCK_L2_CONTROL => Some(Self::L2Control),
             LOCK_COST_FOLD => Some(Self::L2CostFold),
             LOCK_D6_REFS => Some(Self::L2D6Ref),
+            LOCK_NODE_NAME => Some(Self::L2NodeName),
             LOCK_L3_SESSION => Some(Self::L3Session),
             _ => None,
         }
@@ -93,9 +100,10 @@ impl AdvisoryLockTier {
         }
         match self {
             Self::L1LandingHold | Self::L0SchemaMigrate => true,
-            Self::L2Control => matches!(next, Self::L2Control | Self::L3Session),
+            Self::L2Control => matches!(next, Self::L2Control | Self::L2NodeName | Self::L3Session),
             Self::L2CostFold => next == Self::L2CostFold,
             Self::L2D6Ref => next == Self::L2D6Ref,
+            Self::L2NodeName => matches!(next, Self::L2NodeName | Self::L3Session),
             Self::L3Session => next == Self::L3Session,
         }
     }
@@ -109,6 +117,7 @@ impl fmt::Display for AdvisoryLockTier {
             Self::L2Control => write!(f, "L2({LOCK_L2_CONTROL})"),
             Self::L2CostFold => write!(f, "CostLeaf({LOCK_COST_FOLD})"),
             Self::L2D6Ref => write!(f, "D6RefLeaf({LOCK_D6_REFS})"),
+            Self::L2NodeName => write!(f, "NodeName({LOCK_NODE_NAME})"),
             Self::L3Session => write!(f, "L3({LOCK_L3_SESSION})"),
         }
     }
@@ -2292,6 +2301,86 @@ fn mutation_rejects_l3_before_l2_and_l1_after_l0_inversions() {
             } if scope == "spawn_l1_after_l0"
         )),
         "expected L0 -> L1 InvalidLockOrder, got {errs_l1:?}"
+    );
+}
+
+/// The node-name lock (AR-5C) sits in L2: after L0 and the control lock,
+/// before L3; taken before the control lock, or with no L0 before it, is
+/// refused. In `schema.sql` exactly the three functions that change what
+/// a name may hold take it: an enrollment, a drain/undrain/revoke, and an
+/// attended job's enqueue.
+#[test]
+fn mutation_orders_the_node_name_lock_after_control_and_before_l3() {
+    let ordered = wrap_with_valid_bootstrap(
+        "create or replace function spawn_name_ordered() returns void language plpgsql as $$\n\
+         begin\n\
+             perform spawn_lock_migrate_shared();\n\
+             perform pg_advisory_xact_lock(1399957402, 0);\n\
+             perform pg_advisory_xact_lock(1399957403, hashtext('mac24'));\n\
+             perform pg_advisory_xact_lock(1399957401, hashtext('s'));\n\
+         end $$;",
+        true,
+    );
+    assert!(
+        audit_schema_sql(&ordered).is_ok(),
+        "L0 -> L2 -> name -> L3: {:?}",
+        audit_schema_sql(&ordered).err()
+    );
+
+    let inverted = wrap_with_valid_bootstrap(
+        "create or replace function spawn_name_before_control() returns void language plpgsql as $$\n\
+         begin\n\
+             perform spawn_lock_migrate_shared();\n\
+             perform pg_advisory_xact_lock(1399957403, hashtext('mac24'));\n\
+             perform pg_advisory_xact_lock(1399957402, 0);\n\
+         end $$;",
+        true,
+    );
+    let errs = audit_schema_sql(&inverted).expect_err("name -> L2 control must fail");
+    assert!(
+        errs.iter().any(|err| matches!(
+            err,
+            Violation::InvalidLockOrder {
+                scope,
+                prev: AdvisoryLockTier::L2NodeName,
+                next: AdvisoryLockTier::L2Control,
+                ..
+            } if scope == "spawn_name_before_control"
+        )),
+        "expected name -> L2 InvalidLockOrder, got {errs:?}"
+    );
+
+    let without_l0 = wrap_with_valid_bootstrap(
+        "create or replace function spawn_name_without_l0() returns void language plpgsql as $$\n\
+         begin\n\
+             perform pg_advisory_xact_lock(1399957403, hashtext('mac24'));\n\
+         end $$;",
+        true,
+    );
+    assert!(
+        audit_schema_sql(&without_l0).is_err(),
+        "the name lock with no L0 before it must fail"
+    );
+
+    let mut takers: Vec<&str> = SCHEMA_SQL
+        .split("create or replace function ")
+        .skip(1)
+        .filter(|function| {
+            function
+                .split("$$;")
+                .next()
+                .is_some_and(|body| body.contains("pg_advisory_xact_lock(1399957403,"))
+        })
+        .filter_map(|function| function.split('(').next())
+        .collect();
+    takers.sort_unstable();
+    assert_eq!(
+        takers,
+        [
+            "spawn_node_admin",
+            "spawn_node_enroll_token",
+            "spawn_remote_job_enqueue"
+        ]
     );
 }
 

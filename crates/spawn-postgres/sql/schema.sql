@@ -5057,6 +5057,23 @@ returns text language sql stable as $$
      limit 1
 $$;
 
+-- Whether remote job `p_job` (of `p_kind`, in `p_state`, for task
+-- `p_task`) is a dead-lettered agent job its task still waits on (the task
+-- delivered, its latest delivery naming the job) whose alert
+-- (`remote_agent_dead:<job>`, agent_jobs' dead letter) is not recorded
+-- yet: what spawn_gc_sweep never deletes, so the alert is raised first.
+create or replace function spawn_remote_job_dead_unalerted(
+    p_job text, p_kind text, p_state text, p_task bigint
+) returns boolean language sql stable as $$
+    select coalesce(p_kind = 'agent' and p_state = 'dead_letter' and p_task is not null
+                    and not exists (select 1 from spawn_alerts a
+                                     where a.key = 'remote_agent_dead:' || p_job)
+                    and exists (select 1 from mission_tasks k
+                                 where k.id = p_task and k.state = 'delivered'
+                                   and spawn_task_remote_job(k.id) = p_job),
+                    false)
+$$;
+
 -- A task delivered to a remote agent (AR-5C, `spawn task remote`), owner
 -- only, atomic: the same lock and checks as spawn_task_delivered, then the
 -- task's own `agent` job queued (spawn_remote_job_enqueue's `p_job`) and
@@ -9477,6 +9494,11 @@ begin
                          when j.kind = 'gate' then 'fallback_local'
                          when j.kind = 'gate_shadow' then 'cancelled'
                          else 'dead_letter' end,
+               -- A job it ends (none queued again) finished now.
+               finished_at_ms = case
+                                  when p_refund or j.attempts < j.max_attempts
+                                  then j.finished_at_ms
+                                  else spawn_now_ms() end,
                node_id = null, boot_id = null, lease_expires_ms = null,
                grace_until_ms = null, grant_seq = null
          where j.node_id = p_node_id and j.state = any(p_states)
@@ -10571,6 +10593,8 @@ begin
             using errcode = '22023';
     end if;
     perform spawn_lock_migrate_shared();
+    -- The name, held (as spawn_node_admin and spawn_remote_job_enqueue hold it).
+    perform pg_advisory_xact_lock(1399957403, hashtext(current_schema() || '/' || p_name));
     -- A name the P1 records hold joined is another node's (spawn_node_record).
     if exists (select 1 from spawn_node_latest('node.joined', p_name, 0) j
                 where not exists (select 1 from spawn_node_latest('node.removed', p_name, j.seq))) then
@@ -10594,20 +10618,23 @@ end $$;
 -- `spawn node drain|undrain|revoke <name>` of a v1 node. An undrain also
 -- clears `degraded` and its strikes: the owner looked.
 -- The attended agent jobs of node `p_name` (AR-5C) still queued, leased or
--- pending, dead-lettered: their epoch moves, no node holds them, and the
--- `remote_job.lease_fenced` facts (`next` `dead_letter`) are returned for
--- spawn_node_events. Called as the node is revoked: nothing else may run
--- them, so the task's alert comes at once (agent_jobs' dead-letter alert).
+-- pending, dead-lettered in one step: their epoch moves once, no node holds
+-- them, their finish is now (so a sweep keeps them its whole retention),
+-- and the `remote_job.lease_fenced` facts (`next` `dead_letter`) are
+-- returned for spawn_node_events. Called as the node is revoked, before
+-- any other fence: nothing else may run them, so the task's alert comes
+-- at once (agent_jobs' dead-letter alert).
 create or replace function spawn_node_strand_attended(p_name text) returns jsonb
 language plpgsql security definer as $$
 declare
     v_facts jsonb;
 begin
+    perform spawn_lock_migrate_shared();
     with dead as (
         update spawn_remote_jobs j
            set lease_epoch = j.lease_epoch + 1, state = 'dead_letter',
                node_id = null, boot_id = null, lease_expires_ms = null,
-               grace_until_ms = null, grant_seq = null
+               grace_until_ms = null, grant_seq = null, finished_at_ms = spawn_now_ms()
          where j.kind = 'agent' and j.attended_on = p_name
            and j.state in ('queued', 'leased', 'result_pending')
         returning j.job_id, j.lease_epoch, j.state, j.kind)
@@ -10638,6 +10665,9 @@ begin
             using errcode = '22023';
     end if;
     perform spawn_lock_migrate_shared();
+    -- The name, held: an attended job queued for it (spawn_remote_job_enqueue)
+    -- commits wholly before or after this.
+    perform pg_advisory_xact_lock(1399957403, hashtext(current_schema() || '/' || p_name));
     select * into v_n from spawn_node_state where name = p_name for update;
     if not found then
         raise exception 'no node is named %', p_name using errcode = 'P0002';
@@ -10655,14 +10685,16 @@ begin
            set status = 'revoked', revoked_at_ms = v_now, enroll_token_sha256 = null,
                enroll_expires_ms = null
          where name = p_name;
-        if v_n.node_id is not null then
-            v_facts := spawn_node_fence(v_n.node_id, p_name, array['leased', 'result_pending'],
-                                        null, null, 'revoked', false);
-        end if;
         -- An attended agent job runs on this node alone (spawn_node_admits),
-        -- and a revoked name never comes back: every one not yet run (or
-        -- fenced just now) is dead-lettered, never left waiting for it.
-        v_facts := v_facts || spawn_node_strand_attended(p_name);
+        -- and a revoked name never comes back: every one not yet run is
+        -- dead-lettered first, in one step, never queued for it again; the
+        -- fence then takes the node's other leases.
+        v_facts := spawn_node_strand_attended(p_name);
+        if v_n.node_id is not null then
+            v_facts := v_facts || spawn_node_fence(v_n.node_id, p_name,
+                                                   array['leased', 'result_pending'],
+                                                   null, null, 'revoked', false);
+        end if;
     end if;
     perform spawn_node_events(v_facts || jsonb_build_array(jsonb_build_object(
         'name', p_name,
@@ -10871,10 +10903,13 @@ begin
     end if;
     perform spawn_lock_migrate_shared();
     -- An attended job for a revoked node would never run: refused. The
-    -- node's row is held (shared) until this commits, so a revoke either
-    -- ran first (refused here) or waits and dead-letters this job.
+    -- name is held until this commits (as spawn_node_admin and
+    -- spawn_node_enroll_token hold it), so a revoke, of an enrolled name or
+    -- of one enrolled meanwhile, either ran first (refused here) or waits
+    -- and dead-letters this job.
     if p_job ->> 'attended_on' is not null then
-        perform 1 from spawn_node_state n where n.name = p_job ->> 'attended_on' for share;
+        perform pg_advisory_xact_lock(1399957403,
+                                     hashtext(current_schema() || '/' || (p_job ->> 'attended_on')));
         if exists (select 1 from spawn_node_state n
                     where n.name = p_job ->> 'attended_on' and n.status = 'revoked') then
             raise exception 'agent job %: node % is revoked; an attended job runs on it alone',
@@ -12637,6 +12672,7 @@ begin
         'spawn_task_local_delivery_claimed(bigint)',
         'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb)',
         'spawn_task_remote_job(bigint)',
+        'spawn_remote_job_dead_unalerted(text, text, text, bigint)',
         'spawn_task_reported_remote(bigint, text, text, text)',
         'spawn_task_report_lock(bigint)',
         'spawn_task_report_record(bigint, text, text, jsonb, text, text)',
@@ -14619,6 +14655,9 @@ begin
                -- An agent job completed and not yet judged waits for collection.
                and not (j.kind = 'agent' and j.state = 'completed'
                         and j.result ->> 'lease_epoch' = j.lease_epoch::text)
+               -- A dead-lettered agent job its delivered task still waits on
+               -- stays until its alert is recorded (agent_jobs' dead letter).
+               and not spawn_remote_job_dead_unalerted(j.job_id, j.kind, j.state, j.task_id)
              order by coalesce(j.finished_at_ms, j.enqueued_at_ms), j.job_id
              limit v_max_row_deletes
                for update skip locked
@@ -14696,6 +14735,7 @@ begin
                  and coalesce(j.finished_at_ms, j.enqueued_at_ms) < v_now - v_jobs_retention_ms
                  and not (j.kind = 'agent' and j.state = 'completed'
                           and j.result ->> 'lease_epoch' = j.lease_epoch::text)
+                 and not spawn_remote_job_dead_unalerted(j.job_id, j.kind, j.state, j.task_id)
                order by coalesce(j.finished_at_ms, j.enqueued_at_ms), j.job_id
                limit v_max_row_deletes
           ) cand;

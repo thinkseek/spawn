@@ -347,15 +347,50 @@ impl Spool {
     }
 }
 
+/// The lock file a gateway keeps in the root of the results spool it
+/// serves, for its whole life (`spawn_node_gateway::results::SPOOL_LOCK`;
+/// this crate does not depend on the gateway's). A shared results directory
+/// without it is no spool the gateway wrote: a mount gone leaves its empty
+/// mount point behind.
+pub(super) const SPOOL_LOCK: &str = ".spool.lock";
+
+/// Whether the shared results directory `results` is the gateway's spool,
+/// mounted: its [`SPOOL_LOCK`] a regular file there. Anything else (the
+/// directory missing, a mount point left empty, an I/O error) is the
+/// spool's trouble, never a result's: an error naming it.
+fn shared_spool_live(results: &Path) -> Result<(), String> {
+    let lock = results.join(SPOOL_LOCK);
+    match std::fs::symlink_metadata(&lock) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(format!("{} is no regular file", lock.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "{} holds no {SPOOL_LOCK}: the gateway's spool is not mounted there",
+            results.display()
+        )),
+        Err(error) => Err(format!("{}: {error}", lock.display())),
+    }
+}
+
 impl Spool {
+    /// Whether the spool's stored results can be believed absent: shared,
+    /// the gateway's spool mounted ([`SPOOL_LOCK`] there); bridged, always
+    /// (a result read is a copy here, and the bridge says `404` itself).
+    pub(super) fn live(&self) -> Result<(), String> {
+        match self {
+            Self::Shared { results, .. } => shared_spool_live(results),
+            Self::Bridge(_) => Ok(()),
+        }
+    }
+
     /// Where a completed agent job's stored result is read (AR-5C
     /// collection): shared, the gateway's own directory; bridged, a copy
     /// made in `staging` ([`AdminBridge::agent_result`]). The gateway
     /// writes a result's files before the ledger completes its job, so a
     /// completed job whose metadata is missing from a spool that is there
-    /// has lost its result: that is [`Unread::Unreadable`], the node's,
-    /// never a result still to come. A spool that cannot be read at all is
-    /// [`Unread::Unreached`], as the bridge's `503` is.
+    /// (mounted: its [`SPOOL_LOCK`] present) has lost its result: that is
+    /// [`Unread::Unreadable`], the node's, never a result still to come. A
+    /// spool that cannot be read at all, or is not mounted (an empty mount
+    /// point), is [`Unread::Unreached`], as the bridge's `503` is.
     pub(super) fn agent_result(
         &self,
         job_id: &str,
@@ -364,20 +399,10 @@ impl Spool {
     ) -> Result<PathBuf, Unread> {
         match self {
             Self::Shared { results, .. } => {
-                // The spool itself unreadable (a mount gone, a directory
-                // missing) is the spool's trouble: read again later.
-                match std::fs::metadata(results) {
-                    Ok(root) if root.is_dir() => {}
-                    Ok(_) => {
-                        return Err(Unread::Unreached(format!(
-                            "{} is no directory",
-                            results.display()
-                        )));
-                    }
-                    Err(error) => {
-                        return Err(Unread::Unreached(format!("{}: {error}", results.display())));
-                    }
-                }
+                // The spool itself not there (a mount gone, its empty mount
+                // point left, a directory missing) is the spool's trouble:
+                // read again later.
+                shared_spool_live(results).map_err(Unread::Unreached)?;
                 let dir = results.join(format!("{job_id}.{lease_epoch}"));
                 match std::fs::symlink_metadata(dir.join("meta.json")) {
                     Ok(meta) if meta.is_file() => Ok(dir),
@@ -422,34 +447,95 @@ impl Spool {
         }
     }
 
-    /// The agent results the gateway's spool holds, as `(job, epoch)` of
-    /// each `<job>.<epoch>` of an `agent-…` job: shared, its directory
-    /// read here; bridged, the gateway's listing
-    /// ([`AdminBridge::list_results`]). A spool that cannot be read is an
-    /// error (the sweep waits for the next pass).
-    pub(super) fn agent_results_left(&self) -> Result<Vec<(String, i64)>, String> {
-        let names = match self {
-            Self::Shared { results, .. } => match std::fs::read_dir(results) {
-                Ok(entries) => entries
-                    .filter_map(Result::ok)
-                    .filter_map(|entry| entry.file_name().into_string().ok())
-                    .collect(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(format!("{}: {error}", results.display())),
-            },
+    /// One page of the agent results the gateway's spool holds, as `(job,
+    /// epoch)` of each `<job>.<epoch>` of an `agent-…` job, and the name
+    /// the next page starts after (`None` at the end): the names after
+    /// `after` (from the first when `None`), sorted, at most
+    /// [`RESULTS_PAGE`] of the spool's. Shared, its directory read here;
+    /// bridged, one page of the gateway's listing
+    /// ([`AdminBridge::list_results_page`], [`ADMIN_LIST_IO`] for it). A
+    /// spool that cannot be read is an error (the sweep waits for the next
+    /// pass).
+    pub(super) fn agent_results_page(&self, after: Option<&str>) -> Result<ResultsPage, String> {
+        let page = match self {
+            Self::Shared { results, .. } => {
+                let mut names: Vec<String> = match std::fs::read_dir(results) {
+                    Ok(entries) => entries
+                        .filter_map(Result::ok)
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .filter(|name| is_result_name(name))
+                        .filter(|name| after.is_none_or(|after| name.as_str() > after))
+                        .collect(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) => return Err(format!("{}: {error}", results.display())),
+                };
+                names.sort_unstable();
+                let mut next_after = None;
+                if names.len() > RESULTS_PAGE {
+                    names.truncate(RESULTS_PAGE);
+                    next_after = names.last().cloned();
+                }
+                ResultsPage { names, next_after }
+            }
             Self::Bridge(bridge) => bridge
-                .list_results(Instant::now() + ADMIN_RECLAIM_IO, &|| false)
+                .list_results_page(after, Instant::now() + ADMIN_LIST_IO, &|| false)
                 .map_err(|fault| fault.to_string())?,
         };
-        Ok(names
+        Ok(page)
+    }
+
+    /// Every agent result the gateway's spool holds, as `(job, epoch)`:
+    /// [`Self::agent_results_page`] page after page.
+    #[cfg(test)]
+    pub(super) fn agent_results_left(&self) -> Result<Vec<(String, i64)>, String> {
+        let mut left = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.agent_results_page(after.as_deref())?;
+            left.extend(page.agent_results());
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(left),
+            }
+        }
+    }
+}
+
+/// The most names one page of the results' listing holds: the gateway's
+/// own page (`spawn_node_gateway::admin::RESULTS_PAGE`), and a shared
+/// spool's page read here.
+pub(super) const RESULTS_PAGE: usize = 1000;
+
+/// One page of a results spool's listing: its `<job>.<epoch>` names, sorted,
+/// and the name the next page starts after (`None` at the end).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResultsPage {
+    pub(crate) names: Vec<String>,
+    pub(crate) next_after: Option<String>,
+}
+
+impl ResultsPage {
+    /// The page's agent results, as `(job, epoch)` (gates' left out).
+    pub(crate) fn agent_results(&self) -> Vec<(String, i64)> {
+        self.names
             .iter()
             .filter_map(|name| {
                 let (job, epoch) = name.rsplit_once('.')?;
                 let epoch = epoch.parse::<i64>().ok()?;
                 job.starts_with("agent-").then(|| (job.to_string(), epoch))
             })
-            .collect())
+            .collect()
     }
+}
+
+/// Whether `name` is a stored result's name as the gateway checks it
+/// (`spawn_node_gateway::admin`'s `result_name`): a job id
+/// ([`spawn_core::node_proto::is_job_id`]), `.`, a canonical decimal epoch.
+pub(super) fn is_result_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(job, epoch)| {
+        spawn_core::node_proto::is_job_id(job)
+            && spawn_core::node_proto::codec::parse_decimal(epoch).is_ok()
+    })
 }
 
 /// How long connecting to the admin bridge may take.
@@ -464,6 +550,8 @@ const ADMIN_SLICE: Duration = Duration::from_millis(150);
 const ADMIN_CONNECT_SLICE: Duration = Duration::from_millis(500);
 /// How long one try to remove a settled result may take.
 const ADMIN_RECLAIM_IO: Duration = Duration::from_secs(5);
+/// How long reading one page of the results' listing may take.
+const ADMIN_LIST_IO: Duration = Duration::from_secs(30);
 /// How long a `PUT` waits for `100 Continue` (or an early refusal) before
 /// its body is sent anyway.
 const ADMIN_CONTINUE: Duration = Duration::from_secs(3);
@@ -1424,54 +1512,64 @@ impl AdminBridge {
         }
     }
 
-    /// The names of the results the gateway's spool holds (`GET
-    /// /internal/v1/results`, `<job>.<epoch>` each): what a sweep removes
-    /// once the ledger settled it, whatever the ledger kept of it. Read a
-    /// page at a time (`?after=<next_after>` until the gateway names no
-    /// next); a next name that does not move past the one before, or that
-    /// no result could have, is the gateway's fault, never a loop.
-    pub(super) fn list_results(
+    /// One page of the names of the results the gateway's spool holds
+    /// (`GET /internal/v1/results[?after=<after>]`, `<job>.<epoch>` each,
+    /// at most the gateway's page): what a sweep removes once the ledger
+    /// settled it, whatever the ledger kept of it. A next name that is no
+    /// result's name ([`is_result_name`]) or that does not move past
+    /// `after` is the gateway's fault, never followed.
+    pub(super) fn list_results_page(
         &self,
+        after: Option<&str>,
         deadline: Instant,
         stopped: Stopped<'_>,
-    ) -> Result<Vec<String>, BridgeFault> {
+    ) -> Result<ResultsPage, BridgeFault> {
         #[derive(serde::Deserialize)]
         struct Listed {
             results: Vec<String>,
             #[serde(default)]
             next_after: Option<String>,
         }
+        let target = after.map_or_else(
+            || "/internal/v1/results".to_string(),
+            |name| format!("/internal/v1/results?after={name}"),
+        );
+        let what = format!("the admin bridge GET {target}");
+        let answer = self.call("GET", &target, Upload::Empty, deadline, stopped)?;
+        if answer.status != 200 {
+            return Err(answer.fault(&what));
+        }
+        let listed = serde_json::from_slice::<Listed>(&answer.body)
+            .map_err(|error| BridgeFault::Permanent(format!("{what}: {error}")))?;
+        if let Some(next) = &listed.next_after
+            && (!is_result_name(next) || after.is_some_and(|after| next.as_str() <= after))
+        {
+            return Err(BridgeFault::Permanent(format!(
+                "{what}: the next page cannot start after {next:?}"
+            )));
+        }
+        Ok(ResultsPage {
+            names: listed.results,
+            next_after: listed.next_after,
+        })
+    }
+
+    /// Every name of the results the gateway's spool holds:
+    /// [`Self::list_results_page`] page after page.
+    #[cfg(test)]
+    pub(super) fn list_results(
+        &self,
+        deadline: Instant,
+        stopped: Stopped<'_>,
+    ) -> Result<Vec<String>, BridgeFault> {
         let mut names = Vec::new();
         let mut after: Option<String> = None;
         loop {
-            let target = after.as_ref().map_or_else(
-                || "/internal/v1/results".to_string(),
-                |name| format!("/internal/v1/results?after={name}"),
-            );
-            let what = format!("the admin bridge GET {target}");
-            let answer = self.call("GET", &target, Upload::Empty, deadline, stopped)?;
-            if answer.status != 200 {
-                return Err(answer.fault(&what));
-            }
-            let listed = serde_json::from_slice::<Listed>(&answer.body)
-                .map_err(|error| BridgeFault::Permanent(format!("{what}: {error}")))?;
-            names.extend(listed.results);
-            match listed.next_after {
+            let page = self.list_results_page(after.as_deref(), deadline, stopped)?;
+            names.extend(page.names);
+            match page.next_after {
+                Some(next) => after = Some(next),
                 None => return Ok(names),
-                Some(next)
-                    if after.as_ref().is_none_or(|after| next > *after)
-                        && !next.is_empty()
-                        && next.bytes().all(|b| {
-                            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
-                        }) =>
-                {
-                    after = Some(next);
-                }
-                Some(next) => {
-                    return Err(BridgeFault::Permanent(format!(
-                        "{what}: the next page cannot start after {next:?}"
-                    )));
-                }
             }
         }
     }
