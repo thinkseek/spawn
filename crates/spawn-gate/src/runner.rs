@@ -5,25 +5,26 @@
 //! rules, numbered-objective third-run voting, and exit-code routing to
 //! v1 facts (`CannotJudge` exit 6, `NoRoom` exit 5, `HostFault` exit 6).
 
-use std::collections::BTreeMap;
-use std::fs::OpenOptions;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use spawn_check::{Severity, audit_cargo_manifest, audit_crate_lint_attrs, audit_rust_tests};
-use spawn_sandbox::{BwrapBackend, MountSpec, SandboxBackend, SandboxProfile};
+use spawn_sandbox::{BwrapBackend, MountSpec, PreparedLaunch, SandboxBackend, SandboxProfile};
 
+use crate::cache::{BaseCacheKey, BaseCacheKeyInputs};
 use crate::protected::{ProtectedRules, check_protected_and_build};
 use crate::verdict::{
     CannotJudgeFact, EXIT_BASE_DISAGREES, EXIT_HOST_FAULT, EXIT_NO_ROOM, GateFact, GateVerdict,
-    HostFaultFact, NoRoomFact, VerdictKind, extract_metric_line,
+    HostFaultFact, NoRoomFact, RedFailure, VerdictKind, extract_metric_line,
 };
 
 /// Linux `O_NONBLOCK` is `0o4000` on every Linux architecture (the
@@ -52,11 +53,13 @@ fn hex_lower(bytes: &[u8]) -> String {
 ///
 /// A private `0700` directory holds a FIFO; its absolute path and a unique
 /// 64-hex token are passed to the dash wrapper as argv elements `$2`/`$3`
-/// (the scenario path is `$1`). The wrapper preflights the scenario as a
-/// non-symlink readable regular file and opens it on FD 3 BEFORE opening the
-/// FIFO and writing the token, so an ack proves the trusted wrapper reached
-/// and opened the scenario. The token never travels over stdout/stderr. A
-/// reader thread polls the non-blocking read end and forwards the exact
+/// (the scenario path is `$1`). The wrapper opens the scenario on FD 3 and
+/// then writes the token to the FIFO, so an ack proves the trusted wrapper
+/// reached and opened the verified scenario FD. The token never travels over
+/// stdout/stderr. The FIFO read end is opened `O_RDONLY | O_NONBLOCK`
+/// synchronously on the main thread BEFORE the child is spawned (so the
+/// wrapper's blocking write-open can never race a missing reader), and the
+/// already-open [`File`] is moved into a reader thread that forwards the exact
 /// token over an mpsc channel. Dropping the ack signals the reader to stop,
 /// joins it, and removes the private directory (FIFO included).
 pub struct StartupAck {
@@ -122,10 +125,28 @@ impl StartupAck {
         }
     }
 
+    /// Poll the reader channel once for the terminal ack with `timeout`.
+    ///
+    /// Unlike [`Self::wait_for_token`], a timeout is reported as
+    /// `Ok(None)` so the caller can interleave child-exit and deadline
+    /// checks while the child is still in flight (Codex R3 P1 #8).
+    ///
+    /// # Errors
+    ///
+    /// Returns the reader's decode error or channel disconnect.
+    pub fn poll_token(&self, timeout: Duration) -> Result<Option<String>, String> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(message) => message.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("startup ack reader channel closed before a token arrived".to_string())
+            }
+        }
+    }
+
     #[cfg(unix)]
     fn start_unix() -> Result<Self, String> {
-        use std::os::unix::fs::DirBuilderExt;
-        use std::os::unix::fs::FileTypeExt;
+        use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 
         let seq = ACK_SEQ.fetch_add(1, Ordering::Relaxed);
         let now_ns = SystemTime::now()
@@ -164,13 +185,26 @@ impl StartupAck {
             return Err(format!("ack path {} is not a FIFO", fifo.display()));
         }
 
+        // Open the read end synchronously on the main thread BEFORE the
+        // child is spawned. O_RDONLY|O_NONBLOCK succeeds even with no writer
+        // yet and guarantees the wrapper's later blocking write-open finds a
+        // reader; a failure here aborts the run instead of letting the
+        // wrapper block forever on the FIFO (Codex R3 P1 #8).
+        let read_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(&fifo)
+            .map_err(|err| {
+                let _ = std::fs::remove_dir_all(&dir);
+                format!("open startup ack fifo read end {}: {err}", fifo.display())
+            })?;
+
         let (tx, rx) = mpsc::channel::<Result<String, String>>();
         let stop = Arc::new(AtomicBool::new(false));
         let reader_stop = Arc::clone(&stop);
-        let reader_fifo = fifo.clone();
         let reader = thread::Builder::new()
             .name("spawn-gate-ack-reader".to_string())
-            .spawn(move || ack_reader_loop(reader_fifo, tx, reader_stop))
+            .spawn(move || ack_reader_loop(read_file, tx, reader_stop))
             .map_err(|err| format!("spawn startup ack reader thread: {err}"))?;
 
         Ok(Self {
@@ -197,25 +231,21 @@ impl Drop for StartupAck {
 /// Reader loop for the ack FIFO: reads one byte at a time until `\n` or EOF,
 /// enforces a 128-byte cap, and forwards exactly one terminal message.
 ///
+/// The read end is opened `O_RDONLY | O_NONBLOCK` by [`StartupAck::start_unix`]
+/// on the main thread before the child spawns; this loop owns that [`File`].
 /// The handles are owned because the loop runs on a detached `'static`
 /// thread; taking references would require scoped threads and would change
 /// the join/timeout ownership in [`StartupAck::drop`].
 #[cfg(unix)]
+// The sender and stop flag are moved into the detached `'static` reader
+// thread; the loop only borrows them through `send`/`load`, but a reference
+// would require a scoped thread and break the join-on-drop ownership.
 #[allow(clippy::needless_pass_by_value)]
-fn ack_reader_loop(fifo: PathBuf, tx: mpsc::Sender<Result<String, String>>, stop: Arc<AtomicBool>) {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open(&fifo)
-    {
-        Ok(file) => file,
-        Err(err) => {
-            let _ = tx.send(Err(format!("open ack fifo read end: {err}")));
-            return;
-        }
-    };
+fn ack_reader_loop(
+    mut file: File,
+    tx: mpsc::Sender<Result<String, String>>,
+    stop: Arc<AtomicBool>,
+) {
     let mut token = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     loop {
@@ -266,24 +296,26 @@ fn ack_reader_loop(fifo: PathBuf, tx: mpsc::Sender<Result<String, String>>, stop
 
 /// Dash/POSIX wrapper used when a [`StartupAck`] is attached.
 ///
-/// argv coordinates: `$1` = absolute scenario path, `$2` = ack FIFO path,
-/// `$3` = per-run token. The scenario is preflighted as a non-symlink
-/// readable regular file and opened on FD 3 BEFORE the ack FIFO is opened
-/// and the token written; only after the ack is flushed does the wrapper
-/// `exec sh "$1"` the scenario.
+/// argv coordinates (after `sh -c <wrapper> spawn-gate-start`): `$1` =
+/// absolute scenario path, `$2` = ack FIFO path, `$3` = per-run token;
+/// any further words are forwarded to the scenario as its `"$@"` (the
+/// `shift 3` drops only the three handshake coordinates). The scenario is
+/// opened on FD 3 FIRST (`exec 3<"$scenario"`, failing with 126 when the
+/// path is missing/unreadable), then the exact token is written to the FIFO
+/// (the parent already holds the non-blocking read end, so this open never
+/// blocks), and finally the already-open FD 3 is executed via
+/// `. /proc/self/fd/3` — the scenario is never reopened by pathname after
+/// the handshake. The inner `sh -c` receives the scenario path as `$0`, so
+/// the sourced scenario observes `$0 == "$scenario"` and the forwarded
+/// `"$@"`.
 const ACK_WRAPPER: &str = r#"set -u
 spawn_gate_scenario=$1
 spawn_gate_ack_fifo=$2
 spawn_gate_ack_token=$3
-if [ -L "$spawn_gate_scenario" ] || [ ! -f "$spawn_gate_scenario" ] || [ ! -r "$spawn_gate_scenario" ]; then
-    echo "spawn-gate: scenario is not a readable regular file: $spawn_gate_scenario" >&2
-    exit 126
-fi
-exec 3<"$spawn_gate_scenario" || { echo "spawn-gate: cannot open scenario for reading: $spawn_gate_scenario" >&2; exit 126; }
-exec 4>"$spawn_gate_ack_fifo" || { echo "spawn-gate: cannot open startup ack fifo: $spawn_gate_ack_fifo" >&2; exit 126; }
-printf '%s\n' "$spawn_gate_ack_token" >&4
-exec 4>&-
-exec sh "$spawn_gate_scenario"
+shift 3
+exec 3<"$spawn_gate_scenario" || exit 126
+printf '%s\n' "$spawn_gate_ack_token" >"$spawn_gate_ack_fifo" || exit 126
+exec sh -c '. /proc/self/fd/3' "$spawn_gate_scenario" "$@"
 "#;
 
 /// Tree being evaluated by a scenario invocation.
@@ -404,10 +436,12 @@ pub fn validate_scenario_basename(name: &str) -> Result<(), String> {
 /// therefore cannot spoof or replace the scenario script.
 ///
 /// When `ack` is `Some`, the wrapper additionally receives the ack FIFO path
-/// and token as `$2`/`$3`, acknowledges only after opening the scenario on
-/// FD 3, and the private ack directory is appended as a read-write bind at
-/// its absolute path (last mount, so it stacks over any `/tmp` tmpfs). When
-/// `ack` is `None` the wrapper is the plain `exec sh "$1"` form used by
+/// and token as `$2`/`$3` (any later argv words are forwarded to the
+/// scenario), opens the scenario on FD 3, acknowledges over the FIFO, and
+/// executes the already-open FD 3 via `. /proc/self/fd/3` with the scenario
+/// path as `$0`; the private ack directory is appended as a read-write bind
+/// at its absolute path (last mount, so it stacks over any `/tmp` tmpfs).
+/// When `ack` is `None` the wrapper is the plain `exec sh "$1"` form used by
 /// profile-level unit tests.
 ///
 /// # Errors
@@ -487,6 +521,15 @@ pub struct ProcessExecutor {
     pub backend: BwrapBackend,
 }
 
+/// Maximum time the trusted wrapper may take to open the scenario FD and
+/// write the startup ack while the child is already running. This bounds a
+/// hung wrapper / sandbox startup failure IN FLIGHT (Codex R3 P1 #8); the
+/// scenario's own runtime after the ack is not bounded here.
+pub const STARTUP_ACK_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Poll interval for the ack channel while interleaving child-exit checks.
+const ACK_POLL_SLICE: Duration = Duration::from_millis(100);
+
 impl ScenarioExecutor for ProcessExecutor {
     fn run(&mut self, tree: RunTree, scenario: &str) -> Result<RunOutcome, String> {
         validate_scenario_basename(scenario)?;
@@ -496,6 +539,8 @@ impl ScenarioExecutor for ProcessExecutor {
         };
         // The dedicated ack channel is created before the profile so its FIFO
         // path/token can be passed to the wrapper and its directory bound in.
+        // `StartupAck::start` opens the FIFO read end synchronously, before
+        // any child exists.
         let ack = StartupAck::start()?;
         // The profile carries the workdir as the bwrap `--chdir` target and
         // the tree as the read-write bind; the launcher never calls
@@ -516,44 +561,181 @@ impl ScenarioExecutor for ProcessExecutor {
         let prepared = plan
             .prepare_launch()
             .map_err(|err| format!("sandbox launch preparation for `{scenario}`: {err}"))?;
-        let start = Instant::now();
-        let output = prepared
-            .output()
-            .map_err(|err| format!("spawn scenario `{scenario}`: {err}"))?;
-        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        // The wrapper writes the exact token only after successfully opening
-        // the scenario on FD 3 and opening the FIFO. The token is forwarded by
-        // the reader thread; by the time the child has exited the message is
-        // normally already buffered, so the timeout only bounds a stalled
-        // reader or a wrapper that never reached the ack.
-        match ack.wait_for_token(Duration::from_secs(5)) {
-            Ok(received) if received == ack.token() => {}
-            Ok(other) => {
-                return Err(format!(
-                    "sandbox_never_started: startup ack token mismatch for scenario `{scenario}` \
-                     (expected {} hex chars, received {} bytes); stderr tail: {}",
-                    ack.token().len(),
-                    other.len(),
-                    stderr_tail(&stderr)
-                ));
-            }
+        run_acked_prepared_launch(prepared, &ack, STARTUP_ACK_DEADLINE, scenario)
+    }
+}
+
+/// Spawn a prepared sandbox launch and drive the FD-3 startup-ack handshake
+/// with an in-flight deadline, then drain the child's stdout/stderr on helper
+/// threads and wait for completion.
+///
+/// The ack is raced against [`Child::try_wait`] and `deadline` WHILE the
+/// child runs: if the child exits before a valid ack, or the deadline
+/// expires, the child is killed and reaped and the call returns an
+/// `Err` carrying the `sandbox_never_started` sentinel (so
+/// [`scenario_run`] maps it to the `sandbox_never_started` HostFault
+/// evidence). On a matching ack the child is waited to completion and the
+/// captured streams are returned as a [`RunOutcome`].
+///
+/// This helper is public so live wiring tests can drive a custom prepared
+/// launch (for example a wrapper that never acknowledges) with a short
+/// deadline and prove the kill path is prompt.
+///
+/// # Errors
+///
+/// Returns a human-readable infrastructure error for spawn/wait failures and
+/// for every failed startup handshake.
+pub fn run_acked_prepared_launch(
+    mut prepared: PreparedLaunch,
+    ack: &StartupAck,
+    deadline: Duration,
+    scenario: &str,
+) -> Result<RunOutcome, String> {
+    prepared.stdin(Stdio::null());
+    prepared.stdout(Stdio::piped());
+    prepared.stderr(Stdio::piped());
+    let spawn_start = Instant::now();
+    let mut child = prepared
+        .spawn()
+        .map_err(|err| format!("spawn scenario `{scenario}`: {err}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let out_drain = spawn_output_drain(stdout_pipe, Arc::clone(&stdout_buf));
+    let err_drain = spawn_output_drain(stderr_pipe, Arc::clone(&stderr_buf));
+
+    // Race the exact ack token against early child exit and the deadline.
+    let token = loop {
+        match ack.poll_token(ACK_POLL_SLICE) {
+            Ok(Some(received)) => break received,
+            Ok(None) => match child.try_wait() {
+                Ok(Some(status)) => {
+                    let stderr = drain_buffer(&stderr_buf);
+                    terminate_child_detached(child, out_drain, err_drain);
+                    return Err(format!(
+                        "sandbox_never_started: scenario `{scenario}` exited {} before the startup ack \
+                             (the trusted wrapper did not complete the FD-3/FIFO handshake); stderr tail: {}",
+                        status
+                            .code()
+                            .map_or_else(|| "signal".to_string(), |c| c.to_string()),
+                        stderr_tail(&String::from_utf8_lossy(&stderr))
+                    ));
+                }
+                Ok(None) => {
+                    if spawn_start.elapsed() >= deadline {
+                        let stderr = drain_buffer(&stderr_buf);
+                        terminate_child_detached(child, out_drain, err_drain);
+                        return Err(format!(
+                            "sandbox_never_started: startup ack deadline ({:.0?}) expired for scenario \
+                                 `{scenario}` while the child was still running; terminated it; stderr tail: {}",
+                            deadline,
+                            stderr_tail(&String::from_utf8_lossy(&stderr))
+                        ));
+                    }
+                }
+                Err(err) => {
+                    terminate_child_detached(child, out_drain, err_drain);
+                    return Err(format!("wait on scenario `{scenario}` child: {err}"));
+                }
+            },
             Err(reason) => {
+                let stderr = drain_buffer(&stderr_buf);
+                terminate_child_detached(child, out_drain, err_drain);
                 return Err(format!(
-                    "sandbox_never_started: no valid startup ack for scenario `{scenario}` \
-                     ({reason}); the trusted wrapper did not open the scenario and ack FIFO; \
-                     stderr tail: {}",
-                    stderr_tail(&stderr)
+                    "sandbox_never_started: startup ack channel failed for scenario `{scenario}` \
+                     ({reason}); stderr tail: {}",
+                    stderr_tail(&String::from_utf8_lossy(&stderr))
                 ));
             }
         }
-        Ok(RunOutcome {
-            exit_code: output.status.code().unwrap_or(128),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr,
-            duration_ms,
-        })
+    };
+
+    if token != ack.token() {
+        let stderr = drain_buffer(&stderr_buf);
+        terminate_child_detached(child, out_drain, err_drain);
+        return Err(format!(
+            "sandbox_never_started: startup ack token mismatch for scenario `{scenario}` \
+             (expected {} hex chars, received {} bytes); stderr tail: {}",
+            ack.token().len(),
+            token.len(),
+            stderr_tail(&String::from_utf8_lossy(&stderr))
+        ));
     }
+
+    // Ack verified: the wrapper opened the scenario FD and the handshake is
+    // done. Wait for the scenario itself to finish; the drain threads collect
+    // the streams and reach EOF when the child closes its pipe ends.
+    let status = child
+        .wait()
+        .map_err(|err| format!("wait for scenario `{scenario}`: {err}"))?;
+    if let Some(handle) = out_drain {
+        let _ = handle.join();
+    }
+    if let Some(handle) = err_drain {
+        let _ = handle.join();
+    }
+    let duration_ms = u64::try_from(spawn_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let stdout = String::from_utf8_lossy(&drain_buffer(&stdout_buf)).into_owned();
+    let stderr = String::from_utf8_lossy(&drain_buffer(&stderr_buf)).into_owned();
+    Ok(RunOutcome {
+        exit_code: status.code().unwrap_or(128),
+        stdout,
+        stderr,
+        duration_ms,
+    })
+}
+
+/// Spawn a helper thread that reads a piped child stream to EOF and appends
+/// the bytes to the shared buffer. Returns `None` when the stream was not
+/// piped.
+fn spawn_output_drain<R>(pipe: Option<R>, buffer: Arc<Mutex<Vec<u8>>>) -> Option<JoinHandle<()>>
+where
+    R: Read + Send + 'static,
+{
+    let mut pipe = pipe?;
+    Some(
+        thread::Builder::new()
+            .name("spawn-gate-output-drain".to_string())
+            .spawn(move || {
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        // EOF (writer closed) or a read error both end drain.
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut guard) = buffer.lock() {
+                                guard.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn spawn-gate output drain thread"),
+    )
+}
+
+/// Snapshot the bytes collected so far in a drain buffer (poison-tolerant).
+fn drain_buffer(buffer: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
+    match buffer.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Kill and reap a child on a failed startup handshake, then drop the drain
+/// join handles so their threads are detached rather than joined: orphaned
+/// descendants inside the sandbox may keep the pipe write ends open, and a
+/// join here could hang the gate on the failure path.
+fn terminate_child_detached(
+    mut child: Child,
+    out_drain: Option<JoinHandle<()>>,
+    err_drain: Option<JoinHandle<()>>,
+) {
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(out_drain);
+    drop(err_drain);
 }
 
 /// Return the last at most 400 characters of `stderr` for launch-fault
@@ -564,6 +746,32 @@ fn stderr_tail(stderr: &str) -> String {
         chars.drain(0..chars.len() - 400);
     }
     chars.into_iter().collect()
+}
+
+/// The evaluation dimensions that decide a scenario's full v2 base-cache
+/// key, supplied by the caller (the CLI load layer fingerprints the gate
+/// script, toolchain, scenarios tree and bind spec and reads scenario and
+/// dependency bytes). The gate engine never accepts a caller-computed key
+/// string: [`gate_base_cache_key`] derives the typed [`BaseCacheKey`] from
+/// these inputs together with [`GateRequest::base_commit`] and the scenario
+/// name (Codex R3 P1 #10).
+#[derive(Debug, Clone, Default)]
+pub struct CacheFingerprints {
+    /// Fingerprint of the gate script and the URL parser it sources.
+    pub gate_key: String,
+    /// Toolchain fingerprint (for example the pinned Rust toolchain id).
+    pub toolchain_key: String,
+    /// Fingerprint of the scenarios directory contents.
+    pub scenarios_key: String,
+    /// Fingerprint of the sandbox bind specification.
+    pub binds_key: String,
+    /// Scenario file name -> raw scenario script bytes.
+    pub scenario_bytes: BTreeMap<String, Vec<u8>>,
+    /// Scenario file name -> whether the scenario declares it must run alone.
+    pub runs_alone: BTreeMap<String, bool>,
+    /// Scenario file name -> declared controller dependencies as
+    /// `(dependency name, raw file bytes)` pairs.
+    pub depends_on: BTreeMap<String, Vec<(String, Vec<u8>)>>,
 }
 
 /// Complete input bundle for [`run_gate`].
@@ -585,17 +793,16 @@ pub struct GateRequest {
     pub task_scenario: Option<ScenarioSpec>,
     /// Ordered regression scenarios (`check-*` and objectives).
     pub regression_scenarios: Vec<ScenarioSpec>,
-    /// Cached baseline outcomes keyed by the FULL v2 cache key
-    /// ([`crate::cache::BaseCacheKey::compute_v2`] hex), never by scenario
-    /// name alone. Lookup goes through [`GateRequest::base_cache_keys`]:
-    /// `base_cache_keys[name]` gives the key and `base_cached[key]` the
-    /// disposition, so changed scenario bytes or any fingerprint dimension
-    /// produce a different key and miss the cache (Codex R2 finding 12).
-    pub base_cached: BTreeMap<String, BaseCacheResult>,
-    /// Scenario name -> its computed full 64-hex v2 base-cache key. An
-    /// objective name absent from this map has no identity-bound cache hit
-    /// and runs the uncached base classification.
-    pub base_cache_keys: BTreeMap<String, String>,
+    /// Typed identity-bound baseline cache store: a full v2
+    /// [`BaseCacheKey`] (derived internally by [`gate_base_cache_key`] from
+    /// the current evaluation inputs — base commit, scenario name/bytes, the
+    /// [`CacheFingerprints`] dimensions and dependency digests) maps to the
+    /// cached objective disposition. Callers never supply lookup key
+    /// strings, so a stale entry under an old input set can never be matched
+    /// by a request whose inputs changed (Codex R3 P1 #10).
+    pub base_cache: BTreeMap<BaseCacheKey, BaseCacheResult>,
+    /// Current evaluation fingerprints used to derive every cache key.
+    pub cache_fingerprints: CacheFingerprints,
     /// Optional recovered `SPAWN_GATE_BASE_CHECK` name carried on every fact.
     pub base_check: Option<String>,
 }
@@ -797,15 +1004,46 @@ struct BaselinePlan {
     quarantined: Vec<String>,
 }
 
-/// Identity-bound cache lookup (Codex R2 finding 12): `base_cache_keys`
-/// maps the scenario name to its computed full 64-hex v2 key and
-/// `base_cached` is keyed by that hex string. A legacy name-keyed entry
-/// (or a missing key map entry) never matches and forces a fresh base
-/// classification, so changed scenario bytes or any fingerprint dimension
-/// cannot reuse a stale result.
-fn cached_base_result(req: &GateRequest, name: &str) -> Option<BaseCacheResult> {
-    let key = req.base_cache_keys.get(name)?;
-    req.base_cached.get(key).copied()
+/// Derive the typed full v2 base-cache key for one regression scenario from
+/// the request's CURRENT evaluation inputs (Codex R3 P1 #10): the base
+/// commit, the scenario name and raw bytes, the four environment
+/// fingerprints, the solo-run flag and the dependency name/bytes pairs.
+/// The caller never supplies a key string; [`BaseCacheKey::compute_v2`]
+/// length-prefixes every field and normalizes dependency ordering, so any
+/// changed input yields a different key and a stale store entry misses.
+pub fn gate_base_cache_key(req: &GateRequest, name: &str) -> BaseCacheKey {
+    let scenario_bytes: &[u8] = match req.cache_fingerprints.scenario_bytes.get(name) {
+        Some(bytes) => bytes.as_slice(),
+        None => &[],
+    };
+    let runs_alone = req
+        .cache_fingerprints
+        .runs_alone
+        .get(name)
+        .copied()
+        .unwrap_or(false);
+    let deps_owned = req
+        .cache_fingerprints
+        .depends_on
+        .get(name)
+        .cloned()
+        .unwrap_or_default();
+    let depends_on: Vec<(&str, &[u8])> = deps_owned
+        .iter()
+        .map(|(dep_name, dep_bytes)| (dep_name.as_str(), dep_bytes.as_slice()))
+        .collect();
+    let inputs = BaseCacheKeyInputs {
+        base_commit: req.base_commit.as_str(),
+        scenario_name: name,
+        scenario_bytes,
+        gate_key: req.cache_fingerprints.gate_key.as_str(),
+        toolchain_key: req.cache_fingerprints.toolchain_key.as_str(),
+        scenarios_key: req.cache_fingerprints.scenarios_key.as_str(),
+        binds_key: req.cache_fingerprints.binds_key.as_str(),
+        runs_alone,
+        depends_on: &depends_on,
+    };
+    BaseCacheKey::compute_v2(&inputs)
 }
 
 /// Baseline phase (`gate.sh` base jobs, all before the candidate phase):
@@ -837,12 +1075,10 @@ fn run_baseline_phase(
         }
 
         let objective_base = if spec.kind == ScenarioKind::Objective {
-            let disposition = match cached_base_result(req, &spec.name) {
+            let cache_key = gate_base_cache_key(req, &spec.name);
+            let disposition = match req.base_cache.get(&cache_key).copied() {
                 Some(result) => {
-                    let key = req
-                        .base_cache_keys
-                        .get(&spec.name)
-                        .map_or("?", String::as_str);
+                    let key = cache_key.as_str();
                     match result {
                         BaseCacheResult::Unsolved => log_lines.push(format!(
                             "| {}: base cache key {key} records it unsolved (red on main): reused, no candidate run",
@@ -1221,10 +1457,105 @@ fn classify_objective_base(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Check failure-evidence extraction (Codex R3 P1 #9): faithful Rust ports of
+// the awk/grep helpers in scripts/rsi/gate.sh — `failed_names` (:980) and
+// `shared_failed` (:970), plus the `^FAILED `/`^CRASHED ` presence gates at
+// :4197-4199 and the `main_red` line parsing at :919-924. The shell scans
+// the per-run `$job/out.N` tee of the scenario's stdout (its stderr goes to
+// `log.N`); the typed executor keeps both streams, and the task directs the
+// port to operate on `RunOutcome` stdout/stderr, so the extractors scan the
+// two joined with a newline.
+// ---------------------------------------------------------------------------
+
+/// Join a run's captured streams into the text the shell evidence helpers
+/// scan.
+fn evidence_text(outcome: &RunOutcome) -> String {
+    format!("{}\n{}", outcome.stdout, outcome.stderr)
+}
+
+/// Whether the output contains a line beginning with the `FAILED ` marker
+/// (gate.sh:4198 `grep -q '^FAILED '`).
+fn has_failed_marker(text: &str) -> bool {
+    text.lines().any(|line| line.starts_with("FAILED "))
+}
+
+/// Whether the output contains a line beginning with the `CRASHED ` marker
+/// (gate.sh:4199 `! grep -q '^CRASHED '`): a crashed/killed test binary
+/// names no failing test, so two such runs cannot be compared by identity.
+fn has_crashed_marker(text: &str) -> bool {
+    text.lines().any(|line| line.starts_with("CRASHED "))
+}
+
+/// Parse one `FAILED <test>: <message>` evidence line.
+///
+/// Mirrors the awk field rule (`$2` with a trailing `:` stripped) and the
+/// `main_red` parameter expansion (`${line#FAILED }`, then
+/// `${rest%%: *}` / `${rest#*: }`, with an empty message when no `": "`
+/// separator exists). Returns `None` for lines that are not `FAILED`
+/// records or carry no test token.
+fn parse_failed_line(line: &str) -> Option<RedFailure> {
+    let mut tokens = line.split_whitespace();
+    if tokens.next() != Some("FAILED") {
+        return None;
+    }
+    let token = tokens.next()?;
+    let test = token.strip_suffix(':').unwrap_or(token).to_string();
+    let rest = line.strip_prefix("FAILED ").unwrap_or(line);
+    let message = match rest.split_once(": ") {
+        Some((_test_part, message)) => message.to_string(),
+        None => String::new(),
+    };
+    Some(RedFailure { test, message })
+}
+
+/// The first at most `limit` failing test names in line order, space-joined
+/// — the Rust equivalent of `failed_names` (awk `if (n++ < 5) printf ...`).
+fn failed_names_preview(text: &str, limit: usize) -> String {
+    let mut names = Vec::new();
+    for line in text.lines() {
+        if let Some(failure) = parse_failed_line(line)
+            && names.len() < limit
+        {
+            names.push(failure.test);
+        }
+    }
+    names.join(" ")
+}
+
+/// Port of `shared_failed <first> <second> <dest>`: the full parsed
+/// `FAILED` lines from `first` whose test name also appears in `second`,
+/// emitted in `first` order with each shared name deduplicated (the awk
+/// `said` guard). The returned [`RedFailure`]s carry the messages from the
+/// FIRST run's lines — exactly what `main_red` serializes from
+/// `$job/main-red`, the awk output of the first file's matching `$0`.
+fn shared_failed_lines(first: &str, second: &str) -> Vec<RedFailure> {
+    let mut seen = HashSet::new();
+    for line in second.lines() {
+        if let Some(failure) = parse_failed_line(line) {
+            seen.insert(failure.test);
+        }
+    }
+    let mut said = HashSet::new();
+    let mut shared = Vec::new();
+    for line in first.lines() {
+        if let Some(failure) = parse_failed_line(line)
+            && seen.contains(&failure.test)
+            && said.insert(failure.test.clone())
+        {
+            shared.push(failure);
+        }
+    }
+    shared
+}
+
 /// Check scenario candidate flow: one pass -> passed; `1,0` -> flake and
-/// passed (the preserved check flake rule, no base confirmation); `1,1` ->
-/// one base confirmation whose code decides rejection / validator defect /
-/// host fact; any non-1 candidate code routes through the exit-code router.
+/// passed (the preserved check flake rule, no base confirmation); `1,1` with
+/// disjoint named failures -> the test-by-test flake rule (gate.sh:4196-4206,
+/// no base run); `1,1` otherwise -> base confirmation matrix: base `0` is the
+/// regression rejection; base `1` triggers the second base confirmation whose
+/// shared failures make `main_red` (exit 6, `on:"main"`) or an unstable base
+/// is a `CannotJudge`; base `5/6/other` route to NoRoom/CannotJudge/HostFault.
 #[allow(clippy::too_many_lines)]
 fn run_check_candidate(
     req: &GateRequest,
@@ -1335,18 +1666,107 @@ fn run_check_candidate(
         }
     }
 
-    // Candidate pair 1,1: confirm against the base before any verdict.
-    let base = scenario_run(
+    // Candidate pair 1,1 with evidence: port of gate.sh:4196-4207. When
+    // both runs exited 1, both name failing tests (`FAILED `), neither
+    // crashed (`CRASHED `), and no test failed in both runs, the check's
+    // test-by-test flake rule classifies the pair as a flake: the scenario
+    // joins `flakes`/`passed` and NO base run is made (exactly two candidate
+    // calls, matching the shell's `apart` branch).
+    let first_text = evidence_text(&first);
+    let second_text = evidence_text(&second);
+    let apart = has_failed_marker(&first_text)
+        && has_failed_marker(&second_text)
+        && !has_crashed_marker(&first_text)
+        && !has_crashed_marker(&second_text)
+        && shared_failed_lines(&first_text, &second_text).is_empty();
+    if apart {
+        log_lines.push(format!(
+            "| {name} failed twice on the candidate (1, then 1) but no test failed in both runs ({}; then {}): each failing test passed in the other run, a flake, not a regression",
+            failed_names_preview(&first_text, 5),
+            failed_names_preview(&second_text, 5),
+        ));
+        flakes.push(spec.name.clone());
+        passed.push(spec.name.clone());
+        return Ok(());
+    }
+
+    // Not the disjoint flake: the first base confirmation (candidate run 3
+    // in gate.sh's numbering). Base `0` with the candidate pair failing is
+    // the exact regression rejection; `5/6/other` keep the existing router
+    // labels `1,1,<code>` with no second base run. Base `1` enters the
+    // two-base `main_red` vs unstable-base matrix (gate.sh:4243-4276).
+    let base3 = scenario_run(
         exec,
         RunTree::Base,
         name,
         "candidate and base",
         None,
-        "1,1,err",
+        "1,1,3",
         req,
         log_lines,
     )?;
-    confirm_base_after_pair(req, name, "1,1", base.exit_code, log_lines)
+    match base3.exit_code {
+        0 => confirm_base_after_pair(req, name, "1,1", 0, log_lines),
+        1 => confirm_check_base_red_or_unstable(req, name, &base3, exec, log_lines),
+        code => confirm_base_after_pair(req, name, "1,1", code, log_lines),
+    }
+}
+
+/// Check `1,1` candidate pair whose first base confirmation (run 3) also
+/// exited `1`: run the second base confirmation (run 4), exactly as
+/// gate.sh:4247-4276. When both base runs exit `1` and share at least one
+/// failing test name, the base itself is red on the check ->
+/// [`main_red_outcome`] (HostFault exit 6, `on:"main"`, the shared lines as
+/// `failures`, at most 20). Any other combination — base run 4 exits `0`
+/// (`1,0` disagreement) or another code, or the two base runs name disjoint
+/// failures — is an unstable/host base -> [`cannot_judge_outcome`] with the
+/// pinned chronological row `1,1,1,<b4 code>`, never a candidate verdict.
+fn confirm_check_base_red_or_unstable(
+    req: &GateRequest,
+    name: &str,
+    base3: &RunOutcome,
+    exec: &mut dyn ScenarioExecutor,
+    log_lines: &mut Vec<String>,
+) -> Result<(), Box<GateOutcome>> {
+    let base4 = scenario_run(
+        exec,
+        RunTree::Base,
+        name,
+        "candidate and base",
+        None,
+        "1,1,1,4",
+        req,
+        log_lines,
+    )?;
+    let text3 = evidence_text(base3);
+    let text4 = evidence_text(&base4);
+    let shared = shared_failed_lines(&text3, &text4);
+    if base4.exit_code == 1 && !shared.is_empty() {
+        let failures: Vec<RedFailure> = shared.into_iter().take(20).collect();
+        log_lines.push(format!(
+            "| {name} fails on the base twice with the same failing tests: main is red on it, no verdict on the candidate"
+        ));
+        return Err(main_red_outcome(
+            req,
+            name,
+            "1,1,1,1",
+            failures,
+            std::mem::take(log_lines),
+        ));
+    }
+
+    let runs = format!("1,1,1,{}", base4.exit_code);
+    log_lines.push(format!(
+        "| {name} fails on the base too (1, then {}); the two base runs do not share the same failing tests: a host or harness fault, no verdict on the candidate",
+        base4.exit_code
+    ));
+    Err(cannot_judge_outcome(
+        req,
+        name,
+        &runs,
+        "the check is unstable on the base across two confirmation runs",
+        std::mem::take(log_lines),
+    ))
 }
 
 /// Numbered objective candidate flow after the base was classified solved
@@ -1674,13 +2094,13 @@ fn confirm_objective_11_late_base(
     ))
 }
 
-/// Route the Check candidate pair `1,1` base confirmation (`candidate_runs`
-/// is `"1,1"`): base `0` is the regression rejection with the exact
-/// `regression: <name> fails on the candidate` sentinel shape; base `1` is
-/// a validator defect; `5/6/other` route to NoRoom/CannotJudge/HostFault
-/// with the full chronological code sequence. This is the Check-only single
-/// base confirmation; numbered objectives use [`objective_late_base`]'s
-/// double-base matrix instead.
+/// Route a Check candidate pair `1,1` first base confirmation whose code is
+/// NOT `1` (base `1` is handled by [`confirm_check_base_red_or_unstable`]'s
+/// two-base `main_red` matrix): base `0` is the regression rejection with
+/// the exact `regression: <name> fails on the candidate` sentinel shape;
+/// `5/6/other` route to NoRoom/CannotJudge/HostFault with the full
+/// chronological code sequence. Numbered objectives use
+/// [`objective_late_base`]'s separate double-base matrix.
 fn confirm_base_after_pair(
     req: &GateRequest,
     name: &str,
@@ -1693,12 +2113,6 @@ fn confirm_base_after_pair(
         0 => Err(reject_outcome(
             req,
             format!("regression: {name} fails on the candidate"),
-            std::mem::take(log_lines),
-        )),
-        1 => Err(validator_defect_outcome(
-            req,
-            name,
-            &all_runs,
             std::mem::take(log_lines),
         )),
         5 => Err(no_room_outcome(
@@ -1910,6 +2324,48 @@ fn validator_defect_outcome(
         vec![scenario.to_string()],
         log_lines,
     )
+}
+
+/// Terminal `main_red` HostFault (exit 6, `on:"main"`): the Check failed on
+/// both base confirmation runs with shared failing test names — the base
+/// itself is red on the check (gate.sh `main_red` at :910-944 and the
+/// :4258-4261 branch). The shared `FAILED` lines (at most 20) are carried
+/// as structured [`RedFailure`]s; the spawn-cli integrator distinguishes
+/// this from a generic host fault by `on == "main"` plus non-empty
+/// `failures` (`crates/spawn-cli/src/gate/facts.rs::main_red`).
+fn main_red_outcome(
+    req: &GateRequest,
+    scenario: &str,
+    runs: &str,
+    failures: Vec<RedFailure>,
+    mut log_lines: Vec<String>,
+) -> Box<GateOutcome> {
+    let reason = format!(
+        "{scenario} fails on the base twice ({runs}), with the same failing tests: main is red on it, not a verdict on the candidate"
+    );
+    log_lines.push(format!("| {reason}"));
+    let fact = GateFact::HostFault(HostFaultFact {
+        v: 1,
+        host_fault: true,
+        scenario: scenario.to_string(),
+        on: "main".to_string(),
+        runs: runs.to_string(),
+        reason,
+        evidence: None,
+        tree: None,
+        validator_defects: Vec::new(),
+        base_check: req.base_check.clone(),
+        main_red_scenarios: Vec::new(),
+        failures,
+        base: req.base_commit.clone(),
+        candidate: req.candidate_commit.clone(),
+    });
+    log_lines.push(fact.to_json_line());
+    Box::new(GateOutcome {
+        fact: Some(fact),
+        exit_code: EXIT_HOST_FAULT,
+        log_lines,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

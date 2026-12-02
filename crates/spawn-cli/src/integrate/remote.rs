@@ -2595,12 +2595,17 @@ fn parse_fat_macho_gate_target(h: &[u8]) -> Result<PackedGateTarget, String> {
 }
 
 /// Whether a registered worker node can execute a controller whose packaged
-/// gate is `target`: its `spec.holds` must advertise the exact OS and
-/// architecture. This is the Rust mirror of the SQL placement test
-/// `p_job.requires <@ coalesce(p_spec -> 'holds', '{}'::jsonb)` in
-/// `spawn_node_place`; [`gate_target_requires`] emits exactly these keys.
-/// A node that does not advertise a platform (an older agent) is
-/// ineligible — the constraint is fail-closed.
+/// gate is `target`: its effective holds must advertise the exact OS and
+/// architecture. Effective holds are [`NodeSpec::effective_holds`], the Rust
+/// mirror of the SQL helper `spawn_node_effective_holds` used by
+/// `spawn_node_admits`/`spawn_node_place`/the gw beat: explicit
+/// `spec.holds.os`/`arch` win, and when absent the platform is normalized from
+/// `spec.labels` (`linux`/`darwin`/`macos`, `x86_64`/`amd64`,
+/// `aarch64`/`arm64`); missing or conflicting label families stay absent.
+/// [`gate_target_requires`] emits exactly these keys.
+/// A node that advertises neither an explicit hold nor a coherent label
+/// family (an older agent, or a conflicted spec) is ineligible — the
+/// constraint is fail-closed.
 ///
 /// Production enforcement is the `os`/`arch` entries merged into the job's
 /// `requires` map in [`Primary::requires_of`] (the queue's JSONB containment
@@ -2612,8 +2617,9 @@ pub(crate) fn node_matches_packed_gate(
     spec: &spawn_core::node_proto::spec::NodeSpec,
     target: PackedGateTarget,
 ) -> bool {
-    spec.holds.os.as_deref() == Some(target.os.holds_value())
-        && spec.holds.arch.as_deref() == Some(target.arch.holds_value())
+    let holds = spec.effective_holds();
+    holds.os.as_deref() == Some(target.os.holds_value())
+        && holds.arch.as_deref() == Some(target.arch.holds_value())
 }
 
 /// The `requires` entries a packaged gate target imposes. The keys are the
@@ -6241,12 +6247,24 @@ pub(super) mod tests {
 
         /// Enroll node `name` (key from `seed`) holding `holds`; its id.
         pub(in crate::integrate) fn enroll(&self, name: &str, seed: u8, holds: &Value) -> String {
+            let spec = json!({"v": 1, "name": name, "holds": holds});
+            self.enroll_spec(name, seed, &spec)
+        }
+
+        /// Enroll node `name` (key from `seed`) with a caller-built spec body
+        /// (used for label-bearing specs the R3 P1 #3 effective-holds rule
+        /// derives platform from); its id.
+        pub(in crate::integrate) fn enroll_spec(
+            &self,
+            name: &str,
+            seed: u8,
+            spec: &Value,
+        ) -> String {
             let token = [seed; 32];
             let pubkey = [seed.wrapping_add(100); 32];
             self.store
                 .node_enroll_token(name, None, &token, 600_000)
                 .expect("a token");
-            let spec = json!({"v": 1, "name": name, "holds": holds});
             let enrolled = self
                 .store
                 .node_gw_enroll(
@@ -6255,7 +6273,7 @@ pub(super) mod tests {
                         pubkey: &pubkey,
                         boot_id: Self::boot(),
                         spec_sha256: SPEC_SHA,
-                        spec: &spec,
+                        spec,
                     },
                     |answer| answer["ok"] == true,
                 )
@@ -6280,23 +6298,38 @@ pub(super) mod tests {
         /// One beat of `node`, holding nothing: the grants as the ledger
         /// gives them to the gateway.
         pub(in crate::integrate) fn beat_grants(&self, node: &str) -> Vec<Value> {
+            self.beat_answer(node)["grants"].as_array().unwrap().clone()
+        }
+
+        /// One beat of `node` with the standard harness body and the pinned
+        /// spec SHA; the full gateway answer (grants plus `need_sync`).
+        pub(in crate::integrate) fn beat_answer(&self, node: &str) -> Value {
+            self.beat_answer_with_spec_sha(node, SPEC_SHA)
+        }
+
+        /// One beat with an explicit `spec_sha256` (after a
+        /// [`PostgresStore::node_gw_spec`] update the body must carry the new
+        /// hash or the gateway treats the spec as stale).
+        pub(in crate::integrate) fn beat_answer_with_spec_sha(
+            &self,
+            node: &str,
+            spec_sha: &str,
+        ) -> Value {
             let seq = {
                 let mut seqs = self.seqs.borrow_mut();
                 let seq = seqs.entry(node.to_string()).or_insert(0);
                 *seq += 1;
                 *seq
             };
-            let body = json!({"v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": SPEC_SHA,
+            let body = json!({"v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
                               "capacities": {"gate_sandbox": {"free": 4, "total": 4}},
                               "tmpfs_budget_mb": {"free": 262_144, "total": 262_144},
                               "leases": [], "lease_results_pending": [],
                               "warm_bases": [], "edge": "timer"});
-            let answer = self
-                .store
+            self.store
                 .node_gw_beat(node, Self::boot(), seq, &body, |_| true)
                 .expect("a beat")
-                .answer;
-            answer["grants"].as_array().unwrap().clone()
+                .answer
         }
 
         /// `node`'s result, stored and completed as the gateway does it.
@@ -6762,6 +6795,141 @@ pub(super) mod tests {
         let row = ledger.store.remote_job(&id).unwrap().unwrap();
         assert_eq!(row.requires, holds);
         assert_eq!(row.spec["requires"], row.requires);
+    }
+
+    /// R3 P1 #3 (Rust/PG end-to-end): default spawn-node workers publish the
+    /// platform only in `labels`. The gateway's effective-holds derivation
+    /// (SQL `spawn_node_effective_holds`, mirrored by
+    /// `NodeSpec::effective_holds`) must let the coherent label worker lease
+    /// an os/arch-constrained packaged-gate job while incompatible,
+    /// conflicted and label-less nodes are excluded before the `limit 32`
+    /// candidate cut — with empty grants AND empty need_sync (the static
+    /// platform keys never produce a sync request).
+    #[test]
+    fn r3_label_effective_holds_drive_platform_placement() {
+        let ledger = Ledger::new("remote_r3_effective_labels");
+        let mut job = gate_job(JUDGING);
+        job.job_id = "gate-r3-label-x86-0001".to_string();
+        job.requires = BTreeMap::from([
+            ("os".to_string(), "linux".to_string()),
+            ("arch".to_string(), "x86_64".to_string()),
+        ]);
+        let id = enqueue(&ledger.store, &job).unwrap();
+
+        let px86 = ledger.enroll_spec(
+            "px86",
+            21,
+            &json!({"v": 1, "name": "px86", "cell_id": "c0",
+                    "labels": ["linux", "x86_64"],
+                    "holds": {"pg": "17", "toolchain": "1.95.0"}}),
+        );
+        let parm = ledger.enroll_spec(
+            "parm",
+            22,
+            &json!({"v": 1, "name": "parm", "cell_id": "c0",
+                    "labels": ["linux", "aarch64"],
+                    "holds": {"pg": "17"}}),
+        );
+        let pbad = ledger.enroll_spec(
+            "pbad",
+            23,
+            &json!({"v": 1, "name": "pbad", "cell_id": "c0",
+                    "labels": ["linux", "x86_64", "aarch64"],
+                    "holds": {}}),
+        );
+        let pnone = ledger.enroll_spec(
+            "pnone",
+            24,
+            &json!({"v": 1, "name": "pnone", "cell_id": "c0",
+                    "labels": [], "holds": {}}),
+        );
+
+        // Every excluded node beats once: no grant and no sync ask, because
+        // spawn_node_admits drops the job from the candidate set entirely.
+        for node in [&parm, &pbad, &pnone] {
+            let answer = ledger.beat_answer(node);
+            assert!(
+                answer["grants"].as_array().unwrap().is_empty(),
+                "incompatible node {node} must get no grants: {answer}"
+            );
+            assert_eq!(
+                answer["need_sync"],
+                json!({}),
+                "incompatible node {node} must not be asked to sync platform keys: {answer}"
+            );
+        }
+
+        // The coherent linux/x86_64 label worker leases the job on its
+        // first beat (seq 1, first lease epoch 1).
+        let answer = ledger.beat_answer(&px86);
+        let grants = answer["grants"].as_array().unwrap();
+        assert_eq!(
+            grants.len(),
+            1,
+            "matching label worker must lease: {answer}"
+        );
+        assert_eq!(grants[0]["job_id"], id);
+        assert_eq!(grants[0]["lease_epoch"], 1);
+        assert_eq!(answer["need_sync"], json!({}), "{answer}");
+
+        // The job is now leased to px86; a second beat from an excluded node
+        // still sees nothing (and the leased job is no longer queued anyway).
+        let answer = ledger.beat_answer(&parm);
+        assert!(answer["grants"].as_array().unwrap().is_empty());
+    }
+
+    /// R3 P1 #3 need_sync stripping: a label-matching worker that lacks a
+    /// syncable hold (registry) is not leased but receives exactly the
+    /// non-platform missing keys in `need_sync`; after the owner updates the
+    /// spec with the registry hold and the matching spec SHA, the next beat
+    /// leases the job.
+    #[test]
+    fn r3_missing_registry_yields_stripped_need_sync_then_leases_after_spec_update() {
+        let ledger = Ledger::new("remote_r3_stripped_sync");
+        let mut job = gate_job(JUDGING);
+        job.job_id = "gate-r3-reg-x86-0001".to_string();
+        job.requires = BTreeMap::from([
+            ("os".to_string(), "linux".to_string()),
+            ("arch".to_string(), "x86_64".to_string()),
+            ("registry".to_string(), "r1".to_string()),
+        ]);
+        let id = enqueue(&ledger.store, &job).unwrap();
+
+        let pxreg = ledger.enroll_spec(
+            "pxreg",
+            25,
+            &json!({"v": 1, "name": "pxreg", "cell_id": "c0",
+                    "labels": ["linux", "x86_64"],
+                    "holds": {"pg": "17", "toolchain": "1.95.0"}}),
+        );
+
+        // First beat: platform matches via labels, registry missing → the
+        // containment branch records need_sync with os/arch stripped.
+        let answer = ledger.beat_answer(&pxreg);
+        assert!(answer["grants"].as_array().unwrap().is_empty(), "{answer}");
+        assert_eq!(answer["need_sync"], json!({"registry": "r1"}), "{answer}");
+
+        // The owner pushes the completed spec (new SHA); the node's next
+        // beat body must carry that SHA or v_need_spec suppresses grants.
+        let new_sha = "c".repeat(64);
+        let new_spec = json!({"v": 1, "name": "pxreg", "cell_id": "c0",
+                              "labels": ["linux", "x86_64"],
+                              "holds": {"pg": "17", "toolchain": "1.95.0",
+                                        "registry": "r1"}});
+        let updated = ledger
+            .store
+            .node_gw_spec(&pxreg, Ledger::boot(), &new_sha, &new_spec, |a| {
+                a["ok"] == true
+            })
+            .expect("spec update");
+        assert!(updated.committed, "{}", updated.answer);
+
+        let answer = ledger.beat_answer_with_spec_sha(&pxreg, &new_sha);
+        let grants = answer["grants"].as_array().unwrap();
+        assert_eq!(grants.len(), 1, "updated worker must lease: {answer}");
+        assert_eq!(grants[0]["job_id"], id);
+        assert_eq!(grants[0]["lease_epoch"], 1);
+        assert_eq!(answer["need_sync"], json!({}), "{answer}");
     }
 
     #[test]
@@ -7491,6 +7659,102 @@ pub(super) mod tests {
         for (key, value) in &requires {
             assert_eq!(held[key], *value, "holds.{key} must equal requires.{key}");
         }
+    }
+
+    /// A default spawn-node worker: platform is published only as labels and
+    /// `holds` carries the environment digests, exactly what the R3 P1 #3
+    /// effective-holds derivation exists for.
+    fn label_worker_spec(labels: &[&str]) -> NodeSpec {
+        NodeSpec {
+            v: VERSION,
+            name: "worker-label-test".into(),
+            cell_id: "cell-label-test".into(),
+            labels: labels.iter().map(|s| (*s).to_string()).collect(),
+            resources_total: Resources {
+                cores: 2,
+                mem_mb: 4096,
+                disk_mb: 65_536,
+            },
+            capacities_total: OrderedMap::default(),
+            tmpfs_budget_mb: 8192,
+            holds: Holds {
+                pg: Some("17".into()),
+                toolchain: Some("1.95.0".into()),
+                ..Holds::default()
+            },
+            versions: None,
+        }
+    }
+
+    #[test]
+    fn label_only_workers_match_packed_gate_via_effective_holds() {
+        let x86_gate = PackedGateTarget {
+            os: GateTargetOs::Linux,
+            arch: GateTargetArch::X86_64,
+        };
+        let arm_gate = PackedGateTarget {
+            os: GateTargetOs::Linux,
+            arch: GateTargetArch::Aarch64,
+        };
+        let mac_arm_gate = PackedGateTarget {
+            os: GateTargetOs::MacOs,
+            arch: GateTargetArch::Aarch64,
+        };
+
+        // The stock default-node label shapes derive the exact gate grammar.
+        assert!(node_matches_packed_gate(
+            &label_worker_spec(&["linux", "x86_64"]),
+            x86_gate
+        ));
+        assert!(node_matches_packed_gate(
+            &label_worker_spec(&["linux", "amd64"]),
+            x86_gate
+        ));
+        assert!(node_matches_packed_gate(
+            &label_worker_spec(&["linux", "aarch64"]),
+            arm_gate
+        ));
+        assert!(node_matches_packed_gate(
+            &label_worker_spec(&["darwin", "arm64"]),
+            mac_arm_gate
+        ));
+        assert!(node_matches_packed_gate(
+            &label_worker_spec(&["macos", "aarch64"]),
+            mac_arm_gate
+        ));
+
+        // Cross-family mismatches are excluded.
+        assert!(!node_matches_packed_gate(
+            &label_worker_spec(&["linux", "aarch64"]),
+            x86_gate
+        ));
+        assert!(!node_matches_packed_gate(
+            &label_worker_spec(&["darwin", "aarch64"]),
+            x86_gate
+        ));
+
+        // Conflicting label families and missing platform labels fail closed.
+        assert!(!node_matches_packed_gate(
+            &label_worker_spec(&["linux", "x86_64", "aarch64"]),
+            x86_gate
+        ));
+        assert!(!node_matches_packed_gate(
+            &label_worker_spec(&["macos", "arm64", "amd64"]),
+            mac_arm_gate
+        ));
+        assert!(!node_matches_packed_gate(&label_worker_spec(&[]), x86_gate));
+        assert!(!node_matches_packed_gate(
+            &label_worker_spec(&["registry-r1"]),
+            x86_gate
+        ));
+
+        // Explicit holds still win over contradictory labels (the SQL helper
+        // fills only absent keys).
+        let mut explicit = label_worker_spec(&["linux", "x86_64"]);
+        explicit.holds.os = Some("macos".into());
+        explicit.holds.arch = Some("aarch64".into());
+        assert!(node_matches_packed_gate(&explicit, mac_arm_gate));
+        assert!(!node_matches_packed_gate(&explicit, x86_gate));
     }
 
     #[test]

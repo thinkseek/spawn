@@ -1,5 +1,5 @@
 //! Cargo target-root discovery for the `spawn-gate audit-rust` CLI
-//! (Codex R2 High finding 9).
+//! (Codex R2 High finding 9, Codex R3 P1 #7 precedence fix).
 //!
 //! The previous discovery only knew `src/lib.rs`, `src/main.rs`, flat
 //! `src/bin/*.rs` files and explicit `[lib]`/`[[bin]] path` entries. It
@@ -50,22 +50,28 @@ impl CrateTarget {
 
 /// Discover every Rust crate-root file of the Cargo package rooted at `root`.
 ///
-/// Rules implemented (matching Cargo's target auto-discovery):
+/// Rules implemented (matching Cargo's target auto-discovery and explicit
+/// target inference, verified against Cargo 1.95.0 `cargo metadata`):
 ///
 /// - `src/lib.rs` is the implicit library unless `package.autolib = false`;
 ///   an explicit `[lib]` table contributes its `path` (default
-///   `src/lib.rs` when the table exists without `path`).
+///   `src/lib.rs` when the table exists without `path`; a missing default is
+///   a resolution error).
 /// - `src/main.rs` is the implicit package-named binary unless
 ///   `package.autobins = false`.
 /// - Every `src/bin/*.rs` file is an implicit binary named after its stem.
 /// - Every `src/bin/<dir>/main.rs` is an implicit binary named `<dir>`.
-/// - Every `[[bin]]` entry contributes its explicit `path` (default
-///   `src/bin/<name>.rs`, with a `src/bin/<name>/main.rs` fallback).
+/// - Every `[[bin]]` entry contributes its explicit `path`. A path-less
+///   entry uses Cargo's inference precedence: `src/main.rs` first when
+///   `bin.name == package.name` and that file exists; otherwise exactly one
+///   of `src/bin/<name>.rs` / `src/bin/<name>/main.rs` must exist. Zero
+///   candidates or both candidates are hard resolution errors.
 ///
 /// A present but unparseable `Cargo.toml`, an unreadable `src/bin`
-/// directory, or a non-directory `root` is an error so callers fail closed
-/// (CLI exit 2) instead of auditing a partial target set. A missing
-/// `Cargo.toml` falls back to pure layout discovery (ad-hoc directories).
+/// directory, a non-directory `root`, or an unresolvable explicit target is
+/// an error so callers fail closed (CLI exit 2) instead of auditing a
+/// partial target set. A missing `Cargo.toml` falls back to pure layout
+/// discovery (ad-hoc directories).
 ///
 /// Results are deduplicated by path and sorted by path for deterministic
 /// output.
@@ -185,18 +191,32 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
         add(&mut targets, path, CrateTargetKind::Lib, name);
     } else if has_lib_table {
         // `[lib]` present without `path`: Cargo's default is src/lib.rs.
-        add(
-            &mut targets,
-            root.join("src/lib.rs"),
-            CrateTargetKind::Lib,
-            lib_name.unwrap_or_else(|| {
+        // Unlike the implicit autolib root, an explicit `[lib]` table makes
+        // the default mandatory: a missing file is a resolution error
+        // (Cargo: "can't find library ... rename file to src/lib.rs or
+        // specify lib.path") (Codex R3 P1 #7).
+        let path = root.join("src/lib.rs");
+        if !path.is_file() {
+            let name = lib_name.unwrap_or_else(|| {
                 if package_name.is_empty() {
                     "lib".to_string()
                 } else {
                     package_name.clone()
                 }
-            }),
-        );
+            });
+            return Err(format!(
+                "can't find library `{name}` at `src/lib.rs` in {}; rename file to `src/lib.rs` or specify `[lib] path`",
+                root.display()
+            ));
+        }
+        let name = lib_name.unwrap_or_else(|| {
+            if package_name.is_empty() {
+                "lib".to_string()
+            } else {
+                package_name.clone()
+            }
+        });
+        add(&mut targets, path, CrateTargetKind::Lib, name);
     } else if autolib {
         add(
             &mut targets,
@@ -265,18 +285,52 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
                 name,
             );
         } else {
-            // Cargo's default for a path-less explicit bin is src/bin/<name>.rs.
-            let flat = root.join("src/bin").join(format!("{name}.rs"));
-            if flat.is_file() {
-                add(&mut targets, flat, CrateTargetKind::Bin, name);
-            } else {
-                let nested = root.join("src/bin").join(&name).join("main.rs");
-                add(&mut targets, nested, CrateTargetKind::Bin, name);
-            }
+            // Path-less explicit bin: Cargo's exact inference precedence
+            // (Codex R3 P1 #7). The resolved path is an existing file or
+            // the helper returns a hard resolution error.
+            let resolved = resolve_pathless_bin(root, &name, &package_name)?;
+            add(&mut targets, resolved, CrateTargetKind::Bin, name);
         }
     }
 
     Ok(targets.into_values().collect())
+}
+
+/// Resolve the default root of a path-less explicit `[[bin]]` entry using
+/// Cargo's target-inference precedence.
+///
+/// The decision table below was pinned against Cargo 1.95.0 via
+/// `cargo metadata --no-deps` on a 14-case scratch matrix:
+///
+/// - When `name == package_name` and `src/main.rs` exists as a regular file,
+///   it is the default and wins even if `src/bin/<name>.rs` and/or
+///   `src/bin/<name>/main.rs` also exist (Cargo reports no ambiguity).
+/// - Otherwise Cargo infers between `src/bin/<name>.rs` (flat layout) and
+///   `src/bin/<name>/main.rs` (directory layout): exactly one must exist.
+/// - Both present is an ambiguity error; neither is a not-found error.
+///
+/// The returned path is guaranteed to be an existing regular file.
+fn resolve_pathless_bin(root: &Path, name: &str, package_name: &str) -> Result<PathBuf, String> {
+    let main_rs = root.join("src/main.rs");
+    if name == package_name && main_rs.is_file() {
+        return Ok(main_rs);
+    }
+    let flat = root.join("src/bin").join(format!("{name}.rs"));
+    let nested = root.join("src/bin").join(name).join("main.rs");
+    let flat_exists = flat.is_file();
+    let nested_exists = nested.is_file();
+    match (flat_exists, nested_exists) {
+        (true, false) => Ok(flat),
+        (false, true) => Ok(nested),
+        (true, true) => Err(format!(
+            "cannot infer path for `{name}` bin in {}: Cargo doesn't know which to use because multiple target files found at `src/bin/{name}.rs` and `src/bin/{name}/main.rs`",
+            root.display()
+        )),
+        (false, false) => Err(format!(
+            "can't find `{name}` bin in {} at `src/bin/{name}.rs` or `src/bin/{name}/main.rs`; specify [[bin]] path if the target lives elsewhere",
+            root.display()
+        )),
+    }
 }
 
 /// Convenience wrapper returning only the deduplicated root paths.
@@ -575,5 +629,218 @@ mod tests {
         )
         .expect("symlink main.rs");
         assert!(explicit_file_is_crate_root(&crate_dir.join("src/main.rs")).unwrap());
+    }
+
+    const PATHLESS_PKG_BIN_TOML: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\
+         autobins = false\n\n[[bin]]\nname = \"demo\"\n";
+
+    #[test]
+    fn pathless_package_named_bin_autobins_false_resolves_src_main() {
+        // Codex R3 P1 #7 core case: autobins=false suppresses the implicit
+        // src/main.rs branch, but a path-less explicit [[bin]] whose name
+        // equals the package name must still resolve to src/main.rs with
+        // Cargo precedence.
+        let tmp = TempDir::new("p7-main-only");
+        let crate_dir = tmp.path().join("demo");
+        write(&crate_dir, "Cargo.toml", PATHLESS_PKG_BIN_TOML.as_bytes());
+        write(&crate_dir, "src/main.rs", b"fn main() {}\n");
+
+        let targets = discover_crate_targets(&crate_dir).expect("pathless pkg bin resolves");
+        let bins: Vec<&CrateTarget> = targets
+            .iter()
+            .filter(|t| t.kind == CrateTargetKind::Bin)
+            .collect();
+        assert_eq!(bins.len(), 1, "exactly one bin target: {targets:?}");
+        assert!(
+            bins[0].path.ends_with("src/main.rs"),
+            "must resolve src/main.rs, got {}",
+            bins[0].path.display()
+        );
+        assert_eq!(bins[0].name, "demo");
+
+        // File mode classifies the same src/main.rs as a crate root.
+        assert!(
+            explicit_file_is_crate_root(&crate_dir.join("src/main.rs")).expect("file mode"),
+            "src/main.rs must be a crate root in explicit-file mode"
+        );
+    }
+
+    #[test]
+    fn pathless_package_named_bin_src_main_wins_over_bin_layouts() {
+        // Cargo matrix B/C: with src/main.rs present it wins unconditionally
+        // even when src/bin/demo.rs and src/bin/demo/main.rs also exist.
+        let tmp = TempDir::new("p7-main-wins");
+        let crate_dir = tmp.path().join("demo");
+        write(&crate_dir, "Cargo.toml", PATHLESS_PKG_BIN_TOML.as_bytes());
+        write(&crate_dir, "src/main.rs", b"fn main() {}\n");
+        write(&crate_dir, "src/bin/demo.rs", b"fn main() {}\n");
+        write(&crate_dir, "src/bin/demo/main.rs", b"fn main() {}\n");
+
+        let targets = discover_crate_targets(&crate_dir).expect("main wins");
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.kind == CrateTargetKind::Bin && t.path.ends_with("src/main.rs")),
+            "src/main.rs must be the resolved bin: {targets:?}"
+        );
+        assert!(
+            !targets
+                .iter()
+                .any(|t| t.path.ends_with("src/bin/demo.rs")
+                    || t.path.ends_with("src/bin/demo/main.rs")),
+            "the bin-layout candidates must not be added when src/main.rs wins: {targets:?}"
+        );
+    }
+
+    #[test]
+    fn pathless_package_named_bin_falls_back_to_flat_and_nested() {
+        // Cargo matrix E/F: no src/main.rs -> exactly one bin layout wins.
+        let flat_tmp = TempDir::new("p7-flat");
+        let flat_dir = flat_tmp.path().join("demo");
+        write(&flat_dir, "Cargo.toml", PATHLESS_PKG_BIN_TOML.as_bytes());
+        write(&flat_dir, "src/bin/demo.rs", b"fn main() {}\n");
+        assert_eq!(paths(&flat_dir), vec!["src/bin/demo.rs".to_string()]);
+
+        let nested_tmp = TempDir::new("p7-nested");
+        let nested_dir = nested_tmp.path().join("demo");
+        write(&nested_dir, "Cargo.toml", PATHLESS_PKG_BIN_TOML.as_bytes());
+        write(&nested_dir, "src/bin/demo/main.rs", b"fn main() {}\n");
+        assert_eq!(paths(&nested_dir), vec!["src/bin/demo/main.rs".to_string()]);
+    }
+
+    #[test]
+    fn pathless_bin_ambiguous_flat_and_nested_is_error_in_both_modes() {
+        // Cargo matrix D/J: both candidates present -> hard resolution error.
+        let tmp = TempDir::new("p7-ambiguous");
+        let crate_dir = tmp.path().join("demo");
+        write(&crate_dir, "Cargo.toml", PATHLESS_PKG_BIN_TOML.as_bytes());
+        write(&crate_dir, "src/bin/demo.rs", b"fn main() {}\n");
+        write(&crate_dir, "src/bin/demo/main.rs", b"fn main() {}\n");
+
+        let err = discover_crate_targets(&crate_dir)
+            .expect_err("ambiguous pathless bin must error in directory mode");
+        assert!(err.contains("cannot infer path for `demo` bin"), "{err}");
+        assert!(err.contains("src/bin/demo.rs"), "{err}");
+        assert!(err.contains("src/bin/demo/main.rs"), "{err}");
+
+        // File mode reaches the same resolver through the nearest manifest
+        // and must propagate the error instead of classifying the file.
+        let file_err = explicit_file_is_crate_root(&crate_dir.join("src/bin/demo.rs"))
+            .expect_err("ambiguity must propagate in explicit-file mode");
+        assert!(
+            file_err.contains("cannot infer path for `demo` bin"),
+            "{file_err}"
+        );
+    }
+
+    #[test]
+    fn pathless_bin_without_any_candidate_is_error() {
+        // Cargo matrix G/K: zero candidates -> not-found resolution error.
+        let tmp = TempDir::new("p7-none");
+        let crate_dir = tmp.path().join("demo");
+        write(&crate_dir, "Cargo.toml", PATHLESS_PKG_BIN_TOML.as_bytes());
+        let err = discover_crate_targets(&crate_dir).expect_err("missing pathless bin must error");
+        assert!(err.contains("can't find `demo` bin"), "{err}");
+        assert!(err.contains("src/bin/demo.rs"), "{err}");
+        assert!(err.contains("src/bin/demo/main.rs"), "{err}");
+    }
+
+    #[test]
+    fn pathless_nonpackage_named_bin_uses_bin_layout_precedence() {
+        // name="tool" != package "demo": src/main.rs is never the default;
+        // flat then nested, with the same ambiguity rule.
+        let toml = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nautobins = false\n\n\
+                     [[bin]]\nname = \"tool\"\n";
+        let flat_tmp = TempDir::new("p7-tool-flat");
+        let flat_dir = flat_tmp.path().join("demo");
+        write(&flat_dir, "Cargo.toml", toml);
+        write(&flat_dir, "src/bin/tool.rs", b"fn main() {}\n");
+        assert_eq!(paths(&flat_dir), vec!["src/bin/tool.rs".to_string()]);
+
+        let nested_tmp = TempDir::new("p7-tool-nested");
+        let nested_dir = nested_tmp.path().join("demo");
+        write(&nested_dir, "Cargo.toml", toml);
+        write(&nested_dir, "src/bin/tool/main.rs", b"fn main() {}\n");
+        assert_eq!(paths(&nested_dir), vec!["src/bin/tool/main.rs".to_string()]);
+
+        let amb_tmp = TempDir::new("p7-tool-amb");
+        let amb_dir = amb_tmp.path().join("demo");
+        write(&amb_dir, "Cargo.toml", toml);
+        write(&amb_dir, "src/bin/tool.rs", b"fn main() {}\n");
+        write(&amb_dir, "src/bin/tool/main.rs", b"fn main() {}\n");
+        let err = discover_crate_targets(&amb_dir).expect_err("tool ambiguity errors");
+        assert!(err.contains("cannot infer path for `tool` bin"), "{err}");
+    }
+
+    #[test]
+    fn pathless_lib_table_defaults_to_src_lib_and_errors_when_missing() {
+        // Cargo matrix L/M: an explicit [lib] without path defaults to
+        // src/lib.rs; missing is a hard error even with autolib=false.
+        let toml = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nautolib = false\n\n[lib]\n";
+        let ok_tmp = TempDir::new("p7-lib-ok");
+        let ok_dir = ok_tmp.path().join("demo");
+        write(&ok_dir, "Cargo.toml", toml);
+        write(&ok_dir, "src/lib.rs", b"pub fn x() {}\n");
+        let targets = discover_crate_targets(&ok_dir).expect("pathless [lib] resolves");
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.kind == CrateTargetKind::Lib && t.path.ends_with("src/lib.rs")),
+            "src/lib.rs must be the lib target: {targets:?}"
+        );
+
+        let missing_tmp = TempDir::new("p7-lib-missing");
+        let missing_dir = missing_tmp.path().join("demo");
+        write(&missing_dir, "Cargo.toml", toml);
+        let err =
+            discover_crate_targets(&missing_dir).expect_err("missing pathless [lib] must error");
+        assert!(err.contains("can't find library `demo`"), "{err}");
+        assert!(err.contains("src/lib.rs"), "{err}");
+    }
+
+    #[test]
+    fn pathless_package_named_bin_matrix_with_and_without_lib() {
+        // The exact CLI-required matrix at the resolver level: autobins=false
+        // + pathless [[bin]] name="<pkg>" resolves src/main.rs both with and
+        // without src/lib.rs, in directory and explicit-file modes.
+        for with_lib in [true, false] {
+            let tmp = TempDir::new(if with_lib {
+                "p7-matrix-with-lib"
+            } else {
+                "p7-matrix-no-lib"
+            });
+            let crate_dir = tmp.path().join("demo");
+            write(&crate_dir, "Cargo.toml", PATHLESS_PKG_BIN_TOML.as_bytes());
+            write(&crate_dir, "src/main.rs", b"fn main() {}\n");
+            if with_lib {
+                write(&crate_dir, "src/lib.rs", b"pub fn x() {}\n");
+            }
+
+            let targets = discover_crate_targets(&crate_dir).expect("directory mode");
+            assert!(
+                targets
+                    .iter()
+                    .any(|t| { t.kind == CrateTargetKind::Bin && t.path.ends_with("src/main.rs") }),
+                "with_lib={with_lib}: directory mode must include src/main.rs: {targets:?}"
+            );
+            if with_lib {
+                assert!(
+                    targets
+                        .iter()
+                        .any(|t| t.kind == CrateTargetKind::Lib && t.path.ends_with("src/lib.rs")),
+                    "with_lib=true must also include src/lib.rs: {targets:?}"
+                );
+            } else {
+                assert!(
+                    !targets.iter().any(|t| t.kind == CrateTargetKind::Lib),
+                    "with_lib=false must not invent a lib target: {targets:?}"
+                );
+            }
+
+            assert!(
+                explicit_file_is_crate_root(&crate_dir.join("src/main.rs")).expect("file mode"),
+                "with_lib={with_lib}: explicit-file mode must classify src/main.rs as root"
+            );
+        }
     }
 }

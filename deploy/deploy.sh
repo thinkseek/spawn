@@ -2170,8 +2170,17 @@ cp "$target/release/spawn-node-gateway" "$live/bin/spawn-node-gateway.staged"
 gate_bin="$target/release/spawn-gate"
 [ -f "$gate_bin" ] && [ -x "$gate_bin" ] ||
   die "the release build did not produce an executable spawn-gate at $gate_bin"
-bash "$repo/deploy/controller.sh" build spawn \
-  "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" "$gate_bin" >/dev/null
+# Publish the controller generation BEFORE stopping the integrator. build
+# only writes a fresh read-only generation directory (the primary
+# spawn-<head>, or a content-addressed spawn-<head>-<gate8> generation for
+# a same-commit rebuild) and prints its path; it never renames or mutates
+# the directory the live spawn symlink points at, so gates and the
+# integrator keep running on the old generation until the cutover activate
+# below flips the pointer with one atomic symlink rename (Codex R3 P1 #2).
+controller_dir=$(bash "$repo/deploy/controller.sh" build spawn \
+  "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" "$gate_bin")
+[ -n "$controller_dir" ] && [ -f "$controller_dir/.controller" ] ||
+  die "controller build did not print a built controller directory"
 rm -rf "$live/web.staged"
 cp -r "$export_dir/web-dist" "$live/web.staged"
 
@@ -2185,9 +2194,12 @@ stop_integrator
 check_landing_cutover
 install_build
 # What the integrator (restarted below) and the maintenance timer read: the
-# gate, the scenarios, the backlog. Switched with the integrator stopped, so
-# no gate of this host runs across it.
-bash "$repo/deploy/controller.sh" switch spawn "$head"
+# gate, the scenarios, the backlog. The pointer flips to the generation the
+# pre-stop build published, with the atomic activate symlink swap, while the
+# integrator is stopped, so no gate of this host runs across it. activate
+# also runs the generation-aware cleanup (the previous target becomes
+# spawn.prev and is retained).
+bash "$repo/deploy/controller.sh" activate spawn "$controller_dir"
 if [ "$old" != "$head" ]; then
   # Written before the push, removed once the missions took the new main:
   # a deploy that dies in between is completed by on_exit or the next deploy.

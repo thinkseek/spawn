@@ -9,12 +9,15 @@
 # fifth gate-bin argument installs bin/spawn-gate (bytes, exec bit, mode 555
 # after the read-only pass, direct execution; a 5-arg update with an empty
 # modules argument; refusal of a 0644 file, a directory and a missing path
-# before any temp directory is made); a 4-arg build followed by a 5-arg
-# build of the SAME commit upgrades the existing revision (strict
-# non-symlink regular-file SHA-256 match reuses; missing/different/symlink
-# gate triggers an atomic rebuild with backup and rollback); the switch
-# is atomic (a reader resolving the symlink in a loop never misses, while
-# the same loop over unlink-then-symlink does); a process holding the previous
+# before any temp directory is made); a 4-arg build -> activate -> 5-arg
+# build of the SAME commit publishes a fresh read-only
+# <commit>-<gate8> generation while the primary stays 100% intact
+# (content-addressed reuse is idempotent; a second gate publishes a second
+# generation; a taken name falls back to .g<N>; a symlink at the primary
+# gate is never mutated); activate moves the pointer with one atomic swap
+# under a reader that never misses; list/verify/gc handle the generations;
+# the switch is atomic (a reader resolving the symlink in a loop never
+# misses, while the same loop over unlink-then-symlink does); a process holding the previous
 # controller (a running script, a working directory, an open file) keeps
 # reading that commit's files across two switches, and its controller is
 # kept while it runs and removed at the next switch after, also when the
@@ -201,69 +204,207 @@ check "the missing-gate refusal is named the regular-executable requirement" \
   grep -q "regular executable file" "$scratch/err-gate-missing"
 check "the missing-gate refusal leaves no controller directory" [ ! -e "$dir/spawn-$gate_missing_commit" ]
 
-echo "== same-commit gate upgrade (R2 finding 1)"
-# A 4-arg build (no gate-bin) of a commit, then a 5-arg build of the SAME
-# commit with the gate binary: the early "already built" return used to
-# leave the controller without bin/spawn-gate. The fixed build verifies the
-# installed gate by strict non-symlink regular-file SHA-256 and rebuilds
-# atomically when it is missing or differs.
-up_commit=$(commit UPGRADE-GATE)
-upg=$dir/upg-$up_commit
-up_dst=$upg/bin/spawn-gate
-up_gate1=$scratch/upg-gate-1
-cat >"$up_gate1" <<'SH'
+echo "== same-commit gate rebuild: gap-free generations (R3 P1 #2)"
+# A 4-arg build (no gate-bin) of a commit, activated as the current
+# controller, then a 5-arg build of the SAME commit with the gate: the
+# rebuild publishes a fresh read-only <commit>-<gate8> generation and leaves
+# the active primary 100% intact (no rename/removal/mutation of a live
+# tree); activate moves the pointer with one atomic symlink swap.
+gen_commit=$(commit GEN-GATE)
+gen_primary=$dir/gen-$gen_commit
+gen_gate1=$scratch/gen-gate-1
+cat >"$gen_gate1" <<'SH'
 #!/bin/sh
-printf 'upg-gate-bytes-1\n'
+printf 'gen-gate-bytes-1\n'
 exit 0
 SH
-chmod 0755 "$up_gate1"
-ctl build upg "$git_dir" "$up_commit" "" >"$scratch/err-upg-4" 2>"$scratch/err-upg-4"
-check "the 4-arg same-commit build has no packaged gate" [ ! -e "$up_dst" ]
-up_out=$(ctl build upg "$git_dir" "$up_commit" "" "$up_gate1" 2>"$scratch/err-upg-5a")
-check "the same-commit 5-arg build prints the same directory" [ "$up_out" = "$upg" ]
-check "the same-commit upgrade installs bin/spawn-gate" [ -f "$up_dst" ] && [ -x "$up_dst" ]
-check "the installed gate is a regular non-symlink file" [ ! -L "$up_dst" ] && [ -f "$up_dst" ]
-check "the installed gate has the supplied bytes" cmp -s "$up_gate1" "$up_dst"
-check "the upgrade installs the gate into the existing revision" grep -q "installed bin/spawn-gate" "$scratch/err-upg-5a"
-check "the upgraded tree still names the same commit" [ "$(cat "$upg/.controller")" = "$up_commit" ]
-# A repeat 5-arg build with identical bytes must reuse the tree (hash match),
-# touching nothing.
-before_up=$(find "$upg" -printf '%p %T@\n' | sort)
-ctl build upg "$git_dir" "$up_commit" "" "$up_gate1" 2>"$scratch/err-upg-5b"
-check "a matching same-commit gate is reused" \
-  grep -q "already built with the supplied bin/spawn-gate" "$scratch/err-upg-5b"
-after_up=$(find "$upg" -printf '%p %T@\n' | sort)
-check "the matching reuse changes no tree mtimes" [ "$before_up" = "$after_up" ]
-# A different gate binary for the same commit (a rebuilt spawn-gate) must
-# trigger the atomic rebuild and ship the new bytes/hash/mode.
-up_gate2=$scratch/upg-gate-2
-cat >"$up_gate2" <<'SH'
-#!/bin/sh
-printf 'upg-gate-bytes-2-different\n'
-exit 0
-SH
-chmod 0755 "$up_gate2"
-ctl build upg "$git_dir" "$up_commit" "" "$up_gate2" 2>"$scratch/err-upg-5c"
-check "a mismatched gate triggers an atomic rebuild" grep -q "rebuilding it atomically" "$scratch/err-upg-5c"
-check "the rebuilt gate has the new bytes" cmp -s "$up_gate2" "$up_dst"
-check "the rebuilt gate SHA-256 equals the supplied binary's" \
-  [ "$(sha256sum "$up_dst" | awk '{print $1}')" = "$(sha256sum "$up_gate2" | awk '{print $1}')" ]
-check "the rebuilt gate is mode 555 after the read-only pass" [ "$(stat -c %a "$up_dst")" = "555" ]
-check "the rebuilt tree still names the same commit" [ "$(cat "$upg/.controller")" = "$up_commit" ]
+chmod 0755 "$gen_gate1"
+g18=$(sha256sum "$gen_gate1" | awk '{print substr($1,1,8)}')
+gen_g1=$dir/gen-$gen_commit-$g18
+
+ctl build gen "$git_dir" "$gen_commit" "" >"$scratch/err-gen-4" 2>&1
+check "the 4-arg build prints the primary" \
+  [ -d "$gen_primary" ] && [ "$(cat "$gen_primary/.controller")" = "$gen_commit" ]
+check "the 4-arg primary has no packaged gate" [ ! -e "$gen_primary/bin/spawn-gate" ]
+ctl activate gen "$gen_primary" 2>"$scratch/err-gen-act0"
+check "activate points gen at the primary" [ "$(readlink "$dir/gen")" = "gen-$gen_commit" ]
+# Snapshot the primary's names, modes and mtimes: the rebuild must not touch it.
+gen_primary_snap=$(find "$gen_primary" -printf '%p %m %T@\n' | LC_ALL=C sort)
+check "the activated primary is read-only" \
+  bash -c '! echo x 2>/dev/null >"$1/rsi/scenarios/which" && ! touch "$1/new-file" 2>/dev/null' _ "$gen_primary"
+
+gen_out=$(ctl build gen "$git_dir" "$gen_commit" "" "$gen_gate1" 2>"$scratch/err-gen-5a")
+check "the same-commit 5-arg build prints the content-addressed generation, not the primary" \
+  [ "$gen_out" = "$gen_g1" ]
+check "the rebuild says it publishes a fresh generation" \
+  grep -q "publishing fresh generation gen-$gen_commit-$g18" "$scratch/err-gen-5a"
+check "the old in-place rebuild message is gone" \
+  bash -c '! grep -q "rebuilding it atomically" "$1"' _ "$scratch/err-gen-5a"
+check "the primary survived the rebuild (names/modes/mtimes unchanged)" \
+  [ "$(find "$gen_primary" -printf '%p %m %T@\n' | LC_ALL=C sort)" = "$gen_primary_snap" ]
+check "the primary is still the complete 4-arg tree without a gate" \
+  [ "$(cat "$gen_primary/.controller")" = "$gen_commit" ] && [ ! -e "$gen_primary/bin/spawn-gate" ]
+check "the primary stays read-only after the generation publish" \
+  bash -c '! echo x 2>/dev/null >"$1/rsi/scenarios/which"' _ "$gen_primary"
+check "the new generation names the same commit" [ "$(cat "$gen_g1/.controller")" = "$gen_commit" ]
+check "the new generation carries a regular non-symlink gate" \
+  [ ! -L "$gen_g1/bin/spawn-gate" ] && [ -f "$gen_g1/bin/spawn-gate" ]
+check "the new gate has the supplied bytes" cmp -s "$gen_gate1" "$gen_g1/bin/spawn-gate"
+check "the new gate is mode 555" [ "$(stat -c %a "$gen_g1/bin/spawn-gate")" = "555" ]
+check "the new gate runs through its exec bit" \
+  bash -c '"$1" | grep -q gen-gate-bytes-1' _ "$gen_g1/bin/spawn-gate"
 check "no rebuild backup or temp stage remains" \
-  [ -z "$(find "$dir" -maxdepth 1 \( -name ".upg-$up_commit.rebuild.tmp.*" -o -name ".upg-$up_commit.tmp.*" \) -print -quit)" ]
-# A symlink planted at bin/spawn-gate (a linked or corrupted deploy) fails
-# the strict match and is replaced by a regular file from the fresh stage.
-chmod -R u+w "$upg"
-rm -f "$up_dst"
-ln -s /etc/hosts "$up_dst"
-ctl build upg "$git_dir" "$up_commit" "" "$up_gate1" 2>"$scratch/err-upg-symlink"
-check "a symlink at bin/spawn-gate is rebuilt as a regular file" \
-  [ ! -L "$up_dst" ] && [ -f "$up_dst" ] && cmp -s "$up_gate1" "$up_dst"
-check "the symlink mismatch says why" \
-  grep -q "missing, not a regular non-symlink executable, or differs" "$scratch/err-upg-symlink"
-check "the symlink rebuild leaves no backup or temp" \
-  [ -z "$(find "$dir" -maxdepth 1 \( -name ".upg-$up_commit.rebuild.tmp.*" -o -name ".upg-$up_commit.tmp.*" \) -print -quit)" ]
+  [ -z "$(find "$dir" -maxdepth 1 \( -name ".gen-$gen_commit.rebuild.tmp.*" -o -name ".gen-$gen_commit.tmp.*" \) -print -quit)" ]
+
+# Re-calling build with the same commit and gate reuses the generation.
+gen_g1_snap=$(find "$gen_g1" -printf '%p %m %T@\n' | LC_ALL=C sort)
+gen_out_reuse=$(ctl build gen "$git_dir" "$gen_commit" "" "$gen_gate1" 2>"$scratch/err-gen-5b")
+check "a matching same-commit gate reuses the generation path" [ "$gen_out_reuse" = "$gen_g1" ]
+check "the reuse says so" \
+  grep -q "already built with the supplied bin/spawn-gate" "$scratch/err-gen-5b"
+check "the matching reuse changes no generation mtimes" \
+  [ "$(find "$gen_g1" -printf '%p %m %T@\n' | LC_ALL=C sort)" = "$gen_g1_snap" ]
+
+# read_through <stop-file> <link> <relative-file>: count failed reads of a
+# file reached through the symlink while activates swap the pointer.
+read_through() {
+  local misses=0
+  while [ ! -e "$1" ]; do
+    if ! cat "$2/$3" >/dev/null 2>&1; then misses=$((misses + 1)); fi
+  done
+  echo "$misses"
+}
+# Move the pointer to the gate generation once: the primary becomes gen.prev,
+# so both sides of the alternation below are current/previous and retained by
+# cleanup. Every activate in the loop is then a real atomic swap.
+ctl activate gen "$gen_g1" 2>"$scratch/err-gen-act1"
+check "activate moves the pointer to the gate generation" \
+  [ "$(readlink "$dir/gen")" = "gen-$gen_commit-$g18" ]
+check "the replaced primary becomes gen.prev and stays intact" \
+  [ "$(readlink "$dir/gen.prev")" = "gen-$gen_commit" ] && [ -d "$gen_primary" ]
+read_through "$scratch/stop-gen" "$dir/gen" ".controller" >"$scratch/misses-gen" &
+gen_reader=$!
+for _ in $(seq 100); do
+  ctl activate gen "$gen_primary" 2>/dev/null
+  ctl activate gen "$gen_g1" 2>/dev/null
+done
+touch "$scratch/stop-gen"
+wait "$gen_reader"
+check "200 generation activates under a reader: zero misses (missed $(cat "$scratch/misses-gen"))" \
+  [ "$(cat "$scratch/misses-gen")" = 0 ]
+# Each pair ends on the gate generation (primary, then g1).
+check "the pointer ends on the gate generation" \
+  [ "$(readlink "$dir/gen")" = "gen-$gen_commit-$g18" ]
+ctl verify gen >"$scratch/verify-gen" 2>"$scratch/err-verify-gen"
+check "verify passes on the active generation and names its gate hash" \
+  grep -q "gate-sha256=" "$scratch/verify-gen"
+
+# A second, different gate for the same commit publishes a second generation;
+# the earlier generations are not touched by the new build.
+gen_gate2=$scratch/gen-gate-2
+cat >"$gen_gate2" <<'SH'
+#!/bin/sh
+printf 'gen-gate-bytes-2-different\n'
+exit 0
+SH
+chmod 0755 "$gen_gate2"
+g28=$(sha256sum "$gen_gate2" | awk '{print substr($1,1,8)}')
+gen_g2=$dir/gen-$gen_commit-$g28
+gen_out2=$(ctl build gen "$git_dir" "$gen_commit" "" "$gen_gate2" 2>"$scratch/err-gen-5c")
+check "the second gate prints its own content-addressed generation" [ "$gen_out2" = "$gen_g2" ]
+check "the first generation keeps gate-1 bytes" cmp -s "$gen_gate1" "$gen_g1/bin/spawn-gate"
+check "the primary snapshot is still unchanged" \
+  [ "$(find "$gen_primary" -printf '%p %m %T@\n' | LC_ALL=C sort)" = "$gen_primary_snap" ]
+check "the second generation carries gate-2 bytes and mode 555" \
+  cmp -s "$gen_gate2" "$gen_g2/bin/spawn-gate" && \
+  [ "$(stat -c %a "$gen_g2/bin/spawn-gate")" = "555" ]
+# list enumerates the generations with roles (current is still g1; primary prev).
+gen_list=$(ctl list gen 2>"$scratch/err-list-gen")
+list_current=$(printf '%s\n' "$gen_list" | awk -F '\t' '$1 == "current" { print $2 }')
+list_prev=$(printf '%s\n' "$gen_list" | awk -F '\t' '$1 ~ /(^|,)prev$/ { print $2 }')
+check "list names all three generations" \
+  bash -c 'printf "%s\n" "$1" | grep -qF "gen-$2" && printf "%s\n" "$1" | grep -qF "gen-$2-$3" && printf "%s\n" "$1" | grep -qF "gen-$2-$4"' \
+  _ "$gen_list" "$gen_commit" "$g18" "$g28"
+check "list marks gate1 current" [ "$list_current" = "gen-$gen_commit-$g18" ]
+check "list marks the primary previous" [ "$list_prev" = "gen-$gen_commit" ]
+# Activating g2 rotates the pointers: g2 current, g1 prev; the primary is
+# now two generations back and the generation-aware cleanup prunes it.
+ctl activate gen "$gen_g2" 2>"$scratch/err-gen-act2"
+check "activate gate2 makes g2 current and g1 previous" \
+  [ "$(readlink "$dir/gen")" = "gen-$gen_commit-$g28" ] && \
+  [ "$(readlink "$dir/gen.prev")" = "gen-$gen_commit-$g18" ]
+check "the unreferenced primary is pruned by the generation-aware cleanup" [ ! -e "$gen_primary" ]
+check "the previous gate1 generation is retained" [ -d "$gen_g1" ]
+check "the current gate2 generation is retained" [ -d "$gen_g2" ]
+ctl gc gen 2>"$scratch/err-gen-gc"
+check "gc runs cleanly and keeps the current and previous generations" \
+  [ -d "$gen_g2" ] && [ -d "$gen_g1" ]
+gen_list2=$(ctl list gen 2>/dev/null)
+check "list after gc shows exactly the two gate generations" \
+  [ "$(printf '%s\n' "$gen_list2" | grep -c .)" = "2" ]
+
+# A content-addressed name already occupied by a non-matching generation
+# allocates a free .g<N> name; the occupant is never overwritten.
+col_commit=$(commit GEN-COLLIDE)
+col_primary=$dir/gencol-$col_commit
+col_gate=$scratch/col-gate
+cat >"$col_gate" <<'SH'
+#!/bin/sh
+printf 'col-gate-bytes\n'
+exit 0
+SH
+chmod 0755 "$col_gate"
+col8=$(sha256sum "$col_gate" | awk '{print substr($1,1,8)}')
+col_taken=$dir/gencol-$col_commit-$col8
+ctl build gencol "$git_dir" "$col_commit" "" >/dev/null 2>&1
+mkdir -p "$col_taken/bin"
+printf 'tampered occupant\n' >"$col_taken/bin/spawn-gate"
+printf '%s\n' "$col_commit" >"$col_taken/.controller"
+col_out=$(ctl build gencol "$git_dir" "$col_commit" "" "$col_gate" 2>"$scratch/err-col")
+check "a taken content-addressed name falls back to .g2" [ "$col_out" = "$col_taken.g2" ]
+check "the mismatching occupant is untouched" \
+  [ -d "$col_taken" ] && [ "$(cat "$col_taken/bin/spawn-gate")" = "tampered occupant" ]
+check "the .g2 generation carries the real gate" cmp -s "$col_gate" "$col_taken.g2/bin/spawn-gate"
+col_out_reuse=$(ctl build gencol "$git_dir" "$col_commit" "" "$col_gate" 2>"$scratch/err-col2")
+check "the .g2 generation is idempotently reused" [ "$col_out_reuse" = "$col_taken.g2" ]
+ctl activate gencol "$col_taken.g2" 2>"$scratch/err-col-act"
+check "activate accepts the .g<N> generation" \
+  [ "$(readlink "$dir/gencol")" = "gencol-$col_commit-$col8.g2" ]
+ctl verify gencol >"$scratch/verify-col" 2>&1
+check "verify accepts the .g<N> active generation" grep -q "gate-sha256=" "$scratch/verify-col"
+
+# A symlink planted at an existing gated primary's bin/spawn-gate (a linked
+# or corrupted deploy) fails the strict match: the rebuild publishes a
+# generation with a REAL regular gate and leaves the planted symlink in the
+# old primary exactly as it was (no in-place mutation of a live tree).
+sym_commit=$(commit GEN-SYMLINK)
+sym_primary=$dir/gensym-$sym_commit
+sym_gate=$scratch/sym-gate
+cat >"$sym_gate" <<'SH'
+#!/bin/sh
+printf 'sym-gate-bytes\n'
+exit 0
+SH
+chmod 0755 "$sym_gate"
+sym_out0=$(ctl build gensym "$git_dir" "$sym_commit" "" "$sym_gate" 2>"$scratch/err-sym-0")
+check "a first 5-arg build of a fresh commit installs the gate in the primary" \
+  [ "$sym_out0" = "$sym_primary" ]
+sym_dst=$sym_primary/bin/spawn-gate
+chmod -R u+w "$sym_primary"
+rm -f "$sym_dst"
+ln -s /etc/hosts "$sym_dst"
+sym8=$(sha256sum "$sym_gate" | awk '{print substr($1,1,8)}')
+sym_gen=$dir/gensym-$sym_commit-$sym8
+sym_out=$(ctl build gensym "$git_dir" "$sym_commit" "" "$sym_gate" 2>"$scratch/err-sym-1")
+check "a symlink at the primary gate makes the rebuild publish a generation" \
+  [ "$sym_out" = "$sym_gen" ]
+check "the planted symlink in the old primary is left exactly as planted" \
+  [ -L "$sym_dst" ] && [ "$(readlink "$sym_dst")" = "/etc/hosts" ]
+check "the new generation has a regular real gate" \
+  [ ! -L "$sym_gen/bin/spawn-gate" ] && cmp -s "$sym_gate" "$sym_gen/bin/spawn-gate"
+ctl activate gensym "$sym_gen" 2>/dev/null
+check "activate moves gensym to the repaired generation" \
+  [ "$(readlink "$dir/gensym")" = "gensym-$sym_commit-$sym8" ]
 
 echo "== switch"
 ctl switch spawn "$A" 2>/dev/null
