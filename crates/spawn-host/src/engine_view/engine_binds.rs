@@ -1,15 +1,45 @@
 //! The writable binds of the engine's home and `TMPDIR`, per engine data plan.
 
+use std::ffi::OsString;
 use std::path::Path;
 
 use super::bwrap::BwrapView;
 use super::contexts::{AgyDataPlan, ClaudeDataPlan, CodexDataPlan};
 use super::engines::AgyWorkerHome;
-use super::paths::path_word;
+
+/// Push one `--bind <path> <path>` pair with native OsString words.
+fn bind_same(words: &mut Vec<OsString>, path: &Path) {
+    let word = path.as_os_str().to_owned();
+    words.extend([OsString::from("--bind"), word.clone(), word]);
+}
+
+/// Push one `--ro-bind <src> <dst>` pair with native OsString words.
+fn ro_bind(words: &mut Vec<OsString>, src: &Path, dst: &Path) {
+    words.extend([
+        OsString::from("--ro-bind"),
+        src.as_os_str().to_owned(),
+        dst.as_os_str().to_owned(),
+    ]);
+}
+
+/// Push one `--tmpfs <dst>` word with native OsString.
+fn tmpfs(words: &mut Vec<OsString>, dst: &Path) {
+    words.extend([OsString::from("--tmpfs"), dst.as_os_str().to_owned()]);
+}
+
+/// Push one `--setenv <key> <value>` triple; the key is ASCII and the value
+/// is a path carried as native bytes.
+fn setenv_path(words: &mut Vec<OsString>, key: &str, value: &Path) {
+    words.extend([
+        OsString::from("--setenv"),
+        OsString::from(key),
+        value.as_os_str().to_owned(),
+    ]);
+}
 
 impl BwrapView {
     pub(super) fn append_default_engine_binds<'a>(
-        words: &mut Vec<String>,
+        words: &mut Vec<OsString>,
         bound_dests: &mut Vec<&'a Path>,
         engine_home: &'a Path,
         tmpdir: &'a Path,
@@ -22,12 +52,12 @@ impl BwrapView {
                 continue;
             }
             bound_dests.push(path);
-            words.extend(["--bind".to_string(), path_word(path), path_word(path)]);
+            bind_same(words, path);
         }
     }
 
     pub(super) fn append_agy_binds<'a>(
-        words: &mut Vec<String>,
+        words: &mut Vec<OsString>,
         bound_dests: &mut Vec<&'a Path>,
         engine_home: &'a Path,
         tmpdir: &'a Path,
@@ -37,32 +67,22 @@ impl BwrapView {
             AgyWorkerHome::PerWorker => {
                 bound_dests.push(engine_home);
                 words.extend([
-                    "--bind".to_string(),
-                    path_word(&plan.worker_home),
-                    path_word(engine_home),
+                    OsString::from("--bind"),
+                    plan.worker_home.as_os_str().to_owned(),
+                    engine_home.as_os_str().to_owned(),
                 ]);
                 for (src, rel) in &plan.overlays {
-                    words.extend([
-                        "--ro-bind".to_string(),
-                        path_word(src),
-                        path_word(&engine_home.join(rel)),
-                    ]);
+                    ro_bind(words, src, &engine_home.join(rel));
                 }
                 if let Some(shared_brain) = &plan.shared_brain {
                     words.extend([
-                        "--bind".to_string(),
-                        path_word(shared_brain),
-                        path_word(&engine_home.join("brain")),
+                        OsString::from("--bind"),
+                        shared_brain.as_os_str().to_owned(),
+                        engine_home.join("brain").as_os_str().to_owned(),
                     ]);
                 }
-                words.extend([
-                    "--bind".to_string(),
-                    path_word(tmpdir),
-                    path_word(tmpdir),
-                    "--setenv".to_string(),
-                    "XDG_CACHE_HOME".to_string(),
-                    path_word(&engine_home.join("xdg-cache")),
-                ]);
+                bind_same(words, tmpdir);
+                setenv_path(words, "XDG_CACHE_HOME", &engine_home.join("xdg-cache"));
             }
             AgyWorkerHome::Host => {
                 Self::append_default_engine_binds(words, bound_dests, engine_home, tmpdir);
@@ -71,16 +91,16 @@ impl BwrapView {
                     .clone()
                     .unwrap_or_else(|| plan.worker_home.join("brain"));
                 words.extend([
-                    "--bind".to_string(),
-                    path_word(&brain_src),
-                    path_word(&engine_home.join("brain")),
+                    OsString::from("--bind"),
+                    brain_src.as_os_str().to_owned(),
+                    engine_home.join("brain").as_os_str().to_owned(),
                 ]);
             }
         }
     }
 
     pub(super) fn append_claude_binds<'a>(
-        words: &mut Vec<String>,
+        words: &mut Vec<OsString>,
         bound_dests: &mut Vec<&'a Path>,
         home: &Path,
         engine_home: &'a Path,
@@ -89,40 +109,33 @@ impl BwrapView {
     ) {
         bound_dests.push(engine_home);
         words.extend([
-            "--bind".to_string(),
-            path_word(&plan.worker_home),
-            path_word(engine_home),
+            OsString::from("--bind"),
+            plan.worker_home.as_os_str().to_owned(),
+            engine_home.as_os_str().to_owned(),
         ]);
         for (src, rel, _is_dir) in &plan.ro_overlays {
-            words.extend([
-                "--ro-bind".to_string(),
-                path_word(src),
-                path_word(&engine_home.join(rel)),
-            ]);
+            ro_bind(words, src, &engine_home.join(rel));
         }
         words.extend([
-            "--bind".to_string(),
-            path_word(&plan.host_projects),
-            path_word(&engine_home.join("projects")),
-            "--tmpfs".to_string(),
-            path_word(&engine_home.join("cc-socks")),
-            "--bind".to_string(),
-            path_word(&plan.claude_json),
-            path_word(&home.join(".claude.json")),
-            "--bind".to_string(),
-            path_word(&plan.claude_json),
-            path_word(&engine_home.join(".claude.json")),
-            "--bind".to_string(),
-            path_word(tmpdir),
-            path_word(tmpdir),
-            "--setenv".to_string(),
-            "CLAUDE_CONFIG_DIR".to_string(),
-            path_word(engine_home),
+            OsString::from("--bind"),
+            plan.host_projects.as_os_str().to_owned(),
+            engine_home.join("projects").as_os_str().to_owned(),
         ]);
+        tmpfs(words, &engine_home.join("cc-socks"));
+        words.extend([
+            OsString::from("--bind"),
+            plan.claude_json.as_os_str().to_owned(),
+            home.join(".claude.json").as_os_str().to_owned(),
+            OsString::from("--bind"),
+            plan.claude_json.as_os_str().to_owned(),
+            engine_home.join(".claude.json").as_os_str().to_owned(),
+        ]);
+        bind_same(words, tmpdir);
+        setenv_path(words, "CLAUDE_CONFIG_DIR", engine_home);
     }
 
     pub(super) fn append_codex_binds<'a>(
-        words: &mut Vec<String>,
+        words: &mut Vec<OsString>,
         bound_dests: &mut Vec<&'a Path>,
         engine_home: &'a Path,
         tmpdir: &Path,
@@ -130,27 +143,19 @@ impl BwrapView {
     ) {
         bound_dests.push(engine_home);
         words.extend([
-            "--bind".to_string(),
-            path_word(&plan.worker_home),
-            path_word(engine_home),
+            OsString::from("--bind"),
+            plan.worker_home.as_os_str().to_owned(),
+            engine_home.as_os_str().to_owned(),
         ]);
         for (src, rel, _is_dir) in &plan.ro_overlays {
-            words.extend([
-                "--ro-bind".to_string(),
-                path_word(src),
-                path_word(&engine_home.join(rel)),
-            ]);
+            ro_bind(words, src, &engine_home.join(rel));
         }
         words.extend([
-            "--bind".to_string(),
-            path_word(&plan.host_sessions),
-            path_word(&engine_home.join("sessions")),
-            "--bind".to_string(),
-            path_word(tmpdir),
-            path_word(tmpdir),
-            "--setenv".to_string(),
-            "CODEX_HOME".to_string(),
-            path_word(engine_home),
+            OsString::from("--bind"),
+            plan.host_sessions.as_os_str().to_owned(),
+            engine_home.join("sessions").as_os_str().to_owned(),
         ]);
+        bind_same(words, tmpdir);
+        setenv_path(words, "CODEX_HOME", engine_home);
     }
 }
