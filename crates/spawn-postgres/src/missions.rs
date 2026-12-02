@@ -3039,10 +3039,27 @@ impl PostgresStore {
         principal: &spawn_core::id::Principal,
         submission: &spawn_core::command::Submission,
     ) -> Result<Option<spawn_core::id::CommandId>, StoreError> {
+        self.task_delivery_submit_fenced(task, principal, submission, None)
+    }
+
+    /// [`Self::task_delivery_submit`], fenced on the agent's work returned
+    /// from a node (AR-5C): with `expected_remote_gen` (what
+    /// [`Self::agent_remote_return_gen`] read before the agent's branch here
+    /// was brought up to that work), nothing is submitted once a newer
+    /// return was recorded meanwhile, so the delivery waits for a pass that
+    /// brings the branch up first. Nothing is submitted either while a
+    /// publication of the agent's returned work is reserved.
+    pub fn task_delivery_submit_fenced(
+        &self,
+        task: i64,
+        principal: &spawn_core::id::Principal,
+        submission: &spawn_core::command::Submission,
+        expected_remote_gen: Option<i64>,
+    ) -> Result<Option<spawn_core::id::CommandId>, StoreError> {
         let action = serde_json::to_value(&submission.action)
             .map_err(|error| StoreError::Backend(error.to_string()))?;
         let row = self.query_one(
-            "select spawn_task_delivery_submit($1, $2, $3, $4, $5, $6)",
+            "select spawn_task_delivery_submit($1, $2, $3, $4, $5, $6, $7)",
             &[
                 &task,
                 &principal.as_str(),
@@ -3050,6 +3067,7 @@ impl PostgresStore {
                 &submission.agent_id.as_str(),
                 &submission.session_id.as_str(),
                 &action,
+                &expected_remote_gen,
             ],
         )?;
         let id: Option<i64> = row.get(0);

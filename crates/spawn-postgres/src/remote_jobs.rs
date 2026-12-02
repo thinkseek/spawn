@@ -1911,18 +1911,43 @@ impl PostgresStore {
             .get(0))
     }
 
-    /// Whether `agent` ever had a task delivered to a node as an agent job
-    /// (AR-5C, a job the ledger still holds): its branch here may lack work
-    /// collected onto the source's `spawn/<agent>`, so a local delivery
-    /// reconciles it first. An agent that never had one is never asked.
+    /// Whether `agent` ever had work go to a node (AR-5C): its branch here
+    /// may lack work collected onto the source's `spawn/<agent>`, so a
+    /// local delivery reconciles it first. Read from what no sweep prunes
+    /// (`spawn_gc_sweep` deletes settled `spawn_remote_jobs` rows): a
+    /// return recorded ([`Self::agent_remote_return_gen`]), a publication
+    /// of one reserved, or any `task.delivered` record of one of its tasks
+    /// that names a node's job. An agent that never had one is never asked.
     pub fn agent_ran_remote_work(&self, agent: &str) -> Result<bool, StoreError> {
         let rows = self.query(
-            "select exists (select 1 from spawn_remote_jobs j
-                              join mission_tasks k on k.id = j.task_id
-                             where j.kind = 'agent' and k.agent_id = $1)",
+            "select spawn_agent_remote_return_gen($1) > 0
+                 or exists (select 1 from spawn_remote_return_locks l
+                              join mission_tasks k on k.id = l.task_id
+                             where k.agent_id = $1)
+                 or exists (select 1 from mission_tasks k
+                              join spawn_events e
+                                on e.session_id = 'session_control'
+                               and e.event_name = 'control.recorded'
+                               and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+                               and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+                             where k.agent_id = $1
+                               and coalesce(e.kind -> 'detail' -> 'record' ->> 'remote_job', '')
+                                   <> '')",
             &[&agent],
         )?;
         Ok(rows.first().is_some_and(|row| row.get::<_, bool>(0)))
+    }
+
+    /// The generation of `agent`'s work returned from a node and recorded
+    /// here (AR-5C, `spawn_agent_remote_return_gen`): the id of its newest
+    /// `artifact.committed` with reason `node_returned`, 0 when it has none.
+    /// Read from the event log, so no sweep resets it; a local delivery
+    /// fenced on it ([`Self::task_delivery_submit_fenced`]) is refused once
+    /// a newer return is recorded.
+    pub fn agent_remote_return_gen(&self, agent: &str) -> Result<i64, StoreError> {
+        Ok(self
+            .query_one("select spawn_agent_remote_return_gen($1)", &[&agent])?
+            .get(0))
     }
 
     /// The publication reservation `task` holds, or `None` (owner only,

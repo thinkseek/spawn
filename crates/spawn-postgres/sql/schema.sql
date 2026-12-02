@@ -5036,6 +5036,20 @@ returns boolean language sql stable as $$
                         > 0)))
 $$;
 
+-- The latest work agent `p_agent` had returned from a node and recorded
+-- here (AR-5C): the id of its newest `artifact.committed` with reason
+-- `node_returned`, or 0 when it has none. Read from the event log, which no
+-- sweep prunes (spawn_gc_sweep deletes settled spawn_remote_jobs rows), so
+-- an agent that ever had work collected is told apart for good, and a
+-- delivery planned before a newer return is told apart from one after it
+-- (spawn_task_delivery_submit's `p_expected_remote_gen`).
+create or replace function spawn_agent_remote_return_gen(p_agent text)
+returns bigint language sql stable as $$
+    select coalesce((select max(e.id) from spawn_events e
+                      where e.agent_id = p_agent and e.event_name = 'artifact.committed'
+                        and e.kind -> 'detail' ->> 'reason' = 'node_returned'), 0)
+$$;
+
 -- A delivery's command, submitted by the dispatcher (AR-5C), owner only:
 -- under the mission's lock every delivery takes, and only while the task
 -- is still `assigned` or `revise`, to its own worker (`p_agent`,
@@ -5051,12 +5065,21 @@ $$;
 -- (spawn_task_local_delivery_claimed: its command may have finished before
 -- spawn_task_delivered records it), or this task was sent back from a
 -- node's work (it stays there until `spawn task remote` delivers its
--- revision), nothing is sent. The command's id
+-- revision), nothing is sent. Nor while a publication of the agent's work
+-- returned from a node is reserved (spawn_remote_return_locks, any task of
+-- the agent's: its head is on its way to the agent's branch), or when the
+-- agent's work returned from a node is newer than the dispatcher saw
+-- before it brought the agent's branch here up to it
+-- (`p_expected_remote_gen`, spawn_agent_remote_return_gen read before;
+-- null asks nothing): the delivery would start on a branch behind that
+-- work, and a later pass brings the branch up first. The command's id
 -- (spawn_submit's, the same for the same key), or null when nothing was
 -- submitted.
+drop function if exists spawn_task_delivery_submit(bigint, text, text, text, text, jsonb);
 create or replace function spawn_task_delivery_submit(p_task bigint, p_principal text,
                                                       p_key text, p_agent text,
-                                                      p_session text, p_action jsonb)
+                                                      p_session text, p_action jsonb,
+                                                      p_expected_remote_gen bigint default null)
 returns bigint language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
@@ -5077,7 +5100,12 @@ begin
                      and spawn_task_local_delivery_claimed(k.id))
        or exists (select 1 from mission_tasks k
                    where k.id = p_task and k.state = 'revise'
-                     and spawn_task_remote_job(k.id) is not null) then
+                     and spawn_task_remote_job(k.id) is not null)
+       or exists (select 1 from spawn_remote_return_locks l
+                    join mission_tasks k on k.id = l.task_id
+                   where k.agent_id = p_agent)
+       or (p_expected_remote_gen is not null
+           and spawn_agent_remote_return_gen(p_agent) <> p_expected_remote_gen) then
         return null;
     end if;
     if not exists (select 1 from mission_tasks k
@@ -5480,15 +5508,23 @@ end $$;
 -- lock and with the job's ledger row held (for share) until the commit
 -- ends, so no judging (spawn_remote_job_fault, spawn_remote_job_valid)
 -- moves its epoch between this check and the checkpoint: the commit of a
--- publication takes it first, and appends nothing when it is false.
+-- publication takes it first, and appends nothing when it is false. Under
+-- the session's admission lock too (1399957404, after the mission's), as
+-- spawn_task_delivery_submit takes it, so a local delivery to the agent's
+-- session (of whatever mission: a resident's session is shared) is judged
+-- wholly before the return's checkpoint, or after it.
 drop function if exists spawn_task_remote_return_held(bigint, text, bigint, text);
 create or replace function spawn_task_remote_return_held(p_task bigint, p_job text,
                                                          p_lease_epoch bigint, p_head text,
                                                          p_fence text)
 returns boolean language plpgsql security definer as $$
+declare
+    v_session text;
 begin
     perform spawn_lock_migrate_shared();
     perform spawn_task_report_lock(p_task);
+    select session_id into v_session from mission_tasks where id = p_task;
+    perform pg_advisory_xact_lock(1399957404, hashtext(current_schema() || '/' || coalesce(v_session, '')));
     perform 1 from spawn_remote_jobs j where j.job_id = p_job for share;
     return exists (select 1 from spawn_remote_return_locks
                     where task_id = p_task and job_id = p_job
@@ -13124,7 +13160,8 @@ begin
         'spawn_task_delivered(bigint, bigint)',
         'spawn_task_delivered_remote(bigint, integer, text, text, jsonb)',
         'spawn_task_local_delivery_claimed(bigint)',
-        'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb)',
+        'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb, bigint)',
+        'spawn_agent_remote_return_gen(text)',
         'spawn_task_remote_job(bigint)',
         'spawn_session_local_submit(text, text, text, text, jsonb)',
         'spawn_remote_job_dead_unalerted(text, text, text, bigint)',
