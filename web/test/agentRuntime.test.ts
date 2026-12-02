@@ -20,6 +20,7 @@ import {
   buildSendTextAction,
   capabilitiesOfLatestSnapshot,
   classifyAgentHttpError,
+  choiceClickChords,
   computeReorderTargetBeforeId,
   createActionChain,
   DEFAULT_QUEUE_LEASE_MS,
@@ -121,6 +122,7 @@ import {
   type LatestSnapshot,
   type TuiAction,
   type TuiActionOutcome,
+  type TuiChoice,
   type DiscoveredTerminal,
   type EventsSyncState,
   type FusedAgentEvent,
@@ -624,6 +626,96 @@ test("PlainTextOnly fidelity blocks guarded SendKeys and only_if policies while 
     capabilities: caps,
   });
   assert.equal(blockedKeys.ok, false);
+});
+
+test("defaultSendPolicyMode guards only prompt-shaped styled screens", () => {
+  assert.equal(defaultSendPolicyMode(null), "when_unblocked");
+  assert.equal(defaultSendPolicyMode(plainTextSnapshotFixture()), "when_unblocked");
+
+  const blockedMenu = styledSnapshotFixture();
+  assert.equal(blockedMenu.agent_status, "blocked");
+  assert.ok(blockedMenu.choices.length > 0);
+  assert.equal(defaultSendPolicyMode(blockedMenu), "only_if_guard");
+
+  // A blocked prompt without a parsed menu still binds the guard.
+  const blockedNoChoices: TuiSnapshot = { ...blockedMenu, choices: [] };
+  assert.equal(defaultSendPolicyMode(blockedNoChoices), "only_if_guard");
+
+  // A visible choice menu is a prompt even if the status tick says working.
+  const workingWithChoices: TuiSnapshot = {
+    ...blockedMenu,
+    agent_status: "working",
+  };
+  assert.equal(defaultSendPolicyMode(workingWithChoices), "only_if_guard");
+
+  // The spinner/timer ticks on a live unblocked styled screen must not force
+  // a guard that rotates on every snapshot tick (the false 409 guard_mismatch).
+  const liveWorking: TuiSnapshot = {
+    ...blockedMenu,
+    agent_status: "working",
+    choices: [],
+  };
+  assert.equal(defaultSendPolicyMode(liveWorking), "when_unblocked");
+
+  const liveIdle: TuiSnapshot = { ...blockedMenu, agent_status: "idle", choices: [] };
+  assert.equal(defaultSendPolicyMode(liveIdle), "when_unblocked");
+});
+
+test("choiceClickChords maps a clicked TUI choice to guarded chords", () => {
+  const menu: TuiChoice[] = [
+    { index: 1, label: "First", selected: true, line_index: 1 },
+    { index: 2, label: "Second", selected: false, line_index: 2 },
+    { index: 3, label: "Third", selected: false, line_index: 3 },
+  ];
+  // Clean single-digit hotkeys win regardless of which row is highlighted.
+  assert.deepEqual(choiceClickChords(menu, menu[0]), ["1"]);
+  assert.deepEqual(choiceClickChords(menu, menu[2]), ["3"]);
+  const nine: TuiChoice = { index: 9, label: "Nine", selected: false, line_index: 9 };
+  assert.deepEqual(choiceClickChords([nine], nine), ["9"]);
+
+  // Choices without numeric hotkeys walk from the selected anchor by the
+  // positional delta, then confirm with Enter.
+  const arrowsDown: TuiChoice[] = [
+    { index: null, label: "A", selected: true, line_index: 1 },
+    { index: null, label: "B", selected: false, line_index: 2 },
+    { index: null, label: "C", selected: false, line_index: 3 },
+  ];
+  assert.deepEqual(choiceClickChords(arrowsDown, arrowsDown[2]), [
+    "down",
+    "down",
+    "enter",
+  ]);
+  assert.deepEqual(choiceClickChords(arrowsDown, arrowsDown[0]), ["enter"]);
+
+  const arrowsUp: TuiChoice[] = [
+    { index: null, label: "A", selected: false, line_index: 1 },
+    { index: null, label: "B", selected: true, line_index: 2 },
+    { index: null, label: "C", selected: false, line_index: 3 },
+  ];
+  assert.deepEqual(choiceClickChords(arrowsUp, arrowsUp[0]), ["up", "enter"]);
+
+  // An index outside the emitted 1..=9 band is not a clean hotkey: fall back
+  // to the deterministic positional walk.
+  const weirdIndex: TuiChoice[] = [
+    { index: 10, label: "Ten", selected: true, line_index: 1 },
+    { index: null, label: "Next", selected: false, line_index: 2 },
+  ];
+  assert.deepEqual(choiceClickChords(weirdIndex, weirdIndex[1]), ["down", "enter"]);
+
+  // No selected anchor to walk from, or a target outside the presented menu:
+  // null so the caller surfaces guidance instead of sending a blind sequence.
+  const noAnchor: TuiChoice[] = [
+    { index: null, label: "A", selected: false, line_index: 1 },
+    { index: null, label: "B", selected: false, line_index: 2 },
+  ];
+  assert.equal(choiceClickChords(noAnchor, noAnchor[0]), null);
+  const ghost: TuiChoice = {
+    index: null,
+    label: "Ghost",
+    selected: false,
+    line_index: 9,
+  };
+  assert.equal(choiceClickChords(menu, ghost), null);
 });
 
 test("state machine reducers handle 409 guard_mismatch auto-refresh without retry, 403, and 401", () => {

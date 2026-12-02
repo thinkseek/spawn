@@ -3,34 +3,33 @@ import {
   CheckCircle2,
   ChevronDown,
   CornerDownLeft,
-  Keyboard,
-  ListOrdered,
   Lock,
   OctagonX,
   Send,
   ShieldAlert,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 
 import {
+  defaultSendPolicyMode,
   isValidScreenGuard,
   MAX_QUEUE_TEXT_BYTES,
   type ActionCapabilities,
   type ActionSubmissionState,
-  type AgentQueueMode,
   type ConflictRefreshPhase,
   type QueueMutationState,
+  type SendPolicyMode,
   type TuiSnapshot,
 } from "../../agentRuntime.ts";
 import type { Locale } from "../../i18n.ts";
 import { Card, FOCUS_RING, cx, tr } from "../ui";
 import {
+  COMPOSER_INTENTS,
+  composerIntentLabel,
   formatActionOutcome,
-  QUEUE_MODES,
   QUICK_CHORDS,
-  queueModeLabel,
   utf8ByteLength,
-  type WorkbenchMode,
+  type ComposerIntent,
 } from "./agentConsoleHelpers";
 
 export interface AgentComposerPanelProps {
@@ -42,10 +41,10 @@ export interface AgentComposerPanelProps {
   onDismissActionState: () => void;
   visibleQueueMutationState: QueueMutationState;
   onDismissQueueMutationState: () => void;
-  mode: WorkbenchMode;
-  onModeChange: (mode: WorkbenchMode) => void;
-  queueMode: AgentQueueMode;
-  onQueueModeChange: (mode: AgentQueueMode) => void;
+  /** The one delivery intent: three persistent queue modes plus the direct
+   * guarded TUI text path. */
+  intent: ComposerIntent;
+  onIntentChange: (intent: ComposerIntent) => void;
   /** Deliver only while the screen is still the one on show. */
   screenCheck: boolean;
   onScreenCheckChange: (on: boolean) => void;
@@ -73,13 +72,13 @@ export interface AgentComposerPanelProps {
 
 const PRIMARY_BUTTON =
   "inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-control bg-primary px-4 text-caption font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11";
-const SEGMENT =
-  "inline-flex h-8 items-center gap-1.5 rounded-control px-3 text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10";
 const TEXTAREA =
   "min-h-11 w-full resize-y rounded-control border border-surface-border bg-surface px-3 py-2 text-label text-foreground placeholder:text-faint-foreground disabled:opacity-55";
 
-/** One input workbench for the selected terminal: queue a message or send it
- * straight to the terminal, interrupt it, and see what is waiting. */
+/** One streamlined workbench for the selected terminal: a single message
+ * draft with one intent selector (queue / steer / queue-now / direct), the
+ * two-click Interrupt control, the screen-guard switch and a collapsible
+ * keys-and-takeover drawer for chords and custom key sequences. */
 export function AgentComposerPanel(props: AgentComposerPanelProps) {
   const { locale, isReadOnly, capabilities } = props;
   if (isReadOnly) {
@@ -111,105 +110,25 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
       data-bound-guard={boundGuard}
       data-queue-key={props.queueKey}
     >
-      <WorkbenchHeader {...props} />
       <Banners {...props} />
-      {props.mode === "queue" ? <QueueInput {...props} /> : <DirectInput {...props} />}
+      <ComposerBody {...props} />
       {props.queue}
     </section>
   );
 }
 
-function WorkbenchHeader({
-  locale,
-  capabilities,
-  mode,
-  onModeChange,
-  interruptConfirming,
-  onCancelInterruptConfirm,
-  actionSubmitting,
-  onInterrupt,
-}: AgentComposerPanelProps) {
-  const directUnavailable = capabilities.terminalExited;
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-surface-border px-3.5 py-2">
-      <div
-        className="inline-flex items-center gap-0.5 rounded-control bg-inset p-0.5"
-        role="tablist"
-        aria-label={tr(locale, "发送方式", "How to send")}
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "queue"}
-          onClick={() => onModeChange("queue")}
-          className={cx(
-            SEGMENT,
-            mode === "queue"
-              ? "bg-surface font-semibold text-foreground shadow-hairline"
-              : "text-muted-foreground hover:text-foreground",
-            FOCUS_RING,
-          )}
-        >
-          <ListOrdered size={12} />
-          {tr(locale, "排队发送", "Queue")}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "direct"}
-          disabled={directUnavailable}
-          onClick={() => onModeChange("direct")}
-          title={
-            directUnavailable
-              ? tr(locale, "终端已退出：只能排队", "The terminal exited: queue only")
-              : tr(locale, "把文本和按键直接发给终端", "Send text and keys straight to the terminal")
-          }
-          className={cx(
-            SEGMENT,
-            mode === "direct"
-              ? "bg-surface font-semibold text-foreground shadow-hairline"
-              : "text-muted-foreground hover:text-foreground",
-            FOCUS_RING,
-          )}
-        >
-          <Keyboard size={12} />
-          {tr(locale, "直接发送", "Direct")}
-        </button>
-      </div>
+/** Why nothing guarded can be sent now, or null while it can. */
+function guardWithheldMessage(capabilities: ActionCapabilities): string | null {
+  return capabilities.guarded.allowed ? null : capabilities.guarded.message;
+}
 
-      <div className="flex items-center gap-1.5">
-        {interruptConfirming && (
-          <span className="hidden text-micro text-destructive sm:inline">
-            {tr(locale, "再点一次确认中断", "Click again to interrupt")}
-          </span>
-        )}
-        <button
-          type="button"
-          disabled={actionSubmitting || !capabilities.canMutate || capabilities.terminalExited}
-          onClick={onInterrupt}
-          onBlur={onCancelInterruptConfirm}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") onCancelInterruptConfirm();
-          }}
-          aria-pressed={interruptConfirming}
-          className={cx(
-            "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control px-3 text-caption font-semibold shadow-hairline transition-colors disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
-            interruptConfirming
-              ? "bg-fail-tint text-destructive ring-1 ring-destructive/50"
-              : "bg-inset text-destructive hover:bg-fail-tint",
-            FOCUS_RING,
-          )}
-          title={tr(
-            locale,
-            "向终端发送 Ctrl+C；需再点一次确认",
-            "Send Ctrl+C to the terminal; click again to confirm",
-          )}
-        >
-          <OctagonX size={13} />
-          {interruptConfirming ? tr(locale, "确认中断", "Confirm") : tr(locale, "中断", "Interrupt")}
-        </button>
-      </div>
-    </div>
+function ByteCount({ text }: { text: string }) {
+  const bytes = utf8ByteLength(text);
+  if (bytes < MAX_QUEUE_TEXT_BYTES * 0.8) return null;
+  return (
+    <span className={cx("tnum font-mono text-micro", bytes > MAX_QUEUE_TEXT_BYTES ? "text-destructive" : "text-faint-foreground")}>
+      {bytes}/{MAX_QUEUE_TEXT_BYTES} B
+    </span>
   );
 }
 
@@ -232,7 +151,7 @@ const BANNER = "mx-3.5 mt-2.5 flex items-start gap-2 rounded-control px-3 py-2 t
 function Banners({
   locale,
   capabilities,
-  mode,
+  intent,
   visibleActionState: action,
   onDismissActionState,
   visibleQueueMutationState: queue,
@@ -257,7 +176,7 @@ function Banners({
         </div>
       )}
 
-      {mode === "direct" && activeSnapshot?.fidelity.fidelity === "plain_text_only" && (
+      {intent === "direct" && activeSnapshot?.fidelity.fidelity === "plain_text_only" && (
         <div role="status" className={cx(BANNER, "bg-wait-tint text-warning")}>
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
           <p>
@@ -379,292 +298,419 @@ function Banners({
   );
 }
 
-/** Why nothing guarded can be sent now, or null while it can. */
-function guardWithheldMessage(capabilities: ActionCapabilities): string | null {
-  return capabilities.guarded.allowed ? null : capabilities.guarded.message;
-}
-
-function ByteCount({ text }: { text: string }) {
-  const bytes = utf8ByteLength(text);
-  if (bytes < MAX_QUEUE_TEXT_BYTES * 0.8) return null;
-  return (
-    <span className={cx("tnum font-mono text-micro", bytes > MAX_QUEUE_TEXT_BYTES ? "text-destructive" : "text-faint-foreground")}>
-      {bytes}/{MAX_QUEUE_TEXT_BYTES} B
-    </span>
-  );
-}
-
-function QueueInput({
+/** The four-way intent selector. The first three are the persistent queue
+ * modes; `direct` takes the guarded TUI text path. */
+function IntentSelector({
   locale,
   capabilities,
-  queueMode,
-  onQueueModeChange,
-  screenCheck,
-  onScreenCheckChange,
-  textDraft,
-  onTextDraftChange,
-  queueSubmitting,
-  onQueueDispatch,
-}: AgentComposerPanelProps) {
-  const exitedLocked = capabilities.terminalExited && queueMode !== "queue";
-  const withheld = guardWithheldMessage(capabilities);
-  const guardWithheld = screenCheck && withheld !== null;
+  intent,
+  onIntentChange,
+}: Pick<AgentComposerPanelProps, "locale" | "capabilities" | "intent" | "onIntentChange">) {
   return (
-    <div className="space-y-2 px-3.5 py-3">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-        <textarea
-          rows={2}
-          value={textDraft}
-          onChange={(e) => onTextDraftChange(e.target.value)}
-          onKeyDown={(e) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !queueSubmitting) {
-              e.preventDefault();
-              onQueueDispatch();
-            }
-          }}
-          disabled={exitedLocked}
-          placeholder={
-            queueMode === "interrupt"
-              ? tr(locale, "中断后要发送的指令（可留空）· Ctrl/⌘+Enter", "Message after the interrupt (optional) · Ctrl/⌘+Enter")
-              : tr(locale, "给代理的指令 · Ctrl/⌘+Enter 发送", "Message for the agent · Ctrl/⌘+Enter to send")
-          }
-          aria-label={tr(locale, "队列指令文本", "Queue message")}
-          className={cx(TEXTAREA, FOCUS_RING)}
-        />
-        <button
-          type="button"
-          disabled={
-            queueSubmitting ||
-            exitedLocked ||
-            (queueMode !== "interrupt" && textDraft.length === 0) ||
-            utf8ByteLength(textDraft) > MAX_QUEUE_TEXT_BYTES ||
-            guardWithheld
-          }
-          onClick={onQueueDispatch}
-          title={guardWithheld ? (withheld ?? undefined) : undefined}
-          className={cx(PRIMARY_BUTTON, FOCUS_RING)}
-        >
-          <Send size={13} />
-          {queueSubmitting ? tr(locale, "发送中…", "Sending…") : tr(locale, "发送", "Send")}
-        </button>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-        <div
-          className="inline-flex flex-wrap items-center gap-1"
-          role="radiogroup"
-          aria-label={tr(locale, "送达方式", "Delivery")}
-        >
-          {QUEUE_MODES.map((mode) => {
-            const meta = queueModeLabel(mode, locale);
-            const disabled = capabilities.terminalExited && mode !== "queue";
-            const active = queueMode === mode;
-            return (
-              <button
-                key={mode}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                disabled={disabled}
-                onClick={() => onQueueModeChange(mode)}
-                title={
-                  disabled
-                    ? tr(locale, "终端已退出：只能排队", "The terminal exited: queue only")
-                    : meta.hint
-                }
-                className={cx(
-                  "inline-flex h-7 items-center rounded-full px-2.5 text-micro transition-colors disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
-                  active
-                    ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
-                    : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                  FOCUS_RING,
-                )}
-              >
-                {meta.label}
-              </button>
-            );
-          })}
-        </div>
-        {queueMode !== "queue" && (
+    <div
+      role="radiogroup"
+      aria-label={tr(locale, "发送方式", "How to send")}
+      className="inline-flex min-w-0 flex-wrap items-center gap-0.5 rounded-control bg-inset p-0.5"
+    >
+      {COMPOSER_INTENTS.map((value) => {
+        const meta = composerIntentLabel(value, locale);
+        // With the terminal gone only the durable queue's plain "queue" intent
+        // can still accept a message; auto/steer/direct need the live PTY.
+        const disabled = capabilities.terminalExited && value !== "queue";
+        const active = intent === value;
+        return (
           <button
+            key={value}
             type="button"
-            role="switch"
-            aria-checked={screenCheck}
-            disabled={!screenCheck && !capabilities.guarded.allowed}
-            onClick={() => onScreenCheckChange(!screenCheck)}
+            role="radio"
+            aria-checked={active}
+            disabled={disabled}
+            onClick={() => onIntentChange(value)}
             title={
-              withheld !== null
-                ? withheld
-                : tr(
-                    locale,
-                    "开启后，只有屏幕仍是当前这一版时才送达；变了就不送并提示",
-                    "When on, delivery happens only while the screen is still this one; otherwise nothing is sent",
-                  )
+              disabled
+                ? tr(locale, "终端已退出：只能排队", "The terminal exited: queue only")
+                : meta.hint
             }
             className={cx(
-              "inline-flex h-7 items-center gap-1.5 rounded-full px-2 text-micro text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
+              "inline-flex h-8 items-center rounded-control px-3 text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
+              active
+                ? "bg-surface font-semibold text-foreground shadow-hairline"
+                : "text-muted-foreground hover:text-foreground",
               FOCUS_RING,
             )}
           >
-            <span
-              aria-hidden="true"
-              className={cx(
-                "relative inline-block h-3.5 w-6 rounded-full transition-colors",
-                screenCheck ? "bg-primary" : "bg-surface-border",
-              )}
-            >
-              <span
-                className={cx(
-                  "absolute top-0.5 h-2.5 w-2.5 rounded-full bg-white shadow transition-[left]",
-                  screenCheck ? "left-3" : "left-0.5",
-                )}
-              />
-            </span>
-            {tr(locale, "仅画面未变时送达", "Only if screen unchanged")}
+            {meta.label}
           </button>
-        )}
-        <span className="ml-auto">
-          <ByteCount text={textDraft} />
-        </span>
-      </div>
+        );
+      })}
     </div>
   );
 }
 
-function DirectInput({
+/** Ctrl+C with the two-click confirm label and cancel-on-blur/Escape. */
+function InterruptButton({
   locale,
   capabilities,
-  activeSnapshot,
-  textDraft,
-  onTextDraftChange,
-  chordInput,
-  onChordInputChange,
+  interruptConfirming,
+  onCancelInterruptConfirm,
   actionSubmitting,
-  onSendText,
-  onSendQuickChords,
-  onSendCustomChords,
-}: AgentComposerPanelProps) {
-  const [keysOpen, setKeysOpen] = useState(true);
-  // Text on a styled screen is sent only while the screen is unchanged; on a
-  // plain-text screen it is sent while the agent is not blocked.
-  const textNeedsGuard = activeSnapshot?.fidelity.fidelity === "styled_vt";
+  onInterrupt,
+}: Pick<
+  AgentComposerPanelProps,
+  "locale" | "capabilities" | "interruptConfirming" | "onCancelInterruptConfirm" | "actionSubmitting" | "onInterrupt"
+>) {
+  return (
+    <button
+      type="button"
+      disabled={actionSubmitting || !capabilities.canMutate || capabilities.terminalExited}
+      onClick={onInterrupt}
+      onBlur={onCancelInterruptConfirm}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") onCancelInterruptConfirm();
+      }}
+      aria-pressed={interruptConfirming}
+      className={cx(
+        "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control px-3 text-caption font-semibold shadow-hairline transition-colors disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
+        interruptConfirming
+          ? "bg-fail-tint text-destructive ring-1 ring-destructive/50"
+          : "bg-inset text-destructive hover:bg-fail-tint",
+        FOCUS_RING,
+      )}
+      title={tr(
+        locale,
+        "向终端发送 Ctrl+C；需再点一次确认",
+        "Send Ctrl+C to the terminal; click again to confirm",
+      )}
+    >
+      <OctagonX size={13} aria-hidden="true" />
+      {interruptConfirming ? tr(locale, "确认中断", "Confirm") : tr(locale, "中断", "Interrupt")}
+    </button>
+  );
+}
+
+/** The explicit screen-guard switch, always available in the unified
+ * workbench: it upgrades queue dispatch to `expected_guard` and direct text
+ * to `only_if_guard`. Keys and choices are always guarded regardless. */
+function GuardSwitch({
+  locale,
+  capabilities,
+  screenCheck,
+  onScreenCheckChange,
+}: Pick<AgentComposerPanelProps, "locale" | "capabilities" | "screenCheck" | "onScreenCheckChange">) {
+  const withheld = guardWithheldMessage(capabilities);
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={screenCheck}
+      disabled={!screenCheck && !capabilities.guarded.allowed}
+      onClick={() => onScreenCheckChange(!screenCheck)}
+      title={
+        withheld !== null
+          ? withheld
+          : tr(
+              locale,
+              "开启后，只有屏幕仍是当前这一版时才送达；变了就不送并提示",
+              "When on, delivery happens only while the screen is still this one; otherwise nothing is sent",
+            )
+      }
+      className={cx(
+        "inline-flex h-7 items-center gap-1.5 rounded-full px-2 text-micro text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
+        FOCUS_RING,
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={cx(
+          "relative inline-block h-3.5 w-6 rounded-full transition-colors",
+          screenCheck ? "bg-primary" : "bg-surface-border",
+        )}
+      >
+        <span
+          className={cx(
+            "absolute top-0.5 h-2.5 w-2.5 rounded-full bg-white shadow transition-[left]",
+            screenCheck ? "left-3" : "left-0.5",
+          )}
+        />
+      </span>
+      {tr(locale, "仅画面未变时送达", "Only if screen unchanged")}
+    </button>
+  );
+}
+
+/** Compact collapsible drawer for guarded chord pills and custom sequences.
+ * It unfolds by itself when the screen is blocked or presents choices. */
+function KeysDrawer(props: AgentComposerPanelProps) {
+  const {
+    locale,
+    capabilities,
+    activeSnapshot,
+    chordInput,
+    onChordInputChange,
+    actionSubmitting,
+    onSendQuickChords,
+    onSendCustomChords,
+  } = props;
+  const promptOnScreen =
+    activeSnapshot?.agent_status === "blocked" || (activeSnapshot?.choices.length ?? 0) > 0;
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (promptOnScreen) setOpen(true);
+  }, [promptOnScreen]);
+
   const keysReason = guardWithheldMessage(capabilities);
-  const keysReasonKind = capabilities.guarded.allowed ? null : capabilities.guarded.reason;
-  const textWithheld = textNeedsGuard && keysReason !== null;
+  const keysReasonKind = capabilities.guarded.allowed
+    ? null
+    : capabilities.guarded.reason;
+  return (
+    <div className="rounded-control border border-surface-border">
+      <div className="flex min-w-0 flex-wrap items-center gap-2 px-2.5 py-1.5">
+        <button
+          type="button"
+          data-keys-drawer-toggle="true"
+          onClick={() => setOpen((value) => !value)}
+          aria-expanded={open}
+          aria-controls="agent-keys-drawer-body"
+          className={cx(
+            "inline-flex min-h-7 items-center gap-1.5 rounded-control text-micro font-medium text-foreground pointer-coarse:min-h-10",
+            FOCUS_RING,
+          )}
+          title={tr(
+            locale,
+            "快捷方向键、数字选择与自定义按键序列；所有按键都按当前画面 Guard 校验",
+            "Quick arrows, number choices and custom chord sequences; every key is checked against the screen guard",
+          )}
+        >
+          <ChevronDown
+            size={12}
+            aria-hidden="true"
+            className={cx("text-muted-foreground transition-transform", !open && "-rotate-90")}
+          />
+          {tr(locale, "终端按键 / 接管", "Keys / Take over")}
+        </button>
+        <span
+          className={cx(
+            "min-w-0 flex-1 truncate text-micro",
+            keysReason ? "text-warning" : "text-faint-foreground",
+          )}
+        >
+          {keysReason === null
+            ? tr(locale, "按当前画面校验，画面变了就不发送", "Checked against this screen; not sent if it changed")
+            : keysReasonKind === "plain_text_only"
+              ? tr(locale, "纯文本画面：按键已停用", "Plain-text screen: keys are off")
+              : keysReasonKind === "stale_after_action"
+                ? tr(locale, "等待屏幕刷新后再发送按键", "Waiting for the screen to refresh")
+                : keysReason}
+        </span>
+      </div>
+      {open && (
+        <div id="agent-keys-drawer-body" className="space-y-2 border-t border-surface-border px-2.5 py-2">
+          <div className="flex flex-wrap items-center gap-1">
+            {QUICK_CHORDS.map((chord) => (
+              <button
+                key={chord}
+                type="button"
+                disabled={actionSubmitting || !capabilities.guarded.allowed}
+                onClick={() => onSendQuickChords([chord])}
+                title={keysReason ?? undefined}
+                className={cx(
+                  "inline-flex h-7 min-w-8 items-center justify-center rounded-control border border-surface-border bg-inset px-2 font-mono text-micro font-medium text-foreground transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
+                  FOCUS_RING,
+                )}
+              >
+                {chord}
+              </button>
+            ))}
+          </div>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <input
+              type="text"
+              value={chordInput}
+              onChange={(e) => onChordInputChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === "Enter" && !actionSubmitting) {
+                  e.preventDefault();
+                  onSendCustomChords();
+                }
+              }}
+              disabled={!capabilities.guarded.allowed || actionSubmitting}
+              placeholder={tr(locale, "如 down enter 或 ctrl+c", "e.g. down enter or ctrl+c")}
+              aria-label={tr(locale, "自定义按键序列", "Custom key sequence")}
+              className={cx(
+                "h-8 min-w-0 flex-1 rounded-control border border-surface-border bg-surface px-2.5 font-mono text-caption text-foreground placeholder:text-faint-foreground disabled:opacity-50 pointer-coarse:h-10",
+                FOCUS_RING,
+              )}
+            />
+            <button
+              type="button"
+              disabled={actionSubmitting || !capabilities.guarded.allowed || chordInput.trim().length === 0}
+              onClick={onSendCustomChords}
+              className={cx(
+                "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control bg-inset px-3 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
+                FOCUS_RING,
+              )}
+            >
+              <CornerDownLeft size={13} aria-hidden="true" />
+              {tr(locale, "发送按键", "Send keys")}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The single workbench body: intent + interrupt row, the one draft and Send,
+ * the guard switch with the byte counter, and the keys drawer. */
+function ComposerBody(props: AgentComposerPanelProps) {
+  const {
+    locale,
+    capabilities,
+    intent,
+    onIntentChange,
+    screenCheck,
+    onScreenCheckChange,
+    textDraft,
+    onTextDraftChange,
+    interruptConfirming,
+    onCancelInterruptConfirm,
+    actionSubmitting,
+    queueSubmitting,
+    activeSnapshot,
+    onQueueDispatch,
+    onSendText,
+  } = props;
+
+  const withheld = guardWithheldMessage(capabilities);
+  const bytes = utf8ByteLength(textDraft);
+  const overBytes = bytes > MAX_QUEUE_TEXT_BYTES;
+  const emptyDraft = textDraft.length === 0;
+
+  // Queue-backed intents keep the old QueueInput gating: an exited terminal
+  // locks auto/steer but the durable plain queue still accepts.
+  const queueExitedLocked = capabilities.terminalExited && intent !== "queue";
+  const guardCheckedWithheld = screenCheck && withheld !== null;
+  const queueSendDisabled =
+    queueSubmitting || queueExitedLocked || emptyDraft || overBytes || guardCheckedWithheld;
+  const queueSendTitle = guardCheckedWithheld
+    ? (withheld ?? undefined)
+    : queueExitedLocked
+      ? tr(locale, "终端已退出：只能排队", "The terminal exited: queue only")
+      : overBytes
+        ? tr(locale, "指令超过字节上限", "Message exceeds the byte limit")
+        : undefined;
+
+  // Direct text follows the same smart policy table the view sends with: a
+  // guarded policy with no usable guard withholds the button; the ungated
+  // when_unblocked path (live unblocked screen, plain-text fidelity) stays on.
+  const directPolicyMode: SendPolicyMode = screenCheck
+    ? "only_if_guard"
+    : defaultSendPolicyMode(activeSnapshot);
+  const directGuardWithheld =
+    directPolicyMode === "only_if_guard" && !capabilities.guarded.allowed;
+  const directSendDisabled =
+    actionSubmitting ||
+    emptyDraft ||
+    capabilities.terminalExited ||
+    activeSnapshot === null ||
+    directGuardWithheld;
+  const directSendTitle = directGuardWithheld ? (withheld ?? undefined) : undefined;
+
+  const sendDisabled = intent === "direct" ? directSendDisabled : queueSendDisabled;
+  const sendTitle = intent === "direct" ? directSendTitle : queueSendTitle;
+  const sendSubmitting = intent === "direct" ? actionSubmitting : queueSubmitting;
+  const draftDisabled =
+    intent === "direct"
+      ? !capabilities.canMutate || capabilities.terminalExited
+      : queueExitedLocked;
+
+  const submit = () => {
+    if (intent === "direct") onSendText();
+    else onQueueDispatch();
+  };
+
+  const handleDraftKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    // During IME composition Enter commits the candidate; never submit.
+    if (e.nativeEvent.isComposing) return;
+    if (e.key !== "Enter") return;
+    // Plain Enter sends; Shift+Enter keeps the native newline. Ctrl/Cmd+Enter
+    // also sends (the documented shortcut).
+    if (e.shiftKey && !(e.ctrlKey || e.metaKey)) return;
+    if (sendDisabled) return;
+    e.preventDefault();
+    submit();
+  };
+
   return (
     <div className="space-y-2 px-3.5 py-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <IntentSelector
+          locale={locale}
+          capabilities={capabilities}
+          intent={intent}
+          onIntentChange={onIntentChange}
+        />
+        <div className="ml-auto flex items-center gap-1.5">
+          {interruptConfirming && (
+            <span className="hidden text-micro text-destructive sm:inline">
+              {tr(locale, "再点一次确认中断", "Click again to interrupt")}
+            </span>
+          )}
+          <InterruptButton
+            locale={locale}
+            capabilities={capabilities}
+            interruptConfirming={interruptConfirming}
+            onCancelInterruptConfirm={onCancelInterruptConfirm}
+            actionSubmitting={actionSubmitting}
+            onInterrupt={props.onInterrupt}
+          />
+        </div>
+      </div>
+
       <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
         <textarea
           rows={2}
           value={textDraft}
           onChange={(e) => onTextDraftChange(e.target.value)}
-          onKeyDown={(e) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !actionSubmitting) {
-              e.preventDefault();
-              onSendText();
-            }
-          }}
-          disabled={!capabilities.canMutate || capabilities.terminalExited}
-          placeholder={tr(locale, "输入后回车提交给终端 · Ctrl/⌘+Enter 发送", "Typed into the terminal and submitted · Ctrl/⌘+Enter")}
-          aria-label={tr(locale, "发送给终端的文本", "Text for the terminal")}
+          onKeyDown={handleDraftKeyDown}
+          disabled={draftDisabled}
+          placeholder={tr(
+            locale,
+            "给代理的指令：Enter 发送，Shift+Enter 换行 · Ctrl/⌘+Enter 发送",
+            "Message for the agent: Enter sends, Shift+Enter newline · Ctrl/⌘+Enter sends",
+          )}
+          aria-label={tr(locale, "给代理的指令", "Message for the agent")}
           className={cx(TEXTAREA, FOCUS_RING)}
         />
         <button
           type="button"
-          disabled={
-            actionSubmitting || textDraft.length === 0 || capabilities.terminalExited || !activeSnapshot || textWithheld
-          }
-          onClick={onSendText}
-          title={textWithheld ? (keysReason ?? undefined) : undefined}
+          data-composer-send="true"
+          disabled={sendDisabled}
+          onClick={submit}
+          title={sendTitle}
           className={cx(PRIMARY_BUTTON, FOCUS_RING)}
         >
-          <Send size={13} />
-          {tr(locale, "发送文本", "Send text")}
+          <Send size={13} aria-hidden="true" />
+          {sendSubmitting
+            ? tr(locale, "发送中…", "Sending…")
+            : tr(locale, "发送", "Send")}
         </button>
       </div>
 
-      <div className="rounded-control border border-surface-border">
-        <div className="flex min-w-0 flex-wrap items-center gap-2 px-2.5 py-1.5">
-          <button
-            type="button"
-            onClick={() => setKeysOpen((v) => !v)}
-            aria-expanded={keysOpen}
-            className={cx(
-              "inline-flex min-h-7 items-center gap-1.5 rounded-control text-micro font-medium text-foreground pointer-coarse:min-h-10",
-              FOCUS_RING,
-            )}
-          >
-            <ChevronDown
-              size={12}
-              aria-hidden="true"
-              className={cx("text-muted-foreground transition-transform", !keysOpen && "-rotate-90")}
-            />
-            {tr(locale, "快捷键", "Keys")}
-          </button>
-          <span className={cx("min-w-0 flex-1 truncate text-micro", keysReason ? "text-warning" : "text-faint-foreground")}>
-            {keysReason === null
-              ? tr(locale, "按当前画面校验，画面变了就不发送", "Checked against this screen; not sent if it changed")
-              : keysReasonKind === "plain_text_only"
-                ? tr(locale, "纯文本画面：按键已停用", "Plain-text screen: keys are off")
-                : keysReasonKind === "stale_after_action"
-                  ? tr(locale, "等待屏幕刷新后再发送按键", "Waiting for the screen to refresh")
-                  : keysReason}
-          </span>
-        </div>
-        {keysOpen && (
-          <div className="space-y-2 border-t border-surface-border px-2.5 py-2">
-            <div className="flex flex-wrap items-center gap-1">
-              {QUICK_CHORDS.map((chord) => (
-                <button
-                  key={chord}
-                  type="button"
-                  disabled={actionSubmitting || !capabilities.guarded.allowed}
-                  onClick={() => onSendQuickChords([chord])}
-                  title={keysReason ?? undefined}
-                  className={cx(
-                    "inline-flex h-7 min-w-8 items-center justify-center rounded-control border border-surface-border bg-inset px-2 font-mono text-micro font-medium text-foreground transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
-                    FOCUS_RING,
-                  )}
-                >
-                  {chord}
-                </button>
-              ))}
-            </div>
-            <div className="flex min-w-0 items-center gap-1.5">
-              <input
-                type="text"
-                value={chordInput}
-                onChange={(e) => onChordInputChange(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !actionSubmitting) {
-                    e.preventDefault();
-                    onSendCustomChords();
-                  }
-                }}
-                disabled={!capabilities.guarded.allowed || actionSubmitting}
-                placeholder={tr(locale, "如 down enter 或 ctrl+c", "e.g. down enter or ctrl+c")}
-                aria-label={tr(locale, "自定义按键序列", "Custom key sequence")}
-                className={cx(
-                  "h-8 min-w-0 flex-1 rounded-control border border-surface-border bg-surface px-2.5 font-mono text-caption text-foreground placeholder:text-faint-foreground disabled:opacity-50 pointer-coarse:h-10",
-                  FOCUS_RING,
-                )}
-              />
-              <button
-                type="button"
-                disabled={actionSubmitting || !capabilities.guarded.allowed || chordInput.trim().length === 0}
-                onClick={onSendCustomChords}
-                className={cx(
-                  "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control bg-inset px-3 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
-                  FOCUS_RING,
-                )}
-              >
-                <CornerDownLeft size={13} />
-                {tr(locale, "发送按键", "Send keys")}
-              </button>
-            </div>
-          </div>
-        )}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <GuardSwitch
+          locale={locale}
+          capabilities={capabilities}
+          screenCheck={screenCheck}
+          onScreenCheckChange={onScreenCheckChange}
+        />
+        <span className="ml-auto">
+          <ByteCount text={textDraft} />
+        </span>
       </div>
+
+      <KeysDrawer {...props} />
     </div>
   );
 }

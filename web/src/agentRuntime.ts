@@ -4398,11 +4398,56 @@ export function isGuardedPolicyMode(mode: SendPolicyMode): boolean {
   );
 }
 
+/**
+ * Default delivery policy for ordinary freeform composer text.
+ *
+ * A styled screen that is blocked or currently presents TUI choices is a
+ * prompt the operator is answering: the text must be bound to the screen
+ * guard so a stale screen cannot be answered blindly. On a live, unblocked
+ * screen with no menu (including the spinner/timer ticks where `agent_status`
+ * flips to `working`), `when_unblocked` is the right default — guarding every
+ * keystroke against a guard that rotates on every snapshot tick produced
+ * false `409 guard_mismatch` refusals. Plain-text-only snapshots cannot carry
+ * a guard at all, so they take the ungated policy too.
+ */
 export function defaultSendPolicyMode(snapshot: TuiSnapshot | null): SendPolicyMode {
-  if (snapshot && snapshot.fidelity.fidelity === "styled_vt") {
+  if (
+    snapshot !== null &&
+    snapshot.fidelity.fidelity === "styled_vt" &&
+    (snapshot.agent_status === "blocked" || snapshot.choices.length > 0)
+  ) {
     return "only_if_guard";
   }
   return "when_unblocked";
+}
+
+/**
+ * The guarded key chord sequence that activates one rendered TUI choice when
+ * the operator clicks it.
+ *
+ * A clean numeric hotkey (`index` 1..=9 — the only numeric indices the Rust
+ * TUI parser emits) is a single digit chord and needs no menu navigation.
+ * Otherwise the click is resolved deterministically from the currently
+ * highlighted choice: walk Up/Down the menu line order by the positional
+ * delta, then confirm with Enter. Returns `null` when the target is not an
+ * element of the presented menu or no selected anchor exists to walk from;
+ * the caller then surfaces a message instead of sending a blind sequence.
+ */
+export function choiceClickChords(
+  choices: readonly TuiChoice[],
+  target: TuiChoice,
+): string[] | null {
+  const { index } = target;
+  if (typeof index === "number" && Number.isInteger(index) && index >= 1 && index <= 9) {
+    return [String(index)];
+  }
+  const targetPos = choices.indexOf(target);
+  const selectedPos = choices.findIndex((choice) => choice.selected);
+  if (targetPos < 0 || selectedPos < 0) return null;
+  const delta = targetPos - selectedPos;
+  if (delta === 0) return ["enter"];
+  const stepKey = delta > 0 ? "down" : "up";
+  return [...Array.from({ length: Math.abs(delta) }, () => stepKey), "enter"];
 }
 
 export function buildSendTextAction(params: {
