@@ -10,15 +10,16 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tiny_http::Response;
 
 use super::{
-    BoundServer, Clocks, Connection, Door, Gate, Open, PeerTable, Pending, Relay, SCRATCH, Step,
-    StreamDeadline, TransportAbort, reset,
+    Ask, BoundServer, Clocks, Connection, Door, Gate, Halt, Open, PeerTable, Pending, Relay,
+    SCRATCH, Step, StreamDeadline, TransportAbort, UpgradeOutcome, UpgradeRefused, UpgradeScan,
+    reset,
 };
 
 fn door() -> BoundServer {
@@ -611,6 +612,7 @@ fn relay_of(open: Open) -> Relay {
         door: Arc::new(Door {
             wake,
             asks: Mutex::new(Vec::new()),
+            begin_replies: Mutex::new(HashMap::new()),
             upgrade_replies: Mutex::new(HashMap::new()),
             halt: OnceLock::new(),
             until: OnceLock::new(),
@@ -774,4 +776,293 @@ fn a_drained_door_keeps_its_own_deadline_for_the_workers_behind_it() {
         "the drain's deadline: {:?} after the ask",
         until.saturating_duration_since(asked)
     );
+}
+
+/// The exact RFC vector accept value for the R1 test key.
+const UPGRADE_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+fn upgrade_wire_block(accept: &str, with_protocol: bool) -> Vec<u8> {
+    let mut block = Vec::new();
+    block.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
+    block.extend_from_slice(b"Connection: upgrade\r\n");
+    block.extend_from_slice(b"Upgrade: websocket\r\n");
+    block.extend_from_slice(b"Server: tiny-http (Rust)\r\n");
+    block.extend_from_slice(b"Date: Wed, 02 Dec 2026 00:00:00 GMT\r\n");
+    block.extend_from_slice(b"Sec-WebSocket-Accept: ");
+    block.extend_from_slice(accept.as_bytes());
+    block.extend_from_slice(b"\r\n");
+    if with_protocol {
+        block.extend_from_slice(b"Sec-WebSocket-Protocol: spawn-terminal.v1\r\n");
+    }
+    block.extend_from_slice(b"\r\n");
+    block
+}
+
+/// The streaming scanner finds the accept anchor and the header terminator
+/// however the bytes are chunked, including a subprotocol line between them.
+#[test]
+fn upgrade_scan_matches_accept_and_terminator_across_chunks() {
+    for with_protocol in [false, true] {
+        let block = upgrade_wire_block(UPGRADE_ACCEPT, with_protocol);
+        for chunk in 1..=7 {
+            let mut scan = UpgradeScan::new(UPGRADE_ACCEPT);
+            let mut complete_at = None;
+            let mut offset = 0;
+            while offset < block.len() {
+                let end = (offset + chunk).min(block.len());
+                if scan.feed(&block[offset..end]) && complete_at.is_none() {
+                    complete_at = Some(end);
+                }
+                offset = end;
+            }
+            assert_eq!(
+                complete_at,
+                Some(block.len()),
+                "protocol={with_protocol} chunk={chunk}: completion only at the terminator"
+            );
+            assert!(scan.feed(b"more bytes afterwards"));
+        }
+    }
+
+    // A different accept value never completes against this block.
+    let block = upgrade_wire_block("AAAAAAAAAAAAAAAAAAAAAAAAAAA=", true);
+    let mut scan = UpgradeScan::new(UPGRADE_ACCEPT);
+    assert!(!scan.feed(&block));
+}
+
+/// The ordered handoff end to end on real socket pairs: the begin ask moves
+/// the connection to `Upgrading`; the relay pumps the exact `101` block from
+/// the bridge side to the client side, scans it, and grants the lease with the
+/// frozen client→bridge tail; the bridge end is closed so the handler's
+/// upgraded drain reaches EOF.
+#[test]
+fn ordered_upgrade_handoff_pumps_101_and_grants_lease() {
+    let (mut open, mut page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
+    // Bytes the relay read from the real client but never flushed to the
+    // bridge when it froze client→bridge forwarding.
+    open.up.keep(b"pipelined-client-tail");
+    let mut relay = relay_of(open);
+
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+    relay
+        .door
+        .begin_replies
+        .lock()
+        .expect("begin map")
+        .insert(0, begin_tx);
+    relay
+        .door
+        .upgrade_replies
+        .lock()
+        .expect("done map")
+        .insert(0, done_tx);
+
+    let now = Instant::now();
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            accept: UPGRADE_ACCEPT.to_owned(),
+        },
+        now,
+    );
+    assert_eq!(
+        begin_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("begin ack"),
+        Ok(())
+    );
+    assert!(matches!(
+        relay.connections.get(&0),
+        Some(Connection::Upgrading(_))
+    ));
+
+    // tiny_http writes the 101 (here the test stands in for it on the bridge
+    // connector end), split across two writes to exercise cross-read state.
+    let block = upgrade_wire_block(UPGRADE_ACCEPT, true);
+    let split = block.len() / 2;
+    backend.write_all(&block[..split]).expect("101 part 1");
+    relay.turn(0, false, true, Instant::now());
+    assert!(
+        matches!(relay.connections.get(&0), Some(Connection::Upgrading(_))),
+        "the partial block keeps the state"
+    );
+    backend.write_all(&block[split..]).expect("101 part 2");
+    relay.turn(0, false, true, Instant::now());
+    assert!(
+        !relay.connections.contains_key(&0),
+        "the completed handoff consumes the connection"
+    );
+
+    let outcome = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("grant outcome");
+    let mut lease = match outcome {
+        UpgradeOutcome::Granted(lease) => lease,
+        UpgradeOutcome::Refused(reason) => panic!("upgrade refused: {reason:?}"),
+    };
+    assert_eq!(lease.trailing, b"pipelined-client-tail");
+
+    // The browser side received the whole ordered 101 block.
+    let seen = read_until(&mut page, b"\r\n\r\n");
+    let text = String::from_utf8_lossy(&seen);
+    assert!(text.starts_with("HTTP/1.1 101"), "{text}");
+    assert!(
+        text.contains(&format!("Sec-WebSocket-Accept: {UPGRADE_ACCEPT}")),
+        "{text}"
+    );
+    assert!(
+        text.contains("Sec-WebSocket-Protocol: spawn-terminal.v1"),
+        "{text}"
+    );
+
+    // The relay closed its bridge end after the grant: the handler's drain of
+    // the tiny_http upgraded stream sees EOF.
+    let mut buf = [0_u8; 16];
+    let n = backend.read(&mut buf).expect("bridge EOF read");
+    assert_eq!(n, 0, "the relay dropped its bridge end");
+
+    // The leased real client socket is the same pair the browser holds.
+    lease
+        .client
+        .set_nonblocking(false)
+        .expect("blocking lease socket");
+    page.write_all(b"live-client-bytes")
+        .expect("browser writes");
+    let mut got = Vec::new();
+    let mut byte = [0_u8; 1];
+    while got.len() < b"live-client-bytes".len() {
+        let n = lease.client.read(&mut byte).expect("lease client read");
+        assert_eq!(n, 1);
+        got.push(byte[0]);
+    }
+    assert_eq!(got, b"live-client-bytes");
+}
+
+/// A begin while the door is draining is refused immediately and the Open
+/// connection is left in the relay for ordinary relaying.
+#[test]
+fn begin_upgrade_refused_while_draining_reinserts_open() {
+    let (open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(open);
+    relay
+        .door
+        .halt
+        .set(Halt::Drain(Duration::from_secs(30)))
+        .expect("halt once");
+
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, _done_rx) = mpsc::channel::<UpgradeOutcome>();
+    relay
+        .door
+        .begin_replies
+        .lock()
+        .expect("begin map")
+        .insert(0, begin_tx);
+    relay
+        .door
+        .upgrade_replies
+        .lock()
+        .expect("done map")
+        .insert(0, done_tx);
+
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            accept: UPGRADE_ACCEPT.to_owned(),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("begin reply"),
+        Err(UpgradeRefused::Draining)
+    );
+    assert!(
+        matches!(relay.connections.get(&0), Some(Connection::Open(_))),
+        "the Open connection is reinserted"
+    );
+    assert!(relay.door.begin_replies.lock().unwrap().is_empty());
+    assert!(relay.door.upgrade_replies.lock().unwrap().is_empty());
+}
+
+/// A severed gate (client gone) refuses the begin and keeps the connection
+/// state for the normal gone-handling path.
+#[test]
+fn begin_upgrade_refused_when_gate_severed() {
+    let (open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    open.gate.sever();
+    let mut relay = relay_of(open);
+
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, _done_rx) = mpsc::channel::<UpgradeOutcome>();
+    relay
+        .door
+        .begin_replies
+        .lock()
+        .expect("begin map")
+        .insert(0, begin_tx);
+    relay
+        .door
+        .upgrade_replies
+        .lock()
+        .expect("done map")
+        .insert(0, done_tx);
+
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            accept: UPGRADE_ACCEPT.to_owned(),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("begin reply"),
+        Err(UpgradeRefused::Severed)
+    );
+    assert!(matches!(
+        relay.connections.get(&0),
+        Some(Connection::Open(_))
+    ));
+}
+
+/// A bridge that ends before the scanned 101 completes fails the handoff with
+/// `Missing` and the handler's done receiver gets the refusal.
+#[test]
+fn upgrade_fails_when_bridge_ends_before_101() {
+    let (open, _page, backend) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(open);
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+    relay.door.begin_replies.lock().unwrap().insert(0, begin_tx);
+    relay
+        .door
+        .upgrade_replies
+        .lock()
+        .unwrap()
+        .insert(0, done_tx);
+
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            accept: UPGRADE_ACCEPT.to_owned(),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(())
+    );
+
+    // tiny_http closes its bridge end without a 101.
+    drop(backend);
+    relay.turn(0, false, true, Instant::now());
+    assert!(!relay.connections.contains_key(&0));
+    match done_rx.recv_timeout(Duration::from_secs(5)).expect("done") {
+        UpgradeOutcome::Refused(reason) => assert_eq!(reason, UpgradeRefused::Missing),
+        UpgradeOutcome::Granted(_) => panic!("must not grant without a 101"),
+    }
 }
