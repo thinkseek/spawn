@@ -7,12 +7,15 @@
 //! calls. Comparisons of variables, arithmetic, fields, calls, or floats are
 //! never classified as tautological (Codex High R3 P2-8).
 
+use std::collections::BTreeMap;
+
 use proc_macro2::TokenStream;
 use quote_free::normalized_tokens;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Expr, ExprLit, ExprMethodCall, ItemFn, ItemMod, Lit, Macro, Meta, Pat, Stmt, UnOp,
+    Attribute, Expr, ExprAsync, ExprAwait, ExprClosure, ExprLit, ExprMethodCall, ItemFn, ItemMod,
+    Lit, Macro, Meta, Pat, Stmt, UnOp,
 };
 
 use crate::lints::parse_meta_entries;
@@ -134,7 +137,7 @@ impl<'ast> Visit<'ast> for TestFileVisitor<'_> {
 }
 
 impl TestFileVisitor<'_> {
-    fn check_test_fn(&mut self, func: &ItemFn) {
+    fn check_test_fn<'item>(&mut self, func: &'item ItemFn) {
         if let Some(ranges) = self.touched_ranges {
             let first_attr_line = func
                 .attrs
@@ -181,12 +184,14 @@ impl TestFileVisitor<'_> {
         }
 
         let should_panic = has_should_panic_attr(&func.attrs);
-        let mut inspector = BodyInspector {
+        let mut inspector: BodyInspector<'_, 'item> = BodyInspector {
             path: self.path,
             test_name: &name,
             meaningful_checks: 0,
             swallowed_calls: Vec::new(),
             diagnostics: Vec::new(),
+            closure_bindings: BTreeMap::new(),
+            closure_depth: 0,
         };
         inspector.visit_block(&func.block);
         self.diagnostics.extend(inspector.diagnostics);
@@ -228,13 +233,21 @@ fn path_is_test_attr(path: &syn::Path) -> bool {
 }
 
 /// Inspect one payload meta of a `#[cfg_attr(cond, ...)]` attribute. A
-/// `Meta::Path` is the applied attribute itself; a nested `cfg_attr(...)`
-/// list is recursed into with its condition argument skipped (Codex High R3
-/// P2-7).
+/// `Meta::Path` is the applied attribute itself; a structured list whose path
+/// names the test attribute (e.g. `#[cfg_attr(feature = "runtime",
+/// tokio::test(flavor = "current_thread"))]`) is a test attribute with
+/// arguments; a nested `cfg_attr(...)` list is recursed into with its condition
+/// argument skipped (Codex High R3 P2-7 / R4 P2-6).
 fn meta_payload_is_test(meta: &Meta) -> bool {
     match meta {
         Meta::Path(path) => path_is_test_attr(path),
         Meta::List(list) => {
+            // R4 P2-6: `tokio::test(flavor = ...)`, `async_std::test`, etc.
+            // inside a cfg_attr payload are test attributes even though they
+            // carry a parenthesized argument list.
+            if path_is_test_attr(&list.path) {
+                return true;
+            }
             if !list.path.is_ident("cfg_attr") {
                 return false;
             }
@@ -290,15 +303,27 @@ fn is_noop_stmt(stmt: &Stmt) -> bool {
     }
 }
 
-struct BodyInspector<'a> {
+struct BodyInspector<'a, 'ast> {
     path: &'a str,
     test_name: &'a str,
     meaningful_checks: usize,
     swallowed_calls: Vec<(usize, usize, String)>,
     diagnostics: Vec<Diagnostic>,
+    /// Local closure bindings in the current block scope: `let f = || ...`
+    /// and `let f = async || ...`. Values borrow the parsed AST (`'ast`).
+    closure_bindings: BTreeMap<String, ClosureBinding<'ast>>,
+    /// Recursion guard for walking a bound closure whose body calls the same
+    /// binding (or a cycle of bindings).
+    closure_depth: u32,
 }
 
-impl<'ast> Visit<'ast> for BodyInspector<'_> {
+/// A tracked local closure binding.
+#[derive(Clone, Copy)]
+struct ClosureBinding<'ast> {
+    closure: &'ast ExprClosure,
+}
+
+impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
     fn visit_item_fn(&mut self, _node: &'ast ItemFn) {
         // Codex High R3 P2-7: a nested `fn` item is a separate definition
         // that is not executed by the enclosing test; assertions inside it
@@ -310,7 +335,31 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
         // items, not checks performed by the enclosing test body.
     }
 
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        // R4 P2-6: closure bindings are block-scoped. Snapshot the map so
+        // bindings introduced in this block (including a shadowing `let f`)
+        // are discarded when the block exits and an outer `f` is restored.
+        let saved = self.closure_bindings.clone();
+        visit::visit_block(self, node);
+        self.closure_bindings = saved;
+    }
+
     fn visit_local(&mut self, node: &'ast syn::Local) {
+        // R4 P2-6: register named closure initializers so later `f()` and
+        // `f().await` calls can walk the bound body. The closure expression
+        // itself is not walked here (`visit_expr_closure` is a no-op) because
+        // a merely-bound closure does not execute until invoked.
+        if let Some(init) = &node.init
+            && let Expr::Closure(closure) = peel_outer_wrappers(&init.expr)
+        {
+            let mut names = Vec::new();
+            pat_bound_idents(&node.pat, &mut names);
+            for name in names {
+                self.closure_bindings
+                    .insert(name, ClosureBinding { closure });
+            }
+        }
+
         if pat_is_wild(&node.pat)
             && let Some(init) = &node.init
         {
@@ -405,13 +454,37 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
         visit::visit_expr_method_call(self, node);
     }
 
-    fn visit_expr_closure(&mut self, _node: &'ast syn::ExprClosure) {
-        // Codex High R3 P2-7: an uncalled closure (`let _c = || assert!(..);`
-        // or `let _f = || { assert!(..); };`) never executes its body as part
-        // of the enclosing test, so assertions inside it contribute zero
-        // meaningful checks. The immediately-invoked closure case is handled
-        // explicitly in `visit_expr_call`, which walks the closure body via
-        // the recursion free function (bypassing this no-op override).
+    fn visit_expr_closure(&mut self, _node: &'ast ExprClosure) {
+        // Codex High R3 P2-7 / R4 P2-6: a closure expression that is merely
+        // bound or passed around never executes its body as part of the
+        // enclosing test unless it is immediately invoked or called through a
+        // tracked binding. Those live cases are walked explicitly via
+        // `walk_closure_call` / `walk_closure_body` (which bypass this
+        // no-op by using the `visit::visit_expr_closure` free function).
+    }
+
+    fn visit_expr_async(&mut self, _node: &'ast ExprAsync) {
+        // R4 P2-6: an inline `async { ... }` block is a deferred future; its
+        // body runs only when the future is awaited. `visit_expr_await` walks
+        // the block for the awaited shapes.
+    }
+
+    fn visit_expr_await(&mut self, node: &'ast ExprAwait) {
+        // R4 P2-6: `.await` polls the base future, so an inline async block
+        // or a closure call that produces a future executes its body here.
+        match peel_outer_wrappers(node.base.as_ref()) {
+            Expr::Async(async_block) => {
+                self.visit_block(&async_block.block);
+            }
+            Expr::Call(call) => {
+                if !self.walk_closure_call(call, true) {
+                    visit::visit_expr_await(self, node);
+                }
+            }
+            _ => {
+                visit::visit_expr_await(self, node);
+            }
+        }
     }
 
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
@@ -429,20 +502,11 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
             }
         }
 
-        // Codex High R3 P2-7: recognize an immediately-invoked closure,
-        // including a parenthesized callee (`(|| { assert!(..); })()` and
-        // `((|| assert!(..)))()`). Its body DOES execute, so walk the closure
-        // body and the call arguments explicitly; the generic call walk would
-        // re-enter the `visit_expr_closure` no-op override.
-        let mut callee = node.func.as_ref();
-        while let Expr::Paren(paren) = callee {
-            callee = &paren.expr;
-        }
-        if let Expr::Closure(closure) = callee {
-            visit::visit_expr_closure(self, closure);
-            for arg in &node.args {
-                self.visit_expr(arg);
-            }
+        // Codex High R3 P2-7 / R4 P2-6: recognize immediately-invoked
+        // closures (including parenthesized callee `(|| { ... })()`) and
+        // calls of tracked local closure bindings (`f()`). Synchronous
+        // closure bodies execute now; non-awaited async shapes defer.
+        if self.walk_closure_call(node, false) {
             return;
         }
 
@@ -452,6 +516,75 @@ impl<'ast> Visit<'ast> for BodyInspector<'_> {
     fn visit_expr_try(&mut self, node: &'ast syn::ExprTry) {
         self.meaningful_checks += 1;
         visit::visit_expr_try(self, node);
+    }
+}
+
+impl<'ast> BodyInspector<'_, 'ast> {
+    /// Walk a call whose callee is an inline closure expression or a tracked
+    /// local closure binding. Returns `true` when the call was recognized as a
+    /// closure invocation and its children were walked; `false` when the callee
+    /// is an ordinary path/expression and the caller should use the default
+    /// traversal.
+    ///
+    /// `awaited` is true when the call is the base of an `.await`: in that
+    /// case the produced future is polled and the closure body (including a
+    /// nested `async {}` block) is live.
+    fn walk_closure_call(&mut self, call: &'ast syn::ExprCall, awaited: bool) -> bool {
+        let callee = peel_outer_wrappers(call.func.as_ref());
+        let bound: Option<&'ast ExprClosure> = match callee {
+            Expr::Closure(closure) => Some(closure),
+            Expr::Path(path) if path.path.segments.len() == 1 => {
+                let name = path
+                    .path
+                    .segments
+                    .first()
+                    .map(|segment| segment.ident.to_string())
+                    .unwrap_or_default();
+                self.closure_bindings
+                    .get(&name)
+                    .map(|binding| binding.closure)
+            }
+            _ => None,
+        };
+        let Some(closure) = bound else {
+            return false;
+        };
+
+        // Call arguments are evaluated at invocation time in every case.
+        for arg in &call.args {
+            self.visit_expr(arg);
+        }
+
+        let body_is_async = matches!(peel_outer_wrappers(closure.body.as_ref()), Expr::Async(_));
+        if awaited || (closure.asyncness.is_none() && !body_is_async) {
+            self.walk_closure_body(closure);
+        }
+        // A non-awaited `async || ...` closure or a synchronous closure
+        // returning an `async {}` block defers its body; assertions there
+        // are not live checks of the enclosing test.
+        true
+    }
+
+    /// Walk a closure body with a recursion-depth guard so a self-referential
+    /// or mutually-recursive binding cycle cannot loop the visitor forever.
+    fn walk_closure_body(&mut self, closure: &'ast ExprClosure) {
+        if self.closure_depth >= 32 {
+            return;
+        }
+        self.closure_depth += 1;
+        match peel_outer_wrappers(closure.body.as_ref()) {
+            Expr::Async(async_block) => {
+                // `(|| async { ... })()` awaited: the async block's statements
+                // run when the returned future is polled.
+                self.visit_block(&async_block.block);
+            }
+            _ => {
+                // Use the free traversal so the closure's own `visit_expr_closure`
+                // no-op override is bypassed for the body expression.
+                visit::visit_expr(self, closure.body.as_ref());
+            }
+        }
+        self.closure_depth -= 1;
     }
 }
 
@@ -515,22 +648,64 @@ fn split_top_level_args(tokens: &TokenStream) -> Vec<TokenStream> {
     args
 }
 
+/// Recursively peel transparent grouping wrappers — explicit parentheses
+/// (`Expr::Paren`) and macro/group token groups (`Expr::Group`) — to reach
+/// the underlying expression (Codex High R4 P2-7).
+fn peel_outer_wrappers(expr: &Expr) -> &Expr {
+    let mut current = expr;
+    loop {
+        match current {
+            Expr::Paren(paren) => current = &paren.expr,
+            Expr::Group(group) => current = &group.expr,
+            _ => return current,
+        }
+    }
+}
+
+/// Collect every identifier bound by a pattern, looking through type
+/// ascriptions, parentheses, references, and tuple patterns. Used to register
+/// `let f = ...` / `let (f, _g) = ...` closure bindings.
+fn pat_bound_idents(pat: &Pat, out: &mut Vec<String>) {
+    match pat {
+        Pat::Ident(ident) => out.push(ident.ident.to_string()),
+        Pat::Type(typed) => pat_bound_idents(&typed.pat, out),
+        Pat::Paren(paren) => pat_bound_idents(&paren.pat, out),
+        Pat::Reference(reference) => pat_bound_idents(&reference.pat, out),
+        Pat::Tuple(tuple) => {
+            for elem in &tuple.elems {
+                pat_bound_idents(elem, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Audit a single-argument `assert!` / `debug_assert!` condition for a
-/// provably tautological literal (Codex High R3 P2-8). Only bool literals and
-/// boolean-`not` of bool literals are flagged: `assert!(true)`,
-/// `assert!(false)`, `assert!(!true)`, `assert!(!false)`. Comparisons such as
-/// `assert!(x == x)` are NOT provably tautological here (overloaded `PartialEq`
-/// or side-effecting operands) and are left to the ordinary check count.
+/// provably tautological literal (Codex High R3 P2-8 / R4 P2-7). Only bool
+/// literals and boolean-`not` of bool literals are flagged, with arbitrary
+/// transparent parentheses/groups peeled: `assert!(true)`, `assert!(false)`,
+/// `assert!(!true)`, `assert!(!false)`, `assert!((true))`,
+/// `assert!(!(false))`. Comparisons such as `assert!(x == x)` are NOT
+/// provably tautological here (overloaded `PartialEq` or side-effecting
+/// operands) and are left to the ordinary check count.
 fn check_single_assert(tokens: &TokenStream) -> Option<String> {
     let args = split_top_level_args(tokens);
     let cond_tokens = args.first()?;
     let expr: Expr = syn::parse2(cond_tokens.clone()).ok()?;
-    match &expr {
+    eval_const_bool_literal(&expr)
+}
+
+/// Evaluate a syntactically constant boolean condition through transparent
+/// parentheses/groups and a single boolean `!` layer over a bool literal.
+/// Returns the canonical reason string (`"true"`, `"false"`, `"!true"`,
+/// `"!false"`).
+fn eval_const_bool_literal(expr: &Expr) -> Option<String> {
+    match peel_outer_wrappers(expr) {
         Expr::Lit(ExprLit {
             lit: Lit::Bool(b), ..
         }) => Some(b.value.to_string()),
         Expr::Unary(unary) => match unary.op {
-            UnOp::Not(_) => match unary.expr.as_ref() {
+            UnOp::Not(_) => match peel_outer_wrappers(unary.expr.as_ref()) {
                 Expr::Lit(ExprLit {
                     lit: Lit::Bool(b), ..
                 }) => Some(format!("!{}", b.value)),
@@ -540,6 +715,19 @@ fn check_single_assert(tokens: &TokenStream) -> Option<String> {
         },
         _ => None,
     }
+}
+
+/// Strip one layer of a token stream that consists of a single grouping tree
+/// (parentheses or an invisible macro group), recursing through nested groups.
+/// Used to compare assertion operands after P2-7 wrapper peeling.
+fn peel_outer_token_group(tokens: &TokenStream) -> TokenStream {
+    let trees: Vec<proc_macro2::TokenTree> = tokens.clone().into_iter().collect();
+    if trees.len() == 1
+        && let proc_macro2::TokenTree::Group(group) = &trees[0]
+    {
+        return peel_outer_token_group(&group.stream());
+    }
+    tokens.clone()
 }
 
 fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String> {
@@ -559,13 +747,20 @@ fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String>
     }
     let lhs = normalized_tokens(&args[0]);
     let rhs = normalized_tokens(&args[1]);
+    let op = if macro_name.ends_with("_eq") {
+        "=="
+    } else {
+        "!="
+    };
     if !lhs.is_empty() && lhs == rhs {
-        let op = if macro_name.ends_with("_eq") {
-            "=="
-        } else {
-            "!="
-        };
         return Some(format!("{lhs} {op} {rhs}"));
+    }
+    // R4 P2-7: `assert_eq!((1), 1)` / `assert_eq!(((1)), (1))` differ only by
+    // transparent parentheses/groups; compare the peeled token streams.
+    let lhs_peeled = normalized_tokens(&peel_outer_token_group(&args[0]));
+    let rhs_peeled = normalized_tokens(&peel_outer_token_group(&args[1]));
+    if !lhs_peeled.is_empty() && lhs_peeled == rhs_peeled {
+        return Some(format!("{lhs_peeled} {op} {rhs_peeled}"));
     }
     None
 }
@@ -617,6 +812,8 @@ fn is_deterministic_literal_expr(expr: &Expr) -> bool {
             _ => false,
         },
         Expr::Paren(paren) => is_deterministic_literal_expr(&paren.expr),
+        // R4 P2-7: macro group wrappers are transparent too.
+        Expr::Group(group) => is_deterministic_literal_expr(&group.expr),
         Expr::Reference(reference) => is_deterministic_literal_expr(&reference.expr),
         Expr::Tuple(tuple) => tuple.elems.iter().all(is_deterministic_literal_expr),
         Expr::Array(array) => array.elems.iter().all(is_deterministic_literal_expr),

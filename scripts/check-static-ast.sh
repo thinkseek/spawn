@@ -8,37 +8,47 @@
 # (which owns deploy/controller.sh and crates/spawn-cli/src/integrate/
 # remote.rs; this script does not touch either).
 #
-# Trust boundary (Codex High R1 P1-1/P2-6, R2 P1-1/P2-2, R3 P1-2/P2-1/P2-2):
-#   * The analyzer binary is resolved ONLY from the CONTROLLER checkout derived
-#     physically from this script's own location, an explicit SPAWN_CHECK_BIN
-#     override (strictly validated), controller target/ binaries, a manual
-#     absolute-entry PATH scan with candidate-containment rejection, or a
-#     frozen cargo build inside the controller root. The audited CANDIDATE
-#     tree is never used to locate the executable: a candidate's planted
-#     target/ or PATH decoy cannot hijack the gate.
+# Trust boundary (Codex High R1 P1-1/P2-6, R2 P1-1/P2-2, R3 P1-2/P2-1/P2-2,
+# R4 P1-1/P1-2/P2-3):
+#   * ALL THREE external tools -- spawn-check, cargo, python3 -- are resolved
+#     ONLY through absolute-only PATH entries whose canonical realpath does
+#     not lie inside the audited CANDIDATE tree, plus controller-derived
+#     spawn-check binaries and an explicit SPAWN_CHECK_BIN override that is
+#     itself candidate-containment checked. A candidate's planted PATH decoy
+#     (cargo/python3/spawn-check) or symlinked controller target cannot
+#     hijack the gate; every resolution failure is exit 2.
+#   * Controller target/ binaries must canonicalize inside the controller
+#     target directory and (when controller and candidate roots differ)
+#     outside the candidate root; a symlinked controller target/ dir is
+#     rejected outright.
 #   * The files audited are taken from the caller's physical working directory
 #     (`pwd -P`), i.e. the candidate checkout under test -- never from the
 #     controller checkout. Running this script from a candidate root audits
 #     `$PWD/crates/spawn-check`.
 #
-# Audit modes (R2 P2-2, R3 P1-2):
+# Audit modes (R2 P2-2, R3 P1-2, R4 P1-2):
 #   * Every production Cargo target root discovered via `cargo metadata`
-#     (src/lib.rs, src/main.rs, custom [[lib]]/[[bin]] paths, src/bin/*.rs)
-#     is audited with `audit-lints --mode root`, which requires an
-#     unconditional top-level `#![forbid(unsafe_code)]` and rejects
-#     disallowed relaxations. A forbid nested in an inline mod or wrapped in
-#     #[cfg_attr] does not satisfy the root marker.
-#   * Every other src/**/*.rs file is a submodule: `audit-lints --mode
-#     submodule` (relaxation policy only, no root-forbid requirement).
-#   * All src/**/*.rs and tests/**/*.rs files (symlinks included, with
-#     fail-closed containment checks) are checked with `audit-tests` (test
-#     quality). The tests/ tree is deliberately NOT lint-audited in root
-#     mode because test harness files may carry `#![allow(missing_docs)]`.
+#     (src/lib.rs, src/main.rs, custom [[lib]]/[[bin]] paths, src/bin/*.rs,
+#     src/bin/<tool>/main.rs) is audited with `audit-lints --mode root`,
+#     which requires an unconditional top-level `#![forbid(unsafe_code)]`
+#     and rejects disallowed relaxations. A forbid nested in an inline mod
+#     or wrapped in #[cfg_attr] does not satisfy the root marker.
+#   * Every other walked src/**/*.rs file and every production target root
+#     is a submodule candidate: `audit-lints --mode submodule` (relaxation
+#     policy only, no root-forbid requirement).
+#   * ALL target src_paths plus every src/**/*.rs and tests/**/*.rs file
+#     (and custom target parent trees), with fail-closed symlink component
+#     checks, are checked with `audit-tests` (test quality). The tests/
+#     tree is deliberately NOT lint-audited in root mode because test
+#     harness files may carry `#![allow(missing_docs)]`.
 #   * crates/spawn-check/Cargo.toml is checked with `audit-manifests`.
+#   * A package containing a `custom-build` target (build.rs) is a policy
+#     violation and exits 1.
 #
 # The file walk and all analyzer invocations live in the embedded Python
 # program below: explicit argv lists (no find/sort -z/xargs/word splitting),
-# symlink-safe os.walk, and cargo-metadata target discovery. Any launcher /
+# symlink-safe os.walk with fail-closed symlink detection, and cargo-metadata
+# target discovery driven by the trusted cargo binary. Any launcher /
 # traversal / analyzer-startup failure exits 2; a policy finding propagates
 # the analyzer's exit 1.
 set -eu
@@ -79,11 +89,106 @@ path_is_inside() {
     esac
 }
 
+# trusted_path_lookup_tool <tool_name>
+#
+# Absolute-only PATH scan for an executable named <tool_name>. Empty and
+# relative PATH entries are skipped (they would resolve against the
+# candidate cwd). The first regular executable found is printed as its
+# lexical entry path. If that executable's canonical realpath lies inside
+# the candidate tree, this is an attack signal: exit 2 immediately.
+# Returns 1 (without printing) when no trusted executable exists.
+trusted_path_lookup_tool() {
+    _tlt_name=$1
+    _tlt_cand_real=$(canonical_path "$candidate_root")
+    _tlt_saved_ifs=$IFS
+    _tlt_saved_opts=$-
+    set -f
+    IFS=:
+    for _tlt_entry in $PATH; do
+        # Unquoted expansion is intentional: IFS=: splits PATH into entries;
+        # `set -f` prevents glob expansion of entries containing `*`/`?`.
+        if [ -z "$_tlt_entry" ]; then
+            continue
+        fi
+        case "$_tlt_entry" in
+            /*) ;;
+            *)
+                echo "check-static-ast: ignoring relative PATH entry '$_tlt_entry' for $_tlt_name" >&2
+                continue
+                ;;
+        esac
+        if ! _tlt_entry_real=$(CDPATH= cd -P -- "$_tlt_entry" 2>/dev/null && pwd -P); then
+            continue
+        fi
+        _tlt_bin="$_tlt_entry/$_tlt_name"
+        if [ ! -f "$_tlt_bin" ] || [ ! -x "$_tlt_bin" ]; then
+            continue
+        fi
+        _tlt_bin_real=$(canonical_path "$_tlt_bin")
+        if path_is_inside "$_tlt_bin_real" "$_tlt_cand_real"; then
+            IFS=$_tlt_saved_ifs
+            case "$_tlt_saved_opts" in *f*) set -f ;; *) set +f ;; esac
+            echo "check-static-ast: rejecting PATH entry '$_tlt_entry': $_tlt_name resolves inside candidate $candidate_root" >&2
+            exit 2
+        fi
+        IFS=$_tlt_saved_ifs
+        case "$_tlt_saved_opts" in *f*) set -f ;; *) set +f ;; esac
+        printf '%s\n' "$_tlt_bin"
+        return 0
+    done
+    IFS=$_tlt_saved_ifs
+    case "$_tlt_saved_opts" in *f*) set -f ;; *) set +f ;; esac
+    return 1
+}
+
+# validate_controller_bin <bin_path>
+#
+# Validate a spawn-check binary derived from the controller checkout.
+# Prints the lexical bin path on success and returns 0; returns 1 when the
+# path is not an existing executable (caller may try the next candidate).
+# Any containment violation is a hard startup failure (exit 2).
+validate_controller_bin() {
+    _vcb_bin=$1
+    if [ ! -f "$_vcb_bin" ] || [ ! -x "$_vcb_bin" ]; then
+        return 1
+    fi
+    if [ -L "$controller_root/target" ]; then
+        echo "check-static-ast: controller target directory $controller_root/target is a symlink" >&2
+        exit 2
+    fi
+    _vcb_bin_real=$(canonical_path "$_vcb_bin")
+    _vcb_target_real=$(canonical_path "$controller_root/target")
+    if ! path_is_inside "$_vcb_bin_real" "$_vcb_target_real"; then
+        echo "check-static-ast: controller binary $_vcb_bin resolves outside controller target ($_vcb_target_real)" >&2
+        exit 2
+    fi
+    _vcb_cand_real=$(canonical_path "$candidate_root")
+    _vcb_ctrl_real=$(canonical_path "$controller_root")
+    if [ "$_vcb_cand_real" != "$_vcb_ctrl_real" ] \
+        && path_is_inside "$_vcb_bin_real" "$_vcb_cand_real"; then
+        echo "check-static-ast: controller binary $_vcb_bin resolves inside candidate $candidate_root" >&2
+        exit 2
+    fi
+    printf '%s\n' "$_vcb_bin"
+    return 0
+}
+
+# Resolve the trusted cargo and python3 interpreters FIRST: the frozen build
+# below needs cargo, and the embedded audit needs the isolated python.
+if ! CARGO_BIN=$(trusted_path_lookup_tool cargo); then
+    echo "check-static-ast: no trusted cargo executable found on absolute PATH entries outside the candidate repository" >&2
+    exit 2
+fi
+if ! PYTHON_BIN=$(trusted_path_lookup_tool python3); then
+    echo "check-static-ast: no trusted python3 executable found on absolute PATH entries outside the candidate repository" >&2
+    exit 2
+fi
+
 # Resolve the trusted analyzer controller-side. A set-but-invalid
 # SPAWN_CHECK_BIN is an operator misconfiguration and fails closed (exit 2)
 # rather than silently falling through to another binary. A PATH entry whose
 # spawn-check resolves inside the candidate tree is an attack signal and also
-# fails closed.
+# fails closed inside trusted_path_lookup_tool.
 resolve_bin() {
     # 1) Explicit operator override. `${SPAWN_CHECK_BIN+set}` is `set` even
     #    when the variable is empty, so an empty override is rejected.
@@ -106,84 +211,58 @@ resolve_bin() {
         return 0
     fi
 
-    # 2) Controller-built binaries derived from this script's own location.
+    # 2) Controller-built binaries derived from this script's own location,
+    #    each validated for target/ containment and candidate exclusion.
     for _ctrl_bin in \
         "$controller_root/target/release/spawn-check" \
         "$controller_root/target/debug/spawn-check"; do
-        if [ -f "$_ctrl_bin" ] && [ -x "$_ctrl_bin" ]; then
-            printf '%s\n' "$_ctrl_bin"
-            return 0
+        if [ -e "$_ctrl_bin" ] || [ -L "$_ctrl_bin" ]; then
+            if _validated=$(validate_controller_bin "$_ctrl_bin"); then
+                printf '%s\n' "$_validated"
+                return 0
+            fi
         fi
     done
 
-    # 3) Manual trusted PATH scan. Unlike `command -v` / `shutil.which`,
-    #    empty and relative entries (`.` / `target/release`) are never
-    #    evaluated relative to the candidate cwd; only absolute entries are
-    #    considered, and a regular executable whose realpath lies inside the
-    #    candidate tree is rejected.
-    _cand_real=$(canonical_path "$candidate_root")
-    _saved_ifs=$IFS
-    IFS=:
-    for _path_entry in $PATH; do
-        # Unquoted expansion is intentional: IFS=: splits PATH into entries.
-        if [ -z "$_path_entry" ]; then
-            continue
-        fi
-        case "$_path_entry" in
-            /*) ;;
-            *)
-                echo "check-static-ast: ignoring relative PATH entry '$_path_entry'" >&2
-                continue
-                ;;
-        esac
-        if ! _entry_real=$(CDPATH= cd -P -- "$_path_entry" 2>/dev/null && pwd -P); then
-            continue
-        fi
-        _path_bin="$_path_entry/spawn-check"
-        if [ ! -f "$_path_bin" ] || [ ! -x "$_path_bin" ]; then
-            continue
-        fi
-        _bin_real=$(canonical_path "$_path_bin")
-        if path_is_inside "$_bin_real" "$_cand_real"; then
-            IFS=$_saved_ifs
-            echo "check-static-ast: rejecting PATH entry '$_path_entry': spawn-check resolves inside candidate $candidate_root" >&2
-            exit 2
-        fi
-        IFS=$_saved_ifs
+    # 3) Manual trusted PATH scan (absolute entries only, candidate-excluding).
+    if _path_bin=$(trusted_path_lookup_tool spawn-check); then
         printf '%s\n' "$_path_bin"
         return 0
-    done
-    IFS=$_saved_ifs
+    fi
 
-    # 4) Last resort: a frozen build inside the trusted controller root.
-    echo "check-static-ast: building trusted spawn-check via cargo --frozen in $controller_root" >&2
+    # 4) Last resort: a frozen build inside the trusted controller root using
+    #    the trusted cargo. Target-dir overrides from the ambient environment
+    #    are stripped so the output lands in the validated controller target.
+    echo "check-static-ast: building trusted spawn-check via $CARGO_BIN build --frozen in $controller_root" >&2
     (
         cd "$controller_root" || exit 2
-        unset CARGO_TARGET_DIR
-        exec cargo build --frozen --quiet \
+        unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
+        exec "$CARGO_BIN" build --frozen --quiet \
             --manifest-path "$controller_root/Cargo.toml" \
             --target-dir "$controller_root/target" \
             -p spawn-check --bin spawn-check
     )
     _built="$controller_root/target/debug/spawn-check"
-    if [ -f "$_built" ] && [ -x "$_built" ]; then
-        printf '%s\n' "$_built"
+    if _built_validated=$(validate_controller_bin "$_built"); then
+        printf '%s\n' "$_built_validated"
         return 0
     fi
-    echo "check-static-ast: trusted build did not produce executable $_built" >&2
+    echo "check-static-ast: trusted build did not produce a valid controller-contained executable $_built" >&2
     exit 2
 }
 
 BIN=$(resolve_bin) || exit 2
 echo "check-static-ast: candidate root $candidate_root"
 echo "check-static-ast: using analyzer $BIN (controller $controller_root)"
+echo "check-static-ast: using cargo $CARGO_BIN and python $PYTHON_BIN"
 
-exec python3 -I - "$BIN" "$controller_root" "$candidate_root" <<'PY'
-"""Symlink-safe, metadata-driven AST audit launcher (Codex High R3 P1-2).
+exec "$PYTHON_BIN" -I - "$BIN" "$CARGO_BIN" "$controller_root" "$candidate_root" <<'PY'
+"""Symlink-safe, metadata-driven AST audit launcher (Codex High R4 P1-2).
 
-argv: bin_path controller_root candidate_root. All paths are passed as explicit
-argv elements; every analyzer invocation uses an explicit argument list so
-whitespace or unusual characters in file names are immune to shell splitting.
+argv: bin_path cargo_bin controller_root candidate_root. All paths are passed
+as explicit argv elements; every analyzer invocation uses an explicit argument
+list so whitespace or unusual characters in file names are immune to shell
+splitting.
 """
 
 from __future__ import annotations
@@ -194,8 +273,9 @@ import subprocess
 import sys
 
 bin_path = sys.argv[1]
-controller_root = os.path.realpath(sys.argv[2])
-candidate_root = os.path.realpath(sys.argv[3])
+cargo_bin = sys.argv[2]
+controller_root = os.path.realpath(sys.argv[3])
+candidate_root = os.path.realpath(sys.argv[4])
 cand_crate = os.path.join(candidate_root, "crates", "spawn-check")
 manifest = os.path.join(cand_crate, "Cargo.toml")
 cand_crate_real = os.path.realpath(cand_crate)
@@ -209,6 +289,7 @@ PRODUCTION_KINDS = {
     "proc-macro",
     "bin",
 }
+NON_PROD_KINDS = {"test", "example", "bench"}
 
 
 def fail(message: str, code: int = 2) -> "None":
@@ -222,17 +303,62 @@ def inside_crate(real_path: str) -> bool:
     )
 
 
-# 1) Cargo metadata: discover EVERY production target root for the candidate
-#    crate (covers src/lib.rs, src/main.rs, custom [[lib]]/[[bin]] paths and
-#    src/bin/*.rs). Offline first; retry online only if the offline resolution
-#    fails (e.g. a warm cache missing an index entry).
+def check_no_symlink_components(abs_path: str) -> None:
+    """Reject any symlink along candidate_root -> abs_path components."""
+    ap = os.path.abspath(abs_path)
+    try:
+        rel = os.path.relpath(ap, candidate_root)
+    except ValueError:
+        fail(f"path {ap} is outside candidate root {candidate_root}")
+    cur = candidate_root
+    for part in rel.split(os.sep):
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            fail(f"symlink path component in audited tree: {cur}")
+
+
+def check_in_crate_non_symlink(path: str) -> str:
+    """Validate a Rust path: no symlink component and realpath inside crate."""
+    ap = os.path.abspath(path)
+    real = os.path.realpath(ap)
+    if not inside_crate(real):
+        fail(f"Rust path {path!r} resolves outside the candidate crate ({real})")
+    rel = os.path.relpath(ap, candidate_root)
+    cur = candidate_root
+    for part in rel.split(os.sep):
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            fail(f"symlinked path component forbidden inside candidate crate: {cur}")
+    if os.path.islink(ap):
+        fail(f"symlinked Rust path forbidden inside candidate crate: {ap}")
+    return ap
+
+
+# 1) Trust the three anchor paths themselves: crates/, the spawn-check crate
+#    dir, and its Cargo.toml must have zero symlink components.
+for anchor in (
+    os.path.join(candidate_root, "crates"),
+    cand_crate,
+    manifest,
+):
+    check_no_symlink_components(anchor)
+
+if not os.path.isdir(cand_crate_real):
+    fail(f"candidate crate directory not found: {cand_crate}")
 if not os.path.isfile(manifest):
     fail(f"candidate manifest not found: {manifest}")
 
+# 2) Cargo metadata via the shell-resolved trusted cargo binary. Offline
+#    first; retry online only if the offline resolution fails (e.g. a warm
+#    cache missing an index entry).
 metadata_proc: subprocess.CompletedProcess[str] | None = None
 for offline in (True, False):
     cmd = [
-        "cargo",
+        cargo_bin,
         "metadata",
         "--no-deps",
         "--format-version",
@@ -247,7 +373,7 @@ for offline in (True, False):
             cmd, capture_output=True, text=True, check=False
         )
     except OSError as exc:
-        fail(f"failed to launch cargo metadata: {exc}")
+        fail(f"failed to launch trusted cargo {cargo_bin!r}: {exc}")
     if metadata_proc.returncode == 0:
         break
 
@@ -277,22 +403,83 @@ if package is None:
             f"{manifest} ({len(packages)} packages)"
         )
 
-root_files: list[str] = []
-root_real_seen: set[str] = set()
+# 3) A custom-build script target (build.rs) is a policy violation: this gate
+#    audits the spawn-check crate itself, which must not gain a build script.
 for target in package.get("targets", []):
     kinds = set(target.get("kind", []))
-    if not (kinds & PRODUCTION_KINDS):
-        continue
-    src_path = target.get("src_path", "")
-    if not src_path.endswith(".rs") or not os.path.isfile(src_path):
+    if "custom-build" in kinds:
         fail(
-            f"production target {target.get('name', '?')!r} has invalid "
-            f"src_path {src_path!r}"
+            "policy violation: package contains custom-build script target "
+            f"{target.get('name', '?')!r} ({target.get('src_path', '')})",
+            code=1,
         )
-    src_real = os.path.realpath(src_path)
-    if src_real not in root_real_seen:
+
+# 4) Classify EVERY Cargo target. Production roots drive root lint mode; all
+#    target src_paths join the test-audit set; target parent directories
+#    expand the symlink-fail-closed walks so sibling modules (e.g.
+#    tools/helper.rs next to tools/main.rs) are covered.
+root_files: list[str] = []
+root_real_seen: set[str] = set()
+all_target_rs: list[str] = []
+prod_walk_roots: list[str] = []
+test_only_walk_roots: list[str] = []
+
+
+def add_walk_root(roots: list[str], directory: str) -> None:
+    checked = check_in_crate_non_symlink(directory)
+    if checked not in roots:
+        roots.append(checked)
+
+
+# Mandatory standard walk roots. A symlinked src/ or tests/ is a hard failure
+# (exit 2) -- never silently skipped or entered.
+src_dir = os.path.join(cand_crate, "src")
+tests_dir = os.path.join(cand_crate, "tests")
+if os.path.lexists(src_dir):
+    if os.path.islink(src_dir):
+        fail(f"symlinked walk root {src_dir} is forbidden inside candidate crate")
+    add_walk_root(prod_walk_roots, src_dir)
+if os.path.lexists(tests_dir):
+    if os.path.islink(tests_dir):
+        fail(f"symlinked walk root {tests_dir} is forbidden inside candidate crate")
+    add_walk_root(test_only_walk_roots, tests_dir)
+
+for target in package.get("targets", []):
+    kinds = set(target.get("kind", []))
+    src_path = target.get("src_path", "")
+    target_name = target.get("name", "?")
+    if not src_path.endswith(".rs"):
+        fail(f"target {target_name!r} has non-Rust src_path {src_path!r}")
+    src_checked = check_in_crate_non_symlink(src_path)
+    if not os.path.isfile(src_checked):
+        fail(
+            f"target {target_name!r} src_path is not a regular file: {src_path!r}"
+        )
+    all_target_rs.append(src_checked)
+    src_real = os.path.realpath(src_checked)
+
+    is_production = bool(kinds & PRODUCTION_KINDS)
+    is_testish = bool(kinds & NON_PROD_KINDS)
+
+    if is_production and src_real not in root_real_seen:
         root_real_seen.add(src_real)
-        root_files.append(src_path)
+        root_files.append(src_checked)
+
+    bucket = prod_walk_roots if is_production else test_only_walk_roots
+    parent = os.path.dirname(src_checked)
+    covered = any(
+        parent == root or parent.startswith(root + os.sep) for root in bucket
+    )
+    if not covered:
+        add_walk_root(bucket, parent)
+
+    # Crate-root `<stem>.rs` target with a sibling `<stem>/` module directory
+    # (e.g. `tools.rs` + `tools/helper.rs`): walk the companion directory.
+    if parent == cand_crate:
+        stem = os.path.splitext(os.path.basename(src_checked))[0]
+        companion = os.path.join(cand_crate, stem)
+        if os.path.isdir(companion) and not os.path.islink(companion):
+            add_walk_root(bucket, companion)
 
 if not root_files:
     fail(
@@ -301,50 +488,60 @@ if not root_files:
     )
 root_files.sort()
 
-# 2) Explicit symlink-safe walk of src/ and tests/. os.walk(followlinks=False)
-#    never descends symlinked directories; symlinked .rs FILES still appear in
-#    the file list and are validated individually (dangling / escaping links
-#    fail closed). Any traversal error exits 2 via the onerror callback.
-src_rs: list[str] = []
-test_rs: list[str] = []
-
-
+# 5) Symlink-fail-closed tree walks. os.walk(followlinks=False) never
+#    descends symlinked directories; we additionally reject any symlinked
+#    directory entry and any symlink/non-regular .rs entry with exit 2.
 def walk_error(exc: OSError) -> "None":
     fail(f"directory traversal error under {cand_crate}: {exc}")
 
 
-for walk_root, bucket in (
-    (os.path.join(cand_crate, "src"), src_rs),
-    (os.path.join(cand_crate, "tests"), test_rs),
-):
-    if not os.path.isdir(walk_root):
-        continue
-    for dirpath, _dirnames, filenames in os.walk(
+def walk_rs_tree(walk_root: str) -> list[str]:
+    check_in_crate_non_symlink(walk_root)
+    collected: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(
         walk_root, followlinks=False, onerror=walk_error
     ):
+        for d in list(dirnames):
+            dpath = os.path.join(dirpath, d)
+            if os.path.islink(dpath):
+                fail(
+                    f"symlinked directory {dpath} is forbidden inside candidate crate"
+                )
         for name in filenames:
             if not name.endswith(".rs"):
                 continue
-            path = os.path.join(dirpath, name)
-            if os.path.islink(path):
-                link_real = os.path.realpath(path)
-                if not os.path.exists(link_real) or not os.path.isfile(link_real):
-                    fail(
-                        f"symlinked Rust file {path} -> {link_real} is dangling "
-                        "or not a regular file"
-                    )
-                if not inside_crate(link_real):
-                    fail(
-                        f"symlinked Rust file {path} escapes the candidate crate "
-                        f"({link_real})"
-                    )
-            elif not os.path.isfile(path):
-                fail(f"Rust entry {path} is not a regular file")
-            bucket.append(path)
+            fpath = os.path.join(dirpath, name)
+            if os.path.islink(fpath) or not os.path.isfile(fpath):
+                fail(
+                    "symlinked or non-regular Rust file "
+                    f"{fpath} is forbidden inside candidate crate"
+                )
+            collected.append(check_in_crate_non_symlink(fpath))
+    return collected
 
-test_audit_files = sorted(set(src_rs) | set(test_rs))
+
+src_rs = sorted(
+    {path for root in prod_walk_roots for path in walk_rs_tree(root)}
+)
+test_rs = sorted(
+    {path for root in test_only_walk_roots for path in walk_rs_tree(root)}
+)
+
+test_audit_files = sorted(set(all_target_rs) | set(src_rs) | set(test_rs))
+# Root target files are audited in root mode; everything else under the
+# production walks (plus any production target path not already seen as a
+# root realpath) is a submodule.
 submodule_files = sorted(
-    path for path in set(src_rs) if os.path.realpath(path) not in root_real_seen
+    {
+        path
+        for path in src_rs
+        if os.path.realpath(path) not in root_real_seen
+    }
+    | {
+        path
+        for path in root_files
+        if os.path.realpath(path) not in root_real_seen
+    }
 )
 
 print(
@@ -353,7 +550,7 @@ print(
     f"target roots, {len(submodule_files)} submodule files"
 )
 
-# 3) Run each analyzer phase with explicit argv lists. Policy failure (child
+# 6) Run each analyzer phase with explicit argv lists. Policy failure (child
 #    exit 1) propagates as 1; any other non-zero child status (crash / usage
 #    error) is a launcher/analyzer fault and maps to 2.
 def run_phase(args: list[str], label: str) -> "None":
@@ -375,7 +572,7 @@ def run_phase(args: list[str], label: str) -> "None":
 if test_audit_files:
     run_phase(["audit-tests", *test_audit_files], "audit-tests")
 else:
-    fail("no Rust files found under src/ or tests/")
+    fail("no Rust files found for test audit")
 
 run_phase(["audit-lints", "--mode", "root", *root_files], "root lint audit")
 

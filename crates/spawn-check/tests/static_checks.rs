@@ -1,15 +1,17 @@
 #![allow(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use spawn_check::{
-    CheckKind, ExplicitPathRole, LintAuditMode, Severity, audit_cargo_manifest,
-    audit_commit_map_usage, audit_core_purity, audit_crate_lint_attrs,
-    audit_crate_lint_attrs_allowing, audit_rust_lints, audit_rust_tests,
-    check_explicit_path_endpoint, file_inner_attr_signature, is_regular_diff_mode,
-    module_directory, parse_ls_tree_modes, parse_ls_tree_name_only_z, parse_raw_diff_z,
-    resolve_mod_candidates, tree_mode_map, verify_pure_move, verify_pure_move_with_head_tree,
+    CORE_PURITY_BASELINE, CheckKind, ExplicitPathRole, LintAuditMode, Severity,
+    audit_cargo_manifest, audit_commit_map_usage, audit_core_purity, audit_core_purity_ratcheted,
+    audit_crate_lint_attrs, audit_crate_lint_attrs_allowing, audit_rust_lints, audit_rust_tests,
+    check_explicit_path_endpoint, extract_cargo_target_roots, file_inner_attr_signature,
+    is_regular_diff_mode, module_directory, module_directory_with_roots, parse_ls_tree_modes,
+    parse_ls_tree_name_only_z, parse_raw_diff_z, resolve_mod_candidates,
+    resolve_mod_candidates_with_roots, tree_mode_map, verify_pure_move,
+    verify_pure_move_with_context, verify_pure_move_with_head_tree,
 };
 
 #[test]
@@ -1006,12 +1008,11 @@ fn r2_module_directory_covers_every_cargo_target_root() {
     assert_eq!(module_directory("src/lib.rs"), "src");
     assert_eq!(module_directory("src/main.rs"), "src");
     assert_eq!(module_directory("src/bin/tool.rs"), "src/bin");
-    // R3 correction: `src/bin/tool/main.rs` is the nested module file
-    // `src/bin/tool/main.rs`, so its children live under `src/bin/tool/main/`.
-    assert_eq!(
-        module_directory("src/bin/tool/main.rs"),
-        "src/bin/tool/main"
-    );
+    // R4 P1-3 correction: `src/bin/tool/main.rs` is the autodetected bin
+    // target root for the binary named `tool` (Cargo's `src/bin/<name>/main.rs`
+    // layout), so its child modules live under `src/bin/tool`.
+    assert_eq!(module_directory("src/bin/main.rs"), "src/bin");
+    assert_eq!(module_directory("src/bin/tool/main.rs"), "src/bin/tool");
     assert_eq!(module_directory("src/sub/main.rs"), "src/sub/main");
     assert_eq!(module_directory("src/sub/lib.rs"), "src/sub/lib");
     assert_eq!(module_directory("tests/common.rs"), "tests");
@@ -1585,10 +1586,10 @@ fn r3_module_table_whitespace_path_and_ambiguous_layout() {
     assert_eq!(module_directory("src/sub/main.rs"), "src/sub/main");
     assert_eq!(module_directory("src/sub/lib.rs"), "src/sub/lib");
     assert_eq!(module_directory("src/sub/big.rs"), "src/sub/big");
-    assert_eq!(
-        module_directory("src/bin/tool/main.rs"),
-        "src/bin/tool/main"
-    );
+    // R4 P1-3: `src/bin/<tool>/main.rs` is a bin target root, not an ordinary
+    // module file `src/bin/tool/main`.
+    assert_eq!(module_directory("src/bin/tool/main.rs"), "src/bin/tool");
+    assert_eq!(module_directory("src/bin/main.rs"), "src/bin");
 
     // A raw `#[path = " foo.rs "]` value keeps its spaces verbatim; it must
     // never be trimmed/canonicalized into `foo.rs`.
@@ -1606,16 +1607,24 @@ fn r3_module_table_whitespace_path_and_ambiguous_layout() {
     assert!(resolve_mod_candidates("crates/demo/src/big.rs", "foo", Some("../x.rs")).is_err());
     assert!(resolve_mod_candidates("crates/demo/src/big.rs", "foo", Some("a//b.rs")).is_err());
 
-    // Ambiguous head layout: both `dir/name.rs` and `dir/name/mod.rs`.
+    // R4 P2-1: ambiguous layout is declaration-scoped. A pathless
+    // `mod foo;` declared in `crates/demo/src/demo.rs` is ambiguous only when
+    // BOTH of its exact resolution candidates exist in the head tree. The old
+    // whole-repository scan falsely flagged unrelated sibling pairs.
     let tree: Vec<String> = vec![
-        "crates/demo/src/lib.rs".to_string(),
+        "crates/demo/src/demo.rs".to_string(),
         "crates/demo/src/demo/foo.rs".to_string(),
         "crates/demo/src/demo/foo/mod.rs".to_string(),
     ];
-    let kept = "pub fn kept() -> u32 { 1 }\n";
-    let report =
-        verify_pure_move_with_head_tree("crates/demo/src/lib.rs", kept, kept, &[], Some(&tree));
-    assert!(!report.ok, "ambiguous layout must fail: {report:?}");
+    let mod_src = "mod foo;\n";
+    let report = verify_pure_move_with_head_tree(
+        "crates/demo/src/demo.rs",
+        mod_src,
+        mod_src,
+        &[],
+        Some(&tree),
+    );
+    assert!(!report.ok, "scoped ambiguous layout must fail: {report:?}");
     let amb = report
         .violations
         .iter()
@@ -1625,6 +1634,29 @@ fn r3_module_table_whitespace_path_and_ambiguous_layout() {
     assert!(
         amb.message.contains("crates/demo/src/demo/foo/mod.rs"),
         "violation must name the mod.rs sibling: {amb:?}"
+    );
+
+    // The same pair elsewhere in the tree, unrelated to the declaring
+    // source's `mod` declaration, must NOT be flagged under scoped semantics.
+    let unrelated_tree: Vec<String> = vec![
+        "crates/demo/src/lib.rs".to_string(),
+        "crates/demo/src/demo/foo.rs".to_string(),
+        "crates/demo/src/demo/foo/mod.rs".to_string(),
+    ];
+    let kept = "pub fn kept() -> u32 { 1 }\n";
+    let unrelated = verify_pure_move_with_head_tree(
+        "crates/demo/src/lib.rs",
+        kept,
+        kept,
+        &[],
+        Some(&unrelated_tree),
+    );
+    assert!(
+        unrelated
+            .violations
+            .iter()
+            .all(|v| !v.message.contains("ambiguous module layout")),
+        "unrelated sibling pair must not be ambiguous for lib.rs: {unrelated:?}"
     );
 }
 
@@ -2542,4 +2574,1074 @@ fn r3_tautological_assertion_strict_determinism_table() {
             "fragment {fragment} must not be a tautology: {msgs:?}"
         );
     }
+}
+
+// ===========================================================================
+// Codex High R4 regression tests (PR #409 / issue #385): all 16 findings.
+// ===========================================================================
+
+/// True when any violation message contains `fragment`.
+fn r4_has_message(report: &spawn_check::MoveCheckReport, fragment: &str) -> bool {
+    report
+        .violations
+        .iter()
+        .any(|v| v.message.contains(fragment))
+}
+
+#[test]
+fn r4_p1_3_extract_cargo_target_roots_workspace_and_custom_bins() {
+    // P1-3: manifest-declared custom targets plus standard autodiscovered
+    // roots across a workspace crate prefix; ordinary module files named
+    // `main.rs`/`helper.rs` are NOT target roots.
+    let manifests: [(&str, &str); 2] = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n\
+             [[bin]]\nname = \"cli\"\npath = \"tools/cli.rs\"\n",
+        ),
+        (
+            "crates/demo/Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\n",
+        ),
+    ];
+    let paths: Vec<String> = [
+        "tools/cli.rs",
+        "tools/helper.rs",
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/bin/tool/main.rs",
+        "crates/demo/src/sub/main.rs",
+        "src/bin/tool/main.rs",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let roots = extract_cargo_target_roots(&manifests, &paths);
+
+    assert!(roots.contains("tools/cli.rs"), "custom bin root: {roots:?}");
+    assert!(
+        roots.contains("crates/demo/src/lib.rs"),
+        "workspace lib root: {roots:?}"
+    );
+    assert!(
+        roots.contains("crates/demo/src/bin/tool/main.rs"),
+        "workspace bin-tool root: {roots:?}"
+    );
+    assert!(
+        roots.contains("src/bin/tool/main.rs"),
+        "repo-root bin-tool root: {roots:?}"
+    );
+    assert!(
+        !roots.contains("tools/helper.rs"),
+        "sibling helper is an ordinary module: {roots:?}"
+    );
+    assert!(
+        !roots.contains("crates/demo/src/sub/main.rs"),
+        "src/sub/main.rs is an ordinary module: {roots:?}"
+    );
+
+    let some_roots = Some(&roots);
+    assert_eq!(
+        module_directory_with_roots("tools/cli.rs", some_roots),
+        "tools"
+    );
+    assert_eq!(
+        module_directory_with_roots("tools/helper.rs", some_roots),
+        "tools/helper"
+    );
+    assert_eq!(
+        module_directory_with_roots("crates/demo/src/lib.rs", some_roots),
+        "crates/demo/src"
+    );
+    assert_eq!(
+        module_directory_with_roots("crates/demo/src/bin/tool/main.rs", some_roots),
+        "crates/demo/src/bin/tool"
+    );
+    assert_eq!(
+        module_directory_with_roots("crates/demo/src/sub/main.rs", some_roots),
+        "crates/demo/src/sub/main"
+    );
+
+    // Without manifest roots the legacy stem spelling applies to custom paths.
+    assert_eq!(module_directory("tools/cli.rs"), "tools/cli");
+    // The standard Cargo fallback is always applied even with an empty root set.
+    let empty = BTreeSet::new();
+    assert_eq!(
+        module_directory_with_roots("src/bin/tool/main.rs", Some(&empty)),
+        "src/bin/tool"
+    );
+}
+
+#[test]
+fn r4_p1_3_custom_bin_root_resolves_child_modules_like_a_root() {
+    // P1-3: a custom `[[bin]] path = "tools/main.rs"` makes `tools/main.rs`
+    // a target root, so `mod helper;` resolves to `tools/helper.rs` rather
+    // than the stem-dir spelling `tools/main/helper.rs`.
+    let manifests: [(&str, &str); 1] = [(
+        "Cargo.toml",
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n\
+         [[bin]]\nname = \"tool\"\npath = \"tools/main.rs\"\n",
+    )];
+    let paths: Vec<String> = vec!["tools/main.rs".to_string(), "tools/helper.rs".to_string()];
+    let roots = extract_cargo_target_roots(&manifests, &paths);
+    assert!(roots.contains("tools/main.rs"), "{roots:?}");
+
+    let with_roots =
+        resolve_mod_candidates_with_roots("tools/main.rs", "helper", None, Some(&roots))
+            .expect("plain mod candidates");
+    assert_eq!(
+        with_roots,
+        vec![
+            "tools/helper.rs".to_string(),
+            "tools/helper/mod.rs".to_string()
+        ]
+    );
+
+    let legacy = resolve_mod_candidates_with_roots("tools/main.rs", "helper", None, None)
+        .expect("plain mod candidates");
+    assert_eq!(
+        legacy,
+        vec![
+            "tools/main/helper.rs".to_string(),
+            "tools/main/helper/mod.rs".to_string()
+        ]
+    );
+}
+
+#[test]
+fn r4_p1_4_inline_path_child_resolution_shift_fails() {
+    // P1-4: a `#[path = "bar.rs"]` child of an inline `mod foo` is resolved
+    // from the virtual declaring file `crates/demo/src/big/foo/mod.rs` on the
+    // base side, but from the physical extracted `crates/demo/src/big/foo.rs`
+    // on the target side; the parent shift must be caught.
+    let base = r#"mod foo {
+    #[path = "bar.rs"]
+    mod bar;
+
+    pub fn inside() -> u32 {
+        bar::value()
+    }
+}
+"#;
+    let target = r#"#[path = "bar.rs"]
+mod bar;
+
+pub fn inside() -> u32 {
+    bar::value()
+}
+"#;
+    let report = verify_pure_move(
+        "crates/demo/src/big.rs",
+        base,
+        "mod foo;\n",
+        &[("crates/demo/src/big/foo.rs", target)],
+    );
+    assert!(
+        !report.ok,
+        "inline #[path] child shift must fail: {report:?}"
+    );
+    let drift = report
+        .violations
+        .iter()
+        .find(|v| {
+            v.message
+                .contains("child module `bar` resolution changed when inline `mod foo` moved")
+        })
+        .expect("inline child resolution drift violation");
+    assert!(
+        drift.message.contains("crates/demo/src/big/foo/bar.rs"),
+        "base virtual candidate must be shown: {drift:?}"
+    );
+    assert!(
+        drift.message.contains("crates/demo/src/big/bar.rs"),
+        "target physical candidate must be shown: {drift:?}"
+    );
+}
+
+#[test]
+fn r4_p1_4_nested_inline_tree_recursion_drift_and_positive() {
+    // P1-4: nested inline modules are recursed with virtual declaring paths.
+    let nested_base = r"mod foo {
+    mod inner {
+        mod leaf;
+
+        pub fn deep() -> u32 {
+            leaf::value()
+        }
+    }
+}
+";
+    let nested_target = r"mod inner {
+    mod leaf;
+
+    pub fn deep() -> u32 {
+        leaf::value()
+    }
+}
+";
+
+    // Positive: plain `mod foo;` extraction to the conventional `big/foo.rs`
+    // keeps every nested virtual path identical.
+    let ok = verify_pure_move(
+        "crates/demo/src/big.rs",
+        nested_base,
+        "mod foo;\n",
+        &[("crates/demo/src/big/foo.rs", nested_target)],
+    );
+    assert!(ok.ok, "nested inline tree must match: {ok:?}");
+    assert_eq!(ok.moved_items, 1);
+
+    // Negative: redirecting the extracted foo to `big/foo_extracted.rs`
+    // shifts the nested `leaf` child resolution.
+    let head_redirect = "#[path = \"big/foo_extracted.rs\"]\nmod foo;\n";
+    let drifted = verify_pure_move(
+        "crates/demo/src/big.rs",
+        nested_base,
+        head_redirect,
+        &[("crates/demo/src/big/foo_extracted.rs", nested_target)],
+    );
+    assert!(!drifted.ok, "nested redirect drift must fail: {drifted:?}");
+    let drift = drifted
+        .violations
+        .iter()
+        .find(|v| {
+            v.message.contains(
+                "child module `leaf` resolution changed when inline \
+                 `mod inner (nested in mod foo)` moved",
+            )
+        })
+        .expect("nested child resolution drift violation");
+    assert!(
+        drift
+            .message
+            .contains("crates/demo/src/big/foo/inner/leaf.rs"),
+        "base nested candidate: {drift:?}"
+    );
+    assert!(
+        drift
+            .message
+            .contains("crates/demo/src/big/foo_extracted/inner/leaf.rs"),
+        "target nested candidate: {drift:?}"
+    );
+}
+
+#[test]
+fn r4_p1_5_cfg_false_predicates_break_live_reachability() {
+    // P1-5: a `#[cfg(false)]` (or `#[cfg(all(not(true)))]`) head mod is
+    // skipped by the live BFS, so the matched added file is unreachable and
+    // the moved unconditional item is flagged as cfg-gated.
+    let base = "fn moved() -> u32 { 7 }\n";
+    let target = "fn moved() -> u32 {\n    7\n}\n";
+    let tree: Vec<String> = vec!["src/lib.rs".to_string(), "src/moved.rs".to_string()];
+    let added = [("src/moved.rs", target)];
+
+    for gated_head in [
+        "#[cfg(false)]\nmod moved;\n",
+        "#[cfg(all(not(true)))]\nmod moved;\n",
+    ] {
+        let report = verify_pure_move_with_context(
+            "src/lib.rs",
+            base,
+            gated_head,
+            &added,
+            Some(&tree),
+            None,
+        );
+        assert!(!report.ok, "provably-false cfg mod must fail: {report:?}");
+        assert!(
+            r4_has_message(&report, "not reachable from the head module tree"),
+            "live reachability violation for {gated_head:?}: {report:?}"
+        );
+        assert!(
+            r4_has_message(
+                &report,
+                "reachable only through a `#[cfg(...)]`-gated `mod`"
+            ),
+            "unconditional reachability violation for {gated_head:?}: {report:?}"
+        );
+    }
+
+    // A plain cfg-free declaration reaches the added file and passes.
+    let connected = verify_pure_move_with_context(
+        "src/lib.rs",
+        base,
+        "mod moved;\n",
+        &added,
+        Some(&tree),
+        None,
+    );
+    assert!(connected.ok, "plain mod move must pass: {connected:?}");
+    assert_eq!(connected.moved_items, 1);
+}
+
+#[test]
+fn r4_p1_5_new_mod_activation_gate() {
+    // P1-5: a new head `mod surprise;` whose candidate is a pre-existing tree
+    // file NOT under review must fail instead of silently activating it.
+    let base = "fn moved() -> u32 { 7 }\n";
+    let target = "fn moved() -> u32 {\n    7\n}\n";
+    let tree: Vec<String> = vec![
+        "src/lib.rs".to_string(),
+        "src/moved.rs".to_string(),
+        "src/surprise.rs".to_string(),
+    ];
+    let report = verify_pure_move_with_context(
+        "src/lib.rs",
+        base,
+        "mod moved;\n\nmod surprise;\n",
+        &[("src/moved.rs", target)],
+        Some(&tree),
+        None,
+    );
+    assert!(
+        !report.ok,
+        "activation of an unreviewed file must fail: {report:?}"
+    );
+    let activation = report
+        .violations
+        .iter()
+        .find(|v| v.message.contains("activates pre-existing unreviewed file"))
+        .expect("activation violation");
+    assert!(
+        activation.message.contains("src/surprise.rs"),
+        "the activated file must be named: {activation:?}"
+    );
+}
+
+#[test]
+fn r4_p1_5_cfg_test_gated_move_breaks_unconditional_reachability() {
+    // P1-5: `#[cfg(test)]` is not provably false (unknown key) so live
+    // reachability includes the file, but the unconditional BFS skips any
+    // cfg-bearing edge and the base-unconditional item is rejected.
+    let base = "fn moved() -> u32 { 7 }\n";
+    let target = "fn moved() -> u32 {\n    7\n}\n";
+    let tree: Vec<String> = vec!["src/lib.rs".to_string(), "src/gated.rs".to_string()];
+    let report = verify_pure_move_with_context(
+        "src/lib.rs",
+        base,
+        "#[cfg(test)]\nmod gated;\n",
+        &[("src/gated.rs", target)],
+        Some(&tree),
+        None,
+    );
+    assert!(!report.ok, "cfg(test)-gated move must fail: {report:?}");
+    assert!(
+        r4_has_message(&report, "unconditionally compiled moved item `fn moved`"),
+        "unconditional gate must name the item: {report:?}"
+    );
+}
+
+#[test]
+fn r4_p1_6_root_rank_gate_for_ordinary_moved_body() {
+    // P1-6: an ordinary moved body at base rank 1 (one preceding
+    // macro_rules) must land behind a head `mod` root at rank 1. A crossed
+    // head where the mod stub precedes the macro (root rank 0) fails; the
+    // ordered head passes.
+    let rule = "macro_rules! boundary {\n    () => { 1 };\n}\n";
+    let base = format!("{rule}\nfn moved() -> u32 {{\n    7\n}}\n");
+    let target = "fn moved() -> u32 {\n    7\n}\n";
+    let tree: Vec<String> = vec![
+        "crates/demo/src/lib.rs".to_string(),
+        "crates/demo/src/moved.rs".to_string(),
+    ];
+    let added = [("crates/demo/src/moved.rs", target)];
+
+    let crossed_head = format!("mod moved;\n\n{rule}");
+    let crossed = verify_pure_move_with_context(
+        "crates/demo/src/lib.rs",
+        &base,
+        &crossed_head,
+        &added,
+        Some(&tree),
+        None,
+    );
+    assert!(!crossed.ok, "crossed root rank must fail: {crossed:?}");
+    let rank_violation = crossed
+        .violations
+        .iter()
+        .find(|v| v.message.contains("base rank 1, head module rank(s) [0]"))
+        .expect("root-rank violation");
+    assert!(
+        rank_violation.message.contains("fn moved"),
+        "the moved item must be labeled: {rank_violation:?}"
+    );
+
+    let ordered_head = format!("{rule}\nmod moved;\n");
+    let ordered = verify_pure_move_with_context(
+        "crates/demo/src/lib.rs",
+        &base,
+        &ordered_head,
+        &added,
+        Some(&tree),
+        None,
+    );
+    assert!(ordered.ok, "same-order root rank must pass: {ordered:?}");
+    assert_eq!(ordered.moved_items, 1);
+}
+
+#[test]
+fn r4_p1_6_co_moved_rules_constant_delta() {
+    // P1-6: when macro_rules definitions move together with ordinary bodies,
+    // the cand_rank - base_rank delta must be constant across the whole group.
+    let base = r"macro_rules! keep_rule {
+    () => { 0 };
+}
+
+macro_rules! moved_rule {
+    () => { 1 };
+}
+
+fn first() -> u32 {
+    1
+}
+
+macro_rules! moved_rule2 {
+    () => { 2 };
+}
+
+fn second() -> u32 {
+    2
+}
+";
+    let head = r"macro_rules! keep_rule {
+    () => { 0 };
+}
+
+mod moved;
+";
+    let tree: Vec<String> = vec![
+        "crates/demo/src/lib.rs".to_string(),
+        "crates/demo/src/moved.rs".to_string(),
+    ];
+
+    // Positive: target preserves the base group order; every pair shifts by -1
+    // because `keep_rule` stayed in the head.
+    let ordered_target = r"macro_rules! moved_rule {
+    () => { 1 };
+}
+
+fn first() -> u32 {
+    1
+}
+
+macro_rules! moved_rule2 {
+    () => { 2 };
+}
+
+fn second() -> u32 {
+    2
+}
+";
+    let ok = verify_pure_move_with_context(
+        "crates/demo/src/lib.rs",
+        base,
+        head,
+        &[("crates/demo/src/moved.rs", ordered_target)],
+        Some(&tree),
+        None,
+    );
+    assert!(ok.ok, "constant-delta co-moved group must pass: {ok:?}");
+    assert_eq!(ok.moved_items, 4);
+
+    // Negative: interleaving the ordinary fns ahead of the rules changes the
+    // per-item delta; group[0] (moved_rule) fixes the reference delta -1.
+    let reordered_target = r"fn first() -> u32 {
+    1
+}
+
+macro_rules! moved_rule {
+    () => { 1 };
+}
+
+fn second() -> u32 {
+    2
+}
+
+macro_rules! moved_rule2 {
+    () => { 2 };
+}
+";
+    let bad = verify_pure_move_with_context(
+        "crates/demo/src/lib.rs",
+        base,
+        head,
+        &[("crates/demo/src/moved.rs", reordered_target)],
+        Some(&tree),
+        None,
+    );
+    assert!(!bad.ok, "interleaved co-moved group must fail: {bad:?}");
+    let delta_violations: Vec<_> = bad
+        .violations
+        .iter()
+        .filter(|v| v.message.contains("co-moved group preserves delta -1"))
+        .collect();
+    assert_eq!(
+        delta_violations.len(),
+        2,
+        "fn first and fn second both break the constant delta: {bad:?}"
+    );
+    assert!(
+        delta_violations
+            .iter()
+            .any(|v| v.message.contains("`fn first`")),
+        "first must be named: {bad:?}"
+    );
+    assert!(
+        delta_violations
+            .iter()
+            .any(|v| v.message.contains("`fn second`")),
+        "second must be named: {bad:?}"
+    );
+}
+
+#[test]
+fn r4_p1_6_nested_inline_child_rank_gate() {
+    // P1-6: a child `mod bar;` inside an extracted inline `mod foo` must keep
+    // its macro_rules rank within the enclosing body.
+    let base = r"mod foo {
+    macro_rules! inner_rule {
+        () => { 1 };
+    }
+
+    mod bar;
+
+    pub fn inside() -> u32 {
+        bar::value()
+    }
+}
+";
+    let head = "mod foo;\n";
+
+    // Negative: `mod bar;` moves ahead of the macro (base rank 1 -> target 0).
+    let crossed_target = r"mod bar;
+
+macro_rules! inner_rule {
+    () => { 1 };
+}
+
+pub fn inside() -> u32 {
+    bar::value()
+}
+";
+    let crossed = verify_pure_move(
+        "crates/demo/src/big.rs",
+        base,
+        head,
+        &[("crates/demo/src/big/foo.rs", crossed_target)],
+    );
+    assert!(!crossed.ok, "child rank crossing must fail: {crossed:?}");
+    assert!(
+        r4_has_message(
+            &crossed,
+            "child module `bar` crossed a `macro_rules!` boundary while extracting \
+             mod foo (base rank 1, target rank 0)"
+        ),
+        "child rank violation must name both ranks: {crossed:?}"
+    );
+
+    // Positive: macro first, then the child decl preserves rank 1.
+    let ordered_target = r"macro_rules! inner_rule {
+    () => { 1 };
+}
+
+mod bar;
+
+pub fn inside() -> u32 {
+    bar::value()
+}
+";
+    let ordered = verify_pure_move(
+        "crates/demo/src/big.rs",
+        base,
+        head,
+        &[("crates/demo/src/big/foo.rs", ordered_target)],
+    );
+    assert!(ordered.ok, "same child rank order must pass: {ordered:?}");
+}
+
+#[test]
+fn r4_p1_7_joint_punct_spacing_in_macro_args() {
+    // P1-7: the Joint `=>` operator inside opaque macro arguments keeps its
+    // spacing encoding; the spaced spelling `= >` is a different token vector.
+    let head = "mod moved;\n";
+    let base = r"fn moved() {
+    let _ = m!(arm => 1);
+}
+";
+    let spaced_target = r"pub(super) fn moved() {
+    let _ = m!(arm = > 1);
+}
+";
+    let bad = verify_pure_move(
+        "crates/demo/src/big.rs",
+        base,
+        head,
+        &[("crates/demo/src/big/moved.rs", spaced_target)],
+    );
+    assert!(!bad.ok, "spaced `= >` must not match joint `=>`: {bad:?}");
+    assert!(
+        r4_has_message(&bad, "not found verbatim"),
+        "the moved body must be reported missing: {bad:?}"
+    );
+
+    let joint_target = r"pub(super) fn moved() {
+    let _ = m!(arm => 1);
+}
+";
+    let ok = verify_pure_move(
+        "crates/demo/src/big.rs",
+        base,
+        head,
+        &[("crates/demo/src/big/moved.rs", joint_target)],
+    );
+    assert!(ok.ok, "identical joint spacing must match: {ok:?}");
+    assert_eq!(ok.moved_items, 1);
+}
+
+#[test]
+fn r4_p1_8_include_str_parent_shift() {
+    // P1-8: `include_str!` resolves relative to the containing source file's
+    // parent directory; moving the item across parent directories is a hard
+    // violation even when the macro text is unchanged.
+    let base = "fn load_data() -> &'static str {\n    include_str!(\"data.txt\")\n}\n";
+    let head = "mod load;\n";
+    let moved_body =
+        "pub(super) fn load_data() -> &'static str {\n    include_str!(\"data.txt\")\n}\n";
+
+    let shifted = verify_pure_move(
+        "crates/demo/src/lib.rs",
+        base,
+        head,
+        &[("crates/demo/src/sub/load.rs", moved_body)],
+    );
+    assert!(!shifted.ok, "include parent shift must fail: {shifted:?}");
+    let include_violation = shifted
+        .violations
+        .iter()
+        .find(|v| v.message.contains("source-relative `include_str!`"))
+        .expect("include parent-shift violation");
+    assert!(
+        include_violation
+            .message
+            .contains("(`crates/demo/src` -> `crates/demo/src/sub`)"),
+        "parent transition must be shown: {include_violation:?}"
+    );
+
+    let same_parent = verify_pure_move(
+        "crates/demo/src/lib.rs",
+        base,
+        head,
+        &[("crates/demo/src/load.rs", moved_body)],
+    );
+    assert!(
+        same_parent.ok,
+        "same-parent include must pass: {same_parent:?}"
+    );
+}
+
+#[test]
+fn r4_p2_1_added_file_mod_decl_ambiguity_scoped() {
+    // P2-1: ambiguity is declaration-scoped. A `mod helper;` declared inside
+    // the ADDED `src/moved.rs` is ambiguous only when both
+    // `src/moved/helper.rs` and `src/moved/helper/mod.rs` exist; an unrelated
+    // ambiguous pair elsewhere in the tree is irrelevant.
+    let base = "fn moved() -> u32 { 7 }\n";
+    let moved_with_helper = "fn moved() -> u32 { 7 }\n\nmod helper;\n";
+
+    // Negative: both candidate layouts for the added-file declaration exist.
+    let ambiguous_tree: Vec<String> = vec![
+        "src/lib.rs".to_string(),
+        "src/moved.rs".to_string(),
+        "src/moved/helper.rs".to_string(),
+        "src/moved/helper/mod.rs".to_string(),
+    ];
+    let bad = verify_pure_move_with_context(
+        "src/lib.rs",
+        base,
+        "mod moved;\n",
+        &[("src/moved.rs", moved_with_helper)],
+        Some(&ambiguous_tree),
+        None,
+    );
+    assert!(!bad.ok, "scoped ambiguity must fail: {bad:?}");
+    let ambiguity = bad
+        .violations
+        .iter()
+        .find(|v| {
+            v.message
+                .contains("ambiguous module layout for `mod helper;` declared in `src/moved.rs`")
+        })
+        .expect("declaration-scoped ambiguity violation");
+    assert_eq!(ambiguity.location, "src/moved/helper.rs", "{ambiguity:?}");
+    assert!(
+        ambiguity.message.contains("src/moved/helper.rs"),
+        "{ambiguity:?}"
+    );
+    assert!(
+        ambiguity.message.contains("src/moved/helper/mod.rs"),
+        "{ambiguity:?}"
+    );
+
+    // Positive: only the flat added helper exists and its item is part of the
+    // same pure move; an unrelated ambiguous pair under `src/other/` is never
+    // declared from any inspected file, so declaration scoping keeps the gate
+    // quiet.
+    let base_with_helper = "fn moved() -> u32 { 7 }\n\nfn helper() -> u32 { 1 }\n";
+    let helper_file = "fn helper() -> u32 { 1 }\n";
+    let scoped_tree: Vec<String> = vec![
+        "src/lib.rs".to_string(),
+        "src/moved.rs".to_string(),
+        "src/moved/helper.rs".to_string(),
+        "src/other/helper.rs".to_string(),
+        "src/other/helper/mod.rs".to_string(),
+    ];
+    let ok = verify_pure_move_with_context(
+        "src/lib.rs",
+        base_with_helper,
+        "mod moved;\n",
+        &[
+            ("src/moved.rs", moved_with_helper),
+            ("src/moved/helper.rs", helper_file),
+        ],
+        Some(&scoped_tree),
+        None,
+    );
+    assert!(
+        ok.ok,
+        "scoped layout with reviewed helper must pass: {ok:?}"
+    );
+    assert_eq!(ok.moved_items, 2);
+}
+
+#[test]
+fn r4_p2_2_visibility_strict_matrix() {
+    // P2-2: the ONLY permitted visibility delta is private (inherited) ->
+    // restricted (`pub(crate)`/`pub(super)`) with identical stripped tokens.
+    let cases: &[(&str, &str, bool)] = &[
+        ("", "pub(crate) ", true),
+        ("", "pub(super) ", true),
+        ("pub(crate) ", "pub(super) ", false),
+        ("pub(super) ", "pub(crate) ", false),
+        ("pub ", "pub(crate) ", false),
+        ("", "pub ", false),
+        ("pub(crate) ", "pub(crate) ", true),
+        ("pub(super) ", "pub(super) ", true),
+    ];
+    for (base_vis, cand_vis, expect_ok) in cases {
+        let base = format!("{base_vis}fn moved() -> u32 {{ 1 }}\n");
+        let target = format!("{cand_vis}fn moved() -> u32 {{ 1 }}\n");
+        let report = verify_pure_move(
+            "crates/demo/src/lib.rs",
+            &base,
+            "mod moved;\n",
+            &[("crates/demo/src/moved.rs", &target)],
+        );
+        if *expect_ok {
+            assert!(
+                report.ok,
+                "visibility {base_vis:?} -> {cand_vis:?} must be allowed: {report:?}"
+            );
+        } else {
+            assert!(
+                !report.ok,
+                "visibility {base_vis:?} -> {cand_vis:?} must be rejected: {report:?}"
+            );
+            assert!(
+                r4_has_message(&report, "not found verbatim"),
+                "strict visibility match must fail verbatim for {base_vis:?} -> {cand_vis:?}: {report:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn r4_p2_3_package_build_bool_flag() {
+    // P2-3/P1-2: `package.build = true` is flagged exactly like a script
+    // string; `build = false` is the explicit opt-out and stays clean.
+    let build_true = "[package]\nname = \"rogue\"\nversion = \"0.1.0\"\nbuild = true\n";
+    let diags = audit_cargo_manifest("crates/rogue/Cargo.toml", build_true, false);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.kind == CheckKind::BuildTimeConfig
+                && d.message.contains("package.build = true")),
+        "build = true must be flagged: {diags:?}"
+    );
+
+    let build_false = "[package]\nname = \"rogue\"\nversion = \"0.1.0\"\nbuild = false\n";
+    let diags = audit_cargo_manifest("crates/rogue/Cargo.toml", build_false, false);
+    assert!(
+        !diags.iter().any(|d| d.kind == CheckKind::BuildTimeConfig),
+        "build = false must be permitted: {diags:?}"
+    );
+
+    let build_script = "[package]\nname = \"rogue\"\nversion = \"0.1.0\"\nbuild = \"build.rs\"\n";
+    let diags = audit_cargo_manifest("crates/rogue/Cargo.toml", build_script, false);
+    assert!(
+        diags.iter().any(|d| d.kind == CheckKind::BuildTimeConfig
+            && d.message.contains("package.build = \"build.rs\"")),
+        "build script string must be flagged: {diags:?}"
+    );
+}
+
+#[test]
+fn r4_p2_4_alias_fixed_point_reversed_chain_and_block_scoping() {
+    // P2-4: the alias prescan converges to a fixed point independent of use
+    // order, and block-local `use` bindings never leak to later statements.
+    let reversed = "use s::fs as myfs;\nuse std as s;\npub fn do_it() {\n    let _ = myfs::read_to_string(\"x\");\n}\n";
+    let diags = audit_core_purity("crates/spawn-core/src/r4_reversed_chain.rs", reversed);
+    let io: Vec<_> = diags
+        .iter()
+        .filter(|d| d.kind == CheckKind::ImpureCoreIo)
+        .collect();
+    assert_eq!(io.len(), 2, "reversed chain import + call: {diags:?}");
+    let mut lines: Vec<usize> = io.iter().map(|d| d.line).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, vec![1, 4], "diagnostic lines: {diags:?}");
+    assert!(
+        io.iter().any(|d| d.message.contains("import `std::fs`")),
+        "reversed-chain import must canonicalize: {diags:?}"
+    );
+    assert!(
+        io.iter().any(|d| d.message.contains("path `std::fs`")),
+        "reversed-chain call must canonicalize: {diags:?}"
+    );
+
+    let block_scoped = "pub fn outer() {\n    {\n        use std::fs as localfs;\n        let _ = localfs::read_to_string(\"a\");\n    }\n    let _ = localfs::read_to_string(\"b\");\n}\n";
+    let diags = audit_core_purity("crates/spawn-core/src/r4_block_scope.rs", block_scoped);
+    let io: Vec<_> = diags
+        .iter()
+        .filter(|d| d.kind == CheckKind::ImpureCoreIo)
+        .collect();
+    assert_eq!(io.len(), 2, "block import + inner call only: {diags:?}");
+    let mut lines: Vec<usize> = io.iter().map(|d| d.line).collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        vec![3, 4],
+        "block alias must not leak to line 6: {diags:?}"
+    );
+}
+
+#[test]
+fn r4_p2_6_async_closure_dataflow() {
+    // P2-6: awaited inline async blocks and awaited closure shapes execute
+    // their assertion bodies and count as live checks.
+    let live_sources: &[&str] = &[
+        r"#[test]
+fn r4_async_inline_awaited() {
+    async { assert_eq!(a(), 1); }.await;
+}
+",
+        r"#[test]
+fn r4_stored_async_closure() {
+    let f = async || { assert_eq!(a(), 1); };
+    f().await;
+}
+",
+        r"#[test]
+fn r4_inline_async_closure_iife_awaited() {
+    (|| async { assert_eq!(a(), 1); })().await;
+}
+",
+        r"#[test]
+fn r4_stored_sync_closure_called() {
+    let f = || { assert_eq!(a(), 1); };
+    f();
+}
+",
+    ];
+    for source in live_sources {
+        let diags = audit_rust_tests("crates/spawn-check/tests/r4_async.rs", source);
+        assert!(
+            diags.is_empty(),
+            "awaited/called closure body is live: {diags:?}"
+        );
+    }
+
+    // A merely-bound closure that is never invoked contributes zero checks.
+    let uncalled = r"#[test]
+fn r4_uncalled_named_closure() {
+    let _f = || { assert_eq!(a(), 1); };
+}
+";
+    let diags = audit_rust_tests("crates/spawn-check/tests/r4_uncalled.rs", uncalled);
+    let no_assertions: Vec<_> = diags
+        .iter()
+        .filter(|d| d.kind == CheckKind::NoAssertions)
+        .collect();
+    assert_eq!(no_assertions.len(), 1, "one NoAssertions: {diags:?}");
+    assert!(
+        no_assertions[0]
+            .message
+            .contains("r4_uncalled_named_closure"),
+        "the test name must be reported: {diags:?}"
+    );
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.kind == CheckKind::TautologicalAssertion),
+        "closure body is not walked while uninvoked: {diags:?}"
+    );
+}
+
+#[test]
+fn r4_p2_6_list_cfg_attr_tokio_test_discovered() {
+    // P2-6: a `Meta::List` test attribute inside cfg_attr payload
+    // (`tokio::test(flavor = "current_thread")`) is discovered as a test.
+    let source = "#[cfg_attr(feature = \"runtime\", tokio::test(flavor = \"current_thread\"))]\n\
+                  fn r4_cfg_attr_tokio_empty() {}\n";
+    let diags = audit_rust_tests("crates/spawn-check/tests/r4_cfg_list.rs", source);
+    let empty: Vec<_> = diags
+        .iter()
+        .filter(|d| d.kind == CheckKind::EmptyTestBody)
+        .collect();
+    assert_eq!(
+        empty.len(),
+        1,
+        "tokio::test in cfg_attr must be found: {diags:?}"
+    );
+    assert!(
+        empty[0].message.contains("r4_cfg_attr_tokio_empty"),
+        "empty-body diagnostic must name the fn: {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.kind == CheckKind::ParseError),
+        "the cfg_attr payload must parse: {diags:?}"
+    );
+}
+
+#[test]
+fn r4_p2_7_paren_group_bool_peeling_table() {
+    // P2-7: transparent Paren/Group wrappers are peeled for both the single
+    // bool-assert path and the binary literal equality path.
+    let positives: &[(&str, &str)] = &[
+        ("assert!((true));", "assert!(true)"),
+        ("assert!((false));", "assert!(false)"),
+        ("assert!(!(false));", "assert!(!false)"),
+        ("assert!(((true)));", "assert!(true)"),
+        ("assert_eq!((1), 1);", "1 == 1"),
+        ("assert_eq!(((1)), (1));", "1 == 1"),
+    ];
+    for (fragment, expected) in positives {
+        let msgs = r3_taut_messages(fragment);
+        assert_eq!(msgs.len(), 1, "one tautology for {fragment}: {msgs:?}");
+        assert!(
+            msgs[0].contains(expected),
+            "fragment {fragment}: {:?} missing {expected:?}",
+            msgs[0]
+        );
+    }
+
+    let negatives: &[&str] = &["assert!((x));", "assert_eq!((x), x);", "assert!((foo()));"];
+    for fragment in negatives {
+        let msgs = r3_taut_messages(fragment);
+        assert!(
+            msgs.is_empty(),
+            "wrapped variables/calls are not deterministic tautologies: {msgs:?}"
+        );
+    }
+}
+
+#[test]
+fn r4_p2_5_core_purity_baseline_pins_existing_spawn_core_boundary_sites() {
+    // P2-5 acceptance reconciliation: the strict symlink-fail-closed walker plus
+    // AST-driven `#[cfg(test)]` exclusion leaves exactly the eight pre-existing,
+    // sanctioned host-boundary/clock sites in the real spawn-core tree (the
+    // `bridge` network/process boundary and the clock ports). They are pinned by
+    // the exact CORE_PURITY_BASELINE ratchet; this test pins the per-file and
+    // per-token counts so a removed site or a newly introduced impurity forces
+    // an explicit baseline update.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let core_src = manifest_dir.join("../../crates/spawn-core/src");
+
+    // (repo-relative file under crates/spawn-core/src, rendered forbidden token,
+    // exact raw diagnostic count at the R4 head f4278e8f)
+    let pinned: &[(&str, &str, usize)] = &[
+        ("bridge/config.rs", "std::net", 2),
+        ("bridge/killing.rs", "Instant::now", 2),
+        ("bridge/state.rs", "Instant::now", 2),
+        ("observe/observer.rs", "Instant::now", 1),
+        ("time.rs", "SystemTime::now", 1),
+    ];
+    assert_eq!(CORE_PURITY_BASELINE.len(), pinned.len());
+
+    let mut total_raw = 0usize;
+    let mut total_suppressed = 0usize;
+    for (rel, token, expected) in pinned {
+        let path = core_src.join(rel);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        let path_str = path.to_string_lossy().replace('\\', "/");
+
+        let raw = audit_core_purity(&path_str, &src);
+        let matching: Vec<&spawn_check::Diagnostic> = raw
+            .iter()
+            .filter(|diag| {
+                diag.kind == CheckKind::ImpureCoreIo && diag.message.contains(&format!("`{token}`"))
+            })
+            .collect();
+        assert_eq!(
+            matching.len(),
+            *expected,
+            "{rel}: expected {expected} pinned `{token}` findings, got raw={raw:?}"
+        );
+        assert!(
+            raw.iter().all(|diag| diag.kind == CheckKind::ImpureCoreIo),
+            "{rel}: unexpected non-purity diagnostics: {raw:?}"
+        );
+
+        let (live, suppressed) = audit_core_purity_ratcheted(&path_str, &src);
+        assert!(
+            live.is_empty(),
+            "{rel}: baseline must suppress every pinned site: {live:?}"
+        );
+        assert_eq!(suppressed, *expected, "{rel}: suppressed count mismatch");
+        for diag in &raw {
+            assert!(
+                spawn_check::is_accepted_core_boundary_diagnostic(&path_str, diag),
+                "{rel}: raw diagnostic not covered by the baseline: {diag:?}"
+            );
+        }
+        total_raw += raw.len();
+        total_suppressed += suppressed;
+    }
+    assert_eq!(
+        total_raw, 8,
+        "the real spawn-core tree has exactly 8 pinned sites"
+    );
+    assert_eq!(total_suppressed, 8);
+
+    // Ratchet tightness (1): a NEW forbidden kind inside a baselined file is
+    // not suppressed — the baseline keys on path suffix AND exact token.
+    let (live, suppressed) = audit_core_purity_ratcheted(
+        "crates/spawn-core/src/bridge/config.rs",
+        "fn f() { let _ = std::fs::read_to_string(\"x\"); }",
+    );
+    assert_eq!(suppressed, 0);
+    assert_eq!(live.len(), 1);
+    assert!(
+        live[0].message.contains("`std::fs`"),
+        "new kind in baselined file must stay live: {:?}",
+        live[0].message
+    );
+
+    // Ratchet tightness (2): a new impurity in an unbaselined spawn-core file
+    // stays live and fails the command.
+    let (live, suppressed) = audit_core_purity_ratcheted(
+        "crates/spawn-core/src/bridge/new_adapter.rs",
+        "fn f() { let _ = std::time::Instant::now(); }",
+    );
+    assert_eq!(suppressed, 0);
+    assert_eq!(live.len(), 1);
+    assert!(live[0].message.contains("`Instant::now`"));
+
+    // Ratchet tightness (3): scratch/CLI paths outside the repository never
+    // match the baseline, so the item-14 probes still exit 1.
+    let (live, suppressed) = audit_core_purity_ratcheted(
+        "/tmp/r4-p2-5-scratch/tests.rs",
+        "fn f() { let _ = std::process::exit(0); }",
+    );
+    assert_eq!(suppressed, 0);
+    assert_eq!(live.len(), 1);
+    assert!(live[0].message.contains("`std::process`"));
 }

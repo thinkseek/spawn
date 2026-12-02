@@ -16,16 +16,20 @@ use proc_macro2::{LineColumn, Span};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use invariants::{audit_commit_map_usage, audit_core_purity};
+pub use invariants::{
+    CORE_PURITY_BASELINE, CoreBoundaryToken, CorePurityBaselineEntry, audit_commit_map_usage,
+    audit_core_purity, audit_core_purity_ratcheted, is_accepted_core_boundary_diagnostic,
+};
 pub use lints::{
     LintAuditMode, audit_cargo_manifest, audit_crate_lint_attrs, audit_crate_lint_attrs_allowing,
     audit_rust_lints,
 };
 pub use move_check::{
     ExplicitPathRole, RawDiffRecord, TreeModeEntry, check_explicit_path_endpoint,
-    file_inner_attr_signature, is_regular_diff_mode, module_directory, parse_ls_tree_modes,
-    parse_ls_tree_name_only_z, parse_raw_diff_z, resolve_mod_candidates, tree_mode_map,
-    verify_pure_move, verify_pure_move_with_head_tree,
+    extract_cargo_target_roots, file_inner_attr_signature, is_regular_diff_mode, module_directory,
+    module_directory_with_roots, parse_ls_tree_modes, parse_ls_tree_name_only_z, parse_raw_diff_z,
+    resolve_mod_candidates, resolve_mod_candidates_with_roots, tree_mode_map, verify_pure_move,
+    verify_pure_move_with_context, verify_pure_move_with_head_tree,
 };
 pub use move_check::{MoveCheckReport, MoveFlag, MoveViolation};
 pub use tests_audit::{audit_rust_tests, audit_rust_tests_in_ranges};

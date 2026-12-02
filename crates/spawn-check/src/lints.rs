@@ -99,24 +99,35 @@ pub fn audit_cargo_manifest(path: &str, toml_source: &str, is_new_crate: bool) -
 /// TOML table map type used by the parsed manifest root.
 type TomlTable = toml::map::Map<String, TomlValue>;
 
-/// Flag `package.build = "script.rs"` in any TOML spelling (section key,
-/// dotted key, or inline table). `build = false` disables build-script
-/// discovery and executes nothing, so it is not flagged.
+/// Flag `package.build = "script.rs"` or `package.build = true` in any TOML
+/// spelling (section key, dotted key, or inline table). `build = false`
+/// disables build-script discovery and executes nothing, so it is not flagged
+/// (Codex High R4 P1-2/P2-3).
 fn check_package_build(table: &TomlTable, path: &str, diagnostics: &mut Vec<Diagnostic>) {
     let Some(package) = table.get("package").and_then(TomlValue::as_table) else {
         return;
     };
-    let Some(script) = package.get("build").and_then(TomlValue::as_str) else {
+    if let Some(script) = package.get("build").and_then(TomlValue::as_str) {
+        diagnostics.push(Diagnostic::new(
+            path,
+            1,
+            1,
+            Severity::Error,
+            CheckKind::BuildTimeConfig,
+            format!("Cargo.toml defines a `package.build = \"{script}\"` build script key"),
+        ));
         return;
-    };
-    diagnostics.push(Diagnostic::new(
-        path,
-        1,
-        1,
-        Severity::Error,
-        CheckKind::BuildTimeConfig,
-        format!("Cargo.toml defines a `package.build = \"{script}\"` build script key"),
-    ));
+    }
+    if package.get("build").and_then(TomlValue::as_bool) == Some(true) {
+        diagnostics.push(Diagnostic::new(
+            path,
+            1,
+            1,
+            Severity::Error,
+            CheckKind::BuildTimeConfig,
+            "Cargo.toml defines `package.build = true`".to_owned(),
+        ));
+    }
 }
 
 /// Flag `[lib] proc-macro = true` in section, dotted, or inline spelling.
