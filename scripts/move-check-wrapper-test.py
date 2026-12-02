@@ -1226,6 +1226,175 @@ class CheckStaticAstResolverExtractionTests(unittest.TestCase):
         # Static guard: the R8 self-bootstrap execution branch is gone.
         self.assertNotIn('"$_rc_path" -f -- "$_rc_path"', self.fn_src)
 
+    # ---- Codex High R10 P2-4: readlink -f probe resume + realpath argv ----
+
+    def test_r10_p2_4_bad_readlink_f_probe_resumes_to_later_good(self) -> None:
+        # Codex High R10 P2-4 shape (PATH resume): candidate_root=/usr makes
+        # the fixed /usr/bin/readlink and /bin/readlink seeds containment hits
+        # (skipped by the fixed-seed loop). The first PATH entry carries a
+        # `readlink` shim that is a real executable regular file outside the
+        # candidate root but rejects the functional `-f /` probe added to
+        # `_rtu_accept`; the resolver must reject it inside accept and RESUME
+        # the PATH loop, adopting the later good wrapper that execs the host
+        # readlink. The resolved good readlink must then canonicalize a
+        # symlinked python3-style entry end to end.
+        self.assertIn('if [ "$_rtu_name" = "readlink" ]; then', self.fn_src)
+        self.assertIn('"$_ra_canon" -f / >/dev/null 2>&1', self.fn_src)
+        self.assertIn("*realpath)", self.fn_src)
+        self.assertIn('"$_rc_seed" -- "$_rc_path"', self.fn_src)
+
+        bad_bin = self.tmp / "badbin"
+        good_bin = self.tmp / "goodbin"
+        bad_rl = make_executable(
+            bad_bin / "readlink",
+            body=(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"-f\" ]; then\n"
+                "  echo 'bad readlink: -f unsupported' >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n"
+            ),
+        )
+        good_rl = make_executable(
+            good_bin / "readlink",
+            body="#!/bin/sh\nexec /usr/bin/readlink \"$@\"\n",
+        )
+
+        rc, out = self.run_resolver("/usr", f"{bad_bin}:{good_bin}", "readlink")
+        self.assertEqual(
+            rc, 0, f"the later working readlink must be adopted after the bad one fails its probe: {out!r}"
+        )
+        self.assertTrue(out, "resolver must print the accepted readlink path")
+        self.assertEqual(
+            Path(out).resolve(), good_rl.resolve(),
+            f"expected the later good readlink {good_rl}, got {out!r}",
+        )
+        self.assertNotIn(str(bad_bin), out, "the probe-rejected bad readlink must never be returned")
+
+        # End-to-end canonicalization of a symlinked interpreter through the
+        # resolved (wrapper) readlink: the wrapper forwards `-f -- <link>` to
+        # the host readlink and yields the real target.
+        py_real_dir = self.tmp / "pyreal"
+        py_link_dir = self.tmp / "pylink"
+        py_target = make_executable(py_real_dir / "python3", body="#!/bin/sh\nexit 0\n")
+        py_link_dir.mkdir(parents=True, exist_ok=True)
+        py_link = py_link_dir / "python3"
+        py_link.symlink_to(py_target)
+        cp_rc, cp_out = self.run_canonical_path(str(py_link), out)
+        self.assertEqual(cp_rc, 0, f"resolved readlink must canonicalize the symlinked python3: {cp_out!r}")
+        self.assertEqual(
+            Path(cp_out).resolve(), py_target.resolve(),
+            f"symlinked python3 must resolve to its real target, got {cp_out!r}",
+        )
+
+    @unittest.skipUnless(shutil.which("unshare"), "unshare(1) required for namespace canary")
+    def test_r10_p2_4_realpath_seed_uses_plain_dash_dash_without_f(self) -> None:
+        # Codex High R10 P2-4 shape (realpath argv): GNU realpath 8.30 has
+        # NO `-f` option (`realpath -f` exits non-zero). The seed loop must
+        # invoke a `realpath` seed as `realpath -- <path>` (never with `-f`).
+        # In a user+mount namespace we overlay a non-executable empty file on
+        # /usr/bin/readlink (merged-/usr makes /bin/readlink the same dentry),
+        # so the readlink seeds are skipped and the REAL host /usr/bin/realpath
+        # is the first working canonicalizer. A PATH `readlink` symlink points
+        # at an executable target; the resolver must canonicalize it through
+        # realpath with the new argv and then pass the readlink `-f /` accept
+        # probe against the target. On the pre-fix code the seed loop passed
+        # `-f` to realpath, which rejected it, and the resolver returned RC=1.
+        unshare_bin = shutil.which("unshare") or "/usr/bin/unshare"
+        probe = subprocess.run(
+            [unshare_bin, "-Urm", "/bin/true"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode != 0:
+            self.skipTest("unshare user/mount namespace unavailable: " + probe.stderr.strip())
+        if not Path("/usr/bin/realpath").exists():
+            self.skipTest("/usr/bin/realpath required for the realpath-seed canary")
+
+        sb = self.tmp / "ns-realpath"
+        hide_rl = sb / "hide-readlink"
+        real_dir = sb / "realpython"
+        ext_bin = sb / "extbin"
+        cand = sb / "candidate"
+        sb.mkdir(parents=True)
+        hide_rl.write_bytes(b"")
+        hide_rl.chmod(0o644)
+        real_dir.mkdir(parents=True)
+        ext_bin.mkdir(parents=True)
+        cand.mkdir(parents=True)
+        # The symlink target is the candidate tool the accept probe executes;
+        # a plain `exit 0` script is enough for the `-f /` liveness probe.
+        target = make_executable(real_dir / "readlink", body="#!/bin/sh\nexit 0\n")
+        link = ext_bin / "readlink"
+        link.symlink_to(target)
+
+        driver_text = (
+            "#!/bin/sh\n"
+            "set -u\n"
+            + self.fn_src
+            + "\n"
+            + f"candidate_root={sh_quote(str(cand))}\n"
+            + f"PATH={sh_quote(str(ext_bin))}\n"
+            + "export PATH\n"
+            + "unset READLINK_BIN\n"
+            + "if _rtu_out=$(resolve_trusted_utility readlink); then\n"
+            + "  printf 'RC=0\\nOUT=%s\\n' \"$_rtu_out\"\n"
+            + "else\n"
+            + "  printf 'RC=1\\n'\n"
+            + "fi\n"
+        )
+        driver = sb / "driver.sh"
+        driver.write_text(driver_text, encoding="utf-8")
+        driver.chmod(0o755)
+
+        wrap_text = (
+            "#!/bin/sh\n"
+            "set -u\n"
+            f"SB={sh_quote(str(sb))}\n"
+            # Overlay a non-executable empty inode over the host readlink so
+            # both fixed readlink seeds fail the `-x` seed gate (merged /bin
+            # -> usr/bin shares the dentry).
+            "/usr/bin/mount --bind \"$SB/hide-readlink\" /usr/bin/readlink || exit 70\n"
+            "if [ -x /usr/bin/readlink ]; then\n"
+            "  echo 'readlink overlay did not remove exec bit' >&2\n"
+            "  exit 71\n"
+            "fi\n"
+            '"$SB/driver.sh"\n'
+        )
+        wrap = sb / "ns-wrap.sh"
+        wrap.write_text(wrap_text, encoding="utf-8")
+        wrap.chmod(0o755)
+
+        run = subprocess.run(
+            [unshare_bin, "-Urm", "/bin/sh", str(wrap)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/tmp")},
+        )
+        self.assertEqual(
+            run.returncode,
+            0,
+            f"namespace realpath-seed wrap crashed rc={run.returncode}\nstderr={run.stderr}\nstdout={run.stdout}",
+        )
+        rc_line = next((ln for ln in run.stdout.splitlines() if ln.startswith("RC=")), "")
+        out_line = next((ln for ln in run.stdout.splitlines() if ln.startswith("OUT=")), "")
+        self.assertEqual(
+            rc_line,
+            "RC=0",
+            f"realpath seed with plain `--` argv must resolve the symlink, stdout={run.stdout!r} stderr={run.stderr!r}",
+        )
+        out = out_line[4:] if out_line else ""
+        self.assertTrue(out, "resolver must print the realpath-canonical target")
+        self.assertEqual(
+            Path(out).resolve(), target.resolve(),
+            f"realpath seed must print the genuine canonical target {target}, got {out!r}",
+        )
+        self.assertNotEqual(out, str(link), "the symlink pathname must not be returned")
+        self.assertFalse(Path(out).is_symlink(), "printed target must be a non-symlink regular file")
+
 
 def sh_quote(value: str) -> str:
     """Quote a string for safe interpolation into a POSIX shell driver."""

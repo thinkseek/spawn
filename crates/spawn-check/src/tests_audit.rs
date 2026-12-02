@@ -730,10 +730,30 @@ impl<'ast> BodyInspector<'_, 'ast> {
     fn walk_closure_call(&mut self, call: &'ast syn::ExprCall, awaited: bool) -> bool {
         let callee = peel_outer_wrappers(call.func.as_ref());
         let resolved: Option<ResolvedClosure<'ast>> = match callee {
-            Expr::Closure(closure) => Some(ResolvedClosure {
-                closure,
-                captures: None,
-            }),
+            Expr::Closure(closure) => {
+                // Codex High R10 P2-4: an inline closure is created at this
+                // call site, so the visitor's live maps are its creation
+                // environment. Its OWN parameters bind inside the body and
+                // shadow same-named outer tracked bindings
+                // (`let h = || assert!(..); (|h: fn()| h())(|| {});` must not
+                // credit the outer `h` closure). For a parameter-free inline
+                // closure the live maps need no swap; with parameters,
+                // snapshot the current maps and strip the parameter names via
+                // the captured-env swap below.
+                let param_names = closure_param_names(closure);
+                if param_names.is_empty() {
+                    Some(ResolvedClosure {
+                        closure,
+                        captures: None,
+                    })
+                } else {
+                    let env = CapturedEnv::snapshot(&self.closure_bindings, &self.async_bindings);
+                    Some(ResolvedClosure {
+                        closure,
+                        captures: Some((env, param_names)),
+                    })
+                }
+            }
             Expr::Path(path) if path.path.segments.len() == 1 => {
                 let name = path
                     .path
@@ -1295,6 +1315,18 @@ mod r9_p2_4_lexical_capture_tests {
             .count()
     }
 
+    /// Count `NoAssertions` diagnostics. The R10 P2-4 defect was that an
+    /// inline immediately-invoked closure's parameter name was not stripped
+    /// from the live capture maps, so a same-named OUTER closure containing
+    /// an assertion was wrongly credited as a live check even though the
+    /// parameter is bound to a no-op argument.
+    fn no_assertions_count(src: &str) -> usize {
+        audit_rust_tests("crates/spawn-check/tests/r10_p2_4_shapes.rs", src)
+            .into_iter()
+            .filter(|d| d.kind == CheckKind::NoAssertions)
+            .count()
+    }
+
     /// Shape 1 — Codex R8 exact repro: `fut` is produced by `f()` and only
     /// awaited AFTER the later shadowing `let h`. The future must inherit
     /// `f`'s creation-site environment, where `h` is the first closure
@@ -1407,6 +1439,92 @@ fn r9_p2_4_live_shadow() {
                 "c".to_string(),
                 "d".to_string()
             ]
+        );
+    }
+
+    /// Codex High R10 P2-4 (sync inline shadow, verbatim shape): the outer
+    /// `h` closure contains a real (non-tautological) assertion, but the
+    /// immediately-invoked inline closure binds its OWN parameter `h: fn()`
+    /// to the no-op argument `|| {}`; the body's `h()` therefore calls the
+    /// parameter, never the outer assertion closure. The old inline-closure
+    /// arm walked the body with the live maps and did not strip the
+    /// parameter name, so it credited the outer `h` and suppressed
+    /// `NoAssertions`. The fix snapshots the call-site environment and swaps
+    /// in maps with the inline closure's parameter names removed.
+    #[test]
+    fn r10_p2_4_sync_inline_param_shadow_credits_no_outer_assertion() {
+        let src = r"#[test]
+fn r10_p2_4_sync_shadow() {
+    let h = || assert!(std::hint::black_box(true));
+    (|h: fn()| h())(|| {});
+}
+";
+        assert_eq!(
+            no_assertions_count(src),
+            1,
+            "the parameter-shadowed inline call performs no live assertion: {src}"
+        );
+    }
+
+    /// Async inline shape: the async closure's parameter `h` shadows any
+    /// outer name and the produced future is awaited. This path was already
+    /// handled by `produced_future_from_call` stripping parameter names via
+    /// `CapturedEnv::without_param_names`; this test locks that behavior.
+    #[test]
+    fn r10_p2_4_async_inline_param_shadow_emits_no_assertions() {
+        let src = r"#[test]
+fn r10_p2_4_async_shadow() {
+    let fut = (async |h: fn()| h())(|| {});
+    fut.await;
+}
+";
+        assert_eq!(
+            no_assertions_count(src),
+            1,
+            "the awaited async inline closure only calls its no-op parameter: {src}"
+        );
+    }
+
+    /// Stronger async variant with an outer assertion-bearing `h`: even when
+    /// the live maps contain the outer closure, the async produced-future
+    /// environment must strip the async closure's `h` parameter so the outer
+    /// assertion is not credited.
+    #[test]
+    fn r10_p2_4_async_inline_param_shadow_with_outer_h() {
+        let src = r"#[test]
+fn r10_p2_4_async_shadow_outer() {
+    let h = || assert!(std::hint::black_box(true));
+    let fut = (async |h: fn()| h())(|| {});
+    fut.await;
+}
+";
+        assert_eq!(
+            no_assertions_count(src),
+            1,
+            "the async parameter must shadow the outer assertion closure: {src}"
+        );
+    }
+
+    /// Control: the inline closure's parameter is named `other`; its body
+    /// calls BOTH `other()` (the no-op argument) and `h()` (the outer
+    /// assertion closure, which is NOT shadowed). The outer assert is a real
+    /// check, so no `NoAssertions` diagnostic may be emitted — the fix must
+    /// strip only the callee's own parameter names.
+    #[test]
+    fn r10_p2_4_control_unrelated_param_still_calls_outer_h() {
+        let src = r"#[test]
+fn r10_p2_4_control() {
+    let h = || assert!(std::hint::black_box(true));
+    (|other: fn()| {
+        other();
+        h();
+    })(|| {});
+}
+";
+        assert_eq!(
+            no_assertions_count(src),
+            0,
+            "the outer h() call is a live assertion not shadowed by `other`: {src}"
         );
     }
 }

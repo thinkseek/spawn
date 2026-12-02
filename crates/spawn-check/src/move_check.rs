@@ -1084,15 +1084,82 @@ fn cfg_attr_applies_dead_cfg(meta: &Meta) -> bool {
     false
 }
 
-/// Codex High R4 P1-5: true when the item carries any `#[cfg(...)]` or
-/// `#[cfg_attr(...)]` attribute. Used to build the conservative
-/// "unconditionally reachable" set: a declaration with any conditional
-/// attribute is excluded from that set even if the predicate cannot be
-/// evaluated.
+/// Codex High R4 P1-5 / R10 P2-1: true when the item carries an attribute
+/// that actually introduces a configuration gate. Used to build the
+/// conservative "unconditionally reachable" set: a declaration with a real
+/// conditional attribute is excluded from that set even if the predicate
+/// cannot be evaluated.
+///
+/// Codex High R10 P1-2 rewrites the old naive "path is `cfg` or `cfg_attr`"
+/// test, which treated EVERY `#[cfg_attr(...)]` as conditional. That made an
+/// ordinary lint/derive payload such as
+/// `#[cfg_attr(unix, cfg_attr(debug_assertions, allow(dead_code)))]` look
+/// gated, so a valid move of an unconditional `fn` behind that wrapper was
+/// falsely rejected by the route-compatibility gate. The recursive rules:
+/// - a direct `#[cfg(...)]` attribute is a gate -> `true`;
+/// - `#[cfg_attr(pred, payloads...)]` is a gate ONLY when at least one
+///   payload is itself `#[cfg(...)]` or a recursive `cfg_attr(...)` whose
+///   payload chain contains a `cfg(...)`;
+/// - ordinary payloads (`allow(dead_code)`, `derive(...)`,
+///   `cfg_attr(debug_assertions, allow(dead_code))`) -> `false`;
+/// - a malformed `cfg_attr` whose meta entries cannot be parsed fails closed
+///   -> `true` (conservative: treat unknown conditional shape as gated).
+///
+/// This stays consistent with the private `cfg_atom_set` /
+/// `collect_cfg_attr_nested_cfg_atoms` helpers, which only record atoms for
+/// nested cfg chains and emit nothing for ordinary-only payloads.
 pub fn has_any_cfg_attr(attrs: &[Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+    attrs.iter().any(attr_introduces_cfg_gate)
+}
+
+fn attr_introduces_cfg_gate(attr: &Attribute) -> bool {
+    if attr.path().is_ident("cfg") {
+        return true;
+    }
+    if attr.path().is_ident("cfg_attr") {
+        return cfg_attr_meta_has_cfg_payload(&attr.meta);
+    }
+    false
+}
+
+/// Classify the meta of a `#[cfg_attr(pred, payload, ...)]` attribute.
+/// Returns true when any applied payload introduces a cfg gate. A parse
+/// failure or a non-list meta fails closed (true).
+fn cfg_attr_meta_has_cfg_payload(meta: &Meta) -> bool {
+    let Meta::List(list) = meta else {
+        return true;
+    };
+    let Ok(entries) = crate::lints::parse_meta_entries(&list.tokens) else {
+        return true;
+    };
+    // entries[0] is the condition predicate; the remaining entries are the
+    // attributes applied when the predicate holds.
+    entries[1..].iter().any(cfg_payload_meta_is_gate)
+}
+
+/// Whether a single `cfg_attr` payload meta is a nested `cfg(...)` gate or a
+/// further `cfg_attr(...)` wrapper that itself contains a cfg gate.
+fn cfg_payload_meta_is_gate(meta: &Meta) -> bool {
+    let Meta::List(list) = meta else {
+        return false;
+    };
+    let is_cfg = list
+        .path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "cfg");
+    if is_cfg {
+        return true;
+    }
+    let is_cfg_attr = list
+        .path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "cfg_attr");
+    if is_cfg_attr {
+        return cfg_attr_meta_has_cfg_payload(meta);
+    }
+    false
 }
 
 /// Codex High R5 P1-5: extract the normalized atomic configuration set from
@@ -1726,19 +1793,22 @@ pub fn verify_pure_move_with_context(
     head_rust_paths: Option<&[String]>,
     target_roots: Option<&BTreeSet<String>>,
 ) -> MoveCheckReport {
-    let mut violations = Vec::new();
-    let mut flags = Vec::new();
+    // Candidate-independent structural violations (inner-attr signature,
+    // parse failures, cfg-path redirects, macro boundary order, added-file
+    // loading). The retention-subset search below only re-runs the matching
+    // gates and can never repair these.
+    let mut early_violations: Vec<MoveViolation> = Vec::new();
 
     // Normalize the declaring path once so `./src/big.rs` and `src/big.rs`
     // resolve to the same repo-relative module candidates.
     let source_path = match normalize_repo_relative(source_path.replace('\\', "/").as_str()) {
         Ok(normalized) => normalized,
         Err(message) => {
-            violations.push(MoveViolation {
+            early_violations.push(MoveViolation {
                 location: source_path.to_string(),
                 message,
             });
-            return failure_report(violations, flags);
+            return failure_report(early_violations, Vec::new());
         }
     };
 
@@ -1750,7 +1820,7 @@ pub fn verify_pure_move_with_context(
     ) {
         (Ok(base_attrs), Ok(head_attrs)) => {
             if base_attrs != head_attrs {
-                violations.push(MoveViolation {
+                early_violations.push(MoveViolation {
                     location: source_path.clone(),
                     message: format!(
                         "file-level inner attributes changed between base and head \
@@ -1760,42 +1830,159 @@ pub fn verify_pure_move_with_context(
                 });
             }
         }
-        (Err(v), _) | (_, Err(v)) => violations.push(v),
+        (Err(v), _) | (_, Err(v)) => early_violations.push(v),
     }
 
-    let Ok(base_items) = extract_items("base", base_source).map_err(|v| violations.push(v)) else {
-        return failure_report(violations, flags);
+    let Ok(base_items) = extract_items("base", base_source).map_err(|v| early_violations.push(v))
+    else {
+        return failure_report(early_violations, Vec::new());
     };
-    let Ok(head_items) = extract_items("head", head_source).map_err(|v| violations.push(v)) else {
-        return failure_report(violations, flags);
+    let Ok(head_items) = extract_items("head", head_source).map_err(|v| early_violations.push(v))
+    else {
+        return failure_report(early_violations, Vec::new());
     };
 
     // P1-4: conditional `#[cfg_attr(..., path = ...)]` module redirects are
     // rejected on the source endpoints and every added file.
-    violations.extend(cfg_attr_path_violations("base", base_source));
-    violations.extend(cfg_attr_path_violations("head", head_source));
+    early_violations.extend(cfg_attr_path_violations("base", base_source));
+    early_violations.extend(cfg_attr_path_violations("head", head_source));
     for (path, text) in added_files {
-        violations.extend(cfg_attr_path_violations(path, text));
+        early_violations.extend(cfg_attr_path_violations(path, text));
     }
 
     // P1-7: kept items must not cross `macro_rules!` textual-scoping boundaries.
-    violations.extend(macro_boundary_order_violations(base_source, head_source));
+    early_violations.extend(macro_boundary_order_violations(base_source, head_source));
 
-    let added_map = load_added_files(added_files, &mut violations);
-    if !violations.is_empty() {
-        return failure_report(violations, flags);
+    let added_map = load_added_files(added_files, &mut early_violations);
+    if !early_violations.is_empty() {
+        return failure_report(early_violations, Vec::new());
     }
 
-    let head = collect_head_items(&base_items, &head_items, &mut flags);
-    let (base_remaining, matched_head_mod_slots) = match_head_against_base(
+    // Flags produced while collecting the head view are independent of the
+    // retention choice; each pipeline evaluation clones this seed and appends
+    // its own matching flags.
+    let mut head_flags: Vec<MoveFlag> = Vec::new();
+    let head = collect_head_items(&base_items, &head_items, &mut head_flags);
+
+    // R4 P1-5/P1-6: compute dual reachability and root-rank propagation from
+    // the head tree BEFORE matching so the moved-body rank and unconditional
+    // gates can consult it. Reachability depends only on the head tree and the
+    // added files, NOT on which duplicate macro the greedy matcher retains, so
+    // it is computed once and shared by every candidate evaluation.
+    let tree_set: Option<BTreeSet<String>> =
+        head_rust_paths.map(|paths| paths.iter().cloned().collect());
+    let reach = tree_set.as_ref().map(|tree| {
+        compute_reachable_rust_files(
+            &source_path,
+            &head_items,
+            &head.mod_decls,
+            &added_map,
+            tree,
+            target_roots,
+        )
+    });
+
+    // Greedy first-fit retention — the historical behavior. A clean greedy
+    // result is returned immediately so every existing green fixture follows
+    // the exact pre-R10 code path.
+    let greedy = run_move_match_pipeline(
+        &source_path,
         &base_items,
+        &head_items,
+        &head,
+        &added_map,
+        tree_set.as_ref(),
+        reach.as_ref(),
+        target_roots,
+        &head_flags,
+        None,
+    );
+
+    if !early_violations.is_empty() {
+        return MoveCheckReport {
+            ok: false,
+            violations: early_violations
+                .into_iter()
+                .chain(greedy.violations)
+                .collect(),
+            flags: greedy.flags,
+            moved_items: greedy.moved_items,
+        };
+    }
+    if greedy.ok {
+        return greedy;
+    }
+
+    // Codex High R10 P1-1: the greedy first-fit pairs a single head kept slot
+    // with the FIRST of several token-identical `macro_rules!` definitions.
+    // In the Codex fixture the head's retained macro is the LATER duplicate
+    // (base idx2) while the EARLIER duplicate (base idx0) is the macro co-moved
+    // with the `fn` that textually uses it; greedy retention of idx0 inflates
+    // the moved fn's retained rank (1 vs the head `mod` root rank {0}) and
+    // falsely rejects a valid move. When the greedy failure is a macro-rank
+    // violation and ambiguous duplicate macro groups exist with
+    // `0 < R < K` head slots, enumerate deterministic retention subsets and
+    // re-run the full gate pipeline per candidate; adopt the first
+    // zero-violation outcome. Otherwise keep the default greedy report.
+    if macro_rank_violation_present(&greedy.violations) {
+        let groups = duplicate_macro_rule_groups(&base_items, &head.kept_items);
+        if !groups.is_empty() {
+            for candidate in enumerate_macro_retention_candidates(&groups) {
+                let report = run_move_match_pipeline(
+                    &source_path,
+                    &base_items,
+                    &head_items,
+                    &head,
+                    &added_map,
+                    tree_set.as_ref(),
+                    reach.as_ref(),
+                    target_roots,
+                    &head_flags,
+                    Some(&candidate),
+                );
+                if report.ok {
+                    return report;
+                }
+            }
+        }
+    }
+
+    greedy
+}
+
+/// Run the complete 1:1 matching + gate pipeline for one fixed macro
+/// retention choice. `retention = None` selects the greedy first-fit matching
+/// (the default); `Some(candidate)` forces the enumerated retention subset
+/// for ambiguous token-identical `macro_rules!` groups (Codex High R10 P1-1).
+/// Every run uses fresh violation/flag/accumulator state so candidate
+/// evaluations cannot contaminate each other or the greedy fallback.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+fn run_move_match_pipeline<'a>(
+    source_path: &str,
+    base_items: &[ParsedItem],
+    head_items: &[ParsedItem],
+    head: &HeadCollection,
+    added_map: &'a [AddedFile<'a>],
+    tree_set: Option<&BTreeSet<String>>,
+    reach: Option<&Reachability>,
+    target_roots: Option<&BTreeSet<String>>,
+    seed_flags: &[MoveFlag],
+    retention: Option<&MacroRetentionCandidate>,
+) -> MoveCheckReport {
+    let mut violations: Vec<MoveViolation> = Vec::new();
+    let mut flags: Vec<MoveFlag> = seed_flags.to_vec();
+
+    let (base_remaining, matched_head_mod_slots) = match_head_against_base(
+        base_items,
         &head.kept_items,
         &head.use_tokens,
         &head.mod_decls,
         &mut flags,
         &mut violations,
+        retention,
     );
-    let added_body_items = flatten_added_items(&added_map, &mut flags);
+    let added_body_items = flatten_added_items(added_map, &mut flags);
 
     // R5 P1-8: for every base top-level item index, count the RETAINED
     // (head-kept, 1:1 matched) top-level `macro_rules!` definitions preceding
@@ -1814,7 +2001,7 @@ pub fn verify_pure_move_with_context(
         base_remaining.iter().map(|item| item.top_index).collect();
     let mut base_retained_before: BTreeMap<usize, usize> = BTreeMap::new();
     let mut retained_macro_count = 0usize;
-    for item in &base_items {
+    for item in base_items {
         base_retained_before.insert(item.top_index, retained_macro_count);
         if matches!(
             &item.kind,
@@ -1828,22 +2015,6 @@ pub fn verify_pure_move_with_context(
         }
     }
 
-    // R4 P1-5/P1-6: compute dual reachability and root-rank propagation from
-    // the head tree BEFORE matching so the moved-body rank and unconditional
-    // gates can consult it.
-    let tree_set: Option<BTreeSet<String>> =
-        head_rust_paths.map(|paths| paths.iter().cloned().collect());
-    let reach = tree_set.as_ref().map(|tree| {
-        compute_reachable_rust_files(
-            &source_path,
-            &head_items,
-            &head.mod_decls,
-            &added_map,
-            tree,
-            target_roots,
-        )
-    });
-
     let mut claimed_targets: BTreeSet<String> = BTreeSet::new();
     let mut claimed_head_mod_slots: BTreeSet<usize> = BTreeSet::new();
     let mut inline_claims: Vec<InlineClaim> = Vec::new();
@@ -1855,34 +2026,34 @@ pub fn verify_pure_move_with_context(
             inline_claims: &mut inline_claims,
             flags: &mut flags,
             violations: &mut violations,
-            source_path: &source_path,
+            source_path,
             target_roots,
             rank_pairs: &mut rank_pairs,
             base_retained_before: &base_retained_before,
         };
         match_removed_base_items(
-            &source_path,
+            source_path,
             &base_remaining,
             &head.mod_decls,
-            &added_map,
+            added_map,
             &added_body_items,
             &mut accum,
         )
     };
     let moved_items = outcome.moved_items;
 
-    violations.extend(added_inner_attr_violations(&added_map, &claimed_targets));
+    violations.extend(added_inner_attr_violations(added_map, &claimed_targets));
 
     // R4 P1-6 + R5 P1-8: macro-boundary rank preservation for ordinary moved
     // bodies and retained-macro containment for co-moved groups.
-    violations.extend(check_moved_body_macro_ranks(&rank_pairs, reach.as_ref()));
+    violations.extend(check_moved_body_macro_ranks(&rank_pairs, reach));
 
     // R4 P1-5: unconditional base items must land in unconditionally reachable
     // files; unconditional extracted inline modules likewise.
     violations.extend(check_unconditional_reachability(
         &rank_pairs,
         &inline_claims,
-        reach.as_ref(),
+        reach,
     ));
 
     // R5 P1-5: every moved item/inline module needs at least one live route
@@ -1890,20 +2061,20 @@ pub fn verify_pure_move_with_context(
     violations.extend(check_cfg_route_compatibility(
         &rank_pairs,
         &inline_claims,
-        reach.as_ref(),
+        reach,
     ));
 
     // Codex High R3 P1-5/P1-8 + R4 P2-1/P1-5 + R5 P1-7/P2-5: with the head
     // tree available, run declaration-scoped ambiguity, reachability,
-    // distinct-route, and the new-mod-activates pre-existing-file gates.
-    if let (Some(tree), Some(reach)) = (tree_set.as_ref(), reach.as_ref()) {
+    // distinct-route, and the new-mod-activates-pre-existing-file gates.
+    if let (Some(tree), Some(reach)) = (tree_set, reach) {
         violations.extend(head_tree_gate_violations(
-            &source_path,
-            &head_items,
+            source_path,
+            head_items,
             &head.mod_decls,
             &matched_head_mod_slots,
             &claimed_head_mod_slots,
-            &added_map,
+            added_map,
             &added_body_items,
             &outcome.matched_added,
             &claimed_targets,
@@ -1919,6 +2090,191 @@ pub fn verify_pure_move_with_context(
         flags,
         moved_items,
     }
+}
+
+/// A deterministic retention choice for one evaluation of the P1-1 search.
+/// `forced_retained` lists base top-level indices of duplicate
+/// `macro_rules!` groups that THIS candidate pairs with head kept slots (the
+/// macro stays in the head source); `forced_removed` lists the sibling indices
+/// that must instead remain in `base_remaining` and be matched into added
+/// files. Indices outside these sets use the ordinary greedy first-fit.
+#[derive(Debug, Clone, Default)]
+struct MacroRetentionCandidate {
+    forced_retained: BTreeSet<usize>,
+    forced_removed: BTreeSet<usize>,
+}
+
+/// One token-identical group of top-level `macro_rules!` definitions in the
+/// base source with `K` members and `R` matching head kept slots
+/// (`0 < R < K`), i.e. the ambiguous shape the P1-1 subset search resolves.
+#[derive(Debug, Clone)]
+struct DuplicateMacroGroup {
+    /// Base top-level indices of the identical definitions, in source order.
+    base_indices: Vec<usize>,
+    /// Number of head kept token slots carrying the same macro token vector.
+    head_slots: usize,
+}
+
+/// Collect the ambiguous duplicate `macro_rules!` groups that can make the
+/// greedy first-fit retention choose the wrong identical definition.
+fn duplicate_macro_rule_groups(
+    base_items: &[ParsedItem],
+    head_kept: &[Vec<String>],
+) -> Vec<DuplicateMacroGroup> {
+    // Token vector -> base top indices of top-level macro_rules definitions.
+    let mut groups: BTreeMap<Vec<String>, Vec<usize>> = BTreeMap::new();
+    for item in base_items {
+        if matches!(
+            &item.kind,
+            ItemKind::MovedBody {
+                is_macro_rules: true,
+                ..
+            }
+        ) {
+            groups
+                .entry(item.raw_tokens.clone())
+                .or_default()
+                .push(item.top_index);
+        }
+    }
+    let mut result = Vec::new();
+    for (tokens, base_indices) in groups {
+        let k = base_indices.len();
+        if k < 2 {
+            continue;
+        }
+        let r = head_kept.iter().filter(|tok| *tok == &tokens).count();
+        if r > 0 && r < k {
+            result.push(DuplicateMacroGroup {
+                base_indices,
+                head_slots: r,
+            });
+        }
+    }
+    // Deterministic order: earliest base index first.
+    result.sort_by_key(|g| g.base_indices.first().copied().unwrap_or(usize::MAX));
+    result
+}
+
+/// Maximum number of retention combinations evaluated across all ambiguous
+/// groups (the cartesian product is capped to keep pathological fixtures
+/// bounded; real moves have one or two duplicate groups).
+const MACRO_RETENTION_CANDIDATE_CAP: usize = 64;
+
+/// Enumerate deterministic alternative retention subsets for the ambiguous
+/// groups. For each group the greedy choice is the first `R` base indices
+/// (first-fit in source order); the enumeration yields every `R`-of-`K`
+/// combination in lexicographic order and the cartesian product across groups,
+/// skipping the all-greedy tuple (already evaluated as the greedy pass). The
+/// total number of emitted candidates is capped at
+/// [`MACRO_RETENTION_CANDIDATE_CAP`].
+fn enumerate_macro_retention_candidates(
+    groups: &[DuplicateMacroGroup],
+) -> Vec<MacroRetentionCandidate> {
+    // Per-group lexicographic list of R-of-K index combinations; combo 0 is
+    // the greedy first-R prefix that `match_head_against_base` produces.
+    let mut group_combos: Vec<Vec<BTreeSet<usize>>> = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut combos = Vec::new();
+        for index_combo in index_combinations(group.base_indices.len(), group.head_slots) {
+            let retained: BTreeSet<usize> = index_combo
+                .into_iter()
+                .map(|bit| group.base_indices[bit])
+                .collect();
+            combos.push(retained);
+            // Defensive bound for pathological duplicate counts; the search is
+            // best-effort and the total candidate count is capped below.
+            if combos.len() >= 128 {
+                break;
+            }
+        }
+        group_combos.push(combos);
+    }
+
+    let mut candidates = Vec::new();
+    let mut tuple = vec![0usize; groups.len()];
+    loop {
+        let mut candidate = MacroRetentionCandidate::default();
+        let mut is_all_greedy = true;
+        for (g_idx, choice_idx) in tuple.iter().enumerate() {
+            let group = &groups[g_idx];
+            let retained = &group_combos[g_idx][*choice_idx];
+            if *choice_idx != 0 {
+                is_all_greedy = false;
+            }
+            for idx in &group.base_indices {
+                if retained.contains(idx) {
+                    candidate.forced_retained.insert(*idx);
+                } else {
+                    candidate.forced_removed.insert(*idx);
+                }
+            }
+        }
+        if !is_all_greedy {
+            candidates.push(candidate);
+            if candidates.len() >= MACRO_RETENTION_CANDIDATE_CAP {
+                return candidates;
+            }
+        }
+        // Mixed-radix advance: the last group varies fastest.
+        let mut carry = true;
+        for g_idx in (0..groups.len()).rev() {
+            if carry {
+                tuple[g_idx] += 1;
+                if tuple[g_idx] < group_combos[g_idx].len() {
+                    carry = false;
+                } else {
+                    tuple[g_idx] = 0;
+                }
+            }
+        }
+        if carry {
+            break;
+        }
+    }
+    candidates
+}
+
+/// All lexicographic `r`-element index combinations of `0..k`; the first
+/// combo is the greedy prefix `[0, .., r-1]`.
+fn index_combinations(k: usize, r: usize) -> Vec<Vec<usize>> {
+    fn recurse(
+        start: usize,
+        k: usize,
+        r: usize,
+        current: &mut Vec<usize>,
+        out: &mut Vec<Vec<usize>>,
+    ) {
+        if current.len() == r {
+            out.push(current.clone());
+            return;
+        }
+        let need = r - current.len();
+        // `i` must leave enough larger indices for the remaining slots.
+        for i in start..=k - need {
+            current.push(i);
+            recurse(i + 1, k, r, current, out);
+            current.pop();
+        }
+    }
+    let mut out = Vec::new();
+    if r > k {
+        return out;
+    }
+    let mut current = Vec::with_capacity(r);
+    recurse(0, k, r, &mut current, &mut out);
+    out
+}
+
+/// True when the greedy report contains a macro-boundary/rank gate violation —
+/// the only class the retention-subset search can repair.
+fn macro_rank_violation_present(violations: &[MoveViolation]) -> bool {
+    violations.iter().any(|v| {
+        v.message.contains("macro_rules!")
+            || v.message.contains("macro boundary")
+            || v.message.contains("retained rank")
+            || v.message.contains("rank(s)")
+    })
 }
 
 /// P1-6 policy: a non-doc file-level inner attribute on an added file is
@@ -3675,6 +4031,7 @@ fn match_head_against_base<'a>(
     head_mod_decls: &[HeadModDecl],
     flags: &mut Vec<MoveFlag>,
     violations: &mut Vec<MoveViolation>,
+    retention: Option<&MacroRetentionCandidate>,
 ) -> (Vec<&'a ParsedItem>, BTreeSet<usize>) {
     let mut base_remaining = Vec::new();
     let mut used_head = vec![false; head_kept.len()];
@@ -3685,10 +4042,37 @@ fn match_head_against_base<'a>(
     // R4 P1-5: indices of head mod slots consumed by a base HeaderModDecl.
     let mut matched_head_mod_slots: BTreeSet<usize> = BTreeSet::new();
     for b_item in base_items {
-        if let Some(pos) = head_kept
-            .iter()
-            .enumerate()
-            .position(|(i, tok)| !used_head[i] && tok == &b_item.raw_tokens)
+        // Codex High R10 P1-1: for duplicate token-identical `macro_rules!`
+        // groups under a retention candidate, force WHICH sibling consumes the
+        // single head slot. `Some(true)` forces this index to be retained in
+        // the head (consume a token-equal slot; if none is free the candidate
+        // is infeasible and falls through to a rejecting outcome);
+        // `Some(false)` forces this sibling to move into an added file (never
+        // consume a head slot even if a token-equal one is free); `None`
+        // (greedy pass or an uncontrolled item) keeps the first-fit match.
+        let forced_retain: Option<bool> = match retention {
+            None => None,
+            Some(choice) => {
+                if choice.forced_retained.contains(&b_item.top_index) {
+                    Some(true)
+                } else if choice.forced_removed.contains(&b_item.top_index) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+        };
+        let try_head_slot = match forced_retain {
+            Some(false) => false,
+            // `None` = ordinary greedy first-fit; `Some(true)` = forced
+            // retention, which still needs a free token-equal head slot.
+            _ => true,
+        };
+        if try_head_slot
+            && let Some(pos) = head_kept
+                .iter()
+                .enumerate()
+                .position(|(i, tok)| !used_head[i] && tok == &b_item.raw_tokens)
         {
             used_head[pos] = true;
             continue;
@@ -6209,5 +6593,276 @@ mod r9_move_check_unit_tests {
                 "ordinary nested payload yields no atoms: {src}: {atoms:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod r10_move_check_unit_tests {
+    //! Codex High R10 (PR #409, R9 review) unit tests for the exact
+    //! retention-subset search over token-identical duplicate
+    //! `macro_rules!` groups (P1-1) and the recursive `cfg_attr` gate
+    //! classifier that distinguishes real cfg payloads from ordinary
+    //! lint/derive wrappers (P1-2).
+    use super::*;
+
+    /// The byte-identical duplicate macro fragment used in every copy of the
+    /// P1-1 fixture so token-vector equality is exact.
+    const R10_DUP_MACRO: &str = "macro_rules! r10_p1_1_m {\n    () => { 1 };\n}\n";
+
+    /// Run the full context-aware verifier with an explicit head tree and no
+    /// target roots (standard Cargo spelling rules), mirroring the integration
+    /// `r5_ctx` helper but callable from the in-crate unit module.
+    fn r10_ctx(
+        source: &str,
+        base: &str,
+        head: &str,
+        added: &[(&str, &str)],
+        tree: &[&str],
+    ) -> MoveCheckReport {
+        let tree_paths: Vec<String> = tree.iter().map(ToString::to_string).collect();
+        verify_pure_move_with_context(source, base, head, added, Some(&tree_paths), None)
+    }
+
+    /// Parse one fixture file and return its top-level item attributes.
+    fn r10_attrs_of(src: &str) -> Vec<Attribute> {
+        let file = syn::parse_file(src).expect("parse r10 fixture file");
+        let Some(item) = file.items.into_iter().next() else {
+            panic!("r10 fixture has one item");
+        };
+        match item {
+            Item::Fn(item) => item.attrs,
+            Item::Mod(item) => item.attrs,
+            Item::Struct(item) => item.attrs,
+            Item::Use(item) => item.attrs,
+            Item::Macro(item) => item.attrs,
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn r10_p1_1_duplicate_macro_later_retention_subset_accepted() {
+        // Exact Codex High R9 P1-1 case. Base `src/lib.rs` top indices:
+        //   0 = first identical `m`
+        //   1 = `pub fn f` that textually invokes `m!()`
+        //   2 = second identical `m`
+        // Head `src/lib.rs` keeps `mod moved;` (root rank 0), the LATER
+        // duplicate `m` (semantically the retained sibling), and a
+        // `pub use moved::f;` re-export. The added `src/moved.rs` carries the
+        // EARLIER duplicate `m` followed by `f`.
+        //
+        // The greedy first-fit pairs the single head macro slot with base
+        // idx0, so the moved `f` gets base_retained_rank 1 while the head
+        // `mod moved` root rank is {0} -> false rejection. The R-of-K subset
+        // search enumerates retention of base idx2 and re-runs the pipeline;
+        // that candidate preserves `1 + 0 == 1` structure with retained rank
+        // 0 and must be accepted.
+        let base = format!(
+            "{R10_DUP_MACRO}\npub fn r10_p1_1_f() -> u32 {{\n    r10_p1_1_m!();\n    2\n}}\n\n{R10_DUP_MACRO}"
+        );
+        let head = format!("mod moved;\n\n{R10_DUP_MACRO}\npub use moved::r10_p1_1_f as f;\n");
+        // NOTE: the re-export aliases the moved function to the public name
+        // `f`; the moved fn keeps its original name `r10_p1_1_f` so the
+        // verbatim token match is exact.
+        let moved = format!(
+            "{R10_DUP_MACRO}\npub fn r10_p1_1_f() -> u32 {{\n    r10_p1_1_m!();\n    2\n}}\n"
+        );
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", moved.as_str())];
+
+        let report = r10_ctx("src/lib.rs", &base, &head, &added, &tree);
+        assert!(
+            report.ok,
+            "the later-retention subset must rescue the Codex duplicate-macro \
+             move: violations = {:#?}",
+            report.violations
+        );
+        assert_eq!(
+            report.moved_items, 2,
+            "the earlier macro and f are the two moved items: {report:?}"
+        );
+    }
+
+    #[test]
+    fn r10_p1_1_duplicate_macro_reversed_order_still_rejected() {
+        // Negative control for the subset search: identical base/head as the
+        // positive case, but inside `src/moved.rs` the `fn f` is placed BEFORE
+        // the co-moved duplicate macro. No retention subset can preserve the
+        // relative macro boundary order: under greedy retention of idx0 the
+        // retained-rank containment fails (rank 1 vs root {0}); under the
+        // alternative retention of idx2 the co-moved group's rank delta is not
+        // constant (f shifts by -1 while the macro shifts by 0). The report
+        // must remain a rejection.
+        let base = format!(
+            "{R10_DUP_MACRO}\npub fn r10_p1_1_f() -> u32 {{\n    r10_p1_1_m!();\n    2\n}}\n\n{R10_DUP_MACRO}"
+        );
+        let head = format!("mod moved;\n\n{R10_DUP_MACRO}\npub use moved::r10_p1_1_f as f;\n");
+        let moved_reversed = format!(
+            "pub fn r10_p1_1_f() -> u32 {{\n    r10_p1_1_m!();\n    2\n}}\n\n{R10_DUP_MACRO}"
+        );
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", moved_reversed.as_str())];
+
+        let report = r10_ctx("src/lib.rs", &base, &head, &added, &tree);
+        assert!(
+            !report.ok,
+            "reversing f before the co-moved macro must stay rejected even \
+             after the retention-subset search: {report:?}"
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.message.contains("macro_rules!")
+                    || v.message.contains("macro boundary")
+                    || v.message.contains("retained rank")
+                    || v.message.contains("rank")),
+            "the rejection must be a macro-rank boundary violation: {:#?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn r10_p1_1_duplicate_macros_multiset_chain_unit_accepted() {
+        // Unit-level reproduction of the R9 P1-5 `1 + 1 + 0 = 2` chain
+        // (integration counterpart: static_checks.rs
+        // `r9_p1_5_duplicate_identical_macros_multiset_chain_accepted`).
+        // Greedy first-fit retention of the FIRST base macro is the correct
+        // choice here and the fast path must still accept the chain; the new
+        // search machinery must not perturb the historical outcome.
+        let base = r"macro_rules! r10_p1_1_chain_m {
+    () => { 1 };
+}
+
+macro_rules! r10_p1_1_chain_m {
+    () => { 1 };
+}
+
+fn r10_p1_1_chain_f() -> u32 {
+    r10_p1_1_chain_m!();
+    2
+}
+";
+        let head = "macro_rules! r10_p1_1_chain_m {\n    () => { 1 };\n}\n\n\
+                    mod r10_p1_1_outer;\n";
+        let outer_src = r"macro_rules! r10_p1_1_chain_m {
+    () => { 1 };
+}
+
+mod r10_p1_1_child;
+";
+        let child_src = r"fn r10_p1_1_chain_f() -> u32 {
+    r10_p1_1_chain_m!();
+    2
+}
+";
+        let tree = [
+            "crates/demo/src/lib.rs",
+            "crates/demo/src/r10_p1_1_outer.rs",
+            "crates/demo/src/r10_p1_1_outer/r10_p1_1_child.rs",
+        ];
+        let added = [
+            ("crates/demo/src/r10_p1_1_outer.rs", outer_src),
+            (
+                "crates/demo/src/r10_p1_1_outer/r10_p1_1_child.rs",
+                child_src,
+            ),
+        ];
+
+        let report = r10_ctx("crates/demo/src/lib.rs", base, head, &added, &tree);
+        assert!(
+            report.ok,
+            "the 1+1+0=2 multiset chain must remain accepted at unit level: \
+             {:#?}",
+            report.violations
+        );
+        assert_eq!(
+            report.moved_items, 2,
+            "second macro and f moved: {report:?}"
+        );
+    }
+
+    #[test]
+    fn r10_p1_2_ordinary_only_nested_cfg_attr_mod_accepted() {
+        // Exact Codex High R9 P1-2 positive shape: the head module edge is
+        // wrapped in a nested `cfg_attr` chain whose innermost payload is an
+        // ORDINARY lint attribute (`allow(dead_code)`). The chain introduces
+        // no configuration gate, so the edge is unconditionally reachable and
+        // the unconditional `fn f` moved verbatim into `src/moved.rs` must be
+        // accepted. The old naive classifier treated every `cfg_attr` as a
+        // gate and falsely rejected this move.
+        let base = "fn r10_p1_2_f() -> u32 {\n    7\n}\n";
+        let head = "#[cfg_attr(unix, cfg_attr(debug_assertions, allow(dead_code)))]\n\
+                    mod moved;\n";
+        let moved = "fn r10_p1_2_f() -> u32 {\n    7\n}\n";
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", moved)];
+
+        let report = r10_ctx("src/lib.rs", base, head, &added, &tree);
+        assert!(
+            report.ok,
+            "ordinary-only nested cfg_attr wrapper must not gate the move: \
+             {:#?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn r10_p1_2_nested_cfg_payload_gates_route_rejected() {
+        // Negative counterpart: the same chain but the innermost payload is a
+        // real `cfg(feature = "x")` gate. The head route to `src/moved.rs` is
+        // then conditional while the moved `fn` itself is unconditional with
+        // empty cfg atoms; the unconditional-reachability and/or cfg-route
+        // compatibility gate must reject the move.
+        let base = "fn r10_p1_2_f() -> u32 {\n    7\n}\n";
+        let head = "#[cfg_attr(unix, cfg_attr(debug_assertions, cfg(feature = \"x\")))]\n\
+                    mod moved;\n";
+        let moved = "fn r10_p1_2_f() -> u32 {\n    7\n}\n";
+        let tree = ["src/lib.rs", "src/moved.rs"];
+        let added = [("src/moved.rs", moved)];
+
+        let report = r10_ctx("src/lib.rs", base, head, &added, &tree);
+        assert!(
+            !report.ok,
+            "a real nested cfg payload must keep the route gated and reject \
+             the unconditional move: {report:?}"
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.message.contains("cfg") || v.message.contains("conditional")),
+            "the rejection must come from a cfg/reachability gate: {:#?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn r10_p1_2_recursive_classifier_truth_table() {
+        // Direct unit coverage of the recursive classifier used to build the
+        // unconditional-reachability set.
+        assert!(has_any_cfg_attr(&r10_attrs_of("#[cfg(unix)]\nfn x() {}\n")));
+        assert!(has_any_cfg_attr(&r10_attrs_of(
+            "#[cfg_attr(unix, cfg(windows))]\nfn x() {}\n"
+        )));
+        assert!(has_any_cfg_attr(&r10_attrs_of(
+            "#[cfg_attr(unix, cfg_attr(debug_assertions, cfg(feature = \"x\")))]\n\
+             mod moved;\n"
+        )));
+        // Ordinary single payloads are not gates.
+        assert!(!has_any_cfg_attr(&r10_attrs_of(
+            "#[cfg_attr(unix, allow(dead_code))]\nfn x() {}\n"
+        )));
+        assert!(!has_any_cfg_attr(&r10_attrs_of(
+            "#[cfg_attr(feature = \"x\", derive(Debug))]\nstruct X;\n"
+        )));
+        // Ordinary-only nested chain is not a gate (the P1-2 core fix).
+        assert!(!has_any_cfg_attr(&r10_attrs_of(
+            "#[cfg_attr(unix, cfg_attr(debug_assertions, allow(dead_code)))]\n\
+             mod moved;\n"
+        )));
+        // A plain non-cfg attribute is not a gate.
+        assert!(!has_any_cfg_attr(&r10_attrs_of(
+            "#[allow(dead_code)]\nfn x() {}\n"
+        )));
     }
 }

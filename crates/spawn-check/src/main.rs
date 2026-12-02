@@ -695,16 +695,23 @@ fn seed_audit_test_state(
 /// (R4 P2-5; R5 P2-2/P2-3 rewrite).
 ///
 /// The walk is AST-driven and absolute-keyed:
-/// 1. files carrying inner `#![cfg(test)]` are test-tree seeds (under both
-///    force modes);
-/// 2. phase 1 seeds every cumulative-gated out-of-line edge found by scanning
+/// 1. phase 1a seeds every cumulative-gated out-of-line edge found by scanning
 ///    PRODUCTION-reached files under only the force mode(s) the production BFS
 ///    actually reached (including predicates accumulated through nested inline
-///    blocks), then closes the test tree over ALL outgoing edges;
+///    blocks), then drains the test queue over ALL outgoing edges;
+/// 2. phase 1b handles files carrying an inner `#![cfg(test)]` marker: a file
+///    already in the test tree (e.g. an explicit-`#[path]` loader entered via
+///    a gated edge under its correct `target_force`) is skipped so its wrong
+///    alternate force state is never scanned; a production-reached marker
+///    file is seeded only under its recorded force mode(s); an unreached
+///    marker orphan is deferred to phase 2;
 /// 3. phase 2 handles true orphans (parsed files absent from both the
-///    production reachability set and the phase-1 closure) with the R5
-///    default `force=false` scan, honoring an incoming explicit-`#[path]`
-///    force from another orphan, and closes again;
+///    production reachability set and the phase-1 closure): inner-test orphan
+///    KEYS are seeded themselves under exactly one force mode (an incoming
+///    explicit-`#[path]` force wins, otherwise the R5 default
+///    `force=false` stem/`mod.rs` scan), and gated edges declared by orphan
+///    files seed their targets with the edge's own force; the queue is then
+///    drained again;
 /// 4. production reachability is computed from the audited crate roots
 ///    (`<root>/lib.rs`/`main.rs` and `bin/...` targets) over non-test edges;
 ///    a file is excluded ONLY when it is in the test tree and NOT
@@ -811,40 +818,20 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
             .insert(*force);
     }
 
-    // Test-tree seeding is split into two phases (Codex High R9 P2-2).
+    // Test-tree seeding is split into phase 1a/1b and phase 2 (Codex High
+    // R9 P2-2; Codex High R10 P2-1 restructure).
     //
-    // Phase 1 covers every file the PRODUCTION BFS reached (under the exact
-    // force mode(s) recorded in `reached_forces_for_file`) plus files carrying
-    // an inner `#![cfg(test)]` marker (seeded under both modes, since their
-    // loading context is not represented by a single edge). Gated edges are
-    // seeded ONLY from those reached states; the queue is then drained to
-    // completion so a gated explicit-`#[path]` loader such as
-    // `#[cfg(test)] #[path = "custom/loader.rs"] mod loader;` enters the tree
-    // as `(loader, target_force=true)` and expands its own pathless children
-    // under the parent-directory rule ONLY — never via the wrong
-    // `force=false` stem scan that would falsely exclude an unrelated
-    // `custom/loader/helper.rs` production file.
+    // Phase 1a seeds CUMULATIVE-GATED EDGE TARGETS only from the exact force
+    // mode(s) the PRODUCTION BFS recorded in `reached_forces_for_file`, then
+    // drains the queue to completion. A gated explicit-`#[path]` loader such
+    // as `#[cfg(test)] #[path = "custom/loader.rs"] mod loader;` enters the
+    // tree as `(loader, target_force=true)` and expands its own pathless
+    // children under the parent-directory rule ONLY — never via the wrong
+    // `force=false` stem scan that would resolve `mod helper;` to an
+    // unrelated `custom/loader/helper.rs` decoy.
     let mut test_tree: BTreeSet<String> = BTreeSet::new();
     let mut test_queued: BTreeSet<(String, bool)> = BTreeSet::new();
     let mut test_queue: VecDeque<(String, bool)> = VecDeque::new();
-    for (key, file) in &parsed {
-        if file_has_inner_cfg_test(file) {
-            seed_audit_test_state(
-                &mut test_tree,
-                &mut test_queued,
-                &mut test_queue,
-                key.clone(),
-                false,
-            );
-            seed_audit_test_state(
-                &mut test_tree,
-                &mut test_queued,
-                &mut test_queue,
-                key.clone(),
-                true,
-            );
-        }
-    }
     for (key, modes) in &reached_forces_for_file {
         for force in modes.iter().copied() {
             for edge in collect_audit_state_edges(key, force, &parsed, &root_for) {
@@ -869,14 +856,59 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         &collected,
     );
 
+    // Phase 1b handles files that themselves carry a file-level inner
+    // `#![cfg(test)]` marker. The R9 code seeded EVERY such file under BOTH
+    // force modes before edge expansion; that double seed is the R10 P2-1
+    // hole: an inner-test explicit loader already entered the tree through
+    // phase 1a as `(loader, true)`, and the extra `(loader, false)` state
+    // ran the stem resolution and falsely excluded the
+    // `custom/loader/helper.rs` decoy. The corrected rules:
+    //   * already in the test tree (e.g. reached via a gated edge under the
+    //     correct force) -> skip entirely, never add the alternate mode;
+    //   * production-reached under recorded mode(s) -> seed the KEY only
+    //     under those exact modes;
+    //   * unreached inner-test orphan -> defer to phase 2, which honors an
+    //     incoming explicit `#[path]` force before the default `force=false`.
+    for (key, file) in &parsed {
+        if !file_has_inner_cfg_test(file) {
+            continue;
+        }
+        if test_tree.contains(key) {
+            continue;
+        }
+        if let Some(modes) = reached_forces_for_file.get(key) {
+            for force in modes.iter().copied() {
+                seed_audit_test_state(
+                    &mut test_tree,
+                    &mut test_queued,
+                    &mut test_queue,
+                    key.clone(),
+                    force,
+                );
+            }
+        }
+    }
+    drain_audit_test_queue(
+        &mut test_tree,
+        &mut test_queued,
+        &mut test_queue,
+        &parsed,
+        &root_for,
+        &collected,
+    );
+
     // Phase 2 covers TRUE orphans: parsed files that neither the production
-    // BFS nor the phase-1 test closure reached. The R5 default seed scan
-    // (`force=false`, stem/`mod.rs` resolution) is preserved for them, but an
-    // orphan file that is itself the target of an incoming explicit
-    // `#[path]` edge from another orphan must be scanned under that incoming
-    // force-parent mode so its pathless children resolve against its parent
-    // directory. Only orphan files with no incoming unreached edge get the
-    // default `force=false` scan.
+    // BFS nor the phase-1 test closure reached. Two seed kinds are handled:
+    //   (a) orphan KEYS carrying a file-level inner `#![cfg(test)]` marker
+    //       (deferred from phase 1b) are seeded themselves under EXACTLY ONE
+    //       force mode -- an incoming explicit `#[path]` edge forces
+    //       parent-directory expansion (`true`); otherwise the R5 default
+    //       `force=false` stem/`mod.rs` scan applies. They must never be
+    //       seeded under both modes (the R10 P2-1 decoy hole);
+    //   (b) gated edges declared by orphan files (e.g. an outer
+    //       `#[cfg(test)] mod helper;` on an otherwise unmarked orphan root)
+    //       seed their targets under the edge's own `target_force`, preserving
+    //       the R9 phase-2 incoming-force behavior.
     let phase2: BTreeSet<String> = parsed
         .keys()
         .filter(|key| !prod_reachable.contains(*key) && !test_tree.contains(*key))
@@ -897,6 +929,30 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
             }
         }
     }
+    // (a) Inner-`#![cfg(test)]` orphan keys enter the test tree as their own
+    // seed state under a single resolved force mode.
+    for key in &phase2 {
+        let Some(file) = parsed.get(key) else {
+            continue;
+        };
+        if !file_has_inner_cfg_test(file) {
+            continue;
+        }
+        let seed_modes: Vec<bool> = match incoming_explicit.get(key) {
+            Some(modes) => modes.iter().copied().collect(),
+            None => vec![false],
+        };
+        for force in seed_modes {
+            seed_audit_test_state(
+                &mut test_tree,
+                &mut test_queued,
+                &mut test_queue,
+                key.clone(),
+                force,
+            );
+        }
+    }
+    // (b) Gated edges from orphan files seed their edge targets.
     for key in &phase2 {
         let seed_modes: Vec<bool> = match incoming_explicit.get(key) {
             Some(modes) => modes.iter().copied().collect(),
@@ -2578,6 +2634,145 @@ mod r9_main_tests {
             !excluded.contains(&orphan_root_key),
             "the orphan root file itself is not a test seed (only its gated \
              edge targets are): {excluded:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod r10_main_tests {
+    //! Codex High R10 P2-1 bin-local regression: a loader file that carries a
+    //! FILE-LEVEL inner `#![cfg(test)]` marker AND is reached through a
+    //! `#[cfg(test)] #[path = "custom/loader.rs"] mod loader;` edge must enter
+    //! the test tree only as `(loader, force_parent=true)` (phase 1a gated
+    //! edge seed + drain). The phase-1b double seed under `force=false` used
+    //! to also expand the loader's pathless `mod helper;` via the stem
+    //! directory `custom/loader/`, falsely excluding the unrelated host-IO
+    //! decoy `custom/loader/helper.rs`. A standalone inner-test orphan must
+    //! still be seeded (phase 2 key seed under the default force mode) and
+    //! excluded.
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static R10_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct R10MainTempDir {
+        path: PathBuf,
+    }
+
+    impl R10MainTempDir {
+        fn new(label: &str) -> Self {
+            let seq = R10_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pr409-r10-main-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create r10 main scratch dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for R10MainTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn excluded_keys(root: &Path) -> BTreeSet<String> {
+        let mut files = Vec::new();
+        collect_rust_files_strict(root, &mut files).expect("strict collect");
+        let roots = vec![root.to_path_buf()];
+        cfg_test_excluded_paths(&files, &roots)
+    }
+
+    fn abs_key(path: &Path) -> String {
+        audit_abs_key(path)
+    }
+
+    #[test]
+    fn r10_p2_1_inner_cfg_test_loader_single_force_keeps_stem_decoy_and_excludes_orphan() {
+        let tmp = R10MainTempDir::new("inner-loader-single-force");
+        let root = tmp.path().join("ws/src");
+        fs::create_dir_all(root.join("custom/loader")).expect("custom/loader dir");
+
+        // Crate root: the only loader edge is both test-gated and explicit
+        // #[path] (outer attributes on the child mod).
+        fs::write(
+            root.join("lib.rs"),
+            "#[cfg(test)]\n#[path = \"custom/loader.rs\"]\nmod loader;\n",
+        )
+        .expect("lib.rs");
+        // The loader itself carries a FILE-LEVEL inner #![cfg(test)] (the R10
+        // shape that triggered the old both-modes double seed) and declares a
+        // pathless child `mod helper;`.
+        fs::write(
+            root.join("custom/loader.rs"),
+            "#![cfg(test)]\n\nmod helper;\n",
+        )
+        .expect("loader.rs");
+        // Correct force-parent resolution target: custom/helper.rs is the
+        // loader's parent-directory twin and belongs to the test tree.
+        fs::write(
+            root.join("custom/helper.rs"),
+            "pub fn r10_p2_1_real_helper() {}\n",
+        )
+        .expect("custom/helper.rs");
+        // Unrelated production file at the force=false STEM resolution path;
+        // it carries host IO so an end-to-end audit would flag it if wrongly
+        // excluded from the audit set.
+        fs::write(
+            root.join("custom/loader/helper.rs"),
+            "pub fn r10_p2_1_stem_decoy() -> u32 {\n\
+             let _ = std::fs::metadata(\"x\");\n\
+             9\n\
+             }\n",
+        )
+        .expect("custom/loader/helper.rs decoy");
+        // Standalone inner-test orphan with no incoming edge: phase 2 must
+        // seed the key itself under force=false and exclude it.
+        fs::write(
+            root.join("test_orphan.rs"),
+            "#![cfg(test)]\n\nfn r10_p2_1_orphan_test() {\n    assert!(true);\n}\n",
+        )
+        .expect("test_orphan.rs");
+
+        let excluded = excluded_keys(&root);
+        let loader_key = abs_key(&root.join("custom/loader.rs"));
+        let real_helper = abs_key(&root.join("custom/helper.rs"));
+        let stem_decoy = abs_key(&root.join("custom/loader/helper.rs"));
+        let orphan_key = abs_key(&root.join("test_orphan.rs"));
+        let lib_key = abs_key(&root.join("lib.rs"));
+
+        assert!(
+            excluded.contains(&loader_key),
+            "the inner-cfg-test explicit loader is test-tree and excluded: {excluded:?}"
+        );
+        assert!(
+            excluded.contains(&real_helper),
+            "the force-parent twin custom/helper.rs is excluded: {excluded:?}"
+        );
+        assert!(
+            excluded.contains(&orphan_key),
+            "the standalone inner #![cfg(test)] orphan must still be excluded \
+             via phase-2 key seeding: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&stem_decoy),
+            "the stem-dir decoy custom/loader/helper.rs must NOT be excluded \
+             (R10 P2-1 single-force fix): {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&lib_key),
+            "the crate root stays audited: {excluded:?}"
+        );
+        assert_eq!(
+            excluded,
+            BTreeSet::from([loader_key, real_helper, orphan_key]),
+            "exactly the loader, its force-parent test twin, and the \
+             standalone orphan are excluded: {excluded:?}"
         );
     }
 }
