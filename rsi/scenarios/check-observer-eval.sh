@@ -145,6 +145,47 @@
 #     controller exit 2 (Probe R; the probe restores the parent mode in its
 #     own trap). The controller never mutates the parent's permissions.
 #
+# R13 closes the three High R13 P2 findings in this controller:
+#   - P2-1: the session-launcher token probe now also proves the tracked `$!`
+#     is the isolated leader. Each backend probe (setsid/python3/perl) is run
+#     as a DIRECT backgrounded command inside the capture subshell
+#     (`<probe> & _p=$!; wait "$_p"; [ rc=0 ] && printf 'expected:%s\n'
+#     "$_p"`), so the capture carries both `probe-ok:<pid>:<pgid>[:<sid>]`
+#     and `expected:<_p>`. `verify_session_probe_token` requires exactly one
+#     of each and asserts the token leader `<pid> == <exp_pid>` in addition to
+#     `pid == pgid` (and `== sid`), `pid != $$`, and a fresh PGID. A PATH
+#     wrapper running `exec /usr/bin/setsid --fork --wait "$@"` makes the
+#     inner probe report the FORKED child pid while `$!` is the outer waiting
+#     wrapper pid, so the backend is rejected and the chain falls through to
+#     python3/perl; a genuine in-place setsid keeps one PID across
+#     setsid(2)+exec and matches (Probe S1, dash + bash).
+#   - P2-2: the pinned (`SPAWN_EVAL_BIN`) and discovered prebuilt
+#     (`target/debug/spawn-eval`) evaluator path no longer runs the binary in a
+#     foreground `if` with no signal trap. It is launched as a tracked
+#     background child (`pinned_pid=$!`) with INT/TERM forwarding traps armed
+#     BEFORE the launch; `pinned_cancel` recovers the PID in the `&`-to-
+#     assignment window via `$!`, forwards the same signal to the evaluator
+#     PID, bounded-TERM/INT -> ~0.5s grace -> KILL escalation, reaps with
+#     `wait`, and exits 130/143 with zero orphaned evaluator. The 126/127
+#     launch-failure normalization to exit 2 (`failed to execute evaluator`)
+#     is preserved, and the traps are cleared after a normal wait (Probes
+#     T1/T2 for TERM and INT under dash + bash, via a SIG_DFL-resetting
+#     launcher for the async INT disposition).
+#   - P2-3: a new pure-POSIX `has_exec_magic <file>` rejects zero-byte and
+#     non-magic executable files before execution. It requires `[ -s ]`, reads
+#     the first four bytes via an absolute trusted `od` (`/usr/bin/od`,
+#     `/bin/od`, then an absolute PATH-resolved `od`), and accepts ELF
+#     (`7f454c46`), Mach-O/Universal magics in both byte orders, and shebang
+#     scripts whose `#!` is followed by optional spaces/tabs and a CONCRETE
+#     ABSOLUTE interpreter (`#!/...`). It rejects 0-byte files, `# comment`
+#     text, bare `#!`/relative interpreters, `MZ`, and unknown headers. The
+#     gate is enforced inside both `is_exec_file` (covers `SPAWN_EVAL_BIN`)
+#     and `is_in_tree_exec_file` (covers prebuilt discovery and the fallback
+#     build artifact), closing the ENOEXEC -> POSIX empty-script exit-0 hole
+#     that let an empty `spawn-eval` pass without replaying cases. A
+#     `#!/nonexistent/interp` file still passes the magic gate and is mapped
+#     to exit 2 by the 126/127 normalizer (Probes U1..U4).
+#
 # The script NEVER changes the working directory of the caller. It evaluates
 # the tree under test whose checkout is the caller's current working
 # directory; every path is resolved from the physical working directory
@@ -318,6 +359,9 @@ log_err() {
 nl='
 '
 
+# A literal tab character (R13 P2-3 shebang whitespace stripping).
+tab='	'
+
 # True only when `$1` contains a newline anywhere.
 has_newline() {
     case "$1" in
@@ -372,12 +416,105 @@ if ! capture_physical_dir .; then
 fi
 pwd_real=$CAPTURED_DIR
 
-# True only when `$1` is a regular file with the execute bit set. A plain
-# `[ -x "$1" ]` also accepts searchable directories, and a bare command name
-# is resolved through `$PATH`; this helper pins every candidate to a concrete
-# file path.
+# R13 P2-3: true only when `$1` is a non-empty file whose leading bytes are a
+# known executable magic: an ELF/Mach-O/Universal binary, or a `#!` shebang
+# whose interpreter is a CONCRETE ABSOLUTE path (`#!` followed by optional
+# spaces/tabs and then `/`). A zero-byte file or a plain `# comment` text file
+# passes the old `[ -f ] && [ -x ]` test, but when the shell executes it the
+# kernel returns ENOEXEC and POSIX shells then interpret it as an EMPTY shell
+# script and exit 0 — so an empty/corrupt `spawn-eval` could pass the observer
+# gate without replaying a single case. This gate rejects those files BEFORE
+# any exec. A `#!/nonexistent/interp` script still passes (its header is a
+# valid absolute shebang); the later exec fails with 126/127 and is mapped to
+# exit 2 by the launch-status normalizers. The first four bytes are read with
+# an absolute `od` (fixed trusted paths first, then an absolute PATH-resolved
+# `od`); no candidate-controlled relative tool is executed.
+has_exec_magic() {
+    _hem_file=$1
+    # Strictly non-zero size: a 0-byte executable is the ENOEXEC-empty-script
+    # hole and must be rejected here.
+    [ -s "$_hem_file" ] || return 1
+
+    _hem_od=""
+    for _hem_cand in /usr/bin/od /bin/od; do
+        if [ -x "$_hem_cand" ]; then
+            _hem_od=$_hem_cand
+            break
+        fi
+    done
+    if [ -z "$_hem_od" ]; then
+        # Fallback: only accept an ABSOLUTE `od` resolved through PATH so a
+        # candidate-controlled directory on PATH cannot shadow the reader.
+        _hem_res=$(command -v od 2>/dev/null || true)
+        case "$_hem_res" in
+            /*) [ -x "$_hem_res" ] && _hem_od=$_hem_res ;;
+        esac
+    fi
+    [ -n "$_hem_od" ] || return 1
+
+    _hem_bytes=$("$_hem_od" -An -tx1 -N4 -- "$_hem_file" 2>/dev/null) || return 1
+    # Word splitting is intentional: `od -tx1` prints the byte tokens separated
+    # by whitespace. `set --` addresses them positionally; `${n:-}` keeps
+    # `set -u` safe for files shorter than four bytes (e.g. a 3-byte `#!\n`).
+    # shellcheck disable=SC2086
+    set -- $_hem_bytes
+    _hem_magic=${1:-}${2:-}${3:-}${4:-}
+
+    case "$_hem_magic" in
+        # ELF (`\x7fELF`).
+        7f454c46)
+            return 0 ;;
+        # Mach-O / Universal / Fat headers in both byte orders as raw bytes:
+        # little-endian `cf fa ed fe` (MH_MAGIC_64), `ce fa ed fe`
+        # (MH_MAGIC), and big-endian `fe ed fa cf`, `fe ed fa ce`, plus the
+        # fat/universal magics `ca fe ba be` and `be ba fe ca`.
+        cffaedfe | feedfacf | cefaedfe | feedface | cafebabe | bebafeca)
+            return 0 ;;
+        # A shebang begins with `#!` (`23 21`); fall through to the line check.
+        2321*)
+            ;;
+        # Anything else (a 0-byte file is already handled; `# comment` is
+        # `23 20 ..`, as are `MZ` DOS/PE headers, arbitrary text, and unknown
+        # headers) is not executable content this controller may launch.
+        *)
+            return 1 ;;
+    esac
+
+    # Only reached when the first two bytes are `#!`; reading the first line is
+    # safe here because the magic check already proved a text shebang prefix
+    # (never a binary header that happens to start with 0x23 0x21).
+    _hem_line=""
+    IFS= read -r _hem_line < "$_hem_file" 2>/dev/null || true
+    _hem_interp=${_hem_line#\#!}
+    # Strip leading spaces and tabs (the kernel and common shebang forms allow
+    # optional whitespace after `#!`).
+    while [ -n "$_hem_interp" ]; do
+        case "$_hem_interp" in
+            ' '* | "$tab"*)
+                _hem_interp=${_hem_interp#?}
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    # Require a CONCRETE ABSOLUTE interpreter path. This accepts `#!/bin/sh`
+    # wrapper scripts and `#!/nonexistent/interp` exec-failure probes, while
+    # rejecting a bare `#!`, `#!\n`, and a relative interpreter (`#!bin/sh`).
+    case "$_hem_interp" in
+        /*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# True only when `$1` is a regular file with the execute bit set AND its
+# leading bytes pass `has_exec_magic` (R13 P2-3). A plain `[ -x "$1" ]` also
+# accepts searchable directories, and a bare command name is resolved through
+# `$PATH`; this helper pins every candidate to a concrete file path and rejects
+# zero-byte / non-magic ENOEXEC files that POSIX shells would silently run as
+# an empty script exiting 0.
 is_exec_file() {
-    [ -f "$1" ] && [ -x "$1" ]
+    [ -f "$1" ] && [ -x "$1" ] && has_exec_magic "$1"
 }
 
 # R12 P2-1: read the process group ID of `$1` from `/proc/<pid>/stat`. The
@@ -415,17 +552,32 @@ read_proc_pgid() {
     return 1
 }
 
-# R12 P2-1: verify a backend capability token of the form
-# `probe-ok:<pid>:<pgid>` (`$2` = 0, setsid) or
-# `probe-ok:<pid>:<pgid>:<sid>` (`$2` = 1, python3/perl). The token must be
-# the sole captured stdout line, every field a non-empty decimal integer, the
-# probed child must be the leader of the session it created (pid == pgid and,
-# for the three-field form, pid == sid), its PID must differ from this
-# controller's `$$`, and its new PGID must differ from the controller's own
-# PGID held in `_probe_parent_pgid`. Those identities cannot be produced by
-# an `exit 0` shim (no token) or an `exec "$@"` passthrough (the child stays
-# in the controller's group: pid != pgid and pgid == _probe_parent_pgid).
-# Returns 0 on acceptance; sets `_pt_pid`/`_pt_pgid`/`_pt_sid` on success.
+# R12 P2-1 + R13 P2-1: verify a backend capability capture. The capture is
+# produced by running each probe as a DIRECT backgrounded command inside the
+# capture subshell and recording the exact tracked PID:
+#   `_probe_out=$( <backend> <probe> 2>/dev/null & _p=$!; wait "$_p";
+#                    [ rc=0 ] && printf 'expected:%s\n' "$_p" )`
+# It therefore carries exactly two machine-checked lines:
+#   probe-ok:<pid>:<pgid>            (`$2` = 0, setsid)
+#   probe-ok:<pid>:<pgid>:<sid>      (`$2` = 1, python3/perl)
+#   expected:<exp_pid>               (the backgrounded `$!` the real launch
+#                                     will track)
+# The token fields must all be non-empty decimal integers, the probed child
+# must be the leader of the session it created (pid == pgid and, for the
+# three-field form, pid == sid), its PID must differ from this controller's
+# `$$`, and its new PGID must differ from the controller's own PGID held in
+# `_probe_parent_pgid`. R13 P2-1 additionally requires the token leader PID to
+# EQUAL `expected:<exp_pid>`: a forking launcher such as a PATH wrapper running
+# `exec /usr/bin/setsid --fork --wait "$@"` makes the inner probe report the
+# FORKED child's pid (which is its own pgid) while the backgrounded `$!` is
+# the outer `--wait` wrapper PID, so `pid != exp_pid` and the backend is
+# rejected (the chain falls through to python3/perl). A genuine backend calls
+# setsid(2) in the tracked process itself and execs the probe, so the PID is
+# stable across exec and `pid == exp_pid == pgid`. The older identity checks
+# still reject an `exit 0` shim (no token / no expected) and an `exec "$@"`
+# passthrough (the child stays in the controller's group: pid != pgid and
+# pgid == _probe_parent_pgid). Returns 0 on acceptance; sets
+# `_pt_pid`/`_pt_pgid`/`_pt_sid` on success.
 verify_session_probe_token() {
     _vpt_out=$1
     _vpt_have_sid=$2
@@ -433,17 +585,50 @@ verify_session_probe_token() {
     _pt_pgid=""
     _pt_sid=""
 
-    case "$_vpt_out" in
-        probe-ok:*) ;;
-        *) return 1 ;;
-    esac
-    # Command substitution strips trailing newlines; any newline left means
-    # the backend printed more than the single machine-checked token.
-    case "$_vpt_out" in
-        *"$nl"*) return 1 ;;
-    esac
+    # Split the captured stream into the single `probe-ok:` token line and the
+    # single `expected:` tracked-PID line. Command substitution strips the
+    # trailing newline; the internal separator between the two lines remains.
+    _vpt_token=""
+    _vpt_expected=""
+    _vpt_bad=0
+    _vpt_rest_lines=$_vpt_out
+    while [ -n "$_vpt_rest_lines" ]; do
+        case "$_vpt_rest_lines" in
+            *"$nl"*)
+                _vpt_line=${_vpt_rest_lines%%"$nl"*}
+                _vpt_rest_lines=${_vpt_rest_lines#*"$nl"}
+                ;;
+            *)
+                _vpt_line=$_vpt_rest_lines
+                _vpt_rest_lines=""
+                ;;
+        esac
+        case "$_vpt_line" in
+            probe-ok:*)
+                # Exactly one token line is allowed.
+                [ -z "$_vpt_token" ] || _vpt_bad=1
+                _vpt_token=$_vpt_line
+                ;;
+            expected:*)
+                # Exactly one expected-PID line is allowed.
+                [ -z "$_vpt_expected" ] || _vpt_bad=1
+                _vpt_expected=${_vpt_line#expected:}
+                ;;
+            "")
+                # Tolerate a stray blank line.
+                ;;
+            *)
+                # Any other output line means the backend printed more than the
+                # two machine-checked lines.
+                _vpt_bad=1
+                ;;
+        esac
+    done
+    [ "$_vpt_bad" = 0 ] || return 1
+    [ -n "$_vpt_token" ] || return 1
+    case "$_vpt_expected" in '' | *[!0-9]*) return 1 ;; esac
 
-    _vpt_body=${_vpt_out#probe-ok:}
+    _vpt_body=${_vpt_token#probe-ok:}
     _vpt_f1=${_vpt_body%%:*}
     _vpt_rest=${_vpt_body#*:}
     # A colon must separate the first field.
@@ -474,6 +659,11 @@ verify_session_probe_token() {
         case "$_vpt_f3" in '' | *[!0-9]*) return 1 ;; esac
         _pt_sid=$_vpt_f3
     fi
+
+    # R13 P2-1: the token's leader PID must be the exact PID the probe harness
+    # backgrounded and tracked via `$!` (the same `&` + `$!` structure the real
+    # cargo/evaluator launches use). A forking wrapper breaks this equality.
+    [ "$_vpt_f1" = "$_vpt_expected" ] || return 1
 
     # The isolated child is its own session/group leader.
     [ "$_vpt_f1" = "$_vpt_f2" ] || return 1
@@ -511,6 +701,12 @@ is_within_tree() {
 is_in_tree_exec_file() {
     _itf_path=$1
     is_exec_file "$_itf_path" || return 1
+    # R13 P2-3: enforce the magic gate explicitly at this boundary too (it is
+    # already applied inside `is_exec_file`), so prebuilt discovery
+    # (`target/{debug,release}/spawn-eval`) and the post-build fallback artifact
+    # check can never accept a zero-byte / non-magic ENOEXEC file even if the
+    # predicate is later refactored.
+    has_exec_magic "$_itf_path" || return 1
     [ ! -L "$_itf_path" ] || return 1
     _itf_dir=$(dirname "$_itf_path")
     capture_physical_dir "$_itf_dir" || return 1
@@ -861,21 +1057,58 @@ if [ -z "$bin" ]; then
             # An `exit 0` shim prints nothing; an `exec "$@"` passthrough
             # leaves the child in the controller's group and yields
             # pid != pgid with pgid == _probe_parent_pgid.
-            _probe_out=$(setsid sh -c 'p=$$; pg=""; if [ -r "/proc/$p/stat" ]; then s=$(cat "/proc/$p/stat" 2>/dev/null || true); rest=${s##*\)}; set -- $rest; pg=${3:-}; fi; if [ -z "$pg" ] && command -v ps >/dev/null 2>&1; then pg=$(ps -o pgid= -p "$p" 2>/dev/null | tr -d "[:space:]"); fi; printf "probe-ok:%s:%s\n" "$p" "$pg"' 2>/dev/null || true)
+            #
+            # R13 P2-1: the probe is launched as a DIRECT backgrounded command
+            # inside the capture subshell so `_probe_bg_p=$!` is the exact PID
+            # the real `<launcher> ... &` path tracks. After `wait` succeeds the
+            # harness appends `expected:<_probe_bg_p>`; the verifier requires the
+            # token leader PID to equal it. A PATH wrapper that does
+            # `exec /usr/bin/setsid --fork --wait "$@"` reports the FORKED
+            # child's pid (== its pgid) while `$!` is the outer waiting wrapper
+            # PID, so the equality fails and the backend is rejected; genuine
+            # setsid keeps one PID across setsid(2)+exec and matches.
+            _probe_out=$(
+                setsid sh -c 'p=$$; pg=""; if [ -r "/proc/$p/stat" ]; then s=$(cat "/proc/$p/stat" 2>/dev/null || true); rest=${s##*\)}; set -- $rest; pg=${3:-}; fi; if [ -z "$pg" ] && command -v ps >/dev/null 2>&1; then pg=$(ps -o pgid= -p "$p" 2>/dev/null | tr -d "[:space:]"); fi; printf "probe-ok:%s:%s\n" "$p" "$pg"' 2>/dev/null &
+                _probe_bg_p=$!
+                _probe_rc=0
+                wait "$_probe_bg_p" || _probe_rc=$?
+                if [ "$_probe_rc" -eq 0 ]; then
+                    printf 'expected:%s\n' "$_probe_bg_p"
+                fi
+            ) || true
             if verify_session_probe_token "$_probe_out" 0; then
                 pgroup_mode=setsid
             fi
         fi
         if [ -z "$pgroup_mode" ] && command -v python3 >/dev/null 2>&1; then
             # CPython's os.setsid() returns None; read the new session id
-            # back with os.getsid(0) so the token carries pid/pgid/sid.
-            _probe_out=$(python3 -I -c 'import os; os.setsid(); pid=os.getpid(); pgid=os.getpgrp(); sid=os.getsid(0); print("probe-ok:%d:%d:%d" % (pid, pgid, sid))' 2>/dev/null || true)
+            # back with os.getsid(0) so the token carries pid/pgid/sid. The
+            # R13 P2-1 tracked-`$!` capture applies here too, so a forking
+            # python3 wrapper cannot spoof the identity token.
+            _probe_out=$(
+                python3 -I -c 'import os; os.setsid(); pid=os.getpid(); pgid=os.getpgrp(); sid=os.getsid(0); print("probe-ok:%d:%d:%d" % (pid, pgid, sid))' 2>/dev/null &
+                _probe_bg_p=$!
+                _probe_rc=0
+                wait "$_probe_bg_p" || _probe_rc=$?
+                if [ "$_probe_rc" -eq 0 ]; then
+                    printf 'expected:%s\n' "$_probe_bg_p"
+                fi
+            ) || true
             if verify_session_probe_token "$_probe_out" 1; then
                 pgroup_mode=python3
             fi
         fi
         if [ -z "$pgroup_mode" ] && command -v perl >/dev/null 2>&1; then
-            _probe_out=$(perl -MPOSIX -e 'my $sid=POSIX::setsid(); my $pid=$$; my $pgid=POSIX::getpgrp(); exit 1 unless defined($sid) && $sid > 0 && $sid == $pid && $pgid == $pid; print "probe-ok:$pid:$pgid:$sid\n";' 2>/dev/null || true)
+            # R13 P2-1: same tracked-`$!` capture for the perl backend.
+            _probe_out=$(
+                perl -MPOSIX -e 'my $sid=POSIX::setsid(); my $pid=$$; my $pgid=POSIX::getpgrp(); exit 1 unless defined($sid) && $sid > 0 && $sid == $pid && $pgid == $pid; print "probe-ok:$pid:$pgid:$sid\n";' 2>/dev/null &
+                _probe_bg_p=$!
+                _probe_rc=0
+                wait "$_probe_bg_p" || _probe_rc=$?
+                if [ "$_probe_rc" -eq 0 ]; then
+                    printf 'expected:%s\n' "$_probe_bg_p"
+                fi
+            ) || true
             if verify_session_probe_token "$_probe_out" 1; then
                 pgroup_mode=perl
             fi
@@ -1400,23 +1633,110 @@ except OSError as exc:
 fi
 
 log_info "check-observer-eval: pwd=$pwd_real dataset=$golden using $bin"
-# R12 P2-3: run the resolved/pinned evaluator through an explicit status
-# capture instead of `exec`. A bad shebang in a SPAWN_EVAL_BIN pin (Probe
-# Q1) or in target/debug/spawn-eval discovered from the tree (Probe Q2)
-# makes the shell fail the exec with 127 (dash: interpreter not found) or
-# 126 (bash: bad interpreter / permission). Under `set -e` a bare
-# `exec "$bin" ...` would replace the controller with the failing exec and
-# surface the raw shell status; the `if ...; then ... else eval_rc=$?`
-# idiom suppresses `set -e` for the tested command and preserves the real
-# evaluator verdict (0/1/2) for every other exit. Launch failures 126/127
-# are mapped to the harness fault code 2 with the stable
-# `failed to execute evaluator` wording.
+# R12 P2-3 + R13 P2-2: run the resolved/pinned evaluator as a TRACKED
+# BACKGROUND child with explicit status capture and PID-directed signal
+# forwarding instead of a foreground `if "$bin" ...` (and instead of the
+# pre-R12 `exec`). A bad shebang in a SPAWN_EVAL_BIN pin (Probe Q1/U1/U4) or
+# in target/debug/spawn-eval discovered from the tree (Probe Q2/U2) makes the
+# shell fail the exec with 127 (dash: interpreter not found) or 126 (bash: bad
+# interpreter / permission); the waited status is mapped to the harness fault
+# code 2 with the stable `failed to execute evaluator` wording.
+#
+# R13 P2-2: the R12 foreground `if "$bin"` idiom suppressed `set -e` but left
+# this pinned/prebuilt path with NO INT/TERM trap (the fallback traps are armed
+# only inside the `[ -z "$bin" ]` block above). A SIGTERM/SIGINT sent directly
+# to the controller PID during a long pinned (`SPAWN_EVAL_BIN`) or prebuilt
+# (`target/debug/spawn-eval`) run therefore killed the controller by default
+# while the foreground evaluator was orphaned and kept running. The evaluator
+# is now backgrounded as `"$bin" ... &`, its exact PID is tracked in
+# `pinned_pid`, and INT/TERM traps forward the SAME signal to that PID with a
+# bounded TERM/INT -> ~0.5s grace -> KILL escalation and a blocking reap, then
+# exit 130 (SIGINT) / 143 (SIGTERM). Because this path launches the evaluator
+# DIRECTLY (no setsid/python/perl group isolation), the child shares the
+# controller's process group; we signal the tracked direct PID only — restoring
+# the pre-R12 `exec` semantics where a PID-directed signal reached the
+# evaluator itself — and never signal the shared group (which could include the
+# invoking gate/driver). A signal in the `&`-to-assignment window recovers the
+# newest background PID via `$!`; if the evaluator already finished, the handler
+# still reaches 130/143 with no orphan. Verified under both dash and bash
+# (R13 Probes T1/T2, via a SIG_DFL-resetting launcher for the async INT
+# disposition).
+pinned_pid=""
+pinned_armed=0
+pinned_last_bg=""
+
+pinned_cancel() {
+    _pc_rc=$1
+    _pc_sig=$2
+    # Ignore re-entry while forwarding/escalating/reaping.
+    trap '' INT TERM
+    _pc_pid=$pinned_pid
+    # Close the `&`-to-`pinned_pid=$!` window: if the signal landed after the
+    # async launch but before the PID was recorded, `$!` is the newest
+    # background PID. Accept it only when armed and it differs from the
+    # previous launch PID (`pinned_last_bg`, empty for the first launch).
+    if [ -z "$_pc_pid" ] && [ "$pinned_armed" = 1 ]; then
+        set +u
+        _pc_cur=$!
+        set -u
+        if [ -n "$_pc_cur" ] && [ "$_pc_cur" != "$pinned_last_bg" ]; then
+            _pc_pid=$_pc_cur
+        fi
+    fi
+    pinned_pid=""
+    pinned_armed=0
+    if [ -n "$_pc_pid" ]; then
+        # Forward the same PID-directed signal to the evaluator. The direct
+        # launch means `$_pc_pid` is the evaluator process itself (or the
+        # `exec`'d long-running child with the same PID).
+        kill "-$_pc_sig" "$_pc_pid" 2>/dev/null || true
+
+        # Bounded graceful window: 10 slices of 0.05s (~0.5s). `kill -0`
+        # still succeeds on a terminated-but-unreaped zombie, so the loop may
+        # run the full window for an instant death; we never block on `wait`
+        # here, which is what would hang on a signal-ignoring evaluator.
+        _pc_tries=0
+        while [ "$_pc_tries" -lt 10 ]; do
+            if kill -0 "$_pc_pid" 2>/dev/null; then
+                sleep 0.05 2>/dev/null || sleep 1
+                _pc_tries=$((_pc_tries + 1))
+            else
+                break
+            fi
+        done
+
+        # Escalate to unblockable KILL for anything still present, then reap
+        # the tracked evaluator so it cannot linger as a zombie or orphan.
+        kill -KILL "$_pc_pid" 2>/dev/null || true
+        wait "$_pc_pid" 2>/dev/null || true
+    fi
+    exit "$_pc_rc"
+}
+
+# Arm the forwarding traps BEFORE the launch so a signal in the
+# `&`-to-assignment window is caught and recovered via `$!`.
+trap 'pinned_cancel 130 INT' INT
+trap 'pinned_cancel 143 TERM' TERM
+pinned_armed=1
+"$bin" --dataset "$golden" --min-accuracy 1.0 &
+pinned_pid=$!
+pinned_last_bg=$pinned_pid
+
 eval_rc=0
-if "$bin" --dataset "$golden" --min-accuracy 1.0; then
-    exit 0
+if wait "$pinned_pid"; then
+    eval_rc=0
 else
     eval_rc=$?
 fi
+# The evaluator finished normally; disarm the forwarding traps (reset to the
+# default disposition) and clear the tracked state before propagating the
+# evaluator's own verdict. A late signal in this tiny window still routes
+# through `pinned_cancel`, which reaps an already-exited child and exits
+# 130/143 with zero orphans.
+trap - INT TERM
+pinned_pid=""
+pinned_armed=0
+
 if [ "$eval_rc" = 126 ] || [ "$eval_rc" = 127 ]; then
     log_err "check-observer-eval: failed to execute evaluator $bin (status=$eval_rc); mapping the launch failure to exit 2"
     exit 2
