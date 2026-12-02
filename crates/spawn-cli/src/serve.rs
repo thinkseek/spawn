@@ -908,10 +908,10 @@ fn serve_requests_with_queue(
                 return error;
             }
         };
-        // Attribute any error or panic on the receive thread (the 503
-        // admission answers below) to this request's route; `handle` refines
-        // it to the canonical path once rewriting is known.
-        server_error::set_current_route(Some(request.url()));
+        // R2 P1#3/P2#6: the receive thread never attributes a caller's raw
+        // route to the thread-local panic/error slot. Admission 503s below
+        // are captured explicitly under the one static `/overload` shape;
+        // accepted requests get their route scope inside `handle_captured`.
         // Whose request it is comes before any admission: one that did not
         // come through the listener takes no worker, no place in the queue
         // and no stream slot, and is told so (403) even with every one of
@@ -923,7 +923,10 @@ fn serve_requests_with_queue(
         if stream::is_stream(&request) {
             let taken = Slots::take_from(streams, shared.peer(&request).map(|peer| peer.ip()));
             let Ok(slot) = taken else {
-                let busy = json_response(
+                // R2 P1#8: stream-slot exhaustion folds into the static
+                // `/overload` episode, never the caller's path/query.
+                capture_overload();
+                let busy = json_response_plain(
                     503,
                     &json!({ "error": match taken.err() {
                         Some(Busy::Peer) => "busy: too many streams from this address",
@@ -936,6 +939,9 @@ fn serve_requests_with_queue(
                 continue;
             };
             let shared = Arc::clone(shared);
+            // R2 P2#5: keep the route for the rare thread-spawn failure,
+            // which happens before `handle_captured` can open its scope.
+            let route = request.url().to_owned();
             let spawned = std::thread::Builder::new()
                 .name("serve-stream".to_string())
                 .spawn(move || {
@@ -945,12 +951,23 @@ fn serve_requests_with_queue(
                     }
                 });
             if let Err(error) = spawned {
+                server_error::capture_http(
+                    ServerErrorService::SpawnServe,
+                    &route,
+                    500,
+                    &format!("serve: failed to spawn stream worker thread: {error}"),
+                );
                 eprintln!("serve: no thread for a stream: {error}");
             }
             continue;
         }
         if let Err(request) = queue.offer(request) {
-            let busy = json_response(503, &json!({ "error": "busy: too many requests at once" }));
+            // R2 P1#8: queue-full is the same static `/overload` shape as
+            // stream-slot exhaustion; the bounded sink try-sends and never
+            // blocks this admission path on spool I/O.
+            capture_overload();
+            let busy =
+                json_response_plain(503, &json!({ "error": "busy: too many requests at once" }));
             if let Err(error) = request.respond(busy) {
                 eprintln!("serve: {error}");
             }
@@ -2106,23 +2123,36 @@ fn handle_api_request(
 
 /// Run one request through [`handle`] at a panic boundary (issue #444).
 ///
-/// A panic in the handler is recorded as a redacted `server_error` spool
-/// record with status 500 and the route attributed on this thread; the
-/// panic hook has already stored its message and site in the core's
-/// thread-local note. The `Request` owned by the unwinding closure is
-/// dropped unanswered, and tiny_http answers that drop with 500, so the
-/// connection still gets a safe response and the worker thread survives.
-/// The boundary never returns an error for a caught panic.
+/// The RAII [`server_error::RequestScope`] attributes the raw target route
+/// to the thread-local panic slot and marks this thread as inside a captured
+/// request for the chained panic hook: the hook stores the panic note but
+/// does NOT forward the raw payload to the previous stderr/journald hook, so
+/// a secret inside a panic message cannot reach the logs raw. The boundary
+/// records a redacted `server_error` spool record with status 500 and logs
+/// only the redacted summary returned by the core plus the sanitized route.
+/// The route is re-read from the thread-local after the unwind so a panic
+/// after [`handle`]'s canonical-path refinement folds to the canonical key.
+/// The `Request` owned by the unwinding closure is dropped unanswered, and
+/// tiny_http answers that drop with 500, so the connection still gets a
+/// safe response and the worker thread survives. The scope clears the route
+/// and capture flag on normal return *and* during unwinding, so a reused
+/// worker thread never leaks attribution. The boundary never returns an
+/// error for a caught panic.
 fn handle_captured(request: Request, shared: &Arc<Shared>) -> Result<(), String> {
-    server_error::set_current_route(Some(request.url()));
-    let route = server_error::current_route().unwrap_or_else(|| "/".to_owned());
+    let raw_route = request.url().to_owned();
+    let _scope = server_error::enter_request_scope(&raw_route);
     let outcome =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(request, shared)));
     match outcome {
         Ok(result) => result,
         Err(payload) => {
-            server_error::capture_panic(ServerErrorService::SpawnServe, &route, &*payload);
-            eprintln!("serve: request handler panicked; recorded a redacted server_error");
+            let route = server_error::current_route().unwrap_or(raw_route);
+            let redacted =
+                server_error::capture_panic(ServerErrorService::SpawnServe, &route, &*payload);
+            eprintln!(
+                "serve: request handler panicked on {}; answered 500: {redacted}",
+                server_error::sanitize_route(&route)
+            );
             Ok(())
         }
     }
@@ -4334,11 +4364,13 @@ pub(super) fn no_referrer() -> Header {
 }
 
 fn json_response(status: u16, body: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
-    // Issue #444: every JSON error at status >= 500 is a server error worth
-    // aggregating. The route is the thread-local attribution set at the
-    // request boundary (canonical path inside `handle`, raw URL on the
-    // receive thread's admission 503s); the core helper redacts the summary
-    // and computes the stable fingerprint.
+    // Issue #444: every JSON error at status >= 500 produced inside a
+    // request boundary is a server error worth aggregating. The route is
+    // the thread-local attribution set by the RAII `RequestScope` at the
+    // boundary and refined to the canonical path inside `handle`; the core
+    // helper redacts the summary and computes the stable fingerprint.
+    // Receive-thread admission overloads have no scope and must use
+    // [`json_response_plain`] plus the explicit static `/overload` capture.
     if status >= 500 {
         let summary = body
             .get("error")
@@ -4347,6 +4379,15 @@ fn json_response(status: u16, body: &Value) -> Response<std::io::Cursor<Vec<u8>>
         let route = server_error::current_route().unwrap_or_else(|| "/".to_owned());
         server_error::capture_http(ServerErrorService::SpawnServe, &route, status, &summary);
     }
+    json_response_plain(status, body)
+}
+
+/// Build a JSON response with the standard content-type and
+/// `Referrer-Policy` headers WITHOUT the automatic #444 error capture.
+/// Callers that own the attribution — the receive loop's admission 503s,
+/// which capture the static `/overload` shape explicitly — use this so an
+/// overload episode key can never embed a caller-supplied path or query.
+fn json_response_plain(status: u16, body: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
     let header = Header::from_bytes("Content-Type", "application/json; charset=utf-8")
         .expect("static header is valid");
     let response = Response::from_string(body.to_string())
@@ -4357,6 +4398,21 @@ fn json_response(status: u16, body: &Value) -> Response<std::io::Cursor<Vec<u8>>
         Some(link) => response.with_header(link),
         None => response,
     }
+}
+
+/// R2 P1#8: every serve admission overload — stream-slot exhaustion or the
+/// bounded request queue being full — folds into ONE static
+/// `("serve", "/overload")` episode shape instead of one shape per caller
+/// path. The installed sink is a bounded `sync_channel(256)` with a
+/// background flusher and `try_send`, so this never blocks admission on
+/// spool I/O.
+fn capture_overload() {
+    server_error::capture_http(
+        ServerErrorService::SpawnServe,
+        "/overload",
+        503,
+        "busy: serve admission capacity full",
+    );
 }
 
 fn overview() -> Result<Value, String> {
@@ -16499,10 +16555,11 @@ mod tests {
 
     /// Unique temp spool for the #444 serve hook test; on drop it
     /// uninstalls the global sink and removes the active file plus its
-    /// rotation backup.
+    /// rotation backup and the advisory flock sibling.
     struct Pr444ServeSpool {
         path: std::path::PathBuf,
         backup: std::path::PathBuf,
+        lock: std::path::PathBuf,
     }
 
     impl Pr444ServeSpool {
@@ -16515,7 +16572,8 @@ mod tests {
                 std::process::id()
             ));
             let backup = std::path::PathBuf::from(format!("{}.1", path.display()));
-            Self { path, backup }
+            let lock = std::path::PathBuf::from(format!("{}.lock", path.display()));
+            Self { path, backup, lock }
         }
 
         fn path(&self) -> &std::path::Path {
@@ -16528,6 +16586,7 @@ mod tests {
             spawn_core::server_error::uninstall();
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_file(&self.backup);
+            let _ = std::fs::remove_file(&self.lock);
         }
     }
 
@@ -16563,6 +16622,11 @@ mod tests {
         // A 400 JSON response must not capture.
         server_error::set_current_route(Some("/__pr444_400__"));
         let _ = super::json_response(400, &json!({ "error": "bad request" }));
+
+        // 1b. R2 P1#8: an admission overload captures the single static
+        // `/overload` shape (503) via the same helper the receive loop calls
+        // for stream-slot and queue exhaustion; no caller path is involved.
+        super::capture_overload();
 
         // 2. `answers::respond` sends a 500 board Answer through the real
         // tiny_http path and captures its `error` body on the server thread
@@ -16601,10 +16665,14 @@ mod tests {
         );
         server_thread.join().expect("answer thread");
 
-        // 3. The spool holds the two >=500 shapes from this test's unique
-        // routes; the 400 route is absent. Concurrent unrelated tests may
-        // append other routes while the global sink is installed, so assert
-        // by our route keys rather than a total count.
+        // 3. The spool holds the >=500 shapes from this test's unique
+        // routes plus the static `/overload` admission shape; the 400 route
+        // is absent. The sink flushes on a background thread through a
+        // bounded channel, so barrier-wait before reading the file.
+        // Concurrent unrelated tests may append other routes while the
+        // global sink is installed, so assert by our route keys rather
+        // than a total count.
+        server_error::flush_sink();
         let records = server_error::read_records(tmp.path()).expect("spool records readable");
         let json_record = records
             .iter()
@@ -16644,6 +16712,19 @@ mod tests {
             answer_record.fingerprint, json_record.fingerprint,
             "distinct routes/summaries get distinct fingerprints"
         );
+
+        let overload_record = records
+            .iter()
+            .find(|record| record.route == "/overload")
+            .expect("capture_overload produced the static /overload record");
+        assert_eq!(overload_record.service, Service::SpawnServe);
+        assert_eq!(overload_record.status, 503);
+        assert!(
+            overload_record.summary.contains("admission capacity full"),
+            "the overload summary is captured: {}",
+            overload_record.summary
+        );
+        assert_eq!(overload_record.fingerprint.len(), 16);
 
         assert!(
             records

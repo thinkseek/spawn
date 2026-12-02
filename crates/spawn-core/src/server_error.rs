@@ -6,51 +6,69 @@
 //! one JSON line, to the spool named by [`ENV_LOG_PATH`]
 //! (`SPAWN_SERVER_ERRORS_LOG`). When that variable is unset the spool lives
 //! at `$HOME/.local/share/spawn-rsi/server-errors.jsonl` (see
-//! [`resolve_log_path`]).
+//! [`resolve_spool_path`]).
 //!
-//! Two rules make the spool safe to ship and safe to tail:
+//! Three rules make the spool safe to ship and safe to tail:
 //!
-//! - **Redaction before serialization.** The free-text summary always passes
-//!   through [`crate::redact::redact`] (and the route through it as well,
-//!   after its query/fragment are stripped), so a DSN password, bearer
-//!   token, credential header or key material can never reach the file in
-//!   plaintext.
+//! - **Byte-bounded before redaction.** The raw summary/route are truncated
+//!   at a UTF-8 char boundary to a small byte cap *before* any scrubbing, so
+//!   the redactor never sees an unbounded panic payload and a credential can
+//!   never be split across the later character bound.
+//! - **Redaction before serialization.** The bounded text first passes a
+//!   small pre-scrub for the shapes the shared redactor misses in glued
+//!   text (`Authorization:Scheme<cred>` with no space after the colon, a
+//!   whole `Cookie: a=1; b=2` value, URL query/fragment tails), then through
+//!   [`crate::redact::redact`] (DSN passwords, bearer tokens, credential
+//!   headers, key material, …). Zero secret bytes reach the file or the
+//!   fingerprint input.
 //! - **A stable fingerprint.** [`fingerprint`] hashes the status together
-//!   with a normalized route and summary in which UUIDs, ISO timestamps,
-//!   long hex runs and digit runs all become one canonical placeholder.
-//!   Errors that differ only by a generated id or timestamp fold to the
-//!   same `server_error:<service>:<fingerprint>` alert key.
+//!   with a normalized route and summary in which numeric ids, UUIDs, ISO
+//!   timestamps and long hex-with-digits runs become one canonical
+//!   placeholder. Errors that differ only by a generated id or timestamp
+//!   fold to the same shape; the alerts layer additionally keys episodes by
+//!   `server_error:<service>:<fingerprint>:<first_at_ms>` so a recurring
+//!   episode after a quiet clear re-fires as a distinct alert.
 //!
-//! Writes are best effort: [`Spool::append`] returns an I/O error that the
-//! capture entry points ignore, so spool or disk trouble can never change an
-//! HTTP response or panic the serving path. The file rotates once it reaches
-//! [`SPOOL_MAX_BYTES`] into `<file>.1`, keeping the spool bounded.
-//!
-//! The process-wide sink is opt-in via [`install`] (the serving binaries
-//! call [`install_default`] at startup). With no sink installed every
-//! [`capture_http`] / [`capture_panic`] call is a no-op, which keeps unit
-//! and integration test runs — and the `rsi/scenarios/check-tests.sh`
-//! scratch sweep — free of stray spool files unless a test installs its own
-//! unique temporary [`Spool`].
+//! Writes are best effort and never block the serving path:
+//! [`capture_http`] builds the redacted record and hands the serialized line
+//! to a bounded `sync_channel(256)`; a dedicated flusher thread appends it
+//! under an advisory `flock` on the sibling `<spool>.lock`, coordinating
+//! rotate+append across the serve and gateway processes. The capture path
+//! `try_send`s and counts drops when the queue is full. [`flush_sink`] is a
+//! deterministic barrier for tests. The spool rotates once it reaches
+//! [`SPOOL_MAX_BYTES`] into `<file>.1`; active and lock files are opened
+//! with `O_NOFOLLOW`/`O_NONBLOCK` and `0o600`, rejecting symlinks and
+//! FIFOs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use libc;
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 
-use crate::redact::redact;
+use crate::redact::{REDACTED, redact};
 
 /// Environment variable naming the JSONL server-error spool.
 ///
 /// When set to a non-empty path, captures append there. When unset (or
-/// blank), [`resolve_log_path`] falls back to the per-user state directory.
+/// blank), [`resolve_spool_path`] falls back to the per-user state directory.
 pub const ENV_LOG_PATH: &str = "SPAWN_SERVER_ERRORS_LOG";
+
+/// Environment variable carrying the build SHA at build time (read by
+/// `build.rs`) and, when set in the running process, used as a runtime
+/// override of the compiled-in value by [`build_sha`].
+pub const ENV_BUILD_SHA: &str = "SPAWN_BUILD_SHA";
 
 /// File name of the spool inside the default per-user state directory.
 pub const DEFAULT_FILE_NAME: &str = "server-errors.jsonl";
@@ -69,11 +87,22 @@ pub const MAX_ROUTE_CHARS: usize = 512;
 /// Maximum number of characters kept in a build SHA.
 pub const MAX_BUILD_SHA_CHARS: usize = 64;
 
+/// Maximum raw summary bytes admitted to the scrub/redact pipeline. The
+/// truncation lands on a UTF-8 char boundary.
+pub const MAX_RAW_SUMMARY_BYTES: usize = 1024;
+
+/// Maximum raw route bytes admitted to the scrub/redact pipeline.
+pub const MAX_RAW_ROUTE_BYTES: usize = 2048;
+
+/// Capacity of the bounded capture-to-flusher channel. Captures use
+/// `try_send`, so a stalled disk can never stall an HTTP response.
+pub const SINK_QUEUE_CAPACITY: usize = 256;
+
 /// The service that produced a [`ServerErrorRecord`].
 ///
 /// The serialized form is the stable slug used in spool JSON and in alert
-/// keys (`server_error:<service>:<fingerprint>`); do not rename the
-/// `serde` values without a migration.
+/// episode keys (`server_error:<service>:<fingerprint>:<first_at_ms>`); do
+/// not rename the `serde` values without a migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Service {
     /// `spawn serve`: the observer/API HTTP server (tiny_http).
@@ -136,7 +165,7 @@ pub struct ServerErrorRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanicNote {
     /// The panic payload's display message (redaction happens at record
-    /// time, inside [`capture_http`]).
+    /// time, inside [`build_record`]).
     pub message: String,
     /// `file:line:col` of the panic site, when the hook could name it.
     pub location: Option<String>,
@@ -153,15 +182,39 @@ pub fn now_ms() -> i64 {
         })
 }
 
-/// The compile-time build SHA from `SPAWN_BUILD_SHA`, trimmed and
-/// character-bounded; `None` for builds that did not supply it (for example
-/// ordinary `cargo test` builds).
-#[must_use]
-pub fn build_sha() -> Option<String> {
-    option_env!("SPAWN_BUILD_SHA")
+/// Resolve the build SHA from the optional runtime environment value and
+/// the compile-time value injected by `build.rs`. The precedence and
+/// trimming/bounding are pure so they are unit-testable without mutating
+/// the process environment (`std::env::set_var` is `unsafe` in edition
+/// 2024, and `spawn-core` forbids `unsafe_code`).
+fn resolve_build_sha(runtime_env: Option<&str>, compiled: Option<&str>) -> Option<String> {
+    if let Some(raw) = runtime_env {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(truncate_chars(trimmed, MAX_BUILD_SHA_CHARS));
+        }
+    }
+    compiled
         .map(str::trim)
         .filter(|sha| !sha.is_empty())
         .map(|sha| truncate_chars(sha, MAX_BUILD_SHA_CHARS))
+}
+
+/// The build SHA attributed to captured errors.
+///
+/// Precedence: a non-blank runtime `SPAWN_BUILD_SHA` environment variable
+/// (an operator override), then the compile-time value injected by
+/// `build.rs` from the build environment or `git rev-parse --short=12 HEAD`
+/// (read here via `option_env!`), then `None` for builds that supplied
+/// neither. The result is trimmed and character-bounded.
+#[must_use]
+// The build SHA is a build-stamp boundary read, not a runtime configuration
+// knob; the workspace disallowed-methods policy routes ordinary config reads
+// through spawn-cli's config boundary, which spawn-core cannot depend on.
+#[allow(clippy::disallowed_methods)]
+pub fn build_sha() -> Option<String> {
+    let runtime_env = std::env::var(ENV_BUILD_SHA).ok();
+    resolve_build_sha(runtime_env.as_deref(), option_env!("SPAWN_BUILD_SHA"))
 }
 
 /// Keep at most `max` Unicode characters of `text`.
@@ -173,9 +226,23 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
+/// Return the prefix of `text` that is at most `max_bytes` long and ends on
+/// a UTF-8 char boundary. The cut never splits a multibyte character.
+fn truncate_bytes_at_char_boundary(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Normalize a raw request target into a safe route: drop the query string
-/// and fragment, require an absolute path (anything else becomes `/`), run
-/// the shared redactor as defense in depth, and bound the length.
+/// and fragment, require an absolute path (anything else becomes `/`),
+/// byte-bound the raw path at a char boundary, run the shared redactor as
+/// defense in depth, and bound the character length.
 #[must_use]
 pub fn sanitize_route(raw_url: &str) -> String {
     let path = raw_url.split(['?', '#']).next().unwrap_or("/").trim();
@@ -184,15 +251,172 @@ pub fn sanitize_route(raw_url: &str) -> String {
     } else {
         path
     };
-    truncate_chars(&redact(path), MAX_ROUTE_CHARS)
+    let bounded = truncate_bytes_at_char_boundary(path, MAX_RAW_ROUTE_BYTES);
+    truncate_chars(&redact(bounded), MAX_ROUTE_CHARS)
 }
 
-/// Redact a free-text error summary and bound its length. Redaction runs on
-/// the full text before truncation so a credential shape is never cut into
-/// a surviving fragment.
+/// Redact a free-text error summary and bound its length.
+///
+/// Pipeline (each stage fixes the leak the next one might leave):
+/// byte-bound at a char boundary → [`scrub_inline_secrets`] for the glued
+/// header/cookie/query shapes the broad redactor misses →
+/// [`crate::redact::redact`] for the full credential vocabulary →
+/// character-bound the final text. Redaction runs before the character cut
+/// so a credential shape is never cut into a surviving fragment.
 #[must_use]
 pub fn redact_summary(raw: &str) -> String {
-    truncate_chars(&redact(raw), MAX_SUMMARY_CHARS)
+    let bounded = truncate_bytes_at_char_boundary(raw, MAX_RAW_SUMMARY_BYTES);
+    let scrubbed = scrub_inline_secrets(bounded);
+    truncate_chars(&redact(&scrubbed), MAX_SUMMARY_CHARS)
+}
+
+/// Pre-redaction scrub for credential shapes that appear glued inside
+/// bounded server-error text and that the shared redactor's header parser
+/// does not reach: glued `Name:Scheme<cred>` headers, whole `Cookie:`
+/// values with several semicolon-separated pairs, and URL query/fragment
+/// tails. The shared [`redact`] runs afterwards as the broad net.
+fn scrub_inline_secrets(text: &str) -> String {
+    let text = scrub_credential_headers(text);
+    scrub_url_query_fragment(&text)
+}
+
+/// ASCII token byte used in header names and word boundaries.
+fn is_header_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+}
+
+/// Whether a header name (any case) carries a credential value. This mirrors
+/// [`crate::redact::redact`]'s header vocabulary but is applied before it.
+fn is_credential_header_name(name: &[u8]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_slice(),
+        b"authorization" | b"proxy-authorization" | b"cookie"
+    ) || [&b"-token"[..], b"-key", b"-secret", b"-password"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+/// Replace the value of every credential header in `text` with
+/// [`REDACTED`], including the glued-colon form (`Authorization:Basic …`)
+/// and the full semicolon-separated `Cookie:` value. The header name and an
+/// authorization scheme word (`Basic`, `Bearer`, …) are preserved.
+///
+/// A header value runs to a line ending or a wrapping closing delimiter
+/// (quote, bracket, angle bracket); semicolons do *not* end a cookie value.
+fn scrub_credential_headers(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let boundary = at == 0 || !is_header_word_byte(bytes[at - 1]);
+        let name_len = bytes[at..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'-')
+            .count();
+        if boundary && name_len > 0 && is_credential_header_name(&bytes[at..at + name_len]) {
+            let mut p = at + name_len;
+            while matches!(bytes.get(p), Some(&b' ' | &b'\t')) {
+                p += 1;
+            }
+            if matches!(bytes.get(p), Some(&b':' | &b'=')) {
+                p += 1;
+                while matches!(bytes.get(p), Some(&b' ' | &b'\t' | &b'"' | &b'\'')) {
+                    p += 1;
+                }
+                // Preserve a scheme word followed by whitespace
+                // (`Authorization:Basic <cred>` and the spaced variant).
+                let mut kept_prefix_end = p;
+                let word_len = bytes[p..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_alphabetic())
+                    .count();
+                if word_len > 0 {
+                    let after_word = p + word_len;
+                    if matches!(bytes.get(after_word), Some(&b' ' | &b'\t')) {
+                        let mut q = after_word;
+                        while matches!(bytes.get(q), Some(&b' ' | &b'\t')) {
+                            q += 1;
+                        }
+                        kept_prefix_end = q;
+                    }
+                }
+                let mut end = kept_prefix_end;
+                while end < bytes.len() {
+                    let byte = bytes[end];
+                    if byte == b'\n'
+                        || byte == b'\r'
+                        || matches!(byte, b'"' | b'\'' | b')' | b']' | b'}' | b'>')
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end > kept_prefix_end {
+                    out.extend_from_slice(&bytes[at..kept_prefix_end]);
+                    out.extend_from_slice(REDACTED.as_bytes());
+                    at = end;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Bytes that end a URL/path token when scanning backwards for its start.
+fn is_url_token_boundary(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b'`' | b','
+        )
+}
+
+/// Bytes that end a URL/path token when scanning forwards over its
+/// query/fragment tail.
+fn is_url_token_end(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b'`'
+        )
+}
+
+/// Remove the `?query` and `#fragment` tails of URL/path-like tokens in
+/// `text`. A separator is treated as a URL part only when the token before
+/// it contains `/` or `://` (or starts with `/`), so prose questions and
+/// bare `#` colors/markers are left intact.
+fn scrub_url_query_fragment(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'?' || bytes[i] == b'#' {
+            let mut token_start = i;
+            while token_start > 0 && !is_url_token_boundary(bytes[token_start - 1]) {
+                token_start -= 1;
+            }
+            let token = &bytes[token_start..i];
+            let looks_like_url = token.contains(&b'/')
+                || token.windows(3).any(|window| window == b"://")
+                || token.starts_with(b"/");
+            if looks_like_url {
+                let mut end = i + 1;
+                while end < bytes.len() && !is_url_token_end(bytes[end]) {
+                    end += 1;
+                }
+                // Drop the separator and the whole query/fragment tail.
+                i = end;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The canonical placeholder every dynamic token collapses to.
@@ -201,11 +425,15 @@ const DYN_PLACEHOLDER: &str = ":dyn:";
 /// Replace dynamic, per-request or per-deployment tokens in `text` with one
 /// canonical placeholder, then collapse whitespace and lowercase.
 ///
-/// Collapsed shapes: ISO-8601 date/timestamps (with optional fractional
-/// seconds and `Z`/offset), UUIDs, hex runs of at least seven characters
-/// (hashes and generated ids), and ASCII digit runs (numeric ids, epoch
-/// millis, ports). The status code is deliberately *not* normalized here:
-/// it is hashed raw by [`fingerprint`] so `500` and `503` stay distinct.
+/// Collapsed shapes, in priority order: ISO-8601 date/timestamps and UUIDs
+/// (structured patterns matched first), then maximal hex runs classified as
+/// one token: a **pure ASCII digit run of any length** (numeric ids, epoch
+/// millis, ports — so `/jobs/12` and `/jobs/13` fold) or a mixed
+/// letter/digit hex run of at least eight characters containing a digit
+/// (hashes and generated ids). Short all-letter hex words such as
+/// `deadbeef` or `feedface` are ordinary prose and survive. The status code
+/// is deliberately *not* normalized here: it is hashed raw by
+/// [`fingerprint`] so `500` and `503` stay distinct.
 #[must_use]
 pub fn normalize_dynamic(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -227,20 +455,18 @@ pub fn normalize_dynamic(text: &str) -> String {
             while end < bytes.len() && is_hex_byte(bytes[end]) {
                 end += 1;
             }
-            if end - i >= 7 {
+            let run = &bytes[i..end];
+            let len = run.len();
+            let all_digits = run.iter().all(u8::is_ascii_digit);
+            let contains_digit = run.iter().any(u8::is_ascii_digit);
+            // Pure numeric segments fold at any length; mixed hex folds only
+            // when long enough and digit-bearing (a hash/id, not a hex word).
+            let fold = all_digits || (len >= 8 && contains_digit);
+            if fold {
                 out.push_str(DYN_PLACEHOLDER);
             } else {
                 out.push_str(&text[i..end]);
             }
-            i = end;
-            continue;
-        }
-        if bytes[i].is_ascii_digit() {
-            let mut end = i + 1;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            out.push_str(DYN_PLACEHOLDER);
             i = end;
             continue;
         }
@@ -482,7 +708,7 @@ impl Spool {
         &self.path
     }
 
-    /// Append `record` as one JSON line.
+    /// Append `record` as one JSON line under the cross-process lock.
     ///
     /// Rotation renames a full active file to `<path>.1` (replacing any
     /// previous generation) before the new line is written. Parent
@@ -492,17 +718,31 @@ impl Spool {
         let mut line = serde_json::to_vec(record)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         line.push(b'\n');
-        self.rotate_if_full()?;
+        self.append_line_bytes(&line)
+    }
+
+    /// Append an already-serialized JSON line (including its trailing
+    /// newline). This is the primitive the background flusher uses.
+    ///
+    /// The whole rotate+open+write sequence runs while holding an exclusive
+    /// `flock` on the sibling `<path>.lock`, so concurrent writers in the
+    /// serve and gateway processes (and tests) never interleave lines or
+    /// race a rotation.
+    pub fn append_line_bytes(&self, line: &[u8]) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        file.write_all(&line)
+        let lock = acquire_spool_lock(&lock_path(&self.path))?;
+        self.rotate_if_full()?;
+        let mut file = open_active_spool(&self.path)?;
+        file.write_all(line)?;
+        // The lock (and the file descriptor) release when `lock`/`file`
+        // drop at the end of this call; `file` drops first.
+        drop(file);
+        drop(lock);
+        Ok(())
     }
 
     /// Read every parseable record currently in this spool.
@@ -510,20 +750,27 @@ impl Spool {
         read_records(&self.path)
     }
 
+    /// Rename the active file to `<path>.1` when it is a regular file at or
+    /// above the rotation threshold. Symlinks and non-regular paths are
+    /// left alone (the open step rejects them).
     fn rotate_if_full(&self) -> std::io::Result<()> {
-        let Ok(metadata) = fs::metadata(&self.path) else {
+        let Ok(metadata) = fs::symlink_metadata(&self.path) else {
             return Ok(());
         };
-        if metadata.len() < self.max_bytes {
+        if !metadata.is_file() || metadata.len() < self.max_bytes {
             return Ok(());
         }
-        fs::rename(&self.path, backup_path(&self.path))
+        fs::rename(&self.path, backup_path(&self.path))?;
+        Ok(())
     }
 }
 
 /// The rotation backup path for `path`: `path` with `.1` appended to its
-/// file name (for example `server-errors.jsonl.1`).
-fn backup_path(path: &Path) -> PathBuf {
+/// file name (for example `server-errors.jsonl.1`). The alerts tail reader
+/// uses the same helper so its rotation drain always names the generation
+/// the writer renamed.
+#[must_use]
+pub fn backup_path(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
         .map_or_else(|| OsString::from(DEFAULT_FILE_NAME), OsString::from);
@@ -531,26 +778,210 @@ fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// The advisory lock path for `path`: `path` with `.lock` appended to its
+/// file name (for example `server-errors.jsonl.lock`). The lock file is a
+/// sibling of both the active spool and its `.1` generation.
+#[must_use]
+pub fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map_or_else(|| OsString::from(DEFAULT_FILE_NAME), OsString::from);
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+/// Open (creating with owner-only mode) the sibling lock file. `O_NOFOLLOW`
+/// refuses a symlink at the lock path; `O_CLOEXEC` keeps the descriptor out
+/// of spawned children.
+fn open_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Acquire an exclusive advisory lock on the sibling lock file. The
+/// returned [`fs::File`] must be kept alive for the duration of the
+/// rotate+append critical section; dropping it releases the lock.
+fn acquire_spool_lock(path: &Path) -> std::io::Result<fs::File> {
+    let lock = open_lock_file(path)?;
+    flock(&lock, FlockOperation::LockExclusive)?;
+    Ok(lock)
+}
+
+/// Map `ELOOP` (a symlink encountered where a regular file was expected) to
+/// a clear `InvalidInput` error.
+fn map_open_error(error: std::io::Error) -> std::io::Error {
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "server-error spool path is a symlink",
+        )
+    } else {
+        error
+    }
+}
+
+/// Open the active spool for append, rejecting symlinks and non-regular
+/// files both before and after open, and forcing `0o600` permissions.
+/// `O_NONBLOCK` makes a FIFO fail immediately rather than block the writer.
+fn open_active_spool(path: &Path) -> std::io::Result<fs::File> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "server-error spool path exists but is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        // `append(true)` already enables write access and O_APPEND; naming
+        // `.write(true)` too is the redundant open option clippy flags.
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(map_open_error)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "server-error spool path is not a regular file after open",
+        ));
+    }
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    Ok(file)
+}
+
+/// Messages sent from capture threads to the single background flusher.
+enum WriterMsg {
+    /// One serialized JSON line (with trailing newline) to append.
+    Line(Vec<u8>),
+    /// Barrier: reply once every preceding line has been appended.
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// Handle to the process-wide background spool flusher.
+///
+/// Captures call [`SpoolWriter::try_write_record`], which only does a bounded
+/// `try_send`; the dedicated writer thread performs the blocking flock and
+/// file I/O. A full queue increments [`SpoolWriter::dropped_count`] and the
+/// record is discarded (best-effort diagnostics must never back-pressure a
+/// request).
+pub struct SpoolWriter {
+    tx: SyncSender<WriterMsg>,
+    dropped: Arc<AtomicU64>,
+    write_errors: Arc<AtomicU64>,
+}
+
+impl SpoolWriter {
+    /// Start the flusher thread owning `spool` and return a shared handle.
+    fn start(spool: Spool) -> Arc<Self> {
+        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(SINK_QUEUE_CAPACITY);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let write_errors = Arc::new(AtomicU64::new(0));
+        let _ = thread::Builder::new()
+            .name("spawn-server-error-spool".to_owned())
+            .spawn({
+                let write_errors = Arc::clone(&write_errors);
+                move || writer_loop(&spool, &rx, &write_errors)
+            });
+        Arc::new(Self {
+            tx,
+            dropped,
+            write_errors,
+        })
+    }
+
+    /// Serialize `record` and enqueue its line without blocking. On a full
+    /// or disconnected channel the record is counted as dropped.
+    fn try_write_record(&self, record: &ServerErrorRecord) {
+        let Ok(mut line) = serde_json::to_vec(record) else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        line.push(b'\n');
+        match self.tx.try_send(WriterMsg::Line(line)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Number of records discarded because the bounded queue was full (or
+    /// the flusher was gone).
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Number of line appends that failed on the writer thread.
+    #[must_use]
+    pub fn write_error_count(&self) -> u64 {
+        self.write_errors.load(Ordering::Relaxed)
+    }
+
+    /// Block until all lines enqueued before this barrier have been appended.
+    fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        if self.tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
+
+/// Dedicated flusher loop: append lines in order under the spool lock and
+/// answer flush barriers. The spawned closure owns the spool, receiver and
+/// error counter and borrows them here for the loop's lifetime; when every
+/// sender (the [`SpoolWriter`] handle) is dropped, the channel disconnects
+/// after queued messages drain and the thread exits.
+fn writer_loop(spool: &Spool, rx: &mpsc::Receiver<WriterMsg>, write_errors: &AtomicU64) {
+    while let Ok(message) = rx.recv() {
+        match message {
+            WriterMsg::Line(line) => {
+                if spool.append_line_bytes(&line).is_err() {
+                    write_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            WriterMsg::Flush(ack) => {
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
 /// Process-wide sink slot. `None` means capture is disabled (the default,
 /// and the state every test starts from unless it installs a temp spool).
-static SINK: OnceLock<Mutex<Option<Spool>>> = OnceLock::new();
+static SINK: OnceLock<Mutex<Option<Arc<SpoolWriter>>>> = OnceLock::new();
 
-fn sink_slot() -> &'static Mutex<Option<Spool>> {
+fn sink_slot() -> &'static Mutex<Option<Arc<SpoolWriter>>> {
     SINK.get_or_init(|| Mutex::new(None))
 }
 
-/// Install `spool` as the process-wide capture sink, replacing any previous
-/// sink. The serving binaries call [`install_default`]; tests call this
-/// with a unique temporary [`Spool`].
+/// Install `spool` as the process-wide capture sink, starting its background
+/// flusher and replacing any previous sink. The serving binaries call
+/// [`install_default`]; tests call this with a unique temporary [`Spool`].
 pub fn install(spool: Spool) {
+    let writer = SpoolWriter::start(spool);
     let mut slot = sink_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *slot = Some(spool);
+    *slot = Some(writer);
 }
 
 /// Remove the process-wide sink. Subsequent captures are no-ops until
-/// [`install`] or [`install_default`] is called again. Primarily for tests.
+/// [`install`] or [`install_default`] is called again. The previous
+/// flusher's sender drops and its thread drains queued lines before exiting.
+/// Primarily for tests.
 pub fn uninstall() {
     let mut slot = sink_slot()
         .lock()
@@ -558,19 +989,43 @@ pub fn uninstall() {
     *slot = None;
 }
 
+/// Wait for the background flusher to append every record captured before
+/// this call. Deterministic synchronization for tests and for shutdown
+/// paths; the request capture path never calls it.
+pub fn flush_sink() {
+    let writer = {
+        let slot = sink_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_ref().map(Arc::clone)
+    };
+    if let Some(writer) = writer {
+        writer.flush();
+    }
+}
+
+/// Number of records dropped by the installed sink's bounded queue (0 when
+/// no sink is installed). Exposed for diagnostics and tests.
+#[must_use]
+pub fn sink_dropped_count() -> u64 {
+    let slot = sink_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.as_ref().map_or(0, |writer| writer.dropped_count())
+}
+
 /// Resolve the spool path from the environment: [`ENV_LOG_PATH`] when set
-/// to a non-blank value, otherwise `$HOME/.local/share/spawn-rsi/`
-/// [`DEFAULT_FILE_NAME`]. Returns `None` only when neither the variable nor
-/// `HOME` is available.
+/// to a non-blank value (whitespace trimmed), otherwise
+/// `$HOME/.local/share/spawn-rsi/` [`DEFAULT_FILE_NAME`]. Returns `None`
+/// only when neither the variable nor `HOME` is available.
 ///
-/// This is the spool's own process-bootstrap boundary: both serving binaries
-/// call [`install_default`] from the first line of `main`, before their
-/// typed config layers run; the alerts condition reads the same variable at
-/// the CLI settings boundary via `crate::config::env_value`.
+/// This is the single resolver shared by the writer bootstrap
+/// ([`install_default`]) and the alerts tail settings, so both always point
+/// at the same file.
 #[must_use]
 #[allow(clippy::disallowed_methods)]
-pub fn resolve_log_path() -> Option<PathBuf> {
-    resolve_log_path_with(
+pub fn resolve_spool_path() -> Option<PathBuf> {
+    resolve_spool_path_with(
         |name| std::env::var(name).ok(),
         std::env::var_os("HOME").as_deref(),
     )
@@ -578,7 +1033,7 @@ pub fn resolve_log_path() -> Option<PathBuf> {
 
 /// Injectable path resolution so the env/HOME rules are testable without
 /// mutating process environment.
-fn resolve_log_path_with(
+fn resolve_spool_path_with(
     lookup: impl Fn(&str) -> Option<String>,
     home: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
@@ -603,10 +1058,16 @@ thread_local! {
 
     /// The panic note the chained hook stored for the current thread.
     static LAST_PANIC: RefCell<Option<PanicNote>> = const { RefCell::new(None) };
+
+    /// True while a request boundary scope is active on this thread. The
+    /// chained panic hook uses it to suppress the raw payload's default
+    /// stderr forwarding: the boundary logs only the redacted summary.
+    static IN_CAPTURED_REQUEST: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Set the route attributed to panics on the current thread. Pass `None`
-/// to clear. Serve sets this at each request boundary.
+/// to clear. Request boundaries prefer [`enter_request_scope`], which also
+/// manages the capture flag and clears the route on drop.
 pub fn set_current_route(route: Option<&str>) {
     CURRENT_ROUTE.with(|cell| {
         *cell.borrow_mut() = route.map(str::to_owned);
@@ -619,12 +1080,55 @@ pub fn current_route() -> Option<String> {
     CURRENT_ROUTE.with(|cell| cell.borrow().clone())
 }
 
+/// RAII guard for one request-handling boundary on the current thread.
+///
+/// Entering sets [`IN_CAPTURED_REQUEST`] and attributes `route` to panics;
+/// dropping (on normal return *or* during unwinding) clears the flag and
+/// the route, so a reused worker thread can never attribute one request's
+/// route or hook behavior to the next. The handler may refine the route to
+/// its canonical form with [`set_current_route`] while the scope is alive.
+pub struct RequestScope {
+    /// Private field prevents construction outside [`enter_request_scope`].
+    _private: (),
+}
+
+/// Enter a request boundary scope attributing `route` (raw request target;
+/// record building sanitizes query/fragment) to panics on this thread.
+#[must_use]
+pub fn enter_request_scope(route: &str) -> RequestScope {
+    IN_CAPTURED_REQUEST.with(|flag| flag.set(true));
+    CURRENT_ROUTE.with(|cell| {
+        *cell.borrow_mut() = Some(route.to_owned());
+    });
+    RequestScope { _private: () }
+}
+
+impl Drop for RequestScope {
+    fn drop(&mut self) {
+        IN_CAPTURED_REQUEST.with(|flag| flag.set(false));
+        CURRENT_ROUTE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+/// Whether the current thread is inside a request boundary scope.
+#[must_use]
+pub fn in_captured_request() -> bool {
+    IN_CAPTURED_REQUEST.with(Cell::get)
+}
+
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
 /// Install the process-wide panic hook that records each panic's message
-/// and site into the current thread's [`LAST_PANIC`] slot before chaining
-/// to the previous hook (the standard stderr printer). Idempotent: only
-/// the first call installs.
+/// and site into the current thread's [`LAST_PANIC`] slot.
+///
+/// Outside a request scope the hook then chains to the previous hook (the
+/// standard stderr printer), preserving normal fatal-panic output. Inside a
+/// [`RequestScope`] the raw payload is *not* forwarded: the catching
+/// boundary records a redacted summary and logs only that, so a secret in a
+/// panic message never reaches journald via the raw hook line. Idempotent:
+/// only the first call installs.
 pub fn install_panic_hook() {
     PANIC_HOOK_INSTALLED.call_once(|| {
         let previous = std::panic::take_hook();
@@ -643,7 +1147,10 @@ pub fn install_panic_hook() {
             LAST_PANIC.with(|cell| {
                 *cell.borrow_mut() = Some(note);
             });
-            previous(info);
+            let captured = IN_CAPTURED_REQUEST.with(Cell::get);
+            if !captured {
+                previous(info);
+            }
         }));
     });
 }
@@ -665,19 +1172,20 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     "<non-string panic payload>".to_owned()
 }
 
-/// Install the default sink (from [`resolve_log_path`], if a path resolves)
-/// and the panic hook. The serving binaries call this once at startup,
-/// before they accept requests.
+/// Install the default sink (from [`resolve_spool_path`], if a path
+/// resolves) and the panic hook. The serving binaries call this once at
+/// startup, before they accept requests.
 pub fn install_default() {
     install_panic_hook();
-    if let Some(path) = resolve_log_path() {
+    if let Some(path) = resolve_spool_path() {
         install(Spool::new(path));
     }
 }
 
 /// Capture a handled HTTP error response. Values below `500` are ignored.
-/// Builds the redacted record and appends it to the installed sink; any
-/// sink/I/O failure is swallowed. This function never panics.
+/// Builds the redacted record and hands it to the installed async sink; any
+/// sink/I/O failure is swallowed. This function never panics and never blocks
+/// on spool I/O.
 pub fn capture_http(service: Service, route: &str, status: u16, summary: &str) {
     if status < 500 {
         return;
@@ -694,7 +1202,14 @@ pub fn capture_http(service: Service, route: &str, status: u16, summary: &str) {
 /// the panic site; the payload alone is used when no hook note is present.
 /// The record is written with status `500` and a `panic:` summary that is
 /// redacted by [`build_record`].
-pub fn capture_panic(service: Service, route: &str, payload: &(dyn std::any::Any + Send)) {
+///
+/// Returns the final redacted summary string so the catching boundary can
+/// log *only* that (plus the sanitized route) instead of the raw payload.
+pub fn capture_panic(
+    service: Service,
+    route: &str,
+    payload: &(dyn std::any::Any + Send),
+) -> String {
     let note = take_last_panic().or_else(|| {
         Some(PanicNote {
             message: panic_message(payload),
@@ -708,16 +1223,21 @@ pub fn capture_panic(service: Service, route: &str, payload: &(dyn std::any::Any
         },
         None => "panic".to_owned(),
     };
-    capture_http(service, route, 500, &summary);
+    let record = build_record(service, route, 500, &summary, now_ms(), build_sha());
+    let redacted = record.summary.clone();
+    append_to_sink(&record);
+    redacted
 }
 
 fn append_to_sink(record: &ServerErrorRecord) {
-    let slot = sink_slot();
-    let guard = slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(spool) = guard.as_ref() {
-        let _ = spool.append(record);
+    let writer = {
+        let slot = sink_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_ref().map(Arc::clone)
+    };
+    if let Some(writer) = writer {
+        writer.try_write_record(record);
     }
 }
 
@@ -725,6 +1245,7 @@ fn append_to_sink(record: &ServerErrorRecord) {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -736,7 +1257,7 @@ mod tests {
     static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
 
     /// A unique spool path under the process temp directory, removed along
-    /// with its rotation backup when the guard drops.
+    /// with its rotation backup and advisory lock when the guard drops.
     struct TempSpool {
         path: PathBuf,
     }
@@ -766,6 +1287,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.path);
             let _ = fs::remove_file(backup_path(&self.path));
+            let _ = fs::remove_file(lock_path(&self.path));
+        }
+    }
+
+    fn sample_record(at_ms: i64, summary: &str) -> ServerErrorRecord {
+        ServerErrorRecord {
+            service: Service::SpawnServe,
+            route: "/jobs/12".to_owned(),
+            status: 500,
+            fingerprint: "0123456789abcdef".to_owned(),
+            summary: summary.to_owned(),
+            at_ms,
+            build_sha: None,
         }
     }
 
@@ -812,6 +1346,40 @@ mod tests {
             normalize_dynamic("database connection refused"),
             "database connection refused"
         );
+    }
+
+    #[test]
+    fn normalize_numeric_segments_fold_before_hex_classification() {
+        // P2#4: pure numeric ids fold at any length.
+        assert_eq!(normalize_dynamic("/jobs/12"), normalize_dynamic("/jobs/13"));
+        assert_eq!(normalize_dynamic("/jobs/12"), "/jobs/:dyn:");
+        assert_eq!(
+            normalize_dynamic("port 8080 and 5432"),
+            "port :dyn: and :dyn:"
+        );
+
+        // Short all-letter hex words are ordinary prose and survive.
+        assert_eq!(normalize_dynamic("deadbeef"), "deadbeef");
+        assert_eq!(normalize_dynamic("feedface"), "feedface");
+        assert_ne!(normalize_dynamic("deadbeef"), normalize_dynamic("feedface"));
+
+        // Long hex runs fold only when >= 8 chars AND contain a digit.
+        assert_eq!(
+            normalize_dynamic("hash deadbeefcafe"),
+            "hash deadbeefcafe",
+            "12 all-letter hex chars stay literal"
+        );
+        assert_eq!(
+            normalize_dynamic("deadbeef1"),
+            DYN_PLACEHOLDER,
+            "9-char hex with a digit folds"
+        );
+        assert_eq!(
+            normalize_dynamic("abcdef12"),
+            DYN_PLACEHOLDER,
+            "8-char hex with a digit folds"
+        );
+        assert_eq!(normalize_dynamic("0123456789abcdef"), DYN_PLACEHOLDER,);
     }
 
     #[test]
@@ -868,6 +1436,71 @@ mod tests {
         assert_eq!(sanitize_route("not-a-path?x=1"), "/");
         assert_eq!(sanitize_route(""), "/");
         assert_eq!(sanitize_route("/a/b?token=abc"), "/a/b");
+    }
+
+    #[test]
+    fn raw_summary_is_byte_truncated_at_char_boundary_before_redaction() {
+        // A multibyte character sits exactly across the 1024-byte cut; the
+        // cut must stay on a char boundary and never panic.
+        let mut raw = "x".repeat(1000);
+        raw.push('é'); // 2 bytes: total 1002
+        raw.push_str(&"y".repeat(1000));
+        let redacted = redact_summary(&raw);
+        assert!(redacted.chars().count() <= MAX_SUMMARY_CHARS);
+        // The pre-redaction byte bound keeps the pipeline bounded.
+        let bounded = truncate_bytes_at_char_boundary(&raw, MAX_RAW_SUMMARY_BYTES);
+        assert!(bounded.len() <= MAX_RAW_SUMMARY_BYTES);
+        assert!(bounded.is_char_boundary(bounded.len()));
+
+        // A secret placed beyond the raw byte cap is discarded by the cap
+        // itself and can never reach the spool.
+        let secret_tail = format!("{}LEAKSECRETTAIL", "a".repeat(MAX_RAW_SUMMARY_BYTES));
+        let record = build_record(Service::SpawnServe, "/x", 500, &secret_tail, 1, None);
+        assert!(!record.summary.contains("LEAKSECRETTAIL"));
+    }
+
+    #[test]
+    fn inline_scrubber_kills_glued_headers_cookie_pairs_and_url_parts() {
+        // P1#2: the exact gap shapes from the Codex review.
+        let glued = redact_summary("request failed Authorization:Basic dXNlcjpwYXNz at edge");
+        assert!(
+            !glued.contains("dXNlcjpwYXNz"),
+            "glued auth cred leaked: {glued}"
+        );
+        assert!(glued.contains("Basic"), "scheme word preserved: {glued}");
+        assert!(glued.contains(REDACTED));
+
+        let spaced = redact_summary("Authorization: Bearer abcdef0123456789ABCDEF");
+        assert!(!spaced.contains("abcdef0123456789ABCDEF"));
+
+        let cookie = redact_summary("Cookie: a=1; b=2; c=session-secret-value");
+        assert!(!cookie.contains("a=1"), "cookie pair a leaked: {cookie}");
+        assert!(!cookie.contains("b=2"), "cookie pair b leaked: {cookie}");
+        assert!(
+            !cookie.contains("session-secret-value"),
+            "cookie c leaked: {cookie}"
+        );
+        assert!(cookie.contains("Cookie:"));
+
+        let query = redact_summary("GET /jobs/12?sig=deadbeef&token=abc#section");
+        assert!(!query.contains("sig=deadbeef"));
+        assert!(!query.contains("token=abc"));
+        assert!(!query.contains("section"));
+        assert!(query.contains("/jobs/"));
+
+        let authority = redact_summary("dial https://alice:s3cr3t-pass@db.example:5432/app failed");
+        assert!(!authority.contains("s3cr3t-pass"));
+        assert!(authority.contains(REDACTED));
+
+        // Prose questions and bare hash markers survive the URL scrub.
+        assert_eq!(
+            scrub_url_query_fragment("what is this? really"),
+            "what is this? really"
+        );
+        assert_eq!(
+            scrub_url_query_fragment("color #aabbcc ok"),
+            "color #aabbcc ok"
+        );
     }
 
     #[test]
@@ -929,17 +1562,77 @@ mod tests {
         // Every backup line is a parseable record.
         let backup_raw = fs::read_to_string(&backup).unwrap();
         assert_eq!(archived.len(), backup_raw.lines().count());
+        // The lock file exists and is a regular 0o600 file.
+        let lock = lock_path(tmp.path());
+        let meta = fs::symlink_metadata(&lock).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
-    fn resolve_log_path_prefers_env_then_home_default() {
-        let path = resolve_log_path_with(
+    fn spool_rejects_symlink_and_fifo_paths() {
+        let tmp = TempSpool::new("unsafe-open");
+        let target = std::env::temp_dir().join(format!(
+            "server-error-test-unsafe-target-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::write(&target, b"not a spool").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, tmp.path()).unwrap();
+        let error = tmp.spool().append(&sample_record(1, "x")).unwrap_err();
+        assert!(
+            matches!(error.kind(), std::io::ErrorKind::InvalidInput),
+            "symlink spool must be rejected, got {error:?}"
+        );
+        let _ = fs::remove_file(&target);
+
+        // A FIFO at the spool path is rejected (O_NONBLOCK + is_file check).
+        let fifo_tmp = TempSpool::new("fifo");
+        let status = Command::new("mkfifo").arg(fifo_tmp.path()).status();
+        if let Ok(status) = status
+            && status.success()
+        {
+            let error = fifo_tmp.spool().append(&sample_record(1, "x")).unwrap_err();
+            assert!(
+                matches!(error.kind(), std::io::ErrorKind::InvalidInput),
+                "FIFO spool must be rejected, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spool_lock_is_exclusive_across_open_file_descriptions() {
+        let tmp = TempSpool::new("flock");
+        let lock = lock_path(tmp.path());
+        let first = open_lock_file(&lock).unwrap();
+        flock(&first, FlockOperation::LockExclusive).unwrap();
+        let second = open_lock_file(&lock).unwrap();
+        let error = flock(&second, FlockOperation::NonBlockingLockExclusive).unwrap_err();
+        assert_eq!(error, rustix::io::Errno::WOULDBLOCK);
+        // Releasing the first lock lets a blocking acquire on another
+        // description succeed.
+        drop(first);
+        flock(&second, FlockOperation::LockExclusive).unwrap();
+    }
+
+    #[test]
+    fn resolve_spool_path_prefers_env_then_home_default() {
+        let path = resolve_spool_path_with(
             |_| Some("/custom/spool.jsonl".to_owned()),
             Some(Path::new("/home/alice").as_os_str()),
         );
         assert_eq!(path, Some(PathBuf::from("/custom/spool.jsonl")));
 
-        let blank = resolve_log_path_with(
+        let trimmed = resolve_spool_path_with(
+            |_| Some("  /custom/trimmed.jsonl\t".to_owned()),
+            Some(Path::new("/home/alice").as_os_str()),
+        );
+        assert_eq!(trimmed, Some(PathBuf::from("/custom/trimmed.jsonl")));
+
+        let blank = resolve_spool_path_with(
             |_| Some("   ".to_owned()),
             Some(Path::new("/home/alice").as_os_str()),
         );
@@ -950,12 +1643,34 @@ mod tests {
             ))
         );
 
-        let no_home = resolve_log_path_with(|_| None, None);
+        let no_home = resolve_spool_path_with(|_| None, None);
         assert_eq!(no_home, None);
     }
 
     #[test]
-    fn capture_http_writes_only_installed_sink_and_ignores_below_500() {
+    fn build_sha_precedence_trims_and_bounds() {
+        assert_eq!(
+            resolve_build_sha(Some("  runtime-sha-123  "), Some("compiled-sha")),
+            Some("runtime-sha-123".to_owned())
+        );
+        // Blank runtime value falls through to the compiled value.
+        assert_eq!(
+            resolve_build_sha(Some("   "), Some("  compiled-sha  ")),
+            Some("compiled-sha".to_owned())
+        );
+        assert_eq!(
+            resolve_build_sha(None, Some("  abc123  ")),
+            Some("abc123".to_owned())
+        );
+        assert_eq!(resolve_build_sha(Some(""), None), None);
+        assert_eq!(resolve_build_sha(None, Some("   ")), None);
+        let long = "x".repeat(MAX_BUILD_SHA_CHARS * 2);
+        let resolved = resolve_build_sha(Some(&long), None).expect("a value resolves");
+        assert_eq!(resolved.chars().count(), MAX_BUILD_SHA_CHARS);
+    }
+
+    #[test]
+    fn capture_http_writes_through_async_sink_and_ignores_below_500() {
         let _guard = GLOBAL_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -974,6 +1689,7 @@ mod tests {
             "internal failure",
         );
         capture_http(Service::SpawnServe, "/ok", 200, "fine");
+        flush_sink();
         uninstall();
 
         let records = tmp.spool().read_records().unwrap();
@@ -996,6 +1712,45 @@ mod tests {
     }
 
     #[test]
+    fn async_sink_flush_barrier_delivers_every_record() {
+        let _guard = GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = TempSpool::new("async-queue");
+        install(tmp.spool());
+        for index in 0..64 {
+            capture_http(
+                Service::SpawnServe,
+                "/async",
+                500,
+                &format!("async failure {index} with token abcdefgh12345678"),
+            );
+        }
+        flush_sink();
+        assert_eq!(sink_dropped_count(), 0);
+        uninstall();
+        let records = tmp.spool().read_records().unwrap();
+        assert_eq!(records.len(), 64);
+    }
+
+    #[test]
+    fn writer_queue_accounts_full_and_disconnected() {
+        // Deterministic accounting without a live flusher thread.
+        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(1);
+        let writer = SpoolWriter {
+            tx,
+            dropped: Arc::new(AtomicU64::new(0)),
+            write_errors: Arc::new(AtomicU64::new(0)),
+        };
+        writer.try_write_record(&sample_record(1, "first"));
+        writer.try_write_record(&sample_record(2, "second"));
+        assert_eq!(writer.dropped_count(), 1, "second line hits the cap");
+        drop(rx);
+        writer.try_write_record(&sample_record(3, "third"));
+        assert_eq!(writer.dropped_count(), 2, "disconnected sender counts too");
+    }
+
+    #[test]
     fn caught_panic_is_recorded_with_site_and_redaction() {
         let _guard = GLOBAL_LOCK
             .lock()
@@ -1007,7 +1762,8 @@ mod tests {
             panic!("boom connecting postgres://spawn:hunter2secret@db:5432/spawn");
         }));
         let payload = result.expect_err("the closure panics");
-        capture_panic(Service::SpawnServe, "/api/panic-route", &*payload);
+        let redacted = capture_panic(Service::SpawnServe, "/api/panic-route", &*payload);
+        flush_sink();
         uninstall();
 
         let records = tmp.spool().read_records().unwrap();
@@ -1023,8 +1779,61 @@ mod tests {
         );
         assert!(!record.summary.contains("hunter2secret"));
         assert!(record.summary.contains(REDACTED));
+        // The boundary-facing return value is itself the redacted summary.
+        assert_eq!(redacted, record.summary);
+        assert!(!redacted.contains("hunter2secret"));
         let raw = fs::read_to_string(tmp.path()).unwrap();
         assert!(!raw.contains("hunter2secret"));
+    }
+
+    #[test]
+    fn request_scope_sets_and_clears_capture_flag_and_route() {
+        assert!(!in_captured_request());
+        assert_eq!(current_route(), None);
+        {
+            let _scope = enter_request_scope("/api/things/7?token=secret");
+            assert!(in_captured_request());
+            assert_eq!(
+                current_route().as_deref(),
+                Some("/api/things/7?token=secret")
+            );
+            // A handler refines the canonical route while the scope lives.
+            set_current_route(Some("/api/things/7"));
+            assert_eq!(current_route().as_deref(), Some("/api/things/7"));
+        }
+        assert!(!in_captured_request());
+        assert_eq!(current_route(), None);
+
+        // The guard also clears during unwinding (Drop runs).
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _scope = enter_request_scope("/boom");
+            assert!(in_captured_request());
+            panic!("scope unwind");
+        }));
+        assert!(caught.is_err());
+        assert!(!in_captured_request());
+        assert_eq!(current_route(), None);
+    }
+
+    #[test]
+    fn panic_inside_scope_stores_note_but_hook_suppresses_forwarding() {
+        let _guard = GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        install_panic_hook();
+        let scope = enter_request_scope("/api/scope-panic");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic!("scoped panic with secret token ZZZSCOPESECRETZZZ");
+        }));
+        assert!(result.is_err());
+        // The chained hook still stored the note for the boundary to consume.
+        let note = take_last_panic().expect("hook stored the panic note");
+        assert!(note.message.contains("ZZZSCOPESECRETZZZ"));
+        // The suppression flag was active when the hook ran; the scope drop
+        // clears it for the next request.
+        assert!(in_captured_request());
+        drop(scope);
+        assert!(!in_captured_request());
     }
 
     #[test]

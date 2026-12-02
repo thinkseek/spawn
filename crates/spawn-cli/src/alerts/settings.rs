@@ -190,10 +190,10 @@ impl Settings {
             stuck_quiet_dwell_ms: secs("SPAWN_ALERT_STUCK_QUIET_DWELL_SECS", 180, &mut warnings),
             task_stalled_ms: secs("SPAWN_ALERT_TASK_STALLED_SECS", 1200, &mut warnings),
             server_error_quiet_ms: secs("SPAWN_ALERT_SERVER_ERROR_QUIET_SECS", 1800, &mut warnings),
-            server_error_log: env_value(spawn_core::server_error::ENV_LOG_PATH)
-                .filter(|value| !value.trim().is_empty())
-                .map(PathBuf::from)
-                .or_else(spawn_core::server_error::resolve_log_path),
+            // The one resolver shared with the writer bootstrap
+            // (`install_default`): trimmed `SPAWN_SERVER_ERRORS_LOG` or the
+            // default `$HOME/.local/share/spawn-rsi/server-errors.jsonl`.
+            server_error_log: spawn_core::server_error::resolve_spool_path(),
         };
         (settings, warnings)
     }

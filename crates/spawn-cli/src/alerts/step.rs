@@ -351,8 +351,9 @@ impl Monitor {
             });
         }
         self.quiet_crashes(now, out);
-        self.quiet_server_errors(now, out);
-        self.supersede_server_errors(now, out);
+        // `server_error` quiet clears are derived inside
+        // `read_server_errors` (every reading tick, with the episode state
+        // machine and sync retry), not in the generic bounds pass.
     }
 
     /// The host and the logs, read every `SPAWN_ALERT_CHECK_SECS`.
@@ -427,11 +428,15 @@ impl Monitor {
                 next = next.min(log.last_match_ms.saturating_add(self.settings.quiet_ms));
             }
         }
-        for agg in self.server_errors.values() {
-            let key = agg.key();
-            if self.known.get(&key).is_some_and(super::state::Row::open) {
+        for episode in self.server_episodes.values() {
+            if self
+                .known
+                .get(&episode.key)
+                .is_some_and(super::state::Row::open)
+            {
                 next = next.min(
-                    agg.last_at_ms
+                    episode
+                        .last_at_ms
                         .saturating_add(self.settings.server_error_quiet_ms),
                 );
             }

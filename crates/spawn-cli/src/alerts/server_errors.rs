@@ -1,34 +1,46 @@
-//! `server_error`: the deduplicated alert condition for redacted server
+//! `server_error`: the episode-based alert condition for redacted server
 //! HTTP `>= 500` responses and caught panics.
 //!
 //! The two serving binaries (`spawn serve` and `spawn-node-gateway`) append
 //! one redacted [`spawn_core::server_error::ServerErrorRecord`] per captured
 //! error to the JSONL spool named by
-//! [`spawn_core::server_error::ENV_LOG_PATH`] (default
+//! [`spawn_core::server_error::ENV_LOG_PATH`] (the single resolver
+//! [`spawn_core::server_error::resolve_spool_path`] defaults to
 //! `$HOME/.local/share/spawn-rsi/server-errors.jsonl`). This step tails that
-//! file with the same bounded, rotation-aware reader as the PostgreSQL log
-//! watch ([`super::postgres_log`]), folds records into one aggregate per
-//! `(service, fingerprint)` shape, and emits:
+//! file with a `(device, inode, offset)` cursor and a raw-byte line carry,
+//! folds records into *episodes* of one `(service, fingerprint)` shape, and
+//! emits:
 //!
-//! - one `server_error` `Fire` per shape the store has never held, with key
-//!   `server_error:<service>:<fingerprint>` and evidence carrying the count,
-//!   first/last time, route, status, a redacted sample and the build SHA;
-//! - one `alert.updated` per later record of an already-open shape (the
-//!   aggregate grows; nothing new is told);
-//! - a `Clear` when the shape has been silent for
-//!   `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` (default 1800), or when the
-//!   service's spool shows a newer build SHA whose newest record postdates
-//!   the shape's last occurrence (a redeploy that moved past the error).
+//! - one `server_error` `Fire` per episode the store has never held, with
+//!   the four-part key `server_error:<service>:<fingerprint>:<first_at_ms>`
+//!   and evidence carrying the count, first/last time, route, status, a
+//!   redacted sample and the build SHA;
+//! - one `alert.updated` per later record of an open episode (the episode
+//!   grows; nothing new is told);
+//! - a `Clear` when the episode has been silent for
+//!   `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` (default 1800).
 //!
-//! The key is stable by design, so the store's one-`alert.fired`-per-key
-//! rule means a shape fires once per database lifetime and accumulates via
-//! updates; after a clear a recurrence stays in the spool and in the alert
-//! history but cannot fire a second row, exactly as the issue's stable key
-//! requires.
+//! The key embeds the episode's first occurrence time, so a
+//! fired → quiet-cleared → recurring episode is a *distinct* key and fires a
+//! distinct alert row across restarts (the R1 three-part stable key could
+//! never re-fire). On startup the alert rows are seeded back into the state:
+//! every seeded generation (open or cleared) contributes an immutable
+//! per-shape overlap watermark (its newest `last_at_ms`); the first tail
+//! read skips records at or before that watermark so the previous loop's
+//! count is not doubled, while a fresh monitor has no watermark and counts
+//! two same-millisecond records as two.
+//!
+//! The number of distinct normal shapes tracked per service is capped at
+//! [`MAX_SHAPES_PER_SERVICE`]; excess shapes are folded into one bounded
+//! `overflow` episode per service. Every reading tick re-derives the desired
+//! events from the episodes and the store's known rows, so a Fire/Update/
+//! Clear whose `alert_record` failed transiently is retried even when the
+//! spool is at EOF or unreadable. The explicit [`EpisodeSync`] marker is
+//! moved to `Synced` only by the record flush's success path.
 
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -49,22 +61,78 @@ const SPOOL_READ_LIMIT: u64 = 4 * 1024 * 1024;
 /// (the evidence keeps the full bounded sample).
 const TEXT_SAMPLE_CHARS: usize = 200;
 
-/// Build the stable alert key for one record's service and fingerprint.
-pub(super) fn alert_key(service: Service, fingerprint: &str) -> String {
-    format!("{KIND}:{}:{fingerprint}", service.slug())
+/// Maximum size of an incomplete newline-free line kept in the byte carry.
+/// An oversized partial line is discarded as junk and resynchronizes at the
+/// next newline (real records are far smaller).
+const MAX_CARRY_BYTES: usize = 64 * 1024;
+
+/// Maximum distinct normal `(service, fingerprint)` episodes tracked per
+/// service. Beyond this, new shapes fold into the single
+/// [`OVERFLOW_FINGERPRINT`] bucket.
+pub(super) const MAX_SHAPES_PER_SERVICE: usize = 256;
+
+/// Stable fingerprint token of the per-service overflow bucket.
+pub(super) const OVERFLOW_FINGERPRINT: &str = "overflow";
+
+/// Build the four-part episode alert key. The embedded first-occurrence time
+/// makes each quiet-gap-separated recurrence a distinct episode key.
+pub(super) fn episode_key(service: Service, fingerprint: &str, first_at_ms: i64) -> String {
+    format!("{KIND}:{}:{fingerprint}:{first_at_ms}", service.slug())
 }
 
-/// One aggregated error shape `(service, fingerprint)` as the step folds it.
+/// Parse an episode key into `(service, fingerprint, key-embedded first
+/// time)`. Accepts both the four-part episode form and the legacy three-part
+/// shape key (`server_error:<service>:<fingerprint>`) written by the first
+/// R1 build, so seeded rows from an upgrade keep aligning with the store.
+pub(super) fn parse_episode_key(key: &str) -> Option<(Service, String, Option<i64>)> {
+    let mut parts = key.split(':');
+    if parts.next()? != KIND {
+        return None;
+    }
+    let service = Service::from_slug(parts.next()?)?;
+    let fingerprint = parts.next()?.to_owned();
+    let first_at = match parts.next() {
+        Some(raw) => Some(raw.parse::<i64>().ok()?),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((service, fingerprint, first_at))
+}
+
+/// Explicit sync state of one episode's desired event versus the alert
+/// store. The emission decision is derived from the store's known rows; this
+/// marker makes the dirty/pending state explicit and is asserted by tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EpisodeSync {
+    /// A Fire/Update/Clear for this episode is pending, or its last store
+    /// write failed transiently; the next reading tick regenerates it.
+    Dirty,
+    /// The latest desired event was accepted by `alert_record` (`Ok`).
+    Synced,
+}
+
+/// One alert episode: a continuous run of records for one
+/// `(service, fingerprint)` shape, split from the next run by a quiet gap
+/// of at least `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ServerErrorAgg {
+pub(super) struct ServerEpisode {
+    /// The episode's alert key (four-part for new episodes, legacy for
+    /// seeded R1 rows).
+    pub(super) key: String,
     /// The service that produced the records.
     pub(super) service: Service,
-    /// The stable 16-hex fingerprint of the normalized shape.
+    /// The stable fingerprint of the normalized shape, or
+    /// [`OVERFLOW_FINGERPRINT`] for the bounded excess bucket.
     pub(super) fingerprint: String,
-    /// Records folded into this aggregate (seed baseline plus new reads).
-    pub(super) count: u64,
-    /// Capture time of the oldest folded record, Unix milliseconds.
+    /// Capture time of the oldest record in this episode, Unix milliseconds.
     pub(super) first_at_ms: i64,
+    /// Immutable startup overlap watermark for a seeded episode: records at
+    /// or before this time were already counted by the seeded row.
+    pub(super) seed_last_at_ms: Option<i64>,
+    /// Records folded into this episode (seed baseline plus new reads).
+    pub(super) count: u64,
     /// Capture time of the newest folded record, Unix milliseconds.
     pub(super) last_at_ms: i64,
     /// The newest record's sanitized route.
@@ -75,55 +143,71 @@ pub(super) struct ServerErrorAgg {
     pub(super) sample: String,
     /// The newest record's build SHA, when the build supplied one.
     pub(super) build_sha: Option<String>,
+    /// Whether this is the per-service overflow bucket.
+    pub(super) overflow: bool,
+    /// Whether the latest desired event has been acknowledged by the store.
+    pub(super) sync: EpisodeSync,
 }
 
-impl ServerErrorAgg {
-    /// An empty aggregate the first folded record fills.
-    fn empty(service: Service, fingerprint: String) -> Self {
+impl ServerEpisode {
+    /// A new episode for the first record of a shape.
+    fn new(service: Service, fingerprint: String, key: String, first_at_ms: i64) -> Self {
+        let overflow = fingerprint == OVERFLOW_FINGERPRINT;
         Self {
+            key,
             service,
             fingerprint,
+            first_at_ms,
+            seed_last_at_ms: None,
             count: 0,
-            first_at_ms: 0,
             last_at_ms: 0,
             route: String::new(),
             status: 500,
             sample: String::new(),
             build_sha: None,
+            overflow,
+            sync: EpisodeSync::Dirty,
         }
     }
 
-    /// Rebuild an aggregate from a seeded alert row's evidence (the latest
-    /// `alert.updated` evidence the store holds).
+    /// Rebuild an episode from a seeded alert row's evidence (the latest
+    /// fire/update evidence the store holds). The row is already in the
+    /// store, so the episode starts [`EpisodeSync::Synced`].
     fn from_evidence(key: &str, evidence: &Value) -> Option<Self> {
-        let service = Service::from_slug(evidence["service"].as_str()?)?;
+        let (key_service, key_fingerprint, key_first_at) = parse_episode_key(key)?;
+        let service =
+            Service::from_slug(evidence["service"].as_str().unwrap_or(key_service.slug()))?;
         let fingerprint = evidence["fingerprint"]
             .as_str()
             .map(str::to_owned)
-            .or_else(|| key.split(':').nth(2).map(str::to_owned))?;
+            .filter(|value| !value.is_empty())
+            .unwrap_or(key_fingerprint);
+        let overflow = fingerprint == OVERFLOW_FINGERPRINT;
+        let first_at_ms = evidence["first_at_ms"]
+            .as_i64()
+            .or(key_first_at)
+            .unwrap_or(0);
+        let last_at_ms = evidence["last_at_ms"].as_i64().unwrap_or(first_at_ms);
         Some(Self {
+            key: key.to_owned(),
             service,
             fingerprint,
+            first_at_ms,
+            seed_last_at_ms: Some(last_at_ms),
             count: evidence["count"].as_u64().unwrap_or(1).max(1),
-            first_at_ms: evidence["first_at_ms"].as_i64().unwrap_or(0),
-            last_at_ms: evidence["last_at_ms"].as_i64().unwrap_or(0),
+            last_at_ms,
             route: evidence["route"].as_str().unwrap_or("/").to_owned(),
             status: u16::try_from(evidence["status"].as_u64().unwrap_or(500)).unwrap_or(500),
-            sample: evidence["sample"].as_str().unwrap_or("").to_owned(),
+            sample: evidence["sample"].as_str().unwrap_or_default().to_owned(),
             build_sha: evidence["build_sha"].as_str().map(str::to_owned),
+            overflow,
+            sync: EpisodeSync::Synced,
         })
     }
 
-    /// Fold one spool record into the aggregate.
-    ///
-    /// During the first tail reconciliation (`reconcile`), records at or
-    /// before the seeded snapshot's `last_at_ms` are the overlap the previous
-    /// loop already counted in the alert row's evidence; they refresh nothing.
-    /// Every other record increments the count and advances the newest fields.
-    fn merge(&mut self, record: &ServerErrorRecord, reconcile: bool) {
-        if reconcile && self.count > 0 && record.at_ms <= self.last_at_ms {
-            return;
-        }
+    /// Fold one spool record into the episode. The caller has already
+    /// applied the startup watermark and the quiet-gap episode split.
+    fn merge(&mut self, record: &ServerErrorRecord) {
         if self.count == 0 {
             // The first folded record establishes both bounds and the newest
             // fields; `min` against the zero baseline would otherwise pin
@@ -148,17 +232,13 @@ impl ServerErrorAgg {
         }
     }
 
-    /// The alert key this aggregate owns.
-    pub(super) fn key(&self) -> String {
-        alert_key(self.service, &self.fingerprint)
-    }
-
-    /// The evidence written on fire/update/clear: the full aggregate plus the
+    /// The evidence written on fire/update: the full episode plus the
     /// reading time on the database clock.
     fn evidence(&self, now: i64) -> Value {
         json!({
             "service": self.service.slug(),
             "fingerprint": self.fingerprint,
+            "episode_key": self.key,
             "count": self.count,
             "first_at_ms": self.first_at_ms,
             "last_at_ms": self.last_at_ms,
@@ -166,6 +246,24 @@ impl ServerErrorAgg {
             "status": self.status,
             "sample": self.sample,
             "build_sha": self.build_sha,
+            "overflow": self.overflow,
+            "reading_ms": now,
+        })
+    }
+
+    /// The evidence written on the quiet clear.
+    fn clear_evidence(&self, now: i64, quiet_ms: i64) -> Value {
+        json!({
+            "reason": "quiet",
+            "quiet_secs": quiet_ms / 1000,
+            "quiet_threshold_secs": quiet_ms / 1000,
+            "episode_key": self.key,
+            "first_at_ms": self.first_at_ms,
+            "last_at_ms": self.last_at_ms,
+            "count": self.count,
+            "route": self.route,
+            "status": self.status,
+            "overflow": self.overflow,
             "reading_ms": now,
         })
     }
@@ -181,60 +279,60 @@ impl ServerErrorAgg {
             .as_deref()
             .map(|sha| format!(" build {sha}"))
             .unwrap_or_default();
-        format!(
-            "{} server error {} on {}: {} ({} occurrence(s), fingerprint {}{})",
-            self.service.slug(),
-            self.status,
-            self.route,
-            sample,
-            self.count,
-            self.fingerprint,
-            build,
-        )
+        if self.overflow {
+            format!(
+                "{} server error {} on {}: {} ({} occurrence(s) folded into the overflow bucket \
+                 for shapes beyond {MAX_SHAPES_PER_SERVICE}; fingerprint {OVERFLOW_FINGERPRINT}{build})",
+                self.service.slug(),
+                self.status,
+                self.route,
+                sample,
+                self.count,
+            )
+        } else {
+            format!(
+                "{} server error {} on {}: {} ({} occurrence(s), fingerprint {}{})",
+                self.service.slug(),
+                self.status,
+                self.route,
+                sample,
+                self.count,
+                self.fingerprint,
+                build,
+            )
+        }
     }
 }
 
-/// The newest build SHA one service's spool records name, with the time of
-/// the record that named it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BuildSeen {
-    /// The build SHA (`SPAWN_BUILD_SHA` of the capturing binary).
-    pub(super) sha: String,
-    /// Capture time of the newest record carrying this service's newest SHA.
-    pub(super) at_ms: i64,
-}
-
-impl BuildSeen {
-    /// Whether `(sha, at_ms)` is newer than this seen build (ties break on
-    /// the SHA text so the map has a deterministic winner).
-    fn is_newer_than(&self, sha: &str, at_ms: i64) -> bool {
-        at_ms > self.at_ms || (at_ms == self.at_ms && sha > self.sha.as_str())
-    }
-}
-
-/// The JSONL tail cursor for the server-error spool, mirroring
-/// [`super::state::LogWatch`] but without the crash-specific fields.
+/// The JSONL tail cursor for the server-error spool.
 #[derive(Debug, Clone)]
 pub(super) struct SpoolWatch {
-    /// Byte offset already read.
+    /// Device id of the active generation the cursor is seated on.
+    pub(super) dev: u64,
+    /// Inode of the active generation the cursor is seated on.
+    pub(super) ino: u64,
+    /// Byte offset consumed in the active generation.
     pub(super) offset: u64,
     /// Whether the tail seat (last 1 MiB on first open) has been taken.
     pub(super) seated: bool,
-    /// The incomplete line waiting for its newline.
-    pub(super) carry: String,
+    /// Raw bytes of the incomplete line waiting for its newline (never
+    /// partially decoded as UTF-8).
+    pub(super) carry: Vec<u8>,
     /// Whether the current read error has already been said in the loop log.
     pub(super) said: bool,
-    /// Whether the first (tail-reconciliation) read is still pending.
+    /// Whether the first (startup reconciliation) read is still pending.
     pub(super) first_read: bool,
 }
 
 impl SpoolWatch {
-    /// A fresh watch at the start of the file cursor logic.
+    /// A fresh watch at the start of the cursor logic.
     pub(super) fn new() -> Self {
         Self {
+            dev: 0,
+            ino: 0,
             offset: 0,
             seated: false,
-            carry: String::new(),
+            carry: Vec::new(),
             said: false,
             first_read: true,
         }
@@ -247,6 +345,16 @@ impl Default for SpoolWatch {
     }
 }
 
+/// One successful tail read: complete lines decoded per line and a flag
+/// saying the per-pass byte limit left unread bytes.
+#[derive(Debug)]
+pub(super) struct SpoolRead {
+    /// Complete newline-terminated lines (invalid UTF-8 lines are skipped).
+    pub(super) lines: Vec<String>,
+    /// Whether more bytes remain beyond the read limit.
+    pub(super) truncated: bool,
+}
+
 /// Keep at most `max` Unicode characters of `text`.
 fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -256,249 +364,329 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
-/// The bytes appended to `path` since the last reading, as complete lines
-/// plus whether more than one read limit was left. A missing file is
-/// `Ok(None)`: a spool that does not exist yet is the normal state and is
-/// not logged.
-fn read_spool_appended(
+/// Read the bytes appended to `path` since the watch's cursor and return the
+/// complete newline-delimited lines.
+///
+/// The cursor is `(dev, ino, offset)`. When the active generation's identity
+/// changes (the writer renames a full file to `<path>.1` and creates a fresh
+/// active file) or its length shrinks below the offset, the reader first
+/// drains the saved cursor tail from the sibling `.1` when that file carries
+/// the saved `(dev, ino)` identity, then seats the cursor on the new active
+/// generation at offset zero. Partial lines stay as raw bytes in
+/// `watch.carry`; a newline-free carry over [`MAX_CARRY_BYTES`] is discarded
+/// as oversized junk. A missing file is `Ok(None)`: the spool that does not
+/// exist yet is the normal state and is not logged.
+pub(super) fn read_spool_appended(
     path: &Path,
     watch: &mut SpoolWatch,
-) -> Result<Option<(String, bool)>, String> {
-    let mut file = match File::open(path) {
+) -> Result<Option<SpoolRead>, String> {
+    let mut active = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    let length = file.metadata().map_err(|error| error.to_string())?.len();
+    let active_meta = active.metadata().map_err(|error| error.to_string())?;
+    let active_dev = active_meta.dev();
+    let active_ino = active_meta.ino();
+    let active_len = active_meta.len();
+
     if !watch.seated {
-        watch.offset = length.saturating_sub(SPOOL_TAIL_BYTES);
+        watch.dev = active_dev;
+        watch.ino = active_ino;
+        watch.offset = active_len.saturating_sub(SPOOL_TAIL_BYTES);
         watch.seated = true;
     }
-    if length < watch.offset {
-        // Rotated or truncated (the spool rotates to `<file>.1`): read the
-        // new active file from its start.
+
+    let rotated = watch.dev != active_dev || watch.ino != active_ino || active_len < watch.offset;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut truncated = false;
+
+    if rotated {
+        // The previous active generation was rotated to `<path>.1` (or the
+        // file was truncated/replaced). Drain its unread tail from the
+        // backup only when the backup is exactly the generation the cursor
+        // was seated on.
+        let backup = server_error::backup_path(path);
+        if let Ok(backup_file) = File::open(&backup)
+            && let Ok(backup_meta) = backup_file.metadata()
+            && backup_meta.dev() == watch.dev
+            && backup_meta.ino() == watch.ino
+        {
+            let old_len = backup_meta.len();
+            let start = watch.offset.min(old_len);
+            if start < old_len {
+                let mut backup_reader = backup_file;
+                backup_reader
+                    .seek(SeekFrom::Start(start))
+                    .map_err(|error| error.to_string())?;
+                let mut tail = Vec::new();
+                backup_reader
+                    .take(SPOOL_READ_LIMIT)
+                    .read_to_end(&mut tail)
+                    .map_err(|error| error.to_string())?;
+                if start.saturating_add(tail.len() as u64) < old_len {
+                    truncated = true;
+                }
+                chunks.push(tail);
+            }
+        }
+        // Seat the cursor on the new active generation from its start.
+        watch.dev = active_dev;
+        watch.ino = active_ino;
         watch.offset = 0;
-        watch.carry.clear();
     }
-    if length == watch.offset {
+
+    if !rotated && active_len == watch.offset {
         return Ok(None);
     }
-    let start = length.saturating_sub(SPOOL_READ_LIMIT).max(watch.offset);
+
+    // Read the active generation from the cursor (or from zero after a
+    // rotation). Skip ahead if the reader is more than the read limit behind.
+    let start = if rotated {
+        0
+    } else {
+        active_len
+            .saturating_sub(SPOOL_READ_LIMIT)
+            .max(watch.offset)
+    };
     if start > watch.offset {
-        // Too far behind: skip ahead, and say nothing about what was skipped.
         watch.offset = start;
         watch.carry.clear();
     }
-    file.seek(SeekFrom::Start(watch.offset))
+    active
+        .seek(SeekFrom::Start(watch.offset))
         .map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
-    file.take(SPOOL_READ_LIMIT)
+    active
+        .take(SPOOL_READ_LIMIT)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     watch.offset = watch.offset.saturating_add(bytes.len() as u64);
-    let truncated = watch.offset < length;
-    watch.carry.push_str(&String::from_utf8_lossy(&bytes));
-    // A line the reading cut waits for its end in the next one.
-    let complete = match watch.carry.rfind('\n') {
-        Some(at) => {
-            let text = watch.carry[..=at].to_string();
-            watch.carry = watch.carry[at + 1..].to_string();
-            text
+    if watch.offset < active_len {
+        truncated = true;
+    }
+    chunks.push(bytes);
+
+    // Feed raw chunks through the byte carry and split complete lines.
+    for chunk in chunks {
+        watch.carry.extend_from_slice(&chunk);
+    }
+    let mut lines = Vec::new();
+    while let Some(newline) = watch.carry.iter().position(|byte| *byte == b'\n') {
+        let line_bytes = &watch.carry[..newline];
+        if let Ok(text) = std::str::from_utf8(line_bytes) {
+            let text = text.trim_end_matches('\r');
+            if !text.is_empty() {
+                lines.push(text.to_owned());
+            }
         }
-        None => String::new(),
-    };
-    Ok(Some((complete, truncated)))
+        watch.carry.drain(..=newline);
+    }
+    if watch.carry.len() > MAX_CARRY_BYTES {
+        // Oversized newline-free junk: drop it and resynchronize at the
+        // next newline rather than growing memory without bound.
+        watch.carry.clear();
+    }
+    Ok(Some(SpoolRead { lines, truncated }))
 }
 
 impl Monitor {
-    /// Read the server-error spool's appended lines and fold them into the
-    /// aggregates, emitting one Fire per new shape and one Update per
-    /// grown open shape. Never fails the pass: an unreadable spool is said
-    /// once in `lines` and retried next check.
+    /// Read the server-error spool's appended lines, fold them into episodes,
+    /// and derive the desired Fire/Update/Clear events. Never fails the pass:
+    /// an unreadable spool is said once in `lines` and retried next check.
+    /// Event derivation runs on every tick so unsynced events retry even at
+    /// spool EOF.
     pub(super) fn read_server_errors(
         &mut self,
         now: i64,
         out: &mut Vec<Event>,
         lines: &mut Vec<String>,
     ) {
-        let Some(path) = self.settings.server_error_log.clone() else {
-            return;
-        };
-        let read = read_spool_appended(&path, &mut self.server_error_watch);
-        let (text, truncated) = match read {
-            Ok(Some(read)) => read,
-            Ok(None) => {
-                self.server_error_watch.said = false;
-                return;
-            }
-            Err(error) => {
-                if !self.server_error_watch.said {
-                    self.server_error_watch.said = true;
-                    lines.push(format!("alerts: {}: {error}", path.display()));
+        if let Some(path) = self.settings.server_error_log.clone() {
+            match read_spool_appended(&path, &mut self.server_error_watch) {
+                Ok(Some(read)) => {
+                    self.server_error_watch.said = false;
+                    let reconcile = self.server_error_watch.first_read;
+                    self.server_error_watch.first_read = false;
+                    self.fold_server_lines(now, &read.lines, reconcile);
+                    if read.truncated {
+                        lines.push(format!(
+                            "alerts: {} grew more than the step reads at once; the rest is read next time",
+                            path.display()
+                        ));
+                    }
                 }
-                return;
+                Ok(None) => {
+                    self.server_error_watch.said = false;
+                }
+                Err(error) => {
+                    if !self.server_error_watch.said {
+                        self.server_error_watch.said = true;
+                        lines.push(format!("alerts: {}: {error}", path.display()));
+                    }
+                }
             }
-        };
-        self.server_error_watch.said = false;
-        let reconcile = self.server_error_watch.first_read;
-        self.server_error_watch.first_read = false;
-        self.fold_server_text(now, &text, reconcile, out);
-        if truncated {
-            lines.push(format!(
-                "alerts: {} grew more than the step reads at once; the rest is read next time",
-                path.display()
-            ));
         }
+        self.emit_server_error_events(now, out);
     }
 
     /// Fold the complete lines of one spool reading.
-    fn fold_server_text(&mut self, now: i64, text: &str, reconcile: bool, out: &mut Vec<Event>) {
-        // Deterministic event order: keys sorted, one event per shape.
-        let mut changed: BTreeSet<String> = BTreeSet::new();
-        for line in text.lines() {
+    fn fold_server_lines(&mut self, now: i64, lines: &[String], reconcile: bool) {
+        for line in lines {
             let Some(record) = server_error::parse_record_line(line) else {
                 continue;
             };
-            let key = alert_key(record.service, &record.fingerprint);
-            if self.fold_server_record(&record, reconcile) {
-                changed.insert(key);
-            }
+            self.fold_server_record(now, &record, reconcile);
         }
-        for key in changed {
-            let Some(agg) = self.server_errors.get(&key) else {
+    }
+
+    /// Fold one record into the episode state machine: startup watermark
+    /// dedup, quiet-gap episode split, and the per-service shape cap.
+    fn fold_server_record(&mut self, now: i64, record: &ServerErrorRecord, reconcile: bool) {
+        let slug = record.service.slug().to_owned();
+        let fingerprint = record.fingerprint.clone();
+        let shape = (slug.clone(), fingerprint.clone());
+
+        // Immutable startup overlap watermark: only the first tail read
+        // dedups records at or before the newest seeded generation's last
+        // time. A fresh monitor has no watermark.
+        if reconcile
+            && let Some(watermark) = self.server_seed_watermarks.get(&shape)
+            && record.at_ms <= *watermark
+        {
+            return;
+        }
+
+        // Resolve the episode this record joins. A shape with an unbroken
+        // quiet continuity joins its current episode; a new shape is
+        // admitted up to the cap, beyond which it routes to the overflow
+        // bucket (which itself continues across records).
+        let mut routed = shape.clone();
+        let mut join_key = self.current_continuing_key(&shape, record.at_ms);
+        if join_key.is_none()
+            && fingerprint != OVERFLOW_FINGERPRINT
+            && self.active_normal_shape_count(&slug, now) >= MAX_SHAPES_PER_SERVICE
+        {
+            routed = (slug.clone(), OVERFLOW_FINGERPRINT.to_owned());
+            join_key = self.current_continuing_key(&routed, record.at_ms);
+        }
+
+        let key = if let Some(key) = join_key {
+            key
+        } else {
+            let key = episode_key(record.service, &routed.1, record.at_ms);
+            let episode =
+                ServerEpisode::new(record.service, routed.1.clone(), key.clone(), record.at_ms);
+            self.server_episodes.insert(key.clone(), episode);
+            self.server_shape_current.insert(routed, key.clone());
+            key
+        };
+
+        let Some(episode) = self.server_episodes.get_mut(&key) else {
+            return;
+        };
+        episode.merge(record);
+        episode.sync = EpisodeSync::Dirty;
+    }
+
+    /// The current episode key for `shape` when its quiet continuity is
+    /// unbroken at `record_at_ms`; otherwise `None` (a new episode is due).
+    fn current_continuing_key(
+        &self,
+        shape: &(String, String),
+        record_at_ms: i64,
+    ) -> Option<String> {
+        let key = self.server_shape_current.get(shape)?;
+        let episode = self.server_episodes.get(key)?;
+        (record_at_ms.saturating_sub(episode.last_at_ms) < self.settings.server_error_quiet_ms)
+            .then(|| key.clone())
+    }
+
+    /// Count distinct normal shapes of `service_slug` whose current episode
+    /// is still active (its newest record is inside the quiet window at
+    /// `now`). The overflow bucket is excluded from the cap.
+    fn active_normal_shape_count(&self, service_slug: &str, now: i64) -> usize {
+        let mut count = 0;
+        for ((slug, fingerprint), key) in &self.server_shape_current {
+            if slug.as_str() != service_slug || fingerprint == OVERFLOW_FINGERPRINT {
                 continue;
-            };
-            let evidence = agg.evidence(now);
-            let text = agg.alert_text();
-            match self.known.get(&key) {
-                None => out.push(Event::Fire {
-                    key,
-                    kind: KIND,
-                    subject: agg.service.slug().to_string(),
-                    evidence,
-                    text,
-                    notice: false,
-                }),
-                Some(row) if row.open() => out.push(Event::Update {
-                    key,
-                    evidence,
-                    text,
-                }),
-                // A cleared (or otherwise non-open) row keeps the stable key
-                // for the database lifetime: the store refuses a second fire,
-                // so a recurrence only grows the spool/aggregate history.
-                Some(_) => {}
+            }
+            if let Some(episode) = self.server_episodes.get(key)
+                && now.saturating_sub(episode.last_at_ms) < self.settings.server_error_quiet_ms
+            {
+                count += 1;
             }
         }
+        count
     }
 
-    /// Fold one record into its aggregate and the service build map. Returns
-    /// whether the aggregate changed (a non-overlap record was counted).
-    fn fold_server_record(&mut self, record: &ServerErrorRecord, reconcile: bool) -> bool {
-        let key = alert_key(record.service, &record.fingerprint);
-        let is_new_agg = !self.server_errors.contains_key(&key);
-        let agg = self
-            .server_errors
-            .entry(key)
-            .or_insert_with(|| ServerErrorAgg::empty(record.service, record.fingerprint.clone()));
-        let before = agg.count;
-        agg.merge(record, reconcile);
-        let changed = is_new_agg || agg.count != before;
-        if let Some(sha) = &record.build_sha {
-            let service = record.service.slug().to_owned();
-            let replace = self
-                .server_builds
-                .get(&service)
-                .is_none_or(|seen| seen.is_newer_than(sha, record.at_ms));
-            if replace {
-                self.server_builds.insert(
-                    service,
-                    BuildSeen {
-                        sha: sha.clone(),
-                        at_ms: record.at_ms,
-                    },
-                );
-            }
-        }
-        changed
-    }
-
-    /// Clear open `server_error` shapes whose newest record is at least
-    /// `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` old.
-    pub(super) fn quiet_server_errors(&self, now: i64, out: &mut Vec<Event>) {
+    /// Derive one desired event per episode from the store's known rows:
+    /// unknown → Fire; open and quiet-due → Clear; open and grown → Update;
+    /// non-open rows → nothing (a recurrence is a new episode key).
+    fn emit_server_error_events(&mut self, now: i64, out: &mut Vec<Event>) {
         let quiet_ms = self.settings.server_error_quiet_ms;
-        for (key, agg) in &self.server_errors {
-            let Some(row) = self.known.get(key) else {
-                continue;
+        let keys: Vec<String> = self.server_episodes.keys().cloned().collect();
+        for key in keys {
+            let event: Option<Event> = {
+                let Some(episode) = self.server_episodes.get(&key) else {
+                    continue;
+                };
+                match self.known.get(&key) {
+                    None => Some(Event::Fire {
+                        key: key.clone(),
+                        kind: KIND,
+                        subject: episode.service.slug().to_owned(),
+                        evidence: episode.evidence(now),
+                        text: episode.alert_text(),
+                        notice: false,
+                    }),
+                    Some(row) if row.open() => {
+                        let quiet_due = now.saturating_sub(episode.last_at_ms) >= quiet_ms;
+                        let grown = episode.count > row.evidence["count"].as_u64().unwrap_or(0)
+                            || episode.last_at_ms
+                                > row.evidence["last_at_ms"].as_i64().unwrap_or(0);
+                        if quiet_due {
+                            Some(Event::Clear {
+                                key: key.clone(),
+                                evidence: episode.clear_evidence(now, quiet_ms),
+                            })
+                        } else if grown {
+                            Some(Event::Update {
+                                key: key.clone(),
+                                evidence: episode.evidence(now),
+                                text: episode.alert_text(),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    Some(_) => None,
+                }
             };
-            if !row.open() {
-                continue;
+            if let Some(event) = event {
+                // The desired event is pending until the flush's Ok path
+                // calls [`Self::note_server_event_synced`].
+                if let Some(episode) = self.server_episodes.get_mut(&key) {
+                    episode.sync = EpisodeSync::Dirty;
+                }
+                out.push(event);
             }
-            let quiet = now.saturating_sub(agg.last_at_ms);
-            if quiet < quiet_ms {
-                continue;
-            }
-            out.push(Event::Clear {
-                key: key.clone(),
-                evidence: json!({
-                    "reason": "quiet",
-                    "quiet_secs": quiet / 1000,
-                    "quiet_threshold_secs": quiet_ms / 1000,
-                    "last_at_ms": agg.last_at_ms,
-                    "count": agg.count,
-                    "route": agg.route,
-                    "status": agg.status,
-                    "reading_ms": now,
-                }),
-            });
         }
     }
 
-    /// Clear open shapes whose own newest build is older than the newest
-    /// build any record of the same service names, when that newer build's
-    /// record postdates the shape's last occurrence: a clean newer build
-    /// moved past the error. Same-SHA and later-recurrence shapes stay open.
-    pub(super) fn supersede_server_errors(&self, now: i64, out: &mut Vec<Event>) {
-        for (key, agg) in &self.server_errors {
-            let Some(row) = self.known.get(key) else {
-                continue;
-            };
-            if !row.open() {
-                continue;
-            }
-            let Some(newest) = self.server_builds.get(agg.service.slug()) else {
-                continue;
-            };
-            let Some(agg_sha) = agg.build_sha.as_deref() else {
-                continue;
-            };
-            if agg_sha == newest.sha {
-                continue;
-            }
-            if agg.last_at_ms >= newest.at_ms {
-                continue;
-            }
-            out.push(Event::Clear {
-                key: key.clone(),
-                evidence: json!({
-                    "reason": "newer_build",
-                    "previous_build_sha": agg_sha,
-                    "build_sha": newest.sha,
-                    "last_at_ms": agg.last_at_ms,
-                    "newer_build_at_ms": newest.at_ms,
-                    "count": agg.count,
-                    "route": agg.route,
-                    "status": agg.status,
-                    "reading_ms": now,
-                }),
-            });
+    /// Mark the episode owning `key` as synced after its event was accepted
+    /// by the store (`alert_record` returned `Ok`). Called from
+    /// [`super::record::Monitor::flush_with`] only on the success path.
+    pub(super) fn note_server_event_synced(&mut self, key: &str) {
+        if let Some(episode) = self.server_episodes.get_mut(key) {
+            episode.sync = EpisodeSync::Synced;
         }
     }
 
-    /// Rebuild the aggregates and build map from the `server_error` alert rows
-    /// the loop starts with (oldest first; one current row per stable key).
-    /// Called from [`super::start::Monitor::seed_rows`] after every row is in
-    /// `known`.
+    /// Rebuild the episodes and the immutable seed watermarks from the
+    /// `server_error` alert rows the loop starts with (oldest first; one
+    /// current row per key). Called from
+    /// [`super::start::Monitor::seed_rows`] after every row is in `known`.
     pub(super) fn seed_server_errors(&mut self, rows: &Value) {
         for row in rows.as_array().into_iter().flatten() {
             if row["kind"] != KIND {
@@ -510,27 +698,26 @@ impl Monitor {
             let Some(evidence) = row.get("evidence") else {
                 continue;
             };
-            let Some(agg) = ServerErrorAgg::from_evidence(key, evidence) else {
+            let Some(episode) = ServerEpisode::from_evidence(key, evidence) else {
                 continue;
             };
-            if let Some(sha) = evidence["build_sha"].as_str() {
-                let at_ms = evidence["last_at_ms"].as_i64().unwrap_or(0);
-                let service = agg.service.slug().to_owned();
-                let replace = self
-                    .server_builds
-                    .get(&service)
-                    .is_none_or(|seen| seen.is_newer_than(sha, at_ms));
-                if replace {
-                    self.server_builds.insert(
-                        service,
-                        BuildSeen {
-                            sha: sha.to_owned(),
-                            at_ms,
-                        },
-                    );
-                }
+            let shape = (
+                episode.service.slug().to_owned(),
+                episode.fingerprint.clone(),
+            );
+            let last_at_ms = episode.last_at_ms;
+            // Every seeded generation — open or cleared — sets the immutable
+            // overlap watermark for its shape (take the newest across rows).
+            self.server_seed_watermarks
+                .entry(shape.clone())
+                .and_modify(|watermark| *watermark = (*watermark).max(last_at_ms))
+                .or_insert(last_at_ms);
+            if row["state"].as_str().unwrap_or("open") == "open" {
+                self.server_shape_current.insert(shape, key.to_owned());
+                self.server_episodes.insert(key.to_owned(), episode);
             }
-            self.server_errors.insert(key.to_owned(), agg);
+            // Cleared/judged rows contribute only the watermark: a later
+            // recurrence has no current episode and creates a fresh key.
         }
     }
 }
