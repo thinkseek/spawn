@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use crate::feature_landings::{MainCommit, deliverable_files};
+use crate::feature_landings::{MainCommit, deliverable_files, normalized_deliverables};
 
 use super::model::{Facts, Spec};
 use super::owner_landings::GatedFileLanding;
@@ -208,16 +208,33 @@ pub(super) fn file_landing_of<'a>(
                 .max_by_key(|landing| (landing.at_ms, landing.event))
         })
         .map(FileLanding::Gated);
-    let main = facts
-        .main_landings
-        .get(&mission_id)
-        .and_then(|cards| cards.get(&spec.id))
-        .and_then(|commits| {
-            Some(FileLanding::Main {
-                newest: commits.first()?,
-                commits: commits.len(),
+    // The local mission card's active deliverables, canonicalized with the
+    // same rule the release builder used for the registry card. A card
+    // with no files has no provable deliverable set and never inherits
+    // main history.
+    let active_deliverables = normalized_deliverables(&spec.files);
+    let main = if active_deliverables.is_empty() {
+        None
+    } else {
+        facts
+            .main_landings
+            .get(&mission_id)
+            .and_then(|mission_main| {
+                // The reused card id must be bound to exactly these
+                // deliverables: a release card id reused by a local mission with
+                // different files is a different capability and must not inherit
+                // the release's main commits. The deliverable check precedes the
+                // commit lookup.
+                if mission_main.deliverables.get(&spec.id) != Some(&active_deliverables) {
+                    return None;
+                }
+                let commits = mission_main.cards.get(&spec.id)?;
+                Some(FileLanding::Main {
+                    newest: commits.first()?,
+                    commits: commits.len(),
+                })
             })
-        });
+    };
     match (gated, main) {
         (Some(gated), Some(main)) if main.at_ms() > gated.at_ms() => Some(main),
         (Some(gated), _) => Some(gated),

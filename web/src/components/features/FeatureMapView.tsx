@@ -23,10 +23,14 @@ import {
 } from "../../features";
 import { truthVerdict, type FeatureTruthResponse } from "../../featureCoverage";
 import {
+  EMPTY_KEYED_TRUTH,
   fetchFeatureMap,
+  keyedTruthForMission,
   peekFeatureMap,
   peekFeatureTruth,
   readFeatureTruth,
+  visibleTruthRead,
+  type KeyedTruthRead,
   type TruthRead,
 } from "../../featuresApi";
 import type {
@@ -91,8 +95,10 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   const [groupingMode, setGroupingMode] = useState<GraphGroupingMode>("auto");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [focusTrigger, setFocusTrigger] = useState(0);
-  const [truthRead, setTruthRead] = useState<TruthRead | null>(null);
-  const truthData = truthRead?.kind === "loaded" ? truthRead.truth : null;
+  // Truth is keyed by mission; the visible read is derived once the active
+  // mission id is known, so a switch to an uncached mission clears the
+  // previous mission's banner/report while the new read is in flight.
+  const [truthKeyed, setTruthKeyed] = useState<KeyedTruthRead>(EMPTY_KEYED_TRUTH);
   const [mindMapFullscreen, setMindMapFullscreen] = useState(false);
   const onOpenCoverage = useCallback(() => onCoverageChange(true), [onCoverageChange]);
   const showMap = useCallback(
@@ -110,17 +116,31 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   // Non-blocking read-only enrichment from `/api/features/truth`: the map
   // renders without it, and the header says when it is missing or vacuous.
   const missionId = mission?.id ?? null;
+  // Only the slot keyed to the active mission is visible; a slot left over
+  // from the previous mission compares unequal and reads as null, clearing
+  // the stale banner and every truth panel on the switch render itself.
+  const truthRead = visibleTruthRead(truthKeyed, missionId);
+  const truthData = truthRead?.kind === "loaded" ? truthRead.truth : null;
   useEffect(() => {
     const controller = new AbortController();
     // The last read for this mission shows while it is read again. #378's
-    // peek cache seeds #354's richer TruthRead (loaded/unavailable).
+    // peek cache seeds the keyed slot with a loaded TruthRead; with no cache
+    // the slot is re-keyed to this mission carrying no read yet, so the
+    // previous mission's truth stays hidden until this fetch settles.
     const kept = peekFeatureTruth(missionId);
-    if (kept !== null) setTruthRead({ kind: "loaded", truth: kept });
+    setTruthKeyed(
+      keyedTruthForMission(
+        missionId,
+        kept !== null ? { kind: "loaded", truth: kept } : null,
+      ),
+    );
     // An abort (mission changed, view left) is no failure: swallow it so it
     // never surfaces as an unhandled rejection.
     readFeatureTruth(controller.signal, missionId).then(
       (next) => {
-        if (!controller.signal.aborted) setTruthRead(next);
+        if (!controller.signal.aborted) {
+          setTruthKeyed(keyedTruthForMission(missionId, next));
+        }
       },
       () => {},
     );

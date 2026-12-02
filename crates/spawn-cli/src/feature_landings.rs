@@ -15,9 +15,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use spawn_core::feature_coverage::FeatureRegistry;
 
 /// The file's name, beside `feature-coverage.json` in a release.
@@ -50,11 +51,22 @@ pub(crate) struct MainCommit {
 /// A release's landings: the commit whose first-parent history was read,
 /// and every card of the registry with the commits that touched its
 /// deliverable files, newest on main first (none when no commit did).
+///
+/// `registry_sha256` binds this file to the exact bytes of the release's
+/// `registry.json`, and `deliverables` is the canonical per-card file set
+/// the runtime binds a local mission card to before it inherits this card's
+/// main history. Both are required: a landings file without the binding is
+/// not a release artifact this build trusts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Landings {
     pub(crate) schema_version: u32,
     pub(crate) head: String,
+    /// Lowercase 64-hex SHA-256 of the exact `registry.json` bytes.
+    pub(crate) registry_sha256: String,
+    /// Canonical normalized deliverable paths per card id, 1:1 with
+    /// [`Landings::cards`]; each list is strictly sorted and deduplicated.
+    pub(crate) deliverables: BTreeMap<String, Vec<String>>,
     pub(crate) cards: BTreeMap<String, Vec<MainCommit>>,
 }
 
@@ -89,6 +101,75 @@ pub(crate) fn deliverable_files(files: &[String]) -> Vec<&str> {
     } else {
         code
     }
+}
+
+/// Strip every leading `./` prefix from a declared path (`./crates/x.rs` →
+/// `crates/x.rs`; `././crates/x.rs` → `crates/x.rs`).
+fn strip_leading_dot_slash(path: &str) -> &str {
+    let mut rest = path;
+    while let Some(stripped) = rest.strip_prefix("./") {
+        rest = stripped;
+    }
+    rest
+}
+
+/// The canonical deliverable set of a card's declared files: the same
+/// [`deliverable_files`] rule (code wins; docs only when no code exists),
+/// each path with leading `./` stripped, then sorted and deduplicated.
+///
+/// This is the exact set the runtime compares a local mission card's active
+/// files against before the card may inherit the release's main history.
+/// An empty input (or a card with no files) yields an empty list; an empty
+/// list is a valid binding for a file-less card.
+pub(crate) fn normalized_deliverables(files: &[String]) -> Vec<String> {
+    let canonical: BTreeSet<String> = deliverable_files(files)
+        .into_iter()
+        .map(strip_leading_dot_slash)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect();
+    canonical.into_iter().collect()
+}
+
+/// Lowercase 64-hex SHA-256 of exact file bytes.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// SHA-256 of the exact bytes at `path`.
+pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// A lowercase 64-hex SHA-256 digest.
+pub(crate) fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// A deliverable path stored in a landings file must be a clean relative
+/// repository path: non-empty, not absolute, with no `..` or `.` path
+/// segments and no backslash (a Windows separator that is a legal but
+/// non-portable filename on the release builders).
+fn is_canonical_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(path).components();
+    match components.next() {
+        Some(Component::Normal(_)) => {}
+        _ => return false,
+    }
+    components.all(|component| matches!(component, Component::Normal(_)))
 }
 
 /// The GitHub pull request a first-parent commit merged: the `(#N)` a
@@ -173,42 +254,52 @@ fn parse_header(header: &str) -> Result<MainCommit, String> {
 }
 
 /// Every card of `registry` with the commits of `log` (main's first-parent
-/// history of `head`, newest first) that touched its deliverable files.
+/// history of `head`, newest first) that touched its deliverable files, plus
+/// the canonical deliverable set of every card and the registry digest the
+/// whole file is bound to.
 pub(crate) fn landings_of(
     head: &str,
     log: &[LoggedCommit],
     registry: &FeatureRegistry,
+    registry_sha256: &str,
 ) -> Landings {
-    let cards = registry
-        .features
-        .iter()
-        .map(|card| {
-            let files: BTreeSet<&str> = deliverable_files(&card.files).into_iter().collect();
-            let commits = log
-                .iter()
-                .filter(|logged| {
-                    logged
-                        .paths
-                        .iter()
-                        .any(|path| files.contains(path.as_str()))
-                })
-                .map(|logged| logged.commit.clone())
-                .collect();
-            (card.id.clone(), commits)
-        })
-        .collect();
+    let mut cards = BTreeMap::new();
+    let mut deliverables = BTreeMap::new();
+    for card in &registry.features {
+        let canonical = normalized_deliverables(&card.files);
+        let files: BTreeSet<&str> = deliverable_files(&card.files).into_iter().collect();
+        let commits = log
+            .iter()
+            .filter(|logged| {
+                logged
+                    .paths
+                    .iter()
+                    .any(|path| files.contains(path.as_str()))
+            })
+            .map(|logged| logged.commit.clone())
+            .collect();
+        cards.insert(card.id.clone(), commits);
+        deliverables.insert(card.id.clone(), canonical);
+    }
     Landings {
         schema_version: LANDINGS_SCHEMA_VERSION,
         head: head.to_string(),
+        registry_sha256: registry_sha256.to_string(),
+        deliverables,
         cards,
     }
 }
 
 /// The landings of `registry`'s cards in the first-parent history of
-/// `root`'s HEAD (the release commit). A shallow clone is refused: its
-/// history stops at the graft, whose diff lists every file, so every card
-/// would seem to have landed there.
-pub(crate) fn build(root: &Path, registry: &FeatureRegistry) -> Result<Landings, String> {
+/// `root`'s HEAD (the release commit). `registry_path` is the exact registry
+/// file whose bytes are digested into the binding. A shallow clone is
+/// refused: its history stops at the graft, whose diff lists every file, so
+/// every card would seem to have landed there.
+pub(crate) fn build(
+    root: &Path,
+    registry_path: &Path,
+    registry: &FeatureRegistry,
+) -> Result<Landings, String> {
     if git(root, &["rev-parse", "--is-shallow-repository"])?.trim() != "false" {
         return Err(format!(
             "{} is a shallow clone: its first-parent history of main is cut short; \
@@ -225,6 +316,7 @@ pub(crate) fn build(root: &Path, registry: &FeatureRegistry) -> Result<Landings,
             root.display()
         ));
     }
+    let registry_sha256 = sha256_file_hex(registry_path)?;
     let log = parse_log(&git(
         root,
         &[
@@ -239,7 +331,7 @@ pub(crate) fn build(root: &Path, registry: &FeatureRegistry) -> Result<Landings,
             "--",
         ],
     )?)?;
-    Ok(landings_of(&head, &log, registry))
+    Ok(landings_of(&head, &log, registry, &registry_sha256))
 }
 
 /// `git -C <root> <args>`'s standard output.
@@ -291,9 +383,49 @@ fn checked(landings: Landings) -> Result<Landings, String> {
     if !is_commit_id(&landings.head) {
         return Err(format!("head {:?} is not a commit id", landings.head));
     }
+    if !is_sha256_hex(&landings.registry_sha256) {
+        return Err(format!(
+            "registry_sha256 {:?} is not a lowercase 64-hex SHA-256 digest",
+            landings.registry_sha256
+        ));
+    }
     for (card, commits) in &landings.cards {
         if let Some(bad) = commits.iter().find(|commit| !is_commit_id(&commit.sha)) {
             return Err(format!("card {card}: {:?} is not a commit id", bad.sha));
+        }
+    }
+    // The deliverables map is the per-card binding the runtime checks
+    // against the local mission's active files; its keys must be exactly
+    // the cards' keys, one canonical list per card.
+    let card_ids: BTreeSet<&str> = landings.cards.keys().map(String::as_str).collect();
+    let deliverable_ids: BTreeSet<&str> =
+        landings.deliverables.keys().map(String::as_str).collect();
+    if card_ids != deliverable_ids {
+        let missing: Vec<&str> = card_ids.difference(&deliverable_ids).copied().collect();
+        let extra: Vec<&str> = deliverable_ids.difference(&card_ids).copied().collect();
+        return Err(format!(
+            "deliverables keys do not match cards keys (missing: {missing:?}; extra: {extra:?})"
+        ));
+    }
+    for (card, paths) in &landings.deliverables {
+        for path in paths {
+            if !is_canonical_relative_path(path) {
+                return Err(format!(
+                    "card {card}: deliverable {path:?} is not a clean relative repository path"
+                ));
+            }
+        }
+        // Strictly sorted and deduplicated: the builder writes the BTreeSet
+        // order; a hand-edited or stale file must be refused rather than
+        // silently compared under a different canonicalization.
+        for pair in paths.windows(2) {
+            if pair[0] >= pair[1] {
+                return Err(format!(
+                    "card {card}: deliverables are not strictly sorted and deduplicated \
+                     at {:?} followed by {:?}",
+                    pair[0], pair[1]
+                ));
+            }
         }
     }
     Ok(landings)
@@ -310,7 +442,8 @@ mod tests {
 
     use super::{
         LANDINGS_SCHEMA_VERSION, Landings, MainCommit, build, deliverable_files,
-        is_documentation_path, landings_of, parse_log, pull_request_of, read,
+        is_documentation_path, is_sha256_hex, landings_of, normalized_deliverables, parse_log,
+        pull_request_of, read, sha256_hex,
     };
 
     fn card(id: &str, kind: FeatureKind, files: &[&str]) -> FeatureNode {
@@ -425,6 +558,45 @@ mod tests {
         assert!(deliverable_files(&[]).is_empty());
     }
 
+    /// The canonical deliverable set applies the doc rule, strips leading
+    /// `./` (including repeated prefixes), sorts and deduplicates.
+    #[test]
+    fn normalized_deliverables_are_canonical_sorted_and_deduped() {
+        let mixed = vec![
+            "./crates/x/src/lib.rs".to_string(),
+            "crates/x/src/lib.rs".to_string(),
+            "crates/a/src/lib.rs".to_string(),
+            "docs/x.md".to_string(),
+        ];
+        assert_eq!(
+            normalized_deliverables(&mixed),
+            vec!["crates/a/src/lib.rs", "crates/x/src/lib.rs"]
+        );
+
+        let docs_only = vec!["./README.md".to_string(), "./docs/a.md".to_string()];
+        assert_eq!(
+            normalized_deliverables(&docs_only),
+            vec!["README.md", "docs/a.md"]
+        );
+
+        let repeated_prefix = vec!["././crates/q.rs".to_string()];
+        assert_eq!(
+            normalized_deliverables(&repeated_prefix),
+            vec!["crates/q.rs"]
+        );
+
+        assert!(normalized_deliverables(&[]).is_empty());
+
+        assert!(is_sha256_hex(&"0".repeat(64)));
+        assert!(is_sha256_hex(
+            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        ));
+        assert!(!is_sha256_hex(&"a".repeat(40)));
+        assert!(!is_sha256_hex(&"A".repeat(64)));
+        assert!(!is_sha256_hex("not-a-digest"));
+        assert_eq!(sha256_hex(b"abc").len(), 64);
+    }
+
     /// `git log -z` output: each header, then its paths (the first one on a
     /// new line), a commit that touched nothing, and the trailing NUL.
     #[test]
@@ -463,6 +635,7 @@ mod tests {
     /// (they are not first-parent); a doc beside code does not count, a
     /// documentation card's docs do; newest on main first.
     #[test]
+    #[allow(clippy::too_many_lines)] // one real-git history per card, commit by commit with path sets
     fn the_first_parent_history_lands_each_card_by_its_deliverable_files() {
         let dir = TempDir::new("history");
         let repo = &dir.0;
@@ -519,10 +692,43 @@ mod tests {
                 &["crates/never/src/lib.rs"],
             ),
         ]);
-        let landings = build(repo, &reg).expect("builds");
+        // The release registry file whose exact bytes the landings bind to.
+        let reg_path = repo.join("docs/feature-map/registry.json");
+        write(
+            repo,
+            "docs/feature-map/registry.json",
+            &serde_json::to_string(&reg).expect("registry json"),
+        );
+        let reg_bytes = std::fs::read(&reg_path).expect("registry bytes");
+        let reg_sha = sha256_hex(&reg_bytes);
+        let landings = build(repo, &reg_path, &reg).expect("builds");
         let head = git(repo, 5_000, &["rev-parse", "HEAD"]);
         assert_eq!(landings.head, head);
         assert_eq!(landings.schema_version, LANDINGS_SCHEMA_VERSION);
+        assert_eq!(
+            landings.registry_sha256, reg_sha,
+            "binds exact registry bytes"
+        );
+        assert_eq!(
+            landings.deliverables.get("cap-a"),
+            Some(&vec!["crates/a/src/lib.rs".to_string()]),
+            "code wins over the beside doc"
+        );
+        assert_eq!(
+            landings.deliverables.get("cap-b"),
+            Some(&vec!["web/b.ts".to_string()])
+        );
+        assert_eq!(
+            landings.deliverables.get("cap-docs"),
+            Some(&vec!["README.md".to_string(), "docs/a.md".to_string()]),
+            "a docs-only card keeps its documents, sorted"
+        );
+        assert_eq!(landings.deliverables.get("domain-x"), Some(&Vec::new()));
+        assert_eq!(
+            landings.deliverables.get("cap-gone"),
+            Some(&vec!["crates/never/src/lib.rs".to_string()])
+        );
+        assert_eq!(landings.deliverables.len(), landings.cards.len());
         let shas = |id: &str| -> Vec<String> {
             landings.cards[id]
                 .iter()
@@ -543,7 +749,10 @@ mod tests {
         assert!(shas("cap-gone").is_empty());
         assert_eq!(landings.cards.len(), 5, "every card is listed");
         // The same history and registry build the same file.
-        assert_eq!(build(repo, &reg).expect("builds again"), landings);
+        assert_eq!(
+            build(repo, &reg_path, &reg).expect("builds again"),
+            landings
+        );
 
         // A shallow clone's history is cut short: refused.
         let shallow = TempDir::new("shallow");
@@ -553,16 +762,19 @@ mod tests {
             6_000,
             &["clone", "-q", "--depth", "1", &source, "clone"],
         );
-        let error = build(&shallow.0.join("clone"), &reg).expect_err("a shallow clone");
+        let error = build(&shallow.0.join("clone"), &reg_path, &reg).expect_err("a shallow clone");
         assert!(error.contains("shallow"), "{error}");
     }
 
     /// The file is read back as written; another schema, a bad commit id,
-    /// an unknown field or a file that is not there is refused.
+    /// a bad registry digest, a key-set mismatch, a non-canonical
+    /// deliverable list, an unknown field or a file that is not there is
+    /// refused.
     #[test]
     fn the_file_is_read_back_and_checked() {
         let dir = TempDir::new("read");
         let head = "e".repeat(40);
+        let reg_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let log = vec![super::LoggedCommit {
             commit: MainCommit {
                 sha: "f".repeat(40),
@@ -576,7 +788,7 @@ mod tests {
             FeatureKind::Capability,
             &["crates/a/src/lib.rs"],
         )]);
-        let landings = landings_of(&head, &log, &reg);
+        let landings = landings_of(&head, &log, &reg, reg_sha);
         let path = dir.0.join("feature-landings.json");
         std::fs::write(&path, serde_json::to_string(&landings).expect("json")).expect("write");
         assert_eq!(read(&path).expect("reads"), landings);
@@ -598,6 +810,69 @@ mod tests {
                 .expect_err("bad sha")
                 .contains("not a commit id")
         );
+
+        let mut bad_sha: Landings = landings.clone();
+        bad_sha.registry_sha256 = "ABC".to_string();
+        std::fs::write(&path, serde_json::to_string(&bad_sha).expect("json")).expect("write");
+        assert!(
+            read(&path)
+                .expect_err("bad registry sha")
+                .contains("registry_sha256")
+        );
+
+        let mut missing_deliverable: Landings = landings.clone();
+        missing_deliverable.deliverables.remove("cap-a");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&missing_deliverable).expect("json"),
+        )
+        .expect("write");
+        assert!(
+            read(&path)
+                .expect_err("missing deliverables key")
+                .contains("deliverables keys do not match cards keys")
+        );
+
+        let mut unsorted: Landings = landings.clone();
+        unsorted.deliverables.insert(
+            "cap-a".to_string(),
+            vec!["z.rs".to_string(), "a.rs".to_string()],
+        );
+        std::fs::write(&path, serde_json::to_string(&unsorted).expect("json")).expect("write");
+        assert!(
+            read(&path)
+                .expect_err("unsorted deliverables")
+                .contains("strictly sorted and deduplicated")
+        );
+
+        let mut duplicated: Landings = landings.clone();
+        duplicated.deliverables.insert(
+            "cap-a".to_string(),
+            vec!["a.rs".to_string(), "a.rs".to_string()],
+        );
+        std::fs::write(&path, serde_json::to_string(&duplicated).expect("json")).expect("write");
+        assert!(
+            read(&path)
+                .expect_err("duplicated deliverables")
+                .contains("strictly sorted")
+        );
+
+        for bad_path in [
+            "/etc/passwd",
+            "../escape.rs",
+            "crates/../x.rs",
+            "a\\b.rs",
+            "",
+        ] {
+            let mut bad_path_list: Landings = landings.clone();
+            bad_path_list
+                .deliverables
+                .insert("cap-a".to_string(), vec![bad_path.to_string()]);
+            std::fs::write(&path, serde_json::to_string(&bad_path_list).expect("json"))
+                .expect("write");
+            let error = read(&path).expect_err(&format!("bad deliverable path {bad_path:?}"));
+            assert!(error.contains("clean relative repository path"), "{error}");
+        }
 
         let mut unknown: serde_json::Value = serde_json::to_value(&landings).expect("value");
         unknown["generated_by"] = serde_json::json!("someone");

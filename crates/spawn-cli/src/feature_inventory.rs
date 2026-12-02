@@ -502,6 +502,18 @@ pub struct ApiCoveragePayload {
     pub read_only_reason: Option<String>,
     pub report: ScanReport,
     pub features: Vec<ApiCoverageFeature>,
+    /// The release commit the snapshot was built from. Always present on
+    /// release snapshots built inside a git worktree; `None` for live
+    /// non-snapshot payloads and for snapshots built in a non-git scratch
+    /// directory. Skipped in serialization when `None`, so the live
+    /// `/api/features/coverage` byte shape is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_head: Option<String>,
+    /// Lowercase 64-hex SHA-256 of the exact registry file bytes the
+    /// snapshot was scanned against. Always present on snapshots; `None`
+    /// on live payloads. Skipped when `None` for byte-shape stability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_sha256: Option<String>,
 }
 
 /// Build the JSON payload served by `GET /api/features/coverage` and
@@ -520,13 +532,18 @@ pub fn api_coverage_payload(root: &Path, registry_path: &Path) -> Result<Value, 
 
 /// Build a read-only precomputed [`ApiCoveragePayload`] directly from a live
 /// repo scan for release packaging (`spawn features scan --snapshot`).
+///
+/// The snapshot is bound to the exact registry bytes (their SHA-256) and,
+/// when `root` is a git worktree, to its HEAD commit. The release build
+/// writes the same two values into `feature-landings.json`, and the map
+/// refuses to read either artifact when the bindings disagree.
 pub fn api_coverage_snapshot_payload(
     root: &Path,
     registry_path: &Path,
 ) -> Result<ApiCoveragePayload, String> {
     let registry = load_registry(registry_path)?;
     let report = scan_project_root(root, &registry)?;
-    Ok(build_api_payload_struct(
+    let mut payload = build_api_payload_struct(
         &registry,
         &report,
         root,
@@ -535,7 +552,58 @@ pub fn api_coverage_snapshot_payload(
             writable: false,
             read_only_reason: Some(PRECOMPUTED_SNAPSHOT_READ_ONLY_REASON.to_string()),
         },
-    ))
+    );
+    payload.registry_sha256 = Some(crate::feature_landings::sha256_file_hex(registry_path)?);
+    payload.snapshot_head = snapshot_head_for_root(root)?;
+    Ok(payload)
+}
+
+/// The HEAD commit of `root` when it is a git worktree, as a 40/64-hex id.
+/// Returns `Ok(None)` for a directory that is not inside a git repository
+/// (scratch unit-test fixtures); fails closed when git reports the
+/// directory is a worktree but HEAD cannot be read or is malformed.
+pub fn snapshot_head_for_root(root: &Path) -> Result<Option<String>, String> {
+    let head_output = crate::sources::controller_git()
+        .arg("-C")
+        .arg(root)
+        .arg("rev-parse")
+        .arg("HEAD")
+        .output()
+        .map_err(|error| format!("git rev-parse HEAD in {}: {error}", root.display()))?;
+    if head_output.status.success() {
+        let head = String::from_utf8_lossy(&head_output.stdout)
+            .trim()
+            .to_string();
+        if !crate::feature_landings::is_commit_id(&head) {
+            return Err(format!(
+                "git rev-parse HEAD in {} printed {head:?} where a commit id belongs",
+                root.display()
+            ));
+        }
+        return Ok(Some(head));
+    }
+    let inside_output = crate::sources::controller_git()
+        .arg("-C")
+        .arg(root)
+        .arg("rev-parse")
+        .arg("--is-inside-work-tree")
+        .output()
+        .map_err(|error| {
+            format!(
+                "git rev-parse --is-inside-work-tree in {}: {error}",
+                root.display()
+            )
+        })?;
+    if inside_output.status.success()
+        && String::from_utf8_lossy(&inside_output.stdout).trim() == "true"
+    {
+        return Err(format!(
+            "git rev-parse HEAD in {} failed inside a git worktree: {}",
+            root.display(),
+            String::from_utf8_lossy(&head_output.stderr).trim()
+        ));
+    }
+    Ok(None)
 }
 
 /// Read and strictly validate an immutable precomputed coverage snapshot JSON
@@ -612,6 +680,27 @@ pub fn load_coverage_snapshot(snapshot_path: &Path) -> Result<ApiCoveragePayload
         return Err(format!(
             "unsupported coverage snapshot schema_version {} in {} (expected {SCHEMA_VERSION})",
             payload.report.schema_version,
+            snapshot_path.display()
+        ));
+    }
+    // The release binding fields, when present, must be well-formed digests;
+    // cross-artifact equality with feature-landings.json is enforced by
+    // `MainLandings::of`.
+    if let Some(head) = payload.snapshot_head.as_deref()
+        && !crate::feature_landings::is_commit_id(head)
+    {
+        return Err(format!(
+            "coverage snapshot {} has invalid snapshot_head {head:?} \
+             (expected a 40- or 64-character lowercase hex commit id)",
+            snapshot_path.display()
+        ));
+    }
+    if let Some(sha) = payload.registry_sha256.as_deref()
+        && !crate::feature_landings::is_sha256_hex(sha)
+    {
+        return Err(format!(
+            "coverage snapshot {} has invalid registry_sha256 {sha:?} \
+             (expected 64 lowercase hex characters)",
             snapshot_path.display()
         ));
     }
@@ -705,6 +794,10 @@ fn build_api_payload_struct(
         read_only_reason: writability.read_only_reason,
         report: report.clone(),
         features,
+        // Live and associate payloads carry no release binding; the
+        // snapshot builder fills both fields after construction.
+        snapshot_head: None,
+        registry_sha256: None,
     }
 }
 
@@ -763,7 +856,8 @@ fn cmd_landings(args: &[String]) -> Result<i32, String> {
     }
     let root = root.unwrap_or_else(default_root);
     let registry = registry.unwrap_or_else(|| default_registry_path(&root));
-    let landings = crate::feature_landings::build(&root, &load_registry(&registry)?)?;
+    let registry_doc = load_registry(&registry)?;
+    let landings = crate::feature_landings::build(&root, &registry, &registry_doc)?;
     let mut text = serde_json::to_string(&landings)
         .map_err(|error| format!("serialize feature landings: {error}"))?;
     text.push('\n');
@@ -3866,5 +3960,114 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&neg_dir);
+    }
+
+    /// The snapshot builder binds the payload to the exact registry bytes
+    /// (always) and to HEAD when the root is a git worktree; a non-git
+    /// scratch root leaves `snapshot_head` absent so the live byte shape is
+    /// unchanged. The loader rejects malformed binding fields.
+    #[test]
+    fn snapshot_payload_carries_registry_sha_and_git_head_and_loader_checks_them() {
+        use crate::feature_landings::{is_sha256_hex, sha256_hex};
+
+        // A non-git scratch root: registry digest present and exact, head absent.
+        let scratch = temp_fixture("binding-nongit");
+        fs::create_dir_all(scratch.join("src")).expect("src");
+        fs::write(scratch.join("src/lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
+        let registry_path = scratch.join("docs/feature-map/registry.json");
+        save_registry_atomic(&registry_path, &minimal_registry(vec!["src/lib.rs"]))
+            .expect("save registry");
+        let expected_sha = sha256_hex(&fs::read(&registry_path).expect("registry bytes"));
+
+        let payload =
+            api_coverage_snapshot_payload(&scratch, &registry_path).expect("snapshot payload");
+        assert_eq!(
+            payload.registry_sha256.as_deref(),
+            Some(expected_sha.as_str())
+        );
+        assert!(is_sha256_hex(&expected_sha));
+        assert_eq!(payload.snapshot_head, None, "a non-git root has no head");
+
+        let serialized = serde_json::to_value(&payload).expect("serialize");
+        assert!(serialized.get("registry_sha256").is_some());
+        assert!(serialized.get("snapshot_head").is_none(), "None is skipped");
+
+        let snapshot_path = scratch.join("feature-coverage.json");
+        fs::write(
+            &snapshot_path,
+            serde_json::to_string_pretty(&payload).expect("json"),
+        )
+        .expect("write snapshot");
+        let loaded = load_coverage_snapshot(&snapshot_path).expect("loads bound snapshot");
+        assert_eq!(loaded.registry_sha256, payload.registry_sha256);
+        assert_eq!(loaded.snapshot_head, None);
+
+        // A real git worktree: the head is `git rev-parse HEAD` and the
+        // payload round-trips with both bindings.
+        let git_root = temp_fixture("binding-git");
+        fs::create_dir_all(git_root.join("src")).expect("src");
+        fs::write(git_root.join("src/lib.rs"), "pub fn git_ok() {}\n").expect("lib.rs");
+        let git_registry = git_root.join("docs/feature-map/registry.json");
+        save_registry_atomic(&git_registry, &minimal_registry(vec!["src/lib.rs"]))
+            .expect("save git registry");
+        let git = |args: &[&str]| {
+            let output = spawn_host::test_git_command()
+                .arg("-c")
+                .arg("user.name=cklxx")
+                .arg("-c")
+                .arg("user.email=cklxx@users.noreply.github.com")
+                .arg("-C")
+                .arg(&git_root)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "binding fixture"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        assert!(crate::feature_landings::is_commit_id(&head));
+
+        let git_payload =
+            api_coverage_snapshot_payload(&git_root, &git_registry).expect("git snapshot");
+        assert_eq!(git_payload.snapshot_head.as_deref(), Some(head.as_str()));
+        assert_eq!(
+            git_payload.registry_sha256.as_deref(),
+            Some(sha256_hex(&fs::read(&git_registry).expect("bytes")).as_str())
+        );
+        let git_snapshot = git_root.join("feature-coverage.json");
+        fs::write(
+            &git_snapshot,
+            serde_json::to_string_pretty(&git_payload).expect("json"),
+        )
+        .expect("write git snapshot");
+        let git_loaded = load_coverage_snapshot(&git_snapshot).expect("git snapshot loads");
+        assert_eq!(git_loaded.snapshot_head, Some(head.clone()));
+
+        // Malformed binding fields fail closed at load.
+        let mut bad_head = serde_json::to_value(&git_payload).expect("value");
+        bad_head["snapshot_head"] = json!("not-a-commit");
+        let bad_head_path = scratch.join("bad-head.json");
+        fs::write(&bad_head_path, bad_head.to_string()).expect("write bad head");
+        let head_error =
+            load_coverage_snapshot(&bad_head_path).expect_err("malformed snapshot_head refused");
+        assert!(head_error.contains("invalid snapshot_head"), "{head_error}");
+
+        let mut bad_sha = serde_json::to_value(&git_payload).expect("value");
+        bad_sha["registry_sha256"] = json!("ABC123");
+        let bad_sha_path = scratch.join("bad-sha.json");
+        fs::write(&bad_sha_path, bad_sha.to_string()).expect("write bad sha");
+        let sha_error =
+            load_coverage_snapshot(&bad_sha_path).expect_err("malformed registry_sha256 refused");
+        assert!(sha_error.contains("invalid registry_sha256"), "{sha_error}");
+
+        let _ = fs::remove_dir_all(&scratch);
+        let _ = fs::remove_dir_all(&git_root);
     }
 }

@@ -13,7 +13,15 @@ import {
   truthUrl,
   truthVerdict,
 } from "../src/featureCoverage.ts";
-import { readFeatureTruth } from "../src/featuresApi.ts";
+import {
+  EMPTY_KEYED_TRUTH,
+  keyedTruthForMission,
+  keyedTruthSettled,
+  readFeatureTruth,
+  visibleTruthRead,
+  type KeyedTruthRead,
+  type TruthRead,
+} from "../src/featuresApi.ts";
 
 function sampleTruthPayload(overrides: Record<string, unknown> = {}) {
   return {
@@ -363,4 +371,77 @@ test("the map's truth read says why it is unavailable instead of dropping it, an
   const aborted: typeof import("../src/api.ts").readApi = () =>
     Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
   await assert.rejects(readFeatureTruth(signal, 4, aborted), { name: "AbortError" });
+});
+
+test("keyed truth slot clears the previous mission's report on switch and tracks settlement", () => {
+  const report4 = parseFeatureTruthResponse(sampleTruthPayload());
+  const loaded4: TruthRead = { kind: "loaded", truth: report4 };
+  const unavailable5: TruthRead = { kind: "unavailable", reason: "truth endpoint 503" };
+
+  // The empty initial slot shows nothing for every mission.
+  assert.equal(visibleTruthRead(EMPTY_KEYED_TRUTH, 4), null);
+  assert.equal(keyedTruthSettled(EMPTY_KEYED_TRUTH, 4), false);
+
+  // Mission 4's settled read is visible and settled only for mission 4.
+  const keyed4 = keyedTruthForMission(4, loaded4);
+  assert.equal(visibleTruthRead(keyed4, 4), loaded4);
+  assert.equal(keyedTruthSettled(keyed4, 4), true);
+  assert.equal(visibleTruthRead(keyed4, null), null);
+
+  // Switch to mission 5 with no peek cache while its fetch is in flight:
+  // the slot is re-keyed to 5 carrying no read. On the switch frame the
+  // derived read is null for the active mission AND the old mission's read
+  // can no longer be reached — the stale banner/report is cleared.
+  const switchingTo5 = keyedTruthForMission(5, null);
+  assert.equal(visibleTruthRead(switchingTo5, 5), null);
+  assert.equal(visibleTruthRead(switchingTo5, 4), null);
+  assert.equal(keyedTruthSettled(switchingTo5, 5), false);
+
+  // The view's own truthData derivation (loaded report only) is the
+  // mission's report before the switch and empty on the switch frame.
+  const truthDataFor = (keyed: KeyedTruthRead, missionId: number | null) => {
+    const read = visibleTruthRead(keyed, missionId);
+    return read?.kind === "loaded" ? read.truth : null;
+  };
+  assert.equal(truthDataFor(keyed4, 4), report4);
+  assert.equal(truthDataFor(switchingTo5, 5), null);
+
+  // Mission 5 settles unavailable: the note is visible and settled for 5,
+  // while the new slot never exposes mission 4's read.
+  const keyed5 = keyedTruthForMission(5, unavailable5);
+  assert.deepEqual(visibleTruthRead(keyed5, 5), unavailable5);
+  assert.equal(keyedTruthSettled(keyed5, 5), true);
+  assert.equal(visibleTruthRead(keyed5, 4), null);
+
+  // A peek-hydrated loaded read for the newly active mission is visible at
+  // once and counts as settled (the #378 hydration path).
+  const keyed5Cached = keyedTruthForMission(5, { kind: "loaded", truth: report4 });
+  assert.equal(truthDataFor(keyed5Cached, 5), report4);
+  assert.equal(keyedTruthSettled(keyed5Cached, 5), true);
+
+  // The page-wide (null mission) slot is keyed independently of missions.
+  const keyedAll = keyedTruthForMission(null, loaded4);
+  assert.equal(visibleTruthRead(keyedAll, null), loaded4);
+  assert.equal(visibleTruthRead(keyedAll, 4), null);
+});
+
+test("FeatureMapView keys truth state by mission so a switch cannot paint stale truth", () => {
+  const view = readFileSync(
+    new URL("../src/components/features/FeatureMapView.tsx", import.meta.url),
+    "utf8",
+  );
+  // The state is the mission-keyed slot, initialized empty...
+  assert.match(view, /useState<KeyedTruthRead>\(EMPTY_KEYED_TRUTH\)/);
+  // ...the visible read is derived for the active mission on every render...
+  assert.match(view, /const truthRead = visibleTruthRead\(truthKeyed, missionId\);/);
+  // ...and both updates re-key the slot to the mission the read is for:
+  // the synchronous peek hydration and the settled fetch result.
+  assert.match(view, /setTruthKeyed\(\s*keyedTruthForMission\(\s*missionId,/);
+  assert.match(view, /setTruthKeyed\(keyedTruthForMission\(missionId, next\)\)/);
+  // The old single-slot state that survived a mission switch is gone.
+  assert.doesNotMatch(view, /useState<TruthRead \| null>\(null\)/);
+  // #378 peek hydration and the abort-safe read/cleanup remain wired.
+  assert.match(view, /peekFeatureTruth\(missionId\)/);
+  assert.match(view, /readFeatureTruth\(controller\.signal, missionId\)/);
+  assert.match(view, /return \(\) => controller\.abort\(\);/);
 });
