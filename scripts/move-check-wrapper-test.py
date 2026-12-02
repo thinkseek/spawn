@@ -322,6 +322,53 @@ class ResolveRunnerTests(unittest.TestCase):
         for value in child_env.values():
             self.assertNotIn(str(candidate_repo), value)
 
+    def test_r15_f6_rustup_toolchain_stripped_from_fallback_build_env(self) -> None:
+        # Codex High R15 F6: a caller-exported RUSTUP_TOOLCHAIN (e.g. "stable")
+        # must not reach the fallback cargo build child. The controller repo's
+        # rust-toolchain.toml pin (1.95.0) then selects the toolchain via the
+        # rustup proxy; the metadata subprocess additionally runs with cwd =
+        # the controller root. The fallback build itself runs with cwd=root.
+        root = self.tmp
+        (root / "Cargo.toml").write_text(
+            '[package]\nname = "spawn-check"\nversion = "0.1.0"\n'
+        )
+        (root / "rust-toolchain.toml").write_text(
+            '[toolchain]\nchannel = "1.95.0-x86_64-unknown-linux-gnu"\n'
+        )
+        candidate_repo = self.tmp / "candidate-repo"
+        candidate_repo.mkdir()
+        make_executable(self.path_dir / "cargo")
+        make_executable(self.path_dir / "rustc")
+        os.environ["RUSTUP_TOOLCHAIN"] = "stable-x86_64-unknown-linux-gnu"
+        self.addCleanup(os.environ.pop, "RUSTUP_TOOLCHAIN", None)
+
+        trusted_built = make_executable(root / "target" / "debug" / "spawn-check")
+        captured: dict[str, object] = {}
+
+        class _Completed:
+            returncode = 0
+
+        def fake_run(cmd, check=False, cwd=None, env=None):  # noqa: ANN001
+            captured["cmd"] = cmd
+            captured["cwd"] = cwd
+            captured["env"] = env
+            return _Completed()
+
+        with mock.patch.object(wrapper.subprocess, "run", side_effect=fake_run):
+            result = wrapper.build_analyzer(candidate_repo)
+
+        self.assertEqual(result, [str(trusted_built)])
+        self.assertIn("RUSTUP_TOOLCHAIN", wrapper._STRIPPED_BUILD_ENV)
+        child_env = captured["env"]
+        assert isinstance(child_env, dict)
+        self.assertNotIn(
+            "RUSTUP_TOOLCHAIN",
+            child_env,
+            "caller RUSTUP_TOOLCHAIN must be stripped so the controller "
+            "rust-toolchain.toml pin selects 1.95.0",
+        )
+        self.assertEqual(captured["cwd"], str(root))
+
     def test_path_lookup_used_when_no_local_binary(self) -> None:
         # Codex High R3 P1-2: the PATH fallback is the manual absolute-entry
         # scan, not shutil.which. A trusted absolute PATH entry is selected.
@@ -1921,6 +1968,28 @@ class CheckStaticAstR14EnvExtractionTests(unittest.TestCase):
             "env=METADATA_ENV,",
         ):
             self.assertIn(needle, src, f"missing R14 P1-6 wiring: {needle!r}")
+
+    def test_r15_f6_rustup_toolchain_and_metadata_cwd_wiring(self) -> None:
+        # Codex High R15 F6 ratchet: both launchers must strip
+        # RUSTUP_TOOLCHAIN (shell case arm + embedded Python exact blocklist)
+        # and the cargo metadata subprocess must run with cwd=controller_root
+        # so a candidate rust-toolchain.toml cannot select the toolchain.
+        src = self.shell_src
+        self.assertIn(
+            "RUSTUP_TOOLCHAIN|",
+            src,
+            "the shell env-strip case arm must list RUSTUP_TOOLCHAIN",
+        )
+        self.assertIn(
+            '"RUSTUP_TOOLCHAIN",',
+            src,
+            "the embedded Python _BLOCKED_EXACT_ENV must list RUSTUP_TOOLCHAIN",
+        )
+        self.assertIn(
+            "env=METADATA_ENV,\n            cwd=controller_root,",
+            src,
+            "the metadata subprocess.run must pass cwd=controller_root",
+        )
 
 
 def sh_quote(value: str) -> str:

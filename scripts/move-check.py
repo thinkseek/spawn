@@ -102,6 +102,13 @@ _STRIPPED_BUILD_ENV = (
     "LD_LIBRARY_PATH",
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
+    # Rustup toolchain selection. A caller-exported RUSTUP_TOOLCHAIN (e.g.
+    # "stable") takes precedence over the controller repo's
+    # rust-toolchain.toml pin when the cargo/rustc on PATH are rustup
+    # proxies; strip it so the trusted controller root's pin (1.95.0) wins
+    # (Codex High R15 F6). RUSTUP_HOME/CARGO_HOME are validated/preserved
+    # separately by the trusted-home checks.
+    "RUSTUP_TOOLCHAIN",
 )
 
 #: Prefix families stripped from the child environment. These cover

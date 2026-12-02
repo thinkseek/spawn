@@ -879,6 +879,15 @@ pub fn resolve_mod_candidates_explicit_loaded(
     resolve_mod_candidates_inner(declaring_path, mod_name, path_attr, target_roots, true)
 }
 
+/// Filesystem name of a module identifier. A raw identifier `r#type` names
+/// the module `type` on disk (`src/type.rs`, `src/type/mod.rs`); the `r#`
+/// prefix is only a keyword-escaping spelling and must never appear in a
+/// path (Codex High R15 F5). The raw spelling is still preserved in
+/// `raw_tokens` / `header_sig` for identity comparisons.
+fn module_fs_name(mod_name: &str) -> &str {
+    mod_name.strip_prefix("r#").unwrap_or(mod_name)
+}
+
 fn resolve_mod_candidates_inner(
     declaring_path: &str,
     mod_name: &str,
@@ -907,16 +916,17 @@ fn resolve_mod_candidates_inner(
     } else {
         module_directory_with_roots(declaring_path, target_roots)
     };
+    let fs_name = module_fs_name(mod_name);
     Ok(vec![
         if module_dir.is_empty() {
-            format!("{mod_name}.rs")
+            format!("{fs_name}.rs")
         } else {
-            format!("{module_dir}/{mod_name}.rs")
+            format!("{module_dir}/{fs_name}.rs")
         },
         if module_dir.is_empty() {
-            format!("{mod_name}/mod.rs")
+            format!("{fs_name}/mod.rs")
         } else {
-            format!("{module_dir}/{mod_name}/mod.rs")
+            format!("{module_dir}/{fs_name}/mod.rs")
         },
     ])
 }
@@ -1685,6 +1695,12 @@ struct HeadModDecl {
     /// Normalized atomic cfg set of the declaration's own `#[cfg(...)]`
     /// attributes (R5 P1-5 subset route gate).
     cfg_atoms: BTreeSet<String>,
+    /// True when the declaration carries `#[macro_use]` directly or via
+    /// `#[cfg_attr(.., macro_use)]`, mirroring the predicate in
+    /// `macro_boundary_ranks` (Codex High R15 F1). Used by the retained-rank
+    /// counter so a kept/extracted macro-use module counts as a retained
+    /// macro boundary for downstream moved items.
+    is_macro_use: bool,
 }
 
 /// One distinct live `mod` declaration route that resolves to a reachable file
@@ -1807,6 +1823,7 @@ enum ItemKind {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // independent extraction predicates; F1 adds is_macro_use_mod
 struct ParsedItem {
     label: String,
     kind: ItemKind,
@@ -1827,6 +1844,10 @@ struct ParsedItem {
     cfg_atoms: BTreeSet<String>,
     /// Source-relative include-family macro invoked by this item, if any (R4 P1-8).
     source_include: Option<&'static str>,
+    /// True for a top-level `mod` carrying `#[macro_use]` directly or through
+    /// `#[cfg_attr(.., macro_use)]` — the exact predicate `macro_boundary_ranks`
+    /// uses to assign macro ranks (Codex High R15 F1).
+    is_macro_use_mod: bool,
 }
 
 impl ItemKind {
@@ -2206,14 +2227,37 @@ fn run_move_match_pipeline<'a>(
     let mut retained_macro_count = 0usize;
     for item in base_items {
         base_retained_before.insert(item.top_index, retained_macro_count);
-        if matches!(
+        let retained_rules = matches!(
             &item.kind,
             ItemKind::MovedBody {
                 is_macro_rules: true,
                 ..
             }
-        ) && !removed_top_indices.contains(&item.top_index)
-        {
+        ) && !removed_top_indices.contains(&item.top_index);
+        // Codex High R15 F1: a top-level `#[macro_use]` module is itself a
+        // macro boundary (exactly as `macro_boundary_ranks` counts it). It
+        // contributes to the retained rank when it stays in the head as a
+        // HeaderModDecl, stays as a retained InlineMod, or is extracted in
+        // place to a matching head `#[macro_use] mod ...;` slot of the same
+        // `(name, outer header signature, macro_rank)` (the extraction
+        // checker verifies the added target carries the identical body).
+        let retained_macro_use_mod = item.is_macro_use_mod
+            && match &item.kind {
+                ItemKind::HeaderModDecl { .. } => !removed_top_indices.contains(&item.top_index),
+                ItemKind::InlineMod {
+                    name, outer_header, ..
+                } => {
+                    !removed_top_indices.contains(&item.top_index)
+                        || head.mod_decls.iter().any(|h| {
+                            h.is_macro_use
+                                && h.name == *name
+                                && h.header_sig == *outer_header
+                                && h.macro_rank == item.macro_rank
+                        })
+                }
+                _ => false,
+            };
+        if retained_rules || retained_macro_use_mod {
             retained_macro_count += 1;
         }
     }
@@ -4395,6 +4439,7 @@ fn collect_head_items(
                     cfg_provably_false: item.cfg_provably_false,
                     has_cfg_attr: item.has_cfg_attr,
                     cfg_atoms: item.cfg_atoms.clone(),
+                    is_macro_use: item.is_macro_use_mod,
                 });
                 if is_new_header {
                     for attr in &item.non_test_attrs {
@@ -4959,19 +5004,22 @@ fn inline_virtual_declaring(
     target_roots: Option<&BTreeSet<String>>,
     force_parent: bool,
 ) -> String {
+    // Codex High R15 F5: a raw identifier (`r#type`) maps to the filesystem
+    // name `type` when constructing the virtual `<name>/mod.rs` base.
+    let fs_name = module_fs_name(name);
     let default_base = if force_parent {
         let parent = path_parent_dir(containing_file);
         if parent.is_empty() {
-            name.to_string()
+            fs_name.to_string()
         } else {
-            format!("{parent}/{name}")
+            format!("{parent}/{fs_name}")
         }
     } else {
         let dir = module_directory_with_roots(containing_file, target_roots);
         if dir.is_empty() {
-            name.to_string()
+            fs_name.to_string()
         } else {
-            format!("{dir}/{name}")
+            format!("{dir}/{fs_name}")
         }
     };
     let Some(p) = path_attr else {
@@ -5619,6 +5667,10 @@ fn classify_item(source: &str, item: Item) -> ParsedItem {
     let item_cfg_atoms = cfg_atom_set(item_attrs_ref);
     let source_include = find_source_relative_include(&item);
     let is_macro_rules = matches!(&item, Item::Macro(macro_item) if macro_item.ident.is_some());
+    // Codex High R15 F1: mirror `macro_boundary_ranks`'s `#[macro_use]`
+    // predicate (direct attribute or `#[cfg_attr(.., macro_use)]`).
+    let is_macro_use_mod =
+        matches!(&item, Item::Mod(module) if has_macro_use_attr(&module.attrs).0);
     match item {
         Item::Use(item_use) => {
             let is_glob = item_use_has_glob(&item_use.tree);
@@ -5636,6 +5688,7 @@ fn classify_item(source: &str, item: Item) -> ParsedItem {
                 cfg_provably_false: item_cfg_false,
                 cfg_atoms: item_cfg_atoms,
                 source_include,
+                is_macro_use_mod,
             }
         }
         Item::Mod(item_mod) => {
@@ -5683,6 +5736,7 @@ fn classify_item(source: &str, item: Item) -> ParsedItem {
                     cfg_provably_false: item_cfg_false,
                     cfg_atoms: item_cfg_atoms,
                     source_include,
+                    is_macro_use_mod,
                 }
             } else {
                 let path_attr = extract_path_attr(&item_mod.attrs);
@@ -5702,6 +5756,7 @@ fn classify_item(source: &str, item: Item) -> ParsedItem {
                     cfg_provably_false: item_cfg_false,
                     cfg_atoms: item_cfg_atoms,
                     source_include,
+                    is_macro_use_mod,
                 }
             }
         }
@@ -5726,6 +5781,7 @@ fn classify_item(source: &str, item: Item) -> ParsedItem {
                 cfg_provably_false: item_cfg_false,
                 cfg_atoms: item_cfg_atoms,
                 source_include,
+                is_macro_use_mod,
             }
         }
     }
@@ -5892,7 +5948,22 @@ impl BoundaryEntry {
                 // child may also publish `name` from that child file.
                 self.has_opaque_child.then_some(false)
             }
-            BoundaryKind::MacroUseOutOfLineMod => Some(false),
+            BoundaryKind::MacroUseOutOfLineMod => {
+                // Codex High R15 F2: a faithful inline -> out-of-line
+                // extraction pairs a base `MacroUseInlineMod` with this head
+                // declaration and copies the verified inline publication set
+                // (and opaque-child flag) onto the head entry. Honor those
+                // known publications so the backward provider walk stops at
+                // the extracted module with the exact provider set instead of
+                // walking past it to an older same-name top-level rule. A
+                // genuine opaque OOL `#[macro_use] mod;` with no modeled body
+                // and no copied publications keeps the conservative
+                // `Some(false)` possible-provider answer.
+                if let Some(pm) = self.published.iter().find(|pm| pm.name == name) {
+                    return Some(pm.definite);
+                }
+                Some(false)
+            }
             _ => None,
         }
     }
@@ -6439,8 +6510,14 @@ impl<'ast> Visit<'ast> for MacroInvocationNameCollector {
         let mut inserted_for_rhs_only = false;
         if let (Some(name), Some(frame)) = (own_name.as_ref(), self.scopes.last_mut()) {
             if gated {
-                frame.insert(name.clone());
-                inserted_for_rhs_only = true;
+                // Codex High R15 F7 (P2): only treat the insert as RHS-only
+                // when THIS gated rule actually introduced the name. A
+                // conditional duplicate of an earlier definite same-name rule
+                // returns `false` from `BTreeSet::insert`; unconditionally
+                // marking it RHS-only made the post-RHS `frame.remove` erase
+                // the earlier definite binding, so the trailing sibling call
+                // was collected as an unresolved invocation.
+                inserted_for_rhs_only = frame.insert(name.clone());
             } else {
                 frame.insert(name.clone());
             }
@@ -6562,11 +6639,20 @@ fn possible_preceding_macro_bindings(
 
 /// True when a kept item is an opaque macro consumer whose unchanged contents
 /// may depend on macros provided earlier in the root source (Codex High R14
-/// P1-4b): a non-dead out-of-line `mod;`, an inline module recursively
-/// containing a non-dead out-of-line child module at any depth, or any item
-/// whose collected unshadowed invocations include `include!`.
+/// P1-4b; R15 F4 closes the `include!` gap for inline modules): a non-dead
+/// out-of-line `mod;`, an inline module recursively containing a non-dead
+/// out-of-line child module at any depth, OR ANY item (including an
+/// `Item::Mod` block such as `mod kept { include!("payload.inc"); }`) whose
+/// collected invocations include `include!`.
 fn item_has_opaque_macro_consumer(item: &Item) -> bool {
-    match item {
+    // Codex High R15 F4: the include! check must run for every item variant,
+    // including inline `Item::Mod` blocks — the old match only consulted
+    // `macro_invocation_names` in the `other` arm, so
+    // `mod kept { include!(...); }` escaped the opaque-consumer sweep.
+    let includes = macro_invocation_names(item)
+        .iter()
+        .any(|name| name == "include");
+    let out_of_line_child = match item {
         Item::Mod(module) => {
             if module.content.is_none() {
                 !cfg_is_provably_false(&module.attrs)
@@ -6574,10 +6660,9 @@ fn item_has_opaque_macro_consumer(item: &Item) -> bool {
                 mod_contains_nondead_out_of_line_child(module)
             }
         }
-        other => macro_invocation_names(other)
-            .iter()
-            .any(|name| name == "include"),
-    }
+        _ => false,
+    };
+    includes || out_of_line_child
 }
 
 /// Recursive check for any non-dead out-of-line `mod child;` inside an inline
@@ -6704,6 +6789,170 @@ fn adjudicate_macro_name_at(
     Vec::new()
 }
 
+/// Codex High R15 F3: build the RHS-dependency map keyed by
+/// `(provider sequence position, published rule name)`. It covers every
+/// non-dead top-level `macro_rules!` and every rule published inside a
+/// top-level inline `#[macro_use]` module (recursing through nested
+/// macro-use inline blocks, which share the top-level provider slot).
+///
+/// Why this exists: unqualified macro invocations inside a macro rule's RHS
+/// resolve at the **call site** of the outer rule (`wrap!()`), not at the
+/// outer rule's definition site. A dependency rule defined AFTER the outer
+/// rule but BEFORE the kept call is therefore a call-site dependency and must
+/// be adjudicated in the kept item's `(b_idx, h_idx)` context.
+fn build_rhs_deps_by_provider(
+    base_file: &syn::File,
+    base_sequence: &[BoundaryEntry],
+) -> BTreeMap<(usize, String), Vec<String>> {
+    let mut map: BTreeMap<(usize, String), Vec<String>> = BTreeMap::new();
+    for (b_idx, item) in base_file.items.iter().enumerate() {
+        match item {
+            Item::Macro(mac_item) if mac_item.mac.path.is_ident("macro_rules") => {
+                if cfg_is_provably_false(&mac_item.attrs) {
+                    continue;
+                }
+                let Some(ident) = mac_item.ident.as_ref() else {
+                    continue;
+                };
+                let rule_name = macro_ident_name(ident);
+                let deps = macro_rules_rhs_invocation_names(mac_item, &rule_name);
+                map.insert((b_idx, rule_name), deps);
+            }
+            Item::Mod(module) => {
+                let is_macro_use_inline = base_sequence
+                    .get(b_idx)
+                    .is_some_and(|entry| entry.kind == BoundaryKind::MacroUseInlineMod);
+                if is_macro_use_inline
+                    && has_macro_use_attr(&module.attrs).0
+                    && !cfg_is_provably_false(&module.attrs)
+                {
+                    collect_inline_macro_rhs_deps(module, &mut map, b_idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+/// Recursively collect RHS dependency names for `macro_rules!` rules inside an
+/// inline `#[macro_use]` module tree, keying every rule by the TOP-LEVEL
+/// provider position `provider_pos` (the sequence slot of the root inline
+/// module). Nested macro-use inline modules publish into the same slot.
+fn collect_inline_macro_rhs_deps(
+    module: &syn::ItemMod,
+    map: &mut BTreeMap<(usize, String), Vec<String>>,
+    provider_pos: usize,
+) {
+    let Some((_brace, items)) = &module.content else {
+        return;
+    };
+    for item in items {
+        match item {
+            Item::Macro(mac_item) if mac_item.mac.path.is_ident("macro_rules") => {
+                if cfg_is_provably_false(&mac_item.attrs) {
+                    continue;
+                }
+                let Some(ident) = mac_item.ident.as_ref() else {
+                    continue;
+                };
+                let rule_name = macro_ident_name(ident);
+                let deps = macro_rules_rhs_invocation_names(mac_item, &rule_name);
+                map.entry((provider_pos, rule_name))
+                    .and_modify(|existing| {
+                        for dep in &deps {
+                            if !existing.contains(dep) {
+                                existing.push(dep.clone());
+                            }
+                        }
+                    })
+                    .or_insert(deps);
+            }
+            Item::Mod(child)
+                if child.content.is_some()
+                    && has_macro_use_attr(&child.attrs).0
+                    && !cfg_is_provably_false(&child.attrs) =>
+            {
+                collect_inline_macro_rhs_deps(child, map, provider_pos);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Codex High R15 F3: adjudicate a kept call site's seed invocation names
+/// together with the transitive macro-RHS dependency closure. Each popped
+/// name is adjudicated at the kept `(b_idx, h_idx)` context via
+/// [`adjudicate_macro_name_at`]; its providers' RHS dependency lists (from
+/// [`build_rhs_deps_by_provider`]) are then expanded through a deduplicated
+/// BFS (`VecDeque` worklist + `BTreeSet` visited) on both the base sequence
+/// and the verbatim head sequence (head provider positions are reverse-mapped
+/// to base positions through `base_to_head_provider`). This catches e.g.
+/// `wrap!` -> RHS `stringify!` where `stringify` is defined after `wrap` and
+/// moved out of the retained source.
+#[allow(clippy::too_many_arguments)]
+fn adjudicate_call_site_rhs_closure(
+    base_sequence: &[BoundaryEntry],
+    head_sequence: &[BoundaryEntry],
+    base_to_head_provider: &BTreeMap<usize, usize>,
+    rhs_deps_by_provider: &BTreeMap<(usize, String), Vec<String>>,
+    b_idx: usize,
+    h_idx: usize,
+    label: &str,
+    seeds: Vec<String>,
+) -> Vec<MoveViolation> {
+    let mut violations = Vec::new();
+    let mut worklist: VecDeque<String> = seeds.into_iter().collect();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    while let Some(name) = worklist.pop_front() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        violations.extend(adjudicate_macro_name_at(
+            base_sequence,
+            head_sequence,
+            base_to_head_provider,
+            b_idx,
+            h_idx,
+            label,
+            &name,
+            false,
+        ));
+        let push_deps = |provider_pos: usize,
+                         rule_name: &str,
+                         worklist: &mut VecDeque<String>,
+                         visited: &BTreeSet<String>| {
+            if let Some(deps) = rhs_deps_by_provider.get(&(provider_pos, rule_name.to_string())) {
+                for dep in deps {
+                    if !visited.contains(dep) && !worklist.iter().any(|queued| queued == dep) {
+                        worklist.push_back(dep.clone());
+                    }
+                }
+            }
+        };
+        // Expand through the base providers of this name at the call context.
+        let base_providers =
+            possible_preceding_macro_bindings(base_sequence, b_idx, &name).providers;
+        for p in base_providers {
+            push_deps(p, &name, &mut worklist, &visited);
+        }
+        // Expand through the verbatim head providers; map each head slot back
+        // to its base provider to look up the base-source dependency graph.
+        let head_providers =
+            possible_preceding_macro_bindings(head_sequence, h_idx, &name).providers;
+        for h_pos in head_providers {
+            let Some((&b_pos, _)) = base_to_head_provider
+                .iter()
+                .find(|(_, mapped_h)| **mapped_h == h_pos)
+            else {
+                continue;
+            };
+            push_deps(b_pos, &name, &mut worklist, &visited);
+        }
+    }
+    violations
+}
+
 /// Phase 1 of the P1-7/P1-9 boundary check, made RETENTION-AWARE inside the
 /// match pipeline (Codex High R11 Finding 2) and extended with the R14
 /// macro-use provider model, raw-ident normalization, indirect RHS calls and
@@ -6726,7 +6975,10 @@ fn macro_boundary_kept_rank_violations(
         return Vec::new();
     };
     let base_sequence = macro_boundary_sequence(base_source, &base_file.items);
-    let head_sequence = macro_boundary_sequence(head_source, &head_file.items);
+    // Codex High R15 F2: the head sequence is mutated below when a faithful
+    // inline -> OOL `#[macro_use]` extraction pair is recognized, copying the
+    // base inline module's verified publication set onto the head OOL entry.
+    let mut head_sequence = macro_boundary_sequence(head_source, &head_file.items);
     if !base_sequence
         .iter()
         .any(BoundaryEntry::is_macro_boundary_slot)
@@ -6873,6 +7125,17 @@ fn macro_boundary_kept_rank_violations(
         };
         used_head_macro_use[h_idx] = true;
         macro_use_pair.insert(b_idx, h_idx);
+        // Codex High R15 F2: the extraction checker verifies the added target
+        // carries the inline module's identical body, so the head OOL entry's
+        // modeled publication set is exactly the base inline entry's. Copy
+        // `published` (name + definiteness) and `has_opaque_child` so the
+        // backward provider walk over the head sequence stops at this
+        // definite extracted `#[macro_use] mod;` and yields the exact provider
+        // set instead of walking past it to an older same-name top-level rule.
+        head_sequence[h_idx]
+            .published
+            .clone_from(&base_sequence[b_idx].published);
+        head_sequence[h_idx].has_opaque_child = base_sequence[b_idx].has_opaque_child;
     }
 
     // Sorted retained macro-use boundaries zip 1-to-1 with sorted head
@@ -6943,6 +7206,11 @@ fn macro_boundary_kept_rank_violations(
         base_to_head_provider.insert(*b, *h);
     }
 
+    // Codex High R15 F3: RHS dependency graph keyed by
+    // `(base provider position, rule name)` for top-level and macro-use-inline
+    // rules; the call-site closure BFS expands through it.
+    let rhs_deps_by_provider = build_rhs_deps_by_provider(&base_file, &base_sequence);
+
     // Retention status of every boundary slot for adjusted rank counting.
     let mut base_boundary_retained: BTreeMap<usize, bool> = BTreeMap::new();
     for (b, retained) in &base_macro_retained {
@@ -6997,18 +7265,23 @@ fn macro_boundary_kept_rank_violations(
         let Some(base_item) = base_file.items.get(b_idx) else {
             continue;
         };
-        for name in macro_invocation_names(base_item) {
-            violations.extend(adjudicate_macro_name_at(
-                &base_sequence,
-                &head_sequence,
-                &base_to_head_provider,
-                b_idx,
-                h_idx,
-                &base_entry.label,
-                &name,
-                false,
-            ));
-        }
+        // Codex High R15 F3: adjudicate the seed invocations AND their
+        // transitive macro-RHS dependency closure at this kept call context.
+        // RHS calls resolve at the outer rule's call site, so a dependency
+        // defined after the outer rule (but before this call) is covered even
+        // though the definition-site loop below adjudicates RHS names at the
+        // rule's own (earlier) position.
+        let seeds = macro_invocation_names(base_item);
+        violations.extend(adjudicate_call_site_rhs_closure(
+            &base_sequence,
+            &head_sequence,
+            &base_to_head_provider,
+            &rhs_deps_by_provider,
+            b_idx,
+            h_idx,
+            &base_entry.label,
+            seeds,
+        ));
     }
 
     // P1-4a: indirect invocations inside retained top-level macro_rules arm
@@ -10695,5 +10968,368 @@ mod r14_move_check_unit_tests {
         assert_eq!(climb, "src/inner/mod.rs");
         let no_attr = inline_virtual_declaring("src/lib.rs", "inner", None, None, false);
         assert_eq!(no_attr, "src/inner/mod.rs");
+    }
+}
+
+#[cfg(test)]
+mod r15_move_check_unit_tests {
+    //! Codex High R15 (PR #409, R14 review) regression tests closing the six
+    //! P1 findings plus the F7 frame-removal P2:
+    //! - F1: `#[macro_use]` modules count as retained macro boundaries in
+    //!   `base_retained_before` (kept inline/OOL slots and in-place extractions).
+    //! - F2: a faithful inline -> out-of-line `#[macro_use]` extraction copies
+    //!   the verified published set onto the head sequence entry.
+    //! - F3: macro-RHS dependency closures are adjudicated at the kept call
+    //!   site (RHS calls resolve at the outer rule's call site).
+    //! - F4: `include!` inside a kept inline module is an opaque consumer.
+    //! - F5: raw identifiers (`r#type`) map to the filesystem name `type`.
+    //! - F7: a conditional duplicate frame insert must not erase an earlier
+    //!   definite same-name binding.
+    use super::*;
+
+    fn r15_sequence(source: &str) -> Vec<BoundaryEntry> {
+        let file = syn::parse_file(source).expect("r15 source parses");
+        macro_boundary_sequence(source, &file.items)
+    }
+
+    fn r15_probe_names(body: &str) -> Vec<String> {
+        let src = format!("fn r15_probe() {{\n{body}\n}}");
+        let file = syn::parse_file(&src).expect("r15 probe parses");
+        let item = file.items.into_iter().next().expect("probe has one item");
+        macro_invocation_names(&item)
+    }
+
+    fn r15_pipeline(
+        base: &str,
+        head: &str,
+        added: &[(&str, &str)],
+        tree: &[&str],
+    ) -> MoveCheckReport {
+        let tree_paths: Vec<String> = tree.iter().copied().map(str::to_string).collect();
+        verify_pure_move_with_tree_modes(
+            "src/lib.rs",
+            base,
+            head,
+            added,
+            Some(&tree_paths),
+            None,
+            None,
+        )
+    }
+
+    fn r15_violation_text(report: &MoveCheckReport) -> String {
+        report
+            .violations
+            .iter()
+            .map(|v| v.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    // ------------------------------------------------------------------
+    // F1: retained `#[macro_use]` modules contribute to retained rank.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r15_f1_kept_macro_use_module_counts_as_retained_rank_pass() {
+        // Exact R15 F1 MUST-PASS fixture: the `#[macro_use] mod macros`
+        // boundary stays verbatim in the head at the same slot; the following
+        // `fn f` (which calls the published rule) moves verbatim into
+        // `src/moved.rs` reached by `mod moved;` placed AFTER macros.
+        let base = r"#[macro_use] mod r15_f1_macros {
+    macro_rules! r15_f1_m {
+        () => { 1 };
+    }
+}
+
+fn r15_f1_f() -> u32 {
+    r15_f1_m!()
+}
+";
+        let head = r"#[macro_use] mod r15_f1_macros {
+    macro_rules! r15_f1_m {
+        () => { 1 };
+    }
+}
+
+mod r15_f1_moved;
+";
+        let moved = "fn r15_f1_f() -> u32 {\n    r15_f1_m!()\n}\n";
+        let report = r15_pipeline(
+            base,
+            head,
+            &[("src/r15_f1_moved.rs", moved)],
+            &["src/lib.rs", "src/r15_f1_moved.rs"],
+        );
+        assert!(
+            report.ok,
+            "a function moved after a kept #[macro_use] module must pass: {}",
+            r15_violation_text(&report)
+        );
+    }
+
+    #[test]
+    fn r15_f1_mod_before_macro_use_control_rejects_precise_rank_message() {
+        // Control: `mod moved;` is placed BEFORE the kept macro-use boundary in
+        // the head, so the moved file's root rank is 0 while the item's
+        // retained rank is 1. The containment gate must name `retained rank 1`
+        // and head ranks `[0]` (pre-F1 only the cumulative equation fired with
+        // the wrong retained count 0).
+        let base = r"#[macro_use] mod r15_f1c_macros {
+    macro_rules! r15_f1c_m {
+        () => { 1 };
+    }
+}
+
+fn r15_f1c_f() -> u32 {
+    r15_f1c_m!()
+}
+";
+        let head = r"mod r15_f1c_moved;
+
+#[macro_use] mod r15_f1c_macros {
+    macro_rules! r15_f1c_m {
+        () => { 1 };
+    }
+}
+";
+        let moved = "fn r15_f1c_f() -> u32 {\n    r15_f1c_m!()\n}\n";
+        let report = r15_pipeline(
+            base,
+            head,
+            &[("src/r15_f1c_moved.rs", moved)],
+            &["src/lib.rs", "src/r15_f1c_moved.rs"],
+        );
+        assert!(
+            !report.ok,
+            "reordered mod before the macro boundary must reject"
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| { v.message.contains("retained rank 1") && v.message.contains("[0]") }),
+            "the containment violation must state retained rank 1 vs head [0]: {}",
+            r15_violation_text(&report)
+        );
+    }
+
+    #[test]
+    fn r15_f1_extracted_macro_use_module_with_co_moved_fn_pass() {
+        // F1 clause (c): the macro-use inline module is itself extracted in
+        // place to `src/r15_f1x_macros.rs` (head `#[macro_use] mod ...;` at the
+        // same boundary slot) while the downstream `fn` moves to a sibling
+        // `src/r15_f1x_moved.rs`. The extracted macro-use slot still counts as
+        // a retained boundary for the co-moved function's rank.
+        let base = r"#[macro_use] mod r15_f1x_macros {
+    macro_rules! r15_f1x_m {
+        () => { 1 };
+    }
+}
+
+fn r15_f1x_f() -> u32 {
+    r15_f1x_m!()
+}
+";
+        let head = r"#[macro_use] mod r15_f1x_macros;
+
+mod r15_f1x_moved;
+";
+        let macros_file = "macro_rules! r15_f1x_m {\n    () => { 1 };\n}\n";
+        let moved_file = "fn r15_f1x_f() -> u32 {\n    r15_f1x_m!()\n}\n";
+        let report = r15_pipeline(
+            base,
+            head,
+            &[
+                ("src/r15_f1x_macros.rs", macros_file),
+                ("src/r15_f1x_moved.rs", moved_file),
+            ],
+            &[
+                "src/lib.rs",
+                "src/r15_f1x_macros.rs",
+                "src/r15_f1x_moved.rs",
+            ],
+        );
+        assert!(
+            report.ok,
+            "in-place macro-use extraction plus a downstream fn move must pass: {}",
+            r15_violation_text(&report)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // F2: faithful macro-use extraction keeps the exact provider set.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r15_f2_extracted_macro_use_provider_set_is_exact() {
+        // Exact R15 F2 reproducer: an older top-level `macro_rules! m { 0 }`
+        // is shadowed by the rule inside `#[macro_use] mod macros { m { 1 } }`;
+        // the kept `fn f` calls `m!()`. Extracting `macros` verbatim to an
+        // out-of-line declaration must NOT make the head walk include the older
+        // top-level provider.
+        let base = "macro_rules! r15_f2_m {\n    () => { 0 };\n}\n\
+                    #[macro_use] mod r15_f2_macros {\n    \
+                    macro_rules! r15_f2_m {\n        () => { 1 };\n    }\n}\n\
+                    fn r15_f2_f() -> u32 { r15_f2_m!() }\n";
+        let head = "macro_rules! r15_f2_m {\n    () => { 0 };\n}\n\
+                    #[macro_use] mod r15_f2_macros;\n\
+                    fn r15_f2_f() -> u32 { r15_f2_m!() }\n";
+        let violations = macro_boundary_kept_rank_violations(base, head, None);
+        assert!(
+            violations.is_empty(),
+            "faithful #[macro_use] extraction must preserve the exact provider set: {violations:#?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // F3: call-site RHS dependency closure.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r15_f3_callsite_rhs_dep_moved_out_rejected() {
+        // Exact R15 F3 reproducer: `wrap!`'s RHS calls `r15_p3_stringify!`;
+        // the stringify rule is defined AFTER wrap and BEFORE the kept call
+        // site `f`. Moving stringify into a plain sibling module changes f's
+        // expansion; adjudicating wrap's RHS only at wrap's definition site
+        // (where stringify is not yet preceding) misses it. The call-site
+        // closure must name the moved dependency.
+        let base = "macro_rules! r15_p3_wrap {\n    () => { r15_p3_stringify!(token) };\n}\n\
+                    macro_rules! r15_p3_stringify {\n    ($t:tt) => { \"local\" };\n}\n\
+                    fn r15_p3_f() -> &'static str { r15_p3_wrap!() }\n";
+        let head = "macro_rules! r15_p3_wrap {\n    () => { r15_p3_stringify!(token) };\n}\n\
+                    mod r15_p3_moved;\n\
+                    fn r15_p3_f() -> &'static str { r15_p3_wrap!() }\n";
+        let violations = macro_boundary_kept_rank_violations(base, head, None);
+        assert!(
+            violations.iter().any(|v| {
+                v.message.contains("r15_p3_stringify") && v.message.contains("moved out")
+            }),
+            "the call-site RHS closure must reject the moved stringify dependency: {violations:#?}"
+        );
+    }
+
+    #[test]
+    fn r15_f3_callsite_rhs_dep_identical_layout_clean() {
+        let src = "macro_rules! r15_p3b_wrap {\n    () => { r15_p3b_stringify!(token) };\n}\n\
+                   macro_rules! r15_p3b_stringify {\n    ($t:tt) => { \"local\" };\n}\n\
+                   fn r15_p3b_f() -> &'static str { r15_p3b_wrap!() }\n";
+        let violations = macro_boundary_kept_rank_violations(src, src, None);
+        assert!(
+            violations.is_empty(),
+            "identical layout with the full RHS dependency chain must be clean: {violations:#?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // F4: include! inside an inline module is an opaque consumer.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r15_f4_include_inside_inline_mod_is_opaque_consumer() {
+        let include_inline = syn::parse_file("mod r15_p4_kept { include!(\"payload.inc\"); }\n")
+            .expect("include inline mod parses");
+        assert!(
+            item_has_opaque_macro_consumer(&include_inline.items[0]),
+            "an inline module containing include! must be an opaque macro consumer"
+        );
+
+        let plain_inline =
+            syn::parse_file("mod r15_p4_plain { fn x() {} }\n").expect("plain inline mod parses");
+        assert!(
+            !item_has_opaque_macro_consumer(&plain_inline.items[0]),
+            "a plain inline module without include/OOL children is not opaque"
+        );
+
+        let include_fn =
+            syn::parse_file("fn r15_p4_f() { include!(\"x.inc\"); }\n").expect("include fn parses");
+        assert!(item_has_opaque_macro_consumer(&include_fn.items[0]));
+    }
+
+    #[test]
+    fn r15_f4_include_inline_mod_sweeps_preceding_macro_reject() {
+        // Exact R15 F4 fixture: the kept inline module's `include!` escapes
+        // the old predicate (which only looked for out-of-line child mods).
+        // The wildcard sweep must adjudicate the preceding stringify provider
+        // that was moved into `mod r15_p4_moved;`.
+        let base = "macro_rules! r15_p4_stringify {\n    () => { \"x\" };\n}\n\
+                    mod r15_p4_kept {\n    include!(\"payload.inc\");\n}\n";
+        let head = "mod r15_p4_moved;\n\
+                    mod r15_p4_kept {\n    include!(\"payload.inc\");\n}\n";
+        let violations = macro_boundary_kept_rank_violations(base, head, None);
+        assert!(
+            violations.iter().any(|v| {
+                v.message.contains("opaque macro consumer")
+                    && v.message.contains("r15_p4_stringify")
+            }),
+            "the include-bearing inline module must sweep the moved preceding macro: {violations:#?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // F5: raw module identifiers resolve through the filesystem name.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r15_f5_raw_ident_module_uses_fs_name_candidates() {
+        assert_eq!(
+            resolve_mod_candidates("src/lib.rs", "r#type", None).expect("raw mod candidates"),
+            vec!["src/type.rs".to_string(), "src/type/mod.rs".to_string()],
+            "pathless raw ident `r#type` must probe `type.rs` / `type/mod.rs`"
+        );
+        assert_eq!(
+            resolve_mod_candidates_explicit_loaded("src/custom/loader.rs", "r#type", None, None)
+                .expect("explicit-loaded raw candidates"),
+            vec![
+                "src/custom/type.rs".to_string(),
+                "src/custom/type/mod.rs".to_string()
+            ],
+            "force-parent raw ident resolution must strip r#"
+        );
+        assert_eq!(
+            inline_virtual_declaring("src/lib.rs", "r#type", None, None, false),
+            "src/type/mod.rs",
+            "inline virtual declaring base must use the raw ident's FS name"
+        );
+        // The raw spelling remains intact in the boundary/label surface.
+        let seq = r15_sequence("mod r#type;\n");
+        assert_eq!(
+            seq[0].mod_info.as_ref().map(|m| m.name.as_str()),
+            Some("r#type"),
+            "header/mod identity keeps the raw identifier spelling"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // F7 (P2): conditional duplicate frame insert must not erase a definite
+    // earlier same-name binding.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn r15_f7_gated_duplicate_does_not_erase_definite_block_shadow() {
+        let names = r15_probe_names(
+            "macro_rules! r15_p7_m {\n        () => { 1 };\n    }\n\
+             #[cfg(unix)]\n    macro_rules! r15_p7_m {\n        () => { 2 };\n    }\n\
+             r15_p7_m!();",
+        );
+        assert!(
+            !names.contains(&"r15_p7_m".to_string()),
+            "the earlier definite rule must survive the conditional duplicate \
+             insert/cleanup so the trailing call stays shadowed: {names:?}"
+        );
+    }
+
+    #[test]
+    fn r15_f7_gated_first_still_collects_trailing_call() {
+        let names = r15_probe_names(
+            "#[cfg(unix)]\n    macro_rules! r15_p7_gated {\n        () => { 2 };\n    }\n\
+             r15_p7_gated!();",
+        );
+        assert_eq!(
+            names,
+            vec!["r15_p7_gated".to_string()],
+            "a conditional-only local rule is popped after its RHS scan, so the \
+             trailing sibling call is collected: {names:?}"
+        );
     }
 }

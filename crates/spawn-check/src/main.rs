@@ -472,6 +472,14 @@ fn parent_dir_or_dot(path: &Path) -> PathBuf {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
+/// Filesystem name of a module identifier, mirroring
+/// `move_check::module_fs_name`: `mod r#type;` resolves to `type.rs` /
+/// `type/mod.rs` on disk. The raw `r#type` spelling stays in parsed
+/// identifiers and header signatures (Codex High R15 F5).
+fn module_fs_name(mod_name: &str) -> &str {
+    mod_name.strip_prefix("r#").unwrap_or(mod_name)
+}
+
 /// Absolute-aware mirror of `spawn_check::module_directory` for the audit
 /// walker: the directory in which pathless child modules of `declaring` live.
 /// `root_abs` is the audited source root that contains `declaring`; the
@@ -532,9 +540,10 @@ fn resolve_audit_mod_candidates(
     } else {
         audit_module_directory(declaring, root_abs)
     };
+    let fs_name = module_fs_name(mod_name);
     vec![
-        audit_abs_key(&module_dir.join(format!("{mod_name}.rs"))),
-        audit_abs_key(&module_dir.join(mod_name).join("mod.rs")),
+        audit_abs_key(&module_dir.join(format!("{fs_name}.rs"))),
+        audit_abs_key(&module_dir.join(fs_name).join("mod.rs")),
     ]
 }
 
@@ -599,11 +608,13 @@ fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<Aud
         }
         Some((_brace, items)) => {
             // Virtual declaring file for this inline block's children,
-            // mirroring `move_check::inline_virtual_declaring`.
+            // mirroring `move_check::inline_virtual_declaring`. Codex High
+            // R15 F5: a raw ident (`r#inner`) maps to the FS name `inner`.
+            let fs_name = module_fs_name(&name);
             let default_base = if ctx.force_parent {
-                parent_dir_or_dot(&ctx.declaring).join(&name)
+                parent_dir_or_dot(&ctx.declaring).join(fs_name)
             } else {
-                audit_module_directory(&ctx.declaring, &ctx.root_abs).join(&name)
+                audit_module_directory(&ctx.declaring, &ctx.root_abs).join(fs_name)
             };
             let (child_declaring, child_force) = match path_attr {
                 Some(attr_path) => {
@@ -4204,5 +4215,126 @@ mod r14_main_tests {
                 "production map: f{i} = {{true}}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod r15_main_tests {
+    //! Codex High R15 F5 bin-local regression tests: raw module identifiers
+    //! (`mod r#type;`) must resolve audit candidate keys through the filesystem
+    //! name `type` while the raw spelling stays in the parsed identifier.
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static R15_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct R15MainTempDir {
+        path: PathBuf,
+    }
+
+    impl R15MainTempDir {
+        fn new(label: &str) -> Self {
+            let seq = R15_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pr409-r15-main-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create r15 main scratch dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for R15MainTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn r15_f5_audit_candidates_strip_raw_prefix() {
+        let tmp = R15MainTempDir::new("raw-mod-candidates");
+        let crate_root = tmp.path().join("crate");
+        // The audit walker's root_abs is the audited source directory
+        // (`.../crate/src`), so `src/lib.rs` strips to the target-root spelling
+        // `lib.rs` and pathless children resolve against `.../crate/src`.
+        let src_root = crate_root.join("src");
+        fs::create_dir_all(&src_root).expect("src dir");
+        fs::write(src_root.join("lib.rs"), "mod r#type;\n").expect("lib.rs");
+
+        let declaring = src_root.join("lib.rs");
+        let candidates = resolve_audit_mod_candidates(&declaring, "r#type", None, false, &src_root);
+        assert_eq!(
+            candidates.len(),
+            2,
+            "pathless raw mod yields two candidates"
+        );
+        assert!(
+            candidates.iter().any(|k| k.ends_with("/src/type.rs")),
+            "raw ident must probe src/type.rs, got {candidates:?}"
+        );
+        assert!(
+            candidates.iter().any(|k| k.ends_with("/src/type/mod.rs")),
+            "raw ident must probe src/type/mod.rs, got {candidates:?}"
+        );
+        assert!(
+            candidates.iter().all(|k| !k.contains("r#")),
+            "candidate keys must use the filesystem name without r#, got {candidates:?}"
+        );
+
+        // force_parent mode (non-mod.rs declaring file) uses the parent dir.
+        let loader = src_root.join("custom/loader.rs");
+        fs::create_dir_all(loader.parent().unwrap()).expect("custom dir");
+        fs::write(&loader, "mod r#type;\n").expect("loader.rs");
+        let forced = resolve_audit_mod_candidates(&loader, "r#type", None, true, &src_root);
+        assert!(
+            forced.iter().any(|k| k.ends_with("/src/custom/type.rs")),
+            "force-parent raw mod must probe src/custom/type.rs, got {forced:?}"
+        );
+        assert!(forced.iter().all(|k| !k.contains("r#")));
+    }
+
+    #[test]
+    fn r15_f5_walk_audit_mod_raw_inline_default_base() {
+        let tmp = R15MainTempDir::new("raw-inline-walk");
+        let crate_root = tmp.path().join("crate");
+        let src_root = crate_root.join("src");
+        fs::create_dir_all(&src_root).expect("src dir");
+        let declaring = src_root.join("lib.rs");
+        fs::write(&declaring, "mod r#inner { mod child; }\n").expect("lib.rs");
+
+        let file = syn::parse_file("mod r#inner { mod child; }\n").expect("raw inline parses");
+        let syn::Item::Mod(module) = &file.items[0] else {
+            panic!("expected the parsed item to be Item::Mod");
+        };
+
+        let ctx = AuditDeclCtx {
+            declaring: declaring.clone(),
+            force_parent: false,
+            test_stack: false,
+            root_abs: src_root.clone(),
+        };
+        let mut edges = Vec::new();
+        walk_audit_mod(module, &ctx, &mut edges);
+
+        assert!(
+            !edges.is_empty(),
+            "the raw inline module must recurse into its child edge"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.target.ends_with("/src/inner/child.rs")),
+            "inline default base must join the stripped FS name `inner`, \
+             got targets {:?}",
+            edges.iter().map(|e| &e.target).collect::<Vec<_>>()
+        );
+        assert!(
+            edges.iter().all(|e| !e.target.contains("r#")),
+            "walked edge targets must not contain the raw prefix: {edges:?}"
+        );
     }
 }
