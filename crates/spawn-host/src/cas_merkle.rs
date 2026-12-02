@@ -313,9 +313,10 @@ pub trait RefLedger {
     /// this, so recording a whole import never costs a round trip per commit.
     ///
     /// A row whose parent is another row of `rows` answered under another
-    /// id is refused ([`remapped_parent_error`]): it would record a parent
-    /// digest that is no row. A batched override refuses the whole batch,
-    /// recording nothing; this default records the rows before it.
+    /// id is refused by the private `remapped_parent_error` helper: it would
+    /// record a parent digest that is no row. A batched override refuses the
+    /// whole batch, recording nothing; this default records the rows before
+    /// it.
     ///
     /// This default records one row at a time, so it learns a parent's
     /// canonical id only once that parent is recorded: a parent within
@@ -566,7 +567,8 @@ impl RefLedger for InMemoryRefLedger {
     /// All of `rows` or none, as PostgreSQL's one transaction: each row is
     /// checked against the recorded rows and the ones staged before it, and
     /// the staged rows are recorded only when no row names as its parent a
-    /// row answered under another id ([`refuse_remapped_parents`]).
+    /// row answered under another id (the private `refuse_remapped_parents`
+    /// guard).
     fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
         if rows.iter().any(|row| row.project.trim().is_empty()) {
             return Err(D6StoreError::Ledger(

@@ -128,6 +128,20 @@ pub struct IsolationPolicy {
     pub socket_mask: SocketMaskPolicy,
     /// Make sandboxed child non-dumpable (`PR_SET_DUMPABLE=0`).
     pub undumpable: bool,
+    /// Isolate the terminal session via `bwrap --new-session` (which calls
+    /// `setsid(2)` and blocks the legacy `TIOCSTI` terminal-injection ioctl).
+    ///
+    /// Gate presets enable this; the interactive Herdr engine view deliberately
+    /// leaves it off so the engine stays in the pane's foreground process group
+    /// (see `spawn-host/src/engine_view/launch.rs` module docs).
+    #[serde(default = "default_true")]
+    pub new_session: bool,
+}
+
+/// Serde default for [`IsolationPolicy::new_session`]: session isolation on
+/// unless a profile explicitly opts out.
+fn default_true() -> bool {
+    true
 }
 
 impl Default for IsolationPolicy {
@@ -141,6 +155,7 @@ impl Default for IsolationPolicy {
             seccomp: SeccompProfile::DefaultBuild,
             socket_mask: SocketMaskPolicy::default(),
             undumpable: true,
+            new_session: true,
         }
     }
 }

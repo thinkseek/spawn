@@ -219,6 +219,10 @@ fn compatible_isolation() -> spawn_sandbox::IsolationPolicy {
         seccomp: SeccompProfile::Disabled,
         socket_mask: spawn_sandbox::SocketMaskPolicy::default(),
         undumpable: false,
+        // The interactive Herdr engine view must stay in the pane's foreground
+        // process group (module docs): `--new-session` would make
+        // `agent.get` answer `agent_not_found`.
+        new_session: false,
     }
 }
 
@@ -265,7 +269,7 @@ fn p1_5_missing_canonical_workspace_mount_stream_round_trips_exactly_in_order() 
     // Convert the native words into the unified profile and re-plan. The
     // parser must preserve RoBindTry/Dir/RemountRo as distinct variants.
     let profile = view
-        .to_sandbox_profile(
+        .sandbox_profile(
             &launch,
             vec!["codex".to_string(), "--version".to_string()],
             compatible_isolation(),
@@ -347,7 +351,7 @@ fn p1_3_engine_view_mask_file_round_trips_through_strict_real_file_validation() 
     );
 
     let profile = view
-        .to_sandbox_profile(
+        .sandbox_profile(
             &launch,
             vec!["codex".to_string()],
             compatible_isolation(),
@@ -411,7 +415,7 @@ fn r1_strict_isolation_and_microvm_plan_fail_closed() {
         ..IsolationPolicy::default()
     };
     let profile = view
-        .to_sandbox_profile(
+        .sandbox_profile(
             &launch,
             vec!["agy".to_string(), "--version".to_string()],
             strict,
@@ -468,4 +472,157 @@ fn r1_strict_isolation_and_microvm_plan_fail_closed() {
         "top-level Firecracker command key must be absent"
     );
     assert_eq!(bundle.guest_command, vec!["agy", "--version"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn r3_p1_5_native_plan_preserves_non_utf8_program_and_strict_plan_rejects_it() {
+    use spawn_core::port::{EngineView, ViewedLaunch};
+    use spawn_sandbox::ResourceLimits;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = crate::Scratch::new("spawn-view-r3-raw-program");
+    let bin_dir = scratch.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("bin dir");
+    let raw_name = std::ffi::OsString::from_vec(b"bwrap-\xff".to_vec());
+    let raw_program = bin_dir.join(PathBuf::from(raw_name));
+    std::fs::write(&raw_program, "#!/bin/sh\nexit 0\n").expect("write raw-named program");
+    std::fs::set_permissions(&raw_program, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod raw program");
+
+    let (mut view, workspace, codex_home) = codex_fixture(&scratch, None, None);
+    view.program = raw_program.clone();
+    let launch = ViewedLaunch {
+        engine: "codex",
+        workspace: &workspace.display().to_string(),
+        engine_home: &codex_home.display().to_string(),
+        worker_id: Some("w-r3-raw"),
+        exit_file: None,
+    };
+
+    // The native plan carries the raw program bytes as argv[0].
+    let native = view
+        .plan_native(&launch)
+        .expect("native plan keeps raw program");
+    assert_eq!(
+        native.argv[0].as_os_str().as_encoded_bytes(),
+        raw_program.as_os_str().as_encoded_bytes()
+    );
+
+    // The profile parser works on native OsStrings and keeps the command.
+    let profile = view
+        .sandbox_profile(
+            &launch,
+            vec!["codex".to_string()],
+            compatible_isolation(),
+            ResourceLimits::default(),
+        )
+        .expect("profile parses raw argv");
+    assert_eq!(profile.command, vec!["codex"]);
+
+    // The legacy strict String projection and the EngineView::wrap path both
+    // fail closed with the explicit non-UTF-8 diagnostic instead of lossy
+    // rounding.
+    let plan_err = view
+        .plan(&launch)
+        .expect_err("strict plan rejects non-UTF-8");
+    assert!(plan_err.contains("non-UTF-8"), "{plan_err}");
+    let wrap_err = view.wrap(&launch).expect_err("wrap rejects raw bytes");
+    assert!(wrap_err.contains("non-UTF-8"), "{wrap_err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn r3_p1_5_native_mirror_preserves_non_utf8_symlink_target() {
+    use spawn_core::port::{EngineView, ViewedLaunch};
+    use spawn_sandbox::{MountSpec, ResourceLimits};
+    use std::os::unix::ffi::OsStringExt;
+
+    let scratch = crate::Scratch::new("spawn-view-r3-raw-symlink");
+    // The canonical workspace may not overlap the view's masked `/tmp`
+    // (`validate_config_for` rejects it), so the mirror tree lives beside the
+    // gate workspace on /data01 rather than inside the /tmp Scratch.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mirror_base = PathBuf::from(format!(
+        "/data01/spawn-iter-gate-dsl-evals/r3-pr410-raw-symlink-{}-{nanos}",
+        std::process::id()
+    ));
+    let _mirror_guard = R3CleanupDir(mirror_base.clone());
+    let mirror_root = mirror_base.join("mirror-root");
+    std::fs::create_dir_all(&mirror_root).expect("mirror root");
+    // The canonical workspace is a missing path below the mirror root, so the
+    // root mirror recursion descends `/` -> /data01 -> the gate workspace
+    // parent -> mirror-root and emits the raw symlink found there.
+    let missing_canonical = mirror_root.join("missing-canonical-r3");
+    assert!(!missing_canonical.exists());
+    let raw_target = std::ffi::OsString::from_vec(b"raw-target-\xff".to_vec());
+    let raw_bytes: Vec<u8> = raw_target.as_encoded_bytes().to_vec();
+    let raw_link = mirror_root.join("raw-link");
+    std::os::unix::fs::symlink(PathBuf::from(raw_target), &raw_link).expect("raw symlink");
+
+    let (mut view, workspace, codex_home) =
+        codex_fixture(&scratch, Some(missing_canonical.clone()), None);
+    view.program = PathBuf::from("/bin/true");
+    let launch = ViewedLaunch {
+        engine: "codex",
+        workspace: &workspace.display().to_string(),
+        engine_home: &codex_home.display().to_string(),
+        worker_id: None,
+        exit_file: None,
+    };
+
+    let native = view
+        .plan_native(&launch)
+        .expect("native mirror plan with raw symlink");
+    assert!(
+        native.argv.windows(3).any(|w| {
+            w[0] == OsStr::new("--symlink")
+                && w[1].as_encoded_bytes() == raw_bytes.as_slice()
+                && w[2].as_os_str() == raw_link.as_os_str()
+        }),
+        "raw symlink bytes must survive in argv: {:?}",
+        native.argv
+    );
+
+    let profile = view
+        .sandbox_profile(
+            &launch,
+            vec!["codex".to_string()],
+            compatible_isolation(),
+            ResourceLimits::default(),
+        )
+        .expect("profile parses raw target");
+    let found = profile
+        .mounts
+        .iter()
+        .find_map(|m| match m {
+            MountSpec::Symlink { target, link } if link == &raw_link => Some(target.clone()),
+            _ => None,
+        })
+        .expect("raw Symlink mount survives parsing");
+    assert_eq!(found.as_os_str().as_encoded_bytes(), raw_bytes.as_slice());
+
+    assert!(
+        view.plan(&launch)
+            .expect_err("strict plan rejects raw symlink")
+            .contains("non-UTF-8")
+    );
+    assert!(
+        view.wrap(&launch)
+            .expect_err("wrap rejects raw symlink")
+            .contains("non-UTF-8")
+    );
+}
+
+/// Remove a scratch tree when the owning test ends (including on panic), for
+/// trees created outside the [`crate::Scratch`] temp root.
+struct R3CleanupDir(PathBuf);
+
+impl Drop for R3CleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

@@ -1,16 +1,22 @@
 //! The `bwrap` words of a plan: the root prefix, the masks, the binds and
 //! the environment.
+//!
+//! Every word is a native [`OsString`]: path arguments are pushed as
+//! `Path::as_os_str().to_owned()` and mount specs are serialized by
+//! [`spawn_sandbox::emit_mount_args_os`], so non-UTF-8 paths survive the
+//! native plan byte-for-byte. The strict UTF-8 projection happens only in
+//! [`BwrapView::plan`](super::BwrapView::plan).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use spawn_core::port::ViewedLaunch;
-use spawn_sandbox::{MountSpec, emit_mount_args};
+use spawn_sandbox::{MountSpec, emit_mount_args_os};
 
 use super::bwrap::{BwrapView, Mask};
 use super::contexts::{EngineDataPlan, PlannedBinds};
 use super::engines::ViewEngine;
 use super::mirror::emit_root_mirror_for_target;
-use super::paths::path_word;
 
 impl BwrapView {
     /// Build the root filesystem prefix and namespace flags.
@@ -18,7 +24,7 @@ impl BwrapView {
     /// Host network namespace MUST remain shared (never pass `--unshare-net`)
     /// so sandboxed agents retain loopback access to `127.0.0.1:8791`
     /// (`model-relay` / local control plane per `#113`).
-    pub(super) fn append_root_prefix(&self, words: &mut Vec<String>) -> Result<(), String> {
+    pub(super) fn append_root_prefix(&self, words: &mut Vec<OsString>) -> Result<(), String> {
         let mut prefix_mounts = Vec::new();
         if let Some(target) = &self.config.canonical_workspace {
             match std::fs::symlink_metadata(target) {
@@ -48,30 +54,32 @@ impl BwrapView {
             });
         }
         prefix_mounts.extend([MountSpec::Dev, MountSpec::Proc]);
-        emit_mount_args(&prefix_mounts, words).map_err(|err| err.to_string())?;
-        words.extend(["--die-with-parent".to_string(), "--unshare-pid".to_string()]);
+        emit_mount_args_os(&prefix_mounts, words).map_err(|err| err.to_string())?;
+        words.push(OsString::from("--die-with-parent"));
+        words.push(OsString::from("--unshare-pid"));
         Ok(())
     }
 
     fn append_canonical_env(
         &self,
-        words: &mut Vec<String>,
+        words: &mut Vec<OsString>,
         launch: &ViewedLaunch<'_>,
         binds: &PlannedBinds<'_>,
     ) {
         let Some(target) = &self.config.canonical_workspace else {
             return;
         };
+        let target_word = target.as_os_str().to_owned();
         words.extend([
-            "--setenv".to_string(),
-            "SPAWN_WORKSPACE".to_string(),
-            path_word(target),
-            "--setenv".to_string(),
-            "SPAWN_SANDBOX_CANONICAL_WORKSPACE".to_string(),
-            path_word(target),
-            "--setenv".to_string(),
-            "PWD".to_string(),
-            path_word(target),
+            OsString::from("--setenv"),
+            OsString::from("SPAWN_WORKSPACE"),
+            target_word.clone(),
+            OsString::from("--setenv"),
+            OsString::from("SPAWN_SANDBOX_CANONICAL_WORKSPACE"),
+            target_word.clone(),
+            OsString::from("--setenv"),
+            OsString::from("PWD"),
+            target_word,
         ]);
         if let Some(ef) = launch.exit_file {
             let ef_path = Path::new(ef);
@@ -82,37 +90,38 @@ impl BwrapView {
                 .filter(|rel| !rel.as_os_str().is_empty())
             {
                 words.extend([
-                    "--setenv".to_string(),
-                    "SPAWN_EXIT_FILE".to_string(),
-                    path_word(&target.join(rel)),
+                    OsString::from("--setenv"),
+                    OsString::from("SPAWN_EXIT_FILE"),
+                    target.join(rel).as_os_str().to_owned(),
                 ]);
             }
         }
     }
 
     fn append_engine_isolation_env(
-        words: &mut Vec<String>,
+        words: &mut Vec<OsString>,
         engine: Option<ViewEngine>,
         binds: &PlannedBinds<'_>,
     ) {
         words.extend([
-            "--setenv".to_string(),
-            "TMPDIR".to_string(),
-            path_word(binds.tmpdir),
-            "--setenv".to_string(),
-            "XDG_RUNTIME_DIR".to_string(),
-            path_word(binds.worker_runtime),
+            OsString::from("--setenv"),
+            OsString::from("TMPDIR"),
+            binds.tmpdir.as_os_str().to_owned(),
+            OsString::from("--setenv"),
+            OsString::from("XDG_RUNTIME_DIR"),
+            binds.worker_runtime.as_os_str().to_owned(),
         ]);
         if let Some(engine) = engine {
             for var in engine.scrubbed_env_vars() {
-                words.extend(["--unsetenv".to_string(), (*var).to_string()]);
+                words.push(OsString::from("--unsetenv"));
+                words.push(OsString::from(*var));
             }
         }
     }
 
     pub(super) fn append_binds_and_env(
         &self,
-        words: &mut Vec<String>,
+        words: &mut Vec<OsString>,
         engine: Option<ViewEngine>,
         launch: &ViewedLaunch<'_>,
         binds: &PlannedBinds<'_>,
@@ -128,7 +137,7 @@ impl BwrapView {
             src: binds.workspace_src.to_path_buf(),
             dst: binds.workspace_dest.to_path_buf(),
         });
-        emit_mount_args(&head_mounts, words).map_err(|err| err.to_string())?;
+        emit_mount_args_os(&head_mounts, words).map_err(|err| err.to_string())?;
 
         let mut bound_dests: Vec<&Path> = vec![binds.workspace_dest];
 
@@ -175,12 +184,12 @@ impl BwrapView {
                         size_bytes: None,
                     });
                 }
-                emit_mount_args(&none_masks, words).map_err(|err| err.to_string())?;
+                emit_mount_args_os(&none_masks, words).map_err(|err| err.to_string())?;
                 if let Some(var) = engine.and_then(ViewEngine::home_env_var) {
                     words.extend([
-                        "--setenv".to_string(),
-                        var.to_string(),
-                        path_word(binds.engine_home),
+                        OsString::from("--setenv"),
+                        OsString::from(var),
+                        binds.engine_home.as_os_str().to_owned(),
                     ]);
                 }
             }
@@ -190,15 +199,16 @@ impl BwrapView {
 
         Self::append_engine_isolation_env(words, engine, binds);
         self.append_canonical_env(words, launch, binds);
-        words.extend([
-            "--chdir".to_string(),
-            path_word(binds.workspace_dest),
-            "--".to_string(),
-        ]);
+        words.push(OsString::from("--chdir"));
+        words.push(binds.workspace_dest.as_os_str().to_owned());
+        words.push(OsString::from("--"));
         Ok(())
     }
 
-    fn append_tail_mounts(words: &mut Vec<String>, binds: &PlannedBinds<'_>) -> Result<(), String> {
+    fn append_tail_mounts(
+        words: &mut Vec<OsString>,
+        binds: &PlannedBinds<'_>,
+    ) -> Result<(), String> {
         let mut tail_mounts =
             Vec::with_capacity(binds.extra_binds.len() + binds.engine_ro_binaries.len());
         for (resolved, writable) in binds.extra_binds {
@@ -220,14 +230,15 @@ impl BwrapView {
                 dst: dest.clone(),
             });
         }
-        emit_mount_args(&tail_mounts, words).map_err(|err| err.to_string())
+        emit_mount_args_os(&tail_mounts, words).map_err(|err| err.to_string())?;
+        Ok(())
     }
 
     pub(super) fn emit_mask_words(
         &self,
         directories: &[PathBuf],
         files: &[PathBuf],
-        words: &mut Vec<String>,
+        words: &mut Vec<OsString>,
     ) -> Result<Vec<Mask>, String> {
         let mut masks = Vec::with_capacity(directories.len() + files.len());
         let mut mounts = Vec::with_capacity(directories.len() + files.len());
@@ -248,7 +259,7 @@ impl BwrapView {
                 masks.push(Mask::File(file.clone()));
             }
         }
-        spawn_sandbox::emit_mount_args(&mounts, words).map_err(|err| err.to_string())?;
+        emit_mount_args_os(&mounts, words).map_err(|err| err.to_string())?;
         Ok(masks)
     }
 }
