@@ -191,7 +191,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use spawn_core::command::NamedKey;
@@ -1212,7 +1212,11 @@ impl BusyRefusals {
             drop(state);
             let BusyItem { abort, request, .. } = item;
             let severed = abort.abort_within(Duration::from_millis(50));
-            drop(request);
+            // R5 P1-1: extract the raw writer before dropping the Request so
+            // `Request::drop` does not run tiny_http's blocking synthesized
+            // 500 `respond_impl` path on the severed bridge; dropping the
+            // extracted writer closes the stream O(1).
+            drop(request.into_writer());
             if !severed {
                 eprintln!("serve: busy queue cap reached and the transport did not sever in 50 ms");
             }
@@ -1271,12 +1275,14 @@ impl BusyQueue {
         }
     }
 
-    /// Answer one overload item. A request with no declared body length
-    /// (or an explicit zero) gets a normal keep-alive-capable plain 503
-    /// through tiny_http with a short `abort_at` backstop so a stalled
-    /// body read cannot pin the worker; any request that may carry a body
-    /// gets the raw terminal `Connection: close` response with the close
-    /// sentinel (R4 WI-2/WI-3).
+    /// Answer one overload item. A request whose body tiny_http has already
+    /// buffered (no body, `Content-Length: 0`, or a small `Content-Length`
+    /// without `Expect: 100-continue`) gets a normal keep-alive-capable plain
+    /// 503 under a tokenized `abort_at` guard that is cleared by the guard's
+    /// Drop; any request that may still carry a lazy body (Transfer-Encoding,
+    /// large Content-Length, or `Expect: 100-continue`) gets the raw terminal
+    /// `Connection: close` response with the close sentinel (R4 WI-2/WI-3,
+    /// R5 P1-5).
     fn answer_one(item: BusyItem) {
         let BusyItem {
             request,
@@ -1284,10 +1290,9 @@ impl BusyQueue {
             abort,
         } = item;
         let message = reply.message();
-        if request.body_length() == Some(0) {
-            abort.abort_at(std::time::Instant::now() + BUSY_REPLY_DEADLINE);
+        if !request_has_lazy_body(&request) {
+            let _guard = abort.arm_abort_at(Instant::now() + BUSY_REPLY_DEADLINE);
             let result = request.respond(json_response_plain(503, &json!({ "error": message })));
-            abort.clear_abort_at();
             if let Err(error) = result {
                 eprintln!("serve: busy refusal answer failed: {error}");
             }
@@ -1304,19 +1309,44 @@ impl BusyQueue {
     }
 }
 
-/// Write a terminal JSON error response DIRECTLY to the request's raw
-/// writer with an explicit `Connection: close` and the transport close
-/// sentinel appended after the body (R4 WI-2).
+/// Whether tiny_http 0.12 has NOT already buffered this request's body when
+/// the handler runs, i.e. the body reader is lazy and a stalled body read can
+/// pin the connection. Mirrors the reader selection in
+/// `tiny_http-0.12.0/src/request.rs` (`new_request`): any
+/// `Transfer-Encoding` header selects the always-applied chunked decoder;
+/// `body_length()` is the parsed first `Content-Length` (forced to `None`
+/// when TE is present); `Some(1..=1024)` is eagerly read into a `Cursor`
+/// unless the first `Expect` value is exactly `100-continue`
+/// (ASCII case-insensitive, OWS trimmed); `Some(>1024)` uses the bounded
+/// `EqualReader`; `None`/`Some(0)` yields an empty reader.
 ///
-/// tiny_http 0.12 silently drops response `Connection` headers
-/// (`Response::add_header` filters hop-by-hop headers), so the literal
-/// header must be emitted on the raw writer. The transport relay strips
-/// the 45-byte `\x00spawn-close:<32 hex>` sentinel from the bridge stream
-/// and then closes the client connection in order; the sentinel is never
-/// visible on the wire to the client. If the relay cannot begin the
-/// terminal close (connection already gone / ask timeout), the request is
-/// dropped and `Ok(())` returned: the transport has already severed the
-/// client, so no answer is possible or needed.
+/// R5 P1-5: callers use this to decide whether an early refusal must take
+/// the raw terminal-close path (which also arms the relay deadline and the
+/// sentinel FSM) instead of an ordinary keep-alive `Response`.
+pub(super) fn request_has_lazy_body(request: &Request) -> bool {
+    let has_transfer_encoding = request
+        .headers()
+        .iter()
+        .any(|header| header.field.equiv("Transfer-Encoding"));
+    if has_transfer_encoding {
+        return true;
+    }
+    match request.body_length() {
+        None | Some(0) => false,
+        Some(length) if length <= 1024 => request.headers().iter().any(|header| {
+            header.field.equiv("Expect")
+                && header
+                    .value
+                    .as_str()
+                    .trim()
+                    .eq_ignore_ascii_case("100-continue")
+        }),
+        Some(_) => true,
+    }
+}
+
+/// Write a terminal response with an arbitrary JSON body through the raw
+/// writer (R5 P1-5 generalization of [`respond_terminal_json`]).
 fn respond_terminal_json(
     request: Request,
     abort: &transport::TransportAbort,
@@ -1325,21 +1355,73 @@ fn respond_terminal_json(
     message: &str,
     deadline: Duration,
 ) -> Result<(), String> {
-    use std::fmt::Write as _;
-    use std::io::Write as _;
     let body = serde_json::to_vec(&json!({ "error": message }))
         .map_err(|error| format!("encode terminal JSON: {error}"))?;
-    let Some(sentinel) = abort.begin_terminal_close(std::time::Instant::now() + deadline) else {
-        drop(request);
+    respond_terminal_raw(
+        request,
+        abort,
+        status,
+        reason,
+        &body,
+        "application/json; charset=utf-8",
+        &[],
+        deadline,
+    )
+}
+
+/// Write a terminal error response DIRECTLY to the request's raw writer with
+/// an explicit `Connection: close` and the transport close sentinel appended
+/// after the body (R4 WI-2; R5 P1-5 generalized for arbitrary status/reason/
+/// body/content-type/extra headers such as `Allow` and
+/// `WWW-Authenticate`).
+///
+/// tiny_http 0.12 silently drops response `Connection` headers
+/// (`Response::add_header` filters hop-by-hop headers), so the literal
+/// header must be emitted on the raw writer. The transport relay strips
+/// the 45-byte `\x00spawn-close:<32 hex>` sentinel from the bridge stream
+/// and then closes the client connection in order; the sentinel is never
+/// visible on the wire to the client. For `HEAD` requests the body is
+/// suppressed (but `Content-Length` still declares it) while the sentinel is
+/// always written so the relay FSM closes. If the relay cannot begin the
+/// terminal close (connection already gone / ask timeout), the request is
+/// dropped and `Ok(())` returned: the transport has already severed the
+/// client, so no answer is possible or needed.
+// The eight parameters are the exact status/reason/body/content-type/header
+// contract of a terminal raw response; grouping them into a struct would
+// obscure the call sites that mirror the HTTP response grammar.
+#[allow(clippy::too_many_arguments)]
+fn respond_terminal_raw(
+    request: Request,
+    abort: &transport::TransportAbort,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    deadline: Duration,
+) -> Result<(), String> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    let is_head = *request.method() == Method::Head;
+    let Some(sentinel) = abort.begin_terminal_close(Instant::now() + deadline) else {
+        // R5 steer Fix 4: dropping the `Request` itself runs `Request::drop`
+        // -> `respond_impl(500)`, which blocks on tiny_http's SequentialWriter
+        // behind the winning worker of a concurrent pipelined-refusal race.
+        // Taking the writer and dropping it closes the stream without that
+        // synthetic 500 (the relay has already severed this client).
+        drop(request.into_writer());
         return Ok(());
     };
     let mut writer = request.into_writer();
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Type: {content_type}\r\n\
          Referrer-Policy: no-referrer\r\n\
          Connection: close\r\n"
     );
+    for (name, value) in extra_headers {
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
     if let Some(link) = successor_link() {
         // `Header`'s Display is `Name: value`; it is a static-safe header.
         let _ = write!(head, "{link}\r\n");
@@ -1347,7 +1429,13 @@ fn respond_terminal_json(
     let _ = write!(head, "Content-Length: {}\r\n\r\n", body.len());
     writer
         .write_all(head.as_bytes())
-        .and_then(|()| writer.write_all(&body))
+        .and_then(|()| {
+            if is_head {
+                Ok(())
+            } else {
+                writer.write_all(body)
+            }
+        })
         .and_then(|()| writer.write_all(sentinel.as_bytes()))
         .and_then(|()| writer.flush())
         .map_err(|error| format!("write terminal response: {error}"))?;
@@ -3279,6 +3367,95 @@ pub(super) fn refuse(request: Request, reason: AccessDenied) -> Result<(), Strin
             &json!({ "error": "forbidden: the Host or Origin does not name this server" }),
         ),
     };
+    request.respond(response).map_err(|error| error.to_string())
+}
+
+/// The exact wire shape of an [`AccessDenied`] refusal: status, reason
+/// phrase, JSON `error` message, and extra headers (challenge / cookie clear).
+struct AccessRefusalShape {
+    status: u16,
+    reason: &'static str,
+    message: &'static str,
+    extra: Vec<(String, String)>,
+}
+
+fn access_refusal_shape(request: &Request, reason: AccessDenied) -> AccessRefusalShape {
+    let secure = device_auth::is_https_request(request);
+    match reason {
+        AccessDenied::Unauthorized => AccessRefusalShape {
+            status: 401,
+            reason: "Unauthorized",
+            message: "unauthorized",
+            extra: vec![("WWW-Authenticate".to_owned(), "Bearer".to_owned())],
+        },
+        AccessDenied::UnauthorizedInvalidCookie => {
+            let clear = device_auth::build_clear_device_cookie_header(secure);
+            AccessRefusalShape {
+                status: 401,
+                reason: "Unauthorized",
+                message: "unauthorized",
+                extra: vec![
+                    ("WWW-Authenticate".to_owned(), "Bearer".to_owned()),
+                    (clear.field.to_string(), clear.value.as_str().to_string()),
+                ],
+            }
+        }
+        AccessDenied::ForbiddenHostOrOrigin => AccessRefusalShape {
+            status: 403,
+            reason: "Forbidden",
+            message: "forbidden: the Host or Origin does not name this server",
+            extra: Vec::new(),
+        },
+    }
+}
+
+/// Answer an access refusal on an attach route (R5 P1-5). This preserves the
+/// exact status/JSON body/extra headers of [`refuse`] — including the
+/// `WWW-Authenticate: Bearer` challenge and the `Set-Cookie` clear header —
+/// but when the request rides the front-door relay with a still-lazy body
+/// and the relay client is registered, it writes the shape through
+/// [`respond_terminal_raw`] (literal `Connection: close` + close sentinel,
+/// bounded by [`attach::TICKET_BODY_REFUSE_DEADLINE`]); otherwise it answers
+/// through tiny_http exactly as [`refuse`] does.
+///
+/// Private to the `serve` module tree (only [`super::attach`] routes early
+/// refusals here): its `transport::Client` parameter is only visible inside
+/// `serve`, so a wider `pub(super)` would trip `private_interfaces`.
+fn refuse_routed(
+    request: Request,
+    reason: AccessDenied,
+    client: Option<&transport::Client>,
+) -> Result<(), String> {
+    let shape = access_refusal_shape(&request, reason);
+    if let Some(client) = client
+        && request_has_lazy_body(&request)
+    {
+        let body = serde_json::to_vec(&json!({ "error": shape.message }))
+            .map_err(|error| format!("encode access refusal JSON: {error}"))?;
+        let extra: Vec<(&str, &str)> = shape
+            .extra
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        return respond_terminal_raw(
+            request,
+            &client.abort,
+            shape.status,
+            shape.reason,
+            &body,
+            "application/json; charset=utf-8",
+            &extra,
+            attach::TICKET_BODY_REFUSE_DEADLINE,
+        );
+    }
+    let mut response = json_response(shape.status, &json!({ "error": shape.message }));
+    for (name, value) in &shape.extra {
+        // The shapes above are all static-safe header names/values; rebuild
+        // through the same constructor `refuse` uses.
+        if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
+            response = response.with_header(header);
+        }
+    }
     request.respond(response).map_err(|error| error.to_string())
 }
 
@@ -11518,14 +11695,18 @@ mod tests {
         }
     }
 
-    /// R4 required test 1: three ticket POSTs — Content-Length 1,
-    /// Content-Length exactly 4096, and chunked exactly 4096 — reuse ONE
-    /// keep-alive TCP connection through the relay; each gets a 200 ticket
-    /// with `Cache-Control: no-store` and no `Connection: close`, and the
-    /// three tickets are distinct.
+    /// R5 required test (P1-6 contract tightening): three ticket POSTs using
+    /// Content-Length bodies only — a one-byte body, a body exactly at the
+    /// 4096 cap, and a bodyless `Content-Length: 0` — reuse ONE keep-alive
+    /// TCP connection through the front-door relay and its `ClientFraming`
+    /// automaton; each gets a 200 ticket with `Cache-Control: no-store`,
+    /// no `Connection: close`, and the three tickets are distinct. A
+    /// `Transfer-Encoding` request on this route is now a terminal 411 (see
+    /// `ticket_transfer_encoding_gets_terminal_411_and_closes_wire`), so
+    /// chunked reuse is no longer part of the keep-alive contract.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn ticket_post_keep_alive_reuses_connection_for_cl_and_chunked_bodies() {
+    fn ticket_cl_only_bodies_reuse_one_keep_alive_connection_with_distinct_tickets() {
         use std::io::Write as _;
         let (port, mock_sock, sock_dir, mock_handle, _mock_state) = ticket_mock_server();
         let mut client = std::io::BufReader::new(
@@ -11578,12 +11759,10 @@ mod tests {
         assert!(lower2.contains("cache-control: no-store"), "{head2}");
         assert!(!lower2.contains("connection: close"), "{head2}");
 
-        // Request 3: chunked, exactly 4096 de-chunked bytes (chunk 0x1000).
+        // Request 3: bodyless `Content-Length: 0`; the route skips the body
+        // read and still mints a ticket on the same keep-alive connection.
         let mut req3 = base;
-        req3.push_str("Transfer-Encoding: chunked\r\n\r\n");
-        req3.push_str("1000\r\n");
-        req3.push_str(&"q".repeat(4096));
-        req3.push_str("\r\n0\r\n\r\n");
+        req3.push_str("Content-Length: 0\r\n\r\n");
         client
             .get_mut()
             .write_all(req3.as_bytes())
@@ -11594,6 +11773,8 @@ mod tests {
         let ticket3 = json3["ticket"].as_str().expect("ticket 3").to_owned();
         assert_ne!(ticket3, ticket1);
         assert_ne!(ticket3, ticket2);
+        assert_eq!(json3["mode"], "observe");
+        assert_eq!(json3["protocol"], "spawn-attach-ticket");
         let lower3 = head3.to_ascii_lowercase();
         assert!(lower3.contains("cache-control: no-store"), "{head3}");
         assert!(!lower3.contains("connection: close"), "{head3}");
@@ -11604,16 +11785,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sock_dir);
     }
 
-    /// R4 required test 2: a chunked ticket body delivering 8192
-    /// de-chunked bytes past the 4096 tripwire gets a terminal 413 with a
-    /// literal `Connection: close`; the 45-byte close sentinel is stripped
-    /// (no NUL / marker on the wire) and the pipelined second request is
-    /// never answered on this connection. Ten fresh-connection rounds; the
-    /// gate additionally repeats this whole test 10x under
-    /// `--test-threads=1`.
+    /// R5 required test (P1-6; Seed QA R5 calibration for t02 case3 / t16):
+    /// a ticket POST carrying ANY `Transfer-Encoding` header — here a
+    /// well-formed chunked body (one 0x2000 = 8192-byte chunk plus the
+    /// terminating zero chunk) followed by a pipelined second request — is
+    /// rejected fail-closed with a terminal **411 Length Required** before
+    /// any chunked decoder is engaged. The wire carries the byte-exact JSON
+    /// error `ticket request does not accept Transfer-Encoding; send
+    /// Content-Length`, a literal `Connection: close`, the 45-byte close
+    /// sentinel is stripped by the relay (no NUL / `spawn-close:` marker),
+    /// exactly one response reaches the client, and the end is clean. Ten
+    /// fresh-connection rounds pin the FSM ordering; the gate repeats the
+    /// targeted suite under `--test-threads=1`.
     #[test]
-    fn ticket_oversized_chunked_body_gets_terminal_413_and_closes_wire() {
+    fn ticket_transfer_encoding_gets_terminal_411_and_closes_wire() {
         use std::io::Write as _;
+        const TE_MESSAGE: &str =
+            "ticket request does not accept Transfer-Encoding; send Content-Length";
+        let expected_body = serde_json::to_vec(&serde_json::json!({ "error": TE_MESSAGE }))
+            .expect("encode expected 411 JSON body");
         let (port, _past) = serving_past(Some("secret"), Slots::new(4), Slots::new(4));
         for round in 0..10u32 {
             let mut client = std::net::TcpStream::connect(("127.0.0.1", port))
@@ -11629,7 +11819,9 @@ mod tests {
                  2000\r\n"
             )
             .into_bytes();
-            // Chunk size 0x2000 = 8192 payload bytes: past the 4097 tripwire.
+            // Chunk size 0x2000 = 8192 payload bytes: a syntactically valid
+            // chunked body that the relay automaton forwards and the ticket
+            // route now refuses on the TE header alone.
             buf.extend_from_slice(&[b'x'; 8192]);
             buf.extend_from_slice(b"\r\n0\r\n\r\n");
             // Pipelined second request: the relay's terminal teardown and
@@ -11650,20 +11842,34 @@ mod tests {
             let bytes = read_to_eof_within(&mut client, Duration::from_secs(15));
             let text = String::from_utf8_lossy(&bytes);
             assert!(
-                text.starts_with("HTTP/1.1 413 Payload Too Large"),
+                text.starts_with("HTTP/1.1 411 Length Required"),
                 "round {round}: unexpected wire start: {}",
                 text.chars().take(300).collect::<String>()
             );
-            let head_end = text.find("\r\n\r\n").map_or(text.len(), |index| index + 4);
-            let head_lower = text[..head_end].to_ascii_lowercase();
+            let sep = bytes
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap_or_else(|| panic!("round {round}: no head/body separator: {text}"));
+            let head_lower = String::from_utf8_lossy(&bytes[..sep]).to_ascii_lowercase();
             assert!(
                 head_lower.contains("connection: close"),
                 "round {round}: missing literal close header: {head_lower}"
             );
             assert!(
-                text.contains("ticket request body is too large"),
-                "round {round}: {text}"
+                head_lower.contains("content-type: application/json; charset=utf-8"),
+                "round {round}: missing JSON content type: {head_lower}"
             );
+            // Byte-exact JSON error body (the route emits
+            // `json!({"error": message})` through the terminal raw writer).
+            let body = &bytes[sep + 4..];
+            assert_eq!(
+                body,
+                expected_body.as_slice(),
+                "round {round}: 411 body mismatch: {}",
+                String::from_utf8_lossy(body)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(body).expect("411 body is JSON");
+            assert_eq!(parsed["error"].as_str(), Some(TE_MESSAGE));
             assert!(
                 !bytes.contains(&0u8),
                 "round {round}: close sentinel NUL leaked to the client"
@@ -11677,6 +11883,98 @@ mod tests {
                 1,
                 "round {round}: a pipelined second response reached the wire: {text}"
             );
+        }
+    }
+
+    /// R5 P1-5: [`super::request_has_lazy_body`] must mirror tiny_http 0.12's
+    /// reader selection (`Request::new_request`) because the raw terminal
+    /// close path (literal `Connection: close` + sentinel FSM) is only safe
+    /// to take for requests whose body is still lazy; already-buffered bodies
+    /// get an ordinary keep-alive response. Each shape is driven through the
+    /// real front-door relay so the predicate sees the same parsed
+    /// [`tiny_http::Request`] the receive loop dispatches.
+    #[test]
+    fn request_has_lazy_body_mirrors_tiny_http_reader_selection() {
+        use std::io::Write as _;
+        struct Case {
+            label: &'static str,
+            raw: &'static [u8],
+            lazy: bool,
+        }
+        // `raw` is a complete request (headers + body where declared). The
+        // chunked case uses a valid terminating frame so the relay framing
+        // automaton forwards it.
+        let cases: &[Case] = &[
+            Case {
+                label: "GET without a body",
+                raw: b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                lazy: false,
+            },
+            Case {
+                label: "POST Content-Length: 0",
+                raw: b"POST /t HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                lazy: false,
+            },
+            Case {
+                label: "POST Content-Length: 1 buffered Cursor",
+                raw: b"POST /t HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+                lazy: false,
+            },
+            Case {
+                label: "POST Content-Length: 1024 at the Cursor boundary",
+                raw: concat!(
+                    "POST /t HTTP/1.1\r\nHost: x\r\nContent-Length: 1024\r\n",
+                    "Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+                lazy: false,
+            },
+            Case {
+                label: "POST Content-Length: 1025 uses the bounded EqualReader",
+                raw: concat!(
+                    "POST /t HTTP/1.1\r\nHost: x\r\nContent-Length: 1025\r\n",
+                    "Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+                lazy: true,
+            },
+            Case {
+                label: "small Content-Length with Expect: 100-continue stays lazy",
+                raw: b"POST /t HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nExpect: 100-continue\r\nConnection: close\r\n\r\nx",
+                lazy: true,
+            },
+            Case {
+                label: "any Transfer-Encoding selects the chunked decoder",
+                raw: b"POST /t HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+                lazy: true,
+            },
+        ];
+        for case in cases {
+            // The 1024/1025 cases need their declared body bytes appended.
+            let mut raw = case.raw.to_vec();
+            if case.label.contains("1024 at the Cursor boundary") {
+                raw.extend(std::iter::repeat_n(b'a', 1024));
+            } else if case.label.contains("1025 uses the bounded EqualReader") {
+                raw.extend(std::iter::repeat_n(b'a', 1025));
+            }
+            let server = BoundServer::bind("127.0.0.1:0").expect("bind predicate server");
+            let mut client =
+                std::net::TcpStream::connect(server.address()).expect("connect predicate client");
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            client.write_all(&raw).expect("write predicate request");
+            let request = server
+                .recv_timeout(Duration::from_secs(10))
+                .expect("recv predicate request")
+                .unwrap_or_else(|| panic!("{}: relay forwarded no request", case.label));
+            let verdict = super::request_has_lazy_body(&request);
+            assert_eq!(
+                verdict, case.lazy,
+                "request_has_lazy_body mismatch for {}",
+                case.label
+            );
+            let _ = request.respond(tiny_http::Response::from_string("ok"));
         }
     }
 

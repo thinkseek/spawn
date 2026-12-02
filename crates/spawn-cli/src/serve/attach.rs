@@ -76,7 +76,10 @@ use spawn_host::herdr_global::{
 use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
 use super::device_auth::{self, DeviceLookup};
 use super::transport::{UpgradeOutcome, UpgradeRefused};
-use super::{Shared, json_response, not_allowed, refuse, respond_terminal_json};
+use super::{
+    Shared, json_response, not_allowed, request_has_lazy_body, respond_terminal_json,
+    respond_terminal_raw,
+};
 
 /// The only WebSocket subprotocol this server selects. The ticket rides as a
 /// second, unselected protocol entry.
@@ -129,8 +132,9 @@ const TICKET_BODY_LIMIT: usize = 4096;
 const TICKET_BODY_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Short deadline bound before refusing a ticket whose declared body length
-/// already exceeds [`TICKET_BODY_LIMIT`].
-const TICKET_BODY_REFUSE_DEADLINE: Duration = Duration::from_millis(500);
+/// already exceeds [`TICKET_BODY_LIMIT`]. Also used by the shared routed
+/// early-refusal path in `serve.rs` (R5 P1-5).
+pub(super) const TICKET_BODY_REFUSE_DEADLINE: Duration = Duration::from_millis(500);
 
 /// Hard cap on the inbound decoder buffer. Reads are paused at the cap and a
 /// push that would exceed it is a 1009 close: a peer that trickles an
@@ -735,6 +739,85 @@ fn respond_json_error(request: Request, status: u16, message: &str) -> Result<()
         .map_err(|error| error.to_string())
 }
 
+/// Standard HTTP reason phrase for the statuses the attach routes emit on
+/// early refusals (R5 P1-5 raw terminal heads need the literal reason).
+fn http_reason_phrase(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+/// Route an early attach-route JSON refusal (R5 P1-5). When the request
+/// arrived through the front-door relay with a still-lazy body and the relay
+/// client is registered, emit the exact status/JSON body as a raw terminal
+/// `Connection: close` response with the close sentinel (the relay Closing
+/// FSM strips the marker and closes the wire in order) under the short refuse
+/// deadline; otherwise fall back to the ordinary tiny_http JSON response,
+/// which keeps keep-alive where the request body is already buffered/empty.
+fn route_early_json(
+    request: Request,
+    client: Option<&super::transport::Client>,
+    status: u16,
+    message: &str,
+) -> Result<(), String> {
+    if let Some(client) = client
+        && request_has_lazy_body(&request)
+    {
+        let body = serde_json::to_vec(&json!({ "error": message }))
+            .map_err(|error| format!("encode early refusal JSON: {error}"))?;
+        return respond_terminal_raw(
+            request,
+            &client.abort,
+            status,
+            http_reason_phrase(status),
+            &body,
+            "application/json; charset=utf-8",
+            &[],
+            TICKET_BODY_REFUSE_DEADLINE,
+        );
+    }
+    respond_json_error(request, status, message)
+}
+
+/// Route a 405 method refusal, preserving the `Allow` header on BOTH paths:
+/// the raw terminal path emits `Allow: <allow>` literally before the
+/// `Content-Length`; the ordinary path uses [`not_allowed`] exactly as before.
+fn route_method_not_allowed(
+    request: Request,
+    client: Option<&super::transport::Client>,
+    allow: &'static str,
+) -> Result<(), String> {
+    if let Some(client) = client
+        && request_has_lazy_body(&request)
+    {
+        let message = format!("method not allowed: this path takes {allow} only");
+        let body = serde_json::to_vec(&json!({ "error": message }))
+            .map_err(|error| format!("encode 405 refusal JSON: {error}"))?;
+        return respond_terminal_raw(
+            request,
+            &client.abort,
+            405,
+            "Method Not Allowed",
+            &body,
+            "application/json; charset=utf-8",
+            &[("Allow", allow)],
+            TICKET_BODY_REFUSE_DEADLINE,
+        );
+    }
+    request
+        .respond(not_allowed(allow))
+        .map_err(|error| error.to_string())
+}
+
 /// Why a strict ticket body read was rejected.
 #[derive(Debug)]
 enum TicketBodyError {
@@ -826,30 +909,50 @@ fn handle_ticket(
     raw_addr: &str,
     shared: &Shared,
 ) -> Result<(), String> {
+    // R5 P1-5: resolve the relay peer at the top (the lookup clones cheap
+    // Arc-backed handles) so every early refusal can take the raw terminal
+    // path when the request body is still lazy. Decision order below is
+    // unchanged: method, strict Origin, authoritative access, registration.
+    let transport_client = shared.peers.client(&request);
+
     if *request.method() != Method::Post {
-        return request
-            .respond(not_allowed("POST"))
-            .map_err(|error| error.to_string());
+        return route_method_not_allowed(request, transport_client.as_ref(), "POST");
     }
     let Some(origin) = strict_origin_key(&request) else {
-        return respond_json_error(
+        return route_early_json(
             request,
+            transport_client.as_ref(),
             403,
             "forbidden: a strict same-origin Origin is required",
         );
     };
     let principal = match super::access(&request, query, shared, DeviceLookup::Authoritative) {
         Ok(principal) => principal,
-        Err(reason) => return refuse(request, reason),
+        Err(reason) => return super::refuse_routed(request, reason, transport_client.as_ref()),
     };
     // The ticket POST is itself a request through the front-door relay; its
-    // TransportAbort drives the unconditional read/refusal deadlines and the
-    // raw terminal-close path. A request with no registered relay client is
+    // TransportAbort drives the read/refusal deadlines and the raw
+    // terminal-close path. A request with no registered relay client is
     // answered 403 like the receive-loop past-the-listener case.
-    let Some(transport_client) = shared.peers.client(&request) else {
+    let Some(transport_client) = transport_client else {
         return respond_json_error(request, 403, "attach connection is no longer registered");
     };
     let abort = &transport_client.abort;
+    // R5 P1-6 contract change: the ticket route accepts Content-Length bodies
+    // only. ANY Transfer-Encoding header is rejected fail-closed with a
+    // terminal 411 (no chunked decoder is engaged on this route); the
+    // relay's own framing automaton independently validates chunk wire syntax
+    // for smuggle defense across every route.
+    if !header_values(&request, "Transfer-Encoding").is_empty() {
+        return respond_terminal_json(
+            request,
+            abort,
+            411,
+            "Length Required",
+            "ticket request does not accept Transfer-Encoding; send Content-Length",
+            TICKET_BODY_REFUSE_DEADLINE,
+        );
+    }
     let body_length = request.body_length();
     if body_length.is_some_and(|length| length > TICKET_BODY_LIMIT) {
         // Declared oversize: terminal 413 immediately, unread. The raw
@@ -864,11 +967,16 @@ fn handle_ticket(
             TICKET_BODY_REFUSE_DEADLINE,
         );
     }
-    if body_length != Some(0) {
-        // Non-empty declared length (1..=4096) or unknown length (chunked,
-        // or a bodyless POST with no Content-Length): arm the unconditional
-        // 5 s read deadline, then read through the 4097-byte tripwire.
-        abort.abort_at(Instant::now() + TICKET_BODY_READ_DEADLINE);
+    if body_length.is_some_and(|length| length > 0) {
+        // Non-empty declared length (1..=4096; TE already rejected). Arm
+        // the tokenized 5 s read deadline ONLY when tiny_http has not
+        // already buffered the body (a small CL without Expect:
+        // 100-continue is a Cursor and cannot stall); the RAII guard sends
+        // ClearAbortAt with its own token when this block exits — including
+        // the terminal-return arms, where BeginTerminalClose also clears the
+        // whole deadline vector.
+        let _read_guard = request_has_lazy_body(&request)
+            .then(|| abort.arm_abort_at(Instant::now() + TICKET_BODY_READ_DEADLINE));
         let body = match read_ticket_body_from(request.as_reader()) {
             Ok(body) => body,
             Err(TicketBodyError::ReadFailed(error)) => {
@@ -883,7 +991,8 @@ fn handle_ticket(
                 );
             }
             Err(TicketBodyError::TooLarge) => {
-                // Chunked/lying sender past the cap: terminal 413.
+                // Lying sender past the cap (declared length was in-cap but
+                // the reader tripwire fired): terminal 413.
                 return respond_terminal_json(
                     request,
                     abort,
@@ -907,10 +1016,9 @@ fn handle_ticket(
                 TICKET_BODY_REFUSE_DEADLINE,
             );
         }
-        // Full in-cap body consumed: release the read deadline BEFORE any
+        // The guard drops here, releasing the read deadline BEFORE any
         // decode/open/mint work so a slow herdr cannot sever a connection
         // whose request was fully read. The 200 below is keep-alive.
-        abort.clear_abort_at();
     }
     let Some(address) = super::decode_agent_address(raw_addr) else {
         return respond_json_error(request, 400, "invalid terminal address");
@@ -980,33 +1088,42 @@ fn handle_stream(
     raw_addr: &str,
     shared: &Shared,
 ) -> Result<(), String> {
+    // R5 P1-5: resolve the relay peer at the top so every early refusal can
+    // take the raw terminal path for a lazy-body request. The lookup clones
+    // Arc-backed handles; the owned `Client` is also moved into the session
+    // thread below (a clone is kept for the rare thread-spawn failure arm).
+    let transport_client = shared.peers.client(&request);
     if *request.method() != Method::Get {
-        return request
-            .respond(not_allowed("GET"))
-            .map_err(|error| error.to_string());
+        return route_method_not_allowed(request, transport_client.as_ref(), "GET");
     }
     let key = match validate_upgrade(&request) {
         Ok(key) => key,
-        Err((status, message)) => return respond_json_error(request, status, message),
+        Err((status, message)) => {
+            return route_early_json(request, transport_client.as_ref(), status, message);
+        }
     };
     let Some(origin) = strict_origin_key(&request) else {
-        return respond_json_error(
+        return route_early_json(
             request,
+            transport_client.as_ref(),
             403,
             "forbidden: a strict same-origin Origin is required",
         );
     };
     let entries = match strict_protocol_entries(&request) {
         Ok(entries) => entries,
-        Err((status, message)) => return respond_json_error(request, status, message),
+        Err((status, message)) => {
+            return route_early_json(request, transport_client.as_ref(), status, message);
+        }
     };
     let main_offers = entries
         .iter()
         .filter(|entry| entry.as_str() == WS_SUBPROTOCOL)
         .count();
     if main_offers > 1 {
-        return respond_json_error(
+        return route_early_json(
             request,
+            transport_client.as_ref(),
             400,
             "at most one spawn-terminal.v1 protocol offer is allowed",
         );
@@ -1017,7 +1134,12 @@ fn handle_stream(
         .filter_map(|entry| entry.strip_prefix(TICKET_PROTOCOL_PREFIX))
         .collect::<Vec<_>>();
     if ticket_tokens.len() > 1 {
-        return respond_json_error(request, 400, "at most one attach ticket protocol entry");
+        return route_early_json(
+            request,
+            transport_client.as_ref(),
+            400,
+            "at most one attach ticket protocol entry",
+        );
     }
 
     // Resolve (address, visibility, deadline) from either the ticket or the
@@ -1029,11 +1151,17 @@ fn handle_stream(
         ticket_tokens.first().copied()
     {
         if !valid_ticket_token(token) {
-            return respond_json_error(request, 401, "attach ticket is malformed");
+            return route_early_json(
+                request,
+                transport_client.as_ref(),
+                401,
+                "attach ticket is malformed",
+            );
         }
         if !selects_main {
-            return respond_json_error(
+            return route_early_json(
                 request,
+                transport_client.as_ref(),
                 400,
                 &format!("Sec-WebSocket-Protocol must offer {WS_SUBPROTOCOL}"),
             );
@@ -1044,29 +1172,60 @@ fn handle_stream(
             .unwrap_or_else(PoisonError::into_inner)
             .peek(token, now);
         let Some(ticket) = ticket else {
-            return respond_json_error(request, 401, "attach ticket is invalid or expired");
+            return route_early_json(
+                request,
+                transport_client.as_ref(),
+                401,
+                "attach ticket is invalid or expired",
+            );
         };
         if ticket.origin != origin {
-            return respond_json_error(request, 403, "attach ticket was minted for another Origin");
+            return route_early_json(
+                request,
+                transport_client.as_ref(),
+                403,
+                "attach ticket was minted for another Origin",
+            );
         }
         if ticket.mode != AttachMode::Observe {
-            return respond_json_error(request, 400, "unsupported attach mode");
+            return route_early_json(
+                request,
+                transport_client.as_ref(),
+                400,
+                "unsupported attach mode",
+            );
         }
         let Some(ticket_address) = super::decode_agent_address(&ticket.address) else {
-            return respond_json_error(request, 400, "ticket names an invalid terminal address");
+            return route_early_json(
+                request,
+                transport_client.as_ref(),
+                400,
+                "ticket names an invalid terminal address",
+            );
         };
         if ticket_address.as_str() != ticket.address {
-            return respond_json_error(request, 400, "ticket terminal address is not canonical");
+            return route_early_json(
+                request,
+                transport_client.as_ref(),
+                400,
+                "ticket terminal address is not canonical",
+            );
         }
         // The URL address segment must name the exact canonical terminal
         // the ticket was minted for (P2-1): a ticket for t1 must not
         // authorize /api/agents/t2/attach.
         let Some(path_address) = super::decode_agent_address(raw_addr) else {
-            return respond_json_error(request, 400, "invalid terminal address");
+            return route_early_json(
+                request,
+                transport_client.as_ref(),
+                400,
+                "invalid terminal address",
+            );
         };
         if path_address.as_str() != ticket.address {
-            return respond_json_error(
+            return route_early_json(
                 request,
+                transport_client.as_ref(),
                 403,
                 "attach ticket is bound to a different terminal address",
             );
@@ -1075,14 +1234,20 @@ fn handle_stream(
             match device_auth::device_hash_still_active(shared, device_hash) {
                 Ok(true) => {}
                 Ok(false) => {
-                    return respond_json_error(
+                    return route_early_json(
                         request,
+                        transport_client.as_ref(),
                         401,
                         "the device credential behind this ticket was revoked",
                     );
                 }
                 Err(()) => {
-                    return respond_json_error(request, 503, "device store unavailable; try again");
+                    return route_early_json(
+                        request,
+                        transport_client.as_ref(),
+                        503,
+                        "device store unavailable; try again",
+                    );
                 }
             }
         }
@@ -1095,10 +1260,15 @@ fn handle_stream(
     } else {
         let principal = match super::access(&request, query, shared, DeviceLookup::Authoritative) {
             Ok(principal) => principal,
-            Err(reason) => return refuse(request, reason),
+            Err(reason) => return super::refuse_routed(request, reason, transport_client.as_ref()),
         };
         let Some(address) = super::decode_agent_address(raw_addr) else {
-            return respond_json_error(request, 400, "invalid terminal address");
+            return route_early_json(
+                request,
+                transport_client.as_ref(),
+                400,
+                "invalid terminal address",
+            );
         };
         let visibility = super::agent_visibility(&principal);
         let deadline = principal.stream_deadline(Instant::now());
@@ -1109,12 +1279,15 @@ fn handle_stream(
     // an ordinary JSON error before any session thread or capacity is taken.
     let herdr = match open_attach(shared, &address_text, visibility) {
         Ok(stream) => stream,
-        Err((status, message)) => return respond_json_error(request, status, &message),
+        Err((status, message)) => {
+            return route_early_json(request, transport_client.as_ref(), status, &message);
+        }
     };
 
     // The PeerTable maps the tiny_http bridge address to the real client and
-    // its acknowledged relay handoff.
-    let Some(transport_client) = shared.peers.client(&request) else {
+    // its acknowledged relay handoff; the top-of-function lookup already
+    // resolved it.
+    let Some(transport_client) = transport_client else {
         return respond_json_error(request, 403, "attach connection is no longer registered");
     };
 
@@ -1124,14 +1297,20 @@ fn handle_stream(
     let slot = match take_slot(Some(transport_client.peer.ip())) {
         Ok(slot) => slot,
         Err(AttachBusy::Peer) => {
-            return respond_json_error(
+            return route_early_json(
                 request,
+                Some(&transport_client),
                 503,
                 "busy: too many observe sessions from this address",
             );
         }
         Err(AttachBusy::All) => {
-            return respond_json_error(request, 503, "busy: too many observe sessions at once");
+            return route_early_json(
+                request,
+                Some(&transport_client),
+                503,
+                "busy: too many observe sessions at once",
+            );
         }
     };
 
@@ -1145,7 +1324,12 @@ fn handle_stream(
             .redeem(token, Instant::now())
             .is_none()
     {
-        return respond_json_error(request, 401, "attach ticket is invalid or already used");
+        return route_early_json(
+            request,
+            Some(&transport_client),
+            401,
+            "attach ticket is invalid or already used",
+        );
     }
 
     // The SessionGuard is entered on THIS serve-request worker BEFORE the
@@ -1160,6 +1344,9 @@ fn handle_stream(
     // leaking the request.
     let request_slot = Arc::new(Mutex::new(Some(request)));
     let session_request = Arc::clone(&request_slot);
+    // The closure owns its Client clone; the outer `transport_client` stays
+    // available for the spawn-failure refusal below.
+    let session_client = transport_client.clone();
     let spawned = std::thread::Builder::new()
         .name("serve-attach".to_owned())
         .spawn(move || {
@@ -1175,7 +1362,7 @@ fn handle_stream(
             };
             run_attach_thread(
                 request,
-                &transport_client,
+                &session_client,
                 session,
                 &key,
                 selects_main,
@@ -1190,7 +1377,12 @@ fn handle_stream(
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
-            let _ = respond_json_error(request, 503, "could not start the observe session");
+            let _ = route_early_json(
+                request,
+                Some(&transport_client),
+                503,
+                "could not start the observe session",
+            );
         }
     }
     Ok(())
@@ -2029,6 +2221,10 @@ fn run_session(
     let mut ack_stall_since: Option<Instant> = None;
     let mut write_stall_since: Option<Instant> = None;
     let mut protocol_failure: Option<WsProtocolError> = None;
+    // R5 P2-2: once the herdr outbound socket fails, stop polling/flushing/
+    // pulling it and drive an ordered 1011 close to the browser instead of
+    // returning immediately and dropping the queued WS tail/close frame.
+    let mut herdr_dead = false;
 
     loop {
         let now = Instant::now();
@@ -2112,9 +2308,25 @@ fn run_session(
                 return;
             }
         }
-        if let Err(error) = herdr.flush_outbound() {
+        if !herdr_dead && let Err(error) = herdr.flush_outbound() {
+            // R5 P2-2: a failed herdr outbound write must not abort the
+            // session mid-queue. Mark the side dead, detach it, and arm
+            // an ordered 1011 close (unless a close is already in
+            // flight); the loop keeps flushing `out` so the partial
+            // tail and the close frame reach the browser before exit.
             eprintln!("serve-attach: herdr outbound write: {error}");
-            return;
+            herdr_dead = true;
+            herdr.queue_close();
+            if closing.is_none() {
+                begin_close(
+                    &mut out,
+                    &mut close_sent,
+                    &mut closing,
+                    CLOSE_INTERNAL,
+                    b"herdr outbound write failed",
+                    Instant::now(),
+                );
+            }
         }
 
         // A close we initiated ends once its frame is flushed and the echo
@@ -2146,14 +2358,17 @@ fn run_session(
             };
 
         // Scope the PollFd borrows so the streams can be read mutably after.
+        // R5 P2-2: once herdr is dead its fd is omitted entirely (a dead
+        // socket would otherwise report HUP/ERR every wake and spin the
+        // loop while the ordered close drains).
         let revents = {
-            let mut fds = [
-                PollFd::new(&client, client_events),
-                PollFd::new(herdr, herdr_events),
-            ];
+            let mut fds = vec![PollFd::new(&client, client_events)];
+            if !herdr_dead {
+                fds.push(PollFd::new(herdr, herdr_events));
+            }
             let timeout = poll_timeout(deadline, closing.as_ref(), now);
             match poll(&mut fds[..], Some(&timeout)) {
-                Ok(_) => Ok((fds[0].revents(), fds[1].revents())),
+                Ok(_) => Ok((fds[0].revents(), fds.get(1).map(PollFd::revents))),
                 Err(error) => Err(error),
             }
         };
@@ -2184,9 +2399,23 @@ fn run_session(
                 return;
             }
         }
-        if let Err(error) = herdr.flush_outbound() {
+        if !herdr_dead && let Err(error) = herdr.flush_outbound() {
+            // R5 P2-2: same dead-side handling as the loop-top arm:
+            // keep draining `out` through the ordered close instead of
+            // returning with queued browser bytes stranded.
             eprintln!("serve-attach: herdr outbound write after poll: {error}");
-            return;
+            herdr_dead = true;
+            herdr.queue_close();
+            if closing.is_none() {
+                begin_close(
+                    &mut out,
+                    &mut close_sent,
+                    &mut closing,
+                    CLOSE_INTERNAL,
+                    b"herdr outbound write failed",
+                    Instant::now(),
+                );
+            }
         }
 
         // Read every available client byte, pausing at the decoder buffer cap
@@ -2316,8 +2545,9 @@ fn run_session(
             return;
         }
 
-        // Pull herdr frames unless we are closing or our WS queue is backed up.
-        if !close_sent && out.pending_bytes() < OUTPUT_HIGH_WATER {
+        // Pull herdr frames unless herdr is dead (R5 P2-2), we are closing,
+        // or our WS queue is backed up.
+        if !herdr_dead && !close_sent && out.pending_bytes() < OUTPUT_HIGH_WATER {
             let mut outbound_overflow = false;
             'pull: loop {
                 match herdr.poll_frame() {

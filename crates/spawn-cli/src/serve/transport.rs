@@ -103,6 +103,7 @@ use std::net::{
 };
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -139,6 +140,24 @@ const ASK_WAIT: Duration = Duration::from_secs(5);
 /// immediately after the begin ack, so this is a safety bound, not a normal
 /// wait.
 const UPGRADE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// R5 P1-2: maximum request header block the client framing guard buffers
+/// before the terminator. A larger block is refused raw with 431.
+const MAX_RELAY_HEADER_BYTES: usize = 64 * 1024;
+/// R5 P1-2: maximum declared `Content-Length` the relay forwards to
+/// tiny_http (4 MiB). A larger all-digits CL is refused raw with 413 before
+/// any byte of that request reaches the bridge, bounding the `EqualReader`
+/// drop allocation.
+const MAX_RELAY_CONTENT_LENGTH: u64 = 4 * 1024 * 1024;
+/// R5 P1-2: maximum chunk-size line (hex plus extensions and CRLF) tracked by
+/// the chunked framing state; an over-long or non-hex line fails closed 400.
+const MAX_CHUNK_SIZE_LINE: usize = 256;
+/// R5 P1-2: bounded deadline for delivering a raw framing refusal to the
+/// client (both the immediate flush and the parked-reject outer wait).
+const RELAY_REJECT_DEADLINE: Duration = Duration::from_millis(500);
+/// R5 P1-4: maximum tokenized abort deadlines retained per connection;
+/// beyond it the deadline with the latest instant is evicted.
+const MAX_ABORT_DEADLINES: usize = 32;
 
 /// How far the loop has got with one client, in the order it gets there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -196,7 +215,13 @@ impl Gate {
 }
 
 /// What a handler asks the loop to do with its client.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// R5 P1-3: the begin ack / outcome / terminal-ack channels are EMBEDDED in
+/// the variants instead of keyed reply maps on [`Door`]. Two concurrent
+/// begins for one connection can no longer overwrite each other's map slot;
+/// each ask carries its own oneshot sender. The enum is `Debug` only (it
+/// holds channels and is never compared or cloned).
+#[derive(Debug)]
 enum Ask {
     /// Hold it to its stream's deadline (module doc).
     Bound(StreamDeadline),
@@ -211,28 +236,43 @@ enum Ask {
     /// grant nonce the handler adds as the last `X-Spawn-Upgrade-Grant`
     /// response header and the relay's streaming filter recognizes and
     /// strips from the bytes that reach the real client. The loop answers
-    /// the begin on the registered begin channel and then drives the ordered
-    /// `Upgrading` state until the lease is granted or refused.
-    BeginUpgrade { nonce: String },
-    /// Arm an unconditional request-exchange deadline (R4 WI-2): it fires
-    /// [`Step::ClientGone`] / `client_gone` even when no response bytes are
-    /// queued and no stream deadline is bound, so a stalled request body can
-    /// never pin the connection. The handler arms it around a bounded body
-    /// read and clears it once the whole body arrived.
-    AbortAt(Instant),
-    /// Disarm a previously armed [`Ask::AbortAt`] (the body was read whole).
-    ClearAbortAt,
-    /// Begin a terminal raw-JSON close (R4 WI-2): the handler writes a
-    /// terminal `Connection: close` response whose final 45-byte sentinel
-    /// (`\0spawn-close:<32 hex>`) the relay's [`SentinelFilter`] strips.
-    /// The relay immediately removes the peer entry and freezes/shuts the
-    /// client→bridge direction (so pipelined bytes can never be attributed
-    /// to this client and tiny_http body readers see EOF), then pumps the
-    /// response through [`Connection::Closing`] and closes the client in
-    /// order once the sentinel is fully streamed. The begin ack is
-    /// `Ok(())` on the registered terminal-reply channel.
-    BeginTerminalClose { sentinel: String, deadline: Instant },
+    /// `begin` (`Ok(())` once the connection is [`Connection::Upgrading`],
+    /// `Err(reason)` on refusal) and then drives the ordered state until it
+    /// sends the final [`UpgradeOutcome`] on `done` (moved into the state).
+    BeginUpgrade {
+        nonce: String,
+        begin: mpsc::Sender<Result<(), UpgradeRefused>>,
+        done: mpsc::Sender<UpgradeOutcome>,
+    },
+    /// Arm one tokenized unconditional request-exchange deadline (R5 P1-4).
+    /// Each [`TransportAbort::arm_abort_at`] mints a fresh process-wide
+    /// `token`; several guards may coexist on one connection and the
+    /// connection keeps the whole `(token, until)` set.
+    AbortAt { token: u64, until: Instant },
+    /// Disarm exactly the deadline carrying `token` (the [`AbortAtGuard`]
+    /// drop sends this with its own token only).
+    ClearAbortAt { token: u64 },
+    /// Begin a terminal raw-JSON close (R4 WI-2, R5 P1-3): the handler
+    /// writes a terminal `Connection: close` response whose final 45-byte
+    /// sentinel (`\0spawn-close:<32 hex>`) the relay's [`SentinelFilter`]
+    /// strips. The relay immediately removes the peer entry and
+    /// freezes/shuts the client→bridge direction (so pipelined bytes can
+    /// never be attributed to this client and tiny_http body readers see
+    /// EOF), then pumps the response through [`Connection::Closing`] and
+    /// closes the client in order once the sentinel is fully streamed. The
+    /// embedded `ack` gets `Ok(())` on the transition or `Err(())` when the
+    /// connection is gone / not an [`Connection::Open`].
+    BeginTerminalClose {
+        sentinel: String,
+        deadline: Instant,
+        ack: mpsc::Sender<Result<(), ()>>,
+    },
 }
+
+/// Process-wide source of [`Ask::AbortAt`] tokens (R5 P1-4). Relaxed is
+/// enough: tokens only need to be unique within the process for the
+/// retain-by-token logic; the relay thread is the sole consumer.
+static NEXT_ABORT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Hex alphabet for the 128-bit upgrade grant nonce, lowercase.
 const GRANT_NONCE_HEX: &[u8; 16] = b"0123456789abcdef";
@@ -338,22 +378,6 @@ impl Stopping {
 struct Door {
     wake: UnixStream,
     asks: Mutex<Vec<(u64, Ask)>>,
-    /// Oneshot reply senders for the immediate begin ack of pending
-    /// [`Ask::BeginUpgrade`] handoffs, keyed by connection id. Registered
-    /// before the ask is pushed and taken by the relay when it transitions
-    /// the connection to [`Connection::Upgrading`] (or refuses it).
-    begin_replies: Mutex<HashMap<u64, mpsc::Sender<Result<(), UpgradeRefused>>>>,
-    /// Final outcome senders for pending upgrade handoffs, keyed by
-    /// connection id. On a successful begin the sender moves into the
-    /// [`Upgrading`] state; on an immediate refusal the relay drops it.
-    upgrade_replies: Mutex<HashMap<u64, mpsc::Sender<UpgradeOutcome>>>,
-    /// Oneshot ack senders for pending [`Ask::BeginTerminalClose`]
-    /// transitions, keyed by connection id. Registered before the ask is
-    /// pushed and taken by the relay when it moves the connection into
-    /// [`Connection::Closing`] (`Ok(())`) or drops the sender on a missing /
-    /// non-Open connection (the handler treats a disconnected ack as "the
-    /// connection is already gone" and drops its request).
-    terminal_replies: Mutex<HashMap<u64, mpsc::Sender<Result<(), ()>>>>,
     halt: OnceLock<Halt>,
     until: OnceLock<Instant>,
 }
@@ -376,48 +400,6 @@ impl Door {
             .unwrap_or_else(PoisonError::into_inner)
             .push((connection, ask));
         self.wake();
-    }
-
-    fn register_begin_reply(&self, connection: u64, tx: mpsc::Sender<Result<(), UpgradeRefused>>) {
-        self.begin_replies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(connection, tx);
-    }
-
-    fn remove_begin_reply(&self, connection: u64) {
-        self.begin_replies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&connection);
-    }
-
-    fn register_upgrade_reply(&self, connection: u64, tx: mpsc::Sender<UpgradeOutcome>) {
-        self.upgrade_replies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(connection, tx);
-    }
-
-    fn remove_upgrade_reply(&self, connection: u64) {
-        self.upgrade_replies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&connection);
-    }
-
-    fn register_terminal_reply(&self, connection: u64, tx: mpsc::Sender<Result<(), ()>>) {
-        self.terminal_replies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(connection, tx);
-    }
-
-    fn remove_terminal_reply(&self, connection: u64) {
-        self.terminal_replies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&connection);
     }
 }
 
@@ -447,28 +429,37 @@ impl TransportAbort {
         self.ask(Ask::Abort, Reached::Severed);
     }
 
-    /// Arm an unconditional deadline at `until` for this connection's whole
-    /// request exchange (R4 WI-2). Unlike [`TransportAbort::bound`] this is
-    /// independent of the SSE stream deadline and fires even with no response
-    /// bytes queued: the relay severs the client (and shuts the bridge write
-    /// side, unblocking a body read in tiny_http) at or after `until`.
-    /// Fire-and-forget: the deadline is in the future and the caller does not
-    /// wait for a gate transition. Pair every arm with
-    /// [`TransportAbort::clear_abort_at`] once the bounded body read completes.
-    pub(super) fn abort_at(&self, until: Instant) {
-        if self.gate.severed() {
-            return;
+    /// Arm one tokenized unconditional deadline at `until` for this
+    /// connection's whole request exchange (R4 WI-2, R5 P1-4). Unlike
+    /// [`TransportAbort::bound`] this is independent of the SSE stream
+    /// deadline and fires even with no response bytes queued: the relay
+    /// severs the client (and shuts the bridge write side, unblocking a
+    /// body read in tiny_http) at or after `until`.
+    ///
+    /// Returns an [`AbortAtGuard`]: dropping it sends
+    /// [`Ask::ClearAbortAt`] carrying THIS guard's unique token only, so
+    /// nested / overlapping arms on one connection (a body read plus a
+    /// refusal reply, for example) never disarm each other. Several guards
+    /// may be live at once; the relay keeps the whole `(token, until)` set
+    /// and fires at the earliest.
+    pub(super) fn arm_abort_at(&self, until: Instant) -> AbortAtGuard {
+        let token = NEXT_ABORT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if !self.gate.severed() {
+            self.door
+                .ask(self.connection, Ask::AbortAt { token, until });
         }
-        self.door.ask(self.connection, Ask::AbortAt(until));
+        AbortAtGuard {
+            abort: self.clone(),
+            token,
+        }
     }
 
-    /// Disarm a deadline previously armed with [`TransportAbort::abort_at`]
-    /// (the request body was read whole). Fire-and-forget.
-    pub(super) fn clear_abort_at(&self) {
+    /// Disarm exactly `token` (called by [`AbortAtGuard::drop`]).
+    fn clear_abort_at(&self, token: u64) {
         if self.gate.severed() {
             return;
         }
-        self.door.ask(self.connection, Ask::ClearAbortAt);
+        self.door.ask(self.connection, Ask::ClearAbortAt { token });
     }
 
     /// Ask the relay to reset the client now and wait at most `at_most` for
@@ -502,26 +493,24 @@ impl TransportAbort {
             return None;
         }
         let sentinel = mint_close_sentinel();
-        let (tx, rx) = mpsc::channel::<Result<(), ()>>();
-        self.door.register_terminal_reply(self.connection, tx);
+        let (ack_tx, ack_rx) = mpsc::channel::<Result<(), ()>>();
+        // R5 P1-3: the ack sender rides inside the Ask itself; there is no
+        // id-keyed map slot for a concurrent begin to overwrite.
         self.door.ask(
             self.connection,
             Ask::BeginTerminalClose {
                 sentinel: sentinel.clone(),
                 deadline,
+                ack: ack_tx,
             },
         );
-        match rx.recv_timeout(ASK_WAIT) {
+        match ack_rx.recv_timeout(ASK_WAIT) {
             Ok(Ok(())) => Some(sentinel),
             // The relay rejected the terminal close (e.g. the connection was
-            // already gone) or its reply channel was dropped: same outcome —
-            // the caller must not write.
-            Ok(Err(())) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                self.door.remove_terminal_reply(self.connection);
-                None
-            }
+            // already gone or not Open) or its reply channel was dropped:
+            // same outcome — the caller must not write.
+            Ok(Err(())) | Err(mpsc::RecvTimeoutError::Disconnected) => None,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.door.remove_terminal_reply(self.connection);
                 eprintln!(
                     "serve: transport did not begin terminal close for connection {} within {ASK_WAIT:?}",
                     self.connection
@@ -577,35 +566,28 @@ impl TransportAbort {
         let nonce = mint_grant_nonce();
         let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
         let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
-        self.door.register_begin_reply(self.connection, begin_tx);
-        self.door.register_upgrade_reply(self.connection, done_tx);
+        // R5 P1-3: both reply senders ride inside the Ask; the relay moves
+        // `done` into the Upgrading state on success and answers `begin`
+        // directly. No id-keyed maps, so concurrent begins cannot clobber.
         self.door.ask(
             self.connection,
             Ask::BeginUpgrade {
                 nonce: nonce.clone(),
+                begin: begin_tx,
+                done: done_tx,
             },
         );
         match begin_rx.recv_timeout(ASK_WAIT) {
             Ok(Ok(())) => Ok((nonce, done_rx)),
-            Ok(Err(reason)) => {
-                self.door.remove_begin_reply(self.connection);
-                self.door.remove_upgrade_reply(self.connection);
-                Err(reason)
-            }
+            Ok(Err(reason)) => Err(reason),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.door.remove_begin_reply(self.connection);
-                self.door.remove_upgrade_reply(self.connection);
                 eprintln!(
                     "serve: transport did not begin upgrade for connection {} within {ASK_WAIT:?}",
                     self.connection
                 );
                 Err(UpgradeRefused::Missing)
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                self.door.remove_begin_reply(self.connection);
-                self.door.remove_upgrade_reply(self.connection);
-                Err(UpgradeRefused::Missing)
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(UpgradeRefused::Missing),
         }
     }
 
@@ -619,6 +601,24 @@ impl TransportAbort {
         if !self.gate.wait(reached, ASK_WAIT) {
             eprintln!("serve: the transport did not do as asked ({described}) within {ASK_WAIT:?}");
         }
+    }
+}
+
+/// RAII guard for one tokenized unconditional abort deadline (R5 P1-4).
+///
+/// Constructed by [`TransportAbort::arm_abort_at`]; while alive its token is
+/// present in the relay connection's deadline set. Dropping the guard sends
+/// [`Ask::ClearAbortAt`] for that token alone. The guard holds a clone of the
+/// [`TransportAbort`] handle so the clear can reach the same door even if the
+/// handler's own handle moved.
+pub(super) struct AbortAtGuard {
+    abort: TransportAbort,
+    token: u64,
+}
+
+impl Drop for AbortAtGuard {
+    fn drop(&mut self) {
+        self.abort.clear_abort_at(self.token);
     }
 }
 
@@ -724,9 +724,6 @@ impl BoundServer {
         let door = Arc::new(Door {
             wake,
             asks: Mutex::new(Vec::new()),
-            begin_replies: Mutex::new(HashMap::new()),
-            upgrade_replies: Mutex::new(HashMap::new()),
-            terminal_replies: Mutex::new(HashMap::new()),
             halt: OnceLock::new(),
             until: OnceLock::new(),
         });
@@ -990,6 +987,479 @@ fn reset(client: TcpStream) {
     drop(client);
 }
 
+// ───────────────────────── R5 P1-2: client framing guard ─────────────────────────
+
+/// Why the client framing guard refused a request before its rejected bytes
+/// reached tiny_http.
+#[derive(Debug)]
+enum FrameError {
+    /// The header block grew past [`MAX_RELAY_HEADER_BYTES`] without its
+    /// `\r\n\r\n` terminator.
+    HeaderTooLarge,
+    /// Conflicting or malformed framing: duplicate `Content-Length` values
+    /// with differing trimmed values, a header line without a colon, a bad
+    /// chunk-size hex line, an over-long chunk-size line, or a chunk size
+    /// that overflows the platform `usize`.
+    BadRequest,
+    /// An all-digits `Content-Length` overflows u128 or exceeds
+    /// [`MAX_RELAY_CONTENT_LENGTH`].
+    ContentTooLarge,
+}
+
+impl FrameError {
+    /// The exact raw refusal bytes written straight to the real client. The
+    /// relay bypasses tiny_http's `Response` header filtering here on purpose:
+    /// these heads must carry `Connection: close` on the wire (tiny_http 0.12
+    /// drops hop-by-hop `Connection` headers added through `Response`).
+    fn raw_response(&self) -> Vec<u8> {
+        match self {
+            FrameError::HeaderTooLarge => b"HTTP/1.1 431 Request Header Fields Too Large\r\n\
+                  Content-Type: text/plain; charset=utf-8\r\n\
+                  Content-Length: 0\r\n\
+                  Connection: close\r\n\r\n"
+                .to_vec(),
+            FrameError::BadRequest => b"HTTP/1.1 400 Bad Request\r\n\
+                  Content-Type: text/plain; charset=utf-8\r\n\
+                  Content-Length: 0\r\n\
+                  Connection: close\r\n\r\n"
+                .to_vec(),
+            FrameError::ContentTooLarge => {
+                let body = b"{\"error\":\"request content length too large\"}";
+                let mut raw = Vec::with_capacity(160 + body.len());
+                raw.extend_from_slice(b"HTTP/1.1 413 Payload Too Large\r\n");
+                raw.extend_from_slice(b"Content-Type: application/json; charset=utf-8\r\n");
+                raw.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+                raw.extend_from_slice(b"Connection: close\r\n\r\n");
+                raw.extend_from_slice(body);
+                raw
+            }
+        }
+    }
+}
+
+/// One raw refusal parked on an [`Open`] whose earlier validated request is
+/// still being answered by tiny_http (R5 P1-2). It is delivered in order at
+/// [`Step::BackendEnded`] via [`Relay::start_reject`], which arms the
+/// non-blocking [`Connection::Rejecting`] drain with a fresh
+/// [`RELAY_REJECT_DEADLINE`] window.
+struct PendingReject {
+    raw: Vec<u8>,
+}
+
+/// Routing facts parsed from one request header block, mirroring tiny_http
+/// 0.12's `new_request` decisions (request.rs:143-227) together with the relay's
+/// stricter smuggle/cap checks.
+#[derive(Debug, Default)]
+struct HeaderRouting {
+    /// Any `Transfer-Encoding` header was present; tiny_http then applies the
+    /// chunked decoder regardless of the TE value.
+    has_te: bool,
+    /// The FIRST `Connection` value, ASCII-case-insensitive, contains
+    /// `upgrade` (tiny_http request.rs:175-184).
+    first_connection_upgrade: bool,
+    /// The first all-digits `Content-Length` value within the relay cap.
+    first_cl: Option<u64>,
+}
+
+/// Trim ASCII OWS (space / horizontal tab) and CR/LF around a header field or
+/// value, matching the `str::trim` on the ASCII header text tiny_http parses
+/// after `read_next_line` strips the line's CR.
+fn trim_ascii_ows(bytes: &[u8]) -> &[u8] {
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    let start = bytes.iter().position(|b| !is_ws(*b)).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !is_ws(*b))
+        .map_or(start, |i| i + 1);
+    &bytes[start..end]
+}
+
+/// Parse a decimal digit string into u128 with overflow detection.
+fn parse_decimal_u128(digits: &[u8]) -> Option<u128> {
+    let mut value: u128 = 0;
+    for byte in digits {
+        value = value
+            .checked_mul(10)?
+            .checked_add(u128::from(byte - b'0'))?;
+    }
+    Some(value)
+}
+
+/// Parse the header fields of one request header block. `block` is the
+/// bytes up to (but not including) the first CR of the terminating
+/// `\r\n\r\n`; with strict CRLF framing its segments are the request line
+/// (first) and the header lines, each already without its line ending.
+///
+/// R5 steer Fix 3 / R5 pre-commit steer Fix A: header lines are strict —
+/// split on `\r\n` only; a header segment (line_index > 0) containing a
+/// stray CR/LF (a bare LF boundary, which tiny_http 0.12's line reader
+/// only terminates on CRLF but its request-line splitter tolerates inside
+/// the target) or an empty segment is a [`FrameError::BadRequest`]. The
+/// FIRST segment is the request line and is deliberately NOT scanned for
+/// stray CR/LF: tiny_http accepts a bare `\n`/`\r` inside the
+/// request-target (the hostile-legacy-path test relies on the request
+/// reaching the handler so the application's own 401/sanitization runs),
+/// and the relay forwards the block verbatim. An empty block or an empty
+/// request line is still a 400. Every `Content-Length` value must be a
+/// non-empty all-ASCII-digit decimal (Rust's integer parser accepts a
+/// leading `+`, which previously let `+18446744073709551615` bypass the
+/// cap); a TE header together with any CL is rejected as smuggling.
+fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
+    if block.is_empty() {
+        return Err(FrameError::BadRequest);
+    }
+    let mut routing = HeaderRouting::default();
+    let mut cl_values: Vec<&[u8]> = Vec::new();
+    let mut first_connection: Option<&[u8]> = None;
+
+    let mut cursor = block;
+    let mut line_index = 0usize;
+    while !cursor.is_empty() {
+        let (line, rest) = match cursor.windows(2).position(|window| window == b"\r\n") {
+            Some(pos) => (&cursor[..pos], &cursor[pos + 2..]),
+            None => (cursor, &[][..]),
+        };
+        if line_index > 0 && line.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+            // A bare LF or stray CR inside a HEADER segment: line framing
+            // the automaton and tiny_http would disagree on. The request
+            // line (index 0) is exempt — see the function docs (Fix A).
+            return Err(FrameError::BadRequest);
+        }
+        if line.is_empty() {
+            // The request line is the first segment and must be non-empty;
+            // any later empty segment is a blank line inside the block.
+            return Err(FrameError::BadRequest);
+        }
+        if line_index > 0 {
+            parse_header_field(line, &mut routing, &mut cl_values, &mut first_connection)?;
+        }
+        line_index += 1;
+        cursor = rest;
+    }
+
+    if let Some(connection) = first_connection {
+        let lower = connection.to_ascii_lowercase();
+        routing.first_connection_upgrade = lower.windows(7).any(|window| window == b"upgrade");
+    }
+    // CL.CL smuggle guard: duplicate CL headers whose trimmed values differ
+    // are ambiguous between tiny_http's first-CL-wins and an intermediary's
+    // last-CL-wins; refuse before forwarding either request byte.
+    if cl_values.len() >= 2 {
+        let first = cl_values[0];
+        if cl_values.iter().skip(1).any(|value| *value != first) {
+            return Err(FrameError::BadRequest);
+        }
+    }
+    // RFC 9112 §6.3: a message carrying both Transfer-Encoding and
+    // Content-Length is a request-smuggling ambiguity; reject it before
+    // any validated byte reaches the bridge.
+    if routing.has_te && !cl_values.is_empty() {
+        return Err(FrameError::BadRequest);
+    }
+    // Every CL must be a non-empty all-digits decimal. Non-numeric shapes
+    // (including a leading `+`/`-`, whitespace already trimmed, or an
+    // empty value) are 400 rather than ignored: tiny_http's own parse may
+    // accept the `+` form as usize and then panic in EqualReader's drop.
+    for value in &cl_values {
+        if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+            return Err(FrameError::BadRequest);
+        }
+        let parsed = parse_decimal_u128(value).ok_or(FrameError::ContentTooLarge)?;
+        if parsed > u128::from(MAX_RELAY_CONTENT_LENGTH) {
+            return Err(FrameError::ContentTooLarge);
+        }
+        if routing.first_cl.is_none() {
+            routing.first_cl = Some(u64::try_from(parsed).unwrap_or(u64::MAX));
+        }
+    }
+    Ok(routing)
+}
+
+/// Classify one strict header line (`name: value`) into the routing facts
+/// the framing automaton needs. The line has no CR/LF by construction.
+fn parse_header_field<'a>(
+    line: &'a [u8],
+    routing: &mut HeaderRouting,
+    cl_values: &mut Vec<&'a [u8]>,
+    first_connection: &mut Option<&'a [u8]>,
+) -> Result<(), FrameError> {
+    let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+        // A header line without a colon makes tiny_http's Header FromStr
+        // fail and rejects the request (WrongHeader); fail closed 400.
+        return Err(FrameError::BadRequest);
+    };
+    let field = trim_ascii_ows(&line[..colon]);
+    let value = trim_ascii_ows(&line[colon + 1..]);
+    if field.is_empty() {
+        return Err(FrameError::BadRequest);
+    }
+    if field.eq_ignore_ascii_case(b"transfer-encoding") {
+        routing.has_te = true;
+    } else if field.eq_ignore_ascii_case(b"connection") && first_connection.is_none() {
+        *first_connection = Some(value);
+    } else if field.eq_ignore_ascii_case(b"content-length") {
+        cl_values.push(value);
+    }
+    Ok(())
+}
+
+/// Byte-level framing guard for one Open client→bridge direction (R5 P1-2).
+///
+/// The automaton parses just enough HTTP framing to enforce the relay caps
+/// and smuggle checks, and appends every VALIDATED byte to the caller's
+/// `out` verbatim (header blocks, fixed bodies, chunk framing and data,
+/// trailers). On [`FrameError`] the rejected request's bytes are never
+/// emitted; `out` already contains any validated prefix (for example an
+/// earlier pipelined request in the same read slice), which the caller must
+/// still write to the bridge before delivering the refusal.
+#[derive(Debug)]
+enum ClientFraming {
+    /// Accumulating a request header block up to `\r\n\r\n`.
+    Headers { buf: Vec<u8> },
+    /// Forwarding a fixed-length body; `remaining` body bytes still pass.
+    FixedBody { remaining: u64 },
+    /// Accumulating a chunk-size line up to its LF.
+    ChunkedSize { line: Vec<u8> },
+    /// Forwarding `remaining` bytes of one chunk's data.
+    ChunkedData { remaining: usize },
+    /// Expecting the CRLF after a chunk's data (`seen_cr` = CR already seen).
+    ChunkedChunkCrlf { seen_cr: bool },
+    /// Accumulating chunk trailer lines until the empty terminating line.
+    /// `total` counts every forwarded trailer line's bytes (including CRLF)
+    /// against [`MAX_RELAY_HEADER_BYTES`].
+    ChunkedTrailer { buf: Vec<u8>, total: usize },
+    /// Upgrade/tunnel: every later byte passes through untouched.
+    Passthrough,
+}
+
+impl ClientFraming {
+    fn new() -> Self {
+        Self::Headers { buf: Vec::new() }
+    }
+
+    /// Feed one client read slice. Returns the first framing error.
+    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), FrameError> {
+        let mut rest = input;
+        while !rest.is_empty() {
+            let consumed = self.feed_slice(rest, out)?;
+            if consumed == 0 {
+                // Every state consumes at least one byte of non-empty input;
+                // this is a defensive no-spin guard.
+                break;
+            }
+            rest = &rest[consumed..];
+        }
+        Ok(())
+    }
+
+    /// Process one slice against the current state, returning how many
+    /// leading bytes of `input` were consumed (buffered or forwarded).
+    // The framing automaton is one exhaustive state machine; splitting it
+    // would scatter the invariant that each arm returns the consumed count.
+    #[allow(clippy::too_many_lines)]
+    fn feed_slice(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<usize, FrameError> {
+        match self {
+            ClientFraming::Headers { buf } => {
+                buf.extend_from_slice(input);
+                match find_double_crlf(buf) {
+                    None => {
+                        if buf.len() > MAX_RELAY_HEADER_BYTES {
+                            return Err(FrameError::HeaderTooLarge);
+                        }
+                        Ok(input.len())
+                    }
+                    Some(end) => {
+                        let block_end = end + 4;
+                        // R5 steer Fix 3(b): enforce the cumulative header cap
+                        // on the COMPLETE block before parsing, so a >64KiB
+                        // block ending in one slice yields the raw 431 rather
+                        // than being parsed first (and never forwarded).
+                        if block_end > MAX_RELAY_HEADER_BYTES {
+                            return Err(FrameError::HeaderTooLarge);
+                        }
+                        let routing = parse_header_routing(&buf[..end])?;
+                        // The whole header block (request line + headers +
+                        // terminating empty line) is valid: forward verbatim.
+                        out.extend_from_slice(&buf[..block_end]);
+                        let leftover = buf.len() - block_end;
+                        // R5 steer Fix 3(e): match tiny_http's request.rs
+                        // ordering — the first `Connection` value carrying
+                        // `upgrade` selects the upgrade/tunnel path BEFORE the
+                        // Transfer-Encoding chunked path. A request carrying
+                        // both `Connection: upgrade` and `TE: chunked` is a
+                        // WebSocket upgrade and must go Passthrough.
+                        let next = if routing.first_connection_upgrade {
+                            ClientFraming::Passthrough
+                        } else if routing.has_te {
+                            ClientFraming::ChunkedSize { line: Vec::new() }
+                        } else {
+                            match routing.first_cl {
+                                Some(0) | None => ClientFraming::Headers { buf: Vec::new() },
+                                Some(n) => ClientFraming::FixedBody { remaining: n },
+                            }
+                        };
+                        *self = next;
+                        // Bytes after the block are a suffix of `input` (the
+                        // previous buffer held no terminator by invariant).
+                        Ok(input.len() - leftover)
+                    }
+                }
+            }
+            ClientFraming::FixedBody { remaining } => {
+                let take = usize::try_from(*remaining)
+                    .unwrap_or(usize::MAX)
+                    .min(input.len());
+                out.extend_from_slice(&input[..take]);
+                *remaining -= take as u64;
+                if *remaining == 0 {
+                    *self = ClientFraming::Headers { buf: Vec::new() };
+                }
+                Ok(take)
+            }
+            ClientFraming::ChunkedSize { line } => {
+                line.extend_from_slice(input);
+                let Some(nl) = line.iter().position(|b| *b == b'\n') else {
+                    if line.len() > MAX_CHUNK_SIZE_LINE {
+                        return Err(FrameError::BadRequest);
+                    }
+                    return Ok(input.len());
+                };
+                // R5 steer Fix 6: bound the complete size line INCLUDING its
+                // CRLF before stripping, and require a real CR immediately
+                // before the LF — a bare-LF chunk-size line is rejected so
+                // the automaton and tiny_http cannot disagree on framing.
+                if nl + 1 > MAX_CHUNK_SIZE_LINE {
+                    return Err(FrameError::BadRequest);
+                }
+                let line_without_lf = &line[..nl];
+                let size_line = line_without_lf
+                    .strip_suffix(b"\r")
+                    .ok_or(FrameError::BadRequest)?;
+                if size_line.len() > MAX_CHUNK_SIZE_LINE {
+                    return Err(FrameError::BadRequest);
+                }
+                let hex_part = size_line.split(|b| *b == b';').next().unwrap_or(b"");
+                let hex_part = trim_ascii_ows(hex_part);
+                if hex_part.is_empty() || !hex_part.iter().all(u8::is_ascii_hexdigit) {
+                    return Err(FrameError::BadRequest);
+                }
+                let size = u64::from_str_radix(
+                    std::str::from_utf8(hex_part).map_err(|_| FrameError::BadRequest)?,
+                    16,
+                )
+                .map_err(|_| FrameError::BadRequest)?;
+                let size = usize::try_from(size).map_err(|_| FrameError::BadRequest)?;
+                // Valid line: forward it verbatim (hex, extensions, CRLF).
+                out.extend_from_slice(&line[..=nl]);
+                let leftover = line.len() - (nl + 1);
+                *self = if size == 0 {
+                    ClientFraming::ChunkedTrailer {
+                        buf: Vec::new(),
+                        total: 0,
+                    }
+                } else {
+                    ClientFraming::ChunkedData { remaining: size }
+                };
+                Ok(input.len() - leftover)
+            }
+            ClientFraming::ChunkedData { remaining } => {
+                let take = (*remaining).min(input.len());
+                out.extend_from_slice(&input[..take]);
+                *remaining -= take;
+                if *remaining == 0 {
+                    *self = ClientFraming::ChunkedChunkCrlf { seen_cr: false };
+                }
+                Ok(take)
+            }
+            ClientFraming::ChunkedChunkCrlf { seen_cr } => {
+                if *seen_cr {
+                    // The CR was consumed on the previous slice; this byte
+                    // must be the LF completing the chunk's CRLF.
+                    if input[0] != b'\n' {
+                        return Err(FrameError::BadRequest);
+                    }
+                    out.push(b'\n');
+                    *self = ClientFraming::ChunkedSize { line: Vec::new() };
+                    Ok(1)
+                } else {
+                    if input[0] != b'\r' {
+                        return Err(FrameError::BadRequest);
+                    }
+                    out.push(b'\r');
+                    if input.len() >= 2 && input[1] == b'\n' {
+                        out.push(b'\n');
+                        *self = ClientFraming::ChunkedSize { line: Vec::new() };
+                        return Ok(2);
+                    }
+                    *seen_cr = true;
+                    Ok(1)
+                }
+            }
+            ClientFraming::ChunkedTrailer { buf, total } => {
+                buf.extend_from_slice(input);
+                let Some(nl) = buf.iter().position(|b| *b == b'\n') else {
+                    // Trailer lines are small; bound the accumulator like a
+                    // header block to avoid unbounded buffering. Fix C: the
+                    // cap is CUMULATIVE across completed trailer lines plus
+                    // the current unterminated line (`*total` excludes the
+                    // bytes still in `buf` after each `buf.clear()`).
+                    if *total + buf.len() > MAX_RELAY_HEADER_BYTES {
+                        return Err(FrameError::BadRequest);
+                    }
+                    return Ok(input.len());
+                };
+                // R5 steer Fix 1: account the complete line (including CRLF)
+                // against the cumulative trailer cap BEFORE forwarding, so a
+                // multi-line trailer over 64KiB is a raw 400.
+                *total += nl + 1;
+                if *total > MAX_RELAY_HEADER_BYTES {
+                    return Err(FrameError::BadRequest);
+                }
+                // Require CRLF: a bare-LF trailer line would desync the
+                // relay's byte accounting from tiny_http's lenient reader.
+                let line = buf[..nl]
+                    .strip_suffix(b"\r")
+                    .ok_or(FrameError::BadRequest)?;
+                // A non-empty trailer segment must be a `field: value` line.
+                // This rejects whitespace-only garbage such as `"   \r\n"`
+                // (which the old `trim_ascii_ows(line).is_empty()` test
+                // wrongly treated as the terminator) BEFORE any byte of the
+                // malformed line is forwarded. The genuine empty terminator
+                // is `line.is_empty()` below.
+                if !line.is_empty() && !line.contains(&b':') {
+                    return Err(FrameError::BadRequest);
+                }
+                // Forward the complete line verbatim (including CRLF).
+                out.extend_from_slice(&buf[..=nl]);
+                let leftover = buf.len() - (nl + 1);
+                if line.is_empty() {
+                    // Empty line ends the chunked message: the next bytes are
+                    // a pipelined request's header block. The trailer buffer
+                    // is dropped with the state transition.
+                    *self = ClientFraming::Headers { buf: Vec::new() };
+                } else {
+                    // Fix 1: clear the consumed line so the next feed re-matches
+                    // the NEXT newline instead of the same one (the old code
+                    // kept `buf`, causing a double emit and an underflow panic
+                    // on `input.len() - leftover`).
+                    buf.clear();
+                }
+                Ok(input.len() - leftover)
+            }
+            ClientFraming::Passthrough => {
+                out.extend_from_slice(input);
+                Ok(input.len())
+            }
+        }
+    }
+}
+
+/// Find the first `\r\n\r\n` in `buf`, returning the index of its first CR.
+fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+#[allow(clippy::struct_excessive_bools)]
 /// A client relayed both ways.
 struct Open {
     client: TcpStream,
@@ -1010,12 +1480,22 @@ struct Open {
     /// The deadline of the stream it carries ([`TransportAbort::bound`]);
     /// none for every other answer.
     deadline: StreamDeadline,
-    /// Unconditional request-exchange deadline armed by
-    /// [`TransportAbort::abort_at`] (R4 WI-2). Independent of `deadline`:
-    /// fires even when `down` is empty, so a stalled request body cannot
-    /// pin the connection. Cleared once the bounded body read completes or
+    /// Tokenized unconditional request-exchange deadlines armed by
+    /// [`TransportAbort::arm_abort_at`] (R4 WI-2, R5 P1-4). Independent of
+    /// `deadline`: the earliest fires even when `down` is empty, so a stalled
+    /// request body cannot pin the connection. Each guard clears its own
+    /// token on drop; the set is capped at [`MAX_ABORT_DEADLINES`]. Cleared
     /// when the connection enters [`Connection::Closing`].
-    abort_at: Option<Instant>,
+    abort_deadlines: Vec<(u64, Instant)>,
+    /// R5 P1-2: the client request framing guard for this Open direction.
+    framing: ClientFraming,
+    /// R5 P1-2: at least one validated frame byte block has been forwarded
+    /// to the bridge on this connection (a prior request or a validated
+    /// prefix of the current read).
+    bridge_used: bool,
+    /// R5 P1-2: a raw refusal parked behind an already-forwarded earlier
+    /// pipelined request; delivered in order at [`Step::BackendEnded`].
+    pending_reject: Option<PendingReject>,
 }
 
 /// What a turn made of an [`Open`] connection.
@@ -1027,9 +1507,18 @@ enum Step {
     BackendEnded,
     /// The bridge failed.
     BackendBroken,
+    /// R5 P1-2: the framing guard produced a raw refusal that must be
+    /// flushed to the client immediately (no validated byte reached the
+    /// bridge); the carried bytes are the exact raw response.
+    RefuseNow(Vec<u8>),
 }
 
 impl Open {
+    /// The earliest live tokenized abort deadline (R5 P1-4).
+    fn earliest_abort_at(&self) -> Option<Instant> {
+        self.abort_deadlines.iter().map(|(_, at)| *at).min()
+    }
+
     fn interest(&self) -> (PollFlags, PollFlags) {
         if !self.connected {
             return (PollFlags::empty(), PollFlags::OUT);
@@ -1068,11 +1557,22 @@ impl Open {
             StreamWindow::Expired => (!self.down.is_empty()).then_some(clocks.monotonic),
         };
         // R4 unconditional deadline participates even with `down` empty:
-        // the poll loop must wake to sever a stalled request body.
-        match (stream, self.abort_at) {
+        // the poll loop must wake to sever a stalled request body. R5 P1-4
+        // merges the earliest of the live tokenized deadlines.
+        match (stream, self.earliest_abort_at()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// R5 steer Fix 5: the stream-deadline wake for connection states whose
+    /// write backlog may be empty (`Closing`, `Upgrading`, and the
+    /// `Rejecting` drain). Unlike [`Open::wake_at`], the Expired case is not
+    /// gated on `down` being non-empty: an expired stream must wake the loop
+    /// so the state's turn/expire sweep tears the connection down even when
+    /// no bytes are queued.
+    fn stream_wake_at(&self, clocks: Clocks) -> Option<Instant> {
+        stream_deadline_wake(self.deadline, clocks)
     }
 
     /// One turn. `clock` is read afresh right before each write to the
@@ -1098,8 +1598,12 @@ impl Open {
         // R4 unconditional deadline: fires with empty `down` too, so a
         // stalled request body (or a stalled response exchange) cannot pin
         // the connection. Fresh clock read; the expire sweep is the
-        // backstop when poll does not wake exactly here.
-        if self.abort_at.is_some_and(|at| clock().monotonic >= at) {
+        // backstop when poll does not wake exactly here. R5 P1-4: the
+        // earliest of the tokenized guard deadlines.
+        if self
+            .earliest_abort_at()
+            .is_some_and(|at| clock().monotonic >= at)
+        {
             return Step::ClientGone;
         }
         // The deadline is read afresh before each write to the client:
@@ -1132,10 +1636,43 @@ impl Open {
         if self.up.is_empty() && !self.client_ended && client_ready {
             match (&self.client).read(scratch) {
                 Ok(0) => self.client_ended = true,
-                Ok(read) => match send(&self.bridge, &scratch[..read]) {
-                    Ok(sent) => self.up.keep(&scratch[sent..read]),
-                    Err(_) => return Step::BackendBroken,
-                },
+                Ok(read) => {
+                    // R5 P1-2: run the byte framing guard over the read
+                    // slice. Validated bytes come out verbatim and are
+                    // forwarded BEFORE any refusal is acted on, so a
+                    // validated earlier pipelined request in the same slice
+                    // is never lost or reordered.
+                    let mut framed = Vec::with_capacity(read);
+                    let frame_result = self.framing.feed(&scratch[..read], &mut framed);
+                    if !framed.is_empty() {
+                        self.bridge_used = true;
+                        match send(&self.bridge, &framed) {
+                            Ok(sent) => self.up.keep(&framed[sent..]),
+                            Err(_) => return Step::BackendBroken,
+                        }
+                    }
+                    match frame_result {
+                        Ok(()) => {}
+                        Err(error) => {
+                            let raw = error.raw_response();
+                            // Freeze the client→bridge direction; the
+                            // end-of-turn block shuts the bridge write once
+                            // the `up` backlog has drained.
+                            self.client_ended = true;
+                            if self.bridge_used {
+                                // A validated request/prefix is already with
+                                // tiny_http: park the raw refusal and deliver
+                                // it at BackendEnded so it stays ordered
+                                // behind the earlier response.
+                                self.pending_reject = Some(PendingReject { raw });
+                            } else {
+                                // Nothing valid reached the bridge: answer the
+                                // client with the raw refusal immediately.
+                                return Step::RefuseNow(raw);
+                            }
+                        }
+                    }
+                }
                 Err(error) if not_now(&error) => {}
                 Err(_) => return Step::ClientGone,
             }
@@ -1145,6 +1682,18 @@ impl Open {
             self.bridge_told = true;
         }
         Step::Keep
+    }
+}
+
+/// Wake instant for a bare [`StreamDeadline`] without the `down`-emptiness
+/// condition used by [`Open::wake_at`]: the deadline instant when the window
+/// is still remaining, or `clocks.monotonic` once it has expired so the next
+/// loop iteration runs the state's expiry/reset path promptly.
+fn stream_deadline_wake(deadline: StreamDeadline, clocks: Clocks) -> Option<Instant> {
+    match stream_window(deadline, clocks) {
+        StreamWindow::Unbounded => None,
+        StreamWindow::Remaining(left) => clocks.monotonic.checked_add(left),
+        StreamWindow::Expired => Some(clocks.monotonic),
     }
 }
 
@@ -1508,6 +2057,16 @@ struct Closing {
     deadline: Instant,
 }
 
+/// R5 P1-7: whether a Closing exchange has passed its hard outer deadline or
+/// the carried stream deadline, evaluated against fresh clocks on every call.
+///
+/// A free function rather than a closure capturing `closing`: the call's
+/// shared borrow of `closing` ends when the `bool` is produced, so call sites
+/// can interleave mutable borrows of `closing.open.down` / `.bridge`.
+fn closing_deadline_passed(closing: &Closing) -> bool {
+    Clocks::now().monotonic >= closing.deadline || closing.open.expired(Clocks::now())
+}
+
 /// A connection mid ordered upgrade handoff. The relay keeps pumping
 /// bridge→client (the `101` and anything after it) with a fresh deadline
 /// check before every client write, but freezes client→bridge forwarding:
@@ -1531,6 +2090,26 @@ enum Connection {
     Tail(Tail),
     Drain(Drain),
     Closing(Closing),
+    /// R5 steer Fix 2: a raw refusal (`FrameError::raw_response()` bytes)
+    /// being delivered to the client WITHOUT blocking the single Relay
+    /// thread. The first non-blocking `send` in [`Relay::start_reject`]
+    /// either writes the whole literal (→ [`Relay::ended`]) or parks the
+    /// remainder in `down`; [`Relay::rejecting_turn`] flushes it on POLLOUT
+    /// until empty or one of the deadlines fires, then resets/severs.
+    Rejecting(Rejecting),
+}
+
+/// The non-blocking tail of a raw refusal write (R5 steer Fix 2).
+struct Rejecting {
+    client: TcpStream,
+    gate: Arc<Gate>,
+    /// Undelivered suffix of the raw refusal literal; empty once whole.
+    down: Pending,
+    /// Hard outer bound for this drain (`RELAY_REJECT_DEADLINE` from entry).
+    deadline: Instant,
+    /// The carried stream deadline copied from the [`Open`] being rejected;
+    /// expiry of either deadline resets the client instead of completing.
+    stream_deadline: StreamDeadline,
 }
 
 /// What `poll` waited on.
@@ -1603,6 +2182,7 @@ impl Drop for Relay {
                     // its recv fail and the thread exit.
                 }
                 Connection::Closing(closing) => closing.open.gate.sever(),
+                Connection::Rejecting(rejecting) => rejecting.gate.sever(),
                 Connection::Tail(_) | Connection::Drain(_) => {}
             }
         }
@@ -1698,6 +2278,9 @@ impl Relay {
     }
 
     /// Wait for a socket that can go on, a wake-up or the next deadline.
+    // One poll set must merge every Connection state's deadlines and fds;
+    // splitting the deadline math would risk a state being missed.
+    #[allow(clippy::too_many_lines)]
     fn wait(&self) -> io::Result<Vec<Source>> {
         let clocks = Clocks::now();
         let now = clocks.monotonic;
@@ -1722,6 +2305,12 @@ impl Relay {
                     if let Some(at) = open.wake_at(clocks) {
                         sooner(at);
                     }
+                    // A parked raw refusal (`open.pending_reject`) has no
+                    // deadline of its own while waiting for the backend: its
+                    // delivery deadline is armed fresh by `start_reject` when
+                    // [`Step::BackendEnded`] fires. The Open's stream deadline
+                    // above and the bridge-IN interest below still bound the
+                    // wait.
                     let (client, bridge) = open.interest();
                     if !client.is_empty() {
                         sources.push(Source::Client(id));
@@ -1736,6 +2325,12 @@ impl Relay {
                     // The deadline of the carried stream and the handshake
                     // safety bound both wake the loop.
                     if let Some(at) = up.open.wake_at(clocks) {
+                        sooner(at);
+                    }
+                    // R5 steer Fix 5: wake at the stream deadline even when
+                    // the filtered `101` backlog is empty (wake_at gates the
+                    // Expired case on queued bytes).
+                    if let Some(at) = up.open.stream_wake_at(clocks) {
                         sooner(at);
                     }
                     sooner(up.started + UPGRADE_HANDSHAKE_TIMEOUT);
@@ -1777,6 +2372,13 @@ impl Relay {
                     if let Some(at) = closing.open.wake_at(clocks) {
                         sooner(at);
                     }
+                    // R5 steer Fix 5: the stream deadline must wake the loop
+                    // with an empty filtered backlog too, so a stalled terminal
+                    // close is torn down at its deadline rather than waiting
+                    // for the Closing hard deadline alone.
+                    if let Some(at) = closing.open.stream_wake_at(clocks) {
+                        sooner(at);
+                    }
                     sooner(closing.deadline);
                     // Only filtered response bytes flow to the client; the
                     // client side is never read in Closing (its upstream was
@@ -1790,6 +2392,25 @@ impl Relay {
                         sources.push(Source::Bridge(id));
                         fds.push(PollFd::new(&closing.open.bridge, PollFlags::IN));
                     }
+                }
+                Connection::Rejecting(rejecting) => {
+                    // R5 steer Fix 2 / pre-commit steer Fix B: bound the
+                    // non-blocking refusal drain by both its own 500ms
+                    // deadline and the carried stream deadline. Register
+                    // OUT ONLY. The turn never reads from the rejected
+                    // client, so registering IN would stay permanently
+                    // ready when the client left unread request bytes in
+                    // its receive buffer (or its receive window is full):
+                    // the loop would wake and re-turn with no progress at
+                    // 100% CPU for the whole 500ms window. Linux poll(2)
+                    // always reports POLLERR/POLLHUP even when only OUT is
+                    // requested, and a flush error then resets/severs.
+                    sooner(rejecting.deadline);
+                    if let Some(at) = stream_deadline_wake(rejecting.stream_deadline, clocks) {
+                        sooner(at);
+                    }
+                    sources.push(Source::Client(id));
+                    fds.push(PollFd::new(&rejecting.client, PollFlags::OUT));
                 }
                 Connection::Tail(tail) => {
                     sooner(tail.until);
@@ -1899,7 +2520,10 @@ impl Relay {
                 client_ended: false,
                 bridge_told: false,
                 deadline: StreamDeadline::Unbounded,
-                abort_at: None,
+                abort_deadlines: Vec::new(),
+                framing: ClientFraming::new(),
+                bridge_used: false,
+                pending_reject: None,
             }),
         );
         Ok(())
@@ -1923,6 +2547,7 @@ impl Relay {
             Connection::Closing(closing) => {
                 self.closing_turn(closing, client_ready, bridge_ready, now)
             }
+            Connection::Rejecting(rejecting) => self.rejecting_turn(rejecting, client_ready, now),
         };
         if let Some(next) = next {
             self.connections.insert(id, next);
@@ -1946,19 +2571,116 @@ impl Relay {
             Step::Keep => Some(Connection::Open(open)),
             Step::ClientGone => self.client_gone(open),
             Step::BackendEnded => {
-                // The bridge and its entry go, and the client's answer is
-                // whole: closed in order.
-                self.peers.remove(&open.key);
-                drop(open.bridge);
-                self.ended(open.client, &open.gate, now)
+                // The bridge and its entry go. A parked framing refusal
+                // (R5 P1-2) is delivered NOW, after every earlier response
+                // byte: the ordered deferral point. Delivery is non-blocking
+                // through the [`Connection::Rejecting`] state (R5 steer
+                // Fix 2), never a synchronous poll loop that freezes the
+                // single Relay thread for up to 500ms per client.
+                let reject = open.pending_reject.take();
+                if let Some(reject) = reject {
+                    self.start_reject(open, &reject.raw, now)
+                } else {
+                    self.peers.remove(&open.key);
+                    drop(open.bridge);
+                    self.ended(open.client, &open.gate, now)
+                }
             }
             Step::BackendBroken => {
+                // R5 steer Fix 2: a broken backend must NOT deliver a parked
+                // `pending_reject`. The earlier validated request already
+                // reached tiny_http and the bridge faulted (the fail-closed
+                // freeze can itself cause the bridge close); emitting the
+                // deferred raw refusal here could interleave a synthetic 400
+                // after a partial response, and the old blocking flush froze
+                // the loop. Tear the client down with RST and sever its gate.
                 self.peers.remove(&open.key);
                 reset(open.client);
                 open.gate.sever();
                 None
             }
+            Step::RefuseNow(raw) => {
+                // R5 P1-2: the framing guard rejected the first request and
+                // no validated byte reached the bridge. Start the
+                // non-blocking raw-refusal drain; `start_reject` removes the
+                // peer entry and drops the bridge itself.
+                self.start_reject(open, &raw, now)
+            }
         }
+    }
+
+    /// R5 steer Fix 2: begin non-blocking delivery of a raw refusal literal
+    /// for an [`Open`] leaving the Open state. The peer entry and bridge are
+    /// always removed first. Exactly one non-blocking write is attempted:
+    /// the whole literal written → the normal ordered close ([`Relay::ended`]
+    /// → Tail); a partial write (the `Ok(0)` mapping covers WouldBlock) →
+    /// [`Connection::Rejecting`] drains the suffix on later turns; a socket
+    /// error or an already-expired stream deadline → reset + sever, no
+    /// connection retained.
+    fn start_reject(&mut self, open: Open, raw: &[u8], now: Instant) -> Option<Connection> {
+        self.peers.remove(&open.key);
+        // The stream deadline is Copy and the expiry verdict only reads it;
+        // capture both before moving/dropping any `Open` field.
+        let stream_deadline = open.deadline;
+        let expired = open.expired(Clocks::now());
+        drop(open.bridge);
+        if expired {
+            reset(open.client);
+            open.gate.sever();
+            return None;
+        }
+        match send(&open.client, raw) {
+            Ok(sent) if sent == raw.len() => self.ended(open.client, &open.gate, now),
+            Ok(sent) => {
+                // A short write (or `Ok(0)` for WouldBlock/Interrupted):
+                // park the undelivered suffix and let `rejecting_turn` flush.
+                let mut down = Pending::default();
+                down.keep(&raw[sent..]);
+                Some(Connection::Rejecting(Rejecting {
+                    client: open.client,
+                    gate: open.gate,
+                    down,
+                    deadline: now + RELAY_REJECT_DEADLINE,
+                    stream_deadline,
+                }))
+            }
+            Err(_) => {
+                reset(open.client);
+                open.gate.sever();
+                None
+            }
+        }
+    }
+
+    /// One turn of a [`Connection::Rejecting`] drain. Both deadlines are
+    /// checked against fresh clocks BEFORE any flush (R5 steer Fix 2); an
+    /// expiry or flush error resets and severs; an empty backlog completes
+    /// through [`Relay::ended`]; otherwise the state is reinserted.
+    fn rejecting_turn(
+        &mut self,
+        mut rejecting: Rejecting,
+        client_ready: bool,
+        now: Instant,
+    ) -> Option<Connection> {
+        let expired = now >= rejecting.deadline
+            || stream_window(rejecting.stream_deadline, Clocks::now()) == StreamWindow::Expired;
+        if expired {
+            reset(rejecting.client);
+            rejecting.gate.sever();
+            return None;
+        }
+        if client_ready
+            && !rejecting.down.is_empty()
+            && rejecting.down.flush(&rejecting.client).is_err()
+        {
+            reset(rejecting.client);
+            rejecting.gate.sever();
+            return None;
+        }
+        if rejecting.down.is_empty() {
+            return self.ended(rejecting.client, &rejecting.gate, now);
+        }
+        Some(Connection::Rejecting(rejecting))
     }
 
     /// The client is gone, or is reset here: nothing more reaches it, and
@@ -2020,17 +2742,26 @@ impl Relay {
         }
     }
 
+    // The ask/connection match is the single dispatch table for every
+    // control path; the arms are intentionally exhaustive and flat.
+    #[allow(clippy::too_many_lines)]
     fn asked(&mut self, id: u64, ask: Ask, now: Instant) {
         // Upgrade begins consume (or reinsert) the connection themselves and
-        // answer the waiting handler on its begin/done oneshots.
-        if let Ask::BeginUpgrade { nonce } = ask {
-            self.begin_upgrade(id, &nonce);
+        // answer the waiting handler on the begin/done oneshots EMBEDDED in
+        // the ask (R5 P1-3: no id-keyed reply maps).
+        if let Ask::BeginUpgrade { nonce, begin, done } = ask {
+            self.begin_upgrade(id, &nonce, &begin, done);
             return;
         }
         // R4 terminal close likewise moves the connection to Closing itself
-        // and acks the handler's begin oneshot.
-        if let Ask::BeginTerminalClose { sentinel, deadline } = ask {
-            self.begin_terminal_close(id, &sentinel, deadline);
+        // and acks the handler's embedded begin oneshot.
+        if let Ask::BeginTerminalClose {
+            sentinel,
+            deadline,
+            ack,
+        } = ask
+        {
+            self.begin_terminal_close(id, &sentinel, deadline, &ack);
             return;
         }
         // One that is closed already was severed as it closed, and so is
@@ -2056,19 +2787,38 @@ impl Relay {
                 reset(tail.client);
                 None
             }
+            // R5 steer Fix 2: an abort arriving while a raw refusal is still
+            // draining resets the client and severs its gate immediately.
+            (Ask::Abort, Connection::Rejecting(rejecting)) => {
+                reset(rejecting.client);
+                rejecting.gate.sever();
+                None
+            }
             (Ask::Finish(last), Connection::Open(open)) => self.finish(open, last, now),
-            // R4 unconditional request deadline (WI-2): arm/disarm on an
-            // Open exchange. An already-expired arm severs immediately.
-            (Ask::AbortAt(until), Connection::Open(mut open)) => {
+            // R4 unconditional request deadline (WI-2), R5 P1-4 tokenized:
+            // arm one `(token, until)` entry. An already-expired arm severs
+            // immediately; otherwise push and cap the set by evicting the
+            // latest deadline.
+            (Ask::AbortAt { token, until }, Connection::Open(mut open)) => {
                 if until <= Clocks::now().monotonic {
                     self.client_gone(open)
                 } else {
-                    open.abort_at = Some(until);
+                    open.abort_deadlines.push((token, until));
+                    if open.abort_deadlines.len() > MAX_ABORT_DEADLINES
+                        && let Some(pos) = open
+                            .abort_deadlines
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, (_, at))| *at)
+                            .map(|(index, _)| index)
+                    {
+                        open.abort_deadlines.swap_remove(pos);
+                    }
                     Some(Connection::Open(open))
                 }
             }
-            (Ask::ClearAbortAt, Connection::Open(mut open)) => {
-                open.abort_at = None;
+            (Ask::ClearAbortAt { token }, Connection::Open(mut open)) => {
+                open.abort_deadlines.retain(|(armed, _)| *armed != token);
                 Some(Connection::Open(open))
             }
             // A deadline bound while the ordered upgrade handoff is in flight
@@ -2083,17 +2833,28 @@ impl Relay {
             }
             // R4 unconditional deadline may also be armed around a body read
             // that races the upgrade handoff; the Upgrading pump and expire
-            // sweep honour it.
-            (Ask::AbortAt(until), Connection::Upgrading(mut up)) => {
+            // sweep honour the token set.
+            (Ask::AbortAt { token, until }, Connection::Upgrading(mut up)) => {
                 if until <= Clocks::now().monotonic {
                     self.upgrade_fail(up, UpgradeRefused::Severed)
                 } else {
-                    up.open.abort_at = Some(until);
+                    up.open.abort_deadlines.push((token, until));
+                    if up.open.abort_deadlines.len() > MAX_ABORT_DEADLINES
+                        && let Some(pos) = up
+                            .open
+                            .abort_deadlines
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, (_, at))| *at)
+                            .map(|(index, _)| index)
+                    {
+                        up.open.abort_deadlines.swap_remove(pos);
+                    }
                     Some(Connection::Upgrading(up))
                 }
             }
-            (Ask::ClearAbortAt, Connection::Upgrading(mut up)) => {
-                up.open.abort_at = None;
+            (Ask::ClearAbortAt { token }, Connection::Upgrading(mut up)) => {
+                up.open.abort_deadlines.retain(|(armed, _)| *armed != token);
                 Some(Connection::Upgrading(up))
             }
             // An abort during the handoff tears it down as severed: reset the
@@ -2104,15 +2865,21 @@ impl Relay {
             // Finish has no meaning for an upgrading attach; leave the
             // handoff to its scan/grant/timeout path.
             (Ask::Finish(_), Connection::Upgrading(up)) => Some(Connection::Upgrading(up)),
-            // Tail/Drain/Closing connections are left untouched by these
-            // asks; the BeginUpgrade/BeginTerminalClose arms are unreachable
-            // here (their early branches in `asked` handle them) but keep
-            // the match exhaustive.
+            // Tail/Drain/Closing/Rejecting connections are left untouched by
+            // these asks (an `Ask::Abort` against Rejecting has its own arm
+            // above); the BeginUpgrade/BeginTerminalClose arms are unreachable
+            // here (their early branches in `asked` handle them) but keep the
+            // match exhaustive.
             (
-                Ask::Bound(_) | Ask::Finish(_) | Ask::AbortAt(_) | Ask::ClearAbortAt,
+                Ask::Bound(_) | Ask::Finish(_) | Ask::AbortAt { .. } | Ask::ClearAbortAt { .. },
                 connection @ Connection::Tail(_),
             )
-            | (_, connection @ (Connection::Drain(_) | Connection::Closing(_)))
+            | (
+                _,
+                connection @ (Connection::Drain(_)
+                | Connection::Closing(_)
+                | Connection::Rejecting(_)),
+            )
             | (Ask::BeginUpgrade { .. } | Ask::BeginTerminalClose { .. }, connection) => {
                 Some(connection)
             }
@@ -2122,29 +2889,20 @@ impl Relay {
         }
     }
 
-    /// Process an [`Ask::BeginUpgrade`]: validate the door state and move the
-    /// [`Connection::Open`] into [`Connection::Upgrading`], acking the
-    /// handler's begin channel. On refusal the connection is reinserted
-    /// unchanged and the reason is sent on the begin channel; the final
-    /// outcome sender is dropped. `nonce` is the fresh grant nonce the
-    /// handler embeds in its `X-Spawn-Upgrade-Grant` response header.
-    fn begin_upgrade(&mut self, id: u64, nonce: &str) {
-        let begin_tx = self
-            .door
-            .begin_replies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
-        let done_tx = self
-            .door
-            .upgrade_replies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
-        let (Some(begin_tx), Some(done_tx)) = (begin_tx, done_tx) else {
-            // The caller timed out or gave up and removed its registrations.
-            return;
-        };
+    /// Process an [`Ask::BeginUpgrade`] carrying its embedded reply channels
+    /// (R5 P1-3): validate the door state and move the [`Connection::Open`]
+    /// into [`Connection::Upgrading`], acking the handler's begin channel.
+    /// On refusal the connection is reinserted unchanged and the reason is
+    /// sent on the begin channel; the final outcome sender is dropped.
+    /// `nonce` is the fresh grant nonce the handler embeds in its
+    /// `X-Spawn-Upgrade-Grant` response header.
+    fn begin_upgrade(
+        &mut self,
+        id: u64,
+        nonce: &str,
+        begin_tx: &mpsc::Sender<Result<(), UpgradeRefused>>,
+        done_tx: mpsc::Sender<UpgradeOutcome>,
+    ) {
         let Some(connection) = self.connections.remove(&id) else {
             let _ = begin_tx.send(Err(UpgradeRefused::Missing));
             let _ = done_tx.send(UpgradeOutcome::Refused(UpgradeRefused::Missing));
@@ -2160,6 +2918,7 @@ impl Relay {
                 | Connection::Tail(_)
                 | Connection::Drain(_)
                 | Connection::Closing(_)
+                | Connection::Rejecting(_)
                 | Connection::Upgrading(_) => Some(UpgradeRefused::Severed),
             }
         };
@@ -2183,35 +2942,32 @@ impl Relay {
         let _ = begin_tx.send(Ok(()));
     }
 
-    /// Process an [`Ask::BeginTerminalClose`] (R4 WI-2): validate the door
-    /// state, perform the immediate ordered teardown (peer entry removal,
-    /// freeze/drop client→bridge bytes, bridge write shutdown), move the
+    /// Process an [`Ask::BeginTerminalClose`] carrying its embedded ack
+    /// channel (R4 WI-2, R5 P1-3): validate the door state, perform the
+    /// immediate ordered teardown (peer entry removal, freeze/drop
+    /// client→bridge bytes, bridge write shutdown), move the
     /// [`Connection::Open`] into [`Connection::Closing`] with the sentinel
     /// filter and deadline, and ack the handler's begin oneshot. On any
     /// refusal the connection is reinserted unchanged and `Err(())` is sent.
-    fn begin_terminal_close(&mut self, id: u64, sentinel: &str, deadline: Instant) {
-        let tx = self
-            .door
-            .terminal_replies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
-        let Some(tx) = tx else {
-            // The caller timed out or gave up and removed its registration.
-            return;
-        };
+    fn begin_terminal_close(
+        &mut self,
+        id: u64,
+        sentinel: &str,
+        deadline: Instant,
+        ack_tx: &mpsc::Sender<Result<(), ()>>,
+    ) {
         let Some(connection) = self.connections.remove(&id) else {
-            let _ = tx.send(Err(()));
+            let _ = ack_tx.send(Err(()));
             return;
         };
         let Connection::Open(mut open) = connection else {
             self.connections.insert(id, connection);
-            let _ = tx.send(Err(()));
+            let _ = ack_tx.send(Err(()));
             return;
         };
         if open.gate.severed() {
             self.connections.insert(id, Connection::Open(open));
-            let _ = tx.send(Err(()));
+            let _ = ack_tx.send(Err(()));
             return;
         }
         // Immediate ordered teardown, all before the ack so the handler's
@@ -2231,9 +2987,9 @@ impl Relay {
             let _ = open.bridge.shutdown(Shutdown::Write);
             open.bridge_told = true;
         }
-        // The unconditional request deadline is superseded by the terminal
+        // The tokenized request deadlines are superseded by the terminal
         // exchange's own deadline.
-        open.abort_at = None;
+        open.abort_deadlines.clear();
         self.connections.insert(
             id,
             Connection::Closing(Closing {
@@ -2242,7 +2998,7 @@ impl Relay {
                 deadline,
             }),
         );
-        let _ = tx.send(Ok(()));
+        let _ = ack_tx.send(Ok(()));
     }
 
     /// One turn of a terminal raw-JSON close (R4 WI-2). Flush filtered
@@ -2260,11 +3016,14 @@ impl Relay {
         bridge_ready: bool,
         _now: Instant,
     ) -> Option<Connection> {
-        let deadline_passed = || Clocks::now().monotonic >= closing.deadline;
+        // R5 P1-7 deadline verdict lives in the free function
+        // `closing_deadline_passed` so its temporary borrow of `closing`
+        // ends before the interleaved mutable field borrows below.
 
         // Flush queued filtered bytes to the client first: strict byte order.
         if !closing.open.down.is_empty()
-            && (deadline_passed() || closing.open.down.flush(&closing.open.client).is_err())
+            && (closing_deadline_passed(&closing)
+                || closing.open.down.flush(&closing.open.client).is_err())
         {
             return self.client_gone(closing.open);
         }
@@ -2281,7 +3040,7 @@ impl Relay {
                 Err(_) => return self.client_gone(closing.open),
                 Ok(read) => {
                     let filtered = closing.filter.feed(&self.scratch[..read]);
-                    if deadline_passed() {
+                    if closing_deadline_passed(&closing) {
                         return self.client_gone(closing.open);
                     }
                     match send(&closing.open.client, &filtered) {
@@ -2294,7 +3053,8 @@ impl Relay {
         // Flush the tail a partial direct write left, with a fresh deadline
         // verdict immediately before the write.
         if !closing.open.down.is_empty()
-            && (deadline_passed() || closing.open.down.flush(&closing.open.client).is_err())
+            && (closing_deadline_passed(&closing)
+                || closing.open.down.flush(&closing.open.client).is_err())
         {
             return self.client_gone(closing.open);
         }
@@ -2322,7 +3082,7 @@ impl Relay {
         }
         // Hard outer bound for the terminal exchange (the expire sweep is
         // the backstop when poll has no ready source).
-        if deadline_passed() {
+        if closing_deadline_passed(&closing) {
             return self.client_gone(closing.open);
         }
         Some(Connection::Closing(closing))
@@ -2505,20 +3265,33 @@ impl Relay {
             .connections
             .iter()
             .filter(|(_, connection)| match connection {
-                // R4 unconditional deadline fires even with empty `down`.
+                // R4 unconditional deadline fires even with empty `down`;
+                // R5 P1-4 checks the earliest tokenized deadline. A parked
+                // refusal on an Open is delivered at BackendEnded into the
+                // Rejecting state, whose own deadline this sweep reaps.
                 Connection::Open(open) => {
-                    open.abort_at.is_some_and(|at| now >= at)
+                    open.earliest_abort_at().is_some_and(|at| now >= at)
                         || (!open.down.is_empty() && open.expired(Clocks::now()))
                 }
                 Connection::Upgrading(up) => {
-                    up.open.abort_at.is_some_and(|at| now >= at)
+                    up.open.earliest_abort_at().is_some_and(|at| now >= at)
                         || up.open.expired(Clocks::now())
                         || now.saturating_duration_since(up.started) >= UPGRADE_HANDSHAKE_TIMEOUT
                 }
                 Connection::Tail(tail) => tail.until <= now,
                 // The terminal close's hard deadline is enforced unconditionally
-                // here even if no poll source fired.
-                Connection::Closing(closing) => closing.deadline <= now,
+                // here even if no poll source fired; R5 P1-7 also honours the
+                // carried stream deadline.
+                Connection::Closing(closing) => {
+                    closing.deadline <= now || closing.open.expired(Clocks::now())
+                }
+                // R5 steer Fix 2: the non-blocking refusal drain is reaped at
+                // its own 500ms deadline or the carried stream deadline.
+                Connection::Rejecting(rejecting) => {
+                    rejecting.deadline <= now
+                        || stream_window(rejecting.stream_deadline, Clocks::now())
+                            == StreamWindow::Expired
+                }
                 Connection::Drain(_) => false,
             })
             .map(|(&id, _)| id)
@@ -2531,6 +3304,11 @@ impl Relay {
                     None
                 }
                 Some(Connection::Closing(closing)) => self.client_gone(closing.open),
+                Some(Connection::Rejecting(rejecting)) => {
+                    reset(rejecting.client);
+                    rejecting.gate.sever();
+                    None
+                }
                 Some(Connection::Tail(_)) | None => None,
                 Some(drain @ Connection::Drain(_)) => Some(drain),
             };
