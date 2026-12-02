@@ -823,12 +823,15 @@ fn glued_credential_colon_ok(
 /// `[at + 3, url_end)` spans of repeated URLs are pairwise disjoint and the
 /// total work over a whole input is O(N); the old unbounded `value_end`
 /// scanned to EOF from every `://` and was O(N^2) on repeats such as
-/// `"https://u:p@h.test/,".repeat(5_000)`. Balanced bracket pairs inside the
-/// span are consumed rather than treated as stops: an already-redacted
-/// userinfo password is the `[redacted]` marker, whose closing `]` must not
-/// truncate the scan before the `@` (otherwise re-redacting a redacted
-/// authority URL loses the host offset and the glued-colon port exemption).
-/// An unmatched closing bracket still terminates the span.
+/// `"https://u:p@h.test/,".repeat(5_000)`. A comma is deliberately NOT a
+/// stop: it is legal inside userinfo (`https://u:p,word@x-token:8443/path`),
+/// and the next-`://` break still keeps repeated-URL spans disjoint. Balanced
+/// bracket pairs inside the span are consumed rather than treated as stops:
+/// an already-redacted userinfo password is the `[redacted]` marker, whose
+/// closing `]` must not truncate the scan before the `@` (otherwise
+/// re-redacting a redacted authority URL loses the host offset and the
+/// glued-colon port exemption). An unmatched closing bracket still terminates
+/// the span.
 fn authority_host_start_at(bytes: &[u8], at: usize) -> Option<usize> {
     if !bytes[at..].starts_with(b"://") {
         return None;
@@ -852,7 +855,7 @@ fn authority_host_start_at(bytes: &[u8], at: usize) -> Option<usize> {
         if byte.is_ascii_whitespace()
             || matches!(
                 byte,
-                b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b',' | b';' | b'}' | b')' | b']'
+                b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b';' | b'}' | b')' | b']'
             )
             || bytes[url_end..].starts_with(b"://")
         {
@@ -1340,13 +1343,19 @@ fn headers(text: &str) -> String {
 ///
 /// - **Escaped quote** (literal `name=\"value\"` bytes inside JSON or a
 ///   double-quoted shell argument): the stop quote is preceded by `=\`, so
-///   scan past it. A matched escaped closing `\"` consumes both bytes; an
-///   unescaped `"` or a newline stops BEFORE that byte so the outer JSON /
-///   shell wrapper quote is always preserved; EOF ends the span.
-/// - **Unescaped quote** (`name="a b"`): the bounded scan to the matching
-///   quote (backslash escapes skipped), stopping at newline/EOF. The header's
-///   own wrapper quote (`opening_quote`) and a quote followed by whitespace or
-///   a separator are not treated as the parameter's opening quote.
+///   scan past it. Backslash runs before a quote are classified by parity:
+///   an even run (`k = 2, 4, …`) is the unescaped outer JSON/shell closing
+///   quote and the scan stops BEFORE it; `k % 4 == 1` (`1, 5, …`) is the
+///   parameter's own closing `\"` and the run plus quote are consumed;
+///   `k % 4 == 3` (`3, 7, …`, e.g. `\\\"`) is an embedded escaped quote
+///   inside the value and the scan skips past it. A bare `"` or newline
+///   stops BEFORE that byte so the outer wrapper quote is always preserved;
+///   EOF ends the span.
+/// - **Unescaped quote** (`name="a b"` or an empty `name=""` / `name=''`):
+///   the bounded scan to the matching quote (backslash escapes skipped),
+///   stopping at newline/EOF. The header's own wrapper quote
+///   (`opening_quote`) and a quote followed by whitespace or a separator are
+///   not treated as the parameter's opening quote.
 ///
 /// Otherwise the ordinary [`header_value_end`] is returned unchanged.
 fn scan_auth_param_end(bytes: &[u8], pos: usize, opening_quote: Option<u8>) -> usize {
@@ -1357,27 +1366,49 @@ fn scan_auth_param_end(bytes: &[u8], pos: usize, opening_quote: Option<u8>) -> u
         && bytes[end - 1] == b'\\'
         && bytes.get(end) == Some(&b'"')
     {
+        // The stop quote is the opening quote of a literal `=\"...`
+        // parameter. Walk the value classifying runs of consecutive
+        // backslashes `k` immediately before a quote, so nested JSON/shell
+        // escaping is handled by parity on the raw bytes:
+        // - `k % 2 == 0` (`2, 4, ...`): the quote is the unescaped outer
+        //   JSON/shell closing quote -> stop BEFORE it (`scan + k`);
+        // - `k % 4 == 1` (`1, 5, ...`): the parameter's own closing
+        //   `\"` -> consume the whole run and the quote (`scan + k + 1`);
+        // - `k % 4 == 3` (`3, 7, ...`): an embedded escaped quote inside
+        //   the value (`\\\"`) -> skip past it and keep scanning.
         let mut scan = end + 1;
         while scan < bytes.len() {
             let byte = bytes[scan];
             if byte == b'\n' || byte == b'"' {
-                // Stop before an unescaped quote/newline: the outer wrapper
-                // (JSON value close, shell `-H "..."` close) must survive.
+                // A bare quote/newline ends the parameter; stop BEFORE the
+                // byte so the outer wrapper quote is preserved.
                 return scan;
             }
-            if byte == b'\\' {
-                if bytes.get(scan + 1) == Some(&b'"') {
-                    // Matched escaped closing `\"`: consume the escape pair.
-                    return scan + 2;
-                }
-                scan = (scan + 2).min(bytes.len());
+            if byte != b'\\' {
+                scan += 1;
                 continue;
             }
-            scan += 1;
+            let mut k = 1usize;
+            while scan + k < bytes.len() && bytes[scan + k] == b'\\' {
+                k += 1;
+            }
+            if bytes.get(scan + k) != Some(&b'"') {
+                // The backslash run is not followed by a quote: skip it.
+                scan += k;
+                continue;
+            }
+            match k % 4 {
+                1 => return scan + k + 1,
+                3 => scan += k + 1,
+                _ => return scan + k,
+            }
         }
         return scan;
     }
-    // Unescaped quote branch (R7 behavior preserved).
+    // Unescaped quote branch (R7 behavior preserved; empty quoted values
+    // `name=""` / `name=''` enter here because the byte right after the
+    // opening quote is the matching closing quote). The header's own wrapper
+    // quote is still excluded by `opening_quote != Some(quote)`.
     if end > pos
         && bytes[end - 1] == b'='
         && let Some(&quote) = bytes.get(end)
@@ -1386,7 +1417,6 @@ fn scan_auth_param_end(bytes: &[u8], pos: usize, opening_quote: Option<u8>) -> u
         && let Some(&next) = bytes.get(end + 1)
         && !next.is_ascii_whitespace()
         && !b",;})]".contains(&next)
-        && next != quote
     {
         let mut scan = end + 1;
         let mut closing = None;
@@ -1431,16 +1461,30 @@ fn auth_param_eq_at(bytes: &[u8], pos: usize) -> Option<usize> {
 
 /// Extend a SchemeCarrying collapse span across RFC 7235 comma-separated
 /// auth parameters (`Digest username="Mufasa", realm="test",
-/// response="6629fae4"`). The loop runs only while the current end sits on a
-/// comma and the following segment has a real `name=` prefix with a non-empty
-/// value byte right after `=` (not EOF, whitespace, a structural separator,
-/// or the header's own wrapper quote). A plain single token/base64
+/// response="6629fae4"`). A comma separator may be preceded by horizontal
+/// whitespace (`username="u" , response=...`): the loop peeks past ` ` /
+/// `\t` before testing for the comma, but the whitespace + comma are folded
+/// into the span ONLY when the following segment has a real `name=` prefix
+/// with a non-empty value byte right after `=` (not EOF, whitespace, a
+/// structural separator, or the header's own wrapper quote); otherwise the
+/// loop breaks with `end` still on the previous parameter's end, so trailing
+/// horizontal whitespace is never swallowed. A plain single token/base64
 /// credential, a JSON key (`"user":`), or a following header
 /// (`X-Api-Key: secret`) breaks the loop and leaves that segment to its own
 /// pass. Each parameter end is scanned by [`scan_auth_param_end`].
 fn auth_param_list_end(bytes: &[u8], mut end: usize, opening_quote: Option<u8>) -> usize {
-    while bytes.get(end) == Some(&b',') {
-        let mut next_pos = end + 1;
+    loop {
+        let mut comma_pos = end;
+        while bytes
+            .get(comma_pos)
+            .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
+        {
+            comma_pos += 1;
+        }
+        if bytes.get(comma_pos) != Some(&b',') {
+            break;
+        }
+        let mut next_pos = comma_pos + 1;
         while bytes
             .get(next_pos)
             .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
