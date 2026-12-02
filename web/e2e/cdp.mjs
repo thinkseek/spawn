@@ -342,6 +342,7 @@ export class Page {
     await this.send("Page.enable");
     await this.send("Runtime.enable");
     await this.send("Log.enable");
+    await this.send("Page.bringToFront");
     await this.setViewport(viewport);
   }
 
@@ -462,10 +463,12 @@ export class Page {
     await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
   }
 
-  /** A finger's tap, through the browser's own gesture pipeline (touch
+  /** A finger's tap, through the browser's own touch pipeline (touch
    * events, pointer events of type touch, then the click). */
   async tapAt(x, y) {
-    await this.send("Input.synthesizeTapGesture", { x, y, duration: 40, tapCount: 1, gestureSourceType: "touch" });
+    const point = { x, y, radiusX: 4, radiusY: 4, force: 1, id: 1 };
+    await this.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+    await this.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   }
 
   /** Move the mouse over `target` (its hover). */
@@ -490,6 +493,9 @@ export class Page {
       for (let i = 1; i <= steps; i += 1) {
         await this.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [point(at(i))] });
       }
+      // Settle before lift so Chromium ends a pan instead of launching a fling
+      // that swallows the next tap as a fling-stop.
+      await sleep(80);
       await this.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
       return;
     }
