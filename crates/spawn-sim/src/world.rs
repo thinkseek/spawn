@@ -10,6 +10,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+/// The ID of the simulator's first task.
+///
+/// Every deterministic run opens with `world.task.task_id = INITIAL_TASK_ID`
+/// (task IDs are 1-based; `TaskState::default().task_id == 0` is only the
+/// blank projection before the runner initializes it). Evidence replays that
+/// reconstruct the active task window from the append-only log — notably
+/// [`crate::invariants::derive_task_fact_watermark`] — must anchor that window
+/// at this same constant. The anchor is never bootstrapped from an event's
+/// stamped task or a command row's owner: a leading record stamped with a
+/// later task (for example `TaskSuperseded { task_id: 2 }` or a task-2-owned
+/// `CommandFinished` at log position 1) must not hijack the initial task-1
+/// window.
+pub const INITIAL_TASK_ID: u64 = 1;
+
 /// Canonical serde `kind` tags of [`SimEvent`] variants.
 ///
 /// These strings are the names a task may wait on via

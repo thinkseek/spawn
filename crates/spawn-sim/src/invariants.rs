@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::world::{
-    CommandKind, CommandStatus, LoopRole, SimEvent, StopLifecycle, TaskState, WorldState,
+    CommandKind, CommandStatus, INITIAL_TASK_ID, LoopRole, SimEvent, StopLifecycle, WorldState,
     event_names,
 };
 
@@ -488,11 +488,12 @@ fn check_orphan_checkpoints_have_no_dropped_landing(world: &WorldState) -> Optio
 ///
 /// The active projection window is reconstructed MONOTONICALLY from the log
 /// instead of being overwritten by every event's task stamp:
-/// - it starts at `TaskState::default().task_id` (`0`); real runs initialize
-///   the projection to task 1 and hand-built fixtures open directly on
-///   `task_id: 1` with no task-0 record, so the first task-scoped
-///   substantive event bootstraps the initial window forward (only while no
-///   window is tracked yet);
+/// - it starts at [`INITIAL_TASK_ID`] (`1`), the same shared constant the
+///   runner uses to initialize `WorldState::task`; the anchor is fixed and is
+///   NEVER bootstrapped from the first event's stamped task or a command
+///   row's owner, so a leading forged `TaskSuperseded { task_id: 2 }` or a
+///   task-2-owned leading `CommandFinished` cannot hijack the initial task-1
+///   window (the R4 final P1 hijack);
 /// - it advances only on a terminal `TaskLanded`/`TaskSuperseded` whose
 ///   stamped id closes the tracked window (`active -> task_id + 1`), exactly
 ///   the `start_next_task` step the engine performs right after that record;
@@ -503,7 +504,7 @@ fn check_orphan_checkpoints_have_no_dropped_landing(world: &WorldState) -> Optio
 ///   fact of the new lineage.
 fn derive_task_fact_watermark(world: &WorldState, before: usize) -> u64 {
     let mut watermark = 0u64;
-    let mut active_task = TaskState::default().task_id;
+    let mut active_task = INITIAL_TASK_ID;
     for (i, ev) in world.log[..before].iter().enumerate() {
         let position = (i + 1) as u64; // events are 1-based append positions
         match ev {
@@ -517,18 +518,13 @@ fn derive_task_fact_watermark(world: &WorldState, before: usize) -> u64 {
             | SimEvent::TaskLanded { task_id: t, .. }
             | SimEvent::TaskSuperseded { task_id: t, .. } => {
                 watermark = position;
-                // Forward bootstrap of the first window: synthetic logs have
-                // no task-0 record and real runs set the projection to task 1
-                // before appending their first event.
-                if active_task == 0 {
-                    active_task = *t;
-                }
                 // A terminal event closes the tracked window; the engine then
                 // calls start_next_task, moving the projection to `t + 1`
                 // while preserving the watermark. Only a terminal matching
-                // the reconstructed window advances the tracker; a stale
-                // terminal for an older task does not move it (its fact
-                // position still advances the global scalar above).
+                // the reconstructed window advances the tracker; a terminal
+                // stamped for a different (e.g. a leading foreign) task does
+                // not move it (its fact position still advances the global
+                // scalar above).
                 if matches!(
                     ev,
                     SimEvent::TaskLanded { .. } | SimEvent::TaskSuperseded { .. }
@@ -545,20 +541,15 @@ fn derive_task_fact_watermark(world: &WorldState, before: usize) -> u64 {
             // A bare CommandFinished moves the scalar only when the completed
             // command belongs to the reconstructed active projection task —
             // the same `cmd.task_id == world.task.task_id` test performed by
-            // `step_bridge`. A stale command of a prior task completed after
-            // a transition does not advance the new window's scalar.
+            // `step_bridge`. A stale or foreign command of another task
+            // completed before or after a transition does not advance the
+            // active window's scalar; the window anchor is the constant
+            // initial task, never the command row's stamped owner.
             SimEvent::CommandFinished { cmd_id, .. } => {
-                if let Some(cmd) = world.commands.iter().find(|c| c.id == *cmd_id) {
-                    // A leading completion before any task-scoped fact
-                    // bootstraps the window from the command's owning task:
-                    // every command row is stamped with the projection task
-                    // active when the command was issued.
-                    if active_task == 0 {
-                        active_task = cmd.task_id;
-                    }
-                    if cmd.task_id == active_task {
-                        watermark = position;
-                    }
+                if let Some(cmd) = world.commands.iter().find(|c| c.id == *cmd_id)
+                    && cmd.task_id == active_task
+                {
+                    watermark = position;
                 }
             }
             // Meta/inference events do not advance the substantive watermark
@@ -1807,6 +1798,133 @@ mod tests {
             "task-2 observation claiming 4 must be bounded by the carried \
              watermark 2 (the stale task-1 CommandFinished at position 4 \
              must not rewind/advance the active window): {detail}"
+        );
+    }
+
+    // --- Codex R4 final P1 regression tests (initial-window hijack) ---
+
+    /// R4 P1 (hijack via a leading task-stamped terminal fact): the replay
+    /// anchors the active window at [`INITIAL_TASK_ID`] = 1, exactly as the
+    /// runner initializes the projection. A log whose position 1 is a forged
+    /// `TaskSuperseded { task_id: 2 }` must not bootstrap the anchor to task
+    /// 2 (the old `active_task == 0` assignment then also closed the window
+    /// to task 3). The genuine task-1 `CommandFinished` at position 2 thus
+    /// belongs to the anchored window and advances the carried watermark to
+    /// 2. The task-1 `ObservationRecorded` and `TaskInferredIdle` at positions
+    /// 3/4 both cite watermark 1, so the idle's `observed_seq=1` is stale
+    /// against the derived watermark 2 and the shape MUST fail
+    /// `AbsenceIsNotState`.
+    #[test]
+    fn leading_task_two_superseded_cannot_hijack_initial_window() {
+        let mut world = WorldState::default();
+        // Position 1: a leading terminal record stamped with task 2. The real
+        // runner can never append a task-2 record before the task-1 window.
+        world.log.push(SimEvent::TaskSuperseded {
+            task_id: 2,
+            reason: "forged_leading_task_two".to_string(),
+            commit: "c2".to_string(),
+        });
+        // Position 2: the genuine task-1 command completion; its queue row is
+        // owned by the initial task-1 window.
+        world.commands.push(SimCommand {
+            id: 1,
+            task_id: INITIAL_TASK_ID,
+            kind: CommandKind::Stop,
+            status: CommandStatus::Succeeded,
+        });
+        world.log.push(SimEvent::CommandFinished {
+            cmd_id: 1,
+            succeeded: true,
+        });
+        // The honest projection stays on the initial task 1.
+        world.task.task_id = INITIAL_TASK_ID;
+        // Position 3: task-1 observation citing watermark 1.
+        world.log.push(SimEvent::ObservationRecorded {
+            task_id: INITIAL_TASK_ID,
+            fact_seq: 1,
+        });
+        // Position 4: task-1 idle inference citing watermark 1.
+        world.log.push(SimEvent::TaskInferredIdle {
+            task_id: INITIAL_TASK_ID,
+            observed_seq: 1,
+            latest_fact_seq: 1,
+        });
+
+        assert_eq!(
+            violation_id(&world),
+            Some(InvariantId::AbsenceIsNotState),
+            "a leading task-2 TaskSuperseded must not hijack the initial \
+             task-1 window; the position-2 task-1 CommandFinished advances \
+             task 1's derived watermark to 2"
+        );
+        let detail = check_absence_is_not_state(&world).expect("absence violation");
+        assert!(
+            detail.contains("stale observed_seq=1") && detail.contains("watermark of 2"),
+            "task-1 idle citing watermark 1 must be rejected against the \
+             derived watermark 2 from the position-2 task-1 completion: {detail}"
+        );
+    }
+
+    /// R4 P1 (hijack via a leading task-owned completion): with the window
+    /// anchored at [`INITIAL_TASK_ID`] = 1, a position-1 `CommandFinished`
+    /// whose command row is owned by task 2 must not bootstrap
+    /// `active_task` to 2 (the old `active_task == 0` assignment). The
+    /// position-2 task-1 `CommandFinished` then advances the anchored
+    /// window's watermark to 2; the task-1 observation and idle inference at
+    /// positions 3/4 citing watermark 1 are stale and MUST fail
+    /// `AbsenceIsNotState`.
+    #[test]
+    fn leading_task_two_command_finished_cannot_hijack_initial_window() {
+        let mut world = WorldState::default();
+        // Position 1: a completion of a task-2-owned command before any
+        // task-1 fact — the event-derived bootstrap hijack.
+        world.commands.push(SimCommand {
+            id: 1,
+            task_id: 2,
+            kind: CommandKind::Start,
+            status: CommandStatus::Succeeded,
+        });
+        world.log.push(SimEvent::CommandFinished {
+            cmd_id: 1,
+            succeeded: true,
+        });
+        // Position 2: the genuine task-1 command completion advances the
+        // anchored task-1 window's carried watermark to 2.
+        world.commands.push(SimCommand {
+            id: 2,
+            task_id: INITIAL_TASK_ID,
+            kind: CommandKind::Stop,
+            status: CommandStatus::Succeeded,
+        });
+        world.log.push(SimEvent::CommandFinished {
+            cmd_id: 2,
+            succeeded: true,
+        });
+        world.task.task_id = INITIAL_TASK_ID;
+        // Positions 3/4: task-1 observation and idle inference both citing
+        // watermark 1.
+        world.log.push(SimEvent::ObservationRecorded {
+            task_id: INITIAL_TASK_ID,
+            fact_seq: 1,
+        });
+        world.log.push(SimEvent::TaskInferredIdle {
+            task_id: INITIAL_TASK_ID,
+            observed_seq: 1,
+            latest_fact_seq: 1,
+        });
+
+        assert_eq!(
+            violation_id(&world),
+            Some(InvariantId::AbsenceIsNotState),
+            "a leading task-2 CommandFinished must not hijack the initial \
+             task-1 window; the position-2 task-1 completion derives \
+             watermark 2"
+        );
+        let detail = check_absence_is_not_state(&world).expect("absence violation");
+        assert!(
+            detail.contains("stale observed_seq=1") && detail.contains("watermark of 2"),
+            "task-1 idle citing watermark 1 must be rejected against the \
+             derived watermark 2: {detail}"
         );
     }
 }
