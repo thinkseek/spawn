@@ -2821,25 +2821,34 @@ $$;
 revoke execute on function spawn_coord_handover_predecessor(bigint) from public;
 
 -- A source whose main is red on a check (docs/fleet-architecture.md §10.3,
--- "Main is red"): the fold of the integrator's `source.main_red` records
--- (keyed by source: a red on a later main moves `main` on, keeping `since_ms`)
--- less the `source.main_green` that ends it. While a source has a row and its
--- main is still `main`, the integrator starts no gate on it but one probe per
--- interval (`source.main_probe`). `event` is the first red record's id,
+-- "Main is red"; issue #373): the fold of the integrator's `source.main_red`
+-- records (keyed by source: a red on a later main moves `main` on, keeping
+-- `since_ms`) less the `source.main_green` that ends it. While a source has
+-- a row and its main is still `main`, the integrator judges task candidates
+-- under SPAWN_GATE_RED_UNSOLVED diff semantics: a candidate SHA the ledger
+-- has not probed on this red main starts immediately (the fresh-SHA bypass of
+-- the hourly interval), while a SHA already probed keeps the one-interval
+-- backoff (`source.main_probe`). `event` is the first red record's id,
 -- `since_ms` its time, `red_ms` the latest red record's, `probed_ms` the
--- latest probe's; `failures` the latest red record's shared failures and
--- `tasks` the tasks whose gates found it, in order.
+-- latest probe's; `probed_candidates` is the append-only ledger of candidate
+-- SHAs spent on this red main; `failures` the latest red record's shared
+-- failures and `tasks` the tasks whose gates found it, in order.
 create table if not exists mission_source_reds (
-    source    text   primary key,
-    event     bigint not null,
-    main      text   not null,
-    scenario  text   not null,
-    failures  jsonb  not null,
-    since_ms  bigint not null,
-    red_ms    bigint not null,
-    probed_ms bigint,
-    tasks     jsonb  not null default '[]'::jsonb
+    source             text   primary key,
+    event              bigint not null,
+    main               text   not null,
+    scenario           text   not null,
+    failures           jsonb  not null,
+    since_ms           bigint not null,
+    red_ms             bigint not null,
+    probed_ms          bigint,
+    probed_candidates  jsonb  not null default '[]'::jsonb,
+    tasks              jsonb  not null default '[]'::jsonb
 );
+-- Additive upgrade for databases created before the per-candidate ledger
+-- (the create above only adds the column to fresh schemas).
+alter table mission_source_reds
+    add column if not exists probed_candidates jsonb not null default '[]'::jsonb;
 
 -- What went wrong, in the record (docs/fleet-architecture.md, "Alerts";
 -- docs/storage.md, "Alerts"). One row per occurrence, keyed by the key its
@@ -3932,9 +3941,25 @@ begin
                failures = excluded.failures, red_ms = excluded.red_ms,
                tasks = mission_source_reds.tasks || excluded.tasks;
     when 'source.main_probe' then
-        -- A gate on the red main anyway, so a candidate that fixes it is
-        -- judged: the next probe is due an interval after this one.
-        update mission_source_reds set probed_ms = p_at where source = p_record ->> 'source';
+        -- A task candidate is judged while the source's main is red on the
+        -- check, under red-unsolved diff semantics (issue #373): the next
+        -- probe of the SAME candidate SHA is due an interval after this one.
+        -- A probe may name a fresh candidate SHA; append it to the ledger so
+        -- the fresh-SHA bypass fires exactly once per SHA on this red main and
+        -- the store's due guard accepts the immediate probe. Records without
+        -- a candidate (the legacy interval-only probe) leave the ledger alone.
+        update mission_source_reds r
+           set probed_ms = p_at,
+               probed_candidates = case
+                   when coalesce(p_record ->> 'candidate', '') = '' then r.probed_candidates
+                   -- Parenthesize the ->> operand: the generic `?` operator
+                   -- and `->>` share left-associative precedence, so without
+                   -- parens this parses as (ledger ? p_record) ->> 'candidate'
+                   -- and fails with "operator does not exist: jsonb ? jsonb".
+                   when r.probed_candidates ? (p_record ->> 'candidate') then r.probed_candidates
+                   else r.probed_candidates || jsonb_build_array(p_record ->> 'candidate')
+               end
+         where r.source = p_record ->> 'source';
     when 'source.main_green' then
         -- The red check passed on main's base (a probe's, or a later main's): green.
         delete from mission_source_reds where source = p_record ->> 'source';
@@ -8630,8 +8655,18 @@ begin
                -- recorded before a history rewrite is its new commit.
                and coalesce(spawn_commit_now(r.main), r.main)
                    = coalesce(spawn_commit_now(p_record ->> 'main'), p_record ->> 'main')
-               and spawn_now_ms() - greatest(r.red_ms, coalesce(r.probed_ms, r.red_ms))
-                   >= (p_record ->> 'probe_ms')::numeric) then
+               and (spawn_now_ms() - greatest(r.red_ms, coalesce(r.probed_ms, r.red_ms))
+                       >= (p_record ->> 'probe_ms')::numeric
+                    -- Issue #373: a candidate SHA this red main's ledger has
+                    -- never probed is due immediately, whatever the interval;
+                    -- the fold appends it, so the same SHA's next probe is
+                    -- back on the interval.
+                    or (coalesce(p_record ->> 'candidate', '') <> ''
+                        and not coalesce(r.probed_candidates, '[]'::jsonb)
+                                ? (p_record ->> 'candidate')))) then
+            -- Four closes here: the `?` operand paren, the `or (...)`
+            -- freshness group, the `and (...)` due-expression group, and
+            -- the outer `not exists (` subquery.
             raise exception 'no probe of % is due', p_record ->> 'source';
         end if;
     end if;

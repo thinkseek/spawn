@@ -719,6 +719,19 @@ expect "still red on the base before the candidate: main_red, no candidate judge
     "$(SPAWN_GATE_BASE_CHECK=check-red.sh; export SPAWN_GATE_BASE_CHECK; judge "$good" "" "$red_scenarios")" \
     'exit=6 {"host_fault":true,"scenario":"check-red.sh","on":"main","runs":"1, then 1 on the base, before the candidate"'
 refuse "the candidate was not built" "$(cat "$work/gate.out")" '| == candidate: build'
+# Issue #373 defense in depth: SPAWN_GATE_RED_UNSOLVED=1 together with
+# SPAWN_GATE_BASE_CHECK (the integrator's matching-main probe sets only
+# RED_UNSOLVED, but a drifted environment or node grant could carry both):
+# the base pre-check still sees the alike red, but must not exit 6 before
+# the candidate. The note is printed and the candidate is judged under
+# red-unsolved semantics: the red check's shared failures are the baseline,
+# so with no newly failing test the gate accepts.
+expect "BASE_CHECK together with RED_UNSOLVED does not abort at the base pre-check" \
+    "$(SPAWN_GATE_BASE_CHECK=check-red.sh SPAWN_GATE_RED_UNSOLVED=1; export SPAWN_GATE_BASE_CHECK SPAWN_GATE_RED_UNSOLVED; judge "$good" "" "$red_scenarios")" \
+    'exit=0 {"verdict":"accepted"'
+expect "the both-vars defense notes the red and continues" "$(cat "$work/gate.out")" \
+    'SPAWN_GATE_RED_UNSOLVED=1 is set with SPAWN_GATE_BASE_CHECK'
+expect "the candidate build ran under the defense" "$(cat "$work/gate.out")" '| == candidate: build'
 green_scenarios=$work/green
 cp -r "$scenarios" "$green_scenarios"
 printf '#!/bin/sh\nexit 0\n' >"$green_scenarios/check-tests.sh"
