@@ -96,7 +96,7 @@ const RESTART_REASON_BYTES: usize = 2000;
 /// `model_label` (`preset_engine`, `preset_model_label`); a contracted task
 /// its latest contract (`contract`, a [`crate::HeldContract`]); a task
 /// delivered to a node its agent job (`remote_job`), and a task reassigned
-/// from one says so (`reassign_from_remote`).
+/// from one that job (`reassign_from_job`).
 pub(crate) const DELIVERY_TASKS: &str = r"
 select coalesce(jsonb_agg(row_to_json(t) order by t.id), '[]'::jsonb)
 from (
@@ -140,16 +140,18 @@ from (
                and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
              order by e.id desc limit 1)
          end as remote_job,
-         -- A reassigned task whose predecessor's latest delivery went to a
-         -- node (AR-5C, inlined as `remote_job`): no session here ran it,
-         -- so nothing here is waited for before the replacement goes.
-         k.reassign_of is not null
-           and (select e.kind -> 'detail' -> 'record' ->> 'remote_job'
-                  from spawn_events e
-                 where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-                   and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
-                   and e.kind -> 'detail' -> 'record' ->> 'id' = k.reassign_of::text
-                 order by e.id desc limit 1) is not null as reassign_from_remote,
+         -- A reassigned task's predecessor's agent job, when that task's
+         -- latest delivery went to a node (AR-5C, inlined as `remote_job`):
+         -- no session here ran it, so nothing here is waited for before the
+         -- replacement goes.
+         case when k.reassign_of is not null then
+           (select e.kind -> 'detail' -> 'record' ->> 'remote_job'
+              from spawn_events e
+             where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+               and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+               and e.kind -> 'detail' -> 'record' ->> 'id' = k.reassign_of::text
+             order by e.id desc limit 1)
+         end as reassign_from_job,
          case when k.reissue_of is not null then
            (select e.kind -> 'detail' -> 'record' -> 'attempts' from spawn_events e
              where e.session_id = 'session_control' and e.event_name = 'control.recorded'

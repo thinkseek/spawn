@@ -70,22 +70,44 @@ pub(crate) fn push_branch(mirror: &Path, source: &str, branch: &str) -> Pushed {
 /// The longest a node's returned head is pushed for (AR-5C collection,
 /// [`push_commit_bounded`]): past it the push and everything it started are
 /// killed, and its outcome is read from the source's branch.
-pub(crate) const REMOTE_RETURN_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const REMOTE_RETURN_PUSH_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// The longest a bounded command's output is read for once the command
+/// ended or was killed ([`output_within`]): a process that left its group
+/// (a detached helper) may hold its pipes open, and is never waited for.
+const PIPE_DRAIN: Duration = Duration::from_secs(5);
+
+/// How long a collector's reservation of a publication holds every other
+/// collector off (AR-5C, `spawn_remote_return_locks`): the push's bound, its
+/// pipes' drain and a margin of a minute past both.
+pub(crate) const REMOTE_RETURN_HOLD: Duration = Duration::from_mins(2);
+
+const _: () = assert!(
+    REMOTE_RETURN_HOLD.as_secs()
+        >= REMOTE_RETURN_PUSH_TIMEOUT.as_secs() + PIPE_DRAIN.as_secs() + 30
+);
+
+/// A bounded push that ran past its time ([`push_commit_bounded`]): it and
+/// everything it started on this host were killed and reaped, but a source
+/// elsewhere (ssh, https) may still take what it was sent, so only the
+/// source's branch tells whether it landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimedOut(pub(crate) String);
 
 /// Push `commit` (a full id the mirror holds) from `mirror` to the source's
 /// `spawn/<branch>`, without force, within `timeout`: [`Pushed::Rejected`]
 /// when the branch is not an ancestor of it (AR-5C: a node's returned work
 /// on a branch that moved meanwhile). Past `timeout` git and everything it
 /// started (its process group: a local `receive-pack`, a hook, a transport
-/// helper) are killed and reaped before [`Pushed::Failed`] says so, so
-/// nothing of the push runs on once this returns.
+/// helper) are killed and reaped before [`TimedOut`] says so, so nothing of
+/// the push runs on here once this returns.
 pub(crate) fn push_commit_bounded(
     mirror: &Path,
     source: &str,
     commit: &str,
     branch: &str,
     timeout: Duration,
-) -> Pushed {
+) -> Result<Pushed, TimedOut> {
     let refspec = format!("{commit}:{}", pushed_ref(branch));
     push_refspec_within(mirror, source, &refspec, Some(timeout))
 }
@@ -102,20 +124,21 @@ pub(crate) fn push_ref(mirror: &Path, source: &str, local_ref: &str, remote_ref:
 
 fn push_refspec(mirror: &Path, source: &str, refspec: &str) -> Pushed {
     push_refspec_within(mirror, source, refspec, None)
+        .unwrap_or_else(|TimedOut(why)| Pushed::Failed(why))
 }
 
 /// `git push` of `refspec` from `mirror` to `source`, for at most
-/// `timeout` when one is given ([`output_within`]).
+/// `timeout` when one is given ([`output_within`]): [`TimedOut`] past it.
 fn push_refspec_within(
     mirror: &Path,
     source: &str,
     refspec: &str,
     timeout: Option<Duration>,
-) -> Pushed {
+) -> Result<Pushed, TimedOut> {
     // Not a source git may be given: no push can ever succeed, so it is not
     // retried.
     if let Err(error) = crate::sources::MissionSource::parse(source) {
-        return Pushed::Rejected(error);
+        return Ok(Pushed::Rejected(error));
     }
     let mut command = crate::sources::controller_git();
     command
@@ -123,15 +146,21 @@ fn push_refspec_within(
         .arg(mirror)
         .args(["push", "--porcelain", "--", source, refspec]);
     let output = match timeout {
-        Some(timeout) => output_within(command, timeout),
+        Some(timeout) => output_within(command, timeout, PIPE_DRAIN),
         None => command
             .output()
-            .map_err(|error| format!("run git: {error}")),
+            .map_err(|error| Unfinished::NotRun(format!("run git: {error}"))),
     };
     let output = match output {
         Ok(output) => output,
-        Err(why) => return Pushed::Failed(why),
+        Err(Unfinished::NotRun(why)) => return Ok(Pushed::Failed(why)),
+        Err(Unfinished::TimedOut(why)) => return Err(TimedOut(why)),
     };
+    Ok(porcelain(&output))
+}
+
+/// What an ended `git push --porcelain` (its `output`) did.
+fn porcelain(output: &Output) -> Pushed {
     if output.status.success() {
         return Pushed::Done;
     }
@@ -155,54 +184,112 @@ fn push_refspec_within(
     Pushed::Failed(stderr)
 }
 
+/// Why a bounded command gave no output ([`output_within`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unfinished {
+    /// It could not be started or waited for.
+    NotRun(String),
+    /// It ran past its time and was killed with its process group.
+    TimedOut(String),
+}
+
 /// `command`'s output, run in a process group of its own for at most
 /// `timeout`: past it the whole group is killed and the child reaped before
-/// why is returned. The group is killed however the command ends, so
-/// nothing it started outlives it. Its stdout and stderr are read on
-/// threads of their own, so a full pipe never stalls it.
-fn output_within(mut command: Command, timeout: Duration) -> Result<Output, String> {
+/// [`Unfinished::TimedOut`] says so. The group is killed however the
+/// command ends, so nothing it started in it outlives it. The child is
+/// watched without being reaped (`waitid` with `WNOWAIT`) until its group
+/// is killed: its pid, and so its group's id, stays its own meanwhile, so
+/// the kill never reaches a process that took the id over. Its stdout and
+/// stderr are read on threads of their own, so a full pipe never stalls
+/// it, and for at most `drain` once it ended ([`gather`]): a process that
+/// left the group may hold them open.
+fn output_within(
+    mut command: Command,
+    timeout: Duration,
+    drain: Duration,
+) -> Result<Output, Unfinished> {
+    use rustix::process::{WaitId, WaitIdOptions};
     use std::os::unix::process::CommandExt as _;
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
-        .map_err(|error| format!("run git: {error}"))?;
+        .map_err(|error| Unfinished::NotRun(format!("run git: {error}")))?;
     let group = rustix::process::Pid::from_child(&child);
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    let (sender, pipes) = std::sync::mpsc::channel();
+    read_pipe(child.stdout.take(), Stream::Stdout, sender.clone());
+    read_pipe(child.stderr.take(), Stream::Stderr, sender);
     let deadline = Instant::now() + timeout;
-    let ended = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
+    let watch = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    let stopped = loop {
+        match rustix::process::waitid(WaitId::Pid(group), watch) {
+            Ok(Some(_)) => break None,
             Ok(None) if Instant::now() >= deadline => {
-                break Err(format!("push timed out after {} s", timeout.as_secs()));
+                let why = format!("push timed out after {} s", timeout.as_secs());
+                break Some(Unfinished::TimedOut(why));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(error) => break Err(format!("wait for git: {error}")),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => break Some(Unfinished::NotRun(format!("wait for git: {error}"))),
         }
     };
     let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     let _ = child.kill();
-    let _ = child.wait();
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    let status = child.wait();
+    let (stdout, stderr) = gather(&pipes, Instant::now() + drain);
+    if let Some(stopped) = stopped {
+        return Err(stopped);
+    }
+    let status = status.map_err(|error| Unfinished::NotRun(format!("wait for git: {error}")))?;
     Ok(Output {
-        status: ended?,
+        status,
         stdout,
         stderr,
     })
 }
 
-/// Everything `pipe` gives until it closes, read on a thread of its own.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+/// Which of a command's pipes [`read_pipe`] read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// Everything `pipe` gives until it closes, read on a thread of its own and
+/// sent as `stream`'s once it closed.
+fn read_pipe(
+    pipe: Option<impl Read + Send + 'static>,
+    stream: Stream,
+    sender: std::sync::mpsc::Sender<(Stream, Vec<u8>)>,
+) {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
             let _ = pipe.read_to_end(&mut bytes);
         }
-        bytes
-    })
+        let _ = sender.send((stream, bytes));
+    });
+}
+
+/// The stdout and stderr [`read_pipe`] sends on `pipes`, each as much as
+/// came before `deadline`: a pipe still open then (a process that left the
+/// command's group holds it) is given up as empty, its thread left to end
+/// whenever the pipe closes.
+fn gather(
+    pipes: &std::sync::mpsc::Receiver<(Stream, Vec<u8>)>,
+    deadline: Instant,
+) -> (Vec<u8>, Vec<u8>) {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match pipes.recv_timeout(left) {
+            Ok((Stream::Stdout, bytes)) => stdout = bytes,
+            Ok((Stream::Stderr, bytes)) => stderr = bytes,
+            Err(_) => break,
+        }
+    }
+    (stdout, stderr)
 }
 
 type PushFn = dyn Fn(&Path, &str, &str) -> Pushed + Send + Sync;
@@ -829,7 +916,7 @@ mod tests {
         let pushed =
             super::push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(1));
         assert!(
-            matches!(&pushed, Pushed::Failed(why) if why.contains("timed out")),
+            matches!(&pushed, Err(super::TimedOut(why)) if why.contains("timed out")),
             "{pushed:?}"
         );
         assert!(
@@ -844,8 +931,54 @@ mod tests {
         std::fs::remove_file(&hook).expect("the hook goes");
         let pushed =
             super::push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(30));
-        assert_eq!(pushed, Pushed::Done);
+        assert_eq!(pushed, Ok(Pushed::Done));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command's pipe held open past its end (by a process that left
+    /// its group) is read for at most the drain bound: a pipe that closed
+    /// is read whole, one still open is given up, and nothing waits for it.
+    #[test]
+    fn a_pipe_held_open_past_its_command_is_read_for_at_most_its_bound() {
+        use std::io::Write as _;
+        let (held, _held_open) = std::io::pipe().expect("a pipe");
+        let (closed, mut writer) = std::io::pipe().expect("a pipe");
+        writer.write_all(b"said").expect("written");
+        drop(writer);
+        let (sender, pipes) = std::sync::mpsc::channel();
+        super::read_pipe(Some(closed), super::Stream::Stderr, sender.clone());
+        super::read_pipe(Some(held), super::Stream::Stdout, sender);
+        let started = Instant::now();
+        let (stdout, stderr) = super::gather(&pipes, started + Duration::from_millis(300));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(stderr, b"said");
+        assert!(stdout.is_empty(), "{stdout:?}");
+    }
+
+    /// A bounded command whose helper left its process group and holds its
+    /// stdout open ends at its own exit, its output read for at most the
+    /// drain bound, never until the helper ends.
+    #[test]
+    fn a_bounded_command_ends_though_a_detached_helper_holds_its_pipe() {
+        let mut command = std::process::Command::new("perl");
+        command.args([
+            "-e",
+            "if (fork) { print \"done\\n\"; exit 0 } setpgrp(0, 0); sleep 5",
+        ]);
+        let started = Instant::now();
+        let output =
+            super::output_within(command, Duration::from_secs(10), Duration::from_millis(300))
+                .expect("ended");
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

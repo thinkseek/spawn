@@ -1489,6 +1489,186 @@ fn a_completed_job_whose_result_is_gone_is_the_nodes_fault() {
     assert_eq!(world.collect(), [], "judged once");
 }
 
+/// A collector that reserved a publication and stopped: another process
+/// than this one ([`return_writer`]), held the ledger's least.
+fn crashed_writer() -> ReturnWriter {
+    ReturnWriter {
+        writer: "spawn-integrate pid 1".to_string(),
+        fence: "fence-of-a-crashed-collector".to_string(),
+        hold: Duration::from_secs(90),
+    }
+}
+
+/// The world's task's publication hold run past its deadline.
+fn expire_publication(world: &World) {
+    world
+        .admin()
+        .execute(
+            "update spawn_remote_return_locks set deadline_ms = spawn_now_ms() - 1
+              where task_id = $1",
+            &[&world.task],
+        )
+        .expect("expired");
+}
+
+/// The world's task's publication reservations.
+fn reservations(world: &World) -> i64 {
+    world
+        .admin()
+        .query_one("select count(*) from spawn_remote_return_locks", &[])
+        .expect("the reservations")
+        .get(0)
+}
+
+/// A completed job whose result went missing after a crashed pass pushed
+/// its head is settled by the branch before it is judged: while the crashed
+/// collector's hold is live it waits; past it, the branch holding the head
+/// records the return (its report lost with the result) and the run is
+/// judged valid, never the node's fault. A branch without the head
+/// releases the reservation, and the run is the node's fault as before.
+#[test]
+fn a_missing_result_whose_push_landed_is_recorded_not_faulted() {
+    for landed in [true, false] {
+        let world = World::new(
+            if landed {
+                "lost_landed"
+            } else {
+                "lost_unlanded"
+            },
+            "Fix the parser.",
+        );
+        let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
+        let (meta, log) = meta(
+            &job,
+            epoch,
+            Some(agent_return(&base, &head, &bundle, "done")),
+        );
+        world.finish(&meta, &log, &bundle);
+        assert_eq!(
+            world
+                .store
+                .remote_return_reserve(world.task, &job, epoch, &head, &crashed_writer())
+                .expect("reserved"),
+            Reservation::Reserved
+        );
+        if landed {
+            let work = world
+                .dir
+                .0
+                .join(format!("node-work-{}", world.clones.get()));
+            let work = work.to_string_lossy().to_string();
+            let branch = format!("{head}:refs/heads/spawn/{}", world.facts().agent_id);
+            git(&["-C", &work, "push", "-q", &world.source, &branch]);
+        }
+        std::fs::remove_dir_all(world.result_dir(&job, meta.lease_epoch)).expect("lost");
+        let collected = world.collect();
+        let [(_, Collected::Later(why))] = collected.as_slice() else {
+            panic!("{collected:?}");
+        };
+        assert!(why.contains("another collector"), "{why}");
+        assert_eq!(
+            world.job(&job).state(),
+            RemoteJobState::Completed,
+            "not judged"
+        );
+        expire_publication(&world);
+        let collected = world.collect();
+        if landed {
+            assert_eq!(
+                collected,
+                [(
+                    job.clone(),
+                    Collected::Reported {
+                        task: world.task,
+                        head: head.clone()
+                    }
+                )]
+            );
+            assert_eq!(world.records("task.reported").len(), 1);
+            assert_eq!(world.checkpoints().len(), 1);
+        } else {
+            let [(_, Collected::Faulted { failure, .. })] = collected.as_slice() else {
+                panic!("{collected:?}");
+            };
+            assert_eq!(failure.evidence, "unreadable_result");
+            assert!(world.records("task.reported").is_empty());
+        }
+        assert_eq!(reservations(&world), 0, "settled");
+    }
+}
+
+/// A reservation left for a task that moved on meanwhile (a refold, a
+/// writer that never asked) holds the job's judgement off while its
+/// collector's hold is live; past it, the reservation is dropped and the
+/// run judged valid with nothing reported.
+#[test]
+fn a_reservation_of_a_task_moved_on_is_dropped_once_its_hold_ends() {
+    let world = World::new("moved_on_reserved", "Fix the parser.");
+    let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
+    world.finish(&meta, &log, &bundle);
+    assert_eq!(
+        world
+            .store
+            .remote_return_reserve(world.task, &job, epoch, &head, &crashed_writer())
+            .expect("reserved"),
+        Reservation::Reserved
+    );
+    world
+        .admin()
+        .execute(
+            "update mission_tasks set state = 'cancelled' where id = $1",
+            &[&world.task],
+        )
+        .expect("moved on");
+    let collected = world.collect();
+    let [(_, Collected::Later(why))] = collected.as_slice() else {
+        panic!("{collected:?}");
+    };
+    assert!(why.contains("another collector"), "{why}");
+    assert_eq!(reservations(&world), 1, "kept while held");
+    expire_publication(&world);
+    let collected = world.collect();
+    let [(_, Collected::Unclaimed(why))] = collected.as_slice() else {
+        panic!("{collected:?}");
+    };
+    assert!(why.contains("no longer waits"), "{why}");
+    assert_eq!(reservations(&world), 0, "dropped");
+    assert!(world.records("task.reported").is_empty());
+}
+
+/// What a publication whose push did not land comes to by the branch: a
+/// branch holding the head records it; one without it releases the
+/// reservation when the push is known dead, and keeps it when a push to a
+/// source elsewhere ran past its time; an unread branch keeps it. Only a
+/// source on this host is pushed by a process the kill reaches.
+#[test]
+fn a_timed_out_push_elsewhere_stays_unresolved_until_its_branch_tells() {
+    let unread = Err("unreachable".to_string());
+    for (elsewhere, holds, then) in [
+        (false, Ok(true), Afterwards::Record),
+        (true, Ok(true), Afterwards::Record),
+        (false, Ok(false), Afterwards::Release),
+        (true, Ok(false), Afterwards::Keep),
+        (false, unread.clone(), Afterwards::Keep),
+        (true, unread, Afterwards::Keep),
+    ] {
+        assert_eq!(afterwards(elsewhere, &holds), then, "{elsewhere} {holds:?}");
+    }
+    for (source, elsewhere) in [
+        ("/srv/git/spawn.git", false),
+        ("ssh://git@example.com/spawn.git", true),
+        ("https://example.com/spawn.git", true),
+        ("git@example.com:spawn.git", true),
+    ] {
+        assert_eq!(may_land_after_timeout(source), elsewhere, "{source}");
+    }
+}
+
 /// Whether the agent's branch holds a returned head: a branch the source
 /// does not have holds nothing; one at or past the head holds it; a source
 /// that cannot be read is an error (the push tried again on a later pass),
@@ -1623,6 +1803,49 @@ fn a_revisions_prompt_carries_its_review_within_the_bound() {
     assert!(prompt(&full).is_ok(), "the brief alone fits");
     let refused = task_prompt(7, &facts(&full, Some("tabs"))).expect_err("past 6 KiB");
     assert!(refused.contains("6144"), "{refused}");
+}
+
+/// A long review (a gate's traceback) never keeps a task sent back from a
+/// node: the brief whole, the note cut in its middle on character
+/// boundaries to the prompt's bound, its first diagnosis and its last
+/// summary kept around the cut's marker. A brief too long by itself still
+/// fails.
+#[test]
+fn a_long_review_is_cut_in_its_middle_to_the_prompts_bound() {
+    let facts = |brief: &str, note: &str| TaskFacts {
+        id: 7,
+        mission_id: 3,
+        state: "revise".to_string(),
+        revisions: 1,
+        review_note: Some(note.to_string()),
+        brief: brief.to_string(),
+        agent_id: "agent_worker_w_7".to_string(),
+        session_id: "session_worker_w_7".to_string(),
+        source: None,
+        remote_job: None,
+        contracted: false,
+    };
+    let brief = "b".repeat(2500);
+    let note = format!(
+        "first diagnosis: parser rejects tabs\n{}\nsummary: 3 failed, 41 passed",
+        "\u{20ac}\u{e9}".repeat(1000)
+    );
+    assert!(note.len() > 5000, "{}", note.len());
+    let composed = task_prompt(7, &facts(&brief, &note)).expect("within the bound");
+    assert!(composed.len() <= MAX_PROMPT_BYTES, "{}", composed.len());
+    assert!(std::str::from_utf8(composed.as_bytes()).is_ok());
+    assert!(composed.starts_with(&brief), "the brief whole");
+    assert!(composed.contains("first diagnosis: parser rejects tabs"));
+    assert!(composed.contains(NOTE_CUT));
+    assert!(composed.contains("summary: 3 failed, 41 passed"));
+    assert!(composed.ends_with(PROMPT_FOOTER));
+    for room in (NOTE_CUT.len()..NOTE_CUT.len() + 12).chain([0, 1, 4999]) {
+        let cut = bounded_note(&note, room);
+        assert!(cut.len() <= room, "{room}: {}", cut.len());
+    }
+    let refused = task_prompt(7, &facts(&"b".repeat(MAX_PROMPT_BYTES), &note))
+        .expect_err("a brief past the bound");
+    assert!(refused.contains("shorten the brief"), "{refused}");
 }
 
 /// A shared results spool that cannot be read (its mount gone) holds up
@@ -1903,6 +2126,7 @@ fn only_words_about_the_bundles_data_are_a_bundle_defect() {
         "git --git-dir: fatal: bad object 0c18\nerror: /r/b.bundle did not send all necessary objects",
         "git --git-dir: error: Unknown Capability 'object-format=sha512'",
         "git --git-dir: error: unrecognized bundle hash algorithm: sha512",
+        "git --git-dir: fatal: pack version 3 unsupported\nerror: index-pack died",
     ] {
         assert!(is_bundle_defect(defect), "{defect}");
     }
@@ -1916,6 +2140,8 @@ fn only_words_about_the_bundles_data_are_a_bundle_defect() {
         "git --git-dir: fatal: write error: No space left on device\nerror: index-pack died",
         "git --git-dir: fatal: early EOF\nfatal: Too many open files",
         "git --git-dir: fatal: index-pack failed",
+        "git --git-dir: error: invalid key: pack version.invalid\nfatal: unable to parse command-line config",
+        "git --git-dir: fatal: bad config: pack version unsupported\nerror: invalid key: x",
         "",
     ] {
         assert!(!is_bundle_defect(host), "{host}");
@@ -2029,11 +2255,12 @@ fn a_new_tasks_base_is_its_agents_unmerged_branch_or_main() {
 }
 
 /// A pass that reserved a publication and stopped once its push landed (a
-/// crash) is finished by the next: a cancel waits meanwhile (55000), the
-/// same publication reserves again, and a push that fails then (here from
-/// a mirror without the head) is judged by the branch, which holds the
-/// head: the return and its report are recorded and the reservation
-/// released, so the task may be cancelled again.
+/// crash, another process) is finished by a later one: a cancel waits
+/// meanwhile (55000), and so does this collector while the crashed one's
+/// hold is live; past it, the publication is taken over, and a push that
+/// fails then (here from a mirror without the head) is judged by the
+/// branch, which holds the head: the return and its report are recorded
+/// and the reservation released, so the task may be cancelled again.
 #[test]
 fn a_publication_whose_push_landed_before_a_crash_is_recorded_on_the_next_pass() {
     let world = World::new("publish_crash", "Fix the parser.");
@@ -2043,11 +2270,12 @@ fn a_publication_whose_push_landed_before_a_crash_is_recorded_on_the_next_pass()
     world.finish(&meta, &log, &bundle);
     let completed = world.completed().into_iter().next().expect("the job");
     let facts = world.facts();
-    assert!(
+    assert_eq!(
         world
             .store
-            .remote_return_reserve(world.task, &job, epoch, &head)
-            .expect("reserved")
+            .remote_return_reserve(world.task, &job, epoch, &head, &crashed_writer())
+            .expect("reserved"),
+        Reservation::Reserved
     );
     let work = world
         .dir
@@ -2065,15 +2293,24 @@ fn a_publication_whose_push_landed_before_a_crash_is_recorded_on_the_next_pass()
     let empty = world.dir.0.join("empty.git");
     let empty_dir = empty.to_string_lossy().to_string();
     git(&["init", "-q", "--bare", &empty_dir]);
-    let published = publish(
-        &world.store,
-        &empty,
-        &world.source,
-        &completed,
-        &facts,
-        &returned,
-        None,
+    let publish_now = || {
+        publish(
+            &world.store,
+            &empty,
+            &world.source,
+            &completed,
+            &facts,
+            &returned,
+            None,
+        )
+    };
+    let held = publish_now();
+    assert!(
+        matches!(&held, Err(Stop::Later(why)) if why.contains("another collector")),
+        "{held:?}"
     );
+    expire_publication(&world);
+    let published = publish_now();
     assert!(matches!(published, Ok(Some(Ok(true)))), "{published:?}");
     assert_eq!(world.records("task.reported").len(), 1);
     assert_eq!(world.checkpoints().len(), 1);

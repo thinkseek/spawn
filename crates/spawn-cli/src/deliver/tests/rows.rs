@@ -20,7 +20,7 @@ fn delivery_row(fields: &serde_json::Value) -> TaskRow {
                          "reassigned_to_session": null, "restart": null,
                          "reissued_attempts": null, "mission_text": "m", "gated": false,
                          "mission_state": "open", "mission_halted": false,
-                         "charter": null, "resident": null, "reassign_from_remote": false});
+                         "charter": null, "resident": null, "reassign_from_job": null});
     for (key, value) in fields.as_object().expect("fields") {
         row[key] = value.clone();
     }
@@ -40,7 +40,7 @@ fn a_task_reassigned_from_a_node_waits_for_no_worker_here() {
     assert!(reassign_held(&here, &facts), "held by the worker here");
     let from_node = delivery_row(&json!({"reassign_of": 7,
                                         "reassign_from_session": "session_worker_task_7",
-                                        "reassign_from_remote": true}));
+                                        "reassign_from_job": "agent-0123456789ab-k3x9q2ma"}));
     assert!(!reassign_held(&from_node, &facts), "held by nothing");
 }
 

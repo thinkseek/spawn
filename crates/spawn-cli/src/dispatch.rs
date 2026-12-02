@@ -3407,6 +3407,34 @@ mod tests {
         }
     }
 
+    /// AR-5C: a pause's Stop that failed is retried under a key that keeps
+    /// the pause's prefix (`pause-stop-<execution>-retry-<n>`), so a
+    /// session serving a node, which takes no pause's Stop
+    /// (`spawn_session_local_submit`), takes none of its retries either.
+    #[test]
+    fn a_pauses_failed_stop_is_retried_as_a_pauses() {
+        let mut facts = worker(judged(SemanticState::Waiting, 0.9));
+        facts.evidence_seq = Some(12);
+        facts.stops.push(failed_stop(
+            40,
+            "spawn-dispatch",
+            "pause-1-50-exec_5",
+            NOW - 30_000,
+        ));
+        let plan = decide(&[facts.clone()], false, NOW + 30_000, "spawn");
+        assert_eq!(plan.orders.len(), 1, "{:?}", plan.orders);
+        assert_eq!(plan.orders[0].key, "pause-stop-exec_5-retry-1");
+        assert_eq!(plan.orders[0].action, CommandAction::Stop);
+        facts.stops.push(failed_stop(
+            41,
+            "spawn-dispatch",
+            "pause-stop-exec_5-retry-1",
+            NOW + 31_000,
+        ));
+        let plan = decide(&[facts], false, NOW + 31_000 + 3_600_000, "spawn");
+        assert_eq!(plan.orders[0].key, "pause-stop-exec_5-retry-2");
+    }
+
     /// Audit #3: a Stop that failed leaves the worker running; whoever sent
     /// it (the integrator's budget abort, a person, the dispatcher retiring
     /// a closed task's worker), the dispatcher sends it again under a key of
