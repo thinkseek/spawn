@@ -588,13 +588,16 @@
       "parent": "domain-workspace-foundation",
       "summary": "Repository-wide bilingual READMEs and cross-cutting system architecture and design specifications.",
       "files": [
+        ".github/workflows/docs-check.yml",
         "README.md",
         "README.zh-CN.md",
         "docs/api.md",
         "docs/architecture.md",
         "docs/config.md",
         "docs/design.md",
-        "docs/glossary.md"
+        "docs/glossary.md",
+        "scripts/check-docs.py",
+        "scripts/test-check-docs.sh"
       ],
       "relations": [
         {
@@ -2262,6 +2265,8 @@
       "parent": "domain-missions-fleet",
       "summary": "Autonomous `spawn integrate` loop, host-slot & remote gate runner, CAS main landing, gate policy/scenario harnesses, move-check verifier, and timing shims.",
       "files": [
+        ".github/workflows/docs-check.yml",
+        ".github/workflows/lint.yml",
         "crates/spawn-cli/src/gate/bounded.rs",
         "crates/spawn-cli/src/gate/control.rs",
         "crates/spawn-cli/src/gate/cpu.rs",

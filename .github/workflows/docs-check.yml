@@ -1,0 +1,60 @@
+name: Docs Check
+
+# Documentation consistency gates: Markdown links/anchors (including CJK
+# slugs and explicit {#id} anchors), EN/ZH heading parity, embedded
+# SHA-256 manifests, and registry.json structural validity — plus the Rust
+# contract tests that pin the feature registry and docs API contracts.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-consistency:
+    name: check-docs.py and fixture test suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Python 3 standard library only; `python3 -I` runs in isolated mode
+      # (no user site-packages, no PYTHON* env leakage).
+      - name: Verify docs links, anchors, checksums and registry
+        run: python3 -I scripts/check-docs.py
+
+      - name: Run check-docs fixture tests (every rule, happy + failure paths)
+        run: bash scripts/test-check-docs.sh
+
+  docs-code-contracts:
+    name: Feature-map and docs API Rust contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: spawn-core feature coverage and IPC manifest tests
+        run: >-
+          cargo test --locked -p spawn-core
+          --test feature_coverage
+          --test spawn_ipc_v1
+
+      - name: spawn-cli docs/registry contract tests
+        run: >-
+          cargo test --locked -p spawn-cli --bin spawn --
+          routes_match_docs_api_md
+          docs_architecture_md_names_every_workspace_crate_and_no_stale_claim
+          built_in_seed_covers_every_feature_in_repository_registry
