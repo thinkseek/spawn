@@ -1002,9 +1002,16 @@ enum FrameError {
     /// that overflows the platform `usize`.
     BadRequest,
     /// An all-digits `Content-Length` overflows u128 or exceeds
-    /// [`MAX_RELAY_CONTENT_LENGTH`].
-    ContentTooLarge,
+    /// [`MAX_RELAY_CONTENT_LENGTH`]. `is_head` records whether the rejected
+    /// request method was HEAD: RFC 9110 requires a HEAD response to carry
+    /// the same headers as the equivalent GET but NO message body, so the
+    /// raw 413 head declares the 44-byte JSON length and omits the body.
+    ContentTooLarge { is_head: bool },
 }
+
+/// The 44-byte JSON body of the raw 413 refusal (kept as a constant so the
+/// `Content-Length` header and the emitted body can never drift).
+const CONTENT_TOO_LARGE_BODY: &[u8] = b"{\"error\":\"request content length too large\"}";
 
 impl FrameError {
     /// The exact raw refusal bytes written straight to the real client. The
@@ -1023,14 +1030,18 @@ impl FrameError {
                   Content-Length: 0\r\n\
                   Connection: close\r\n\r\n"
                 .to_vec(),
-            FrameError::ContentTooLarge => {
-                let body = b"{\"error\":\"request content length too large\"}";
+            FrameError::ContentTooLarge { is_head } => {
+                let body = CONTENT_TOO_LARGE_BODY;
                 let mut raw = Vec::with_capacity(160 + body.len());
                 raw.extend_from_slice(b"HTTP/1.1 413 Payload Too Large\r\n");
                 raw.extend_from_slice(b"Content-Type: application/json; charset=utf-8\r\n");
                 raw.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
                 raw.extend_from_slice(b"Connection: close\r\n\r\n");
-                raw.extend_from_slice(body);
+                // P2-4: a HEAD request gets the identical head with the exact
+                // entity length but zero body bytes (RFC 9110 §9.3.2).
+                if !*is_head {
+                    raw.extend_from_slice(body);
+                }
                 raw
             }
         }
@@ -1047,8 +1058,13 @@ struct PendingReject {
 }
 
 /// Routing facts parsed from one request header block, mirroring tiny_http
-/// 0.12's `new_request` decisions (request.rs:143-227) together with the relay's
-/// stricter smuggle/cap checks.
+/// 0.12's `new_request` decisions (request.rs:143-227) together with the
+/// relay's stricter smuggle/cap checks.
+// The four bools are independent header predicates, each pinned to a specific
+// tiny_http decision or R6 contract (TE selection, upgrade reader, HEAD 413
+// body suppression, close latch); collapsing them into enums would hide the
+// one-to-one parity mapping the R6 tests table-drive.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default)]
 struct HeaderRouting {
     /// Any `Transfer-Encoding` header was present; tiny_http then applies the
@@ -1059,6 +1075,18 @@ struct HeaderRouting {
     first_connection_upgrade: bool,
     /// The first all-digits `Content-Length` value within the relay cap.
     first_cl: Option<u64>,
+    /// P2-4: the request line's first space-delimited method token (after
+    /// skipping leading ASCII spaces) is exactly `HEAD`. Suppresses the
+    /// body of a raw 413 while keeping the declared `Content-Length`.
+    is_head: bool,
+    /// P1-4: tiny_http 0.12 `ClientConnection::next` would set
+    /// `no_more_requests` after this request (client.rs:246-262): the first
+    /// `Connection` value contains `close` or `upgrade`, or the request is
+    /// HTTP/1.0 without `keep-alive` in that first value (a missing
+    /// Connection header on HTTP/1.0 also closes). The relay uses this to
+    /// decide whether a framing error after forwarded bytes parks a reject
+    /// or simply ends the client direction.
+    connection_close: bool,
 }
 
 /// Trim ASCII OWS (space / horizontal tab) and CR/LF around a header field or
@@ -1072,6 +1100,71 @@ fn trim_ascii_ows(bytes: &[u8]) -> &[u8] {
         .rposition(|b| !is_ws(*b))
         .map_or(start, |i| i + 1);
     &bytes[start..end]
+}
+
+/// Trim only ASCII space / horizontal tab (the OWS allowed inside an
+/// otherwise strict header line after the R6 control-byte scan).
+fn trim_sp_ht(bytes: &[u8]) -> &[u8] {
+    let is_ows = |b: u8| matches!(b, b' ' | b'\t');
+    let start = bytes
+        .iter()
+        .position(|b| !is_ows(*b))
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !is_ows(*b))
+        .map_or(start, |i| i + 1);
+    &bytes[start..end]
+}
+
+/// Substring test over byte slices (no allocation; needles are short ASCII
+/// tokens such as `upgrade` / `close` / `keep-alive`).
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Classify the request line for the two routing hints the relay needs.
+///
+/// `is_head` follows the R6 work order: skip leading ASCII spaces and
+/// compare the first space-delimited token exactly to `HEAD` (HTTP methods
+/// are case-sensitive in tiny_http's `Method::from_str`). `http10` mirrors
+/// `parse_request_line`'s literal `split(' ')` third token
+/// (client.rs:284-294) compared to `HTTP/1.0`. The request line is NOT
+/// control-scanned here (Fix A leniency for the hostile-legacy test), so a
+/// bare CR/LF inside the target does not disturb these token positions.
+fn classify_request_line(line: &[u8]) -> (bool, bool) {
+    let leading_spaces = line.iter().position(|b| *b != b' ').unwrap_or(line.len());
+    let method_token = line[leading_spaces..]
+        .split(|b| *b == b' ')
+        .next()
+        .unwrap_or(&[]);
+    let is_head = method_token == b"HEAD";
+    let http10 = line
+        .split(|b| *b == b' ')
+        .nth(2)
+        .is_some_and(|token| token == b"HTTP/1.0");
+    (is_head, http10)
+}
+
+/// Mirror tiny_http 0.12's `ClientConnection::next` connection-close decision
+/// (client.rs:246-262) for the FIRST `Connection` header value, already
+/// ASCII-lowercased. The match arms are ordered `close` → `upgrade` →
+/// HTTP/1.0-without-keep-alive → no-header-HTTP/1.0; the boolean union here
+/// is exactly equivalent.
+fn tiny_http_connection_closes(http10: bool, first_connection_lower: Option<&[u8]>) -> bool {
+    match first_connection_lower {
+        Some(value) => {
+            bytes_contains(value, b"close")
+                || bytes_contains(value, b"upgrade")
+                || (http10 && !bytes_contains(value, b"keep-alive"))
+        }
+        None => http10,
+    }
 }
 
 /// Parse a decimal digit string into u128 with overflow detection.
@@ -1090,20 +1183,22 @@ fn parse_decimal_u128(digits: &[u8]) -> Option<u128> {
 /// `\r\n\r\n`; with strict CRLF framing its segments are the request line
 /// (first) and the header lines, each already without its line ending.
 ///
-/// R5 steer Fix 3 / R5 pre-commit steer Fix A: header lines are strict —
-/// split on `\r\n` only; a header segment (line_index > 0) containing a
-/// stray CR/LF (a bare LF boundary, which tiny_http 0.12's line reader
-/// only terminates on CRLF but its request-line splitter tolerates inside
-/// the target) or an empty segment is a [`FrameError::BadRequest`]. The
-/// FIRST segment is the request line and is deliberately NOT scanned for
-/// stray CR/LF: tiny_http accepts a bare `\n`/`\r` inside the
-/// request-target (the hostile-legacy-path test relies on the request
-/// reaching the handler so the application's own 401/sanitization runs),
-/// and the relay forwards the block verbatim. An empty block or an empty
-/// request line is still a 400. Every `Content-Length` value must be a
-/// non-empty all-ASCII-digit decimal (Rust's integer parser accepts a
-/// leading `+`, which previously let `+18446744073709551615` bypass the
-/// cap); a TE header together with any CL is rejected as smuggling.
+/// R6 P1-1 parity hardening: for EVERY header line (`line_index > 0`) any
+/// byte outside the HTTP field grammar is a raw 400 — C0 controls other
+/// than horizontal tab (NUL/VT/FF/CR/LF/…) and DEL (0x7f) or any
+/// non-ASCII byte (>= 0x80). This matches tiny_http 0.12's
+/// `read_next_line` ASCII check plus `HeaderField::from_str` whitespace
+/// rejection instead of letting the relay and the backend disagree. The
+/// FIRST segment is the request line and remains deliberately lenient for
+/// bare CR/LF inside the request-target (R5 Fix A: the
+/// `a_hostile_legacy_path_cannot_write_a_header_or_a_log_line` test relies
+/// on the request reaching the handler so the application's own 401 /
+/// sanitization runs); the relay forwards the block verbatim. An empty
+/// block or an empty request line is still a 400. Every `Content-Length`
+/// value must be a non-empty all-ASCII-digit decimal (Rust's integer parser
+/// accepts a leading `+`, which previously let
+/// `+18446744073709551615` bypass the cap); a TE header together with any
+/// CL is rejected as smuggling.
 fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
     if block.is_empty() {
         return Err(FrameError::BadRequest);
@@ -1111,6 +1206,7 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
     let mut routing = HeaderRouting::default();
     let mut cl_values: Vec<&[u8]> = Vec::new();
     let mut first_connection: Option<&[u8]> = None;
+    let mut request_http10 = false;
 
     let mut cursor = block;
     let mut line_index = 0usize;
@@ -1119,19 +1215,30 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
             Some(pos) => (&cursor[..pos], &cursor[pos + 2..]),
             None => (cursor, &[][..]),
         };
-        if line_index > 0 && line.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
-            // A bare LF or stray CR inside a HEADER segment: line framing
-            // the automaton and tiny_http would disagree on. The request
-            // line (index 0) is exempt — see the function docs (Fix A).
-            return Err(FrameError::BadRequest);
-        }
-        if line.is_empty() {
-            // The request line is the first segment and must be non-empty;
-            // any later empty segment is a blank line inside the block.
-            return Err(FrameError::BadRequest);
-        }
-        if line_index > 0 {
+        if line_index == 0 {
+            let (is_head, http10) = classify_request_line(line);
+            routing.is_head = is_head;
+            request_http10 = http10;
+        } else {
+            // R6 P1-1: strict header-line byte grammar. TAB (0x09) is the
+            // only C0 control permitted (OWS / obs-fold-adjacent); every
+            // other control (including CR/LF from a bare boundary, VT, FF,
+            // NUL), DEL and non-ASCII is a raw 400 before forwarding.
+            if line
+                .iter()
+                .any(|&byte| (byte < 0x20 && byte != b'\t') || byte >= 0x7f)
+            {
+                return Err(FrameError::BadRequest);
+            }
+            if line.is_empty() {
+                // A later empty segment is a blank line inside the block.
+                return Err(FrameError::BadRequest);
+            }
             parse_header_field(line, &mut routing, &mut cl_values, &mut first_connection)?;
+        }
+        if line_index == 0 && line.is_empty() {
+            // The request line is the first segment and must be non-empty.
+            return Err(FrameError::BadRequest);
         }
         line_index += 1;
         cursor = rest;
@@ -1139,7 +1246,10 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
 
     if let Some(connection) = first_connection {
         let lower = connection.to_ascii_lowercase();
-        routing.first_connection_upgrade = lower.windows(7).any(|window| window == b"upgrade");
+        routing.first_connection_upgrade = bytes_contains(&lower, b"upgrade");
+        routing.connection_close = tiny_http_connection_closes(request_http10, Some(&lower));
+    } else {
+        routing.connection_close = tiny_http_connection_closes(request_http10, None);
     }
     // CL.CL smuggle guard: duplicate CL headers whose trimmed values differ
     // are ambiguous between tiny_http's first-CL-wins and an intermediary's
@@ -1164,9 +1274,13 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
         if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
             return Err(FrameError::BadRequest);
         }
-        let parsed = parse_decimal_u128(value).ok_or(FrameError::ContentTooLarge)?;
+        let parsed = parse_decimal_u128(value).ok_or(FrameError::ContentTooLarge {
+            is_head: routing.is_head,
+        })?;
         if parsed > u128::from(MAX_RELAY_CONTENT_LENGTH) {
-            return Err(FrameError::ContentTooLarge);
+            return Err(FrameError::ContentTooLarge {
+                is_head: routing.is_head,
+            });
         }
         if routing.first_cl.is_none() {
             routing.first_cl = Some(u64::try_from(parsed).unwrap_or(u64::MAX));
@@ -1176,23 +1290,31 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
 }
 
 /// Classify one strict header line (`name: value`) into the routing facts
-/// the framing automaton needs. The line has no CR/LF by construction.
+/// the framing automaton needs. The line has passed the R6 control-byte
+/// scan, so only SP/HT can remain as whitespace.
 fn parse_header_field<'a>(
     line: &'a [u8],
     routing: &mut HeaderRouting,
     cl_values: &mut Vec<&'a [u8]>,
     first_connection: &mut Option<&'a [u8]>,
 ) -> Result<(), FrameError> {
+    // R6 P1-1: tiny_http trims the whole line (`line.as_str().trim()`)
+    // before `Header::from_str` splits on the first colon, and
+    // `HeaderField::from_str` (common.rs:230) rejects any whitespace in the
+    // field name. Trimming the whole line first and then rejecting SP/HT
+    // inside the field pins `HeaderName : 1` to a raw 400 (the space
+    // before the colon stays in the field name).
+    let line = trim_sp_ht(line);
     let Some(colon) = line.iter().position(|byte| *byte == b':') else {
         // A header line without a colon makes tiny_http's Header FromStr
         // fail and rejects the request (WrongHeader); fail closed 400.
         return Err(FrameError::BadRequest);
     };
-    let field = trim_ascii_ows(&line[..colon]);
-    let value = trim_ascii_ows(&line[colon + 1..]);
-    if field.is_empty() {
+    let field = &line[..colon];
+    if field.is_empty() || field.iter().any(|byte| matches!(byte, b' ' | b'\t')) {
         return Err(FrameError::BadRequest);
     }
+    let value = trim_ascii_ows(&line[colon + 1..]);
     if field.eq_ignore_ascii_case(b"transfer-encoding") {
         routing.has_te = true;
     } else if field.eq_ignore_ascii_case(b"connection") && first_connection.is_none() {
@@ -1203,15 +1325,17 @@ fn parse_header_field<'a>(
     Ok(())
 }
 
-/// Byte-level framing guard for one Open client→bridge direction (R5 P1-2).
+/// Byte-level framing guard for one Open client→bridge direction (R5 P1-2,
+/// R6 P1-1/P1-3/P1-5).
 ///
 /// The automaton parses just enough HTTP framing to enforce the relay caps
 /// and smuggle checks, and appends every VALIDATED byte to the caller's
-/// `out` verbatim (header blocks, fixed bodies, chunk framing and data,
-/// trailers). On [`FrameError`] the rejected request's bytes are never
-/// emitted; `out` already contains any validated prefix (for example an
-/// earlier pipelined request in the same read slice), which the caller must
-/// still write to the bridge before delivering the refusal.
+/// `out` verbatim (header blocks, fixed bodies, chunk framing and data, and
+/// the final chunk CRLF). On [`FrameError`] the rejected request's bytes
+/// are never emitted for the failing block; `out` already contains any
+/// validated prefix (for example an earlier pipelined request in the same
+/// read slice), which the caller must still write to the bridge before
+/// delivering the refusal.
 #[derive(Debug)]
 enum ClientFraming {
     /// Accumulating a request header block up to `\r\n\r\n`.
@@ -1224,10 +1348,15 @@ enum ClientFraming {
     ChunkedData { remaining: usize },
     /// Expecting the CRLF after a chunk's data (`seen_cr` = CR already seen).
     ChunkedChunkCrlf { seen_cr: bool },
-    /// Accumulating chunk trailer lines until the empty terminating line.
-    /// `total` counts every forwarded trailer line's bytes (including CRLF)
-    /// against [`MAX_RELAY_HEADER_BYTES`].
-    ChunkedTrailer { buf: Vec<u8>, total: usize },
+    /// R6 P1-3: after the zero chunk size line (`0\r\n`), the
+    /// chunked_transfer 1.5.0 decoder (the same crate tiny_http 0.12 uses)
+    /// accepts NO trailer section: the only legal continuation is the
+    /// literal final CRLF (`\r\n`) terminating the last chunk. `seen_cr`
+    /// tracks a CR already consumed across slices with the same two-byte
+    /// pattern as [`ClientFraming::ChunkedChunkCrlf`]. Once the CRLF is
+    /// forwarded the chunked message is complete and the automaton returns
+    /// to [`ClientFraming::Headers`] for a possible pipelined request.
+    ChunkedFinalCrlf { seen_cr: bool },
     /// Upgrade/tunnel: every later byte passes through untouched.
     Passthrough,
 }
@@ -1237,11 +1366,27 @@ impl ClientFraming {
         Self::Headers { buf: Vec::new() }
     }
 
-    /// Feed one client read slice. Returns the first framing error.
+    /// Feed one client read slice. Returns the first framing error. The
+    /// tiny_http close predicate of any accepted header block is discarded;
+    /// production turns use [`Self::feed_tracked`] to latch it on the Open.
+    #[cfg(test)]
     fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), FrameError> {
+        let mut close_latch = false;
+        self.feed_tracked(input, out, &mut close_latch)
+    }
+
+    /// Feed one client read slice while OR-ing the accepted header block's
+    /// `connection_close` routing fact into `close_latch` (R6 P1-4). The
+    /// latch is monotonic for the lifetime of the Open.
+    fn feed_tracked(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        close_latch: &mut bool,
+    ) -> Result<(), FrameError> {
         let mut rest = input;
         while !rest.is_empty() {
-            let consumed = self.feed_slice(rest, out)?;
+            let consumed = self.feed_slice(rest, out, close_latch)?;
             if consumed == 0 {
                 // Every state consumes at least one byte of non-empty input;
                 // this is a defensive no-spin guard.
@@ -1257,52 +1402,106 @@ impl ClientFraming {
     // The framing automaton is one exhaustive state machine; splitting it
     // would scatter the invariant that each arm returns the consumed count.
     #[allow(clippy::too_many_lines)]
-    fn feed_slice(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<usize, FrameError> {
+    fn feed_slice(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        close_latch: &mut bool,
+    ) -> Result<usize, FrameError> {
         match self {
             ClientFraming::Headers { buf } => {
-                buf.extend_from_slice(input);
-                match find_double_crlf(buf) {
-                    None => {
-                        if buf.len() > MAX_RELAY_HEADER_BYTES {
-                            return Err(FrameError::HeaderTooLarge);
-                        }
-                        Ok(input.len())
-                    }
-                    Some(end) => {
-                        let block_end = end + 4;
-                        // R5 steer Fix 3(b): enforce the cumulative header cap
-                        // on the COMPLETE block before parsing, so a >64KiB
-                        // block ending in one slice yields the raw 431 rather
-                        // than being parsed first (and never forwarded).
-                        if block_end > MAX_RELAY_HEADER_BYTES {
-                            return Err(FrameError::HeaderTooLarge);
-                        }
-                        let routing = parse_header_routing(&buf[..end])?;
-                        // The whole header block (request line + headers +
-                        // terminating empty line) is valid: forward verbatim.
-                        out.extend_from_slice(&buf[..block_end]);
-                        let leftover = buf.len() - block_end;
-                        // R5 steer Fix 3(e): match tiny_http's request.rs
-                        // ordering — the first `Connection` value carrying
-                        // `upgrade` selects the upgrade/tunnel path BEFORE the
-                        // Transfer-Encoding chunked path. A request carrying
-                        // both `Connection: upgrade` and `TE: chunked` is a
-                        // WebSocket upgrade and must go Passthrough.
-                        let next = if routing.first_connection_upgrade {
-                            ClientFraming::Passthrough
-                        } else if routing.has_te {
-                            ClientFraming::ChunkedSize { line: Vec::new() }
-                        } else {
-                            match routing.first_cl {
-                                Some(0) | None => ClientFraming::Headers { buf: Vec::new() },
-                                Some(n) => ClientFraming::FixedBody { remaining: n },
+                if buf.is_empty() {
+                    // R6 P1-5 fast path: no prior fragments — locate the
+                    // terminator directly in `input` and never copy the
+                    // slice into the accumulator before parsing.
+                    match find_double_crlf(input) {
+                        None => {
+                            if input.len() > MAX_RELAY_HEADER_BYTES {
+                                return Err(FrameError::HeaderTooLarge);
                             }
-                        };
-                        *self = next;
-                        // Bytes after the block are a suffix of `input` (the
-                        // previous buffer held no terminator by invariant).
-                        Ok(input.len() - leftover)
+                            buf.extend_from_slice(input);
+                            Ok(input.len())
+                        }
+                        Some(end) => {
+                            let block_end = end + 4;
+                            // Enforce the cumulative header cap on the
+                            // COMPLETE block before parsing, so a >64KiB
+                            // block ending in one slice yields the raw 431
+                            // rather than being parsed first (and never
+                            // forwarded).
+                            if block_end > MAX_RELAY_HEADER_BYTES {
+                                return Err(FrameError::HeaderTooLarge);
+                            }
+                            let routing = parse_header_routing(&input[..end])?;
+                            *close_latch |= routing.connection_close;
+                            // The whole header block (request line + headers +
+                            // terminating empty line) is valid: forward verbatim.
+                            out.extend_from_slice(&input[..block_end]);
+                            let next = header_next_state(&routing);
+                            *self = next;
+                            // Exactly the block was consumed; the outer loop
+                            // re-drives the suffix (body / pipelined request)
+                            // straight from `input`.
+                            Ok(block_end)
+                        }
                     }
+                } else {
+                    // Prior fragments are buffered in `buf`; the terminator
+                    // either crosses the buf/input boundary (its 4 bytes can
+                    // use at most 3 bytes from either side) or lies wholly
+                    // in `input`. Search the earliest match without copying
+                    // the (potentially megabyte-sized) input suffix.
+                    let tail = &buf[buf.len().saturating_sub(3)..];
+                    let tail_base = buf.len() - tail.len();
+                    let head_n = input.len().min(3);
+                    let mut overlap = [0u8; 6];
+                    overlap[..tail.len()].copy_from_slice(tail);
+                    overlap[tail.len()..tail.len() + head_n].copy_from_slice(&input[..head_n]);
+                    let overlap_len = tail.len() + head_n;
+                    let crossing_start =
+                        find_double_crlf(&overlap[..overlap_len]).map(|p| tail_base + p);
+                    let input_start = find_double_crlf(input).map(|p| buf.len() + p);
+                    let match_start = match (crossing_start, input_start) {
+                        (Some(c), Some(i)) => Some(c.min(i)),
+                        (Some(c), None) => Some(c),
+                        (None, Some(i)) => Some(i),
+                        (None, None) => None,
+                    };
+                    let Some(start) = match_start else {
+                        if buf.len() + input.len() > MAX_RELAY_HEADER_BYTES {
+                            return Err(FrameError::HeaderTooLarge);
+                        }
+                        buf.extend_from_slice(input);
+                        return Ok(input.len());
+                    };
+                    let block_end = start + 4;
+                    // `buf.len() + input_consumed` is exactly the complete
+                    // block length in the concatenated stream.
+                    let input_consumed = block_end - buf.len();
+                    if block_end > MAX_RELAY_HEADER_BYTES {
+                        return Err(FrameError::HeaderTooLarge);
+                    }
+                    if start < buf.len() {
+                        // The match starts inside the buffered prefix: the
+                        // parse block is contiguous in `buf`; the terminator
+                        // tail lives in the first `input_consumed` bytes of
+                        // `input`. Emit all of `buf` plus that tail.
+                        let routing = parse_header_routing(&buf[..start])?;
+                        *close_latch |= routing.connection_close;
+                        out.extend_from_slice(buf.as_slice());
+                        out.extend_from_slice(&input[..input_consumed]);
+                        *self = header_next_state(&routing);
+                    } else {
+                        // The match lies wholly in `input`: materialize the
+                        // consumed prefix (block + terminator) contiguously,
+                        // parse the block up to the match start and emit it.
+                        buf.extend_from_slice(&input[..input_consumed]);
+                        let routing = parse_header_routing(&buf[..start])?;
+                        *close_latch |= routing.connection_close;
+                        out.extend_from_slice(buf.as_slice());
+                        *self = header_next_state(&routing);
+                    }
+                    Ok(input_consumed)
                 }
             }
             ClientFraming::FixedBody { remaining } => {
@@ -1317,25 +1516,44 @@ impl ClientFraming {
                 Ok(take)
             }
             ClientFraming::ChunkedSize { line } => {
-                line.extend_from_slice(input);
-                let Some(nl) = line.iter().position(|b| *b == b'\n') else {
-                    if line.len() > MAX_CHUNK_SIZE_LINE {
+                // R6 P1-5: scan for the LF in `input` first so a single huge
+                // pipelined slice (thousands of chunk lines + data) is never
+                // copied into the size-line accumulator past its LF.
+                let Some(nl_in_input) = input.iter().position(|b| *b == b'\n') else {
+                    if line.len() + input.len() > MAX_CHUNK_SIZE_LINE {
                         return Err(FrameError::BadRequest);
                     }
+                    line.extend_from_slice(input);
                     return Ok(input.len());
                 };
-                // R5 steer Fix 6: bound the complete size line INCLUDING its
-                // CRLF before stripping, and require a real CR immediately
-                // before the LF — a bare-LF chunk-size line is rejected so
-                // the automaton and tiny_http cannot disagree on framing.
-                if nl + 1 > MAX_CHUNK_SIZE_LINE {
+                let complete_len = line.len() + nl_in_input + 1;
+                if complete_len > MAX_CHUNK_SIZE_LINE {
                     return Err(FrameError::BadRequest);
                 }
-                let line_without_lf = &line[..nl];
-                let size_line = line_without_lf
+                // Zero-copy parse when no prior fragment exists (the common
+                // pipelined case); otherwise extend the accumulator with only
+                // the line up to and including its LF (bounded by the cap).
+                let with_lf: &[u8] = if line.is_empty() {
+                    &input[..=nl_in_input]
+                } else {
+                    line.extend_from_slice(&input[..=nl_in_input]);
+                    line.as_slice()
+                };
+                // The line must end with CRLF: strip exactly one trailing CR
+                // before the LF (a bare-LF size line is rejected).
+                let without_lf = &with_lf[..with_lf.len() - 1];
+                let size_line = without_lf
                     .strip_suffix(b"\r")
                     .ok_or(FrameError::BadRequest)?;
-                if size_line.len() > MAX_CHUNK_SIZE_LINE {
+                // R6 P1-3 parity with chunked_transfer 1.5.0's size-line
+                // grammar: after removing the mandatory line-ending CR, no
+                // other CR, no C0 control except TAB, and no DEL/non-ASCII
+                // may appear (this rejects a bare CR inside a chunk
+                // extension such as `1;x\ry`).
+                if size_line
+                    .iter()
+                    .any(|&byte| (byte < 0x20 && byte != b'\t') || byte >= 0x7f)
+                {
                     return Err(FrameError::BadRequest);
                 }
                 let hex_part = size_line.split(|b| *b == b';').next().unwrap_or(b"");
@@ -1350,17 +1568,13 @@ impl ClientFraming {
                 .map_err(|_| FrameError::BadRequest)?;
                 let size = usize::try_from(size).map_err(|_| FrameError::BadRequest)?;
                 // Valid line: forward it verbatim (hex, extensions, CRLF).
-                out.extend_from_slice(&line[..=nl]);
-                let leftover = line.len() - (nl + 1);
+                out.extend_from_slice(with_lf);
                 *self = if size == 0 {
-                    ClientFraming::ChunkedTrailer {
-                        buf: Vec::new(),
-                        total: 0,
-                    }
+                    ClientFraming::ChunkedFinalCrlf { seen_cr: false }
                 } else {
                     ClientFraming::ChunkedData { remaining: size }
                 };
-                Ok(input.len() - leftover)
+                Ok(nl_in_input + 1)
             }
             ClientFraming::ChunkedData { remaining } => {
                 let take = (*remaining).min(input.len());
@@ -1395,61 +1609,59 @@ impl ClientFraming {
                     Ok(1)
                 }
             }
-            ClientFraming::ChunkedTrailer { buf, total } => {
-                buf.extend_from_slice(input);
-                let Some(nl) = buf.iter().position(|b| *b == b'\n') else {
-                    // Trailer lines are small; bound the accumulator like a
-                    // header block to avoid unbounded buffering. Fix C: the
-                    // cap is CUMULATIVE across completed trailer lines plus
-                    // the current unterminated line (`*total` excludes the
-                    // bytes still in `buf` after each `buf.clear()`).
-                    if *total + buf.len() > MAX_RELAY_HEADER_BYTES {
+            ClientFraming::ChunkedFinalCrlf { seen_cr } => {
+                // R6 P1-3: the zero chunk has no trailer section in the
+                // chunked_transfer decoder tiny_http uses. Require the
+                // literal final CRLF with the same cross-slice pattern as
+                // ChunkedChunkCrlf; any other first byte (a trailer field,
+                // whitespace-only line, bare control) is BadRequest BEFORE
+                // that byte is forwarded.
+                if *seen_cr {
+                    if input[0] != b'\n' {
                         return Err(FrameError::BadRequest);
                     }
-                    return Ok(input.len());
-                };
-                // R5 steer Fix 1: account the complete line (including CRLF)
-                // against the cumulative trailer cap BEFORE forwarding, so a
-                // multi-line trailer over 64KiB is a raw 400.
-                *total += nl + 1;
-                if *total > MAX_RELAY_HEADER_BYTES {
-                    return Err(FrameError::BadRequest);
-                }
-                // Require CRLF: a bare-LF trailer line would desync the
-                // relay's byte accounting from tiny_http's lenient reader.
-                let line = buf[..nl]
-                    .strip_suffix(b"\r")
-                    .ok_or(FrameError::BadRequest)?;
-                // A non-empty trailer segment must be a `field: value` line.
-                // This rejects whitespace-only garbage such as `"   \r\n"`
-                // (which the old `trim_ascii_ows(line).is_empty()` test
-                // wrongly treated as the terminator) BEFORE any byte of the
-                // malformed line is forwarded. The genuine empty terminator
-                // is `line.is_empty()` below.
-                if !line.is_empty() && !line.contains(&b':') {
-                    return Err(FrameError::BadRequest);
-                }
-                // Forward the complete line verbatim (including CRLF).
-                out.extend_from_slice(&buf[..=nl]);
-                let leftover = buf.len() - (nl + 1);
-                if line.is_empty() {
-                    // Empty line ends the chunked message: the next bytes are
-                    // a pipelined request's header block. The trailer buffer
-                    // is dropped with the state transition.
+                    out.push(b'\n');
                     *self = ClientFraming::Headers { buf: Vec::new() };
+                    Ok(1)
                 } else {
-                    // Fix 1: clear the consumed line so the next feed re-matches
-                    // the NEXT newline instead of the same one (the old code
-                    // kept `buf`, causing a double emit and an underflow panic
-                    // on `input.len() - leftover`).
-                    buf.clear();
+                    if input[0] != b'\r' {
+                        return Err(FrameError::BadRequest);
+                    }
+                    out.push(b'\r');
+                    if input.len() >= 2 && input[1] == b'\n' {
+                        out.push(b'\n');
+                        *self = ClientFraming::Headers { buf: Vec::new() };
+                        return Ok(2);
+                    }
+                    *seen_cr = true;
+                    Ok(1)
                 }
-                Ok(input.len() - leftover)
             }
             ClientFraming::Passthrough => {
                 out.extend_from_slice(input);
                 Ok(input.len())
             }
+        }
+    }
+}
+
+/// Choose the framing state after an accepted header block, matching
+/// tiny_http 0.12's request.rs reader ordering: the first `Connection`
+/// value carrying `upgrade` selects the upgrade/tunnel path BEFORE the
+/// Transfer-Encoding chunked path (a request carrying both
+/// `Connection: upgrade` and `TE: chunked` is a WebSocket upgrade and goes
+/// Passthrough); then TE → ChunkedSize; then Content-Length (0 or absent
+/// → a fresh Headers state for a possible pipelined request; n →
+/// FixedBody).
+fn header_next_state(routing: &HeaderRouting) -> ClientFraming {
+    if routing.first_connection_upgrade {
+        ClientFraming::Passthrough
+    } else if routing.has_te {
+        ClientFraming::ChunkedSize { line: Vec::new() }
+    } else {
+        match routing.first_cl {
+            Some(0) | None => ClientFraming::Headers { buf: Vec::new() },
+            Some(n) => ClientFraming::FixedBody { remaining: n },
         }
     }
 }
@@ -1496,9 +1708,17 @@ struct Open {
     /// R5 P1-2: a raw refusal parked behind an already-forwarded earlier
     /// pipelined request; delivered in order at [`Step::BackendEnded`].
     pending_reject: Option<PendingReject>,
+    /// R6 P1-4: the accepted request's routing carried the tiny_http
+    /// connection-close predicate (`Connection: close`/`upgrade`, or
+    /// HTTP/1.0 without `keep-alive`). Latched monotonic from the framing
+    /// guard. On a post-header framing error this decides whether a parked
+    /// refusal has an ordered delivery slot (keep-alive) or the client
+    /// direction is simply ended (the backend closes after this exchange).
+    bridge_will_close: bool,
 }
 
 /// What a turn made of an [`Open`] connection.
+#[derive(Debug)]
 enum Step {
     Keep,
     /// The client is gone, or is to be reset.
@@ -1543,6 +1763,19 @@ impl Open {
     fn expired(&self, clocks: Clocks) -> bool {
         self.deadline != StreamDeadline::Unbounded
             && stream_window(self.deadline, clocks) == StreamWindow::Expired
+    }
+
+    /// R6 P2-1: whether ANY deadline governing this Open has expired by
+    /// `clocks` — the bound stream deadline OR the earliest tokenized
+    /// unconditional abort deadline (R4 WI-2). The ordered upgrade handoff
+    /// must check this at every pump/grant point so a tokenized abort fires
+    /// even while the filtered `101` tail is empty and no stream deadline
+    /// was bound.
+    fn any_deadline_expired(&self, clocks: Clocks) -> bool {
+        self.expired(clocks)
+            || self
+                .earliest_abort_at()
+                .is_some_and(|at| clocks.monotonic >= at)
     }
 
     /// When the loop is to come back to it for its deadline, by `clocks`:
@@ -1641,9 +1874,14 @@ impl Open {
                     // slice. Validated bytes come out verbatim and are
                     // forwarded BEFORE any refusal is acted on, so a
                     // validated earlier pipelined request in the same slice
-                    // is never lost or reordered.
+                    // is never lost or reordered. R6 P1-4: the accepted
+                    // header block's close predicate is latched on the Open.
                     let mut framed = Vec::with_capacity(read);
-                    let frame_result = self.framing.feed(&scratch[..read], &mut framed);
+                    let frame_result = self.framing.feed_tracked(
+                        &scratch[..read],
+                        &mut framed,
+                        &mut self.bridge_will_close,
+                    );
                     if !framed.is_empty() {
                         self.bridge_used = true;
                         match send(&self.bridge, &framed) {
@@ -1655,20 +1893,45 @@ impl Open {
                         Ok(()) => {}
                         Err(error) => {
                             let raw = error.raw_response();
-                            // Freeze the client→bridge direction; the
-                            // end-of-turn block shuts the bridge write once
-                            // the `up` backlog has drained.
-                            self.client_ended = true;
-                            if self.bridge_used {
-                                // A validated request/prefix is already with
-                                // tiny_http: park the raw refusal and deliver
-                                // it at BackendEnded so it stays ordered
-                                // behind the earlier response.
+                            // The automaton is still in the Headers state
+                            // only when the FAILING block's headers were
+                            // never accepted/forwarded (a header parse/cap
+                            // error). Any other state means the header block
+                            // was validated and reached tiny_http, so the
+                            // backend already owns the response exchange.
+                            let headers_never_forwarded =
+                                matches!(self.framing, ClientFraming::Headers { .. });
+                            if !headers_never_forwarded {
+                                // R6 P1-4 branch 1: body-level framing error
+                                // after forwarded headers/prefix. Never inject
+                                // a synthetic refusal into an exchange the
+                                // backend is already answering; end the
+                                // client read direction and let the bridge
+                                // drain/close naturally.
+                                self.client_ended = true;
+                            } else if !self.bridge_used {
+                                // R6 P1-4 branch 2: nothing valid reached the
+                                // bridge at all: answer the client with the
+                                // raw refusal immediately.
+                                return Step::RefuseNow(raw);
+                            } else if !self.bridge_will_close {
+                                // R6 P1-4 branch 3: an earlier pipelined
+                                // request is already with tiny_http on a
+                                // keep-alive connection. Freeze the client
+                                // direction and park the raw refusal for
+                                // ordered delivery at BackendEnded (behind
+                                // the earlier response).
+                                self.client_ended = true;
                                 self.pending_reject = Some(PendingReject { raw });
                             } else {
-                                // Nothing valid reached the bridge: answer the
-                                // client with the raw refusal immediately.
-                                return Step::RefuseNow(raw);
+                                // R6 P1-4 branch 4: the accepted traffic
+                                // carries Connection: close/upgrade (or
+                                // HTTP/1.0): tiny_http ends this connection
+                                // after the exchange, so a parked refusal
+                                // has no ordered slot. End the direction
+                                // only; the backend's own close drives the
+                                // teardown.
+                                self.client_ended = true;
                             }
                         }
                     }
@@ -2524,6 +2787,7 @@ impl Relay {
                 framing: ClientFraming::new(),
                 bridge_used: false,
                 pending_reject: None,
+                bridge_will_close: false,
             }),
         );
         Ok(())
@@ -3100,10 +3364,17 @@ impl Relay {
         bridge_ready: bool,
         now: Instant,
     ) -> Option<Connection> {
+        // R6 P2-1: a tokenized abort deadline (or the bound stream deadline)
+        // already expired before this turn does anything: refuse the handoff
+        // Severed immediately, before any filtered byte is written.
+        if up.open.any_deadline_expired(Clocks::now()) {
+            return self.upgrade_fail(up, UpgradeRefused::Severed);
+        }
         // Flush queued `101` bytes to the client before waiting/read; the
         // deadline is read afresh immediately before this write.
         if !up.open.down.is_empty()
-            && (up.open.expired(Clocks::now()) || up.open.down.flush(&up.open.client).is_err())
+            && (up.open.any_deadline_expired(Clocks::now())
+                || up.open.down.flush(&up.open.client).is_err())
         {
             return self.upgrade_fail(up, UpgradeRefused::Severed);
         }
@@ -3162,8 +3433,8 @@ impl Relay {
                     // written to the real client or held for a partial write.
                     let filtered = up.filter.feed(chunk);
                     // Fresh deadline verdict immediately before the direct
-                    // client write.
-                    if up.open.expired(Clocks::now()) {
+                    // client write (R6 P2-1: includes tokenized aborts).
+                    if up.open.any_deadline_expired(Clocks::now()) {
                         return self.upgrade_fail(up, UpgradeRefused::Severed);
                     }
                     match send(&up.open.client, &filtered) {
@@ -3176,10 +3447,16 @@ impl Relay {
             }
         }
         // Flush the tail a partial direct write left, again with a fresh
-        // deadline check before the write.
+        // deadline check before the write (R6 P2-1: tokenized aborts too).
         if !up.open.down.is_empty()
-            && (up.open.expired(Clocks::now()) || up.open.down.flush(&up.open.client).is_err())
+            && (up.open.any_deadline_expired(Clocks::now())
+                || up.open.down.flush(&up.open.client).is_err())
         {
+            return self.upgrade_fail(up, UpgradeRefused::Severed);
+        }
+        // R6 P2-1: never grant the lease if a deadline fired while the
+        // filtered block was completing/flushing.
+        if up.open.any_deadline_expired(Clocks::now()) {
             return self.upgrade_fail(up, UpgradeRefused::Severed);
         }
         // Grant once the filter has passed the whole header block (grant
