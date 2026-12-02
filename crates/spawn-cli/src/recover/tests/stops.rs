@@ -374,3 +374,28 @@ fn a_reassigned_worker_is_kept_to_record_its_end_and_never_revived() {
         &none
     ));
 }
+
+/// AR-5C: an ephemeral worker whose task went to a node did none of it
+/// here: the recovery neither keeps it for that task nor ends it as
+/// reassigned away.
+#[test]
+fn a_worker_whose_task_went_to_a_node_is_not_kept_for_it() {
+    let mut work = moved_work();
+    for task in &mut work.tasks {
+        task.remote_job = Some(format!("agent-0123456789ab-k3x9q2m{}", task.id));
+    }
+    let none = std::collections::BTreeMap::new();
+    assert!(!kept(
+        "agent_worker_a_7",
+        "session_worker_a_7",
+        &work,
+        &none
+    ));
+    assert!(!reassigned_away("session_worker_b_8", &work));
+    assert!(!kept(
+        "agent_worker_b_8",
+        "session_worker_b_8",
+        &work,
+        &none
+    ));
+}

@@ -2047,7 +2047,7 @@ mod tests {
                 role: NodeDiskRole::Data,
                 read_only: false,
                 total_bytes: 3 * TIB + 512 * 1024 * 1024 * 1024,
-                avail_bytes: 1 * TIB + 512 * 1024 * 1024 * 1024,
+                avail_bytes: TIB + 512 * 1024 * 1024 * 1024,
                 used_pct: 57,
             },
             NodeDisk {

@@ -109,7 +109,6 @@ use spawn_core::command::{CommandAction, Submission};
 use spawn_core::event::ModelProfile;
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
 use spawn_core::observation::{Ambiguity, Observation, SemanticState};
-use spawn_core::port::CommandQueue;
 use spawn_postgres::PostgresStore;
 
 use crate::deliver::{self, Work};
@@ -837,19 +836,42 @@ fn now_ms() -> i64 {
     spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0
 }
 
-/// Submit one order as the dispatcher. An order that delivers a task does
-/// not move it: the task is marked delivered once the command succeeded.
-fn submit(store: &PostgresStore, principal: &Principal, order: Order) -> Result<(), String> {
+/// Submit one order as the dispatcher: whether it was. An order that
+/// delivers a task does not move it: the task is marked delivered once the
+/// command succeeded. Its command is submitted only while the task still
+/// waits for a delivery, under the lock a delivery to a node takes
+/// (`PostgresStore::task_delivery_submit`, AR-5C): a delivery planned
+/// before the task went to a node is not sent. Any other order is
+/// submitted under the locks of the missions whose open tasks its session
+/// holds (`PostgresStore::session_local_submit`): while the session holds a
+/// task delivered to a node, only a stop or a discard reaches it. A task's
+/// delivery is fenced on `expected_remote_gen`, the generation of the
+/// agent's work returned from a node [`reconcile_before`] read
+/// ([`PostgresStore::task_delivery_submit_fenced`]): a return recorded
+/// since sends it to a later pass.
+fn submit(
+    store: &PostgresStore,
+    principal: &Principal,
+    order: Order,
+    expected_remote_gen: Option<i64>,
+) -> Result<bool, String> {
+    let task = deliver::delivered_task(&order.key);
     let submission = Submission {
         agent_id: AgentId::new(order.agent_id).map_err(|error| error.to_string())?,
         session_id: SessionId::new(order.session_id).map_err(|error| error.to_string())?,
         idempotency_key: IdempotencyKey::new(order.key).map_err(|error| error.to_string())?,
         action: order.action,
     };
-    store
-        .submit(principal, &submission)
+    let Some(task) = task else {
+        let submitted = store
+            .session_local_submit(principal, &submission)
+            .map_err(|error| error.to_string())?;
+        return Ok(submitted.is_some());
+    };
+    let submitted = store
+        .task_delivery_submit_fenced(task, principal, &submission, expected_remote_gen)
         .map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(submitted.is_some())
 }
 
 /// One pass's plan, read from the store before anything is submitted.
@@ -1309,6 +1331,22 @@ fn run_orders(
                 }
             }
         }
+        // A task delivered here to an agent that ran work on a node first
+        // takes that work into its branch here ([`reconcile_before`]); one
+        // that cannot yet waits for a later pass.
+        let mut expected_remote_gen = None;
+        if let Some(root) = root {
+            match reconcile_before(store, root, &order) {
+                Ok((line, expected)) => {
+                    lines.extend(line);
+                    expected_remote_gen = expected;
+                }
+                Err(held) => {
+                    lines.push(held);
+                    continue;
+                }
+            }
+        }
         // A task typed into a live worker starts from the source's main:
         // merged into its idle workspace first, and the brief says what the
         // merge did ([`crate::main_merge`]). A worker found busy at the
@@ -1327,6 +1365,7 @@ fn run_orders(
             continue;
         }
         let line = format!("dispatch: {} -> {}", order.key, order.session_id);
+        let delivers = deliver::delivered_task(&order.key).is_some();
         // Before the command exists, so the worker's report for it comes
         // after the mark (the mark decides which report is new).
         if let Some(mounts) = mounts
@@ -1334,8 +1373,17 @@ fn run_orders(
         {
             lines.push(format!("deliver: {error}"));
         }
-        submit(store, principal, order)?;
-        lines.push(line);
+        if submit(store, principal, order, expected_remote_gen)? {
+            lines.push(line);
+        } else if delivers {
+            lines.push(format!(
+                "{line}: not sent, the task no longer waits for a delivery here"
+            ));
+        } else {
+            lines.push(format!(
+                "{line}: not sent, the session holds a task delivered to a node"
+            ));
+        }
     }
     Ok(())
 }
@@ -1638,6 +1686,59 @@ pub(crate) fn fork_before_within(
     }
 }
 
+/// What a task's delivery here (a start, a resume or a typed task) was
+/// planned against: the line the reconciliation logged, if any, and the
+/// generation of the agent's work returned from a node it read first
+/// ([`reconcile_before`]), which the delivery's submit is fenced on.
+type Reconciled = (Option<String>, Option<i64>);
+
+/// Before a task is delivered here (a start, a resume or a typed task) to
+/// an agent that ran work on a node (AR-5C), its branch here, and its
+/// mounted workspace, take the work collected onto the source's
+/// `spawn/<agent>` ([`crate::main_merge::reconcile_remote_work`]): a local
+/// checkpoint on the older head would fork the collected work. The
+/// generation of the agent's returned work
+/// ([`PostgresStore::agent_remote_return_head`]: its generation and the
+/// commit it names) is read first, and the submit is fenced on it
+/// ([`submit`]): a return recorded after this read sends the delivery to a
+/// later pass, which brings the branch up first. The branch must hold that
+/// commit once reconciled, or the delivery waits (fail closed).
+/// An agent that never had work on a node is not reconciled. An error (the
+/// log line) when the delivery waits for a later pass.
+fn reconcile_before(
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
+    order: &Order,
+) -> Result<Reconciled, String> {
+    let Some(task) = deliver::delivered_task(&order.key) else {
+        return Ok((None, None));
+    };
+    let agent = order.agent_id.as_str();
+    let held = |why: &str| format!("deliver: task #{task} waits: {why}; tried again next pass");
+    let returned = store
+        .agent_remote_return_head(agent)
+        .map_err(|error| held(&format!("{agent}'s work returned from a node: {error}")))?;
+    let observed = returned.as_ref().map_or(0, |(generation, _)| *generation);
+    let ran = returned.is_some()
+        || store
+            .agent_ran_remote_work(agent)
+            .map_err(|error| held(&format!("whether {agent} ran work on a node: {error}")))?;
+    if !ran {
+        return Ok((None, Some(observed)));
+    }
+    let commit = returned.as_ref().map(|(_, commit)| commit.as_str());
+    match crate::main_merge::reconcile_remote_work(store, root, agent, &order.session_id, commit) {
+        Ok(true) => Ok((
+            Some(format!(
+                "deliver: task #{task}: {agent}'s branch here takes its work collected from a node"
+            )),
+            Some(observed),
+        )),
+        Ok(false) => Ok((None, Some(observed))),
+        Err(error) => Err(held(&error)),
+    }
+}
+
 /// Merge main into the workspace of the live worker `order` types a task
 /// into, and add what the merge did to the typed text. A start or resume
 /// mounts its workspace later; the Bridge merges main then, when it merges
@@ -1916,6 +2017,58 @@ mod tests {
             }
         );
         assert!(plan.pending.is_empty());
+    }
+
+    /// AR-5C: a worker whose task went to a node does none of it here, so
+    /// its session here is between tasks: not nudged, not escalated. The
+    /// same worker doing the task here is nudged.
+    #[test]
+    fn a_worker_whose_task_went_to_a_node_is_not_nudged_here() {
+        let tasks = |remote_job: Option<&str>| Work {
+            tasks: serde_json::from_value(serde_json::json!([{
+                "id": 31, "mission_id": 1, "kind": "ephemeral",
+                "agent_id": "agent_worker_a", "session_id": "session_worker_a",
+                "brief": "brief 31", "state": "delivered", "revisions": 0,
+                "mission_text": "m", "remote_job": remote_job,
+            }]))
+            .expect("task rows"),
+            ..Work::default()
+        };
+        let idle = worker(judged(SemanticState::Waiting, 0.9));
+        let here = decide_with(
+            std::slice::from_ref(&idle),
+            &tasks(None),
+            &[],
+            false,
+            NOW,
+            "spawn",
+        );
+        assert!(
+            here.orders
+                .iter()
+                .any(|order| order.key == "dispatch-nudge-session_worker_a-7"),
+            "{:?}",
+            here.orders
+        );
+        let remote = tasks(Some("agent-0123456789ab-k3x9q2ma"));
+        assert!(remote.in_flight().is_empty());
+        let there = decide_with(
+            std::slice::from_ref(&idle),
+            &remote,
+            &[],
+            false,
+            NOW,
+            "spawn",
+        );
+        assert!(
+            !there
+                .orders
+                .iter()
+                .any(|order| order.session_id == "session_worker_a"),
+            "{:?}",
+            there.orders
+        );
+        assert!(there.pending.is_empty(), "{:?}", there.pending);
     }
 
     #[test]
@@ -3330,6 +3483,34 @@ mod tests {
             succeeded: Some(false),
             error: Some("terminate spawn-exec_5: kill-session refused".to_string()),
         }
+    }
+
+    /// AR-5C: a pause's Stop that failed is retried under a key that keeps
+    /// the pause's prefix (`pause-stop-<execution>-retry-<n>`), so a
+    /// session serving a node, which takes no pause's Stop
+    /// (`spawn_session_local_submit`), takes none of its retries either.
+    #[test]
+    fn a_pauses_failed_stop_is_retried_as_a_pauses() {
+        let mut facts = worker(judged(SemanticState::Waiting, 0.9));
+        facts.evidence_seq = Some(12);
+        facts.stops.push(failed_stop(
+            40,
+            "spawn-dispatch",
+            "pause-1-50-exec_5",
+            NOW - 30_000,
+        ));
+        let plan = decide(&[facts.clone()], false, NOW + 30_000, "spawn");
+        assert_eq!(plan.orders.len(), 1, "{:?}", plan.orders);
+        assert_eq!(plan.orders[0].key, "pause-stop-exec_5-retry-1");
+        assert_eq!(plan.orders[0].action, CommandAction::Stop);
+        facts.stops.push(failed_stop(
+            41,
+            "spawn-dispatch",
+            "pause-stop-exec_5-retry-1",
+            NOW + 31_000,
+        ));
+        let plan = decide(&[facts], false, NOW + 31_000 + 3_600_000, "spawn");
+        assert_eq!(plan.orders[0].key, "pause-stop-exec_5-retry-2");
     }
 
     /// Audit #3: a Stop that failed leaves the worker running; whoever sent

@@ -207,10 +207,13 @@ pub(crate) fn collect_reports(
     now_ms: i64,
 ) -> Vec<String> {
     let mut lines = Vec::new();
+    // A task delivered to a node is reported by the collection of its job
+    // (`agent_jobs`): a report in a workspace here (a resident's, reused)
+    // is never its report, and is left where it is.
     for task in work
         .tasks
         .iter()
-        .filter(|task| task.state == TaskState::Delivered)
+        .filter(|task| task.state == TaskState::Delivered && task.remote_job.is_none())
     {
         let Some(facts) = report_due(task, rows) else {
             continue;

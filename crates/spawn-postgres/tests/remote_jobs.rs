@@ -13,10 +13,11 @@ use std::sync::Barrier;
 use common::{admin, store};
 use postgres::Client;
 use serde_json::{Value, json};
-use spawn_core::port::StoreError;
+use spawn_core::port::{CommandQueue, StoreError};
 use spawn_postgres::{
-    FaultNext, FaultOutcome, FaultStrike, NodeAction, NodeEnroll, NodeStatus, PostgresStore,
-    RemoteJobKind, RemoteJobProgress, RemoteJobSpec, RemoteJobState,
+    DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GcPolicy, NodeAction, NodeEnroll,
+    NodeReturn, NodeStatus, PostgresStore, Publication, RemoteJobKind, RemoteJobProgress,
+    RemoteJobSpec, RemoteJobState, Reservation, ReturnState, ReturnWriter,
 };
 
 /// The schema's own text, and its S1 block's markers.
@@ -2232,6 +2233,30 @@ fn mac24_spec() -> Value {
            "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2"}})
 }
 
+/// What a remote delivery of `task` read of it (its revision and worker),
+/// owned: [`worker_fence`] borrows it as the delivery's fence.
+fn worker_of(store: &PostgresStore, task: i64) -> (i32, String, String) {
+    let facts = store
+        .task_remote_facts(task)
+        .expect("the facts")
+        .expect("the task");
+    let revisions = facts["revisions"].as_i64().expect("revisions");
+    let text = |field: &str| facts[field].as_str().expect(field).to_string();
+    (
+        i32::try_from(revisions).expect("a revision count"),
+        text("agent_id"),
+        text("session_id"),
+    )
+}
+
+fn worker_fence(worker: &(i32, String, String)) -> DeliveryFence<'_> {
+    DeliveryFence {
+        revisions: worker.0,
+        agent_id: &worker.1,
+        session_id: &worker.2,
+    }
+}
+
 /// An agent job for task 42: unattended (`oneshot`, an engine slot and
 /// 32 GiB of L0) or attended on `attended_on` (`interactive`, an engine
 /// slot).
@@ -2387,6 +2412,1755 @@ fn agent_jobs_go_by_5a_and_only_to_a_ready_node() {
         .expect("the leased record")
         .get(0);
     assert_eq!(leased, json!({"agent_claude": 1, "tmpfs_mb": 32_768}));
+}
+
+/// Mac24's spec under another name: an attended agent node.
+fn attended_spec(name: &str) -> Value {
+    let mut spec = mac24_spec();
+    spec["name"] = json!(name);
+    spec
+}
+
+/// Agent job `id`, attended on `name` (enrolled as `node`), queued and
+/// leased to it; on its last attempt when `last`.
+fn lease_attended(store: &PostgresStore, node: &str, name: &str, id: &str, last: bool) {
+    let mut job = agent_job(id, Some(name));
+    if last {
+        job.max_attempts = Some(1);
+    }
+    store.remote_job_enqueue(&job).expect("enqueue");
+    let mut body = agent_beat("idle", &[], 1, 0, 0, &[]);
+    body["capacities"] = json!({"agent_claude": {"free": 1, "total": 1}});
+    let answer = beat_once(store, node, &boot(1), 1, &body);
+    let granted: Vec<String> = grants(&answer).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(granted, [id], "{answer}");
+    assert_eq!(state(store, id).state(), RemoteJobState::Leased, "{id}");
+}
+
+/// The `remote_job.lease_fenced` records of `job`, as `(reason, next)`.
+fn fenced(client: &mut Client, job: &str) -> Vec<(String, String)> {
+    client
+        .query(
+            "select kind #>> '{detail,record,reason}', kind #>> '{detail,record,next}'
+               from spawn_events
+              where kind #>> '{detail,record,type}' = 'remote_job.lease_fenced'
+                and kind #>> '{detail,record,job_id}' = $1
+              order by id",
+            &[&job],
+        )
+        .expect("the fenced records")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+/// A revoked node never comes back, and an attended agent job runs on its
+/// node alone: revoking it dead-letters every attended job of it not yet
+/// run (queued, or leased on its first or its last attempt) in one step,
+/// its epoch moved once and one `attended_node_revoked` transition on
+/// record, never fenced back to the queue first; another node's attended
+/// job and an unattended one keep waiting. An attended job for the revoked
+/// name is then refused (22023) and never queued.
+#[test]
+fn revoking_a_node_strands_none_of_its_attended_jobs() {
+    let (store, schema) = store("rj_attended_revoke");
+    let mut client = admin(&schema);
+    let mac24 = enroll_with(&store, "mac24", 41, &mac24_spec());
+    let mac16 = enroll_with(&store, "mac16", 43, &attended_spec("mac16"));
+    enroll_with(&store, "n252", 42, &agent_spec("n252"));
+    // Leased on its first attempt of two, and on its last.
+    let leased = "agent-on-mac24-lease1";
+    let last = "agent-on-mac16-final1";
+    lease_attended(&store, &mac24, "mac24", leased, false);
+    lease_attended(&store, &mac16, "mac16", last, true);
+    let waiting = "agent-on-mac24-queue1";
+    let elsewhere = "agent-on-n252-queued1";
+    let unattended = "agent-unattended-0002";
+    for (id, attended_on) in [
+        (waiting, Some("mac24")),
+        (elsewhere, Some("n252")),
+        (unattended, None),
+    ] {
+        store
+            .remote_job_enqueue(&agent_job(id, attended_on))
+            .expect("enqueue");
+    }
+    let epochs: BTreeMap<&str, i64> = [leased, last, waiting, elsewhere, unattended]
+        .into_iter()
+        .map(|id| (id, state(&store, id).lease_epoch))
+        .collect();
+
+    for name in ["mac24", "mac16"] {
+        assert!(store.node_admin(name, NodeAction::Revoke).expect("revoke"));
+    }
+    for id in [leased, last, waiting] {
+        let job = state(&store, id);
+        assert_eq!(job.state(), RemoteJobState::DeadLetter, "{id}");
+        assert_eq!(job.node_id(), None, "{id}");
+        assert_eq!(job.lease_epoch, epochs[id] + 1, "{id}: one transition");
+        assert_eq!(
+            fenced(&mut client, id),
+            [(
+                "attended_node_revoked".to_string(),
+                "dead_letter".to_string()
+            )],
+            "{id}: dead-lettered at once, never queued again first"
+        );
+    }
+    for id in [elsewhere, unattended] {
+        let job = state(&store, id);
+        assert_eq!(job.state(), RemoteJobState::Queued, "{id}");
+        assert_eq!(job.lease_epoch, epochs[id], "{id}: untouched");
+        assert_eq!(fenced(&mut client, id), [], "{id}");
+    }
+
+    let refused = "agent-on-mac24-after1";
+    let error = store
+        .remote_job_enqueue(&agent_job(refused, Some("mac24")))
+        .expect_err("an attended job for a revoked node");
+    assert!(
+        matches!(&error, StoreError::Backend(message)
+            if message.contains("(22023)") && message.contains("node mac24 is revoked")),
+        "{error:?}"
+    );
+    assert!(
+        store.remote_job(refused).expect("read").is_none(),
+        "never queued"
+    );
+    store
+        .remote_job_enqueue(&agent_job("agent-on-n252-after01", Some("n252")))
+        .expect("a live node's attended job is still taken");
+}
+
+/// An attended job may name a node not enrolled yet; its name is held
+/// while it is queued, as an enrollment and a revoke hold it. So a revoke
+/// after the job is queued dead-letters it, and an enrollment and a revoke
+/// racing the enqueue wait for it to commit, then dead-letter it: never a
+/// job left queued for a name that can never take it.
+#[test]
+fn an_attended_job_for_a_name_not_yet_enrolled_never_outlives_its_revoke() {
+    let (store, schema) = store("rj_attended_unknown");
+    // In turn: queued for a name nobody enrolled, then the name enrolled
+    // and revoked.
+    let first = "agent-on-mac32-first1";
+    store
+        .remote_job_enqueue(&agent_job(first, Some("mac32")))
+        .expect("an attended job for a name to come");
+    assert_eq!(state(&store, first).state(), RemoteJobState::Queued);
+    store
+        .node_enroll_token("mac32", None, &[11; 32], 600_000)
+        .expect("enrolled");
+    assert!(
+        store
+            .node_admin("mac32", NodeAction::Revoke)
+            .expect("revoke")
+    );
+    assert_eq!(state(&store, first).state(), RemoteJobState::DeadLetter);
+
+    // Racing: the enqueue holds the name, uncommitted, while an enrollment
+    // and a revoke of it run on another connection.
+    let raced = "agent-on-mac33-raced1";
+    let spec = serde_json::to_value(agent_job(raced, Some("mac33"))).expect("the job");
+    let mut client = admin(&schema);
+    let mut enqueue = client.transaction().expect("a transaction");
+    enqueue
+        .query_one("select spawn_remote_job_enqueue($1)", &[&spec])
+        .expect("queued, uncommitted");
+    let other = store.new_connection().expect("a connection");
+    let mut watcher = admin(&schema);
+    let key = format!("{}/mac33", &*schema);
+    std::thread::scope(|scope| {
+        let revoking = scope.spawn(|| {
+            other
+                .node_enroll_token("mac33", None, &[12; 32], 600_000)
+                .expect("enrolled");
+            other
+                .node_admin("mac33", NodeAction::Revoke)
+                .expect("revoke")
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut seen_waiting = false;
+        while !seen_waiting && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            seen_waiting = watcher
+                .query_one(
+                    "select exists (select 1 from pg_locks l
+                                     where l.locktype = 'advisory' and not l.granted
+                                       and l.classid = 1399957403::oid
+                                       and (l.objid::bigint
+                                            - case when l.objid::bigint >= 2147483648
+                                                   then 4294967296 else 0 end)::integer
+                                           = hashtext($1))",
+                    &[&key],
+                )
+                .expect("the locks")
+                .get(0);
+        }
+        // Committed whatever was seen, so the other connection never waits
+        // past this test.
+        enqueue.commit().expect("the enqueue commits");
+        assert!(seen_waiting, "the enrollment waited for the held name");
+        assert!(revoking.join().expect("the revoke"), "revoked");
+    });
+    let job = state(&store, raced);
+    assert_eq!(
+        job.state(),
+        RemoteJobState::DeadLetter,
+        "the revoke saw the job"
+    );
+}
+
+/// A task delivered to a remote agent has no session here to restart:
+/// `spawn_task_restart_as` (and `spawn task restart` through it) refuses
+/// it (55000), and records no `task.restarted`.
+#[test]
+fn a_remotely_delivered_task_is_never_restarted_locally() {
+    let (store, schema) = store("rj_remote_restart");
+    let mut client = admin(&schema);
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
+        .expect("a task");
+    let mut agent = agent_job("agent-task-restart1", None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    let worker = worker_of(&store, task);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker), &agent)
+            .expect("delivered")
+    );
+    let error = store
+        .task_restart(task, Some("stalled"))
+        .expect_err("a remote task is not restarted here");
+    assert!(
+        matches!(&error, StoreError::Backend(message)
+            if message.contains("(55000)") && message.contains("delivered to a remote node")),
+        "{error:?}"
+    );
+    let direct = client
+        .query_one(
+            "select spawn_task_restart_as($1, 'stalled', 'human')",
+            &[&task],
+        )
+        .expect_err("refused");
+    assert_eq!(
+        direct.code().map(postgres::error::SqlState::code),
+        Some("55000"),
+        "{direct}"
+    );
+    let restarted: i64 = client
+        .query_one(
+            "select count(*) from spawn_events
+              where kind #>> '{detail,record,type}' = 'task.restarted'",
+            &[],
+        )
+        .expect("the records")
+        .get(0);
+    assert_eq!(restarted, 0);
+}
+
+/// A session whose task went to a node runs none of it here:
+/// `spawn_session_local_submit` (the dispatcher's and the recovery's
+/// commands that deliver no task) sends it no stale Resume, Input or Start
+/// planned before the delivery, nor a pause's Stop (a pause holds no work
+/// of a node's), and submits nothing for it; any other Stop and a discard
+/// still go. Before the delivery the same session takes commands.
+#[test]
+fn a_session_whose_task_went_to_a_node_gets_no_stale_command() {
+    use spawn_core::command::{CommandAction, Submission};
+    use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
+    let (store, schema) = store("rj_session_local");
+    let mut client = admin(&schema);
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
+        .expect("a task");
+    let worker = worker_of(&store, task);
+    let principal = Principal::new("spawn-dispatch").expect("a principal");
+    let submit = |key: &str, action: Value| {
+        store
+            .session_local_submit(
+                &principal,
+                &Submission {
+                    agent_id: AgentId::new(worker.1.as_str()).expect("an agent"),
+                    session_id: SessionId::new(worker.2.as_str()).expect("a session"),
+                    idempotency_key: IdempotencyKey::new(key).expect("a key"),
+                    action: serde_json::from_value::<CommandAction>(action).expect("an action"),
+                },
+            )
+            .expect("submitted or refused")
+    };
+    let nudge = json!({"type": "input", "text": "continue"});
+    let before = submit("before-1", nudge.clone()).expect("before");
+    assert!(
+        store
+            .cancel_open_command(i64::try_from(before.0).expect("an id"), "dropped")
+            .expect("cancelled"),
+        "before"
+    );
+    let mut agent = agent_job("agent-task-session1", None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker), &agent)
+            .expect("delivered")
+    );
+    for (key, action) in [
+        ("stale-resume", json!({"type": "resume", "prompt": "go on"})),
+        ("stale-input", nudge),
+        ("stale-start", json!({"type": "start", "prompt": "begin"})),
+    ] {
+        assert_eq!(submit(key, action), None, "{key}");
+    }
+    assert_eq!(
+        submit("pause-1-2-exec_3", json!({"type": "stop"})),
+        None,
+        "a pause's Stop"
+    );
+    assert!(
+        submit("stop-1", json!({"type": "stop"})).is_some(),
+        "a Stop"
+    );
+    assert!(
+        submit("discard-1", json!({"type": "discard"})).is_some(),
+        "a discard"
+    );
+    let keys: Vec<String> = client
+        .query(
+            "select idempotency_key from spawn_commands where session_id = $1 order by id",
+            &[&worker.2],
+        )
+        .expect("the commands")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(keys, ["before-1", "stop-1", "discard-1"]);
+}
+
+/// The dispatcher's command `action`, under `key`, into the session of
+/// `worker` (as [`worker_of`] reads it).
+fn command_to(
+    worker: &(i32, String, String),
+    key: &str,
+    action: Value,
+) -> spawn_core::command::Submission {
+    spawn_core::command::Submission {
+        agent_id: spawn_core::id::AgentId::new(worker.1.as_str()).expect("an agent"),
+        session_id: spawn_core::id::SessionId::new(worker.2.as_str()).expect("a session"),
+        idempotency_key: spawn_core::id::IdempotencyKey::new(key).expect("a key"),
+        action: serde_json::from_value(action).expect("an action"),
+    }
+}
+
+/// The dispatcher's principal.
+fn dispatcher() -> spawn_core::id::Principal {
+    spawn_core::id::Principal::new("spawn-dispatch").expect("a principal")
+}
+
+/// A resident's local delivery of one task, planned before a sibling task
+/// of the same session went to a node, is never sent
+/// (`spawn_task_delivery_submit`, under the session's admission lock): the
+/// session holds a task delivered to a node. Before that, it is sent; it
+/// is dropped before the sibling's remote delivery, which an outstanding
+/// command of the session refuses
+/// (`a_sessions_outstanding_command_holds_off_a_node_delivery`).
+#[test]
+fn a_residents_sibling_delivery_waits_while_its_task_is_on_a_node() {
+    let (store, _schema) = store("rj_resident_sibling");
+    let mission = store
+        .mission_add("Remote agents", &json!(["/tmp/source.git"]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let remote = store
+        .task_assign(mission, "resident", "core", "fix it remotely", "default")
+        .expect("a task");
+    let sibling = store
+        .task_assign(mission, "resident", "core", "then this", "default")
+        .expect("a task");
+    let worker = worker_of(&store, sibling);
+    let principal = dispatcher();
+    let deliver = |key: &str| {
+        let action = json!({"type": "input", "text": "then this"});
+        store
+            .task_delivery_submit(sibling, &principal, &command_to(&worker, key, action))
+            .expect("submitted or refused")
+    };
+    let before = deliver(&format!("deliver-{sibling}-0")).expect("sent before");
+    assert!(
+        store
+            .cancel_open_command(i64::try_from(before.0).expect("an id"), "dropped")
+            .expect("cancelled"),
+        "before"
+    );
+    let mut agent = agent_job("agent-task-sibling1", None);
+    agent.task_id = Some(remote);
+    agent.mission_id = Some(mission);
+    assert!(
+        store
+            .task_delivered_remote(remote, &worker_fence(&worker_of(&store, remote)), &agent)
+            .expect("delivered")
+    );
+    assert_eq!(
+        deliver(&format!("deliver-{sibling}-0-retry-1")),
+        None,
+        "while its sibling is on a node"
+    );
+}
+
+/// A task is never delivered to a node while any command of its session
+/// on this host is outstanding (`spawn_task_delivered_remote`): a
+/// sibling's delivery queued, or held by a worker, in a resident's shared
+/// session would run beside the node's work. False, with nothing queued or
+/// recorded; once the command is closed, the delivery goes.
+#[test]
+fn a_sessions_outstanding_command_holds_off_a_node_delivery() {
+    let (store, schema) = store("rj_session_outstanding");
+    let mission = store
+        .mission_add("Remote agents", &json!(["/tmp/source.git"]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let remote = store
+        .task_assign(mission, "resident", "core", "fix it remotely", "default")
+        .expect("a task");
+    let sibling = store
+        .task_assign(mission, "resident", "core", "then this", "default")
+        .expect("a task");
+    let worker = worker_of(&store, sibling);
+    let action = json!({"type": "input", "text": "then this"});
+    let queued = store
+        .task_delivery_submit(
+            sibling,
+            &dispatcher(),
+            &command_to(&worker, &format!("deliver-{sibling}-0"), action),
+        )
+        .expect("submitted")
+        .expect("sent");
+    let mut agent = agent_job("agent-task-outstand", None);
+    agent.task_id = Some(remote);
+    agent.mission_id = Some(mission);
+    let remote_worker = worker_of(&store, remote);
+    let fence = worker_fence(&remote_worker);
+    assert!(
+        !store
+            .task_delivered_remote(remote, &fence, &agent)
+            .expect("judged"),
+        "while the sibling's delivery is queued"
+    );
+    let claimed = store
+        .claim("w1", std::time::Duration::from_mins(1))
+        .expect("claim")
+        .expect("the sibling's delivery");
+    assert_eq!(claimed.command_id, queued);
+    assert!(
+        !store
+            .task_delivered_remote(remote, &fence, &agent)
+            .expect("judged"),
+        "while a worker holds the sibling's delivery"
+    );
+    let queued_jobs: i64 = admin(&schema)
+        .query_one(
+            "select count(*) from spawn_remote_jobs where task_id = $1",
+            &[&remote],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(queued_jobs, 0, "nothing queued");
+    assert!(
+        store
+            .cancel_open_command(i64::try_from(queued.0).expect("an id"), "dropped")
+            .expect("cancelled")
+    );
+    assert!(
+        store
+            .task_delivered_remote(remote, &fence, &agent)
+            .expect("delivered"),
+        "once the session has nothing outstanding"
+    );
+}
+
+/// A task sent back from a node's work is never delivered to its session
+/// here (`spawn_task_delivery_submit`): its revision goes to a node too,
+/// by `spawn task remote`.
+#[test]
+fn a_task_sent_back_from_a_node_is_never_delivered_here() {
+    let (store, _schema) = store("rj_revise_remote");
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
+        .expect("a task");
+    let mut agent = agent_job("agent-task-revise01", None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker_of(&store, task)), &agent)
+            .expect("delivered")
+    );
+    assert!(
+        store
+            .task_reported_remote(task, &agent.job_id, "done", &"c".repeat(40))
+            .expect("reported")
+    );
+    store
+        .task_review(task, false, "tests fail", None)
+        .expect("sent back");
+    let worker = worker_of(&store, task);
+    assert_eq!(worker.0, 1, "its revision");
+    let action = json!({"type": "input", "text": "fix it"});
+    let sent = store
+        .task_delivery_submit(
+            task,
+            &dispatcher(),
+            &command_to(&worker, &format!("deliver-{task}-1"), action),
+        )
+        .expect("submitted or refused");
+    assert_eq!(sent, None);
+}
+
+/// A completed remote return being published (reserved,
+/// `spawn_task_remote_return_reserve`) holds off a cancel and a reassign of
+/// its task (55000, nothing recorded); once released, both go. A
+/// reservation is its publication's alone: the same again is reserved,
+/// another writer's ask busy, another job or an epoch the ledger moved
+/// past stale, and a later epoch of the job takes it over. A task no longer
+/// delivered as the job reserves nothing.
+#[test]
+fn a_publication_under_way_holds_off_a_cancel_and_a_reassign() {
+    let (store, schema) = store("rj_return_reserve");
+    let mut client = admin(&schema);
+    let (_, task, job) = completed_remote(&store, &schema, "agent-task-reserve1");
+    let job = job.as_str();
+    let (head, other) = ("d".repeat(40), "e".repeat(40));
+    let ours = writer("collector-a");
+    let reserve = |job: &str, epoch: i64, head: &str| {
+        store
+            .remote_return_reserve(task, job, epoch, head, &ours)
+            .expect("reserved or refused")
+    };
+    assert_eq!(
+        reserve(job, 1, &head),
+        Reservation::Reserved(ReturnState::Publishing),
+        "reserved"
+    );
+    assert_eq!(
+        reserve(job, 1, &head),
+        Reservation::Reserved(ReturnState::Publishing),
+        "the same publication again"
+    );
+    assert_eq!(
+        store
+            .remote_return_reserve(task, job, 1, &other, &writer("collector-b"))
+            .expect("refused"),
+        Reservation::Busy,
+        "another writer's head at its epoch"
+    );
+    assert_eq!(
+        reserve("agent-task-another1", 1, &head),
+        Reservation::Stale,
+        "another job"
+    );
+    let refused = |what: &str| {
+        let sql = if what == "cancel" {
+            "select spawn_task_cancel($1)"
+        } else {
+            "select spawn_task_reassign($1, 'to a fresh worker')"
+        };
+        admin(&schema)
+            .query_one(sql, &[&task])
+            .expect_err(what)
+            .code()
+            .map(postgres::error::SqlState::code)
+            .map(str::to_string)
+    };
+    for what in ["cancel", "reassign"] {
+        assert_eq!(refused(what).as_deref(), Some("55000"), "{what}");
+    }
+    completed_at(&schema, job, 2);
+    assert_eq!(
+        reserve(job, 2, &other),
+        Reservation::Reserved(ReturnState::Publishing),
+        "a later epoch takes it over"
+    );
+    assert_eq!(
+        reserve(job, 1, &head),
+        Reservation::Stale,
+        "an epoch the ledger moved past"
+    );
+    assert!(
+        !store
+            .remote_return_release(task, job, 1, &ours)
+            .expect("an earlier epoch's release"),
+        "an earlier epoch's release"
+    );
+    assert_eq!(refused("cancel").as_deref(), Some("55000"), "still held");
+    assert!(
+        store
+            .remote_return_release(task, job, 2, &ours)
+            .expect("released")
+    );
+    let cancelled: i64 = client
+        .query_one(
+            "select count(*) from spawn_events
+              where kind #>> '{detail,record,type}' = 'task.cancelled'",
+            &[],
+        )
+        .expect("the records")
+        .get(0);
+    assert_eq!(cancelled, 0, "nothing recorded while held");
+    store
+        .task_reassign(task, Some("to a fresh worker"))
+        .expect("reassigned once released");
+    assert_eq!(
+        reserve(job, 2, &head),
+        Reservation::Stale,
+        "no longer delivered as the job"
+    );
+    let reservations: i64 = client
+        .query_one("select count(*) from spawn_remote_return_locks", &[])
+        .expect("the reservations")
+        .get(0);
+    assert_eq!(reservations, 0);
+}
+
+/// A collector publishing returns as `name`, fenced by its name, held the
+/// ledger's least (90 s: the push's bound and a margin).
+fn writer(name: &str) -> ReturnWriter {
+    ReturnWriter {
+        writer: name.to_string(),
+        fence: format!("fence-{name}"),
+        hold: std::time::Duration::from_secs(90),
+    }
+}
+
+/// Agent job `job` completed at `epoch` with its result unjudged, as a
+/// node's stored result leaves it (written straight to the ledger).
+fn completed_at(schema: &str, job: &str, epoch: i64) {
+    admin(schema)
+        .execute(
+            "update spawn_remote_jobs
+                set state = 'completed', lease_epoch = $2::bigint,
+                    result = jsonb_build_object('lease_epoch', $2::bigint)
+              where job_id = $1",
+            &[&job, &epoch],
+        )
+        .expect("completed");
+}
+
+/// Task `task`'s publication hold run past its deadline.
+fn expire(schema: &str, task: i64) {
+    admin(schema)
+        .execute(
+            "update spawn_remote_return_locks set deadline_ms = spawn_now_ms() - 1
+              where task_id = $1",
+            &[&task],
+        )
+        .expect("expired");
+}
+
+/// An ephemeral worker's task of a new mission, delivered to a node as
+/// agent job `job` and completed there at epoch 1: `(mission, task, job)`.
+fn completed_remote(store: &PostgresStore, schema: &str, job: &str) -> (i64, i64, String) {
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
+        .expect("a task");
+    let mut agent = agent_job(job, None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker_of(store, task)), &agent)
+            .expect("delivered")
+    );
+    completed_at(schema, job, 1);
+    (mission, task, agent.job_id)
+}
+
+/// A live publication hold is its writer's alone
+/// (`spawn_task_remote_return_reserve`, `_release`): no other writer
+/// reserves the same return, takes it over at a later epoch, or releases
+/// it before its deadline; a hold shorter than the push's bound and a
+/// margin is refused (22023). Past its deadline another writer takes it
+/// over (its hold renewed), and the first writer releases nothing.
+#[test]
+fn a_live_publication_is_never_taken_over_or_released_by_another_writer() {
+    let (store, schema) = store("rj_return_fence");
+    let mut client = admin(&schema);
+    let (_, task, job) = completed_remote(&store, &schema, "agent-task-fence001");
+    let head = "d".repeat(40);
+    let (first, second) = (writer("collector-a"), writer("collector-b"));
+    let reserve = |epoch: i64, by: &ReturnWriter| {
+        store
+            .remote_return_reserve(task, &job, epoch, &head, by)
+            .expect("reserved or refused")
+    };
+    assert_eq!(
+        reserve(1, &first),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    assert_eq!(reserve(1, &second), Reservation::Busy, "the same return");
+    completed_at(&schema, &job, 2);
+    assert_eq!(reserve(2, &second), Reservation::Busy, "a later epoch");
+    assert!(
+        !store
+            .remote_return_release(task, &job, 1, &second)
+            .expect("refused"),
+        "another writer's release"
+    );
+    let holder = |client: &mut Client| -> (String, i64, i64) {
+        let row = client
+            .query_one(
+                "select writer_id, lease_epoch, deadline_ms - spawn_now_ms()
+                   from spawn_remote_return_locks where task_id = $1",
+                &[&task],
+            )
+            .expect("the reservation");
+        (row.get(0), row.get(1), row.get(2))
+    };
+    let (by, epoch, _) = holder(&mut client);
+    assert_eq!((by.as_str(), epoch), ("collector-a", 1), "untouched");
+    let short = ReturnWriter {
+        hold: std::time::Duration::from_mins(1),
+        ..writer("collector-c")
+    };
+    let error = store
+        .remote_return_reserve(task, &job, 2, &head, &short)
+        .expect_err("a short hold");
+    assert!(error.to_string().contains("(22023)"), "{error}");
+    expire(&schema, task);
+    assert_eq!(
+        reserve(2, &second),
+        Reservation::Reserved(ReturnState::Publishing),
+        "taken over past its deadline"
+    );
+    let (by, epoch, left) = holder(&mut client);
+    assert_eq!((by.as_str(), epoch), ("collector-b", 2));
+    assert!(left > 80_000, "a hold of its own: {left} ms");
+    assert!(
+        !store
+            .remote_return_release(task, &job, 2, &first)
+            .expect("refused"),
+        "the first writer's release, once taken over"
+    );
+    assert_eq!(reserve(2, &first), Reservation::Busy, "nor reserved back");
+    assert!(
+        store
+            .remote_return_release(task, &job, 2, &second)
+            .expect("released"),
+        "its own writer releases it early"
+    );
+}
+
+/// A publication under way holds off every writer that would close its
+/// delivered task (55000, nothing moved): a drop, an ungated mission's
+/// completion, the retirement of the resident it is delivered to, and the
+/// integrator's abort and over-budget records. Once released, the
+/// integrator's abort goes.
+#[test]
+fn a_publication_under_way_holds_off_every_closer_of_its_task() {
+    let (store, schema) = store("rj_return_closers");
+    let mut client = admin(&schema);
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let task = store
+        .task_assign(mission, "resident", "core", "fix it remotely", "default")
+        .expect("a task");
+    let mut agent = agent_job("agent-task-closers1", None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker_of(&store, task)), &agent)
+            .expect("delivered")
+    );
+    completed_at(&schema, &agent.job_id, 1);
+    let ours = writer("collector-a");
+    let head = "d".repeat(40);
+    assert_eq!(
+        store
+            .remote_return_reserve(task, &agent.job_id, 1, &head, &ours)
+            .expect("reserved"),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    let code = |error: &postgres::Error| error.code().map(|code| code.code().to_string());
+    for (what, sql) in [
+        (
+            "a drop",
+            "select spawn_mission_close($1, 'dropped', 'gone')",
+        ),
+        (
+            "a completion",
+            "select spawn_mission_close($1, 'done', 'done')",
+        ),
+    ] {
+        let error = client.query_one(sql, &[&mission]).expect_err(what);
+        assert_eq!(code(&error).as_deref(), Some("55000"), "{what}: {error}");
+    }
+    let error = client
+        .query_one("select spawn_resident_retire('core')", &[])
+        .expect_err("a retirement");
+    assert_eq!(code(&error).as_deref(), Some("55000"), "{error}");
+    for record in [
+        json!({"type": "task.aborted", "id": task, "reason": "budget"}),
+        json!({"type": "task.over_budget", "id": task, "reason": "tool calls",
+               "tool_calls": 10, "budget": {"tool_calls": 5}}),
+    ] {
+        let error = store.integrator_record(&record).expect_err("held off");
+        assert!(error.to_string().contains("(55000)"), "{record}: {error}");
+    }
+    let state: String = client
+        .query_one("select state from mission_tasks where id = $1", &[&task])
+        .expect("the task")
+        .get(0);
+    assert_eq!(state, "delivered", "nothing moved");
+    assert!(
+        store
+            .remote_return_release(task, &agent.job_id, 1, &ours)
+            .expect("released")
+    );
+    store
+        .integrator_record(&json!({"type": "task.aborted", "id": task, "reason": "budget"}))
+        .expect("aborted once released");
+}
+
+/// A publication's commit appends the agent's checkpoint only while its
+/// writer holds the reservation and the return is current
+/// (`spawn_task_remote_return_held`): a return whose epoch the ledger moved
+/// past records nothing and releases the writer's reservation (stale); one
+/// another writer took over past its hold records nothing either (busy),
+/// and that writer's commit records the return and the report.
+#[test]
+fn a_commit_appends_nothing_unless_its_writer_holds_a_current_return() {
+    let (store, schema) = store("rj_return_commit");
+    let mut client = admin(&schema);
+    let (_, task, job) = completed_remote(&store, &schema, "agent-task-commit01");
+    let worker = worker_of(&store, task);
+    let head = "d".repeat(40);
+    let (first, second) = (writer("collector-a"), writer("collector-b"));
+    let commit = |epoch: i64, by: &ReturnWriter| {
+        store
+            .remote_return_commit(NodeReturn {
+                task,
+                agent: &worker.1,
+                session: &worker.2,
+                job_id: &job,
+                lease_epoch: epoch,
+                artifact: spawn_core::event::ArtifactRef {
+                    project: "missions".to_string(),
+                    branch: spawn_core::id::BranchName::new(worker.1.as_str()).expect("a branch"),
+                    commit: spawn_core::id::CommitId::new(head.as_str()).expect("a commit"),
+                },
+                report: "done",
+                writer: by,
+            })
+            .expect("committed or not")
+    };
+    let counted = |client: &mut Client, sql: &str| -> i64 {
+        client.query_one(sql, &[]).expect("a count").get(0)
+    };
+    let checkpoints = "select count(*) from spawn_events
+                        where event_name = 'artifact.committed'";
+    let reservations = "select count(*) from spawn_remote_return_locks";
+    let reserve = |epoch: i64, by: &ReturnWriter| {
+        store
+            .remote_return_reserve(task, &job, epoch, &head, by)
+            .expect("reserved or refused")
+    };
+    assert_eq!(
+        reserve(1, &first),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    completed_at(&schema, &job, 2);
+    assert!(
+        matches!(commit(1, &first), Publication::Stale),
+        "an epoch moved past"
+    );
+    assert_eq!(counted(&mut client, checkpoints), 0, "nothing appended");
+    assert_eq!(
+        counted(&mut client, reservations),
+        0,
+        "its reservation released"
+    );
+
+    assert_eq!(
+        reserve(2, &first),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    expire(&schema, task);
+    assert_eq!(
+        reserve(2, &second),
+        Reservation::Reserved(ReturnState::Publishing),
+        "taken over"
+    );
+    assert!(matches!(commit(2, &first), Publication::Busy), "taken over");
+    assert_eq!(counted(&mut client, checkpoints), 0, "nothing appended");
+    assert_eq!(
+        counted(&mut client, reservations),
+        1,
+        "the other writer's kept"
+    );
+    assert!(
+        matches!(commit(2, &second), Publication::Recorded(Ok(true))),
+        "its writer's commit"
+    );
+    assert_eq!(counted(&mut client, checkpoints), 1);
+    assert_eq!(counted(&mut client, reservations), 0);
+}
+
+/// An agent job is never judged while a publication of its return is
+/// reserved (`spawn_remote_job_fault`, `spawn_remote_job_valid`): both are
+/// refused (an error naming the publication), and the ledger's epoch stays.
+/// A judging is serialized behind a publication's commit (under the task's
+/// mission lock, the job's row held): it waits while the commit's
+/// transaction is open, and is judged once it ends, the reservation gone.
+#[test]
+fn a_judging_waits_while_its_return_is_being_published() {
+    let (store, schema) = store("rj_return_judging");
+    let mut client = admin(&schema);
+    let (_, task, job) = completed_remote(&store, &schema, "agent-task-judge001");
+    let head = "d".repeat(40);
+    let ours = writer("collector-a");
+    assert_eq!(
+        store
+            .remote_return_reserve(task, &job, 1, &head, &ours)
+            .expect("reserved"),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    let fault = store
+        .remote_job_fault(&job, 1, "unreadable_result", false, FaultNext::Keep)
+        .expect_err("a fault waits");
+    assert!(fault.to_string().contains("under way"), "{fault}");
+    let valid = store
+        .remote_job_valid(&job, 1)
+        .expect_err("a valid run waits");
+    assert!(valid.to_string().contains("under way"), "{valid}");
+    let epoch = |client: &mut Client| -> i64 {
+        client
+            .query_one(
+                "select lease_epoch from spawn_remote_jobs where job_id = $1",
+                &[&job],
+            )
+            .expect("the job")
+            .get(0)
+    };
+    assert_eq!(epoch(&mut client), 1, "nothing judged");
+
+    // A commit's transaction: the held check, then the release, open.
+    let mut commit = admin(&schema);
+    let mut tx = commit.transaction().expect("a transaction");
+    let checked: bool = tx
+        .query_one(
+            "select spawn_task_remote_return_held($1, $2, 1, $3, $4)",
+            &[&task, &job, &head, &ours.fence],
+        )
+        .expect("held")
+        .get(0);
+    assert!(checked, "the commit's check");
+    let released: bool = tx
+        .query_one(
+            "select spawn_task_remote_return_settled($1, $2, 1, $3)",
+            &[&task, &job, &ours.fence],
+        )
+        .expect("released")
+        .get(0);
+    assert!(released);
+    let judge = {
+        let (schema, job) = (schema.to_string(), job.clone());
+        std::thread::spawn(move || {
+            admin(&schema)
+                .query_one("select spawn_remote_job_valid($1, 1)", &[&job])
+                .map(|row| row.get::<_, Value>(0))
+                .map_err(|error| error.to_string())
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!judge.is_finished(), "the judging waits for the commit");
+    assert_eq!(epoch(&mut client), 1, "nothing judged meanwhile");
+    tx.commit().expect("the commit ends");
+    let answer = judge.join().expect("the judging").expect("judged");
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(epoch(&mut client), 2, "judged once the commit ended");
+}
+
+/// An `uncertain` reservation (a push of its head was started:
+/// `spawn_task_remote_return_uncertain`) keeps its state through
+/// a renewal and a takeover, holds off a reservation of another head,
+/// and is never released as a plain release (`publishing` only): only its
+/// writer's settled release (`spawn_task_remote_return_settled`) drops it.
+/// Even a return no longer current leaves it in place.
+#[test]
+fn an_uncertain_reservation_is_released_only_as_settled() {
+    let (store, schema) = store("rj_return_uncertain");
+    let (_, task, job) = completed_remote(&store, &schema, "agent-task-uncert01");
+    let (head, other) = ("d".repeat(40), "e".repeat(40));
+    let (first, second) = (writer("collector-a"), writer("collector-b"));
+    let reserve = |epoch: i64, head: &str, by: &ReturnWriter| {
+        store
+            .remote_return_reserve(task, &job, epoch, head, by)
+            .expect("reserved or refused")
+    };
+    assert_eq!(
+        reserve(1, &head, &first),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    assert!(
+        !store
+            .remote_return_uncertain(task, &job, 1, &second)
+            .expect("refused"),
+        "only its writer marks it"
+    );
+    assert!(
+        store
+            .remote_return_uncertain(task, &job, 1, &first)
+            .expect("marked")
+    );
+    assert_eq!(
+        reserve(1, &head, &first),
+        Reservation::Reserved(ReturnState::Uncertain),
+        "renewed, still uncertain"
+    );
+    assert_eq!(
+        reserve(1, &other, &first),
+        Reservation::Busy,
+        "another head"
+    );
+    assert!(
+        !store
+            .remote_return_release(task, &job, 1, &first)
+            .expect("refused"),
+        "never a plain release"
+    );
+    let standing = store
+        .remote_return_reservation(task)
+        .expect("read")
+        .expect("held");
+    assert_eq!(
+        (standing.state, standing.head.as_str(), standing.expired),
+        (ReturnState::Uncertain, head.as_str(), false)
+    );
+    expire(&schema, task);
+    assert_eq!(
+        reserve(1, &head, &second),
+        Reservation::Reserved(ReturnState::Uncertain),
+        "taken over, still uncertain"
+    );
+    completed_at(&schema, &job, 2);
+    assert_eq!(reserve(2, &other, &first), Reservation::Busy, "held live");
+    expire(&schema, task);
+    assert_eq!(
+        reserve(1, &head, &first),
+        Reservation::Stale,
+        "an epoch the ledger moved past"
+    );
+    assert!(
+        store
+            .remote_return_reservation(task)
+            .expect("read")
+            .is_some(),
+        "an uncertain reservation stays"
+    );
+    assert!(
+        !store
+            .remote_return_settled(task, &job, 1, &first)
+            .expect("refused"),
+        "not its writer"
+    );
+    assert!(
+        store
+            .remote_return_settled(task, &job, 1, &second)
+            .expect("settled"),
+        "its writer's settled release"
+    );
+    assert!(
+        store
+            .remote_return_reservation(task)
+            .expect("read")
+            .is_none()
+    );
+}
+
+/// A resident's task is never delivered to a node while another task of
+/// its session is delivered (`spawn_task_delivered_remote`): its worker
+/// may be at work in the shared workspace though its delivery's command
+/// finished. False, nothing queued; once that task is cancelled, the
+/// delivery goes.
+#[test]
+fn a_session_with_a_delivered_sibling_takes_no_node_delivery() {
+    let (store, schema) = store("rj_session_sibling");
+    let mission = store
+        .mission_add("Remote agents", &json!(["/tmp/source.git"]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let sibling = store
+        .task_assign(mission, "resident", "core", "this first", "default")
+        .expect("a task");
+    let remote = store
+        .task_assign(mission, "resident", "core", "fix it remotely", "default")
+        .expect("a task");
+    let worker = worker_of(&store, sibling);
+    let action = json!({"type": "input", "text": "this first"});
+    let sent = store
+        .task_delivery_submit(
+            sibling,
+            &dispatcher(),
+            &command_to(&worker, &format!("deliver-{sibling}-0"), action),
+        )
+        .expect("submitted")
+        .expect("sent");
+    let sent = i64::try_from(sent.0).expect("an id");
+    store.task_delivered(sibling, sent).expect("recorded");
+    let delivered: String = admin(&schema)
+        .query_one("select state from mission_tasks where id = $1", &[&sibling])
+        .expect("the sibling")
+        .get(0);
+    assert_eq!(delivered, "delivered");
+    let claimed = store
+        .claim("w1", std::time::Duration::from_mins(1))
+        .expect("claim")
+        .expect("the sibling's delivery");
+    store
+        .finish(&claimed, &spawn_core::command::Outcome::Succeeded)
+        .expect("typed");
+    let state: String = admin(&schema)
+        .query_one("select state from spawn_commands where id = $1", &[&sent])
+        .expect("the command")
+        .get(0);
+    assert_eq!(state, "finished");
+    let mut agent = agent_job("agent-task-sibling2", None);
+    agent.task_id = Some(remote);
+    agent.mission_id = Some(mission);
+    let remote_worker = worker_of(&store, remote);
+    let fence = worker_fence(&remote_worker);
+    assert!(
+        !store
+            .task_delivered_remote(remote, &fence, &agent)
+            .expect("judged"),
+        "while its sibling is delivered"
+    );
+    let queued: i64 = admin(&schema)
+        .query_one(
+            "select count(*) from spawn_remote_jobs where task_id = $1",
+            &[&remote],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(queued, 0, "nothing queued");
+    store.task_cancel(sibling).expect("the sibling cancelled");
+    assert!(
+        store
+            .task_delivered_remote(remote, &fence, &agent)
+            .expect("delivered"),
+        "once no sibling is delivered"
+    );
+}
+
+/// The window between a local delivery's command finishing and
+/// `spawn_task_delivered` recording it is closed both ways: while a
+/// resident's task still `assigned` has a finished (typed) delivery here,
+/// its sibling is not delivered to a node (`spawn_task_delivered_remote`
+/// reads every waiting task of the session, nothing queued); and once a
+/// sibling is delivered to a node, a local delivery that ran meanwhile is
+/// not recorded (`spawn_task_delivered`, false: the task stays `assigned`).
+#[test]
+fn a_typed_delivery_not_yet_recorded_holds_off_its_siblings() {
+    let (store, schema) = store("rj_session_window");
+    let mission = store
+        .mission_add("Remote agents", &json!(["/tmp/source.git"]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let local = store
+        .task_assign(mission, "resident", "core", "this first", "default")
+        .expect("a task");
+    let remote = store
+        .task_assign(mission, "resident", "core", "fix it remotely", "default")
+        .expect("a task");
+    let state_of = |task: i64| -> String {
+        admin(&schema)
+            .query_one("select state from mission_tasks where id = $1", &[&task])
+            .expect("the task")
+            .get(0)
+    };
+    let worker = worker_of(&store, local);
+    let action = json!({"type": "input", "text": "this first"});
+    let sent = store
+        .task_delivery_submit(
+            local,
+            &dispatcher(),
+            &command_to(&worker, &format!("deliver-{local}-0"), action),
+        )
+        .expect("submitted")
+        .expect("sent");
+    let claimed = store
+        .claim("w1", std::time::Duration::from_mins(1))
+        .expect("claim")
+        .expect("the delivery");
+    store
+        .finish(&claimed, &spawn_core::command::Outcome::Succeeded)
+        .expect("typed");
+    assert_eq!(state_of(local), "assigned", "not recorded yet");
+    let mut agent = agent_job("agent-task-window1", None);
+    agent.task_id = Some(remote);
+    agent.mission_id = Some(mission);
+    let remote_worker = worker_of(&store, remote);
+    let fence = worker_fence(&remote_worker);
+    assert!(
+        !store
+            .task_delivered_remote(remote, &fence, &agent)
+            .expect("judged"),
+        "while the sibling's typed delivery is unrecorded"
+    );
+    let queued: i64 = admin(&schema)
+        .query_one(
+            "select count(*) from spawn_remote_jobs where task_id = $1",
+            &[&remote],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(queued, 0, "nothing queued");
+    store.task_cancel(local).expect("the local task cancelled");
+    assert!(
+        store
+            .task_delivered_remote(remote, &fence, &agent)
+            .expect("delivered"),
+        "once no sibling waits on a delivery here"
+    );
+
+    let later = store
+        .task_assign(mission, "resident", "core", "then this", "default")
+        .expect("a task");
+    store
+        .task_delivered(later, i64::try_from(sent.0).expect("an id"))
+        .expect("judged");
+    assert_eq!(
+        state_of(later),
+        "assigned",
+        "not recorded while its sibling is on a node"
+    );
+}
+
+/// Agent job `job`'s return (completed at epoch 1, for `task`) reserved
+/// and committed by a collector: the agent's `node_returned` checkpoint
+/// recorded and the task reported.
+fn publish_return(store: &PostgresStore, task: i64, job: &str) {
+    let worker = worker_of(store, task);
+    let ours = writer("collector-a");
+    let head = "d".repeat(40);
+    assert_eq!(
+        store
+            .remote_return_reserve(task, job, 1, &head, &ours)
+            .expect("reserved"),
+        Reservation::Reserved(ReturnState::Publishing)
+    );
+    let published = store
+        .remote_return_commit(NodeReturn {
+            task,
+            agent: &worker.1,
+            session: &worker.2,
+            job_id: job,
+            lease_epoch: 1,
+            artifact: spawn_core::event::ArtifactRef {
+                project: "missions".to_string(),
+                branch: spawn_core::id::BranchName::new(worker.1.as_str()).expect("a branch"),
+                commit: spawn_core::id::CommitId::new(head.as_str()).expect("a commit"),
+            },
+            report: "done",
+            writer: &ours,
+        })
+        .expect("committed");
+    assert!(
+        matches!(published, Publication::Recorded(Ok(true))),
+        "recorded and reported"
+    );
+}
+
+/// Whether an agent ever had work on a node, and the generation of the
+/// work it had returned (`spawn_agent_remote_return_gen`), are read from
+/// what no sweep prunes: once the settled job's ledger row is gone (as
+/// `spawn_gc_sweep` deletes it), the agent still ran remote work and its
+/// returned work's generation stands.
+#[test]
+fn an_agents_work_on_a_node_is_known_after_its_job_is_swept() {
+    let (store, schema) = store("rj_remote_history");
+    let (_, task, job) = completed_remote(&store, &schema, "agent-task-history1");
+    let agent = worker_of(&store, task).1;
+    assert_eq!(store.agent_remote_return_gen(&agent).expect("read"), 0);
+    assert!(
+        store.agent_ran_remote_work(&agent).expect("read"),
+        "delivered to a node"
+    );
+    publish_return(&store, task, &job);
+    let generation = store.agent_remote_return_gen(&agent).expect("read");
+    assert!(generation > 0, "its return recorded");
+    let swept = admin(&schema)
+        .execute("delete from spawn_remote_jobs where job_id = $1", &[&job])
+        .expect("swept");
+    assert_eq!(swept, 1, "the settled job's row");
+    assert!(
+        store.agent_ran_remote_work(&agent).expect("read"),
+        "still known once the ledger forgot the job"
+    );
+    assert_eq!(
+        store.agent_remote_return_gen(&agent).expect("read"),
+        generation,
+        "the generation stands"
+    );
+    assert!(
+        !store
+            .agent_ran_remote_work("agent_never_remote")
+            .expect("read"),
+        "an agent that never had work on a node"
+    );
+}
+
+/// A resident's local delivery is fenced on its work returned from a node
+/// (`spawn_task_delivery_submit`'s `p_expected_remote_gen`): planned before
+/// a sibling's return was recorded (the sibling reported, so no sibling is
+/// delivered any more), it is not submitted, and it is once planned
+/// against the newer generation. Nor is any submitted while a publication
+/// of the agent's returned work is reserved, even for a task cancelled
+/// since, until the reservation goes.
+#[test]
+fn a_local_delivery_is_fenced_on_the_agents_returned_work() {
+    let (store, schema) = store("rj_fenced_return");
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let remote = store
+        .task_assign(mission, "resident", "core", "fix it remotely", "default")
+        .expect("a task");
+    let local = store
+        .task_assign(mission, "resident", "core", "then this", "default")
+        .expect("a task");
+    let mut agent = agent_job("agent-task-fenced01", None);
+    agent.task_id = Some(remote);
+    agent.mission_id = Some(mission);
+    let remote_worker = worker_of(&store, remote);
+    let fence = worker_fence(&remote_worker);
+    assert!(
+        store
+            .task_delivered_remote(remote, &fence, &agent)
+            .expect("delivered")
+    );
+    completed_at(&schema, &agent.job_id, 1);
+    let resident = remote_worker.1.clone();
+    let observed = store.agent_remote_return_gen(&resident).expect("read");
+    assert_eq!(observed, 0);
+    publish_return(&store, remote, &agent.job_id);
+    let local_worker = worker_of(&store, local);
+    let deliver = |expected: Option<i64>| {
+        let action = json!({"type": "input", "text": "then this"});
+        store
+            .task_delivery_submit_fenced(
+                local,
+                &dispatcher(),
+                &command_to(&local_worker, &format!("deliver-{local}-0"), action),
+                expected,
+            )
+            .expect("submitted or refused")
+    };
+    assert_eq!(
+        deliver(Some(observed)),
+        None,
+        "planned before the sibling's return was recorded"
+    );
+    let fresh = store.agent_remote_return_gen(&resident).expect("read");
+    assert!(fresh > observed, "{fresh} > {observed}");
+    assert!(
+        deliver(Some(fresh)).is_some(),
+        "planned against the newer return"
+    );
+
+    // A reservation of the agent's returned work, on a task cancelled since.
+    let cancelled = store
+        .task_assign(mission, "resident", "core", "abandoned", "default")
+        .expect("a task");
+    let later = store
+        .task_assign(mission, "resident", "core", "and this", "default")
+        .expect("a task");
+    store.task_cancel(cancelled).expect("cancelled");
+    store
+        .task_cancel(local)
+        .expect("the first local task cancelled");
+    let mut client = admin(&schema);
+    client
+        .execute(
+            "insert into spawn_remote_return_locks
+                 (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id,
+                  fence_token, deadline_ms)
+             values ($1, 'agent-task-fenced02', 1, $2, 0, 'collector-a', 'fence-a',
+                     spawn_now_ms() + 600000)",
+            &[&cancelled, &"e".repeat(40)],
+        )
+        .expect("a reservation");
+    let later_worker = worker_of(&store, later);
+    let deliver_later = || {
+        let action = json!({"type": "input", "text": "and this"});
+        store
+            .task_delivery_submit_fenced(
+                later,
+                &dispatcher(),
+                &command_to(&later_worker, &format!("deliver-{later}-0"), action),
+                Some(fresh),
+            )
+            .expect("submitted or refused")
+    };
+    assert_eq!(
+        deliver_later(),
+        None,
+        "while a publication of the agent's work is reserved"
+    );
+    client
+        .execute(
+            "delete from spawn_remote_return_locks where task_id = $1",
+            &[&cancelled],
+        )
+        .expect("released");
+    assert!(deliver_later().is_some(), "once it is released");
+}
+
+/// A resident's delivery to a node is fenced on its work returned from a
+/// node too (`spawn_task_delivered_remote`'s `p_expected_remote_gen`):
+/// planned before a sibling's return was recorded (the sibling reported,
+/// so no sibling is delivered any more), it is not recorded and queues
+/// nothing; nor, fenced or not, while a publication of the agent's
+/// returned work is reserved, even for a task cancelled since; it is once
+/// planned against the newer generation with nothing reserved.
+#[test]
+fn a_remote_delivery_is_fenced_on_the_agents_returned_work() {
+    let (store, schema) = store("rj_fenced_remote");
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let first = store
+        .task_assign(mission, "resident", "core", "fix it remotely", "default")
+        .expect("a task");
+    let second = store
+        .task_assign(mission, "resident", "core", "then this remotely", "default")
+        .expect("a task");
+    let mut job = agent_job("agent-task-fenced03", None);
+    job.task_id = Some(first);
+    job.mission_id = Some(mission);
+    let first_worker = worker_of(&store, first);
+    assert!(
+        store
+            .task_delivered_remote(first, &worker_fence(&first_worker), &job)
+            .expect("delivered")
+    );
+    completed_at(&schema, &job.job_id, 1);
+    let resident = first_worker.1.clone();
+    let observed = store.agent_remote_return_gen(&resident).expect("read");
+    publish_return(&store, first, &job.job_id);
+    let second_worker = worker_of(&store, second);
+    let mut next = agent_job("agent-task-fenced04", None);
+    next.task_id = Some(second);
+    next.mission_id = Some(mission);
+    let deliver = |expected: Option<i64>| {
+        store
+            .task_delivered_remote_fenced(second, &worker_fence(&second_worker), &next, expected)
+            .expect("recorded or refused")
+    };
+    let queued = || {
+        admin(&schema)
+            .query(
+                "select 1 from spawn_remote_jobs where job_id = 'agent-task-fenced04'",
+                &[],
+            )
+            .expect("the ledger")
+            .len()
+    };
+    assert!(
+        !deliver(Some(observed)),
+        "planned before the sibling's return was recorded"
+    );
+    assert_eq!(queued(), 0, "nothing queued");
+    let fresh = store.agent_remote_return_gen(&resident).expect("read");
+    assert!(fresh > observed, "{fresh} > {observed}");
+
+    // A reservation of the agent's returned work, on a task cancelled since.
+    let cancelled = store
+        .task_assign(mission, "resident", "core", "abandoned", "default")
+        .expect("a task");
+    store.task_cancel(cancelled).expect("cancelled");
+    let mut client = admin(&schema);
+    client
+        .execute(
+            "insert into spawn_remote_return_locks
+                 (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id,
+                  fence_token, deadline_ms)
+             values ($1, 'agent-task-fenced05', 1, $2, 0, 'collector-a', 'fence-a',
+                     spawn_now_ms() + 600000)",
+            &[&cancelled, &"e".repeat(40)],
+        )
+        .expect("a reservation");
+    assert!(
+        !deliver(Some(fresh)),
+        "while a publication of the agent's work is reserved"
+    );
+    assert!(!deliver(None), "unfenced on the generation too");
+    assert_eq!(queued(), 0, "nothing queued");
+    client
+        .execute(
+            "delete from spawn_remote_return_locks where task_id = $1",
+            &[&cancelled],
+        )
+        .expect("released");
+    assert!(deliver(Some(fresh)), "planned against the newer return");
+    assert_eq!(queued(), 1, "queued once");
+}
+
+/// `spawn_remote_return_locks` made by an earlier version is brought up
+/// to date in place by applying the schema again, every reservation it
+/// holds taken for `uncertain` (an earlier collector left a started local
+/// push `publishing`): one without `state` (R9) gets it, defaulting to
+/// `publishing` for new rows; one whose check names `uncertain_remote`
+/// (R10) loses that check, its `publishing` and `uncertain_remote` rows
+/// both `uncertain`. Either way the named check stands after, and a state
+/// it does not know is refused (23514). Applying the schema once more
+/// leaves a `publishing` reservation made since as it is.
+#[test]
+fn an_earlier_reservation_table_is_upgraded_in_place() {
+    let (store, schema) = store("rj_return_upgrade");
+    let mut client = admin(&schema);
+    let insert = "insert into spawn_remote_return_locks
+                      (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id,
+                       fence_token, deadline_ms)
+                  values ($1, 'agent-task-upgrade1', 1, $2, 0, 'collector-a', 'fence-a', 0)";
+    let head = "d".repeat(40);
+    let refused = |client: &mut Client, task: i64| {
+        client
+            .execute(
+                "update spawn_remote_return_locks set state = 'uncertain_remote'
+                  where task_id = $1",
+                &[&task],
+            )
+            .expect_err("an unknown state")
+            .code()
+            .map(|code| code.code().to_string())
+    };
+    let state_of = |task: i64| {
+        store
+            .remote_return_reservation(task)
+            .expect("read")
+            .expect("the row")
+            .state
+    };
+
+    // R9: no `state`.
+    client
+        .batch_execute(
+            "alter table spawn_remote_return_locks
+                 drop constraint spawn_remote_return_locks_state_check;
+             alter table spawn_remote_return_locks drop column state;",
+        )
+        .expect("an R9 table");
+    client.execute(insert, &[&1_i64, &head]).expect("an R9 row");
+    store.migrate().expect("migrate");
+    assert_eq!(state_of(1), ReturnState::Uncertain, "an R9 reservation");
+    assert_eq!(refused(&mut client, 1).as_deref(), Some("23514"));
+    let default: String = client
+        .query_one(
+            "select pg_get_expr(d.adbin, d.adrelid) from pg_attrdef d
+               join pg_attribute a on a.attrelid = d.adrelid and a.attnum = d.adnum
+              where d.adrelid = 'spawn_remote_return_locks'::regclass and a.attname = 'state'",
+            &[],
+        )
+        .expect("the default")
+        .get(0);
+    assert!(default.contains("'publishing'"), "{default}");
+
+    // R10: the column's own check names `uncertain_remote`, one
+    // reservation `publishing` (a local push R10 started unmarked), one
+    // `uncertain_remote`.
+    client
+        .batch_execute(
+            "delete from spawn_remote_return_locks;
+             alter table spawn_remote_return_locks
+                 drop constraint spawn_remote_return_locks_state_check;
+             alter table spawn_remote_return_locks
+                 add check (state in ('publishing', 'uncertain_remote'));",
+        )
+        .expect("an R10 table");
+    for task in [2_i64, 3] {
+        client.execute(insert, &[&task, &head]).expect("an R10 row");
+    }
+    client
+        .execute(
+            "update spawn_remote_return_locks set state = 'uncertain_remote' where task_id = 3",
+            &[],
+        )
+        .expect("an R10 state");
+    store.migrate().expect("migrate");
+    assert_eq!(state_of(2), ReturnState::Uncertain, "an R10 publishing row");
+    assert_eq!(state_of(3), ReturnState::Uncertain, "renamed");
+    assert_eq!(refused(&mut client, 2).as_deref(), Some("23514"));
+    let checks: Vec<String> = client
+        .query(
+            "select pg_get_constraintdef(c.oid) from pg_constraint c
+              where c.conrelid = 'spawn_remote_return_locks'::regclass and c.contype = 'c'",
+            &[],
+        )
+        .expect("the checks")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert!(checks[0].contains("'uncertain'"), "{checks:?}");
+
+    // Up to date: a reservation made since keeps its state.
+    client.execute(insert, &[&4_i64, &head]).expect("a new row");
+    assert_eq!(state_of(4), ReturnState::Publishing, "the column's default");
+    store.migrate().expect("migrate again");
+    assert_eq!(state_of(4), ReturnState::Publishing, "left as it is");
+    assert_eq!(state_of(3), ReturnState::Uncertain);
+}
+
+/// A resident's task is never delivered to its session here while another
+/// task of the session is delivered here (`spawn_task_delivery_submit`):
+/// its worker is at work in the shared workspace, and a delivery planned
+/// before it is stale. Once that task is cancelled, the delivery goes.
+#[test]
+fn a_local_delivery_waits_while_a_sibling_is_delivered_here() {
+    let (store, _schema) = store("rj_local_sibling");
+    let mission = store
+        .mission_add("Remote agents", &json!(["/tmp/source.git"]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let first = store
+        .task_assign(mission, "resident", "core", "this first", "default")
+        .expect("a task");
+    let second = store
+        .task_assign(mission, "resident", "core", "then this", "default")
+        .expect("a task");
+    let principal = dispatcher();
+    let deliver = |task: i64, text: &str| {
+        let worker = worker_of(&store, task);
+        let action = json!({"type": "input", "text": text});
+        store
+            .task_delivery_submit(
+                task,
+                &principal,
+                &command_to(&worker, &format!("deliver-{task}-0"), action),
+            )
+            .expect("submitted or refused")
+    };
+    let sent = deliver(first, "this first").expect("the first sent");
+    store
+        .task_delivered(first, i64::try_from(sent.0).expect("an id"))
+        .expect("delivered");
+    assert_eq!(
+        deliver(second, "then this"),
+        None,
+        "while the first is delivered"
+    );
+    store.task_cancel(first).expect("the first cancelled");
+    assert!(
+        deliver(second, "then this").is_some(),
+        "once no other task is delivered"
+    );
+}
+
+/// A dead-lettered agent job its delivered task still waits on outlives
+/// the sweep until its alert is recorded: a revoke stamps its finish (so a
+/// job queued long ago is not taken as old), and even past the retention
+/// it stays while no `remote_agent_dead:<job>` alert is; once the alert is
+/// recorded the sweep takes it.
+#[test]
+fn a_dead_letter_its_task_waits_on_outlives_gc_until_its_alert() {
+    let (store, schema) = store("rj_dead_gc");
+    let mut client = admin(&schema);
+    enroll_with(&store, "mac24", 44, &mac24_spec());
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
+        .expect("a task");
+    let id = "agent-task-dead-gc1";
+    let mut agent = agent_job(id, Some("mac24"));
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    let worker = worker_of(&store, task);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker), &agent)
+            .expect("delivered")
+    );
+    let long_ago: i64 = client
+        .query_one("select spawn_now_ms() - 40::bigint * 86400000", &[])
+        .expect("now")
+        .get(0);
+    client
+        .execute(
+            "update spawn_remote_jobs set enqueued_at_ms = $2 where job_id = $1",
+            &[&id, &long_ago],
+        )
+        .expect("queued long ago");
+    assert!(
+        store
+            .node_admin("mac24", NodeAction::Revoke)
+            .expect("revoke")
+    );
+    assert_eq!(state(&store, id).state(), RemoteJobState::DeadLetter);
+    let sweep = || {
+        store
+            .gc_sweep(&GcPolicy {
+                apply: true,
+                jobs_retention_ms: 3_600_000,
+                ..GcPolicy::default()
+            })
+            .expect("a sweep");
+    };
+    sweep();
+    assert!(
+        store.remote_job(id).expect("read").is_some(),
+        "finished just now"
+    );
+    client
+        .execute(
+            "update spawn_remote_jobs set finished_at_ms = $2 where job_id = $1",
+            &[&id, &long_ago],
+        )
+        .expect("finished long ago");
+    sweep();
+    assert!(
+        store.remote_job(id).expect("read").is_some(),
+        "its task waits on it and no alert is recorded"
+    );
+    store
+        .alert_record(&json!({
+            "type": "alert.fired", "key": format!("remote_agent_dead:{id}"),
+            "kind": "remote_agent_dead_letter", "subject": format!("task #{task}"),
+            "evidence": {"job_id": id, "task": task, "reason": "revoked"},
+            "text": "its remote agent job is dead-lettered", "notice": false,
+        }))
+        .expect("the alert");
+    sweep();
+    assert!(
+        store.remote_job(id).expect("read").is_none(),
+        "alerted: swept"
+    );
 }
 
 /// A beat whose hardware telemetry is out of bounds is refused whole, as
@@ -3270,20 +5044,25 @@ fn a_remote_delivery_queues_the_tasks_agent_job_with_its_record() {
     let mut agent = agent_job("agent-task-000001", None);
     agent.task_id = Some(task);
     agent.mission_id = Some(mission);
+    let worker = worker_of(&store, task);
+    let fence = worker_fence(&worker);
     let mut gate = job("gate-task-0000001", &[], &[("gate_sandbox", 1)]);
     gate.task_id = Some(task);
-    assert!(store.task_delivered_remote(task, &gate).is_err(), "a gate");
+    assert!(
+        store.task_delivered_remote(task, &fence, &gate).is_err(),
+        "a gate"
+    );
     let mut other = agent.clone();
     other.task_id = Some(task + 1);
     assert!(
-        store.task_delivered_remote(task, &other).is_err(),
+        store.task_delivered_remote(task, &fence, &other).is_err(),
         "another task"
     );
     assert!(store.remote_job("agent-task-000001").unwrap().is_none());
 
     assert!(
         store
-            .task_delivered_remote(task, &agent)
+            .task_delivered_remote(task, &fence, &agent)
             .expect("delivered")
     );
     let job = state(&store, "agent-task-000001");
@@ -3308,7 +5087,11 @@ fn a_remote_delivery_queues_the_tasks_agent_job_with_its_record() {
     // Delivered already: refused, and nothing more is queued.
     let mut again = agent;
     again.job_id = "agent-task-000002".to_string();
-    assert!(!store.task_delivered_remote(task, &again).expect("answered"));
+    assert!(
+        !store
+            .task_delivered_remote(task, &fence, &again)
+            .expect("answered")
+    );
     assert!(store.remote_job("agent-task-000002").unwrap().is_none());
 }
 
@@ -3330,9 +5113,10 @@ fn a_remote_tasks_activity_is_its_jobs_observations_and_usage() {
     let mut agent = agent_job(id, None);
     agent.task_id = Some(task);
     agent.mission_id = Some(mission);
+    let worker = worker_of(&store, task);
     assert!(
         store
-            .task_delivered_remote(task, &agent)
+            .task_delivered_remote(task, &worker_fence(&worker), &agent)
             .expect("delivered")
     );
     let other = "agent-activity-0002";

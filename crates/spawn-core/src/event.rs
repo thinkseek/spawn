@@ -174,6 +174,11 @@ pub enum CheckpointReason {
     /// ([`crate::port::WorkspaceStore::set_aside`]). The work stays in its
     /// parent.
     SetAside,
+    /// An agent's work a node returned (AR-5C): the commits of a remote
+    /// agent job's bundle, fetched by the integrator and pushed without
+    /// force to the agent's branch, recorded under the job's execution
+    /// (key `node-return:<job>:<epoch>`, so it is recorded once).
+    NodeReturned,
 }
 
 /// How an execution ended.

@@ -1074,3 +1074,117 @@ fn a_missing_results_spool_is_503_never_404() {
     std::fs::remove_file(&harness.results).unwrap();
     std::fs::create_dir_all(&harness.results).unwrap();
 }
+
+/// The stored results listed for the integrator's sweep: each result's
+/// directory by name, sorted; a file, a symbolic link and a name that is
+/// no result's left out (the link never followed); none when the spool is
+/// empty. Only `GET`, with the token; a missing spool is `503`.
+#[test]
+fn the_stored_results_are_listed_by_name_and_never_through_a_link() {
+    let harness = Harness::start("admin_results_list", no_database());
+    let addr = harness.admin(TOKEN);
+    let list = "/internal/v1/results";
+    let empty = admin(addr, "GET", list, None);
+    assert_eq!(empty.status, 200);
+    assert_eq!(empty.json(), json!({"results": [], "next_after": null}));
+    for name in ["agent-b.2", "agent-a.1", "gate-1.3"] {
+        std::fs::create_dir_all(harness.results.join(name)).unwrap();
+    }
+    std::fs::write(harness.results.join("agent-c.1"), b"a file").unwrap();
+    std::fs::create_dir_all(harness.results.join("no result")).unwrap();
+    let outside = harness.artifacts.join("outside");
+    std::fs::create_dir_all(outside.join("agent-e.1")).unwrap();
+    std::os::unix::fs::symlink(&outside, harness.results.join("agent-d.1")).unwrap();
+    let listed = admin(addr, "GET", list, None);
+    assert_eq!(listed.status, 200);
+    assert_eq!(
+        listed.json(),
+        json!({"results": ["agent-a.1", "agent-b.2", "gate-1.3"], "next_after": null})
+    );
+    assert_eq!(admin(addr, "DELETE", list, None).status, 405);
+    let wrong = send_to(addr, "GET", list, &bearer("another-token-0123456789"), None);
+    assert_eq!(wrong.status, 401);
+    std::fs::remove_dir_all(&harness.results).unwrap();
+    let gone = admin(addr, "GET", list, None);
+    assert_eq!(gone.status, 503);
+    assert_eq!(gone.json()["error"], "io");
+    std::fs::create_dir_all(&harness.results).unwrap();
+}
+
+/// The listing paged: `limit` names at most, those after `after`, and
+/// `next_after` naming where the next page starts until none follow; a
+/// client walking the pages sees every result once. A bad `after`, a
+/// `limit` out of 1 to 1000 or any other query is `400`.
+#[test]
+fn the_stored_results_are_listed_a_page_at_a_time() {
+    let harness = Harness::start("admin_results_pages", no_database());
+    let addr = harness.admin(TOKEN);
+    let stored = [
+        "agent-a.1",
+        "agent-b.1",
+        "agent-b.2",
+        "agent-c.4",
+        "gate-1.3",
+    ];
+    for name in stored {
+        std::fs::create_dir_all(harness.results.join(name)).unwrap();
+    }
+    let first = admin(addr, "GET", "/internal/v1/results?limit=2", None);
+    assert_eq!(first.status, 200);
+    assert_eq!(
+        first.json(),
+        json!({"results": ["agent-a.1", "agent-b.1"], "next_after": "agent-b.1"})
+    );
+    let mut walked = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..stored.len() {
+        let target = after.as_ref().map_or_else(
+            || "/internal/v1/results?limit=2".to_string(),
+            |name| format!("/internal/v1/results?after={name}&limit=2"),
+        );
+        let page = admin(addr, "GET", &target, None);
+        assert_eq!(page.status, 200, "{target}");
+        let page = page.json();
+        let names = page["results"].as_array().unwrap();
+        assert!(names.len() <= 2, "{target}: {page}");
+        walked.extend(names.iter().map(|name| name.as_str().unwrap().to_string()));
+        after = page["next_after"].as_str().map(str::to_string);
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(after, None, "the walk ended");
+    assert_eq!(walked, stored, "every result once, in order");
+    assert_eq!(
+        admin(addr, "GET", "/internal/v1/results?after=agent-b.1", None).json(),
+        json!({"results": ["agent-b.2", "agent-c.4", "gate-1.3"], "next_after": null})
+    );
+    // A name no longer stored still starts a page: strictly greater.
+    assert_eq!(
+        admin(
+            addr,
+            "GET",
+            "/internal/v1/results?after=agent-b.15&limit=1",
+            None
+        )
+        .json(),
+        json!({"results": ["agent-b.2"], "next_after": "agent-b.2"})
+    );
+    for (target, refused) in [
+        ("/internal/v1/results?after=..", "bad_after"),
+        ("/internal/v1/results?after=agent-a", "bad_after"),
+        ("/internal/v1/results?after=a%2Fb.1", "bad_after"),
+        ("/internal/v1/results?limit=0", "bad_limit"),
+        ("/internal/v1/results?limit=1001", "bad_limit"),
+        ("/internal/v1/results?limit=2&limit=3", "bad_query"),
+        ("/internal/v1/results?sort=desc", "bad_query"),
+    ] {
+        let reply = admin(addr, "GET", target, None);
+        assert_eq!(reply.status, 400, "{target}");
+        assert_eq!(reply.json()["error"], refused, "{target}");
+    }
+    assert_eq!(
+        admin(addr, "DELETE", "/internal/v1/results?limit=2", None).status,
+        405
+    );
+}

@@ -226,6 +226,8 @@ mod tests {
             preset_engine: None,
             preset_model_label: None,
             contract: None,
+            remote_job: None,
+            reassign_from_job: None,
         }
     }
 

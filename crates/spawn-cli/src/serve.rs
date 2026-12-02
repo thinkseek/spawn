@@ -12123,6 +12123,7 @@ mod tests {
             deliveries: 1,
             reports: 1,
             last_command_id: Some(task_id),
+            last_remote_job: None,
             last_report: Some("done".to_string()),
             last_report_commit: None,
             review_note: None,

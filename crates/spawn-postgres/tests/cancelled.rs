@@ -7,7 +7,7 @@
 //! in a schema of its own.
 
 use serde_json::{Value, json};
-use spawn_core::command::{CommandAction, Submission};
+use spawn_core::command::{CommandAction, Outcome, Submission};
 use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
 use spawn_core::id::{AgentId, BranchName, CommitId, IdempotencyKey, Principal, SessionId};
 use spawn_core::port::{CommandQueue, EventLog};
@@ -76,6 +76,54 @@ fn delivered(store: &PostgresStore, mission: i64, brief: &str) -> i64 {
         .expect("assign");
     let sent = command(store, &format!("deliver-{task}-0"), input());
     store.task_delivered(task, sent).expect("delivered");
+    task
+}
+
+/// The resident's task, delivered to a node as agent job `job` (AR-5C),
+/// once its session's earlier commands here were typed: a node takes no
+/// task while a command of its session is outstanding.
+fn delivered_remote(store: &PostgresStore, mission: i64, brief: &str, job: &str) -> i64 {
+    while let Some(claimed) = store
+        .claim("typist", std::time::Duration::from_mins(1))
+        .expect("claim")
+    {
+        store.finish(&claimed, &Outcome::Succeeded).expect("typed");
+    }
+    let task = store
+        .task_assign(mission, "resident", "core", brief, "default")
+        .expect("assign");
+    let spec = spawn_postgres::RemoteJobSpec {
+        job_id: job.to_string(),
+        kind: spawn_postgres::RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: Some(mission),
+        task_id: Some(task),
+        spec: json!({"timeout_s": 14_400,
+                     "inputs": {"engine": "claude", "terminal": job,
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": "oneshot"}}),
+        requires: std::collections::BTreeMap::new(),
+        cost: std::collections::BTreeMap::from([
+            ("agent_claude".to_string(), 1),
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+    };
+    let fence = spawn_postgres::DeliveryFence {
+        revisions: 0,
+        agent_id: AGENT,
+        session_id: SESSION,
+    };
+    assert!(
+        store
+            .task_delivered_remote(task, &fence, &spec)
+            .expect("delivered to a node")
+    );
     task
 }
 
@@ -203,5 +251,41 @@ fn only_the_latest_delivery_of_a_resident_still_serving_is_found() {
     assert!(
         rows(&store).is_empty(),
         "a retired resident is only stopped"
+    );
+}
+
+/// AR-5C: a resident whose latest delivery went to a node ran none of it
+/// here, so once that task is cancelled or reassigned nothing is stopped,
+/// set aside or told here: it is not found, and neither is the resident's
+/// older cancelled task delivered here.
+#[test]
+fn a_residents_latest_delivery_to_a_node_is_not_found_nor_an_older_one() {
+    let (store, _schema) = store("cancelled_remote");
+    let mission = store
+        .mission_add("Work", &json!(["/tmp/source.git"]), "human")
+        .expect("add");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let local = delivered(&store, mission, "local");
+    store.task_cancel(local).expect("cancel");
+    let found = rows(&store);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["id"], local);
+
+    let remote = delivered_remote(&store, mission, "remote", "agent-cancelled-rem01");
+    assert!(rows(&store).is_empty(), "a later task was delivered since");
+    store.task_cancel(remote).expect("cancel");
+    assert!(
+        rows(&store).is_empty(),
+        "a cancelled task of a node, and not the older local one"
+    );
+
+    let moved = delivered_remote(&store, mission, "moved", "agent-cancelled-rem02");
+    store
+        .task_reassign(moved, Some("to a fresh worker"))
+        .expect("reassign");
+    assert!(
+        rows(&store).is_empty(),
+        "a reassigned task of a node, and not the older local one"
     );
 }

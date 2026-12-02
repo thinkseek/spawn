@@ -92,6 +92,28 @@ fn a_restart_stops_the_running_execution_then_resumes_its_session_once_its_end_i
     assert!(orders(&work, &[ended]).is_empty(), "once");
 }
 
+/// A task a remote agent works (AR-5C) is never stopped or resumed here,
+/// even with a restart on record: its worker's session on this host runs
+/// nothing of it.
+#[test]
+fn a_restart_of_a_remotely_delivered_task_orders_nothing_here() {
+    let mut remote = restarted(Some("exec_3"));
+    remote.remote_job = Some("agent-0123456789ab-k3x9q2ma".to_string());
+    let work = work(vec![remote]);
+    let running = worker(true, false);
+    assert!(
+        orders(&work, std::slice::from_ref(&running)).is_empty(),
+        "no Stop for a remote task"
+    );
+    let mut ended = worker(false, false);
+    ended.end_cause = Some("stopped".to_string());
+    ended.recovered = Some(55);
+    assert!(
+        orders(&work, std::slice::from_ref(&ended)).is_empty(),
+        "no Resume for a remote task"
+    );
+}
+
 /// A worker that no longer ran when its restart was asked for is
 /// resumed at once; one resumed by someone since is left alone.
 #[test]
