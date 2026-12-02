@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use spawn_check::{
-    Diagnostic, RawDiffRecord, Severity, audit_cargo_manifest, audit_core_purity,
-    audit_crate_lint_attrs, audit_rust_tests, audit_rust_tests_in_ranges, is_regular_diff_mode,
-    parse_raw_diff_z, verify_pure_move,
+    Diagnostic, LintAuditMode, RawDiffRecord, Severity, TreeModeEntry, audit_cargo_manifest,
+    audit_core_purity, audit_crate_lint_attrs, audit_rust_lints, audit_rust_tests,
+    audit_rust_tests_in_ranges, is_regular_diff_mode, parse_ls_tree_modes, parse_raw_diff_z,
+    verify_pure_move,
 };
 
 fn main() -> ExitCode {
@@ -34,7 +35,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "Usage:\n  spawn-check audit-tests [--touched <s-e,s-e>] <file.rs>...\n  spawn-check audit-lints <file.rs>...\n  spawn-check audit-core <spawn-core-src-dir>...\n  spawn-check audit-manifests <Cargo.toml>...\n  spawn-check move-check [-C <repo>] [--allow <path>]... <base> <head> <source>"
+        "Usage:\n  spawn-check audit-tests [--touched <s-e,s-e>] <file.rs>...\n  spawn-check audit-lints [--mode root|submodule] [--allow-submodule] <file.rs>...\n  spawn-check audit-core <spawn-core-src-dir>...\n  spawn-check audit-manifests <Cargo.toml>...\n  spawn-check move-check [-C <repo>] [--allow <path>]... <base> <head> <source>"
     );
 }
 
@@ -119,21 +120,65 @@ fn cmd_audit_tests(args: &[String]) -> ExitCode {
 }
 
 fn cmd_audit_lints(args: &[String]) -> ExitCode {
-    if args.is_empty() {
+    let mut mode: Option<LintAuditMode> = None;
+    let mut files = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--mode" {
+            let Some(value) = args.get(idx + 1) else {
+                eprintln!("audit-lints: --mode requires `root` or `submodule`");
+                return ExitCode::from(2);
+            };
+            mode = Some(match value.as_str() {
+                "root" => LintAuditMode::Root,
+                "submodule" => LintAuditMode::Submodule,
+                other => {
+                    eprintln!("audit-lints: invalid --mode `{other}` (expected root|submodule)");
+                    return ExitCode::from(2);
+                }
+            });
+            idx += 2;
+        } else if let Some(value) = arg.strip_prefix("--mode=") {
+            mode = Some(match value {
+                "root" => LintAuditMode::Root,
+                "submodule" => LintAuditMode::Submodule,
+                other => {
+                    eprintln!("audit-lints: invalid --mode `{other}` (expected root|submodule)");
+                    return ExitCode::from(2);
+                }
+            });
+            idx += 1;
+        } else if arg == "--allow-submodule" {
+            // Convenience alias: every listed file is a non-root module.
+            mode = Some(LintAuditMode::Submodule);
+            idx += 1;
+        } else {
+            files.push(arg.clone());
+            idx += 1;
+        }
+    }
+    if files.is_empty() {
         eprintln!("missing <file.rs>...");
         return ExitCode::from(2);
     }
     let mut failed = false;
-    for path in args {
+    for path in &files {
         let Ok(src) = fs::read_to_string(path) else {
             eprintln!("cannot read {path}");
             return ExitCode::from(2);
         };
-        let is_root = path.ends_with("/src/lib.rs")
-            || path.ends_with("/src/main.rs")
-            || path == "src/lib.rs"
-            || path == "src/main.rs";
-        if print_diagnostics(&audit_crate_lint_attrs(path, &src, is_root)) {
+        let diags = if let Some(explicit) = mode {
+            audit_rust_lints(path, &src, explicit)
+        } else {
+            // Backwards-compatible path heuristic for direct CLI callers.
+            let is_root = path.ends_with("/src/lib.rs")
+                || path.ends_with("/src/main.rs")
+                || path == "src/lib.rs"
+                || path == "src/main.rs";
+            audit_crate_lint_attrs(path, &src, is_root)
+        };
+        if print_diagnostics(&diags) {
             failed = true;
         }
     }
@@ -237,7 +282,16 @@ fn run_git(repo: &str, git_args: &[&str]) -> Result<String, String> {
             err_msg.trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    // Paths and blob contents are Rust source or revision text and must be
+    // valid UTF-8. A non-UTF-8 path in a git listing is a fail-closed input
+    // error rather than a lossy replacement that could alias another path
+    // (Codex High R2 P1-3).
+    String::from_utf8(out.stdout).map_err(|err| {
+        format!(
+            "git {} stdout is not valid UTF-8: {err}",
+            git_args.join(" ")
+        )
+    })
 }
 
 /// Run git and return raw stdout bytes (used for NUL-delimited `--raw -z`
@@ -375,6 +429,54 @@ fn change_gate_violation(
     false
 }
 
+/// Verify the git object mode of every explicitly inspected path at BOTH
+/// endpoints via `git ls-tree -z <commit> -- <paths>`. The raw-diff mode gate
+/// only covers changed records; this gate also inspects unchanged source and
+/// `--allow` paths so an unchanged `120000` symlink or `160000` gitlink is
+/// rejected before any `git show` blob read (Codex High R2 P1-3).
+///
+/// Paths absent at an endpoint (for example a newly added target at the base)
+/// produce no ls-tree record and are left to the diff status gate.
+fn explicit_path_mode_violations(
+    repo: &str,
+    base_commit: &str,
+    head_commit: &str,
+    paths: &[String],
+) -> Vec<String> {
+    let mut messages = Vec::new();
+    if paths.is_empty() {
+        return messages;
+    }
+    for (label, commit) in [("base", base_commit), ("head", head_commit)] {
+        let mut args: Vec<&str> = vec!["ls-tree", "-z", commit, "--"];
+        let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        args.extend(path_refs.iter().copied());
+        let out = match run_git_bytes(repo, &args) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                messages.push(format!("{label} ls-tree failed: {err}"));
+                continue;
+            }
+        };
+        let entries: Vec<TreeModeEntry> = match parse_ls_tree_modes(&out) {
+            Ok(entries) => entries,
+            Err(err) => {
+                messages.push(format!("{label} ls-tree output malformed: {err}"));
+                continue;
+            }
+        };
+        for entry in entries {
+            if !is_regular_diff_mode(&entry.mode) {
+                messages.push(format!(
+                    "{label} path {} has non-regular git mode {}; symlinks and submodules are never read as Rust source",
+                    entry.path, entry.mode
+                ));
+            }
+        }
+    }
+    messages
+}
+
 /// Blob contents loaded for the declared source on both endpoints and for
 /// every added Rust file at the head endpoint.
 struct MoveSources {
@@ -439,6 +541,7 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
             "--raw",
             "-z",
             "--no-renames",
+            "--ignore-submodules=none",
             &base_commit,
             &head_commit,
         ],
@@ -464,6 +567,23 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
     let added_rs = added_rust_paths(&records);
 
     if change_gate_violation(&records, source, &added_rs, allowed) {
+        return ExitCode::from(1);
+    }
+
+    // P1-3: mode-gate every explicitly inspected path at both endpoints,
+    // including unchanged source/--allow files, before reading blobs.
+    let mut explicit_paths: Vec<String> = std::iter::once(source.to_string())
+        .chain(allowed.iter().cloned())
+        .chain(added_rs.iter().map(|path| (*path).to_string()))
+        .collect();
+    explicit_paths.sort();
+    explicit_paths.dedup();
+    let mode_messages =
+        explicit_path_mode_violations(repo, &base_commit, &head_commit, &explicit_paths);
+    if !mode_messages.is_empty() {
+        for message in mode_messages {
+            println!("move-check: FAIL {message}");
+        }
         return ExitCode::from(1);
     }
 

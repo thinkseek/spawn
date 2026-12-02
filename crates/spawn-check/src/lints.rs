@@ -22,7 +22,9 @@ use crate::{CheckKind, Diagnostic, Severity};
 /// Parse a comma-separated attribute payload (`Meta` list). syn 3 no longer
 /// implements `Parse` for `Punctuated` directly, so the terminated list is
 /// parsed through a small wrapper.
-fn parse_meta_entries(tokens: &proc_macro2::TokenStream) -> Result<Vec<Meta>, syn::Error> {
+pub(crate) fn parse_meta_entries(
+    tokens: &proc_macro2::TokenStream,
+) -> Result<Vec<Meta>, syn::Error> {
     struct MetaEntries(Vec<Meta>);
 
     impl syn::parse::Parse for MetaEntries {
@@ -118,19 +120,25 @@ fn check_package_build(table: &TomlTable, path: &str, diagnostics: &mut Vec<Diag
 }
 
 /// Flag `[lib] proc-macro = true` in section, dotted, or inline spelling.
+///
+/// Cargo's manifest key is the hyphenated `proc-macro`, but the legacy
+/// underscore spelling `proc_macro` is accepted by some tooling and must be
+/// caught by the structural audit as well (Codex High R2 P2-3).
 fn check_lib_proc_macro(table: &TomlTable, path: &str, diagnostics: &mut Vec<Diagnostic>) {
     let Some(lib) = table.get("lib").and_then(TomlValue::as_table) else {
         return;
     };
-    if lib.get("proc-macro").and_then(TomlValue::as_bool) == Some(true) {
-        diagnostics.push(Diagnostic::new(
-            path,
-            1,
-            1,
-            Severity::Error,
-            CheckKind::BuildTimeConfig,
-            "Cargo.toml defines a `[lib] proc-macro = true` library target",
-        ));
+    for key in ["proc-macro", "proc_macro"] {
+        if lib.get(key).and_then(TomlValue::as_bool) == Some(true) {
+            diagnostics.push(Diagnostic::new(
+                path,
+                1,
+                1,
+                Severity::Error,
+                CheckKind::BuildTimeConfig,
+                format!("Cargo.toml defines a `[lib] {key} = true` library target"),
+            ));
+        }
     }
 }
 
@@ -226,9 +234,36 @@ fn byte_offset_to_line_col(source: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
+/// Which file role an `audit-lints` invocation is checking.
+///
+/// Crate roots (`src/lib.rs`, `src/main.rs`, ...) must carry an unconditional
+/// top-level `#![forbid(unsafe_code)]`; ordinary submodule files are only
+/// audited for disallowed relaxations and must not be failed for lacking the
+/// crate-root marker (Codex High R2 P2-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LintAuditMode {
+    /// A crate root: enforce `#![forbid(unsafe_code)]` plus the relaxation policy.
+    Root,
+    /// A non-root module file: enforce the relaxation policy only.
+    Submodule,
+}
+
 /// Audit crate-level `#![...]` attributes on a Rust source file.
+///
+/// `is_crate_root` selects [`LintAuditMode::Root`] when true and
+/// [`LintAuditMode::Submodule`] otherwise.
 pub fn audit_crate_lint_attrs(path: &str, source: &str, is_crate_root: bool) -> Vec<Diagnostic> {
-    audit_crate_lint_attrs_allowing(path, source, is_crate_root, &[])
+    let mode = if is_crate_root {
+        LintAuditMode::Root
+    } else {
+        LintAuditMode::Submodule
+    };
+    audit_crate_lint_attrs_mode(path, source, mode, &[])
+}
+
+/// Audit a Rust source file in an explicit [`LintAuditMode`].
+pub fn audit_rust_lints(path: &str, source: &str, mode: LintAuditMode) -> Vec<Diagnostic> {
+    audit_crate_lint_attrs_mode(path, source, mode, &[])
 }
 
 /// Audit crate/module-level lint attributes with an explicit exemption list for
@@ -237,6 +272,20 @@ pub fn audit_crate_lint_attrs_allowing(
     path: &str,
     source: &str,
     is_crate_root: bool,
+    allowed_inner_allows: &[&str],
+) -> Vec<Diagnostic> {
+    let mode = if is_crate_root {
+        LintAuditMode::Root
+    } else {
+        LintAuditMode::Submodule
+    };
+    audit_crate_lint_attrs_mode(path, source, mode, allowed_inner_allows)
+}
+
+fn audit_crate_lint_attrs_mode(
+    path: &str,
+    source: &str,
+    mode: LintAuditMode,
     allowed_inner_allows: &[&str],
 ) -> Vec<Diagnostic> {
     let parsed = match syn::parse_file(source) {
@@ -258,34 +307,74 @@ pub fn audit_crate_lint_attrs_allowing(
         path,
         allowed: allowed_inner_allows,
         diagnostics: Vec::new(),
-        has_forbid_unsafe: false,
     };
-    // File-level inner attributes (`#![...]`) are `syn::File.attrs`.
+    // The `#![forbid(unsafe_code)]` marker counts ONLY when it is an
+    // unconditional inner attribute directly on the crate-root file
+    // (`syn::File.attrs`). A forbid inside an inline `mod`, inside a nested
+    // module, or wrapped in `#[cfg_attr(...)]` must never satisfy the root
+    // policy (Codex High R2 P2-2).
+    let has_root_forbid_unsafe =
+        mode == LintAuditMode::Root && root_has_unconditional_forbid_unsafe(&parsed.attrs);
+    // File-level inner attributes (`#![...]`) are `syn::File.attrs`. The
+    // relaxation walk recurses into `cfg_attr` payloads and every inline mod.
     visitor.inspect_attrs(&parsed.attrs);
     // Inline `mod m { ... }` blocks: syn merges the module's inner
     // `#![...]` attributes into `ItemMod.attrs` (with `AttrStyle::Inner`), and
     // recursion covers arbitrarily nested modules.
     visitor.inspect_items(&parsed.items);
 
-    if is_crate_root && !visitor.has_forbid_unsafe {
+    if mode == LintAuditMode::Root && !has_root_forbid_unsafe {
         visitor.diagnostics.push(Diagnostic::new(
             path,
             1,
             1,
             Severity::Error,
             CheckKind::MissingForbidUnsafe,
-            "crate root must declare `#![forbid(unsafe_code)]`",
+            "crate root must declare an unconditional top-level `#![forbid(unsafe_code)]`",
         ));
     }
 
     visitor.diagnostics
 }
 
+/// Match an unconditional top-level crate-root `#![forbid(unsafe_code)]`.
+///
+/// The attribute must be an inner (`#![...]`) attribute on the file root, its
+/// directive path must be exactly `forbid`, and its payload must be the single
+/// lint path `unsafe_code`. A `#![cfg_attr(cond, forbid(unsafe_code))]` root
+/// attribute has directive path `cfg_attr` and is therefore not counted; a
+/// `#![forbid(dead_code, reason = "unsafe_code")]` payload has more than one
+/// meta entry and is not counted either.
+fn root_has_unconditional_forbid_unsafe(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !matches!(attr.style, syn::AttrStyle::Inner(_)) {
+            return false;
+        }
+        let Meta::List(list) = &attr.meta else {
+            return false;
+        };
+        let directive = list
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string())
+            .unwrap_or_default();
+        if directive != "forbid" {
+            return false;
+        }
+        let Ok(metas) = parse_meta_entries(&list.tokens) else {
+            return false;
+        };
+        metas.len() == 1
+            && matches!(&metas[0], Meta::Path(path)
+                if path.segments.len() == 1 && path.segments[0].ident == "unsafe_code")
+    })
+}
+
 struct LintAttrInspector<'a> {
     path: &'a str,
     allowed: &'a [&'a str],
     diagnostics: Vec<Diagnostic>,
-    has_forbid_unsafe: bool,
 }
 
 impl LintAttrInspector<'_> {
@@ -333,12 +422,11 @@ impl LintAttrInspector<'_> {
         }
     }
 
-    /// Inspect the comma-separated payload of a lint directive.
-    ///
-    /// The required `#![forbid(unsafe_code)]` marker is matched by EXACT parsed
-    /// lint path segments (`["unsafe_code"]`); a decoy such as
-    /// `#![forbid(dead_code, reason = "unsafe_code")]` contains a `reason`
-    /// name-value pair and a `dead_code` path, never an `unsafe_code` path.
+    /// Inspect the comma-separated payload of a lint directive for
+    /// disallowed `allow`/`expect` relaxations. The unconditional root
+    /// `forbid(unsafe_code)` marker is matched separately by
+    /// [`root_has_unconditional_forbid_unsafe`] so nested or conditional
+    /// forbids never satisfy the crate-root policy.
     fn inspect_lint_list(&mut self, directive: &str, list: &syn::MetaList) {
         let Ok(metas) = parse_meta_entries(&list.tokens) else {
             return;
@@ -355,9 +443,6 @@ impl LintAttrInspector<'_> {
                 .map(|segment| segment.ident.to_string())
                 .collect();
             let lint_name = segments.join("::");
-            if directive == "forbid" && segments == ["unsafe_code"] {
-                self.has_forbid_unsafe = true;
-            }
             if directive == "allow" || directive == "expect" {
                 let normalized = lint_name.replace(' ', "");
                 let exempted = self

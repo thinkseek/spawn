@@ -55,7 +55,13 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         if has_cfg_test(&node.attrs) {
             return;
         }
+        // Codex High R2 P2-4: aliases bound by `use` inside a module are
+        // local to that module. Visit the module body with a fresh alias map
+        // and restore the parent map afterwards, so `use std::fs;` in `mod a`
+        // (or `mod tests`) can never resolve bare paths in a sibling `mod b`.
+        let parent_aliases = std::mem::take(&mut self.aliases);
         visit::visit_item_mod(self, node);
+        self.aliases = parent_aliases;
     }
 
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
@@ -111,7 +117,29 @@ impl PurityVisitor<'_> {
                     self.register_use_tree(item, prefix);
                 }
             }
-            UseTree::Glob(_) => {}
+            UseTree::Glob(glob) => {
+                // Codex High R2 P2-4: a glob import under a forbidden host
+                // IO/clock submodule of `std` (the `fs`, `net`, `process`,
+                // and `env` siblings, including nested `use std::{fs::*};`
+                // spellings) is itself a purity violation.
+                // `prefix` holds the accumulated path segments before `*`.
+                if prefix.len() >= 2
+                    && prefix[0] == "std"
+                    && let Some(canonical_name) = forbidden_std_sub(&prefix[1])
+                {
+                    let start = glob.span().start();
+                    self.diagnostics.push(Diagnostic::new(
+                        self.path,
+                        start.line,
+                        start.column + 1,
+                        Severity::Error,
+                        CheckKind::ImpureCoreIo,
+                        format!(
+                            "disallowed host IO/clock glob import `{canonical_name}::*` in pure core module"
+                        ),
+                    ));
+                }
+            }
         }
     }
 

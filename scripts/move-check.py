@@ -1,11 +1,29 @@
 #!/usr/bin/env python3
 """Trusted launcher for the `spawn-check move-check` pure-move verifier (#385).
 
-Security contract (Codex High R1 P1-1 / P2-6): the analyzer binary is resolved
-ONLY from trusted locations tied to this script's own repository root, an
-explicit operator override, ``CARGO_TARGET_DIR``, or ``PATH``.  The ``-C
-<candidate repo>`` argument is never used to locate an executable: a checked-out
-candidate tree may contain a planted ``target/{release,debug}/spawn-check``.
+Security contract (Codex High R1 P1-1 / R2 P1-2): the analyzer binary is
+resolved ONLY from trusted locations tied to this script's own repository
+root, an explicit operator override, or ``PATH``.  The ``-C <candidate repo>``
+argument is never used to locate an executable: a checked-out candidate tree
+may contain a planted ``target/{release,debug}/spawn-check`` or a malicious
+``.cargo/config.toml``.
+
+Resolution order:
+
+1. ``SPAWN_MOVE_CHECK_BIN`` explicit override. A value containing a path
+   separator is normalized with :func:`os.path.abspath` (``pathlib.Path``
+   stringifies ``"./spawn-check"`` to ``"spawn-check"``, which would wrongly
+   turn a relative path into a ``PATH`` lookup); a bare name is resolved via
+   :func:`shutil.which`.
+2. ``<script_repo_root>/target/release/spawn-check``.
+3. ``<script_repo_root>/target/debug/spawn-check``.
+4. ``shutil.which("spawn-check")`` on ``PATH``.
+5. A frozen ``cargo build`` for this script's repository, pinned with
+   ``cwd=<script_repo_root>``, an explicit ``--target-dir
+   <script_repo_root>/target``, and a child environment from which
+   ``CARGO_TARGET_DIR`` is removed. The caller's ``CARGO_TARGET_DIR`` and any
+   candidate-repo cargo configuration can therefore never redirect the
+   trusted build.
 
 Startup / launch failures (missing binary, frozen build failure, ``OSError``)
 exit with code 2, which is distinct from the verifier's own verdict codes
@@ -25,6 +43,11 @@ from pathlib import Path
 #: Distinct exit code for launcher/startup faults (never conflated with verdict 1).
 EXIT_STARTUP_ERROR = 2
 
+#: Environment variables that must not redirect the trusted fallback build.
+#: ``CARGO_TARGET_DIR`` is the documented knob; ``CARGO_BUILD_TARGET_DIR`` is
+#: the config-key-derived spelling of the same setting.
+_STRIPPED_BUILD_ENV = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")
+
 
 class RunnerStartupError(RuntimeError):
     """The trusted ``spawn-check`` analyzer could not be located, built, or launched."""
@@ -35,32 +58,65 @@ def script_repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def is_executable_file(path: Path) -> bool:
+def is_executable_file(path: str | Path) -> bool:
     """True when ``path`` is an existing regular file with the execute bit."""
     try:
-        return path.is_file() and os.access(path, os.X_OK)
+        candidate = Path(path)
+        return candidate.is_file() and os.access(candidate, os.X_OK)
     except OSError:
         return False
+
+
+def resolve_env_override(env_value: str) -> list[str] | None:
+    """Resolve the explicit ``SPAWN_MOVE_CHECK_BIN`` override.
+
+    Returns ``None`` when the variable is unset/blank. A path-bearing value is
+    made absolute with :func:`os.path.abspath` so a relative override such as
+    ``./spawn-check`` is launched exactly where the operator named it (relative
+    to the invoking cwd, not stringified into a bare ``PATH`` name). A bare
+    name is resolved through :func:`shutil.which`.
+    """
+    value = env_value.strip()
+    if not value:
+        return None
+    if "/" in value or os.sep in value:
+        absolute = os.path.abspath(value)
+        if not is_executable_file(absolute):
+            raise RunnerStartupError(
+                f"SPAWN_MOVE_CHECK_BIN={value!r} is not an executable file "
+                f"(resolved as {absolute!r})"
+            )
+        return [absolute]
+    found = shutil.which(value)
+    if not found or not is_executable_file(found):
+        raise RunnerStartupError(
+            f"SPAWN_MOVE_CHECK_BIN={value!r} does not resolve to an executable on PATH"
+        )
+    return [found]
 
 
 def trusted_candidate_paths() -> list[Path]:
     """Ordered trusted binary locations derived from this script's repository.
 
-    The candidate ``-C`` repository is deliberately absent from this list.
+    The candidate ``-C`` repository and ``CARGO_TARGET_DIR`` are deliberately
+    absent from this list (Codex High R2 P1-2).
     """
     root = script_repo_root()
-    paths = [
+    return [
         root / "target" / "release" / "spawn-check",
         root / "target" / "debug" / "spawn-check",
     ]
-    cargo_target_dir = os.environ.get("CARGO_TARGET_DIR", "").strip()
-    if cargo_target_dir:
-        paths.append(Path(cargo_target_dir) / "debug" / "spawn-check")
-    return paths
 
 
 def build_analyzer() -> list[str]:
-    """Build ``spawn-check`` with a frozen cargo invocation and return its argv prefix.
+    """Build ``spawn-check`` with a pinned frozen cargo invocation.
+
+    The build runs with ``cwd`` set to this script's repository root and an
+    explicit ``--target-dir`` inside it; the child environment has
+    ``CARGO_TARGET_DIR`` (and its config-derived spelling) removed. This keeps
+    a hostile ``-C`` candidate tree's ``.cargo/config.toml`` or the caller's
+    target-dir environment from redirecting the trusted build (Codex High R2
+    P1-2).
 
     A build failure (including cargo exit 101) raises :class:`RunnerStartupError`
     so the caller exits 2 rather than reporting a (misleading) impure verdict.
@@ -71,6 +127,7 @@ def build_analyzer() -> list[str]:
         raise RunnerStartupError(
             f"cannot build spawn-check: Cargo manifest not found at {manifest}"
         )
+    target_dir = root / "target"
     cargo = shutil.which("cargo") or "cargo"
     build_cmd = [
         cargo,
@@ -79,13 +136,23 @@ def build_analyzer() -> list[str]:
         "--quiet",
         "--manifest-path",
         str(manifest),
+        "--target-dir",
+        str(target_dir),
         "-p",
         "spawn-check",
         "--bin",
         "spawn-check",
     ]
+    child_env = {
+        key: value for key, value in os.environ.items() if key not in _STRIPPED_BUILD_ENV
+    }
     try:
-        completed = subprocess.run(build_cmd, check=False)
+        completed = subprocess.run(
+            build_cmd,
+            check=False,
+            cwd=str(root),
+            env=child_env,
+        )
     except OSError as exc:
         raise RunnerStartupError(f"failed to launch `cargo build --frozen`: {exc}") from exc
     if completed.returncode != 0:
@@ -93,19 +160,9 @@ def build_analyzer() -> list[str]:
             f"`cargo build --frozen` for spawn-check failed with exit {completed.returncode}"
         )
 
-    cargo_target_dir = os.environ.get("CARGO_TARGET_DIR", "").strip()
-    built = (
-        Path(cargo_target_dir) / "debug" / "spawn-check"
-        if cargo_target_dir
-        else root / "target" / "debug" / "spawn-check"
-    )
+    built = target_dir / "debug" / "spawn-check"
     if is_executable_file(built):
         return [str(built)]
-    # Cargo configuration may redirect the target directory; accept the
-    # script-root default or a PATH lookup as the post-build resolution.
-    for fallback in (root / "target" / "debug" / "spawn-check",):
-        if is_executable_file(fallback):
-            return [str(fallback)]
     on_path = shutil.which("spawn-check")
     if on_path:
         return [on_path]
@@ -117,24 +174,19 @@ def build_analyzer() -> list[str]:
 def resolve_runner() -> list[str]:
     """Resolve the trusted analyzer argv prefix.
 
-    Resolution order (Codex R1 P1-1):
+    Resolution order (Codex R1 P1-1, R2 P1-2):
 
-    1. ``SPAWN_MOVE_CHECK_BIN`` explicit executable override;
+    1. ``SPAWN_MOVE_CHECK_BIN`` explicit executable override (path or PATH name);
     2. ``<script_repo_root>/target/{release,debug}/spawn-check``;
-    3. ``$CARGO_TARGET_DIR/debug/spawn-check`` when set;
-    4. ``shutil.which("spawn-check")`` on ``PATH``;
-    5. ``cargo build --frozen`` for the script repository's ``spawn-check`` bin.
+    3. ``shutil.which("spawn-check")`` on ``PATH``;
+    4. pinned ``cargo build --frozen`` for the script repository's bin.
 
-    Raises :class:`RunnerStartupError` when no trusted runner can be produced.
+    ``CARGO_TARGET_DIR`` is never consulted for resolution. Raises
+    :class:`RunnerStartupError` when no trusted runner can be produced.
     """
-    env_bin = os.environ.get("SPAWN_MOVE_CHECK_BIN", "").strip()
-    if env_bin:
-        override = Path(env_bin)
-        if not is_executable_file(override):
-            raise RunnerStartupError(
-                f"SPAWN_MOVE_CHECK_BIN={env_bin!r} is not an executable file"
-            )
-        return [str(override)]
+    override = resolve_env_override(os.environ.get("SPAWN_MOVE_CHECK_BIN", ""))
+    if override is not None:
+        return override
 
     for candidate in trusted_candidate_paths():
         if is_executable_file(candidate):
