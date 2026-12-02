@@ -525,31 +525,81 @@ function InspectorDrawer({
   );
 }
 
+const UNMAPPED_PREVIEW_LIMIT = 10;
+
 function UnmappedNotice({ mission }: { mission: FeatureMission }) {
   const { locale } = useLocale();
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    setExpanded(false);
+  }, [mission.id]);
   if (mission.unmapped.length === 0) return null;
   const count = mission.unmapped.length;
+  const overflow = count > UNMAPPED_PREVIEW_LIMIT;
+  const shown =
+    expanded || !overflow ? mission.unmapped : mission.unmapped.slice(0, UNMAPPED_PREVIEW_LIMIT);
+  const remaining = count - UNMAPPED_PREVIEW_LIMIT;
   return (
-    <p className="shrink-0 rounded-card border border-surface-border bg-surface px-3 py-2 text-caption text-muted-foreground">
+    <div className="flex shrink-0 flex-wrap items-baseline gap-x-1.5 gap-y-1 rounded-card border border-surface-border bg-surface px-3 py-2 text-caption text-muted-foreground">
       <span className="font-medium text-foreground">
         {tr(
           locale,
           `${count} 个目标尚未映射到任何能力：`,
           `${count} objective${count === 1 ? "" : "s"} not in the mapping:`,
         )}
-      </span>{" "}
-      {mission.unmapped.map((objective) => objectiveName(mission.id, objective.id)).join(", ")}
-    </p>
+      </span>
+      <span className="min-w-0 break-words">
+        {shown.map((objective) => objectiveName(mission.id, objective.id)).join(", ")}
+      </span>
+      {overflow && (
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          className={cx(
+            "shrink-0 rounded-chip px-1.5 py-px text-caption font-medium text-info hover:underline",
+            FOCUS_RING,
+          )}
+        >
+          {expanded
+            ? tr(locale, "收起", "Show less")
+            : tr(locale, `展开其余 ${remaining} 个`, `Show ${remaining} more`)}
+        </button>
+      )}
+    </div>
   );
 }
 
 function MissionBlocker({ mission }: { mission: FeatureMission }) {
+  const { locale } = useLocale();
   const blocker = mission.blocker;
   if (!blocker) return null;
+  const isStaleMainRed = blocker.kind === "main_red" && blocker.stale;
+  const failures = blocker.failures.slice(0, 3);
+  const extraFailures = Math.max(0, blocker.failure_count - failures.length);
   return (
-    <div className="flex shrink-0 items-start gap-3 rounded-card border border-destructive/30 bg-fail-tint px-4 py-2.5">
-      <OctagonAlert size={16} className="mt-0.5 shrink-0 text-destructive" />
-      <div className="min-w-0 text-label text-foreground">{blockerText(blocker)}</div>
+    <div
+      data-mission-blocker={blocker.kind}
+      data-blocker-stale={blocker.stale ? "true" : "false"}
+      className={cx(
+        "flex shrink-0 items-start gap-3 rounded-card border px-4 py-2.5",
+        isStaleMainRed
+          ? "border-warning/30 bg-wait-tint"
+          : "border-destructive/30 bg-fail-tint",
+      )}
+    >
+      <OctagonAlert
+        size={16}
+        className={cx("mt-0.5 shrink-0", isStaleMainRed ? "text-warning" : "text-destructive")}
+      />
+      <div className="min-w-0 flex-1 text-label text-foreground">
+        <div>{blockerText(blocker, locale)}</div>
+        {failures.length > 0 && (
+          <div className="mt-0.5 truncate font-mono text-caption text-muted-foreground">
+            {failures.join(" · ")}
+            {extraFailures > 0 ? ` (+${extraFailures})` : ""}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -699,7 +749,7 @@ function FeatureCard({
       {summary && <p className="line-clamp-2 text-caption text-muted-foreground">{summary}</p>}
       {feature.blocked && (
         <p className="rounded-control bg-fail-tint px-2 py-1 text-micro text-destructive">
-          {blockerText(feature.blocked)}
+          {blockerText(feature.blocked, locale)}
         </p>
       )}
       <OwnerLine feature={feature} onOpenSession={onOpenSession} />

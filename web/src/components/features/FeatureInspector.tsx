@@ -237,7 +237,7 @@ function FeatureDetailBody({
       {feature.blocked && (
         <div className="flex items-start gap-2 rounded-control border border-destructive/30 bg-fail-tint px-3 py-2 text-caption text-destructive">
           <OctagonAlert size={14} className="mt-0.5 shrink-0" />
-          <span className="min-w-0">{blockerText(feature.blocked)}</span>
+          <span className="min-w-0">{blockerText(feature.blocked, locale)}</span>
         </div>
       )}
 

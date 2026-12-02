@@ -167,3 +167,43 @@ test("buildSessionStream detects A -> B -> A -> B alternating loops without fals
   assert.equal(nonLoop.summary.repeatedSteps, 0);
   assert.ok(nonLoop.turns[0].steps.every((s) => s.repeatedCount === 1 && s.repeatPattern === null));
 });
+
+test("buildSessionStream surfaces read_file summary path and tool.completed output_preview body", () => {
+  const t0 = 1_794_224_000_000;
+  const events: TimelineEvent[] = [
+    ev(1, t0 + 1_000, "message.received", { prompt: "Inspect hardware.rs" }),
+    ev(
+      2,
+      t0 + 2_000,
+      "tool.started",
+      {
+        tool_name: "read_file",
+        tool_use_id: "agy:1:0",
+        summary: "crates/spawn-cli/src/serve/hardware.rs:1-80",
+      },
+      "exec_agy",
+      "agy",
+    ),
+    ev(
+      3,
+      t0 + 2_400,
+      "tool.completed",
+      {
+        tool_use_id: "agy:1:0",
+        output_preview: "Showing lines 1-80 of 1929\n1: //! Hardware monitor",
+      },
+      "exec_agy",
+      "agy",
+    ),
+    ev(4, t0 + 3_000, "turn.stopped", {}),
+  ];
+
+  const stream = buildSessionStream(events, t0 + 5_000);
+  assert.equal(stream.summary.fileReads, 1);
+  const step = stream.turns[0]?.steps[0];
+  assert.ok(step);
+  assert.equal(step.kind, "file_read");
+  assert.equal(step.title, "read_file");
+  assert.equal(step.summary, "crates/spawn-cli/src/serve/hardware.rs:1-80");
+  assert.equal(step.body, "Showing lines 1-80 of 1929\n1: //! Hardware monitor");
+});

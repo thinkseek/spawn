@@ -385,6 +385,7 @@ mod tests {
             EventKind::ToolCompleted {
                 tool_use_id: id.to_string(),
                 duration_ms: None,
+                output_preview: None,
             },
         )
     }

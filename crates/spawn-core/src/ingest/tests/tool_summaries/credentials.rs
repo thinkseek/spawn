@@ -239,11 +239,15 @@ fn a_token_in_any_position_never_reaches_the_summary() {
         }
         let path = format!("/w/{}/f.rs", argv.join("/"));
         let read = summary("Read", &json!({ "file_path": path })).unwrap_or_default();
+        let agy_read = summary("read_file", &json!({ "Path": path })).unwrap_or_default();
+        let agy_edit = summary("edit_file", &json!({ "Path": path })).unwrap_or_default();
         for piece in token
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|piece| piece.len() >= 8)
         {
             assert!(!read.contains(piece), "{path:?} stored {read:?}");
+            assert!(!agy_read.contains(piece), "{path:?} stored {agy_read:?}");
+            assert!(!agy_edit.contains(piece), "{path:?} stored {agy_edit:?}");
         }
     }
 }

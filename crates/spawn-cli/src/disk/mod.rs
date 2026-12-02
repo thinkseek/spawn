@@ -60,6 +60,7 @@ mod thresholds;
 mod tests;
 
 pub(crate) use escalate::{escalations, gate_room_escalations};
+pub(crate) use inventory::{MountRole, discover_disks};
 pub(crate) use monitor::Monitor;
 pub(crate) use place::{Place, Reading};
 pub(crate) use ram::meminfo_bytes;

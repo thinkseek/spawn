@@ -112,8 +112,11 @@ fn mission_blockers_name_halt_pause_and_red_main() {
         .execute(
             "insert into mission_source_reds
                     (source, event, main, scenario, failures, since_ms, red_ms, tasks)
-             values ('/m/missions/red.git', 9, $1, '137.sh', '[]', 10, 20, '[]')",
-            &[&"c".repeat(40)],
+             values ('/m/missions/red.git', 9, $1, '137.sh', $2, 10, 20, '[]')",
+            &[
+                &"c".repeat(40),
+                &json!(["spawn-core::fold::refold_matches"]),
+            ],
         )
         .expect("a red main");
     let blockers = store.mission_blockers().expect("the blockers");
@@ -132,7 +135,13 @@ fn mission_blockers_name_halt_pause_and_red_main() {
     assert_eq!(row(2)["paused"]["reason"], "owner hold");
     assert!(row(2)["paused"]["at_ms"].as_i64().is_some());
     assert_eq!(row(3)["main_red"]["scenario"], "137.sh");
+    assert_eq!(row(3)["main_red"]["main"], "c".repeat(40));
     assert_eq!(row(3)["main_red"]["since_ms"], 10);
+    assert_eq!(row(3)["main_red"]["probed_ms"], Value::Null);
+    assert_eq!(
+        row(3)["main_red"]["failures"],
+        json!(["spawn-core::fold::refold_matches"])
+    );
     assert_eq!(row(3)["halt"], Value::Null);
     assert_eq!(row(3)["paused"], Value::Null);
 }

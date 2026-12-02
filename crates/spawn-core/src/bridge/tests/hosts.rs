@@ -27,6 +27,9 @@ pub(super) struct Counted {
     pub(super) captures: Mutex<usize>,
     pub(super) delayed: Mutex<HashSet<TerminalName>>,
     pub(super) keys: Mutex<Vec<String>>,
+    /// Every path passed to [`TerminalHost::read_from`], in call order:
+    /// tests count transcript reads separately from the exit-file reads.
+    pub(super) read_paths: Mutex<Vec<String>>,
     /// While true, no runner can be looked up: the terminal server fails.
     pub(super) runner_fails: std::sync::atomic::AtomicBool,
     /// How many of the next runner lookups fail (a transient failure: the
@@ -43,6 +46,7 @@ impl Counted {
             captures: Mutex::new(0),
             delayed: Mutex::new(HashSet::new()),
             keys: Mutex::new(Vec::new()),
+            read_paths: Mutex::new(Vec::new()),
             runner_fails: std::sync::atomic::AtomicBool::new(false),
             runner_failures: AtomicUsize::new(0),
             kill_fails: std::sync::atomic::AtomicBool::new(false),
@@ -59,6 +63,16 @@ impl Counted {
 
     pub(super) fn keys(&self) -> Vec<String> {
         self.keys.lock().expect("keys").clone()
+    }
+
+    /// How many times `path` was read through [`TerminalHost::read_from`].
+    pub(super) fn read_count_of(&self, path: &str) -> usize {
+        self.read_paths
+            .lock()
+            .expect("read paths lock")
+            .iter()
+            .filter(|read_path| read_path.as_str() == path)
+            .count()
     }
 }
 
@@ -166,6 +180,10 @@ impl TerminalHost for Counted {
         path: &str,
         offset: u64,
     ) -> Result<Option<Vec<u8>>, TerminalError> {
+        self.read_paths
+            .lock()
+            .expect("read paths lock")
+            .push(path.to_string());
         self.inner.read_from(workspace, path, offset)
     }
     fn write_new(
