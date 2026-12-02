@@ -239,7 +239,7 @@ impl BwrapView {
         directories: &[PathBuf],
         files: &[PathBuf],
         words: &mut Vec<OsString>,
-    ) -> Result<Vec<Mask>, String> {
+    ) -> Result<(Vec<Mask>, Vec<spawn_sandbox::PinnedMount>), String> {
         let mut masks = Vec::with_capacity(directories.len() + files.len());
         let mut mounts = Vec::with_capacity(directories.len() + files.len());
         for dir in directories {
@@ -259,7 +259,10 @@ impl BwrapView {
                 masks.push(Mask::File(file.clone()));
             }
         }
-        emit_mount_args_os(&mounts, words).map_err(|err| err.to_string())?;
-        Ok(masks)
+        // The emitted pins carry the fstat identity of the shared 0444 empty
+        // mask file (and of any socket pins); the caller verifies them again
+        // on the legacy String plan path before launch (Codex R4 P1-4).
+        let pinned_mounts = emit_mount_args_os(&mounts, words).map_err(|err| err.to_string())?;
+        Ok((masks, pinned_mounts))
     }
 }

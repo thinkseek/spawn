@@ -535,37 +535,66 @@ fn r3_p1_5_native_plan_preserves_non_utf8_program_and_strict_plan_rejects_it() {
 #[cfg(unix)]
 #[test]
 fn r3_p1_5_native_mirror_preserves_non_utf8_symlink_target() {
-    use spawn_core::port::{EngineView, ViewedLaunch};
-    use spawn_sandbox::{MountSpec, ResourceLimits};
+    // Codex R4 P2-4: the mirror raw-byte contract must be provable on ANY
+    // Unix host with no host-specific absolute paths. A crate::Scratch under
+    // the temp dir holds a `mirror-root` parent containing a raw-byte
+    // symlink and a missing canonical target leaf; calling the mirror
+    // emitter directly and parsing its OsString words back through
+    // parse_bwrap_os_args proves the raw symlink target survives natively.
+    use spawn_sandbox::MountSpec;
+    use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    let scratch = crate::Scratch::new("spawn-view-r3-raw-symlink");
-    // The canonical workspace may not overlap the view's masked `/tmp`
-    // (`validate_config_for` rejects it), so the mirror tree lives beside the
-    // gate workspace on /data01 rather than inside the /tmp Scratch.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let mirror_base = PathBuf::from(format!(
-        "/data01/spawn-iter-gate-dsl-evals/r3-pr410-raw-symlink-{}-{nanos}",
-        std::process::id()
-    ));
-    let _mirror_guard = R3CleanupDir(mirror_base.clone());
-    let mirror_root = mirror_base.join("mirror-root");
+    let scratch = crate::Scratch::new("spawn-view-r4-raw-symlink");
+    let base = std::fs::canonicalize(scratch.path()).expect("canonicalize scratch");
+    let mirror_root = base.join("mirror-root");
     std::fs::create_dir_all(&mirror_root).expect("mirror root");
-    // The canonical workspace is a missing path below the mirror root, so the
-    // root mirror recursion descends `/` -> /data01 -> the gate workspace
-    // parent -> mirror-root and emits the raw symlink found there.
-    let missing_canonical = mirror_root.join("missing-canonical-r3");
+    let missing_canonical = mirror_root.join("missing-canonical-r4");
     assert!(!missing_canonical.exists());
-    let raw_target = std::ffi::OsString::from_vec(b"raw-target-\xff".to_vec());
+
+    let raw_target = OsString::from_vec(b"raw-target-\xff".to_vec());
     let raw_bytes: Vec<u8> = raw_target.as_encoded_bytes().to_vec();
     let raw_link = mirror_root.join("raw-link");
-    std::os::unix::fs::symlink(PathBuf::from(raw_target), &raw_link).expect("raw symlink");
+    std::os::unix::fs::symlink(PathBuf::from(raw_target), &raw_link).expect("raw-byte symlink");
 
-    let (mut view, workspace, codex_home) =
-        codex_fixture(&scratch, Some(missing_canonical.clone()), None);
-    view.program = PathBuf::from("/bin/true");
+    // The parser skips words[0] as the program binary, so prepend a dummy.
+    let mut words = vec![OsString::from("bwrap")];
+    super::super::mirror::emit_root_mirror_for_target(&mut words, &missing_canonical)
+        .expect("root mirror emission for the missing canonical target");
+
+    let (mounts, _vars, _unset, _workdir) =
+        super::super::launch::parse_bwrap_os_args(&words, &[], Path::new("/unused-workdir"))
+            .expect("parse the native mirror words");
+    let parsed_target = mounts
+        .iter()
+        .find_map(|m| match m {
+            MountSpec::Symlink { target, link } if link == &raw_link => Some(target.clone()),
+            _ => None,
+        })
+        .expect("the raw symlink is emitted and parsed as MountSpec::Symlink");
+    assert_eq!(
+        parsed_target.as_os_str().as_encoded_bytes(),
+        raw_bytes.as_slice(),
+        "non-UTF-8 symlink target bytes must survive mirror -> OsString argv -> parser"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r4_p1_4_host_plan_carries_and_verifies_mask_pins() {
+    // Codex R4 P1-4: the spawn-host native and strict plans must carry the
+    // identity pins of the shared 0444 empty mask file, and the legacy
+    // String `plan()` path must re-verify them (verify_pinned_mounts_list)
+    // before returning the words.
+    use spawn_core::port::ViewedLaunch;
+    use spawn_sandbox::PinnedMountKind;
+    use std::os::unix::fs::MetadataExt;
+
+    let scratch = crate::Scratch::new("spawn-view-r4-p1-4-pins");
+    // A regular extra file directly under the fixture home (not nested under
+    // the codex engine home that is itself directory-masked/pruned).
+    let secret = scratch.join("home").join(".r4-p1-4-pin-secret");
+    let (view, workspace, codex_home) = codex_fixture(&scratch, None, Some(&secret));
     let launch = ViewedLaunch {
         engine: "codex",
         workspace: &workspace.display().to_string(),
@@ -576,53 +605,97 @@ fn r3_p1_5_native_mirror_preserves_non_utf8_symlink_target() {
 
     let native = view
         .plan_native(&launch)
-        .expect("native mirror plan with raw symlink");
+        .expect("native plan carries mask pins");
     assert!(
-        native.argv.windows(3).any(|w| {
-            w[0] == OsStr::new("--symlink")
-                && w[1].as_encoded_bytes() == raw_bytes.as_slice()
-                && w[2].as_os_str() == raw_link.as_os_str()
-        }),
-        "raw symlink bytes must survive in argv: {:?}",
-        native.argv
+        !native.pinned_mounts.is_empty(),
+        "the extra file must produce a pin"
     );
-
-    let profile = view
-        .sandbox_profile(
-            &launch,
-            vec!["codex".to_string()],
-            compatible_isolation(),
-            ResourceLimits::default(),
-        )
-        .expect("profile parses raw target");
-    let found = profile
-        .mounts
+    let pin = native
+        .pinned_mounts
         .iter()
-        .find_map(|m| match m {
-            MountSpec::Symlink { target, link } if link == &raw_link => Some(target.clone()),
-            _ => None,
-        })
-        .expect("raw Symlink mount survives parsing");
-    assert_eq!(found.as_os_str().as_encoded_bytes(), raw_bytes.as_slice());
+        .find(|p| p.dst == secret)
+        .expect("a MaskFile pin for the secret destination");
+    assert_eq!(pin.kind, PinnedMountKind::MaskFile);
 
+    let empty = view.empty_file().expect("shared 0444 empty mask file");
+    let meta = std::fs::symlink_metadata(&empty).expect("lstat empty mask file");
+    assert_eq!(pin.src, empty);
+    assert_eq!(pin.dev, meta.dev());
+    assert_eq!(pin.ino, meta.ino());
+    assert_eq!(pin.uid, meta.uid());
+    assert_eq!(pin.mode, meta.mode());
+    assert_eq!(pin.mode & 0o7777, 0o444);
+    assert_eq!(meta.len(), 0);
+
+    // The strict UTF-8 plan projects the same pins and verifies them.
+    let plan = view
+        .plan(&launch)
+        .expect("strict plan re-verifies the pinned mask identity");
+    assert_eq!(plan.pinned_mounts, native.pinned_mounts);
+    let empty_word = empty.display().to_string();
+    let secret_word = secret.display().to_string();
     assert!(
-        view.plan(&launch)
-            .expect_err("strict plan rejects raw symlink")
-            .contains("non-UTF-8")
-    );
-    assert!(
-        view.wrap(&launch)
-            .expect_err("wrap rejects raw symlink")
-            .contains("non-UTF-8")
+        plan.words
+            .windows(3)
+            .any(|w| { w[0] == "--ro-bind" && w[1] == empty_word && w[2] == secret_word }),
+        "strict words must carry the mask triple: {:?}",
+        plan.words
     );
 }
 
-/// Remove a scratch tree when the owning test ends (including on panic), for
-/// trees created outside the [`crate::Scratch`] temp root.
-struct R3CleanupDir(PathBuf);
+#[cfg(unix)]
+#[test]
+fn r4_p2_3_parse_bwrap_os_args_preserves_raw_env_bytes() {
+    // Codex R4 P2-3: --setenv VALUES stay raw OsString bytes through the
+    // host parser into EnvPolicy.vars; only keys are strict UTF-8.
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
 
-impl Drop for R3CleanupDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    let raw_tmp = OsString::from_vec(b"/tmp/raw-\xff".to_vec());
+    let raw_runtime = OsString::from_vec(b"/run/user/\xff".to_vec());
+    let words = vec![
+        OsString::from("bwrap"),
+        OsString::from("--setenv"),
+        OsString::from("TMPDIR"),
+        raw_tmp.clone(),
+        OsString::from("--setenv"),
+        OsString::from("XDG_RUNTIME_DIR"),
+        raw_runtime.clone(),
+        OsString::from("--"),
+    ];
+    let (mounts, vars, unset_vars, workdir) =
+        super::super::launch::parse_bwrap_os_args(&words, &[], Path::new("/unused-workdir"))
+            .expect("raw env values parse as OsString");
+    assert!(mounts.is_empty());
+    assert!(unset_vars.is_empty());
+    assert_eq!(workdir, Some(PathBuf::from("/unused-workdir")));
+    assert_eq!(
+        vars["TMPDIR"].as_os_str().as_encoded_bytes(),
+        b"/tmp/raw-\xff"
+    );
+    assert_eq!(
+        vars["XDG_RUNTIME_DIR"].as_os_str().as_encoded_bytes(),
+        b"/run/user/\xff"
+    );
+
+    // A non-UTF-8 --setenv key hits the strict key boundary.
+    let bad_key = vec![
+        OsString::from("bwrap"),
+        OsString::from("--setenv"),
+        OsString::from_vec(b"BAD-\xff-KEY".to_vec()),
+        OsString::from("value"),
+    ];
+    let err = super::super::launch::parse_bwrap_os_args(&bad_key, &[], Path::new("/unused"))
+        .expect_err("non-UTF-8 setenv key must be rejected");
+    assert!(err.contains("non-UTF-8"), "{err}");
+
+    // A non-UTF-8 --unsetenv key is rejected at the same boundary.
+    let bad_unset = vec![
+        OsString::from("bwrap"),
+        OsString::from("--unsetenv"),
+        OsString::from_vec(b"UNSET-\xff".to_vec()),
+    ];
+    let err = super::super::launch::parse_bwrap_os_args(&bad_unset, &[], Path::new("/unused"))
+        .expect_err("non-UTF-8 unsetenv key must be rejected");
+    assert!(err.contains("non-UTF-8"), "{err}");
 }

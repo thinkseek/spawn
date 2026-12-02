@@ -1,6 +1,7 @@
 //! Sandbox profiles, mount specs, environment policies, and Spawn presets.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -110,7 +111,12 @@ pub struct EnvPolicy {
     /// Start from a cleared environment (`--clearenv`).
     pub clear_env: bool,
     /// Explicit key-value variables set inside the sandbox (`--setenv`).
-    pub vars: BTreeMap<String, String>,
+    ///
+    /// Values are native [`OsString`] so path-valued variables (for example
+    /// `TMPDIR` or `RUSTUP_HOME` pointing at a tree whose name contains
+    /// non-UTF-8 bytes) survive planning byte-for-byte; keys remain UTF-8
+    /// environment names.
+    pub vars: BTreeMap<String, OsString>,
     /// Variables explicitly removed from the sandbox (`--unsetenv`).
     #[serde(default)]
     pub unset_vars: Vec<String>,
@@ -143,7 +149,11 @@ impl EnvPolicy {
             }
         }
         for (key, value) in &self.vars {
-            if key.is_empty() || key.contains('\0') || key.contains('=') || value.contains('\0') {
+            if key.is_empty()
+                || key.contains('\0')
+                || key.contains('=')
+                || value.as_os_str().as_encoded_bytes().contains(&0)
+            {
                 return Err(SandboxError::SecretEnvLeak { key: key.clone() });
             }
             // Mandatory rules run first and are un-bypassable: an explicit
@@ -158,6 +168,13 @@ impl EnvPolicy {
         Ok(())
     }
 }
+
+/// Neutral non-credential token environment variables permitted to opt in
+/// through [`EnvPolicy::explicit_safe_keys`]. Every other `*TOKEN*` name is
+/// treated as a credential by [`is_mandatory_secret_env`] and cannot be
+/// allowlisted.
+pub const ALLOWLISTABLE_NEUTRAL_TOKEN_KEYS: &[&str] =
+    &["BUILD_TRACE_TOKEN", "CI_TRACE_TOKEN", "SPAN_TRACE_TOKEN"];
 
 /// Mandatory secret environment-name rules that no caller may override.
 ///
@@ -208,6 +225,11 @@ pub fn is_mandatory_secret_env(key: &str) -> bool {
         || upper.ends_with("_BEARER_TOKEN")
         || upper.ends_with("_API_TOKEN")
         || upper.ends_with("_PRIVATE_KEY")
+        // P1-5 (Codex R4): EVERY other `*TOKEN*` name is a mandatory credential
+        // (HF_TOKEN, SLACK_BOT_TOKEN, ...); only the three named neutral trace
+        // labels stay in the generic default-deny/allowlistable tier.
+        || (upper.contains("TOKEN")
+            && !ALLOWLISTABLE_NEUTRAL_TOKEN_KEYS.contains(&upper.as_str()))
 }
 
 /// Generic token-shaped names that are denied by default but may be explicitly
@@ -293,12 +315,17 @@ impl SandboxProfile {
         let mut vars = BTreeMap::new();
         // The sandbox HOME is a fresh private directory, never the shielded
         // host home; toolchain variables point at the approved read-only binds.
-        vars.insert("HOME".to_string(), "/tmp/spawn-home".to_string());
-        vars.insert("TMPDIR".to_string(), "/tmp".to_string());
-        vars.insert("CARGO_HOME".to_string(), "/tmp/cargo-home".to_string());
-        vars.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
-        vars.insert("RUSTUP_HOME".to_string(), rustup_home.display().to_string());
-        vars.insert("LANG".to_string(), "C.UTF-8".to_string());
+        vars.insert("HOME".to_string(), OsString::from("/tmp/spawn-home"));
+        vars.insert("TMPDIR".to_string(), OsString::from("/tmp"));
+        vars.insert("CARGO_HOME".to_string(), OsString::from("/tmp/cargo-home"));
+        vars.insert("CARGO_NET_OFFLINE".to_string(), OsString::from("true"));
+        // Native OsString: a non-UTF-8 rustup home must reach the sandbox
+        // without a lossy `display().to_string()` round-trip (P2-3).
+        vars.insert(
+            "RUSTUP_HOME".to_string(),
+            rustup_home.clone().into_os_string(),
+        );
+        vars.insert("LANG".to_string(), OsString::from("C.UTF-8"));
 
         let mut mounts = fhs_read_only_mounts();
         mounts.push(MountSpec::Dev);
@@ -455,9 +482,9 @@ impl SandboxProfile {
         }
 
         let mut vars = BTreeMap::new();
-        vars.insert("HOME".to_string(), "/tmp/spawn-home".to_string());
-        vars.insert("TMPDIR".to_string(), "/tmp".to_string());
-        vars.insert("LC_ALL".to_string(), "C".to_string());
+        vars.insert("HOME".to_string(), OsString::from("/tmp/spawn-home"));
+        vars.insert("TMPDIR".to_string(), OsString::from("/tmp"));
+        vars.insert("LC_ALL".to_string(), OsString::from("C"));
 
         let mut isolation = enforced_bwrap_isolation(NetworkPolicy::LoopbackOnly);
         isolation.socket_mask = SocketMaskPolicy {
@@ -519,8 +546,8 @@ impl SandboxProfile {
         });
 
         let mut vars = BTreeMap::new();
-        vars.insert("TMPDIR".to_string(), "/tmp".to_string());
-        vars.insert("TERM".to_string(), "xterm-256color".to_string());
+        vars.insert("TMPDIR".to_string(), OsString::from("/tmp"));
+        vars.insert("TERM".to_string(), OsString::from("xterm-256color"));
 
         Self {
             kind: SandboxKind::Engine {
@@ -784,6 +811,15 @@ enum CargoScan {
 /// and its components are still matched against the credential file names
 /// (so a `registry/.../credentials` leaf is still caught).
 fn secret_entry_hit(path: &Path) -> Option<&'static str> {
+    secret_entry_hit_with_cargo(path, true)
+}
+
+/// As [`secret_entry_hit`], but `allow_cargo_registry == false` treats the
+/// `.cargo/registry` carve-out as unavailable (every `.cargo` tree is
+/// credential-bearing). The gate preset toolchain binds audit with the
+/// carve-out enabled; audits of caller-mutated mount lists may use the
+/// stricter mode.
+fn secret_entry_hit_with_cargo(path: &Path, allow_cargo_registry: bool) -> Option<&'static str> {
     let mut cargo: Option<CargoScan> = None;
     for component in path.components() {
         let std::path::Component::Normal(name) = component else {
@@ -791,7 +827,7 @@ fn secret_entry_hit(path: &Path) -> Option<&'static str> {
         };
         let name = name.to_string_lossy();
         if cargo == Some(CargoScan::AtRoot) {
-            if name.as_ref() == "registry" {
+            if name.as_ref() == "registry" && allow_cargo_registry {
                 cargo = Some(CargoScan::InsideRegistry);
                 continue;
             }
@@ -856,7 +892,10 @@ pub(crate) fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
 /// parent, producing a clean absolute path. Unlike [`normalize_abs_path`]
 /// this accepts `..` components (they are normal in symlink targets) and
 /// resolves them against the link directory.
-fn resolve_link_target(link: &Path, target: &Path) -> PathBuf {
+///
+/// This is the LEXICAL spelling only; security checks that must match the
+/// kernel's resolution order use [`resolve_symlink_target_kernel_order`].
+pub(crate) fn resolve_link_target(link: &Path, target: &Path) -> PathBuf {
     let joined = if target.is_absolute() {
         target.to_path_buf()
     } else {
@@ -877,6 +916,128 @@ fn resolve_link_target(link: &Path, target: &Path) -> PathBuf {
         resolved.push(Path::new("/"));
     }
     resolved
+}
+
+/// One component of a symlink-target resolution stream.
+#[derive(Debug)]
+enum KernelStep {
+    /// The filesystem root (`/` or a Windows prefix, mapped to `/` on Unix).
+    Root,
+    /// A `.` component (no-op).
+    Cur,
+    /// A `..` component (pop the current resolved directory).
+    Parent,
+    /// A normal path component with raw bytes.
+    Normal(OsString),
+}
+
+/// Expand a path's components into the resolution step stream.
+fn kernel_steps(path: &Path) -> VecDeque<KernelStep> {
+    let mut steps = VecDeque::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                steps.push_back(KernelStep::Root);
+            }
+            std::path::Component::CurDir => steps.push_back(KernelStep::Cur),
+            std::path::Component::ParentDir => steps.push_back(KernelStep::Parent),
+            std::path::Component::Normal(name) => {
+                steps.push_back(KernelStep::Normal(name.to_os_string()));
+            }
+        }
+    }
+    steps
+}
+
+/// Resolve a symlink target in exact kernel path-resolution order.
+///
+/// The older `resolve_link_target` helper collapses every `..` lexically
+/// BEFORE resolving preceding symlinks, which can disagree with the kernel
+/// when a target is shaped like `sublink/../../etc` and `sublink` is itself a
+/// symlink to a deeper directory. This walker processes components left to
+/// right and resolves a symlink AT EACH STEP (expanding its target stream
+/// before the remaining components) before applying any later `..`. Symlink
+/// expansion is capped at 40 hops (the kernel `ELOOP` scale); exceeding it
+/// fails closed with [`SandboxError::InvalidPath`].
+///
+/// Missing intermediate components are kept lexically (the returned path is
+/// still suitable for lexical/lenient-canonical checks); stat errors other
+/// than `NotFound` fail closed.
+pub fn resolve_symlink_target_kernel_order(
+    link: &Path,
+    target: &Path,
+) -> Result<PathBuf, SandboxError> {
+    let mut steps = kernel_steps(target);
+    let mut current = if target.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        let parent = link.parent().unwrap_or_else(|| Path::new("/"));
+        canonicalize_lenient(parent).unwrap_or_else(|| parent.to_path_buf())
+    };
+    let mut hops = 0u32;
+    while let Some(step) = steps.pop_front() {
+        match step {
+            KernelStep::Root => current = PathBuf::from("/"),
+            KernelStep::Cur => {}
+            KernelStep::Parent => {
+                current.pop();
+            }
+            KernelStep::Normal(name) => {
+                let candidate = current.join(&name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > 40 {
+                            return Err(invalid_path(
+                                link,
+                                "symlink resolution depth limit (40) exceeded while resolving \
+                                 target in kernel order",
+                            ));
+                        }
+                        let link_target = std::fs::read_link(&candidate).map_err(|error| {
+                            invalid_path(
+                                link,
+                                format!(
+                                    "cannot read symlink `{}` while resolving target in kernel \
+                                     order: {error}",
+                                    candidate.display()
+                                ),
+                            )
+                        })?;
+                        // A relative replacement target resolves against
+                        // `current`, the symlink's parent directory, which is
+                        // the resolved directory of the preceding components.
+                        // Prepend the replacement steps in order ahead of the
+                        // still-unprocessed tail.
+                        let replacement = kernel_steps(&link_target);
+                        for replacement_step in replacement.into_iter().rev() {
+                            steps.push_front(replacement_step);
+                        }
+                    }
+                    Ok(_) => {
+                        current = candidate;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // The component does not exist yet; keep the lexical
+                        // path so downstream checks can still reason about it.
+                        current = candidate;
+                    }
+                    Err(error) => {
+                        return Err(invalid_path(
+                            &candidate,
+                            format!(
+                                "cannot stat path while resolving symlink target in kernel order: {error}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if current.as_os_str().is_empty() {
+        current.push(Path::new("/"));
+    }
+    Ok(current)
 }
 
 /// Whether `a` and `b` are the same path or one is a component-wise ancestor
@@ -901,12 +1062,14 @@ fn protected_roots(host_home: &Path, canonical_home: &Path) -> Vec<PathBuf> {
 
 /// Validate a symlink encountered during the recursive credential audit:
 /// its target must not name a denied credential entry and must not resolve
-/// (lexically or via lenient canonicalization) into or above any protected
-/// root (the host home or a runtime socket shield).
-fn check_symlink_target_safe(
+/// (raw, lexically, in kernel order, or via lenient canonicalization) into
+/// or above any protected root supplied by the caller (the operator home in
+/// lexical/canonical form and every runtime socket shield in both spellings,
+/// plus any explicit mount shield).
+fn check_symlink_target_safe_roots(
     link: &Path,
-    host_home: &Path,
-    canonical_home: &Path,
+    roots: &[PathBuf],
+    allow_cargo_registry: bool,
 ) -> Result<(), SandboxError> {
     let target = std::fs::read_link(link).map_err(|error| {
         invalid_path(
@@ -915,10 +1078,21 @@ fn check_symlink_target_safe(
         )
     })?;
     let lexical = resolve_link_target(link, &target);
+    let kernel = resolve_symlink_target_kernel_order(link, &target)?;
     let canonical = canonicalize_lenient(&lexical).unwrap_or_else(|| lexical.clone());
-    let roots = protected_roots(host_home, canonical_home);
-    for candidate in [&lexical, &canonical] {
-        if let Some(denied) = secret_entry_hit(candidate) {
+    let kernel_canonical = canonicalize_lenient(&kernel).unwrap_or_else(|| kernel.clone());
+    // The raw target is checked too so a credential component spelled in a
+    // relative target is caught even when an intermediate component is
+    // missing; the absolute resolved forms carry the containment checks.
+    let candidates: [&Path; 5] = [
+        target.as_path(),
+        &lexical,
+        &kernel,
+        &canonical,
+        &kernel_canonical,
+    ];
+    for candidate in candidates {
+        if let Some(denied) = secret_entry_hit_with_cargo(candidate, allow_cargo_registry) {
             return Err(invalid_path(
                 link,
                 format!(
@@ -929,7 +1103,7 @@ fn check_symlink_target_safe(
                 ),
             ));
         }
-        for root in &roots {
+        for root in roots {
             if paths_overlap(candidate, root) {
                 return Err(invalid_path(
                     link,
@@ -952,17 +1126,17 @@ fn check_symlink_target_safe(
 ///
 /// The walk is explicit-stack and never follows symlinks: every entry's type
 /// comes from [`std::fs::DirEntry::file_type`] (the directory entry's own
-/// `d_type`), symlinks are validated by [`check_symlink_target_safe`] and
-/// not descended, and real subdirectories are pushed onto the stack. Every
-/// visited entry path is run through [`secret_entry_hit`], so a credential
-/// store or file nested at any depth (for example
-/// `toolchain/root/.ssh/id_rsa` or `tree/nested/.pgpass`) is caught. Any
-/// unreadable directory or entry fails closed. Returns the offending entry
-/// path when one is found.
+/// `d_type`), symlinks are validated by
+/// [`check_symlink_target_safe_roots`] against `roots` and not descended, and
+/// real subdirectories are pushed onto the stack. Every visited entry path is
+/// run through [`secret_entry_hit`], so a credential store or file nested at
+/// any depth (for example `toolchain/root/.ssh/id_rsa` or
+/// `tree/nested/.pgpass`) is caught. Any unreadable directory or entry fails
+/// closed. Returns the offending entry path when one is found.
 fn scan_tree_for_secret_entries(
     dir: &Path,
-    host_home: &Path,
-    canonical_home: &Path,
+    roots: &[PathBuf],
+    allow_cargo_registry: bool,
 ) -> Result<Option<PathBuf>, SandboxError> {
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -980,7 +1154,7 @@ fn scan_tree_for_secret_entries(
                 )
             })?;
             let path = entry.path();
-            if secret_entry_hit(&path).is_some() {
+            if secret_entry_hit_with_cargo(&path, allow_cargo_registry).is_some() {
                 return Ok(Some(path));
             }
             let file_type = entry.file_type().map_err(|error| {
@@ -990,7 +1164,7 @@ fn scan_tree_for_secret_entries(
                 )
             })?;
             if file_type.is_symlink() {
-                check_symlink_target_safe(&path, host_home, canonical_home)?;
+                check_symlink_target_safe_roots(&path, roots, allow_cargo_registry)?;
                 continue;
             }
             if file_type.is_dir() {
@@ -1058,6 +1232,7 @@ fn validate_host_mapped_path(
     }
 
     let home_resolved = canonicalize_lenient(&home).unwrap_or_else(|| home.clone());
+    let protected = protected_roots(&home, &home_resolved);
     if let Some(candidate_resolved) = canonicalize_lenient(&normalized) {
         if candidate_resolved == home_resolved || home_resolved.starts_with(&candidate_resolved) {
             return Err(invalid_path(
@@ -1094,7 +1269,7 @@ fn validate_host_mapped_path(
         }
         if std::fs::metadata(&candidate_resolved).is_ok_and(|metadata| metadata.is_dir())
             && let Some(secret_entry) =
-                scan_tree_for_secret_entries(&candidate_resolved, &home, &home_resolved)?
+                scan_tree_for_secret_entries(&candidate_resolved, &protected, true)?
         {
             return Err(invalid_path(
                 &normalized,
@@ -1114,10 +1289,23 @@ fn validate_host_mapped_path(
 /// of (component-wise), e.g. candidate `/var` covers shield `/var/run`, and
 /// candidate `/` covers every shield. Returns `None` for a descendant such
 /// as `/tmp/gate/candidate`, which may be bound as a stacked sub-path.
-fn runtime_shield_covering(candidate: &Path) -> Option<&'static str> {
+///
+/// Each shield is checked in BOTH its lexical spelling and its
+/// `canonicalize`d form, so alias spellings such as `/var/run -> /run`
+/// (or a macOS-style `/private/tmp`) cannot bypass the covering check.
+///
+/// `pub(crate)` because the sequential mount-layout state machine in
+/// [`crate::bwrap::validate_final_mount_layout`] applies the same runtime-root
+/// covering predicate to earlier Symlink alias targets (Codex R4 P1-1).
+pub(crate) fn runtime_shield_covering(candidate: &Path) -> Option<&'static str> {
     for root in RUNTIME_SOCKET_ROOTS {
-        let shield = Path::new(root);
-        if candidate == shield || shield.starts_with(candidate) {
+        let lexical = Path::new(root);
+        let canonical = std::fs::canonicalize(lexical).unwrap_or_else(|_| lexical.to_path_buf());
+        if candidate == lexical
+            || lexical.starts_with(candidate)
+            || candidate == canonical.as_path()
+            || canonical.starts_with(candidate)
+        {
             return Some(root);
         }
     }
@@ -1150,6 +1338,198 @@ pub fn validate_approved_toolchain_path(
     host_home: &Path,
 ) -> Result<PathBuf, SandboxError> {
     validate_host_mapped_path(path, host_home, "approved toolchain path")
+}
+
+/// Build the protected-root list for a final gate bind-source audit: the four
+/// runtime socket roots in both lexical and canonical spelling, plus every
+/// explicit mount shield destination (`shields`, normalized lexical and
+/// lenient-canonical forms).
+fn gate_audit_protected_roots(shields: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for root in RUNTIME_SOCKET_ROOTS {
+        let lexical = PathBuf::from(root);
+        roots.push(lexical.clone());
+        roots.push(std::fs::canonicalize(&lexical).unwrap_or(lexical));
+    }
+    for shield in shields {
+        if let Ok(normalized) = normalize_abs_path(shield) {
+            roots.push(normalized.clone());
+            roots.push(canonicalize_lenient(&normalized).unwrap_or(normalized));
+        }
+    }
+    roots
+}
+
+/// Build the "directory tree contains a credential entry" error.
+fn credential_tree_error(root: &Path, hit: &Path) -> SandboxError {
+    invalid_path(
+        root,
+        format!(
+            "bind source directory tree contains a protected credential entry `{}` at some depth; \
+             move the credential store out of the mounted tree or choose a different source",
+            hit.display()
+        ),
+    )
+}
+
+/// Audit ONE final gate-profile generic bind source (`RoBind`/`RoBindTry`/
+/// `RwBind`) at plan time.
+///
+/// The preset constructors validate their own inputs, but callers may mutate
+/// `profile.mounts` afterwards (or build a profile literal), so
+/// [`crate::bwrap::BwrapBackend::plan`] repeats the full audit on every
+/// non-FHS generic bind of `GateBuild`/`GateScenario`:
+///
+/// 1. The normalized lexical and lenient-canonical source forms must not name
+///    a credential entry and must not COVER a protected shield root (the
+///    source equals a shield or is an ancestor of it; a descendant such as
+///    `/tmp/gate/candidate` stacked on the `/tmp` shield is the intended
+///    shape and passes).
+/// 2. The source is classified with `symlink_metadata` BEFORE any directory
+///    walk (P2-1): a missing source is accepted (best-effort/`RoBindTry`
+///    semantics; strict binds are enforced by bwrap), a socket source is
+///    rejected (it must use [`MountSpec::UnixSocketBind`]), a regular file
+///    needs no tree walk, and a real directory (or a symlink to one) gets
+///    the non-following recursive credential + kernel-order symlink audit.
+///
+/// `shields` are the normalized non-root Tmpfs destinations already present
+/// in the mount stream. `check_cargo_exception` enables the
+/// `.cargo/registry` cache carve-out for the preset toolchain binds.
+pub(crate) fn audit_gate_bind_source(
+    src: &Path,
+    dst: &Path,
+    shields: &[PathBuf],
+    check_cargo_exception: bool,
+) -> Result<(), SandboxError> {
+    let src_norm = normalize_abs_path(src)?;
+    let dst_norm = normalize_abs_path(dst)?;
+    let roots = gate_audit_protected_roots(shields);
+    let src_canon = canonicalize_lenient(&src_norm).unwrap_or_else(|| src_norm.clone());
+
+    for form in [&src_norm, &src_canon] {
+        if let Some(denied) = secret_entry_hit_with_cargo(form, check_cargo_exception) {
+            return Err(invalid_path(
+                form,
+                format!(
+                    "gate bind source `{}` (destination `{}`) crosses denied credential entry \
+                     '{denied}'",
+                    src_norm.display(),
+                    dst_norm.display()
+                ),
+            ));
+        }
+        // Directional cover check against the runtime roots (lex + canon).
+        if let Some(shield) = runtime_shield_covering(form) {
+            return Err(invalid_path(
+                &src_norm,
+                format!(
+                    "gate bind source `{}` (destination `{}`) covers runtime socket shield \
+                     `{shield}`; bind only a specific sub-path so the tmpfs shields stay intact",
+                    src_norm.display(),
+                    dst_norm.display()
+                ),
+            ));
+        }
+        // Directional cover check against caller-supplied stream shields.
+        for root in &roots {
+            if form == root.as_path() || root.starts_with(form) {
+                return Err(invalid_path(
+                    &src_norm,
+                    format!(
+                        "gate bind source `{}` (destination `{}`) equals or is an ancestor of \
+                         an earlier mount shield `{}`; mounting it would defeat the shield",
+                        src_norm.display(),
+                        dst_norm.display(),
+                        root.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    match std::fs::symlink_metadata(&src_norm) {
+        Ok(metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if metadata.file_type().is_socket() {
+                    return Err(invalid_path(
+                        &src_norm,
+                        "gate generic bind source is a Unix domain socket; mount it through \
+                         MountSpec::UnixSocketBind with an allow-listed, identity-pinned socket \
+                         instead of a generic directory/file bind",
+                    ));
+                }
+            }
+            if metadata.file_type().is_symlink() {
+                check_symlink_target_safe_roots(&src_norm, &roots, check_cargo_exception)?;
+                // Classify the link target without descending the link itself.
+                match std::fs::metadata(&src_norm) {
+                    Ok(target_meta) if target_meta.is_dir() => {
+                        let target_resolved =
+                            canonicalize_lenient(&src_norm).unwrap_or_else(|| src_norm.clone());
+                        if let Some(hit) = scan_tree_for_secret_entries(
+                            &target_resolved,
+                            &roots,
+                            check_cargo_exception,
+                        )? {
+                            return Err(credential_tree_error(&src_norm, &hit));
+                        }
+                    }
+                    Ok(_) => {
+                        // Regular file, socket, FIFO or device target: the
+                        // socket audit pass handles socket classification.
+                    }
+                    Err(error) => {
+                        return Err(invalid_path(
+                            &src_norm,
+                            format!("cannot follow gate bind symlink target: {error}"),
+                        ));
+                    }
+                }
+            } else if metadata.file_type().is_dir()
+                && let Some(hit) =
+                    scan_tree_for_secret_entries(&src_norm, &roots, check_cargo_exception)?
+            {
+                return Err(credential_tree_error(&src_norm, &hit));
+            }
+            // Regular files, FIFOs and devices are accepted as ordinary binds.
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // The source does not exist at plan time (a synthetic gate path
+            // provisioned later, or a best-effort bind): nothing to audit.
+        }
+        Err(error) => {
+            return Err(invalid_path(
+                &src_norm,
+                format!("cannot stat gate bind source while auditing credentials: {error}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Re-run the recursive credential audit for an audited gate directory at
+/// launch time.
+///
+/// A credential entry (`.pgpass`, `.ssh/id_rsa`, ...) planted inside an
+/// audited mount tree between [`SandboxBackend::plan`] and
+/// [`crate::backend::ExecutionPlan::prepare_launch`] must refuse the launch
+/// rather than carry the secret into the sandbox.
+pub(crate) fn rescan_directory_credentials(src: &Path) -> Result<(), SandboxError> {
+    let roots = gate_audit_protected_roots(&[]);
+    if let Some(hit) = scan_tree_for_secret_entries(src, &roots, true)? {
+        return Err(invalid_path(
+            src,
+            format!(
+                "credential entry `{}` appeared in audited mount tree `{}` after planning; \
+                 refusing launch",
+                hit.display(),
+                src.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate the optional PostgreSQL Unix-domain socket path exposed after the
@@ -1257,8 +1637,11 @@ pub(crate) fn validate_unix_socket_source(
 /// - for the immediate parent: be owned by root or by the leaf's owner, and
 ///   have no group/other write bits (`mode & 0o022 == 0`);
 /// - for every higher ancestor: be owned by root or the leaf's owner, and
-///   either have no other-write bit (`mode & 0o002 == 0`) or be a root-owned
-///   sticky directory (the `/tmp` pattern: `uid == 0 && mode & 0o1000 != 0`).
+///   have no group/other write bits (`mode & 0o022 == 0`), unless it is a
+///   root-owned sticky directory (the `/tmp` pattern:
+///   `uid == 0 && mode & 0o1000 != 0`), where the sticky bit prevents
+///   deletion/rename of another user's entries even though the directory is
+///   world-writable.
 ///
 /// The leaf metadata supplies the leaf owner uid. All failures are
 /// [`SandboxError::InvalidPath`] so callers fail closed before emitting the
@@ -1334,14 +1717,14 @@ pub(crate) fn validate_trusted_ancestor_chain(
                         metadata.uid()
                     ),
                 ));
-            } else if metadata.mode() & 0o002 != 0
+            } else if metadata.mode() & 0o022 != 0
                 && !(metadata.uid() == 0 && metadata.mode() & 0o1000 != 0)
             {
                 return Err(invalid_path(
                     &current,
                     format!(
-                        "ancestor directory is world-writable without the root-owned sticky bit \
-                         (mode {:04o}); refuse the pinned mount source",
+                        "ancestor directory is group/other-writable (mode {:04o}) without the \
+                         root-owned sticky bit (the /tmp pattern); refuse the pinned mount source",
                         metadata.mode() & 0o7777
                     ),
                 ));
@@ -1379,4 +1762,30 @@ pub fn validate_host_home(host_home: &Path) -> Result<PathBuf, SandboxError> {
         });
     }
     Ok(normalized)
+}
+
+#[cfg(all(test, unix))]
+mod r4_profile_shield_tests {
+    use std::path::Path;
+
+    use super::runtime_shield_covering;
+
+    #[test]
+    fn runtime_shield_covering_checks_lexical_ancestors_and_aliases() {
+        // `/var` is a component-wise lexical ancestor of the `/var/run`
+        // shield spelling; `/var/run` itself aliases `/run` on systemd hosts.
+        assert_eq!(runtime_shield_covering(Path::new("/var")), Some("/var/run"));
+        assert_eq!(
+            runtime_shield_covering(Path::new("/var/run")),
+            Some("/var/run")
+        );
+        assert_eq!(runtime_shield_covering(Path::new("/run")), Some("/run"));
+        // Descendant sub-paths of a shield are the intended stacking shape
+        // and must NOT be reported as covering the shield root.
+        assert_eq!(
+            runtime_shield_covering(Path::new("/tmp/gate/candidate")),
+            None
+        );
+        assert_eq!(runtime_shield_covering(Path::new("/opt/ok")), None);
+    }
 }

@@ -14,7 +14,10 @@ pub mod limits;
 pub mod microvm;
 pub mod profile;
 
-pub use backend::{ExecutionPlan, PinnedMount, PinnedMountKind, SandboxBackend, SandboxError};
+pub use backend::{
+    AuditedDir, ExecutionPlan, PinnedMount, PinnedMountKind, PreparedLaunch, SandboxBackend,
+    SandboxError, verify_pinned_mounts_list,
+};
 pub use bwrap::{BwrapBackend, emit_mount_args, emit_mount_args_os};
 pub use isolation::{
     IsolationPolicy, LandlockPolicy, LandlockRule, NetworkPolicy, SeccompProfile, SocketMaskPolicy,
@@ -27,7 +30,8 @@ pub use microvm::{
     FirecrackerConfigBundle, MicroVmBackend, MicroVmConfig, RootfsMode, VmHypervisor,
 };
 pub use profile::{
-    EnvPolicy, MountSpec, SandboxKind, SandboxProfile, is_generic_token_env,
-    is_mandatory_secret_env, normalize_abs_path, validate_approved_toolchain_path,
-    validate_host_home, validate_pg_socket_path, validate_workspace_path,
+    ALLOWLISTABLE_NEUTRAL_TOKEN_KEYS, EnvPolicy, MountSpec, SandboxKind, SandboxProfile,
+    is_generic_token_env, is_mandatory_secret_env, normalize_abs_path,
+    validate_approved_toolchain_path, validate_host_home, validate_pg_socket_path,
+    validate_workspace_path,
 };
