@@ -626,9 +626,9 @@ impl Default for LandingView {
 
 impl<'de> ::serde::Deserialize<'de> for LandingView {
     #[allow(clippy::too_many_lines)]
-    fn deserialize<D>(dsl_deserializer: D) -> ::std::result::Result<Self, D::Error>
+    fn deserialize<D0>(dsl_deserializer: D0) -> ::std::result::Result<Self, D0::Error>
     where
-        D: ::serde::Deserializer<'de>,
+        D0: ::serde::Deserializer<'de>,
     {
         struct LandingViewVisitor;
 
@@ -640,9 +640,9 @@ impl<'de> ::serde::Deserialize<'de> for LandingView {
             }
 
             #[allow(clippy::too_many_lines, clippy::similar_names)]
-            fn visit_map<M>(self, mut dsl_map: M) -> ::std::result::Result<LandingView, M::Error>
+            fn visit_map<M0>(self, mut dsl_map: M0) -> ::std::result::Result<LandingView, M0::Error>
             where
-                M: ::serde::de::MapAccess<'de>,
+                M0: ::serde::de::MapAccess<'de>,
             {
                 use ::serde::de::Error as _;
 
@@ -1047,37 +1047,37 @@ impl<'de> ::serde::Deserialize<'de> for LandingView {
                     ::std::collections::BTreeMap::new();
                 while let Some(dsl_key) = dsl_map.next_key::<::std::string::String>()? {
                     if dsl_key.contains('\0') {
-                        return Err(M::Error::custom("NUL character in JSON object key"));
+                        return Err(M0::Error::custom("NUL character in JSON object key"));
                     }
                     let dsl_value: ::std::boxed::Box<::serde_json::value::RawValue> =
                         dsl_map.next_value()?;
-                    dsl_r7_wire_scan_0(dsl_value.get()).map_err(M::Error::custom)?;
+                    dsl_r7_wire_scan_0(dsl_value.get()).map_err(M0::Error::custom)?;
                     dsl_fields.insert(dsl_key, dsl_value);
                 }
 
                 let dsl_sf0 = match dsl_fields.get("landed") {
-                    Some(dsl_raw) => dsl_r7_decode_t0_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("landed")),
+                    Some(dsl_raw) => dsl_r7_decode_t0_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("landed")),
                 };
                 let dsl_sf1 = match dsl_fields.get("latest_checkpoint_seq") {
-                    Some(dsl_raw) => dsl_r7_decode_t1_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("latest_checkpoint_seq")),
+                    Some(dsl_raw) => dsl_r7_decode_t1_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("latest_checkpoint_seq")),
                 };
                 let dsl_sf2 = match dsl_fields.get("gated_revision") {
-                    Some(dsl_raw) => dsl_r7_decode_t1_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("gated_revision")),
+                    Some(dsl_raw) => dsl_r7_decode_t1_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("gated_revision")),
                 };
                 let dsl_sf3 = match dsl_fields.get("main_commit") {
-                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("main_commit")),
+                    Some(dsl_raw) => dsl_r7_decode_t3_0(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("main_commit")),
                 };
                 let dsl_sf4 = match dsl_fields.get("last_verdict") {
-                    Some(dsl_raw) => dsl_r7_decode_t4(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("last_verdict")),
+                    Some(dsl_raw) => dsl_r7_decode_t4(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("last_verdict")),
                 };
                 let dsl_sf5 = match dsl_fields.get("updated_at_ms") {
-                    Some(dsl_raw) => dsl_r7_decode_t5(dsl_raw).map_err(M::Error::custom)?,
-                    None => return Err(M::Error::missing_field("updated_at_ms")),
+                    Some(dsl_raw) => dsl_r7_decode_t5(dsl_raw).map_err(M0::Error::custom)?,
+                    None => return Err(M0::Error::missing_field("updated_at_ms")),
                 };
                 Ok(LandingView {
                     landed: dsl_sf0,

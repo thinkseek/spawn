@@ -761,14 +761,20 @@ fn emit_rust_event_deserialize(
 ) {
     let proto = &spec.name;
     let visitor = names.alloc_type(&format!("{proto}EventVisitor"));
+    // R8 P1 #3: allocate the Deserializer/MapAccess generic parameter names
+    // through the artifact-wide allocator against EVERY spec identifier, so a
+    // spec declaring `state D` or `enum M` cannot be shadowed by the
+    // `fn deserialize<D>` / `fn visit_map<M>` generics (E0574/E0423).
+    let de_gen = names.alloc_type("D");
+    let map_gen = names.alloc_type("M");
     let _ = writeln!(
         out,
-        "impl<'de> ::serde::Deserialize<'de> for {proto}Event {{\n    #[allow(clippy::too_many_lines)]\n    fn deserialize<D>(dsl_deserializer: D) -> ::std::result::Result<Self, D::Error>\n    where\n        D: ::serde::Deserializer<'de>,\n    {{\n        struct {visitor};\n\n        impl<'de> ::serde::de::Visitor<'de> for {visitor} {{\n            type Value = {proto}Event;\n\n            fn expecting(&self, dsl_formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {{\n                dsl_formatter.write_str(\"expected a JSON object\")\n            }}\n\n            #[allow(clippy::too_many_lines)]\n            fn visit_map<M>(self, mut dsl_map: M) -> ::std::result::Result<{proto}Event, M::Error>\n            where\n                M: ::serde::de::MapAccess<'de>,\n            {{\n                use ::serde::de::Error as _;\n"
+        "impl<'de> ::serde::Deserialize<'de> for {proto}Event {{\n    #[allow(clippy::too_many_lines)]\n    fn deserialize<{de_gen}>(dsl_deserializer: {de_gen}) -> ::std::result::Result<Self, {de_gen}::Error>\n    where\n        {de_gen}: ::serde::Deserializer<'de>,\n    {{\n        struct {visitor};\n\n        impl<'de> ::serde::de::Visitor<'de> for {visitor} {{\n            type Value = {proto}Event;\n\n            fn expecting(&self, dsl_formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {{\n                dsl_formatter.write_str(\"expected a JSON object\")\n            }}\n\n            #[allow(clippy::too_many_lines)]\n            fn visit_map<{map_gen}>(self, mut dsl_map: {map_gen}) -> ::std::result::Result<{proto}Event, {map_gen}::Error>\n            where\n                {map_gen}: ::serde::de::MapAccess<'de>,\n            {{\n                use ::serde::de::Error as _;\n"
     );
     let kit = emit_r7_decode_kit(out, names, shapes);
     let _ = writeln!(
         out,
-        "                let mut dsl_fields: ::std::collections::BTreeMap<::std::string::String, ::std::boxed::Box<::serde_json::value::RawValue>> =\n                    ::std::collections::BTreeMap::new();\n                while let Some(dsl_key) = dsl_map.next_key::<::std::string::String>()? {{\n                    if dsl_key.contains('\\0') {{\n                        return Err(M::Error::custom(\"NUL character in JSON object key\"));\n                    }}\n                    let dsl_value: ::std::boxed::Box<::serde_json::value::RawValue> =\n                        dsl_map.next_value()?;\n                    {scan}(dsl_value.get()).map_err(M::Error::custom)?;\n                    dsl_fields.insert(dsl_key, dsl_value);\n                }}\n                let dsl_kind_raw = dsl_fields\n                    .get(\"kind\")\n                    .ok_or_else(|| M::Error::missing_field(\"kind\"))?;\n                let dsl_kind =\n                    ::serde_json::from_str::<::std::string::String>(dsl_kind_raw.get())\n                        .map_err(M::Error::custom)?;\n                match dsl_kind.as_str() {{",
+        "                let mut dsl_fields: ::std::collections::BTreeMap<::std::string::String, ::std::boxed::Box<::serde_json::value::RawValue>> =\n                    ::std::collections::BTreeMap::new();\n                while let Some(dsl_key) = dsl_map.next_key::<::std::string::String>()? {{\n                    if dsl_key.contains('\\0') {{\n                        return Err({map_gen}::Error::custom(\"NUL character in JSON object key\"));\n                    }}\n                    let dsl_value: ::std::boxed::Box<::serde_json::value::RawValue> =\n                        dsl_map.next_value()?;\n                    {scan}(dsl_value.get()).map_err({map_gen}::Error::custom)?;\n                    dsl_fields.insert(dsl_key, dsl_value);\n                }}\n                let dsl_kind_raw = dsl_fields\n                    .get(\"kind\")\n                    .ok_or_else(|| {map_gen}::Error::missing_field(\"kind\"))?;\n                let dsl_kind =\n                    ::serde_json::from_str::<::std::string::String>(dsl_kind_raw.get())\n                        .map_err({map_gen}::Error::custom)?;\n                match dsl_kind.as_str() {{",
         scan = kit.wire_scan
     );
     for ev in &spec.events {
@@ -783,12 +789,12 @@ fn emit_rust_event_deserialize(
             if f.optional {
                 let _ = writeln!(
                     out,
-                    "                        let dsl_f{fi} = match dsl_fields.get(\"{wire_field}\") {{\n                            Some(dsl_raw) => {dec}(dsl_raw).map_err(M::Error::custom)?,\n                            None => ::std::option::Option::None,\n                        }};"
+                    "                        let dsl_f{fi} = match dsl_fields.get(\"{wire_field}\") {{\n                            Some(dsl_raw) => {dec}(dsl_raw).map_err({map_gen}::Error::custom)?,\n                            None => ::std::option::Option::None,\n                        }};"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "                        let dsl_f{fi} = if let Some(dsl_raw) = dsl_fields.get(\"{wire_field}\") {{\n                            {dec}(dsl_raw).map_err(M::Error::custom)?\n                        }} else {{\n                            return Err(M::Error::missing_field(\"{wire_field}\"));\n                        }};"
+                    "                        let dsl_f{fi} = if let Some(dsl_raw) = dsl_fields.get(\"{wire_field}\") {{\n                            {dec}(dsl_raw).map_err({map_gen}::Error::custom)?\n                        }} else {{\n                            return Err({map_gen}::Error::missing_field(\"{wire_field}\"));\n                        }};"
                 );
             }
         }
@@ -806,7 +812,7 @@ fn emit_rust_event_deserialize(
     }
     let _ = writeln!(
         out,
-        "                    dsl_other => Err(M::Error::custom(::std::format!(\n                        \"unknown event kind `{{dsl_other}}`\"\n                    ))),\n                }}\n            }}\n        }}\n\n        dsl_deserializer.deserialize_any({visitor})\n    }}\n}}\n"
+        "                    dsl_other => Err({map_gen}::Error::custom(::std::format!(\n                        \"unknown event kind `{{dsl_other}}`\"\n                    ))),\n                }}\n            }}\n        }}\n\n        dsl_deserializer.deserialize_any({visitor})\n    }}\n}}\n"
     );
 }
 
@@ -827,14 +833,20 @@ fn emit_rust_state_deserialize(out: &mut String, spec: &ProtocolSpec, names: &mu
     let state_name = &spec.state.name;
     let shapes = R7Shapes::from_roots(spec.state.fields.iter().map(|sf| sf.ty.clone()));
     let visitor = names.alloc_type(&format!("{state_name}Visitor"));
+    // R8 P1 #3: same artifact-wide generic-name allocation as the Event
+    // impl; the shared allocator makes the State generics `D0`/`M0` for the
+    // shipped specs (Event claimed bare `D`/`M` first) and fully distinct for
+    // colliding specs such as `state D` + `enum M`.
+    let de_gen = names.alloc_type("D");
+    let map_gen = names.alloc_type("M");
     let _ = writeln!(
         out,
-        "impl<'de> ::serde::Deserialize<'de> for {state_name} {{\n    #[allow(clippy::too_many_lines)]\n    fn deserialize<D>(dsl_deserializer: D) -> ::std::result::Result<Self, D::Error>\n    where\n        D: ::serde::Deserializer<'de>,\n    {{\n        struct {visitor};\n\n        impl<'de> ::serde::de::Visitor<'de> for {visitor} {{\n            type Value = {state_name};\n\n            fn expecting(&self, dsl_formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {{\n                dsl_formatter.write_str(\"expected a JSON object\")\n            }}\n\n            #[allow(clippy::too_many_lines, clippy::similar_names)]\n            fn visit_map<M>(self, mut dsl_map: M) -> ::std::result::Result<{state_name}, M::Error>\n            where\n                M: ::serde::de::MapAccess<'de>,\n            {{\n                use ::serde::de::Error as _;\n"
+        "impl<'de> ::serde::Deserialize<'de> for {state_name} {{\n    #[allow(clippy::too_many_lines)]\n    fn deserialize<{de_gen}>(dsl_deserializer: {de_gen}) -> ::std::result::Result<Self, {de_gen}::Error>\n    where\n        {de_gen}: ::serde::Deserializer<'de>,\n    {{\n        struct {visitor};\n\n        impl<'de> ::serde::de::Visitor<'de> for {visitor} {{\n            type Value = {state_name};\n\n            fn expecting(&self, dsl_formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {{\n                dsl_formatter.write_str(\"expected a JSON object\")\n            }}\n\n            #[allow(clippy::too_many_lines, clippy::similar_names)]\n            fn visit_map<{map_gen}>(self, mut dsl_map: {map_gen}) -> ::std::result::Result<{state_name}, {map_gen}::Error>\n            where\n                {map_gen}: ::serde::de::MapAccess<'de>,\n            {{\n                use ::serde::de::Error as _;\n"
     );
     let kit = emit_r7_decode_kit(out, names, &shapes);
     let _ = writeln!(
         out,
-        "                let mut dsl_fields: ::std::collections::BTreeMap<::std::string::String, ::std::boxed::Box<::serde_json::value::RawValue>> =\n                    ::std::collections::BTreeMap::new();\n                while let Some(dsl_key) = dsl_map.next_key::<::std::string::String>()? {{\n                    if dsl_key.contains('\\0') {{\n                        return Err(M::Error::custom(\"NUL character in JSON object key\"));\n                    }}\n                    let dsl_value: ::std::boxed::Box<::serde_json::value::RawValue> =\n                        dsl_map.next_value()?;\n                    {scan}(dsl_value.get()).map_err(M::Error::custom)?;\n                    dsl_fields.insert(dsl_key, dsl_value);\n                }}\n",
+        "                let mut dsl_fields: ::std::collections::BTreeMap<::std::string::String, ::std::boxed::Box<::serde_json::value::RawValue>> =\n                    ::std::collections::BTreeMap::new();\n                while let Some(dsl_key) = dsl_map.next_key::<::std::string::String>()? {{\n                    if dsl_key.contains('\\0') {{\n                        return Err({map_gen}::Error::custom(\"NUL character in JSON object key\"));\n                    }}\n                    let dsl_value: ::std::boxed::Box<::serde_json::value::RawValue> =\n                        dsl_map.next_value()?;\n                    {scan}(dsl_value.get()).map_err({map_gen}::Error::custom)?;\n                    dsl_fields.insert(dsl_key, dsl_value);\n                }}\n",
         scan = kit.wire_scan
     );
     for (fi, sf) in spec.state.fields.iter().enumerate() {
@@ -843,7 +855,7 @@ fn emit_rust_state_deserialize(out: &mut String, spec: &ProtocolSpec, names: &mu
         let wire_field = &sf.name;
         let _ = writeln!(
             out,
-            "                let dsl_sf{fi} = match dsl_fields.get(\"{wire_field}\") {{\n                    Some(dsl_raw) => {dec}(dsl_raw).map_err(M::Error::custom)?,\n                    None => return Err(M::Error::missing_field(\"{wire_field}\")),\n                }};"
+            "                let dsl_sf{fi} = match dsl_fields.get(\"{wire_field}\") {{\n                    Some(dsl_raw) => {dec}(dsl_raw).map_err({map_gen}::Error::custom)?,\n                    None => return Err({map_gen}::Error::missing_field(\"{wire_field}\")),\n                }};"
         );
     }
     let _ = writeln!(out, "                Ok({state_name} {{");
@@ -1805,6 +1817,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // the R7/R8 marker-pin matrix is one emitter test
     fn emit_rust_r7_kit_is_fully_qualified_allocated_and_hygienic() {
         let src = r"
 protocol RustBoundaryProbe version 1 {
@@ -1901,11 +1914,27 @@ protocol RustBoundaryProbe version 1 {
 
         // Presence rules: required explicit Option keeps the missing-field
         // diagnostic; the `optional` keyword binds absence to None.
+        // R8 P1 #3: the Event impl is emitted first and keeps the canonical
+        // bare `D`/`M` generics; the State impl shares the artifact-wide
+        // allocator and receives `D0`/`M0`.
         assert!(rust.contains("M::Error::missing_field(\"maybe\")"));
         assert!(rust.contains("None => ::std::option::Option::None,"));
-        // State fields are ALL required by the hand-written state visitor.
-        assert!(rust.contains("M::Error::missing_field(\"n\")"));
-        assert!(rust.contains("M::Error::missing_field(\"grid\")"));
+        assert!(rust.contains(
+            "fn deserialize<D>(dsl_deserializer: D) -> ::std::result::Result<Self, D::Error>"
+        ));
+        assert!(rust.contains(
+            "fn visit_map<M>(self, mut dsl_map: M) -> ::std::result::Result<RustBoundaryProbeEvent, M::Error>"
+        ));
+        // State fields are ALL required by the hand-written state visitor;
+        // its generics are the allocated `D0`/`M0`.
+        assert!(rust.contains(
+            "fn deserialize<D0>(dsl_deserializer: D0) -> ::std::result::Result<Self, D0::Error>"
+        ));
+        assert!(rust.contains(
+            "fn visit_map<M0>(self, mut dsl_map: M0) -> ::std::result::Result<Board, M0::Error>"
+        ));
+        assert!(rust.contains("M0::Error::missing_field(\"n\")"));
+        assert!(rust.contains("M0::Error::missing_field(\"grid\")"));
 
         // Recursive shapes route through allocated child decoders.
         assert!(rust.contains("dsl_r7_decode_t"));
